@@ -210,10 +210,10 @@ static NSColor * _Nullable SXTrimmedMeanStripColorAtOffset(NSData *imageData,
 
 #pragma mark - SXTopEdgeColorSampler
 
-static constexpr CFTimeInterval kMinSampleIntervalSec = 0.20;
-static constexpr NSTimeInterval kScrollSettleDelaySec = 0.08;
+static constexpr CFTimeInterval kMinSampleIntervalSec = 0.09;
+static constexpr NSTimeInterval kScrollSettleDelaySec = 0.03;
 static constexpr NSTimeInterval kResizeSettleDelaySec = 0.24;
-static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.35;
+static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
 
 @interface SXTopEdgeColorSampler () {
   dispatch_queue_t _decodeQueue;
@@ -241,6 +241,7 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.35;
 @property (nonatomic, readwrite) double lastSampleUniformity;
 @property (nonatomic, readwrite) double lastSampleEdgeDelta;
 @property (nonatomic, readwrite) BOOL hasSampleForCurrentNavigation;
+@property (nonatomic, readwrite) CFTimeInterval lastSampleCompletedAt;
 @property (nonatomic, readwrite) NSUInteger completedSampleCount;
 @property (nonatomic, readwrite) NSUInteger suppressedDuringInteractionCount;
 
@@ -344,6 +345,7 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.35;
   _coalescedPending = NO;
   _hasLastEmittedRGB = NO;
   self.hasSampleForCurrentNavigation = NO;
+  self.lastSampleCompletedAt = 0.0;
   self.lastSampleUniformity = 1.0;
   self.lastSampleEdgeDelta = 0.0;
   [self cancelDebounceTimer];
@@ -545,6 +547,7 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.35;
 
         s->_inFlight = NO;
         s->_lastSampleCompletedAt = CACurrentMediaTime();
+        s.lastSampleCompletedAt = s->_lastSampleCompletedAt;
 
         // Discard stale results from a previous navigation or closed tab.
         if (s->_invalidated || s->_generation != capturedGen) {

@@ -513,6 +513,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         sxTab?.topContentInset = inset
     }
 
+    func setRefractiveGlassToolbar(_ enabled: Bool) {
+        sxTab?.refractiveGlassToolbar = enabled
+    }
+
     func setPageZoomFactor(_ factor: Double) {
         sxTab?.setPageZoomFactor(factor)
     }
@@ -552,6 +556,11 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     func probeScrollState(atCSSPoint point: NSPoint) {
         guard !isNativeInternalPage else { return }
         sxTab?.probeScrollState(atCSSPoint: point)
+    }
+
+    func scrollToY(_ y: CGFloat) {
+        guard !isNativeInternalPage else { return }
+        sxTab?.scrollToY(y)
     }
 
     func startDownload(at url: URL) {
@@ -637,6 +646,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     }
 
     func goBack() {
+        goBack(fromSwipe: false)
+    }
+
+    func goBack(fromSwipe: Bool) {
         if case .inspect = nativePageMode {
             if inspectReturnToWeb {
                 inspectReturnToWeb = false
@@ -694,7 +707,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         }
         guard !showingStartPage else { return }
         if sxTab?.canGoBack == true {
-            sxTab?.goBack()
+            sxTab?.goBack(skippingFreezeOverlay: fromSwipe)
             return
         }
         if hasStartPageBackEntry {
@@ -703,12 +716,16 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     }
 
     func goForward() {
+        goForward(fromSwipe: false)
+    }
+
+    func goForward(fromSwipe: Bool) {
         if showingStartPage {
             if sxTab?.canGoForward == true {
                 nativePageMode = .none
                 hasForwardFromStartPage = false
                 sxTab?.setTabActive(true)
-                sxTab?.goForward()
+                sxTab?.goForward(skippingFreezeOverlay: fromSwipe)
                 delegate?.tabEngine(self, didChangeURL: sxTab?.currentURL)
                 delegate?.tabEngine(self, didChangeLoading: sxTab?.isLoading ?? false, canGoBack: canGoBack, canGoForward: canGoForward)
             } else if hasForwardFromStartPage {
@@ -724,7 +741,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
             }
             return
         }
-        sxTab?.goForward()
+        sxTab?.goForward(skippingFreezeOverlay: fromSwipe)
     }
 
     private func transitionBackToStartPage() {

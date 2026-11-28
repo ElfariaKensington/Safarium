@@ -86,6 +86,7 @@ struct ParsedSXURL {
   bool is_transcode = false;
   bool is_meta = false;
   double seek_sec = 0.0;
+  double hint_duration_sec = 0.0;
   std::string clean_url;
 };
 
@@ -115,6 +116,11 @@ ParsedSXURL ParseSXMediaURL(const std::string& raw_url) {
       res.is_meta = true;
     } else if (part.rfind("__sx_t=", 0) == 0) {
       res.seek_sec = std::max(0.0, std::atof(part.c_str() + 7));
+    } else if (part.rfind("__sx_dur=", 0) == 0) {
+      double d = std::atof(part.c_str() + 9);
+      if (std::isfinite(d) && d > 0.0 && d < 86400.0 * 7.0) {
+        res.hint_duration_sec = d;
+      }
     } else if (!part.empty()) {
       kept.push_back(part);
     }
@@ -362,50 +368,200 @@ class SXCachedMediaResourceHandler : public CefResourceHandler {
   IMPLEMENT_REFCOUNTING(SXCachedMediaResourceHandler);
 };
 
+// Parses `Duration: HH:MM:SS.xx` printed by ffmpeg's demuxer before output starts.
+double ParseFFmpegDurationText(const std::string& text) {
+  size_t pos = text.find("Duration:");
+  if (pos == std::string::npos) return 0.0;
+  pos += 9;
+  while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) ++pos;
+  if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') return 0.0;
+  int hh = 0, mm = 0;
+  double ss = 0.0;
+  if (sscanf(text.c_str() + pos, "%d:%d:%lf", &hh, &mm, &ss) == 3) {
+    double total = hh * 3600.0 + mm * 60.0 + ss;
+    if (std::isfinite(total) && total > 0.0 && total < 86400.0 * 7.0) {
+      return total;
+    }
+  }
+  return 0.0;
+}
+
+static bool ReadEBMLVint(const std::vector<uint8_t>& buf, size_t offset, int& out_len, uint64_t& out_val) {
+  if (offset >= buf.size()) return false;
+  uint8_t b0 = buf[offset];
+  int vlen = 1;
+  while (vlen <= 8 && !(b0 & (0x80 >> (vlen - 1)))) ++vlen;
+  if (vlen > 8 || offset + static_cast<size_t>(vlen) > buf.size()) return false;
+  uint64_t val = b0 & ((0x80 >> (vlen - 1)) - 1);
+  for (int k = 1; k < vlen; ++k) val = (val << 8) | buf[offset + static_cast<size_t>(k)];
+  out_len = vlen;
+  out_val = val;
+  return true;
+}
+
+static bool WriteEBMLVint(std::vector<uint8_t>& buf, size_t offset, int vlen, uint64_t val) {
+  if (vlen < 1 || vlen > 8 || offset + static_cast<size_t>(vlen) > buf.size()) return false;
+  uint64_t max_vint = (vlen == 8) ? ((1ULL << 56) - 2) : ((1ULL << (7 * vlen)) - 2);
+  if (val > max_vint) return false;
+  uint64_t tmp = val;
+  for (int k = vlen - 1; k >= 0; --k) {
+    buf[offset + static_cast<size_t>(k)] = static_cast<uint8_t>(tmp & 0xFF);
+    tmp >>= 8;
+  }
+  buf[offset] |= static_cast<uint8_t>(0x80 >> (vlen - 1));
+  return true;
+}
+
 // Injects an EBML Duration element (float64 ms) into the WebM Segment Info header
 // so Chromium reports the real duration immediately on uncached piped streams.
+// When ffmpeg's Matroska/WebM muxer precedes Info with a Void (0xEC) padding element,
+// steals the 11-12 bytes from Void and adjusts Info's SeekHead entry so Tracks/Tags/Cluster
+// offsets remain 100% byte-exact.
 bool InjectWebMDuration(std::vector<uint8_t>& buf, double duration_sec) {
   if (!(duration_sec > 0.0) || !std::isfinite(duration_sec) || buf.size() < 64) return false;
-  const size_t scan_limit = std::min<size_t>(buf.size(), 4096);
-  for (size_t i = 0; i + 16 < scan_limit; ++i) {
-    if (buf[i] != 0x15 || buf[i + 1] != 0x49 || buf[i + 2] != 0xA9 || buf[i + 3] != 0x66) continue;
-    uint8_t b0 = buf[i + 4];
-    int vlen = 1;
-    while (vlen <= 8 && !(b0 & (0x80 >> (vlen - 1)))) ++vlen;
-    if (vlen > 8 || i + 4 + static_cast<size_t>(vlen) >= buf.size()) continue;
-    uint64_t val = b0 & ((0x80 >> (vlen - 1)) - 1);
-    for (int k = 1; k < vlen; ++k) val = (val << 8) | buf[i + 4 + k];
-    size_t info_start = i + 4 + static_cast<size_t>(vlen);
-    size_t info_end = info_start + static_cast<size_t>(val);
-    if (info_end > buf.size()) continue;
-    // Verify this is the actual Info element (contains TimestampScale 2A D7 B1), not a SeekHead entry.
-    bool has_ts_scale = false;
-    bool has_duration = false;
-    for (size_t j = info_start; j + 3 <= info_end; ++j) {
-      if (buf[j] == 0x2A && buf[j + 1] == 0xD7 && buf[j + 2] == 0xB1) has_ts_scale = true;
-      if (buf[j] == 0x44 && buf[j + 1] == 0x89) has_duration = true;
+  const size_t scan_limit = std::min<size_t>(buf.size(), 8192);
+
+  // Locate Segment payload start (`18 53 80 67` + VINT) and walk ONLY top-level Segment children
+  // so we never falsely match the Info ID (`15 49 A9 66`) inside SeekHead's payload.
+  size_t seg_data_start = 0;
+  for (size_t s = 0; s + 12 < scan_limit; ++s) {
+    if (buf[s] == 0x18 && buf[s + 1] == 0x53 && buf[s + 2] == 0x80 && buf[s + 3] == 0x67) {
+      int svlen = 0;
+      uint64_t sval = 0;
+      if (ReadEBMLVint(buf, s + 4, svlen, sval)) {
+        seg_data_start = s + 4 + static_cast<size_t>(svlen);
+      }
+      break;
     }
-    if (!has_ts_scale || has_duration) continue;
-    uint64_t new_val = val + 11;
-    uint64_t max_vint = (vlen == 8) ? ((1ULL << 56) - 2) : ((1ULL << (7 * vlen)) - 2);
-    if (new_val > max_vint) return false;
-    for (int k = vlen - 1; k >= 0; --k) {
-      buf[i + 4 + k] = static_cast<uint8_t>(new_val & 0xFF);
-      new_val >>= 8;
-    }
-    buf[i + 4] |= static_cast<uint8_t>(0x80 >> (vlen - 1));
-    double ms = duration_sec * 1000.0;
-    uint64_t bits = 0;
-    memcpy(&bits, &ms, sizeof(bits));
-    uint8_t dur_elem[11];
-    dur_elem[0] = 0x44;
-    dur_elem[1] = 0x89;
-    dur_elem[2] = 0x88;
-    for (int k = 0; k < 8; ++k) dur_elem[3 + k] = static_cast<uint8_t>((bits >> (56 - 8 * k)) & 0xFF);
-    buf.insert(buf.begin() + static_cast<ptrdiff_t>(info_end), dur_elem, dur_elem + 11);
-    return true;
   }
-  return false;
+  if (seg_data_start == 0 || seg_data_start >= scan_limit) return false;
+
+  size_t seekhead_start = 0, seekhead_end = 0;
+  size_t void_size_pos = 0, void_end = 0;
+  int void_vlen = 0;
+  uint64_t void_val = 0;
+  size_t info_idx = std::string::npos;
+
+  size_t cur = seg_data_start;
+  for (int step = 0; step < 32 && cur < scan_limit; ++step) {
+    if (buf[cur] == 0xEC) {
+      int evlen = 0;
+      uint64_t eval = 0;
+      if (!ReadEBMLVint(buf, cur + 1, evlen, eval)) break;
+      size_t next = cur + 1 + static_cast<size_t>(evlen) + static_cast<size_t>(eval);
+      if (next > buf.size()) break;
+      void_size_pos = cur + 1;
+      void_vlen = evlen;
+      void_val = eval;
+      void_end = next;
+      cur = next;
+    } else if (cur + 4 < buf.size() && buf[cur] == 0x11 && buf[cur + 1] == 0x4D &&
+               buf[cur + 2] == 0x9B && buf[cur + 3] == 0x74) {
+      int evlen = 0;
+      uint64_t eval = 0;
+      if (!ReadEBMLVint(buf, cur + 4, evlen, eval)) break;
+      size_t sh_start = cur + 4 + static_cast<size_t>(evlen);
+      size_t sh_end = sh_start + static_cast<size_t>(eval);
+      if (sh_end > buf.size()) break;
+      seekhead_start = sh_start;
+      seekhead_end = sh_end;
+      cur = sh_end;
+    } else if (cur + 4 < buf.size() && buf[cur] == 0x15 && buf[cur + 1] == 0x49 &&
+               buf[cur + 2] == 0xA9 && buf[cur + 3] == 0x66) {
+      info_idx = cur;
+      break;
+    } else {
+      // Skip any other top-level EBML child (1..4 byte element ID + VINT size).
+      uint8_t b0 = buf[cur];
+      int idlen = 1;
+      while (idlen <= 4 && !(b0 & (0x80 >> (idlen - 1)))) ++idlen;
+      if (idlen > 4 || cur + static_cast<size_t>(idlen) >= buf.size()) break;
+      int evlen = 0;
+      uint64_t eval = 0;
+      if (!ReadEBMLVint(buf, cur + static_cast<size_t>(idlen), evlen, eval)) break;
+      size_t next = cur + static_cast<size_t>(idlen) + static_cast<size_t>(evlen) + static_cast<size_t>(eval);
+      if (next <= cur || next > buf.size()) break;
+      cur = next;
+    }
+  }
+
+  if (info_idx == std::string::npos) return false;
+  int vlen = 0;
+  uint64_t val = 0;
+  if (!ReadEBMLVint(buf, info_idx + 4, vlen, val)) return false;
+  size_t info_start = info_idx + 4 + static_cast<size_t>(vlen);
+  size_t info_end = info_start + static_cast<size_t>(val);
+  if (info_end > buf.size()) return false;
+
+  // Verify Info contains TimestampScale (2A D7 B1) and does not already contain Duration (44 89).
+  bool has_ts_scale = false;
+  bool has_duration = false;
+  for (size_t j = info_start; j + 3 <= info_end; ++j) {
+    if (buf[j] == 0x2A && buf[j + 1] == 0xD7 && buf[j + 2] == 0xB1) has_ts_scale = true;
+    if (buf[j] == 0x44 && buf[j + 1] == 0x89) has_duration = true;
+  }
+  if (!has_ts_scale || has_duration) return false;
+
+  uint64_t new_val = val + 11;
+  uint64_t max_vint = (vlen == 8) ? ((1ULL << 56) - 2) : ((1ULL << (7 * vlen)) - 2);
+  int new_vlen = vlen;
+  if (new_val > max_vint) {
+    if (vlen >= 8) return false;
+    new_vlen = vlen + 1;
+  }
+  const size_t vlen_growth = static_cast<size_t>(new_vlen - vlen);
+  const size_t total_growth = 11 + vlen_growth;
+  const bool has_preceding_void = (void_end == info_idx && void_val >= total_growth);
+
+  double ms = duration_sec * 1000.0;
+  uint64_t bits = 0;
+  memcpy(&bits, &ms, sizeof(bits));
+  uint8_t dur_elem[11];
+  dur_elem[0] = 0x44;
+  dur_elem[1] = 0x89;
+  dur_elem[2] = 0x88;
+  for (int k = 0; k < 8; ++k) dur_elem[3 + k] = static_cast<uint8_t>((bits >> (56 - 8 * k)) & 0xFF);
+
+  // Apply Info VINT update & Duration insertion.
+  if (vlen_growth > 0) {
+    buf.insert(buf.begin() + static_cast<ptrdiff_t>(info_idx + 4), vlen_growth, 0);
+    info_end += vlen_growth;
+  }
+  if (!WriteEBMLVint(buf, info_idx + 4, new_vlen, new_val)) return false;
+  buf.insert(buf.begin() + static_cast<ptrdiff_t>(info_end), dur_elem, dur_elem + 11);
+
+  if (has_preceding_void) {
+    // Shrink the preceding Void element by `total_growth` so Tracks/Tags/Clusters stay at exact offsets.
+    WriteEBMLVint(buf, void_size_pos, void_vlen, void_val - total_growth);
+    buf.erase(buf.begin() + static_cast<ptrdiff_t>(info_idx - total_growth),
+              buf.begin() + static_cast<ptrdiff_t>(info_idx));
+    // Update Info's SeekPosition entry inside SeekHead (`53 AB 84 15 49 A9 66 53 AC <vint> <pos>`).
+    if (seekhead_start > 0 && seekhead_end <= info_idx - total_growth) {
+      for (size_t s = seekhead_start; s + 11 < seekhead_end; ++s) {
+        if (buf[s] == 0x53 && buf[s + 1] == 0xAB && buf[s + 2] == 0x84 &&
+            buf[s + 3] == 0x15 && buf[s + 4] == 0x49 && buf[s + 5] == 0xA9 && buf[s + 6] == 0x66 &&
+            buf[s + 7] == 0x53 && buf[s + 8] == 0xAC) {
+          int pvlen = 0;
+          uint64_t plen = 0;
+          if (ReadEBMLVint(buf, s + 9, pvlen, plen) && plen >= 1 && plen <= 8 &&
+              s + 9 + static_cast<size_t>(pvlen) + static_cast<size_t>(plen) <= seekhead_end) {
+            size_t pdata = s + 9 + static_cast<size_t>(pvlen);
+            uint64_t pos_val = 0;
+            for (size_t k = 0; k < static_cast<size_t>(plen); ++k) pos_val = (pos_val << 8) | buf[pdata + k];
+            if (pos_val >= total_growth) {
+              pos_val -= total_growth;
+              for (size_t k = static_cast<size_t>(plen); k > 0; --k) {
+                buf[pdata + k - 1] = static_cast<uint8_t>(pos_val & 0xFF);
+                pos_val >>= 8;
+              }
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 // -----------------------------------------------------------------------------
@@ -416,11 +572,13 @@ class SXStreamingTranscodeResourceHandler : public CefResourceHandler {
   SXStreamingTranscodeResourceHandler(std::string clean_url,
                                       std::string referer,
                                       std::string cache_path,
-                                      double seek_sec)
+                                      double seek_sec,
+                                      double hint_duration_sec)
       : clean_url_(std::move(clean_url)),
         referer_(std::move(referer)),
         cache_path_(std::move(cache_path)),
-        seek_sec_(seek_sec) {}
+        seek_sec_(seek_sec),
+        hint_duration_sec_(hint_duration_sec) {}
 
   ~SXStreamingTranscodeResourceHandler() override {
     Cancel();
@@ -433,12 +591,18 @@ class SXStreamingTranscodeResourceHandler : public CefResourceHandler {
 
     int pipefd[2];
     if (pipe(pipefd) != 0) return false;
+    int errfd[2];
+    if (pipe(errfd) != 0) {
+      close(pipefd[0]);
+      close(pipefd[1]);
+      return false;
+    }
 
     std::vector<std::string> argv_str;
     argv_str.push_back(FindFFmpegPath());
     argv_str.push_back("-hide_banner");
     argv_str.push_back("-loglevel");
-    argv_str.push_back("error");
+    argv_str.push_back("info");
     argv_str.push_back("-nostdin");
     if (!referer_.empty()) {
       argv_str.push_back("-headers");
@@ -489,19 +653,23 @@ class SXStreamingTranscodeResourceHandler : public CefResourceHandler {
     if (pid < 0) {
       close(pipefd[0]);
       close(pipefd[1]);
+      close(errfd[0]);
+      close(errfd[1]);
       return false;
     }
 
     if (pid == 0) {
       dup2(pipefd[1], STDOUT_FILENO);
-      int devnull = open("/dev/null", O_RDWR);
+      dup2(errfd[1], STDERR_FILENO);
+      int devnull = open("/dev/null", O_RDONLY);
       if (devnull >= 0) {
         dup2(devnull, STDIN_FILENO);
-        dup2(devnull, STDERR_FILENO);
         close(devnull);
       }
       close(pipefd[0]);
       close(pipefd[1]);
+      close(errfd[0]);
+      close(errfd[1]);
       std::vector<char*> cargv;
       cargv.reserve(argv_str.size() + 1);
       for (auto& s : argv_str) cargv.push_back(const_cast<char*>(s.c_str()));
@@ -511,16 +679,55 @@ class SXStreamingTranscodeResourceHandler : public CefResourceHandler {
     }
 
     close(pipefd[1]);
+    close(errfd[1]);
     {
       std::lock_guard<std::mutex> lock(mu_);
       child_pid_ = pid;
     }
 
+    // Drain ffmpeg stderr and resolve its demuxed `Duration: HH:MM:SS.xx` before stdout's header emits.
+    auto ffmpeg_dur_promise = std::make_shared<std::promise<double>>();
+    auto ffmpeg_dur_future = std::make_shared<std::shared_future<double>>(ffmpeg_dur_promise->get_future().share());
+    int err_read_fd = errfd[0];
+    std::thread([err_read_fd, ffmpeg_dur_promise]() {
+      std::string acc;
+      char ebuf[1024];
+      bool resolved = false;
+      while (true) {
+        ssize_t n = read(err_read_fd, ebuf, sizeof(ebuf));
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        if (n == 0) break;
+        if (!resolved) {
+          acc.append(ebuf, static_cast<size_t>(n));
+          double d = ParseFFmpegDurationText(acc);
+          if (d > 0.0) {
+            resolved = true;
+            ffmpeg_dur_promise->set_value(d);
+            acc.clear();
+          } else if (acc.size() > 8192) {
+            acc.erase(0, acc.size() - 512);
+          }
+        }
+      }
+      close(err_read_fd);
+      if (!resolved) {
+        ffmpeg_dur_promise->set_value(0.0);
+      }
+    }).detach();
+
+    // Backup AVFoundation probe only if no duration hint was supplied (and ffmpeg stderr returns 0).
+    std::shared_ptr<std::future<double>> probe_future;
+    if (!(hint_duration_sec_ > 0.0)) {
+      probe_future = std::make_shared<std::future<double>>(
+          std::async(std::launch::async, ProbeDurationSeconds, clean_url_, referer_));
+    }
+
     CefRefPtr<SXStreamingTranscodeResourceHandler> self(this);
     int read_fd = pipefd[0];
-    auto dur_future = std::make_shared<std::future<double>>(
-        std::async(std::launch::async, ProbeDurationSeconds, clean_url_, referer_));
-    std::thread([self, read_fd, pid, dur_future]() {
+    std::thread([self, read_fd, pid, ffmpeg_dur_future, probe_future]() {
       static std::atomic<uint64_t> tmp_seq{1};
       std::string tmp_path;
       int tmp_fd = -1;
@@ -529,38 +736,8 @@ class SXStreamingTranscodeResourceHandler : public CefResourceHandler {
         tmp_fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
       }
 
-      uint8_t chunk[32768];
-      size_t total_bytes = 0;
-      bool clean_eof = false;
-      bool header_patched = false;
-
-      while (true) {
-        ssize_t n = read(read_fd, chunk, sizeof(chunk));
-        if (n < 0) {
-          if (errno == EINTR) continue;
-          break;
-        }
-        if (n == 0) {
-          clean_eof = true;
-          break;
-        }
-        const uint8_t* emit_ptr = chunk;
-        size_t emit_len = static_cast<size_t>(n);
-        std::vector<uint8_t> patched;
-        if (!header_patched) {
-          header_patched = true;
-          if (dur_future && dur_future->wait_for(std::chrono::milliseconds(300)) == std::future_status::ready) {
-            double dur = dur_future->get();
-            if (self->seek_sec_ > 0.05) dur = std::max(0.0, dur - self->seek_sec_);
-            if (dur > 0.0) {
-              patched.assign(chunk, chunk + n);
-              if (InjectWebMDuration(patched, dur)) {
-                emit_ptr = patched.data();
-                emit_len = patched.size();
-              }
-            }
-          }
-        }
+      auto emit_bytes = [&](const uint8_t* emit_ptr, size_t emit_len, size_t& total_bytes) -> bool {
+        if (emit_len == 0) return true;
         if (tmp_fd >= 0) {
           if (write(tmp_fd, emit_ptr, emit_len) < 0) {
             close(tmp_fd);
@@ -577,7 +754,7 @@ class SXStreamingTranscodeResourceHandler : public CefResourceHandler {
           // Back-pressure: stop draining ffmpeg's pipe while the player is behind, so a slow/paused video cannot
           // grow this buffer without bound (ffmpeg blocks on the full pipe instead).
           self->space_cv_.wait(lock, [&] { return self->cancelled_ || self->buffer_.size() < kMaxBufferedBytes; });
-          if (self->cancelled_) break;
+          if (self->cancelled_) return false;
           self->buffer_.insert(self->buffer_.end(), emit_ptr, emit_ptr + emit_len);
           if (self->pending_cb_ && self->pending_out_ && self->pending_cap_ > 0) {
             size_t take = std::min<size_t>(self->buffer_.size(), static_cast<size_t>(self->pending_cap_));
@@ -593,6 +770,67 @@ class SXStreamingTranscodeResourceHandler : public CefResourceHandler {
           }
         }
         if (cb) cb->Continue(cb_bytes);
+        return true;
+      };
+
+      auto resolve_duration = [&]() -> double {
+        double dur = 0.0;
+        if (ffmpeg_dur_future &&
+            ffmpeg_dur_future->wait_for(std::chrono::milliseconds(400)) == std::future_status::ready) {
+          dur = ffmpeg_dur_future->get();
+        }
+        if (!(dur > 0.0) && self->hint_duration_sec_ > 0.0) {
+          dur = self->hint_duration_sec_;
+        }
+        if (!(dur > 0.0) && probe_future &&
+            probe_future->wait_for(std::chrono::milliseconds(1500)) == std::future_status::ready) {
+          dur = probe_future->get();
+        }
+        if (dur > 0.0 && self->seek_sec_ > 0.05) {
+          dur = std::max(0.0, dur - self->seek_sec_);
+        }
+        return dur;
+      };
+
+      uint8_t chunk[32768];
+      std::vector<uint8_t> header_buf;
+      header_buf.reserve(4096);
+      size_t total_bytes = 0;
+      bool clean_eof = false;
+      bool header_flushed = false;
+
+      while (true) {
+        ssize_t n = read(read_fd, chunk, sizeof(chunk));
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        if (n == 0) {
+          clean_eof = true;
+          break;
+        }
+        if (!header_flushed) {
+          header_buf.insert(header_buf.end(), chunk, chunk + n);
+          // Buffer until the full EBML + SeekHead + Void + Info header is present (usually < 400 bytes).
+          if (header_buf.size() < 1024) continue;
+          header_flushed = true;
+          double dur = resolve_duration();
+          if (dur > 0.0) {
+            InjectWebMDuration(header_buf, dur);
+          }
+          if (!emit_bytes(header_buf.data(), header_buf.size(), total_bytes)) break;
+          header_buf.clear();
+          continue;
+        }
+        if (!emit_bytes(chunk, static_cast<size_t>(n), total_bytes)) break;
+      }
+
+      if (!header_flushed && !header_buf.empty()) {
+        double dur = resolve_duration();
+        if (dur > 0.0) {
+          InjectWebMDuration(header_buf, dur);
+        }
+        emit_bytes(header_buf.data(), header_buf.size(), total_bytes);
       }
 
       close(read_fd);
@@ -690,6 +928,7 @@ class SXStreamingTranscodeResourceHandler : public CefResourceHandler {
   std::string referer_;
   std::string cache_path_;
   double seek_sec_ = 0.0;
+  double hint_duration_sec_ = 0.0;
 
   static constexpr size_t kMaxBufferedBytes = 16u * 1024u * 1024u;
   std::mutex mu_;
@@ -726,13 +965,14 @@ CefRefPtr<CefResourceHandler> CreateSXMediaResourceHandler(
     return new SXMediaMetaResourceHandler(parsed.clean_url, referer);
   }
 
-  std::string cache_path = GetCacheDir() + "/" + SHA256Hex(parsed.clean_url) + ".webm";
+  // Versioned cache key ("v2:") ensures previously cached WebM files missing EBML Duration are refreshed.
+  std::string cache_path = GetCacheDir() + "/" + SHA256Hex("v2:" + parsed.clean_url) + ".webm";
   struct stat st;
   if (parsed.seek_sec <= 0.05 && stat(cache_path.c_str(), &st) == 0 && st.st_size > 1024) {
     return new SXCachedMediaResourceHandler(cache_path);
   }
   return new SXStreamingTranscodeResourceHandler(
-      parsed.clean_url, referer, cache_path, parsed.seek_sec);
+      parsed.clean_url, referer, cache_path, parsed.seek_sec, parsed.hint_duration_sec);
 }
 
 SXMediaTranscodeServer& SXMediaTranscodeServer::Shared() {

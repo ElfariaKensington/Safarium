@@ -54,25 +54,28 @@ final class HDRPillHighlightView: NSView {
         root.masksToBounds = true
 
         // Whisper-subtle EDR CAMetalLayer scaled cleanly to screen EDR headroom (never washes out dark glass)
+        let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
         if let device = MTLCreateSystemDefaultDevice(),
            let queue = device.makeCommandQueue() {
             let ml = CAMetalLayer()
             ml.device = device
             ml.pixelFormat = .rgba16Float
             ml.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
-            ml.wantsExtendedDynamicRangeContent = true
+            ml.wantsExtendedDynamicRangeContent = !hdrDisabled
             ml.isOpaque = false
             ml.framebufferOnly = false
             ml.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
             ml.edrMetadata = nil
-            ml.opacity = 0.02
+            ml.opacity = hdrDisabled ? 0.0 : 0.02
+            ml.isHidden = hdrDisabled
             if #available(macOS 26.0, *) {
-                ml.preferredDynamicRange = .constrainedHigh
+                ml.preferredDynamicRange = hdrDisabled ? .standard : .constrainedHigh
             }
             root.addSublayer(ml)
             self.metalLayer = ml
             self.commandQueue = queue
         }
+        isHidden = hdrDisabled
 
         // Clean uniform 0.5pt pill perimeter stroke (zero uneven side-arc streaks!)
         borderLayer.fillColor = NSColor.clear.cgColor
@@ -130,7 +133,7 @@ final class HDRPillHighlightView: NSView {
             let ph = max(1, Int(bounds.height * scale))
             if Int(ml.drawableSize.width) != pw || Int(ml.drawableSize.height) != ph {
                 ml.drawableSize = CGSize(width: pw, height: ph)
-                if !isFocused {
+                if !isFocused && !BrowserSettings.shared.isToolbarGlassHDRDisabled {
                     renderMetalEDRSheen()
                 }
             }
@@ -141,8 +144,8 @@ final class HDRPillHighlightView: NSView {
     func updateHDRColors() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if isFocused {
-            // Strictly SDR when address bar is focused (ZERO HDR / EDR glow)
+        if isFocused || BrowserSettings.shared.isToolbarGlassHDRDisabled {
+            // Strictly SDR when address bar is focused or when toolbar glass HDR is disabled in Glass mode.
             isHidden = true
             borderLayer.strokeColor = NSColor.clear.cgColor
             borderLayer.lineWidth = 0.0
@@ -181,6 +184,7 @@ final class HDRPillHighlightView: NSView {
 
     private func renderMetalEDRSheen() {
         guard !isFocused,
+              !BrowserSettings.shared.isToolbarGlassHDRDisabled,
               let ml = metalLayer,
               let queue = commandQueue,
               ml.drawableSize.width >= 2,
@@ -213,7 +217,62 @@ final class HDRPillHighlightView: NSView {
 
 /// Convenience factory for subtle HDR-lifted accents & active tab glass tint matching Real Safari 27.3.
 enum HDRColorFactory {
+    /// Clamps (or restores) toolbar glass layers and `NSGlassEffectView` internal filters strictly to SDR.
+    /// Diff-checks before writing so repeated pre-commit guard passes incur zero unnecessary CoreAnimation mutations.
+    /// Never sets `.automatic` when `disabled == false`, preserving macOS's default `.standard` baseline
+    /// and leaving explicit `.constrainedHigh` active-tab pills untouched.
+    static func applyToolbarGlassHDRPolicy(disabled: Bool, recursivelyTo layer: CALayer?) {
+        guard let layer else { return }
+        if disabled {
+            if #available(macOS 26.0, *), layer.preferredDynamicRange != .standard {
+                layer.preferredDynamicRange = .standard
+            }
+            if let fs = layer.filters as? [NSObject] {
+                for f in fs {
+                    let type = (f.value(forKey: "type") as? String) ?? ""
+                    let name = (f.value(forKey: "name") as? String) ?? type
+                    if type == "glassBackground" {
+                        if (f.value(forKey: "inputMaxHeadroom") as? Double) != 1.0 {
+                            layer.setValue(1.0, forKeyPath: "filters.\(name).inputMaxHeadroom")
+                        }
+                        if (f.value(forKey: "inputClamp") as? Double) != 1.0 {
+                            layer.setValue(1.0, forKeyPath: "filters.\(name).inputClamp")
+                        }
+                    } else if type == "vibrantColorMatrix",
+                              let cur = f.value(forKey: "inputClamp") as? Double,
+                              cur != 1.0 {
+                        layer.setValue(1.0, forKeyPath: "filters.\(name).inputClamp")
+                    }
+                }
+            }
+        } else {
+            if let fs = layer.filters as? [NSObject] {
+                for f in fs {
+                    let type = (f.value(forKey: "type") as? String) ?? ""
+                    let name = (f.value(forKey: "name") as? String) ?? type
+                    if type == "glassBackground" {
+                        if (f.value(forKey: "inputMaxHeadroom") as? Double) != 1.2 {
+                            layer.setValue(1.2, forKeyPath: "filters.\(name).inputMaxHeadroom")
+                        }
+                    } else if type == "vibrantColorMatrix",
+                              let cur = f.value(forKey: "inputClamp") as? Double,
+                              cur != 1.2 {
+                        layer.setValue(1.2, forKeyPath: "filters.\(name).inputClamp")
+                    }
+                }
+            }
+        }
+        if let sublayers = layer.sublayers {
+            for sub in sublayers {
+                applyToolbarGlassHDRPolicy(disabled: disabled, recursivelyTo: sub)
+            }
+        }
+    }
+
     static func accentColor(for screen: NSScreen?, alpha: CGFloat = 1.0) -> NSColor {
+        if BrowserSettings.shared.isToolbarGlassHDRDisabled {
+            return NSColor(srgbRed: 0.0, green: 0.478, blue: 1.0, alpha: alpha)
+        }
         let exposure = SafariMetrics.accentLinearExposure(for: screen)
         if #available(macOS 26.0, *) {
             return NSColor(red: 0.0, green: 0.478, blue: 1.0, alpha: alpha, linearExposure: exposure)
@@ -224,7 +283,7 @@ enum HDRColorFactory {
     /// Returns `nil` on white light pages so `NSGlassEffectView` renders native raised `#FEFDFE` white Liquid Glass,
     /// and a restrained `+0.037` lift (`#2A2A2A` over `#212121`) on dark pages without washing out!
     static func activeTabTint(base: NSColor?, lightOnDark: Bool, screen: NSScreen?) -> NSColor? {
-        let exposure = SafariMetrics.activeTabLinearExposure(for: screen)
+        let exposure: CGFloat = BrowserSettings.shared.isToolbarGlassHDRDisabled ? 1.0 : SafariMetrics.activeTabLinearExposure(for: screen)
         guard let base else { return nil }
         let srgb = base.usingColorSpace(.sRGB) ?? base
 
@@ -245,5 +304,227 @@ enum HDRColorFactory {
             }
             return srgb.withAlphaComponent(0.06)
         }
+    }
+}
+
+/// Pre-commit main-runloop guard that locks SDR clamping on every registered toolbar `NSGlassEffectView`.
+/// `NSGlassEffectView` hosts a private `_NSCoreHostingView<RootView>` child that rebuilds `glassBackground`
+/// (`inputMaxHeadroom = 1.2`, `inputClamp = 1.308`) and `vibrantColorMatrix` (`inputClamp = 1.2`) during
+/// AppKit's display cycle after `apply()` / `layout()`. Running at `kCFRunLoopBeforeWaiting` order `1_999_999`
+/// executes strictly after AppKit's display pass and strictly before CoreAnimation's commit (`2_000_000`),
+/// preventing any frame of HDR bleed or stale update state. Zero observer is active when HDR is enabled.
+@MainActor
+final class ToolbarGlassHDRGuard {
+    static let shared = ToolbarGlassHDRGuard()
+
+    private final class WeakViewBox {
+        weak var view: NSView?
+        init(_ view: NSView) { self.view = view }
+    }
+
+    private var trackedViews: [WeakViewBox] = []
+    private var beforeWaitingObserver: CFRunLoopObserver?
+    private var settingsObserver: NSObjectProtocol?
+    private var wasDisabled: Bool = false
+
+    private init() {
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: .safariumSettingsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let key = note.userInfo?["key"] as? String ?? ""
+            if key == BrowserSettings.Key.disableToolbarGlassHDR || key == BrowserSettings.Key.refractiveGlassToolbar {
+                MainActor.assumeIsolated {
+                    self?.syncWithSettings()
+                }
+            }
+        }
+        syncWithSettings()
+    }
+
+    func register(_ view: NSView) {
+        trackedViews.removeAll { $0.view == nil }
+        if !trackedViews.contains(where: { $0.view === view }) {
+            trackedViews.append(WeakViewBox(view))
+        }
+        syncWithSettings()
+    }
+
+    func syncWithSettings() {
+        let disabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
+        if disabled {
+            installObserverIfNeeded()
+            enforceAll(disabled: true, forceGlassRefresh: false)
+        } else {
+            removeObserverIfNeeded()
+            if wasDisabled {
+                enforceAll(disabled: false, forceGlassRefresh: true)
+            }
+        }
+        wasDisabled = disabled
+    }
+
+    private func installObserverIfNeeded() {
+        guard beforeWaitingObserver == nil else { return }
+        let obs = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            true,
+            1_999_999
+        ) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard BrowserSettings.shared.isToolbarGlassHDRDisabled else {
+                    self.removeObserverIfNeeded()
+                    return
+                }
+                self.enforceAll(disabled: true, forceGlassRefresh: false)
+            }
+        }
+        beforeWaitingObserver = obs
+        if let obs {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), obs, .commonModes)
+        }
+    }
+
+    private func removeObserverIfNeeded() {
+        if let obs = beforeWaitingObserver {
+            CFRunLoopRemoveObserver(CFRunLoopGetMain(), obs, .commonModes)
+            beforeWaitingObserver = nil
+        }
+    }
+
+    func enforceAll(disabled: Bool, forceGlassRefresh: Bool) {
+        trackedViews.removeAll { $0.view == nil }
+        guard !trackedViews.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for box in trackedViews {
+            guard let view = box.view else { continue }
+            HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disabled, recursivelyTo: view.layer)
+            if forceGlassRefresh {
+                view.needsDisplay = true
+                view.needsLayout = true
+            }
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Non-interactive SDR capsule border & subtle tint overlay used only when toolbar glass HDR is disabled.
+/// Keeps Liquid Glass capsules cleanly legible against pure white and dark pages once HDR headroom is clamped to SDR.
+final class PassthroughSDROutlineView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(cornerRadius: CGFloat) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func apply(enabled: Bool, isDark: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        isHidden = !enabled
+        if enabled {
+            layer?.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.06)
+                : NSColor.black.withAlphaComponent(0.03)).cgColor
+            layer?.borderWidth = 0.5
+            layer?.borderColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.18)
+                : NSColor.black.withAlphaComponent(0.12)).cgColor
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            layer?.borderWidth = 0.0
+            layer?.borderColor = nil
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Zero-overhead passthrough compositing clamp placed directly above the toolbar clusters (and vertical
+/// tab rail when visible) while `Disable HDR on toolbar glass` is enabled in Liquid Glass mode.
+/// Uses Apple's `sdrNormalize` CAFilter on a full-resolution `CABackdropLayer`, which produces bit-exact
+/// 0.0000 pixel diff on all SDR content (including 2x Retina text) while clamping 100% of glass specular
+/// rims, interactive hover transitions, container animations, and HDR-window headroom strictly to `<= 1.0`.
+final class ToolbarSDRClampOverlayView: NSView {
+    private var backdropLayer: CALayer?
+
+    var isClampActive: Bool = false {
+        didSet {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            isHidden = !isClampActive
+            if let bd = backdropLayer, bd.responds(to: NSSelectorFromString("setEnabled:")) {
+                bd.setValue(isClampActive, forKey: "enabled")
+            }
+            CATransaction.commit()
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.masksToBounds = true
+        isHidden = true
+        installBackdrop()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.masksToBounds = true
+        isHidden = true
+        installBackdrop()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropLayer?.frame = bounds
+        CATransaction.commit()
+    }
+
+    private func installBackdrop() {
+        guard let root = layer,
+              let backdropClass = NSClassFromString("CABackdropLayer") as? CALayer.Type,
+              let filterClass = NSClassFromString("CAFilter") as? NSObject.Type,
+              filterClass.responds(to: NSSelectorFromString("filterWithType:")),
+              let sdrNorm = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "sdrNormalize")?
+                .takeUnretainedValue() as? NSObject else {
+            return
+        }
+        sdrNorm.setValue(1.0, forKey: "inputClamp")
+        sdrNorm.setValue(true, forKey: "inputClampPreserveHue")
+        let bd = backdropClass.init()
+        bd.frame = bounds
+        if bd.responds(to: NSSelectorFromString("setWindowServerAware:")) {
+            bd.setValue(true, forKey: "windowServerAware")
+        }
+        if bd.responds(to: NSSelectorFromString("setScale:")) {
+            bd.setValue(1.0, forKey: "scale")
+        }
+        if bd.responds(to: NSSelectorFromString("setEnabled:")) {
+            bd.setValue(false, forKey: "enabled")
+        }
+        bd.filters = [sdrNorm]
+        root.addSublayer(bd)
+        backdropLayer = bd
     }
 }

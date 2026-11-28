@@ -35,6 +35,8 @@ typedef void (^SXTopEdgeStripReadbackProvider)(
 @property (nonatomic, readonly) double lastSampleEdgeDelta;
 /// Whether at least one GPU pixel sample has completed since the last navigation started.
 @property (nonatomic, readonly) BOOL hasSampleForCurrentNavigation;
+/// CACurrentMediaTime() timestamp when the most recent pixel sample completed (0 if none).
+@property (nonatomic, readonly) CFTimeInterval lastSampleCompletedAt;
 
 /// Diagnostic counters (useful for verifying zero work during active scroll/momentum).
 @property (nonatomic, readonly) NSUInteger completedSampleCount;

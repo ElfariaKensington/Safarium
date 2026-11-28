@@ -393,7 +393,11 @@ SX_EXPORT
 /// (no-op in Private Browsing or for non-HTTP(S) schemes).
 - (void)prewarmOrigin:(NSURL *)url;
 - (void)goBack;
+- (void)goBackSkippingFreezeOverlay:(BOOL)skipFreeze
+    NS_SWIFT_NAME(goBack(skippingFreezeOverlay:));
 - (void)goForward;
+- (void)goForwardSkippingFreezeOverlay:(BOOL)skipFreeze
+    NS_SWIFT_NAME(goForward(skippingFreezeOverlay:));
 - (void)reload;
 - (void)reloadIgnoringCache;
 - (void)stopLoading;
@@ -417,6 +421,9 @@ SX_EXPORT
 /// How far the page is inset below Safarium's toolbar (the web view runs behind the toolbar). Default 48.
 /// Applied before the first paint of every document; changing it updates the current page too.
 @property (nonatomic) CGFloat topContentInset;
+/// Whether Safarium's Liquid Glass toolbar mode is active; disables the opaque DOM fixed-header shelf
+/// so scrolled content refracts behind the glass while ToolbarGlassView smoothly gradients into fixed bars.
+@property (nonatomic) BOOL refractiveGlassToolbar;
 - (void)executeJavaScript:(NSString *)script;
 /// Evaluates a JavaScript snippet across the main frame and all subframes (and any active auth popup).
 - (void)executeJavaScriptInAllFrames:(NSString *)script;
@@ -469,6 +476,9 @@ SX_EXPORT
 /// Probes inner-scroller capability at a top-down CSS viewport point so stationary-cursor trackpad gestures inside
 /// Shadow-DOM or newly opened modals update `canInnerScrollUp/Down` before elastic overscroll claims the gesture.
 - (void)probeScrollStateAtCSSPoint:(NSPoint)point;
+/// Scrolls the active root/page scroller to `scrollY` in CSS pixels (used by the native toolbar-aware AppKit scrollbar).
+- (void)scrollToY:(CGFloat)scrollY
+    NS_SWIFT_NAME(scrollToY(_:));
 
 /// Applies Safari-style sub-1.0 rubber-band overshoot scale on the web content layer
 /// when closing a pinch past 100% (`scale` in ~[0.78, 1.0]).

@@ -114,6 +114,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var preTearOffActiveTabID: String?
     private var tornOffTabID: String?
     private var closedTabURLs: [URL] = []
+    /// Parallel stack matching `closedTabURLs` so reopened tabs restore at their exact original index & pinned state.
+    private var closedTabMeta: [(index: Int, wasPinned: Bool)] = []
     private var didOpenInitialTabs = false
     private var pendingMockColorSampleWorkItem: DispatchWorkItem?
 
@@ -135,6 +137,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let contentStageView = NSView()
     private let extensionBackdropFill = NSView()
     private let pullToRefreshView = PullToRefreshView()
+    private let webViewportScrollerView = WebViewportScrollerView()
+    private var webViewportScrollerTopConstraint: NSLayoutConstraint?
     private let elasticScrollEngine = ElasticScrollEngine()
     private var pendingAdaptiveTheme: (theme: AdaptiveChromeTheme, animated: Bool)?
     private var isTrackpadScrollActive: Bool = false
@@ -179,6 +183,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var separateTabStripHeightConstraint: NSLayoutConstraint?
     private let verticalTabRailView = VerticalTabRailView()
     private var verticalTabRailWidthConstraint: NSLayoutConstraint?
+    private let toolbarSDRClampOverlay = ToolbarSDRClampOverlayView()
+    private let verticalRailSDRClampOverlay = ToolbarSDRClampOverlayView()
     private let toolbarBottomHairline = NSView()
     private let privateLockOverlay = PrivateWindowLockOverlayView()
     private var isPrivateWindowLocked: Bool = false
@@ -603,6 +609,24 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         elasticScrollEngine.attach(targetView: webContentHost, spinnerView: pullToRefreshView)
 
+        // 4b-2. Native macOS overlay scrollbar pinned strictly below the toolbar stack (`y = toolbarStackHeight..bottom`)
+        //       so the root page scrollbar never extends behind the toolbar when at the top (`scrollY == 0`).
+        contentStageView.addSubview(webViewportScrollerView)
+        let scrollerTop = webViewportScrollerView.topAnchor.constraint(equalTo: contentStageView.topAnchor, constant: webPageTopInset)
+        self.webViewportScrollerTopConstraint = scrollerTop
+        NSLayoutConstraint.activate([
+            webViewportScrollerView.trailingAnchor.constraint(equalTo: contentStageView.trailingAnchor),
+            scrollerTop,
+            webViewportScrollerView.bottomAnchor.constraint(equalTo: contentStageView.bottomAnchor),
+            webViewportScrollerView.widthAnchor.constraint(equalToConstant: WebViewportScrollerView.stripWidth)
+        ])
+        webViewportScrollerView.onScrollToY = { [weak self] targetY in
+            self?.activeTab?.scrollToY(targetY)
+        }
+        elasticScrollEngine.onOverscrollChanged = { [weak self] overscrollY in
+            self?.webViewportScrollerView.updateOverscrollY(overscrollY)
+        }
+
         // 4c. Native Start Page (`safarium://start`) full-bleed behind the 52pt frosted toolbar so its color & wallpaper match seamlessly
         startPageView.isHidden = true
         contentStageView.addSubview(startPageView)
@@ -725,6 +749,25 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             toolbarBottomHairline.heightAnchor.constraint(equalToConstant: 0.5)
         ])
 
+        // 6b2. Passthrough SDR clamp overlays over the toolbar and vertical tab rail when Disable HDR is enabled in Glass mode.
+        mainPaneView.addSubview(toolbarSDRClampOverlay, positioned: .above, relativeTo: separateTabStripView)
+        NSLayoutConstraint.activate([
+            toolbarSDRClampOverlay.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
+            toolbarSDRClampOverlay.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
+            toolbarSDRClampOverlay.topAnchor.constraint(equalTo: mainPaneView.topAnchor),
+            toolbarSDRClampOverlay.bottomAnchor.constraint(equalTo: separateTabStripView.bottomAnchor)
+        ])
+        mainPaneView.addSubview(verticalRailSDRClampOverlay, positioned: .above, relativeTo: verticalTabRailView)
+        NSLayoutConstraint.activate([
+            verticalRailSDRClampOverlay.leadingAnchor.constraint(equalTo: verticalTabRailView.leadingAnchor),
+            verticalRailSDRClampOverlay.trailingAnchor.constraint(equalTo: verticalTabRailView.trailingAnchor),
+            verticalRailSDRClampOverlay.topAnchor.constraint(equalTo: verticalTabRailView.topAnchor),
+            verticalRailSDRClampOverlay.bottomAnchor.constraint(equalTo: verticalTabRailView.bottomAnchor)
+        ])
+        let initialDisableHDR = BrowserSettings.shared.isToolbarGlassHDRDisabled
+        toolbarSDRClampOverlay.isClampActive = initialDisableHDR
+        verticalRailSDRClampOverlay.isClampActive = initialDisableHDR && !verticalTabRailView.isHidden
+
         // 6c. Liquid Glass Find-on-Page Bar (`⌘F` / `⌘G` / `⌘⇧G`)
         findBarView.translatesAutoresizingMaskIntoConstraints = false
         findBarView.isHidden = true
@@ -750,6 +793,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // Left Group 1: `[sidebar | v]` (`64 × 38 pt` at `x = 95, y = 7`) in its own independent container
         sidebarCluster.addArrangedView(sidebarCapsule)
         toolbarBarView.addSubview(sidebarCluster)
+        ToolbarGlassHDRGuard.shared.register(sidebarCluster)
+        ToolbarGlassHDRGuard.shared.register(backForwardCluster)
+        ToolbarGlassHDRGuard.shared.register(privacyShieldCluster)
+        ToolbarGlassHDRGuard.shared.register(leftCustomActionCluster)
+        ToolbarGlassHDRGuard.shared.register(rightGlassContainer)
 
         // Extension Zone 0 (afterSidebar): between Sidebar and Back/Forward
         let afterSidebarExt = extensionsCoordinator.capsule(for: .afterSidebar)
@@ -1034,6 +1082,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             guard let tab = self?.activeTab, tab.canGoForward else { return false }
             if !tab.isNativeInternalPage && tab.canScrollRight { return false }
             return true
+        }
+        swipeNavigationController.canScrollHorizontally = { [weak self] direction in
+            guard let tab = self?.activeTab, !tab.isNativeInternalPage else { return false }
+            if tab.pageScale > 1.01 { return true }
+            return direction == .back ? tab.canScrollLeft : tab.canScrollRight
         }
         swipeNavigationController.snapshotForDirection = { [weak self] direction in
             self?.resolveSwipeSnapshot(for: direction)
@@ -1514,11 +1567,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let key = note.userInfo?["key"] as? String ?? ""
             if key == BrowserSettings.Key.showFullAddress || key == BrowserSettings.Key.alwaysShowTabTitles {
                 self.refreshToolbarUI()
-            } else if key == BrowserSettings.Key.showWebsiteColor || key == BrowserSettings.Key.refractiveGlassToolbar || key == BrowserSettings.Key.refractiveGlassFrost {
+            } else if key == BrowserSettings.Key.refractiveGlassToolbar || key == BrowserSettings.Key.refractiveGlassFrost || key == BrowserSettings.Key.disableToolbarGlassHDR {
                 let stripH = self.separateTabStripHeightConstraint?.constant ?? 0
                 self.toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
+                self.webViewportScrollerTopConstraint?.constant = self.webPageTopInset
+                for tab in self.tabs { self.syncPageTopInset(for: tab) }
+                if let tab = self.activeTab { self.syncElasticMetrics(for: tab, isFreshTelemetry: false) }
                 self.updateVerticalTabRailVisibility(animated: false)
-                self.applyAdaptiveTheme(self.chromeController.currentTheme, animated: key != BrowserSettings.Key.refractiveGlassFrost)
+                self.applyAdaptiveTheme(self.chromeController.currentTheme, animated: key != BrowserSettings.Key.refractiveGlassFrost && key != BrowserSettings.Key.disableToolbarGlassHDR)
 
             } else if key == BrowserSettings.Key.tabLayout {
                 self.applyTabLayoutPreference(animated: true)
@@ -2056,6 +2112,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
             if !self.elasticScrollEngine.isOverscrolling {
                 if self.swipeNavigationController.handleScrollWheel(event) {
+                    self.webViewportScrollerView.hideImmediately()
                     return nil
                 }
             }
@@ -2434,7 +2491,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     // MARK: - Tab Lifecycle
 
     @discardableResult
-    func createNewTab(url: URL? = nil, activate: Bool = true) -> BrowserTabEngine {
+    func createNewTab(
+        url: URL? = nil,
+        activate: Bool = true,
+        atIndex insertionIndex: Int? = nil,
+        pinned: Bool = false
+    ) -> BrowserTabEngine {
         let tab = engine.createTab(initialURL: url, parentView: webContentHost, isPrivate: isPrivate)
         tab.delegate = self
         if let url, url.isWebURL, let rawHost = url.host, !rawHost.isEmpty {
@@ -2457,9 +2519,26 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 protectionsEnabled: BrowserSettings.shared.preventCrossSiteTracking
             )
         }
-        tabs.append(tab)
+        let pinnedCount = tabs.filter { pinnedTabIDs.contains($0.tabID) }.count
+        let targetIndex: Int
+        if let requested = insertionIndex {
+            if pinned {
+                targetIndex = max(0, min(pinnedCount, requested))
+            } else {
+                targetIndex = max(pinnedCount, min(tabs.count, requested))
+            }
+        } else {
+            targetIndex = tabs.count
+        }
+        tabs.insert(tab, at: targetIndex)
+        if pinned {
+            pinnedTabIDs.insert(tab.tabID)
+        }
+        if !activate, targetIndex <= activeTabIndex, tabs.count > 1 {
+            activeTabIndex += 1
+        }
         if activate {
-            let newIndex = tabs.count - 1
+            let newIndex = targetIndex
             if tabOverviewView.isPresented || overviewOpenTarget {
                 setTabViewVisible(tab, visible: false)
                 overviewOpenTarget = false
@@ -2652,8 +2731,46 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
     }
 
+    private func syncWebToolbarFrost(fixedColor: NSColor?, animated: Bool) {
+        let effective = chromeController.currentTheme
+        toolbarFrostView.apply(
+            prefersLightInk: effective.prefersLightInk,
+            sampledColor: fixedColor ?? effective.sampledColor,
+            customVeilColor: nil,
+            fixedHeaderColor: fixedColor,
+            animated: animated
+        )
+        let overhang = activeTab?.lastTopEdgeColorSample?.color
+            ?? activeTab?.pageBackgroundColor
+            ?? chromeController.currentTheme.sampledColor
+        extensionBackdropFill.layer?.backgroundColor = overhang.cgColor
+        webViewportScrollerView.setSurfaceDark(chromeController.currentTheme.prefersLightInk)
+    }
+
+    private func resolvedFixedHeaderColor(for tab: BrowserTabEngine, sampleOverride: NSColor? = nil) -> NSColor? {
+        guard let fixed = tab.fixedHeaderColor else { return nil }
+        // Translucent/frosted fixed headers (e.g. YouTube rgba(255,255,255,0.9) + blur(48px)) vary horizontally
+        // as content scrolls underneath. Keep their true CSS base color and alpha so ToolbarGlassView blends
+        // seamlessly into the frosted bar instead of painting a stale single-color opaque stripe across the bar.
+        if fixed.alphaComponent < 0.98 {
+            return fixed
+        }
+        if let sample = (sampleOverride ?? tab.lastTopEdgeColorSample?.color)?.usingColorSpace(.sRGB),
+           let f = fixed.usingColorSpace(.sRGB) {
+            let delta = max(
+                abs(sample.redComponent - f.redComponent),
+                abs(sample.greenComponent - f.greenComponent),
+                abs(sample.blueComponent - f.blueComponent)
+            )
+            if delta <= 0.06 {
+                return sample.withAlphaComponent(1.0)
+            }
+        }
+        return fixed.withAlphaComponent(1.0)
+    }
+
     private func applyActiveWebToolbarChrome(for tab: BrowserTabEngine, animated: Bool) {
-        let fixedColor = BrowserSettings.shared.showWebsiteColorInToolbar ? tab.fixedHeaderColor : nil
+        let fixedColor = resolvedFixedHeaderColor(for: tab)
         if let fixedColor {
             chromeController.apply(sample: TopEdgeColorSample(color: fixedColor), animated: animated)
         } else if let cachedSample = tab.lastTopEdgeColorSample {
@@ -2661,13 +2778,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         } else {
             chromeController.apply(sample: TopEdgeColorSample(color: defaultWebPrepaintCanvasColor), animated: animated)
         }
-        toolbarFrostView.apply(
-            prefersLightInk: chromeController.currentTheme.prefersLightInk,
-            sampledColor: fixedColor ?? chromeController.currentTheme.sampledColor,
-            customVeilColor: nil,
-            fixedHeaderColor: fixedColor,
-            animated: animated
-        )
+        syncWebToolbarFrost(fixedColor: fixedColor, animated: animated)
     }
 
     // MARK: - Navigation History Snapshots & Trackpad Swipe Helpers
@@ -2859,7 +2970,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             )
         }
         tabLoadErrors.removeValue(forKey: tab.tabID)
-        tab.goBack()
+        tab.goBack(fromSwipe: fromSwipeCommit)
     }
 
     func navigateForwardInActiveTab() {
@@ -2881,7 +2992,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             )
         }
         tabLoadErrors.removeValue(forKey: tab.tabID)
-        tab.goForward()
+        tab.goForward(fromSwipe: fromSwipeCommit)
     }
 
     func selectTab(at index: Int, animatedTabBar: Bool? = nil, skipOverviewClose: Bool = false) {
@@ -2902,6 +3013,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
         }
         elasticScrollEngine.resetImmediately()
+        webViewportScrollerView.hideImmediately()
         swipeNavigationController.cancelImmediately()
         navigationTransitionCoordinator.cancelImmediately()
         deferredRevealWebToolbarSyncTabID = nil
@@ -2988,8 +3100,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             tabID: tab.tabID,
             entryIDs: [tab.previousNavigationEntryID, tab.nextNavigationEntryID]
         )
-        refreshToolbarUI(animatedTabBar: animatedTabBar)
-        refreshPrivacyShieldUI()
+        // Apply the incoming tab's theme BEFORE refreshing the tab bar so the pre-animation
+        // `CATransaction.flush()` inside `CompactTabAddressBar` never flashes 1 frame of the
+        // outgoing tab's light/dark palette over the newly revealed page.
         if let _ = tabLoadError {
             let errColor = PageLoadErrorView.backdropColor
             chromeController.apply(sample: TopEdgeColorSample(color: errColor), animated: false)
@@ -3016,7 +3129,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 win.makeFirstResponder(win)
             }
         } else {
-            let fixedColor = BrowserSettings.shared.showWebsiteColorInToolbar ? tab.fixedHeaderColor : nil
+            let fixedColor = resolvedFixedHeaderColor(for: tab)
             if let fixedColor {
                 chromeController.apply(sample: TopEdgeColorSample(color: fixedColor), animated: false)
             } else if let cachedSample = tab.lastTopEdgeColorSample {
@@ -3024,18 +3137,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             } else if !engine.isRealChromium {
                 scheduleMockTabColorSample(delay: 0.05)
             }
-            toolbarFrostView.apply(
-                prefersLightInk: chromeController.currentTheme.prefersLightInk,
-                sampledColor: fixedColor ?? chromeController.currentTheme.sampledColor,
-                customVeilColor: nil,
-                fixedHeaderColor: fixedColor,
-                animated: false
-            )
+            syncWebToolbarFrost(fixedColor: fixedColor, animated: false)
             // A tab coming back is covered by BrowserCore with the exact copy taken when it was last on screen
             // until it has repainted (no dissolve: blending a stale snapshot with the live page reads as ghosting).
             tabLastBackgroundedAt.removeValue(forKey: tab.tabID)
             tab.focusWebContent()
         }
+        refreshToolbarUI(animatedTabBar: animatedTabBar)
+        refreshPrivacyShieldUI()
     }
 
     func closeTab(at index: Int, keepOverviewOpen: Bool = false) {
@@ -3055,20 +3164,26 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabLastActiveAt.removeValue(forKey: removed.tabID)
         tabLastBackgroundedAt.removeValue(forKey: removed.tabID)
         reloadingErrorTabIDs.remove(removed.tabID)
+        let wasPinned = pinnedTabIDs.contains(removed.tabID)
         NavigationSnapshotStore.shared.removeTab(removed.tabID)
         pinnedTabIDs.remove(removed.tabID)
         PrivacyReportStore.shared.removeTabStats(forTabID: removed.tabID)
         if !isPrivate, let url = removed.currentURL, !removed.isStartPage, url.isWebURL {
             closedTabURLs.append(url)
-            if closedTabURLs.count > 50 { closedTabURLs.removeFirst(closedTabURLs.count - 50) }
+            closedTabMeta.append((index: index, wasPinned: wasPinned))
+            if closedTabURLs.count > 50 {
+                let drop = closedTabURLs.count - 50
+                closedTabURLs.removeFirst(drop)
+                if closedTabMeta.count >= drop { closedTabMeta.removeFirst(drop) }
+            }
         }
         if let win = window, let frView = win.firstResponder as? NSView, frView.isDescendant(of: removed.contentView) {
             win.makeFirstResponder(win)
         }
-        removed.closeTab()
         pruneOrphanedTabSnapshots()
 
         if tabs.isEmpty {
+            removed.closeTab()
             window?.close()
             return
         }
@@ -3082,6 +3197,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 }
                 refreshToolbarUI(animatedTabBar: true)
             }
+            removed.closeTab()
             return
         }
         if !wasActive {
@@ -3089,10 +3205,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 activeTabIndex -= 1
             }
             refreshToolbarUI(animatedTabBar: true)
+            removed.closeTab()
             return
         }
+        // Switch to the surviving tab BEFORE tearing down the closed tab's Chromium view so there is
+        // never a 1-frame blank/white flash between removing the old WebView and revealing the next tab.
         let nextIndex = min(index, tabs.count - 1)
         selectTab(at: nextIndex)
+        removed.closeTab()
     }
 
     func closeActiveTab() { closeTab(at: activeTabIndex) }
@@ -3395,7 +3515,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func reopenLastClosedTab() {
         guard let url = closedTabURLs.popLast() else { return }
-        createNewTab(url: url, activate: true)
+        let meta = closedTabMeta.popLast()
+        createNewTab(url: url, activate: true, atIndex: meta?.index, pinned: meta?.wasPinned ?? false)
     }
 
     func cycleNextTab() {
@@ -3968,7 +4089,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let actualIdx = closedTabURLs.count - 1 - idx
         guard actualIdx >= 0 && actualIdx < closedTabURLs.count else { return }
         let url = closedTabURLs.remove(at: actualIdx)
-        createNewTab(url: url, activate: true)
+        let meta: (index: Int, wasPinned: Bool)? = (actualIdx < closedTabMeta.count)
+            ? closedTabMeta.remove(at: actualIdx)
+            : nil
+        createNewTab(url: url, activate: true, atIndex: meta?.index, pinned: meta?.wasPinned ?? false)
     }
 
     func showBookmarksSidebar() {
@@ -5457,13 +5581,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             return
         }
         let isWebpage = (activeTab?.isNativeInternalPage == false)
-        let effectiveTheme: AdaptiveChromeTheme
-        if isWebpage && !BrowserSettings.shared.showWebsiteColorInToolbar {
-            let sysDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            effectiveTheme = sysDark ? .defaultDark : .defaultLight
-        } else {
-            effectiveTheme = theme
-        }
+        let effectiveTheme = theme
 
         // Sync NSWindow appearance so macOS 27 Tahoe renders authentic dark/light Liquid Glass
         // traffic lights (including unfocused glass rims) matching the live toolbar theme.
@@ -5509,8 +5627,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             )
         }
 
-        let activeFixedHeader: NSColor? = (isWebpage && BrowserSettings.shared.showWebsiteColorInToolbar)
-            ? activeTab?.fixedHeaderColor
+        let activeFixedHeader: NSColor? = (isWebpage && activeTab != nil)
+            ? resolvedFixedHeaderColor(for: activeTab!)
             : nil
         let startVeilColor: NSColor? = (activeTab?.isStartPage == true)
             ? startPageView.effectiveTopColor
@@ -5524,10 +5642,20 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             fixedHeaderColor: activeFixedHeader,
             animated: animated
         )
+        let disableToolbarHDR = BrowserSettings.shared.isToolbarGlassHDRDisabled
+        toolbarSDRClampOverlay.isClampActive = disableToolbarHDR
+        verticalRailSDRClampOverlay.isClampActive = disableToolbarHDR && !verticalTabRailView.isHidden
+        HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableToolbarHDR, recursivelyTo: toolbarBarView.layer)
+        HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableToolbarHDR, recursivelyTo: verticalTabRailView.layer)
+        let overhangColor: NSColor = isWebpage
+            ? (activeTab?.lastTopEdgeColorSample?.color ?? activeTab?.pageBackgroundColor ?? theme.sampledColor)
+            : effectiveTheme.sampledColor
+        webViewportScrollerView.setSurfaceDark(isWebpage ? theme.prefersLightInk : effectiveTheme.prefersLightInk)
+
         CATransaction.begin()
         CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0.0)
         mainPaneView.layer?.backgroundColor = effectiveTheme.sampledColor.cgColor
-        extensionBackdropFill.layer?.backgroundColor = effectiveTheme.sampledColor.cgColor
+        extensionBackdropFill.layer?.backgroundColor = overhangColor.cgColor
         toolbarBottomHairline.layer?.backgroundColor = effectiveTheme.toolbarBottomHairlineColor.cgColor
         CATransaction.commit()
 
@@ -5607,7 +5735,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             favicon: tab.favicon,
             snapshot: snap,
             isStartPage: tab.isStartPage,
-            canClose: tabs.count > 1
+            canClose: isVertical && tabs.count > 1
         )
 
         let placement: TabHoverPreviewController.Placement
@@ -5647,6 +5775,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
             for tab in tabs { syncPageTopInset(for: tab) }
             tabOverviewTopConstraint?.constant = SafariMetrics.toolbarHeight + stripH
+            webViewportScrollerTopConstraint?.constant = webPageTopInset
             tabOverviewView.toolbarTopInsetPoints = SafariMetrics.toolbarHeight + stripH
             startPageView.setExtraTopInset(stripH, animated: animated)
             if animated {
@@ -5665,6 +5794,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let showRail = (BrowserSettings.shared.tabLayout == "vertical") && !isSidebarOpen
         let railW: CGFloat = showRail ? VerticalTabRailView.railWidth : 0.0
         verticalTabRailView.isHidden = !showRail
+        verticalRailSDRClampOverlay.isClampActive = BrowserSettings.shared.isToolbarGlassHDRDisabled && showRail
         if !showRail {
             verticalTabRailView.dismissHoverPill()
         }
@@ -5771,6 +5901,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         sidebarDisplayLink?.invalidate()
         sidebarDisplayLink = nil
         elasticScrollEngine.resetImmediately()
+        webViewportScrollerView.hideImmediately()
         swipeNavigationController.cancelImmediately()
         tabOverviewView.interruptSpringForInteractivePinch()
         autoCloseTimer?.invalidate()
@@ -5883,6 +6014,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if recentSites.count > 6 { recentSites = Array(recentSites.prefix(6)) }
             startPageView.recordRecentVisit(title: cleanTitle, url: url, favicon: tab.favicon)
             AssetLoader.shared.recordHistoryVisit(url: url, title: cleanTitle)
+            SuggestionUsageStore.shared.recordPassiveVisit(url: url, title: cleanTitle, isPrivate: false)
         }
         if tab === activeTab {
             refreshPrivacyShieldUI()
@@ -5910,6 +6042,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
             startPageView.recordRecentVisit(title: title, url: url, favicon: tab.favicon)
             AssetLoader.shared.updateHistoryTitle(url: url, title: title)
+            SuggestionUsageStore.shared.updateStoredTitle(url: url, title: title, isPrivate: false)
         }
     }
 
@@ -5929,8 +6062,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
         }
         if tab === activeTab && !isLoading {
-            swipeNavigationController.finishTransitionRevealIfNeeded()
-            navigationTransitionCoordinator.completeTransitionIfNeeded(tabID: tab.tabID, fromBFCache: false)
+            // On real Chromium, `didChangeLoading(false)` can fire before main-frame commit (subframe bursts,
+            // pre-commit `OnLoadingStateChange(true)` mapped while `_mainFrameLoading == false`, or BFCache before
+            // the Viz rasterization barrier completes). Wait for `didBecomeVisuallyReadyForNavigation` instead so
+            // swipe/transition snapshots never tear down early and flash the departing page.
+            if !engine.isRealChromium || tab.isNativeInternalPage {
+                swipeNavigationController.finishTransitionRevealIfNeeded()
+                navigationTransitionCoordinator.completeTransitionIfNeeded(tabID: tab.tabID, fromBFCache: false)
+            }
             if !tab.isStartPage && tabLoadErrors[tab.tabID] == nil {
                 if let url = tab.currentURL, url.isWebURL {
                     let desiredZoom = BrowserSettings.shared.pageZoomFactor(for: url)
@@ -6035,7 +6174,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// `isFreshTelemetry: false` for the pre-event sync of cached values (see `ElasticScrollEngine.updateMetrics`).
     private func syncElasticMetrics(for tab: BrowserTabEngine, isFreshTelemetry: Bool = true) {
         let vh = tab.viewportHeight > 1.0 ? tab.viewportHeight : webContentHost.bounds.height
-        elasticScrollEngine.obscuredTopInset = toolbarStackHeight
+        let topH = webPageTopInset
+        elasticScrollEngine.obscuredTopInset = topH
         elasticScrollEngine.updateMetrics(
             scrollY: tab.scrollY,
             contentHeight: tab.contentHeight,
@@ -6046,6 +6186,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             isPageLoading: tab.isLoading,
             resyncEstimate: isFreshTelemetry
         )
+        if tab === activeTab {
+            let eligible = !tab.isNativeInternalPage && tabLoadErrors[tab.tabID] == nil && !tabOverviewView.isPresented
+            webViewportScrollerView.setPageEligible(eligible)
+            webViewportScrollerView.updateMetrics(
+                scrollY: tab.scrollY,
+                contentHeight: tab.contentHeight,
+                viewportHeight: vh,
+                topObscuredInset: topH,
+                pageScale: tab.pageScale,
+                flashIfChanged: isFreshTelemetry
+            )
+        }
     }
 
     /// How far page content has moved under the toolbar: the page's scroll offset plus any rubber-band shift
@@ -6057,10 +6209,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         SafariMetrics.toolbarHeight + (separateTabStripHeightConstraint?.constant ?? 0)
     }
 
+    /// Page top inset in points: matches the exact toolbar stack in Default mode, and adds
+    /// `ToolbarGlassView.refractiveContentClearance` in Liquid Glass mode so initial page content
+    /// and fixed headers sit cleanly below the refractive glass lip instead of getting eaten by it.
+    private var webPageTopInset: CGFloat {
+        toolbarStackHeight + (BrowserSettings.shared.refractiveGlassToolbar ? ToolbarGlassView.refractiveContentClearance : 0.0)
+    }
+
     private func syncPageTopInset(for tab: BrowserTabEngine, zoomOverride: Double? = nil) {
         // The inset is in CSS px of the page, so page zoom must not scale it.
         let zoom = max(0.25, zoomOverride ?? tab.pageZoomFactor)
-        tab.setPageTopInset((toolbarStackHeight / CGFloat(zoom)).rounded())
+        tab.setRefractiveGlassToolbar(BrowserSettings.shared.refractiveGlassToolbar)
+        tab.setPageTopInset((webPageTopInset / CGFloat(zoom)).rounded())
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateScrollY scrollY: CGFloat, contentHeight: CGFloat) {
@@ -6071,6 +6231,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // with zero work during active scrolling. Only MockBrowserEngine triggers a sample here.
         guard tab === activeTab, !engine.isRealChromium else { return }
         scheduleMockTabColorSample(delay: 0.18)
+    }
+
+    func tabEngine(_ tab: BrowserTabEngine, didUpdatePageScale pageScale: CGFloat, isPinching: Bool) {
+        _ = pageScale
+        _ = isPinching
+        if tab === activeTab {
+            syncElasticMetrics(for: tab, isFreshTelemetry: false)
+        }
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateProgress progress: Double) {
@@ -6102,26 +6270,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // The sampler reads the strip right under the toolbar. With a fixed bar docked there that strip *is* the bar as
         // rendered (translucent bars like apple.com's nav show the page through them), which matches it far better
         // than the bar's CSS colour.
-        if let fixed = tab.fixedHeaderColor, BrowserSettings.shared.showWebsiteColorInToolbar {
-            let effectiveFixed = (fixed.alphaComponent >= 0.98) ? fixed : sample.color.withAlphaComponent(fixed.alphaComponent)
+        if let effectiveFixed = resolvedFixedHeaderColor(for: tab, sampleOverride: sample.color) {
             chromeController.apply(sample: TopEdgeColorSample(color: effectiveFixed), animated: true)
-            toolbarFrostView.apply(
-                prefersLightInk: chromeController.currentTheme.prefersLightInk,
-                sampledColor: effectiveFixed,
-                customVeilColor: nil,
-                fixedHeaderColor: effectiveFixed,
-                animated: true
-            )
+            syncWebToolbarFrost(fixedColor: effectiveFixed, animated: true)
             return
         }
         chromeController.apply(sample: sample, animated: true)
-        toolbarFrostView.apply(
-            prefersLightInk: chromeController.currentTheme.prefersLightInk,
-            sampledColor: chromeController.currentTheme.sampledColor,
-            customVeilColor: nil,
-            fixedHeaderColor: nil,
-            animated: true
-        )
+        syncWebToolbarFrost(fixedColor: nil, animated: true)
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFixedHeaderColor color: NSColor?) {
@@ -6129,27 +6284,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if deferredRevealWebToolbarSyncTabID == tab.tabID {
             deferredRevealWebToolbarSyncTabID = nil
         }
-        if let color, BrowserSettings.shared.showWebsiteColorInToolbar {
-            let sample = TopEdgeColorSample(color: color)
+        if let effectiveFixed = resolvedFixedHeaderColor(for: tab) {
+            let sample = TopEdgeColorSample(color: effectiveFixed)
             chromeController.apply(sample: sample, animated: true)
-            toolbarFrostView.apply(
-                prefersLightInk: chromeController.currentTheme.prefersLightInk,
-                sampledColor: color,
-                customVeilColor: nil,
-                fixedHeaderColor: color,
-                animated: true
-            )
+            syncWebToolbarFrost(fixedColor: effectiveFixed, animated: true)
         } else {
             if let cachedSample = tab.lastTopEdgeColorSample {
                 chromeController.apply(sample: cachedSample, animated: true)
             }
-            toolbarFrostView.apply(
-                prefersLightInk: chromeController.currentTheme.prefersLightInk,
-                sampledColor: chromeController.currentTheme.sampledColor,
-                customVeilColor: nil,
-                fixedHeaderColor: nil,
-                animated: true
-            )
+            syncWebToolbarFrost(fixedColor: nil, animated: true)
         }
     }
 
@@ -6274,6 +6417,7 @@ private final class SeparateTabStripView: NSView {
                 tgv.bottomAnchor.constraint(equalTo: trackView.bottomAnchor)
             ])
             self.trackGlassView = tgv
+            ToolbarGlassHDRGuard.shared.register(tgv)
         }
         addSubview(trackView)
 
@@ -6284,7 +6428,7 @@ private final class SeparateTabStripView: NSView {
         activePillSurface.layer?.masksToBounds = false
         activePillSurface.layer?.backgroundColor = NSColor.clear.cgColor
         if #available(macOS 26.0, *) {
-            activePillSurface.layer?.preferredDynamicRange = .constrainedHigh
+            activePillSurface.layer?.preferredDynamicRange = BrowserSettings.shared.isToolbarGlassHDRDisabled ? .standard : .constrainedHigh
         }
 
         activePillGlassHost.translatesAutoresizingMaskIntoConstraints = false
@@ -6311,6 +6455,7 @@ private final class SeparateTabStripView: NSView {
                 gv.bottomAnchor.constraint(equalTo: activePillGlassHost.bottomAnchor)
             ])
             self.activePillGlassView = gv
+            ToolbarGlassHDRGuard.shared.register(gv)
         }
 
         hdrHighlightView.translatesAutoresizingMaskIntoConstraints = false
@@ -6628,19 +6773,29 @@ private final class SeparateTabStripView: NSView {
 
         let visible = displayedItems
         let validIDs = Set(visible.map(\.id))
+        let nextActiveItem = visible.first(where: \.isActive)
+        let nextActiveOldFrame = nextActiveItem.flatMap { existingByID[$0.id]?.frame }
         let shouldAnimateClose = animated && (window?.isVisible == true) && !(window?.inLiveResize ?? true) && lastSlotCount > 0
+        var activeTabWasClosed = false
         for (id, view) in existingByID where !validIDs.contains(id) {
+            let closedWasActive = abs(view.frame.midX - activePillSurface.frame.midX) < max(4.0, view.frame.width * 0.25)
+                && activePillSurface.frame.width > 1
+            if closedWasActive { activeTabWasClosed = true }
             if shouldAnimateClose && id != draggingTabID && view.frame.width > 1 {
-                let collapseFrame = NSRect(x: view.frame.minX, y: view.frame.minY, width: 0, height: view.frame.height)
+                let closedRightOfNextActive = (nextActiveOldFrame != nil) ? (view.frame.midX > nextActiveOldFrame!.midX) : false
+                let collapseX = closedRightOfNextActive ? view.frame.maxX : view.frame.minX
+                let collapseFrame = NSRect(x: collapseX, y: view.frame.minY, width: 0, height: view.frame.height)
                 view.wantsLayer = true
+                // Collapse the real transparent slot directly over the live glass track (never paint an opaque pill ghost).
                 if let vLayer = view.layer {
                     let fade = CABasicAnimation(keyPath: "opacity")
                     fade.fromValue = Float(view.alphaValue)
                     fade.toValue = 0.0
-                    fade.duration = 0.13
+                    fade.duration = 0.105
                     fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     fade.fillMode = .forwards
                     fade.isRemovedOnCompletion = false
+                    vLayer.opacity = 0.0
                     vLayer.add(fade, forKey: "sepSlotCloseFade")
                 }
                 NSAnimationContext.runAnimationGroup({ ctx in
@@ -6654,6 +6809,16 @@ private final class SeparateTabStripView: NSView {
             } else {
                 view.removeFromSuperview()
             }
+        }
+        if activeTabWasClosed, shouldAnimateClose, let oldNextFrame = nextActiveOldFrame, oldNextFrame.width > 1 {
+            // Flush activePillSurface to the newly active tab's existing slot BEFORE animating layoutSlots
+            // so it grows out of THAT tab rather than sliding across from the closing tab.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            activePillSurface.layer?.removeAllAnimations()
+            activePillSurface.frame = oldNextFrame
+            CATransaction.commit()
+            CATransaction.flush()
         }
 
         var nextSlots: [SeparateTabSlotView] = []
@@ -6777,10 +6942,12 @@ private final class SeparateTabStripView: NSView {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = stripDuration
                 ctx.timingFunction = stripCurve
+                ctx.allowsImplicitAnimation = true
                 for (v, f) in animatedFrames {
                     v.animator().frame = f
                     v.animator().alphaValue = 1.0
                 }
+                activePillSurface.layoutSubtreeIfNeeded()
             }, completionHandler: { [weak self] in
                 self?.onTabAnimationEnded?()
             })
@@ -6821,17 +6988,34 @@ private final class SeparateTabStripView: NSView {
     private func applyAppearance(animated: Bool) {
         let isDark = theme.prefersLightInk
         let useGlassTrack = BrowserSettings.shared.refractiveGlassToolbar
+        let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
         if #available(macOS 26.0, *), let tgv = trackGlassView as? NSGlassEffectView {
             tgv.isHidden = !useGlassTrack
             if useGlassTrack {
                 tgv.style = .regular
                 tgv.appearance = theme.preferredAppearance
-                tgv.tintColor = isDark
-                    ? NSColor.black.withAlphaComponent(0.22)
-                    : NSColor.black.withAlphaComponent(0.06)
+                if hdrDisabled {
+                    tgv.tintColor = isDark
+                        ? NSColor(srgbRed: 0.24, green: 0.24, blue: 0.27, alpha: 0.36)
+                        : NSColor.black.withAlphaComponent(0.085)
+                } else {
+                    tgv.tintColor = isDark
+                        ? NSColor.black.withAlphaComponent(0.22)
+                        : NSColor.black.withAlphaComponent(0.06)
+                }
             }
         }
-        let targetTrackCg = useGlassTrack ? NSColor.clear.cgColor : theme.tabTrackBackgroundColor.cgColor
+        let targetTrackCg: CGColor = {
+            if useGlassTrack {
+                if hdrDisabled {
+                    return (isDark
+                        ? NSColor.white.withAlphaComponent(0.06)
+                        : NSColor.black.withAlphaComponent(0.035)).cgColor
+                }
+                return NSColor.clear.cgColor
+            }
+            return theme.tabTrackBackgroundColor.cgColor
+        }()
         if lastTrackBgColor != targetTrackCg {
             if animated, !useGlassTrack, let prev = lastTrackBgColor, let layer = trackView.layer {
                 let anim = CABasicAnimation(keyPath: "backgroundColor")
@@ -6844,10 +7028,21 @@ private final class SeparateTabStripView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             trackView.layer?.backgroundColor = targetTrackCg
-            trackView.layer?.borderWidth = 0.0
             CATransaction.commit()
             lastTrackBgColor = targetTrackCg
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if useGlassTrack && hdrDisabled {
+            trackView.layer?.borderWidth = 0.5
+            trackView.layer?.borderColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.16)
+                : NSColor.black.withAlphaComponent(0.12)).cgColor
+        } else {
+            trackView.layer?.borderWidth = 0.0
+            trackView.layer?.borderColor = nil
+        }
+        CATransaction.commit()
 
         let screen = window?.screen ?? NSScreen.main
         let exposure = SafariMetrics.activeTabLinearExposure(for: screen)
@@ -6856,16 +7051,54 @@ private final class SeparateTabStripView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if #available(macOS 26.0, *), let gv = activePillGlassView as? NSGlassEffectView {
-            activePillSurface.layer?.preferredDynamicRange = isDark ? .standard : .constrainedHigh
+            let pillRange: CALayer.DynamicRange = (isDark || hdrDisabled) ? .standard : .constrainedHigh
+            HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: gv.layer)
+            HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: trackGlassView?.layer)
+            activePillSurface.layer?.preferredDynamicRange = pillRange
+            gv.layer?.preferredDynamicRange = pillRange
             gv.appearance = theme.preferredAppearance
             gv.cornerRadius = Self.trackHeight * 0.5
             if isDark {
+                if hdrDisabled {
+                    let r = min(1.0, fill.redComponent * 0.45 + 0.22)
+                    let g = min(1.0, fill.greenComponent * 0.45 + 0.22)
+                    let b = min(1.0, fill.blueComponent * 0.45 + 0.25)
+                    gv.tintColor = NSColor(srgbRed: r, green: g, blue: b, alpha: 0.46)
+                    activePillSurface.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+                    activePillSurface.layer?.borderWidth = 0.5
+                    activePillSurface.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+                    activePillSurface.layer?.shadowColor = NSColor.black.cgColor
+                    activePillSurface.layer?.shadowOpacity = 0.28
+                    activePillSurface.layer?.shadowRadius = 3.0
+                    activePillSurface.layer?.shadowOffset = CGSize(width: 0, height: -1)
+                } else {
+                    gv.tintColor = NSColor(
+                        srgbRed: fill.redComponent,
+                        green: fill.greenComponent,
+                        blue: fill.blueComponent,
+                        alpha: 0.12
+                    )
+                    activePillSurface.layer?.backgroundColor = NSColor.clear.cgColor
+                    activePillSurface.layer?.borderWidth = 0.5
+                    activePillSurface.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+                    activePillSurface.layer?.shadowOpacity = 0.0
+                }
+            } else if hdrDisabled {
                 gv.tintColor = NSColor(
                     srgbRed: fill.redComponent,
                     green: fill.greenComponent,
                     blue: fill.blueComponent,
-                    alpha: 0.12
+                    alpha: 0.92
                 )
+                activePillSurface.layer?.backgroundColor = NSColor(
+                    srgbRed: fill.redComponent,
+                    green: fill.greenComponent,
+                    blue: fill.blueComponent,
+                    alpha: 0.88
+                ).cgColor
+                activePillSurface.layer?.borderWidth = 0.5
+                activePillSurface.layer?.borderColor = NSColor.black.withAlphaComponent(0.16).cgColor
+                activePillSurface.layer?.shadowOpacity = 0.0
             } else {
                 gv.tintColor = NSColor(
                     red: fill.redComponent,
@@ -6874,10 +7107,10 @@ private final class SeparateTabStripView: NSView {
                     alpha: 0.42,
                     linearExposure: exposure
                 )
+                activePillSurface.layer?.backgroundColor = NSColor.clear.cgColor
+                activePillSurface.layer?.borderWidth = 0.0
+                activePillSurface.layer?.shadowOpacity = 0.0
             }
-            activePillSurface.layer?.backgroundColor = NSColor.clear.cgColor
-            activePillSurface.layer?.borderWidth = isDark ? 0.5 : 0.0
-            activePillSurface.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         } else {
             activePillSurface.layer?.backgroundColor = fill.withAlphaComponent(0.92).cgColor
             activePillSurface.layer?.borderWidth = 0.5
@@ -7250,6 +7483,7 @@ private final class VerticalTabRailView: NSView {
                 gv.bottomAnchor.constraint(equalTo: capsuleHostView.bottomAnchor)
             ])
             self.capsuleGlassView = gv
+            ToolbarGlassHDRGuard.shared.register(gv)
         }
 
         stackView.orientation = .vertical

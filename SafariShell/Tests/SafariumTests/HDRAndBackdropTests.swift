@@ -87,10 +87,134 @@ final class HDRAndBackdropTests: HermeticTestCase {
     // MARK: ToolbarGlassView shape
 
     func testGlassCoversToolbarPlusSoftEdge() {
-        XCTAssertEqual(ToolbarGlassView.edgeHeight, 10)
-        XCTAssertEqual(ToolbarGlassView.totalHeight, SafariMetrics.toolbarHeight + 10)
+        XCTAssertEqual(ToolbarGlassView.edgeHeight, 0)
+        XCTAssertEqual(ToolbarGlassView.totalHeight, SafariMetrics.toolbarHeight)
         XCTAssertEqual(ToolbarGlassView.refractiveEdgeHeight, 26)
         XCTAssertEqual(ToolbarGlassView.refractiveTotalHeight, SafariMetrics.toolbarHeight + 26)
+        XCTAssertGreaterThan(ToolbarGlassView.refractiveContentClearance, 0)
+    }
+
+    func testDisableToolbarGlassHDRAppliesOnlyInGlassMode() {
+        let prevGlass = BrowserSettings.shared.refractiveGlassToolbar
+        let prevDisableHDR = BrowserSettings.shared.disableToolbarGlassHDR
+        defer {
+            BrowserSettings.shared.refractiveGlassToolbar = prevGlass
+            BrowserSettings.shared.disableToolbarGlassHDR = prevDisableHDR
+        }
+
+        BrowserSettings.shared.refractiveGlassToolbar = false
+        BrowserSettings.shared.disableToolbarGlassHDR = true
+        XCTAssertFalse(BrowserSettings.shared.isToolbarGlassHDRDisabled, "Default mode must not activate glass-mode HDR disable")
+
+        BrowserSettings.shared.refractiveGlassToolbar = true
+        BrowserSettings.shared.disableToolbarGlassHDR = false
+        XCTAssertFalse(BrowserSettings.shared.isToolbarGlassHDRDisabled)
+
+        BrowserSettings.shared.disableToolbarGlassHDR = true
+        XCTAssertTrue(BrowserSettings.shared.isToolbarGlassHDRDisabled)
+
+        let glass = ToolbarGlassView(frame: NSRect(x: 0, y: 0, width: 600, height: 74))
+        glass.apply(prefersLightInk: false, animated: false)
+        let highlight = HDRPillHighlightView(frame: NSRect(x: 0, y: 0, width: 200, height: 31))
+        highlight.updateHDRColors()
+        XCTAssertTrue(highlight.isHidden, "HDRPillHighlightView must stay hidden when toolbar glass HDR is disabled")
+        func hasFilter(_ layer: CALayer?, type: String) -> Bool {
+            guard let layer else { return false }
+            if let fs = layer.filters as? [NSObject], fs.contains(where: { ($0.value(forKey: "type") as? String) == type }) {
+                return true
+            }
+            return (layer.sublayers ?? []).contains(where: { hasFilter($0, type: type) })
+        }
+        XCTAssertTrue(hasFilter(glass.layer, type: "sdrNormalize"), "Glass backdrop must attach sdrNormalize when toolbar glass HDR is disabled")
+        if #available(macOS 26.0, *) {
+            XCTAssertEqual(glass.layer?.preferredDynamicRange, .standard)
+            BrowserSettings.shared.disableToolbarGlassHDR = false
+            glass.apply(prefersLightInk: false, animated: false)
+            XCTAssertFalse(hasFilter(glass.layer, type: "sdrNormalize"), "Re-enabling toolbar glass HDR must remove sdrNormalize")
+            XCTAssertEqual(glass.layer?.preferredDynamicRange, .standard, "Default toolbar dynamic range must remain .standard rather than forcing .automatic")
+        }
+    }
+
+    func testToolbarGlassHDRGuardSurvivesNSGlassEffectViewAppearanceAndTintRebuilds() {
+        guard #available(macOS 26.0, *) else { return }
+        let prevGlass = BrowserSettings.shared.refractiveGlassToolbar
+        let prevDisableHDR = BrowserSettings.shared.disableToolbarGlassHDR
+        defer {
+            BrowserSettings.shared.refractiveGlassToolbar = prevGlass
+            BrowserSettings.shared.disableToolbarGlassHDR = prevDisableHDR
+            ToolbarGlassHDRGuard.shared.syncWithSettings()
+        }
+
+        BrowserSettings.shared.refractiveGlassToolbar = true
+        BrowserSettings.shared.disableToolbarGlassHDR = true
+
+        let win = NSWindow(
+            contentRect: NSRect(x: -2000, y: -2000, width: 400, height: 80),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.contentView?.wantsLayer = true
+        let gv = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 400, height: 80))
+        gv.style = .regular
+        gv.wantsLayer = true
+        win.contentView?.addSubview(gv)
+        ToolbarGlassHDRGuard.shared.register(gv)
+
+        // Trigger the exact deferred _NSCoreHostingView<RootView> filter rebuild that previously reset maxHeadroom=1.2 / clamp=1.308.
+        gv.appearance = NSAppearance(named: .darkAqua)
+        gv.tintColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.42)
+        win.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        func findFilters(_ layer: CALayer?, type: String) -> [(CALayer, NSObject)] {
+            guard let layer else { return [] }
+            var out: [(CALayer, NSObject)] = []
+            if let fs = layer.filters as? [NSObject] {
+                for f in fs where (f.value(forKey: "type") as? String) == type {
+                    out.append((layer, f))
+                }
+            }
+            for s in layer.sublayers ?? [] { out.append(contentsOf: findFilters(s, type: type)) }
+            return out
+        }
+
+        let bgFilters = findFilters(gv.layer, type: "glassBackground")
+        XCTAssertFalse(bgFilters.isEmpty, "NSGlassEffectView should materialize glassBackground filter after display")
+        for (_, f) in bgFilters {
+            XCTAssertEqual(f.value(forKey: "inputMaxHeadroom") as? Double, 1.0, "BeforeWaiting guard must keep glassBackground inputMaxHeadroom clamped to 1.0")
+            XCTAssertEqual(f.value(forKey: "inputClamp") as? Double, 1.0, "BeforeWaiting guard must keep glassBackground inputClamp clamped to 1.0")
+        }
+        for (_, f) in findFilters(gv.layer, type: "vibrantColorMatrix") where f.value(forKey: "inputClamp") != nil {
+            XCTAssertEqual(f.value(forKey: "inputClamp") as? Double, 1.0, "BeforeWaiting guard must keep vibrantColorMatrix inputClamp clamped to 1.0")
+        }
+
+        // Now live-toggle Disable HDR OFF and verify headroom cleanly restores without needing a relaunch.
+        BrowserSettings.shared.disableToolbarGlassHDR = false
+        win.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        for (_, f) in findFilters(gv.layer, type: "glassBackground") {
+            XCTAssertEqual(f.value(forKey: "inputMaxHeadroom") as? Double, 1.2)
+        }
+
+        let overlay = ToolbarSDRClampOverlayView(frame: NSRect(x: 0, y: 0, width: 600, height: 52))
+        XCTAssertTrue(overlay.isHidden)
+        XCTAssertNil(overlay.hitTest(NSPoint(x: 100, y: 20)), "SDR clamp overlay must never intercept mouse events")
+        overlay.isClampActive = true
+        XCTAssertFalse(overlay.isHidden)
+        XCTAssertFalse(findFilters(overlay.layer, type: "sdrNormalize").isEmpty, "SDR clamp overlay must carry an sdrNormalize backdrop filter")
+        overlay.isClampActive = false
+        XCTAssertTrue(overlay.isHidden)
+
+        let outline = PassthroughSDROutlineView(cornerRadius: 19)
+        XCTAssertTrue(outline.isHidden)
+        XCTAssertNil(outline.hitTest(NSPoint(x: 10, y: 10)), "SDR outline must never intercept mouse events")
+        outline.apply(enabled: true, isDark: false)
+        XCTAssertFalse(outline.isHidden)
+        XCTAssertEqual(outline.layer?.borderWidth ?? 0, 0.5, accuracy: 0.01)
+        outline.apply(enabled: false, isDark: false)
+        XCTAssertTrue(outline.isHidden)
+        XCTAssertEqual(outline.layer?.borderWidth ?? -1, 0.0, accuracy: 0.01)
     }
 
     func testQuinticFalloffEndpoints() {
@@ -132,15 +256,23 @@ final class HDRAndBackdropTests: HermeticTestCase {
     // MARK: Glass profile and blur mask
 
     func testProfileIsSolidThroughToolbarAndFadesToZero() {
-        let h = Double(ToolbarGlassView.totalHeight)
-        let toolbar = Double(SafariMetrics.toolbarHeight)
-        for y in stride(from: 0.0, through: toolbar, by: 4) {
-            XCTAssertEqual(ToolbarGlassView.profile(atY: y, viewHeight: h), 1, "y \(y) is inside the toolbar")
+        // Default mode: solid across the full toolbar height with zero fade intruding into the webview.
+        let defaultH = Double(ToolbarGlassView.totalHeight)
+        for y in stride(from: 0.0, through: defaultH, by: 4) {
+            XCTAssertEqual(ToolbarGlassView.profile(atY: y, viewHeight: defaultH), 1, "default mode y \(y) stays solid")
         }
-        XCTAssertEqual(ToolbarGlassView.profile(atY: h, viewHeight: h), 0, accuracy: 1e-12)
+
+        // Liquid Glass mode: solid through the toolbar, then monotonic quintic fade to 0 across refractiveEdgeHeight.
+        let h = Double(ToolbarGlassView.refractiveTotalHeight)
+        let toolbar = Double(SafariMetrics.toolbarHeight)
+        let edge = Double(ToolbarGlassView.refractiveEdgeHeight)
+        for y in stride(from: 0.0, through: toolbar, by: 4) {
+            XCTAssertEqual(ToolbarGlassView.profile(atY: y, viewHeight: h, edgeHeight: edge), 1, "y \(y) is inside the toolbar")
+        }
+        XCTAssertEqual(ToolbarGlassView.profile(atY: h, viewHeight: h, edgeHeight: edge), 0, accuracy: 1e-12)
         var previous = 1.0
         for y in stride(from: toolbar, through: h, by: 0.5) {
-            let v = ToolbarGlassView.profile(atY: y, viewHeight: h)
+            let v = ToolbarGlassView.profile(atY: y, viewHeight: h, edgeHeight: edge)
             XCTAssertLessThanOrEqual(v, previous + 1e-12)
             previous = v
         }
@@ -151,8 +283,18 @@ final class HDRAndBackdropTests: HermeticTestCase {
     }
 
     func testMaskImageMatchesProfile() throws {
-        let h = Double(ToolbarGlassView.totalHeight)
-        let image = try XCTUnwrap(ToolbarGlassView.makeMaskImage(viewHeight: h, rows: 64))
+        // Default mode: all rows full opacity (no bottom gradient fade).
+        let defaultH = Double(ToolbarGlassView.totalHeight)
+        let defaultImg = try XCTUnwrap(ToolbarGlassView.makeMaskImage(viewHeight: defaultH, rows: 32))
+        let defaultBytes = maskBytes(defaultImg)
+        for row in 0..<32 {
+            XCTAssertEqual(defaultBytes[row * 4], 255, "default row \(row) has no fade")
+        }
+
+        // Liquid Glass mode: smooth quintic falloff matching `profile`.
+        let h = Double(ToolbarGlassView.refractiveTotalHeight)
+        let edge = Double(ToolbarGlassView.refractiveEdgeHeight)
+        let image = try XCTUnwrap(ToolbarGlassView.makeMaskImage(viewHeight: h, edgeHeight: edge, rows: 64))
         XCTAssertEqual(image.width, 1)
         XCTAssertEqual(image.height, 64)
         let bytes = maskBytes(image)
@@ -161,7 +303,7 @@ final class HDRAndBackdropTests: HermeticTestCase {
         for row in 0..<64 {
             let i = row * 4
             XCTAssertEqual(bytes[i], bytes[i + 3], "grey equals alpha")
-            let expected = UInt8((ToolbarGlassView.profile(atY: Double(row) / 63 * h, viewHeight: h) * 255).rounded())
+            let expected = UInt8((ToolbarGlassView.profile(atY: Double(row) / 63 * h, viewHeight: h, edgeHeight: edge) * 255).rounded())
             XCTAssertEqual(bytes[i], expected, "row \(row)")
         }
     }
@@ -172,5 +314,56 @@ final class HDRAndBackdropTests: HermeticTestCase {
         view.apply(prefersLightInk: true, sampledColor: .systemRed, animated: false)
         view.apply(prefersLightInk: false, customVeilColor: .white, animated: false)
         XCTAssertNil(view.hitTest(NSPoint(x: 10, y: 10)), "the glass never takes clicks")
+    }
+
+    func testDefaultModeHasNoGradientOverhangWhileLiquidGlassKeepsFade() {
+        let prev = BrowserSettings.shared.refractiveGlassToolbar
+        defer { BrowserSettings.shared.refractiveGlassToolbar = prev }
+
+        BrowserSettings.shared.refractiveGlassToolbar = false
+        XCTAssertEqual(ToolbarGlassView.activeTotalHeight, SafariMetrics.toolbarHeight,
+                       "Default toolbar must end strictly at toolbarHeight with zero webview intrusion")
+
+        BrowserSettings.shared.refractiveGlassToolbar = true
+        XCTAssertEqual(ToolbarGlassView.activeTotalHeight, SafariMetrics.toolbarHeight + ToolbarGlassView.refractiveEdgeHeight,
+                       "Liquid Glass toolbar must keep its 26pt smooth fade overhang")
+    }
+
+    func testTranslucentAndOpaqueFixedHeaderSeamsZeroBleedInLiquidGlass() {
+        let prev = BrowserSettings.shared.refractiveGlassToolbar
+        defer { BrowserSettings.shared.refractiveGlassToolbar = prev }
+        BrowserSettings.shared.refractiveGlassToolbar = true
+
+        let h = ToolbarGlassView.refractiveTotalHeight
+        let seamY = Double(SafariMetrics.toolbarHeight + ToolbarGlassView.refractiveContentClearance)
+        let view = ToolbarGlassView(frame: NSRect(x: 0, y: 0, width: 1200, height: h))
+        view.layoutSubtreeIfNeeded()
+
+        // 1. Translucent frosted fixed header (e.g. YouTube rgba(255,255,255,0.90))
+        let frosted = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.90)
+        view.apply(prefersLightInk: false, sampledColor: frosted, fixedHeaderColor: frosted, animated: false)
+        let translucentTint = view.tintGradientStopsForTesting
+        let peakTranslucent = translucentTint.map(\.alpha).max() ?? 0
+        XCTAssertEqual(Double(peakTranslucent), 0.90, accuracy: 0.01,
+                       "Translucent fixed bar tint must peak at bar alpha (0.90), not opaque 1.0")
+        let afterSeamTranslucent = translucentTint.first(where: { $0.location * Double(h) >= seamY + 0.015 })
+        XCTAssertEqual(Double(afterSeamTranslucent?.alpha ?? 1.0), 0.0, accuracy: 0.001,
+                       "Translucent fixed bar tint must drop to 0 strictly at webPageTopInset with zero overlap")
+
+        let maskStops = view.backdropMaskStopsForTesting
+        let beforeSeamMask = maskStops.last(where: { $0.location * Double(h) <= seamY - 0.015 })
+        XCTAssertEqual(Double(beforeSeamMask?.alpha ?? 0.0), 1.0, accuracy: 0.001,
+                       "Backdrop frost mask must stay 1.0 right up to webPageTopInset so text stays blurred above fixed headers")
+        let afterSeamMask = maskStops.first(where: { $0.location * Double(h) >= seamY + 0.015 })
+        XCTAssertEqual(Double(afterSeamMask?.alpha ?? 1.0), 0.0, accuracy: 0.001,
+                       "Backdrop mask must drop strictly to 0 immediately at webPageTopInset with zero bleed")
+
+        // 2. Opaque fixed header (e.g. Apple dark bar)
+        let opaque = NSColor(srgbRed: 22.0 / 255.0, green: 22.0 / 255.0, blue: 23.0 / 255.0, alpha: 1.0)
+        view.apply(prefersLightInk: true, sampledColor: opaque, fixedHeaderColor: opaque, animated: false)
+        let opaqueTint = view.tintGradientStopsForTesting
+        let peakOpaque = opaqueTint.map(\.alpha).max() ?? 0
+        XCTAssertEqual(Double(peakOpaque), 1.0, accuracy: 0.001,
+                       "Opaque fixed bar tint must reach 1.0 at the seam")
     }
 }

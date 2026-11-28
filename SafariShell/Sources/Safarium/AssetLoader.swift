@@ -626,6 +626,7 @@ final class AssetLoader {
         }
         let kept = browsingHistory().filter { $0.lastVisited < cutoff }
         saveHistory(kept, notify: true)
+        SuggestionUsageStore.shared.removeEntries(since: cutoff)
     }
 
     func removeHistoryEntries(urls: Set<String>) {
@@ -636,6 +637,7 @@ final class AssetLoader {
         if filtered.count != current.count {
             saveHistory(filtered, notify: true)
         }
+        SuggestionUsageStore.shared.removeURLs(urls)
     }
 
     func pruneHistoryIfNeeded() {

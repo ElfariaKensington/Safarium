@@ -30,9 +30,9 @@ final class BrowserSettings {
         static let openPagesInTabs = "Safarium.Pref.OpenPagesInTabs"
         static let autoCloseTabs = "Safarium.Pref.AutoCloseTabs"
         static let tabLayout = "Safarium.Pref.TabLayout"
-        static let showWebsiteColor = "Safarium.Pref.ShowWebsiteColorInToolbar"
         static let refractiveGlassToolbar = "Safarium.Pref.RefractiveGlassToolbar"
         static let refractiveGlassFrost = "Safarium.Pref.RefractiveGlassFrost"
+        static let disableToolbarGlassHDR = "Safarium.Pref.DisableToolbarGlassHDR"
         static let alwaysShowTabTitles = "Safarium.Pref.AlwaysShowTabTitles"
         static let activateNewTabs = "Safarium.Pref.ActivateNewTabs"
         static let cmdNumberSwitch = "Safarium.Pref.CmdNumberSwitch"
@@ -382,7 +382,6 @@ final class BrowserSettings {
         }
     }
     var tabLayout: String { string(Key.tabLayout, default: "compact") }
-    var showWebsiteColorInToolbar: Bool { bool(Key.showWebsiteColor, default: true) }
     var refractiveGlassToolbar: Bool {
         get { bool(Key.refractiveGlassToolbar, default: false) }
         set { set(newValue, forKey: Key.refractiveGlassToolbar) }
@@ -401,6 +400,14 @@ final class BrowserSettings {
                 userInfo: ["key": Key.refractiveGlassFrost]
             )
         }
+    }
+    var disableToolbarGlassHDR: Bool {
+        get { bool(Key.disableToolbarGlassHDR, default: false) }
+        set { set(newValue, forKey: Key.disableToolbarGlassHDR) }
+    }
+    /// True when Liquid Glass toolbar mode is active and HDR/EDR is disabled for toolbar glass surfaces.
+    var isToolbarGlassHDRDisabled: Bool {
+        refractiveGlassToolbar && disableToolbarGlassHDR
     }
     var alwaysShowWebsiteTitles: Bool { bool(Key.alwaysShowTabTitles, default: false) }
     var activateNewTabsOnOpen: Bool { bool(Key.activateNewTabs, default: false) }

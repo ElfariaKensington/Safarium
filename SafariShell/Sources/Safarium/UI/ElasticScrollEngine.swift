@@ -201,6 +201,9 @@ final class ElasticScrollEngine: NSObject {
         var isStartPage: Bool
         var emittedBegan: Bool
         var hasLiveTelemetry: Bool = false
+        /// Non-nil for discrete Space taps (`isRepeat == false`) so rapid repeated taps stay at single-tap
+        /// peak speed rather than ramping spring momentum; cleared to `nil` when Space is held (`isRepeat == true`).
+        var maxSpeedCap: CGFloat? = nil
     }
 
     private struct VelocitySample {
@@ -214,6 +217,7 @@ final class ElasticScrollEngine: NSObject {
     var onTriggerRefresh: (() -> Void)?
     var onSyntheticScroll: ((CGFloat, SyntheticScrollPhase) -> Void)?
     var onElasticInteractionChanged: ((Bool) -> Void)?
+    var onOverscrollChanged: ((CGFloat) -> Void)?
 
     /// Screen-space vertical displacement (`> 0` = top overhang shifting page DOWN, `< 0` = bottom overhang shifting page UP).
     var currentOverscrollY: CGFloat {
@@ -929,19 +933,20 @@ final class ElasticScrollEngine: NSObject {
         let now = timestamp ?? CACurrentMediaTime()
         let gap = lastSpaceTriggerTime > 0 ? max(0, now - lastSpaceTriggerTime) : .infinity
         let sameDirection = (lastSpaceScrollSign == scrollSign)
-        let continuesChain = sameDirection
+        let continuesChain = isRepeat
+            && sameDirection
             && (keyboardGlide != nil || isAnimatingRubberBand || gap < Parameters.keyboardMomentumChainWindow)
 
-        if !continuesChain {
-            spaceMomentumChain = 0
-        } else if isRepeat {
+        // Only holding Space down (`isRepeat == true`) ramps up scrolling momentum.
+        // Discrete/repeated Space taps always advance at steady single-page pace without escalating velocity.
+        if continuesChain {
             let dtRepeat = min(max(gap.isFinite ? gap : 0.033, 0.016), 0.120)
             spaceMomentumChain = min(
                 Parameters.keyboardMaxMomentumChain,
                 spaceMomentumChain + CGFloat(dtRepeat) * 2.4
             )
         } else {
-            spaceMomentumChain = min(Parameters.keyboardMaxMomentumChain, spaceMomentumChain + 1.0)
+            spaceMomentumChain = 0
         }
         lastSpaceTriggerTime = now
         lastSpaceScrollSign = scrollSign
@@ -978,10 +983,12 @@ final class ElasticScrollEngine: NSObject {
         }
 
         let signedStep = scrollSign * step
+        let discretePeakCap = Self.singleTapPeakSpeed(forStep: step)
 
         if var active = keyboardGlide {
             if active.scrollSign == scrollSign {
                 if isRepeat {
+                    active.maxSpeedCap = nil
                     let dtRepeat = CGFloat(min(max(gap.isFinite ? gap : 0.033, 0.016), 0.120))
                     let accelGain = 1.0 + 0.70 * spaceMomentumChain + 0.16 * spaceMomentumChain * spaceMomentumChain
                     let targetCruiseSpeed = min(
@@ -1000,22 +1007,20 @@ final class ElasticScrollEngine: NSObject {
                     let maxNoBounceSpeed = min(Parameters.maxMomentumVelocity, Parameters.keyboardSpringOmega * abs(active.remainingScrollDeltaY))
                     active.currentScrollVelocityY = scrollSign * min(abs(active.currentScrollVelocityY), maxNoBounceSpeed)
                 } else {
-                    let tapGain = 1.0 + 0.45 * spaceMomentumChain + 0.10 * spaceMomentumChain * spaceMomentumChain
+                    active.maxSpeedCap = discretePeakCap
                     let maxQueued = step * Parameters.keyboardMaxQueuedPages
-                    let combined = active.remainingScrollDeltaY + signedStep * tapGain
+                    let combined = active.remainingScrollDeltaY + signedStep
                     active.remainingScrollDeltaY = scrollSign * min(abs(combined), maxQueued)
 
-                    let velKick = signedStep * (2.6 + 0.90 * spaceMomentumChain)
-                    let maxNoBounceSpeed = min(Parameters.maxMomentumVelocity, Parameters.keyboardSpringOmega * abs(active.remainingScrollDeltaY))
-                    let boostedVel = active.currentScrollVelocityY + velKick
-                    active.currentScrollVelocityY = min(
-                        max(boostedVel, -maxNoBounceSpeed),
-                        maxNoBounceSpeed
-                    )
+                    let baseSpeed = abs(signedStep) * Parameters.keyboardLaunchVelocityFactor
+                    let maxNoBounceSpeed = min(discretePeakCap, Parameters.keyboardSpringOmega * abs(active.remainingScrollDeltaY))
+                    let steadySpeed = min(max(abs(active.currentScrollVelocityY), baseSpeed), maxNoBounceSpeed)
+                    active.currentScrollVelocityY = scrollSign * steadySpeed
                 }
             } else {
                 // Reversing direction mid-glide resets momentum and smoothly redirects in one continuous stream.
                 active.scrollSign = scrollSign
+                active.maxSpeedCap = isRepeat ? nil : discretePeakCap
                 active.remainingScrollDeltaY = signedStep
                 let maxNoBounceSpeed = min(Parameters.maxMomentumVelocity, Parameters.keyboardSpringOmega * abs(signedStep))
                 active.currentScrollVelocityY = scrollSign * min(abs(signedStep) * Parameters.keyboardLaunchVelocityFactor, maxNoBounceSpeed)
@@ -1025,14 +1030,11 @@ final class ElasticScrollEngine: NSObject {
             active.peakForwardSpeed = max(active.peakForwardSpeed, abs(active.currentScrollVelocityY))
             keyboardGlide = active
         } else {
-            let tapGain: CGFloat = continuesChain
-                ? (1.0 + 0.45 * spaceMomentumChain + 0.10 * spaceMomentumChain * spaceMomentumChain)
-                : 1.0
-            let launchDelta = signedStep * tapGain
+            let launchDelta = signedStep
             let maxNoBounceSpeed = min(Parameters.maxMomentumVelocity, Parameters.keyboardSpringOmega * abs(launchDelta))
             let launchVel = min(
                 max(
-                    signedStep * (Parameters.keyboardLaunchVelocityFactor + 0.90 * spaceMomentumChain),
+                    signedStep * Parameters.keyboardLaunchVelocityFactor,
                     -maxNoBounceSpeed
                 ),
                 maxNoBounceSpeed
@@ -1044,12 +1046,23 @@ final class ElasticScrollEngine: NSObject {
                 currentScrollVelocityY: launchVel,
                 peakForwardSpeed: abs(launchVel),
                 isStartPage: isStartPage,
-                emittedBegan: false
+                emittedBegan: false,
+                maxSpeedCap: isRepeat ? nil : discretePeakCap
             )
         }
 
         updateDisplayLinkRunningState()
         updateInteractionState()
+    }
+
+    /// Analytical peak speed of one single critically-damped Space page step (`zeta = 1.0`).
+    private static func singleTapPeakSpeed(forStep step: CGFloat) -> CGFloat {
+        let omega = Double(Parameters.keyboardSpringOmega)
+        let v0 = Double(step * Parameters.keyboardLaunchVelocityFactor)
+        let denom = omega * Double(step) - v0
+        guard denom > 1e-3 else { return min(Parameters.maxMomentumVelocity, CGFloat(v0)) }
+        let peak = denom * Foundation.exp(v0 / denom - 1.0)
+        return min(Parameters.maxMomentumVelocity, CGFloat(max(v0, peak)))
     }
 
     func pageStepDistance(isStartPage: Bool) -> CGFloat {
@@ -1142,8 +1155,15 @@ final class ElasticScrollEngine: NSObject {
             }
 
             var stepScrollDY = CGFloat(e1 - e0)
-            let newRemaining = CGFloat(-e1)
-            let instantVelY = CGFloat(v1)
+            var newRemaining = CGFloat(-e1)
+            var instantVelY = CGFloat(v1)
+            if let cap = glide.maxSpeedCap, abs(instantVelY) > cap {
+                let cappedMag = min(abs(glide.remainingScrollDeltaY), cap * CGFloat(dt))
+                let sign: CGFloat = glide.remainingScrollDeltaY >= 0 ? 1.0 : -1.0
+                stepScrollDY = sign * cappedMag
+                newRemaining = glide.remainingScrollDeltaY - stepScrollDY
+                instantVelY = sign * min(cap, Parameters.keyboardSpringOmega * abs(newRemaining))
+            }
             glide.remainingScrollDeltaY = newRemaining
             glide.currentScrollVelocityY = instantVelY
             if glide.scrollSign * instantVelY > 0 {
@@ -1634,6 +1654,7 @@ final class ElasticScrollEngine: NSObject {
             layer.transform = CATransform3DMakeTranslation(0, sign * offset, 0)
         }
         CATransaction.commit()
+        onOverscrollChanged?(offset)
     }
 
     private func updateInteractionState() {

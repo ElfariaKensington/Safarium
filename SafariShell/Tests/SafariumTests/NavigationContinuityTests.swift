@@ -425,4 +425,67 @@ final class NavigationContinuityTests: HermeticTestCase {
                        SafariMetrics.toolbarHeight + 34.0,
                        accuracy: 0.5)
     }
+
+    /// Regression test for premature swipe-snapshot dismissal on real Chromium:
+    /// pre-commit `OnLoadingStateChange(isLoading=true)` mapped while `_mainFrameLoading == false` or
+    /// unrelated subframe load completions fire `didChangeLoading(isLoading: false)` before the destination
+    /// page has painted. The committed swipe snapshot must stay pinned until `didBecomeVisuallyReadyForNavigation`.
+    func testRealChromiumSwipeSnapshotIgnoresPrematureDidChangeLoadingFalse() throws {
+        final class RealChromiumSimEngine: BrowserEngine {
+            let backing = MockBrowserEngine()
+            var engineName: String { "RealChromiumSim" }
+            var isRealChromium: Bool { true }
+            func start() throws { try backing.start() }
+            func shutdown() { backing.shutdown() }
+            func createTab(initialURL: URL?, parentView: NSView?, isPrivate: Bool) -> BrowserTabEngine {
+                backing.createTab(initialURL: initialURL, parentView: parentView, isPrivate: isPrivate)
+            }
+        }
+
+        let wc = SafariWindowController(engine: RealChromiumSimEngine())
+        let win = try XCTUnwrap(wc.window)
+        defer { win.close() }
+        win.setContentSize(NSSize(width: 960, height: 680))
+        wc.openInitialTabsIfNeeded()
+        spinRunLoop(0.20)
+
+        let tab = try XCTUnwrap(currentTab(wc))
+        tab.simulatedLoadDelay = 0.50
+        wc.openURLInActiveOrNewTab(URL(string: "https://apple.com")!)
+        spinRunLoop(0.60)
+        wc.openURLInActiveOrNewTab(URL(string: "https://youtube.com")!)
+        spinRunLoop(0.60)
+        XCTAssertTrue(tab.canGoBack)
+
+        guard let swipe: SwipeNavigationController = uiPrivate(wc, "swipeNavigationController") else {
+            return XCTFail("missing swipeNavigationController")
+        }
+
+        func makeScroll(dx: Double, time: Double, phase: Int64) throws -> NSEvent {
+            guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                   wheelCount: 2, wheel1: 0, wheel2: Int32(dx), wheel3: 0) else {
+                throw XCTSkip("cannot synthesize CGEvent")
+            }
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            cg.timestamp = UInt64(time * 1_000_000_000)
+            guard let ev = NSEvent(cgEvent: cg) else { throw XCTSkip("cannot wrap NSEvent") }
+            return ev
+        }
+
+        XCTAssertTrue(swipe.handleScrollWheel(try makeScroll(dx: 20, time: 1.0, phase: 1)))
+        XCTAssertTrue(swipe.handleScrollWheel(try makeScroll(dx: 380, time: 1.08, phase: 2)))
+        XCTAssertTrue(swipe.handleScrollWheel(try makeScroll(dx: 0, time: 1.12, phase: 4)))
+        spinRunLoop(0.22)
+        XCTAssertTrue(swipe.isHoldingCommittedSnapshot, "Swipe commit must hold destination snapshot")
+
+        // Simulate a premature didChangeLoading(false) (subframe burst or pre-commit loading callback).
+        wc.tabEngine(tab, didChangeLoading: false, canGoBack: tab.canGoBack, canGoForward: true)
+        XCTAssertTrue(swipe.isHoldingCommittedSnapshot,
+                      "Premature didChangeLoading(false) must NOT drop swipe snapshot before visual readiness")
+
+        // Authoritative readiness drops the snapshot immediately.
+        wc.tabEngine(tab, didBecomeVisuallyReadyForNavigation: true)
+        XCTAssertFalse(swipe.isHoldingCommittedSnapshot,
+                       "didBecomeVisuallyReadyForNavigation must release swipe snapshot cleanly")
+    }
 }

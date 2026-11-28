@@ -979,4 +979,129 @@ final class AddressBarPopoverTests: HermeticTestCase {
         XCTAssertEqual(AddressBarPopoverController.aspectFillRect(for: NSSize(width: 30, height: 30), in: rect), rect)
         XCTAssertEqual(AddressBarPopoverController.aspectFitRect(for: NSSize(width: 30, height: 30), in: rect), rect)
     }
+
+    // MARK: - Habit learning, URL quality filtering, root synthesis, shorthand & search intent
+
+    func testLearnedRootDomainMatchesCanonicalKeyAndWinsTopHit() {
+        // Regression: previously SuggestionUsageStore omitted "/" on root URLs while AddressBarPopover
+        // added "/", so learned boosts always missed for root domains like https://github.com/.
+        seedHistory([
+            (title: "GitLab Home", url: "https://gitlab.com/"),
+            (title: "GitLab Home", url: "https://gitlab.com/"),
+            (title: "GitHub", url: "https://github.com/"),
+        ])
+        SuggestionUsageStore.shared.recordURLSelection(
+            query: "gi",
+            url: URL(string: "https://github.com/")!,
+            title: "GitHub",
+            isPrivate: false
+        )
+        let items = build("gi")
+        XCTAssertEqual(items.first?.style, .topHit)
+        XCTAssertEqual(urlOf(items[0])?.host, "github.com")
+    }
+
+    func testSearchResultAndAuthAndCDNURLsFilteredAndSearchQueryHarvested() {
+        seedHistory([
+            (title: "redd - Google'da Ara", url: "https://www.google.com/search?q=redd+macos"),
+            (title: "Sign in - Google Accounts", url: "https://accounts.google.com/v3/signin/identifier?dsh=123"),
+            (title: "Image", url: "https://i.redd.it/abc123.png"),
+            (title: "Reddit", url: "https://www.reddit.com/"),
+        ])
+        let items = build("red")
+        // Top Hit must be reddit.com, NOT google.com/search?q=redd+macos and NOT i.redd.it
+        XCTAssertEqual(items.first?.style, .topHit)
+        XCTAssertEqual(urlOf(items[0])?.host, "www.reddit.com")
+        // Harvested past search "redd macos" must appear in Search Suggestions with clock icon
+        let searchTitles = items.filter { $0.style == .googleSuggestion }.map(\.title)
+        XCTAssertTrue(searchTitles.contains("redd macos"), "Expected harvested search query in \(searchTitles)")
+        // No raw search-result or CDN URL should leak into Bookmarks and History
+        let urlRows = items.compactMap { urlOf($0)?.absoluteString }
+        XCTAssertFalse(urlRows.contains { $0.contains("google.com/search") || $0.contains("i.redd.it") })
+
+        // accounts.google.com must not pollute normal "google" queries
+        let googleItems = build("goog")
+        let googleURLs = googleItems.compactMap { urlOf($0)?.host }
+        XCTAssertFalse(googleURLs.contains("accounts.google.com"))
+    }
+
+    func testRootOriginSynthesizedForFrequentDeepOnlyDomain() {
+        seedHistory([
+            (title: "Swift - Wikipedia", url: "https://en.wikipedia.org/wiki/Swift"),
+            (title: "Rust - Wikipedia", url: "https://en.wikipedia.org/wiki/Rust"),
+            (title: "C++ - Wikipedia", url: "https://en.wikipedia.org/wiki/C%2B%2B"),
+        ])
+        let items = build("en.wik")
+        XCTAssertEqual(items.first?.style, .topHit)
+        XCTAssertEqual(urlOf(items[0])?.absoluteString, "https://en.wikipedia.org/")
+    }
+
+    func testRootOriginBeatsDeepSubpageOnHostPrefixUnlessDeepHabitLearned() {
+        seedHistory([
+            (title: "Reddit Home", url: "https://www.reddit.com/"),
+            (title: "Some Thread", url: "https://www.reddit.com/r/MacOS/comments/xyz/long_slug?utm_source=share"),
+            (title: "Some Thread", url: "https://www.reddit.com/r/MacOS/comments/xyz/long_slug?utm_source=share"),
+        ])
+        let beforeLearn = build("red")
+        XCTAssertEqual(urlOf(beforeLearn[0])?.path, "/")
+
+        // Explicitly choosing the deep URL for "red" repeatedly teaches the habit
+        let deepURL = URL(string: "https://www.reddit.com/r/MacOS/comments/xyz/long_slug")!
+        SuggestionUsageStore.shared.recordURLSelection(query: "red", url: deepURL, title: "r/MacOS Thread", isPrivate: false)
+        SuggestionUsageStore.shared.recordURLSelection(query: "red", url: deepURL, title: "r/MacOS Thread", isPrivate: false)
+        let afterLearn = build("red")
+        XCTAssertEqual(urlOf(afterLearn[0])?.path, "/r/MacOS/comments/xyz/long_slug")
+    }
+
+    func testCamelCaseShorthandAndOneEditTypoMatchFamiliarDomains() {
+        for _ in 0..<3 {
+            AssetLoader.shared.recordHistoryVisit(url: URL(string: "https://www.youtube.com/")!, title: "YouTube", visitedAt: Date())
+            AssetLoader.shared.recordHistoryVisit(url: URL(string: "https://www.reddit.com/")!, title: "Reddit", visitedAt: Date())
+        }
+        let ytItems = build("yt")
+        XCTAssertEqual(ytItems.first?.style, .topHit)
+        XCTAssertEqual(urlOf(ytItems[0])?.host, "www.youtube.com")
+
+        let typoItems = build("reddt")
+        XCTAssertEqual(typoItems.first?.style, .topHit)
+        XCTAssertEqual(urlOf(typoItems[0])?.host, "www.reddit.com")
+    }
+
+    func testLearnedSearchIntentPreventsWeakURLFromHijackingSearch() {
+        seedHistory([(title: "Weather Report Guide", url: "https://guide.example/article")])
+        SuggestionUsageStore.shared.recordSearchSelection(query: "weather", searchQuery: "weather seattle", isPrivate: false)
+        SuggestionUsageStore.shared.recordSearchSelection(query: "weather", searchQuery: "weather tomorrow", isPrivate: false)
+
+        let items = build("weather")
+        XCTAssertEqual(items.first?.style, .googleSuggestion, "Learned search intent should keep search first instead of hijacking to a weak title-matched URL")
+        let searchTitles = items.filter { $0.style == .googleSuggestion }.map(\.title)
+        XCTAssertTrue(searchTitles.contains("weather seattle"))
+        XCTAssertTrue(searchTitles.contains("weather tomorrow"))
+    }
+
+    func testBookmarksAndHistoryAppliesPerDomainDiversity() {
+        seedHistory([
+            (title: "Alpha Post 1", url: "https://alpha.example/1"),
+            (title: "Alpha Post 2", url: "https://alpha.example/2"),
+            (title: "Alpha Post 3", url: "https://alpha.example/3"),
+            (title: "Alpha Post 4", url: "https://alpha.example/4"),
+            (title: "Beta Post 1", url: "https://beta.example/post"),
+            (title: "Gamma Post 1", url: "https://gamma.example/post"),
+        ])
+        let items = build("post")
+        let histHosts = items.filter { $0.style == .bookmarkOrHistory }.compactMap { urlOf($0)?.host }
+        XCTAssertTrue(histHosts.contains("beta.example"), "Other matching domains must not be crowded out: \(histHosts)")
+        XCTAssertTrue(histHosts.contains("gamma.example"), "Other matching domains must not be crowded out: \(histHosts)")
+    }
+
+    func testLearnedHabitsAreNeverExposedInPrivateMode() {
+        SuggestionUsageStore.shared.recordURLSelection(query: "gh", url: URL(string: "https://github.com/")!, title: "GitHub", isPrivate: false)
+        SuggestionUsageStore.shared.recordSearchSelection(query: "sw", searchQuery: "swift actors", isPrivate: false)
+
+        let privURL = build("gh", isPrivate: true)
+        XCTAssertFalse(privURL.contains { urlOf($0)?.host == "github.com" })
+
+        let privSearch = build("sw", isPrivate: true)
+        XCTAssertEqual(privSearch.filter { $0.style == .googleSuggestion }.map(\.title), ["sw"])
+    }
 }

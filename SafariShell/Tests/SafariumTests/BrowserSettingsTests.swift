@@ -470,7 +470,6 @@ final class BrowserSettingsTests: HermeticTestCase {
         XCTAssertEqual(s.openPagesInTabsMode, 0)
         XCTAssertNil(s.autoCloseTabInterval)
         XCTAssertEqual(s.tabLayout, "compact")
-        XCTAssertTrue(s.showWebsiteColorInToolbar)
         XCTAssertFalse(s.alwaysShowWebsiteTitles)
         XCTAssertFalse(s.activateNewTabsOnOpen)
         XCTAssertTrue(s.cmdNumberSwitchesTabs)
@@ -486,13 +485,11 @@ final class BrowserSettingsTests: HermeticTestCase {
 
     func testTabLayoutAndBooleanOverrides() {
         s.set("wide", forKey: BrowserSettings.Key.tabLayout)
-        s.set(false, forKey: BrowserSettings.Key.showWebsiteColor)
         s.set(true, forKey: BrowserSettings.Key.alwaysShowTabTitles)
         s.set(true, forKey: BrowserSettings.Key.activateNewTabs)
         s.set(false, forKey: BrowserSettings.Key.cmdNumberSwitch)
         s.set(2, forKey: BrowserSettings.Key.openPagesInTabs)
         XCTAssertEqual(s.tabLayout, "wide")
-        XCTAssertFalse(s.showWebsiteColorInToolbar)
         XCTAssertTrue(s.alwaysShowWebsiteTitles)
         XCTAssertTrue(s.activateNewTabsOnOpen)
         XCTAssertFalse(s.cmdNumberSwitchesTabs)

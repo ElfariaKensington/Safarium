@@ -40,6 +40,7 @@ final class GlassActionCapsule: NSView {
     }
 
     private let glassView: NSView
+    private let sdrOutlineView = PassthroughSDROutlineView(cornerRadius: SafariMetrics.glassButtonCornerRadius)
     private let stackView = NSStackView()
     private var buttons: [String: NSButton] = [:]
     private var actions: [String: () -> Void] = [:]
@@ -106,6 +107,7 @@ final class GlassActionCapsule: NSView {
             }
             #endif
             self.glassView = gv
+            ToolbarGlassHDRGuard.shared.register(gv)
         } else {
             let vev = NSVisualEffectView()
             vev.material = .hudWindow
@@ -145,6 +147,14 @@ final class GlassActionCapsule: NSView {
             glassView.trailingAnchor.constraint(equalTo: trailingAnchor),
             glassView.topAnchor.constraint(equalTo: topAnchor),
             glassView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+
+        addSubview(sdrOutlineView)
+        NSLayoutConstraint.activate([
+            sdrOutlineView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            sdrOutlineView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            sdrOutlineView.topAnchor.constraint(equalTo: topAnchor),
+            sdrOutlineView.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
         stackView.orientation = .horizontal
@@ -619,10 +629,27 @@ final class GlassActionCapsule: NSView {
 
     private func updateAppearance() {
         let effectiveTheme = forceSystemLightAppearance ? AdaptiveChromeTheme.defaultLight : theme
+        let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
         glassView.appearance = effectiveTheme.preferredAppearance
         if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
-            gv.tintColor = forceSystemLightAppearance ? nil : effectiveTheme.glassTintColor
+            let baseTint = forceSystemLightAppearance ? nil : effectiveTheme.glassTintColor
+            if hdrDisabled {
+                if let baseTint {
+                    gv.tintColor = baseTint
+                } else {
+                    gv.tintColor = effectiveTheme.prefersLightInk
+                        ? NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.42)
+                        : NSColor.black.withAlphaComponent(0.065)
+                }
+            } else {
+                gv.tintColor = baseTint
+            }
+            HDRColorFactory.applyToolbarGlassHDRPolicy(
+                disabled: hdrDisabled,
+                recursivelyTo: gv.layer
+            )
         }
+        sdrOutlineView.apply(enabled: hdrDisabled, isDark: effectiveTheme.prefersLightInk)
 
         for spec in specs {
             guard let btn = buttons[spec.id] as? HoverableToolbarGlyphButton else { continue }

@@ -7,11 +7,11 @@ struct NavigationSnapshotPayload {
     let image: NSImage
     let logicalSize: CGSize
     let backgroundColor: NSColor
-    /// True for full-bleed native pages (`Start Page`, `History`, `Inspect`) spanning behind the 52pt toolbar;
-    /// false for web page snapshots captured inside `webContentHost` below the toolbar.
+    /// True when the snapshot spans the full `contentStageView` height behind the toolbar (true for both native
+    /// pages and web pages now that `webContentHost` runs full-bleed behind the translucent toolbar).
     let isFullBleedBehindToolbar: Bool
 
-    init(image: NSImage, logicalSize: CGSize, backgroundColor: NSColor, isFullBleedBehindToolbar: Bool = false) {
+    init(image: NSImage, logicalSize: CGSize, backgroundColor: NSColor, isFullBleedBehindToolbar: Bool = true) {
         self.image = image
         self.logicalSize = logicalSize
         self.backgroundColor = backgroundColor

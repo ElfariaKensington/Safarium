@@ -76,7 +76,12 @@ struct AdaptiveChromeTheme: Equatable {
     }
 
     var tabDividerColor: NSColor {
-        prefersLightInk
+        if BrowserSettings.shared.isToolbarGlassHDRDisabled {
+            return prefersLightInk
+                ? NSColor.white.withAlphaComponent(0.24)
+                : NSColor.black.withAlphaComponent(0.22)
+        }
+        return prefersLightInk
             ? NSColor.white.withAlphaComponent(0.18)
             : NSColor.black.withAlphaComponent(0.16)
     }

@@ -15,21 +15,42 @@ enum ScrollDebugLog {
     }
 }
 
+/// SAFARIUM_SWIPE_DEBUG=1: back/forward swipe lifecycle logs appended to /tmp/safarium-swipe.log
+/// with the same `CACurrentMediaTime()` clock as `SAFARIUM_FREEZE_DEBUG` and `wrec`.
+enum SwipeDebugLog {
+    private static let file: UnsafeMutablePointer<FILE>? = {
+        guard ProcessInfo.processInfo.environment["SAFARIUM_SWIPE_DEBUG"] != nil else { return nil }
+        return fopen("/tmp/safarium-swipe.log", "a")
+    }()
+    static var isEnabled: Bool { file != nil }
+    static func write(_ msg: String) {
+        guard let f = file else { return }
+        let line = String(format: "[swipe] %.3f %@\n", CACurrentMediaTime(), msg)
+        fputs(line, f)
+        fflush(f)
+    }
+}
+
 /// Debug-only (SAFARIUM_SCROLL_DEBUG): synthesizes a 120 Hz precise trackpad gesture and posts it to the app's own
 /// event queue. Spec: "<fingerDy> <fingerFrames> <momentumDy0> <decay> [xFrac yFrac]" — fingerDy > 0 scrolls up.
+/// Prefix with "swipe " for horizontal 2-finger back/forward swipe: "swipe <fingerDx> <fingerFrames> <momDx0> <decay> [xFrac yFrac]"
+/// (fingerDx > 0 = swipe right / Back; fingerDx < 0 = swipe left / Forward).
 enum DebugTrackpadReplay {
     static func run(spec: String, in window: NSWindow) {
-        let p = spec.split(separator: " ").compactMap { Double($0) }
-        let fingerDy = p.count > 0 ? p[0] : 40
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isHorizontal = trimmed.hasPrefix("swipe ")
+        let numStr = isHorizontal ? String(trimmed.dropFirst(6)) : trimmed
+        let p = numStr.split(separator: " ").compactMap { Double($0) }
+        let fingerD = p.count > 0 ? p[0] : 40
         let fingerFrames = p.count > 1 ? Int(p[1]) : 8
         let mom0 = p.count > 2 ? p[2] : 60
         let decay = p.count > 3 ? p[3] : 0.955
         let xf = p.count > 4 ? p[4] : 0.5
         let yf = p.count > 5 ? p[5] : 0.5
 
-        // (dy, scrollPhase, momentumPhase) in CGEvent field values.
-        var steps: [(Double, Int64, Int64)] = [(0, 128, 0), (fingerDy, 1, 0)]
-        for _ in 0..<max(0, fingerFrames - 1) { steps.append((fingerDy, 2, 0)) }
+        // (delta, scrollPhase, momentumPhase) in CGEvent field values.
+        var steps: [(Double, Int64, Int64)] = [(0, 128, 0), (fingerD, 1, 0)]
+        for _ in 0..<max(0, fingerFrames - 1) { steps.append((fingerD, 2, 0)) }
         steps.append((0, 4, 0))
         if mom0 != 0 {
             var d = mom0
@@ -44,13 +65,20 @@ enum DebugTrackpadReplay {
         var i = 0
         let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { t in
             guard i < steps.count else { t.invalidate(); return }
-            let (dy, ph, mo) = steps[i]; i += 1
-            guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                  wheel1: Int32(dy.rounded()), wheel2: 0, wheel3: 0) else { return }
+            let (delta, ph, mo) = steps[i]; i += 1
+            let w1: Int32 = isHorizontal ? 0 : Int32(delta.rounded())
+            let w2: Int32 = isHorizontal ? Int32(delta.rounded()) : 0
+            guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: isHorizontal ? 2 : 1,
+                                  wheel1: w1, wheel2: w2, wheel3: 0) else { return }
             e.location = pt
             e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-            e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: dy / 10.0)
-            e.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(dy.rounded()))
+            if isHorizontal {
+                e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: delta / 10.0)
+                e.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(delta.rounded()))
+            } else {
+                e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: delta / 10.0)
+                e.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(delta.rounded()))
+            }
             e.setIntegerValueField(.scrollWheelEventScrollPhase, value: ph)
             e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: mo)
             e.timestamp = CGEventTimestamp(ProcessInfo.processInfo.systemUptime * 1e9)
@@ -61,6 +89,7 @@ enum DebugTrackpadReplay {
             }
         }
         ScrollDebugLog.write("replay \(spec) steps=\(steps.count) at \(pt) win=\(window.windowNumber)")
+        SwipeDebugLog.write("replay \(spec) steps=\(steps.count) win=\(window.windowNumber)")
         RunLoop.main.add(timer, forMode: .common)
     }
 }

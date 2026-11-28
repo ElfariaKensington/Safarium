@@ -42,7 +42,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         var preferredContentHeight: CGFloat {
             switch self {
             case .general: return 468
-            case .tabs: return 444
+            case .tabs: return 446
             case .autoFill: return 206
             case .search: return 318
             case .security: return 256
@@ -189,9 +189,9 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         static let openPagesInTabs = "Safarium.Pref.OpenPagesInTabs"
         static let autoCloseTabs = "Safarium.Pref.AutoCloseTabs"
         static let tabLayout = "Safarium.Pref.TabLayout"
-        static let showWebsiteColor = "Safarium.Pref.ShowWebsiteColorInToolbar"
         static let refractiveGlassToolbar = "Safarium.Pref.RefractiveGlassToolbar"
         static let refractiveGlassFrost = "Safarium.Pref.RefractiveGlassFrost"
+        static let disableToolbarGlassHDR = "Safarium.Pref.DisableToolbarGlassHDR"
         static let alwaysShowTabTitles = "Safarium.Pref.AlwaysShowTabTitles"
         static let activateNewTabs = "Safarium.Pref.ActivateNewTabs"
         static let cmdNumberSwitch = "Safarium.Pref.CmdNumberSwitch"
@@ -705,15 +705,6 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         }
         addFormRow(makeTwoColumnRow(label: "Tab layout:", control: cardsRow, labelAlignTop: false), to: stack, spacingAfter: 12)
 
-
-        addFormRow(makeFormCheckboxRow(
-            label: nil,
-            title: "Show website color in toolbar",
-            caption: nil,
-            key: PrefKey.showWebsiteColor,
-            defaultValue: true
-        ), to: stack, spacingAfter: 7)
-
         // Toolbar glass: 2 visual cards matching Tab layout (Default vs Liquid Glass)
         let isGlassSelected = BrowserSettings.shared.refractiveGlassToolbar
         toolbarGlassCards.removeAll()
@@ -753,6 +744,16 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         frostRowContainer.isHidden = !isGlassSelected
         self.refractiveFrostRowContainer = frostRowContainer
 
+        let disableHDRRowContainer = makeFormCheckboxRow(
+            label: nil,
+            title: "Disable HDR on toolbar glass",
+            caption: nil,
+            key: PrefKey.disableToolbarGlassHDR,
+            defaultValue: false
+        )
+        disableHDRRowContainer.isHidden = !isGlassSelected
+        self.refractiveDisableHDRRowContainer = disableHDRRowContainer
+
         let glassSpecs: [(String, String, TabLayoutPreviewCard.LayoutStyle, Bool)] = [
             ("default", "Default", .toolbarDefault, false),
             ("glass", "Liquid Glass", .toolbarLiquidGlass, true)
@@ -763,12 +764,14 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
                 BrowserSettings.shared.refractiveGlassToolbar = enablesGlass
                 for (k, c) in self.toolbarGlassCards { c.isSelected = (k == id) }
                 self.refractiveFrostRowContainer?.isHidden = !enablesGlass
+                self.refractiveDisableHDRRowContainer?.isHidden = !enablesGlass
             }
             toolbarGlassCards[id] = card
             glassCardsRow.addArrangedSubview(card)
         }
         addFormRow(makeTwoColumnRow(label: "Toolbar glass:", control: glassCardsRow, labelAlignTop: false), to: stack, spacingAfter: 10)
-        addFormRow(frostRowContainer, to: stack, spacingAfter: 9)
+        addFormRow(frostRowContainer, to: stack, spacingAfter: 7)
+        addFormRow(disableHDRRowContainer, to: stack, spacingAfter: 9)
 
         addFormRow(makeFormCheckboxRow(
             label: nil,
@@ -2044,6 +2047,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
     private var toolbarGlassCards: [String: TabLayoutPreviewCard] = [:]
     private weak var refractiveFrostRowContainer: NSView?
     private weak var refractiveFrostValueLabel: NSTextField?
+    private weak var refractiveDisableHDRRowContainer: NSView?
 
     @objc private func refractiveGlassFrostSliderChanged(_ sender: NSSlider) {
         let val = sender.doubleValue.rounded()

@@ -843,4 +843,21 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertTrue(bar.hasActiveFocusRingAnimationForTesting, "routine layout/update passes must never cancel an in-flight focus halo contraction")
         XCTAssertNotNil(bar.focusRingScheduledDelayForTesting)
     }
+
+    func testClosingRightmostActiveTabPromotesNeighborCleanly() {
+        load([
+            item("a", active: false, url: "https://apple.com", title: "Apple"),
+            item("b", active: false, url: "https://github.com", title: "GitHub"),
+            item("c", active: true, url: "https://youtube.com", title: "YouTube")
+        ])
+        let baseSubviewCount = bar.subviews.count
+        bar.update(items: [
+            item("a", active: false, url: "https://apple.com", title: "Apple"),
+            item("b", active: true, url: "https://github.com", title: "GitHub")
+        ], animated: true)
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(bar.subviews.count, baseSubviewCount, "offscreen close must not leave orphaned ghost views")
+        XCTAssertGreaterThan(bar.activePillAnchorView.frame.width, 150.0)
+        XCTAssertGreaterThan(bar.activePillAnchorView.frame.minX, 150.0, "promoted 2nd tab must occupy right slot of 2-tab bar")
+    }
 }

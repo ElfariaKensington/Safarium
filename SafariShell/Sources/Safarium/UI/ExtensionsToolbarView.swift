@@ -859,6 +859,7 @@ final class ExtensionsToolbarCapsuleView: NSView {
     var onTriggerContextMenuItem: ((String, String) -> Void)?
 
     private let glassView: NSView
+    private let sdrOutlineView = PassthroughSDROutlineView(cornerRadius: SafariMetrics.glassButtonCornerRadius)
     private let iconsHostView = FlippedExtensionsHostView()
     private var iconButtons: [ExtensionToolbarIconButton] = []
     private(set) var extensions: [BrowserExtensionItem] = []
@@ -883,6 +884,7 @@ final class ExtensionsToolbarCapsuleView: NSView {
             gv.style = .regular
             gv.cornerRadius = SafariMetrics.glassButtonCornerRadius
             self.glassView = gv
+            ToolbarGlassHDRGuard.shared.register(gv)
         } else {
             let vev = NSVisualEffectView()
             vev.material = .hudWindow
@@ -915,6 +917,13 @@ final class ExtensionsToolbarCapsuleView: NSView {
             glassView.trailingAnchor.constraint(equalTo: trailingAnchor),
             glassView.topAnchor.constraint(equalTo: topAnchor),
             glassView.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+        addSubview(sdrOutlineView)
+        NSLayoutConstraint.activate([
+            sdrOutlineView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            sdrOutlineView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            sdrOutlineView.topAnchor.constraint(equalTo: topAnchor),
+            sdrOutlineView.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
         iconsHostView.translatesAutoresizingMaskIntoConstraints = false
@@ -1105,11 +1114,23 @@ final class ExtensionsToolbarCapsuleView: NSView {
 
     func apply(theme: AdaptiveChromeTheme, animated: Bool) {
         self.isDarkMode = theme.prefersLightInk
+        let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
         let appearanceName: NSAppearance.Name = theme.prefersLightInk ? .darkAqua : .aqua
         glassView.appearance = NSAppearance(named: appearanceName)
         if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
-            gv.tintColor = theme.glassTintColor
+            if hdrDisabled {
+                gv.tintColor = theme.glassTintColor ?? (theme.prefersLightInk
+                    ? NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.42)
+                    : NSColor.black.withAlphaComponent(0.065))
+            } else {
+                gv.tintColor = theme.glassTintColor
+            }
+            HDRColorFactory.applyToolbarGlassHDRPolicy(
+                disabled: hdrDisabled,
+                recursivelyTo: gv.layer
+            )
         }
+        sdrOutlineView.apply(enabled: hdrDisabled, isDark: theme.prefersLightInk)
         for btn in iconButtons {
             btn.applyDarkMode(isDarkMode)
         }

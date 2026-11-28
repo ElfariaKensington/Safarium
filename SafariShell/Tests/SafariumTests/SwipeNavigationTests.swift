@@ -184,4 +184,40 @@ final class SwipeNavigationTests: HermeticTestCase {
         controller.cancelImmediately()
         XCTAssertFalse(controller.isTrackingOrAnimating)
     }
+
+    func testBackCommitPromotesUnderlayAboveTargetBeforeNavigation() throws {
+        var underlayIndexAtCommit: Int?
+        var targetIndexAtCommit: Int?
+        var underlayZAtCommit: CGFloat?
+        var targetTransformIsIdentityAtCommit: Bool = false
+
+        controller.onCommitNavigation = { [weak self] dir in
+            guard dir == .back, let self else { return }
+            let subs = self.stage.subviews
+            targetIndexAtCommit = subs.firstIndex(where: { $0 === self.target })
+            if let underIdx = subs.firstIndex(where: { $0 is SwipeSnapshotLayerView }) {
+                underlayIndexAtCommit = underIdx
+                underlayZAtCommit = subs[underIdx].layer?.zPosition
+            }
+            if let t = self.target.layer?.transform {
+                targetTransformIsIdentityAtCommit = CATransform3DIsIdentity(t)
+            }
+        }
+
+        XCTAssertTrue(controller.handleScrollWheel(try scrollEvent(dx: 10, time: 1.0, phase: 1)))
+        XCTAssertTrue(controller.handleScrollWheel(try scrollEvent(dx: 300, time: 1.1, phase: 2)))
+        XCTAssertTrue(controller.handleScrollWheel(try scrollEvent(dx: 0, time: 1.2, phase: 4)))
+        spinRunLoop(0.6)
+
+        let uIdx = try XCTUnwrap(underlayIndexAtCommit, "underlay snapshot must remain attached on commit")
+        let tIdx = try XCTUnwrap(targetIndexAtCommit, "target view must remain in stage")
+        XCTAssertGreaterThan(uIdx, tIdx, "underlay snapshot must be promoted above targetPageView before navigation commits")
+        XCTAssertGreaterThan(underlayZAtCommit ?? 0, 0, "promoted underlay must carry elevated zPosition above Chromium CALayerHost")
+        XCTAssertTrue(targetTransformIsIdentityAtCommit, "target transform must reset to identity atomically with overlay promotion")
+        XCTAssertTrue(controller.isHoldingCommittedSnapshot)
+
+        controller.finishTransitionRevealIfNeeded(fromBFCache: true)
+        XCTAssertFalse(controller.isHoldingCommittedSnapshot)
+        XCTAssertEqual(stage.subviews.count, 1, "all swipe overlays must be removed on reveal")
+    }
 }

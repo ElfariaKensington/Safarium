@@ -16,11 +16,13 @@ final class ToolbarGlassView: NSView {
         case left
     }
 
-    /// Soft fade below the toolbar (standard mode).
-    static let edgeHeight: CGFloat = 10.0
+    /// Standard (Default) mode has no bottom gradient transition so the toolbar never eats into the webview area.
+    static let edgeHeight: CGFloat = 0.0
     static var totalHeight: CGFloat { SafariMetrics.toolbarHeight + edgeHeight }
     /// Soft fade for Refractive Liquid Glass mode so glass disappears seamlessly without intruding into the page.
     static let refractiveEdgeHeight: CGFloat = 26.0
+    /// Extra top page clearance in Liquid Glass mode so initial page content & fixed headers sit cleanly below the toolbar.
+    static let refractiveContentClearance: CGFloat = 10.0
     static var refractiveTotalHeight: CGFloat { SafariMetrics.toolbarHeight + refractiveEdgeHeight }
     static var activeTotalHeight: CGFloat {
         BrowserSettings.shared.refractiveGlassToolbar ? refractiveTotalHeight : totalHeight
@@ -36,6 +38,7 @@ final class ToolbarGlassView: NSView {
 
     let orientation: EdgeOrientation
     private var backdropLayer: CALayer?
+    private let tintOverlayView = PassthroughReflectionView()
     private let reflectionOverlayView = PassthroughReflectionView()
     private let fixedReflectionContainerLayer = CALayer()
     private var fixedReflectionBackdropLayer: CALayer?
@@ -52,8 +55,20 @@ final class ToolbarGlassView: NSView {
     private var builtForSize: CGSize = .zero
     private var isRefractiveGlassEnabled: Bool = false
     private var appliedRefractiveFrost: Double = -1.0
+    private var appliedDisableToolbarGlassHDR: Bool = false
     private var hasFixedHeader: Bool = false
     var isShowingFixedHeader: Bool { hasFixedHeader }
+
+    /// Test-only snapshots of tint gradient stops and backdrop fade mask stops.
+    var tintGradientStopsForTesting: [(location: Double, alpha: CGFloat)] {
+        guard let locs = tintLayer.locations, let cols = tintLayer.colors as? [CGColor], locs.count == cols.count else { return [] }
+        return zip(locs, cols).map { ($0.doubleValue, $1.alpha) }
+    }
+
+    var backdropMaskStopsForTesting: [(location: Double, alpha: CGFloat)] {
+        guard let locs = backdropFadeMaskLayer.locations, let cols = backdropFadeMaskLayer.colors as? [CGColor], locs.count == cols.count else { return [] }
+        return zip(locs, cols).map { ($0.doubleValue, $1.alpha) }
+    }
     private var lastPrefersLightInk: Bool = false
     private var lastSampledColor: NSColor?
     private var lastCustomVeilColor: NSColor?
@@ -104,11 +119,12 @@ final class ToolbarGlassView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         backdropLayer?.frame = bounds
+        tintOverlayView.frame = bounds
         reflectionOverlayView.frame = bounds
         fixedReflectionContainerLayer.frame = bounds
         fixedReflectionBackdropLayer?.frame = bounds
         fixedReflectionMaskLayer.frame = bounds
-        tintLayer.frame = bounds
+        tintLayer.frame = tintOverlayView.bounds
         let o = Self.liquidGlassOverhang
         let expandedGlassFrame: NSRect
         if verticalRailWidth > 0.5 {
@@ -139,6 +155,9 @@ final class ToolbarGlassView: NSView {
                 fixedHeaderColor: lastFixedHeaderColor,
                 animated: false
             )
+        } else if isRefractiveGlassEnabled && BrowserSettings.shared.disableToolbarGlassHDR {
+            // Re-clamp newly materialized NSGlassEffectView internal filter sublayers after layout.
+            HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: true, recursivelyTo: layer)
         }
     }
 
@@ -150,9 +169,11 @@ final class ToolbarGlassView: NSView {
         return 1.0 - c * c * c * (c * (c * 6.0 - 15.0) + 10.0)
     }
 
-    /// Opacity profile from the top of the view (y = 0) to its bottom: solid through the toolbar, then a soft fade.
-    static func profile(atY y: Double, viewHeight h: Double) -> Double {
-        let solidEnd = max(0, h - Double(edgeHeight))
+    /// Opacity profile from the top of the view (y = 0) to its bottom: solid through the toolbar, then a soft fade
+    /// when `edgeHeight > 0` (Liquid Glass mode). Default mode (`edgeHeight == 0`) stays solid across the toolbar.
+    static func profile(atY y: Double, viewHeight h: Double, edgeHeight edge: Double = Double(edgeHeight)) -> Double {
+        guard edge > 0.5 else { return 1.0 }
+        let solidEnd = max(0, h - edge)
         if y <= solidEnd { return 1.0 }
         return quinticFalloff((y - solidEnd) / max(1, h - solidEnd))
     }
@@ -175,9 +196,13 @@ final class ToolbarGlassView: NSView {
 
         let refractive = BrowserSettings.shared.refractiveGlassToolbar
         let frost = BrowserSettings.shared.refractiveGlassFrost
-        if refractive != isRefractiveGlassEnabled || (refractive && abs(frost - appliedRefractiveFrost) > 0.05) {
+        let disableHDR = refractive && BrowserSettings.shared.disableToolbarGlassHDR
+        if refractive != isRefractiveGlassEnabled
+            || (refractive && abs(frost - appliedRefractiveFrost) > 0.05)
+            || disableHDR != appliedDisableToolbarGlassHDR {
             isRefractiveGlassEnabled = refractive
             appliedRefractiveFrost = frost
+            appliedDisableToolbarGlassHDR = disableHDR
             updateBackdropFiltersForMode()
         }
 
@@ -210,80 +235,133 @@ final class ToolbarGlassView: NSView {
         let fixedHeaderChanged = (hasFixed != hasFixedHeader)
         hasFixedHeader = hasFixed
         if fixedHeaderChanged {
-            updateBackdropFiltersForMode()
+            // Update only the mask geometry — never rebuild CAFilters or CPU refraction maps on fixed-bar transitions.
+            updateBlurMask()
         }
 
-        // Toolbar end position inside `ToolbarGlassView`: in L-shape vertical mode it is `topBarHeight`,
-        // in top-only mode it is `h - activeEdge` (52pt compact, 86pt separate).
+        // Toolbar seam position inside `ToolbarGlassView`:
+        // - Default mode: exact toolbar stack height (`48pt` compact, `82pt` separate).
+        // - Liquid Glass + fixed bar: exact `webPageTopInset` (`toolbarStack + refractiveContentClearance`,
+        //   i.e. `58pt` compact, `92pt` separate) so the clear-glass -> opaque-bar gradient joins the fixed bar
+        //   with zero gap and zero spillover onto the bar.
         let activeEdge = refractive ? Double(Self.refractiveEdgeHeight) : Double(Self.edgeHeight)
-        let toolbarEnd: Double = (verticalRailWidth > 0.5)
+        let baseBarHeight = (verticalRailWidth > 0.5)
             ? Double(topBarHeight)
             : max(1.0, h - activeEdge)
+        let toolbarEnd: Double = (refractive && hasFixed)
+            ? min(h, baseBarHeight + Double(Self.refractiveContentClearance))
+            : baseBarHeight
 
         var colors: [CGColor] = []
         var locations: [NSNumber] = []
         if hasFixed, let bar = fixedHeaderColor?.usingColorSpace(.sRGB) {
-            // Transition the toolbar's own background smoothly from clear/glass at the top (`y = 0`)
-            // into the fixed bar's exact color & opacity at `toolbarEnd` (`y = 52`), ending strictly
-            // at `toolbarEnd` so ZERO pixels invade the fixed bar below.
-            let targetAlpha = max(0.35, min(1.0, bar.alphaComponent))
-            let topAlpha: CGFloat = 0.0
-            let mid1Alpha = targetAlpha * 0.22
-            let mid2Alpha = targetAlpha * 0.68
-            let endLoc = min(1.0, (toolbarEnd + 2.5) / h)
-            let afterLoc = min(1.0, (toolbarEnd + 3.5) / h)
-            let stops: [(Double, CGFloat)] = [
-                (0.0, topAlpha),
-                (endLoc * 0.30, mid1Alpha),
-                (endLoc * 0.62, mid2Alpha),
-                (endLoc * 0.84, targetAlpha),
-                (endLoc, targetAlpha),
-                (afterLoc, 0.0),
-                (1.0, 0.0)
-            ]
-            for (loc, a) in stops {
-                locations.append(NSNumber(value: loc))
-                colors.append(bar.withAlphaComponent(a).cgColor)
+            if refractive {
+                // Liquid Glass: keep the top clear refractive glass so scrolled page content shines through,
+                // then smoothly gradient ABOVE NSGlassEffectView into the fixed bar's exact color & opacity
+                // right at `toolbarEnd`. For translucent frosted bars (e.g. YouTube rgba(255,255,255,0.9)),
+                // peak at the bar's actual alpha and stop right at `toolbarEnd` so above/below match 1:1 with
+                // zero brightness step or double-tinting.
+                let isTranslucentBar = bar.alphaComponent < 0.98
+                let targetA: CGFloat = isTranslucentBar ? max(0.72, min(0.96, bar.alphaComponent)) : 1.0
+                let seamLoc = min(1.0, (isTranslucentBar ? max(0.0, toolbarEnd - 0.02) : toolbarEnd) / h)
+                let endLoc = isTranslucentBar ? seamLoc : min(1.0, (toolbarEnd + 0.5) / h)
+                let afterLoc = min(1.0, (isTranslucentBar ? (toolbarEnd + 0.02) : (toolbarEnd + 1.0)) / h)
+                // Smooth full-height S-curve ramp starting gently inside the toolbar and reaching 100% of
+                // `targetA` by ~95% of `toolbarEnd`, leaving a seamless full-match cushion right above the
+                // fixed header (eliminating abrupt 14pt dark/light bands below the tab pills).
+                let stops: [(Double, CGFloat)] = [
+                    (0.0, 0.0),
+                    (seamLoc * 0.16, targetA * 0.04),
+                    (seamLoc * 0.34, targetA * 0.18),
+                    (seamLoc * 0.52, targetA * 0.44),
+                    (seamLoc * 0.68, targetA * 0.72),
+                    (seamLoc * 0.80, targetA * 0.89),
+                    (seamLoc * 0.90, targetA * 0.97),
+                    (seamLoc * 0.95, targetA),
+                    (seamLoc, targetA),
+                    (endLoc, targetA),
+                    (afterLoc, 0.0),
+                    (1.0, 0.0)
+                ]
+                for (loc, a) in stops {
+                    locations.append(NSNumber(value: loc))
+                    colors.append(bar.withAlphaComponent(a).cgColor)
+                }
+            } else {
+                // Default mode: uniform toolbar tint matching the fixed bar, stopping strictly at `toolbarEnd`
+                // with zero gradient transition or spillover into the webview area.
+                let targetAlpha = max(0.35, min(1.0, bar.alphaComponent))
+                let endLoc = min(1.0, toolbarEnd / h)
+                if endLoc >= 0.999 {
+                    locations = [0.0, 1.0]
+                    colors = [bar.withAlphaComponent(targetAlpha).cgColor, bar.withAlphaComponent(targetAlpha).cgColor]
+                } else {
+                    let afterLoc = min(1.0, (toolbarEnd + 0.5) / h)
+                    locations = [0.0, NSNumber(value: endLoc), NSNumber(value: afterLoc), 1.0]
+                    colors = [
+                        bar.withAlphaComponent(targetAlpha).cgColor,
+                        bar.withAlphaComponent(targetAlpha).cgColor,
+                        bar.withAlphaComponent(0.0).cgColor,
+                        bar.withAlphaComponent(0.0).cgColor
+                    ]
+                }
             }
         } else if verticalRailWidth > 0.5 {
-            // In full-height L-shape vertical mode, run the exact same top-toolbar gradient over
-            // `0 ..< topBarHeight + activeEdge` (instead of stretching across the entire window height).
+            // In full-height L-shape vertical mode, run the top-toolbar surface over `0 ..< topBarHeight`
+            // (plus `activeEdge` fade only in Liquid Glass mode).
             let topSolid = Double(topBarHeight)
-            let topTotal = min(h, topSolid + activeEdge)
             locations.append(0.0)
             colors.append(base.withAlphaComponent(strength).cgColor)
             locations.append(NSNumber(value: min(1.0, topSolid / h)))
             colors.append(base.withAlphaComponent(strength).cgColor)
-            let fadeStops = 10
-            for i in 1...fadeStops {
-                let frac = Double(i) / Double(fadeStops)
-                let yPos = topSolid + frac * (topTotal - topSolid)
-                let a = strength * CGFloat(Self.quinticFalloff(frac))
-                locations.append(NSNumber(value: min(1.0, yPos / h)))
-                colors.append(base.withAlphaComponent(a).cgColor)
+            if activeEdge > 0.5 {
+                let topTotal = min(h, topSolid + activeEdge)
+                let fadeStops = 10
+                for i in 1...fadeStops {
+                    let frac = Double(i) / Double(fadeStops)
+                    let yPos = topSolid + frac * (topTotal - topSolid)
+                    let a = strength * CGFloat(Self.quinticFalloff(frac))
+                    locations.append(NSNumber(value: min(1.0, yPos / h)))
+                    colors.append(base.withAlphaComponent(a).cgColor)
+                }
+            } else {
+                locations.append(NSNumber(value: min(1.0, (topSolid + 0.5) / h)))
+                colors.append(base.withAlphaComponent(0.0).cgColor)
             }
             locations.append(1.0)
             colors.append(base.withAlphaComponent(0.0).cgColor)
+        } else if activeEdge <= 0.5 {
+            // Default mode: solid uniform tint across the toolbar with zero bottom fade gradient.
+            locations = [0.0, 1.0]
+            colors = [base.withAlphaComponent(strength).cgColor, base.withAlphaComponent(strength).cgColor]
         } else {
             let stops = 12
             for i in 0..<stops {
                 let loc = Double(i) / Double(stops - 1)
                 locations.append(NSNumber(value: loc))
-                colors.append(base.withAlphaComponent(strength * CGFloat(Self.profile(atY: loc * h, viewHeight: h))).cgColor)
+                colors.append(base.withAlphaComponent(strength * CGFloat(Self.profile(atY: loc * h, viewHeight: h, edgeHeight: activeEdge))).cgColor)
             }
         }
 
         if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
-            gv.style = .clear
-            gv.cornerRadius = Self.refractiveEdgeHeight
-            gv.appearance = NSAppearance(named: prefersLightInk ? .darkAqua : .aqua)
-            gv.tintColor = nil
+            if gv.style != .clear { gv.style = .clear }
+            if abs(gv.cornerRadius - Self.refractiveEdgeHeight) > 0.01 {
+                gv.cornerRadius = Self.refractiveEdgeHeight
+            }
+            let targetAppName: NSAppearance.Name = prefersLightInk ? .darkAqua : .aqua
+            if gv.appearance?.name != targetAppName {
+                gv.appearance = NSAppearance(named: targetAppName)
+            }
+            if gv.tintColor != nil { gv.tintColor = nil }
             gv.isHidden = !refractive
             gv.alphaValue = refractive ? 1.0 : 0.0
         }
 
+        HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableHDR, recursivelyTo: layer)
+        ToolbarGlassHDRGuard.shared.syncWithSettings()
+
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0)
+        CATransaction.setAnimationDuration(animated ? 0.14 : 0)
         if !animated { CATransaction.setDisableActions(true) }
         backdropLayer?.opacity = 1
         fixedReflectionContainerLayer.opacity = 0
@@ -330,9 +408,12 @@ final class ToolbarGlassView: NSView {
                 backdrop.setValue(0.5, forKey: "scale")
             }
             root.addSublayer(backdrop)
-            root.addSublayer(tintLayer)
             backdropLayer = backdrop
             installLiquidGlassViewIfAvailable()
+            tintOverlayView.wantsLayer = true
+            tintOverlayView.layer?.masksToBounds = true
+            tintOverlayView.layer?.addSublayer(tintLayer)
+            addSubview(tintOverlayView)
             if orientation == .top {
                 reflectionOverlayView.wantsLayer = true
                 reflectionOverlayView.layer?.masksToBounds = true
@@ -385,8 +466,11 @@ final class ToolbarGlassView: NSView {
             effect.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
         fallbackEffectView = effect
-        root.addSublayer(tintLayer)
         installLiquidGlassViewIfAvailable()
+        tintOverlayView.wantsLayer = true
+        tintOverlayView.layer?.masksToBounds = true
+        tintOverlayView.layer?.addSublayer(tintLayer)
+        addSubview(tintOverlayView)
         updateBlurMask()
     }
 
@@ -400,6 +484,7 @@ final class ToolbarGlassView: NSView {
             gv.isHidden = !BrowserSettings.shared.refractiveGlassToolbar
             addSubview(gv)
             liquidGlassView = gv
+            ToolbarGlassHDRGuard.shared.register(gv)
         }
     }
 
@@ -436,9 +521,26 @@ final class ToolbarGlassView: NSView {
                 saturate.setValue(Self.refractiveSaturationAmount, forKey: "inputAmount")
                 filters.append(saturate)
             }
+            let disableHDR = BrowserSettings.shared.disableToolbarGlassHDR
+            appliedDisableToolbarGlassHDR = disableHDR
+            if disableHDR,
+               let sdrNorm = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "sdrNormalize")?
+                .takeUnretainedValue() as? NSObject {
+                // Clamp extended-range colorSaturate overshoot and any underlying HDR backdrop strictly to SDR (<= 1.0).
+                sdrNorm.setValue(1.0, forKey: "inputClamp")
+                sdrNorm.setValue(true, forKey: "inputClampPreserveHue")
+                filters.append(sdrNorm)
+            }
+            if backdrop.responds(to: NSSelectorFromString("setReducesCaptureBitDepth:")) {
+                backdrop.setValue(disableHDR, forKey: "reducesCaptureBitDepth")
+            }
             backdrop.mask = backdropFadeMaskLayer
         } else {
-            if let blur = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "variableBlur")?
+            appliedDisableToolbarGlassHDR = false
+            if backdrop.responds(to: NSSelectorFromString("setReducesCaptureBitDepth:")) {
+                backdrop.setValue(false, forKey: "reducesCaptureBitDepth")
+            }
+            if let blur = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "gaussianBlur")?
                 .takeUnretainedValue() as? NSObject {
                 blur.setValue(Self.blurRadius, forKey: "inputRadius")
                 blur.setValue(true, forKey: "inputNormalizeEdges")
@@ -470,9 +572,13 @@ final class ToolbarGlassView: NSView {
         if !isLeft && verticalRailWidth > 0.5 && bounds.width > 1 && bounds.height > 1 {
             let w = Double(bounds.width)
             let h = Double(bounds.height)
-            let topSolid = Double(topBarHeight) + (hasFixedHeader ? 2.5 : 0.0)
-            let topFade = hasFixedHeader ? 0.0 : activeEdge
-            let topTotal = topSolid + topFade
+            let topSeam = Double(topBarHeight) + ((isRefractiveGlassEnabled && hasFixedHeader) ? Double(Self.refractiveContentClearance) : 0.0)
+            let topFade: Double = if isRefractiveGlassEnabled {
+                hasFixedHeader ? min(14.0, max(0.0, topSeam - 1.0)) : activeEdge
+            } else {
+                0.0
+            }
+            let topTotal = (isRefractiveGlassEnabled && !hasFixedHeader) ? (topSeam + topFade) : topSeam
             let railW = Double(verticalRailWidth)
             let o = Double(Self.liquidGlassOverhang)
             let leftFade = 0.0
@@ -480,10 +586,11 @@ final class ToolbarGlassView: NSView {
             let backdropMask = Self.makeLShapeAlphaMaskImage(
                 width: w, height: h,
                 topH: topTotal, railW: railW,
-                topFade: topFade, leftFade: leftFade,
+                topFade: hasFixedHeader ? 0.0 : topFade, leftFade: leftFade,
                 offsetX: 0, offsetY: 0,
                 canvasW: w, canvasH: h
             )
+            let tintMask = backdropMask
             let liquidMask = Self.makeLShapeAlphaMaskImage(
                 width: w, height: h,
                 topH: topTotal, railW: railW,
@@ -497,7 +604,7 @@ final class ToolbarGlassView: NSView {
             lShapeBackdropMaskLayer.contents = backdropMask
             lShapeBackdropMaskLayer.contentsGravity = .resize
             lShapeTintMaskLayer.frame = bounds
-            lShapeTintMaskLayer.contents = backdropMask
+            lShapeTintMaskLayer.contents = tintMask
             lShapeTintMaskLayer.contentsGravity = .resize
             lShapeLiquidMaskLayer.frame = NSRect(origin: .zero, size: NSSize(width: bounds.width + Self.liquidGlassOverhang * 2, height: bounds.height + Self.liquidGlassOverhang))
             lShapeLiquidMaskLayer.contents = liquidMask
@@ -524,8 +631,6 @@ final class ToolbarGlassView: NSView {
                             backdrop.setValue(blurImg, forKeyPath: "filters.variableBlur.inputMaskImage")
                         }
                     }
-                } else if let backdropMask {
-                    backdrop.setValue(backdropMask, forKeyPath: "filters.variableBlur.inputMaskImage")
                 }
             }
             return
@@ -542,18 +647,39 @@ final class ToolbarGlassView: NSView {
         if isRefractiveGlassEnabled {
             var locs: [NSNumber] = []
             var maskColors: [CGColor] = []
-            let solidEnd = max(0.0, extent - activeEdge)
+            let baseSolidEnd = max(0.0, extent - activeEdge)
+            let solidEnd = (!isLeft && hasFixedHeader)
+                ? min(extent, baseSolidEnd + Double(Self.refractiveContentClearance))
+                : baseSolidEnd
+            var glassLocs: [NSNumber] = []
+            var glassMaskColors: [CGColor] = []
             if !isLeft && hasFixedHeader {
-                // Stop glass cleanly at `solidEnd` so ZERO pixels invade the fixed header below the toolbar.
-                let seamLoc = min(1.0, solidEnd / extent)
-                let afterLoc = min(1.0, (solidEnd + 0.5) / extent)
-                locs = [0.0, NSNumber(value: seamLoc), NSNumber(value: afterLoc), 1.0]
+                // Keep `backdropLayer` (including user Frost `variableBlur`) active right up to `solidEnd - 0.02`
+                // so scrolling text/thumbnails stay smoothly blurred all the way to the fixed-bar seam instead of
+                // turning sharp in the clearance gap, then cut cleanly to 0 at `solidEnd + 0.02` (zero 1px bleed).
+                // Fade `NSGlassEffectView` out over the last 16pt so its glass rim never leaves a line at the seam.
+                let seamBefore = min(1.0, max(0.0, solidEnd - 0.02) / extent)
+                let seamAfter = min(1.0, (solidEnd + 0.02) / extent)
+                locs = [0.0, NSNumber(value: seamBefore), NSNumber(value: seamAfter), 1.0]
                 maskColors = [
                     NSColor.white.cgColor,
                     NSColor.white.cgColor,
                     NSColor.clear.cgColor,
                     NSColor.clear.cgColor
                 ]
+                let seamStop = max(0.0, solidEnd - 0.02)
+                let fadeStart = max(0.0, seamStop - 16.0)
+                glassLocs = [0.0, NSNumber(value: fadeStart / extent)]
+                glassMaskColors = [NSColor.white.cgColor, NSColor.white.cgColor]
+                let fadeSteps = 10
+                for s in 1...fadeSteps {
+                    let frac = Double(s) / Double(fadeSteps)
+                    let yPos = fadeStart + frac * (seamStop - fadeStart)
+                    glassLocs.append(NSNumber(value: min(1.0, yPos / extent)))
+                    glassMaskColors.append(NSColor.white.withAlphaComponent(CGFloat(Self.quinticFalloff(frac))).cgColor)
+                }
+                glassLocs.append(1.0)
+                glassMaskColors.append(NSColor.clear.cgColor)
             } else {
                 let stops = 24
                 for i in 0..<stops {
@@ -563,6 +689,8 @@ final class ToolbarGlassView: NSView {
                     locs.append(NSNumber(value: u))
                     maskColors.append(NSColor.white.withAlphaComponent(CGFloat(alpha)).cgColor)
                 }
+                glassLocs = locs
+                glassMaskColors = maskColors
             }
 
             let expandedSize = isLeft
@@ -571,8 +699,8 @@ final class ToolbarGlassView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             liquidGlassMaskLayer.frame = NSRect(origin: .zero, size: expandedSize)
-            liquidGlassMaskLayer.locations = locs
-            liquidGlassMaskLayer.colors = maskColors
+            liquidGlassMaskLayer.locations = glassLocs
+            liquidGlassMaskLayer.colors = glassMaskColors
             backdropFadeMaskLayer.frame = bounds
             backdropFadeMaskLayer.locations = locs
             backdropFadeMaskLayer.colors = maskColors
@@ -611,34 +739,61 @@ final class ToolbarGlassView: NSView {
 
         if let backdrop = backdropLayer {
             if isRefractiveGlassEnabled {
-                if let lens = Self.makeRefractionMapImage(viewHeight: extent, edgeHeight: activeEdge, isLeftEdge: isLeft) {
+                let baseSolidEnd = max(0.0, extent - activeEdge)
+                let fixedSeamEnd = (!isLeft && hasFixedHeader)
+                    ? min(extent, baseSolidEnd + Double(Self.refractiveContentClearance))
+                    : extent
+                let lens: CGImage?
+                if !isLeft && hasFixedHeader {
+                    // Ease refraction displacement smoothly to 0 before the fixed-bar seam so scrolled
+                    // content aligns 1:1 geometrically with pixels beneath the translucent/opaque fixed bar.
+                    lens = Self.makeRefractionMapImage(
+                        viewHeight: extent,
+                        edgeHeight: activeEdge,
+                        solidEndOverride: max(1.0, fixedSeamEnd - 22.0),
+                        fadeEndOverride: max(2.0, fixedSeamEnd - 4.0),
+                        isLeftEdge: false
+                    )
+                } else {
+                    lens = Self.makeRefractionMapImage(viewHeight: extent, edgeHeight: activeEdge, isLeftEdge: isLeft)
+                }
+                if let lens {
                     backdrop.setValue(lens, forKeyPath: "filters.displacementMap.inputMaskImage")
                     backdrop.setValue(lens, forKeyPath: "filters.chromaticAberrationMap.inputMaskImage")
                 }
-                if appliedRefractiveFrost > 0.05,
-                   let blurMask = Self.makeMaskImage(viewHeight: extent, edgeHeight: activeEdge, isLeftEdge: isLeft) {
-                    backdrop.setValue(blurMask, forKeyPath: "filters.variableBlur.inputMaskImage")
+                if appliedRefractiveFrost > 0.05 {
+                    let blurMask: CGImage?
+                    if !isLeft && hasFixedHeader {
+                        blurMask = Self.makeMaskImage(
+                            viewHeight: extent,
+                            edgeHeight: activeEdge,
+                            solidEndOverride: fixedSeamEnd,
+                            fadeEndOverride: min(extent, fixedSeamEnd + 0.5),
+                            isLeftEdge: false
+                        )
+                    } else {
+                        blurMask = Self.makeMaskImage(viewHeight: extent, edgeHeight: activeEdge, isLeftEdge: isLeft)
+                    }
+                    if let blurMask {
+                        backdrop.setValue(blurMask, forKeyPath: "filters.variableBlur.inputMaskImage")
+                    }
                 }
-            } else if let mask = Self.makeMaskImage(
-                viewHeight: extent,
-                edgeHeight: hasFixedHeader ? 0.5 : activeEdge,
-                solidEndOverride: hasFixedHeader ? max(0.0, extent - activeEdge) : nil,
-                fadeEndOverride: hasFixedHeader ? max(0.5, extent - activeEdge + 0.5) : nil,
-                isLeftEdge: isLeft
-            ) {
-                backdrop.setValue(mask, forKeyPath: "filters.variableBlur.inputMaskImage")
             }
         } else if let effect = fallbackEffectView {
-            let maskLayer = CAGradientLayer()
-            maskLayer.startPoint = isLeft ? CGPoint(x: 0, y: 0.5) : CGPoint(x: 0.5, y: 1)
-            maskLayer.endPoint = isLeft ? CGPoint(x: 1, y: 0.5) : CGPoint(x: 0.5, y: 0)
-            let stops = 12
-            maskLayer.locations = (0..<stops).map { NSNumber(value: Double($0) / Double(stops - 1)) }
-            maskLayer.colors = (0..<stops).map {
-                NSColor.white.withAlphaComponent(CGFloat(Self.profile(atY: Double($0) / Double(stops - 1) * extent, viewHeight: extent))).cgColor
+            if !isRefractiveGlassEnabled && !isLeft {
+                effect.layer?.mask = nil
+            } else {
+                let maskLayer = CAGradientLayer()
+                maskLayer.startPoint = isLeft ? CGPoint(x: 0, y: 0.5) : CGPoint(x: 0.5, y: 1)
+                maskLayer.endPoint = isLeft ? CGPoint(x: 1, y: 0.5) : CGPoint(x: 0.5, y: 0)
+                let stops = 12
+                maskLayer.locations = (0..<stops).map { NSNumber(value: Double($0) / Double(stops - 1)) }
+                maskLayer.colors = (0..<stops).map {
+                    NSColor.white.withAlphaComponent(CGFloat(Self.profile(atY: Double($0) / Double(stops - 1) * extent, viewHeight: extent, edgeHeight: activeEdge))).cgColor
+                }
+                maskLayer.frame = effect.bounds
+                effect.layer?.mask = maskLayer
             }
-            maskLayer.frame = effect.bounds
-            effect.layer?.mask = maskLayer
         }
     }
 
@@ -869,14 +1024,14 @@ final class ToolbarGlassView: NSView {
     static func makeMaskImage(viewHeight h: Double, edgeHeight edge: Double = Double(edgeHeight), solidEndOverride: Double? = nil, fadeEndOverride: Double? = nil, rows: Int = 128, isLeftEdge: Bool = false) -> CGImage? {
         let fadeEnd = fadeEndOverride ?? h
         let solidEnd = solidEndOverride ?? max(0.0, fadeEnd - edge)
-        let fadeSpan = max(1.0, fadeEnd - solidEnd)
+        let fadeSpan = max(0.0, fadeEnd - solidEnd)
         var pixels = [UInt8](repeating: 0, count: rows * 4)
         for i in 0..<rows {
             let pos = Double(i) / Double(rows - 1) * h
             let p: Double
             if pos <= solidEnd {
                 p = 1.0
-            } else if pos >= fadeEnd {
+            } else if fadeSpan <= 0.5 || pos >= fadeEnd {
                 p = 0.0
             } else {
                 p = quinticFalloff((pos - solidEnd) / fadeSpan)

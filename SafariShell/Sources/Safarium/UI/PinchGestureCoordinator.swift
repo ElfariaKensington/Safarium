@@ -39,6 +39,9 @@ final class PinchGestureCoordinator {
     private var startedAtBaseScale: Bool = true
     private var gestureStartScale: CGFloat = 1.0
     private var predictedScale: CGFloat = 1.0
+    private var lastReportedScale: CGFloat = 1.0
+    private var hasObservedScaleChange: Bool = false
+    private var deltaSinceReport: CGFloat = 0.0
     private var pinchAccum: CGFloat = 0.0
     private var passThroughAccum: CGFloat = 0.0
     private var pinchProgress: CGFloat = 1.0
@@ -61,6 +64,9 @@ final class PinchGestureCoordinator {
         startedAtBaseScale = true
         gestureStartScale = 1.0
         predictedScale = 1.0
+        lastReportedScale = 1.0
+        hasObservedScaleChange = false
+        deltaSinceReport = 0.0
         pinchAccum = 0.0
         passThroughAccum = 0.0
         pinchProgress = 1.0
@@ -90,6 +96,9 @@ final class PinchGestureCoordinator {
             startedAtBaseScale = (currentScale <= 1.001)
             gestureStartScale = currentScale
             predictedScale = currentScale
+            lastReportedScale = currentScale
+            hasObservedScaleChange = false
+            deltaSinceReport = 0.0
             pinchAccum = 0.0
             passThroughAccum = 0.0
             pinchProgress = 1.0
@@ -168,7 +177,11 @@ final class PinchGestureCoordinator {
                 // Native 120Hz Chromium compositor zoom (or web-app custom pinch zoom on maps/canvas/PDF).
                 mode = .chromiumZoom
                 passThroughAccum = pinchAccum
-                predictedScale = max(1.0, min(4.0, gestureStartScale * exp(passThroughAccum)))
+                let reportedScale = tab.isNativeInternalPage ? 1.0 : max(1.0, tab.pageScale)
+                lastReportedScale = reportedScale
+                hasObservedScaleChange = abs(reportedScale - gestureStartScale) > 0.001
+                deltaSinceReport = 0.0
+                predictedScale = reportedScale
                 return false
             }
         }
@@ -180,14 +193,34 @@ final class PinchGestureCoordinator {
                 return false
             }
             passThroughAccum += e.magnification
-            // Reconcile immediate local prediction with visualViewport telemetry so hitting 1.0x has zero IPC lag.
+            // Chromium's RenderWidgetHostViewCocoa absorbs a ~0.35–0.40 magnification deadzone before unlocking
+            // GesturePinchBegin, and once unlocked reports visualViewport.scale at 120Hz with ~1 frame of IPC latency.
+            // Anchor strictly to `reportedScale` plus at most 2 frames of post-unlock delta so zooming back out from
+            // > 1.0x NEVER prematurely triggers `.pageOvershoot` while the page is still zoomed in.
             let reportedScale = tab.isNativeInternalPage ? 1.0 : max(1.0, tab.pageScale)
-            predictedScale = max(1.0, min(4.0, gestureStartScale * exp(passThroughAccum)))
+            if abs(reportedScale - lastReportedScale) > 0.0005 {
+                lastReportedScale = reportedScale
+                hasObservedScaleChange = true
+                deltaSinceReport = 0.0
+            } else if hasObservedScaleChange || gestureStartScale <= 1.03 {
+                deltaSinceReport = max(-0.06, min(0.06, deltaSinceReport + e.magnification))
+            }
+            if hasObservedScaleChange || gestureStartScale <= 1.03 {
+                predictedScale = max(1.0, min(4.0, lastReportedScale * max(0.85, 1.0 + deltaSinceReport)))
+            } else {
+                // Chromium has not unlocked its pinch slop threshold yet; only allow entering overshoot if
+                // starting near 1.0x or once cumulative pinch-out clearly exceeds Chromium's deadzone + start scale.
+                let conservativeUnreported = gestureStartScale * exp(min(0.0, passThroughAccum + 0.45))
+                predictedScale = max(1.0, min(reportedScale, max(reportedScale > 1.08 ? 1.02 : 1.0, conservativeUnreported)))
+            }
             let effectiveScale = min(reportedScale, predictedScale)
 
             // When zooming out on a regular webpage (not an interactive canvas/map), stop at 1.0x
             // with Safari-style cursor-anchored rubber-band overshoot instead of hard-clamping or launching Tab Overview.
-            if e.magnification < 0 && effectiveScale <= 1.001 && !tab.isNativeInternalPage && !tab.pageConsumesPinchZoom {
+            if e.magnification < 0 && effectiveScale <= 1.002 && !tab.isNativeInternalPage && !tab.pageConsumesPinchZoom {
+                if reportedScale > 1.001 {
+                    tab.resetPageScale()
+                }
                 mode = .pageOvershoot
                 overshootAccum = 0.0
                 overshootAnchorInWindow = e.locationInWindow
@@ -206,8 +239,11 @@ final class PinchGestureCoordinator {
                 // User reversed outward past 1.0x: cleanly snap overshoot back to 1.0x and resume Chromium zoom.
                 tab.endPageOvershoot()
                 gestureStartScale = 1.0
+                lastReportedScale = 1.0
+                hasObservedScaleChange = true
+                deltaSinceReport = overshootAccum
                 passThroughAccum = overshootAccum
-                predictedScale = max(1.0, min(4.0, exp(passThroughAccum)))
+                predictedScale = max(1.0, min(4.0, 1.0 + overshootAccum))
                 mode = .chromiumZoom
                 return false
             }

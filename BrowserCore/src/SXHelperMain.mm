@@ -599,6 +599,7 @@ struct SXFrameHooks {
   CefRefPtr<CefV8Value> onResetOverscrollFn;
   CefRefPtr<CefV8Value> onCwsStateFn;
   CefRefPtr<CefV8Value> onProbePointFn;
+  CefRefPtr<CefV8Value> onScrollToFn;
 };
 
 struct SXPopupContextInfo {
@@ -617,6 +618,7 @@ struct SXPopupContextInfo {
 struct SXPrivacyRenderConfig {
   int ref_count = 0;
   int top_inset = 0;   // px the page is inset below Safarium's toolbar (0 = not a toolbar tab, e.g. sign-in popup)
+  bool glass_mode = false;
   bool is_private = false;
   bool fp_enabled = true;
   int fp_scope = 1;    // 0 = Private Only, 1 = All Browsing
@@ -709,6 +711,9 @@ class SXHelperApp : public CefApp,
     if (extra_info) {
       if (extra_info->HasKey("sx_top_inset") && extra_info->GetType("sx_top_inset") == VTYPE_INT) {
         pcfg.top_inset = std::max(0, extra_info->GetInt("sx_top_inset"));
+      }
+      if (extra_info->HasKey("sx_glass_mode") && extra_info->GetType("sx_glass_mode") == VTYPE_BOOL) {
+        pcfg.glass_mode = extra_info->GetBool("sx_glass_mode");
       }
       if (extra_info->HasKey("sx_privacy_is_private") &&
           extra_info->GetType("sx_privacy_is_private") == VTYPE_BOOL) {
@@ -1646,7 +1651,7 @@ class SXHelperApp : public CefApp,
     CefRefPtr<CefV8Value> installer;
     CefRefPtr<CefV8Exception> exception;
     const char* kInstallerJS = R"JS(
-      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo) {
+      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode) {
         if (typeof reportDragImageInfo === 'function') {
           window.addEventListener('dragstart', function(ev) {
             try {
@@ -1718,10 +1723,11 @@ class SXHelperApp : public CefApp,
         // The inset comes from native per tab (0 for sign-in popups); __sxSetTopInset(px) updates it.
         const sxTopInset = {
           px: Math.max(0, Math.round(Number(initialTopInset) || 0)),
+          glassMode: !!initialGlassMode,
           lastScrollAt: -1e9,
           noteScroll: function() { this.lastScrollAt = performance.now(); },
-          isScrolling: function() { return (performance.now() - this.lastScrollAt) < 260; },
-          setFixedEdgeColor: null, onInsetChanged: null, fixedBars: new Set()
+          isScrolling: function() { return (performance.now() - this.lastScrollAt) < 100; },
+          setFixedEdgeColor: null, onInsetChanged: null, onShiftedChanged: null, fixedBars: new Set()
         };
         (function installUnderToolbarInset() {
           const MAX_SHIFTED_TOP = 160;          // bars pinned lower than this (dialogs, toasts) are left alone
@@ -1751,8 +1757,19 @@ class SXHelperApp : public CefApp,
               : null;
             if (next !== fixedEdgeColor) {
               fixedEdgeColor = next;
-              writeSheet();
+              // In Liquid Glass mode, ToolbarGlassView draws the clear-glass -> opaque fixed bar gradient
+              // natively; never paint an opaque DOM shelf behind the glass or invalidate page stylesheets.
+              if (!sxTopInset.glassMode) {
+                writeSheet();
+              }
             }
+          };
+
+          window.__sxSetGlassMode = function(on) {
+            const next = !!on;
+            if (next === sxTopInset.glassMode) return;
+            sxTopInset.glassMode = next;
+            writeSheet();
           };
 
           function isFullscreenActive() {
@@ -1766,14 +1783,16 @@ class SXHelperApp : public CefApp,
             if (h <= 0 || isFullscreenActive()) {
               return '@media screen{' + obRule + '[data-sx-fixed-shelf]{display:none !important;}}';
             }
-            const shelfRule = fixedEdgeColor
+            const showShelf = !sxTopInset.glassMode && !!fixedEdgeColor;
+            const shelfRule = showShelf
               ? ('[data-sx-fixed-shelf]{display:block !important;position:fixed !important;top:0 !important;' +
                  'left:0 !important;right:0 !important;height:' + h + 'px !important;background:' + fixedEdgeColor +
                  ' !important;pointer-events:none !important;z-index:2147483645 !important;margin:0 !important;padding:0 !important;border:0 !important;}')
               : '[data-sx-fixed-shelf]{display:none !important;}';
             return '@media screen{' + obRule +
                    'html{border-top:' + h + 'px solid ' + edgeColor + ' !important;' +
-                   'scroll-padding-top:' + h + 'px !important;box-sizing:border-box !important;}' +
+                   'scroll-padding-top:' + h + 'px !important;box-sizing:border-box !important;' +
+                   'scrollbar-width:none !important;}' +
                    shelfRule + '}';
           }
           // Both an adopted sheet (works before <html> exists) and a <style> under <html> (survives pages that
@@ -1800,7 +1819,7 @@ class SXHelperApp : public CefApp,
                 if (!styleEl) { styleEl = document.createElement('style'); styleEl.setAttribute('data-sx-inset', ''); }
                 if (styleEl.textContent !== text) styleEl.textContent = text;
                 if (styleEl.parentNode !== root) root.appendChild(styleEl);
-                if (fixedEdgeColor && sxTopInset.px > 0 && !isFullscreenActive()) {
+                if (!sxTopInset.glassMode && fixedEdgeColor && sxTopInset.px > 0 && !isFullscreenActive()) {
                   if (!shelfEl) {
                     shelfEl = document.createElement('div');
                     shelfEl.setAttribute('data-sx-fixed-shelf', '');
@@ -1825,11 +1844,31 @@ class SXHelperApp : public CefApp,
           function writeTop(el, value, prio) {
             const prevTransition = el.style.getPropertyValue('transition');
             const prevTransitionPrio = el.style.getPropertyPriority('transition');
-            el.style.setProperty('transition', 'none', 'important');
+            if (el.isConnected) el.style.setProperty('transition', 'none', 'important');
             if (value) el.style.setProperty('top', value, prio || ''); else el.style.removeProperty('top');
-            void el.offsetTop;
-            if (prevTransition) el.style.setProperty('transition', prevTransition, prevTransitionPrio);
-            else el.style.removeProperty('transition');
+            if (el.isConnected) {
+              void el.offsetTop;
+              if (prevTransition) el.style.setProperty('transition', prevTransition, prevTransitionPrio);
+              else el.style.removeProperty('transition');
+            }
+          }
+
+          function encodeShiftMeta(base, applied, prio, inline) {
+            return String(base) + '|' + String(applied) + '|' + (prio || '') + '|' + (inline || '');
+          }
+
+          function decodeShiftMeta(raw) {
+            if (!raw) return null;
+            const p1 = raw.indexOf('|');
+            if (p1 < 0) return null;
+            const p2 = raw.indexOf('|', p1 + 1);
+            if (p2 < 0) return null;
+            const p3 = raw.indexOf('|', p2 + 1);
+            if (p3 < 0) return null;
+            const base = parseFloat(raw.slice(0, p1));
+            const applied = parseFloat(raw.slice(p1 + 1, p2));
+            if (!isFinite(base) || !isFinite(applied)) return null;
+            return { base: base, applied: applied, prio: raw.slice(p2 + 1, p3), inline: raw.slice(p3 + 1) };
           }
 
           function onInitialContainingBlock(el) {
@@ -1842,9 +1881,23 @@ class SXHelperApp : public CefApp,
             return true;
           }
 
+          function hasAutoTop(el) {
+            try {
+              if (el.computedStyleMap) {
+                const topVal = el.computedStyleMap().get('top');
+                if (topVal && String(topVal) === 'auto') return true;
+              }
+            } catch (_) {}
+            return false;
+          }
+
           function qualifies(el, cs) {
             const pos = cs.position;
             if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') return null;
+            // A fixed/absolute/sticky element with authored `top: auto` already inherits its static flow position
+            // below `html { border-top }`; `getComputedStyle(el).top` resolves that static offset to px, so shifting
+            // it would double-offset elements like Reddit's `#flex-left-nav-container`.
+            if (hasAutoTop(el)) return null;
             const top = pxTop(cs);
             if (top === null || top < -1 || top > MAX_SHIFTED_TOP) return null;
             const r = el.getBoundingClientRect();
@@ -1860,24 +1913,50 @@ class SXHelperApp : public CefApp,
             if (shifted.has(el) || el === document.documentElement || el === document.body) return;
             let cs;
             try { cs = window.getComputedStyle(el); } catch (_) { return; }
-            const top = qualifies(el, cs);
-            if (top === null) return;
+            let baseTop = null;
+            let origInline = el.style.getPropertyValue('top');
+            let origPrio = el.style.getPropertyPriority('top');
+            // Guard against cloned or re-attached nodes that already carry our shifted inline `top`:
+            // recover the original base/inline instead of adding sxTopInset.px a second time.
+            const meta = decodeShiftMeta(el.getAttribute && el.getAttribute('data-sx-shifted-top'));
+            if (meta) {
+              const curNum = parseFloat(origInline);
+              if (origPrio === 'important' && isFinite(curNum) && Math.abs(curNum - meta.applied) < 0.15) {
+                const pos = cs.position;
+                if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') {
+                  writeTop(el, meta.inline, meta.prio);
+                  try { el.removeAttribute('data-sx-shifted-top'); } catch (_) {}
+                  return;
+                }
+                baseTop = meta.base;
+                origInline = meta.inline;
+                origPrio = meta.prio;
+              } else {
+                try { el.removeAttribute('data-sx-shifted-top'); } catch (_) {}
+              }
+            }
+            if (baseTop === null) {
+              baseTop = qualifies(el, cs);
+              if (baseTop === null) return;
+            }
             const vh = window.innerHeight || 1;
             const preRect = el.getBoundingClientRect();
-            const wasViewportHeightFixed = (cs.position === 'fixed' && top <= 1 &&
+            const wasViewportHeightFixed = (cs.position === 'fixed' && baseTop <= 1 &&
                                             preRect.bottom >= vh - 2 && preRect.bottom <= vh + 2);
-            const rec = { base: top, inline: el.style.getPropertyValue('top'), prio: el.style.getPropertyPriority('top'),
+            const appliedTop = baseTop + sxTopInset.px;
+            const rec = { base: baseTop, inline: origInline, prio: origPrio,
                           selfMaxH: null, clamped: null };
             shifted.set(el, rec);
-            writeTop(el, (top + sxTopInset.px) + 'px', 'important');
+            writeTop(el, appliedTop + 'px', 'important');
+            try { el.setAttribute('data-sx-shifted-top', encodeShiftMeta(baseTop, appliedTop, origPrio, origInline)); } catch (_) {}
             if (wasViewportHeightFixed && el.getBoundingClientRect().bottom > vh + 1) {
               // Fixed 100vh/100dvh modals, <dialog> top-layer sheets, and full-height drawers lack bottom:0, so
               // shifting top down by the toolbar inset would push their bottom controls off-screen.
               rec.selfMaxH = { value: el.style.getPropertyValue('max-height'),
                                prio: el.style.getPropertyPriority('max-height') };
-              el.style.setProperty('max-height', 'calc(100dvh - ' + (top + sxTopInset.px) + 'px)', 'important');
+              el.style.setProperty('max-height', 'calc(100dvh - ' + appliedTop + 'px)', 'important');
             }
-            clampViewportTallChildren(el, rec, top);
+            clampViewportTallChildren(el, rec, baseTop);
           }
 
           // A full-viewport overlay (top 0, inset 0) shrinks once its top moves below the toolbar, but a panel inside
@@ -1911,17 +1990,23 @@ class SXHelperApp : public CefApp,
             if (!rec) return;
             shifted.delete(el);
             dirtyShifted.delete(el);
-            if (el.isConnected) {
+            // Restore inline styles even when `!el.isConnected`: SPA routers (Reddit Shreddit, Vue KeepAlive,
+            // Turbo) cache detached DOM trees in memory and re-attach them on Back/Forward. Leaving our shifted
+            // `top: Npx !important` on a detached node caused `shift()` to add `sxTopInset.px` a second time.
+            try {
               writeTop(el, rec.inline, rec.prio);
+              if (el.removeAttribute) el.removeAttribute('data-sx-shifted-top');
               if (rec.selfMaxH) {
                 if (rec.selfMaxH.value) el.style.setProperty('max-height', rec.selfMaxH.value, rec.selfMaxH.prio);
                 else el.style.removeProperty('max-height');
               }
-            }
+            } catch (_) {}
             if (rec.clamped) {
               for (const c of rec.clamped) {
-                if (!c.el || !c.el.isConnected) continue;
-                if (c.value) c.el.style.setProperty('max-height', c.value, c.prio); else c.el.style.removeProperty('max-height');
+                if (!c.el) continue;
+                try {
+                  if (c.value) c.el.style.setProperty('max-height', c.value, c.prio); else c.el.style.removeProperty('max-height');
+                } catch (_) {}
               }
             }
           }
@@ -1930,9 +2015,12 @@ class SXHelperApp : public CefApp,
           function refresh(el) {
             const rec = shifted.get(el);
             if (!rec) return;
-            const ours = (rec.base + sxTopInset.px) + 'px';
+            const expectedNum = rec.base + sxTopInset.px;
             const cur = el.style.getPropertyValue('top');
-            if (cur !== ours || el.style.getPropertyPriority('top') !== 'important') {
+            const curNum = parseFloat(cur);
+            const matchesOurs = (el.style.getPropertyPriority('top') === 'important' &&
+                                 isFinite(curNum) && Math.abs(curNum - expectedNum) < 0.15);
+            if (!matchesOurs) {
               rec.inline = cur;  // the page wrote its own inline top: keep it as the base
               rec.prio = el.style.getPropertyPriority('top');
             }
@@ -1940,28 +2028,57 @@ class SXHelperApp : public CefApp,
             shift(el);
           }
 
+          function parseRgba(bg) {
+            if (!bg || bg === 'transparent') return null;
+            const m = bg.match(/rgba?\(([^)]+)\)/);
+            if (!m) return null;
+            const parts = m[1].split(/[\s,\/]+/).filter(Boolean);
+            if (parts.length < 3) return null;
+            const r = parseFloat(parts[0]), g = parseFloat(parts[1]), b = parseFloat(parts[2]);
+            const a = parts.length > 3 ? parseFloat(parts[3]) : 1;
+            if (!isFinite(r) || !isFinite(g) || !isFinite(b) || !isFinite(a) || a <= 0.005) return null;
+            return [r, g, b, Math.min(1, Math.max(0, a))];
+          }
+
           function updateEdgeColor() {
             let c = null;
             try {
               const vw = window.innerWidth || 1;
-              const stack = document.elementsFromPoint(vw * 0.5, sxTopInset.px + 2);
-              for (let i = 0; i < stack.length && i < 12 && !c; i++) {
+              const stack = document.elementsFromPoint(vw * 0.5, sxTopInset.px + 2) || [];
+              let accR = 0, accG = 0, accB = 0, remA = 1.0;
+              const candidates = [];
+              for (let i = 0; i < stack.length && i < 16; i++) {
                 const el = stack[i];
-                if (!el || el === document.documentElement || el === shelfEl || shifted.has(el)) continue;
-                const elCS = window.getComputedStyle(el);
-                if (elCS.position === 'fixed') continue;
-                const bg = elCS.backgroundColor;
-                const m = bg && bg.match(/rgba?\(([^)]+)\)/);
-                if (!m) continue;
-                const parts = m[1].split(/[\s,\/]+/).filter(Boolean);
-                const a = parts.length > 3 ? parseFloat(parts[3]) : 1;
-                if (a >= 0.85) c = bg;
+                if (!el || el === document.documentElement || el === shelfEl) continue;
+                candidates.push(el);
               }
-              if (!c) {
-                for (const el of [document.body, document.documentElement]) {
-                  const bg = el && window.getComputedStyle(el).backgroundColor;
-                  if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') { c = bg; break; }
+              if (document.body && candidates.indexOf(document.body) === -1) candidates.push(document.body);
+              if (document.documentElement) candidates.push(document.documentElement);
+
+              for (let i = 0; i < candidates.length && remA > 0.015; i++) {
+                const el = candidates[i];
+                const elCS = window.getComputedStyle(el);
+                if (elCS.visibility === 'hidden' || parseFloat(elCS.opacity) <= 0.01) continue;
+                const rgba = parseRgba(elCS.backgroundColor);
+                if (!rgba) continue;
+                const effA = remA * rgba[3];
+                accR += rgba[0] * effA;
+                accG += rgba[1] * effA;
+                accB += rgba[2] * effA;
+                remA *= (1.0 - rgba[3]);
+              }
+              if (remA < 0.995) {
+                if (remA > 0.001) {
+                  const rootCS = document.documentElement ? window.getComputedStyle(document.documentElement) : null;
+                  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+                  const scheme = (rootCS && rootCS.colorScheme) || '';
+                  const darkCanvas = prefersDark && scheme.indexOf('dark') !== -1;
+                  const baseVal = darkCanvas ? 28 : 255;
+                  accR += baseVal * remA;
+                  accG += baseVal * remA;
+                  accB += (darkCanvas ? 30 : 255) * remA;
                 }
+                c = 'rgb(' + Math.round(accR) + ', ' + Math.round(accG) + ', ' + Math.round(accB) + ')';
               }
             } catch (_) {}
             c = c || 'transparent';
@@ -1989,7 +2106,7 @@ class SXHelperApp : public CefApp,
               }
             }
             for (const el of Array.from(shifted.keys())) {
-              if (!el.isConnected) { shifted.delete(el); continue; }
+              if (!el.isConnected) { unshift(el); continue; }
               if (compactTopOnly) continue;
               const pos = window.getComputedStyle(el).position;
               if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') { unshift(el); continue; }
@@ -1997,23 +2114,24 @@ class SXHelperApp : public CefApp,
               const rec = shifted.get(el);
               if (rec && rec.base <= 1) clampViewportTallChildren(el, rec, rec.base);
             }
+            const preShiftedCount = shifted.size;
             const vw = window.innerWidth || 1;
             const vh = window.innerHeight || 1;
             const seen = new Set();
             const xs = compactTopOnly ? SCROLL_PROBE_XS : PROBE_XS;
             const ys = compactTopOnly
-              ? [2, h * 0.6, h + 20]
-              : [1, h * 0.5, h - 1, h + 24, h + 96, vh * 0.35, vh * 0.65, vh * 0.92];
-            const TOP_BAND_YS = compactTopOnly ? 3 : 5;
+              ? [2, h * 0.6, h + 16, h + 58]
+              : [1, h * 0.5, h - 1, h + 24, h + 60, h + 110, vh * 0.35, vh * 0.65, vh * 0.92];
+            const TOP_BAND_YS = compactTopOnly ? 4 : 6;
             const maxShadowDepth = compactTopOnly ? 2 : 3;
             // document.elementsFromPoint stops at shadow hosts, so bars and overlays inside a shadow root (Reddit's
             // image lightbox: a fixed inset:0 div in #shreddit-media-lightbox's shadow root) were never shifted and
             // their controls sat under the toolbar. In the top band, hit-test the shadow roots of the front-most hits
             // too (each root once per point; a root's own result repeats the outer elements, hence the visited set).
             const visit = function(stack, x, y, depth, roots, intoShadow) {
-              for (let j = 0; j < stack.length && j < 16; j++) {
+              for (let j = 0; j < stack.length && j < 32; j++) {
                 const hit = stack[j];
-                for (let n = hit, hop = 0; n && n !== document.body && n !== document.documentElement && hop < 10;
+                for (let n = hit, hop = 0; n && n !== document.body && n !== document.documentElement && hop < 12;
                      n = n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
                   if (seen.has(n)) continue;
                   seen.add(n);
@@ -2039,18 +2157,55 @@ class SXHelperApp : public CefApp,
             }
             if ((window.scrollY || 0) < h + 2) updateEdgeColor();
             if (observer) observer.takeRecords();  // drop records of our own writes
+            if (shifted.size !== preShiftedCount && typeof sxTopInset.onShiftedChanged === 'function') {
+              sxTopInset.onShiftedChanged();
+            }
+          }
+
+          // Fast 2-point light-DOM check during active scroll so sticky bars (e.g. Apple's localnav) shift down
+          // the instant they dock instead of waiting for scroll momentum to finish.
+          function fastStickyDockCheck() {
+            const h = sxTopInset.px;
+            if (h <= 0 || !document.body || !document.elementsFromPoint || isFullscreenActive()) return;
+            const vw = window.innerWidth || 1;
+            const x = Math.min(vw - 1, Math.max(0, vw * 0.5));
+            const preCount = shifted.size;
+            const seen = new Set();
+            const probeYs = [4, h + 4];
+            for (let yi = 0; yi < probeYs.length; yi++) {
+              let stack;
+              try { stack = document.elementsFromPoint(x, probeYs[yi]); } catch (_) { continue; }
+              for (let j = 0; j < stack.length && j < 14; j++) {
+                for (let n = stack[j], hop = 0; n && n !== document.body && n !== document.documentElement && hop < 10;
+                     n = n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
+                  if (seen.has(n)) continue;
+                  seen.add(n);
+                  shift(n);
+                }
+              }
+            }
+            if (observer) observer.takeRecords();
+            if (shifted.size !== preCount && typeof sxTopInset.onShiftedChanged === 'function') {
+              sxTopInset.onShiftedChanged();
+            }
           }
 
           // Probe in a frame callback (before paint) so a bar never shows under the toolbar first.
-          // Never run elementsFromPoint sweeps while actively scrolling: defer any scroll or mutation probe until
-          // scrolling has settled so 120 Hz flings and virtualized-feed re-mounts keep full main-thread budget.
+          // During active scrolling run only the <0.1ms 2-point sticky check throttled at ~80ms, and defer
+          // the full sweep briefly until scrolling settles so 120 Hz flings keep full main-thread budget.
           let queued = false;
           let pendingFullProbe = false;
           let lastProbe = 0;
+          let lastFastScrollCheck = 0;
           let scrollSettleId = 0;
           function schedule(fromScroll) {
             if (fromScroll) {
               sxTopInset.noteScroll();
+              const now = performance.now();
+              if (now - lastFastScrollCheck >= 80) {
+                lastFastScrollCheck = now;
+                requestAnimationFrame(fastStickyDockCheck);
+              }
             } else {
               pendingFullProbe = true;
             }
@@ -2068,7 +2223,7 @@ class SXHelperApp : public CefApp,
                   lastProbe = performance.now();
                   probe(compact);
                 });
-              }, 300);
+              }, 90);
               return;
             }
             if (queued) return;
@@ -2101,6 +2256,11 @@ class SXHelperApp : public CefApp,
             writeSheet();
             probe(false);
             if (typeof sxTopInset.onInsetChanged === 'function') sxTopInset.onInsetChanged();
+          };
+          sxTopInset.shiftNow = function() {
+            pendingFullProbe = false;
+            lastProbe = performance.now();
+            probe(false);
           };
 
           writeSheet();
@@ -2348,7 +2508,12 @@ class SXHelperApp : public CefApp,
               const bf = (st.backdropFilter && st.backdropFilter !== 'none') ||
                          (st.webkitBackdropFilter && st.webkitBackdropFilter !== 'none');
               const rgba = parseBgRGBA(st.backgroundColor);
-              if (rgba && (rgba[3] >= 0.90 || (bf && rgba[3] >= 0.85))) return rgba;
+              if (rgba && bf && rgba[3] >= 0.72) {
+                // Mark backdrop-filter bars with alpha <= 0.94 so native preserves translucent compositing
+                // and never pixel-vetoes them when colorful content scrolls behind the frosted header.
+                return [rgba[0], rgba[1], rgba[2], Math.min(rgba[3], 0.94)];
+              }
+              if (rgba && rgba[3] >= 0.90) return rgba;
               return null;
             };
             const selfHit = checkStyle(cs);
@@ -2430,7 +2595,7 @@ class SXHelperApp : public CefApp,
             return false;
           }
 
-          function probeFixedHeader() {
+          function probeFixedHeader(fastLightDomOnly) {
             try {
               if (!document.body || !document.elementsFromPoint) {
                 notify(false, null);
@@ -2451,8 +2616,11 @@ class SXHelperApp : public CefApp,
               const barTop = sxTopInset.px;
               // Probe center first so pages without a full-width docked bar bail after 1 hit-test instead of hitting
               // nested left/right shadow-DOM sidebars first.
-              const probeXs = [vw * 0.50, vw * 0.22, vw * 0.78, vw * 0.02, vw * 0.98];
-              const probeYs = [barTop + 2, barTop + 14];
+              const probeXs = fastLightDomOnly ? [vw * 0.50, vw * 0.04, vw * 0.96] : [vw * 0.50, vw * 0.22, vw * 0.78, vw * 0.02, vw * 0.98];
+              // Probe strictly along the bar's top seam (`+2..+6px`) so interior controls like YouTube's
+              // Search input (`top = barTop + 8px`) never trigger false occlusion against sibling `#frosted-glass`.
+              const probeYs = fastLightDomOnly ? [barTop + 4] : [barTop + 2, barTop + 6];
+              const maxShadowDepth = fastLightDomOnly ? 0 : 4;
               let matchedRGB = null;
 
               // A shadow root's elementsFromPoint also returns the outer tree's elements (its own host and every
@@ -2460,7 +2628,7 @@ class SXHelperApp : public CefApp,
               // every nested level: ~hosts^4 hit tests per point, every scroll frame. On Reddit's nested shadow DOM
               // that blocked the main thread for most of each fling (no scroll telemetry -> no fling overshoot).
               const collectStack = function(root, x, y, depth, out, visited) {
-                if (!root || depth > 4 || !root.elementsFromPoint || visited.has(root)) return;
+                if (!root || depth > maxShadowDepth || !root.elementsFromPoint || visited.has(root)) return;
                 visited.add(root);
                 let hits;
                 try { hits = root.elementsFromPoint(x, y); } catch (_) { return; }
@@ -2493,7 +2661,7 @@ class SXHelperApp : public CefApp,
                     let node = topEl;
                     let foundBar = null;
                     let foundRGB = null;
-                    for (let hop = 0; hop < 12 && node && node !== document.body && node !== document.documentElement; hop++) {
+                    for (let hop = 0; hop < 16 && node && node !== document.body && node !== document.documentElement; hop++) {
                       if (!seen.has(node)) {
                         seen.add(node);
                         const rgba = isQualifyingFixedBar(node, vw, vh, barTop);
@@ -2512,10 +2680,10 @@ class SXHelperApp : public CefApp,
                       hitRGB = foundRGB;
                       break;
                     }
-                    // Front-to-back occlusion guard: any opaque non-bar surface (including sidebars/drawers)
-                    // sitting in front of a deeper fixed bar means the fixed bar does NOT cover the top entirely.
+                    // Front-to-back occlusion guard: only an opaque non-bar surface actually touching the bar's
+                    // top seam (`tr.top <= barTop + 2`) occludes the top edge; interior header controls sit lower.
                     const tr = topEl.getBoundingClientRect();
-                    if (tr.width >= 24 && tr.height >= 12 && tr.top <= probeYs[yi] + 2) {
+                    if (tr.width >= 24 && tr.height >= 12 && tr.top <= barTop + 2) {
                       const tag = topEl.tagName;
                       if (tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS') {
                         break;
@@ -2617,46 +2785,43 @@ class SXHelperApp : public CefApp,
           let rafPending = false;
           let scrollSettleTimer = 0;
           let mutDebounceTimer = 0;
+          let lastScrollProbeAt = 0;
           function scheduleProbe() {
-            if (sxTopInset.isScrolling()) {
-              scheduleScrollProbe();
-              return;
-            }
             if (rafPending) return;
             rafPending = true;
             requestAnimationFrame(function() {
               rafPending = false;
-              if (sxTopInset.isScrolling()) {
-                scheduleScrollProbe();
-                return;
-              }
-              probeFixedHeader();
+              probeFixedHeader(sxTopInset.isScrolling());
             });
           }
-          // Toolbar adaptive tint updates are held by SafariWindowController while trackpad scrolling is active,
-          // so defer multi-point Shadow-DOM header hit-testing until scrolling settles.
+          // Run a fast 3-point light-DOM check throttled at ~90ms during scroll so docking sticky bars
+          // (like Apple's localnav) update the toolbar color immediately, then confirm with a full check 50ms after settle.
           function scheduleScrollProbe() {
             sxTopInset.noteScroll();
+            const now = performance.now();
+            if (now - lastScrollProbeAt >= 90) {
+              lastScrollProbeAt = now;
+              requestAnimationFrame(function() { probeFixedHeader(true); });
+            }
             if (scrollSettleTimer) clearTimeout(scrollSettleTimer);
             scrollSettleTimer = setTimeout(function() {
               scrollSettleTimer = 0;
-              scheduleProbe();
-            }, 280);
+              requestAnimationFrame(function() { probeFixedHeader(false); });
+            }, 50);
           }
           function scheduleMutationProbe() {
-            if (sxTopInset.isScrolling()) {
-              scheduleScrollProbe();
-              return;
-            }
             if (mutDebounceTimer) return;
             mutDebounceTimer = setTimeout(function() {
               mutDebounceTimer = 0;
               scheduleProbe();
-            }, 180);
+            }, 40);
           }
 
           sxTopInset.onInsetChanged = scheduleProbe;
-          sxTopInset.probeNow = probeFixedHeader;
+          sxTopInset.onShiftedChanged = function() {
+            probeFixedHeader(false);
+          };
+          sxTopInset.probeNow = function() { probeFixedHeader(false); };
           // A page restored from the back/forward cache keeps this closure's dedupe state, but the toolbar has
           // shown other pages since: report its colours again.
           sxTopInset.forgetReported = function() { lastKey = ''; lastPageBgKey = ''; };
@@ -2731,117 +2896,282 @@ class SXHelperApp : public CefApp,
           function injectNativeControlStyles() {
             try {
               const parent = document.head || document.documentElement;
-              if (!parent || document.getElementById(STYLE_ID)) return;
-              const style = document.createElement('style');
-              style.id = STYLE_ID;
-              style.textContent = `
-                :where(html) {
-                  accent-color: #007AFF;
-                }
-                @media (prefers-color-scheme: dark) {
-                  :where(html) { accent-color: #0A84FF; }
-                }
+              if (!parent) return;
+              let style = document.getElementById(STYLE_ID);
+              if (!style) {
+                style = document.createElement('style');
+                style.id = STYLE_ID;
+                style.textContent = `
+                @layer __sx_ua_controls__ {
+                  :where(html) {
+                    accent-color: #007AFF;
+                  }
+                  @media (prefers-color-scheme: dark) {
+                    :where(html) { accent-color: #0A84FF; }
+                  }
 
-                /* Native macOS 27 Safari Borderless Soft-Gray Push Buttons (zero specificity so site CSS always wins) */
-                :where(button, input[type="button"], input[type="reset"]) {
-                  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-                  font-size: 12px;
-                  font-weight: 400;
-                  line-height: 1.25;
-                  color: rgba(0, 0, 0, 0.85);
-                  background: rgba(0, 0, 0, 0.08);
-                  border: 0;
-                  border-radius: 5.5px;
-                  padding: 2.5px 9px;
-                  min-height: 20px;
-                  box-shadow: none;
-                  cursor: default;
-                }
-                :where(button, input[type="button"], input[type="reset"]):active:not(:disabled) {
-                  background: rgba(0, 0, 0, 0.14);
-                }
-                :where(button, input[type="button"], input[type="reset"]):disabled {
-                  background: rgba(0, 0, 0, 0.045);
-                  color: rgba(0, 0, 0, 0.30);
-                }
-                :where(input[type="submit"], button[type="submit"]) {
-                  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-                  font-size: 12px;
-                  font-weight: 500;
-                  line-height: 1.25;
-                  color: #FFFFFF;
-                  background: #007AFF;
-                  border: 0;
-                  border-radius: 5.5px;
-                  padding: 2.5px 10px;
-                  min-height: 20px;
-                  box-shadow: none;
-                  cursor: default;
-                }
-                :where(input[type="submit"], button[type="submit"]):active:not(:disabled) {
-                  background: #0066D6;
-                }
-                :where(input[type="submit"], button[type="submit"]):disabled {
-                  background: rgba(0, 122, 255, 0.35);
-                  color: rgba(255, 255, 255, 0.72);
-                }
-                :where(button:focus-visible, input[type="button"]:focus-visible, input[type="submit"]:focus-visible, input[type="reset"]:focus-visible) {
-                  outline: 3px solid rgba(0, 122, 255, 0.45);
-                  outline-offset: 0px;
-                }
+                  /* Native macOS 27 Safari Borderless Soft-Gray Push Buttons
+                     Declared in lowest-priority @layer + 0-specificity :where(...) so all site CSS (including @layer systems like Primer/Tailwind) wins cleanly */
+                  :where(button, input[type="button"], input[type="reset"]) {
+                    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+                    font-size: 12px;
+                    font-weight: 400;
+                    line-height: 1.25;
+                    color: rgba(0, 0, 0, 0.85);
+                    background-color: rgba(0, 0, 0, 0.08);
+                    border: 0;
+                    border-radius: 5.5px;
+                    padding: 2.5px 9px;
+                    box-shadow: none;
+                    cursor: default;
+                  }
+                  :where(button:active:not(:disabled), input[type="button"]:active:not(:disabled), input[type="reset"]:active:not(:disabled)) {
+                    background-color: rgba(0, 0, 0, 0.14);
+                  }
+                  :where(button:disabled, input[type="button"]:disabled, input[type="reset"]:disabled) {
+                    background-color: rgba(0, 0, 0, 0.045);
+                    color: rgba(0, 0, 0, 0.30);
+                  }
+                  :where(input[type="submit"], button[type="submit"]) {
+                    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+                    font-size: 12px;
+                    font-weight: 500;
+                    line-height: 1.25;
+                    color: #FFFFFF;
+                    background-color: #007AFF;
+                    border: 0;
+                    border-radius: 5.5px;
+                    padding: 2.5px 10px;
+                    box-shadow: none;
+                    cursor: default;
+                  }
+                  :where(input[type="submit"]:active:not(:disabled), button[type="submit"]:active:not(:disabled)) {
+                    background-color: #0066D6;
+                  }
+                  :where(input[type="submit"]:disabled, button[type="submit"]:disabled) {
+                    background-color: rgba(0, 122, 255, 0.35);
+                    color: rgba(255, 255, 255, 0.72);
+                  }
 
-                /* Native macOS Checkboxes */
-                :where(input[type="checkbox"]) {
-                  -webkit-appearance: none;
-                  appearance: none;
-                  width: 14px;
-                  height: 14px;
-                  vertical-align: -2px;
-                  border-radius: 3.5px;
-                  border: 0.5px solid rgba(0, 0, 0, 0.28);
-                  background: linear-gradient(180deg, #FFFFFF 0%, #F4F4F6 100%);
-                  box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.08);
-                  display: inline-grid;
-                  place-content: center;
-                  margin: 0 4px 0 0;
-                  cursor: default;
-                }
-                :where(input[type="checkbox"]):checked {
-                  border-color: #007AFF;
-                  background: #007AFF url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.4 6.2l2.3 2.4 4.9-5.1' fill='none' stroke='%23ffffff' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/10px 10px no-repeat;
-                  box-shadow: none;
-                }
-                :where(input[type="checkbox"]):indeterminate {
-                  border-color: #007AFF;
-                  background: #007AFF url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.8 6h6.4' stroke='%23ffffff' stroke-width='1.9' stroke-linecap='round'/%3E%3C/svg%3E") center/10px 10px no-repeat;
-                }
-                :where(input[type="checkbox"]:focus-visible) {
-                  outline: 3px solid rgba(0, 122, 255, 0.45);
-                  outline-offset: 0px;
-                }
+                  /* Native macOS Checkboxes */
+                  :where(input[type="checkbox"]) {
+                    -webkit-appearance: none;
+                    appearance: none;
+                    width: 14px;
+                    height: 14px;
+                    vertical-align: -2px;
+                    border-radius: 3.5px;
+                    border: 0.5px solid rgba(0, 0, 0, 0.28);
+                    background: linear-gradient(180deg, #FFFFFF 0%, #F4F4F6 100%);
+                    box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.08);
+                    display: inline-grid;
+                    place-content: center;
+                    margin: 0 4px 0 0;
+                    cursor: default;
+                  }
+                  :where(input[type="checkbox"]:checked) {
+                    border-color: #007AFF;
+                    background: #007AFF url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.4 6.2l2.3 2.4 4.9-5.1' fill='none' stroke='%23ffffff' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/10px 10px no-repeat;
+                    box-shadow: none;
+                  }
+                  :where(input[type="checkbox"]:indeterminate) {
+                    border-color: #007AFF;
+                    background: #007AFF url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.8 6h6.4' stroke='%23ffffff' stroke-width='1.9' stroke-linecap='round'/%3E%3C/svg%3E") center/10px 10px no-repeat;
+                    box-shadow: none;
+                  }
+                  :where(input[type="checkbox"]:focus-visible) {
+                    outline: 3px solid rgba(0, 122, 255, 0.45);
+                    outline-offset: 0px;
+                  }
 
-                /* Native macOS Radio Buttons */
-                :where(input[type="radio"]) {
-                  -webkit-appearance: none;
-                  appearance: none;
-                  width: 14px;
-                  height: 14px;
-                  vertical-align: -2px;
-                  border-radius: 50%;
-                  border: 0.5px solid rgba(0, 0, 0, 0.28);
-                  background: linear-gradient(180deg, #FFFFFF 0%, #F4F4F6 100%);
-                  box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.08);
-                  margin: 0 4px 0 0;
-                  cursor: default;
-                }
-                :where(input[type="radio"]):checked {
-                  border: 4.5px solid #007AFF;
-                  background: #FFFFFF;
-                  box-shadow: none;
-                }
-                :where(input[type="radio"]:focus-visible) {
-                  outline: 3px solid rgba(0, 122, 255, 0.45);
-                  outline-offset: 0px;
+                  /* Native macOS Radio Buttons */
+                  :where(input[type="radio"]) {
+                    -webkit-appearance: none;
+                    appearance: none;
+                    width: 14px;
+                    height: 14px;
+                    vertical-align: -2px;
+                    border-radius: 50%;
+                    border: 0.5px solid rgba(0, 0, 0, 0.28);
+                    background: linear-gradient(180deg, #FFFFFF 0%, #F4F4F6 100%);
+                    box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.08);
+                    margin: 0 4px 0 0;
+                    cursor: default;
+                  }
+                  :where(input[type="radio"]:checked) {
+                    border: 4.5px solid #007AFF;
+                    background: #FFFFFF;
+                    box-shadow: none;
+                  }
+                  :where(input[type="radio"]:focus-visible) {
+                    outline: 3px solid rgba(0, 122, 255, 0.45);
+                    outline-offset: 0px;
+                  }
+                  :where(input[type="checkbox"]:disabled, input[type="radio"]:disabled) {
+                    opacity: 0.45;
+                  }
+
+                  /* Native macOS 27 Tahoe Pill Popup Dropdown Lists (preserves native NSMenu popup!) */
+                  :where(select:not([multiple]):not([size])) {
+                    -webkit-appearance: none;
+                    appearance: none;
+                    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+                    font-size: 13px;
+                    line-height: 1.3;
+                    height: auto;
+                    color: rgba(0, 0, 0, 0.85);
+                    background-color: rgba(0, 0, 0, 0.08);
+                    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='12' viewBox='0 0 10 12'%3E%3Cpath d='M2.5 4.4L5 1.9l2.5 2.5M2.5 7.6L5 10.1l2.5-2.5' fill='none' stroke='%231d1d1f' stroke-width='1.45' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+                    background-repeat: no-repeat;
+                    background-position: right 8px center;
+                    background-size: 9px 11px;
+                    border: 0;
+                    border-radius: 9999px;
+                    padding: 3.5px 26px 3.5px 10px;
+                    box-sizing: border-box;
+                    box-shadow: none;
+                    cursor: default;
+                  }
+                  :where(select:not([multiple]):not([size]):active:not(:disabled)) {
+                    background-color: rgba(0, 0, 0, 0.14);
+                  }
+                  :where(select:not([multiple]):not([size]):disabled) {
+                    background-color: rgba(0, 0, 0, 0.045);
+                    color: rgba(0, 0, 0, 0.30);
+                  }
+                  :where(select:not([multiple]):not([size]):focus-visible) {
+                    outline: 2.5px solid rgba(0, 122, 255, 0.55);
+                    outline-offset: 0px;
+                  }
+
+                  /* Native macOS Text Inputs & Textareas */
+                  :where(input[type="text"], input[type="search"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="tel"], input:not([type]), textarea) {
+                    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+                    font-size: 13px;
+                    border: 0.5px solid rgba(0, 0, 0, 0.24);
+                    border-top-color: rgba(0, 0, 0, 0.30);
+                    border-radius: 5px;
+                    padding: 1px 6px;
+                  }
+                  :where(textarea) {
+                    padding: 4px 6px;
+                  }
+                  /* Strictly 0-specificity focus rings (pseudo-classes INSIDE :where) so site CSS always wins */
+                  :where(input:focus-visible, textarea:focus-visible, select:focus-visible) {
+                    outline: 2.5px solid rgba(0, 122, 255, 0.55);
+                    outline-offset: -1px;
+                  }
+                  :where(button:focus:not(:focus-visible), input[type="button"]:focus:not(:focus-visible), input[type="submit"]:focus:not(:focus-visible), input[type="reset"]:focus:not(:focus-visible)) {
+                    outline: none;
+                  }
+                  :where(button:focus-visible, input[type="button"]:focus-visible, input[type="submit"]:focus-visible, input[type="reset"]:focus-visible) {
+                    outline: 2.5px solid rgba(0, 122, 255, 0.55);
+                    outline-offset: 0px;
+                  }
+
+                  /* Native macOS Sliders & Progress Bars */
+                  :where(input[type="range"]) {
+                    -webkit-appearance: none;
+                    appearance: none;
+                    background: transparent;
+                    height: 18px;
+                  }
+                  :where(input[type="range"])::-webkit-slider-runnable-track {
+                    height: 4px;
+                    border-radius: 2px;
+                    background: rgba(0, 0, 0, 0.14);
+                  }
+                  :where(input[type="range"])::-webkit-slider-thumb {
+                    -webkit-appearance: none;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 50%;
+                    background: #FFFFFF;
+                    border: 0.5px solid rgba(0, 0, 0, 0.22);
+                    box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.22);
+                    margin-top: -6px;
+                  }
+                  :where(progress) {
+                    -webkit-appearance: none;
+                    appearance: none;
+                    height: 6px;
+                    border-radius: 3px;
+                    overflow: hidden;
+                  }
+                  :where(progress)::-webkit-progress-bar {
+                    background: rgba(0, 0, 0, 0.12);
+                    border-radius: 3px;
+                  }
+                  :where(progress)::-webkit-progress-value {
+                    background: #007AFF;
+                    border-radius: 3px;
+                  }
+
+                  @media (prefers-color-scheme: dark) {
+                    :where(button, input[type="button"], input[type="reset"]) {
+                      color: rgba(255, 255, 255, 0.90);
+                      background-color: rgba(255, 255, 255, 0.14);
+                    }
+                    :where(button:active:not(:disabled), input[type="button"]:active:not(:disabled), input[type="reset"]:active:not(:disabled)) {
+                      background-color: rgba(255, 255, 255, 0.22);
+                    }
+                    :where(button:disabled, input[type="button"]:disabled, input[type="reset"]:disabled) {
+                      background-color: rgba(255, 255, 255, 0.07);
+                      color: rgba(255, 255, 255, 0.32);
+                    }
+                    :where(input[type="submit"], button[type="submit"]) {
+                      background-color: #0A84FF;
+                      color: #FFFFFF;
+                    }
+                    :where(input[type="submit"]:active:not(:disabled), button[type="submit"]:active:not(:disabled)) {
+                      background-color: #0070E0;
+                    }
+                    :where(input[type="submit"]:disabled, button[type="submit"]:disabled) {
+                      background-color: rgba(10, 132, 255, 0.35);
+                      color: rgba(255, 255, 255, 0.55);
+                    }
+                    :where(input[type="checkbox"]:not(:checked):not(:indeterminate), input[type="radio"]:not(:checked)) {
+                      background: #2C2C2E;
+                      border-color: rgba(255, 255, 255, 0.24);
+                      box-shadow: none;
+                    }
+                    :where(input[type="checkbox"]:checked) {
+                      border-color: #0A84FF;
+                      background: #0A84FF url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.4 6.2l2.3 2.4 4.9-5.1' fill='none' stroke='%23ffffff' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/10px 10px no-repeat;
+                      box-shadow: none;
+                    }
+                    :where(input[type="checkbox"]:indeterminate) {
+                      border-color: #0A84FF;
+                      background: #0A84FF url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.8 6h6.4' stroke='%23ffffff' stroke-width='1.9' stroke-linecap='round'/%3E%3C/svg%3E") center/10px 10px no-repeat;
+                      box-shadow: none;
+                    }
+                    :where(input[type="radio"]:checked) {
+                      border-color: #0A84FF;
+                      background: #FFFFFF;
+                    }
+                    :where(select:not([multiple]):not([size])) {
+                      color: rgba(255, 255, 255, 0.90);
+                      background-color: rgba(255, 255, 255, 0.14);
+                      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='12' viewBox='0 0 10 12'%3E%3Cpath d='M2.5 4.4L5 1.9l2.5 2.5M2.5 7.6L5 10.1l2.5-2.5' fill='none' stroke='%23f5f5f7' stroke-width='1.45' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+                    }
+                    :where(select:not([multiple]):not([size]):active:not(:disabled)) {
+                      background-color: rgba(255, 255, 255, 0.22);
+                    }
+                    :where(select:not([multiple]):not([size]):disabled) {
+                      background-color: rgba(255, 255, 255, 0.07);
+                      color: rgba(255, 255, 255, 0.32);
+                    }
+                    :where(input[type="text"], input[type="search"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="tel"], input:not([type]), textarea) {
+                      border-color: rgba(255, 255, 255, 0.20);
+                    }
+                    :where(input[type="range"])::-webkit-slider-runnable-track,
+                    :where(progress)::-webkit-progress-bar {
+                      background: rgba(255, 255, 255, 0.18);
+                    }
+                    :where(progress)::-webkit-progress-value {
+                      background: #0A84FF;
+                    }
+                  }
                 }
 
                 /* Hide Chromium's default gray <video controls> bar; embedded Shadow DOM Liquid Glass controls render inside static DOM host */
@@ -2887,160 +3217,11 @@ class SXHelperApp : public CefApp,
                   object-fit: contain !important;
                   background: #000 !important;
                 }
-                
-                /* Native macOS 27 Tahoe Pill Popup Dropdown Lists (preserves native NSMenu popup!)
-                   Uses height:auto + compact 3px vertical padding so site .input-field padding never clips text or bloats height */
-                select:not([multiple]):not([size]) {
-                  -webkit-appearance: none;
-                  appearance: none;
-                  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-                  font-size: 13px;
-                  line-height: 1.3;
-                  height: auto;
-                  min-height: 24px;
-                  color: rgba(0, 0, 0, 0.85);
-                  background-color: rgba(0, 0, 0, 0.08);
-                  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='12' viewBox='0 0 10 12'%3E%3Cpath d='M2.5 4.4L5 1.9l2.5 2.5M2.5 7.6L5 10.1l2.5-2.5' fill='none' stroke='%231d1d1f' stroke-width='1.45' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-                  background-repeat: no-repeat;
-                  background-position: right 8px center;
-                  background-size: 9px 11px;
-                  border: 0;
-                  border-radius: 9999px;
-                  padding: 3px 26px 3px 10px;
-                  box-sizing: border-box;
-                  box-shadow: none;
-                  cursor: default;
-                }
-                :where(select:not([multiple]):not([size]):active:not(:disabled)) {
-                  background-color: rgba(0, 0, 0, 0.14);
-                }
-                :where(select:not([multiple]):not([size]):disabled) {
-                  background-color: rgba(0, 0, 0, 0.045);
-                  color: rgba(0, 0, 0, 0.30);
-                }
-                :where(select:not([multiple]):not([size]):focus-visible) {
-                  outline: 2.5px solid rgba(0, 122, 255, 0.55);
-                  outline-offset: 0px;
-                }
-
-                /* Native macOS Text Inputs & Textareas */
-                :where(input[type="text"], input[type="search"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="tel"], textarea) {
-                  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-                  font-size: 13px;
-                  border: 0.5px solid rgba(0, 0, 0, 0.24);
-                  border-top-color: rgba(0, 0, 0, 0.30);
-                  border-radius: 5px;
-                  padding: 3px 6px;
-                  box-shadow: inset 0 0.5px 1.5px rgba(0, 0, 0, 0.06);
-                }
-                /* Strictly 0-specificity focus rings (pseudo-classes INSIDE :where) so site CSS always wins */
-                :where(input:focus-visible, textarea:focus-visible, select:focus-visible) {
-                  outline: 2.5px solid rgba(0, 122, 255, 0.55);
-                  outline-offset: -1px;
-                }
-                :where(button:focus:not(:focus-visible), input[type="button"]:focus:not(:focus-visible), input[type="submit"]:focus:not(:focus-visible), input[type="reset"]:focus:not(:focus-visible)) {
-                  outline: none;
-                }
-                :where(button:focus-visible, input[type="button"]:focus-visible, input[type="submit"]:focus-visible, input[type="reset"]:focus-visible) {
-                  outline: 2.5px solid rgba(0, 122, 255, 0.55);
-                  outline-offset: 0px;
-                }
-
-                /* Native macOS Sliders & Progress Bars */
-                :where(input[type="range"]) {
-                  -webkit-appearance: none;
-                  appearance: none;
-                  background: transparent;
-                  height: 18px;
-                }
-                :where(input[type="range"])::-webkit-slider-runnable-track {
-                  height: 4px;
-                  border-radius: 2px;
-                  background: rgba(0, 0, 0, 0.14);
-                }
-                :where(input[type="range"])::-webkit-slider-thumb {
-                  -webkit-appearance: none;
-                  width: 16px;
-                  height: 16px;
-                  border-radius: 50%;
-                  background: #FFFFFF;
-                  border: 0.5px solid rgba(0, 0, 0, 0.22);
-                  box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.22);
-                  margin-top: -6px;
-                }
-                :where(progress) {
-                  -webkit-appearance: none;
-                  appearance: none;
-                  height: 6px;
-                  border-radius: 3px;
-                  overflow: hidden;
-                }
-                :where(progress)::-webkit-progress-bar {
-                  background: rgba(0, 0, 0, 0.12);
-                  border-radius: 3px;
-                }
-                :where(progress)::-webkit-progress-value {
-                  background: #007AFF;
-                  border-radius: 3px;
-                }
-
-                @media (prefers-color-scheme: dark) {
-                  :where(button, input[type="button"], input[type="reset"]) {
-                    color: rgba(255, 255, 255, 0.90);
-                    background: rgba(255, 255, 255, 0.14);
-                  }
-                  :where(button, input[type="button"], input[type="reset"]):active:not(:disabled) {
-                    background: rgba(255, 255, 255, 0.22);
-                  }
-                  :where(button, input[type="button"], input[type="reset"]):disabled {
-                    background: rgba(255, 255, 255, 0.07);
-                    color: rgba(255, 255, 255, 0.32);
-                  }
-                  :where(input[type="submit"], button[type="submit"]) {
-                    background: #0A84FF;
-                    color: #FFFFFF;
-                  }
-                  :where(input[type="submit"], button[type="submit"]):active:not(:disabled) {
-                    background: #0070E0;
-                  }
-                  :where(input[type="checkbox"], input[type="radio"]) {
-                    background: #2C2C2E;
-                    border-color: rgba(255, 255, 255, 0.24);
-                  }
-                  :where(input[type="checkbox"]):checked,
-                  :where(input[type="checkbox"]):indeterminate {
-                    border-color: #0A84FF;
-                    background-color: #0A84FF;
-                  }
-                  :where(input[type="radio"]):checked {
-                    border-color: #0A84FF;
-                    background: #FFFFFF;
-                  }
-                  select:not([multiple]):not([size]) {
-                    color: rgba(255, 255, 255, 0.90);
-                    background-color: rgba(255, 255, 255, 0.14);
-                    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='12' viewBox='0 0 10 12'%3E%3Cpath d='M2.5 4.4L5 1.9l2.5 2.5M2.5 7.6L5 10.1l2.5-2.5' fill='none' stroke='%23f5f5f7' stroke-width='1.45' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-                  }
-                  :where(select:not([multiple]):not([size])):active:not(:disabled) {
-                    background-color: rgba(255, 255, 255, 0.22);
-                  }
-                  :where(select:not([multiple]):not([size])):disabled {
-                    background-color: rgba(255, 255, 255, 0.07);
-                    color: rgba(255, 255, 255, 0.32);
-                  }
-                  :where(input[type="text"], input[type="search"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="tel"], textarea) {
-                    border-color: rgba(255, 255, 255, 0.20);
-                  }
-                  :where(input[type="range"])::-webkit-slider-runnable-track,
-                  :where(progress)::-webkit-progress-bar {
-                    background: rgba(255, 255, 255, 0.18);
-                  }
-                  :where(progress)::-webkit-progress-value {
-                    background: #0A84FF;
-                  }
-                }
               `;
-              parent.appendChild(style);
+              }
+              if (style.parentNode !== parent || parent.firstChild !== style) {
+                parent.insertBefore(style, parent.firstChild);
+              }
             } catch (_) {}
           }
 
@@ -3076,7 +3257,7 @@ class SXHelperApp : public CefApp,
               const query = hIdx >= 0 ? abs.slice(qIdx + 1, hIdx) : abs.slice(qIdx + 1);
               const hash = hIdx >= 0 ? abs.slice(hIdx) : "";
               const kept = query.split("&").filter(function(p) {
-                return p && p !== "__sx_tc=1" && p !== "__sx_meta=1" && p.indexOf("__sx_t=") !== 0;
+                return p && p !== "__sx_tc=1" && p !== "__sx_meta=1" && p.indexOf("__sx_t=") !== 0 && p.indexOf("__sx_dur=") !== 0;
               });
               return base + (kept.length ? "?" + kept.join("&") : "") + hash;
             } catch (_) { return url; }
@@ -4042,11 +4223,15 @@ class SXHelperApp : public CefApp,
             }
           }
 
-          function pickPackagedMediaURL(host) {
+          function pickPackagedMediaInfo(host) {
             try {
               const raw = host.getAttribute("packaged-media-json");
-              if (!raw) return "";
+              let duration = Number(host.getAttribute("duration")) || 0;
+              if (!raw) return { url: "", duration: duration };
               const pm = JSON.parse(raw);
+              if (pm && pm.playbackMp4s && isFinite(Number(pm.playbackMp4s.duration)) && Number(pm.playbackMp4s.duration) > 0) {
+                duration = Number(pm.playbackMp4s.duration);
+              }
               const perms = (pm && pm.playbackMp4s && pm.playbackMp4s.permutations) || [];
               let best = "", bestH = 0;
               for (let i = 0; i < perms.length; i++) {
@@ -4056,19 +4241,24 @@ class SXHelperApp : public CefApp,
                 const h = (src.dimensions && src.dimensions.height) || 0;
                 if (h <= 1080 && (h > bestH || !best)) { best = u; bestH = h; }
               }
-              return best;
-            } catch (_) { return ""; }
+              return { url: best, duration: duration };
+            } catch (_) { return { url: "", duration: 0 }; }
           }
 
           function hookShadowMediaHost(host) {
             if (!host || supportsH264) return;
             const video = (host.shadowRoot && host.shadowRoot.querySelector("video")) || host.querySelector("video");
             if (!video) return;
-            const rawSrc = pickPackagedMediaURL(host) || host.getAttribute("src") || video.getAttribute("src") || video.currentSrc || "";
+            const pmInfo = pickPackagedMediaInfo(host);
+            const rawSrc = pmInfo.url || host.getAttribute("src") || video.getAttribute("src") || video.currentSrc || "";
             if (!rawSrc || (rawSrc.indexOf("http://") !== 0 && rawSrc.indexOf("https://") !== 0)) return;
             const cleanSrc = stripSXParams(rawSrc);
             if (!isLikelyUnsupportedFormat(cleanSrc)) return;
-            const tcURL = withSXParams(cleanSrc, { __sx_tc: 1 });
+            const tcParams = { __sx_tc: 1 };
+            if (pmInfo.duration > 0 && isFinite(pmInfo.duration)) {
+              tcParams.__sx_dur = pmInfo.duration.toFixed(2);
+            }
+            const tcURL = withSXParams(cleanSrc, tcParams);
             if (video.dataset.sxTcBound === tcURL) return;
             video.dataset.sxTcBound = tcURL;
             const clearErrorOverlay = function() {
@@ -4129,12 +4319,17 @@ class SXHelperApp : public CefApp,
           window.addEventListener("load", scanVideos, { passive: true });
           try {
             const liveVideos = document.getElementsByTagName('video');
+            const liveShreddit1 = document.getElementsByTagName('shreddit-player');
+            const liveShreddit2 = document.getElementsByTagName('shreddit-player-2');
             const vmo = new MutationObserver(function(muts) {
               const hasVideos = liveVideos && liveVideos.length > 0;
+              const hasMedia = hasVideos ||
+                               (liveShreddit1 && liveShreddit1.length > 0) ||
+                               (liveShreddit2 && liveShreddit2.length > 0);
               for (let i = 0; i < muts.length; i++) {
                 const m = muts[i];
                 if (m.addedNodes && m.addedNodes.length > 0) {
-                  if (hasVideos || (liveVideos && liveVideos.length > 0)) {
+                  if (hasMedia) {
                     scheduleVideoSync();
                     break;
                   }
@@ -4911,6 +5106,7 @@ class SXHelperApp : public CefApp,
 
           let lastBFCachePageshowAt = -1e9;
           let lastTraverseSentAt = -1e9;
+          let pendingSameDocTraverse = false;
           function notifyTraverseOnce() {
             if (typeof reportNavTraverse !== 'function') return;
             const now = performance.now();
@@ -4918,13 +5114,39 @@ class SXHelperApp : public CefApp,
             lastTraverseSentAt = now;
             try { reportNavTraverse(); } catch (_) {}
           }
+          function finishSameDocTraverseReady() {
+            const wasTraverse = pendingSameDocTraverse;
+            pendingSameDocTraverse = false;
+            // Shift newly attached/restored fixed headers on the very first frame (even when scroll
+            // restoration fired a scroll event), then signal readiness on the following frame after
+            // Blink paints the shifted layout.
+            requestAnimationFrame(function() {
+              try { if (typeof sxTopInset.shiftNow === 'function') sxTopInset.shiftNow(); } catch (_) {}
+              if (!wasTraverse) return;
+              requestAnimationFrame(function() {
+                try { if (typeof sxTopInset.forgetReported === 'function') sxTopInset.forgetReported(); } catch (_) {}
+                reportedReady = false;
+                emitNavReadyOnce(true);
+              });
+            });
+          }
           try {
             if (window.navigation && typeof window.navigation.addEventListener === 'function') {
               window.navigation.addEventListener('navigate', function(ev) {
-                if (!ev || ev.defaultPrevented || ev.hashChange) return;
+                if (!ev || ev.defaultPrevented) return;
                 if (ev.navigationType === 'traverse') {
-                  notifyTraverseOnce();
+                  pendingSameDocTraverse = true;
+                  if (!ev.hashChange) {
+                    notifyTraverseOnce();
+                  }
                 }
+              }, { passive: true });
+              window.navigation.addEventListener('navigatesuccess', finishSameDocTraverseReady, { passive: true });
+              window.navigation.addEventListener('navigateerror', finishSameDocTraverseReady, { passive: true });
+            } else {
+              window.addEventListener('popstate', function() {
+                pendingSameDocTraverse = true;
+                finishSameDocTraverseReady();
               }, { passive: true });
             }
           } catch (_) {}
@@ -4940,9 +5162,10 @@ class SXHelperApp : public CefApp,
               lastBFCachePageshowAt = performance.now();
               reportedReady = false;
               try { if (typeof sxTopInset.forgetReported === 'function') sxTopInset.forgetReported(); } catch (_) {}
-              // Wait two animation frames so the thawed BFCache document has painted and
-              // submitted its composited IOSurface to Viz before lifting the freeze overlay.
+              // Wait two animation frames so the thawed BFCache document has shifted any fixed headers,
+              // painted, and submitted its composited IOSurface to Viz before lifting the freeze overlay.
               requestAnimationFrame(function() {
+                try { if (typeof sxTopInset.shiftNow === 'function') sxTopInset.shiftNow(); } catch (_) {}
                 requestAnimationFrame(function() {
                   emitNavReadyOnce(true);
                 });
@@ -5157,7 +5380,18 @@ class SXHelperApp : public CefApp,
         }
 
 
-        return [onScrollPhase, settle, onCwsState, onProbePoint];
+        const onScrollTo = function(targetY) {
+          const ny = Math.max(0, Number(targetY) || 0);
+          sxTopInset.noteScroll();
+          if (pageScroller && pageScroller.isConnected) {
+            pageScroller.scrollTop = ny;
+          } else {
+            window.scrollTo(window.scrollX || 0, ny);
+          }
+          scheduleMetrics();
+        };
+
+        return [onScrollPhase, settle, onCwsState, onProbePoint, onScrollTo];
       })
     )JS";
 
@@ -5182,12 +5416,17 @@ class SXHelperApp : public CefApp,
       args.push_back(CefV8Value::CreateFunction("reportNavReady", handler));
       {
         int topInset = 0;
+        bool glassMode = false;
         auto pit = privacy_configs_.find(browser->GetIdentifier());
-        if (pit != privacy_configs_.end()) topInset = pit->second.top_inset;
+        if (pit != privacy_configs_.end()) {
+          topInset = pit->second.top_inset;
+          glassMode = pit->second.glass_mode;
+        }
         args.push_back(CefV8Value::CreateInt(topInset));
+        args.push_back(CefV8Value::CreateFunction("reportNavTraverse", handler));
+        args.push_back(CefV8Value::CreateFunction("reportDragImageInfo", handler));
+        args.push_back(CefV8Value::CreateBool(glassMode));
       }
-      args.push_back(CefV8Value::CreateFunction("reportNavTraverse", handler));
-      args.push_back(CefV8Value::CreateFunction("reportDragImageInfo", handler));
       CefRefPtr<CefV8Value> ret = installer->ExecuteFunction(nullptr, args);
       if (ret && ret->IsArray() && ret->GetArrayLength() >= 3) {
         SXFrameHooks hooks;
@@ -5197,6 +5436,9 @@ class SXHelperApp : public CefApp,
         hooks.onCwsStateFn = ret->GetValue(2);
         if (ret->GetArrayLength() >= 4) {
           hooks.onProbePointFn = ret->GetValue(3);
+        }
+        if (ret->GetArrayLength() >= 5) {
+          hooks.onScrollToFn = ret->GetValue(4);
         }
         frame_hooks_[browser->GetIdentifier()] = std::move(hooks);
       }
@@ -5231,12 +5473,20 @@ class SXHelperApp : public CefApp,
       CefRefPtr<CefListValue> args = message->GetArgumentList();
       if (args && args->GetSize() >= 1) {
         int inset = std::max(0, args->GetInt(0));
+        bool hasGlass = (args->GetSize() >= 2 && args->GetType(1) == VTYPE_BOOL);
+        bool glassMode = hasGlass ? args->GetBool(1) : false;
         auto pit = privacy_configs_.find(browser->GetIdentifier());
-        if (pit != privacy_configs_.end()) pit->second.top_inset = inset;
+        if (pit != privacy_configs_.end()) {
+          pit->second.top_inset = inset;
+          if (hasGlass) pit->second.glass_mode = glassMode;
+        }
         CefRefPtr<CefFrame> main = browser->GetMainFrame();
         if (main) {
-          main->ExecuteJavaScript("window.__sxSetTopInset && window.__sxSetTopInset(" + std::to_string(inset) + ");",
-                                  CefString(), 0);
+          std::string js = "window.__sxSetTopInset && window.__sxSetTopInset(" + std::to_string(inset) + ");";
+          if (hasGlass) {
+            js += std::string("window.__sxSetGlassMode && window.__sxSetGlassMode(") + (glassMode ? "true" : "false") + ");";
+          }
+          main->ExecuteJavaScript(js, CefString(), 0);
         }
       }
       return true;
@@ -5309,7 +5559,7 @@ class SXHelperApp : public CefApp,
       return true;
     }
     if (name != "sx.scroll_phase" && name != "sx.reset_overscroll" &&
-        name != "sx.cws_state" && name != "sx.probe_point") {
+        name != "sx.cws_state" && name != "sx.probe_point" && name != "sx.scroll_to") {
       return false;
     }
     auto it = frame_hooks_.find(browser->GetIdentifier());
@@ -5351,6 +5601,14 @@ class SXHelperApp : public CefApp,
         v8Args.push_back(CefV8Value::CreateInt(args->GetInt(0)));
         v8Args.push_back(CefV8Value::CreateInt(args->GetInt(1)));
         it->second.onProbePointFn->ExecuteFunction(nullptr, v8Args);
+      }
+    } else if (name == "sx.scroll_to" && it->second.onScrollToFn &&
+               it->second.onScrollToFn->IsFunction()) {
+      CefRefPtr<CefListValue> args = message->GetArgumentList();
+      if (args && args->GetSize() >= 1) {
+        CefV8ValueList v8Args;
+        v8Args.push_back(CefV8Value::CreateDouble(args->GetDouble(0)));
+        it->second.onScrollToFn->ExecuteFunction(nullptr, v8Args);
       }
     }
     ctx->Exit();

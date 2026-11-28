@@ -15,6 +15,9 @@ final class SwipeNavigationController: NSObject {
 
     var canGoBack: (() -> Bool)?
     var canGoForward: (() -> Bool)?
+    /// Returns true when the active page or inner horizontal scroller (or zoomed visual viewport) can scroll
+    /// horizontally in the given swipe direction, so horizontal panning scrolls content instead of swiping history.
+    var canScrollHorizontally: ((Direction) -> Bool)?
     /// Returns a cached snapshot payload for the destination page (previous page for `.back`, next page for `.forward`).
     var snapshotForDirection: ((Direction) -> NavigationSnapshotPayload?)?
     /// Supplies the active top toolbar + tab-strip inset so web snapshots register 1:1 with `webContentHost`.
@@ -50,6 +53,7 @@ final class SwipeNavigationController: NSObject {
     private var edgeShadowView: SwipeEdgeShadowView?
     private var forwardSlideView: SwipeSnapshotLayerView?
     private var settleTimer: Timer?
+    private var activeAnimationID: UUID?
 
     var isTrackingOrAnimating: Bool {
         if case .idle = state { return false }
@@ -73,16 +77,19 @@ final class SwipeNavigationController: NSObject {
         }
     }
 
-    /// Dismisses any lingering post-commit snapshot smoothly once the real destination page paints
-    /// (fast crossfade on instant BFCache restore, smooth crossfade on fresh-load first paint).
+    /// Dismisses any lingering post-commit snapshot once the real destination page has painted and passed
+    /// BrowserCore's Viz compositor barrier (instant 1-frame swap just like Safari so two pages never ghost).
     func finishTransitionRevealIfNeeded(fromBFCache: Bool = false) {
         guard settleTimer != nil else { return }
+        SwipeDebugLog.write("finishReveal fromBFCache=\(fromBFCache) under=\(underlayView != nil) fwd=\(forwardSlideView != nil)")
         settleTimer?.invalidate()
         settleTimer = nil
-        fadeOutAndCleanup(duration: fromBFCache ? 0.08 : 0.14)
+        _ = fromBFCache
+        removeOverlays()
     }
 
     func cancelImmediately() {
+        activeAnimationID = nil
         settleTimer?.invalidate()
         settleTimer = nil
         resetTargetTransform()
@@ -112,7 +119,17 @@ final class SwipeNavigationController: NSObject {
         }
 
         switch state {
-        case .animating:
+        case .animating(let animDir, let committing):
+            if !isMomentum && phase.contains(.began) {
+                // Allow seamless rapid Back-Back / interruptible trackpad gestures instead of swallowing a new touch.
+                if committing {
+                    finalizeCommitImmediately(direction: animDir)
+                    removeOverlays()
+                } else {
+                    cancelImmediately()
+                }
+                fallthrough
+            }
             // Swallow residual momentum from the gesture we just committed/cancelled
             return isMomentum || phase != []
 
@@ -130,6 +147,10 @@ final class SwipeNavigationController: NSObject {
             guard phase.contains(.began) || phase.contains(.changed) else { return false }
 
             let dir: Direction = dx > 0 ? .back : .forward
+            if canScrollHorizontally?(dir) == true {
+                gestureBlockedForCurrentTouch = true
+                return false
+            }
             if dir == .back && !(canGoBack?() ?? false) {
                 gestureBlockedForCurrentTouch = true
                 return false
@@ -181,6 +202,7 @@ final class SwipeNavigationController: NSObject {
         let bounds = stage.bounds
         let payload = snapshotForDirection?(direction)
         let topInset = topContentInsetProvider?() ?? SafariMetrics.toolbarHeight
+        SwipeDebugLog.write("begin dir=\(direction) dx=\(initialDeltaX) hasPayload=\(payload != nil) payloadSize=\(payload?.logicalSize ?? .zero) fullBleed=\(payload?.isFullBleedBehindToolbar ?? false) bounds=\(bounds.size)")
 
         if direction == .back {
             // Underlay showing previous page snapshot sits directly below `target`
@@ -189,15 +211,16 @@ final class SwipeNavigationController: NSObject {
             stage.addSubview(under, positioned: .below, relativeTo: target)
             self.underlayView = under
 
-            // Subtle dimming veil over the revealed previous page
+            // Subtle dimming veil over the revealed previous page (driven purely by GPU layer opacity)
             let veil = NSView(frame: bounds)
             veil.autoresizingMask = [.width, .height]
             veil.wantsLayer = true
-            veil.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.14).cgColor
+            veil.layer?.backgroundColor = NSColor.black.cgColor
+            veil.layer?.opacity = 0.14
             stage.addSubview(veil, positioned: .above, relativeTo: under)
             self.dimVeilView = veil
 
-            // Crisp soft drop shadow hugging the left edge of the sliding current page
+            // Crisp soft drop shadow hugging the left edge of the sliding current page (driven purely by GPU transform)
             let shadowW: CGFloat = 24
             let shadow = SwipeEdgeShadowView(frame: NSRect(x: -shadowW, y: 0, width: shadowW, height: bounds.height))
             shadow.autoresizingMask = [.height]
@@ -208,7 +231,8 @@ final class SwipeNavigationController: NSObject {
             let veil = NSView(frame: bounds)
             veil.autoresizingMask = [.width, .height]
             veil.wantsLayer = true
-            veil.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.0).cgColor
+            veil.layer?.backgroundColor = NSColor.black.cgColor
+            veil.layer?.opacity = 0.0
             stage.addSubview(veil, positioned: .above, relativeTo: target)
             self.dimVeilView = veil
 
@@ -221,8 +245,9 @@ final class SwipeNavigationController: NSObject {
 
             // Crisp soft drop shadow hugging the left edge of the incoming next page
             let shadowW: CGFloat = 24
-            let shadow = SwipeEdgeShadowView(frame: NSRect(x: bounds.width - shadowW, y: 0, width: shadowW, height: bounds.height))
+            let shadow = SwipeEdgeShadowView(frame: NSRect(x: -shadowW, y: 0, width: shadowW, height: bounds.height))
             shadow.autoresizingMask = [.height]
+            shadow.layer?.transform = CATransform3DMakeTranslation(bounds.width, 0, 0)
             stage.addSubview(shadow, positioned: .above, relativeTo: veil)
             self.edgeShadowView = shadow
         }
@@ -245,9 +270,9 @@ final class SwipeNavigationController: NSObject {
 
             let underX = -parallaxDepth * (1.0 - progress)
             underlayView?.layer?.transform = CATransform3DMakeTranslation(underX, 0, 0)
-            dimVeilView?.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.14 * (1.0 - progress)).cgColor
-            edgeShadowView?.frame.origin.x = clamped - 24.0
-            edgeShadowView?.alphaValue = progress > 0.005 ? 1.0 : 0.0
+            dimVeilView?.layer?.opacity = Float(0.14 * (1.0 - progress))
+            edgeShadowView?.layer?.transform = CATransform3DMakeTranslation(clamped, 0, 0)
+            edgeShadowView?.layer?.opacity = progress > 0.005 ? 1.0 : 0.0
         } else {
             let clamped = max(0.0, min(width, -rawOffsetX))
             let progress = clamped / width
@@ -256,12 +281,60 @@ final class SwipeNavigationController: NSObject {
 
             let currentX = -parallaxDepth * progress
             target.layer?.transform = CATransform3DMakeTranslation(currentX, 0, 0)
-            dimVeilView?.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.14 * progress).cgColor
-            edgeShadowView?.frame.origin.x = incomingX - 24.0
-            edgeShadowView?.alphaValue = progress > 0.005 ? 1.0 : 0.0
+            dimVeilView?.layer?.opacity = Float(0.14 * progress)
+            edgeShadowView?.layer?.transform = CATransform3DMakeTranslation(incomingX, 0, 0)
+            edgeShadowView?.layer?.opacity = progress > 0.005 ? 1.0 : 0.0
         }
 
         CATransaction.commit()
+    }
+
+    private func finalizeCommitImmediately(direction: Direction) {
+        SwipeDebugLog.write("finalizeCommit dir=\(direction) under=\(underlayView != nil) fwd=\(forwardSlideView != nil)")
+
+        // Perform overlay z-order promotion AND target transform reset inside ONE atomic CATransaction.
+        // Crucially, for `.back`, `underlayView` was added `.below` `target` (`webContentHost`): calling
+        // `addSubview(_:positioned:.above, relativeTo:)` on an already-attached subview leaves its CALayer
+        // behind Chromium's remote CALayerHost, exposing the old page + blank view swap as soon as `target`
+        // resets to x=0. Detach `under`, re-add it fresh above `target` with elevated `zPosition`, and only
+        // then reset `target.layer.transform` in the same transaction + flush before triggering navigation.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        edgeShadowView?.removeFromSuperview()
+        edgeShadowView = nil
+        dimVeilView?.removeFromSuperview()
+        dimVeilView = nil
+
+        if direction == .back, let under = underlayView, let stage = stageView, let target = targetPageView {
+            under.removeFromSuperview()
+            under.layer?.removeAnimation(forKey: "swipeSettle")
+            under.layer?.transform = CATransform3DIdentity
+            under.layer?.zPosition = 100
+            stage.addSubview(under, positioned: .above, relativeTo: target)
+        } else if direction == .forward, let slide = forwardSlideView {
+            slide.layer?.removeAnimation(forKey: "swipeSettle")
+            slide.layer?.transform = CATransform3DIdentity
+            slide.layer?.zPosition = 100
+        }
+
+        if let targetLayer = targetPageView?.layer {
+            targetLayer.removeAnimation(forKey: "swipeSettle")
+            targetLayer.transform = CATransform3DIdentity
+        }
+
+        CATransaction.commit()
+        CATransaction.flush()
+
+        settleTimer?.invalidate()
+        settleTimer = Timer.scheduledTimer(withTimeInterval: 1.80, repeats: false) { [weak self] _ in
+            SwipeDebugLog.write("settleTimer-timeout dir=\(direction)")
+            self?.fadeOutAndCleanup(duration: 0.12)
+        }
+
+        state = .idle
+        activeDirection = nil
+        onCommitNavigation?(direction)
     }
 
     private func endSwipe(direction: Direction) {
@@ -275,11 +348,15 @@ final class SwipeNavigationController: NSObject {
         let directedVel = (direction == .back) ? velocityX : -velocityX
 
         let shouldCommit = (progress >= 0.30) || (directedVel >= 520.0 && progress >= 0.06)
+        SwipeDebugLog.write("endSwipe dir=\(direction) progress=\(String(format: "%.3f", progress)) vel=\(String(format: "%.0f", directedVel)) commit=\(shouldCommit)")
         state = .animating(direction, committing: shouldCommit)
 
+        let animGen = UUID()
+        self.activeAnimationID = animGen
+
         let duration: CFTimeInterval = shouldCommit
-            ? max(0.14, min(0.26, Double(1.0 - progress) * 0.28))
-            : max(0.14, min(0.24, Double(progress) * 0.28))
+            ? max(0.14, min(0.25, Double(1.0 - progress) * 0.27))
+            : max(0.14, min(0.24, Double(progress) * 0.27))
         let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
         let parallaxDepth = width * 0.22
 
@@ -287,32 +364,10 @@ final class SwipeNavigationController: NSObject {
         CATransaction.setAnimationDuration(duration)
         CATransaction.setAnimationTimingFunction(timing)
         CATransaction.setCompletionBlock { [weak self] in
-            guard let self else { return }
+            guard let self, self.activeAnimationID == animGen else { return }
+            self.activeAnimationID = nil
             if shouldCommit {
-                // Keep revealed snapshot cleanly visible while navigation settles, then crossfade out
-                self.resetTargetTransform()
-                self.edgeShadowView?.removeFromSuperview()
-                self.edgeShadowView = nil
-                self.dimVeilView?.removeFromSuperview()
-                self.dimVeilView = nil
-
-                // Promote the revealed snapshot ABOVE target briefly so there is zero white blink during page swap
-                if direction == .back, let under = self.underlayView, let stage = self.stageView, let target = self.targetPageView {
-                    under.layer?.transform = CATransform3DIdentity
-                    stage.addSubview(under, positioned: .above, relativeTo: target)
-                }
-
-                // Arm `settleTimer` BEFORE `onCommitNavigation` so `isHoldingCommittedSnapshot` is true
-                // when `navigateBackInActiveTab()` / `navigateForwardInActiveTab()` runs, preventing
-                // `NavigationTransitionCoordinator` from stacking a duplicate programmatic veil.
-                self.settleTimer?.invalidate()
-                self.settleTimer = Timer.scheduledTimer(withTimeInterval: 1.80, repeats: false) { [weak self] _ in
-                    self?.fadeOutAndCleanup(duration: 0.16)
-                }
-
-                self.state = .idle
-                self.activeDirection = nil
-                self.onCommitNavigation?(direction)
+                self.finalizeCommitImmediately(direction: direction)
             } else {
                 self.resetTargetTransform()
                 self.removeOverlays()
@@ -326,29 +381,21 @@ final class SwipeNavigationController: NSObject {
             let finalUnderX = shouldCommit ? 0.0 : -parallaxDepth
             animateTranslationX(on: target.layer, to: finalTargetX, duration: duration, timing: timing)
             animateTranslationX(on: underlayView?.layer, to: finalUnderX, duration: duration, timing: timing)
-            if let shadow = edgeShadowView {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = duration
-                    ctx.timingFunction = timing
-                    shadow.animator().frame.origin.x = finalTargetX - 24.0
-                    if !shouldCommit { shadow.animator().alphaValue = 0.0 }
-                }
+            animateTranslationX(on: edgeShadowView?.layer, to: finalTargetX, duration: duration, timing: timing)
+            if !shouldCommit {
+                animateOpacity(on: edgeShadowView?.layer, to: 0.0, duration: duration, timing: timing)
             }
-            dimVeilView?.layer?.backgroundColor = NSColor.black.withAlphaComponent(shouldCommit ? 0.0 : 0.14).cgColor
+            animateOpacity(on: dimVeilView?.layer, to: shouldCommit ? 0.0 : 0.14, duration: duration, timing: timing)
         } else {
             let finalIncomingX = shouldCommit ? 0.0 : width
             let finalCurrentX = shouldCommit ? -parallaxDepth : 0.0
             animateTranslationX(on: forwardSlideView?.layer, to: finalIncomingX, duration: duration, timing: timing)
             animateTranslationX(on: target.layer, to: finalCurrentX, duration: duration, timing: timing)
-            if let shadow = edgeShadowView {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = duration
-                    ctx.timingFunction = timing
-                    shadow.animator().frame.origin.x = finalIncomingX - 24.0
-                    if !shouldCommit { shadow.animator().alphaValue = 0.0 }
-                }
+            animateTranslationX(on: edgeShadowView?.layer, to: finalIncomingX, duration: duration, timing: timing)
+            if !shouldCommit {
+                animateOpacity(on: edgeShadowView?.layer, to: 0.0, duration: duration, timing: timing)
             }
-            dimVeilView?.layer?.backgroundColor = NSColor.black.withAlphaComponent(shouldCommit ? 0.14 : 0.0).cgColor
+            animateOpacity(on: dimVeilView?.layer, to: shouldCommit ? 0.14 : 0.0, duration: duration, timing: timing)
         }
 
         CATransaction.commit()
@@ -365,6 +412,18 @@ final class SwipeNavigationController: NSObject {
         anim.timingFunction = timing
         layer.transform = targetTransform
         layer.add(anim, forKey: "swipeSettle")
+    }
+
+    private func animateOpacity(on layer: CALayer?, to targetOpacity: Float, duration: CFTimeInterval, timing: CAMediaTimingFunction) {
+        guard let layer else { return }
+        let currentOpacity = layer.presentation()?.opacity ?? layer.opacity
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = currentOpacity
+        anim.toValue = targetOpacity
+        anim.duration = duration
+        anim.timingFunction = timing
+        layer.opacity = targetOpacity
+        layer.add(anim, forKey: "swipeOpacity")
     }
 
     private func fadeOutAndCleanup(duration: TimeInterval) {
@@ -403,14 +462,19 @@ final class SwipeNavigationController: NSObject {
     }
 
     private func removeOverlays() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        underlayView?.layer?.zPosition = 0
         underlayView?.removeFromSuperview()
         underlayView = nil
+        forwardSlideView?.layer?.zPosition = 0
         forwardSlideView?.removeFromSuperview()
         forwardSlideView = nil
         dimVeilView?.removeFromSuperview()
         dimVeilView = nil
         edgeShadowView?.removeFromSuperview()
         edgeShadowView = nil
+        CATransaction.commit()
     }
 }
 
@@ -426,7 +490,7 @@ final class SwipeSnapshotLayerView: NSView {
 
     init(frame: NSRect, payload: NavigationSnapshotPayload?, topContentInset: CGFloat = SafariMetrics.toolbarHeight) {
         self.capturedLogicalSize = payload?.logicalSize ?? .zero
-        self.isFullBleedBehindToolbar = payload?.isFullBleedBehindToolbar ?? false
+        self.isFullBleedBehindToolbar = payload?.isFullBleedBehindToolbar ?? true
         self.topContentInset = max(0.0, topContentInset)
         super.init(frame: frame)
         wantsLayer = true

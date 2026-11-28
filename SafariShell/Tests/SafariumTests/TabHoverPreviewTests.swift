@@ -93,6 +93,26 @@ final class TabHoverPreviewTests: HermeticTestCase {
         XCTAssertTrue(v === anchor)
     }
 
+    func testCloseButtonShownOnlyWhenCanCloseIsTrue() {
+        let horizontalItem = TabHoverPreviewController.PreviewItem(
+            tabID: "h1", title: "Tab", domain: "example.com", favicon: nil, snapshot: nil, isStartPage: false, canClose: false
+        )
+        controller.hoverEntered(item: horizontalItem, placement: .below(anchorView: anchor), in: hostWindow, isDark: false)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.45))
+        if let closeBtn = mirrorValue("closeButton", as: NSView.self) {
+            XCTAssertTrue(closeBtn.isHidden, "Compact/Separate hover preview must hide close button")
+        }
+
+        let verticalItem = TabHoverPreviewController.PreviewItem(
+            tabID: "v1", title: "Tab", domain: "example.com", favicon: nil, snapshot: nil, isStartPage: false, canClose: true
+        )
+        controller.hoverEntered(item: verticalItem, placement: .belowVerticalPill(anchorView: anchor, railRightXInWindow: 64), in: hostWindow, isDark: false)
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.45))
+        if let closeBtn = mirrorValue("closeButton", as: NSView.self) {
+            XCTAssertFalse(closeBtn.isHidden, "Vertical hover preview must show close button")
+        }
+    }
+
     func testPlacementBelowVerticalPillCarriesRailEdge() {
         let p = TabHoverPreviewController.Placement.belowVerticalPill(anchorView: anchor, railRightXInWindow: 123.5)
         guard case .belowVerticalPill(let v, let x) = p else { return XCTFail("wrong case") }

@@ -293,41 +293,55 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertEqual(engine.estimatedScrollY, 712, accuracy: 0.5)
     }
 
-    func testConsecutiveSpacePressesBuildIncreasingMomentum() {
+    func testConsecutiveDiscreteSpaceTapsDoNotBuildMomentum() {
+        // Measure the natural peak speed of a single discrete Space tap first.
+        let baseline = makeEngine(scrollY: 0, contentHeight: 16_000, viewportHeight: 800)
+        baseline.obscuredTopInset = 48 // step = 712 pt
+        var bt: CFTimeInterval = 10.0
+        baseline.triggerSpaceScroll(direction: -1, isRepeat: false, timestamp: bt)
+        var singleTapPeak: CGFloat = baseline.currentKeyboardVelocityForTesting
+        for _ in 0..<120 where baseline.isAnimatingKeyboardScroll {
+            bt += 1.0 / 120.0
+            baseline.stepAnimation(at: bt)
+            singleTapPeak = max(singleTapPeak, baseline.currentKeyboardVelocityForTesting)
+        }
+
         let engine = makeEngine(scrollY: 0, contentHeight: 16_000, viewportHeight: 800)
         engine.obscuredTopInset = 48 // step = 712 pt
 
         var t: CFTimeInterval = 20.0
         engine.triggerSpaceScroll(direction: -1, isRepeat: false, timestamp: t)
-        let firstVel = engine.currentKeyboardVelocityForTesting
+        var peakAcrossRepeatedTaps: CGFloat = engine.currentKeyboardVelocityForTesting
         for _ in 0..<12 {
             t += 1.0 / 120.0
             engine.stepAnimation(at: t)
+            peakAcrossRepeatedTaps = max(peakAcrossRepeatedTaps, engine.currentKeyboardVelocityForTesting)
         }
 
-        // 2nd Space tap mid-glide builds higher momentum chain & velocity than 1st tap
+        // 2nd discrete Space tap mid-glide must NOT escalate momentum chain or peak velocity above single-tap peak.
         engine.triggerSpaceScroll(direction: -1, isRepeat: false, timestamp: t)
-        let secondVel = engine.currentKeyboardVelocityForTesting
-        XCTAssertEqual(engine.currentSpaceMomentumChainForTesting, 1.0, accuracy: 0.001)
-        XCTAssertGreaterThan(secondVel, firstVel * 1.4)
+        XCTAssertEqual(engine.currentSpaceMomentumChainForTesting, 0.0, accuracy: 0.001)
+        peakAcrossRepeatedTaps = max(peakAcrossRepeatedTaps, engine.currentKeyboardVelocityForTesting)
 
         for _ in 0..<12 {
             t += 1.0 / 120.0
             engine.stepAnimation(at: t)
+            peakAcrossRepeatedTaps = max(peakAcrossRepeatedTaps, engine.currentKeyboardVelocityForTesting)
         }
 
-        // 3rd Space tap accelerates even further
+        // 3rd discrete Space tap stays at steady single-page pace (no compounding chain).
         engine.triggerSpaceScroll(direction: -1, isRepeat: false, timestamp: t)
-        let thirdVel = engine.currentKeyboardVelocityForTesting
-        XCTAssertEqual(engine.currentSpaceMomentumChainForTesting, 2.0, accuracy: 0.001)
-        XCTAssertGreaterThan(thirdVel, secondVel)
+        XCTAssertEqual(engine.currentSpaceMomentumChainForTesting, 0.0, accuracy: 0.001)
+        peakAcrossRepeatedTaps = max(peakAcrossRepeatedTaps, engine.currentKeyboardVelocityForTesting)
 
-        for _ in 0..<160 where engine.isAnimatingKeyboardScroll {
+        for _ in 0..<240 where engine.isAnimatingKeyboardScroll {
             t += 1.0 / 120.0
             engine.stepAnimation(at: t)
+            peakAcrossRepeatedTaps = max(peakAcrossRepeatedTaps, engine.currentKeyboardVelocityForTesting)
         }
-        // 1.00 + 1.55 + 2.30 = 4.85 pages (> 3.0 pages, proving compounding distance as well as velocity!)
-        XCTAssertGreaterThan(engine.estimatedScrollY, 712.0 * 4.5)
+        XCTAssertLessThanOrEqual(peakAcrossRepeatedTaps, singleTapPeak + 5.0)
+        // Exactly 3 discrete page steps (3 * 712 = 2136 pt), with zero compounding multiplier.
+        XCTAssertEqual(engine.estimatedScrollY, 712.0 * 3.0, accuracy: 1.5)
     }
 
     func testHoldingSpaceKeyRepeatAcceleratesMomentumAndSettlesWithoutBounceOnRelease() {

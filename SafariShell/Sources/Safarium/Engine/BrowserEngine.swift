@@ -248,7 +248,9 @@ protocol BrowserTabEngine: AnyObject {
     func loadInput(_ input: String)
     func prewarmOrigin(_ url: URL)
     func goBack()
+    func goBack(fromSwipe: Bool)
     func goForward()
+    func goForward(fromSwipe: Bool)
     func reload()
     func reloadIgnoringCache()
     func stopLoading()
@@ -276,6 +278,8 @@ protocol BrowserTabEngine: AnyObject {
     func setPageZoomFactor(_ factor: Double)
     /// Height of the toolbar stack the page runs under; the page is inset by it (BrowserCore `installUnderToolbarInset`).
     func setPageTopInset(_ inset: CGFloat)
+    /// Syncs Liquid Glass mode to BrowserCore so the opaque DOM fixed-header shelf stays off in Glass mode.
+    func setRefractiveGlassToolbar(_ enabled: Bool)
     @discardableResult
     func applyPinchMagnification(_ magnification: CGFloat, atPoint point: NSPoint, isPinching: Bool) -> CGFloat
     func resetPageScale()
@@ -285,6 +289,7 @@ protocol BrowserTabEngine: AnyObject {
     func resetOverscroll()
     func setScrollInteractionActive(_ active: Bool)
     func probeScrollState(atCSSPoint point: NSPoint)
+    func scrollToY(_ y: CGFloat)
     func startDownload(at url: URL)
     func captureSnapshot(completion: @escaping (NSImage?) -> Void)
     func setPreviewSnapshotPaused(_ paused: Bool)
@@ -331,18 +336,22 @@ extension BrowserTabEngine {
     func focusWebContent() {}
     func setPageZoomFactor(_ factor: Double) {}
     func setPageTopInset(_ inset: CGFloat) {}
+    func setRefractiveGlassToolbar(_ enabled: Bool) {}
 
     @discardableResult
     func applyPinchMagnification(_ magnification: CGFloat, atPoint point: NSPoint, isPinching: Bool) -> CGFloat {
         return pageScale
     }
 
+    func goBack(fromSwipe: Bool) { goBack() }
+    func goForward(fromSwipe: Bool) { goForward() }
     func resetPageScale() {}
     func setPageOvershootScale(_ scale: CGFloat) {}
     func setPageOvershootScale(_ scale: CGFloat, anchorPoint: NSPoint) { setPageOvershootScale(scale) }
     func endPageOvershoot() {}
     func resetOverscroll() {}
     func setScrollInteractionActive(_ active: Bool) {}
+    func scrollToY(_ y: CGFloat) {}
     func probeScrollState(atCSSPoint point: NSPoint) {}
     func startDownload(at url: URL) {}
     func setPreviewSnapshotPaused(_ paused: Bool) {}

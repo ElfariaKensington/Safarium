@@ -107,10 +107,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
     override var isFlipped: Bool { true }
 
-    // Outer centered track host (36pt tall, dynamic width min(avail, N * 310pt))
+    // Outer centered track host (36pt tall, dynamic width min(avail, N * 290pt); frame-positioned for synchronized 120Hz animations)
     private let trackHostView = FlippedTrackHostView()
-    private var trackWidthConstraint: NSLayoutConstraint?
-    private var trackCenterXConstraint: NSLayoutConstraint?
+    private var currentTrackTargetWidth: CGFloat = SafariMetrics.activePillSingleTabWidth
 
     private let trackBgView = PassthroughTrackView()
     private var trackGlassView: NSView?
@@ -143,6 +142,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private let focusRingOverlay = SafariFocusRingOverlayView()
 
     private var inactiveTabViews: [CompactInactiveTabView] = []
+    private weak var activeClosingGhostView: CompactInactiveTabView?
     private var separatorViews: [NSView] = []
     private var separatorsInUse = 0
     private var activePillTrackingArea: NSTrackingArea?
@@ -323,33 +323,17 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         wantsLayer = true
         layer?.masksToBounds = false
 
-        trackHostView.translatesAutoresizingMaskIntoConstraints = false
+        // Frame-positioned inside CompactTabAddressBar so open/close/resize animations run in ONE
+        // synchronized Core Animation transaction with slot frames (zero Auto Layout constraint lag/snap).
+        trackHostView.translatesAutoresizingMaskIntoConstraints = true
+        trackHostView.frame = NSRect(x: 0, y: 0, width: SafariMetrics.activePillSingleTabWidth, height: SafariMetrics.tabPillHeight)
         trackHostView.wantsLayer = true
         trackHostView.layer?.masksToBounds = false
         addSubview(trackHostView)
-
-        let twc = trackHostView.widthAnchor.constraint(equalToConstant: SafariMetrics.activePillSingleTabWidth)
-        // Must stay BELOW NSLayoutPriority.windowSizeStayPut (500): above it, a wide track makes AppKit grow the window
-        // (e.g. when the sidebar takes 240 pt) instead of letting the track shrink to the space that is left.
-        twc.priority = .init(480)
-        self.trackWidthConstraint = twc
-
-        let tcxc = trackHostView.centerXAnchor.constraint(equalTo: centerXAnchor, constant: 0.0)
-        tcxc.priority = .init(479)
-        self.trackCenterXConstraint = tcxc
-
-        NSLayoutConstraint.activate([
-            tcxc,
-            trackHostView.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor),
-            trackHostView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
-            trackHostView.topAnchor.constraint(equalTo: topAnchor),
-            trackHostView.bottomAnchor.constraint(equalTo: bottomAnchor),
-            trackHostView.heightAnchor.constraint(equalToConstant: SafariMetrics.tabPillHeight),
-            trackHostView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor),
-            twc
-        ])
+        heightAnchor.constraint(equalToConstant: SafariMetrics.tabPillHeight).isActive = true
 
         // Continuous 36pt recessed translucent stadium track groove (soft recessed fill, zero harsh border)
+        trackBgView.frame = trackHostView.bounds
         trackBgView.wantsLayer = true
         trackBgView.layer?.cornerRadius = SafariMetrics.tabPillCornerRadius
         trackBgView.layer?.cornerCurve = .continuous
@@ -374,6 +358,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 tgv.bottomAnchor.constraint(equalTo: trackBgView.bottomAnchor)
             ])
             self.trackGlassView = tgv
+            ToolbarGlassHDRGuard.shared.register(tgv)
         }
         trackHostView.addSubview(trackBgView)
 
@@ -396,7 +381,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
         activePillSurfaceView.layer?.zPosition = 10
         if #available(macOS 26.0, *) {
-            activePillSurfaceView.layer?.preferredDynamicRange = .constrainedHigh
+            activePillSurfaceView.layer?.preferredDynamicRange = BrowserSettings.shared.isToolbarGlassHDRDisabled ? .standard : .constrainedHigh
         }
 
         // Native macOS 27 Liquid Glass surface (smooth native glass edge, zero painted fake border)
@@ -422,6 +407,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             #endif
             gv.translatesAutoresizingMaskIntoConstraints = false
             activePillGlassHost.addSubview(gv)
+            ToolbarGlassHDRGuard.shared.register(gv)
             NSLayoutConstraint.activate([
                 gv.leadingAnchor.constraint(equalTo: activePillGlassHost.leadingAnchor),
                 gv.trailingAnchor.constraint(equalTo: activePillGlassHost.trailingAnchor),
@@ -1138,33 +1124,33 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         if widthChanged { needsLayout = true }
     }
 
+    private func computeTrackFrame(width targetW: CGFloat, centerOffset: CGFloat) -> NSRect {
+        let avail = bounds.width > 1.0 ? floor(bounds.width) : targetW
+        let clampedW = max(1.0, min(avail, targetW))
+        let rawMinX = (avail - clampedW) * 0.5 + centerOffset
+        let clampedMinX = round(max(0.0, min(avail - clampedW, rawMinX)))
+        return NSRect(x: clampedMinX, y: 0, width: clampedW, height: SafariMetrics.tabPillHeight)
+    }
+
     override func layout() {
         super.layout()
-        // While a 0.28s tab-bar track/slot animation is running, keep the track groove synced
-        // to trackHostView's live animated bounds WITHOUT snapping constraints or killing slot animators!
+        // While a tab-bar track/slot animation is running, don't snap trackHostView or kill slot animators.
         if activeLayoutAnimationCount > 0 {
-            let liveBounds = trackHostView.bounds
-            if liveBounds.width > 10 {
-                trackBgView.frame = liveBounds
-                focusRingOverlay.frame = liveBounds
-            }
             syncProgressBarWidthIfNeeded()
             notifyActivePillRectIfNeeded()
             return
         }
         let targetW = computeFillWidth()
-        // The bar's own width can change outside a live resize (sidebar open/close, zoom, full screen). The track
-        // constraint is now below the window-size priority and no longer drags the window along, so it must follow
-        // the available width here or the manually laid-out slots would overflow into the right-hand capsule.
-        let availableWidthChanged = abs(bounds.width - lastLayoutBoundsWidth) > 0.5
         lastLayoutBoundsWidth = bounds.width
-        if abs((trackWidthConstraint?.constant ?? 0) - targetW) > 0.5 && (!(window?.inLiveResize == false && hasLaidOutOnce) || availableWidthChanged) {
-            trackWidthConstraint?.constant = targetW
-        } else if window?.inLiveResize == true || !hasLaidOutOnce {
-            trackWidthConstraint?.constant = targetW
-        }
+        currentTrackTargetWidth = targetW
         let slotCount = displayedItems.count + (externalDropPlaceholder != nil ? 1 : 0)
-        trackCenterXConstraint?.constant = computeTrackCenterOffset(slotCount: slotCount, trackWidth: targetW)
+        let centerOffset = computeTrackCenterOffset(slotCount: slotCount, trackWidth: targetW)
+        let targetFrame = computeTrackFrame(width: targetW, centerOffset: centerOffset)
+        if abs(trackHostView.frame.origin.x - targetFrame.origin.x) > 0.5
+            || abs(trackHostView.frame.width - targetFrame.width) > 0.5
+            || abs(trackHostView.frame.height - targetFrame.height) > 0.5 {
+            trackHostView.frame = targetFrame
+        }
         trackHostView.layoutSubtreeIfNeeded()
         layoutSlots(animated: false)
         syncProgressBarWidthIfNeeded()
@@ -1303,6 +1289,16 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
     func update(items newItems: [TabPresentationItem], animated: Bool? = nil) {
         guard compactDraggingTabId == nil else { return }
+        // Capture lightweight metadata of the closing active tab BEFORE overwriting `items` so we can
+        // animate a 100% transparent label view directly over the live glass track (never an opaque
+        // bitmap snapshot of NSGlassEffectView or a solid painted pill fill).
+        let prevActiveIDForClose = activeTabID
+        let closingActiveTab = !prevActiveIDForClose.isEmpty
+            && !newItems.contains(where: { $0.id == prevActiveIDForClose })
+            && (newItems.first(where: { $0.isActive })?.id != prevActiveIDForClose)
+        let closingActiveItem: TabPresentationItem? = closingActiveTab
+            ? items.first(where: { $0.id == prevActiveIDForClose })
+            : nil
         self.items = newItems
 
         if let active = items.first(where: { $0.isActive }) {
@@ -1378,7 +1374,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             activeIsLoading = false
         }
 
-        rebuildAndLayout(forceAnimated: animated)
+        rebuildAndLayout(forceAnimated: animated, closingActiveItem: closingActiveItem)
         applyAppearanceToSubviews(animated: hasLaidOutOnce)
         syncProgressBarWidthIfNeeded()
     }
@@ -1553,7 +1549,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         return max(-maxHalfTravel, min(maxHalfTravel, desiredOffset))
     }
 
-    private func rebuildAndLayout(forceAnimated: Bool? = nil) {
+    private func rebuildAndLayout(forceAnimated: Bool? = nil, closingActiveItem: TabPresentationItem? = nil) {
         // Reuse inactive tab views by ID so slots smoothly slide & resize (SafariumTabBarView.swift:919–998)
         var reusable: [String: CompactInactiveTabView] = [:]
         for v in inactiveTabViews { reusable[v.tabID] = v }
@@ -1581,29 +1577,24 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let defaultAnimate = (window?.isVisible == true) && bounds.width > 1.0 && !(window?.inLiveResize ?? true) && hasLaidOutOnce && structureChanged
         let shouldAnimate = forceAnimated ?? defaultAnimate
 
+        // Never kill an in-flight tab open/close/reorder animation when a metadata refresh
+        // (title/favicon/progress) arrives with the exact same tab structure.
+        if !structureChanged && forceAnimated != true && activeLayoutAnimationCount > 0 {
+            for tab in visible where !tab.isActive {
+                if let existing = reusable.removeValue(forKey: tab.id) {
+                    existing.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, theme: theme)
+                    inactiveTabViews.append(existing)
+                }
+            }
+            for (_, leftover) in reusable { inactiveTabViews.append(leftover) }
+            lastActiveTabID = activeTabID
+            return
+        }
+
         let prevActiveID = lastActiveTabID
         let prevActiveFrame = activePillSurfaceView.frame
-
-        let widthChanged = abs((trackWidthConstraint?.constant ?? 0) - targetW) > 0.5
-        let centerChanged = abs((trackCenterXConstraint?.constant ?? 0) - targetCenterX) > 0.5
-        if widthChanged || centerChanged {
-            if shouldAnimate && (window?.isVisible == true) && bounds.width > 1.0 {
-                beginFocusRingDeferral()
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = layoutDuration
-                    ctx.timingFunction = layoutCurve
-                    ctx.allowsImplicitAnimation = true
-                    trackWidthConstraint?.animator().constant = targetW
-                    trackCenterXConstraint?.animator().constant = targetCenterX
-                    layoutSubtreeIfNeeded()
-                }, completionHandler: { [weak self] in
-                    self?.endFocusRingDeferral()
-                })
-            } else {
-                trackWidthConstraint?.constant = targetW
-                trackCenterXConstraint?.constant = targetCenterX
-            }
-        }
+        let targetTrackFrame = computeTrackFrame(width: targetW, centerOffset: targetCenterX)
+        currentTrackTargetWidth = targetTrackFrame.width
 
         for tab in visible where !tab.isActive {
             if let existing = reusable.removeValue(forKey: tab.id) {
@@ -1651,83 +1642,169 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
 
         // If a previously-inactive tab just became the active tab (e.g. closing the current active tab):
-        // 1. Spawn a brief ghost of the closing active pill at its old frame and collapse/fade it out in place
-        //    so the user clearly sees the CURRENT tab closing (never feeling like the left tab was closed).
-        // 2. Glide `activePillSurfaceView` smoothly from the promoted tab's former slot into its new target slot.
+        // 1. Flush `activePillSurfaceView` to the promoted tab's exact former slot BEFORE animating so
+        //    Core Animation glides it out of the surviving tab's slot rather than from the closed tab's slot.
+        // 2. Spawn a closing pill ghost INSIDE `trackHostView` (same coordinate space as the shrinking bar!)
+        //    so it collapses seamlessly into the track's shrinking edge with ZERO gap, ZERO teleport, and
+        //    a fast clean text fade before any clipping occurs.
+        let canAnimatePromotedClose = shouldAnimate && (window?.isVisible == true) && bounds.width > 1.0
+        var pendingGhostCollapse: (ghost: NSView, targetFrame: NSRect)?
         if let promoted = reusable.removeValue(forKey: activeTabID) {
-            let oldActiveFrame = prevActiveFrame
+            let promotedFrameInTrack = promoted.frame
             let prevActiveWasClosed = !visible.contains(where: { $0.id == prevActiveID }) && !prevActiveID.isEmpty && prevActiveID != activeTabID
 
-            if shouldAnimate && prevActiveWasClosed && oldActiveFrame.width > 20 && compactDraggingTabId != activeTabID {
-                let ghost = NSView(frame: oldActiveFrame)
-                ghost.wantsLayer = true
-                ghost.layer?.cornerRadius = oldActiveFrame.height * 0.5
-                ghost.layer?.cornerCurve = .continuous
-                ghost.layer?.backgroundColor = activePillSurfaceView.layer?.backgroundColor
-                    ?? (theme.prefersLightInk
-                        ? NSColor.white.withAlphaComponent(0.16).cgColor
-                        : NSColor.white.withAlphaComponent(0.85).cgColor)
-                trackHostView.addSubview(ghost, positioned: .below, relativeTo: activePillSurfaceView)
-                let collapsedX = oldActiveFrame.minX > promoted.frame.minX ? oldActiveFrame.maxX : oldActiveFrame.minX
-                let collapsedFrame = NSRect(x: collapsedX, y: oldActiveFrame.minY, width: 0, height: oldActiveFrame.height)
-                if let gLayer = ghost.layer {
-                    let fade = CABasicAnimation(keyPath: "opacity")
-                    fade.fromValue = 1.0
-                    fade.toValue = 0.0
-                    fade.duration = 0.14
-                    fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    fade.fillMode = .forwards
-                    fade.isRemovedOnCompletion = false
-                    gLayer.add(fade, forKey: "ghostCloseFade")
-                }
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = layoutDuration
-                    ctx.timingFunction = layoutCurve
-                    ghost.animator().frame = collapsedFrame
-                }, completionHandler: {
-                    ghost.removeFromSuperview()
-                })
-            }
-
-            if shouldAnimate && promoted.frame.width > 10 && compactDraggingTabId != activeTabID {
-                let clampedW = min(max(40.0, promoted.frame.width - 5.0), max(40.0, targetW - 5.0))
-                let clampedX = min(promoted.frame.minX + 2.5, max(2.5, targetW - clampedW - 2.5))
+            if canAnimatePromotedClose && promotedFrameInTrack.width > 10 && compactDraggingTabId != activeTabID {
                 let startFrame = NSRect(
-                    x: clampedX,
+                    x: max(2.5, promotedFrameInTrack.minX + 2.5),
                     y: 2.5,
-                    width: clampedW,
+                    width: max(40.0, promotedFrameInTrack.width - 5.0),
                     height: SafariMetrics.tabPillHeight - 5.0
                 )
-                setFrameNow(activePillSurfaceView, startFrame)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                activePillSurfaceView.layer?.removeAllAnimations()
+                activePillSurfaceView.frame = startFrame
                 activePillSurfaceView.layer?.cornerRadius = startFrame.height * 0.5
                 progressBarHostView.layer?.cornerRadius = startFrame.height * 0.5
                 hdrHighlightView.cornerRadius = startFrame.height * 0.5
+                activePillSurfaceView.layoutSubtreeIfNeeded()
+
+                if prevActiveWasClosed && prevActiveFrame.width > 20, let closedItem = closingActiveItem {
+                    let closedWasRightOfPromoted = prevActiveFrame.midX > promotedFrameInTrack.midX
+                    let hadTabToLeftOfClosed = inactiveTabViews.contains(where: { $0.frame.midX < prevActiveFrame.midX })
+
+                    // Compute exact final frame of the newly active pill in trackHostView coordinates.
+                    let targetActiveFrameInTrack: NSRect = {
+                        let phIdx = externalDropPlaceholder.map { max(0, min(visible.count, $0.index)) }
+                        let inactivePinned = visible.filter { $0.isPinned && !$0.isActive }.count
+                        let m = Self.slotMetrics(trackWidth: targetTrackFrame.width, totalSlots: totalSlots, inactivePinnedCount: inactivePinned, hasVisibleActive: true)
+                        var x: CGFloat = 0
+                        for (i, t) in visible.enumerated() {
+                            if let p = phIdx, p == i { x += m.eachOtherW }
+                            if t.isActive {
+                                return NSRect(x: x + 2.5, y: 2.5, width: max(40.0, m.activeW - 5.0), height: SafariMetrics.tabPillHeight - 5.0)
+                            }
+                            x += t.isPinned ? m.pinnedW : m.eachOtherW
+                        }
+                        return NSRect(x: 2.5, y: 2.5, width: max(40.0, targetTrackFrame.width - 5.0), height: SafariMetrics.tabPillHeight - 5.0)
+                    }()
+
+                    // Render the closing tab as a 100% transparent slot view directly over the live glass
+                    // track (ZERO opaque fill, ZERO opaque offscreen glass snapshot) using the active theme.
+                    let startGhostFrame = NSRect(
+                        x: max(0.0, prevActiveFrame.minX - 2.5),
+                        y: 0.0,
+                        width: prevActiveFrame.width + 5.0,
+                        height: SafariMetrics.tabPillHeight
+                    )
+                    let ghost = CompactInactiveTabView(tabID: closedItem.id)
+                    ghost.frame = startGhostFrame
+                    let closedLabel: String
+                    if closedItem.url?.scheme == "chrome-extension" && !closedItem.title.isEmpty {
+                        closedLabel = closedItem.title
+                    } else if BrowserSettings.shared.alwaysShowWebsiteTitles,
+                              let u = closedItem.url, u.scheme != "safarium", !closedItem.title.isEmpty {
+                        closedLabel = closedItem.title
+                    } else {
+                        closedLabel = URLInputNormalizer.displayDomain(for: closedItem.url)
+                    }
+                    ghost.configure(
+                        title: closedLabel,
+                        url: closedItem.url,
+                        favicon: closedItem.favicon,
+                        isLoading: false,
+                        progress: 1.0,
+                        totalCount: max(2, prevSlotCount),
+                        isPinned: closedItem.isPinned,
+                        theme: theme
+                    )
+                    ghost.layer?.masksToBounds = true
+                    ghost.layer?.zPosition = 5
+                    activeClosingGhostView = ghost
+                    trackHostView.addSubview(ghost, positioned: .below, relativeTo: activePillSurfaceView)
+
+                    // Collapse rightmost tab directly into the shrinking right edge of `trackHostView`,
+                    // leftmost tab into the left edge (`0`), and middle tab into the seam between neighbors.
+                    let collapsedX: CGFloat
+                    if closedWasRightOfPromoted {
+                        collapsedX = max(targetActiveFrameInTrack.maxX + 2.5, targetTrackFrame.width)
+                    } else if !hadTabToLeftOfClosed {
+                        collapsedX = 0.0
+                    } else {
+                        collapsedX = max(0.0, targetActiveFrameInTrack.minX - 2.5)
+                    }
+                    let collapsedFrame = NSRect(x: collapsedX, y: 0.0, width: 0, height: SafariMetrics.tabPillHeight)
+                    pendingGhostCollapse = (ghost: ghost, targetFrame: collapsedFrame)
+                }
+
+                promoted.removeFromSuperview()
+                CATransaction.commit()
+                CATransaction.flush()
+            } else {
+                promoted.removeFromSuperview()
             }
-            promoted.removeFromSuperview()
         }
         lastActiveTabID = activeTabID
 
-        // Closed inactive tabs collapse along the exact slot curve while clearing text opacity early (0.13s)
+        // Animate trackHostView frame, closing ghost, closing inactive tabs, and surviving slots inside ONE
+        // synchronized Core Animation group so the entire tab bar shrinks/centers smoothly at 120fps.
+        let trackFrameChanged = abs(trackHostView.frame.origin.x - targetTrackFrame.origin.x) > 0.5
+            || abs(trackHostView.frame.width - targetTrackFrame.width) > 0.5
+            || abs(trackHostView.frame.height - targetTrackFrame.height) > 0.5
+        let animateTrackNow = shouldAnimate && (window?.isVisible == true) && bounds.width > 1.0
+        if trackFrameChanged && !animateTrackNow {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            trackHostView.frame = targetTrackFrame
+            CATransaction.commit()
+        }
+
+        if let pending = pendingGhostCollapse {
+            let ghost = pending.ghost
+            if let gLayer = ghost.layer {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 1.0
+                fade.toValue = 0.0
+                fade.duration = 0.105
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                fade.fillMode = .forwards
+                fade.isRemovedOnCompletion = false
+                gLayer.opacity = 0.0
+                gLayer.add(fade, forKey: "ghostCloseFade")
+            }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = layoutDuration
+                ctx.timingFunction = layoutCurve
+                ghost.animator().frame = pending.targetFrame
+            }, completionHandler: {
+                ghost.removeFromSuperview()
+            })
+        }
+
+        // Closed inactive tabs collapse along the exact slot curve while clearing text opacity early (0.10s)
         // so neighboring labels never overlap during the slide.
         for (goneID, gone) in reusable {
             if shouldAnimate && goneID != hiddenDraggedTabID {
                 gone.wantsLayer = true
-                let collapseFrame = NSRect(x: gone.frame.minX, y: gone.frame.minY, width: 0, height: gone.frame.height)
+                let collapseX = gone.frame.maxX >= trackHostView.bounds.width - 2.0
+                    ? targetTrackFrame.width
+                    : min(gone.frame.minX, targetTrackFrame.width)
+                let collapseFrame = NSRect(x: collapseX, y: gone.frame.minY, width: 0, height: gone.frame.height)
                 if let goneLayer = gone.layer {
                     let fade = CABasicAnimation(keyPath: "opacity")
                     fade.fromValue = Float(gone.alphaValue)
                     fade.toValue = 0.0
-                    fade.duration = 0.13
+                    fade.duration = 0.105
                     fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     fade.fillMode = .forwards
                     fade.isRemovedOnCompletion = false
+                    goneLayer.opacity = 0.0
                     goneLayer.add(fade, forKey: "inactiveTabCloseFade")
                 }
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = layoutDuration
                     ctx.timingFunction = layoutCurve
                     gone.animator().frame = collapseFrame
-                    gone.animator().alphaValue = 0.0
                 }, completionHandler: {
                     gone.removeFromSuperview()
                 })
@@ -1738,7 +1815,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
         layoutSlots(
             animated: shouldAnimate,
-            targetTrackWidth: targetW,
+            targetTrackFrame: (trackFrameChanged && animateTrackNow) ? targetTrackFrame : nil,
+            targetTrackWidth: targetTrackFrame.width,
             duration: layoutDuration,
             timingFunction: layoutCurve
         )
@@ -1756,12 +1834,13 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
     private func layoutSlots(
         animated: Bool,
+        targetTrackFrame: NSRect? = nil,
         targetTrackWidth: CGFloat? = nil,
         duration: TimeInterval = 0.24,
         timingFunction: CAMediaTimingFunction = CAMediaTimingFunction(controlPoints: 0.20, 0.90, 0.25, 1.0)
     ) {
         let canAnimate = animated && (window?.isVisible == true) && bounds.width > 1.0
-        let w = targetTrackWidth ?? ((trackWidthConstraint?.constant ?? 0) > 10 ? (trackWidthConstraint?.constant ?? bounds.width) : max(310, bounds.width))
+        let w = targetTrackWidth ?? (currentTrackTargetWidth > 10 ? currentTrackTargetWidth : max(310, bounds.width))
         let h: CGFloat = SafariMetrics.tabPillHeight
         let trackRect = NSRect(x: 0, y: 0, width: w, height: h)
         if !canAnimate {
@@ -1809,6 +1888,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         var inactiveIdx = 0
         var curX: CGFloat = 0
         var animatedFrames: [(NSView, NSRect)] = []
+        if canAnimate, let targetTrackFrame {
+            animatedFrames.append((trackHostView, targetTrackFrame))
+        }
         if canAnimate && abs(trackBgView.frame.width - trackRect.width) > 0.5 {
             animatedFrames.append((trackBgView, trackRect))
         }
@@ -1818,10 +1900,15 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = duration
                     ctx.timingFunction = timingFunction
+                    ctx.allowsImplicitAnimation = true
                     for (v, f) in animatedFrames {
                         v.animator().frame = f
                         v.animator().alphaValue = 1.0
                     }
+                    // Drive Auto Layout inside the implicit animation context so NSGlassEffectView's
+                    // internal glass sublayers animate width in 120fps lockstep instead of snapping at t=0.
+                    trackBgView.layoutSubtreeIfNeeded()
+                    activePillSurfaceView.layoutSubtreeIfNeeded()
                 }, completionHandler: { [weak self] in
                     self?.endFocusRingDeferral()
                 })
@@ -2133,17 +2220,36 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private func applyAppearanceToSubviews(animated: Bool = false) {
         // Track background smooth 0.22s color crossfade (exact SafariumTabBarView.swift:798)
         let useGlassTrack = BrowserSettings.shared.refractiveGlassToolbar
+        let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
         if #available(macOS 26.0, *), let tgv = trackGlassView as? NSGlassEffectView {
             tgv.isHidden = !useGlassTrack
             if useGlassTrack {
                 tgv.style = .regular
                 tgv.appearance = theme.preferredAppearance
-                tgv.tintColor = theme.prefersLightInk
-                    ? NSColor.black.withAlphaComponent(0.22)
-                    : NSColor.white.withAlphaComponent(0.18)
+                if hdrDisabled {
+                    // When HDR is disabled, NSGlassEffectView loses its 1.2x HDR lift over white/black pages;
+                    // use a crisp SDR frosted recess so the tab track and pills remain unmistakable.
+                    tgv.tintColor = theme.prefersLightInk
+                        ? NSColor(srgbRed: 0.24, green: 0.24, blue: 0.27, alpha: 0.36)
+                        : NSColor.black.withAlphaComponent(0.085)
+                } else {
+                    tgv.tintColor = theme.prefersLightInk
+                        ? NSColor.black.withAlphaComponent(0.22)
+                        : NSColor.white.withAlphaComponent(0.18)
+                }
             }
         }
-        let targetTrackCg = useGlassTrack ? NSColor.clear.cgColor : theme.tabTrackBackgroundColor.cgColor
+        let targetTrackCg: CGColor = {
+            if useGlassTrack {
+                if hdrDisabled {
+                    return (theme.prefersLightInk
+                        ? NSColor.white.withAlphaComponent(0.06)
+                        : NSColor.black.withAlphaComponent(0.035)).cgColor
+                }
+                return NSColor.clear.cgColor
+            }
+            return theme.tabTrackBackgroundColor.cgColor
+        }()
         if lastTrackBgColor != targetTrackCg {
             if animated, let prev = lastTrackBgColor, let layer = trackBgView.layer {
                 let anim = CABasicAnimation(keyPath: "backgroundColor")
@@ -2159,6 +2265,18 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             CATransaction.commit()
             lastTrackBgColor = targetTrackCg
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if useGlassTrack && hdrDisabled {
+            trackBgView.layer?.borderWidth = 0.5
+            trackBgView.layer?.borderColor = (theme.prefersLightInk
+                ? NSColor.white.withAlphaComponent(0.16)
+                : NSColor.black.withAlphaComponent(0.12)).cgColor
+        } else {
+            trackBgView.layer?.borderWidth = 0.0
+            trackBgView.layer?.borderColor = nil
+        }
+        CATransaction.commit()
 
         // Native Liquid Glass active pill (or exact macOS 27 Safari Private dark charcoal `#5B5B5E` active pill!)
         let screen = window?.screen ?? NSScreen.main
@@ -2223,20 +2341,56 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             activePillSurfaceView.layer?.backgroundColor = privColor.cgColor
             activePillSurfaceView.layer?.borderWidth = 0.0
         } else if #available(macOS 26.0, *), let gv = activePillGlassView as? NSGlassEffectView {
-            activePillSurfaceView.layer?.preferredDynamicRange = theme.prefersLightInk ? .standard : .constrainedHigh
-            activePillGlassHost.layer?.preferredDynamicRange = theme.prefersLightInk ? .standard : .constrainedHigh
-            gv.layer?.preferredDynamicRange = theme.prefersLightInk ? .standard : .constrainedHigh
+            let pillRange: CALayer.DynamicRange = (theme.prefersLightInk || hdrDisabled) ? .standard : .constrainedHigh
+            HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: gv.layer)
+            HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: trackGlassView?.layer)
+            activePillSurfaceView.layer?.preferredDynamicRange = pillRange
+            activePillGlassHost.layer?.preferredDynamicRange = pillRange
+            gv.layer?.preferredDynamicRange = pillRange
             activePillGlassHost.isHidden = false
             gv.style = .regular
             gv.appearance = theme.preferredAppearance
             gv.cornerRadius = activePillSurfaceView.layer?.cornerRadius ?? SafariMetrics.tabInnerCornerRadius
             if theme.prefersLightInk {
+                if hdrDisabled {
+                    let r = min(1.0, fill.redComponent * 0.45 + 0.22)
+                    let g = min(1.0, fill.greenComponent * 0.45 + 0.22)
+                    let b = min(1.0, fill.blueComponent * 0.45 + 0.25)
+                    gv.tintColor = NSColor(srgbRed: r, green: g, blue: b, alpha: 0.46)
+                    activePillSurfaceView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+                    activePillSurfaceView.layer?.borderWidth = 0.5
+                    activePillSurfaceView.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+                    activePillSurfaceView.layer?.shadowColor = NSColor.black.cgColor
+                    activePillSurfaceView.layer?.shadowOpacity = 0.28
+                    activePillSurfaceView.layer?.shadowRadius = 3.0
+                    activePillSurfaceView.layer?.shadowOffset = CGSize(width: 0, height: -1)
+                } else {
+                    gv.tintColor = NSColor(
+                        srgbRed: fill.redComponent,
+                        green: fill.greenComponent,
+                        blue: fill.blueComponent,
+                        alpha: 0.14
+                    )
+                    activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
+                    activePillSurfaceView.layer?.borderWidth = 0.0
+                    activePillSurfaceView.layer?.shadowOpacity = 0.0
+                }
+            } else if hdrDisabled {
                 gv.tintColor = NSColor(
                     srgbRed: fill.redComponent,
                     green: fill.greenComponent,
                     blue: fill.blueComponent,
-                    alpha: 0.14
+                    alpha: 0.92
                 )
+                activePillSurfaceView.layer?.backgroundColor = NSColor(
+                    srgbRed: fill.redComponent,
+                    green: fill.greenComponent,
+                    blue: fill.blueComponent,
+                    alpha: 0.88
+                ).cgColor
+                activePillSurfaceView.layer?.borderWidth = 0.5
+                activePillSurfaceView.layer?.borderColor = NSColor.black.withAlphaComponent(0.16).cgColor
+                activePillSurfaceView.layer?.shadowOpacity = 0.0
             } else {
                 gv.tintColor = NSColor(
                     red: fill.redComponent,
@@ -2245,13 +2399,15 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                     alpha: 0.42,
                     linearExposure: exposure
                 )
+                activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
+                activePillSurfaceView.layer?.borderWidth = 0.0
+                activePillSurfaceView.layer?.shadowOpacity = 0.0
             }
-            activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
-            activePillSurfaceView.layer?.borderWidth = 0.0
         } else {
             activePillGlassHost.isHidden = false
             activePillSurfaceView.layer?.backgroundColor = fill.withAlphaComponent(0.90).cgColor
             activePillSurfaceView.layer?.borderWidth = 0.0
+            activePillSurfaceView.layer?.shadowOpacity = 0.0
         }
         activePillHoverTintView.layer?.backgroundColor = pillLightInk
             ? NSColor.white.withAlphaComponent(0.06).cgColor
@@ -2266,6 +2422,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
         hdrHighlightView.isLightInkOnDark = pillLightInk
         hdrHighlightView.accentTintColor = theme.sampledColor
+        hdrHighlightView.updateHDRColors()
 
         if activeIsStartPage || isTabOverviewActive {
             let phInk = placeholderSecondaryInk()
@@ -2307,6 +2464,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         for v in inactiveTabViews {
             v.applyTheme(theme)
         }
+        activeClosingGhostView?.applyTheme(theme)
         for sep in separatorViews {
             sep.layer?.backgroundColor = theme.tabDividerColor.cgColor
         }
@@ -2529,6 +2687,16 @@ private final class CompactInactiveTabView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = false
+        // Required so AppKit creates real Core Animation `bounds` + `position` animations during
+        // `animator().frame` updates instead of snapping custom-drawn inactive tabs at t=0.
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layerContentsPlacement = .center
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = abs(newSize.width - frame.width) > 0.5 || abs(newSize.height - frame.height) > 0.5
+        super.setFrameSize(newSize)
+        if changed { needsDisplay = true }
     }
 
     required init?(coder: NSCoder) { fatalError() }

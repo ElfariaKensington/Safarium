@@ -261,14 +261,38 @@ final class WindowTabLifecycleTests: T8WindowTestCase {
         XCTAssertEqual(wc.openTabCount, 1)
     }
 
-    func testReopenAddsTabAndActivatesIt() {
+    func testReopenAddsTabAtOriginalIndexAndActivatesIt() {
         let (wc, _) = makeWindow()
         _ = openTabs(wc, count: 2)
         wc.closeTab(at: 0)
         wc.reopenLastClosedTab()
         XCTAssertEqual(wc.openTabCount, 2)
-        XCTAssertEqual(t8ActiveIndex(wc), 1)
+        XCTAssertEqual(t8ActiveIndex(wc), 0)
         XCTAssertEqual(wc.activeWebPageURLString, "https://t0.example.com/")
+    }
+
+    func testReopenRestoresExactOriginalTabOrderAcrossMiddleAndMultipleCloses() {
+        let (wc, _) = makeWindow()
+        _ = openTabs(wc, count: 4) // [t0, t1, t2, t3]
+        wc.closeTab(at: 2) // close t2 -> [t0, t1, t3]
+        wc.closeTab(at: 1) // close t1 -> [t0, t3]
+
+        wc.reopenLastClosedTab() // t1 back at index 1 -> [t0, t1, t3]
+        XCTAssertEqual(t8ActiveIndex(wc), 1)
+        XCTAssertEqual(t8Tabs(wc).map { $0.currentURL?.absoluteString ?? "" }, [
+            "https://t0.example.com/",
+            "https://t1.example.com/",
+            "https://t3.example.com/"
+        ])
+
+        wc.reopenLastClosedTab() // t2 back at index 2 -> [t0, t1, t2, t3]
+        XCTAssertEqual(t8ActiveIndex(wc), 2)
+        XCTAssertEqual(t8Tabs(wc).map { $0.currentURL?.absoluteString ?? "" }, [
+            "https://t0.example.com/",
+            "https://t1.example.com/",
+            "https://t2.example.com/",
+            "https://t3.example.com/"
+        ])
     }
 
     func testReopenClosedTabAtReversedIndexPicksByRecency() {
