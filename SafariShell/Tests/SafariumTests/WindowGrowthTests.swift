@@ -73,13 +73,17 @@ final class WindowGrowthTests: HermeticTestCase {
         let bar = bars.first!
         let barRect = bar.convert(bar.bounds, to: nil)
         var rightmost: CGFloat = 0
-        func scan(_ v: NSView) {
+        func scan(_ v: NSView, clipRect: NSRect?) {
             guard !v.isHidden, v.alphaValue > 0.01 else { return }
-            let r = v.convert(v.bounds, to: nil)
-            if r.width > 1 { rightmost = max(rightmost, r.maxX) }
-            v.subviews.forEach(scan)
+            let raw = v.convert(v.bounds, to: nil)
+            let visible = clipRect.map { raw.intersection($0) } ?? raw
+            if !visible.isNull, visible.width > 1 { rightmost = max(rightmost, visible.maxX) }
+            // Respect clipping ancestors (e.g., AppKit's scrollable _NSKeyboardFocusClipView field editor).
+            let clipsChildren = v.clipsToBounds || v.layer?.masksToBounds == true || v is NSClipView
+            let nextClip = clipsChildren ? visible : clipRect
+            v.subviews.forEach { scan($0, clipRect: nextClip) }
         }
-        scan(bar)
+        scan(bar, clipRect: nil)
         XCTAssertLessThanOrEqual(rightmost, barRect.maxX + 0.5, "tab strip content overflows the tab bar (pill at \(rightmost), bar ends at \(barRect.maxX))")
         let rightCapsule = capsules.map { $0.convert($0.bounds, to: nil) }.filter { $0.minX > barRect.midX }.min { $0.minX < $1.minX }
         if let rightCapsule { XCTAssertLessThanOrEqual(rightmost, rightCapsule.minX + 0.5, "tab strip overlaps the right action capsule") }

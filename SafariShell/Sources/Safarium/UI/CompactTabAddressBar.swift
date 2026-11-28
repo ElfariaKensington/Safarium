@@ -499,6 +499,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
         centeredTitleClipView.translatesAutoresizingMaskIntoConstraints = false
         centeredTitleClipView.wantsLayer = true
+        centeredTitleClipView.clipsToBounds = true
         centeredTitleClipView.layer?.masksToBounds = true
         activePillSurfaceView.addSubview(centeredTitleClipView)
 
@@ -524,6 +525,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         addressTextField.cell?.usesSingleLineMode = true
         addressTextField.cell?.wraps = false
         addressTextField.cell?.isScrollable = true
+        addressTextField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        addressTextField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         addressTextField.delegate = self
         addressTextField.isHidden = true
         activePillSurfaceView.addSubview(addressTextField)
