@@ -2510,7 +2510,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       }
     }
   }
-  NSString *currentSig = [NSString stringWithFormat:@"V9:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
+  NSString *currentSig = [NSString stringWithFormat:@"V13:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
   NSString *sigPath = self.extensionsRootDir.length
                           ? [self.extensionsRootDir stringByAppendingPathComponent:@".bridge_sig"]
                           : nil;
@@ -3032,6 +3032,186 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
   }
 }
 
+/// Repairs converted Safari/Firefox MV3 extensions already installed on disk:
+/// 1) Injects `<script src="/sx-mv3-polyfill.js"></script>` into secondary HTML pages (e.g. picker-ui.html,
+///    zapper-ui.html, unpicker-ui.html, strictblock.html, matched-rules.html, report.html) that rely on `self.browser`.
+/// 2) Replaces Safari-WebKit-only uBOL `ext-compat.js` / `ext-offscreen.js` workarounds (which strip modifyHeaders/tabIds
+///    DNR rules, corrupt regexSubstitution requestDomains -> domains, disable offscreen filter compilation, and bounce
+///    static rulesets on window focus) with Chromium-native equivalents.
+static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictionary *manifest, NSString *manifestPath) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *polyfillPath = [dir stringByAppendingPathComponent:@"sx-mv3-polyfill.js"];
+  if (![fm fileExistsAtPath:polyfillPath]) return NO;
+
+  BOOL modified = NO;
+  BOOL manifestModified = NO;
+
+  // 1. Ensure EVERY .html/.htm page in a converted extension loads /sx-mv3-polyfill.js so `self.browser` is defined.
+  NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:dir];
+  NSString *rel = nil;
+  while ((rel = [enumerator nextObject]) != nil) {
+    NSString *firstComp = [[rel pathComponents] firstObject];
+    if ([firstComp isEqualToString:@"_metadata"] || [firstComp isEqualToString:@"node_modules"]) {
+      [enumerator skipDescendants];
+      continue;
+    }
+    NSString *ext = [[rel pathExtension] lowercaseString];
+    if (![ext isEqualToString:@"html"] && ![ext isEqualToString:@"htm"]) continue;
+    NSString *abs = SXContainedPath(dir, rel);
+    if (!abs) continue;
+    NSString *html = [NSString stringWithContentsOfFile:abs encoding:NSUTF8StringEncoding error:nil];
+    if (!html.length || [html containsString:@"sx-mv3-polyfill.js"]) continue;
+    NSString *tag = @"<script src=\"/sx-mv3-polyfill.js\"></script>";
+    NSRange headRange = [html rangeOfString:@"<head>" options:NSCaseInsensitiveSearch];
+    NSString *patched = nil;
+    if (headRange.location != NSNotFound) {
+      patched = [html stringByReplacingCharactersInRange:NSMakeRange(NSMaxRange(headRange), 0)
+                                              withString:[NSString stringWithFormat:@"\n  %@", tag]];
+    } else {
+      NSRange scriptRange = [html rangeOfString:@"<script" options:NSCaseInsensitiveSearch];
+      if (scriptRange.location != NSNotFound) {
+        patched = [html stringByReplacingCharactersInRange:NSMakeRange(scriptRange.location, 0)
+                                                withString:[NSString stringWithFormat:@"%@\n", tag]];
+      } else {
+        patched = [NSString stringWithFormat:@"%@\n%@", tag, html];
+      }
+    }
+    if (patched && ![patched isEqualToString:html]) {
+      [patched writeToFile:abs atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      modified = YES;
+    }
+  }
+
+  // 2. Replace Safari-WebKit-specific uBOL `js/ext-compat.js` shim with Chromium-native DNR pass-through.
+  NSString *extCompatPath = SXContainedPath(dir, @"js/ext-compat.js");
+  if (extCompatPath && [fm fileExistsAtPath:extCompatPath]) {
+    NSString *compatSrc = [NSString stringWithContentsOfFile:extCompatPath encoding:NSUTF8StringEncoding error:nil];
+    if (compatSrc.length &&
+        ![compatSrc containsString:@"/*SX_CHROMIUM_EXT_COMPAT_V1*/"] &&
+        [compatSrc containsString:@"safari.seenRealms"] &&
+        [compatSrc containsString:@"uBOL-home/issues/515"]) {
+      NSString *chromiumCompat =
+          @"/*SX_CHROMIUM_EXT_COMPAT_V1*/\n"
+          @"import { deepEquals } from './deep-compare.js';\n"
+          @"export const webext = self.browser || self.chrome;\n"
+          @"const nativeDNR = webext.declarativeNetRequest;\n"
+          @"export function normalizeDNRRules(rules, ruleIds) {\n"
+          @"    if ( Array.isArray(rules) === false ) { return rules; }\n"
+          @"    const selectedRules = Array.isArray(ruleIds)\n"
+          @"        ? rules.filter(rule => ruleIds.includes(rule.id))\n"
+          @"        : rules;\n"
+          @"    selectedRules.forEach(rule => {\n"
+          @"        const { condition } = rule;\n"
+          @"        if ( condition && Array.isArray(condition.domains) ) {\n"
+          @"            condition.initiatorDomains = condition.domains;\n"
+          @"            delete condition.domains;\n"
+          @"        }\n"
+          @"        if ( condition && Array.isArray(condition.excludedDomains) ) {\n"
+          @"            condition.excludedInitiatorDomains = condition.excludedDomains;\n"
+          @"            delete condition.excludedDomains;\n"
+          @"        }\n"
+          @"    });\n"
+          @"    return selectedRules;\n"
+          @"}\n"
+          @"export const dnr = {\n"
+          @"    DYNAMIC_RULESET_ID: nativeDNR.DYNAMIC_RULESET_ID || '_dynamic',\n"
+          @"    MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: nativeDNR.MAX_NUMBER_OF_ENABLED_STATIC_RULESETS,\n"
+          @"    MAX_NUMBER_OF_REGEX_RULES: nativeDNR.MAX_NUMBER_OF_REGEX_RULES || nativeDNR.MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES,\n"
+          @"    ResourceType: nativeDNR.ResourceType,\n"
+          @"    RuleConditionKeys: nativeDNR.RuleConditionKeys,\n"
+          @"    getAvailableStaticRuleCount(...args) { return nativeDNR.getAvailableStaticRuleCount(...args); },\n"
+          @"    getDynamicRules(filter) {\n"
+          @"        const p = filter ? nativeDNR.getDynamicRules(filter) : nativeDNR.getDynamicRules();\n"
+          @"        return Promise.resolve(p).then(rules => Array.isArray(rules) ? normalizeDNRRules(rules, filter?.ruleIds) : []).catch(() => []);\n"
+          @"    },\n"
+          @"    getEnabledRulesets(...args) { return nativeDNR.getEnabledRulesets(...args); },\n"
+          @"    getMatchedRules(...args) { return nativeDNR.getMatchedRules(...args); },\n"
+          @"    getSessionRules(filter) {\n"
+          @"        const p = filter ? nativeDNR.getSessionRules(filter) : nativeDNR.getSessionRules();\n"
+          @"        return Promise.resolve(p).then(rules => Array.isArray(rules) ? normalizeDNRRules(rules, filter?.ruleIds) : []).catch(() => []);\n"
+          @"    },\n"
+          @"    isRegexSupported(...args) { return nativeDNR.isRegexSupported(...args); },\n"
+          @"    updateDynamicRules(options) { return nativeDNR.updateDynamicRules(options); },\n"
+          @"    updateEnabledRulesets(...args) { return nativeDNR.updateEnabledRulesets(...args); },\n"
+          @"    updateSessionRules(options) { return nativeDNR.updateSessionRules(options); },\n"
+          @"    async setAllowAllRules(id, allowed, notAllowed, reverse, priority) {\n"
+          @"        const beforeRules = await this.getDynamicRules({ ruleIds: [ id+0 ] });\n"
+          @"        const addRules = [];\n"
+          @"        if ( reverse || allowed.length || notAllowed.length ) {\n"
+          @"            const rule0 = {\n"
+          @"                id: id+0,\n"
+          @"                action: { type: 'allowAllRequests' },\n"
+          @"                condition: { resourceTypes: [ 'main_frame' ] },\n"
+          @"                priority,\n"
+          @"            };\n"
+          @"            if ( allowed.length ) {\n"
+          @"                rule0.condition.requestDomains = allowed;\n"
+          @"            } else if ( notAllowed.length ) {\n"
+          @"                rule0.condition.excludedRequestDomains = notAllowed;\n"
+          @"            }\n"
+          @"            addRules.push(rule0);\n"
+          @"        }\n"
+          @"        if ( deepEquals(addRules, beforeRules) ) { return false; }\n"
+          @"        return this.updateDynamicRules({\n"
+          @"            addRules,\n"
+          @"            removeRuleIds: beforeRules.map(r => r.id),\n"
+          @"        }).then(() => true).catch(() => false);\n"
+          @"    },\n"
+          @"    setExtensionActionOptions(...args) { return nativeDNR.setExtensionActionOptions(...args); },\n"
+          @"};\n";
+      [chromiumCompat writeToFile:extCompatPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      modified = YES;
+    }
+  }
+
+  // 3. Enable Chromium's native offscreen filter compiler in Safari-converted uBOL so custom rules & imported lists work.
+  NSString *extOffscreenPath = SXContainedPath(dir, @"js/ext-offscreen.js");
+  NSString *compileHtmlPath = SXContainedPath(dir, @"js/offscreen/compile-filters.html");
+  if (extOffscreenPath && compileHtmlPath &&
+      [fm fileExistsAtPath:extOffscreenPath] && [fm fileExistsAtPath:compileHtmlPath]) {
+    NSString *offSrc = [NSString stringWithContentsOfFile:extOffscreenPath encoding:NSUTF8StringEncoding error:nil];
+    if (offSrc.length &&
+        ![offSrc containsString:@"/*SX_CHROMIUM_OFFSCREEN_V1*/"] &&
+        [offSrc containsString:@"supportsOffscreenDocument = false"]) {
+      NSString *chromiumOffscreen =
+          @"/*SX_CHROMIUM_OFFSCREEN_V1*/\n"
+          @"const offscreen = (self.browser || self.chrome)?.offscreen;\n"
+          @"export const supportsOffscreenDocument = typeof offscreen?.createDocument === 'function';\n"
+          @"export async function createOffscreenDocument(url) {\n"
+          @"    if ( !supportsOffscreenDocument ) { return; }\n"
+          @"    try { await offscreen.closeDocument(); } catch {}\n"
+          @"    await offscreen.createDocument({\n"
+          @"        url,\n"
+          @"        reasons: [ 'BLOBS' ],\n"
+          @"        justification: 'Compile custom filter lists',\n"
+          @"    });\n"
+          @"}\n"
+          @"export async function closeOffscreenDocument() {\n"
+          @"    if ( !supportsOffscreenDocument ) { return; }\n"
+          @"    try { await offscreen.closeDocument(); } catch {}\n"
+          @"}\n";
+      [chromiumOffscreen writeToFile:extOffscreenPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      modified = YES;
+      NSMutableArray *perms = [manifest[@"permissions"] isKindOfClass:[NSArray class]]
+                                  ? [manifest[@"permissions"] mutableCopy]
+                                  : [NSMutableArray array];
+      if (![perms containsObject:@"offscreen"]) {
+        [perms addObject:@"offscreen"];
+        manifest[@"permissions"] = perms;
+        manifestModified = YES;
+      }
+    }
+  }
+
+  if (manifestModified) {
+    NSData *updated = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:nil];
+    if (updated) {
+      [updated writeToFile:manifestPath atomically:YES];
+    }
+  }
+  return modified;
+}
+
 /// Injects an idempotent MV3 Service Worker active-tab, badge & contextMenus bridge directly at the top
 /// of the extension's existing `service_worker` JS file (keeping `manifest.json` 100% untouched).
 /// Returns YES if the service worker file on disk was modified.
@@ -3045,6 +3225,8 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
                                                                   options:NSJSONReadingMutableContainers
                                                                     error:nil];
   if (![manifest isKindOfClass:[NSMutableDictionary class]]) return NO;
+
+  BOOL repairedConverted = SXRepairConvertedExtensionDirectory(dir, manifest, manifestPath);
 
   NSMutableDictionary *bg = [manifest[@"background"] isKindOfClass:[NSMutableDictionary class]]
                                 ? manifest[@"background"]
@@ -3123,7 +3305,7 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
     }
   }
 
-  if ([manifest[@"manifest_version"] integerValue] != 3 || !sw.length) return NO;
+  if ([manifest[@"manifest_version"] integerValue] != 3 || !sw.length) return repairedConverted;
 
   [self startBridgeServerIfNeeded];
   if (_bridgePort == 0 || _bridgeToken.empty()) return NO;
@@ -3135,7 +3317,7 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
   NSString *swContent = [NSString stringWithContentsOfFile:swAbsPath encoding:NSUTF8StringEncoding error:nil];
   if (!swContent.length) return NO;
 
-  // Strip any previous V2..V8 bridge block before injecting current session's port & token
+  // Strip any previous V2..V13 bridge block or ES-module bridge import before injecting current session's port & token
   NSString *cleanBody = swContent;
   for (NSArray<NSString *> *pair in @[
          @[ @"/*SX_SW_BRIDGE_START_V2*/", @"/*SX_SW_BRIDGE_END_V2*/" ],
@@ -3148,7 +3330,8 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
          @[ @"/*SX_SW_BRIDGE_START_V9*/", @"/*SX_SW_BRIDGE_END_V9*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V10*/", @"/*SX_SW_BRIDGE_END_V10*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V11*/", @"/*SX_SW_BRIDGE_END_V11*/" ],
-         @[ @"/*SX_SW_BRIDGE_START_V12*/", @"/*SX_SW_BRIDGE_END_V12*/" ]
+         @[ @"/*SX_SW_BRIDGE_START_V12*/", @"/*SX_SW_BRIDGE_END_V12*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V13*/", @"/*SX_SW_BRIDGE_END_V13*/" ]
        ]) {
     NSRange sRange = [cleanBody rangeOfString:pair[0]];
     NSRange eRange = [cleanBody rangeOfString:pair[1]];
@@ -3162,9 +3345,13 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
           stringByAppendingString:[cleanBody substringFromIndex:afterEnd]];
     }
   }
+  NSString *modImportLine = @"import \"/sx-sw-bridge-mod.js\";\n";
+  while ([cleanBody hasPrefix:modImportLine]) {
+    cleanBody = [cleanBody substringFromIndex:modImportLine.length];
+  }
 
-  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V12*/";
-  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V12*/";
+  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V13*/";
+  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V13*/";
   NSString *loopbackHost = [NSString stringWithFormat:@"%d.%d.%d.%d", 127, 0, 0, 1];
   NSString *baseURL = [NSString stringWithFormat:@"http://%@:%u", loopbackHost, (unsigned)_bridgePort];
   NSString *canonDir = [[dir stringByStandardizingPath] stringByResolvingSymlinksInPath];
@@ -3201,11 +3388,13 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
       "  if(h){for(const t of realTabsById.values()){if(t&&hostOf(t.url)===h)return t;}}\n"
       "  return null;\n"
       "};\n"
+      "const isSynthTabId=(tid)=>typeof tid==='number'&&(synthTabs.has(tid)||(tid>0&&tid<100000&&!realTabsById.has(tid)));\n"
       "const remapRealTabId=(tid)=>{\n"
-      "  if(typeof tid==='number'&&realTabsById.has(tid))return tid;\n"
-      "  const st=(typeof tid==='number'&&synthTabs.get(tid))||null;\n"
+      "  if(typeof tid!=='number')return tid;\n"
+      "  if(!isSynthTabId(tid))return tid;\n"
+      "  const st=synthTabs.get(tid)||null;\n"
       "  const targetUrl=(st&&st.url)||(sxActiveTab&&sxActiveTab.url)||'';\n"
-      "  const match=findRealTabForUrl(targetUrl)||lastRealTab;\n"
+      "  const match=findRealTabForUrl(targetUrl);\n"
       "  return (match&&typeof match.id==='number')?match.id:tid;\n"
       "};\n"
       "const rememberRealTab=(tab)=>{\n"
@@ -3715,12 +3904,35 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
       "}catch(_){}})();\n"
       "%@\n", startMarker, baseURL, tokStr, keyStr, endMarker];
 
+  BOOL isModuleSW = [bg[@"type"] isKindOfClass:[NSString class]] &&
+                    [(NSString *)bg[@"type"] caseInsensitiveCompare:@"module"] == NSOrderedSame;
+  NSString *modBridgeAbs = [dir stringByAppendingPathComponent:@"sx-sw-bridge-mod.js"];
+  if (isModuleSW) {
+    // ES modules hoist static `import` statements above top-level code. Placing the bridge in a sibling
+    // module and importing it on line 1 guarantees the bridge runs strictly BEFORE background.js & ext-compat.js!
+    BOOL changed = repairedConverted;
+    NSString *existingMod = [NSString stringWithContentsOfFile:modBridgeAbs encoding:NSUTF8StringEncoding error:nil];
+    if (![bridgeBlock isEqualToString:existingMod]) {
+      [bridgeBlock writeToFile:modBridgeAbs atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      changed = YES;
+    }
+    NSString *finalEntry = [modImportLine stringByAppendingString:cleanBody];
+    if (![finalEntry isEqualToString:swContent]) {
+      [finalEntry writeToFile:swAbsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      changed = YES;
+    }
+    return changed;
+  }
+
+  if ([fm fileExistsAtPath:modBridgeAbs]) {
+    [fm removeItemAtPath:modBridgeAbs error:nil];
+  }
   NSString *finalContent = [bridgeBlock stringByAppendingString:cleanBody];
   if (![finalContent isEqualToString:swContent]) {
     [finalContent writeToFile:swAbsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     return YES;
   }
-  return NO;
+  return repairedConverted;
 }
 
 - (void)loadUnpackedExtensionAtPath:(NSString *)directoryPath
@@ -4112,9 +4324,6 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
       if (hit != _realTabIdByHost.end() && hit->second > 0) {
         return hit->second;
       }
-      if (_lastRealWebTabId > 0) {
-        return _lastRealWebTabId;
-      }
     }
   }
   return tab ? [tab chromiumBrowserIdentifier] : 1;
@@ -4179,7 +4388,7 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
                        CefString((activeTab.currentURL.absoluteString ?: @"about:blank").UTF8String));
   extraInfo->SetString("sx_active_tab_title",
                        CefString((activeTab.title ?: @"").UTF8String));
-  extraInfo->SetInt("sx_active_tab_id", activeTab ? [activeTab chromiumBrowserIdentifier] : 1);
+  extraInfo->SetInt("sx_active_tab_id", [self resolvedRealTabIdForTab:activeTab]);
   extraInfo->SetBool("sx_active_tab_loading", activeTab.isLoading ? true : false);
   extraInfo->SetInt("sx_host_win_left", chromeLeft);
   extraInfo->SetInt("sx_host_win_top", chromeTop);

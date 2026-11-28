@@ -476,16 +476,16 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(last.width, 200, accuracy: 0.0001)
     }
 
-    func testPlaceholderGeometryWithActiveTabGivesActiveWiderSlot() {
+    func testPlaceholderGeometryWithActiveTabMatchesEqualWidths() {
         let items = [item("a", active: true), item("b")]
         let at0 = bar.computeHypotheticalPlaceholderGeometry(totalSlots: 3, trackWidth: 600, insertionIndex: 0, visibleItems: items)
         let at1 = bar.computeHypotheticalPlaceholderGeometry(totalSlots: 3, trackWidth: 600, insertionIndex: 1, visibleItems: items)
         let at2 = bar.computeHypotheticalPlaceholderGeometry(totalSlots: 3, trackWidth: 600, insertionIndex: 2, visibleItems: items)
         XCTAssertEqual(at0.x, 0, accuracy: 0.0001)
-        XCTAssertEqual(at0.width, 176, accuracy: 0.0001)
-        XCTAssertEqual(at1.x, 248, accuracy: 0.0001)
-        XCTAssertEqual(at1.width, 176, accuracy: 0.0001)
-        XCTAssertEqual(at2.x, 424, accuracy: 0.0001)
+        XCTAssertEqual(at0.width, 200, accuracy: 0.0001)
+        XCTAssertEqual(at1.x, 200, accuracy: 0.0001)
+        XCTAssertEqual(at1.width, 200, accuracy: 0.0001)
+        XCTAssertEqual(at2.x, 400, accuracy: 0.0001)
     }
 
     func testPlaceholderGeometrySingleSlotTakesWholeTrack() {
@@ -502,11 +502,14 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(g.width, 100.0 / 3.0, accuracy: 0.0001)
     }
 
-    func testPlaceholderGeometryActiveSlotNeverShrinksBelowFloorWhenAvailable() {
+    func testSlotMetricsMatchesActiveAndInactiveTabWidthsEqually() {
+        let m4 = CompactTabAddressBar.slotMetrics(trackWidth: 760, totalSlots: 4, inactivePinnedCount: 0, hasVisibleActive: true)
+        XCTAssertEqual(m4.activeW, 190, accuracy: 0.0001)
+        XCTAssertEqual(m4.eachOtherW, 190, accuracy: 0.0001)
+
         let items = [item("a", active: true), item("b"), item("c")]
         let g = bar.computeHypotheticalPlaceholderGeometry(totalSlots: 4, trackWidth: 760, insertionIndex: 0, visibleItems: items)
-        // equal = floor(760/4) = 190 < 248 floor, so the active slot is 248 and others share the rest.
-        XCTAssertEqual(g.width, 170, accuracy: 0.0001)
+        XCTAssertEqual(g.width, 190, accuracy: 0.0001)
     }
 
     func testPlaceholderGeometryPinnedMixMatchesDrawnSlotsWhenNotCrowded() {
@@ -859,5 +862,41 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(bar.subviews.count, baseSubviewCount, "offscreen close must not leave orphaned ghost views")
         XCTAssertGreaterThan(bar.activePillAnchorView.frame.width, 150.0)
         XCTAssertGreaterThan(bar.activePillAnchorView.frame.minX, 150.0, "promoted 2nd tab must occupy right slot of 2-tab bar")
+    }
+
+    func testActiveTabLabelPositionStaysStaticAndClipsOnHover() {
+        load([
+            item("a", active: true, url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", title: "A Very Long Video Title That Reaches Hover Controls"),
+            item("b", active: false, url: "https://github.com", title: "GitHub"),
+            item("c", active: false, url: "https://apple.com", title: "Apple"),
+            item("d", active: false, url: "https://webkit.org", title: "WebKit")
+        ])
+
+        let rest = bar.setActiveHoverForTesting(false)
+        let hovered = bar.setActiveHoverForTesting(true)
+
+        XCTAssertEqual(hovered.labelFrameInPill.minX, rest.labelFrameInPill.minX, accuracy: 0.5,
+                       "active tab label X must remain static on hover")
+        XCTAssertEqual(hovered.labelFrameInPill.width, rest.labelFrameInPill.width, accuracy: 0.5,
+                       "active tab label width must remain static on hover")
+        XCTAssertGreaterThan(hovered.clipFrameInPill.minX, rest.clipFrameInPill.minX,
+                             "clip rect must inset on the left for the hover close button")
+        XCTAssertLessThan(hovered.clipFrameInPill.maxX, rest.clipFrameInPill.maxX,
+                          "clip rect must inset on the right for the hover reload button")
+    }
+
+    func testAllRegularTabsMatchWidthEquallyActiveOrInactive() {
+        load([
+            item("a", active: true, url: "https://youtube.com", title: "YouTube"),
+            item("b", active: false, url: "https://github.com", title: "GitHub"),
+            item("c", active: false, url: "https://apple.com", title: "Apple"),
+            item("d", active: false, url: "https://webkit.org", title: "WebKit")
+        ])
+        let activeSlotW = bar.activePillAnchorView.frame.width + 5.0
+        let inactiveViews: [NSView] = uiPrivate(bar!, "inactiveTabViews") ?? []
+        XCTAssertEqual(inactiveViews.count, 3)
+        for v in inactiveViews {
+            XCTAssertEqual(v.frame.width, activeSlotW, accuracy: 1.0, "every inactive tab must match the active tab width")
+        }
     }
 }

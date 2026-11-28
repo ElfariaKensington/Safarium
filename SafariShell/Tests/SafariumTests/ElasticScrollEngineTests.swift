@@ -488,11 +488,71 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertEqual(t8Tabs(wc).count, 3)
         XCTAssertEqual(t8ActiveIndex(wc), 2, "Shift+middle-click must activate the new tab")
 
-        // 3. Normal left-click on `target=_blank` (`newTabDefault`) opens tab 4 and activates it!
+        // 3. Normal link opening in a new tab (`target=_blank` / `newTabDefault`) opens tab 4 in background without switching!
         wc.selectTab(at: 0)
         wc.tabEngine(initialTab, didRequestOpenURL: URL(string: "https://apple.com")!, disposition: .newTabDefault)
         XCTAssertEqual(t8Tabs(wc).count, 4)
-        XCTAssertEqual(t8ActiveIndex(wc), 3)
+        XCTAssertEqual(t8ActiveIndex(wc), 0, "opening a link in a new tab must keep the originating tab active")
+    }
+
+    func testHTMLFullscreenHidesAndRestoresWindowChromeCleanly() throws {
+        let wc = SafariWindowController(engine: MockBrowserEngine())
+        let win = try XCTUnwrap(wc.window)
+        defer { win.close() }
+        wc.openInitialTabsIfNeeded()
+        spinRunLoop(0.05)
+
+        wc.openURLInActiveOrNewTab(URL(string: "https://www.youtube.com/watch?v=test")!)
+        let tab = try XCTUnwrap(t8Tabs(wc).first)
+        let toolbarBar: NSView = try XCTUnwrap(uiPrivate(wc, "toolbarBarView"))
+        let toolbarFrost: NSView = try XCTUnwrap(uiPrivate(wc, "toolbarFrostView"))
+
+        XCTAssertFalse(toolbarBar.isHidden)
+        XCTAssertFalse(toolbarFrost.isHidden)
+        XCTAssertEqual(win.toolbar?.isVisible, true)
+
+        wc.tabEngine(tab, didChangeFullscreenMode: true)
+        XCTAssertTrue(toolbarBar.isHidden, "HTML fullscreen must hide the toolbar")
+        XCTAssertTrue(toolbarFrost.isHidden, "HTML fullscreen must hide the toolbar frost")
+        XCTAssertEqual(win.toolbar?.isVisible, false, "HTML fullscreen must hide the native unified NSToolbar")
+        XCTAssertEqual(win.backgroundColor, .black, "HTML fullscreen must use cinema-black backdrop to prevent white flash")
+        let opts = wc.window(win, willUseFullScreenPresentationOptions: [.fullScreen])
+        XCTAssertTrue(opts.contains(.autoHideMenuBar), "HTML fullscreen should auto-hide menu bar")
+        XCTAssertTrue(opts.contains(.autoHideDock), "HTML fullscreen should auto-hide dock")
+
+        wc.tabEngine(tab, didChangeFullscreenMode: false)
+        XCTAssertFalse(toolbarBar.isHidden, "exiting HTML fullscreen must restore the toolbar")
+        XCTAssertFalse(toolbarFrost.isHidden, "exiting HTML fullscreen must restore the toolbar frost")
+        XCTAssertEqual(win.toolbar?.isVisible, true, "exiting HTML fullscreen must restore the native unified NSToolbar")
+        XCTAssertNotEqual(win.backgroundColor, .black, "exiting HTML fullscreen must restore original window background color")
+    }
+
+    func testHTMLFullscreenDefersChromeRestoreUntilWindowDidExitFullScreenAndHandlesTabSwitch() throws {
+        let wc = SafariWindowController(engine: MockBrowserEngine())
+        let win = try XCTUnwrap(wc.window)
+        defer { win.close() }
+        wc.openInitialTabsIfNeeded()
+        spinRunLoop(0.05)
+
+        wc.openURLInActiveOrNewTab(URL(string: "https://www.youtube.com/watch?v=test1")!)
+        let tab1 = try XCTUnwrap(t8Tabs(wc).first)
+        wc.tabEngine(tab1, didRequestOpenURL: URL(string: "https://example.com/")!, disposition: .newBackgroundTab)
+        let toolbarBar: NSView = try XCTUnwrap(uiPrivate(wc, "toolbarBarView"))
+
+        // Enter fullscreen, then simulate macOS windowWillExitFullScreen -> chrome must stay hidden until windowDidExitFullScreen.
+        wc.tabEngine(tab1, didChangeFullscreenMode: true)
+        XCTAssertTrue(toolbarBar.isHidden)
+        wc.windowWillExitFullScreen(Notification(name: NSWindow.willExitFullScreenNotification, object: win))
+        XCTAssertTrue(toolbarBar.isHidden, "chrome must remain hidden during fullscreen exit animation")
+        wc.windowDidExitFullScreen(Notification(name: NSWindow.didExitFullScreenNotification, object: win))
+        XCTAssertFalse(toolbarBar.isHidden, "chrome must restore smoothly once windowDidExitFullScreen fires")
+        XCTAssertEqual(win.toolbar?.isVisible, true)
+
+        // Switching away from the fullscreen tab must cleanly exit HTML fullscreen and restore chrome.
+        wc.tabEngine(tab1, didChangeFullscreenMode: true)
+        XCTAssertTrue(toolbarBar.isHidden)
+        wc.selectTab(at: 1)
+        XCTAssertFalse(toolbarBar.isHidden, "switching tabs must exit HTML fullscreen and restore chrome")
     }
 
     func testStrongTopFlingBounceIsNotClobberedByWeakTrailingMomentumEvent() {

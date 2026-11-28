@@ -119,6 +119,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private let activePillHoverTintView = PassthroughTrackView()
     private let hdrHighlightView = HDRPillHighlightView()
     private let activeCloseButton = CompactTabCloseButton()
+    private let centeredTitleClipView = PassthroughTrackView()
     private let centeredTitleStack = NSStackView()
     private let centeredFaviconBadge = NSView()
     private let centeredFaviconView = NSImageView()
@@ -159,6 +160,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private var activeFavicon: NSImage?
     private var centeredTitleLeadingConstraint: NSLayoutConstraint?
     private var centeredTitleTrailingConstraint: NSLayoutConstraint?
+    private var centeredTitleClipLeadingConstraint: NSLayoutConstraint?
+    private var centeredTitleClipTrailingConstraint: NSLayoutConstraint?
     private var addressTextFieldLeadingConstraint: NSLayoutConstraint?
     private var addressTextFieldTrailingConstraint: NSLayoutConstraint?
 
@@ -494,9 +497,14 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         activeDisplayLabel.maximumNumberOfLines = 1
         activeDisplayLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        centeredTitleClipView.translatesAutoresizingMaskIntoConstraints = false
+        centeredTitleClipView.wantsLayer = true
+        centeredTitleClipView.layer?.masksToBounds = true
+        activePillSurfaceView.addSubview(centeredTitleClipView)
+
         centeredTitleStack.addArrangedSubview(centeredFaviconBadge)
         centeredTitleStack.addArrangedSubview(activeDisplayLabel)
-        activePillSurfaceView.addSubview(centeredTitleStack)
+        centeredTitleClipView.addSubview(centeredTitleStack)
 
         // Left-aligned icon + editable URL field shown while editing
         editingIconView.translatesAutoresizingMaskIntoConstraints = false
@@ -558,9 +566,16 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         centerX.priority = .init(740)
 
         let titleLeading = centeredTitleStack.leadingAnchor.constraint(greaterThanOrEqualTo: activePillSurfaceView.leadingAnchor, constant: 10)
-        let titleTrailing = centeredTitleStack.trailingAnchor.constraint(lessThanOrEqualTo: activePillSurfaceView.trailingAnchor, constant: -30)
+        let titleTrailing = centeredTitleStack.trailingAnchor.constraint(lessThanOrEqualTo: activePillSurfaceView.trailingAnchor, constant: -34)
         self.centeredTitleLeadingConstraint = titleLeading
         self.centeredTitleTrailingConstraint = titleTrailing
+
+        let clipLeading = centeredTitleClipView.leadingAnchor.constraint(equalTo: activePillSurfaceView.leadingAnchor, constant: 10)
+        clipLeading.priority = .init(999)
+        let clipTrailing = centeredTitleClipView.trailingAnchor.constraint(equalTo: activePillSurfaceView.trailingAnchor, constant: -34)
+        clipTrailing.priority = .init(999)
+        self.centeredTitleClipLeadingConstraint = clipLeading
+        self.centeredTitleClipTrailingConstraint = clipTrailing
 
         let addrLeading = addressTextField.leadingAnchor.constraint(equalTo: activePillSurfaceView.leadingAnchor, constant: 13)
         self.addressTextFieldLeadingConstraint = addrLeading
@@ -572,6 +587,11 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             activeCloseButton.centerYAnchor.constraint(equalTo: activePillSurfaceView.centerYAnchor),
             activeCloseButton.widthAnchor.constraint(equalToConstant: 15),
             activeCloseButton.heightAnchor.constraint(equalToConstant: 15),
+
+            centeredTitleClipView.topAnchor.constraint(equalTo: activePillSurfaceView.topAnchor),
+            centeredTitleClipView.bottomAnchor.constraint(equalTo: activePillSurfaceView.bottomAnchor),
+            clipLeading,
+            clipTrailing,
 
             centerX,
             centeredTitleStack.centerYAnchor.constraint(equalTo: activePillSurfaceView.centerYAnchor),
@@ -986,26 +1006,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let pinnedW: CGFloat = inactivePinnedCount > 0
             ? min(36.0, max(12.0, floor((w - 120.0) / CGFloat(inactivePinnedCount))))
             : 36.0
-        let remainingW = max(120.0, w - CGFloat(inactivePinnedCount) * pinnedW)
+        let remainingW = max(0.0, w - CGFloat(inactivePinnedCount) * pinnedW)
         let regularSlots = max(0, totalSlots - inactivePinnedCount)
         let regularInactiveCount = max(0, regularSlots - (hasVisibleActive ? 1 : 0))
-        let activeW: CGFloat
-        let eachOtherW: CGFloat
-        if !hasVisibleActive {
-            activeW = 0
-            eachOtherW = regularInactiveCount > 0 ? floor(remainingW / CGFloat(regularInactiveCount)) : 0
-        } else if regularInactiveCount == 0 {
-            activeW = remainingW
-            eachOtherW = 0
-        } else {
-            let equal = floor(remainingW / CGFloat(regularSlots))
-            let maxActive = max(248, remainingW - CGFloat(regularInactiveCount) * 44)
-            // The 248 pt floor must never push the other tabs out of a narrow track (they keep at least 44 pt each),
-            // otherwise the active pill spills into the neighbouring toolbar capsules.
-            let roomForActive = max(80.0, remainingW - CGFloat(regularInactiveCount) * 44)
-            activeW = min(roomForActive, min(maxActive, max(equal, 248)))
-            eachOtherW = floor((remainingW - activeW) / CGFloat(regularInactiveCount))
-        }
+        let equalW = regularSlots > 0 ? floor(remainingW / CGFloat(regularSlots)) : 0
+        let activeW: CGFloat = hasVisibleActive ? equalW : 0
+        let eachOtherW: CGFloat = regularInactiveCount > 0 ? equalW : 0
         return (pinnedW, activeW, eachOtherW)
     }
 
@@ -1072,6 +1078,15 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
     }
 
+    func setActiveHoverForTesting(_ hovered: Bool) -> (labelFrameInPill: NSRect, clipFrameInPill: NSRect) {
+        isActivePillHovered = hovered
+        updateActiveHoverControls()
+        activePillSurfaceView.layoutSubtreeIfNeeded()
+        let labelInPill = centeredTitleStack.convert(centeredTitleStack.bounds, to: activePillSurfaceView)
+        let clipInPill = centeredTitleClipView.frame
+        return (labelInPill, clipInPill)
+    }
+
     private func updateActiveHoverControls() {
         let isMultiTab = items.count > 1
         let showHoverVisuals = isActivePillHovered && !isEditingAddress
@@ -1103,14 +1118,17 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         activePillHoverTintView.alphaValue = showHoverVisuals ? 1.0 : 0.0
         CATransaction.commit()
 
-        // Dynamically reserve generous trailing/leading space so domain text NEVER crowds refresh or page menu icons!
-        centeredTitleLeadingConstraint?.constant = activeCloseButton.isHidden ? 10 : 28
+        // Keep the label position static on hover; adjust only the clip bounds so hover controls
+        // (close button / reload icon) clip overlapping label edges instead of shifting the text.
+        centeredTitleLeadingConstraint?.constant = 10
+        centeredTitleTrailingConstraint?.constant = pageMenuButton.isHidden ? -12 : -34
+        centeredTitleClipLeadingConstraint?.constant = activeCloseButton.isHidden ? 10 : 28
         if !hoverReloadButton.isHidden {
-            centeredTitleTrailingConstraint?.constant = -72
+            centeredTitleClipTrailingConstraint?.constant = -60
         } else if !pageMenuButton.isHidden {
-            centeredTitleTrailingConstraint?.constant = -46
+            centeredTitleClipTrailingConstraint?.constant = -34
         } else {
-            centeredTitleTrailingConstraint?.constant = -12
+            centeredTitleClipTrailingConstraint?.constant = -10
         }
     }
 
@@ -2870,8 +2888,8 @@ private final class CompactInactiveTabView: NSView {
             return
         }
 
-        // 2. Centered Favicon + Title (exact SafariumTabItemView.swift:294–341)
-        let leftPad: CGFloat = showsCloseButton ? 28 : 10
+        // 2. Centered Favicon + Title at static position (never shifts on hover; clipped cleanly for the hover close button)
+        let leftPad: CGFloat = 10
         let rightPad: CGFloat = 10
         let availW = max(24, bounds.width - leftPad - rightPad)
 
@@ -2897,26 +2915,35 @@ private final class CompactInactiveTabView: NSView {
         let idealX = (bounds.width - contentW) * 0.5
         let startX = max(leftPad, min(bounds.width - rightPad - contentW, idealX))
 
+        let clipLeft: CGFloat = showsCloseButton ? 28.0 : leftPad
+        let clipRight: CGFloat = bounds.width - rightPad
+        let clipRect = NSRect(x: clipLeft, y: 0, width: max(0, clipRight - clipLeft), height: bounds.height)
+
+        NSGraphicsContext.current?.saveGraphicsState()
+        NSBezierPath.clip(clipRect)
+
         var textX = startX
         if showFavicon {
             let iconRect = NSRect(x: startX, y: (bounds.height - favSize) * 0.5, width: favSize, height: favSize)
-            if let fav = favicon, !isStart {
-                if isDark {
-                    let badgeRect = iconRect.insetBy(dx: -1.5, dy: -1.5)
-                    NSColor.white.withAlphaComponent(0.92).setFill()
-                    NSBezierPath(ovalIn: badgeRect).fill()
+            if !showsCloseButton || startX >= 26.0 {
+                if let fav = favicon, !isStart {
+                    if isDark {
+                        let badgeRect = iconRect.insetBy(dx: -1.5, dy: -1.5)
+                        NSColor.white.withAlphaComponent(0.92).setFill()
+                        NSBezierPath(ovalIn: badgeRect).fill()
+                    }
+                    fav.draw(in: iconRect)
+                } else {
+                    let symName = isStart ? "star" : "globe"
+                    let sym = AssetLoader.shared.symbol(named: symName, pointSize: 13.0, weight: .regular)
+                    let tinted = NSImage(size: sym.size, flipped: false) { r in
+                        sym.draw(in: r)
+                        self.theme.secondaryInkColor.set()
+                        r.fill(using: .sourceAtop)
+                        return true
+                    }
+                    tinted.draw(in: iconRect)
                 }
-                fav.draw(in: iconRect)
-            } else {
-                let symName = isStart ? "star" : "globe"
-                let sym = AssetLoader.shared.symbol(named: symName, pointSize: 13.0, weight: .regular)
-                let tinted = NSImage(size: sym.size, flipped: false) { r in
-                    sym.draw(in: r)
-                    self.theme.secondaryInkColor.set()
-                    r.fill(using: .sourceAtop)
-                    return true
-                }
-                tinted.draw(in: iconRect)
             }
             textX += favSize + gap
         }
@@ -2926,6 +2953,7 @@ private final class CompactInactiveTabView: NSView {
             in: NSRect(x: textX, y: (bounds.height - titleSz.height) * 0.5, width: drawTitleW, height: titleSz.height + 2),
             withAttributes: attrs
         )
+        NSGraphicsContext.current?.restoreGraphicsState()
     }
 }
 

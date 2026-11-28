@@ -984,6 +984,14 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         delegate?.tabEngine(self, didUpdateScrollY: scrollY, contentHeight: contentHeight)
     }
 
+    func browserTab(_ tab: SXBrowserTab, didChangeFullscreenMode fullscreen: Bool) {
+        delegate?.tabEngine(self, didChangeFullscreenMode: fullscreen)
+    }
+
+    func exitHTMLFullscreen() {
+        sxTab?.exitHTMLFullscreen()
+    }
+
     func browserTab(_ tab: SXBrowserTab, didUpdatePageScale pageScale: CGFloat, isPinching: Bool) {
         delegate?.tabEngine(self, didUpdatePageScale: pageScale, isPinching: isPinching)
     }

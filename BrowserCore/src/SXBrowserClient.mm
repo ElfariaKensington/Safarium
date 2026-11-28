@@ -1456,6 +1456,18 @@ void SXBrowserClient::OnTitleChange(CefRefPtr<CefBrowser> browser,
   }
 }
 
+void SXBrowserClient::OnFullscreenModeChange(CefRefPtr<CefBrowser> browser,
+                                             bool fullscreen) {
+  CEF_REQUIRE_UI_THREAD();
+  (void)browser;
+  SXBrowserTab* strongTab = RetainTab();
+  if (strongTab) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [strongTab handleFullscreenModeChanged:fullscreen ? YES : NO];
+    });
+  }
+}
+
 void SXBrowserClient::OnFaviconURLChange(
     CefRefPtr<CefBrowser> browser,
     const std::vector<CefString>& icon_urls) {
@@ -2085,9 +2097,16 @@ bool SXBrowserClient::OnContextMenuCommand(
     case kSXMenuOpenLinkNewTab: {
       NSString* linkStr = NSStringFromCefString(params->GetLinkUrl());
       NSURL* url = linkStr.length > 0 ? [NSURL URLWithString:linkStr] : nil;
+      SXBrowserTab* strongTab = RetainTab();
       if (url) {
         dispatch_async(dispatch_get_main_queue(), ^{
-          [[SXEngineRuntime sharedRuntime] postNewTabRequestForURL:url];
+          if (strongTab) {
+            (void)[strongTab handleOpenRequestURL:url
+                                      disposition:SXWindowOpenDispositionNewBackgroundTab
+                                      userGesture:YES];
+          } else {
+            [[SXEngineRuntime sharedRuntime] postNewTabRequestForURL:url];
+          }
         });
       }
       return true;

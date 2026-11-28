@@ -9,9 +9,17 @@ import UniformTypeIdentifiers
 final class SafariWindow: NSWindow, NSDraggingDestination {
     var onDropURL: ((URL, Bool) -> Void)?
     var onPerformKeyEquivalent: ((NSEvent) -> Bool)?
+    var allowUnconstrainedFullScreenFrame: Bool = false
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        if allowUnconstrainedFullScreenFrame {
+            return frameRect
+        }
+        return super.constrainFrameRect(frameRect, to: screen)
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if onPerformKeyEquivalent?(event) == true {
@@ -218,6 +226,25 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
     private var cachedStartPageSnapshot: NSImage?
     private var cachedStartPageSnapshotSize: NSSize = .zero
+    private var isHTMLFullscreenActive: Bool = false
+    private var htmlFullscreenTabID: String?
+    private var enteredMacFullScreenForHTMLVideo: Bool = false
+    private var savedSidebarOpenBeforeHTMLFullscreen: Bool = false
+    private var savedWindowedFrameBeforeHTMLFullscreen: NSRect?
+    private var proposedFullScreenContentSize: NSSize?
+    private var savedWindowBackgroundColorBeforeHTMLFullscreen: NSColor?
+    private var savedExtensionBackdropCGColorBeforeHTMLFullscreen: CGColor?
+    private var isFullScreenTransitionInFlight: Bool = false
+    private var isHTMLFullscreenLayerAnimating: Bool = false
+    private var htmlFullscreenResizeCountDuringTransition: Int = 0
+    private var htmlFullscreenTransitionBackdropLayer: CALayer?
+    private var htmlFullscreenExitTargetFrame: NSRect?
+    private var pendingExitMacFullScreenAfterEnter: Bool = false
+    private var pendingEnterMacFullScreenAfterExit: Bool = false
+    private var useCustomHTMLFullscreenAnimation: Bool = false
+    private var htmlFullscreenChromeRestorePending: Bool = false
+    private var htmlFullscreenAnimationToken: UInt64 = 0
+    private var htmlFullscreenLayerAnimToken: UInt64 = 0
 
     private var recentSites: [StartPageView.RecentEntry] = [
         .init(title: "Apple", domain: "apple.com", url: URL(string: "https://www.apple.com/")!, favicon: nil),
@@ -3009,6 +3036,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if let outgoingTab = activeTab {
             outgoingTab.endPageOvershoot()
             if outgoingTab.tabID != tabs[index].tabID {
+                if isHTMLFullscreenActive, htmlFullscreenTabID == outgoingTab.tabID {
+                    outgoingTab.exitHTMLFullscreen()
+                    setHTMLFullscreenActive(false, for: outgoingTab, toggleWindowIfNeeded: true)
+                }
                 tabLastBackgroundedAt[outgoingTab.tabID] = now
             }
         }
@@ -3153,6 +3184,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         verticalTabRailView.dismissHoverPill()
         let wasActive = (index == activeTabIndex)
         let removed = tabs.remove(at: index)
+        if isHTMLFullscreenActive, htmlFullscreenTabID == removed.tabID {
+            setHTMLFullscreenActive(false, for: removed, toggleWindowIfNeeded: true)
+        }
         if navigationTransitionCoordinator.activeTabID == removed.tabID {
             navigationTransitionCoordinator.cancelImmediately()
         }
@@ -5672,6 +5706,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func windowDidResize(_ notification: Notification) {
+        if isFullScreenTransitionInFlight {
+            htmlFullscreenResizeCountDuringTransition += 1
+        }
+        if isHTMLFullscreenLayerAnimating {
+            // During pure-GPU fullscreen enter/exit, only keep the active tab synced — never thrash background tabs.
+            if let tab = activeTab {
+                tab.contentView.frame = webContentHost.bounds
+            }
+            return
+        }
         for tab in tabs {
             tab.contentView.frame = webContentHost.bounds
         }
@@ -5679,6 +5723,414 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             syncElasticMetrics(for: tab)
         }
         addressBarPopover.repositionIfShown()
+    }
+
+    private static let fsDebugEnabled: Bool = {
+        ProcessInfo.processInfo.environment["SAFARIUM_FS_DEBUG"] == "1"
+    }()
+
+    private func fsDebugLog(_ message: String) {
+        guard Self.fsDebugEnabled else { return }
+        fputs("[SafariumFS] \(String(format: "%.3f", CACurrentMediaTime())) \(message)\n", stderr)
+        fflush(stderr)
+    }
+
+    /// Computes a pure-GPU `CATransform3D` mapping `mainPaneView` (sized to `containerFrame`) onto `subFrame`
+    /// in screen coordinates, accounting for any `CALayer.anchorPoint`.
+    private func fullscreenLayerTransform(from containerFrame: NSRect, to subFrame: NSRect, anchorPoint: CGPoint) -> (transform: CATransform3D, scaleX: CGFloat) {
+        let cw = max(1.0, containerFrame.width)
+        let ch = max(1.0, containerFrame.height)
+        let sx = max(0.05, subFrame.width / cw)
+        let sy = max(0.05, subFrame.height / ch)
+        let localX = subFrame.minX - containerFrame.minX
+        let localY = subFrame.minY - containerFrame.minY
+        let px = anchorPoint.x * cw
+        let py = anchorPoint.y * ch
+        let tx = localX - px * (1.0 - sx)
+        let ty = localY - py * (1.0 - sy)
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, tx, ty, 0.0)
+        t = CATransform3DScale(t, sx, sy, 1.0)
+        return (t, sx)
+    }
+
+    private func exactFullScreenTargetFrame(for screen: NSScreen) -> NSRect {
+        let targetW = proposedFullScreenContentSize?.width ?? screen.frame.width
+        let targetH: CGFloat
+        if let proposedH = proposedFullScreenContentSize?.height, proposedH > 1.0 {
+            targetH = proposedH
+        } else if screen.safeAreaInsets.top > 0 {
+            // On notch MacBook displays, macOS pins fullscreen content right below the notch (`visibleFrame.maxY`).
+            let belowNotchH = screen.visibleFrame.maxY - screen.frame.minY
+            targetH = belowNotchH > 200 ? belowNotchH : max(1.0, screen.frame.height - screen.safeAreaInsets.top)
+        } else {
+            targetH = screen.frame.height
+        }
+        return NSRect(x: screen.frame.minX, y: screen.frame.minY, width: targetW, height: targetH)
+    }
+
+    private func clampedWindowedExitFrame(for window: NSWindow) -> NSRect {
+        let screenVisible = (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 80, y: 80, width: 1280, height: 800)
+        var targetFrame = savedWindowedFrameBeforeHTMLFullscreen ?? NSRect(
+            x: screenVisible.midX - min(SafariMetrics.defaultWindowWidth, screenVisible.width) / 2.0,
+            y: screenVisible.midY - min(SafariMetrics.defaultWindowHeight, screenVisible.height - 60) / 2.0,
+            width: min(SafariMetrics.defaultWindowWidth, screenVisible.width),
+            height: min(SafariMetrics.defaultWindowHeight, screenVisible.height - 60)
+        )
+        targetFrame.size.width = max(SafariMetrics.minWindowWidth, min(targetFrame.size.width, screenVisible.width))
+        targetFrame.size.height = max(SafariMetrics.minWindowHeight, min(targetFrame.size.height, screenVisible.height))
+        targetFrame.origin.x = max(screenVisible.minX, min(targetFrame.origin.x, screenVisible.maxX - targetFrame.size.width))
+        targetFrame.origin.y = max(screenVisible.minY, min(targetFrame.origin.y, screenVisible.maxY - targetFrame.size.height))
+        return targetFrame
+    }
+
+    private func cleanupHTMLFullscreenTransitionLayers(window: NSWindow?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        htmlFullscreenTransitionBackdropLayer?.removeAllAnimations()
+        htmlFullscreenTransitionBackdropLayer?.removeFromSuperlayer()
+        htmlFullscreenTransitionBackdropLayer = nil
+        if let paneLayer = mainPaneView.layer {
+            paneLayer.removeAnimation(forKey: "sxHTMLFullscreenTransform")
+            paneLayer.removeAnimation(forKey: "sxHTMLFullscreenCornerRadius")
+            paneLayer.transform = CATransform3DIdentity
+            paneLayer.cornerRadius = 0.0
+        }
+        isHTMLFullscreenLayerAnimating = false
+        if let win = window {
+            (win as? SafariWindow)?.allowUnconstrainedFullScreenFrame = false
+            win.isOpaque = true
+            win.hasShadow = true
+            if isHTMLFullscreenActive {
+                win.backgroundColor = .black
+            }
+        }
+        CATransaction.commit()
+    }
+
+    func window(_ window: NSWindow, willUseFullScreenContentSize proposedSize: NSSize) -> NSSize {
+        proposedFullScreenContentSize = proposedSize
+        return proposedSize
+    }
+
+    func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions) -> NSApplication.PresentationOptions {
+        if isHTMLFullscreenActive || useCustomHTMLFullscreenAnimation {
+            return [.fullScreen, .autoHideMenuBar, .autoHideDock]
+        }
+        return proposedOptions
+    }
+
+    func customWindowsToEnterFullScreen(for window: NSWindow, on screen: NSScreen) -> [NSWindow]? {
+        guard useCustomHTMLFullscreenAnimation else { return nil }
+        fsDebugLog("customWindowsToEnterFullScreen styleMaskFS=\(window.styleMask.contains(.fullScreen)) frame=\(NSStringFromRect(window.frame)) screen=\(NSStringFromRect(screen.frame)) safeTop=\(screen.safeAreaInsets.top)")
+        return [window]
+    }
+
+    func window(_ window: NSWindow, startCustomAnimationToEnterFullScreenOn screen: NSScreen, withDuration duration: TimeInterval) {
+        let startFrame = savedWindowedFrameBeforeHTMLFullscreen ?? window.frame
+        let targetFrame = exactFullScreenTargetFrame(for: screen)
+        // Finish slightly ahead of AppKit's Space transition timer so the GPU animation never overruns windowDidEnterFullScreen.
+        let animDuration = max(0.05, duration - 0.04)
+        htmlFullscreenResizeCountDuringTransition = 0
+        isHTMLFullscreenLayerAnimating = true
+        fsDebugLog("startCustomEnter GPU duration=\(duration) anim=\(animDuration) start=\(NSStringFromRect(startFrame)) target=\(NSStringFromRect(targetFrame))")
+
+        // Pure-GPU 120Hz enter animation: resize NSWindow & Chromium ONCE to fullscreen, then animate
+        // `mainPaneView.layer` on WindowServer GPU from `startFrame` -> `targetFrame` (zero live resizes!).
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        (window as? SafariWindow)?.allowUnconstrainedFullScreenFrame = true
+        window.isOpaque = false
+        window.hasShadow = false
+        window.backgroundColor = .clear
+        window.setFrame(targetFrame, display: false)
+        window.contentView?.layoutSubtreeIfNeeded()
+        if let tab = activeTab {
+            tab.contentView.frame = webContentHost.bounds
+        }
+
+        rootView.wantsLayer = true
+        mainPaneView.wantsLayer = true
+        if let rootLayer = rootView.layer, let paneLayer = mainPaneView.layer {
+            htmlFullscreenTransitionBackdropLayer?.removeFromSuperlayer()
+            let backdrop = CALayer()
+            backdrop.backgroundColor = NSColor.black.cgColor
+            backdrop.frame = rootLayer.bounds
+            backdrop.opacity = 0.0
+            rootLayer.insertSublayer(backdrop, below: paneLayer)
+            htmlFullscreenTransitionBackdropLayer = backdrop
+
+            let (startTransform, sx) = fullscreenLayerTransform(
+                from: targetFrame,
+                to: startFrame,
+                anchorPoint: paneLayer.anchorPoint
+            )
+            let startCornerRadius = min(64.0, 26.0 / max(sx, 0.25))
+            paneLayer.backgroundColor = NSColor.black.cgColor
+            paneLayer.masksToBounds = true
+            paneLayer.transform = startTransform
+            paneLayer.cornerRadius = startCornerRadius
+        }
+        CATransaction.commit()
+
+        let timing = CAMediaTimingFunction(controlPoints: 0.19, 1.0, 0.22, 1.0)
+        htmlFullscreenLayerAnimToken &+= 1
+        let layerToken = htmlFullscreenLayerAnimToken
+
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(animDuration)
+        CATransaction.setAnimationTimingFunction(timing)
+        CATransaction.setCompletionBlock { [weak self, weak window] in
+            guard let self, self.htmlFullscreenLayerAnimToken == layerToken else { return }
+            self.cleanupHTMLFullscreenTransitionLayers(window: window)
+            for tab in self.tabs {
+                tab.contentView.frame = self.webContentHost.bounds
+            }
+            self.fsDebugLog("endCustomEnter GPU resizes=\(self.htmlFullscreenResizeCountDuringTransition) finalFrame=\(NSStringFromRect(window?.frame ?? .zero))")
+        }
+
+        if let backdrop = htmlFullscreenTransitionBackdropLayer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = Float(0.0)
+            fade.toValue = Float(1.0)
+            fade.duration = animDuration * 0.72
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            backdrop.opacity = 1.0
+            backdrop.add(fade, forKey: "sxHTMLFullscreenBackdrop")
+        }
+        if let paneLayer = mainPaneView.layer {
+            let fromTransform = paneLayer.transform
+            let fromRadius = paneLayer.cornerRadius
+
+            let scaleAnim = CABasicAnimation(keyPath: "transform")
+            scaleAnim.fromValue = NSValue(caTransform3D: fromTransform)
+            scaleAnim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+            scaleAnim.duration = animDuration
+            scaleAnim.timingFunction = timing
+            paneLayer.transform = CATransform3DIdentity
+            paneLayer.add(scaleAnim, forKey: "sxHTMLFullscreenTransform")
+
+            let radiusAnim = CABasicAnimation(keyPath: "cornerRadius")
+            radiusAnim.fromValue = fromRadius
+            radiusAnim.toValue = CGFloat(0.0)
+            radiusAnim.duration = animDuration
+            radiusAnim.timingFunction = timing
+            paneLayer.cornerRadius = 0.0
+            paneLayer.add(radiusAnim, forKey: "sxHTMLFullscreenCornerRadius")
+        }
+        CATransaction.commit()
+    }
+
+    func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? {
+        guard useCustomHTMLFullscreenAnimation else { return nil }
+        fsDebugLog("customWindowsToExitFullScreen styleMaskFS=\(window.styleMask.contains(.fullScreen)) frame=\(NSStringFromRect(window.frame))")
+        return [window]
+    }
+
+    func window(_ window: NSWindow, startCustomAnimationToExitFullScreenWithDuration duration: TimeInterval) {
+        let startFrame = window.frame
+        let targetFrame = clampedWindowedExitFrame(for: window)
+        let animDuration = max(0.05, duration - 0.04)
+        htmlFullscreenExitTargetFrame = targetFrame
+        htmlFullscreenResizeCountDuringTransition = 0
+        isHTMLFullscreenLayerAnimating = true
+        fsDebugLog("startCustomExit GPU duration=\(duration) anim=\(animDuration) start=\(NSStringFromRect(startFrame)) target=\(NSStringFromRect(targetFrame))")
+
+        // Pure-GPU 120Hz exit animation: keep NSWindow full-sized & transparent while WindowServer GPU
+        // smoothly glides `mainPaneView.layer` into `targetFrame` (zero live Chromium resizes during flight!),
+        // then commit the single final windowed `setFrame` atomically on landing.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        window.isOpaque = false
+        window.hasShadow = false
+        window.backgroundColor = .clear
+
+        rootView.wantsLayer = true
+        mainPaneView.wantsLayer = true
+        var endTransform = CATransform3DIdentity
+        var endCornerRadius: CGFloat = 26.0
+        if let rootLayer = rootView.layer, let paneLayer = mainPaneView.layer {
+            htmlFullscreenTransitionBackdropLayer?.removeFromSuperlayer()
+            let backdrop = CALayer()
+            backdrop.backgroundColor = NSColor.black.cgColor
+            backdrop.frame = rootLayer.bounds
+            backdrop.opacity = 1.0
+            rootLayer.insertSublayer(backdrop, below: paneLayer)
+            htmlFullscreenTransitionBackdropLayer = backdrop
+
+            let (t, sx) = fullscreenLayerTransform(
+                from: startFrame,
+                to: targetFrame,
+                anchorPoint: paneLayer.anchorPoint
+            )
+            endTransform = t
+            endCornerRadius = min(64.0, 26.0 / max(sx, 0.25))
+            paneLayer.masksToBounds = true
+            paneLayer.transform = CATransform3DIdentity
+            paneLayer.cornerRadius = 0.0
+        }
+        CATransaction.commit()
+
+        let timing = CAMediaTimingFunction(controlPoints: 0.19, 1.0, 0.22, 1.0)
+        htmlFullscreenLayerAnimToken &+= 1
+        let layerToken = htmlFullscreenLayerAnimToken
+
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(animDuration)
+        CATransaction.setAnimationTimingFunction(timing)
+        CATransaction.setCompletionBlock { [weak self, weak window] in
+            guard let self, self.htmlFullscreenLayerAnimToken == layerToken else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.cleanupHTMLFullscreenTransitionLayers(window: window)
+            if let win = window {
+                win.setFrame(targetFrame, display: true)
+            }
+            for tab in self.tabs {
+                tab.contentView.frame = self.webContentHost.bounds
+            }
+            CATransaction.commit()
+            self.fsDebugLog("endCustomExit GPU resizes=\(self.htmlFullscreenResizeCountDuringTransition) finalFrame=\(NSStringFromRect(window?.frame ?? .zero))")
+        }
+
+        if let backdrop = htmlFullscreenTransitionBackdropLayer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = Float(1.0)
+            fade.toValue = Float(0.0)
+            fade.duration = animDuration * 0.65
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            backdrop.opacity = 0.0
+            backdrop.add(fade, forKey: "sxHTMLFullscreenBackdrop")
+        }
+        if let paneLayer = mainPaneView.layer {
+            let scaleAnim = CABasicAnimation(keyPath: "transform")
+            scaleAnim.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+            scaleAnim.toValue = NSValue(caTransform3D: endTransform)
+            scaleAnim.duration = animDuration
+            scaleAnim.timingFunction = timing
+            paneLayer.transform = endTransform
+            paneLayer.add(scaleAnim, forKey: "sxHTMLFullscreenTransform")
+
+            let radiusAnim = CABasicAnimation(keyPath: "cornerRadius")
+            radiusAnim.fromValue = CGFloat(0.0)
+            radiusAnim.toValue = endCornerRadius
+            radiusAnim.duration = animDuration
+            radiusAnim.timingFunction = timing
+            paneLayer.cornerRadius = endCornerRadius
+            paneLayer.add(radiusAnim, forKey: "sxHTMLFullscreenCornerRadius")
+        }
+        CATransaction.commit()
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        isFullScreenTransitionInFlight = true
+        fsDebugLog("windowWillEnterFullScreen")
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        isFullScreenTransitionInFlight = false
+        useCustomHTMLFullscreenAnimation = false
+        htmlFullscreenLayerAnimToken &+= 1
+        cleanupHTMLFullscreenTransitionLayers(window: window)
+        fsDebugLog("windowDidEnterFullScreen frame=\(NSStringFromRect(window?.frame ?? .zero)) resizes=\(htmlFullscreenResizeCountDuringTransition)")
+        if isHTMLFullscreenActive {
+            window?.toolbar?.isVisible = false
+            toolbarBarView.isHidden = true
+            toolbarFrostView.isHidden = true
+            toolbarBottomHairline.isHidden = true
+            toolbarSDRClampOverlay.isHidden = true
+            verticalRailSDRClampOverlay.isHidden = true
+            findBarView.isHidden = true
+            updateSeparateTabStripVisibility(animated: false)
+            updateVerticalTabRailVisibility(animated: false)
+        }
+        for tab in tabs {
+            tab.contentView.frame = webContentHost.bounds
+        }
+        if pendingExitMacFullScreenAfterEnter {
+            pendingExitMacFullScreenAfterEnter = false
+            if let win = window, win.styleMask.contains(.fullScreen) {
+                useCustomHTMLFullscreenAnimation = true
+                win.toggleFullScreen(nil)
+            } else if htmlFullscreenChromeRestorePending {
+                restoreHTMLFullscreenChrome(animated: window?.isVisible == true)
+            }
+        }
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        isFullScreenTransitionInFlight = false
+        useCustomHTMLFullscreenAnimation = false
+        enteredMacFullScreenForHTMLVideo = false
+        pendingExitMacFullScreenAfterEnter = false
+        cleanupHTMLFullscreenTransitionLayers(window: window)
+        fsDebugLog("windowDidFailToEnterFullScreen")
+        if !isHTMLFullscreenActive || htmlFullscreenChromeRestorePending {
+            restoreHTMLFullscreenChrome(animated: window.isVisible)
+        }
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        isFullScreenTransitionInFlight = true
+        fsDebugLog("windowWillExitFullScreen isHTMLFS=\(isHTMLFullscreenActive)")
+        if isHTMLFullscreenActive {
+            useCustomHTMLFullscreenAnimation = true
+            enteredMacFullScreenForHTMLVideo = false
+            let fsTab = tabs.first(where: { $0.tabID == htmlFullscreenTabID }) ?? activeTab
+            // Keep chrome hidden & backdrop black until windowDidExitFullScreen lands so YouTube never
+            // flashes the windowed watch page + toolbar at fullscreen width during the exit animation.
+            isHTMLFullscreenActive = false
+            htmlFullscreenTabID = nil
+            htmlFullscreenChromeRestorePending = true
+            for t in tabs {
+                syncPageTopInset(for: t)
+            }
+            fsTab?.exitHTMLFullscreen()
+        }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        isFullScreenTransitionInFlight = false
+        useCustomHTMLFullscreenAnimation = false
+        htmlFullscreenLayerAnimToken &+= 1
+        let landedFrame = htmlFullscreenExitTargetFrame
+        htmlFullscreenExitTargetFrame = nil
+        cleanupHTMLFullscreenTransitionLayers(window: window)
+        if let landedFrame, let win = window, win.frame != landedFrame {
+            win.setFrame(landedFrame, display: true)
+        }
+        savedWindowedFrameBeforeHTMLFullscreen = nil
+        proposedFullScreenContentSize = nil
+        fsDebugLog("windowDidExitFullScreen frame=\(NSStringFromRect(window?.frame ?? .zero)) resizes=\(htmlFullscreenResizeCountDuringTransition) restorePending=\(htmlFullscreenChromeRestorePending)")
+        if htmlFullscreenChromeRestorePending || !isHTMLFullscreenActive {
+            restoreHTMLFullscreenChrome(animated: window?.isVisible == true)
+        }
+        for tab in tabs {
+            tab.contentView.frame = webContentHost.bounds
+        }
+        if pendingEnterMacFullScreenAfterExit {
+            pendingEnterMacFullScreenAfterExit = false
+            if isHTMLFullscreenActive, let win = window, win.isVisible, !win.styleMask.contains(.fullScreen) {
+                savedWindowedFrameBeforeHTMLFullscreen = win.frame
+                enteredMacFullScreenForHTMLVideo = true
+                useCustomHTMLFullscreenAnimation = true
+                win.toggleFullScreen(nil)
+            }
+        }
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        isFullScreenTransitionInFlight = false
+        useCustomHTMLFullscreenAnimation = false
+        htmlFullscreenExitTargetFrame = nil
+        pendingEnterMacFullScreenAfterExit = false
+        cleanupHTMLFullscreenTransitionLayers(window: window)
+        fsDebugLog("windowDidFailToExitFullScreen")
+        if htmlFullscreenChromeRestorePending || !isHTMLFullscreenActive {
+            restoreHTMLFullscreenChrome(animated: window.isVisible)
+        }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -5766,7 +6218,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func updateSeparateTabStripVisibility(animated: Bool) {
-        let showSeparate = (BrowserSettings.shared.tabLayout == "separate") && (tabs.count > 1)
+        let showSeparate = !isHTMLFullscreenActive && (BrowserSettings.shared.tabLayout == "separate") && (tabs.count > 1)
         let stripH: CGFloat = showSeparate ? SeparateTabStripView.barHeight : 0.0
         separateTabStripView.isHidden = !showSeparate
         if separateTabStripHeightConstraint?.constant != stripH {
@@ -5791,7 +6243,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func updateVerticalTabRailVisibility(animated: Bool) {
-        let showRail = (BrowserSettings.shared.tabLayout == "vertical") && !isSidebarOpen
+        let showRail = !isHTMLFullscreenActive && (BrowserSettings.shared.tabLayout == "vertical") && !isSidebarOpen
         let railW: CGFloat = showRail ? VerticalTabRailView.railWidth : 0.0
         verticalTabRailView.isHidden = !showRail
         verticalRailSDRClampOverlay.isClampActive = BrowserSettings.shared.isToolbarGlassHDRDisabled && showRail
@@ -6300,6 +6752,232 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // Video player controls are now embedded directly in the DOM at static position.
     }
 
+    func tabEngine(_ tab: BrowserTabEngine, didChangeFullscreenMode fullscreen: Bool) {
+        if fullscreen {
+            guard tab === activeTab else { return }
+            setHTMLFullscreenActive(true, for: tab, toggleWindowIfNeeded: true)
+        } else {
+            guard isHTMLFullscreenActive, htmlFullscreenTabID == nil || htmlFullscreenTabID == tab.tabID else { return }
+            setHTMLFullscreenActive(false, for: tab, toggleWindowIfNeeded: true)
+        }
+    }
+
+    private func restoreHTMLFullscreenChrome(animated: Bool) {
+        htmlFullscreenChromeRestorePending = false
+        htmlFullscreenAnimationToken &+= 1
+        let token = htmlFullscreenAnimationToken
+
+        if let savedBg = savedWindowBackgroundColorBeforeHTMLFullscreen {
+            window?.backgroundColor = savedBg
+            savedWindowBackgroundColorBeforeHTMLFullscreen = nil
+        }
+        if let savedExtBg = savedExtensionBackdropCGColorBeforeHTMLFullscreen {
+            extensionBackdropFill.layer?.backgroundColor = savedExtBg
+            savedExtensionBackdropCGColorBeforeHTMLFullscreen = nil
+        }
+        mainPaneView.layer?.backgroundColor = nil
+        webContentHost.layer?.backgroundColor = nil
+
+        window?.toolbar?.isVisible = true
+        let chromeViews: [NSView] = [
+            toolbarBarView,
+            toolbarFrostView,
+            toolbarSDRClampOverlay,
+            verticalRailSDRClampOverlay,
+        ]
+        if animated {
+            for v in chromeViews {
+                v.alphaValue = 0.0
+                v.isHidden = false
+            }
+            if savedSidebarOpenBeforeHTMLFullscreen {
+                savedSidebarOpenBeforeHTMLFullscreen = false
+                sidebarView.alphaValue = 0.0
+                sidebarView.isHidden = false
+                mainPaneLeadingConstraint?.constant = SafariMetrics.sidebarDefaultWidth
+            }
+            updateSeparateTabStripVisibility(animated: false)
+            updateVerticalTabRailVisibility(animated: false)
+            if !separateTabStripView.isHidden { separateTabStripView.alphaValue = 0.0 }
+            if !verticalTabRailView.isHidden { verticalTabRailView.alphaValue = 0.0 }
+            for t in tabs {
+                syncPageTopInset(for: t)
+            }
+            window?.contentView?.layoutSubtreeIfNeeded()
+            for t in tabs {
+                t.contentView.frame = webContentHost.bounds
+            }
+
+            let fadeViews = chromeViews + [sidebarView, separateTabStripView, verticalTabRailView].filter { !$0.isHidden }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                for v in fadeViews {
+                    v.animator().alphaValue = 1.0
+                }
+            }, completionHandler: { [weak self] in
+                guard let self, self.htmlFullscreenAnimationToken == token else { return }
+                for v in fadeViews {
+                    v.alphaValue = 1.0
+                }
+            })
+        } else {
+            for v in chromeViews {
+                v.alphaValue = 1.0
+                v.isHidden = false
+            }
+            if savedSidebarOpenBeforeHTMLFullscreen {
+                savedSidebarOpenBeforeHTMLFullscreen = false
+                sidebarView.alphaValue = 1.0
+                sidebarView.isHidden = false
+                mainPaneLeadingConstraint?.constant = SafariMetrics.sidebarDefaultWidth
+            }
+            separateTabStripView.alphaValue = 1.0
+            verticalTabRailView.alphaValue = 1.0
+            updateSeparateTabStripVisibility(animated: false)
+            updateVerticalTabRailVisibility(animated: false)
+            for t in tabs {
+                syncPageTopInset(for: t)
+            }
+            window?.contentView?.layoutSubtreeIfNeeded()
+            for t in tabs {
+                t.contentView.frame = webContentHost.bounds
+            }
+        }
+    }
+
+    private func setHTMLFullscreenActive(_ active: Bool, for tab: BrowserTabEngine?, toggleWindowIfNeeded: Bool) {
+        guard active != isHTMLFullscreenActive else { return }
+        isHTMLFullscreenActive = active
+        htmlFullscreenTabID = active ? tab?.tabID : nil
+        htmlFullscreenAnimationToken &+= 1
+        let token = htmlFullscreenAnimationToken
+
+        if active {
+            htmlFullscreenChromeRestorePending = false
+            pendingExitMacFullScreenAfterEnter = false
+            dismissAddressBarPopover()
+            extensionPopoverController.close()
+            tabHoverPreviewController.dismiss(animated: false)
+            elasticScrollEngine.resetImmediately()
+
+            if savedWindowBackgroundColorBeforeHTMLFullscreen == nil {
+                savedWindowBackgroundColorBeforeHTMLFullscreen = window?.backgroundColor ?? .white
+            }
+            if savedExtensionBackdropCGColorBeforeHTMLFullscreen == nil {
+                savedExtensionBackdropCGColorBeforeHTMLFullscreen = extensionBackdropFill.layer?.backgroundColor
+            }
+            // Cinema-black backdrop eliminates any white edge flash while the window & GPU video surface resize.
+            window?.backgroundColor = .black
+            extensionBackdropFill.layer?.backgroundColor = NSColor.black.cgColor
+            mainPaneView.layer?.backgroundColor = NSColor.black.cgColor
+            webContentHost.layer?.backgroundColor = NSColor.black.cgColor
+
+            // Collapse sidebar layout immediately before zoom starts so video never jumps horizontally mid-animation.
+            if isSidebarOpen {
+                savedSidebarOpenBeforeHTMLFullscreen = true
+                sidebarView.isHidden = true
+                mainPaneLeadingConstraint?.constant = 0
+            }
+
+            let willEnterMacFS = toggleWindowIfNeeded && (window?.isVisible == true) && (window?.styleMask.contains(.fullScreen) == false)
+            // When scaling `mainPaneView` into macOS Full Screen on GPU, hide chrome immediately so the toolbar
+            // never stretches 1.7x during the zoom; when staying in the same Space, crossfade chrome smoothly.
+            let animateChromeFade = (window?.isVisible == true) && !willEnterMacFS
+            let hideChromeNow = { [weak self] in
+                guard let self else { return }
+                self.toolbarBarView.isHidden = true
+                self.toolbarFrostView.isHidden = true
+                self.toolbarBottomHairline.isHidden = true
+                self.toolbarSDRClampOverlay.isHidden = true
+                self.verticalRailSDRClampOverlay.isHidden = true
+                self.findBarView.isHidden = true
+                self.updateSeparateTabStripVisibility(animated: false)
+                self.updateVerticalTabRailVisibility(animated: false)
+                self.window?.toolbar?.isVisible = false
+                tab?.setPageTopInset(0)
+                self.window?.contentView?.layoutSubtreeIfNeeded()
+                for t in self.tabs {
+                    t.contentView.frame = self.webContentHost.bounds
+                }
+            }
+
+            if animateChromeFade {
+                let fadeTargets: [NSView] = [
+                    toolbarBarView,
+                    toolbarFrostView,
+                    toolbarBottomHairline,
+                    toolbarSDRClampOverlay,
+                    verticalRailSDRClampOverlay,
+                    findBarView,
+                    separateTabStripView,
+                    verticalTabRailView,
+                ].filter { !$0.isHidden }
+                window?.toolbar?.isVisible = false
+                tab?.setPageTopInset(0)
+                window?.contentView?.layoutSubtreeIfNeeded()
+                for t in tabs {
+                    t.contentView.frame = webContentHost.bounds
+                }
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.14
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    for v in fadeTargets {
+                        v.animator().alphaValue = 0.0
+                    }
+                }, completionHandler: { [weak self] in
+                    guard let self, self.htmlFullscreenAnimationToken == token, self.isHTMLFullscreenActive else { return }
+                    for v in fadeTargets {
+                        v.alphaValue = 1.0
+                    }
+                    hideChromeNow()
+                })
+            } else {
+                hideChromeNow()
+            }
+
+            if toggleWindowIfNeeded, let win = window, win.isVisible, !win.styleMask.contains(.fullScreen) {
+                savedWindowedFrameBeforeHTMLFullscreen = win.frame
+                enteredMacFullScreenForHTMLVideo = true
+                if isFullScreenTransitionInFlight {
+                    pendingEnterMacFullScreenAfterExit = true
+                } else {
+                    useCustomHTMLFullscreenAnimation = true
+                    win.toggleFullScreen(nil)
+                }
+            } else {
+                enteredMacFullScreenForHTMLVideo = false
+            }
+        } else {
+            pendingEnterMacFullScreenAfterExit = false
+            let shouldExitMacFS = toggleWindowIfNeeded && enteredMacFullScreenForHTMLVideo
+            enteredMacFullScreenForHTMLVideo = false
+
+            if shouldExitMacFS, let win = window {
+                if win.styleMask.contains(.fullScreen) && !isFullScreenTransitionInFlight {
+                    // Restore page top inset now so YouTube's watch-page header lands cleanly below the
+                    // toolbar band, while keeping chrome hidden until `windowDidExitFullScreen` completes.
+                    for t in tabs {
+                        syncPageTopInset(for: t)
+                    }
+                    htmlFullscreenChromeRestorePending = true
+                    useCustomHTMLFullscreenAnimation = true
+                    win.toggleFullScreen(nil)
+                    return
+                } else if isFullScreenTransitionInFlight {
+                    for t in tabs {
+                        syncPageTopInset(for: t)
+                    }
+                    htmlFullscreenChromeRestorePending = true
+                    pendingExitMacFullScreenAfterEnter = true
+                    return
+                }
+            }
+
+            restoreHTMLFullscreenChrome(animated: window?.isVisible == true)
+        }
+    }
+
     func tabEngine(_ tab: BrowserTabEngine, didRequestNewTabWithURL url: URL) {
         tabEngine(tab, didRequestOpenURL: url, disposition: .newTabDefault)
     }
@@ -6320,7 +6998,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if BrowserSettings.shared.openPagesInTabsMode == 2 {
                 (NSApp.delegate as? AppDelegate)?.openNewWindow(url: url, isPrivate: isPrivate)
             } else {
-                createNewTab(url: url, activate: true)
+                createNewTab(url: url, activate: activatePref)
             }
         }
     }

@@ -737,4 +737,20 @@ final class ExtensionCompatibilityConverterTests: HermeticTestCase {
         XCTAssertTrue(text.contains("\"manifest_version\" : 3"))
         XCTAssertTrue(text.contains("\"name\" : \"Stable\""))
     }
+
+    func testSecondaryAndNestedHTMLPagesReceivePolyfillScript() throws {
+        let src = try makeSource([
+            "manifest_version": 3,
+            "name": "uBOL-like",
+            "action": ["default_popup": "popup.html"]
+        ], files: [
+            "popup.html": "<html><head><title>Popup</title></head><body></body></html>",
+            "picker-ui.html": "<html><head><title>Picker</title></head><body></body></html>",
+            "js/offscreen/compile-filters.html": "<html><head><title>Compiler</title></head><body></body></html>"
+        ])
+        let dir = try convert(src)
+        XCTAssertTrue(readText(dir.appendingPathComponent("popup.html")).contains("sx-mv3-polyfill.js"))
+        XCTAssertTrue(readText(dir.appendingPathComponent("picker-ui.html")).contains("sx-mv3-polyfill.js"))
+        XCTAssertTrue(readText(dir.appendingPathComponent("js/offscreen/compile-filters.html")).contains("sx-mv3-polyfill.js"))
+    }
 }

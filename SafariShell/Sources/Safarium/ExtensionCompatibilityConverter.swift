@@ -314,18 +314,32 @@ final class ExtensionCompatibilityConverter {
             manifest["content_scripts"] = contentScripts
         }
 
-        // 10. Inject polyfill `<script src="/sx-mv3-polyfill.js"></script>` into popup & options HTML pages
-        var htmlPagesToPatch: [String] = []
+        // 10. Inject polyfill `<script src="/sx-mv3-polyfill.js"></script>` into ALL HTML pages
+        // inside the converted extension (popup, dashboard, element picker/zapper/unpicker, strictblock,
+        // matched-rules, report, offscreen compiler, etc.) so `self.browser` is always defined.
+        var htmlPagesToPatch: Set<String> = []
         if let action = manifest["action"] as? [String: Any], let popup = action["default_popup"] as? String {
-            htmlPagesToPatch.append(popup)
+            htmlPagesToPatch.insert(popup)
         }
         if let optUI = manifest["options_ui"] as? [String: Any], let page = optUI["page"] as? String {
-            htmlPagesToPatch.append(page)
+            htmlPagesToPatch.insert(page)
         }
         if let optPage = manifest["options_page"] as? String {
-            htmlPagesToPatch.append(optPage)
+            htmlPagesToPatch.insert(optPage)
         }
-        for relPage in Set(htmlPagesToPatch) {
+        if let enumerator = fm.enumerator(at: destDir, includingPropertiesForKeys: nil) {
+            let basePath = destDir.standardizedFileURL.resolvingSymlinksInPath().path
+            let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+            for case let fileURL as URL in enumerator {
+                let ext = fileURL.pathExtension.lowercased()
+                guard ext == "html" || ext == "htm" else { continue }
+                let full = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+                if full.hasPrefix(basePrefix) {
+                    htmlPagesToPatch.insert(String(full.dropFirst(basePrefix.count)))
+                }
+            }
+        }
+        for relPage in htmlPagesToPatch {
             injectPolyfillIntoHTML(relativePath: relPage, polyfillFilename: polyfillFilename, in: destDir)
         }
 

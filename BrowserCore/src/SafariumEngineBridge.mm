@@ -3786,6 +3786,22 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   [[SXExtensionManager sharedManager] notifyActiveTabChanged];
 }
 
+- (void)handleFullscreenModeChanged:(BOOL)fullscreen {
+  if ([self.delegate respondsToSelector:@selector(browserTab:didChangeFullscreenMode:)]) {
+    [self.delegate browserTab:self didChangeFullscreenMode:fullscreen];
+  }
+}
+
+- (void)exitHTMLFullscreen {
+  if (!_browser) return;
+  CefRefPtr<CefFrame> mainFrame = _browser->GetMainFrame();
+  if (!mainFrame) return;
+  mainFrame->ExecuteJavaScript(
+      "try{if(document.fullscreenElement){document.exitFullscreen().catch(function(){});}"
+      "else if(document.webkitFullscreenElement&&document.webkitExitFullscreen){document.webkitExitFullscreen();}}catch(_){}",
+      mainFrame->GetURL(), 0);
+}
+
 - (void)handleLoadingStateChanged:(BOOL)isLoading
                         canGoBack:(BOOL)canGoBack
                      canGoForward:(BOOL)canGoForward {

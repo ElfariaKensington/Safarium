@@ -70,6 +70,7 @@ class SXBrowserClient;
 
 - (void)handleURLChanged:(NSURL *)url;
 - (void)handleTitleChanged:(NSString *)title;
+- (void)handleFullscreenModeChanged:(BOOL)fullscreen;
 - (void)handleLoadingStateChanged:(BOOL)isLoading
                         canGoBack:(BOOL)canGoBack
                      canGoForward:(BOOL)canGoForward;

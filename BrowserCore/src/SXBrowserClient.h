@@ -123,6 +123,8 @@ class SXBrowserClient : public CefClient,
                           const std::vector<CefString>& icon_urls) override;
   void OnLoadingProgressChange(CefRefPtr<CefBrowser> browser,
                                double progress) override;
+  void OnFullscreenModeChange(CefRefPtr<CefBrowser> browser,
+                              bool fullscreen) override;
 
   // CefLoadHandler:
   void OnLoadingStateChange(CefRefPtr<CefBrowser> browser,

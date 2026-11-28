@@ -188,6 +188,7 @@ typedef NS_ENUM(NSInteger, SXWindowOpenDisposition) {
 
 - (void)browserTab:(SXBrowserTab *)tab didChangeURL:(NSURL *)url;
 - (void)browserTab:(SXBrowserTab *)tab didChangeTitle:(NSString *)title;
+- (void)browserTab:(SXBrowserTab *)tab didChangeFullscreenMode:(BOOL)fullscreen;
 - (void)browserTab:(SXBrowserTab *)tab
     didChangeLoadingState:(BOOL)isLoading
                 canGoBack:(BOOL)canGoBack
@@ -381,6 +382,9 @@ SX_EXPORT
 
 /// Explicitly focuses Chromium's RenderWidgetHostViewCocoa and sets keyboard focus to web content.
 - (void)focusWebContent;
+
+/// Exits HTML5 DOM fullscreen (`document.exitFullscreen()`) if active in this tab.
+- (void)exitHTMLFullscreen;
 
 /// Closes the underlying Chromium browser tab and releases resources.
 - (void)closeTab;

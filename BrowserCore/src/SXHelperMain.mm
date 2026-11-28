@@ -901,12 +901,29 @@ class SXHelperApp : public CefApp,
               tabs: [Object.assign({}, tabObj)]
             };
 
-            // Route window.close() cleanly to close our native popup panel or popout window
+            // Route window.close() cleanly to close our native popup panel or popout window,
+            // waiting briefly if an extension just fired chrome.scripting.* right before self.close()
+            // (e.g. uBO Lite element picker/zapper/unpicker) so Mojo IPC flushes first.
+            let pendingScriptingOps = 0;
+            let deferredCloseRequested = false;
+            let deferredCloseTimer = 0;
+            const origWinClose = typeof window.close === 'function' ? window.close.bind(window) : null;
+            const performCloseWindow = () => {
+              if (deferredCloseTimer) { clearTimeout(deferredCloseTimer); deferredCloseTimer = 0; }
+              deferredCloseRequested = false;
+              try { doCloseWindow(); } catch (_) {}
+              if (origWinClose) { try { origWinClose(); } catch (_) {} }
+            };
             try {
-              const origWinClose = typeof window.close === 'function' ? window.close.bind(window) : null;
               window.close = function() {
-                try { doCloseWindow(); } catch (_) {}
-                if (origWinClose) { try { origWinClose(); } catch (_) {} }
+                if (pendingScriptingOps > 0) {
+                  deferredCloseRequested = true;
+                  if (!deferredCloseTimer) {
+                    deferredCloseTimer = setTimeout(performCloseWindow, 180);
+                  }
+                  return;
+                }
+                performCloseWindow();
               };
             } catch (_) {}
 
@@ -917,9 +934,12 @@ class SXHelperApp : public CefApp,
               const rawTabs = ns.tabs;
               const origQuery = typeof rawTabs.query === 'function' ? rawTabs.query.bind(rawTabs) : null;
               const origGet = typeof rawTabs.get === 'function' ? rawTabs.get.bind(rawTabs) : null;
+              const origUpdate = typeof rawTabs.update === 'function' ? rawTabs.update.bind(rawTabs) : null;
 
               const normUrl = (u) => String(u || '').replace(/\/+$/, '');
+              const hostOf = (u) => { try { return new URL(u).host.toLowerCase(); } catch (_) { return ''; } };
               const targetNorm = normUrl(activeUrl);
+              const targetHost = hostOf(activeUrl);
 
               const resolveActiveTab = () => {
                 const synth = Object.assign({}, tabObj);
@@ -930,7 +950,10 @@ class SXHelperApp : public CefApp,
                       return p.then(allTabs => {
                         if (Array.isArray(allTabs)) {
                           const exact = allTabs.find(t => t && normUrl(t.url) === targetNorm);
-                          const match = exact || allTabs.find(t => t && /^https?:\/\//i.test(t.url || ''));
+                          const sameHost = !exact && targetHost
+                            ? allTabs.find(t => t && hostOf(t.url) === targetHost)
+                            : null;
+                          const match = exact || sameHost;
                           if (match) {
                             return Object.assign({}, match, {
                               url: activeUrl || match.url,
@@ -1010,26 +1033,63 @@ class SXHelperApp : public CefApp,
                 return Promise.resolve(created);
               };
 
+              const wrappedUpdate = function(id, props, cb) {
+                let targetId = id;
+                let updateProps = props;
+                let callback = cb;
+                if (typeof id === 'object' && id !== null) {
+                  callback = typeof props === 'function' ? props : undefined;
+                  updateProps = id;
+                  targetId = tabObj.id;
+                }
+                const finish = (val) => {
+                  if (typeof callback === 'function') {
+                    Promise.resolve().then(() => callback(val));
+                    return;
+                  }
+                  return Promise.resolve(val);
+                };
+                if (origUpdate && typeof targetId === 'number' && targetId >= 100000) {
+                  try {
+                    const r = callback ? origUpdate(targetId, updateProps, callback) : origUpdate(targetId, updateProps);
+                    if (r && typeof r.catch === 'function') {
+                      return r.catch(() => {
+                        if (updateProps && updateProps.url) doCreate(String(updateProps.url));
+                        else doReload();
+                        return Object.assign({}, tabObj, updateProps || {});
+                      });
+                    }
+                    return r;
+                  } catch (_) {}
+                }
+                if (updateProps && updateProps.url) doCreate(String(updateProps.url));
+                else doReload();
+                return finish(Object.assign({}, tabObj, updateProps || {}));
+              };
+
               try {
                 Object.defineProperty(rawTabs, 'query', { value: wrappedQuery, configurable: true, writable: true });
                 Object.defineProperty(rawTabs, 'get', { value: wrappedGet, configurable: true, writable: true });
                 Object.defineProperty(rawTabs, 'reload', { value: wrappedReload, configurable: true, writable: true });
                 Object.defineProperty(rawTabs, 'create', { value: wrappedCreate, configurable: true, writable: true });
+                Object.defineProperty(rawTabs, 'update', { value: wrappedUpdate, configurable: true, writable: true });
               } catch (_) {
                 try {
                   rawTabs.query = wrappedQuery;
                   rawTabs.get = wrappedGet;
                   rawTabs.reload = wrappedReload;
                   rawTabs.create = wrappedCreate;
+                  rawTabs.update = wrappedUpdate;
                 } catch (_2) {}
               }
-              if (rawTabs.query !== wrappedQuery || rawTabs.create !== wrappedCreate) {
+              if (rawTabs.query !== wrappedQuery || rawTabs.create !== wrappedCreate || rawTabs.update !== wrappedUpdate) {
                 const tabsProxy = new Proxy(rawTabs, {
                   get(target, prop) {
                     if (prop === 'query') return wrappedQuery;
                     if (prop === 'get') return wrappedGet;
                     if (prop === 'reload') return wrappedReload;
                     if (prop === 'create') return wrappedCreate;
+                    if (prop === 'update') return wrappedUpdate;
                     const v = Reflect.get(target, prop, target);
                     return typeof v === 'function' ? v.bind(target) : v;
                   }
@@ -1037,6 +1097,55 @@ class SXHelperApp : public CefApp,
                 try {
                   Object.defineProperty(ns, 'tabs', { value: tabsProxy, configurable: true, writable: true });
                 } catch (_) {}
+              }
+
+              // Track in-flight chrome.scripting.* calls so window.close() doesn't destroy the popup before Mojo flushes.
+              if (ns.scripting && !ns.scripting.__sxPopupTracked) {
+                const rawSc = ns.scripting;
+                const onScDone = () => {
+                  pendingScriptingOps = Math.max(0, pendingScriptingOps - 1);
+                  if (pendingScriptingOps === 0 && deferredCloseRequested) {
+                    setTimeout(performCloseWindow, 16);
+                  }
+                };
+                const wrappedSc = {};
+                for (const fnName of ['executeScript', 'insertCSS', 'removeCSS']) {
+                  if (typeof rawSc[fnName] !== 'function') continue;
+                  const origSc = rawSc[fnName].bind(rawSc);
+                  const wFn = function(inj, cb) {
+                    pendingScriptingOps += 1;
+                    if (typeof cb === 'function') {
+                      try {
+                        return origSc(inj, (...args) => { onScDone(); try { cb(...args); } catch (_) {} });
+                      } catch (e) { onScDone(); throw e; }
+                    }
+                    try {
+                      const p = origSc(inj);
+                      if (p && typeof p.finally === 'function') return p.finally(onScDone);
+                      onScDone();
+                      return p;
+                    } catch (e) { onScDone(); throw e; }
+                  };
+                  wrappedSc[fnName] = wFn;
+                  try { Object.defineProperty(rawSc, fnName, { value: wFn, configurable: true, writable: true }); }
+                  catch (_) { try { rawSc[fnName] = wFn; } catch (_2) {} }
+                }
+                const needsScProxy = Object.keys(wrappedSc).some(k => rawSc[k] !== wrappedSc[k]);
+                if (needsScProxy) {
+                  try {
+                    const scProxy = new Proxy(rawSc, {
+                      get(t, p) {
+                        if (p === '__sxPopupTracked') return true;
+                        if (wrappedSc[p]) return wrappedSc[p];
+                        const v = Reflect.get(t, p, t);
+                        return typeof v === 'function' ? v.bind(t) : v;
+                      }
+                    });
+                    Object.defineProperty(ns, 'scripting', { value: scProxy, configurable: true, writable: true });
+                  } catch (_) {}
+                } else {
+                  try { rawSc.__sxPopupTracked = true; } catch (_) {}
+                }
               }
 
               // Polyfill & intercept chrome.windows.* so Bitwarden "Pop out to a new window"

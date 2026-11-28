@@ -65,6 +65,7 @@ enum TabOpenDisposition: Equatable {
 protocol BrowserTabEngineDelegate: AnyObject {
     func tabEngine(_ tab: BrowserTabEngine, didChangeURL url: URL?)
     func tabEngine(_ tab: BrowserTabEngine, didChangeTitle title: String)
+    func tabEngine(_ tab: BrowserTabEngine, didChangeFullscreenMode fullscreen: Bool)
     func tabEngine(_ tab: BrowserTabEngine, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool)
     func tabEngine(_ tab: BrowserTabEngine, didUpdateProgress progress: Double)
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFavicon favicon: NSImage?)
@@ -94,6 +95,7 @@ protocol BrowserTabEngineDelegate: AnyObject {
 }
 
 extension BrowserTabEngineDelegate {
+    func tabEngine(_ tab: BrowserTabEngine, didChangeFullscreenMode fullscreen: Bool) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFavicon favicon: NSImage?) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFixedHeaderColor color: NSColor?) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNativeVideo id: String, srcURL: String, rect: NSRect, visible: Bool, autoplay: Bool) {}
@@ -275,6 +277,7 @@ protocol BrowserTabEngine: AnyObject {
     func detachFromParentView()
     func setTabActive(_ active: Bool)
     func focusWebContent()
+    func exitHTMLFullscreen()
     func setPageZoomFactor(_ factor: Double)
     /// Height of the toolbar stack the page runs under; the page is inset by it (BrowserCore `installUnderToolbarInset`).
     func setPageTopInset(_ inset: CGFloat)
@@ -334,6 +337,7 @@ extension BrowserTabEngine {
     }
 
     func focusWebContent() {}
+    func exitHTMLFullscreen() {}
     func setPageZoomFactor(_ factor: Double) {}
     func setPageTopInset(_ inset: CGFloat) {}
     func setRefractiveGlassToolbar(_ enabled: Bool) {}
