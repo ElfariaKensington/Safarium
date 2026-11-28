@@ -1739,9 +1739,13 @@ class SXHelperApp : public CefApp,
           let lastSheetText = null;
           let edgeColor = 'transparent';
           let fixedEdgeColor = null;
-          const shifted = new Map();            // element -> { base, inline, prio, selfMaxH, clamped }
+          const shifted = new Map();            // element -> { base, pos, inline, prio, selfMaxH, clamped }
           const dirtyShifted = new Set();
+          const watchedUnshifted = new Set();   // previously-shifted elements that switched to relative/static
+          const watchedAttrNodes = new WeakSet();
+          let selfMutating = 0;
           let observer = null;
+          let shiftedAttrObserver = null;
           const OBSERVE_OPTS = { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] };
           const observedRoots = new WeakSet();
           // Mutations inside a shadow root never reach the document observer; watch each root the probe enters.
@@ -1749,6 +1753,28 @@ class SXHelperApp : public CefApp,
             if (!observer || observedRoots.has(root)) return;
             observedRoots.add(root);
             try { observer.observe(root, OBSERVE_OPTS); } catch (_) {}
+          }
+
+          function rememberUnshifted(el) {
+            if (!el || !el.isConnected) return;
+            watchedUnshifted.add(el);
+            if (watchedUnshifted.size > 24) {
+              const first = watchedUnshifted.values().next().value;
+              if (first) watchedUnshifted.delete(first);
+            }
+          }
+
+          // Watch all attributes (no subtree) directly on a shifted element and its close ancestors so
+          // framework state attributes like YouTube's `ytd-feed-filter-chip-bar-renderer[not-sticky]`
+          // unshift/reshift in the same frame's microtask before Chromium paints.
+          function watchElementChain(el) {
+            if (!shiftedAttrObserver || !el) return;
+            for (let p = el, hop = 0; p && p !== document.body && p !== document.documentElement && hop < 5;
+                 p = p.parentElement || (p.parentNode && p.parentNode.host) || null, hop++) {
+              if (watchedAttrNodes.has(p)) continue;
+              watchedAttrNodes.add(p);
+              try { shiftedAttrObserver.observe(p, { attributes: true }); } catch (_) {}
+            }
           }
 
           sxTopInset.setFixedEdgeColor = function(rgb) {
@@ -1842,14 +1868,19 @@ class SXHelperApp : public CefApp,
 
           // Our own writes must never animate (a page's `transition: all` would slide the bar down).
           function writeTop(el, value, prio) {
-            const prevTransition = el.style.getPropertyValue('transition');
-            const prevTransitionPrio = el.style.getPropertyPriority('transition');
-            if (el.isConnected) el.style.setProperty('transition', 'none', 'important');
-            if (value) el.style.setProperty('top', value, prio || ''); else el.style.removeProperty('top');
-            if (el.isConnected) {
-              void el.offsetTop;
-              if (prevTransition) el.style.setProperty('transition', prevTransition, prevTransitionPrio);
-              else el.style.removeProperty('transition');
+            selfMutating++;
+            try {
+              const prevTransition = el.style.getPropertyValue('transition');
+              const prevTransitionPrio = el.style.getPropertyPriority('transition');
+              if (el.isConnected) el.style.setProperty('transition', 'none', 'important');
+              if (value) el.style.setProperty('top', value, prio || ''); else el.style.removeProperty('top');
+              if (el.isConnected) {
+                void el.offsetTop;
+                if (prevTransition) el.style.setProperty('transition', prevTransition, prevTransitionPrio);
+                else el.style.removeProperty('transition');
+              }
+            } finally {
+              selfMutating--;
             }
           }
 
@@ -1923,16 +1954,19 @@ class SXHelperApp : public CefApp,
               const curNum = parseFloat(origInline);
               if (origPrio === 'important' && isFinite(curNum) && Math.abs(curNum - meta.applied) < 0.15) {
                 const pos = cs.position;
-                if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') {
+                if ((pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') ||
+                    (pos === 'absolute' && !onInitialContainingBlock(el))) {
                   writeTop(el, meta.inline, meta.prio);
-                  try { el.removeAttribute('data-sx-shifted-top'); } catch (_) {}
+                  selfMutating++;
+                  try { el.removeAttribute('data-sx-shifted-top'); } catch (_) {} finally { selfMutating--; }
                   return;
                 }
                 baseTop = meta.base;
                 origInline = meta.inline;
                 origPrio = meta.prio;
               } else {
-                try { el.removeAttribute('data-sx-shifted-top'); } catch (_) {}
+                selfMutating++;
+                try { el.removeAttribute('data-sx-shifted-top'); } catch (_) {} finally { selfMutating--; }
               }
             }
             if (baseTop === null) {
@@ -1944,11 +1978,14 @@ class SXHelperApp : public CefApp,
             const wasViewportHeightFixed = (cs.position === 'fixed' && baseTop <= 1 &&
                                             preRect.bottom >= vh - 2 && preRect.bottom <= vh + 2);
             const appliedTop = baseTop + sxTopInset.px;
-            const rec = { base: baseTop, inline: origInline, prio: origPrio,
+            const rec = { base: baseTop, pos: cs.position, inline: origInline, prio: origPrio,
                           selfMaxH: null, clamped: null };
             shifted.set(el, rec);
+            watchedUnshifted.delete(el);
+            watchElementChain(el);
             writeTop(el, appliedTop + 'px', 'important');
-            try { el.setAttribute('data-sx-shifted-top', encodeShiftMeta(baseTop, appliedTop, origPrio, origInline)); } catch (_) {}
+            selfMutating++;
+            try { el.setAttribute('data-sx-shifted-top', encodeShiftMeta(baseTop, appliedTop, origPrio, origInline)); } catch (_) {} finally { selfMutating--; }
             if (wasViewportHeightFixed && el.getBoundingClientRect().bottom > vh + 1) {
               // Fixed 100vh/100dvh modals, <dialog> top-layer sheets, and full-height drawers lack bottom:0, so
               // shifting top down by the toolbar inset would push their bottom controls off-screen.
@@ -1993,6 +2030,7 @@ class SXHelperApp : public CefApp,
             // Restore inline styles even when `!el.isConnected`: SPA routers (Reddit Shreddit, Vue KeepAlive,
             // Turbo) cache detached DOM trees in memory and re-attach them on Back/Forward. Leaving our shifted
             // `top: Npx !important` on a detached node caused `shift()` to add `sxTopInset.px` a second time.
+            selfMutating++;
             try {
               writeTop(el, rec.inline, rec.prio);
               if (el.removeAttribute) el.removeAttribute('data-sx-shifted-top');
@@ -2000,32 +2038,76 @@ class SXHelperApp : public CefApp,
                 if (rec.selfMaxH.value) el.style.setProperty('max-height', rec.selfMaxH.value, rec.selfMaxH.prio);
                 else el.style.removeProperty('max-height');
               }
-            } catch (_) {}
+            } catch (_) {} finally { selfMutating--; }
             if (rec.clamped) {
-              for (const c of rec.clamped) {
-                if (!c.el) continue;
-                try {
-                  if (c.value) c.el.style.setProperty('max-height', c.value, c.prio); else c.el.style.removeProperty('max-height');
-                } catch (_) {}
-              }
+              selfMutating++;
+              try {
+                for (const c of rec.clamped) {
+                  if (!c.el) continue;
+                  try {
+                    if (c.value) c.el.style.setProperty('max-height', c.value, c.prio); else c.el.style.removeProperty('max-height');
+                  } catch (_) {}
+                }
+              } finally { selfMutating--; }
             }
           }
 
-          // Re-read a shifted element from the page's own styles (its class/style changed).
-          function refresh(el) {
-            const rec = shifted.get(el);
-            if (!rec) return;
+          function matchesOurShift(el, rec) {
             const expectedNum = rec.base + sxTopInset.px;
             const cur = el.style.getPropertyValue('top');
             const curNum = parseFloat(cur);
-            const matchesOurs = (el.style.getPropertyPriority('top') === 'important' &&
-                                 isFinite(curNum) && Math.abs(curNum - expectedNum) < 0.15);
-            if (!matchesOurs) {
-              rec.inline = cur;  // the page wrote its own inline top: keep it as the base
+            return (el.style.getPropertyPriority('top') === 'important' &&
+                    isFinite(curNum) && Math.abs(curNum - expectedNum) < 0.15);
+          }
+
+          // Re-read a shifted element from the page's own styles (its class/attribute/style changed).
+          function refresh(el) {
+            const rec = shifted.get(el);
+            if (!rec) return;
+            if (!matchesOurShift(el, rec)) {
+              rec.inline = el.style.getPropertyValue('top');  // the page wrote its own inline top: keep it as the base
               rec.prio = el.style.getPropertyPriority('top');
             }
             unshift(el);
             shift(el);
+            if (!shifted.has(el) && el.isConnected) {
+              rememberUnshifted(el);
+            }
+          }
+
+          // Lightweight validation of already-shifted and recently-unshifted elements so elements switching
+          // between fixed/sticky and relative/static (e.g. YouTube `#chips-wrapper` toggling `[not-sticky]`
+          // at scrollY = 0) never keep a stale `top: Npx !important` offset.
+          function reconcileShifted(allowClampChildren) {
+            for (const [el, rec] of Array.from(shifted.entries())) {
+              if (!el.isConnected) { unshift(el); continue; }
+              let cs;
+              try { cs = window.getComputedStyle(el); } catch (_) { continue; }
+              const pos = cs.position;
+              if ((pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') ||
+                  (pos === 'absolute' && !onInitialContainingBlock(el))) {
+                unshift(el);
+                rememberUnshifted(el);
+                continue;
+              }
+              if (pos !== rec.pos || !matchesOurShift(el, rec)) {
+                refresh(el);
+                continue;
+              }
+              if (allowClampChildren && rec.base <= 1) {
+                clampViewportTallChildren(el, rec, rec.base);
+              }
+            }
+            for (const el of Array.from(watchedUnshifted)) {
+              if (!el.isConnected) { watchedUnshifted.delete(el); continue; }
+              if (shifted.has(el)) { watchedUnshifted.delete(el); continue; }
+              let cs;
+              try { cs = window.getComputedStyle(el); } catch (_) { continue; }
+              if (qualifies(el, cs) !== null) {
+                watchedUnshifted.delete(el);
+                shift(el);
+              }
+            }
           }
 
           function parseRgba(bg) {
@@ -2087,17 +2169,21 @@ class SXHelperApp : public CefApp,
 
           function probe(compactTopOnly) {
             if (observer) observer.takeRecords();
+            if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
             if (isFullscreenActive()) {
               if (shifted.size > 0) {
                 for (const el of Array.from(shifted.keys())) unshift(el);
               }
+              watchedUnshifted.clear();
               writeSheet();
               if (observer) observer.takeRecords();
+              if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
               return;
             }
             writeSheet();
             const h = sxTopInset.px;
             if (h <= 0 || !document.body || !document.elementsFromPoint) return;
+            const preShiftedCount = shifted.size;
             if (dirtyShifted.size > 0) {
               const toRefresh = Array.from(dirtyShifted);
               dirtyShifted.clear();
@@ -2105,16 +2191,7 @@ class SXHelperApp : public CefApp,
                 if (toRefresh[i] && toRefresh[i].isConnected) refresh(toRefresh[i]);
               }
             }
-            for (const el of Array.from(shifted.keys())) {
-              if (!el.isConnected) { unshift(el); continue; }
-              if (compactTopOnly) continue;
-              const pos = window.getComputedStyle(el).position;
-              if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') { unshift(el); continue; }
-              // Overlays often render their panel a frame or more after the overlay itself appears.
-              const rec = shifted.get(el);
-              if (rec && rec.base <= 1) clampViewportTallChildren(el, rec, rec.base);
-            }
-            const preShiftedCount = shifted.size;
+            reconcileShifted(!compactTopOnly);
             const vw = window.innerWidth || 1;
             const vh = window.innerHeight || 1;
             const seen = new Set();
@@ -2157,19 +2234,21 @@ class SXHelperApp : public CefApp,
             }
             if ((window.scrollY || 0) < h + 2) updateEdgeColor();
             if (observer) observer.takeRecords();  // drop records of our own writes
+            if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
             if (shifted.size !== preShiftedCount && typeof sxTopInset.onShiftedChanged === 'function') {
               sxTopInset.onShiftedChanged();
             }
           }
 
           // Fast 2-point light-DOM check during active scroll so sticky bars (e.g. Apple's localnav) shift down
-          // the instant they dock instead of waiting for scroll momentum to finish.
+          // the instant they dock instead of waiting for scroll momentum to finish, and unshifted bars release immediately.
           function fastStickyDockCheck() {
             const h = sxTopInset.px;
             if (h <= 0 || !document.body || !document.elementsFromPoint || isFullscreenActive()) return;
             const vw = window.innerWidth || 1;
             const x = Math.min(vw - 1, Math.max(0, vw * 0.5));
             const preCount = shifted.size;
+            reconcileShifted(false);
             const seen = new Set();
             const probeYs = [4, h + 4];
             for (let yi = 0; yi < probeYs.length; yi++) {
@@ -2185,6 +2264,7 @@ class SXHelperApp : public CefApp,
               }
             }
             if (observer) observer.takeRecords();
+            if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
             if (shifted.size !== preCount && typeof sxTopInset.onShiftedChanged === 'function') {
               sxTopInset.onShiftedChanged();
             }
@@ -2253,6 +2333,7 @@ class SXHelperApp : public CefApp,
             if (v === sxTopInset.px) return;
             sxTopInset.px = v;
             for (const el of Array.from(shifted.keys())) unshift(el);
+            watchedUnshifted.clear();
             writeSheet();
             probe(false);
             if (typeof sxTopInset.onInsetChanged === 'function') sxTopInset.onInsetChanged();
@@ -2264,6 +2345,51 @@ class SXHelperApp : public CefApp,
           };
 
           writeSheet();
+          try {
+            shiftedAttrObserver = new MutationObserver(function(records) {
+              if (selfMutating > 0 || sxTopInset.px <= 0 || isFullscreenActive()) return;
+              const preCount = shifted.size;
+              const toRefresh = new Set();
+              const toCheckUnshifted = new Set();
+              for (let i = 0; i < records.length; i++) {
+                const rec = records[i];
+                const t = rec.target;
+                if (!t || t === styleEl || t === shelfEl || rec.attributeName === 'data-sx-shifted-top') continue;
+                for (const [el, srec] of shifted.entries()) {
+                  if (el !== t && !(t.contains && t.contains(el))) continue;
+                  if (el === t && rec.attributeName === 'style') {
+                    // Skip reflow on per-frame inline style animations (opacity/transform) when position & top are unchanged.
+                    let cs;
+                    try { cs = window.getComputedStyle(el); } catch (_) { continue; }
+                    if (cs.position === srec.pos && matchesOurShift(el, srec)) continue;
+                  }
+                  toRefresh.add(el);
+                }
+                for (const el of watchedUnshifted) {
+                  if (!el.isConnected) { watchedUnshifted.delete(el); continue; }
+                  if (el === t || (t.contains && t.contains(el))) toCheckUnshifted.add(el);
+                }
+              }
+              for (const el of toRefresh) {
+                if (el.isConnected) refresh(el); else unshift(el);
+              }
+              for (const el of toCheckUnshifted) {
+                if (!el.isConnected) { watchedUnshifted.delete(el); continue; }
+                if (shifted.has(el)) { watchedUnshifted.delete(el); continue; }
+                let cs;
+                try { cs = window.getComputedStyle(el); } catch (_) { continue; }
+                if (qualifies(el, cs) !== null) {
+                  watchedUnshifted.delete(el);
+                  shift(el);
+                }
+              }
+              if (observer) observer.takeRecords();
+              if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
+              if (shifted.size !== preCount && typeof sxTopInset.onShiftedChanged === 'function') {
+                sxTopInset.onShiftedChanged();
+              }
+            });
+          } catch (_) {}
           try {
             observer = new MutationObserver(function(records) {
               let dirty = false;

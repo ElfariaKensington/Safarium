@@ -223,8 +223,9 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         let peak = engine.currentOverscrollY
         XCTAssertGreaterThan(peak, 40)
 
-        // Touching the trackpad mid-bounce catches the page with zero visual jump!
-        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 20.088))
+        // Touching the trackpad mid-bounce catches the page with zero visual jump, while forwarding
+        // zero-delta `.began` so Chromium opens its gesture cleanly if the user immediately scrolls down.
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 20.088))
         XCTAssertFalse(engine.isAnimatingRubberBand)
         XCTAssertEqual(engine.currentOverscrollY, peak, accuracy: 0.01)
 
@@ -632,5 +633,84 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertEqual(realScrollY, 0, accuracy: 1.0)
         XCTAssertTrue(bouncedAtTop, "very long Shift+Space scroll-up must trigger top rubber-band overshoot on reaching 0")
         XCTAssertGreaterThan(peakTopOverscroll, 15.0, "long Shift+Space scroll-up must produce visible top overshoot")
+    }
+
+    func testScrollDownDuringTopOvershootIsNeverBlockedOrSnappedBack() {
+        let engine = makeEngine(scrollY: 25, contentHeight: 4000, viewportHeight: 800)
+        var syntheticPullbacks: [(CGFloat, ElasticScrollEngine.SyntheticScrollPhase)] = []
+        engine.onSyntheticScroll = { dy, phase in
+            syntheticPullbacks.append((dy, phase))
+        }
+
+        // 1. Fling upward across y = 0 -> enters top rubber-band overshoot.
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 80, timestamp: 300.000))
+        engine.stepAnimation(at: 300.060)
+        let peakOvershoot = engine.currentOverscrollY
+        XCTAssertGreaterThan(peakOvershoot, 30.0)
+        XCTAssertTrue(engine.isAnimatingRubberBand)
+
+        // 2. Immediately touch trackpad and scroll DOWN (`deltaY = -18`) during top overshoot:
+        //    NONE of `.mayBegin`, `.began`, `.changed`, `.ended`, or downward momentum may be blocked!
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .mayBegin, deltaX: 0, deltaY: 0, timestamp: 300.068))
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 300.072))
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -18, timestamp: 300.080))
+        XCTAssertEqual(engine.estimatedScrollY, 18.0, accuracy: 0.01)
+        XCTAssertTrue(engine.isAnimatingRubberBand, "top overhang must recoil smoothly to 0 in parallel")
+
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -22, timestamp: 300.088))
+        XCTAssertEqual(engine.estimatedScrollY, 40.0, accuracy: 0.01)
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .ended, deltaX: 0, deltaY: 0, timestamp: 300.096))
+
+        // 3. Renderer reports scrollY = 40 while top overhang is still recoiling:
+        //    updateMetrics must NEVER send synthetic scroll-up back to 0!
+        engine.updateMetrics(
+            scrollY: 40, contentHeight: 4000, viewportHeight: 800,
+            canInnerScrollUp: false, canInnerScrollDown: false,
+            isReloadableWebPage: true, isPageLoading: false,
+            resyncEstimate: true
+        )
+        XCTAssertTrue(syntheticPullbacks.isEmpty, "updateMetrics must never pull scrollY back to 0 during overshoot")
+        XCTAssertEqual(engine.estimatedScrollY, 40.0, accuracy: 0.01)
+
+        // 4. Downward momentum immediately after lifting fingers must also pass straight through!
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: -35, timestamp: 300.104))
+        XCTAssertEqual(engine.estimatedScrollY, 75.0, accuracy: 0.01)
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: -30, timestamp: 300.112))
+        XCTAssertEqual(engine.estimatedScrollY, 105.0, accuracy: 0.01)
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .ended, deltaY: 0, timestamp: 300.120))
+
+        // 5. Scrolling UP mid-page while the old top overhang is still finishing its recoil must NOT
+        //    re-trigger top rubber-banding — it must scroll normally toward 0!
+        engine.stepAnimation(at: 300.140)
+        XCTAssertGreaterThan(engine.currentOverscrollY, 1.0, "overhang should still be recoiling visually")
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 300.144))
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: 30, timestamp: 300.152))
+        XCTAssertEqual(engine.estimatedScrollY, 75.0, accuracy: 0.01)
+
+        // 6. Recoil settles cleanly back to 0 without disturbing scrollY.
+        engine.stepAnimation(at: 300.80)
+        XCTAssertEqual(engine.currentOverscrollY, 0, accuracy: 0.01)
+        XCTAssertEqual(engine.estimatedScrollY, 75.0, accuracy: 0.01)
+    }
+
+    func testOpposingMomentumAndSpaceRepeatBreakTopOvershootImmediately() {
+        let engine = makeEngine(scrollY: 0, contentHeight: 4000, viewportHeight: 800)
+        // Lock top upward momentum (`ignoredMomentumSign = -1`) and launch top overshoot.
+        XCTAssertTrue(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 90, timestamp: 400.000))
+        engine.stepAnimation(at: 400.050)
+        XCTAssertGreaterThan(engine.currentOverscrollY, 20.0)
+
+        // Same-direction upward tail is still consumed, but downward momentum breaks the lock immediately!
+        XCTAssertTrue(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 15, timestamp: 400.058))
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: -25, timestamp: 400.066))
+        XCTAssertEqual(engine.estimatedScrollY, 25.0, accuracy: 0.01)
+
+        // Space-down repeat during top overshoot must also never be blocked.
+        let spaceEngine = makeEngine(scrollY: 0, contentHeight: 4000, viewportHeight: 800)
+        spaceEngine.triggerSpaceScroll(direction: 1, isRepeat: false, timestamp: 500.0)
+        spaceEngine.stepAnimation(at: 500.060)
+        XCTAssertGreaterThan(spaceEngine.currentOverscrollY, 10.0)
+        spaceEngine.triggerSpaceScroll(direction: -1, isRepeat: true, timestamp: 500.070)
+        XCTAssertTrue(spaceEngine.isAnimatingKeyboardScroll, "Space-down repeat during top overshoot must not be blocked")
     }
 }

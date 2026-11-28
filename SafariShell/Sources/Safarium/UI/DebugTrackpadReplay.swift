@@ -36,7 +36,11 @@ enum SwipeDebugLog {
 /// Prefix with "swipe " for horizontal 2-finger back/forward swipe: "swipe <fingerDx> <fingerFrames> <momDx0> <decay> [xFrac yFrac]"
 /// (fingerDx > 0 = swipe right / Back; fingerDx < 0 = swipe left / Forward).
 enum DebugTrackpadReplay {
+    private static var activeTimer: Timer?
+
     static func run(spec: String, in window: NSWindow) {
+        activeTimer?.invalidate()
+        activeTimer = nil
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         let isHorizontal = trimmed.hasPrefix("swipe ")
         let numStr = isHorizontal ? String(trimmed.dropFirst(6)) : trimmed
@@ -64,7 +68,11 @@ enum DebugTrackpadReplay {
         let pt = CGPoint(x: frame.minX + frame.width * xf, y: screenH - (frame.minY + frame.height * (1 - yf)))
         var i = 0
         let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { t in
-            guard i < steps.count else { t.invalidate(); return }
+            guard i < steps.count else {
+                t.invalidate()
+                if activeTimer === t { activeTimer = nil }
+                return
+            }
             let (delta, ph, mo) = steps[i]; i += 1
             let w1: Int32 = isHorizontal ? 0 : Int32(delta.rounded())
             let w2: Int32 = isHorizontal ? Int32(delta.rounded()) : 0
@@ -90,6 +98,7 @@ enum DebugTrackpadReplay {
         }
         ScrollDebugLog.write("replay \(spec) steps=\(steps.count) at \(pt) win=\(window.windowNumber)")
         SwipeDebugLog.write("replay \(spec) steps=\(steps.count) win=\(window.windowNumber)")
+        activeTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 }

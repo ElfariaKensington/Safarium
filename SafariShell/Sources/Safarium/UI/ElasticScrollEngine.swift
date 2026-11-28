@@ -254,7 +254,18 @@ final class ElasticScrollEngine: NSObject {
     private var inScrollGesture: Bool = false
     private var gestureBeganAtTop: Bool = false
     private var momentumScrollInProgress: Bool = false
-    private var ignoreMomentumScrolls: Bool = false
+    /// Signed direction of residual OS momentum currently ignored (`-1` = upward at top edge,
+    /// `+1` = downward at bottom edge, `0` = none). Opposing momentum immediately clears it.
+    private var ignoredMomentumSign: CGFloat = 0
+    /// True ONLY while the active unbroken direct-touch drag itself pulled into overscroll
+    /// (so easing fingers slightly back without lifting still unwinds 1:1). False for any
+    /// momentum/Space bounce or fresh gesture opposing an existing overshoot.
+    private var directDragInitiatedStretch: Bool = false
+    /// True when the active direct-touch gesture forwarded events (e.g. `.began`) to Chromium,
+    /// so `.ended`/`.cancelled` also passes through to keep Chromium's gesture stream balanced.
+    private var gestureForwardedToChromium: Bool = false
+    /// True when the active momentum stream forwarded events to Chromium.
+    private var momentumForwardedToChromium: Bool = false
     private var gestureLatchedToInnerUp: Bool = false
     private var gestureLatchedToInnerDown: Bool = false
 
@@ -289,6 +300,10 @@ final class ElasticScrollEngine: NSObject {
         stretchY = 0
         stretchScrollForceY = 0
         residualForwardDeltaY = nil
+        ignoredMomentumSign = 0
+        directDragInitiatedStretch = false
+        gestureForwardedToChromium = false
+        momentumForwardedToChromium = false
         applyLayerTranslation()
         spinnerView?.render(state: .hidden)
         updateInteractionState()
@@ -301,7 +316,10 @@ final class ElasticScrollEngine: NSObject {
         inScrollGesture = false
         gestureBeganAtTop = false
         momentumScrollInProgress = false
-        ignoreMomentumScrolls = false
+        ignoredMomentumSign = 0
+        directDragInitiatedStretch = false
+        gestureForwardedToChromium = false
+        momentumForwardedToChromium = false
         gestureLatchedToInnerUp = false
         gestureLatchedToInnerDown = false
         cumulativeGestureDelta = .zero
@@ -399,23 +417,7 @@ final class ElasticScrollEngine: NSObject {
                     keyboardGlide = glide
                 }
             } else if keyboardGlide == nil {
-                let bouncingTop = stretchY < -0.01 || (rubberBandAnimation?.initialScrollVelocityY ?? 0) < 0 || (rubberBandAnimation?.initialStretchY ?? 0) < -0.01
-                let bouncingBottom = stretchY > 0.01 || (rubberBandAnimation?.initialScrollVelocityY ?? 0) > 0 || (rubberBandAnimation?.initialStretchY ?? 0) > 0.01
-                if bouncingTop && clampedScrollY <= 120.0 {
-                    if clampedScrollY > 0.5 {
-                        onSyntheticScroll?(clampedScrollY, .began)
-                        onSyntheticScroll?(0, .ended)
-                    }
-                    estimatedScrollY = 0
-                } else if bouncingBottom && clampedScrollY >= maxScroll - 120.0 {
-                    if maxScroll - clampedScrollY > 0.5 {
-                        onSyntheticScroll?(-(maxScroll - clampedScrollY), .began)
-                        onSyntheticScroll?(0, .ended)
-                    }
-                    estimatedScrollY = maxScroll
-                } else {
-                    estimatedScrollY = clampedScrollY
-                }
+                estimatedScrollY = clampedScrollY
             } else {
                 estimatedScrollY = min(max(0, estimatedScrollY), maxScroll)
             }
@@ -453,10 +455,17 @@ final class ElasticScrollEngine: NSObject {
 
         if !event.hasPreciseScrollingDeltas && event.phase.isEmpty && event.momentumPhase.isEmpty {
             cancelKeyboardGlide(emitEnded: true)
-            if !isOverscrolling && !isAnimatingRubberBand {
-                estimatedScrollY = clampScrollY(estimatedScrollY - event.scrollingDeltaY)
-                return false
+            let scrollDY = -event.scrollingDeltaY
+            let opposesStretch = (stretchY < -0.01 && scrollDY > 0) || (stretchY > 0.01 && scrollDY < 0)
+            if opposesStretch {
+                recoilOvershootToZeroIfNeeded(now: ts)
+                updateDisplayLinkRunningState()
+                updateInteractionState()
             }
+            if canStretchInScrollDirection(scrollDY) || (!isOverscrolling && !isAnimatingRubberBand) {
+                estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+            }
+            return false
         }
 
         if !event.momentumPhase.isEmpty {
@@ -516,7 +525,10 @@ final class ElasticScrollEngine: NSObject {
                 estimatedScrollY = metrics.scrollY
             }
             momentumScrollInProgress = false
-            ignoreMomentumScrolls = false
+            ignoredMomentumSign = 0
+            momentumForwardedToChromium = false
+            directDragInitiatedStretch = false
+            gestureForwardedToChromium = true
             velocitySamples.removeAll(keepingCapacity: true)
             cumulativeGestureDelta = .zero
             lastGestureTimestamp = 0
@@ -524,7 +536,7 @@ final class ElasticScrollEngine: NSObject {
             gestureLatchedToInnerDown = metrics.canInnerScrollDown
             gestureBeganAtTop = estimatedScrollY <= 1.0 && !metrics.canInnerScrollUp
 
-            if isAnimatingRubberBand {
+            if isAnimatingRubberBand && isStretchAttachedToEdge {
                 rubberBandAnimation = nil
                 stretchScrollForceY = AppKitElasticity.hyperbolicReboundDelta(
                     forElasticDelta: stretchY,
@@ -533,8 +545,9 @@ final class ElasticScrollEngine: NSObject {
                 )
                 updateDisplayLinkRunningState()
                 updateInteractionState()
-                return isOverscrolling
             }
+            // Always forward zero-delta `.mayBegin` so Chromium opens its wheel gesture cleanly;
+            // swallowing it orphans an immediate scroll-down gesture and drops its momentum.
             return false
         }
 
@@ -544,41 +557,56 @@ final class ElasticScrollEngine: NSObject {
             }
             inScrollGesture = true
             momentumScrollInProgress = false
-            ignoreMomentumScrolls = false
+            ignoredMomentumSign = 0
+            momentumForwardedToChromium = false
+            directDragInitiatedStretch = false
+            gestureForwardedToChromium = false
             velocitySamples.removeAll(keepingCapacity: true)
             cumulativeGestureDelta = .zero
             lastGestureTimestamp = 0
             gestureLatchedToInnerUp = metrics.canInnerScrollUp
             gestureLatchedToInnerDown = metrics.canInnerScrollDown
-            gestureBeganAtTop = (estimatedScrollY <= 1.0 && !metrics.canInnerScrollUp) || stretchY < -0.5
+            gestureBeganAtTop = (estimatedScrollY <= 1.0 && !metrics.canInnerScrollUp) || (stretchY < -0.5 && isStretchAttachedToEdge)
 
-            rubberBandAnimation = nil
-            stretchScrollForceY = AppKitElasticity.hyperbolicReboundDelta(
-                forElasticDelta: stretchY,
-                coefficient: coeff,
-                viewportLength: viewportLength
-            )
-            updateDisplayLinkRunningState()
+            if isStretchAttachedToEdge {
+                rubberBandAnimation = nil
+                stretchScrollForceY = AppKitElasticity.hyperbolicReboundDelta(
+                    forElasticDelta: stretchY,
+                    coefficient: coeff,
+                    viewportLength: viewportLength
+                )
+                updateDisplayLinkRunningState()
+            }
 
             if deltaX == 0 && deltaY == 0 {
+                gestureForwardedToChromium = true
                 updateInteractionState()
-                return isOverscrolling
+                return false
             }
         }
 
         if phase == .ended || phase == .cancelled {
             inScrollGesture = false
+            directDragInitiatedStretch = false
+            let forwardEnd = gestureForwardedToChromium
+            gestureForwardedToChromium = false
             cumulativeGestureDelta = .zero
             lastGestureTimestamp = 0
 
             let targetStretch = activeRefreshTargetStretchY
             if abs(stretchY - targetStretch) > 0.01 || targetStretch != 0 {
-                startRubberBandAnimation(
-                    initialScrollVelocityY: 0,
-                    initialStretchY: stretchY,
-                    targetStretchY: targetStretch,
-                    now: ts
-                )
+                let alreadyRecoilingToTarget = (rubberBandAnimation != nil)
+                    && abs((rubberBandAnimation?.targetStretchY ?? .greatestFiniteMagnitude) - targetStretch) < 0.01
+                    && ((stretchY < 0 && (rubberBandAnimation?.initialScrollVelocityY ?? 0) >= 0)
+                        || (stretchY > 0 && (rubberBandAnimation?.initialScrollVelocityY ?? 0) <= 0))
+                if !alreadyRecoilingToTarget {
+                    startRubberBandAnimation(
+                        initialScrollVelocityY: 0,
+                        initialStretchY: stretchY,
+                        targetStretchY: targetStretch,
+                        now: ts
+                    )
+                }
             } else {
                 stretchScrollForceY = 0
                 setStretchY(0)
@@ -588,15 +616,19 @@ final class ElasticScrollEngine: NSObject {
             updateSpinnerPresentation(now: ts)
             updateDisplayLinkRunningState()
             updateInteractionState()
-            return isOverscrolling || isAnimatingRubberBand
+            return forwardEnd ? false : (isOverscrolling || isAnimatingRubberBand)
         }
 
         if phase == .stationary {
-            return isOverscrolling
+            return gestureForwardedToChromium ? false : isOverscrolling
         }
 
         inScrollGesture = true
-        if rubberBandAnimation != nil {
+        let scrollDX = -deltaX
+        let scrollDY = -deltaY
+        let attached = isStretchAttachedToEdge
+        let opposesStretch = attached && ((stretchY < -0.0001 && scrollDY > 0) || (stretchY > 0.0001 && scrollDY < 0))
+        if attached && rubberBandAnimation != nil && (!opposesStretch || directDragInitiatedStretch) {
             rubberBandAnimation = nil
             stretchScrollForceY = AppKitElasticity.hyperbolicReboundDelta(
                 forElasticDelta: stretchY,
@@ -606,8 +638,6 @@ final class ElasticScrollEngine: NSObject {
             updateDisplayLinkRunningState()
         }
 
-        let scrollDX = -deltaX
-        let scrollDY = -deltaY
         recordVelocitySample(scrollDeltaY: scrollDY, timestamp: ts)
 
         let dominantVertical = updatePredominantGestureAxisIsVertical(
@@ -615,15 +645,19 @@ final class ElasticScrollEngine: NSObject {
             scrollDY: scrollDY,
             timestamp: ts
         )
-        if !isOverscrolling && !dominantVertical {
+        if (!attached || !isOverscrolling) && !dominantVertical {
+            gestureForwardedToChromium = true
             return false
         }
 
         guard scrollDY != 0 else {
-            return isOverscrolling
+            return gestureForwardedToChromium ? false : (attached && isOverscrolling)
         }
 
         let consumed = applyGestureScrollDeltaY(scrollDY, viewportLength: viewportLength, coefficient: coeff, now: ts)
+        if !consumed {
+            gestureForwardedToChromium = true
+        }
         logWheelStepIfEnabled(phase: phase.rawValue, momentumPhase: 0, wheelDY: deltaY)
         updateSpinnerPresentation(now: ts)
         updateDisplayLinkRunningState()
@@ -650,18 +684,30 @@ final class ElasticScrollEngine: NSObject {
 
         let ts = timestamp ?? CACurrentMediaTime()
 
-        if ignoreMomentumScrolls {
+        if ignoredMomentumSign != 0 {
             if momentumPhase == .ended || momentumPhase == .cancelled {
-                ignoreMomentumScrolls = false
+                ignoredMomentumSign = 0
                 momentumScrollInProgress = false
+                let forwardEnd = momentumForwardedToChromium
+                momentumForwardedToChromium = false
                 velocitySamples.removeAll(keepingCapacity: true)
+                return !forwardEnd
             }
-            return true
+            let scrollDY = -deltaY
+            let sameDirectionOrZero = (ignoredMomentumSign < 0 && scrollDY <= 0.5)
+                || (ignoredMomentumSign > 0 && scrollDY >= -0.5)
+            if sameDirectionOrZero {
+                return true
+            }
+            // Opposing momentum breaks the edge lock immediately so scrolling away from overshoot is never blocked.
+            ignoredMomentumSign = 0
         }
 
         if momentumPhase == .ended || momentumPhase == .cancelled {
             momentumScrollInProgress = false
-            ignoreMomentumScrolls = false
+            ignoredMomentumSign = 0
+            let forwardEnd = momentumForwardedToChromium
+            momentumForwardedToChromium = false
             velocitySamples.removeAll(keepingCapacity: true)
             let targetStretch = activeRefreshTargetStretchY
             if abs(stretchY - targetStretch) > 0.01 && !isAnimatingRubberBand {
@@ -675,66 +721,36 @@ final class ElasticScrollEngine: NSObject {
             updateSpinnerPresentation(now: ts)
             updateDisplayLinkRunningState()
             updateInteractionState()
-            return isOverscrolling || isAnimatingRubberBand
+            return forwardEnd ? false : (isOverscrolling || isAnimatingRubberBand)
         }
 
+        if momentumPhase == .began {
+            momentumForwardedToChromium = false
+        }
         momentumScrollInProgress = true
         let scrollDY = -deltaY
         recordVelocitySample(scrollDeltaY: scrollDY, timestamp: ts)
         let scrollVelY = currentScrollVelocityY(fallbackScrollDeltaY: scrollDY)
 
         guard scrollDY != 0 else {
-            return isOverscrolling || isAnimatingRubberBand
+            return momentumForwardedToChromium ? false : (isOverscrolling || isAnimatingRubberBand)
         }
 
-        // 1. Already overhanging (e.g., unwinding Pull-to-Refresh hold or flicking while stretched):
-        if abs(stretchY) > 0.01 {
+        // 1. Already overhanging at the edge: never block opposing scroll away from the edge;
+        //    only consume same-direction tail while still at the edge (never after scrolling away).
+        if abs(stretchY) > 0.01 && isStretchAttachedToEdge {
             let opposesStretch = (stretchY < 0 && scrollDY > 0) || (stretchY > 0 && scrollDY < 0)
             if opposesStretch {
-                rubberBandAnimation = nil
-                let remainingStretch = stretchY + scrollDY
-                let crossedZero = (stretchY < 0 && remainingStretch >= 0) || (stretchY > 0 && remainingStretch <= 0)
-                if !crossedZero {
-                    stretchScrollForceY = AppKitElasticity.hyperbolicReboundDelta(
-                        forElasticDelta: remainingStretch,
-                        coefficient: AppKitElasticity.defaultHyperbolicCoefficient,
-                        viewportLength: effectiveViewportLength
-                    )
-                    setStretchY(remainingStretch)
-                    updateSpinnerPresentation(now: ts)
-                    updateDisplayLinkRunningState()
-                    updateInteractionState()
-                    return true
+                recoilOvershootToZeroIfNeeded(now: ts)
+                if canStretchInScrollDirection(scrollDY) {
+                    estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
                 }
-
-                // Crossed zero: clear any active refresh hold cleanly and forward remainder into page scroll.
-                refreshState = .hidden
-                spinnerView?.render(state: .hidden)
-                setStretchY(0)
-                stretchScrollForceY = 0
-
-                if !metrics.isVerticallyScrollable && canStretchInScrollDirection(remainingStretch) {
-                    ignoreMomentumScrolls = true
-                    momentumScrollInProgress = false
-                    startRubberBandAnimation(
-                        initialScrollVelocityY: scrollVelY,
-                        initialStretchY: 0,
-                        targetStretchY: 0,
-                        now: ts
-                    )
-                    updateDisplayLinkRunningState()
-                    updateInteractionState()
-                    return true
-                }
-                if abs(remainingStretch) > 0.001 {
-                    residualForwardDeltaY = -remainingStretch
-                    estimatedScrollY = clampScrollY(estimatedScrollY + remainingStretch)
-                }
+                momentumForwardedToChromium = true
                 updateDisplayLinkRunningState()
                 updateInteractionState()
                 return false
             } else {
-                ignoreMomentumScrolls = true
+                ignoredMomentumSign = stretchY < 0 ? -1 : 1
                 momentumScrollInProgress = false
                 let targetStretch = activeRefreshTargetStretchY
                 let keepExisting: Bool = {
@@ -775,13 +791,14 @@ final class ElasticScrollEngine: NSObject {
 
         // 2. In-bounds momentum scrolling toward top or bottom edge.
         if !canStretchInScrollDirection(scrollDY) {
+            momentumForwardedToChromium = true
             return false
         }
 
         if scrollDY < 0 {
             if estimatedScrollY <= 0.5 {
                 estimatedScrollY = 0
-                ignoreMomentumScrolls = true
+                ignoredMomentumSign = -1
                 momentumScrollInProgress = false
                 if abs(scrollVelY) >= Parameters.minBounceImpactVelocity {
                     let keepExisting = (rubberBandAnimation?.initialScrollVelocityY ?? 0) < 0
@@ -808,7 +825,7 @@ final class ElasticScrollEngine: NSObject {
                 let toEdgeScrollDY = -estimatedScrollY
                 estimatedScrollY = 0
                 residualForwardDeltaY = -toEdgeScrollDY
-                ignoreMomentumScrolls = true
+                ignoredMomentumSign = -1
                 momentumScrollInProgress = false
                 if abs(scrollVelY) >= Parameters.minBounceImpactVelocity {
                     let keepExisting = (rubberBandAnimation?.initialScrollVelocityY ?? 0) < 0
@@ -832,13 +849,14 @@ final class ElasticScrollEngine: NSObject {
                 return false
             }
             estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+            momentumForwardedToChromium = true
             logWheelStepIfEnabled(phase: 0, momentumPhase: momentumPhase.rawValue, wheelDY: deltaY)
             return false
         } else {
             let maxY = metrics.maxScrollY
             if estimatedScrollY >= maxY - 0.5 {
                 estimatedScrollY = maxY
-                ignoreMomentumScrolls = true
+                ignoredMomentumSign = 1
                 momentumScrollInProgress = false
                 if abs(scrollVelY) >= Parameters.minBounceImpactVelocity {
                     let keepExisting = (rubberBandAnimation?.initialScrollVelocityY ?? 0) > 0
@@ -861,7 +879,7 @@ final class ElasticScrollEngine: NSObject {
                 let toEdgeScrollDY = maxY - estimatedScrollY
                 estimatedScrollY = maxY
                 residualForwardDeltaY = -toEdgeScrollDY
-                ignoreMomentumScrolls = true
+                ignoredMomentumSign = 1
                 momentumScrollInProgress = false
                 if abs(scrollVelY) >= Parameters.minBounceImpactVelocity {
                     let keepExisting = (rubberBandAnimation?.initialScrollVelocityY ?? 0) > 0
@@ -881,6 +899,7 @@ final class ElasticScrollEngine: NSObject {
                 return false
             }
             estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+            momentumForwardedToChromium = true
             logWheelStepIfEnabled(phase: 0, momentumPhase: momentumPhase.rawValue, wheelDY: deltaY)
             return false
         }
@@ -917,12 +936,13 @@ final class ElasticScrollEngine: NSObject {
         let pinnedAtTop = !isStartPage && scrollSign < 0 && estimatedScrollY <= 0.5 && !metrics.canInnerScrollUp
         let pinnedAtBottom = !isStartPage && scrollSign > 0 && estimatedScrollY >= metrics.maxScrollY - 0.5 && !metrics.canInnerScrollDown
 
-        // Once Space hits a top/bottom edge, stop key-repeat completely so holding Space never keeps
-        // re-bouncing or pumping the rubber-band animation at the boundary.
+        // Once Space hits a top/bottom edge, stop same-direction key-repeat so holding Space never keeps
+        // re-bouncing at the boundary — but never block scrolling AWAY from an overshoot in the opposite direction.
         if isRepeat {
+            let bouncingSameWay = (scrollSign < 0 && (stretchY < -0.01 || (rubberBandAnimation?.initialScrollVelocityY ?? 0) < 0))
+                || (scrollSign > 0 && (stretchY > 0.01 || (rubberBandAnimation?.initialScrollVelocityY ?? 0) > 0))
             if spaceRepeatLatchedEdgeSign == scrollSign
-                || isAnimatingRubberBand
-                || isOverscrolling
+                || bouncingSameWay
                 || (keyboardGlide == nil && (pinnedAtTop || pinnedAtBottom)) {
                 return
             }
@@ -1296,16 +1316,59 @@ final class ElasticScrollEngine: NSObject {
         return min(max(stretch, -limit), limit)
     }
 
+    /// True only while an active stretch still belongs to the boundary edge (`y == 0` for top,
+    /// `y == maxScrollY` for bottom). Once the user scrolls away from the edge while the overhang
+    /// is finishing its recoil to 0, the detached visual recoil must never capture mid-page scrolls.
+    private var isStretchAttachedToEdge: Bool {
+        if stretchY < -0.0001 {
+            return estimatedScrollY <= 1.0
+        }
+        if stretchY > 0.0001 {
+            return estimatedScrollY >= metrics.maxScrollY - 1.0
+        }
+        return false
+    }
+
+    /// Smoothly recoils an existing overshoot back to 0 without blocking opposing scroll.
+    private func recoilOvershootToZeroIfNeeded(now: CFTimeInterval) {
+        refreshState = .hidden
+        spinnerView?.render(state: .hidden)
+        let alreadyRecoilingToZero: Bool = {
+            guard let rb = rubberBandAnimation, abs(rb.targetStretchY) < 0.01 else { return false }
+            return (stretchY < 0 && rb.initialScrollVelocityY >= 0)
+                || (stretchY > 0 && rb.initialScrollVelocityY <= 0)
+        }()
+        if !alreadyRecoilingToZero && abs(stretchY) > 0.01 {
+            startRubberBandAnimation(
+                initialScrollVelocityY: 0,
+                initialStretchY: stretchY,
+                targetStretchY: 0,
+                now: now
+            )
+        }
+    }
+
     private func applyGestureScrollDeltaY(
         _ scrollDY: CGFloat,
         viewportLength: CGFloat,
         coefficient: CGFloat,
         now: CFTimeInterval
     ) -> Bool {
-        // 1. Already stretched: unwind 1:1 on opposing delta, or accumulate hyperbolic force in same direction.
-        if abs(stretchY) > 0.0001 {
+        // 1. Already stretched:
+        //    - If the overshoot came from a bounce/Space/previous gesture (`!directDragInitiatedStretch`),
+        //      NEVER block opposing scroll (e.g. scrolling down during top overshoot): recoil the visual
+        //      overhang smoothly to 0 in parallel and forward the scroll straight to Chromium.
+        //    - Only unwind 1:1 when the user is still inside the same unbroken pull-down drag.
+        if abs(stretchY) > 0.0001 && isStretchAttachedToEdge {
             let opposesStretch = (stretchY < 0 && scrollDY > 0) || (stretchY > 0 && scrollDY < 0)
             if opposesStretch {
+                if !directDragInitiatedStretch {
+                    recoilOvershootToZeroIfNeeded(now: now)
+                    if canStretchInScrollDirection(scrollDY) {
+                        estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+                    }
+                    return false
+                }
                 let remainingStretch = stretchY + scrollDY
                 let crossedZero = (stretchY < 0 && remainingStretch >= 0) || (stretchY > 0 && remainingStretch <= 0)
                 if !crossedZero {
@@ -1318,12 +1381,14 @@ final class ElasticScrollEngine: NSObject {
                     return true
                 }
 
+                directDragInitiatedStretch = false
                 refreshState = .hidden
                 spinnerView?.render(state: .hidden)
                 setStretchY(0)
                 stretchScrollForceY = 0
 
                 if !metrics.isVerticallyScrollable && canStretchInScrollDirection(remainingStretch) {
+                    directDragInitiatedStretch = true
                     stretchScrollForceY = remainingStretch
                     let rawStretch = AppKitElasticity.hyperbolicElasticDelta(
                         forReboundDelta: stretchScrollForceY,
@@ -1340,6 +1405,7 @@ final class ElasticScrollEngine: NSObject {
                 }
                 return false
             } else {
+                directDragInitiatedStretch = true
                 stretchScrollForceY += scrollDY
                 let rawStretch = AppKitElasticity.hyperbolicElasticDelta(
                     forReboundDelta: stretchScrollForceY,
@@ -1360,6 +1426,7 @@ final class ElasticScrollEngine: NSObject {
         if scrollDY < 0 {
             if estimatedScrollY <= 0.5 {
                 estimatedScrollY = 0
+                directDragInitiatedStretch = true
                 stretchScrollForceY = scrollDY
                 let rawStretch = AppKitElasticity.hyperbolicElasticDelta(
                     forReboundDelta: stretchScrollForceY,
@@ -1375,6 +1442,7 @@ final class ElasticScrollEngine: NSObject {
                 let excessScrollDY = scrollDY - toEdgeScrollDY
                 estimatedScrollY = 0
                 residualForwardDeltaY = -toEdgeScrollDY
+                directDragInitiatedStretch = true
                 stretchScrollForceY = excessScrollDY
                 let rawStretch = AppKitElasticity.hyperbolicElasticDelta(
                     forReboundDelta: stretchScrollForceY,
@@ -1391,6 +1459,7 @@ final class ElasticScrollEngine: NSObject {
             let maxY = metrics.maxScrollY
             if estimatedScrollY >= maxY - 0.5 {
                 estimatedScrollY = maxY
+                directDragInitiatedStretch = true
                 stretchScrollForceY = scrollDY
                 let rawStretch = AppKitElasticity.hyperbolicElasticDelta(
                     forReboundDelta: stretchScrollForceY,
@@ -1405,6 +1474,7 @@ final class ElasticScrollEngine: NSObject {
                 let excessScrollDY = scrollDY - toEdgeScrollDY
                 estimatedScrollY = maxY
                 residualForwardDeltaY = -toEdgeScrollDY
+                directDragInitiatedStretch = true
                 stretchScrollForceY = excessScrollDY
                 let rawStretch = AppKitElasticity.hyperbolicElasticDelta(
                     forReboundDelta: stretchScrollForceY,
