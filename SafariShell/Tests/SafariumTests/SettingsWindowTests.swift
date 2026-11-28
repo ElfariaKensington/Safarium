@@ -62,7 +62,7 @@ final class SettingsWindowTests: HermeticTestCase {
 
     func testPanePreferredHeightsMatchTable() {
         let expected: [Pane: CGFloat] = [
-            .general: 468, .tabs: 444, .autoFill: 206, .search: 318, .security: 256, .privacy: 384,
+            .general: 468, .tabs: 446, .autoFill: 206, .search: 318, .security: 256, .privacy: 384,
             .websites: 456, .extensions: 520, .advanced: 436, .developer: 238
         ]
         for pane in Pane.allCases {

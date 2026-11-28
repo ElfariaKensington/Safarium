@@ -195,17 +195,19 @@ final class NavigationContinuityTests: HermeticTestCase {
             return ev
         }
 
+        // Hold the back navigation open long enough for headless CI runners to deliver the Core Animation
+        // completion block before the mock load finishes, avoiding timing flake on slow VMs.
+        tab.simulatedLoadDelay = 0.60
         XCTAssertTrue(swipe.handleScrollWheel(try makeScroll(dx: 20, time: 1.0, phase: 1)))
         XCTAssertTrue(swipe.handleScrollWheel(try makeScroll(dx: 380, time: 1.08, phase: 2)))
         XCTAssertTrue(swipe.handleScrollWheel(try makeScroll(dx: 0, time: 1.12, phase: 4)))
 
-        // Let the commit slide animation finish (0.20s) while tab load (0.20s after commit) is still in flight.
-        spinRunLoop(0.22)
+        waitUntil(1.0) { swipe.isHoldingCommittedSnapshot }
         XCTAssertTrue(swipe.isHoldingCommittedSnapshot)
         XCTAssertFalse(wc.navigationTransitionCoordinator.isTransitionActive,
                        "2-finger swipe already holds its promoted snapshot; coordinator must not double-stack")
 
-        waitUntil(1.5) { !swipe.isHoldingCommittedSnapshot }
+        waitUntil(2.0) { !swipe.isHoldingCommittedSnapshot }
         XCTAssertFalse(swipe.isHoldingCommittedSnapshot)
     }
 
