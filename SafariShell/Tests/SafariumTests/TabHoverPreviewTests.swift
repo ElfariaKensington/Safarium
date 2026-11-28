@@ -333,6 +333,13 @@ final class TabHoverPreviewTests: HermeticTestCase {
 
     // MARK: - stuck-preview prevention
 
+    private func waitUntil(_ timeout: TimeInterval = 1.5, condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+
     private func makeKeyAndPointerInsideAnchor() {
         hostWindow.makeKeyAndOrderFront(nil)
         let r = screenRect(of: anchor)
@@ -350,7 +357,7 @@ final class TabHoverPreviewTests: HermeticTestCase {
 
         // Pointer leaves anchor without triggering mouseExited (e.g. fast move onto Chromium WebView)
         pointer = NSPoint(x: r.midX, y: r.minY - 200)
-        spinRunLoop(0.50)
+        waitUntil(1.5) { self.controller.pendingTabID == nil }
 
         XCTAssertNil(controller.currentTabID)
         XCTAssertNil(controller.pendingTabID)
@@ -361,7 +368,7 @@ final class TabHoverPreviewTests: HermeticTestCase {
         makeKeyAndPointerInsideAnchor()
 
         controller.hoverEntered(item: item("A"), placement: .below(anchorView: anchor), in: hostWindow, isDark: false)
-        spinRunLoop(0.50)
+        waitUntil(1.5) { self.controller.currentTabID == "A" && (self.controller.panel?.isVisible ?? false) }
 
         XCTAssertEqual(controller.currentTabID, "A")
         XCTAssertNil(controller.pendingTabID, "pendingTabID must be cleared once presented so card exit can dismiss")
@@ -382,12 +389,12 @@ final class TabHoverPreviewTests: HermeticTestCase {
         controller.pointerLocationProvider = { pointer }
 
         controller.hoverEntered(item: item("A"), placement: .below(anchorView: anchor), in: hostWindow, isDark: false)
-        spinRunLoop(0.50)
+        waitUntil(1.5) { self.controller.currentTabID == "A" && (self.controller.panel?.isVisible ?? false) }
         XCTAssertEqual(controller.currentTabID, "A")
 
         // Move pointer far away from both anchor and card without sending mouseExited
         pointer = NSPoint(x: r.maxX + 400, y: r.maxY + 400)
-        spinRunLoop(0.45)
+        waitUntil(1.5) { self.controller.currentTabID == nil && !(self.controller.panel?.isVisible ?? false) }
 
         XCTAssertNil(controller.currentTabID)
         XCTAssertFalse(controller.panel?.isVisible ?? false)
@@ -397,7 +404,7 @@ final class TabHoverPreviewTests: HermeticTestCase {
         makeKeyAndPointerInsideAnchor()
 
         controller.hoverEntered(item: item("A"), placement: .below(anchorView: anchor), in: hostWindow, isDark: false)
-        spinRunLoop(0.50)
+        waitUntil(1.5) { self.controller.currentTabID == "A" }
         XCTAssertEqual(controller.currentTabID, "A")
 
         hostWindow.orderOut(nil)

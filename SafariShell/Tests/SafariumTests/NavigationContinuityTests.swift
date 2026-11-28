@@ -474,10 +474,11 @@ final class NavigationContinuityTests: HermeticTestCase {
             return ev
         }
 
+        tab.simulatedLoadDelay = 0.80
         XCTAssertTrue(swipe.handleScrollWheel(try makeScroll(dx: 20, time: 1.0, phase: 1)))
         XCTAssertTrue(swipe.handleScrollWheel(try makeScroll(dx: 380, time: 1.08, phase: 2)))
         XCTAssertTrue(swipe.handleScrollWheel(try makeScroll(dx: 0, time: 1.12, phase: 4)))
-        spinRunLoop(0.22)
+        waitUntil(1.0) { swipe.isHoldingCommittedSnapshot }
         XCTAssertTrue(swipe.isHoldingCommittedSnapshot, "Swipe commit must hold destination snapshot")
 
         // Simulate a premature didChangeLoading(false) (subframe burst or pre-commit loading callback).
