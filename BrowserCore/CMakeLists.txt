@@ -56,6 +56,7 @@ target_link_libraries(SafariumBrowserCore PRIVATE
   "-framework AVFoundation"
   "-framework Cocoa"
   "-framework CoreGraphics"
+  "-framework CoreImage"
   "-framework CoreMedia"
   "-framework Foundation"
   "-framework ImageIO"

@@ -39,6 +39,7 @@ struct SXLaunchServicesBridge {
   using CheckInFn = CFTypeRef (*)(int32_t, CFDictionaryRef);
   using GetCurrentASNFn = CFTypeRef (*)(void);
   using SetInfoItemFn = OSStatus (*)(int32_t, CFTypeRef, CFStringRef, CFTypeRef, CFTypeRef*);
+  using SetConnStatusFn = void (*)(uint64_t, bool (^)(CFDictionaryRef));
 
   std::mutex mu;
   bool initialized = false;
@@ -51,6 +52,7 @@ struct SXLaunchServicesBridge {
   CheckInFn check_in = nullptr;
   GetCurrentASNFn get_asn = nullptr;
   SetInfoItemFn set_info_item = nullptr;
+  SetConnStatusFn set_conn_status = nullptr;
   CFStringRef display_name_key = nullptr;
   CFTypeRef current_asn = nullptr;
 };
@@ -141,9 +143,40 @@ void SXSetProcessDisplayName(const std::string& name) {
   CFStringRef cfName = CFStringCreateWithCString(kCFAllocatorDefault, name.c_str(), kCFStringEncodingUTF8);
   if (!cfName) return;
   OSStatus st = ls.set_info_item(-2, ls.current_asn, ls.display_name_key, cfName, nullptr);
+  if (st != noErr && ls.set_conn_status) {
+    // Chromium's RendererMain calls sandbox::DisableLaunchServices() right after Seatbelt init,
+    // installing a deny-all connection predicate. Re-enable CoreServices IPC so renderer.sb's
+    // explicit launchservicesd rule lets each sandboxed tab report its live origin name.
+    ls.set_conn_status(0, ^bool(CFDictionaryRef) { return true; });
+    st = ls.set_info_item(-2, ls.current_asn, ls.display_name_key, cfName, nullptr);
+  }
   CFRelease(cfName);
   if (st == noErr) {
     ls.current_name = name;
+  } else if (getenv("SAFARIUM_CEF_DEBUG")) {
+    fprintf(stderr, "[SXLS] SetInfoItem('%s') failed OSStatus=%d\n", name.c_str(), (int)st);
+    fflush(stderr);
+  }
+}
+
+void SXParseExtensionNamesSwitch(const std::string& raw) {
+  auto& ls = SXLS();
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    size_t semi = raw.find(';', pos);
+    std::string item = (semi == std::string::npos) ? raw.substr(pos) : raw.substr(pos, semi - pos);
+    size_t eq = item.find('=');
+    if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
+      std::string extId = item.substr(0, eq);
+      std::transform(extId.begin(), extId.end(), extId.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      std::string extName = item.substr(eq + 1);
+      if (!extId.empty() && !extName.empty()) {
+        ls.extension_names[std::move(extId)] = std::move(extName);
+      }
+    }
+    if (semi == std::string::npos) break;
+    pos = semi + 1;
   }
 }
 
@@ -151,6 +184,7 @@ void SXInitLaunchServicesForSubprocess(int argc, char* argv[]) {
   std::string procType;
   std::string utilitySubType;
   std::string userDataDir;
+  std::string extNamesSwitch;
   bool isExtProcess = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -162,6 +196,8 @@ void SXInitLaunchServicesForSubprocess(int argc, char* argv[]) {
       utilitySubType = arg.substr(19);
     } else if (arg.rfind("--user-data-dir=", 0) == 0) {
       userDataDir = arg.substr(16);
+    } else if (arg.rfind("--sx-ext-names=", 0) == 0) {
+      extNamesSwitch = arg.substr(15);
     } else if (arg == "--extension-process") {
       isExtProcess = true;
     }
@@ -204,8 +240,12 @@ void SXInitLaunchServicesForSubprocess(int argc, char* argv[]) {
   ls.is_extension_process = isExtProcess;
   ls.default_name = initialName;
 
-  // Load extension display names (safe now that SXInitLaunchServicesForSubprocess runs after cef_load_library).
-  if (procType == "renderer" && !userDataDir.empty()) {
+  // Load extension display names: prefer browser-supplied --sx-ext-names (works inside Seatbelt
+  // renderer sandbox where reading registry.json is blocked), with disk fallback.
+  if (!extNamesSwitch.empty()) {
+    SXParseExtensionNamesSwitch(extNamesSwitch);
+  }
+  if (procType == "renderer" && ls.extension_names.empty() && !userDataDir.empty()) {
     SXLoadExtensionNameMapFromUserDataDir(userDataDir);
   }
 
@@ -215,6 +255,8 @@ void SXInitLaunchServicesForSubprocess(int argc, char* argv[]) {
   ls.check_in = reinterpret_cast<SXLaunchServicesBridge::CheckInFn>(dlsym(cs, "_LSApplicationCheckIn"));
   ls.get_asn = reinterpret_cast<SXLaunchServicesBridge::GetCurrentASNFn>(dlsym(cs, "_LSGetCurrentApplicationASN"));
   ls.set_info_item = reinterpret_cast<SXLaunchServicesBridge::SetInfoItemFn>(dlsym(cs, "_LSSetApplicationInformationItem"));
+  ls.set_conn_status = reinterpret_cast<SXLaunchServicesBridge::SetConnStatusFn>(
+      dlsym(cs, "_LSSetApplicationLaunchServicesServerConnectionStatus"));
   auto* keyPtr = reinterpret_cast<CFStringRef*>(dlsym(cs, "_kLSDisplayNameKey"));
   if (keyPtr) {
     ls.display_name_key = *keyPtr;
@@ -642,6 +684,7 @@ struct SXPrivacyRenderConfig {
   int ref_count = 0;
   int top_inset = 0;   // px the page is inset below Safarium's toolbar (0 = not a toolbar tab, e.g. sign-in popup)
   bool glass_mode = false;
+  bool defer_media = false;
   bool is_private = false;
   bool fp_enabled = true;
   int fp_scope = 1;    // 0 = Private Only, 1 = All Browsing
@@ -737,6 +780,9 @@ class SXHelperApp : public CefApp,
       }
       if (extra_info->HasKey("sx_glass_mode") && extra_info->GetType("sx_glass_mode") == VTYPE_BOOL) {
         pcfg.glass_mode = extra_info->GetBool("sx_glass_mode");
+      }
+      if (extra_info->HasKey("sx_defer_media") && extra_info->GetType("sx_defer_media") == VTYPE_BOOL) {
+        pcfg.defer_media = extra_info->GetBool("sx_defer_media");
       }
       if (extra_info->HasKey("sx_privacy_is_private") &&
           extra_info->GetType("sx_privacy_is_private") == VTYPE_BOOL) {
@@ -1784,7 +1830,63 @@ class SXHelperApp : public CefApp,
     CefRefPtr<CefV8Value> installer;
     CefRefPtr<CefV8Exception> exception;
     const char* kInstallerJS = R"JS(
-      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode) {
+      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode, initialDeferMedia) {
+        // Background-tab media autoplay gate ("Open in New Tab"): keep videos/audio paused
+        // silently until the user switches to this tab for the first time, then resume cleanly.
+        (function installBackgroundTabMediaGate() {
+          let sxDeferMedia = !!initialDeferMedia;
+          const deferredMedia = new Set();
+          let origPlay = null;
+          try {
+            if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype &&
+                typeof HTMLMediaElement.prototype.play === 'function') {
+              origPlay = HTMLMediaElement.prototype.play;
+              const gatedPlay = function() {
+                if (sxDeferMedia) {
+                  try { deferredMedia.add(this); } catch (_) {}
+                  try { this.pause(); } catch (_) {}
+                  return Promise.resolve();
+                }
+                return origPlay.apply(this, arguments);
+              };
+              try {
+                Object.defineProperty(HTMLMediaElement.prototype, 'play', {
+                  value: gatedPlay, configurable: true, writable: true
+                });
+              } catch (_) {
+                HTMLMediaElement.prototype.play = gatedPlay;
+              }
+            }
+          } catch (_) {}
+          const onMediaPlayEvent = function(ev) {
+            if (!sxDeferMedia) return;
+            const t = ev && ev.target;
+            if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
+              try { deferredMedia.add(t); } catch (_) {}
+              try { t.pause(); } catch (_) {}
+            }
+          };
+          document.addEventListener('play', onMediaPlayEvent, true);
+          document.addEventListener('playing', onMediaPlayEvent, true);
+          window.__sxSetDeferMedia = function(defer) {
+            const next = !!defer;
+            if (sxDeferMedia === next) return;
+            sxDeferMedia = next;
+            if (!sxDeferMedia) {
+              const list = Array.from(deferredMedia);
+              deferredMedia.clear();
+              for (let i = 0; i < list.length; i++) {
+                const el = list[i];
+                if (!el || !el.isConnected) continue;
+                try {
+                  const p = origPlay ? origPlay.call(el) : el.play();
+                  if (p && typeof p.catch === 'function') p.catch(function() {});
+                  break;
+                } catch (_) {}
+              }
+            }
+          };
+        })();
         if (typeof reportDragImageInfo === 'function') {
           window.addEventListener('dragstart', function(ev) {
             try {
@@ -1829,6 +1931,7 @@ class SXHelperApp : public CefApp,
         // switch documentElement to auto whenever the pointer is over an inner scroller so non-root scrollers get
         // full 120Hz native elastic rubber-banding.
         let rootAllowInnerElasticity = null;
+        let sxSuppressRootAttr = 0;
         function syncRootBlinkOverscroll(allowInner) {
           const want = !!allowInner;
           if (rootAllowInnerElasticity === want) return;
@@ -1836,7 +1939,12 @@ class SXHelperApp : public CefApp,
             const root = document.documentElement;
             if (!root) return;
             rootAllowInnerElasticity = want;
-            root.style.setProperty('overscroll-behavior-y', want ? 'auto' : 'none', 'important');
+            sxSuppressRootAttr++;
+            try {
+              root.style.setProperty('overscroll-behavior-y', want ? 'auto' : 'none', 'important');
+            } finally {
+              sxSuppressRootAttr--;
+            }
           } catch (_) {}
         }
         function disableRootBlinkOverscroll() {
@@ -1862,6 +1970,56 @@ class SXHelperApp : public CefApp,
           isScrolling: function() { return (performance.now() - this.lastScrollAt) < 100; },
           setFixedEdgeColor: null, onInsetChanged: null, onShiftedChanged: null, fixedBars: new Set()
         };
+        // Viewport-rooted IntersectionObservers: the visible viewport starts at the toolbar line, not at y=0
+        // (that band is the inset under the glass). Sites decide "header is stuck" or "section in view" with
+        // observers against the viewport top -- apple.com's local nav only turns on its frosted background
+        // when its observer (rootMargin -navHeight) stops intersecting, which never happened with the nav
+        // re-pinned at top:inset, so page text showed through it. Moving the implicit root's top edge down by
+        // the inset restores those semantics. A Proxy keeps name/length/prototype and [native code] intact.
+        (function adjustViewportIntersectionObservers() {
+          const NativeIO = window.IntersectionObserver;
+          if (typeof NativeIO !== 'function' || typeof Proxy !== 'function') return;
+          const KEYS = ['root', 'rootMargin', 'threshold', 'scrollMargin', 'trackVisibility', 'delay'];
+          function adjusted(opts) {
+            const h = sxTopInset.px;
+            if (h <= 0 || window.top !== window) return null;
+            const src = (opts && typeof opts === 'object') ? opts : {};
+            const root = src.root;
+            if (root !== undefined && root !== null && root !== document) return null;
+            const parts = String(src.rootMargin === undefined ? '0px' : src.rootMargin).trim().split(/\s+/);
+            if (parts.length < 1 || parts.length > 4 || parts[0] === '') return null;
+            const m = /^(-?\d*\.?\d+)(px|%)?$/.exec(parts[0]);
+            if (!m || (!m[2] && parseFloat(m[1]) !== 0)) return null;
+            const topPx = m[2] === '%' ? parseFloat(m[1]) * (window.innerHeight || 0) / 100 : parseFloat(m[1]);
+            const right = parts[1] || parts[0];
+            const bottom = parts[2] || parts[0];
+            const left = parts[3] || right;
+            const out = {};
+            for (const k of KEYS) { if (src[k] !== undefined) out[k] = src[k]; }
+            out.rootMargin = (topPx - h) + 'px ' + right + ' ' + bottom + ' ' + left;
+            return out;
+          }
+          const proxy = new Proxy(NativeIO, {
+            construct(target, args, newTarget) {
+              const nt = newTarget === proxy ? target : newTarget;
+              let next = null;
+              try { next = adjusted(args[1]); } catch (_) { next = null; }
+              if (next) {
+                try { return Reflect.construct(target, [args[0], next], nt); } catch (_) {}
+              }
+              return Reflect.construct(target, args, nt);
+            }
+          });
+          try {
+            Object.defineProperty(NativeIO.prototype, 'constructor', {
+              value: proxy, writable: true, enumerable: false, configurable: true
+            });
+            Object.defineProperty(window, 'IntersectionObserver', {
+              value: proxy, writable: true, enumerable: false, configurable: true
+            });
+          } catch (_) {}
+        })();
+
         (function installUnderToolbarInset() {
           const MAX_SHIFTED_TOP = 160;          // bars pinned lower than this (dialogs, toasts) are left alone
           const PROBE_XS = [0.02, 0.2, 0.5, 0.8, 0.98];
@@ -2366,10 +2524,13 @@ class SXHelperApp : public CefApp,
                 const root = hit && hit.shadowRoot;
                 if (intoShadow && root && j < 4 && depth < maxShadowDepth && !roots.has(root) && root.elementsFromPoint) {
                   roots.add(root);
-                  observeRoot(root);
+                  const preShadowShifted = shifted.size;
                   let inner;
                   try { inner = root.elementsFromPoint(x, y); } catch (_) { inner = null; }
                   if (inner) visit(inner, x, y, depth + 1, roots, true);
+                  if (y <= MAX_SHIFTED_TOP && shifted.size > preShadowShifted) {
+                    observeRoot(root);
+                  }
                 }
               }
             };
@@ -2394,14 +2555,15 @@ class SXHelperApp : public CefApp,
           function fastStickyDockCheck() {
             const h = sxTopInset.px;
             if (h <= 0 || !document.body || !document.elementFromPoint || isFullscreenActive()) return;
+            const sy = window.scrollY || 0;
+            if (sy >= 400 && shifted.size > 0) return;
             const preCount = shifted.size;
             if (shifted.size > 0 || watchedUnshifted.size > 0) {
               reconcileShifted(false);
             }
-            const sy = window.scrollY || 0;
             // Sticky headers dock/undock near the top of the document; avoid hit-testing deep feed scrolls
             // when a top bar is already shifted.
-            if (sy < 600 || shifted.size === 0) {
+            if (sy < 400 || shifted.size === 0) {
               const vw = window.innerWidth || 1;
               const x = Math.min(vw - 1, Math.max(0, vw * 0.5));
               const seen = new Set();
@@ -2421,7 +2583,7 @@ class SXHelperApp : public CefApp,
           }
 
           // Probe in a frame callback (before paint) so a bar never shows under the toolbar first.
-          // During active scrolling run only a minimal throttled sticky check (>=200ms) and defer
+          // During active scrolling run only a minimal throttled sticky check (>=350ms near top) and defer
           // the full sweep until scrolling settles so 120 Hz flings keep full main-thread budget.
           let queued = false;
           let pendingFullProbe = false;
@@ -2431,8 +2593,9 @@ class SXHelperApp : public CefApp,
           function schedule(fromScroll) {
             if (fromScroll) {
               sxTopInset.noteScroll();
+              const sy = window.scrollY || 0;
               const now = performance.now();
-              if (now - lastFastScrollCheck >= 200) {
+              if (sy < 400 && (now - lastFastScrollCheck >= 350)) {
                 lastFastScrollCheck = now;
                 requestAnimationFrame(fastStickyDockCheck);
               }
@@ -2542,7 +2705,7 @@ class SXHelperApp : public CefApp,
           } catch (_) {}
           try {
             rootAttrObserver = new MutationObserver(function(records) {
-              if (selfMutating > 0) return;
+              if (selfMutating > 0 || sxSuppressRootAttr > 0) return;
               for (let i = 0; i < records.length; i++) {
                 const t = records[i].target;
                 if (t === document.documentElement || t === document.body) {
@@ -2564,6 +2727,10 @@ class SXHelperApp : public CefApp,
           } catch (_) {}
           try {
             observer = new MutationObserver(function(records) {
+              if (sxTopInset.isScrolling()) {
+                if (observer) observer.takeRecords();
+                return;
+              }
               let dirty = false;
               const onMediaCheck = sxTopInset.onDomChildMutation;
               for (let r = 0; r < records.length; r++) {
@@ -3037,10 +3204,10 @@ class SXHelperApp : public CefApp,
                 sxTopInset.setFixedEdgeColor(effectiveFixedRGB || null);
               }
 
-              // Also report effective page top background color immediately so the toolbar
-              // matches dark/colored pages even while streaming/loading before OnLoadEnd fires.
-              if (!matchedRGB && typeof reportPageBg === 'function') {
-                let bgRGB = null;
+              // Always report true page canvas background (from body/html, never skipping when a fixed
+              // header exists and never sampling a hero banner image) so zoom-out overshoot & backdrop
+              // reveal always match the page canvas instead of flashing a sampled hero/header color.
+              if (typeof reportPageBg === 'function') {
                 const checkBg = function(el) {
                   if (!el) return null;
                   let cs;
@@ -3049,19 +3216,14 @@ class SXHelperApp : public CefApp,
                   const rgba = parseBgRGBA(cs.backgroundColor);
                   return (rgba && rgba[3] >= 0.85) ? rgba : null;
                 };
-                if (document.elementsFromPoint) {
-                  const topStack = document.elementsFromPoint(vw * 0.5, barTop + 4);
-                  for (let k = 0; k < topStack.length && k < 12; k++) {
-                    const el = topStack[k];
-                    if (!el || el.tagName === 'IMG' || el.tagName === 'VIDEO' || el.tagName === 'SVG') continue;
-                    const r = el.getBoundingClientRect();
-                    if (r.width >= vw * 0.65 && r.top <= barTop + 4) {
-                      bgRGB = checkBg(el);
-                      if (bgRGB) break;
-                    }
-                  }
+                let bgRGB = checkBg(document.body) || checkBg(document.documentElement);
+                if (!bgRGB) {
+                  let csRoot = null;
+                  try { csRoot = document.documentElement ? window.getComputedStyle(document.documentElement) : null; } catch (_) {}
+                  const isDarkScheme = csRoot && typeof csRoot.colorScheme === 'string' &&
+                      csRoot.colorScheme.indexOf('dark') !== -1 && csRoot.colorScheme.indexOf('light') === -1;
+                  bgRGB = isDarkScheme ? [18, 18, 18, 1] : [255, 255, 255, 1];
                 }
-                if (!bgRGB) bgRGB = checkBg(document.body) || checkBg(document.documentElement);
                 if (bgRGB) {
                   const bgKey = bgRGB[0] + ',' + bgRGB[1] + ',' + bgRGB[2];
                   if (bgKey !== lastPageBgKey) {
@@ -3078,6 +3240,8 @@ class SXHelperApp : public CefApp,
           let mutDebounceTimer = 0;
           let lastScrollProbeAt = 0;
           function scheduleProbe() {
+            const vv = window.visualViewport;
+            if (vv && vv.scale > 1.01) return;
             if (rafPending) return;
             rafPending = true;
             requestAnimationFrame(function() {
@@ -3085,13 +3249,13 @@ class SXHelperApp : public CefApp,
               probeFixedHeader(sxTopInset.isScrolling());
             });
           }
-          // Run a fast light-DOM check throttled at >=200ms near top of scroll so docking sticky bars
+          // Run a fast light-DOM check throttled at >=300ms near top of scroll so docking sticky bars
           // (like Apple's localnav) update promptly, while skipping expensive hit-tests during deep feed flings.
           function scheduleScrollProbe() {
             sxTopInset.noteScroll();
             const now = performance.now();
             const sy = window.scrollY || 0;
-            if ((sy < 500 || lastKey === '0:') && (now - lastScrollProbeAt >= 200)) {
+            if ((sy < 400 || lastKey === '0') && (now - lastScrollProbeAt >= 300)) {
               lastScrollProbeAt = now;
               requestAnimationFrame(function() { probeFixedHeader(true); });
             }
@@ -3099,7 +3263,7 @@ class SXHelperApp : public CefApp,
             scrollSettleTimer = setTimeout(function() {
               scrollSettleTimer = 0;
               requestAnimationFrame(function() { probeFixedHeader(false); });
-            }, 90);
+            }, 140);
           }
           function scheduleMutationProbe() {
             if (sxTopInset.isScrolling()) return;
@@ -5135,8 +5299,9 @@ class SXHelperApp : public CefApp,
           const docScrollLeft = Math.max(0, window.scrollX || (se ? se.scrollLeft : 0) || 0);
 
           // Trust ResizeObserver (`docDimensionsDirty`) to avoid forcing synchronous Blink layout on
-          // every scroll/pointermove/benchmark frame when root & body dimensions have not changed.
-          if (force || docDimensionsDirty || cachedDocScrollH <= 0) {
+          // middle-page scroll frames, but refresh near the bottom edge in case dynamic page content
+          // changed `scrollHeight` without changing `<html>`/`<body>` CSS box dimensions.
+          if (force || docDimensionsDirty || cachedDocScrollH <= 0 || y >= cachedDocScrollH - vh - 200) {
             cachedDocScrollH = Math.max(vh, (se ? se.scrollHeight : 0) || (document.body ? document.body.scrollHeight : 0) || vh);
             cachedDocScrollW = Math.max(layoutW, (se ? se.scrollWidth : 0) || (document.body ? document.body.scrollWidth : 0) || layoutW);
             docDimensionsDirty = false;
@@ -5247,6 +5412,7 @@ class SXHelperApp : public CefApp,
           syncInnerScrollerOverscroll(hit);
           computeInnerScrollState(hit, false);
           updatePinchSurface(hit);
+          docDimensionsDirty = true;
           emitMetrics(false, false);
         }
 
@@ -5591,6 +5757,22 @@ class SXHelperApp : public CefApp,
             }
             return false;
           }
+          function probeSpaceScrollTarget() {
+            try {
+              const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+              if (vw <= 0 || vh <= 0) return;
+              const hit = deepElementFromPoint(vw / 2, vh / 2);
+              if (!hit) return;
+              for (let el = hit, hops = 0; el && el.nodeType === 1 && hops < 48; el = parentOrShadowHost(el), hops++) {
+                if (el === document.body || el === document.documentElement) break;
+                maybeAdoptPageScroller(el);
+                if (pageScroller === el) break;
+              }
+              syncInnerScrollerOverscroll(hit);
+              computeInnerScrollState(hit, false);
+              docDimensionsDirty = true;
+            } catch (_) {}
+          }
           function canRepeatSpaceInDirection(dir) {
             let el = deepActiveElement();
             const root = document.scrollingElement || document.documentElement;
@@ -5632,6 +5814,11 @@ class SXHelperApp : public CefApp,
             if (e.metaKey || e.ctrlKey || e.altKey) return;
             if (isInteractiveOrEditable(deepActiveElement()) || isInteractiveOrEditable(e.target)) return;
             e.preventDefault();
+            // The native glide lands at the centre of the view. Measure THAT scroller now: the cached inner-scroll
+            // state belongs to whatever was last under the cursor, so on pages whose real scroller is an inner
+            // element (web apps) Space looked "pinned at the edge" and only bounced until the user hovered or
+            // clicked the list.
+            probeSpaceScrollTarget();
             emitMetrics(false, true);
             const dir = e.shiftKey ? 1 : -1;
             if (e.repeat && !canRepeatSpaceInDirection(dir)) return;
@@ -5778,15 +5965,18 @@ class SXHelperApp : public CefApp,
       {
         int topInset = 0;
         bool glassMode = false;
+        bool deferMedia = false;
         auto pit = privacy_configs_.find(browser->GetIdentifier());
         if (pit != privacy_configs_.end()) {
           topInset = pit->second.top_inset;
           glassMode = pit->second.glass_mode;
+          deferMedia = pit->second.defer_media;
         }
         args.push_back(CefV8Value::CreateInt(topInset));
         args.push_back(CefV8Value::CreateFunction("reportNavTraverse", handler));
         args.push_back(CefV8Value::CreateFunction("reportDragImageInfo", handler));
         args.push_back(CefV8Value::CreateBool(glassMode));
+        args.push_back(CefV8Value::CreateBool(deferMedia));
       }
       CefRefPtr<CefV8Value> ret = installer->ExecuteFunction(nullptr, args);
       if (ret && ret->IsArray() && ret->GetArrayLength() >= 3) {
@@ -5835,6 +6025,23 @@ class SXHelperApp : public CefApp,
       return false;
     }
     const std::string name = message->GetName().ToString();
+    if (name == "sx.bg_media_gate") {
+      CefRefPtr<CefListValue> args = message->GetArgumentList();
+      if (args && args->GetSize() >= 1) {
+        bool deferMedia = args->GetBool(0);
+        auto pit = privacy_configs_.find(browser->GetIdentifier());
+        if (pit != privacy_configs_.end()) {
+          pit->second.defer_media = deferMedia;
+        }
+        CefRefPtr<CefFrame> main = browser->GetMainFrame();
+        if (main) {
+          std::string js = std::string("window.__sxSetDeferMedia && window.__sxSetDeferMedia(") +
+                           (deferMedia ? "true" : "false") + ");";
+          main->ExecuteJavaScript(js, CefString(), 0);
+        }
+      }
+      return true;
+    }
     if (name == "sx.top_inset") {
       CefRefPtr<CefListValue> args = message->GetArgumentList();
       if (args && args->GetSize() >= 1) {

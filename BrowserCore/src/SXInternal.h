@@ -85,6 +85,10 @@ class SXBrowserClient;
 - (void)handleMainFrameLoadError:(NSInteger)errorCode
                        errorText:(NSString *)errorText
                        failedURL:(NSURL *)failedURL;
+- (void)handleRenderProcessTerminatedWithStatus:(NSInteger)status errorCode:(NSInteger)errorCode;
+- (void)handleRenderProcessResponsivenessChanged:(BOOL)responsive;
+/// Content size the page asked for in window.open features (0 = not given); used for the popup window.
+- (void)setRequestedAuthPopupSize:(NSSize)size;
 - (void)handleSpaceScrollDirection:(int)direction isRepeat:(BOOL)isRepeat;
 - (void)handleDragImageInfoNaturalWidth:(double)naturalWidth
                           naturalHeight:(double)naturalHeight

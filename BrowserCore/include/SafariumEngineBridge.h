@@ -174,6 +174,18 @@ SX_EXPORT
 
 #pragma mark - Tab Delegate
 
+/// Why a tab's renderer process went away (mirrors cef_termination_status_t).
+typedef NS_ENUM(NSInteger, SXRenderProcessTerminationStatus) {
+  SXRenderProcessTerminationStatusAbnormal = 0,
+  SXRenderProcessTerminationStatusKilled = 1,
+  SXRenderProcessTerminationStatusCrashed = 2,
+  SXRenderProcessTerminationStatusOutOfMemory = 3,
+  SXRenderProcessTerminationStatusLaunchFailed = 4,
+  SXRenderProcessTerminationStatusIntegrityFailure = 5,
+  /// Proactively discarded by Chromium to reclaim memory (not a crash).
+  SXRenderProcessTerminationStatusEvictedForMemory = 6,
+};
+
 typedef NS_ENUM(NSInteger, SXWindowOpenDisposition) {
   SXWindowOpenDispositionNewTabDefault = 0,
   SXWindowOpenDispositionNewForegroundTab = 1,
@@ -199,6 +211,12 @@ typedef NS_ENUM(NSInteger, SXWindowOpenDisposition) {
     didFailLoadURL:(NSURL *)failedURL
          errorCode:(NSInteger)errorCode
          errorText:(NSString *)errorText;
+/// The tab's renderer process died; its web view shows nothing until the page is loaded again.
+- (void)browserTab:(SXBrowserTab *)tab
+    renderProcessDidTerminateWithStatus:(SXRenderProcessTerminationStatus)status
+                              errorCode:(NSInteger)errorCode;
+/// Hang monitor: NO after 15 s without input acks, YES once the renderer answers again.
+- (void)browserTab:(SXBrowserTab *)tab renderProcessDidChangeResponsiveness:(BOOL)responsive;
 
 /// Fired when the top 2–4pt rendered compositor surface strip is sampled.
 /// Strictly reflects rendered pixels (ignores `<meta name="theme-color">`).
@@ -404,6 +422,11 @@ SX_EXPORT
     NS_SWIFT_NAME(goForward(skippingFreezeOverlay:));
 - (void)reload;
 - (void)reloadIgnoringCache;
+/// Reloads after the renderer died: no freeze-frame capture (the dead renderer can't answer), and a
+/// plain load of the last URL when no entry was committed yet.
+- (void)reloadAfterRenderProcessTermination;
+/// Kills a renderer reported unresponsive; recovery then runs through the termination callback.
+- (void)terminateUnresponsiveRenderer;
 - (void)stopLoading;
 /// Opens Chromium DevTools / Web Inspector for this tab.
 - (void)showDevTools;
@@ -500,6 +523,10 @@ SX_EXPORT
 /// Marks whether a scroll gesture or elastic rubber-band spring is actively running so
 /// top-edge color readbacks never stall the GPU compositor mid-bounce.
 - (void)setScrollInteractionActive:(BOOL)active;
+
+/// Marks whether an AppKit trackpad pinch gesture is actively running so
+/// top-edge color readbacks never fire mid-pinch or mid-overshoot.
+- (void)setPinchInteractionActive:(BOOL)active;
 
 /// Resets any active rubber-band overscroll offset back to 0 (e.g. after reload finishes).
 - (void)resetOverscroll;

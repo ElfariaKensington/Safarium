@@ -32,6 +32,7 @@ final class BrowserSettings {
         static let tabLayout = "Safarium.Pref.TabLayout"
         static let refractiveGlassToolbar = "Safarium.Pref.RefractiveGlassToolbar"
         static let refractiveGlassFrost = "Safarium.Pref.RefractiveGlassFrost"
+        static let softEdgeToolbar = "Safarium.Pref.SoftEdgeToolbar"
         static let disableToolbarGlassHDR = "Safarium.Pref.DisableToolbarGlassHDR"
         static let alwaysShowTabTitles = "Safarium.Pref.AlwaysShowTabTitles"
         static let activateNewTabs = "Safarium.Pref.ActivateNewTabs"
@@ -386,6 +387,13 @@ final class BrowserSettings {
         get { bool(Key.refractiveGlassToolbar, default: false) }
         set { set(newValue, forKey: Key.refractiveGlassToolbar) }
     }
+    /// "Soft Edge" toolbar: the Default frost fading out inside the toolbar band (scrolled content shows softly
+    /// at its bottom edge). Never extends below the toolbar; ignored while Liquid Glass is on.
+    var softEdgeToolbar: Bool {
+        get { bool(Key.softEdgeToolbar, default: false) }
+        set { set(newValue, forKey: Key.softEdgeToolbar) }
+    }
+    var isSoftEdgeToolbarActive: Bool { softEdgeToolbar && !refractiveGlassToolbar }
     var refractiveGlassFrost: Double {
         get {
             guard defaults.object(forKey: Key.refractiveGlassFrost) != nil else { return 0.0 }

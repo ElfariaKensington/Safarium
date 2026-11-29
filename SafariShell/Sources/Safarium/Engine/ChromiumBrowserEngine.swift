@@ -559,6 +559,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         sxTab?.setScrollInteractionActive(active)
     }
 
+    func setPinchInteractionActive(_ active: Bool) {
+        sxTab?.setPinchInteractionActive(active)
+    }
+
     func probeScrollState(atCSSPoint point: NSPoint) {
         guard !isNativeInternalPage else { return }
         sxTab?.probeScrollState(atCSSPoint: point)
@@ -588,6 +592,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     }
 
     func loadURL(_ url: URL) {
+        renderProcessGone = false
         if let inspectSection = InspectPageURL.parse(url) {
             if case .inspect = nativePageMode {
                 // Switching sections within chrome://inspect preserves existing back target.
@@ -777,12 +782,25 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         delegate?.tabEngine(self, didChangeTitle: targetTitle)
         delegate?.tabEngine(self, didChangeLoading: false, canGoBack: canGoBack, canGoForward: canGoForward)
     }
+    /// Set when the renderer died; a plain Reload would first try to capture a freeze frame from it.
+    private var renderProcessGone = false
+
     func reload() {
         guard !showingStartPage else { return }
+        if renderProcessGone { reloadAfterRenderProcessTermination(); return }
         sxTab?.reload()
+    }
+    func reloadAfterRenderProcessTermination() {
+        guard !showingStartPage else { return }
+        renderProcessGone = false
+        sxTab?.reloadAfterRenderProcessTermination()
+    }
+    func terminateUnresponsiveRenderer() {
+        sxTab?.terminateUnresponsiveRenderer()
     }
     func reloadIgnoringCache() {
         guard !showingStartPage else { return }
+        if renderProcessGone { reloadAfterRenderProcessTermination(); return }
         sxTab?.reloadIgnoringCache()
     }
     func stopLoading() { sxTab?.stopLoading() }
@@ -942,6 +960,26 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
             fallbackFavicon = nil
         }
         delegate?.tabEngine(self, didUpdateFavicon: self.favicon)
+    }
+
+    @objc(browserTab:renderProcessDidTerminateWithStatus:errorCode:)
+    func browserTab(_ tab: SXBrowserTab, renderProcessDidTerminateWith status: SXRenderProcessTerminationStatus, errorCode: Int) {
+        let reason: RenderProcessTerminationReason
+        switch status {
+        case .crashed: reason = .crashed
+        case .killed: reason = .killed
+        case .outOfMemory: reason = .outOfMemory
+        case .launchFailed: reason = .launchFailed
+        case .evictedForMemory: reason = .evictedForMemory
+        default: reason = .abnormal
+        }
+        renderProcessGone = true
+        delegate?.tabEngine(self, renderProcessDidTerminate: reason)
+    }
+
+    @objc(browserTab:renderProcessDidChangeResponsiveness:)
+    func browserTab(_ tab: SXBrowserTab, renderProcessDidChangeResponsiveness responsive: Bool) {
+        delegate?.tabEngine(self, renderProcessDidChangeResponsiveness: responsive)
     }
 
     func browserTab(_ tab: SXBrowserTab, didFailLoad failedURL: URL, errorCode: Int, errorText: String) {

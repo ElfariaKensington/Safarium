@@ -37,6 +37,22 @@
 
 namespace {
 
+inline void SXDispatchMain(dispatch_block_t block) {
+  if ([NSThread isMainThread]) {
+    block();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), block);
+  }
+}
+
+dispatch_queue_t SXScreenshotDecodeQueue() {
+  static dispatch_queue_t queue = dispatch_queue_create(
+      "com.safarium.screenshot-decode",
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT,
+                                              QOS_CLASS_USER_INITIATED, 0));
+  return queue;
+}
+
 NSString* NSStringFromCefString(const CefString& str) {
   std::string utf8 = str.ToString();
   return [NSString stringWithUTF8String:utf8.c_str()] ?: @"";
@@ -111,6 +127,120 @@ static NSInteger SitePolicyIndexForCategory(NSString* category, NSString* host, 
     return [ud integerForKey:globalKey];
   }
   return defaultIdx;
+}
+
+#pragma mark - Permission prompts (Safari-style sheet)
+
+// Alloy-style tabs have no Chromium permission UI: returning false from OnShowPermissionPrompt means IGNORE and
+// from OnRequestMediaAccessPermission means DENY, so every "Ask" request (location, notifications, camera, mic,
+// MIDI, fonts, storage access...) silently hung or failed. These build Safari's question and remember the answer
+// for the rest of the app session per site (Websites settings still win: Allow/Deny there never prompts).
+
+static const uint32_t kSXAutoGrantedPermissions =
+    CEF_PERMISSION_TYPE_DISK_QUOTA | CEF_PERMISSION_TYPE_POINTER_LOCK | CEF_PERMISSION_TYPE_KEYBOARD_LOCK |
+    CEF_PERMISSION_TYPE_PROTECTED_MEDIA_IDENTIFIER;
+
+static NSMutableDictionary<NSString*, NSNumber*>* SXSessionPermissionDecisions(void) {
+  static NSMutableDictionary<NSString*, NSNumber*>* decisions = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ decisions = [NSMutableDictionary dictionary]; });
+  return decisions;
+}
+
+static NSString* SXPermissionDecisionKey(NSString* kind, NSString* host, uint32_t mask, bool incognito) {
+  return [NSString stringWithFormat:@"%@|%@|%u|%d", kind, host ?: @"", mask, incognito ? 1 : 0];
+}
+
+static NSString* SXJoinPhrases(NSArray<NSString*>* phrases) {
+  if (phrases.count == 0) return @"use this feature";
+  if (phrases.count == 1) return phrases[0];
+  NSArray* head = [phrases subarrayWithRange:NSMakeRange(0, phrases.count - 1)];
+  return [NSString stringWithFormat:@"%@ and %@", [head componentsJoinedByString:@", "], phrases.lastObject];
+}
+
+static NSString* SXPermissionQuestion(uint32_t mask, NSString* displayHost) {
+  if (mask == CEF_PERMISSION_TYPE_NOTIFICATIONS) {
+    return [NSString stringWithFormat:@"“%@” wants to send you notifications.", displayHost];
+  }
+  NSMutableArray<NSString*>* p = [NSMutableArray array];
+  BOOL cam = (mask & CEF_PERMISSION_TYPE_CAMERA_STREAM) != 0, mic = (mask & CEF_PERMISSION_TYPE_MIC_STREAM) != 0;
+  if (cam && mic) [p addObject:@"use your camera and microphone"];
+  else if (cam) [p addObject:@"use your camera"];
+  else if (mic) [p addObject:@"use your microphone"];
+  if (mask & CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM) [p addObject:@"move your camera"];
+  if (mask & CEF_PERMISSION_TYPE_GEOLOCATION) [p addObject:@"use your current location"];
+  if (mask & CEF_PERMISSION_TYPE_NOTIFICATIONS) [p addObject:@"send you notifications"];
+  if (mask & CEF_PERMISSION_TYPE_MIDI_SYSEX) [p addObject:@"control and reprogram your MIDI devices"];
+  if (mask & CEF_PERMISSION_TYPE_IDLE_DETECTION) [p addObject:@"know when you’re actively using this Mac"];
+  if (mask & CEF_PERMISSION_TYPE_LOCAL_FONTS) [p addObject:@"use the fonts installed on this Mac"];
+  if (mask & CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT) [p addObject:@"manage windows on all your displays"];
+  if (mask & CEF_PERMISSION_TYPE_CLIPBOARD) [p addObject:@"see text and images you copy"];
+  if (mask & (CEF_PERMISSION_TYPE_STORAGE_ACCESS | CEF_PERMISSION_TYPE_TOP_LEVEL_STORAGE_ACCESS))
+    [p addObject:@"use cookies and website data while you browse this page"];
+  if (mask & CEF_PERMISSION_TYPE_FILE_SYSTEM_ACCESS) [p addObject:@"edit the files and folders you choose"];
+  if (mask & CEF_PERMISSION_TYPE_REGISTER_PROTOCOL_HANDLER) [p addObject:@"open links of this type"];
+  if (mask & CEF_PERMISSION_TYPE_SENSORS) [p addObject:@"use your device’s motion sensors"];
+  if (mask & (CEF_PERMISSION_TYPE_LOCAL_NETWORK |
+              CEF_PERMISSION_TYPE_LOOPBACK_NETWORK))
+    [p addObject:@"connect to devices on your local network"];
+  if (mask & (CEF_PERMISSION_TYPE_AR_SESSION | CEF_PERMISSION_TYPE_VR_SESSION | CEF_PERMISSION_TYPE_HAND_TRACKING))
+    [p addObject:@"use augmented or virtual reality"];
+  if (mask & CEF_PERMISSION_TYPE_CAPTURED_SURFACE_CONTROL) [p addObject:@"scroll and zoom the content you share"];
+  if (mask & CEF_PERMISSION_TYPE_WEB_APP_INSTALLATION) [p addObject:@"install a web app"];
+  if (mask & (CEF_PERMISSION_TYPE_IDENTITY_PROVIDER | CEF_PERMISSION_TYPE_AMBIENT_LOGIN))
+    [p addObject:@"use your accounts to sign you in"];
+  return [NSString stringWithFormat:@"Allow “%@” to %@?", displayHost, SXJoinPhrases(p)];
+}
+
+static NSString* SXMediaQuestion(uint32_t mediaMask, NSString* displayHost) {
+  BOOL cam = (mediaMask & CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE) != 0;
+  BOOL mic = (mediaMask & CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE) != 0;
+  BOOL screen = (mediaMask & (CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE | CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE)) != 0;
+  NSMutableArray<NSString*>* p = [NSMutableArray array];
+  if (cam && mic) [p addObject:@"use your camera and microphone"];
+  else if (cam) [p addObject:@"use your camera"];
+  else if (mic) [p addObject:@"use your microphone"];
+  if (screen) [p addObject:@"see your screen"];
+  return [NSString stringWithFormat:@"Allow “%@” to %@?", displayHost, SXJoinPhrases(p)];
+}
+
+// Shows the sheet on the tab's window (or app-modal without one). `completion` runs once on the main thread with
+// YES for Allow; it does not run if the alert is closed by `SXDismissPermissionAlert`.
+static NSAlert* SXPresentPermissionAlert(SXBrowserTab* tab, NSString* question, NSString* detail,
+                                         void (^completion)(BOOL allow)) {
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleInformational;
+  alert.icon = NSApp.applicationIconImage;
+  alert.messageText = question;
+  alert.informativeText = detail ?: @"";
+  [alert addButtonWithTitle:@"Allow"];
+  [alert addButtonWithTitle:@"Don’t Allow"];
+  alert.buttons[1].keyEquivalent = @"\033";
+  __block BOOL finished = NO;
+  void (^finish)(NSModalResponse) = ^(NSModalResponse resp) {
+    if (finished) return;
+    finished = YES;
+    if (resp == NSAlertFirstButtonReturn || resp == NSAlertSecondButtonReturn) {
+      completion(resp == NSAlertFirstButtonReturn);
+    }
+  };
+  NSWindow* hostWindow = tab.contentView.window;
+  if (hostWindow) {
+    [alert beginSheetModalForWindow:hostWindow completionHandler:finish];
+  } else {
+    finish([alert runModal]);
+  }
+  return alert;
+}
+
+static void SXDismissPermissionAlert(NSAlert* alert) {
+  NSWindow* sheet = alert.window;
+  NSWindow* parent = sheet.sheetParent;
+  if (parent) {
+    [parent endSheet:sheet returnCode:NSModalResponseAbort];
+  } else {
+    [sheet orderOut:nil];
+  }
 }
 
 NSString* UniqueDownloadPath(NSString* suggestedName) {
@@ -662,7 +792,7 @@ bool SXBrowserClient::OnProcessMessageReceived(
     BOOL canScrollRight = (args->GetSize() >= 9) ? (args->GetBool(8) ? YES : NO) : NO;
     BOOL pageConsumesPinchZoom = (args->GetSize() >= 10) ? (args->GetBool(9) ? YES : NO) : NO;
 
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SXDispatchMain(^{
       [strongTab handleTelemetryScrollY:scrollY
                           contentHeight:contentHeight
                               pageScale:pageScale
@@ -693,7 +823,7 @@ bool SXBrowserClient::OnProcessMessageReceived(
                                blue:std::max(0.0, std::min(1.0, b))
                               alpha:std::max(0.0, std::min(1.0, a))]
         : nil;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SXDispatchMain(^{
       [strongTab handleFixedHeaderColor:fixedColor];
     });
     return true;
@@ -708,7 +838,7 @@ bool SXBrowserClient::OnProcessMessageReceived(
     double g = std::max(0.0, std::min(1.0, args->GetDouble(1)));
     double b = std::max(0.0, std::min(1.0, args->GetDouble(2)));
     NSColor* bgColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:1.0];
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SXDispatchMain(^{
       [strongTab handlePageBackgroundColor:bgColor];
     });
     return true;
@@ -1217,6 +1347,61 @@ bool SXBrowserClient::OnOpenURLFromTab(CefRefPtr<CefBrowser> browser,
   return true;
 }
 
+// Renderer death (crash, OOM, kill, failed launch). Without this the tab keeps a dead
+// RenderWidgetHostView and shows a black/blank page forever. SafariShell decides between
+// Safari's "reloaded because a problem occurred" auto-reload and the repeated-crash page.
+void SXBrowserClient::OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
+                                                TerminationStatus status,
+                                                int error_code,
+                                                const CefString& error_string) {
+  CEF_REQUIRE_UI_THREAD();
+  (void)browser;
+  (void)error_string;
+  SXBrowserTab* strongTab = RetainTab();
+  if (!strongTab) return;
+  NSInteger st = (NSInteger)status;
+  NSInteger code = (NSInteger)error_code;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [strongTab handleRenderProcessTerminatedWithStatus:st errorCode:code];
+  });
+}
+
+// Hung renderer (no input acks for 15 s). Alloy style would wait forever with a frozen page;
+// keep the callback so the shell can offer Safari's "not responding" reload.
+bool SXBrowserClient::OnRenderProcessUnresponsive(
+    CefRefPtr<CefBrowser> browser,
+    CefRefPtr<CefUnresponsiveProcessCallback> callback) {
+  CEF_REQUIRE_UI_THREAD();
+  (void)browser;
+  SXBrowserTab* strongTab = RetainTab();
+  if (!strongTab || !callback) return false;
+  unresponsive_callback_ = callback;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [strongTab handleRenderProcessResponsivenessChanged:NO];
+  });
+  return true;
+}
+
+void SXBrowserClient::OnRenderProcessResponsive(CefRefPtr<CefBrowser> browser) {
+  CEF_REQUIRE_UI_THREAD();
+  (void)browser;
+  unresponsive_callback_ = nullptr;
+  SXBrowserTab* strongTab = RetainTab();
+  if (!strongTab) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [strongTab handleRenderProcessResponsivenessChanged:YES];
+  });
+}
+
+void SXBrowserClient::TerminateUnresponsiveRenderer() {
+  CEF_REQUIRE_UI_THREAD();
+  if (unresponsive_callback_) {
+    CefRefPtr<CefUnresponsiveProcessCallback> cb = unresponsive_callback_;
+    unresponsive_callback_ = nullptr;
+    cb->Terminate();
+  }
+}
+
 bool SXBrowserClient::OnBeforePopup(CefRefPtr<CefBrowser> browser,
                                     CefRefPtr<CefFrame> frame,
                                     int popup_id,
@@ -1279,7 +1464,18 @@ bool SXBrowserClient::OnBeforePopup(CefRefPtr<CefBrowser> browser,
         user_gesture && [strongTab hasRecentAppleSignInIntent] &&
         (target_disposition == CEF_WOD_NEW_POPUP || popupFeatures.widthSet || popupFeatures.heightSet ||
          [urlStr isEqualToString:@"about:blank"] || urlStr.length == 0 || isAppleOAuthBrokerPopup);
-    if (isAppleAuthHost || isBlankNamedApplePopup || isAppleOAuthBrokerPopup || isRecentAppleIntentPopup) {
+    // Any window.open() with window features (size/position/popup) is a real popup in Safari: OAuth and
+    // payment flows (Google, Microsoft, GitHub, PayPal, 3-D Secure...) post their result to window.opener,
+    // which a re-opened tab loses. Host it as a true child browser in a popup window, like Sign in with Apple.
+    BOOL isFeaturedPopup = (target_disposition == CEF_WOD_NEW_POPUP);
+    if (isAppleAuthHost || isBlankNamedApplePopup || isAppleOAuthBrokerPopup || isRecentAppleIntentPopup ||
+        isFeaturedPopup) {
+      if (popupFeatures.widthSet || popupFeatures.heightSet) {
+        [strongTab setRequestedAuthPopupSize:NSMakeSize(popupFeatures.widthSet ? popupFeatures.width : 0,
+                                                        popupFeatures.heightSet ? popupFeatures.height : 0)];
+      } else {
+        [strongTab setRequestedAuthPopupSize:NSZeroSize];
+      }
       NSView* popupHost = strongTab.authPopupContainerView;
       NSRect pb = popupHost.bounds;
       if (pb.size.width < 100 || pb.size.height < 100) {
@@ -1438,7 +1634,7 @@ void SXBrowserClient::OnAddressChange(CefRefPtr<CefBrowser> browser,
   SXBrowserTab* strongTab = RetainTab();
   if (strongTab) {
     EmitNavigationEntryIDs(browser, strongTab);
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SXDispatchMain(^{
       [strongTab handleURLChanged:nsURL];
     });
   }
@@ -1450,7 +1646,7 @@ void SXBrowserClient::OnTitleChange(CefRefPtr<CefBrowser> browser,
   NSString* titleStr = NSStringFromCefString(title);
   SXBrowserTab* strongTab = RetainTab();
   if (strongTab) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SXDispatchMain(^{
       [strongTab handleTitleChanged:titleStr];
     });
   }
@@ -1528,7 +1724,7 @@ void SXBrowserClient::OnLoadingProgressChange(CefRefPtr<CefBrowser> browser,
   CEF_REQUIRE_UI_THREAD();
   SXBrowserTab* strongTab = RetainTab();
   if (strongTab) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    SXDispatchMain(^{
       [strongTab handleProgressChanged:progress];
     });
   }
@@ -2550,7 +2746,35 @@ bool SXBrowserClient::OnRequestMediaAccessPermission(
   checkBit(CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE, @"Screen Sharing");
 
   if (needsPrompt) {
-    return false;  // Defer to Chromium's native prompt
+    // No Chromium prompt exists for Alloy-style tabs (returning false = deny): ask like Safari does.
+    uint32_t askable = 0;
+    auto askBit = [&](uint32_t bit, NSString* category) {
+      if ((requested_permissions & bit) && SitePolicyIndexForCategory(category, host, 0) == 0) askable |= bit;
+    };
+    askBit(CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE, @"Camera");
+    askBit(CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE, @"Microphone");
+    askBit(CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE, @"Screen Sharing");
+    askBit(CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE, @"Screen Sharing");
+    bool incognito = is_incognito_.load(std::memory_order_acquire);
+    NSString* key = SXPermissionDecisionKey(@"media", host, askable, incognito);
+    NSNumber* remembered = SXSessionPermissionDecisions()[key];
+    CefRefPtr<CefMediaAccessCallback> cb = callback;
+    uint32_t preAllowed = allowed;
+    if (remembered) {
+      uint32_t grant = preAllowed | (remembered.boolValue ? askable : 0);
+      if (grant) cb->Continue(grant); else cb->Cancel();
+      return true;
+    }
+    SXBrowserTab* strongTab = RetainTab();
+    NSString* displayHost = host.length ? host : @"This page";
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SXPresentPermissionAlert(strongTab, SXMediaQuestion(askable, displayHost), nil, ^(BOOL allow) {
+        SXSessionPermissionDecisions()[key] = @(allow);
+        uint32_t grant = preAllowed | (allow ? askable : 0);
+        if (grant) cb->Continue(grant); else cb->Cancel();
+      });
+    });
+    return true;
   }
   if (allowed != 0) {
     callback->Continue(allowed);
@@ -2583,7 +2807,12 @@ bool SXBrowserClient::OnShowPermissionPrompt(
   };
   uint32_t handledMask = 0;
   for (const Category& c : kCategories) handledMask |= c.bit;
-  if ((requested_permissions & handledMask) == 0 || (requested_permissions & ~handledMask) != 0) return false;
+  // Pointer/keyboard lock, DRM identifier and quota are granted silently (Safari: no prompt; Esc ends the locks).
+  if ((requested_permissions & ~kSXAutoGrantedPermissions) == 0) {
+    callback->Continue(CEF_PERMISSION_RESULT_ACCEPT);
+    return true;
+  }
+  const uint32_t otherBits = requested_permissions & ~handledMask & ~kSXAutoGrantedPermissions;
 
   bool allAllow = true;
   bool anyDeny = false;
@@ -2593,7 +2822,7 @@ bool SXBrowserClient::OnShowPermissionPrompt(
     if (policy != 2) allAllow = false;
     if (policy == 1) anyDeny = true;
   }
-  if (allAllow) {
+  if (allAllow && otherBits == 0) {
     callback->Continue(CEF_PERMISSION_RESULT_ACCEPT);
     return true;
   }
@@ -2601,7 +2830,53 @@ bool SXBrowserClient::OnShowPermissionPrompt(
     callback->Continue(CEF_PERMISSION_RESULT_DENY);
     return true;
   }
-  return false;
+
+  // Ask (Safari: a sheet naming the site and what it wants). Remembered per site for this app session.
+  uint32_t askMask = requested_permissions & ~kSXAutoGrantedPermissions;
+  bool incognito = is_incognito_.load(std::memory_order_acquire);
+  NSString* key = SXPermissionDecisionKey(@"perm", host, askMask, incognito);
+  NSNumber* remembered = SXSessionPermissionDecisions()[key];
+  if (remembered) {
+    callback->Continue(remembered.boolValue ? CEF_PERMISSION_RESULT_ACCEPT : CEF_PERMISSION_RESULT_DENY);
+    return true;
+  }
+  SXBrowserTab* strongTab = RetainTab();
+  NSString* displayHost = host.length ? host : @"This page";
+  NSString* detail = (askMask == CEF_PERMISSION_TYPE_NOTIFICATIONS) ? @"Notifications appear in Notification Center." : nil;
+  CefRefPtr<CefPermissionPromptCallback> cb = callback;
+  NSNumber* promptKey = @(prompt_id);
+  CefRefPtr<SXBrowserClient> self_ref(this);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (!self_ref->permission_alerts_) self_ref->permission_alerts_ = [NSMutableDictionary dictionary];
+    // A sheet Chromium dismisses (navigation, tab closed) ends with NSModalResponseAbort: no completion, no answer.
+    __block BOOL answered = NO;
+    NSAlert* alert = SXPresentPermissionAlert(strongTab, SXPermissionQuestion(askMask, displayHost), detail, ^(BOOL allow) {
+      answered = YES;
+      [self_ref->permission_alerts_ removeObjectForKey:promptKey];
+      SXSessionPermissionDecisions()[key] = @(allow);
+      cb->Continue(allow ? CEF_PERMISSION_RESULT_ACCEPT : CEF_PERMISSION_RESULT_DENY);
+    });
+    if (alert && !answered) {
+      self_ref->permission_alerts_[promptKey] = alert;
+    }
+  });
+  return true;
+}
+
+void SXBrowserClient::OnDismissPermissionPrompt(CefRefPtr<CefBrowser> browser,
+                                                uint64_t prompt_id,
+                                                cef_permission_request_result_t result) {
+  CEF_REQUIRE_UI_THREAD();
+  (void)browser;
+  (void)result;
+  NSNumber* promptKey = @(prompt_id);
+  CefRefPtr<SXBrowserClient> self_ref(this);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSAlert* alert = self_ref->permission_alerts_[promptKey];
+    if (!alert) return;
+    [self_ref->permission_alerts_ removeObjectForKey:promptKey];
+    SXDismissPermissionAlert(alert);
+  });
 }
 
 #pragma mark - CefRequestHandler & CefResourceRequestHandler & CefCookieAccessFilter
@@ -3161,25 +3436,36 @@ void SXBrowserClient::OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser,
     callback.swap(inflight_capture_callback_);
   }
 
-  std::string pngBytes;
-  if (success && result && result_size > 0) {
-    CefRefPtr<CefValue> parsed =
-        CefParseJSON(result, result_size, JSON_PARSER_RFC);
-    if (parsed && parsed->GetType() == VTYPE_DICTIONARY) {
-      CefRefPtr<CefDictionaryValue> dict = parsed->GetDictionary();
-      if (dict && dict->HasKey("data")) {
-        CefString b64 = dict->GetString("data");
-        CefRefPtr<CefBinaryValue> decoded = CefBase64Decode(b64);
-        if (decoded && decoded->GetSize() > 0) {
-          pngBytes.resize(decoded->GetSize());
-          decoded->GetData(pngBytes.data(), pngBytes.size(), 0);
+  if (success && result && result_size > 0 && callback) {
+    // Parse multi-MB CDP JSON and Base64 payload strictly off the UI/main thread
+    // so screenshot captures never hitch 120Hz scroll, pinch, or AppKit animations.
+    auto sharedResult = std::make_shared<std::string>(
+        static_cast<const char*>(result), result_size);
+    auto sharedCb = std::make_shared<std::function<void(const std::string&)>>(
+        std::move(callback));
+    dispatch_async(SXScreenshotDecodeQueue(), ^{
+      auto pngBytes = std::make_shared<std::string>();
+      CefRefPtr<CefValue> parsed =
+          CefParseJSON(sharedResult->data(), sharedResult->size(), JSON_PARSER_RFC);
+      if (parsed && parsed->GetType() == VTYPE_DICTIONARY) {
+        CefRefPtr<CefDictionaryValue> dict = parsed->GetDictionary();
+        if (dict && dict->HasKey("data")) {
+          CefString b64 = dict->GetString("data");
+          CefRefPtr<CefBinaryValue> decoded = CefBase64Decode(b64);
+          if (decoded && decoded->GetSize() > 0) {
+            pngBytes->resize(decoded->GetSize());
+            decoded->GetData(pngBytes->data(), pngBytes->size(), 0);
+          }
         }
       }
-    }
-  }
-
-  if (callback) {
-    callback(pngBytes);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (*sharedCb) {
+          (*sharedCb)(*pngBytes);
+        }
+      });
+    });
+  } else if (callback) {
+    callback(std::string());
   }
   StartNextCaptureIfIdle();
   ScheduleDevToolsDetachIfIdle();

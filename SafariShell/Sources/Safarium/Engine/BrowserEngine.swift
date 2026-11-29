@@ -92,6 +92,19 @@ protocol BrowserTabEngineDelegate: AnyObject {
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNavigationEntryIDs currentID: Int, previousID: Int, nextID: Int, validEntryIDs: [Int])
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNavigationSnapshotData jpegData: Data, entryID: Int, logicalSize: CGSize, backingScale: CGFloat, backgroundColor: NSColor?)
     func tabEngine(_ tab: BrowserTabEngine, didBecomeVisuallyReadyForNavigation fromBFCache: Bool)
+    func tabEngine(_ tab: BrowserTabEngine, renderProcessDidTerminate reason: RenderProcessTerminationReason)
+    func tabEngine(_ tab: BrowserTabEngine, renderProcessDidChangeResponsiveness responsive: Bool)
+}
+
+/// Why a tab's web content process went away. `.evictedForMemory` is Chromium discarding a background
+/// renderer, not a crash: the page just has to be loaded again when shown.
+enum RenderProcessTerminationReason: Equatable {
+    case crashed
+    case killed
+    case outOfMemory
+    case launchFailed
+    case evictedForMemory
+    case abnormal
 }
 
 extension BrowserTabEngineDelegate {
@@ -121,6 +134,8 @@ extension BrowserTabEngineDelegate {
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNavigationEntryIDs currentID: Int, previousID: Int, nextID: Int, validEntryIDs: [Int]) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNavigationSnapshotData jpegData: Data, entryID: Int, logicalSize: CGSize, backingScale: CGFloat, backgroundColor: NSColor?) {}
     func tabEngine(_ tab: BrowserTabEngine, didBecomeVisuallyReadyForNavigation fromBFCache: Bool) {}
+    func tabEngine(_ tab: BrowserTabEngine, renderProcessDidTerminate reason: RenderProcessTerminationReason) {}
+    func tabEngine(_ tab: BrowserTabEngine, renderProcessDidChangeResponsiveness responsive: Bool) {}
 }
 
 /// Sections inside `chrome://inspect` (matching Chromium 146+/156's `chrome://inspect` & `chrome://inspect/#remote-debugging`).
@@ -255,6 +270,10 @@ protocol BrowserTabEngine: AnyObject {
     func goForward(fromSwipe: Bool)
     func reload()
     func reloadIgnoringCache()
+    /// Loads the page again after its renderer died (see `renderProcessDidTerminate`).
+    func reloadAfterRenderProcessTermination()
+    /// Kills a renderer the hang monitor reported unresponsive.
+    func terminateUnresponsiveRenderer()
     func stopLoading()
     func findText(_ searchText: String, forward: Bool, matchCase: Bool, findNext: Bool)
     func stopFinding(clearSelection: Bool)
@@ -291,6 +310,7 @@ protocol BrowserTabEngine: AnyObject {
     func endPageOvershoot()
     func resetOverscroll()
     func setScrollInteractionActive(_ active: Bool)
+    func setPinchInteractionActive(_ active: Bool)
     func probeScrollState(atCSSPoint point: NSPoint)
     func scrollToY(_ y: CGFloat)
     func startDownload(at url: URL)
@@ -355,6 +375,7 @@ extension BrowserTabEngine {
     func endPageOvershoot() {}
     func resetOverscroll() {}
     func setScrollInteractionActive(_ active: Bool) {}
+    func setPinchInteractionActive(_ active: Bool) {}
     func scrollToY(_ y: CGFloat) {}
     func probeScrollState(atCSSPoint point: NSPoint) {}
     func startDownload(at url: URL) {}
@@ -394,6 +415,8 @@ extension BrowserTabEngine {
     }
 
     func reloadIgnoringCache() { reload() }
+    func reloadAfterRenderProcessTermination() { reload() }
+    func terminateUnresponsiveRenderer() {}
     func findText(_ searchText: String, forward: Bool, matchCase: Bool, findNext: Bool) {}
     func stopFinding(clearSelection: Bool) {}
     func showDevTools() {}

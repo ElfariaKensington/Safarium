@@ -1736,6 +1736,7 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
   std::condition_variable _bridgeCV;
   std::unordered_map<std::string, SXLiveBadgeState> _liveBadges;
   std::unordered_map<std::string, std::deque<std::string>> _pendingMenuClicks;
+  std::unordered_map<std::string, std::deque<long long>> _pendingWindowRemovals;
   std::unordered_map<std::string, int> _realTabIdByNormURL;
   std::unordered_map<std::string, int> _realTabIdByHost;
   int _lastRealWebTabId;
@@ -2104,6 +2105,67 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
     return;
   }
 
+  if (method == "POST" && path == "/open-popout") {
+    NSData *jsonData = [NSData dataWithBytes:body.data() length:body.size()];
+    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+    NSString *extId = ([dict isKindOfClass:[NSDictionary class]] && [dict[@"extId"] isKindOfClass:[NSString class]])
+                          ? [dict[@"extId"] lowercaseString]
+                          : nil;
+    if (extId.length == 0 ||
+        !SXBridgeExtIdBelongsToCaller(self, extId, [NSString stringWithUTF8String:bridgeDir.c_str()])) {
+      SXSendHTTPResponse(cfd, 403, "Forbidden", "{\"error\":\"extId does not belong to caller\"}");
+      return;
+    }
+    NSString *urlStr = [dict[@"url"] isKindOfClass:[NSString class]] ? dict[@"url"] : nil;
+    NSURL *url = urlStr.length > 0 ? [NSURL URLWithString:urlStr] : nil;
+    if (!url) {
+      SXSendHTTPResponse(cfd, 400, "Bad Request", "{\"error\":\"missing url\"}");
+      return;
+    }
+    double reqW = [dict[@"width"] isKindOfClass:[NSNumber class]] ? [dict[@"width"] doubleValue] : 380.0;
+    double reqH = [dict[@"height"] isKindOfClass:[NSNumber class]] ? [dict[@"height"] doubleValue] : 600.0;
+    double reqL = [dict[@"left"] isKindOfClass:[NSNumber class]] ? [dict[@"left"] doubleValue] : -1.0;
+    double reqT = [dict[@"top"] isKindOfClass:[NSNumber class]] ? [dict[@"top"] doubleValue] : -1.0;
+    __block long long popWinId = -1;
+    __block double outLeft = 0, outTop = 0, outW = reqW, outH = reqH;
+    void (^openBlock)(void) = ^{
+      NSWindow *win = [self openPopoutWindowReturningWindowForExtensionID:extId
+                                                                    url:url
+                                                                  width:(CGFloat)reqW
+                                                                 height:(CGFloat)reqH
+                                                                   left:(CGFloat)reqL
+                                                                    top:(CGFloat)reqT];
+      if (win) {
+        popWinId = -1000000000LL - (long long)win.windowNumber;
+        NSRect wf = win.frame;
+        NSScreen *primaryScreen = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+        CGFloat primaryH = primaryScreen ? primaryScreen.frame.size.height : 900.0;
+        outLeft = wf.origin.x;
+        outTop = MAX(0.0, primaryH - NSMaxY(wf));
+        outW = wf.size.width;
+        outH = wf.size.height;
+      }
+    };
+    if (NSThread.isMainThread) {
+      openBlock();
+    } else {
+      dispatch_sync(dispatch_get_main_queue(), openBlock);
+    }
+    NSDictionary *resp = @{
+      @"ok" : @(popWinId <= -1000000000LL),
+      @"id" : @(popWinId),
+      @"url" : urlStr ?: @"",
+      @"left" : @((long long)std::llround(outLeft)),
+      @"top" : @((long long)std::llround(outTop)),
+      @"width" : @((long long)std::llround(outW)),
+      @"height" : @((long long)std::llround(outH)),
+    };
+    NSData *outData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+    std::string json = outData ? std::string((const char *)outData.bytes, outData.length) : "{\"ok\":false}";
+    SXSendHTTPResponse(cfd, 200, "OK", json);
+    return;
+  }
+
   if (method == "POST" && path == "/real-tab") {
     NSData *jsonData = [NSData dataWithBytes:body.data() length:body.size()];
     NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
@@ -2248,6 +2310,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
     uint64_t clientTabSeq = seqStr.empty() ? 0 : (uint64_t)strtoull(seqStr.c_str(), nullptr, 10);
 
     std::vector<std::string> clicks;
+    std::vector<long long> removedWinIds;
     uint64_t outTabSeq = 0;
     int outActiveTabId = 1;
     std::string outActiveTabURL;
@@ -2259,7 +2322,9 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
         if (!_bridgeRunning.load()) return true;
         if (_activeTabSeq > clientTabSeq) return true;
         auto it = _pendingMenuClicks.find(extId);
-        return it != _pendingMenuClicks.end() && !it->second.empty();
+        if (it != _pendingMenuClicks.end() && !it->second.empty()) return true;
+        auto rit = _pendingWindowRemovals.find(extId);
+        return rit != _pendingWindowRemovals.end() && !rit->second.empty();
       };
       _bridgeCV.wait_for(lock, std::chrono::seconds(20), predicate);
       auto it = _pendingMenuClicks.find(extId);
@@ -2267,6 +2332,13 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
         while (!it->second.empty()) {
           clicks.push_back(std::move(it->second.front()));
           it->second.pop_front();
+        }
+      }
+      auto rit = _pendingWindowRemovals.find(extId);
+      if (rit != _pendingWindowRemovals.end()) {
+        while (!rit->second.empty()) {
+          removedWinIds.push_back(rit->second.front());
+          rit->second.pop_front();
         }
       }
       if (_activeTabSeq > clientTabSeq) {
@@ -2277,7 +2349,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
         outActiveTabTitle = _activeTabTitle;
       }
     }
-    if (clicks.empty() && !hasTabChange) {
+    if (clicks.empty() && removedWinIds.empty() && !hasTabChange) {
       SXSendHTTPResponse(cfd, 204, "No Content", "");
       return;
     }
@@ -2290,6 +2362,11 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
         if (obj) [parsedClicks addObject:obj];
       }
       respObj[@"clicks"] = parsedClicks;
+    }
+    if (!removedWinIds.empty()) {
+      NSMutableArray *arr = [NSMutableArray arrayWithCapacity:removedWinIds.size()];
+      for (long long wid : removedWinIds) [arr addObject:@(wid)];
+      respObj[@"removedWindows"] = arr;
     }
     if (hasTabChange) {
       respObj[@"tabSeq"] = @(outTabSeq);
@@ -3814,6 +3891,7 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
       "  const info={menuItemId:ev.menuItemId,parentMenuItemId:itemMeta&&itemMeta.parentId?itemMeta.parentId:undefined,pageUrl:ev.pageUrl||(tab&&tab.url)||'',editable:false};\n"
       "  for(const fn of clickListeners){try{fn(info,tab);}catch(_){}}\n"
       "};\n"
+      "const winRemovedListeners=new Set();\n"
       "const startEventPoll=()=>{\n"
       "  if(pollStarted||!EXT_ID)return;pollStarted=true;\n"
       "  fetch(BASE+'/active-tab?token='+TOK+'&key='+KEY).then((r)=>r.status===200?r.json():null).then((d)=>{\n"
@@ -3830,6 +3908,7 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
       "            applyNativeActiveTab(data.activeTabId,data.activeTabUrl,data.activeTabTitle);\n"
       "          }\n"
       "          if(data&&Array.isArray(data.clicks)){for(const c of data.clicks){dispatchMenuClick(c);}}\n"
+      "          if(data&&Array.isArray(data.removedWindows)){for(const wid of data.removedWindows){for(const fn of winRemovedListeners){try{fn(wid,{windowId:wid,isWindowClosing:true});}catch(_){}}}}\n"
       "        }else if(resp.status===403||resp.status===404){return;}\n"
       "      }catch(_){await new Promise((r)=>setTimeout(r,2000));}\n"
       "    }\n"
@@ -3945,15 +4024,37 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
       "  const cur=function(...args){const [a,cb]=split(args);const info=a.find((x)=>x&&typeof x==='object')||null;return settle(call(w.getCurrent,a).catch(()=>synth(info)),cb);};\n"
       "  const last=function(...args){const [a,cb]=split(args);const info=a.find((x)=>x&&typeof x==='object')||null;return settle(call(w.getLastFocused,a).catch(()=>synth(info)),cb);};\n"
       "  const all=function(...args){const [a,cb]=split(args);const info=a.find((x)=>x&&typeof x==='object')||null;return settle(call(w.getAll,a).catch(()=>[]).then((list)=>Array.isArray(list)&&list.length?list:[synth(info)]),cb);};\n"
+      "  const create=function(createData,cb){\n"
+      "    const d=createData&&typeof createData==='object'?createData:{};\n"
+      "    let rawUrl=Array.isArray(d.url)?String(d.url[0]||''):String(d.url||'');\n"
+      "    if(rawUrl&&!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl)){try{if(chrome.runtime&&chrome.runtime.getURL)rawUrl=chrome.runtime.getURL(rawUrl.replace(/^\\/+/,''));}catch(_){}}\n"
+      "    const winType=d.type?String(d.type):'normal';\n"
+      "    const isExtUrl=rawUrl.startsWith('chrome-extension://');\n"
+      "    if(winType==='popup'||winType==='panel'||isExtUrl){\n"
+      "      const p=fetch(BASE+'/open-popout?token='+TOK+'&key='+KEY,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify({extId:EXT_ID,url:rawUrl,width:Number.isFinite(Number(d.width))?Number(d.width):380,height:Number.isFinite(Number(d.height))?Number(d.height):600,left:Number.isFinite(Number(d.left))?Number(d.left):-1,top:Number.isFinite(Number(d.top))?Number(d.top):-1})}).then(r=>r.json()).then(res=>{\n"
+      "        const wid=(res&&typeof res.id==='number'&&res.id<=POP_BASE)?res.id:(POP_BASE-1);\n"
+      "        return {id:wid,focused:true,alwaysOnTop:false,incognito:false,type:winType,state:'normal',left:(res&&res.left)||0,top:(res&&res.top)||0,width:(res&&res.width)||380,height:(res&&res.height)||600,tabs:[popTab({id:POP_BASE-wid,url:rawUrl})]};\n"
+      "      });\n"
+      "      return settle(p,cb);\n"
+      "    }\n"
+      "    if(rawUrl)postJSON('/open-tab',{extId:EXT_ID,url:rawUrl});\n"
+      "    return settle(Promise.resolve(synth({populate:true})),cb);\n"
+      "  };\n"
       "  const remove=function(...args){const [a,cb]=split(args);if(isPopId(a[0])){popoutAction(popNo(a[0]),'close');return settle(Promise.resolve(),cb);}return settle(call(w.remove,a),cb);};\n"
-      "  const update=function(...args){const [a,cb]=split(args);if(isPopId(a[0])){if(a[1]&&a[1].focused)popoutAction(popNo(a[0]),'focus');return settle(Promise.resolve(popWin(a[0],null)),cb);}return settle(call(w.update,a),cb);};\n"
-      "  const map={get:get,getCurrent:cur,getLastFocused:last,getAll:all,remove:remove,update:update};\n"
-      "  const prox=new Proxy(w,{get(target,p){if(p==='__sxWinPatched')return true;if(Object.prototype.hasOwnProperty.call(map,p))return map[p];const v=Reflect.get(target,p,target);return typeof v==='function'?v.bind(target):v;}});\n"
+      "  const update=function(...args){const [a,cb]=split(args);if(isPopId(a[0])){if(a[1]&&a[1].focused)popoutAction(popNo(a[0]),'focus');return settle(Promise.resolve(popWin(a[0],null)),cb);}if(a[0]===-1||a[0]===CUR||a[0]===1){return settle(Promise.resolve(synth(null)),cb);}return settle(call(w.update,a).catch(()=>synth(null)),cb);};\n"
+      "  const rawOnRm=w.onRemoved||null;\n"
+      "  const origRmAdd=(rawOnRm&&typeof rawOnRm.addListener==='function')?rawOnRm.addListener.bind(rawOnRm):null;\n"
+      "  const origRmDel=(rawOnRm&&typeof rawOnRm.removeListener==='function')?rawOnRm.removeListener.bind(rawOnRm):null;\n"
+      "  const wrappedRmAdd=origRmAdd?function(fn){if(typeof fn==='function')winRemovedListeners.add(fn);return origRmAdd(fn);}:null;\n"
+      "  const wrappedRmDel=origRmDel?function(fn){winRemovedListeners.delete(fn);return origRmDel(fn);}:null;\n"
+      "  const onRmProxy=rawOnRm?new Proxy(rawOnRm,{get(t,p){if(p==='addListener'&&wrappedRmAdd)return wrappedRmAdd;if(p==='removeListener'&&wrappedRmDel)return wrappedRmDel;const v=Reflect.get(t,p,t);return typeof v==='function'?v.bind(t):v;}}):null;\n"
+      "  const map={create:create,get:get,getCurrent:cur,getLastFocused:last,getAll:all,remove:remove,update:update};\n"
+      "  const prox=new Proxy(w,{get(target,p){if(p==='__sxWinPatched')return true;if(p==='onRemoved'&&onRmProxy)return onRmProxy;if(Object.prototype.hasOwnProperty.call(map,p))return map[p];const v=Reflect.get(target,p,target);return typeof v==='function'?v.bind(target):v;}});\n"
       "  try{Object.defineProperty(ns,'windows',{value:prox,configurable:true,writable:true});}catch(_){}\n"
       "};\n"
       "const patchPopoutTabs=(ns)=>{\n"
       "  const t=ns&&ns.tabs;if(!t||t.__sxPopTabs)return;\n"
-      "  const oq=t.query,orm=t.remove,og=t.get;\n"
+      "  const oq=t.query,orm=t.remove,og=t.get,oup=t.update;\n"
       "  const viaCb=(fn,args)=>new Promise((resolve,reject)=>{try{fn.call(t,...args,(res)=>{const err=chrome.runtime&&chrome.runtime.lastError;if(err)reject(new Error(err.message));else resolve(res);});}catch(e){reject(e);}});\n"
       "  const query=function(info,cb){const qi=info&&typeof info==='object'?info:{};\n"
       "    const p=viaCb(oq,[qi]).catch(()=>[]).then((tabs)=>{tabs=Array.isArray(tabs)?tabs:[];\n"
@@ -3964,7 +4065,13 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
       "  const remove=function(ids,cb){const arr=[].concat(ids);arr.filter(isPopId).forEach((i)=>popoutAction(popNo(i),'close'));\n"
       "    const rest=arr.filter((i)=>!isPopId(i));const p=rest.length?viaCb(orm,[rest.length===1?rest[0]:rest]):Promise.resolve();return settle(p,cb);};\n"
       "  const get=function(id,cb){if(isPopId(id))return settle(fetchPopouts().then((ps)=>{const m=ps.find((x)=>POP_BASE-x.id===id);if(!m)throw new Error('No tab with id: '+id);return popTab(m);}),cb);return settle(viaCb(og,[id]),cb);};\n"
-      "  const map={query:query,remove:remove,get:get};\n"
+      "  const update=function(tid,props,cb){const fn=typeof props==='function'?props:cb;const uProps=typeof props==='object'&&props?props:{};\n"
+      "    if(isPopId(tid)){if(uProps.active)popoutAction(popNo(tid),'focus');return settle(fetchPopouts().then((ps)=>{const m=ps.find((x)=>POP_BASE-x.id===tid);return m?popTab(m):undefined;}),fn);}\n"
+      "    if(!oup)return settle(Promise.resolve(undefined),fn);\n"
+      "    const realTid=typeof tid==='number'?remapRealTabId(tid):tid;\n"
+      "    return settle(viaCb(oup,realTid===undefined?[uProps]:[realTid,uProps]).catch(()=>sxActiveTab||lastActiveTab||undefined),fn);\n"
+      "  };\n"
+      "  const map={query:query,remove:remove,get:get,update:update};\n"
       "  const prox=new Proxy(t,{get(target,p){if(p==='__sxPopTabs')return true;if(Object.prototype.hasOwnProperty.call(map,p))return map[p];const v=Reflect.get(target,p,target);return typeof v==='function'?v.bind(target):v;}});\n"
       "  try{Object.defineProperty(ns,'tabs',{value:prox,configurable:true,writable:true});}catch(_){}\n"
       "};\n"
@@ -4540,15 +4647,30 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
   if (!url) return;
   if (!NSThread.isMainThread) {
     dispatch_async(dispatch_get_main_queue(), ^{
-      [self openPopoutWindowForExtensionID:extensionID
-                                       url:url
-                                     width:width
-                                    height:height
-                                      left:left
-                                       top:top];
+      [self openPopoutWindowReturningWindowForExtensionID:extensionID
+                                                      url:url
+                                                    width:width
+                                                   height:height
+                                                     left:left
+                                                      top:top];
     });
     return;
   }
+  (void)[self openPopoutWindowReturningWindowForExtensionID:extensionID
+                                                        url:url
+                                                      width:width
+                                                     height:height
+                                                       left:left
+                                                        top:top];
+}
+
+- (nullable NSWindow *)openPopoutWindowReturningWindowForExtensionID:(NSString *)extensionID
+                                                                 url:(NSURL *)url
+                                                               width:(CGFloat)width
+                                                              height:(CGFloat)height
+                                                                left:(CGFloat)left
+                                                                 top:(CGFloat)top {
+  if (!url) return nil;
 
   SXExtensionItem *item = [self extensionWithIDOrStoreID:extensionID];
   NSString *extID = item.extensionID ?: extensionID ?: @"";
@@ -4638,6 +4760,19 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
                                 browserSettings, extraInfo, nullptr);
 
   [popoutWin makeKeyAndOrderFront:nil];
+  return popoutWin;
+}
+
+- (void)enqueuePopoutRemovalEventForWindow:(NSWindow *)window {
+  if (!window) return;
+  NSString *u = [self.popoutURLs objectForKey:window];
+  NSString *extId = u.length > 0 ? [NSURL URLWithString:u].host.lowercaseString : nil;
+  if (extId.length > 0) {
+    long long popWinId = -1000000000LL - (long long)window.windowNumber;
+    std::lock_guard<std::mutex> lock(_bridgeMutex);
+    _pendingWindowRemovals[std::string(extId.UTF8String)].push_back(popWinId);
+    _bridgeCV.notify_all();
+  }
 }
 
 - (void)closePopoutWindow:(NSWindow *)window {
@@ -4648,11 +4783,13 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
     });
     return;
   }
+  [self enqueuePopoutRemovalEventForWindow:window];
   if ([window.contentView isKindOfClass:[SXExtensionPopupView class]]) {
     [(SXExtensionPopupView *)window.contentView closeEmbeddedBrowser];
   }
   window.delegate = nil;
   [self.popoutWindows removeObject:window];
+  [self.popoutURLs removeObjectForKey:window];
   [window orderOut:nil];
   [window close];
 }
@@ -4666,11 +4803,13 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
 - (void)windowWillClose:(NSNotification *)notification {
   NSWindow *win = notification.object;
   if (![win isKindOfClass:[NSWindow class]]) return;
+  [self enqueuePopoutRemovalEventForWindow:win];
   if ([win.contentView isKindOfClass:[SXExtensionPopupView class]]) {
     [(SXExtensionPopupView *)win.contentView closeEmbeddedBrowser];
   }
   win.delegate = nil;
   [self.popoutWindows removeObject:win];
+  [self.popoutURLs removeObjectForKey:win];
 }
 
 - (void)closePopupForExtensionID:(nullable NSString *)extensionID {

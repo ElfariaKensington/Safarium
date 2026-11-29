@@ -225,6 +225,7 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
   BOOL _coalescedPending;
   BOOL _scrollGestureActive;
   BOOL _pinchActive;
+  BOOL _pageZoomed;
   BOOL _resizeActive;
   uint64_t _generation;
   CFTimeInterval _lastSampleCompletedAt;
@@ -280,7 +281,7 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
 }
 
 - (BOOL)isUserInteracting {
-  return _scrollGestureActive || _pinchActive || _resizeActive;
+  return _scrollGestureActive || _pinchActive || _pageZoomed || _resizeActive;
 }
 
 - (void)cancelDebounceTimer {
@@ -409,6 +410,18 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
     _coalescedPending = NO;
     [self cancelDebounceTimer];
   } else if (wasActive && self.automaticSamplingEnabled) {
+    [self scheduleSettledSampleWithDelay:kScrollSettleDelaySec];
+  }
+}
+
+- (void)notifyPageZoomed:(BOOL)zoomed {
+  if (_invalidated) return;
+  BOOL wasZoomed = _pageZoomed;
+  _pageZoomed = zoomed;
+  if (zoomed) {
+    _coalescedPending = NO;
+    [self cancelDebounceTimer];
+  } else if (wasZoomed && self.automaticSamplingEnabled && ![self isUserInteracting]) {
     [self scheduleSettledSampleWithDelay:kScrollSettleDelaySec];
   }
 }

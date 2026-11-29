@@ -57,6 +57,7 @@ final class ToolbarGlassView: NSView {
     private var builtForExtent: CGFloat = -1
     private var builtForSize: CGSize = .zero
     private var isRefractiveGlassEnabled: Bool = false
+    private var isSoftEdgeEnabled: Bool = false
     private var appliedRefractiveFrost: Double = -1.0
     private var appliedDisableToolbarGlassHDR: Bool = false
     private var hasFixedHeader: Bool = false
@@ -177,6 +178,17 @@ final class ToolbarGlassView: NSView {
 
     /// Opacity profile from the top of the view (y = 0) to its bottom: solid through the toolbar, then a soft fade
     /// when `edgeHeight > 0` (Liquid Glass mode). Default mode (`edgeHeight == 0`) stays solid across the toolbar.
+    /// Soft Edge mode: blur and tint stay full under every toolbar control (they end 4 pt above the band's bottom)
+    /// and ease out to zero over the band's last `softEdgeFadeHeight` points, so the bar has no hard line, controls
+    /// never float over clear page, and nothing is drawn below the toolbar. `y` from the top of the band.
+    static let softEdgeFadeHeight: Double = 7.0
+    static func softEdgeProfile(atY y: Double, bandHeight h: Double) -> Double {
+        let fade = min(softEdgeFadeHeight, max(1.0, h))
+        let solidEnd = max(0.0, h - fade)
+        guard y > solidEnd else { return 1.0 }
+        return quinticFalloff(min(1.0, (y - solidEnd) / fade))
+    }
+
     static func profile(atY y: Double, viewHeight h: Double, edgeHeight edge: Double = Double(edgeHeight)) -> Double {
         guard edge > 0.5 else { return 1.0 }
         let solidEnd = max(0, h - edge)
@@ -209,6 +221,11 @@ final class ToolbarGlassView: NSView {
             isRefractiveGlassEnabled = refractive
             appliedRefractiveFrost = frost
             appliedDisableToolbarGlassHDR = disableHDR
+            updateBackdropFiltersForMode()
+        }
+        let soft = BrowserSettings.shared.isSoftEdgeToolbarActive && orientation == .top
+        if soft != isSoftEdgeEnabled {
+            isSoftEdgeEnabled = soft
             updateBackdropFiltersForMode()
         }
 
@@ -336,6 +353,17 @@ final class ToolbarGlassView: NSView {
             }
             locations.append(1.0)
             colors.append(base.withAlphaComponent(0.0).cgColor)
+        } else if activeEdge <= 0.5 && isSoftEdgeEnabled && orientation == .top {
+            // Soft Edge: the tint follows the blur's in-band falloff (12 stops, as the normaliser expects).
+            // 12 stops: solid at the top and at the start of the fade, then 10 stops across the fade.
+            let fadeStart = max(0.0, h - Self.softEdgeFadeHeight)
+            locations.append(0.0)
+            colors.append(base.withAlphaComponent(strength).cgColor)
+            for i in 0..<11 {
+                let y = fadeStart + Double(i) / 10.0 * (h - fadeStart)
+                locations.append(NSNumber(value: min(1.0, y / h)))
+                colors.append(base.withAlphaComponent(strength * CGFloat(Self.softEdgeProfile(atY: y, bandHeight: h))).cgColor)
+            }
         } else if activeEdge <= 0.5 {
             // Default mode: solid uniform tint across the toolbar with zero bottom fade gradient.
             locations = [0.0, 1.0]
@@ -588,7 +616,9 @@ final class ToolbarGlassView: NSView {
             if backdrop.responds(to: NSSelectorFromString("setReducesCaptureBitDepth:")) {
                 backdrop.setValue(false, forKey: "reducesCaptureBitDepth")
             }
-            if let blur = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "gaussianBlur")?
+            // Soft Edge: a progressive (variable) blur whose radius eases to 0 at the toolbar line; a gaussian blur
+            // under a gradient layer mask barely blurs the faded band, leaving page text crisp behind the tabs.
+            if let blur = filterClass.perform(NSSelectorFromString("filterWithType:"), with: isSoftEdgeEnabled ? "variableBlur" : "gaussianBlur")?
                 .takeUnretainedValue() as? NSObject {
                 blur.setValue(Self.blurRadius, forKey: "inputRadius")
                 blur.setValue(true, forKey: "inputNormalizeEdges")
@@ -663,6 +693,10 @@ final class ToolbarGlassView: NSView {
             CATransaction.commit()
 
             if let backdrop = backdropLayer {
+                if isSoftEdgeEnabled && !isRefractiveGlassEnabled, let backdropMask {
+                    // Soft Edge builds a variableBlur; the L-shaped glass keeps Default's uniform blur.
+                    backdrop.setValue(backdropMask, forKeyPath: "filters.variableBlur.inputMaskImage")
+                }
                 if isRefractiveGlassEnabled {
                     if let lens = Self.makeLShapeRefractionMapImage(
                         width: w, height: h, topH: topTotal, railW: railW, topFade: topFade, leftFade: leftFade
@@ -691,6 +725,14 @@ final class ToolbarGlassView: NSView {
         liquidGlassView?.layer?.mask = liquidGlassMaskLayer
         tintLayer.mask = nil
         CATransaction.commit()
+        if isSoftEdgeEnabled && !isRefractiveGlassEnabled && !isLeft, let backdrop = backdropLayer {
+            // Soft Edge: full blur over the top of the band easing to none at the toolbar line. With a fixed bar
+            // under the toolbar the blur stays uniform so the toolbar joins the bar without a seam.
+            let solidEnd = hasFixedHeader ? extent : max(0.0, extent - Self.softEdgeFadeHeight)
+            if let blurMask = Self.makeMaskImage(viewHeight: extent, solidEndOverride: solidEnd, fadeEndOverride: extent) {
+                backdrop.setValue(blurMask, forKeyPath: "filters.variableBlur.inputMaskImage")
+            }
+        }
 
         if isRefractiveGlassEnabled {
             var locs: [NSNumber] = []

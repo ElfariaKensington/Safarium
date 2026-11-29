@@ -50,6 +50,7 @@ final class PinchGestureCoordinator {
     private var pinchTabID: String?
     private var overshootAccum: CGFloat = 0.0
     private var overshootAnchorInWindow: NSPoint = .zero
+    private var needsResetPageScaleOnEnd: Bool = false
 
     /// Reflects whether Tab Overview is currently targeted open (used by both pinch and button toggles).
     var overviewOpenTarget: Bool = false
@@ -74,6 +75,7 @@ final class PinchGestureCoordinator {
         pinchLastTime = 0.0
         pinchTabID = nil
         overshootAccum = 0.0
+        needsResetPageScaleOnEnd = false
     }
 
     /// Processes an AppKit `.magnify` event. Returns `true` when consumed (Chromium must not see it).
@@ -92,6 +94,7 @@ final class PinchGestureCoordinator {
 
         if began {
             let currentScale = tab.isNativeInternalPage ? 1.0 : max(1.0, tab.pageScale)
+            tab.setPinchInteractionActive(true)
             mode = .undecided
             startedAtBaseScale = (currentScale <= 1.001)
             gestureStartScale = currentScale
@@ -106,6 +109,10 @@ final class PinchGestureCoordinator {
             pinchLastTime = e.timestamp
             overshootAccum = 0.0
             overshootAnchorInWindow = e.locationInWindow
+            needsResetPageScaleOnEnd = false
+            if e.phase.contains(.began) && abs(e.magnification) > 0.0001 {
+                pinchAccum = e.magnification
+            }
 
             // Chromium's RenderWidgetHostViewCocoa ignores `.changed` magnify events unless it saw `.began`.
             // Pass `.began` through whenever Tab Overview is hidden; if we later claim the gesture for
@@ -114,7 +121,13 @@ final class PinchGestureCoordinator {
             return !beganPassedToChromium
         }
 
-        if mode == .idle { return false }
+        if mode == .idle {
+            if ended { tab.setPinchInteractionActive(false) }
+            return false
+        }
+        if ended {
+            tab.setPinchInteractionActive(false)
+        }
         pinchAccum += e.magnification
 
         if mode == .undecided {
@@ -215,11 +228,14 @@ final class PinchGestureCoordinator {
             }
             let effectiveScale = min(reportedScale, predictedScale)
 
-            // When zooming out on a regular webpage (not an interactive canvas/map), stop at 1.0x
-            // with Safari-style cursor-anchored rubber-band overshoot instead of hard-clamping or launching Tab Overview.
-            if e.magnification < 0 && effectiveScale <= 1.002 && !tab.isNativeInternalPage && !tab.pageConsumesPinchZoom {
+            // When zooming out on a regular webpage (not an interactive canvas/map), wait until Chromium's
+            // GPU compositor actually finishes returning to ~1.0x (`reportedScale <= 1.005`) before entering
+            // `.pageOvershoot`. Calling `Emulation.resetPageScaleFactor` while `reportedScale > 1.005` snaps
+            // the viewport abruptly and stalls the renderer via DevTools IPC.
+            if e.magnification < 0 && reportedScale <= 1.005 && effectiveScale <= 1.002 && !tab.isNativeInternalPage && !tab.pageConsumesPinchZoom {
+                // Defer Emulation.resetPageScaleFactor until gesture end so DevTools IPC never stalls mid-pinch.
                 if reportedScale > 1.001 {
-                    tab.resetPageScale()
+                    needsResetPageScaleOnEnd = true
                 }
                 mode = .pageOvershoot
                 overshootAccum = 0.0
@@ -232,12 +248,19 @@ final class PinchGestureCoordinator {
             if ended {
                 mode = .idle
                 tab.endPageOvershoot()
+                if needsResetPageScaleOnEnd {
+                    needsResetPageScaleOnEnd = false
+                    if tab.pageScale > 1.001 {
+                        tab.resetPageScale()
+                    }
+                }
                 return !beganPassedToChromium
             }
             overshootAccum += e.magnification
             if overshootAccum > 0 {
-                // User reversed outward past 1.0x: cleanly snap overshoot back to 1.0x and resume Chromium zoom.
-                tab.endPageOvershoot()
+                // User reversed outward past 1.0x: snap overshoot cleanly to 1.0x without a competing spring.
+                tab.setPageOvershootScale(1.0)
+                needsResetPageScaleOnEnd = false
                 gestureStartScale = 1.0
                 lastReportedScale = 1.0
                 hasObservedScaleChange = true

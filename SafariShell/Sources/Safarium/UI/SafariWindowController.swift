@@ -158,6 +158,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let historyPageView = HistoryPageView()
     private let inspectPageView = InspectPageView()
     private let pageLoadErrorView = PageLoadErrorView()
+    private let pageProblemBanner = PageProblemBannerView()
+    private var pageProblemBannerTop: NSLayoutConstraint?
+    /// Tabs whose renderer died while in the background: loaded again when shown (Safari behaviour).
+    private var renderProcessGoneTabIDs: [String: RenderProcessTerminationReason] = [:]
+    /// When a crashed tab was last auto-reloaded; a second crash shortly after shows the error page.
+    private var lastCrashRecoveryAt: [String: CFTimeInterval] = [:]
+    /// Hung renderers the user chose to reload: their kill is not reported as a crash.
+    private var userTerminatedRendererTabIDs: Set<String> = []
     private var tabLoadErrors: [String: BrowserPageLoadError] = [:]
     private var reloadingErrorTabIDs: Set<String> = []
     private let swipeNavigationController = SwipeNavigationController()
@@ -218,6 +226,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var autoOpenedDownloadIDs: Set<UInt32> = []
     private var middleClickPressedTabID: String?
     private var lastMouseDownInWindow: NSPoint?
+    private var lastScrollSyncedTabID: String?
+    private var lastScrollProbeAt: CFTimeInterval = 0
+    private var lastScrollProbePoint: NSPoint = .zero
+    /// Tracks the last unvisited tab opened next to the current tab so consecutive new tabs chain in order.
+    private var unvisitedChildTabChainEndID: String?
 
     private let pinchCoordinator = PinchGestureCoordinator()
     private var overviewOpenTarget: Bool {
@@ -696,6 +709,22 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             pageLoadErrorView.topAnchor.constraint(equalTo: contentStageView.topAnchor),
             pageLoadErrorView.bottomAnchor.constraint(equalTo: contentStageView.bottomAnchor)
         ])
+
+        // 4c-3. Page problem notice (renderer crash / hung page) just under the toolbar.
+        contentStageView.addSubview(pageProblemBanner)
+        let bannerTop = pageProblemBanner.topAnchor.constraint(equalTo: contentStageView.topAnchor, constant: SafariMetrics.toolbarHeight + 10)
+        pageProblemBannerTop = bannerTop
+        NSLayoutConstraint.activate([
+            bannerTop,
+            pageProblemBanner.centerXAnchor.constraint(equalTo: contentStageView.centerXAnchor),
+            pageProblemBanner.widthAnchor.constraint(lessThanOrEqualTo: contentStageView.widthAnchor, constant: -32),
+        ])
+        pageProblemBanner.onAction = { [weak self] kind, tabID in
+            guard let self, kind == .unresponsive,
+                  let tab = self.tabs.first(where: { $0.tabID == tabID }) else { return }
+            self.userTerminatedRendererTabIDs.insert(tabID)
+            tab.terminateUnresponsiveRenderer()
+        }
 
         swipeNavigationController.attach(stageView: contentStageView, targetPageView: webContentHost)
         swipeNavigationController.topContentInsetProvider = { [weak self] in
@@ -1597,7 +1626,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let key = note.userInfo?["key"] as? String ?? ""
             if key == BrowserSettings.Key.showFullAddress || key == BrowserSettings.Key.alwaysShowTabTitles {
                 self.refreshToolbarUI()
-            } else if key == BrowserSettings.Key.refractiveGlassToolbar || key == BrowserSettings.Key.refractiveGlassFrost || key == BrowserSettings.Key.disableToolbarGlassHDR {
+            } else if key == BrowserSettings.Key.refractiveGlassToolbar || key == BrowserSettings.Key.refractiveGlassFrost || key == BrowserSettings.Key.disableToolbarGlassHDR || key == BrowserSettings.Key.softEdgeToolbar {
                 let stripH = self.separateTabStripHeightConstraint?.constant ?? 0
                 self.toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
                 self.webViewportScrollerTopConstraint?.constant = self.webPageTopInset
@@ -2097,8 +2126,21 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                !self.swipeNavigationController.isTrackingOrAnimating,
                event.keyCode == 49 && (primaryMods.isEmpty || primaryMods == .shift) {
                 let dir = primaryMods == .shift ? 1 : -1
-                self.syncElasticMetrics(for: tab, isFreshTelemetry: false)
-                self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: event.isARepeat, isStartPage: false)
+                let isRepeat = event.isARepeat
+                if isRepeat {
+                    self.syncElasticMetrics(for: tab, isFreshTelemetry: false)
+                    self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: true, isStartPage: false)
+                    return nil
+                }
+                // The cached inner-scroll state belongs to whatever was last under the pointer; on pages whose real
+                // scroller is an inner element that made Space "stuck" until the user hovered or clicked it. Probe
+                // the scroller under the centre (where the glide is delivered) and start once fresh metrics are in.
+                self.probeScrollStateAtPageCenter(of: tab)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self, weak tab] in
+                    guard let self, let tab, tab === self.activeTab else { return }
+                    self.syncElasticMetrics(for: tab, isFreshTelemetry: true)
+                    self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: false, isStartPage: false)
+                }
                 return nil
             }
             return event
@@ -2165,7 +2207,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 let h = tab.contentView.bounds.height
                 let topDownY = tab.contentView.isFlipped ? ptInTab.y : (h - ptInTab.y)
                 let zoom = max(0.25, CGFloat(tab.pageZoomFactor))
-                tab.probeScrollState(atCSSPoint: NSPoint(x: ptInTab.x / zoom, y: topDownY / zoom))
+                let cssPt = NSPoint(x: ptInTab.x / zoom, y: topDownY / zoom)
+                let nowProbe = CACurrentMediaTime()
+                let isDuplicateBegan = phase.contains(.began)
+                    && (nowProbe - self.lastScrollProbeAt) < 0.06
+                    && hypot(cssPt.x - self.lastScrollProbePoint.x, cssPt.y - self.lastScrollProbePoint.y) < 8.0
+                if !isDuplicateBegan {
+                    self.lastScrollProbeAt = nowProbe
+                    self.lastScrollProbePoint = cssPt
+                    tab.probeScrollState(atCSSPoint: cssPt)
+                }
             }
             let trackpadActive =
                 phase.contains(.began) || phase.contains(.changed) || phase.contains(.mayBegin) ||
@@ -2180,15 +2231,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     tab.setScrollInteractionActive(true)
                 }
             } else if momentumEnded || fingersEnded {
-        // Keep a brief settle window across the finger-to-momentum gap so top-edge GPU readbacks don't fire
-        // mid-gesture, without stranding toolbar color updates ~0.5s after scroll stops.
+        // Keep a settle window across back-to-back scroll flicks so top-edge GPU readbacks don't stall Viz mid-scroll.
         self.scrollIdleWorkItem?.cancel()
-        let settleDelay: TimeInterval = 0.08
+        let settleDelay: TimeInterval = 0.18
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.scrollIdleWorkItem = nil
             self.isTrackpadScrollActive = false
-            if !self.elasticScrollEngine.isElasticInteractionActive {
+            if !self.elasticScrollEngine.isElasticInteractionActive && !self.pinchCoordinator.isActive {
                 self.activeTab?.setScrollInteractionActive(false)
                 if let pending = self.pendingAdaptiveTheme {
                     self.pendingAdaptiveTheme = nil
@@ -2200,9 +2250,31 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
             }
             let consumed = self.elasticScrollEngine.handleScrollWheel(event)
-            if consumed { return nil }
-            if let residual = self.elasticScrollEngine.takeResidualForwardDeltaY() {
-                return Self.scrollEvent(event, withVerticalPointDelta: residual)
+            let residual = self.elasticScrollEngine.takeResidualForwardDeltaY()
+            let needsBegan = self.elasticScrollEngine.takeNeedsSynthesizedBeganBeforeForward()
+            let needsMomBegan = self.elasticScrollEngine.takeNeedsSynthesizedMomentumBeganBeforeForward()
+            let closeOrphanMayBegin = (phase.contains(.ended) || phase.contains(.cancelled))
+                && self.elasticScrollEngine.takeShouldCloseOrphanedMayBegin()
+            // CoreGraphics CGScrollPhase raw values: began=1, changed=2, ended=4, cancelled=8, mayBegin=128.
+            let cgScrollPhaseBegan: Int64 = 1
+            let cgScrollPhaseCancelled: Int64 = 8
+            if closeOrphanMayBegin {
+                return Self.scrollEvent(
+                    event,
+                    withVerticalPointDelta: 0,
+                    forceScrollPhase: cgScrollPhaseCancelled
+                )
+            }
+            if consumed {
+                return nil
+            }
+            if residual != nil || needsBegan || needsMomBegan {
+                return Self.scrollEvent(
+                    event,
+                    withVerticalPointDelta: residual,
+                    forceScrollPhase: needsBegan ? cgScrollPhaseBegan : nil,
+                    forceMomentumPhase: needsMomBegan ? cgScrollPhaseBegan : nil
+                )
             }
             return event
         }
@@ -2310,6 +2382,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// Delivers one frame of the Space momentum glide. Web pages get a real momentum-phase scroll stream
     /// (began / changed / ended) sent straight to the page's view, so Chromium latches one scroller for the whole
     /// glide and ends it exactly when the glide ends; the start page scrolls natively.
+    /// Asks the renderer for the inner-scroll state at the centre of the page (CSS px), where Space glides land.
+    private func probeScrollStateAtPageCenter(of tab: BrowserTabEngine) {
+        let host = tab.contentView
+        let zoom = max(0.25, CGFloat(tab.pageZoomFactor))
+        let center = NSPoint(x: host.bounds.midX / zoom, y: host.bounds.midY / zoom)
+        tab.probeScrollState(atCSSPoint: center)
+    }
+
     private func dispatchSyntheticMomentumScroll(_ deltaY: CGFloat, phase: ElasticScrollEngine.SyntheticScrollPhase) {
         guard let tab = activeTab else { return }
         if tab.isStartPage {
@@ -2384,7 +2464,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 self.selectTab(at: idx)
             }
         )
-        return pinchCoordinator.handleMagnify(e, context: ctx)
+        let wasPinchActive = pinchCoordinator.isActive
+        let consumed = pinchCoordinator.handleMagnify(e, context: ctx)
+        if wasPinchActive && !pinchCoordinator.isActive && !isTrackpadScrollActive && !elasticScrollEngine.isElasticInteractionActive {
+            if let pending = pendingAdaptiveTheme {
+                pendingAdaptiveTheme = nil
+                applyAdaptiveTheme(pending.theme, animated: pending.animated)
+            }
+        }
+        return consumed
     }
 
     private func navigateActiveTab(to url: URL) {
@@ -2475,19 +2563,39 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
     }
 
-    /// Copy of a scroll-wheel event whose vertical delta is replaced by `dy` (used to forward only the part of a
-    /// gesture step that is left after the elastic overscroll was unwound). Falls back to the original event.
-    static func scrollEvent(_ event: NSEvent, withVerticalPointDelta dy: CGFloat) -> NSEvent {
-        guard abs(dy) > 0.01, let cg = event.cgEvent?.copy() else { return event }
-        // Scale every vertical delta field by the same factor so point/fixed/line views of the event stay consistent.
-        // Order matters: writing the integer line delta recomputes the point delta (line * 8), so set the point delta last.
-        let p0 = cg.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
-        let k = abs(p0) > 0.01 ? Double(dy) / p0 : nil
-        let fixed = k.map { cg.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) * $0 } ?? Double(dy) / 10.0
-        let line = k.map { Int64((Double(cg.getIntegerValueField(.scrollWheelEventDeltaAxis1)) * $0).rounded()) } ?? Int64((dy / 10.0).rounded())
-        cg.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: line)
-        cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: fixed)
-        cg.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: Double(dy))
+    /// Copy of a scroll-wheel event whose vertical delta and/or scroll phases are updated safely.
+    static func scrollEvent(
+        _ event: NSEvent,
+        withVerticalPointDelta dy: CGFloat?,
+        forceScrollPhase: Int64? = nil,
+        forceMomentumPhase: Int64? = nil
+    ) -> NSEvent {
+        if forceScrollPhase == nil && forceMomentumPhase == nil,
+           dy.map({ abs($0) <= 0.01 }) ?? true {
+            return event
+        }
+        guard let cg = event.cgEvent?.copy() else { return event }
+        if let dy {
+            // Order matters: writing the integer line delta recomputes the point delta (line * 8), so set the point delta last.
+            let p0 = cg.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+            let k = abs(p0) > 0.01 ? Double(dy) / p0 : nil
+            let fixed = k.map { cg.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) * $0 } ?? Double(dy) / 10.0
+            let line = k.map { Int64((Double(cg.getIntegerValueField(.scrollWheelEventDeltaAxis1)) * $0).rounded()) } ?? Int64((dy / 10.0).rounded())
+            cg.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: line)
+            cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: fixed)
+            cg.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: Double(dy))
+            if abs(dy) <= 0.01 {
+                cg.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: 0)
+                cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
+                cg.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: 0)
+            }
+        }
+        if let forceScrollPhase {
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: forceScrollPhase)
+        }
+        if let forceMomentumPhase {
+            cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: forceMomentumPhase)
+        }
         return NSEvent(cgEvent: cg) ?? event
     }
 
@@ -2525,7 +2633,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         url: URL? = nil,
         activate: Bool = true,
         atIndex insertionIndex: Int? = nil,
-        pinned: Bool = false
+        pinned: Bool = false,
+        openedFromLink: Bool = false
     ) -> BrowserTabEngine {
         let tab = engine.createTab(initialURL: url, parentView: webContentHost, isPrivate: isPrivate)
         tab.delegate = self
@@ -2557,12 +2666,30 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             } else {
                 targetIndex = max(pinnedCount, min(tabs.count, requested))
             }
+        } else if pinned {
+            targetIndex = pinnedCount
+        } else if !openedFromLink {
+            // ⌘T, the + button, restored and programmatic tabs go to the end (Safari); only tabs a link opens sit
+            // next to the tab they came from.
+            targetIndex = tabs.count
+        } else if !tabs.isEmpty {
+            if let chainID = unvisitedChildTabChainEndID,
+               let chainIdx = tabs.firstIndex(where: { $0.tabID == chainID }),
+               chainIdx >= activeTabIndex {
+                targetIndex = max(pinnedCount, min(tabs.count, chainIdx + 1))
+            } else {
+                targetIndex = max(pinnedCount, min(tabs.count, activeTabIndex + 1))
+            }
         } else {
             targetIndex = tabs.count
         }
         tabs.insert(tab, at: targetIndex)
         if pinned {
             pinnedTabIDs.insert(tab.tabID)
+        } else if !activate && openedFromLink {
+            unvisitedChildTabChainEndID = tab.tabID
+        } else {
+            unvisitedChildTabChainEndID = nil
         }
         if !activate, targetIndex <= activeTabIndex, tabs.count > 1 {
             activeTabIndex += 1
@@ -2770,10 +2897,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             fixedHeaderColor: fixedColor,
             animated: animated
         )
-        let overhang = activeTab?.lastTopEdgeColorSample?.color
-            ?? activeTab?.pageBackgroundColor
-            ?? chromeController.currentTheme.sampledColor
-        extensionBackdropFill.layer?.backgroundColor = overhang.cgColor
+        let backdrop = activeTab?.pageBackgroundColor ?? defaultWebPrepaintCanvasColor
+        extensionBackdropFill.layer?.backgroundColor = backdrop.cgColor
         webViewportScrollerView.setSurfaceDark(chromeController.currentTheme.prefersLightInk)
     }
 
@@ -3027,6 +3152,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func selectTab(at index: Int, animatedTabBar: Bool? = nil, skipOverviewClose: Bool = false) {
         guard index >= 0 && index < tabs.count else { return }
+        if index != activeTabIndex {
+            unvisitedChildTabChainEndID = nil
+        }
         tabHoverPreviewController.dismiss(animated: false)
         verticalTabRailView.dismissHoverPill()
         extensionPopoverController.close()
@@ -3038,6 +3166,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let onScreenTabID = activeTab?.tabID
         if let outgoingTab = activeTab {
             outgoingTab.endPageOvershoot()
+            outgoingTab.setPinchInteractionActive(false)
             if outgoingTab.tabID != tabs[index].tabID {
                 if isHTMLFullscreenActive, htmlFullscreenTabID == outgoingTab.tabID {
                     outgoingTab.exitHTMLFullscreen()
@@ -3052,6 +3181,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         navigationTransitionCoordinator.cancelImmediately()
         deferredRevealWebToolbarSyncTabID = nil
         pinchCoordinator.reset()
+        // A scroll that began on the outgoing tab never delivers its end phase here; left set, it would keep
+        // deferring every theme change (stale light/dark ink on the incoming tab's toolbar).
+        scrollIdleWorkItem?.cancel()
+        scrollIdleWorkItem = nil
+        isTrackpadScrollActive = false
+        // chromeController.currentTheme already holds a deferred theme; apply it now, or the incoming tab's
+        // identical theme would be skipped as redundant and the bar would keep the older palette.
+        if let pending = pendingAdaptiveTheme {
+            pendingAdaptiveTheme = nil
+            applyAdaptiveTheme(pending.theme, animated: false)
+        }
         dismissAddressBarPopover()
         if tabAddressBar.isAddressBarEditing {
             tabAddressBar.endAddressEditing(restoreURL: true)
@@ -3176,6 +3316,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             // until it has repainted (no dissolve: blending a stale snapshot with the live page reads as ghosting).
             tabLastBackgroundedAt.removeValue(forKey: tab.tabID)
             tab.focusWebContent()
+            if let reason = renderProcessGoneTabIDs[tab.tabID] {
+                recoverTerminatedRenderer(of: tab, reason: reason)
+            }
+        }
+        if let bannerTab = pageProblemBanner.tabID, bannerTab != tab.tabID {
+            pageProblemBanner.dismiss()
         }
         refreshToolbarUI(animatedTabBar: animatedTabBar)
         refreshPrivacyShieldUI()
@@ -3198,6 +3344,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         nativeVideoOverlay.clearTab(id: removed.tabID)
         tabLoadErrors.removeValue(forKey: removed.tabID)
+        renderProcessGoneTabIDs.removeValue(forKey: removed.tabID)
+        lastCrashRecoveryAt.removeValue(forKey: removed.tabID)
+        userTerminatedRendererTabIDs.remove(removed.tabID)
+        pageProblemBanner.dismiss(tabID: removed.tabID)
         tabLastActiveAt.removeValue(forKey: removed.tabID)
         tabLastBackgroundedAt.removeValue(forKey: removed.tabID)
         reloadingErrorTabIDs.remove(removed.tabID)
@@ -5294,7 +5444,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let canBack = activeTab?.canGoBack ?? false
         let canFwd = activeTab?.canGoForward ?? false
         let backFwdEnabled = store.isVisibleInToolbar(.backForward)
-        let forceShowDisabledArrows = isOverviewToolbarActive || customizeToolbarSheet.isPresented
+        let forceShowDisabledArrows = customizeToolbarSheet.isPresented
         let hasHistory = backFwdEnabled && (canBack || canFwd || forceShowDisabledArrows)
         let hasBackForwardContent = hasHistory || backForwardCapsule.hasMergedExtensions || backForwardCapsule.hasPlaceholder
         let wasBackForwardClusterHidden = backForwardCluster.isHidden
@@ -5307,8 +5457,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             backForwardCapsule.setHidden(true, for: "back", animated: animateButtonsInsideCluster)
             backForwardCapsule.setHidden(true, for: "forward", animated: animateButtonsInsideCluster)
         } else {
-            backForwardCapsule.setHidden(!canBack, for: "back", animated: animateButtonsInsideCluster)
-            backForwardCapsule.setHidden(!canFwd, for: "forward", animated: animateButtonsInsideCluster)
+            let showPair = canBack || canFwd
+            backForwardCapsule.setHidden(!showPair, for: "back", animated: animateButtonsInsideCluster)
+            backForwardCapsule.setHidden(!showPair, for: "forward", animated: animateButtonsInsideCluster)
         }
         let targetBackW: CGFloat = hasBackForwardContent ? backForwardCapsule.currentRequiredWidth : 0.0
         // Tab events (load state, favicon, title of any tab) refresh the toolbar many times while the back/forward
@@ -5666,13 +5817,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func applyAdaptiveTheme(_ theme: AdaptiveChromeTheme, animated: Bool) {
-        // Never stall active trackpad scroll, momentum glide, or 120Hz rubber-band spring with a
+        // Never stall active trackpad scroll, momentum glide, pinch zoom, or 120Hz rubber-band spring with a
         // synchronous NSWindow.appearance / AppKit re-theme pass; defer until motion settles.
-        if isTrackpadScrollActive || elasticScrollEngine.isElasticInteractionActive {
+        // Native pages have no Chromium scroll in flight, so their palette always applies at once.
+        let isWebpage = (activeTab?.isNativeInternalPage == false) && tabLoadErrors[activeTab?.tabID ?? ""] == nil
+        if isWebpage && (isTrackpadScrollActive || elasticScrollEngine.isElasticInteractionActive || pinchCoordinator.isActive) {
             pendingAdaptiveTheme = (theme, animated)
             return
         }
-        let isWebpage = (activeTab?.isNativeInternalPage == false)
+        pendingAdaptiveTheme = nil
         let effectiveTheme = theme
 
         // Sync NSWindow appearance so macOS 27 Tahoe renders authentic dark/light Liquid Glass
@@ -5739,15 +5892,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         verticalRailSDRClampOverlay.isClampActive = disableToolbarHDR && !verticalTabRailView.isHidden
         HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableToolbarHDR, recursivelyTo: toolbarBarView.layer)
         HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableToolbarHDR, recursivelyTo: verticalTabRailView.layer)
-        let overhangColor: NSColor = isWebpage
-            ? (activeTab?.lastTopEdgeColorSample?.color ?? activeTab?.pageBackgroundColor ?? theme.sampledColor)
-            : effectiveTheme.sampledColor
         webViewportScrollerView.setSurfaceDark(isWebpage ? theme.prefersLightInk : effectiveTheme.prefersLightInk)
+
+        let pageBackdropColor = isWebpage
+            ? (activeTab?.pageBackgroundColor ?? defaultWebPrepaintCanvasColor)
+            : effectiveTheme.sampledColor
 
         CATransaction.begin()
         CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0.0)
-        mainPaneView.layer?.backgroundColor = effectiveTheme.sampledColor.cgColor
-        extensionBackdropFill.layer?.backgroundColor = overhangColor.cgColor
+        mainPaneView.layer?.backgroundColor = pageBackdropColor.cgColor
+        extensionBackdropFill.layer?.backgroundColor = pageBackdropColor.cgColor
         toolbarBottomHairline.layer?.backgroundColor = effectiveTheme.toolbarBottomHairlineColor.cgColor
         CATransaction.commit()
 
@@ -6614,6 +6768,59 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         navigateBackInActiveTab()
     }
 
+    // MARK: - Renderer crash / hang recovery (Safari: reload once with a notice, error page if it recurs)
+
+    func tabEngine(_ tab: BrowserTabEngine, renderProcessDidTerminate reason: RenderProcessTerminationReason) {
+        guard tabs.contains(where: { $0 === tab }) else { return }
+        let tabID = tab.tabID
+        pageProblemBanner.dismiss(kind: .unresponsive, tabID: tabID)
+        let userKilled = userTerminatedRendererTabIDs.remove(tabID) != nil
+        let now = CACurrentMediaTime()
+        if reason != .evictedForMemory, !userKilled,
+           let last = lastCrashRecoveryAt[tabID], now - last < 30 {
+            // Crashed again right after the automatic reload: stop and show the error page.
+            lastCrashRecoveryAt.removeValue(forKey: tabID)
+            renderProcessGoneTabIDs.removeValue(forKey: tabID)
+            let url = tab.currentURL ?? URL(string: "about:blank")!
+            tabEngine(tab, didFailLoad: BrowserPageLoadError(
+                failedURL: url, errorCode: BrowserPageLoadError.repeatedRendererCrashCode, errorText: ""))
+            return
+        }
+        let recordedReason: RenderProcessTerminationReason = userKilled ? .evictedForMemory : reason
+        if tab === activeTab, !tab.isNativeInternalPage, window?.isVisible == true {
+            recoverTerminatedRenderer(of: tab, reason: recordedReason)
+        } else {
+            renderProcessGoneTabIDs[tabID] = recordedReason
+        }
+    }
+
+    func tabEngine(_ tab: BrowserTabEngine, renderProcessDidChangeResponsiveness responsive: Bool) {
+        if responsive {
+            pageProblemBanner.dismiss(kind: .unresponsive, tabID: tab.tabID)
+        } else if tab === activeTab {
+            showPageProblemBanner(.unresponsive, for: tab)
+        }
+    }
+
+    /// Loads the page again in a fresh renderer. `.evictedForMemory` (Chromium discard or a user-requested
+    /// reload of a hung page) reloads quietly; real crashes get Safari's notice.
+    private func recoverTerminatedRenderer(of tab: BrowserTabEngine, reason: RenderProcessTerminationReason) {
+        renderProcessGoneTabIDs.removeValue(forKey: tab.tabID)
+        guard tabLoadErrors[tab.tabID] == nil else { return }
+        if reason != .evictedForMemory {
+            lastCrashRecoveryAt[tab.tabID] = CACurrentMediaTime()
+            showPageProblemBanner(.reloadedAfterCrash, for: tab)
+        }
+        resetTabPrivacyStatsBeforeReload(for: tab)
+        tab.reloadAfterRenderProcessTermination()
+        if tab === activeTab { refreshPrivacyShieldUI() }
+    }
+
+    private func showPageProblemBanner(_ kind: PageProblemBannerView.Kind, for tab: BrowserTabEngine) {
+        pageProblemBannerTop?.constant = webPageTopInset + 10
+        pageProblemBanner.show(kind, tabID: tab.tabID)
+    }
+
     func tabEngineDidRequestNavigateForward(_ tab: BrowserTabEngine) {
         guard tab === activeTab else { return }
         navigateForwardInActiveTab()
@@ -6769,7 +6976,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didSampleTopEdgeColor sample: TopEdgeColorSample) {
-        guard tab === activeTab else { return }
+        // A start/history/inspect page or an error page owns the toolbar palette; the Chromium view under it
+        // (about:blank, or the page Back left behind) must not repaint the chrome with its colours.
+        guard tab === activeTab, !tab.isNativeInternalPage, tabLoadErrors[tab.tabID] == nil else { return }
         if deferredRevealWebToolbarSyncTabID == tab.tabID {
             deferredRevealWebToolbarSyncTabID = nil
         }
@@ -7056,14 +7265,23 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabEngine(tab, didRequestOpenURL: url, disposition: .newTabDefault)
     }
 
+    /// A tab the page itself opened (target=_blank link, window.open) comes to the front, as in
+    /// Safari; "When a new tab or window opens, make it active" only governs ⌘-clicks. Chromium
+    /// reports ⌘⇧-click on a target=_blank link with the same disposition, so a held ⌘ keeps the
+    /// preference semantics (⇧ inverts it).
+    static func activatesPageOpenedTab(modifiers: NSEvent.ModifierFlags, activatePref: Bool) -> Bool {
+        guard modifiers.contains(.command) else { return true }
+        return modifiers.contains(.shift) != activatePref
+    }
+
     func tabEngine(_ tab: BrowserTabEngine, didRequestOpenURL url: URL, disposition: TabOpenDisposition) {
         extensionPopoverController.close()
         let activatePref = BrowserSettings.shared.activateNewTabsOnOpen
         switch disposition {
         case .newBackgroundTab:
-            createNewTab(url: url, activate: activatePref)
+            createNewTab(url: url, activate: activatePref, openedFromLink: true)
         case .newForegroundTab:
-            createNewTab(url: url, activate: !activatePref)
+            createNewTab(url: url, activate: !activatePref, openedFromLink: true)
         case .newWindow:
             (NSApp.delegate as? AppDelegate)?.openNewWindow(url: url, isPrivate: isPrivate)
         case .offTheRecord:
@@ -7072,7 +7290,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if BrowserSettings.shared.openPagesInTabsMode == 2 {
                 (NSApp.delegate as? AppDelegate)?.openNewWindow(url: url, isPrivate: isPrivate)
             } else {
-                createNewTab(url: url, activate: activatePref)
+                createNewTab(url: url, activate: Self.activatesPageOpenedTab(
+                    modifiers: NSEvent.modifierFlags, activatePref: activatePref), openedFromLink: true)
             }
         }
     }

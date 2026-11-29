@@ -376,7 +376,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             f.size.height = TabOverviewCardView.headerHeight + max(1, rect.height / k)
             if abs(card.frame.height - f.height) > 0.01 || card.frame.origin != f.origin {
                 card.frame = f
-                card.layoutSubtreeIfNeeded()
+                card.layoutZoomSnapshotOnly()
             }
         }
 
@@ -941,7 +941,8 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         self.onSelect = onSelect
         self.onClose = onClose
         self.isDarkMode = isDarkMode
-        super.init(frame: .zero)
+        let initSize = NSSize(width: 240, height: 180)
+        super.init(frame: NSRect(origin: .zero, size: initSize))
 
         wantsLayer = true
         layer?.shadowColor = NSColor.black.cgColor
@@ -949,14 +950,16 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         layer?.shadowRadius = 12
         layer?.shadowOffset = CGSize(width: 0, height: -4)
 
-        cardSurface.translatesAutoresizingMaskIntoConstraints = false
+        cardSurface.frame = NSRect(origin: .zero, size: initSize)
+        cardSurface.autoresizingMask = [.width, .height]
         cardSurface.wantsLayer = true
         cardSurface.layer?.cornerRadius = 12.0
         cardSurface.layer?.cornerCurve = .continuous
         cardSurface.layer?.masksToBounds = true
         addSubview(cardSurface)
 
-        headerBar.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.frame = NSRect(x: 0, y: initSize.height - Self.headerHeight, width: initSize.width, height: Self.headerHeight)
+        headerBar.autoresizingMask = [.width, .minYMargin]
         headerBar.wantsLayer = true
         cardSurface.addSubview(headerBar)
 
@@ -995,11 +998,14 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         closeButton.action = #selector(closeTapped)
         headerBar.addSubview(closeButton)
 
-        fallbackPlaceholder.translatesAutoresizingMaskIntoConstraints = false
+        let bodyFrame = NSRect(x: 0, y: 0, width: initSize.width, height: initSize.height - Self.headerHeight)
+        fallbackPlaceholder.frame = bodyFrame
+        fallbackPlaceholder.autoresizingMask = [.width, .height]
         fallbackPlaceholder.wantsLayer = true
         cardSurface.addSubview(fallbackPlaceholder)
 
-        snapshotView.translatesAutoresizingMaskIntoConstraints = false
+        snapshotView.frame = bodyFrame
+        snapshotView.autoresizingMask = [.width, .height]
         // Every page (native and web) is drawn behind the toolbar now, so every snapshot carries the toolbar band.
         snapshotView.toolbarTopInsetPoints = toolbarTopInsetPoints
         snapshotView.trimsToolbarTopInset = true
@@ -1012,16 +1018,6 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         cardSurface.addSubview(snapshotView)
 
         NSLayoutConstraint.activate([
-            cardSurface.leadingAnchor.constraint(equalTo: leadingAnchor),
-            cardSurface.trailingAnchor.constraint(equalTo: trailingAnchor),
-            cardSurface.topAnchor.constraint(equalTo: topAnchor),
-            cardSurface.bottomAnchor.constraint(equalTo: bottomAnchor),
-
-            headerBar.leadingAnchor.constraint(equalTo: cardSurface.leadingAnchor),
-            headerBar.trailingAnchor.constraint(equalTo: cardSurface.trailingAnchor),
-            headerBar.topAnchor.constraint(equalTo: cardSurface.topAnchor),
-            headerBar.heightAnchor.constraint(equalToConstant: Self.headerHeight),
-
             faviconView.widthAnchor.constraint(equalToConstant: 14),
             faviconView.heightAnchor.constraint(equalToConstant: 14),
 
@@ -1033,17 +1029,7 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
             closeButton.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 6),
             closeButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 16),
-            closeButton.heightAnchor.constraint(equalToConstant: 16),
-
-            fallbackPlaceholder.leadingAnchor.constraint(equalTo: cardSurface.leadingAnchor),
-            fallbackPlaceholder.trailingAnchor.constraint(equalTo: cardSurface.trailingAnchor),
-            fallbackPlaceholder.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
-            fallbackPlaceholder.bottomAnchor.constraint(equalTo: cardSurface.bottomAnchor),
-
-            snapshotView.leadingAnchor.constraint(equalTo: cardSurface.leadingAnchor),
-            snapshotView.trailingAnchor.constraint(equalTo: cardSurface.trailingAnchor),
-            snapshotView.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
-            snapshotView.bottomAnchor.constraint(equalTo: cardSurface.bottomAnchor)
+            closeButton.heightAnchor.constraint(equalToConstant: 16)
         ])
 
         applyDarkMode(isDarkMode)
@@ -1075,6 +1061,10 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
             let r = min(radius, min(bounds.width, bounds.height) * 0.5)
             layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
         }
+    }
+
+    func layoutZoomSnapshotOnly() {
+        snapshotView.layoutSubtreeIfNeeded()
     }
 
     override func layout() {

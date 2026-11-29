@@ -6,13 +6,22 @@ struct BrowserPageLoadError: Equatable {
     let errorCode: Int
     let errorText: String
 
+    /// Not a net error: the page's web content process crashed again right after Safarium reloaded it.
+    static let repeatedRendererCrashCode = 990_001
+
     var headingText: String {
-        "Safarium Can’t Open the Page"
+        if errorCode == Self.repeatedRendererCrashCode {
+            return "A problem repeatedly occurred"
+        }
+        return "Safarium Can’t Open the Page"
     }
 
     var detailText: String {
         let urlDisplay = failedURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let host = failedURL.host ?? urlDisplay
+        if errorCode == Self.repeatedRendererCrashCode {
+            return "A problem repeatedly occurred on “\(urlDisplay)”. Safarium reloaded the webpage, but it stopped working again. Reload the page to try again."
+        }
 
         switch errorCode {
         case -105, -137: // ERR_NAME_NOT_RESOLVED / ERR_NAME_RESOLUTION_FAILED

@@ -488,11 +488,13 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertEqual(t8Tabs(wc).count, 3)
         XCTAssertEqual(t8ActiveIndex(wc), 2, "Shift+middle-click must activate the new tab")
 
-        // 3. Normal link opening in a new tab (`target=_blank` / `newTabDefault`) opens tab 4 in background without switching!
+        // 3. A tab the page opens itself (`target=_blank` / window.open → `newTabDefault`) comes to the front like
+        //    Safari, right after the tab it came from (2026-11-30: it used to stay in the background).
         wc.selectTab(at: 0)
         wc.tabEngine(initialTab, didRequestOpenURL: URL(string: "https://apple.com")!, disposition: .newTabDefault)
         XCTAssertEqual(t8Tabs(wc).count, 4)
-        XCTAssertEqual(t8ActiveIndex(wc), 0, "opening a link in a new tab must keep the originating tab active")
+        XCTAssertEqual(t8ActiveIndex(wc), 1, "a target=_blank tab must become active, next to its opener")
+        XCTAssertEqual(t8Tabs(wc)[1].currentURL?.absoluteString, "https://apple.com")
     }
 
     func testHTMLFullscreenHidesAndRestoresWindowChromeCleanly() throws {
@@ -772,5 +774,122 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertGreaterThan(spaceEngine.currentOverscrollY, 10.0)
         spaceEngine.triggerSpaceScroll(direction: -1, isRepeat: true, timestamp: 500.070)
         XCTAssertTrue(spaceEngine.isAnimatingKeyboardScroll, "Space-down repeat during top overshoot must not be blocked")
+    }
+
+    func testFastPullReverseAndOrphanedMayBeginKeepChromiumWheelStreamBalanced() {
+        // 1. S6: `.mayBegin` forwarded, non-zero `.began` + `.changed` pull up into top overshoot (swallowed),
+        //    then fingers reverse downward past zero without lifting -> must flag synthesized `.began`.
+        let engine = makeEngine(scrollY: 0, contentHeight: 4000, viewportHeight: 800)
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .mayBegin, deltaX: 0, deltaY: 0, timestamp: 600.000))
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 25, timestamp: 600.008))
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: 25, timestamp: 600.016))
+        XCTAssertGreaterThan(engine.currentOverscrollY, 10)
+
+        var brokeOut = false
+        for i in 0..<8 {
+            if !engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -25, timestamp: 600.024 + Double(i) * 0.008) {
+                brokeOut = true
+                XCTAssertTrue(engine.takeNeedsSynthesizedBeganBeforeForward(), "first forwarded .changed after swallowed .began must promote to .began")
+                break
+            }
+        }
+        XCTAssertTrue(brokeOut)
+        XCTAssertFalse(engine.takeShouldCloseOrphanedMayBegin())
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .ended, deltaX: 0, deltaY: 0, timestamp: 600.120))
+
+        // 2. S4: `.mayBegin` forwarded, non-zero `.began` swallowed at top, then finger lifts while stretched -> must flag `.mayBegin` close.
+        let orphanEngine = makeEngine(scrollY: 0, contentHeight: 4000, viewportHeight: 800)
+        XCTAssertFalse(orphanEngine.handleDirectTouchEvent(phase: .mayBegin, deltaX: 0, deltaY: 0, timestamp: 610.000))
+        XCTAssertTrue(orphanEngine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 15, timestamp: 610.008))
+        XCTAssertTrue(orphanEngine.handleDirectTouchEvent(phase: .ended, deltaX: 0, deltaY: 0, timestamp: 610.016))
+        XCTAssertTrue(orphanEngine.takeShouldCloseOrphanedMayBegin())
+    }
+
+    func testLandingTremorDuringRecoilNeverHijacksOpposingScroll() {
+        let engine = makeEngine(scrollY: 20, contentHeight: 4000, viewportHeight: 800)
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 90, timestamp: 700.000))
+        engine.stepAnimation(at: 700.050)
+        let peak = engine.currentOverscrollY
+        XCTAssertGreaterThan(peak, 25.0)
+
+        // New touch catches recoil cleanly, then a tiny +2pt same-direction tremor before swiping down (-20pt)
+        // must not stretch further or latch direct drag onto the overshoot.
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 700.060))
+        XCTAssertFalse(engine.isAnimatingRubberBand)
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: 2.0, timestamp: 700.068))
+        XCTAssertEqual(engine.currentOverscrollY, peak, accuracy: 0.01, "sub-4pt tremor must not latch direct pull")
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -20.0, timestamp: 700.076))
+        XCTAssertTrue(engine.isAnimatingRubberBand, "opposing swipe must resume recoil smoothly")
+        XCTAssertEqual(engine.estimatedScrollY, 20.0, accuracy: 0.01, "opposing downward scroll must immediately advance page instead of being eaten")
+
+        // Exact-zero unwind consumes the unwind step cleanly without forwarding an unmodified delta.
+        let exactEngine = makeEngine(scrollY: 0, contentHeight: 4000, viewportHeight: 800)
+        XCTAssertFalse(exactEngine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 710.000))
+        XCTAssertTrue(exactEngine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: 40.0, timestamp: 710.008))
+        let pull = exactEngine.currentOverscrollY
+        XCTAssertGreaterThan(pull, 5.0)
+        XCTAssertTrue(exactEngine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -pull, timestamp: 710.016))
+        XCTAssertEqual(exactEngine.currentOverscrollY, 0, accuracy: 0.001)
+        XCTAssertNil(exactEngine.takeResidualForwardDeltaY())
+    }
+
+    func testEdgeCrossingMomentumForwardsEndedAndOpposingMomentumSynthesizesBegan() {
+        // 1. Edge-crossing fling: momentumPhase == .began crosses scrollY = 0 -> .ended must ALSO forward to Chromium!
+        let crossEngine = makeEngine(scrollY: 30, contentHeight: 4000, viewportHeight: 800)
+        XCTAssertFalse(crossEngine.handleMomentumEvent(momentumPhase: .began, deltaY: 80, timestamp: 800.000))
+        XCTAssertEqual(crossEngine.takeResidualForwardDeltaY() ?? 0, 30, accuracy: 0.01)
+        XCTAssertTrue(crossEngine.handleMomentumEvent(momentumPhase: .changed, deltaY: 30, timestamp: 800.008))
+        XCTAssertFalse(crossEngine.handleMomentumEvent(momentumPhase: .ended, deltaY: 0, timestamp: 800.016))
+
+        // 2. Momentum starts pinned at 0 (began swallowed), then opposing momentum breaks lock -> must promote to .began.
+        let oppEngine = makeEngine(scrollY: 0, contentHeight: 4000, viewportHeight: 800)
+        XCTAssertTrue(oppEngine.handleMomentumEvent(momentumPhase: .began, deltaY: 50, timestamp: 810.000))
+        XCTAssertFalse(oppEngine.handleMomentumEvent(momentumPhase: .changed, deltaY: -25, timestamp: 810.008))
+        XCTAssertTrue(oppEngine.takeNeedsSynthesizedMomentumBeganBeforeForward())
+        XCTAssertFalse(oppEngine.handleMomentumEvent(momentumPhase: .ended, deltaY: 0, timestamp: 810.016))
+    }
+
+    func testPullToRefreshStaysHeldUntilReloadActuallyStartsAndFinishes() {
+        let engine = makeEngine(scrollY: 0, contentHeight: 4000, viewportHeight: 800, reloadable: true)
+        var refreshCount = 0
+        engine.onTriggerRefresh = { refreshCount += 1 }
+
+        // Pull past refreshTriggerOffset (106pt) while page is idle.
+        _ = engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 900.000)
+        _ = engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: 420, timestamp: 900.016)
+        XCTAssertEqual(refreshCount, 1)
+        _ = engine.handleDirectTouchEvent(phase: .ended, deltaX: 0, deltaY: 0, timestamp: 900.032)
+
+        // A stale `isLoading: false` before the reload starts must NOT dismiss the spinner!
+        engine.notifyPageLoadingStateChanged(isLoading: false)
+        engine.stepAnimation(at: 901.000)
+        XCTAssertGreaterThan(engine.currentOverscrollY, 40.0, "Spinner must remain held before reload begins")
+
+        // Reload actually begins (`isLoading: true`) and is still loading after 1.5s -> stays held.
+        engine.notifyPageLoadingStateChanged(isLoading: true)
+        engine.stepAnimation(at: 901.500)
+        XCTAssertGreaterThan(engine.currentOverscrollY, 40.0, "Spinner must remain held while reload is in progress")
+
+        // Reload completes (`isLoading: false`) -> now transitions to dismissing and recoils to 0.
+        engine.notifyPageLoadingStateChanged(isLoading: false)
+        engine.stepAnimation(at: 901.600)
+        engine.stepAnimation(at: 902.500)
+        XCTAssertEqual(engine.currentOverscrollY, 0.0, accuracy: 0.5)
+    }
+
+    func testScrollEventForceCancelledPhaseUsesCoreGraphicsConstantEight() {
+        guard let cg = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: 0,
+            wheel2: 0,
+            wheel3: 0
+        ), let base = NSEvent(cgEvent: cg) else {
+            XCTFail("Failed to construct synthetic scroll NSEvent")
+            return
+        }
+        let cancelled = SafariWindowController.scrollEvent(base, withVerticalPointDelta: 0, forceScrollPhase: 8)
+        XCTAssertEqual(cancelled.phase, .cancelled, "CGScrollPhase cancelled must be 8 so AppKit decodes .cancelled")
     }
 }

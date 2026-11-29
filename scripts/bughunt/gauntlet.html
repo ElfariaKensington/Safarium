@@ -1,0 +1,111 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>GAUNTLET</title>
+<style>body{font:14px -apple-system;margin:20px} input{display:block;margin:6px 0}</style>
+<h1>Safarium API gauntlet</h1>
+<form id=login action="/gauntlet.html?submitted=1" method=get>
+  <input id=user name=username autocomplete=username value="tester@example.test">
+  <input id=pass name=password type=password autocomplete=current-password value="not-a-real-pass-123">
+  <input id=email name=email autocomplete=email placeholder="email (autofill)">
+  <input id=addr name=street autocomplete=street-address placeholder="street (autofill)">
+  <input id=cc name=cc autocomplete=cc-number placeholder="card (autofill)">
+  <button id=submit>Sign in</button>
+</form>
+<input id=file type=file>
+<input id=date type=date>
+<input id=color type=color>
+<select id=sel><option>a</option><option>b</option></select>
+<video id=vid muted playsinline width=160 height=90></video>
+<script>
+// Each case starts browser UI with the current (CDP-granted) user gesture and reports what happened.
+// run(name) resolves within ~4 s even when the API never settles.
+const settle = (p, ms = 4000) => Promise.race([
+  Promise.resolve(p).then(v => 'resolved:' + (typeof v === 'object' ? (v && v.constructor ? v.constructor.name : 'obj') : String(v)).slice(0, 60),
+                          e => 'rejected:' + (e && e.name) + ':' + String(e && e.message).slice(0, 80)),
+  new Promise(r => setTimeout(() => r('pending(timeout)'), ms))
+]);
+const has = (o, k) => o && (k in o);
+function videoStream() {
+  const c = document.createElement('canvas'); c.width = 160; c.height = 90;
+  const g = c.getContext('2d'); let i = 0;
+  setInterval(() => { g.fillStyle = `hsl(${(i++ * 7) % 360},80%,50%)`; g.fillRect(0, 0, 160, 90); }, 50);
+  return c.captureStream(20);
+}
+const wav = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA=';
+const challenge = new Uint8Array(32).map((_, i) => i);
+window.cases = {
+  alert: () => { alert('gauntlet alert'); return 'returned'; },
+  confirm: () => String(confirm('gauntlet confirm')),
+  prompt: () => String(prompt('gauntlet prompt', 'x')),
+  beforeunload: () => { addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; }); setTimeout(() => location.href = '/gauntlet.html?after-bu', 50); return 'armed'; },
+  print: () => { setTimeout(() => window.print(), 0); return 'scheduled'; },
+  share: () => has(navigator, 'share') ? navigator.share({ title: 'g', url: location.href }) : 'unsupported',
+  getDisplayMedia: () => navigator.mediaDevices.getDisplayMedia({ video: true }).then(s => { s.getTracks().forEach(t => t.stop()); return 'stream'; }),
+  getUserMedia: () => navigator.mediaDevices.getUserMedia({ video: true, audio: true }).then(s => { s.getTracks().forEach(t => t.stop()); return 'stream'; }),
+  openFilePicker: () => has(window, 'showOpenFilePicker') ? showOpenFilePicker() : 'unsupported',
+  saveFilePicker: () => has(window, 'showSaveFilePicker') ? showSaveFilePicker({ suggestedName: 'g.txt' }) : 'unsupported',
+  directoryPicker: () => has(window, 'showDirectoryPicker') ? showDirectoryPicker() : 'unsupported',
+  inputFile: () => { document.getElementById('file').click(); return 'clicked'; },
+  datePicker: () => { document.getElementById('date').showPicker(); return 'shown'; },
+  colorPicker: () => { document.getElementById('color').showPicker(); return 'shown'; },
+  selectPicker: () => { document.getElementById('sel').showPicker(); return 'shown'; },
+  usb: () => has(navigator, 'usb') ? navigator.usb.requestDevice({ filters: [] }) : 'unsupported',
+  hid: () => has(navigator, 'hid') ? navigator.hid.requestDevice({ filters: [] }) : 'unsupported',
+  serial: () => has(navigator, 'serial') ? navigator.serial.requestPort() : 'unsupported',
+  bluetooth: () => has(navigator, 'bluetooth') ? navigator.bluetooth.requestDevice({ acceptAllDevices: true }) : 'unsupported',
+  paymentRequest: () => typeof PaymentRequest === 'function'
+    ? new PaymentRequest([{ supportedMethods: 'https://google.com/pay', data: {} }],
+                         { total: { label: 't', amount: { currency: 'USD', value: '1.00' } } }).show()
+    : 'unsupported',
+  paymentSecure: () => typeof PaymentRequest === 'function'
+    ? new PaymentRequest([{ supportedMethods: 'secure-payment-confirmation', data: { credentialIds: [challenge], challenge, rpId: 'localhost', payeeOrigin: location.origin, timeout: 3000, instrument: { displayName: 'x', icon: location.origin + '/icon.png' } } }],
+                         { total: { label: 't', amount: { currency: 'USD', value: '1.00' } } }).show()
+    : 'unsupported',
+  webauthnCreate: () => navigator.credentials.create({ publicKey: { challenge, rp: { name: 'g' }, user: { id: challenge.slice(0, 8), name: 'g', displayName: 'g' }, pubKeyCredParams: [{ type: 'public-key', alg: -7 }], timeout: 3000 } }),
+  webauthnGet: () => navigator.credentials.get({ publicKey: { challenge, timeout: 3000, userVerification: 'preferred' } }),
+  webauthnConditional: () => navigator.credentials.get({ mediation: 'conditional', publicKey: { challenge, timeout: 3000 } }),
+  digitalCredential: () => navigator.credentials.get({ digital: { requests: [{ protocol: 'openid4vp', data: {} }] } }),
+  passwordStore: () => typeof PasswordCredential === 'function'
+    ? navigator.credentials.store(new PasswordCredential({ id: 'tester@example.test', password: 'not-a-real-pass-123' }))
+    : 'unsupported',
+  passwordGet: () => navigator.credentials.get({ password: true, mediation: 'optional' }),
+  formSubmitPassword: () => { setTimeout(() => document.getElementById('login').requestSubmit(), 0); return 'submitting'; },
+  autofillEmail: () => { const e = document.getElementById('email'); e.focus(); e.click(); return 'focused'; },
+  autofillCard: () => { const e = document.getElementById('cc'); e.focus(); e.click(); return 'focused'; },
+  docPiP: () => has(window, 'documentPictureInPicture') ? documentPictureInPicture.requestWindow({ width: 300, height: 200 }) : 'unsupported',
+  videoPiP: async () => { const v = document.getElementById('vid'); v.srcObject = videoStream(); await v.play(); return v.requestPictureInPicture(); },
+  exitPiP: () => document.pictureInPictureElement ? document.exitPictureInPicture() : 'none',
+  notification: () => Notification.requestPermission(),
+  showNotification: () => (Notification.permission === 'granted' ? (new Notification('gauntlet'), 'shown') : 'perm:' + Notification.permission),
+  geolocation: () => new Promise((res, rej) => navigator.geolocation.getCurrentPosition(p => res('pos'), e => rej(Object.assign(new Error(e.message), { name: 'GeoError' + e.code })), { timeout: 3500 })),
+  clipboardRead: () => navigator.clipboard.readText(),
+  clipboardWrite: () => navigator.clipboard.writeText('gauntlet'),
+  protocolHandler: () => { navigator.registerProtocolHandler('web+sxtest', location.origin + '/gauntlet.html?h=%s'); return 'registered'; },
+  externalScheme: () => { location.href = 'sxunregisteredscheme://test'; return 'navigated'; },
+  eyeDropper: () => typeof EyeDropper === 'function' ? new EyeDropper().open() : 'unsupported',
+  fullscreen: () => document.documentElement.requestFullscreen(),
+  exitFullscreen: () => document.fullscreenElement ? document.exitFullscreen() : 'none',
+  pointerLock: () => document.body.requestPointerLock(),
+  keyboardLock: () => has(navigator, 'keyboard') ? navigator.keyboard.lock() : 'unsupported',
+  screenDetails: () => has(window, 'getScreenDetails') ? getScreenDetails() : 'unsupported',
+  storageAccess: () => document.requestStorageAccess ? document.requestStorageAccess() : 'unsupported',
+  persistStorage: () => navigator.storage.persist(),
+  midi: () => has(navigator, 'requestMIDIAccess') ? navigator.requestMIDIAccess({ sysex: true }) : 'unsupported',
+  idleDetector: () => typeof IdleDetector === 'function' ? IdleDetector.requestPermission() : 'unsupported',
+  wakeLock: () => navigator.wakeLock.request('screen'),
+  localFonts: () => has(window, 'queryLocalFonts') ? queryLocalFonts() : 'unsupported',
+  speechRecognition: () => { const R = window.SpeechRecognition || window.webkitSpeechRecognition; if (!R) return 'unsupported'; const r = new R(); return new Promise((res, rej) => { r.onerror = e => rej(Object.assign(new Error(e.error), { name: 'Speech' })); r.onstart = () => { res('started'); setTimeout(() => r.abort(), 500); }; r.start(); }); },
+  mediaSession: async () => { const a = new Audio(wav); a.loop = true; navigator.mediaSession.metadata = new MediaMetadata({ title: 'g', artist: 'g' }); await a.play().catch(() => {}); setTimeout(() => a.pause(), 2500); return 'playing'; },
+  pushSubscribe: async () => { const reg = await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready; return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: new Uint8Array(65).fill(4) }); },
+  downloadBlob: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['gauntlet'], { type: 'text/plain' })); a.download = 'gauntlet-test.txt'; a.click(); return 'clicked'; },
+  windowOpenBlank: () => { const w = window.open('/gauntlet.html?child', '_blank'); setTimeout(() => w && w.close(), 1500); return w ? 'opened' : 'blocked'; },
+  windowOpenNoGesture: () => { setTimeout(() => { window.__w = window.open('/gauntlet.html?nogesture', '_blank', 'width=400,height=400'); }, 1200); return 'scheduled'; },
+  install: () => has(navigator, 'install') ? navigator.install() : 'unsupported',
+  selectAudioOutput: () => has(navigator.mediaDevices, 'selectAudioOutput') ? navigator.mediaDevices.selectAudioOutput() : 'unsupported',
+  smartCard: () => has(navigator, 'smartCard') ? navigator.smartCard.establishContext() : 'unsupported',
+  webXR: () => has(navigator, 'xr') ? navigator.xr.requestSession('immersive-vr') : 'unsupported',
+  translateHint: () => { document.documentElement.lang = 'de'; document.body.insertAdjacentHTML('beforeend', '<p>Diese Seite ist auf Deutsch geschrieben, und der Browser kann eine Übersetzung anbieten.</p>'.repeat(30)); return 'lang=de'; },
+};
+window.run = name => cases[name] ? settle((async () => cases[name]())()) : Promise.resolve('no-such-case');
+document.title = 'GAUNTLET:ready';
+</script>

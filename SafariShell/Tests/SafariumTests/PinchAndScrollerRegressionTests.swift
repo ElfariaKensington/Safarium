@@ -29,6 +29,7 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         var overshootScales: [CGFloat] = []
         var endOvershootCount: Int = 0
         var resetPageScaleCount: Int = 0
+        var pinchInteractionStates: [Bool] = []
         var scrolledToYs: [CGFloat] = []
 
         func loadURL(_ url: URL) { currentURL = url }
@@ -73,6 +74,9 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         }
         func endPageOvershoot() {
             endOvershootCount += 1
+        }
+        func setPinchInteractionActive(_ active: Bool) {
+            pinchInteractionStates.append(active)
         }
     }
 
@@ -203,6 +207,53 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         t += 0.008
         XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx))
         XCTAssertEqual(tab.endOvershootCount, 1)
+        XCTAssertEqual(tab.pinchInteractionStates, [true, false])
+    }
+
+    func testFastPinchOutNeverPrematurelyCallsResetPageScaleWhileZoomedIn() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.isHidden = true
+        let coordinator = PinchGestureCoordinator()
+
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in },
+            onSelectTabByID: { _ in }
+        )
+
+        tab.pageScale = 1.15
+        var t: TimeInterval = 20.0
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.001, phase: .began, time: t), context: ctx))
+        t += 0.008
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.01, phase: .changed, time: t), context: ctx))
+
+        // Chromium reports 1.05x while user pinches out quickly (-0.08 delta): predictedScale dips to 1.0,
+        // but reportedScale is still > 1.005 so resetPageScale() must NOT fire prematurely and snap the page.
+        tab.pageScale = 1.05
+        t += 0.008
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.08, phase: .changed, time: t), context: ctx))
+        XCTAssertEqual(tab.resetPageScaleCount, 0)
+        XCTAssertTrue(tab.overshootScales.isEmpty)
+
+        // Once Chromium compositor reaches 1.0x naturally, overshoot engages without DevTools resetPageScale().
+        tab.pageScale = 1.0
+        t += 0.008
+        XCTAssertTrue(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.04, phase: .changed, time: t), context: ctx))
+        XCTAssertEqual(tab.resetPageScaleCount, 0)
+        XCTAssertFalse(tab.overshootScales.isEmpty)
+
+        t += 0.008
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx))
+        XCTAssertEqual(tab.pinchInteractionStates, [true, false])
     }
 
     // MARK: - 2. Native WebViewportScrollerView Stays Strictly Below Toolbar

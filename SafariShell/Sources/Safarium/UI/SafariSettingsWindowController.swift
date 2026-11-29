@@ -754,13 +754,19 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         disableHDRRowContainer.isHidden = !isGlassSelected
         self.refractiveDisableHDRRowContainer = disableHDRRowContainer
 
+        // Soft Edge sits between the two: Default's frost, fading out inside the toolbar band (never below it).
+        let selectedGlassID = isGlassSelected ? "glass" : (BrowserSettings.shared.softEdgeToolbar ? "soft" : "default")
         let glassSpecs: [(String, String, TabLayoutPreviewCard.LayoutStyle, Bool)] = [
             ("default", "Default", .toolbarDefault, false),
+            ("soft", "Soft Edge", .toolbarSoftEdge, false),
             ("glass", "Liquid Glass", .toolbarLiquidGlass, true)
         ]
         for (id, title, style, enablesGlass) in glassSpecs {
-            let card = TabLayoutPreviewCard(title: title, style: style, isSelected: isGlassSelected == enablesGlass) { [weak self] in
+            let card = TabLayoutPreviewCard(title: title, style: style, isSelected: selectedGlassID == id) { [weak self] in
                 guard let self else { return }
+                if !enablesGlass {
+                    BrowserSettings.shared.softEdgeToolbar = (id == "soft")
+                }
                 BrowserSettings.shared.refractiveGlassToolbar = enablesGlass
                 for (k, c) in self.toolbarGlassCards { c.isSelected = (k == id) }
                 self.refractiveFrostRowContainer?.isHidden = !enablesGlass
@@ -2864,7 +2870,7 @@ private final class WebsiteCategoryRowView: NSView {
 }
 
 private final class TabLayoutPreviewCard: NSView {
-    enum LayoutStyle { case separate, compact, vertical, toolbarDefault, toolbarLiquidGlass }
+    enum LayoutStyle { case separate, compact, vertical, toolbarDefault, toolbarSoftEdge, toolbarLiquidGlass }
 
     private let onSelect: () -> Void
     private let previewFrame = NSView()
@@ -3027,6 +3033,67 @@ private final class TabLayoutPreviewCard: NSView {
                 hero.trailingAnchor.constraint(equalTo: pageArea.trailingAnchor),
                 hero.topAnchor.constraint(equalTo: pageArea.topAnchor),
                 hero.heightAnchor.constraint(equalToConstant: 20)
+            ])
+        case .toolbarSoftEdge:
+            // Page runs under a frosted bar whose blur fades out by the bar's own bottom line (no spill below it).
+            let hero = NSView()
+            hero.translatesAutoresizingMaskIntoConstraints = false
+            hero.wantsLayer = true
+            let heroGrad = CAGradientLayer()
+            heroGrad.colors = [
+                NSColor(srgbRed: 0.09, green: 0.21, blue: 0.48, alpha: 1.0).cgColor,
+                NSColor(srgbRed: 0.19, green: 0.60, blue: 0.87, alpha: 1.0).cgColor,
+                NSColor(srgbRed: 0.93, green: 0.43, blue: 0.27, alpha: 1.0).cgColor
+            ]
+            heroGrad.startPoint = CGPoint(x: 0, y: 1)
+            heroGrad.endPoint = CGPoint(x: 1, y: 0)
+            heroGrad.frame = NSRect(x: 0, y: 0, width: 88, height: 34)
+            hero.layer?.addSublayer(heroGrad)
+            pageArea.addSubview(hero)
+
+            let frost = NSVisualEffectView()
+            frost.translatesAutoresizingMaskIntoConstraints = false
+            frost.material = .headerView
+            frost.blendingMode = .withinWindow
+            frost.state = .active
+            frost.wantsLayer = true
+            let fade = CAGradientLayer()
+            fade.colors = [NSColor.white.cgColor, NSColor.white.cgColor, NSColor.white.withAlphaComponent(0).cgColor]
+            fade.locations = [0, 0.42, 1]
+            fade.startPoint = CGPoint(x: 0.5, y: 1)
+            fade.endPoint = CGPoint(x: 0.5, y: 0)
+            fade.frame = NSRect(x: 0, y: 0, width: 120, height: 18)
+            frost.layer?.mask = fade
+            miniWin.addSubview(frost, positioned: .below, relativeTo: dots)
+
+            let pill = NSView()
+            pill.translatesAutoresizingMaskIntoConstraints = false
+            pill.wantsLayer = true
+            pill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.85).cgColor
+            pill.layer?.cornerRadius = 3.5
+            pill.layer?.borderWidth = 0.5
+            pill.layer?.borderColor = NSColor.black.withAlphaComponent(0.10).cgColor
+            miniWin.addSubview(pill)
+            NSLayoutConstraint.activate([
+                pageArea.leadingAnchor.constraint(equalTo: miniWin.leadingAnchor),
+                pageArea.trailingAnchor.constraint(equalTo: miniWin.trailingAnchor),
+                pageArea.topAnchor.constraint(equalTo: miniWin.topAnchor),
+                pageArea.bottomAnchor.constraint(equalTo: miniWin.bottomAnchor),
+
+                hero.leadingAnchor.constraint(equalTo: pageArea.leadingAnchor),
+                hero.trailingAnchor.constraint(equalTo: pageArea.trailingAnchor),
+                hero.topAnchor.constraint(equalTo: pageArea.topAnchor, constant: 8),
+                hero.heightAnchor.constraint(equalToConstant: 34),
+
+                frost.leadingAnchor.constraint(equalTo: miniWin.leadingAnchor),
+                frost.trailingAnchor.constraint(equalTo: miniWin.trailingAnchor),
+                frost.topAnchor.constraint(equalTo: miniWin.topAnchor),
+                frost.heightAnchor.constraint(equalToConstant: 18),
+
+                pill.centerXAnchor.constraint(equalTo: miniWin.centerXAnchor, constant: 6),
+                pill.topAnchor.constraint(equalTo: miniWin.topAnchor, constant: 5),
+                pill.widthAnchor.constraint(equalToConstant: 42),
+                pill.heightAnchor.constraint(equalToConstant: 8)
             ])
         case .toolbarLiquidGlass:
             // Full-bleed vibrant webpage hero scrolling right behind a real NSGlassEffectView toolbar

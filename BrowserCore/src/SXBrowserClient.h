@@ -51,6 +51,10 @@ class SXBrowserClient : public CefClient,
 
   void DetachTab();
 
+  // Kills a renderer the hang monitor reported unresponsive (Safari's "not responding" reload);
+  // OnRenderProcessTerminated then drives the shell's crash recovery. UI thread only.
+  void TerminateUnresponsiveRenderer();
+
   // Direct read-only Chromium compositor surface readback (CopyFromSurface) without
   // CDP `clip` or `DeviceEmulationParams` mutation, remote debugging, or Runtime.enable.
   void CaptureSurfaceForTopEdgeSample(
@@ -185,6 +189,9 @@ class SXBrowserClient : public CefClient,
       const CefString& requesting_origin,
       uint32_t requested_permissions,
       CefRefPtr<CefPermissionPromptCallback> callback) override;
+  void OnDismissPermissionPrompt(CefRefPtr<CefBrowser> browser,
+                                 uint64_t prompt_id,
+                                 cef_permission_request_result_t result) override;
 
   // CefRequestHandler:
   bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
@@ -205,6 +212,14 @@ class SXBrowserClient : public CefClient,
                           const CefString& request_url,
                           CefRefPtr<CefSSLInfo> ssl_info,
                           CefRefPtr<CefCallback> callback) override;
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
+                                 TerminationStatus status,
+                                 int error_code,
+                                 const CefString& error_string) override;
+  bool OnRenderProcessUnresponsive(
+      CefRefPtr<CefBrowser> browser,
+      CefRefPtr<CefUnresponsiveProcessCallback> callback) override;
+  void OnRenderProcessResponsive(CefRefPtr<CefBrowser> browser) override;
   bool OnOpenURLFromTab(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefFrame> frame,
                         const CefString& target_url,
@@ -288,6 +303,9 @@ class SXBrowserClient : public CefClient,
   std::mutex pending_mutex_;
   std::atomic<int> next_devtools_id_{100};
   std::atomic<bool> is_incognito_{false};
+  CefRefPtr<CefUnresponsiveProcessCallback> unresponsive_callback_;
+  // Permission sheets on screen, by CEF prompt id (main/UI thread only): closed if Chromium dismisses the prompt.
+  NSMutableDictionary<NSNumber*, NSAlert*>* permission_alerts_ = nil;
   std::atomic<bool> devtools_open_{false};
   std::string force_save_dialog_url_;
   std::unordered_map<uint32_t, std::string> pending_save_dialog_downloads_;

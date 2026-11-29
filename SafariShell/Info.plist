@@ -32,5 +32,7 @@
     <true/>
     <key>NSFaceIDUsageDescription</key>
     <string>Safarium uses Touch ID to sign in with your Apple Account, authenticate passkeys, AutoFill passwords, and unlock Private Browsing.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Safarium uses Bluetooth to verify passkeys with your iPhone or nearby devices.</string>
 </dict>
 </plist>

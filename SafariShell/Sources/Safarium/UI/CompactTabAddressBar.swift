@@ -2933,11 +2933,6 @@ private final class CompactInactiveTabView: NSView {
             let favSize: CGFloat = 16.0
             let iconRect = NSRect(x: (bounds.width - favSize) * 0.5, y: (bounds.height - favSize) * 0.5, width: favSize, height: favSize)
             if let fav = favicon, url?.scheme != "safarium" {
-                if isDark {
-                    let badgeRect = iconRect.insetBy(dx: -1.5, dy: -1.5)
-                    NSColor.white.withAlphaComponent(0.92).setFill()
-                    NSBezierPath(ovalIn: badgeRect).fill()
-                }
                 fav.draw(in: iconRect)
             } else {
                 let sym = AssetLoader.shared.symbol(named: "globe", pointSize: 13.5, weight: .regular)
@@ -2991,11 +2986,6 @@ private final class CompactInactiveTabView: NSView {
             let iconRect = NSRect(x: startX, y: (bounds.height - favSize) * 0.5, width: favSize, height: favSize)
             if !showsCloseButton || startX >= 26.0 {
                 if let fav = favicon, !isStart {
-                    if isDark {
-                        let badgeRect = iconRect.insetBy(dx: -1.5, dy: -1.5)
-                        NSColor.white.withAlphaComponent(0.92).setFill()
-                        NSBezierPath(ovalIn: badgeRect).fill()
-                    }
                     fav.draw(in: iconRect)
                 } else {
                     let symName = isStart ? "star" : "globe"

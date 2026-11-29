@@ -17,7 +17,8 @@ final class WebViewportScrollerView: NSView {
     private let trackLayer = CALayer()
     private let thumbLayer = CALayer()
     private var trackingAreaRef: NSTrackingArea?
-    private var autoHideWorkItem: DispatchWorkItem?
+    private var autoHideTimer: DispatchSourceTimer?
+    private var autoHideArmed: Bool = false
     private var scrollerStyleObserver: NSObjectProtocol?
 
     private var scrollY: CGFloat = 0
@@ -80,7 +81,7 @@ final class WebViewportScrollerView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     deinit {
-        autoHideWorkItem?.cancel()
+        autoHideTimer?.cancel()
         if let scrollerStyleObserver {
             NotificationCenter.default.removeObserver(scrollerStyleObserver)
         }
@@ -199,8 +200,7 @@ final class WebViewportScrollerView: NSView {
     }
 
     func hideImmediately() {
-        autoHideWorkItem?.cancel()
-        autoHideWorkItem = nil
+        cancelAutoHide()
         isVisibleState = false
         isHoverExpanded = false
         isDraggingThumb = false
@@ -215,13 +215,13 @@ final class WebViewportScrollerView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         guard canScroll, (isVisibleState || prefersAlwaysVisible) else { return }
-        autoHideWorkItem?.cancel()
+        cancelAutoHide()
         setHoverExpanded(true)
     }
 
     override func mouseMoved(with event: NSEvent) {
         guard canScroll, (isVisibleState || prefersAlwaysVisible), !isHoverExpanded else { return }
-        autoHideWorkItem?.cancel()
+        cancelAutoHide()
         setHoverExpanded(true)
     }
 
@@ -235,7 +235,7 @@ final class WebViewportScrollerView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard canScroll else { return }
-        autoHideWorkItem?.cancel()
+        cancelAutoHide()
         let pt = convert(event.locationInWindow, from: nil)
         let geom = computeThumbGeometry()
 
@@ -372,21 +372,37 @@ final class WebViewportScrollerView: NSView {
         updateColors(animated: true)
     }
 
+    private func cancelAutoHide() {
+        autoHideArmed = false
+        autoHideTimer?.schedule(deadline: .distantFuture)
+    }
+
     private func showScroller() {
-        isVisibleState = true
         let showTrack = isHoverExpanded || isDraggingThumb || prefersAlwaysVisible
+        let targetTrackOpacity: Float = showTrack ? 1.0 : 0.0
+        if isVisibleState && thumbLayer.opacity > 0.99 && abs(trackLayer.opacity - targetTrackOpacity) < 0.01 {
+            return
+        }
+        isVisibleState = true
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.10)
         thumbLayer.opacity = 1.0
-        trackLayer.opacity = showTrack ? 1.0 : 0.0
+        trackLayer.opacity = targetTrackOpacity
         CATransaction.commit()
     }
 
     private func scheduleAutoHide(delay: TimeInterval = 0.78) {
         guard !prefersAlwaysVisible, !isHoverExpanded, !isDraggingThumb else { return }
-        autoHideWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.isHoverExpanded, !self.isDraggingThumb, !self.prefersAlwaysVisible else { return }
+        autoHideArmed = true
+        if let timer = autoHideTimer {
+            timer.schedule(deadline: .now() + delay, leeway: .milliseconds(30))
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.autoHideArmed else { return }
+            self.autoHideArmed = false
+            guard !self.isHoverExpanded, !self.isDraggingThumb, !self.prefersAlwaysVisible else { return }
             self.isVisibleState = false
             CATransaction.begin()
             CATransaction.setAnimationDuration(0.24)
@@ -395,8 +411,9 @@ final class WebViewportScrollerView: NSView {
             self.trackLayer.opacity = 0.0
             CATransaction.commit()
         }
-        autoHideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        timer.schedule(deadline: .now() + delay, leeway: .milliseconds(30))
+        timer.resume()
+        autoHideTimer = timer
     }
 
     private func refreshVisibilityForPreferredStyle() {
@@ -405,7 +422,7 @@ final class WebViewportScrollerView: NSView {
         if !canScroll {
             hideImmediately()
         } else if prefersAlwaysVisible {
-            autoHideWorkItem?.cancel()
+            cancelAutoHide()
             showScroller()
         } else if isVisibleState {
             scheduleAutoHide()

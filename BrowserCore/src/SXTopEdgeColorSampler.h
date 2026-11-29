@@ -73,6 +73,9 @@ typedef void (^SXTopEdgeStripReadbackProvider)(
 /// Marks active pinch-zoom state. Suppresses sampling during pinch and schedules settle after.
 - (void)notifyPinchActive:(BOOL)active;
 
+/// Marks whether visual-viewport pageScale > 1.01. Suppresses automatic top-edge readbacks while zoomed in.
+- (void)notifyPageZoomed:(BOOL)zoomed;
+
 /// Marks live view resize activity. Suppresses sampling during resize and schedules settle after.
 - (void)notifyResizeActivity;
 

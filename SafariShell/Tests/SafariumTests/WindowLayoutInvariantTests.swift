@@ -283,6 +283,69 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
         XCTAssertLessThan(a, b)
         XCTAssertLessThan(b, c)
     }
+
+    func testTabOverviewDoesNotSpawnMissingBackOrForwardButtons() {
+        let (wc, eng) = makeWindow()
+        let w = win(wc)
+        w.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        w.orderBack(nil)
+        defer { w.close() }
+        _ = openTabs(wc, count: 1)
+        let tab = eng.created[0]
+        let bfCluster = t8Mirror(wc, "backForwardCluster") as? NSView
+        func findCapsule(in root: NSView?) -> GlassActionCapsule? {
+            guard let root else { return nil }
+            if let c = root as? GlassActionCapsule { return c }
+            for sub in root.subviews {
+                if let hit = findCapsule(in: sub) { return hit }
+            }
+            return nil
+        }
+        let bfCapsule = findCapsule(in: bfCluster)
+        let backBtn = bfCapsule?.button(for: "back")
+        let fwdBtn = bfCapsule?.button(for: "forward")
+        XCTAssertNotNil(bfCluster)
+        XCTAssertNotNil(backBtn)
+        XCTAssertNotNil(fwdBtn)
+
+        // 1. Neither back nor forward exists -> entering Tab Overview must NOT spawn them.
+        tab.canGoBack = false
+        tab.canGoForward = false
+        wc.toggleTabOverview()
+        spinRunLoop(0.05)
+        XCTAssertTrue(bfCluster?.isHidden ?? false)
+        XCTAssertTrue(backBtn?.isHidden ?? false)
+        XCTAssertTrue(fwdBtn?.isHidden ?? false)
+
+        // Exit overview and wait for closeAnimated (~0.34-0.55s) to settle.
+        wc.toggleTabOverview()
+        spinRunLoop(0.75)
+
+        // 2. Only back exists -> Back and Forward appear together (Forward disabled), and Tab Overview disables both.
+        tab.canGoBack = true
+        tab.canGoForward = false
+        wc.tabEngine(tab, didChangeLoading: false, canGoBack: true, canGoForward: false)
+        XCTAssertFalse(bfCluster?.isHidden ?? true)
+        XCTAssertFalse(backBtn?.isHidden ?? true)
+        XCTAssertTrue(backBtn?.isEnabled ?? false)
+        XCTAssertFalse(fwdBtn?.isHidden ?? true, "Forward must appear alongside Back when at least one history button is visible")
+        XCTAssertFalse(fwdBtn?.isEnabled ?? true, "Unavailable Forward button must be disabled")
+
+        wc.toggleTabOverview()
+        spinRunLoop(0.05)
+        XCTAssertFalse(bfCluster?.isHidden ?? true)
+        XCTAssertFalse(backBtn?.isHidden ?? true)
+        XCTAssertFalse(backBtn?.isEnabled ?? true, "Existent Back button must become inactive in Tab Overview")
+        XCTAssertFalse(fwdBtn?.isHidden ?? true)
+        XCTAssertFalse(fwdBtn?.isEnabled ?? true)
+
+        // 3. Exiting overview re-enables existent Back button while keeping Forward paired and disabled.
+        wc.toggleTabOverview()
+        spinRunLoop(0.75)
+        XCTAssertTrue(backBtn?.isEnabled ?? false)
+        XCTAssertFalse(fwdBtn?.isHidden ?? true)
+        XCTAssertFalse(fwdBtn?.isEnabled ?? true)
+    }
 }
 
 /// The optical pinch curve now lives on `PinchGestureCoordinator`; with an empty overview (zero-size page/card) it

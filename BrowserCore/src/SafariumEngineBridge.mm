@@ -1377,6 +1377,7 @@ static void SXApplyPreferencesDictionaryToContext(
 - (nullable NSDictionary<NSString *, id> *)cachedPreferencesCopy;
 - (void)notifyNavigationBurst;
 - (void)noteScrollInteractionActiveChanged:(BOOL)active;
+- (void)notePinchInteractionActiveChanged:(BOOL)active;
 @end
 
 @interface SXBrowserTab () {
@@ -1385,14 +1386,18 @@ static void SXApplyPreferencesDictionaryToContext(
   CefRefPtr<CefBrowser> _authPopupBrowser;
   CefRefPtr<CefClient> _authPopupClient;
   NSWindow *_authPopupWindow;
+  NSSize _requestedAuthPopupSize;
   CFAbsoluteTime _lastAppleSignInIntentTime;
   BOOL _browserCreationRequested;
   BOOL _isClosed;
   BOOL _closeNotified;
   BOOL _incognito;
   BOOL _tabActiveState;
+  BOOL _hasEverBeenActivated;
+  BOOL _autoMutedForBackgroundLoad;
   BOOL _mainFrameLoading;
   BOOL _scrollInteractionActive;
+  BOOL _pinchInteractionActive;
   BOOL _pendingOriginThemeReset;
   NSString *_lastPrewarmedOrigin;
   CFTimeInterval _lastPrewarmedAt;
@@ -1909,9 +1914,20 @@ class SXAuthPopupClient : public CefClient,
   [self.hostView removeFromSuperview];
 }
 
+- (void)pushBackgroundMediaGateToMainFrame {
+  if (_isClosed || !_browser || !_browser->GetMainFrame()) return;
+  BOOL deferMedia = (!_tabActiveState && !_hasEverBeenActivated);
+  CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.bg_media_gate");
+  msg->GetArgumentList()->SetBool(0, deferMedia ? true : false);
+  _browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, msg);
+}
+
 - (void)setTabActive:(BOOL)active {
   if (_isClosed) {
     return;
+  }
+  if (active) {
+    _hasEverBeenActivated = YES;
   }
   BOOL currentlyVisible = !self.hostView.isHidden &&
                           self.hostView.alphaValue > 0.99 &&
@@ -1926,6 +1942,9 @@ class SXAuthPopupClient : public CefClient,
     return;
   }
   if (!active && !currentlyVisible && !_tabActiveState) {
+    if (!_hasEverBeenActivated) {
+      [self pushBackgroundMediaGateToMainFrame];
+    }
     return;
   }
   _tabActiveState = active;
@@ -1954,6 +1973,14 @@ class SXAuthPopupClient : public CefClient,
   SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, !active);
 
   if (active) {
+    if (_browser && _browser->GetHost()) {
+      _browser->GetHost()->WasHidden(false);
+      if (_autoMutedForBackgroundLoad) {
+        _autoMutedForBackgroundLoad = NO;
+        _browser->GetHost()->SetAudioMuted(false);
+      }
+    }
+    [self pushBackgroundMediaGateToMainFrame];
     if (self.hostView.superview) {
       self.hostView.frame = self.hostView.superview.bounds;
       SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
@@ -1963,6 +1990,14 @@ class SXAuthPopupClient : public CefClient,
     [self.runtime scheduleMessagePumpWorkWithDelayMs:0];
     [[SXExtensionManager sharedManager] notifyActiveTabChanged];
   } else {
+    if (!_hasEverBeenActivated && _browser && _browser->GetHost()) {
+      _browser->GetHost()->WasHidden(true);
+      if (!_browser->GetHost()->IsAudioMuted()) {
+        _browser->GetHost()->SetAudioMuted(true);
+        _autoMutedForBackgroundLoad = YES;
+      }
+    }
+    [self pushBackgroundMediaGateToMainFrame];
     [self handleHostViewVisibilityChanged:YES];
     // Switching to a native page (Start Page) activates no web tab, so refresh badges on the way out too.
     [[SXExtensionManager sharedManager] notifyActiveTabChanged];
@@ -2110,6 +2145,7 @@ class SXAuthPopupClient : public CefClient,
   if (extraInfo) {
     extraInfo->SetInt("sx_top_inset", (int)lround(_topContentInset));
     extraInfo->SetBool("sx_glass_mode", _refractiveGlassToolbar ? true : false);
+    extraInfo->SetBool("sx_defer_media", (!_tabActiveState && !_hasEverBeenActivated) ? true : false);
   }
 
   NSString *urlStr = self.pendingURL.absoluteString ?: @"about:blank";
@@ -2152,12 +2188,22 @@ class SXAuthPopupClient : public CefClient,
     }
     browser->GetHost()->NotifyScreenInfoChanged();
     if (!self.hostView.isHidden) {
+      _hasEverBeenActivated = YES;
+      browser->GetHost()->WasHidden(false);
       browser->GetHost()->SetFocus(true);
     } else {
       browser->GetHost()->SetFocus(false);
+      if (!_hasEverBeenActivated) {
+        browser->GetHost()->WasHidden(true);
+        if (!browser->GetHost()->IsAudioMuted()) {
+          browser->GetHost()->SetAudioMuted(true);
+          _autoMutedForBackgroundLoad = YES;
+        }
+      }
     }
   }
   [self pushTopContentInsetToMainFrame];
+  [self pushBackgroundMediaGateToMainFrame];
   if (self.pendingURL && _browser && _browser->GetMainFrame()) {
     NSString *current = [NSString
         stringWithUTF8String:_browser->GetMainFrame()->GetURL().ToString().c_str()];
@@ -2195,6 +2241,10 @@ class SXAuthPopupClient : public CefClient,
   if (_scrollInteractionActive) {
     _scrollInteractionActive = NO;
     [self.runtime noteScrollInteractionActiveChanged:NO];
+  }
+  if (_pinchInteractionActive) {
+    _pinchInteractionActive = NO;
+    [self.runtime notePinchInteractionActiveChanged:NO];
   }
   [self discardFreezeFrame];
   _isClosed = YES;
@@ -2456,6 +2506,28 @@ class SXAuthPopupClient : public CefClient,
     }
     [self handleMainFrameNavigationWillStartSuppressingFreeze:NO];
     _browser->ReloadIgnoreCache();
+  }
+}
+
+- (void)reloadAfterRenderProcessTermination {
+  if (!_browser || _isClosed) return;
+  self.estimatedProgress = 0.0;
+  if ([self.delegate respondsToSelector:@selector(browserTab:didUpdateProgress:)]) {
+    [self.delegate browserTab:self didUpdateProgress:0.0];
+  }
+  [self handleMainFrameNavigationWillStartSuppressingFreeze:YES];
+  CefRefPtr<CefNavigationEntry> entry = _browser->GetHost() ? _browser->GetHost()->GetVisibleNavigationEntry() : nullptr;
+  BOOL hasEntry = entry && entry->IsValid() && !entry->GetURL().empty();
+  if (hasEntry) {
+    _browser->Reload();
+  } else if (self.currentURL) {
+    [self loadURL:self.currentURL];
+  }
+}
+
+- (void)terminateUnresponsiveRenderer {
+  if (_client) {
+    _client->TerminateUnresponsiveRenderer();
   }
 }
 
@@ -3420,6 +3492,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   if (@available(macOS 14.0, *)) {
     if (self.hostView.window) {
       CADisplayLink *link = [self.hostView displayLinkWithTarget:self selector:@selector(handleOvershootDisplayLink:)];
+      link.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
       [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
       _overshootDisplayLink = link;
       return;
@@ -3458,6 +3531,19 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   } else if (!_mainFrameLoading && self.currentNavigationEntryID > 0 &&
              fabs(self.scrollY - self.lastSnapshotScrollY) > 1.0) {
     [self scheduleSettledScrollSnapshotCapture];
+  }
+}
+
+- (void)setPinchInteractionActive:(BOOL)active {
+  if (_isClosed) return;
+  if (_pinchInteractionActive != active) {
+    _pinchInteractionActive = active;
+    [self.runtime notePinchInteractionActiveChanged:active];
+  }
+  [self.colorSampler notifyPinchActive:active];
+  if (active && _scrollSnapshotTimer) {
+    dispatch_source_cancel(_scrollSnapshotTimer);
+    _scrollSnapshotTimer = nil;
   }
 }
 
@@ -3569,7 +3655,8 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 }
 
 - (void)capturePeriodicPreviewIfEligibleForce:(BOOL)force {
-  if (_isClosed || !_client || !_browser || _previewCaptureInFlight || _previewSnapshotPaused || _scrollInteractionActive) {
+  if (_isClosed || !_client || !_browser || _previewCaptureInFlight || _previewSnapshotPaused ||
+      _scrollInteractionActive || _pinchInteractionActive) {
     return;
   }
   if (self.hostView.isHidden || self.hostView.alphaValue < 0.9) {
@@ -3737,31 +3824,39 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   _client->CaptureFullSnapshotPNG(
       (double)logicalSize.width, (double)logicalSize.height,
       [weakSelf, logicalSize, backingScale, completion](const std::string& pngBytes) {
-    NSImage *image = nil;
-    if (!pngBytes.empty()) {
-      NSData *data = [NSData dataWithBytes:pngBytes.data()
-                                    length:pngBytes.size()];
-      NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:data];
-      if (rep) {
-        // Construct true Retina NSImage using the captured bitmap's own pixel aspect ratio so a
-        // deferred resize can never stretch the thumbnail in Tab Overview.
-        NSSize pointSize = NSMakeSize(rep.pixelsWide / backingScale,
-                                      rep.pixelsHigh / backingScale);
-        if (pointSize.width < 2.0 || pointSize.height < 2.0) {
-          pointSize = logicalSize;
-        }
-        image = [[NSImage alloc] initWithSize:pointSize];
-        [image addRepresentation:rep];
-      } else {
-        image = [[NSImage alloc] initWithData:data];
-      }
+    if (pngBytes.empty()) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        SXBrowserTab *strongSelf = weakSelf;
+        completion(strongSelf.cachedSnapshot);
+      });
+      return;
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
-      SXBrowserTab *strongSelf = weakSelf;
-      if (image && strongSelf) {
-        strongSelf.cachedSnapshot = image;
+    NSData *data = [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
+    dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
+      NSImage *image = nil;
+      @autoreleasepool {
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:data];
+        if (rep) {
+          // Construct true Retina NSImage using the captured bitmap's own pixel aspect ratio so a
+          // deferred resize can never stretch the thumbnail in Tab Overview.
+          NSSize pointSize = NSMakeSize(rep.pixelsWide / backingScale,
+                                        rep.pixelsHigh / backingScale);
+          if (pointSize.width < 2.0 || pointSize.height < 2.0) {
+            pointSize = logicalSize;
+          }
+          image = [[NSImage alloc] initWithSize:pointSize];
+          [image addRepresentation:rep];
+        } else {
+          image = [[NSImage alloc] initWithData:data];
+        }
       }
-      completion(image ?: strongSelf.cachedSnapshot);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        SXBrowserTab *strongSelf = weakSelf;
+        if (image && strongSelf) {
+          strongSelf.cachedSnapshot = image;
+        }
+        completion(image ?: strongSelf.cachedSnapshot);
+      });
     });
   });
 }
@@ -4067,6 +4162,26 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   }
 }
 
+- (void)handleRenderProcessTerminatedWithStatus:(NSInteger)status errorCode:(NSInteger)errorCode {
+  if (_isClosed) return;
+  _mainFrameLoading = NO;
+  [self discardFreezeFrame];
+  self.loading = NO;
+  self.estimatedProgress = 1.0;
+  if ([self.delegate respondsToSelector:@selector(browserTab:renderProcessDidTerminateWithStatus:errorCode:)]) {
+    [self.delegate browserTab:self
+        renderProcessDidTerminateWithStatus:(SXRenderProcessTerminationStatus)status
+                                  errorCode:errorCode];
+  }
+}
+
+- (void)handleRenderProcessResponsivenessChanged:(BOOL)responsive {
+  if (_isClosed) return;
+  if ([self.delegate respondsToSelector:@selector(browserTab:renderProcessDidChangeResponsiveness:)]) {
+    [self.delegate browserTab:self renderProcessDidChangeResponsiveness:responsive];
+  }
+}
+
 - (void)handleTelemetryScrollY:(CGFloat)scrollY
                  contentHeight:(CGFloat)contentHeight
                      pageScale:(CGFloat)pageScale
@@ -4112,7 +4227,8 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   self.pageConsumesPinchZoom = pageConsumesPinchZoom;
   _pageScale = normalizedScale;
 
-  [self.colorSampler notifyPinchActive:isPinching];
+  [self.colorSampler notifyPinchActive:(isPinching || _pinchInteractionActive)];
+  [self.colorSampler notifyPageZoomed:(normalizedScale > 1.01)];
   if (scrollChanged) {
     [self.colorSampler notifyScrollOffsetChanged];
   }
@@ -4137,14 +4253,24 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 }
 
 - (void)scheduleSettledScrollSnapshotCapture {
-  if (_isClosed || _mainFrameLoading || _scrollInteractionActive) return;
+  if (_isClosed || _mainFrameLoading || _scrollInteractionActive || _pinchInteractionActive ||
+      !_tabActiveState || self.pageScale > 1.01) {
+    return;
+  }
+  BOOL returningToTop = (self.scrollY <= 1.0 && self.lastSnapshotScrollY > 1.0);
+  if (_standbyImage &&
+      self.lastSnapshotEntryID == self.currentNavigationEntryID &&
+      !returningToTop &&
+      fabs(self.scrollY - self.lastSnapshotScrollY) < 24.0) {
+    return;
+  }
   if (_scrollSnapshotTimer) {
     dispatch_source_cancel(_scrollSnapshotTimer);
     _scrollSnapshotTimer = nil;
   }
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                            DISPATCH_TIME_FOREVER, 25 * NSEC_PER_MSEC);
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)),
+                            DISPATCH_TIME_FOREVER, 40 * NSEC_PER_MSEC);
   __weak SXBrowserTab *weakSelf = self;
   dispatch_source_set_event_handler(timer, ^{
     SXBrowserTab *strongSelf = weakSelf;
@@ -4931,6 +5057,10 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
 /// Sign in with Apple (and other window.open sign-in popups routed here) is shown as a real popup window holding
 /// the provider's own page. The popup stays a true child of the page (window.opener works, so the result reaches
 /// the site); it used to be hidden in a container and driven behind a look-alike Apple sheet.
+- (void)setRequestedAuthPopupSize:(NSSize)size {
+  _requestedAuthPopupSize = size;
+}
+
 - (void)presentAuthPopupWindow {
   if (_authPopupWindow) {
     [_authPopupWindow makeKeyAndOrderFront:nil];
@@ -4938,6 +5068,13 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   }
   NSWindow *parent = self.hostView.window;
   NSSize size = NSMakeSize(500, 680);
+  NSRect screenFrame = (parent.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame;
+  if (_requestedAuthPopupSize.width >= 1) {
+    size.width = MAX(320, MIN(_requestedAuthPopupSize.width, NSWidth(screenFrame) - 40));
+  }
+  if (_requestedAuthPopupSize.height >= 1) {
+    size.height = MAX(320, MIN(_requestedAuthPopupSize.height, NSHeight(screenFrame) - 60));
+  }
   NSRect pf = parent ? parent.frame : (NSScreen.mainScreen ?: NSScreen.screens.firstObject).visibleFrame;
   NSRect frame = NSMakeRect(NSMidX(pf) - size.width / 2, NSMidY(pf) - size.height / 2, size.width, size.height);
   NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
@@ -5098,6 +5235,7 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   std::atomic<bool> _immediatePumpPending;
   CFTimeInterval _navigationBurstUntil;
   int _activeScrollTabsCount;
+  int _activePinchTabsCount;
   std::mutex _downloadMutex;
   std::unordered_map<uint32_t, CefRefPtr<CefDownloadItemCallback>> _downloads;
   std::mutex _prefsMutex;
@@ -5541,9 +5679,9 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
     _reentrancyDetected = NO;
     [self scheduleMessagePumpWorkWithDelayMs:0];
   } else if (!self.pumpTimer && !_immediatePumpPending.load(std::memory_order_acquire)) {
-    // Tick at 8ms (120Hz ProMotion) during active navigation bursts or scroll gestures,
-    // relaxing to 250ms when idle (CEF invokes OnScheduleMessagePumpWork immediately whenever real work is due).
-    int64_t heartbeatMs = (_activeScrollTabsCount > 0 || CACurrentMediaTime() < _navigationBurstUntil) ? 8 : 250;
+    // Keep 120Hz (8ms) fallback cadence during active scroll/pinch/navigation bursts; 250ms idle.
+    int64_t heartbeatMs = (_activeScrollTabsCount > 0 || _activePinchTabsCount > 0 ||
+                           CACurrentMediaTime() < _navigationBurstUntil) ? 8 : 250;
     [self scheduleMessagePumpWorkWithDelayMs:heartbeatMs];
   }
 }
@@ -5556,6 +5694,17 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
     }
   } else {
     _activeScrollTabsCount = MAX(0, _activeScrollTabsCount - 1);
+  }
+}
+
+- (void)notePinchInteractionActiveChanged:(BOOL)active {
+  if (active) {
+    _activePinchTabsCount += 1;
+    if (_activePinchTabsCount == 1) {
+      [self scheduleMessagePumpWorkWithDelayMs:0];
+    }
+  } else {
+    _activePinchTabsCount = MAX(0, _activePinchTabsCount - 1);
   }
 }
 
