@@ -931,6 +931,7 @@ class SXHelperApp : public CefApp,
         let sxDeferMedia = !!initialDeferMedia;
         const deferredMedia = new Set();
         const deferredAutoplay = new Set();
+        const pendingPlayResolvers = new Map();
         const origPlay = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype &&
                           typeof HTMLMediaElement.prototype.play === 'function')
                          ? HTMLMediaElement.prototype.play : null;
@@ -991,7 +992,15 @@ class SXHelperApp : public CefApp,
           const gatedPlay = function() {
             if (sxDeferMedia) {
               suppressMedia(this, true);
-              return Promise.resolve();
+              const selfEl = this;
+              return new Promise(function(resolve, reject) {
+                let list = pendingPlayResolvers.get(selfEl);
+                if (!list) {
+                  list = [];
+                  pendingPlayResolvers.set(selfEl, list);
+                }
+                list.push([resolve, reject]);
+              });
             }
             return origPlay.apply(this, arguments);
           };
@@ -1111,12 +1120,30 @@ class SXHelperApp : public CefApp,
             deferredMedia.clear();
             for (let i = 0; i < list.length; i++) {
               const el = list[i];
-              if (!el || !el.isConnected) continue;
+              const waiters = pendingPlayResolvers.get(el);
+              pendingPlayResolvers.delete(el);
+              if (!el || !el.isConnected) {
+                if (waiters) waiters.forEach(w => { try { w[0](); } catch (_) {} });
+                continue;
+              }
               try {
                 const p = origPlay ? origPlay.call(el) : el.play();
-                if (p && typeof p.catch === 'function') p.catch(function() {});
-              } catch (_) {}
+                if (p && typeof p.then === 'function') {
+                  p.then(
+                    function(val) { if (waiters) waiters.forEach(w => { try { w[0](val); } catch (_) {} }); },
+                    function(err) { if (waiters) waiters.forEach(w => { try { w[1](err); } catch (_) {} }); }
+                  );
+                } else if (waiters) {
+                  waiters.forEach(w => { try { w[0](p); } catch (_) {} });
+                }
+              } catch (err) {
+                if (waiters) waiters.forEach(w => { try { w[1](err); } catch (_) {} });
+              }
             }
+            pendingPlayResolvers.forEach((waiters) => {
+              waiters.forEach(w => { try { w[0](); } catch (_) {} });
+            });
+            pendingPlayResolvers.clear();
           }
         };
       })

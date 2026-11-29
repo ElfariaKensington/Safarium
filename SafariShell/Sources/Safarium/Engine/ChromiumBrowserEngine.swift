@@ -78,6 +78,7 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
             ? URL(string: "about:blank")!
             : (initialURL ?? URL(string: "https://www.google.com")!)
         let initialWebActive = active && !wantsStartPage && !wantsHistory && inspectSection == nil
+        adapter.setInitialShellActive(active)
         let tab = runtime.createTab(
             withInitialURL: resolvedURL,
             parentView: parentView,
@@ -489,6 +490,11 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         setNativePageMode(enabled ? .start : .none)
     }
 
+    private var isShellActive: Bool = true
+    func setInitialShellActive(_ active: Bool) {
+        isShellActive = active
+    }
+
     func bind(tab: SXBrowserTab?) {
         self.sxTab = tab
         tab?.automaticTopEdgeSamplingEnabled = true
@@ -517,6 +523,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     }
 
     func setTabActive(_ active: Bool) {
+        isShellActive = active
         sxTab?.setTabActive(active && !showingStartPage)
         contentView.isHidden = !(active && !showingStartPage)
     }
@@ -651,7 +658,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
             inspectReturnToWeb = false
             hasForwardFromStartPage = false
             nativePageMode = .none
-            sxTab?.setTabActive(true)
+            sxTab?.setTabActive(isShellActive)
             sxTab?.load(url)
             delegate?.tabEngine(self, didChangeURL: url)
             delegate?.tabEngine(self, didChangeLoading: true, canGoBack: canGoBack, canGoForward: canGoForward)
