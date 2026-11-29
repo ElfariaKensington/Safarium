@@ -1565,14 +1565,29 @@ void SXBrowserClient::OnLoadStart(CefRefPtr<CefBrowser> browser,
     return;
   }
 
-  // Push latest privacy policy snapshot to every committed frame (main frame & OOPIF subframes).
+  // Push latest privacy policy snapshot to main frames and cross-origin OOPIF subframes
+  // (same-origin subframes share the main frame's renderer process and already have the live config).
   if (frame->IsValid()) {
-    CefRefPtr<CefDictionaryValue> cfg =
-        SXBuildPrivacyConfigUpdateDictionary(is_incognito_.load(std::memory_order_acquire));
-    if (cfg) {
-      CefRefPtr<CefProcessMessage> cfgMsg = CefProcessMessage::Create("sx_privacy_config_update");
-      cfgMsg->GetArgumentList()->SetDictionary(0, cfg);
-      frame->SendProcessMessage(PID_RENDERER, cfgMsg);
+    bool shouldPushConfig = frame->IsMain();
+    if (!shouldPushConfig) {
+      std::string subUrl = frame->GetURL().ToString();
+      if (!subUrl.empty() && subUrl != "about:blank" && subUrl != "about:srcdoc") {
+        std::string subHost = sx::privacy::NormalizeHost(sx::privacy::ExtractHostFromURL(subUrl));
+        CefRefPtr<CefFrame> mainF = browser ? browser->GetMainFrame() : nullptr;
+        std::string mainHost = mainF ? sx::privacy::NormalizeHost(sx::privacy::ExtractHostFromURL(mainF->GetURL().ToString())) : "";
+        if (!subHost.empty() && subHost != mainHost) {
+          shouldPushConfig = true;
+        }
+      }
+    }
+    if (shouldPushConfig) {
+      CefRefPtr<CefDictionaryValue> cfg =
+          SXBuildPrivacyConfigUpdateDictionary(is_incognito_.load(std::memory_order_acquire));
+      if (cfg) {
+        CefRefPtr<CefProcessMessage> cfgMsg = CefProcessMessage::Create("sx_privacy_config_update");
+        cfgMsg->GetArgumentList()->SetDictionary(0, cfg);
+        frame->SendProcessMessage(PID_RENDERER, cfgMsg);
+      }
     }
   }
 

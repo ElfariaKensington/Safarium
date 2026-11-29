@@ -227,12 +227,16 @@ final class GlassActionCapsule: NSView {
     }
 
     func setEnabled(_ enabled: Bool, for id: String) {
+        // Toolbar refreshes call this on every tab event; re-applying the glass appearance when nothing changed
+        // makes NSGlassEffectView rebuild its vibrant filters, which reads as the whole capsule dimming for a moment.
+        if enabledState[id] == enabled, buttons[id]?.isEnabled ?? enabled == enabled { return }
         enabledState[id] = enabled
         buttons[id]?.isEnabled = enabled
         updateAppearance()
     }
 
     func setActive(_ active: Bool, for id: String) {
+        if activeState[id] == active { return }
         activeState[id] = active
         updateAppearance()
     }

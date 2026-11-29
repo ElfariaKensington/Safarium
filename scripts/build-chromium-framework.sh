@@ -34,14 +34,14 @@ CEF_DIR="${BROWSERCORE_DIR}/third_party/cef"
 CUSTOM_DIR="${BROWSERCORE_DIR}/third_party/custom-chromium"
 BUILD_DIR="${BROWSERCORE_DIR}/build"
 
-CEF_VERSION="156.0.32+g3d1f4ab+chromium-156.0.8078.109"
-CEF_TARBALL="cef_binary_156.0.32%2Bg3d1f4ab%2Bchromium-156.0.8078.109_macosarm64_minimal.tar.bz2"
+CEF_VERSION="158.0.6+g23f1736+chromium-158.0.8127.89"
+CEF_TARBALL="cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_macosarm64_minimal.tar.bz2"
 CEF_URL="https://cef-builds.spotifycdn.com/${CEF_TARBALL}"
 
 MODE="cef"
 SWAP_PATH=""
 CHROMIUM_SRC="${HOME}/chromium"
-CEF_BRANCH="8078"
+CEF_BRANCH="8127"
 
 while [[ $# -gt 0 ]]; do
   arg="$1"
@@ -117,6 +117,7 @@ case "${MODE}" in
       curl -fL --progress-bar "${CEF_URL}" -o "${CEF_DIR}/cef_minimal.tar.bz2"
       tar -xjf "${CEF_DIR}/cef_minimal.tar.bz2" -C "${CEF_DIR}" --strip-components=1
       rm -f "${CEF_DIR}/cef_minimal.tar.bz2"
+      xattr -cr "${CEF_DIR}" 2>/dev/null || true
     fi
     verify_arm64_framework "${CEF_DIR}/Release/Chromium Embedded Framework.framework"
     build_browsercore
@@ -159,14 +160,15 @@ case "${MODE}" in
         -o "${CHROMIUM_SRC}/automate-git.py"
     fi
 
-    export GN_DEFINES="is_official_build=true proprietary_codecs=true ffmpeg_branding=Chrome enable_widevine=true symbol_level=0 use_thin_lto=false chrome_pgo_phase=0"
+    export GN_DEFINES="is_official_build=true proprietary_codecs=true ffmpeg_branding=Chrome enable_widevine=true symbol_level=0 use_thin_lto=true chrome_pgo_phase=2"
     export CEF_ARCHIVE_FORMAT="tar.bz2"
 
-    echo "Running automate-git.py for arm64 branch ${CEF_BRANCH}..."
+    echo "Running automate-git.py for arm64 branch ${CEF_BRANCH} (ThinLTO + PGO enabled)..."
     python3 "${CHROMIUM_SRC}/automate-git.py" \
       --download-dir="${CHROMIUM_SRC}" \
       --branch="${CEF_BRANCH}" \
       --arm64-build \
+      --with-pgo-profiles \
       --minimal-distrib \
       --client-distrib \
       --no-debug-build \

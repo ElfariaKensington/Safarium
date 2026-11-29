@@ -13,7 +13,7 @@ enum ChromiumRuntimeBootstrap {
 /// Production BrowserEngine adapter wired directly to `@chromium-core`'s `SXEngineRuntime` / `SXBrowserTab`
 /// (`BrowserCore/include/SafariumEngineBridge.h`).
 final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDelegate {
-    let engineName = "Chromium 156 (Chrome Runtime)"
+    let engineName = "Chromium 158 (Chrome Runtime)"
     let isRealChromium = true
     var onExtensionsDidUpdate: (([BrowserExtensionItem]) -> Void)?
 
@@ -136,6 +136,10 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
 
     func installedExtensions() -> [BrowserExtensionItem] {
         runtime.installedExtensions().map(Self.mapExtension)
+    }
+
+    func setForegroundTab(_ tab: BrowserTabEngine?) {
+        runtime.setForegroundTab((tab as? ChromiumTabAdapter)?.foregroundWebTab)
     }
 
     @discardableResult
@@ -332,6 +336,8 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     var hasActiveAuthPopup: Bool { sxTab?.hasActiveAuthPopup ?? false }
     var activeAuthPopupURL: URL? { sxTab?.activeAuthPopupURL }
     var isStartPage: Bool { nativePageMode == .start }
+    /// The Chromium tab when it is what the user sees (nil while a native page such as the Start Page is shown).
+    var foregroundWebTab: SXBrowserTab? { nativePageMode == .none ? sxTab : nil }
     var isHistoryPage: Bool { nativePageMode == .history }
     var isInspectPage: Bool {
         if case .inspect = nativePageMode { return true }

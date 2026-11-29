@@ -899,4 +899,54 @@ final class CompactTabAddressBarTests: HermeticTestCase {
             XCTAssertEqual(v.frame.width, activeSlotW, accuracy: 1.0, "every inactive tab must match the active tab width")
         }
     }
+
+    func testTabSwitchDuringActiveLayoutAnimationRebuildsInactiveViewsWithoutStaleLabels() {
+        load([
+            item("tab-x", active: true, url: "https://x.com/user", title: "X Profile"),
+            item("tab-start", active: false, url: "safarium://start", title: "Start Page")
+        ])
+        bar.beginExternalAnimation()
+        defer { bar.endExternalAnimation() }
+
+        bar.update(items: [
+            item("tab-x", active: false, url: "https://x.com/user", title: "X Profile"),
+            item("tab-start", active: true, url: "safarium://start", title: "Start Page")
+        ], animated: nil)
+
+        let inactiveViews: [NSView] = uiPrivate(bar!, "inactiveTabViews") ?? []
+        XCTAssertEqual(inactiveViews.count, 1)
+        let inactiveID: String? = inactiveViews.first.flatMap { uiPrivate($0, "tabID") }
+        let inactiveTitle: String? = inactiveViews.first.flatMap { uiPrivate($0, "title") }
+        XCTAssertEqual(inactiveID, "tab-x", "Demoted tab must own the inactive slot, never the newly-activated tab")
+        XCTAssertEqual(inactiveTitle, "X Profile", "Demoted tab must display its own title, never a stale duplicate")
+    }
+
+    func testAddressBarPopoverDoubleDismissDoesNotLeakInvisibleMissionControlWindow() {
+        let pop = AddressBarPopoverController()
+        let hostWin = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 900, height: 600),
+                               styleMask: [.titled, .closable, .resizable],
+                               backing: .buffered, defer: false)
+        let anchor = NSView(frame: NSRect(x: 200, y: 540, width: 400, height: 32))
+        hostWin.contentView?.addSubview(anchor)
+        pop.show(
+            below: anchor,
+            in: hostWin,
+            query: "",
+            isDark: false,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        let panel: NSPanel? = uiPrivate(pop, "panel")
+        XCTAssertNotNil(panel)
+        if let panel {
+            XCTAssertTrue(panel.collectionBehavior.contains(.transient), "Popover panel must be .transient so Mission Control ignores it")
+            XCTAssertTrue(panel.collectionBehavior.contains(.ignoresCycle), "Popover panel must be .ignoresCycle")
+            XCTAssertTrue(panel.isExcludedFromWindowsMenu, "Popover panel must be excluded from Windows menu")
+        }
+        pop.close(animated: true)
+        pop.close(animated: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.30))
+        XCTAssertFalse(panel?.isVisible ?? true, "Double animated close must still orderOut the panel cleanly")
+    }
 }

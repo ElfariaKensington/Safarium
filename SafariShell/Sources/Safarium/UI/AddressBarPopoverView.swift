@@ -333,24 +333,26 @@ final class AddressBarPopoverController: NSObject {
         selectedIndex = -1
         isFavoritesManuallyExpanded = false
         guard let panel else { return }
-        transitionToken += 1
-        let token = transitionToken
-
         if !animated || !panel.isVisible {
+            transitionToken += 1
             isClosing = false
             glassBackground?.layer?.removeAnimation(forKey: "popoverScale")
             glassBackground?.layer?.transform = CATransform3DIdentity
             panel.parent?.removeChildWindow(panel)
+            panel.level = .floating
             panel.orderOut(nil)
             panel.alphaValue = 1.0
             return
         }
 
         guard !isClosing else { return }
+        transitionToken += 1
+        let token = transitionToken
         isClosing = true
         // Detach from parent window immediately so closing the parent window or quitting the app
         // can never race with a child-window teardown while the fade-out animation is in flight.
         panel.parent?.removeChildWindow(panel)
+        panel.level = .floating
         let endFrame = panel.frame.offsetBy(dx: 0, dy: 8)
         if let layer = glassBackground?.layer {
             let cx = layer.bounds.midX
@@ -511,6 +513,9 @@ final class AddressBarPopoverController: NSObject {
         p.backgroundColor = .clear
         p.hasShadow = true
         p.level = .floating
+        p.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        p.isExcludedFromWindowsMenu = true
+        p.isReleasedWhenClosed = false
         p.animationBehavior = .none
 
         let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: 620, height: 540))

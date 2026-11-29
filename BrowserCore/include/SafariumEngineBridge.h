@@ -583,6 +583,13 @@ SX_EXPORT
 /// Returns all currently active tabs.
 - (NSArray<SXBrowserTab *> *)activeTabs;
 
+/// The web tab the user is looking at: the active tab of the frontmost browser window, or nil while that window
+/// shows a native page (Start Page, History). Set by the shell on every tab switch; extension badges follow it.
+@property (nonatomic, readonly, weak, nullable) SXBrowserTab *foregroundTab;
+/// YES once the shell has reported a foreground tab (until then the engine guesses from view visibility).
+@property (nonatomic, readonly) BOOL hasForegroundTabHint;
+- (void)setForegroundTab:(nullable SXBrowserTab *)tab;
+
 /// Cancels an active download by ID.
 - (void)cancelDownloadWithID:(uint32_t)downloadID;
 /// Pauses an active download by ID.

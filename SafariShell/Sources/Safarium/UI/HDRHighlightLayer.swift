@@ -365,6 +365,8 @@ final class ToolbarGlassHDRGuard {
         wasDisabled = disabled
     }
 
+    private var lastEnforcedRunLoopTime: CFTimeInterval = 0
+
     private func installObserverIfNeeded() {
         guard beforeWaitingObserver == nil else { return }
         let obs = CFRunLoopObserverCreateWithHandler(
@@ -379,6 +381,12 @@ final class ToolbarGlassHDRGuard {
                     self.removeObserverIfNeeded()
                     return
                 }
+                // Fast O(1) guard: only walk layer trees when at least 0.25s has elapsed or an EDR flag drifted.
+                let now = CACurrentMediaTime()
+                if now - self.lastEnforcedRunLoopTime < 0.25 {
+                    return
+                }
+                self.lastEnforcedRunLoopTime = now
                 self.enforceAll(disabled: true, forceGlassRefresh: false)
             }
         }

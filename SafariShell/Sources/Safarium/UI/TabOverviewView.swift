@@ -48,6 +48,9 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     private var zoomCardId: String?
     private weak var zoomTargetCard: TabOverviewCardView?
     private var zoomAnchorInDoc: NSRect = .zero
+    /// The zooming card's resting frame. During the zoom the grid scales uniformly and only this card's height
+    /// changes, so its picture reveals more (or less) of the page instead of stretching to the window's shape.
+    private var zoomCardRestFrame: NSRect = .zero
     private var zoomScrollOrigin: NSPoint = .zero
 
     private struct SpringZoomState {
@@ -263,7 +266,8 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     func cardRect(for tabId: String?) -> NSRect {
         if let tabId, let card = cardViews[tabId] {
             let scrollOrig = scrollView.contentView.bounds.origin
-            let f = card.frame
+            // The zooming card's frame is stretched during the zoom; its resting frame is the real target.
+            let f = (card === zoomTargetCard && zoomCardRestFrame.width > 1) ? zoomCardRestFrame : card.frame
             let hh: CGFloat = TabOverviewCardView.headerHeight
             return NSRect(
                 x: f.minX - scrollOrig.x,
@@ -297,6 +301,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         if let prev = zoomTargetCard {
             prev.setZoomPresentation(cardProgress: 1.0)
             prev.layer?.zPosition = 0
+            restoreZoomCardFrame(prev)
         }
 
         self.cards = cards
@@ -318,6 +323,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         if let card = targetCard {
             card.layer?.zPosition = 20
             let hh = TabOverviewCardView.headerHeight
+            zoomCardRestFrame = card.frame
             zoomAnchorInDoc = NSRect(
                 x: card.frame.minX,
                 y: card.frame.minY + hh,
@@ -347,24 +353,32 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     }
 
     /// Maps `zoomAnchorInDoc` directly onto `rect` (in `self` coordinates) via ONE GPU `CATransform3D` — zero CPU redraws at 120Hz!
-    /// Uses exact independent `(kx, ky)` so `zoomAnchorInDoc` settles onto `fullPageRect` with 0.0pt edge error on all 4 sides.
+    /// The scale is uniform (width-driven), like Safari: the zooming card keeps the page's real proportions and only its
+    /// height changes (top-anchored), so it reveals the page below the fold instead of stretching the thumbnail.
     func setZoomFrame(_ rect: NSRect, backdrop: CGFloat) {
         zoomRect = rect
         backdropLevel = backdrop
 
         let page = fullPageRect
         let anchorW = max(1, zoomAnchorInDoc.width)
-        let anchorH = max(1, zoomAnchorInDoc.height)
-        let kx = max(0.2, rect.width / anchorW)
-        let ky = max(0.2, rect.height / anchorH)
+        let k = max(0.2, rect.width / anchorW)
         let fullK = page.width / anchorW
         let cardProgress: CGFloat = fullK > 1.01
-            ? max(0, min(1, (fullK - kx) / (fullK - 1)))
+            ? max(0, min(1, (fullK - k) / (fullK - 1)))
             : max(0, min(1, backdrop))
         transitionProgress = cardProgress
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+
+        if let card = zoomTargetCard, zoomCardRestFrame.width > 1 {
+            var f = zoomCardRestFrame
+            f.size.height = TabOverviewCardView.headerHeight + max(1, rect.height / k)
+            if abs(card.frame.height - f.height) > 0.01 || card.frame.origin != f.origin {
+                card.frame = f
+                card.layoutSubtreeIfNeeded()
+            }
+        }
 
         // Real Safari: overview backdrop becomes solid quickly as soon as the page detaches from full-bleed edges
         backdropView.alphaValue = max(0, min(1, cardProgress * 3.2))
@@ -379,15 +393,21 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             let dyDoc = rect.minY + zoomScrollOrigin.y
             let px = ap.x * b.width
             let py = ap.y * b.height
-            let tx = dxDoc - px - kx * (ax - px)
-            let ty = dyDoc - py - ky * (ay - py)
+            let tx = dxDoc - px - k * (ax - px)
+            let ty = dyDoc - py - k * (ay - py)
 
             var t = CATransform3DMakeTranslation(tx, ty, 0)
-            t = CATransform3DScale(t, kx, ky, 1)
+            t = CATransform3DScale(t, k, k, 1)
             layer.transform = t
         }
         zoomTargetCard?.setZoomPresentation(cardProgress: cardProgress)
         CATransaction.commit()
+    }
+
+    private func restoreZoomCardFrame(_ card: TabOverviewCardView) {
+        guard zoomCardRestFrame.width > 1, card.frame != zoomCardRestFrame else { return }
+        card.frame = zoomCardRestFrame
+        card.layoutSubtreeIfNeeded()
     }
 
     func setTransitionProgress(_ raw: CGFloat) {
@@ -492,10 +512,12 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         if let card = zoomTargetCard {
             card.setZoomPresentation(cardProgress: 1.0)
             card.layer?.zPosition = 0
+            restoreZoomCardFrame(card)
         }
         zoomTargetCard = nil
         zoomCardId = nil
         zoomAnchorInDoc = .zero
+        zoomCardRestFrame = .zero
         scrollView.contentView.layer?.masksToBounds = true
         backdropView.alphaValue = 1.0
         searchPillContainer.alphaValue = 1.0
@@ -582,6 +604,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         if let prev = zoomTargetCard {
             prev.setZoomPresentation(cardProgress: 1.0)
             prev.layer?.zPosition = 0
+            restoreZoomCardFrame(prev)
         }
 
         CATransaction.begin()
@@ -626,6 +649,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         zoomTargetCard = newCard
 
         let hh = TabOverviewCardView.headerHeight
+        zoomCardRestFrame = targetFrame
         zoomAnchorInDoc = NSRect(
             x: targetFrame.minX,
             y: targetFrame.minY + hh,
@@ -1211,10 +1235,23 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.frame = CGRect(x: drawX, y: drawY, width: drawW, height: drawH)
-        if let live = liveLayer, live.bounds.width > 1 {
-            // Same rect as the image: the live content keeps its real size and is scaled by one transform.
-            live.transform = CATransform3DMakeScale(drawW / live.bounds.width, drawH / max(1, live.bounds.height), 1)
-            live.position = CGPoint(x: drawX, y: drawY)
+        if let live = liveLayer, live.bounds.width > 1, live.bounds.height > 1 {
+            // Compute uniform aspect-fill scale strictly from the live layer's own bounds so a stale
+            // snapshot aspect ratio can never non-uniformly stretch the live Chromium surface.
+            let liveW = live.bounds.width
+            let liveH = live.bounds.height
+            let liveTrimFrac: CGFloat = (trimsToolbarTopInset && trimPoints > 0.5 && liveH > trimPoints + 100.0)
+                ? min(0.30, trimPoints / liveH)
+                : 0.0
+            let liveVisibleH = liveH * (1.0 - liveTrimFrac)
+            let liveScale = max(bounds.width / liveW, bounds.height / max(1.0, liveVisibleH))
+            let liveDrawW = liveW * liveScale
+            let liveDrawH = liveH * liveScale
+            let liveTrimPts = liveDrawH * liveTrimFrac
+            let liveDrawX = (bounds.width - liveDrawW) * 0.5
+            let liveDrawY = (bounds.height + liveTrimPts) - liveDrawH
+            live.transform = CATransform3DMakeScale(liveScale, liveScale, 1)
+            live.position = CGPoint(x: liveDrawX, y: liveDrawY)
         }
         CATransaction.commit()
     }

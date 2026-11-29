@@ -162,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ) { [weak self] _ in
                 self?.activeWindowController?.toggleTabOverview()
             }
+            installFreezeDebugTabAndExtensionHooks()
         }
         if ProcessInfo.processInfo.environment["SAFARIUM_SCROLL_DEBUG"] != nil {
             // Debug-only hook for scroll/overshoot measurements (scripts/flicker/fling.sh): replays a 120 Hz trackpad
@@ -1380,5 +1381,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ctrl = ImportDataWindowController(engine: engine, browser: browser)
         importWindowController = ctrl
         ctrl.presentSheet(on: activeWindowController?.window)
+    }
+}
+
+// MARK: - Debug hooks for automated checks (SAFARIUM_FREEZE_DEBUG only)
+
+extension AppDelegate {
+    /// Drives tab and extension flows from scripts while the app stays in the background:
+    ///   SafariumDebugNewTab / SafariumDebugCloseTab / SafariumDebugSelectTab (object: "<index>") / SafariumDebugNavigate (object: URL)
+    ///   SafariumDebugOrderWindow (object: "front" | "back")
+    ///   SafariumDebugInstallExtension (object: path to a .crx/.zip or an unpacked folder)
+    ///   SafariumDebugDumpState -> writes tabs + toolbar extension badges to /tmp/safarium-debug-state.json
+    fileprivate func installFreezeDebugTabAndExtensionHooks() {
+        let center = DistributedNotificationCenter.default()
+        if ProcessInfo.processInfo.environment["SAFARIUM_SCROLL_DEBUG"] == nil {
+            // (The scroll-debug block registers these two already.) "front" lifts the window above other apps without
+            // activating it: Chromium stops painting occluded windows, which would make recordings show blank pages.
+            center.addObserver(forName: Notification.Name("SafariumDebugOrderWindow"), object: nil, queue: .main) { [weak self] note in
+                guard let window = self?.activeWindowController?.window else { return }
+                if (note.object as? String) == "back" { window.orderBack(nil) } else { window.orderFrontRegardless() }
+            }
+            center.addObserver(forName: Notification.Name("SafariumDebugNewTab"), object: nil, queue: .main) { [weak self] _ in
+                _ = self?.activeWindowController?.createNewTab(url: nil, activate: true)
+            }
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugNavigate"), object: nil, queue: .main) { [weak self] note in
+            guard let url = note.object as? String else { return }
+            self?.activeWindowController?.debugNavigateActiveTab(to: url)
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugCloseTab"), object: nil, queue: .main) { [weak self] _ in
+            self?.activeWindowController?.debugCloseActiveTab()
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugSelectTab"), object: nil, queue: .main) { [weak self] note in
+            guard let idx = Int((note.object as? String) ?? "") else { return }
+            self?.activeWindowController?.selectTab(at: idx)
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugInstallExtension"), object: nil, queue: .main) { [weak self] note in
+            guard let self, let engine = self.engine, let path = note.object as? String else { return }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                engine.loadUnpackedExtension(atPath: path) { ok in NSLog("[Safarium] debug install %@ ok=%d", path, ok) }
+            } else {
+                engine.installExtensionFromCRX(atPath: path) { ok, err in
+                    NSLog("[Safarium] debug install %@ ok=%d err=%@", path, ok, err ?? "")
+                }
+            }
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugDumpState"), object: nil, queue: .main) { [weak self] _ in
+            guard let self, let engine = self.engine else { return }
+            let exts: [[String: Any]] = engine.installedExtensions().map {
+                ["id": $0.id, "name": $0.name, "version": $0.version, "badge": $0.badgeText ?? "", "path": $0.installPath, "enabled": $0.enabled]
+            }
+            let state: [String: Any] = ["tabs": self.activeWindowController?.debugTabSummary() ?? [], "extensions": exts]
+            if let data = try? JSONSerialization.data(withJSONObject: state, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: URL(fileURLWithPath: "/tmp/safarium-debug-state.json"))
+            }
+        }
     }
 }

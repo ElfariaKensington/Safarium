@@ -45,6 +45,9 @@ final class ToolbarGlassView: NSView {
     private let fixedReflectionMaskLayer = CAGradientLayer()
     private let tintLayer = CAGradientLayer()
     private var liquidGlassView: NSView?
+    private var liquidGlassLightView: NSView?
+    private var liquidGlassDarkView: NSView?
+    private var glassCrossfadeGen: Int = 0
     private let liquidGlassMaskLayer = CAGradientLayer()
     private let backdropFadeMaskLayer = CAGradientLayer()
     private let lShapeLiquidMaskLayer = CALayer()
@@ -135,8 +138,11 @@ final class ToolbarGlassView: NSView {
             expandedGlassFrame = NSRect(x: -o, y: 0, width: bounds.width + o * 2, height: bounds.height)
         }
         liquidGlassView?.frame = expandedGlassFrame
-        liquidGlassMaskLayer.frame = NSRect(origin: .zero, size: expandedGlassFrame.size)
-        lShapeLiquidMaskLayer.frame = NSRect(origin: .zero, size: expandedGlassFrame.size)
+        let innerGlassBounds = NSRect(origin: .zero, size: expandedGlassFrame.size)
+        liquidGlassLightView?.frame = innerGlassBounds
+        liquidGlassDarkView?.frame = innerGlassBounds
+        liquidGlassMaskLayer.frame = innerGlassBounds
+        lShapeLiquidMaskLayer.frame = innerGlassBounds
         backdropFadeMaskLayer.frame = bounds
         lShapeBackdropMaskLayer.frame = bounds
         let extent = (orientation == .left) ? bounds.width : bounds.height
@@ -343,32 +349,79 @@ final class ToolbarGlassView: NSView {
             }
         }
 
-        if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
-            if gv.style != .clear { gv.style = .clear }
-            if abs(gv.cornerRadius - Self.refractiveEdgeHeight) > 0.01 {
-                gv.cornerRadius = Self.refractiveEdgeHeight
+        // Pad/resample any gradient to exactly 12 stops so Core Animation can ALWAYS interpolate
+        // `tintLayer.colors` and `tintLayer.locations` smoothly across fixed/non-fixed/default/refractive changes.
+        func normalizeTo12Stops(_ inLocs: [NSNumber], _ inCols: [CGColor]) -> ([NSNumber], [CGColor]) {
+            let targetCount = 12
+            guard !inCols.isEmpty, inCols.count == inLocs.count else { return (inLocs, inCols) }
+            if inCols.count == targetCount { return (inLocs, inCols) }
+            var outL = inLocs
+            var outC = inCols
+            while outC.count < targetCount {
+                outL.append(outL.last!)
+                outC.append(outC.last!)
             }
-            let targetAppName: NSAppearance.Name = prefersLightInk ? .darkAqua : .aqua
-            if gv.appearance?.name != targetAppName {
-                gv.appearance = NSAppearance(named: targetAppName)
+            if outC.count > targetCount {
+                outL = Array(outL.prefix(targetCount))
+                outC = Array(outC.prefix(targetCount))
             }
-            if gv.tintColor != nil { gv.tintColor = nil }
-            gv.isHidden = !refractive
-            gv.alphaValue = refractive ? 1.0 : 0.0
+            return (outL, outC)
+        }
+        let (normLocations, normColors) = normalizeTo12Stops(locations, colors)
+
+        if #available(macOS 26.0, *),
+           let host = liquidGlassView,
+           let lightGV = liquidGlassLightView as? NSGlassEffectView,
+           let darkGV = liquidGlassDarkView as? NSGlassEffectView {
+            host.isHidden = !refractive
+            host.alphaValue = refractive ? 1.0 : 0.0
+            for gv in [lightGV, darkGV] {
+                if gv.style != .clear { gv.style = .clear }
+                if abs(gv.cornerRadius - Self.refractiveEdgeHeight) > 0.01 {
+                    gv.cornerRadius = Self.refractiveEdgeHeight
+                }
+                if gv.tintColor != nil { gv.tintColor = nil }
+            }
+            let targetLightAlpha: CGFloat = prefersLightInk ? 0.0 : 1.0
+            let targetDarkAlpha: CGFloat = prefersLightInk ? 1.0 : 0.0
+            let needsSwap = abs(lightGV.alphaValue - targetLightAlpha) > 0.01 || abs(darkGV.alphaValue - targetDarkAlpha) > 0.01
+            glassCrossfadeGen &+= 1
+            let gen = glassCrossfadeGen
+            if refractive && animated && needsSwap && window?.isVisible == true {
+                lightGV.isHidden = false
+                darkGV.isHidden = false
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = SafariMetrics.topEdgeTintAnimationDuration
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
+                    ctx.allowsImplicitAnimation = true
+                    lightGV.animator().alphaValue = targetLightAlpha
+                    darkGV.animator().alphaValue = targetDarkAlpha
+                }, completionHandler: { [weak self] in
+                    guard let self, self.glassCrossfadeGen == gen else { return }
+                    lightGV.isHidden = (targetLightAlpha < 0.01)
+                    darkGV.isHidden = (targetDarkAlpha < 0.01)
+                })
+            } else {
+                lightGV.alphaValue = targetLightAlpha
+                darkGV.alphaValue = targetDarkAlpha
+                lightGV.isHidden = !refractive || (targetLightAlpha < 0.01)
+                darkGV.isHidden = !refractive || (targetDarkAlpha < 0.01)
+            }
         }
 
         HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableHDR, recursivelyTo: layer)
         ToolbarGlassHDRGuard.shared.syncWithSettings()
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.14 : 0)
+        CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
         if !animated { CATransaction.setDisableActions(true) }
         backdropLayer?.opacity = 1
         fixedReflectionContainerLayer.opacity = 0
         fallbackEffectView?.alphaValue = refractive ? 0 : 1
         tintLayer.opacity = (refractive && !hasFixed) ? 0 : 1
-        tintLayer.colors = colors
-        tintLayer.locations = locations
+        tintLayer.colors = normColors
+        tintLayer.locations = normLocations
         CATransaction.commit()
     }
 
@@ -414,38 +467,10 @@ final class ToolbarGlassView: NSView {
             tintOverlayView.layer?.masksToBounds = true
             tintOverlayView.layer?.addSublayer(tintLayer)
             addSubview(tintOverlayView)
-            if orientation == .top {
-                reflectionOverlayView.wantsLayer = true
-                reflectionOverlayView.layer?.masksToBounds = true
-                let reflBackdrop = backdropClass.init()
-                if reflBackdrop.responds(to: NSSelectorFromString("setWindowServerAware:")) {
-                    reflBackdrop.setValue(true, forKey: "windowServerAware")
-                }
-                if reflBackdrop.responds(to: NSSelectorFromString("setScale:")) {
-                    reflBackdrop.setValue(1.0, forKey: "scale")
-                }
-                var reflFilters: [NSObject] = []
-                if let disp = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "displacementMap")?
-                    .takeUnretainedValue() as? NSObject {
-                    disp.setValue(Self.fixedReflectionMaxShift, forKey: "inputAmount")
-                    reflFilters.append(disp)
-                }
-                if let blur = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "gaussianBlur")?
-                    .takeUnretainedValue() as? NSObject {
-                    blur.setValue(12.0, forKey: "inputRadius")
-                    blur.setValue(true, forKey: "inputNormalizeEdges")
-                    reflFilters.append(blur)
-                }
-                reflBackdrop.filters = reflFilters
-                // Keep reflBackdrop unmasked so WindowServer captures the full fixed header below seamY;
-                // clip the blurred reflection strictly above seamY via fixedReflectionContainerLayer.mask.
-                fixedReflectionContainerLayer.addSublayer(reflBackdrop)
-                fixedReflectionContainerLayer.mask = fixedReflectionMaskLayer
-                fixedReflectionContainerLayer.opacity = 0
-                reflectionOverlayView.layer?.addSublayer(fixedReflectionContainerLayer)
-                addSubview(reflectionOverlayView)
-                fixedReflectionBackdropLayer = reflBackdrop
-            }
+            // Keep fixedReflectionContainerLayer hidden (unused: opacity was always 0) so WindowServer does not
+            // maintain a second full-resolution scale=1.0 CABackdropLayer with displacementMap + gaussianBlur.
+            fixedReflectionContainerLayer.isHidden = true
+            fixedReflectionContainerLayer.opacity = 0
             isRefractiveGlassEnabled = BrowserSettings.shared.refractiveGlassToolbar
             updateBackdropFiltersForMode()
             return
@@ -476,15 +501,38 @@ final class ToolbarGlassView: NSView {
 
     private func installLiquidGlassViewIfAvailable() {
         if #available(macOS 26.0, *) {
-            let gv = NSGlassEffectView()
-            gv.style = .clear
-            gv.cornerRadius = Self.refractiveEdgeHeight
-            gv.wantsLayer = true
-            gv.layer?.mask = liquidGlassMaskLayer
-            gv.isHidden = !BrowserSettings.shared.refractiveGlassToolbar
-            addSubview(gv)
-            liquidGlassView = gv
-            ToolbarGlassHDRGuard.shared.register(gv)
+            // Keep immutable light & dark NSGlassEffectView siblings inside one masked container so
+            // light<->dark transitions smoothly crossfade alpha at 120Hz instead of snapping/flashing
+            // when mutating NSGlassEffectView.appearance in place.
+            let host = PassthroughReflectionView()
+            host.wantsLayer = true
+            host.layer?.mask = liquidGlassMaskLayer
+            host.isHidden = !BrowserSettings.shared.refractiveGlassToolbar
+
+            let lightGV = NSGlassEffectView()
+            lightGV.style = .clear
+            lightGV.cornerRadius = Self.refractiveEdgeHeight
+            lightGV.appearance = NSAppearance(named: .aqua)
+            lightGV.wantsLayer = true
+            lightGV.alphaValue = 1.0
+            lightGV.isHidden = false
+            host.addSubview(lightGV)
+
+            let darkGV = NSGlassEffectView()
+            darkGV.style = .clear
+            darkGV.cornerRadius = Self.refractiveEdgeHeight
+            darkGV.appearance = NSAppearance(named: .darkAqua)
+            darkGV.wantsLayer = true
+            darkGV.alphaValue = 0.0
+            darkGV.isHidden = true
+            host.addSubview(darkGV)
+
+            addSubview(host)
+            liquidGlassView = host
+            liquidGlassLightView = lightGV
+            liquidGlassDarkView = darkGV
+            ToolbarGlassHDRGuard.shared.register(lightGV)
+            ToolbarGlassHDRGuard.shared.register(darkGV)
         }
     }
 

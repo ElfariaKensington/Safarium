@@ -756,20 +756,37 @@ void SXBrowserApp::OnBeforeCommandLineProcessing(
 
   // Keep Chromium BackForwardCache + PaintHolding (same-origin AND cross-origin) + Prerender2 active
   // for zero-flash Back/Forward, Speculation Rules prerender/prefetch, and link navigations,
-  // and enable ThirdPartyStoragePartitioning + PartitionedCookies.
-  command_line->AppendSwitchWithValue("enable-features", "BackForwardCache:enable_same_site/true/all_extensions_allowed/true/TimeToLiveInBackForwardCacheInSeconds/600,BackForwardCacheMemoryControls,AllowPageWithIDBConnectionInBFCache,PaintHolding,PaintHoldingCrossOrigin,Prerender2,WebAuthenticationPasskeys,WebAuthenticationMacPlatformAuthenticator,ThirdPartyStoragePartitioning,PartitionedCookies,OverscrollEffectOnNonRootScrollers,ElasticOverscrollBackgroundPaintLocationFix,ElasticOverscrollUseEventDeltaForAxisSelection");
+  // enable ThirdPartyStoragePartitioning + PartitionedCookies, and opt into V8CompileHints +
+  // BlinkGeometryMapperViewportFastPath for faster script startup and viewport geometry queries.
+  command_line->AppendSwitchWithValue("enable-features", "BackForwardCache:enable_same_site/true/all_extensions_allowed/true/TimeToLiveInBackForwardCacheInSeconds/600,BackForwardCacheMemoryControls,AllowPageWithIDBConnectionInBFCache,PaintHolding,PaintHoldingCrossOrigin,Prerender2,WebAuthenticationPasskeys,WebAuthenticationMacPlatformAuthenticator,ThirdPartyStoragePartitioning,PartitionedCookies,OverscrollEffectOnNonRootScrollers,ElasticOverscrollBackgroundPaintLocationFix,ElasticOverscrollUseEventDeltaForAxisSelection,V8CompileHints,BlinkGeometryMapperViewportFastPath");
 
   // Disable Privacy Sandbox / Topics / FLEDGE / Attribution Reporting telemetry while keeping
-  // standard NetworkPrediction available for non-private browsing profiles.
-  command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,TrustTokens,ConversionMeasurement,OptimizationHints,InterestFeedContentSuggestions");
+  // Private State Tokens (TrustTokens) enabled so Incognito anti-fraud checks (Google/Cloudflare) avoid CAPTCHAs.
+  command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,InterestFeedContentSuggestions");
+
+  // Tune V8 for Apple Silicon (M-series multi-core P-cores): enable Turbolev/Maglev-future compiler
+  // pipeline, concurrent MinorMS young-gen GC, high-priority concurrent Sparkplug/Maglev JIT threads,
+  // eager feedback allocation, faster hot-function tier-up, and an on-demand 32MB semi-space ceiling.
+  if (!command_line->HasSwitch("js-flags")) {
+    command_line->AppendSwitchWithValue(
+        "js-flags",
+        "--future --maglev-future --minor-ms --concurrent-minor-ms-marking "
+        "--no-lazy-feedback-allocation --no-flush-bytecode --no-flush-baseline-code "
+        "--concurrent-sparkplug --concurrent-sparkplug-high-priority-threads "
+        "--concurrent-maglev-high-priority-threads --concurrent-maglev-max-threads=4 "
+        "--concurrent-sparkplug-max-threads=4 --max-semi-space-size=32 "
+        "--invocation-count-for-maglev=150 --invocation-count-for-turbofan=1500");
+  }
 
   // Disable Chromium's built-in macOS HistorySwiper / HistoryOverlayView (circular Back/Forward arrows);
   // Safarium's native AppKit SwipeNavigationController handles 120Hz Safari page-slide gestures exclusively.
   command_line->AppendSwitchWithValue("overscroll-history-navigation", "0");
 
-  // Disable Chrome's first-run / welcome promos while keeping genuine chrome/ runtime intact.
+  // Disable Chrome's first-run / welcome promos and unused component-updater/telemetry pings.
   command_line->AppendSwitch("no-first-run");
   command_line->AppendSwitch("no-default-browser-check");
+  command_line->AppendSwitch("disable-component-update");
+  command_line->AppendSwitch("disable-domain-reliability");
 
   // Load persisted MV3 extensions from ~/Library/Application Support/Safarium/Profile/SafariumExtensions/
   NSArray<NSString *> *extDirs = [[SXEngineRuntime sharedRuntime] startupExtensionDirectories];

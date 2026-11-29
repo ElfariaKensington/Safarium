@@ -427,6 +427,41 @@ static NSString *SXResolveLocalizedMessage(NSString *extDir,
   return rawValue;
 }
 
+static NSDictionary * _Nullable SXReadManifestInDirectory(NSString *dir) {
+  NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"manifest.json"]];
+  NSDictionary *m = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  return [m isKindOfClass:[NSDictionary class]] ? m : nil;
+}
+
+/// Chromium ID implied by the manifest's "key" (nil for unsigned packages, whose ID depends on their folder).
+static NSString * _Nullable SXKeyDerivedIDForManifest(NSDictionary *manifest) {
+  NSString *keyB64 = manifest[@"key"];
+  if (![keyB64 isKindOfClass:[NSString class]] || keyB64.length == 0) return nil;
+  NSData *kd = [[NSData alloc] initWithBase64EncodedString:keyB64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+  return kd.length > 0 ? SXChromiumIDFromBytes(kd.bytes, kd.length) : nil;
+}
+
+static NSString *SXResolvedManifestName(NSString *dir, NSDictionary *manifest) {
+  NSString *name = SXResolveLocalizedMessage(dir, manifest, manifest[@"name"]);
+  return [[name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+}
+
+/// Toolbar items are rebuilt on every badge update and tab switch; reuse the decoded icon (and its identity, so the
+/// toolbar does not swap images) until the file changes on disk (e.g. the extension is reinstalled).
+static NSImage * _Nullable SXCachedExtensionIcon(NSString *path) {
+  static NSCache<NSString *, NSImage *> *cache;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ cache = [[NSCache alloc] init]; });
+  NSDate *mtime = [[[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil] fileModificationDate];
+  NSString *key = [NSString stringWithFormat:@"%@|%f", path, mtime.timeIntervalSince1970];
+  NSImage *img = [cache objectForKey:key];
+  if (!img) {
+    img = [[NSImage alloc] initWithContentsOfFile:path];
+    if (img) [cache setObject:img forKey:key];
+  }
+  return img;
+}
+
 static NSString * _Nullable SXPickBestIconPath(NSString *extDir, id iconSpec) {
   NSString *rel = nil;
   if ([iconSpec isKindOfClass:[NSString class]]) {
@@ -593,6 +628,44 @@ static SXBrowserTab * _Nullable SXFindActiveVisibleTab(void) {
     }
   }
   return tabs.firstObject;
+}
+
+// The web tab on screen in the frontmost browser window, or nil when that window shows a native page (Start Page,
+// History...). Unlike SXFindActiveVisibleTab it never falls back to a hidden tab, so toolbar badges never show
+// another tab's counts.
+static SXBrowserTab * _Nullable SXFindFrontmostShownTab(void) {
+  SXEngineRuntime *runtime = [SXEngineRuntime sharedRuntime];
+  if (runtime.hasForegroundTabHint) {
+    // The shell knows which tab is in front (the outgoing web view stays visible ~0.5 s after a switch).
+    return runtime.foregroundTab;
+  }
+  NSArray<SXBrowserTab *> *tabs = [runtime activeTabs];
+  NSMutableSet<NSWindow *> *browserWindows = [NSMutableSet set];
+  for (SXBrowserTab *t in tabs) {
+    if (t.contentView.window) [browserWindows addObject:t.contentView.window];
+  }
+  NSWindow *front = nil;
+  for (NSWindow *candidate in @[ NSApp.mainWindow ?: [NSNull null], NSApp.keyWindow ?: [NSNull null] ]) {
+    if ([candidate isKindOfClass:[NSWindow class]] && [browserWindows containsObject:candidate]) {
+      front = candidate;
+      break;
+    }
+  }
+  if (!front) {
+    // In the background there is no main window: use the top-most window that hosts tabs.
+    for (NSWindow *w in NSApp.orderedWindows) {
+      if ([browserWindows containsObject:w]) {
+        front = w;
+        break;
+      }
+    }
+  }
+  for (SXBrowserTab *t in tabs) {
+    if (t.contentView.window == front && front != nil && !t.contentView.isHidden) {
+      return t;
+    }
+  }
+  return nil;
 }
 
 class SXExtensionPopupClient : public CefClient,
@@ -2564,7 +2637,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
 
   NSString *iconPath = SXPickBestIconPath(dir, action[@"default_icon"])
                            ?: SXPickBestIconPath(dir, manifest[@"icons"]);
-  NSImage *icon = iconPath ? [[NSImage alloc] initWithContentsOfFile:iconPath] : nil;
+  NSImage *icon = iconPath ? SXCachedExtensionIcon(iconPath) : nil;
 
   NSURL *popupURL = nil;
   if ([action[@"default_popup"] isKindOfClass:[NSString class]]) {
@@ -2582,7 +2655,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
   NSString *badgeText = nil;
   NSColor *badgeColor = nil;
   {
-    SXBrowserTab *activeTab = SXFindActiveVisibleTab();
+    SXBrowserTab *activeTab = SXFindFrontmostShownTab();
     int activeTabId = activeTab ? [activeTab chromiumBrowserIdentifier] : -1;
     std::string activeNormURL;
     std::string activeHost;
@@ -3935,6 +4008,38 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
   return repairedConverted;
 }
 
+/// The installed copy of the extension in `packageDir`, if any, so a reinstall updates it in place instead of adding a
+/// second copy. Signed packages match by key-derived ID; unsigned ones (whose Chromium ID depends on their folder) match
+/// by name, unless both copies are signed with different keys.
+- (nullable NSMutableDictionary *)installedEntryMatchingPackageAtDirectory:(NSString *)packageDir
+                                                                     keyID:(nullable NSString *)keyIDOverride {
+  NSDictionary *incoming = SXReadManifestInDirectory(packageDir);
+  if (!incoming) return nil;
+  NSString *incomingKeyID = [(keyIDOverride ?: SXKeyDerivedIDForManifest(incoming)) lowercaseString];
+  NSString *incomingName = SXResolvedManifestName(packageDir, incoming);
+  NSMutableDictionary *nameMatch = nil;
+  for (NSMutableDictionary *e in self.registryEntries) {
+    NSString *path = [e[@"path"] isKindOfClass:[NSString class]] ? e[@"path"] : nil;
+    if (path.length == 0) continue;
+    NSString *eid = [e[@"extensionID"] isKindOfClass:[NSString class]] ? [e[@"extensionID"] lowercaseString] : nil;
+    NSString *sid = [e[@"storeID"] isKindOfClass:[NSString class]] ? [e[@"storeID"] lowercaseString] : nil;
+    NSDictionary *existing = SXReadManifestInDirectory(path);
+    NSString *existingKeyID = [(existing ? SXKeyDerivedIDForManifest(existing) : nil) lowercaseString];
+    if (incomingKeyID.length > 0 &&
+        ([incomingKeyID isEqualToString:eid] || [incomingKeyID isEqualToString:sid] ||
+         [incomingKeyID isEqualToString:existingKeyID])) {
+      return e;
+    }
+    BOOL keysConflict = incomingKeyID.length > 0 && existingKeyID.length > 0 &&
+                        ![incomingKeyID isEqualToString:existingKeyID];
+    if (!nameMatch && !keysConflict && existing && incomingName.length > 0 &&
+        [incomingName isEqualToString:SXResolvedManifestName(path, existing)]) {
+      nameMatch = e;
+    }
+  }
+  return nameMatch;
+}
+
 - (void)loadUnpackedExtensionAtPath:(NSString *)directoryPath
                          completion:(nullable void (^)(SXExtensionItem * _Nullable, NSError * _Nullable))completion {
   NSString *norm = [directoryPath stringByStandardizingPath];
@@ -3950,9 +4055,15 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
   }
 
   // Copy unpacked extension into persistent SafariumExtensions storage so it survives even if source moves.
+  // Reinstalling an extension that is already installed (e.g. a newer build from another folder) replaces that copy
+  // in place: same folder, same ID, same storage, one toolbar item.
   NSString *slug = SXChromiumIDFromPath(norm);
   NSString *destDir = [self.extensionsRootDir
       stringByAppendingPathComponent:[NSString stringWithFormat:@"unpacked-%@", slug]];
+  NSString *matchedPath = [self installedEntryMatchingPackageAtDirectory:norm keyID:nil][@"path"];
+  if ([matchedPath isKindOfClass:[NSString class]] && [matchedPath hasPrefix:self.extensionsRootDir]) {
+    destDir = matchedPath;
+  }
   if (![norm hasPrefix:self.extensionsRootDir]) {
     [fm removeItemAtPath:destDir error:nil];
     NSError *cpErr = nil;
@@ -3992,17 +4103,34 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
     NSString *derivedID = pubKey.length > 0
                               ? SXChromiumIDFromBytes(pubKey.bytes, pubKey.length)
                               : SXChromiumIDFromBytes(zip.bytes, MIN(zip.length, (NSUInteger)4096));
-    NSString *destDir = [self.extensionsRootDir
-        stringByAppendingPathComponent:[NSString stringWithFormat:@"crx-%@", derivedID]];
+    // Unpack beside the installed extensions first: the final folder depends on whether this extension is already
+    // installed (unsigned packages - often plain ZIPs named .crx - get a new byte-derived ID for every build).
+    NSString *stagingDir = [self.extensionsRootDir
+        stringByAppendingPathComponent:[NSString stringWithFormat:@".staging-%@", [[NSUUID UUID] UUIDString]]];
     NSError *unpackErr = nil;
-    if (!SXUnpackZipDataToDirectory(zip, destDir, &unpackErr)) {
+    if (!SXUnpackZipDataToDirectory(zip, stagingDir, &unpackErr)) {
       if (completion) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, unpackErr); });
       }
       return;
     }
-    [self injectPublicKeyIfMissing:pubKey intoDirectory:destDir];
     dispatch_async(dispatch_get_main_queue(), ^{
+      NSFileManager *fm = [NSFileManager defaultManager];
+      NSString *destDir = [self.extensionsRootDir
+          stringByAppendingPathComponent:[NSString stringWithFormat:@"crx-%@", derivedID]];
+      NSString *matchedPath = [self installedEntryMatchingPackageAtDirectory:stagingDir
+                                                                       keyID:(pubKey.length > 0 ? derivedID : nil)][@"path"];
+      if ([matchedPath isKindOfClass:[NSString class]] && [matchedPath hasPrefix:self.extensionsRootDir]) {
+        destDir = matchedPath;
+      }
+      [fm removeItemAtPath:destDir error:nil];
+      NSError *moveErr = nil;
+      if (![fm moveItemAtPath:stagingDir toPath:destDir error:&moveErr]) {
+        [fm removeItemAtPath:stagingDir error:nil];
+        if (completion) completion(nil, moveErr);
+        return;
+      }
+      [self injectPublicKeyIfMissing:pubKey intoDirectory:destDir];
       [self hotLoadDirectoryIntoChromium:destDir
                                  storeID:(pubKey.length > 0 ? derivedID : nil)
                               completion:completion];

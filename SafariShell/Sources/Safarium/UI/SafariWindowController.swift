@@ -278,6 +278,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let backForwardCluster = GlassToolbarClusterView(spacing: 0, mergeSpacing: 0)
     private var backForwardWidthConstraint: NSLayoutConstraint?
     private var lastAnimatedBackForwardState: (canBack: Bool, canForward: Bool)?
+    /// End time of the running toolbar chain animation (back/forward pop in/out); refreshes before it leave it alone.
+    private var toolbarChainAnimatingUntil: CFTimeInterval = 0
+    private var lastPublishedForegroundTabKey: String?
     private lazy var backForwardCapsule: GlassActionCapsule = GlassActionCapsule(specs: [
         .init(id: "back", symbolName: "chevron.backward", tooltip: "Back (⌘[)", width: 36, pointSize: 15.5, weight: .regular, onClick: { [weak self] in self?.navigateBackInActiveTab() }),
         .init(id: "forward", symbolName: "chevron.forward", tooltip: "Forward (⌘])", width: 36, pointSize: 15.5, weight: .regular, onClick: { [weak self] in self?.navigateForwardInActiveTab() })
@@ -1580,7 +1583,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         engine.onExtensionsDidUpdate = { [weak self] exts in
             DispatchQueue.main.async {
-                self?.refreshExtensionsUI(exts)
+                self?.scheduleCoalescedExtensionsRefresh(exts)
             }
         }
         refreshExtensionsUI(engine.installedExtensions(), animated: false)
@@ -2177,24 +2180,24 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     tab.setScrollInteractionActive(true)
                 }
             } else if momentumEnded || fingersEnded {
-                // Keep scroll-interaction suppression active across both the finger-to-momentum gap and
-                // Chromium's ~400ms compositor rubber-band bounce so top-edge GPU readbacks never fire mid-recoil.
-                self.scrollIdleWorkItem?.cancel()
-                let settleDelay: TimeInterval = 0.42
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.scrollIdleWorkItem = nil
-                    self.isTrackpadScrollActive = false
-                    if !self.elasticScrollEngine.isElasticInteractionActive {
-                        self.activeTab?.setScrollInteractionActive(false)
-                        if let pending = self.pendingAdaptiveTheme {
-                            self.pendingAdaptiveTheme = nil
-                            self.applyAdaptiveTheme(pending.theme, animated: pending.animated)
-                        }
-                    }
+        // Keep a brief settle window across the finger-to-momentum gap so top-edge GPU readbacks don't fire
+        // mid-gesture, without stranding toolbar color updates ~0.5s after scroll stops.
+        self.scrollIdleWorkItem?.cancel()
+        let settleDelay: TimeInterval = 0.08
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.scrollIdleWorkItem = nil
+            self.isTrackpadScrollActive = false
+            if !self.elasticScrollEngine.isElasticInteractionActive {
+                self.activeTab?.setScrollInteractionActive(false)
+                if let pending = self.pendingAdaptiveTheme {
+                    self.pendingAdaptiveTheme = nil
+                    self.applyAdaptiveTheme(pending.theme, animated: pending.animated)
                 }
-                self.scrollIdleWorkItem = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
+            }
+        }
+        self.scrollIdleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
             }
             let consumed = self.elasticScrollEngine.handleScrollWheel(event)
             if consumed { return nil }
@@ -5221,7 +5224,32 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             )
         }
         let layout = BrowserSettings.shared.tabLayout
+
+        // Back/forward first: when its capsule appears or collapses the address bar's width changes, and the tab strip
+        // must lay out against that final width in the same frame (otherwise it settles ~0.4 s later in one jump).
+        var animateBackForwardPop = false
+        if isOverviewToolbarActive {
+            backForwardCapsule.setEnabled(false, for: "back")
+            backForwardCapsule.setEnabled(false, for: "forward")
+            rightActionCapsule.setEnabled(false, for: "share")
+        } else {
+            let canBack = activeTab?.canGoBack ?? false
+            let canFwd = activeTab?.canGoForward ?? false
+            if let prev = lastAnimatedBackForwardState,
+               (prev.canBack != canBack || prev.canForward != canFwd),
+               window?.isVisible == true {
+                animateBackForwardPop = true
+            }
+            lastAnimatedBackForwardState = (canBack, canFwd)
+            backForwardCapsule.setEnabled(canBack, for: "back")
+            backForwardCapsule.setEnabled(canFwd, for: "forward")
+            let canShare = !(activeTab?.isNativeInternalPage ?? true)
+            rightActionCapsule.setEnabled(canShare, for: "share")
+        }
+        // Update tab bar item identity BEFORE animating the back/forward capsule width change so a tab switch
+        // never runs `tabAddressBar.update` while `activeLayoutAnimationCount > 0` from the width animation.
         tabAddressBar.update(items: items, animated: animatedTabBar)
+        updateToolbarExtensionConstraints(animated: animateBackForwardPop)
         sidebarView.update(tabs: items)
         updateSeparateTabStripVisibility(animated: false)
         updateVerticalTabRailVisibility(animated: false)
@@ -5243,27 +5271,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 window?.title = winTitle
             }
         }
+        publishForegroundTabForExtensions()
+    }
 
-        var animateBackForwardPop = false
-        if isOverviewToolbarActive {
-            backForwardCapsule.setEnabled(false, for: "back")
-            backForwardCapsule.setEnabled(false, for: "forward")
-            rightActionCapsule.setEnabled(false, for: "share")
-        } else {
-            let canBack = activeTab?.canGoBack ?? false
-            let canFwd = activeTab?.canGoForward ?? false
-            if let prev = lastAnimatedBackForwardState,
-               (prev.canBack != canBack || prev.canForward != canFwd),
-               window?.isVisible == true {
-                animateBackForwardPop = true
-            }
-            lastAnimatedBackForwardState = (canBack, canFwd)
-            backForwardCapsule.setEnabled(canBack, for: "back")
-            backForwardCapsule.setEnabled(canFwd, for: "forward")
-            let canShare = !(activeTab?.isNativeInternalPage ?? true)
-            rightActionCapsule.setEnabled(canShare, for: "share")
-        }
-        updateToolbarExtensionConstraints(animated: animateBackForwardPop)
+    /// Extension badges show the counts of the tab the user is looking at. The engine cannot tell from view visibility
+    /// (the outgoing web view stays on screen ~0.5 s after a switch and native pages have no web view), so the active
+    /// tab of the frontmost window is reported here, and badges are refreshed in the same frame when it changes.
+    private func publishForegroundTabForExtensions() {
+        guard let window, NSApp.mainWindow == nil || NSApp.mainWindow === window else { return }
+        let key = activeTab.map { "\($0.tabID)|\($0.isNativeInternalPage)" } ?? "none"
+        engine.setForegroundTab(activeTab)
+        guard key != lastPublishedForegroundTabKey else { return }
+        lastPublishedForegroundTabKey = key
+        refreshExtensionsUI(engine.installedExtensions(), animated: false)
     }
 
     // MARK: - Chrome Web Store Extensions UI
@@ -5291,15 +5311,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             backForwardCapsule.setHidden(!canFwd, for: "forward", animated: animateButtonsInsideCluster)
         }
         let targetBackW: CGFloat = hasBackForwardContent ? backForwardCapsule.currentRequiredWidth : 0.0
+        // Tab events (load state, favicon, title of any tab) refresh the toolbar many times while the back/forward
+        // capsule animates; those calls must not snap its visibility or alpha mid-animation.
+        let chainAnimationInFlight = !animated && CACurrentMediaTime() < toolbarChainAnimatingUntil
         if hasBackForwardContent {
             backForwardCluster.isHidden = false
             if animated && wasBackForwardClusterHidden {
                 backForwardCluster.wantsLayer = true
                 backForwardCluster.alphaValue = 0.0
-            } else {
+            } else if !chainAnimationInFlight {
                 backForwardCluster.alphaValue = 1.0
             }
-        } else if !animated {
+        } else if !animated && !chainAnimationInFlight {
             backForwardCluster.isHidden = true
             backForwardCluster.alphaValue = 1.0
         }
@@ -5347,11 +5370,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         if animated {
             let isHidingCluster = !hasBackForwardContent && !wasBackForwardClusterHidden
+            let duration: TimeInterval = isHidingCluster ? 0.16 : 0.22
+            toolbarChainAnimatingUntil = CACurrentMediaTime() + duration
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = isHidingCluster ? 0.16 : 0.22
+                ctx.duration = duration
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.20, 1.0, 0.32, 1.0)
                 ctx.allowsImplicitAnimation = true
-                apply(true)
+                // Final constants + ONE layout pass inside the implicit context: every view (and the address bar)
+                // gets its final frame now and animates to it on the GPU. Animating the constants instead re-solves
+                // layout per frame, which the tab strip can't follow and later refreshes snap to the end.
+                tabAddressBar.animateNextWidthChange(duration: duration, timingFunction: ctx.timingFunction)
+                apply(false)
                 self.toolbarBarView.layoutSubtreeIfNeeded()
                 if hasBackForwardContent && wasBackForwardClusterHidden {
                     self.backForwardCluster.animator().alphaValue = 1.0
@@ -5512,6 +5541,35 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         views.append(leftCustomActionCluster)
         views.append(extensionsCoordinator.capsule(for: .leftOfAddressBar))
         return views
+    }
+
+    private var pendingExtensionsRefreshWorkItem: DispatchWorkItem?
+    private var lastAppliedExtensionIDs: [String] = []
+    private var lastAppliedExtensionDigest: String = ""
+
+    private func scheduleCoalescedExtensionsRefresh(_ extensions: [BrowserExtensionItem]) {
+        let ids = extensions.map(\.id)
+        let digest = extensions.map { "\($0.id)|\($0.name)|\($0.badgeText ?? "")|\($0.enabled)" }.joined(separator: ";")
+        if ids == lastAppliedExtensionIDs {
+            // Skip identical refreshes completely, and coalesce rapid uBlock badge count storms (150ms)
+            // so tracker-heavy infinite scroll never spams main-thread CATransactions and Auto Layout.
+            if digest == lastAppliedExtensionDigest { return }
+            pendingExtensionsRefreshWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingExtensionsRefreshWorkItem = nil
+                self.lastAppliedExtensionDigest = digest
+                self.refreshExtensionsUI(extensions, animated: false)
+            }
+            pendingExtensionsRefreshWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+            return
+        }
+        pendingExtensionsRefreshWorkItem?.cancel()
+        pendingExtensionsRefreshWorkItem = nil
+        lastAppliedExtensionIDs = ids
+        lastAppliedExtensionDigest = digest
+        refreshExtensionsUI(extensions)
     }
 
     func refreshExtensionsUI(_ extensions: [BrowserExtensionItem], animated: Bool = true) {
@@ -6723,12 +6781,20 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // rendered (translucent bars like apple.com's nav show the page through them), which matches it far better
         // than the bar's CSS colour.
         if let effectiveFixed = resolvedFixedHeaderColor(for: tab, sampleOverride: sample.color) {
+            let prevTheme = chromeController.currentTheme
             chromeController.apply(sample: TopEdgeColorSample(color: effectiveFixed), animated: true)
-            syncWebToolbarFrost(fixedColor: effectiveFixed, animated: true)
+            if prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
+               prevTheme.sampledColor == chromeController.currentTheme.sampledColor {
+                syncWebToolbarFrost(fixedColor: effectiveFixed, animated: true)
+            }
             return
         }
+        let prevTheme = chromeController.currentTheme
         chromeController.apply(sample: sample, animated: true)
-        syncWebToolbarFrost(fixedColor: nil, animated: true)
+        if prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
+           prevTheme.sampledColor == chromeController.currentTheme.sampledColor {
+            syncWebToolbarFrost(fixedColor: nil, animated: true)
+        }
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFixedHeaderColor color: NSColor?) {
@@ -6737,14 +6803,22 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             deferredRevealWebToolbarSyncTabID = nil
         }
         if let effectiveFixed = resolvedFixedHeaderColor(for: tab) {
+            let prevTheme = chromeController.currentTheme
             let sample = TopEdgeColorSample(color: effectiveFixed)
             chromeController.apply(sample: sample, animated: true)
-            syncWebToolbarFrost(fixedColor: effectiveFixed, animated: true)
+            if prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
+               prevTheme.sampledColor == chromeController.currentTheme.sampledColor {
+                syncWebToolbarFrost(fixedColor: effectiveFixed, animated: true)
+            }
         } else {
+            let prevTheme = chromeController.currentTheme
             if let cachedSample = tab.lastTopEdgeColorSample {
                 chromeController.apply(sample: cachedSample, animated: true)
             }
-            syncWebToolbarFrost(fixedColor: nil, animated: true)
+            if prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
+               prevTheme.sampledColor == chromeController.currentTheme.sampledColor {
+                syncWebToolbarFrost(fixedColor: nil, animated: true)
+            }
         }
     }
 
@@ -7749,6 +7823,10 @@ private final class SeparateTabStripView: NSView {
                     activePillSurface.layer?.shadowOpacity = 0.28
                     activePillSurface.layer?.shadowRadius = 3.0
                     activePillSurface.layer?.shadowOffset = CGSize(width: 0, height: -1)
+                    if activePillSurface.bounds.width > 1, activePillSurface.bounds.height > 1 {
+                        let r = activePillSurface.bounds.height * 0.5
+                        activePillSurface.layer?.shadowPath = CGPath(roundedRect: activePillSurface.bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+                    }
                 } else {
                     gv.tintColor = NSColor(
                         srgbRed: fill.redComponent,
@@ -8695,6 +8773,8 @@ private final class VerticalTabRailView: NSView {
         panel.hasShadow = true
         panel.ignoresMouseEvents = false
         panel.level = .floating
+        panel.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        panel.isExcludedFromWindowsMenu = true
         panel.alphaValue = 0.0
 
         let host = VerticalHoverPillHostView(
@@ -9364,4 +9444,23 @@ private struct ToolbarChainNode {
     let key: ObjectIdentifier
     let leading: NSLayoutXAxisAnchor
     let trailing: NSLayoutXAxisAnchor
+}
+
+// MARK: - Debug hooks for automated checks (SAFARIUM_FREEZE_DEBUG only, see AppDelegate)
+
+extension SafariWindowController {
+    func debugCloseActiveTab() {
+        closeTab(at: activeTabIndex)
+    }
+
+    func debugNavigateActiveTab(to urlString: String) {
+        guard let url = URL(string: urlString) else { return }
+        navigateActiveTab(to: url)
+    }
+
+    func debugTabSummary() -> [[String: Any]] {
+        tabs.enumerated().map { idx, t in
+            ["index": idx, "title": t.title, "url": t.currentURL?.absoluteString ?? "", "active": idx == activeTabIndex]
+        }
+    }
 }

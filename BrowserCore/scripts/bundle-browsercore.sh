@@ -46,7 +46,13 @@ else
   ditto "${CEF_FRAMEWORK}" "${FRAMEWORKS_DIR}/Chromium Embedded Framework.framework"
 fi
 
-# 3. Copy all 5 macOS CEF Helper .app bundles (rename prefix if app bundle has a different executable name)
+# 3. Regenerate helper bundles whenever SafariumHelper was rebuilt or Aperitif helpers are missing, then copy all Helper .app bundles
+HELPER_BIN="${BUILD_DIR}/SafariumHelper"
+HELPER_MAIN_EXEC="${BUILD_DIR}/helpers/Safarium Helper.app/Contents/MacOS/Safarium Helper"
+HELPER_APERITIF_EXEC="${BUILD_DIR}/helpers/Safarium Helper (Aperitif).app/Contents/MacOS/Safarium Helper (Aperitif)"
+if [[ -x "${HELPER_BIN}" ]] && [[ ! -f "${HELPER_MAIN_EXEC}" || ! -f "${HELPER_APERITIF_EXEC}" || "${HELPER_BIN}" -nt "${HELPER_MAIN_EXEC}" ]]; then
+  "${SCRIPT_DIR}/make-helper-bundles.sh" "${HELPER_BIN}" "${BUILD_DIR}/helpers" "${ENTITLEMENTS}"
+fi
 APP_NAME="$(basename "${APP_BUNDLE}" .app)"
 for helper_src in "${BUILD_DIR}/helpers/"*.app; do
   base="$(basename "${helper_src}")"

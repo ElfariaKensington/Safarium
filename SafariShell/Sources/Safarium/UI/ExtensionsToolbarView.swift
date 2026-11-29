@@ -2614,6 +2614,10 @@ final class ExtensionPopoverController: NSObject, NSPopoverDelegate {
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = false
+            panel.level = .floating
+            panel.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+            panel.isExcludedFromWindowsMenu = true
+            panel.isReleasedWhenClosed = false
             panel.isMovable = false
             panel.isMovableByWindowBackground = false
             panel.acceptsMouseMovedEvents = true

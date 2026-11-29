@@ -1149,9 +1149,15 @@ static NSImage * _Nullable SXDecodeDownscaledPreviewImage(NSData *jpegData,
   if (!cgImg) {
     return nil;
   }
-  NSSize pointSize = logicalSize;
-  if (pointSize.width < 2.0 || pointSize.height < 2.0) {
-    pointSize = NSMakeSize(CGImageGetWidth(cgImg), CGImageGetHeight(cgImg));
+  // Always preserve the bitmap's true pixel aspect ratio so a background tab resized before
+  // snapshot capture never gets stretched in Tab Overview.
+  size_t pxW = CGImageGetWidth(cgImg);
+  size_t pxH = CGImageGetHeight(cgImg);
+  NSSize pointSize;
+  if (logicalSize.width >= 2.0 && pxW > 0 && pxH > 0) {
+    pointSize = NSMakeSize(logicalSize.width, round(logicalSize.width * ((double)pxH / (double)pxW)));
+  } else {
+    pointSize = NSMakeSize(pxW, pxH);
   }
   NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
   CGImageRelease(cgImg);
@@ -1193,8 +1199,8 @@ static NSImage * _Nullable SXCreateDownscaledPreviewFromCGImage(CGImageRef full,
   CGImageRef thumb = CGBitmapContextCreateImage(ctx);
   CGContextRelease(ctx);
   if (!thumb) return nil;
-  NSSize pointSize = (logicalSize.width >= 2.0 && logicalSize.height >= 2.0)
-                         ? logicalSize
+  NSSize pointSize = (logicalSize.width >= 2.0 && srcW > 0 && srcH > 0)
+                         ? NSMakeSize(logicalSize.width, round(logicalSize.width * ((double)srcH / (double)srcW)))
                          : NSMakeSize(dstW, dstH);
   NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:thumb];
   CGImageRelease(thumb);
@@ -1288,7 +1294,7 @@ static void SXApplyPrivacySnapshotToContext(
     ctx->SetPreference(name, v, err);
   };
 
-  setBoolPref("enable_do_not_track", snap->prevent_cross_site_tracking);
+  setBoolPref("enable_do_not_track", false);
   setIntPref("profile.default_content_setting_values.cookies", snap->block_all_cookies ? 2 : 1);
   setIntPref("profile.cookie_controls_mode", snap->prevent_cross_site_tracking ? 1 : 0);
   setBoolPref("privacy_sandbox.m1.topics_enabled", false);
@@ -1932,7 +1938,7 @@ class SXAuthPopupClient : public CefClient,
     CFTimeInterval hiddenAt = CACurrentMediaTime();
     _tabHiddenAt = hiddenAt;
     __weak SXBrowserTab *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       SXBrowserTab *strongSelf = weakSelf;
       if (strongSelf && !strongSelf->_tabActiveState && strongSelf->_tabHiddenAt == hiddenAt) {
         strongSelf->_standbyImage = nil;  // long in the background: free the memory
@@ -1958,6 +1964,8 @@ class SXAuthPopupClient : public CefClient,
     [[SXExtensionManager sharedManager] notifyActiveTabChanged];
   } else {
     [self handleHostViewVisibilityChanged:YES];
+    // Switching to a native page (Start Page) activates no web tab, so refresh badges on the way out too.
+    [[SXExtensionManager sharedManager] notifyActiveTabChanged];
   }
 }
 
@@ -2742,6 +2750,11 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
     devWindow.ignoresMouseEvents = NO;
     devWindow.titleVisibility = NSWindowTitleHidden;
     devWindow.titlebarAppearsTransparent = YES;
+    devWindow.collectionBehavior =
+        NSWindowCollectionBehaviorTransient |
+        NSWindowCollectionBehaviorIgnoresCycle |
+        NSWindowCollectionBehaviorFullScreenAuxiliary;
+    devWindow.excludedFromWindowsMenu = YES;
 
     NSWindow *mainWin = self.hostView.window ?: NSApp.keyWindow;
     if (mainWin) {
@@ -2823,8 +2836,12 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
   }
   NSWindow *mainWin = self.hostView.window;
   if (!mainWin || self.hostView.isHidden || !mainWin.isVisible || mainWin.isMiniaturized) {
+    if (self.devToolsWindow.parentWindow) {
+      [self.devToolsWindow.parentWindow removeChildWindow:self.devToolsWindow];
+    }
     [self.devToolsWindow setAlphaValue:0.0];
     [self.devToolsWindow setIgnoresMouseEvents:YES];
+    [self.devToolsWindow orderOut:nil];
     return;
   }
   SXEnsureBorderlessWindowCanBecomeKey(self.devToolsWindow);
@@ -3483,10 +3500,10 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   if (!timer) {
     return;
   }
-  const uint64_t intervalNs = (uint64_t)(3.0 * NSEC_PER_SEC);
-  const uint64_t leewayNs = (uint64_t)(0.4 * NSEC_PER_SEC);
+  const uint64_t intervalNs = (uint64_t)(12.0 * NSEC_PER_SEC);
+  const uint64_t leewayNs = (uint64_t)(2.0 * NSEC_PER_SEC);
   dispatch_source_set_timer(timer,
-                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                             intervalNs,
                             leewayNs);
   __weak SXBrowserTab *weakSelf = self;
@@ -3583,7 +3600,15 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     return;
   }
   CFTimeInterval now = CACurrentMediaTime();
-  CFTimeInterval minInterval = force ? 0.25 : 2.6;
+  // When completely idle on the exact same history entry and scroll position with a valid standby surface,
+  // skip redundant full-Retina PNG GPU readbacks for 30s (dramatically reduces idle main+GPU CPU burn).
+  if (!force && _standbyImage &&
+      self.lastSnapshotEntryID == self.currentNavigationEntryID &&
+      fabs(self.lastSnapshotScrollY - self.scrollY) <= 2.0 &&
+      _standbyCapturedAt > 0.0 && (now - _standbyCapturedAt) < 30.0) {
+    return;
+  }
+  CFTimeInterval minInterval = force ? 0.35 : 8.0;
   if (_lastPreviewCaptureTime > 0.0 && (now - _lastPreviewCaptureTime) < minInterval) {
     return;
   }
@@ -3718,11 +3743,12 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
                                     length:pngBytes.size()];
       NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:data];
       if (rep) {
-        // Construct true Retina NSImage: preserve full 2x pixel bitmap rep, set point size cleanly.
-        NSSize pointSize = logicalSize;
+        // Construct true Retina NSImage using the captured bitmap's own pixel aspect ratio so a
+        // deferred resize can never stretch the thumbnail in Tab Overview.
+        NSSize pointSize = NSMakeSize(rep.pixelsWide / backingScale,
+                                      rep.pixelsHigh / backingScale);
         if (pointSize.width < 2.0 || pointSize.height < 2.0) {
-          pointSize = NSMakeSize(rep.pixelsWide / backingScale,
-                                 rep.pixelsHigh / backingScale);
+          pointSize = logicalSize;
         }
         image = [[NSImage alloc] initWithSize:pointSize];
         [image addRepresentation:rep];
@@ -3825,8 +3851,9 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     // Renderer-initiated history navigations (history.back(), back/forward cache) never reach OnBeforeBrowse.
     [self handleMainFrameNavigationWillStart];
   }
+  BOOL wasMainLoading = NO;
   if (!isLoading) {
-    BOOL wasMainLoading = _mainFrameLoading;
+    wasMainLoading = _mainFrameLoading;
     _mainFrameLoading = NO;
     if (_freezeCommittedGeneration != _freezeGeneration) {
       // Navigation ended without committing a new document (download, 204, cancelled): unfreeze.
@@ -3846,7 +3873,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     self.estimatedProgress = 0.0;
   } else if (!isLoading) {
     self.estimatedProgress = 1.0;
-    if (wasLoading) {
+    if (wasLoading && wasMainLoading) {
       __weak SXBrowserTab *weakSelf = self;
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                      dispatch_get_main_queue(), ^{
@@ -4015,13 +4042,6 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   [self flushPendingOriginThemeResetIfNeeded];
   [self.colorSampler notifyMainFrameLoadEnded];
   __weak SXBrowserTab *weakSelf = self;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
-                 dispatch_get_main_queue(), ^{
-    SXBrowserTab *strongSelf = weakSelf;
-    if (strongSelf) {
-      [strongSelf capturePeriodicPreviewIfEligibleForce:YES];
-    }
-  });
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)),
                  dispatch_get_main_queue(), ^{
     SXBrowserTab *strongSelf = weakSelf;
@@ -5075,7 +5095,7 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   BOOL _contextInitialized;
   BOOL _reentrancyDetected;
   BOOL _isPumping;
-  BOOL _immediatePumpPending;
+  std::atomic<bool> _immediatePumpPending;
   CFTimeInterval _navigationBurstUntil;
   int _activeScrollTabsCount;
   std::mutex _downloadMutex;
@@ -5423,17 +5443,16 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
       _reentrancyDetected = YES;
       return;
     }
-    if (_immediatePumpPending) {
+    if (_immediatePumpPending.exchange(true, std::memory_order_acq_rel)) {
       return;
     }
-    _immediatePumpPending = YES;
     [self.pumpTimer invalidate];
     self.pumpTimer = nil;
     __weak SXEngineRuntime *weakSelf = self;
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
       SXEngineRuntime *strongSelf = weakSelf;
       if (!strongSelf) return;
-      strongSelf->_immediatePumpPending = NO;
+      strongSelf->_immediatePumpPending.store(false, std::memory_order_release);
       [strongSelf pumpMessageLoopWork];
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
@@ -5441,7 +5460,7 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   }
 
   // Do not overwrite an already-pending immediate pump with a delayed timer.
-  if (_immediatePumpPending) {
+  if (_immediatePumpPending.load(std::memory_order_acquire)) {
     return;
   }
 
@@ -5460,12 +5479,32 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
                                               }
                                               [strongSelf pumpMessageLoopWork];
                                             }];
+  // Eliminate macOS timer coalescing jitter on high-rate scroll/navigation frames while letting
+  // long idle timers coalesce for minimal battery/CPU wakeups.
+  self.pumpTimer.tolerance = (interval <= 0.020) ? 0.0 : MIN(0.05, interval * 0.2);
   [[NSRunLoop mainRunLoop] addTimer:self.pumpTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)scheduleMessagePumpWorkWithDelayMs:(int64_t)delayMs {
   if (NSThread.isMainThread) {
     [self scheduleMessagePumpWorkOnMainWithDelayMs:delayMs];
+  } else if (delayMs <= 0) {
+    if (!self.initialized) {
+      return;
+    }
+    // Single-hop lock-free wakeup directly onto the main CFRunLoop, skipping the extra
+    // scheduleMessagePumpWorkOnMainWithDelayMs -> CFRunLoopPerformBlock bounce on IO-thread IPC.
+    if (_immediatePumpPending.exchange(true, std::memory_order_acq_rel)) {
+      return;
+    }
+    __weak SXEngineRuntime *weakSelf = self;
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+      SXEngineRuntime *strongSelf = weakSelf;
+      if (!strongSelf) return;
+      strongSelf->_immediatePumpPending.store(false, std::memory_order_release);
+      [strongSelf pumpMessageLoopWork];
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
   } else {
     __weak SXEngineRuntime *weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -5486,17 +5525,25 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   [self.pumpTimer invalidate];
   self.pumpTimer = nil;
 
+  // Drain immediate chained Chromium IPC/compositor work within a tight 4ms budget before
+  // yielding back to AppKit, eliminating per-task CFRunLoop round-trip latency.
   _isPumping = YES;
-  _reentrancyDetected = NO;
-  CefDoMessageLoopWork();
+  int slices = 0;
+  const CFTimeInterval deadline = CACurrentMediaTime() + 0.004;
+  do {
+    _reentrancyDetected = NO;
+    CefDoMessageLoopWork();
+    slices++;
+  } while (_reentrancyDetected && slices < 6 && CACurrentMediaTime() < deadline);
   _isPumping = NO;
 
   if (_reentrancyDetected) {
     _reentrancyDetected = NO;
     [self scheduleMessagePumpWorkWithDelayMs:0];
-  } else if (!self.pumpTimer && !_immediatePumpPending) {
-    // Tick at 8ms (120Hz ProMotion) during active navigation bursts or scroll gestures, relaxing to 33ms when idle.
-    int64_t heartbeatMs = (_activeScrollTabsCount > 0 || CACurrentMediaTime() < _navigationBurstUntil) ? 8 : 33;
+  } else if (!self.pumpTimer && !_immediatePumpPending.load(std::memory_order_acquire)) {
+    // Tick at 8ms (120Hz ProMotion) during active navigation bursts or scroll gestures,
+    // relaxing to 250ms when idle (CEF invokes OnScheduleMessagePumpWork immediately whenever real work is due).
+    int64_t heartbeatMs = (_activeScrollTabsCount > 0 || CACurrentMediaTime() < _navigationBurstUntil) ? 8 : 250;
     [self scheduleMessagePumpWorkWithDelayMs:heartbeatMs];
   }
 }
@@ -5571,6 +5618,13 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
 
 - (NSArray<SXBrowserTab *> *)activeTabs {
   return [self.mutableTabs copy];
+}
+
+- (void)setForegroundTab:(nullable SXBrowserTab *)tab {
+  if (_hasForegroundTabHint && _foregroundTab == tab) return;
+  _hasForegroundTabHint = YES;
+  _foregroundTab = tab;
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
 }
 
 - (BOOL)isRemoteDebuggingActive {

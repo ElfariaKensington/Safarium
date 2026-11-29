@@ -143,15 +143,32 @@ final class WebViewportScrollerView: NSView {
         pageScale: CGFloat = 1.0,
         flashIfChanged: Bool
     ) {
+        let clampedScrollY = max(0, scrollY)
+        let clampedContentH = max(0, contentHeight)
+        let clampedViewportH = max(1, viewportHeight)
+        let clampedTopInset = max(0, topObscuredInset)
+        let clampedScale = max(1.0, pageScale)
+
+        let unchanged = abs(clampedScrollY - self.scrollY) < 0.05
+            && abs(clampedContentH - self.contentHeight) < 0.5
+            && abs(clampedViewportH - self.fullViewportHeight) < 0.5
+            && abs(clampedTopInset - self.topObscuredInset) < 0.5
+            && abs(clampedScale - self.pageScale) < 0.001
+        if unchanged && !flashIfChanged {
+            return
+        }
+
         let prevScrollY = self.scrollY
         let prevContentH = self.contentHeight
-        self.scrollY = max(0, scrollY)
-        self.contentHeight = max(0, contentHeight)
-        self.fullViewportHeight = max(1, viewportHeight)
-        self.topObscuredInset = max(0, topObscuredInset)
-        self.pageScale = max(1.0, pageScale)
+        self.scrollY = clampedScrollY
+        self.contentHeight = clampedContentH
+        self.fullViewportHeight = clampedViewportH
+        self.topObscuredInset = clampedTopInset
+        self.pageScale = clampedScale
 
-        layoutScrollerLayers(animatedWidth: false)
+        if !unchanged {
+            layoutScrollerLayers(animatedWidth: false)
+        }
 
         if !canScroll {
             hideImmediately()

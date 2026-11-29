@@ -492,6 +492,7 @@ protocol BrowserEngine: AnyObject {
     func applySettings(_ preferences: [String: Any])
     func clearWebsiteData(completion: @escaping (Bool) -> Void)
     func syncPrivacyPolicy(_ policy: [String: Any])
+    func setForegroundTab(_ tab: BrowserTabEngine?)
     func allowInsecureHTTP(forHost host: String)
     func fetchWebsiteDataRecords(completion: @escaping ([WebsiteDataRecord]) -> Void)
     func removeWebsiteData(forDomains domains: [String], completion: @escaping (Bool) -> Void)
@@ -524,6 +525,9 @@ protocol BrowserEngine: AnyObject {
 }
 
 extension BrowserEngine {
+    /// Tells the engine which tab is in front (its web content drives extension badges); nil-equivalent for native
+    /// pages is decided by the engine adapter.
+    func setForegroundTab(_ tab: BrowserTabEngine?) {}
     var activeRemoteDebuggingPort: Int { 0 }
     var isRemoteDebuggingActive: Bool { activeRemoteDebuggingPort >= 1024 && activeRemoteDebuggingPort <= 65535 }
     var devToolsActivePortFilePath: String? { nil }

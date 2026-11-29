@@ -393,14 +393,31 @@ void SXParseCommaHosts(const std::string& csv, std::unordered_set<std::string>& 
 
 std::string SXExtractHostFromURL(const std::string& urlStr) {
   if (urlStr.empty()) return "";
-  @autoreleasepool {
-    NSString* nsUrl = [NSString stringWithUTF8String:urlStr.c_str()];
-    if (!nsUrl.length) return "";
-    NSURL* u = [NSURL URLWithString:nsUrl];
-    NSString* host = [u.host lowercaseString];
-    if (!host.length || !host.UTF8String) return "";
-    return SXNormalizeHost(std::string(host.UTF8String));
+  size_t schemePos = urlStr.find("://");
+  if (schemePos == std::string::npos) return "";
+  size_t hostStart = schemePos + 3;
+  // Skip optional userinfo (user:pass@) before first '/', '?', or '#'.
+  size_t pathStart = urlStr.find_first_of("/?#", hostStart);
+  size_t authEnd = (pathStart == std::string::npos) ? urlStr.size() : pathStart;
+  size_t atPos = urlStr.rfind('@', authEnd > 0 ? authEnd - 1 : 0);
+  if (atPos != std::string::npos && atPos >= hostStart && atPos < authEnd) {
+    hostStart = atPos + 1;
   }
+  if (hostStart >= authEnd) return "";
+  size_t hostEnd = authEnd;
+  if (urlStr[hostStart] == '[') {
+    size_t closeBracket = urlStr.find(']', hostStart);
+    if (closeBracket != std::string::npos && closeBracket < authEnd) {
+      hostEnd = closeBracket + 1;
+    }
+  } else {
+    size_t colonPos = urlStr.find(':', hostStart);
+    if (colonPos != std::string::npos && colonPos < authEnd) {
+      hostEnd = colonPos;
+    }
+  }
+  if (hostEnd <= hostStart) return "";
+  return SXNormalizeHost(urlStr.substr(hostStart, hostEnd - hostStart));
 }
 
 bool SXStartsWithCaseInsensitive(const std::string& str, const char* prefix) {
@@ -600,6 +617,12 @@ struct SXFrameHooks {
   CefRefPtr<CefV8Value> onCwsStateFn;
   CefRefPtr<CefV8Value> onProbePointFn;
   CefRefPtr<CefV8Value> onScrollToFn;
+};
+
+struct SXPrivacyRealmCache {
+  CefRefPtr<CefV8Context> mainContext;
+  CefRefPtr<CefV8Value> installIntoRealmFn;
+  std::string key;
 };
 
 struct SXPopupContextInfo {
@@ -828,6 +851,7 @@ class SXHelperApp : public CefApp,
       }
     }
     frame_hooks_.erase(bid);
+    privacy_realm_caches_.erase(bid);
     main_frame_names_.erase(bid);
     subframe_names_.erase(bid);
     RefreshProcessDisplayName();
@@ -1854,8 +1878,13 @@ class SXHelperApp : public CefApp,
           const watchedAttrNodes = new WeakSet();
           let selfMutating = 0;
           let observer = null;
+          let rootAttrObserver = null;
           let shiftedAttrObserver = null;
-          const OBSERVE_OPTS = { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] };
+          // Observe childList only across subtrees (never attributes:true on whole subtree, which forces
+          // Blink to allocate MutationRecords for every class/style change on every DOM element).
+          // Shifted elements + ancestors are watched directly by shiftedAttrObserver, and html/body
+          // attributes are watched directly without subtree by rootAttrObserver.
+          const OBSERVE_OPTS = { childList: true, subtree: true };
           const observedRoots = new WeakSet();
           // Mutations inside a shadow root never reach the document observer; watch each root the probe enters.
           function observeRoot(root) {
@@ -1981,9 +2010,20 @@ class SXHelperApp : public CefApp,
             try {
               const prevTransition = el.style.getPropertyValue('transition');
               const prevTransitionPrio = el.style.getPropertyPriority('transition');
-              if (el.isConnected) el.style.setProperty('transition', 'none', 'important');
-              if (value) el.style.setProperty('top', value, prio || ''); else el.style.removeProperty('top');
+              let needsSuppress = false;
               if (el.isConnected) {
+                if (prevTransition && prevTransition !== 'none') {
+                  needsSuppress = true;
+                } else {
+                  try {
+                    const td = window.getComputedStyle(el).transitionDuration;
+                    needsSuppress = !!(td && td !== '0s' && td !== '0ms');
+                  } catch (_) {}
+                }
+              }
+              if (needsSuppress) el.style.setProperty('transition', 'none', 'important');
+              if (value) el.style.setProperty('top', value, prio || ''); else el.style.removeProperty('top');
+              if (needsSuppress) {
                 void el.offsetTop;
                 if (prevTransition) el.style.setProperty('transition', prevTransition, prevTransitionPrio);
                 else el.style.removeProperty('transition');
@@ -2306,10 +2346,10 @@ class SXHelperApp : public CefApp,
             const seen = new Set();
             const xs = compactTopOnly ? SCROLL_PROBE_XS : PROBE_XS;
             const ys = compactTopOnly
-              ? [2, h * 0.6, h + 16, h + 58]
+              ? [2, h + 12]
               : [1, h * 0.5, h - 1, h + 24, h + 60, h + 110, vh * 0.35, vh * 0.65, vh * 0.92];
-            const TOP_BAND_YS = compactTopOnly ? 4 : 6;
-            const maxShadowDepth = compactTopOnly ? 2 : 3;
+            const TOP_BAND_YS = compactTopOnly ? 2 : 6;
+            const maxShadowDepth = compactTopOnly ? 1 : 2;
             // document.elementsFromPoint stops at shadow hosts, so bars and overlays inside a shadow root (Reddit's
             // image lightbox: a fixed inset:0 div in #shreddit-media-lightbox's shadow root) were never shifted and
             // their controls sat under the toolbar. In the top band, hit-test the shadow roots of the front-most hits
@@ -2349,27 +2389,28 @@ class SXHelperApp : public CefApp,
             }
           }
 
-          // Fast 2-point light-DOM check during active scroll so sticky bars (e.g. Apple's localnav) shift down
-          // the instant they dock instead of waiting for scroll momentum to finish, and unshifted bars release immediately.
+          // Lightweight light-DOM check during active scroll so sticky bars (e.g. Apple's localnav) shift down
+          // near the top of the page without burning Blink main-thread frames on deep infinite-scroll feeds.
           function fastStickyDockCheck() {
             const h = sxTopInset.px;
-            if (h <= 0 || !document.body || !document.elementsFromPoint || isFullscreenActive()) return;
-            const vw = window.innerWidth || 1;
-            const x = Math.min(vw - 1, Math.max(0, vw * 0.5));
+            if (h <= 0 || !document.body || !document.elementFromPoint || isFullscreenActive()) return;
             const preCount = shifted.size;
-            reconcileShifted(false);
-            const seen = new Set();
-            const probeYs = [4, h + 4];
-            for (let yi = 0; yi < probeYs.length; yi++) {
-              let stack;
-              try { stack = document.elementsFromPoint(x, probeYs[yi]); } catch (_) { continue; }
-              for (let j = 0; j < stack.length && j < 14; j++) {
-                for (let n = stack[j], hop = 0; n && n !== document.body && n !== document.documentElement && hop < 10;
-                     n = n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
-                  if (seen.has(n)) continue;
-                  seen.add(n);
-                  shift(n);
-                }
+            if (shifted.size > 0 || watchedUnshifted.size > 0) {
+              reconcileShifted(false);
+            }
+            const sy = window.scrollY || 0;
+            // Sticky headers dock/undock near the top of the document; avoid hit-testing deep feed scrolls
+            // when a top bar is already shifted.
+            if (sy < 600 || shifted.size === 0) {
+              const vw = window.innerWidth || 1;
+              const x = Math.min(vw - 1, Math.max(0, vw * 0.5));
+              const seen = new Set();
+              const hit = document.elementFromPoint(x, 4);
+              for (let n = hit, hop = 0; n && n !== document.body && n !== document.documentElement && hop < 8;
+                   n = n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
+                if (seen.has(n)) continue;
+                seen.add(n);
+                shift(n);
               }
             }
             if (observer) observer.takeRecords();
@@ -2380,8 +2421,8 @@ class SXHelperApp : public CefApp,
           }
 
           // Probe in a frame callback (before paint) so a bar never shows under the toolbar first.
-          // During active scrolling run only the <0.1ms 2-point sticky check throttled at ~80ms, and defer
-          // the full sweep briefly until scrolling settles so 120 Hz flings keep full main-thread budget.
+          // During active scrolling run only a minimal throttled sticky check (>=200ms) and defer
+          // the full sweep until scrolling settles so 120 Hz flings keep full main-thread budget.
           let queued = false;
           let pendingFullProbe = false;
           let lastProbe = 0;
@@ -2391,7 +2432,7 @@ class SXHelperApp : public CefApp,
             if (fromScroll) {
               sxTopInset.noteScroll();
               const now = performance.now();
-              if (now - lastFastScrollCheck >= 80) {
+              if (now - lastFastScrollCheck >= 200) {
                 lastFastScrollCheck = now;
                 requestAnimationFrame(fastStickyDockCheck);
               }
@@ -2412,14 +2453,14 @@ class SXHelperApp : public CefApp,
                   lastProbe = performance.now();
                   probe(compact);
                 });
-              }, 90);
+              }, 140);
               return;
             }
             if (queued) return;
             queued = true;
             const now = performance.now();
             const settled = document.readyState !== 'loading' && (now > 1500);
-            const minInterval = settled ? 140 : 0;
+            const minInterval = settled ? 420 : 0;
             const wait = minInterval > 0 ? Math.max(0, minInterval - (now - lastProbe)) : 0;
             const run = function() {
               requestAnimationFrame(function() {
@@ -2500,35 +2541,50 @@ class SXHelperApp : public CefApp,
             });
           } catch (_) {}
           try {
+            rootAttrObserver = new MutationObserver(function(records) {
+              if (selfMutating > 0) return;
+              for (let i = 0; i < records.length; i++) {
+                const t = records[i].target;
+                if (t === document.documentElement || t === document.body) {
+                  schedule(false);
+                  return;
+                }
+              }
+            });
+            if (document.documentElement) {
+              rootAttrObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+            }
+            const watchBodyAttrs = function() {
+              if (document.body && rootAttrObserver) {
+                try { rootAttrObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] }); } catch (_) {}
+              }
+            };
+            if (document.body) watchBodyAttrs();
+            else document.addEventListener('DOMContentLoaded', watchBodyAttrs, { once: true, passive: true });
+          } catch (_) {}
+          try {
             observer = new MutationObserver(function(records) {
               let dirty = false;
-              for (const rec of records) {
+              const onMediaCheck = sxTopInset.onDomChildMutation;
+              for (let r = 0; r < records.length; r++) {
+                const rec = records[r];
                 const t = rec.target;
-                if (!t) continue;
-                if (rec.type === 'attributes') {
-                  if (t === styleEl || t === shelfEl) continue;
-                  let affectsShifted = false;
-                  if (shifted.has(t)) {
-                    dirtyShifted.add(t);
-                    affectsShifted = true;
-                  } else if (rec.attributeName === 'class' && shifted.size > 0 && t.contains) {
-                    for (const el of shifted.keys()) {
-                      if (t.contains(el)) {
-                        dirtyShifted.add(el);
-                        affectsShifted = true;
-                      }
+                if (!t || rec.type !== 'childList' || !rec.addedNodes || rec.addedNodes.length === 0) continue;
+                if (onMediaCheck) onMediaCheck(rec.addedNodes);
+                if (dirty) continue;
+                // Ignore infinite-scroll feed item insertions deep inside the page while scrolling.
+                if (sxTopInset.isScrolling() && t !== document.body && t !== document.documentElement) continue;
+                const isRootTarget = (t === document.body || t === document.documentElement);
+                for (let i = 0; i < rec.addedNodes.length; i++) {
+                  const n = rec.addedNodes[i];
+                  if (n && n.nodeType === 1 && n !== styleEl && n !== shelfEl) {
+                    const tag = n.tagName;
+                    if (tag === 'IFRAME' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META' || tag === 'NOSCRIPT') {
+                      continue;
                     }
-                  }
-                  if (affectsShifted || t === document.documentElement || t === document.body || t.tagName === 'DIALOG') {
-                    dirty = true;
-                  } else if (rec.attributeName === 'style' && t.style) {
-                    const inlinePos = t.style.position;
-                    if (inlinePos === 'fixed' || inlinePos === 'sticky') dirty = true;
-                  }
-                } else if (rec.type === 'childList' && rec.addedNodes && rec.addedNodes.length > 0) {
-                  for (let i = 0; i < rec.addedNodes.length; i++) {
-                    const n = rec.addedNodes[i];
-                    if (n && n.nodeType === 1 && n !== styleEl && n !== shelfEl) {
+                    if (isRootTarget ||
+                        tag === 'HEADER' || tag === 'NAV' || tag === 'DIALOG' ||
+                        (n.style && (n.style.position === 'fixed' || n.style.position === 'sticky'))) {
                       dirty = true;
                       break;
                     }
@@ -2855,7 +2911,7 @@ class SXHelperApp : public CefApp,
               // Probe strictly along the bar's top seam (`+2..+6px`) so interior controls like YouTube's
               // Search input (`top = barTop + 8px`) never trigger false occlusion against sibling `#frosted-glass`.
               const probeYs = fastLightDomOnly ? [barTop + 4] : [barTop + 2, barTop + 6];
-              const maxShadowDepth = fastLightDomOnly ? 0 : 4;
+              const maxShadowDepth = fastLightDomOnly ? 0 : 2;
               let matchedRGB = null;
 
               // A shadow root's elementsFromPoint also returns the outer tree's elements (its own host and every
@@ -3029,12 +3085,13 @@ class SXHelperApp : public CefApp,
               probeFixedHeader(sxTopInset.isScrolling());
             });
           }
-          // Run a fast 3-point light-DOM check throttled at ~90ms during scroll so docking sticky bars
-          // (like Apple's localnav) update the toolbar color immediately, then confirm with a full check 50ms after settle.
+          // Run a fast light-DOM check throttled at >=200ms near top of scroll so docking sticky bars
+          // (like Apple's localnav) update promptly, while skipping expensive hit-tests during deep feed flings.
           function scheduleScrollProbe() {
             sxTopInset.noteScroll();
             const now = performance.now();
-            if (now - lastScrollProbeAt >= 90) {
+            const sy = window.scrollY || 0;
+            if ((sy < 500 || lastKey === '0:') && (now - lastScrollProbeAt >= 200)) {
               lastScrollProbeAt = now;
               requestAnimationFrame(function() { probeFixedHeader(true); });
             }
@@ -3042,14 +3099,15 @@ class SXHelperApp : public CefApp,
             scrollSettleTimer = setTimeout(function() {
               scrollSettleTimer = 0;
               requestAnimationFrame(function() { probeFixedHeader(false); });
-            }, 50);
+            }, 90);
           }
           function scheduleMutationProbe() {
+            if (sxTopInset.isScrolling()) return;
             if (mutDebounceTimer) return;
             mutDebounceTimer = setTimeout(function() {
               mutDebounceTimer = 0;
-              scheduleProbe();
-            }, 40);
+              if (!sxTopInset.isScrolling()) scheduleProbe();
+            }, 300);
           }
 
           sxTopInset.onInsetChanged = scheduleProbe;
@@ -3070,8 +3128,6 @@ class SXHelperApp : public CefApp,
           window.addEventListener('resize', scheduleProbe, { passive: true });
           window.addEventListener('popstate', scheduleProbe, { passive: true });
           window.addEventListener('hashchange', scheduleProbe, { passive: true });
-          window.addEventListener('transitionend', scheduleMutationProbe, { passive: true });
-          window.addEventListener('animationend', scheduleMutationProbe, { passive: true });
           if (window.visualViewport) {
             window.visualViewport.addEventListener('resize', scheduleProbe, { passive: true });
             window.visualViewport.addEventListener('scroll', scheduleProbe, { passive: true });
@@ -3081,32 +3137,51 @@ class SXHelperApp : public CefApp,
             if (!document.body || typeof MutationObserver === 'undefined') return;
             try {
               const mo = new MutationObserver(function(records) {
+                if (sxTopInset.isScrolling()) return;
                 for (let i = 0; i < records.length; i++) {
                   const rec = records[i];
                   const t = rec.target;
                   if (!t) continue;
                   if (rec.type === 'childList') {
                     if (rec.addedNodes && rec.addedNodes.length > 0) {
-                      scheduleMutationProbe();
-                      return;
+                      for (let j = 0; j < rec.addedNodes.length; j++) {
+                        const n = rec.addedNodes[j];
+                        if (n && n.nodeType === 1) {
+                          const tag = n.tagName;
+                          if (tag !== 'IFRAME' && tag !== 'SCRIPT' && tag !== 'STYLE' && tag !== 'LINK' && tag !== 'META' && tag !== 'NOSCRIPT') {
+                            scheduleMutationProbe();
+                            return;
+                          }
+                        }
+                      }
                     }
                   } else if (rec.type === 'attributes') {
-                    if (rec.attributeName === 'style' &&
-                        t !== document.body && t !== document.documentElement &&
-                        t.tagName !== 'HEADER' && t.tagName !== 'NAV') {
-                      continue;
-                    }
                     scheduleMutationProbe();
                     return;
                   }
                 }
               });
+              // Observe direct children & attributes of body/documentElement and top-level header/nav
+              // elements only (zero subtree:true, avoiding Blink MutationRecord churn across the full DOM).
               mo.observe(document.body, {
                 childList: true,
-                subtree: true,
+                subtree: false,
                 attributes: true,
                 attributeFilter: ['class', 'style', 'hidden']
               });
+              if (document.documentElement) {
+                mo.observe(document.documentElement, {
+                  attributes: true,
+                  attributeFilter: ['class', 'style', 'hidden']
+                });
+              }
+              const topBars = document.querySelectorAll('header, nav');
+              for (let k = 0; k < topBars.length && k < 8; k++) {
+                mo.observe(topBars[k], {
+                  attributes: true,
+                  attributeFilter: ['class', 'style', 'hidden']
+                });
+              }
             } catch (_) {}
           };
           if (document.readyState === 'loading') {
@@ -4525,8 +4600,39 @@ class SXHelperApp : public CefApp,
           }
 
           let scanRaf = 0;
-          function scanVideos() {
+          const pendingMediaNodes = new Set();
+          function processMediaNode(node) {
+            if (!node || node.nodeType !== 1) return;
+            const tag = node.tagName;
+            if (tag === "VIDEO") {
+              embedVideoPlayer(node);
+              return;
+            }
+            if (!supportsH264 && (tag === "SHREDDIT-PLAYER" || tag === "SHREDDIT-PLAYER-2")) {
+              hookShadowMediaHost(node);
+              return;
+            }
+            if (node.querySelectorAll) {
+              const vids = node.querySelectorAll("video");
+              for (let i = 0; i < vids.length; i++) embedVideoPlayer(vids[i]);
+              if (!supportsH264) {
+                const hosts = node.querySelectorAll("shreddit-player, shreddit-player-2");
+                for (let j = 0; j < hosts.length; j++) hookShadowMediaHost(hosts[j]);
+              }
+            }
+          }
+          function flushPendingMediaNodes() {
             scanRaf = 0;
+            try {
+              if (pendingMediaNodes.size === 0) return;
+              const batch = Array.from(pendingMediaNodes);
+              pendingMediaNodes.clear();
+              for (let i = 0; i < batch.length; i++) {
+                processMediaNode(batch[i]);
+              }
+            } catch (_) {}
+          }
+          function scanVideos() {
             try {
               const vids = document.querySelectorAll("video");  // embedVideoPlayer decides: HUD for [controls], bare transcode fallback otherwise
               for (let i = 0; i < vids.length; i++) {
@@ -4538,8 +4644,10 @@ class SXHelperApp : public CefApp,
               }
             } catch (_) {}
           }
-          function scheduleVideoSync() {
-            if (!scanRaf) scanRaf = requestAnimationFrame(scanVideos);
+          function queueMediaNode(node) {
+            if (!node || node.nodeType !== 1) return;
+            pendingMediaNodes.add(node);
+            if (!scanRaf) scanRaf = requestAnimationFrame(flushPendingMediaNodes);
           }
 
           injectNativeControlStyles();
@@ -4553,39 +4661,57 @@ class SXHelperApp : public CefApp,
           }
           window.addEventListener("load", scanVideos, { passive: true });
           try {
-            const liveVideos = document.getElementsByTagName('video');
-            const liveShreddit1 = document.getElementsByTagName('shreddit-player');
-            const liveShreddit2 = document.getElementsByTagName('shreddit-player-2');
-            const vmo = new MutationObserver(function(muts) {
-              const hasVideos = liveVideos && liveVideos.length > 0;
-              const hasMedia = hasVideos ||
-                               (liveShreddit1 && liveShreddit1.length > 0) ||
-                               (liveShreddit2 && liveShreddit2.length > 0);
-              for (let i = 0; i < muts.length; i++) {
-                const m = muts[i];
-                if (m.addedNodes && m.addedNodes.length > 0) {
-                  if (hasMedia) {
-                    scheduleVideoSync();
-                    break;
+            // Reuse sxTopInset's single childList observer with O(1) live HTMLCollection length guards
+            // so pages without <video> elements pay zero extra MutationObserver or subtree scan cost.
+            const liveVideos = document.getElementsByTagName("video");
+            const liveShreddit1 = !supportsH264 ? document.getElementsByTagName("shreddit-player") : null;
+            const liveShreddit2 = !supportsH264 ? document.getElementsByTagName("shreddit-player-2") : null;
+            let lastVideoCount = liveVideos.length;
+            let lastShredditCount = liveShreddit1 ? (liveShreddit1.length + liveShreddit2.length) : 0;
+            let videoAttrObserver = null;
+            const observedVideos = new WeakSet();
+            const watchVideoAttrs = function(v) {
+              if (!v || observedVideos.has(v)) return;
+              observedVideos.add(v);
+              if (!videoAttrObserver && typeof MutationObserver !== "undefined") {
+                videoAttrObserver = new MutationObserver(function(muts) {
+                  for (let i = 0; i < muts.length; i++) {
+                    if (muts[i].target) queueMediaNode(muts[i].target);
                   }
-                } else if (m.type === "attributes" && hasVideos && m.target && m.target.tagName === "VIDEO") {
-                  scheduleVideoSync();
-                  break;
-                }
-              }
-            });
-            const attachVMO = function() {
-              if (document.body) {
-                vmo.observe(document.body, {
-                  childList: true,
-                  subtree: true,
-                  attributes: true,
-                  attributeFilter: ["controls", "src", "style", "class", "hidden"]
                 });
               }
+              if (videoAttrObserver) {
+                try { videoAttrObserver.observe(v, { attributes: true, attributeFilter: ["controls", "src"] }); } catch (_) {}
+              }
             };
-            if (document.body) attachVMO();
-            else document.addEventListener("DOMContentLoaded", attachVMO, { once: true, passive: true });
+            const syncObservedVideos = function() {
+              const vc = liveVideos.length;
+              for (let i = 0; i < vc; i++) watchVideoAttrs(liveVideos[i]);
+            };
+            syncObservedVideos();
+            sxTopInset.onDomChildMutation = function(addedNodes) {
+              const vc = liveVideos.length;
+              const sc = liveShreddit1 ? (liveShreddit1.length + liveShreddit2.length) : 0;
+              if (vc === 0 && sc === 0 && lastVideoCount === 0 && lastShredditCount === 0) return;
+              if (vc !== lastVideoCount || sc !== lastShredditCount) {
+                lastVideoCount = vc;
+                lastShredditCount = sc;
+                syncObservedVideos();
+                if (!scanRaf) scanRaf = requestAnimationFrame(function() { scanRaf = 0; scanVideos(); });
+                return;
+              }
+              for (let k = 0; k < addedNodes.length; k++) {
+                const n = addedNodes[k];
+                if (!n || n.nodeType !== 1) continue;
+                const tag = n.tagName;
+                if (tag === "VIDEO") {
+                  watchVideoAttrs(n);
+                  queueMediaNode(n);
+                } else if (!supportsH264 && (tag === "SHREDDIT-PLAYER" || tag === "SHREDDIT-PLAYER-2")) {
+                  queueMediaNode(n);
+                }
+              }
+            };
           } catch (_) {}
         })();
 
@@ -5008,9 +5134,9 @@ class SXHelperApp : public CefApp,
           const layoutW = Math.max(1, window.innerWidth || (se ? se.clientWidth : 0) || 1);
           const docScrollLeft = Math.max(0, window.scrollX || (se ? se.scrollLeft : 0) || 0);
 
-          // Avoid forcing synchronous Blink style/layout inside rAF during active flings when ResizeObserver
-          // has not reported a root/body geometry change.
-          if (force || docDimensionsDirty || !sxTopInset.isScrolling() || cachedDocScrollH <= 0) {
+          // Trust ResizeObserver (`docDimensionsDirty`) to avoid forcing synchronous Blink layout on
+          // every scroll/pointermove/benchmark frame when root & body dimensions have not changed.
+          if (force || docDimensionsDirty || cachedDocScrollH <= 0) {
             cachedDocScrollH = Math.max(vh, (se ? se.scrollHeight : 0) || (document.body ? document.body.scrollHeight : 0) || vh);
             cachedDocScrollW = Math.max(layoutW, (se ? se.scrollWidth : 0) || (document.body ? document.body.scrollWidth : 0) || layoutW);
             docDimensionsDirty = false;
@@ -5221,6 +5347,7 @@ class SXHelperApp : public CefApp,
         }, { passive: true, capture: true });
 
         window.addEventListener('resize', function() {
+          docDimensionsDirty = true;
           scheduleMetrics();
         }, { passive: true });
 
@@ -5238,10 +5365,9 @@ class SXHelperApp : public CefApp,
 
         window.addEventListener('load', function() {
           disableRootBlinkOverscroll();
-          syncVisibleInnerScrollers();
           emitMetrics(false, true);
         }, { passive: true });
-        setTimeout(function() { syncVisibleInnerScrollers(); emitMetrics(false, true); }, 60);
+        setTimeout(function() { emitMetrics(false, true); }, 60);
 
         // Explicit visual-readiness signals for zero-flicker navigation handoff (sx.nav_ready v2):
         // 1. BFCache restore (`pageshow` with `event.persisted === true`) & Speculation Rules prerender
@@ -5352,12 +5478,12 @@ class SXHelperApp : public CefApp,
           function finishSameDocTraverseReady() {
             const wasTraverse = pendingSameDocTraverse;
             pendingSameDocTraverse = false;
+            if (!wasTraverse) return;
             // Shift newly attached/restored fixed headers on the very first frame (even when scroll
             // restoration fired a scroll event), then signal readiness on the following frame after
             // Blink paints the shifted layout.
             requestAnimationFrame(function() {
               try { if (typeof sxTopInset.shiftNow === 'function') sxTopInset.shiftNow(); } catch (_) {}
-              if (!wasTraverse) return;
               requestAnimationFrame(function() {
                 try { if (typeof sxTopInset.forgetReported === 'function') sxTopInset.forgetReported(); } catch (_) {}
                 reportedReady = false;
@@ -5694,6 +5820,11 @@ class SXHelperApp : public CefApp,
         it->second.context->IsSame(context)) {
       frame_hooks_.erase(it);
     }
+    auto cit = privacy_realm_caches_.find(browser->GetIdentifier());
+    if (cit != privacy_realm_caches_.end() && cit->second.mainContext &&
+        cit->second.mainContext->IsSame(context)) {
+      privacy_realm_caches_.erase(cit);
+    }
   }
 
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
@@ -5891,14 +6022,11 @@ class SXHelperApp : public CefApp,
       }
     }
 
-    SXPrivacyRenderConfig cfg = SXLaunchPrivacyConfig();
     auto cfgIt = privacy_configs_.find(bid);
-    if (cfgIt != privacy_configs_.end()) {
-      cfg = cfgIt->second;
-    }
-    if (cfg.session_salt.empty()) {
-      cfg.session_salt = SXDefaultSessionSalt();
-    }
+    const SXPrivacyRenderConfig& cfg =
+        (cfgIt != privacy_configs_.end()) ? cfgIt->second : SXLaunchPrivacyConfig();
+    const std::string& sessionSalt =
+        cfg.session_salt.empty() ? SXDefaultSessionSalt() : cfg.session_salt;
 
     const std::string topHost = SXExtractHostFromURL(topURL);
     const std::string frameHost = SXExtractHostFromURL(frameURL);
@@ -5934,7 +6062,7 @@ class SXHelperApp : public CefApp,
     const std::string siteHost = !topHost.empty() ? topHost : (!frameHost.empty() ? frameHost : "local");
     const std::string siteReg = SXRegistrableDomain(siteHost);
     const std::string siteKey = !siteReg.empty() ? siteReg : siteHost;
-    const std::string siteSeedStr = cfg.session_salt + "|" + siteKey;
+    const std::string siteSeedStr = sessionSalt + "|" + siteKey;
     const std::string docSeedStr = siteSeedStr + "|" + navNonce;
     const bool mediaAllowedAudio =
         (cfg.mic_default == 2) || (!topHost.empty() && cfg.mic_allowed_hosts.count(topHost) > 0);
@@ -6431,14 +6559,14 @@ class SXHelperApp : public CefApp,
               if (pname === 0x9245) {
                 if (val !== null && val !== undefined) {
                   reportFp('webgl');
-                  return 'Apple Inc.';
+                  return 'Google Inc. (Apple)';
                 }
                 return val;
               }
               if (pname === 0x9246) {
                 if (val !== null && val !== undefined) {
                   reportFp('webgl');
-                  return 'Apple GPU';
+                  return 'ANGLE (Apple, ANGLE Metal Renderer: Apple GPU, Unspecified Version)';
                 }
                 return val;
               }
@@ -6754,101 +6882,9 @@ class SXHelperApp : public CefApp,
               return 8;
             });
 
-            // Per-site farbled PluginArray proxy (preserves native PDF viewers & WebIDL identity)
-            const pluginArrayCache = new WeakMap();
-            const pluginProto = win.Plugin ? win.Plugin.prototype : realmObject.prototype;
-            function createFarbledPlugin() {
-              const fp = realmObject.create(pluginProto);
-              const defProp = function(k, v) {
-                realmObject.defineProperty(fp, k, {
-                  value: v,
-                  writable: false,
-                  enumerable: true,
-                  configurable: true
-                });
-              };
-              defProp('name', sitePluginMeta.name);
-              defProp('description', sitePluginMeta.description);
-              defProp('filename', sitePluginMeta.filename);
-              defProp('length', 0);
-              const itemFn = maskAsNative(({ item() { return null; } }).item, 'item', 1);
-              const namedItemFn = maskAsNative(({ namedItem() { return null; } }).namedItem, 'namedItem', 1);
-              realmObject.defineProperty(fp, 'item', { value: itemFn, writable: true, enumerable: false, configurable: true });
-              realmObject.defineProperty(fp, 'namedItem', { value: namedItemFn, writable: true, enumerable: false, configurable: true });
-              realmObject.defineProperty(fp, Symbol.iterator, {
-                value: function*() {},
-                writable: true,
-                enumerable: false,
-                configurable: true
-              });
-              return fp;
-            }
-            const realmFakePlugin = createFarbledPlugin();
-
-            wrapGetter(navProto, 'plugins', function(origGet) {
-              const realPlugins = origGet.call(this);
-              if (!realPlugins || typeof Proxy === 'undefined') return realPlugins;
-              let cached = pluginArrayCache.get(realPlugins);
-              if (cached) return cached;
-              try {
-                const origLen = realPlugins.length | 0;
-                const extraIdxStr = String(origLen);
-                const itemMethod = maskAsNative(({
-                  item(index) {
-                    const idx = index >>> 0;
-                    if (idx === origLen) return realmFakePlugin;
-                    return realPlugins.item(idx);
-                  }
-                }).item, 'item', 1);
-                const namedItemMethod = maskAsNative(({
-                  namedItem(name) {
-                    if (String(name) === sitePluginMeta.name) return realmFakePlugin;
-                    return realPlugins.namedItem(name);
-                  }
-                }).namedItem, 'namedItem', 1);
-                const iterMethod = function*() {
-                  for (let i = 0; i < origLen; i++) {
-                    yield realPlugins[i];
-                  }
-                  yield realmFakePlugin;
-                };
-                cached = new Proxy(realPlugins, {
-                  get(target, prop) {
-                    if (prop === 'length') return origLen + 1;
-                    if (prop === extraIdxStr || prop === sitePluginMeta.name) return realmFakePlugin;
-                    if (prop === 'item') return itemMethod;
-                    if (prop === 'namedItem') return namedItemMethod;
-                    if (prop === Symbol.iterator) return iterMethod;
-                    const v = Reflect.get(target, prop, target);
-                    return typeof v === 'function' ? v.bind(target) : v;
-                  },
-                  has(target, prop) {
-                    if (prop === extraIdxStr || prop === sitePluginMeta.name) return true;
-                    return Reflect.has(target, prop);
-                  },
-                  ownKeys(target) {
-                    const keys = Reflect.ownKeys(target);
-                    if (keys.indexOf(extraIdxStr) === -1) keys.push(extraIdxStr);
-                    return keys;
-                  },
-                  getOwnPropertyDescriptor(target, prop) {
-                    if (prop === extraIdxStr) {
-                      return {
-                        value: realmFakePlugin,
-                        writable: false,
-                        enumerable: true,
-                        configurable: true
-                      };
-                    }
-                    return Reflect.getOwnPropertyDescriptor(target, prop);
-                  }
-                });
-                pluginArrayCache.set(realPlugins, cached);
-                return cached;
-              } catch (_) {
-                return realPlugins;
-              }
-            });
+            // Preserve genuine native Chromium PDF PluginArray (5 uniform standard entries, zero hardware
+            // entropy) without wrapping navigator.plugins in a Proxy or injecting fabricated plugins that
+            // trigger Google BotGuard / Incognito CAPTCHAs.
 
             if (fpLevel === 1) {
               const addConnL = maskAsNative(({ addEventListener() {} }).addEventListener, 'addEventListener', 2);
@@ -6872,15 +6908,72 @@ class SXHelperApp : public CefApp,
             }
           }
 
-          wrapMethod(win.Performance ? win.Performance.prototype : null, 'now', function(orig) {
-            const t = orig.call(this);
-            return Math.round(t * 10) / 10;
-          });
+          const perfProto = win.Performance ? win.Performance.prototype : null;
+          if (perfProto) {
+            const pDesc = realmObject.getOwnPropertyDescriptor(perfProto, 'now');
+            if (pDesc && typeof pDesc.value === 'function') {
+              const origPerfNow = pDesc.value;
+              const wrappedPerfNow = ({
+                now() {
+                  return Math.round(origPerfNow.call(this) * 10) / 10;
+                }
+              }).now;
+              maskAsNative(wrappedPerfNow, 'now', 0);
+              try {
+                realmObject.defineProperty(perfProto, 'now', {
+                  value: wrappedPerfNow,
+                  writable: pDesc.writable,
+                  enumerable: pDesc.enumerable,
+                  configurable: pDesc.configurable
+                });
+              } catch (_) {}
+            }
+          }
         }
 
         installIntoRealm(window);
+        return installIntoRealm;
       })
     )JS";
+
+    const std::string cacheKey = siteKey + "|" + navNonce + "|" +
+                                 (applyGpc ? "1" : "0") + "|" +
+                                 (applyFp ? "1" : "0") + "|" +
+                                 std::to_string(cfg.level) + "|" +
+                                 (mediaAllowedAudio ? "1" : "0") + "|" +
+                                 (mediaAllowedVideo ? "1" : "0");
+
+    // Fast path for same-origin/about/blob/data subframes: invoke the main frame's already-compiled
+    // `installIntoRealm(subframeWindow)` directly instead of re-parsing/compiling 900 lines of JS
+    // and double-wrapping prototypes on every iframe creation.
+    if (!frame->IsMain() && (frameHost.empty() || frameHost == topHost)) {
+      auto cit = privacy_realm_caches_.find(bid);
+      if (cit != privacy_realm_caches_.end() &&
+          cit->second.key == cacheKey &&
+          cit->second.mainContext &&
+          cit->second.mainContext->IsValid() &&
+          cit->second.installIntoRealmFn &&
+          cit->second.installIntoRealmFn->IsFunction()) {
+        CefRefPtr<CefV8Value> subGlobal;
+        if (context->Enter()) {
+          subGlobal = context->GetGlobal();
+          context->Exit();
+        }
+        if (subGlobal && cit->second.mainContext->Enter()) {
+          CefV8ValueList callArgs;
+          callArgs.push_back(subGlobal);
+          cit->second.installIntoRealmFn->ExecuteFunction(nullptr, callArgs);
+          bool ok = !cit->second.installIntoRealmFn->HasException();
+          if (!ok) {
+            cit->second.installIntoRealmFn->ClearException();
+          }
+          cit->second.mainContext->Exit();
+          if (ok) {
+            return;
+          }
+        }
+      }
+    }
 
     if (context->Enter()) {
       CefRefPtr<CefV8Value> privacyInstaller;
@@ -6899,7 +6992,10 @@ class SXHelperApp : public CefApp,
         args.push_back(CefV8Value::CreateBool(mediaAllowedAudio));
         args.push_back(CefV8Value::CreateBool(mediaAllowedVideo));
         args.push_back(CefV8Value::CreateFunction("reportPrivacyFpEvent", handler));
-        privacyInstaller->ExecuteFunction(nullptr, args);
+        CefRefPtr<CefV8Value> installIntoRealmFn = privacyInstaller->ExecuteFunction(nullptr, args);
+        if (frame->IsMain() && installIntoRealmFn && installIntoRealmFn->IsFunction()) {
+          privacy_realm_caches_[bid] = SXPrivacyRealmCache{context, installIntoRealmFn, cacheKey};
+        }
       }
       context->Exit();
     }
@@ -6907,10 +7003,13 @@ class SXHelperApp : public CefApp,
 
   void UpdateProcessNameForFrame(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame) {
     if (!browser || !frame) return;
+    int bid = browser->GetIdentifier();
+    if (!frame->IsMain() && main_frame_names_.find(bid) != main_frame_names_.end()) {
+      return;
+    }
     std::string url = frame->GetURL().ToString();
     std::string label = SXFormatDisplayNameForURL(url);
     if (label.empty()) return;
-    int bid = browser->GetIdentifier();
     if (frame->IsMain()) {
       main_frame_names_[bid] = label;
     } else {
@@ -6932,6 +7031,7 @@ class SXHelperApp : public CefApp,
   }
 
   std::unordered_map<int, SXFrameHooks> frame_hooks_;
+  std::unordered_map<int, SXPrivacyRealmCache> privacy_realm_caches_;
   std::unordered_map<int, SXPopupContextInfo> popup_contexts_;
   std::unordered_map<int, SXPrivacyRenderConfig> privacy_configs_;
   std::unordered_map<int, std::string> main_frame_nav_nonces_;
