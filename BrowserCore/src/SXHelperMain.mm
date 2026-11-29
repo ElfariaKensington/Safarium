@@ -903,6 +903,233 @@ class SXHelperApp : public CefApp,
     RefreshProcessDisplayName();
   }
 
+  void InstallBackgroundTabMediaGateIfNeeded(CefRefPtr<CefBrowser> browser,
+                                             CefRefPtr<CefFrame> frame,
+                                             CefRefPtr<CefV8Context> context) {
+    if (!browser || !frame || !context) return;
+    std::string url = frame->GetURL().ToString();
+    if (url.rfind("chrome-extension://", 0) == 0 || url.rfind("devtools://", 0) == 0) {
+      return;
+    }
+    bool initialDeferMedia = false;
+    auto pit = privacy_configs_.find(browser->GetIdentifier());
+    if (pit != privacy_configs_.end()) {
+      initialDeferMedia = pit->second.defer_media;
+    }
+    if (!context->Enter()) return;
+    CefRefPtr<CefV8Value> installer;
+    CefRefPtr<CefV8Exception> ex;
+    const char* kMediaGateJS = R"JS(
+      (function(initialDeferMedia) {
+        if (window.__sxMediaGateInstalled) {
+          if (typeof window.__sxSetDeferMedia === 'function') {
+            window.__sxSetDeferMedia(!!initialDeferMedia);
+          }
+          return;
+        }
+        window.__sxMediaGateInstalled = true;
+        let sxDeferMedia = !!initialDeferMedia;
+        const deferredMedia = new Set();
+        const deferredAutoplay = new Set();
+        const origPlay = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype &&
+                          typeof HTMLMediaElement.prototype.play === 'function')
+                         ? HTMLMediaElement.prototype.play : null;
+        const origPause = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype &&
+                           typeof HTMLMediaElement.prototype.pause === 'function')
+                          ? HTMLMediaElement.prototype.pause : null;
+        const origAutoplayDesc = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype)
+                                 ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'autoplay') : null;
+        const origSetAttr = (typeof Element !== 'undefined' && Element.prototype)
+                            ? Element.prototype.setAttribute : null;
+
+        function isMediaEl(el) {
+          return !!(el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO'));
+        }
+
+        function suppressMedia(el, forceRecord) {
+          if (!isMediaEl(el)) return;
+          let hadAutoplay = false;
+          try {
+            if (el.hasAttribute && el.hasAttribute('autoplay')) {
+              hadAutoplay = true;
+              el.removeAttribute('autoplay');
+            }
+          } catch (_) {}
+          try {
+            if (origAutoplayDesc && origAutoplayDesc.get && origAutoplayDesc.get.call(el)) {
+              hadAutoplay = true;
+              if (origAutoplayDesc.set) origAutoplayDesc.set.call(el, false);
+            }
+          } catch (_) {}
+          if (hadAutoplay) {
+            try { deferredAutoplay.add(el); } catch (_) {}
+          }
+          let wasPlaying = false;
+          try { wasPlaying = !el.paused; } catch (_) {}
+          if (forceRecord || hadAutoplay || wasPlaying) {
+            try { deferredMedia.add(el); } catch (_) {}
+          }
+          if (wasPlaying || forceRecord || hadAutoplay) {
+            try {
+              if (origPause) origPause.call(el);
+              else el.pause();
+            } catch (_) {}
+          }
+        }
+
+        function scanDocumentMedia() {
+          if (!sxDeferMedia || typeof document === 'undefined' || !document.querySelectorAll) return;
+          try {
+            const list = document.querySelectorAll('video, audio');
+            for (let i = 0; i < list.length; i++) {
+              suppressMedia(list[i], false);
+            }
+          } catch (_) {}
+        }
+
+        if (origPlay) {
+          const gatedPlay = function() {
+            if (sxDeferMedia) {
+              suppressMedia(this, true);
+              return Promise.resolve();
+            }
+            return origPlay.apply(this, arguments);
+          };
+          try {
+            Object.defineProperty(HTMLMediaElement.prototype, 'play', {
+              value: gatedPlay, configurable: true, writable: true
+            });
+          } catch (_) {
+            HTMLMediaElement.prototype.play = gatedPlay;
+          }
+        }
+
+        if (origAutoplayDesc && origAutoplayDesc.set && origAutoplayDesc.get) {
+          try {
+            Object.defineProperty(HTMLMediaElement.prototype, 'autoplay', {
+              configurable: true,
+              enumerable: origAutoplayDesc.enumerable,
+              get: function() {
+                if (sxDeferMedia && deferredAutoplay.has(this)) return true;
+                return origAutoplayDesc.get.call(this);
+              },
+              set: function(v) {
+                if (sxDeferMedia && v) {
+                  try { deferredAutoplay.add(this); deferredMedia.add(this); } catch (_) {}
+                  return origAutoplayDesc.set.call(this, false);
+                }
+                return origAutoplayDesc.set.call(this, v);
+              }
+            });
+          } catch (_) {}
+        }
+
+        if (origSetAttr) {
+          try {
+            Element.prototype.setAttribute = function(name, value) {
+              if (sxDeferMedia && isMediaEl(this) && String(name).toLowerCase() === 'autoplay') {
+                try { deferredAutoplay.add(this); deferredMedia.add(this); } catch (_) {}
+                return;
+              }
+              return origSetAttr.apply(this, arguments);
+            };
+          } catch (_) {}
+        }
+
+        const onMediaEvent = function(ev) {
+          if (!sxDeferMedia) return;
+          const t = ev && ev.target;
+          if (!isMediaEl(t)) return;
+          const force = (ev.type === 'play' || ev.type === 'playing');
+          suppressMedia(t, force);
+        };
+        document.addEventListener('play', onMediaEvent, true);
+        document.addEventListener('playing', onMediaEvent, true);
+        document.addEventListener('loadedmetadata', onMediaEvent, true);
+        document.addEventListener('canplay', onMediaEvent, true);
+
+        let observer = null;
+        function syncObserver() {
+          if (sxDeferMedia) {
+            if (!observer && typeof MutationObserver !== 'undefined' && document) {
+              try {
+                observer = new MutationObserver(function(mutations) {
+                  if (!sxDeferMedia) return;
+                  for (let i = 0; i < mutations.length; i++) {
+                    const m = mutations[i];
+                    if (m.type === 'attributes') {
+                      suppressMedia(m.target, false);
+                      continue;
+                    }
+                    const added = m.addedNodes;
+                    if (!added) continue;
+                    for (let j = 0; j < added.length; j++) {
+                      const n = added[j];
+                      if (!n || n.nodeType !== 1) continue;
+                      if (isMediaEl(n)) suppressMedia(n, false);
+                      if (n.querySelectorAll) {
+                        const sub = n.querySelectorAll('video, audio');
+                        for (let k = 0; k < sub.length; k++) suppressMedia(sub[k], false);
+                      }
+                    }
+                  }
+                });
+                observer.observe(document, {
+                  childList: true, subtree: true, attributes: true, attributeFilter: ['autoplay']
+                });
+              } catch (_) {}
+            }
+            scanDocumentMedia();
+          } else if (observer) {
+            try { observer.disconnect(); } catch (_) {}
+            observer = null;
+          }
+        }
+        syncObserver();
+
+        window.__sxSetDeferMedia = function(defer) {
+          const next = !!defer;
+          if (sxDeferMedia === next) {
+            if (sxDeferMedia) scanDocumentMedia();
+            return;
+          }
+          sxDeferMedia = next;
+          syncObserver();
+          if (!sxDeferMedia) {
+            const autoList = Array.from(deferredAutoplay);
+            deferredAutoplay.clear();
+            for (let i = 0; i < autoList.length; i++) {
+              const el = autoList[i];
+              if (!el || !el.isConnected) continue;
+              try {
+                if (origAutoplayDesc && origAutoplayDesc.set) {
+                  origAutoplayDesc.set.call(el, true);
+                }
+              } catch (_) {}
+            }
+            const list = Array.from(deferredMedia);
+            deferredMedia.clear();
+            for (let i = 0; i < list.length; i++) {
+              const el = list[i];
+              if (!el || !el.isConnected) continue;
+              try {
+                const p = origPlay ? origPlay.call(el) : el.play();
+                if (p && typeof p.catch === 'function') p.catch(function() {});
+              } catch (_) {}
+            }
+          }
+        };
+      })
+    )JS";
+    if (context->Eval(kMediaGateJS, CefString(), 0, installer, ex) &&
+        installer && installer->IsFunction()) {
+      CefV8ValueList args;
+      args.push_back(CefV8Value::CreateBool(initialDeferMedia));
+      installer->ExecuteFunction(nullptr, args);
+    }
+    context->Exit();
+  }
+
   void OnContextCreated(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefV8Context> context) override {
@@ -918,6 +1145,7 @@ class SXHelperApp : public CefApp,
     CefRefPtr<CefV8Context> frameMainCtx = frame->GetV8Context();
     if (!frameMainCtx || frameMainCtx->IsSame(context)) {
       InstallPrivacyProtectionsIfNeeded(browser, frame, context);
+      InstallBackgroundTabMediaGateIfNeeded(browser, frame, context);
     }
 
     if (!frame->IsMain()) {
@@ -1830,63 +2058,7 @@ class SXHelperApp : public CefApp,
     CefRefPtr<CefV8Value> installer;
     CefRefPtr<CefV8Exception> exception;
     const char* kInstallerJS = R"JS(
-      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode, initialDeferMedia) {
-        // Background-tab media autoplay gate ("Open in New Tab"): keep videos/audio paused
-        // silently until the user switches to this tab for the first time, then resume cleanly.
-        (function installBackgroundTabMediaGate() {
-          let sxDeferMedia = !!initialDeferMedia;
-          const deferredMedia = new Set();
-          let origPlay = null;
-          try {
-            if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype &&
-                typeof HTMLMediaElement.prototype.play === 'function') {
-              origPlay = HTMLMediaElement.prototype.play;
-              const gatedPlay = function() {
-                if (sxDeferMedia) {
-                  try { deferredMedia.add(this); } catch (_) {}
-                  try { this.pause(); } catch (_) {}
-                  return Promise.resolve();
-                }
-                return origPlay.apply(this, arguments);
-              };
-              try {
-                Object.defineProperty(HTMLMediaElement.prototype, 'play', {
-                  value: gatedPlay, configurable: true, writable: true
-                });
-              } catch (_) {
-                HTMLMediaElement.prototype.play = gatedPlay;
-              }
-            }
-          } catch (_) {}
-          const onMediaPlayEvent = function(ev) {
-            if (!sxDeferMedia) return;
-            const t = ev && ev.target;
-            if (t && (t.tagName === 'VIDEO' || t.tagName === 'AUDIO')) {
-              try { deferredMedia.add(t); } catch (_) {}
-              try { t.pause(); } catch (_) {}
-            }
-          };
-          document.addEventListener('play', onMediaPlayEvent, true);
-          document.addEventListener('playing', onMediaPlayEvent, true);
-          window.__sxSetDeferMedia = function(defer) {
-            const next = !!defer;
-            if (sxDeferMedia === next) return;
-            sxDeferMedia = next;
-            if (!sxDeferMedia) {
-              const list = Array.from(deferredMedia);
-              deferredMedia.clear();
-              for (let i = 0; i < list.length; i++) {
-                const el = list[i];
-                if (!el || !el.isConnected) continue;
-                try {
-                  const p = origPlay ? origPlay.call(el) : el.play();
-                  if (p && typeof p.catch === 'function') p.catch(function() {});
-                  break;
-                } catch (_) {}
-              }
-            }
-          };
-        })();
+      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode, _unusedDeferMedia) {
         if (typeof reportDragImageInfo === 'function') {
           window.addEventListener('dragstart', function(ev) {
             try {
@@ -6029,15 +6201,30 @@ class SXHelperApp : public CefApp,
       CefRefPtr<CefListValue> args = message->GetArgumentList();
       if (args && args->GetSize() >= 1) {
         bool deferMedia = args->GetBool(0);
-        auto pit = privacy_configs_.find(browser->GetIdentifier());
-        if (pit != privacy_configs_.end()) {
-          pit->second.defer_media = deferMedia;
+        int bid = browser->GetIdentifier();
+        auto pit = privacy_configs_.find(bid);
+        if (pit == privacy_configs_.end()) {
+          SXPrivacyRenderConfig initial = SXLaunchPrivacyConfig();
+          initial.ref_count = 0;
+          pit = privacy_configs_.emplace(bid, std::move(initial)).first;
         }
-        CefRefPtr<CefFrame> main = browser->GetMainFrame();
-        if (main) {
-          std::string js = std::string("window.__sxSetDeferMedia && window.__sxSetDeferMedia(") +
-                           (deferMedia ? "true" : "false") + ");";
-          main->ExecuteJavaScript(js, CefString(), 0);
+        pit->second.defer_media = deferMedia;
+        std::string js = std::string("window.__sxSetDeferMedia && window.__sxSetDeferMedia(") +
+                         (deferMedia ? "true" : "false") + ");";
+        std::vector<CefString> frameIDs;
+        browser->GetFrameIdentifiers(frameIDs);
+        if (frameIDs.empty()) {
+          CefRefPtr<CefFrame> target = frame ? frame : browser->GetMainFrame();
+          if (target && target->IsValid()) {
+            target->ExecuteJavaScript(js, CefString(), 0);
+          }
+        } else {
+          for (const CefString& fid : frameIDs) {
+            CefRefPtr<CefFrame> f = browser->GetFrameByIdentifier(fid);
+            if (f && f->IsValid()) {
+              f->ExecuteJavaScript(js, CefString(), 0);
+            }
+          }
         }
       }
       return true;

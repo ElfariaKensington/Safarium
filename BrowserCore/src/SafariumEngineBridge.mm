@@ -1757,12 +1757,27 @@ class SXAuthPopupClient : public CefClient,
                      parentView:(nullable NSView *)parentView
                        delegate:(nullable id<SXBrowserTabDelegate>)delegate
                       incognito:(BOOL)incognito {
+  return [self initWithRuntime:runtime
+                    initialURL:initialURL
+                    parentView:parentView
+                      delegate:delegate
+                     incognito:incognito
+                        active:YES];
+}
+
+- (instancetype)initWithRuntime:(SXEngineRuntime *)runtime
+                     initialURL:(nullable NSURL *)initialURL
+                     parentView:(nullable NSView *)parentView
+                       delegate:(nullable id<SXBrowserTabDelegate>)delegate
+                      incognito:(BOOL)incognito
+                         active:(BOOL)active {
   self = [super init];
   if (self) {
     _runtime = runtime;
     _incognito = incognito;
     _topContentInset = 48.0;  // SafariMetrics.toolbarHeight; the shell updates it (e.g. separate tab strip)
-    _tabActiveState = YES;
+    _tabActiveState = active;
+    _hasEverBeenActivated = active;
     _tabIdentifier = [[NSUUID UUID] UUIDString];
     _delegate = delegate;
     _pendingURL = initialURL;
@@ -1781,6 +1796,9 @@ class SXAuthPopupClient : public CefClient,
     _hostView.ownerTab = self;
     _hostView.wantsLayer = YES;
     _hostView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _hostView.hidden = !active;
+    _hostView.alphaValue = active ? 1.0 : 0.0;
+    _hostView.layer.hidden = !active;
     [self syncHostCanvasBackgroundColor];
 
     _authPopupContainerView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 440, 500)];
@@ -1915,11 +1933,26 @@ class SXAuthPopupClient : public CefClient,
 }
 
 - (void)pushBackgroundMediaGateToMainFrame {
-  if (_isClosed || !_browser || !_browser->GetMainFrame()) return;
+  if (_isClosed || !_browser) return;
   BOOL deferMedia = (!_tabActiveState && !_hasEverBeenActivated);
-  CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.bg_media_gate");
-  msg->GetArgumentList()->SetBool(0, deferMedia ? true : false);
-  _browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, msg);
+  std::vector<CefString> frameIDs;
+  _browser->GetFrameIdentifiers(frameIDs);
+  if (frameIDs.empty()) {
+    if (CefRefPtr<CefFrame> main = _browser->GetMainFrame()) {
+      CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.bg_media_gate");
+      msg->GetArgumentList()->SetBool(0, deferMedia ? true : false);
+      main->SendProcessMessage(PID_RENDERER, msg);
+    }
+    return;
+  }
+  for (const CefString &fid : frameIDs) {
+    CefRefPtr<CefFrame> frame = _browser->GetFrameByIdentifier(fid);
+    if (frame && frame->IsValid()) {
+      CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.bg_media_gate");
+      msg->GetArgumentList()->SetBool(0, deferMedia ? true : false);
+      frame->SendProcessMessage(PID_RENDERER, msg);
+    }
+  }
 }
 
 - (void)setTabActive:(BOOL)active {
@@ -5182,6 +5215,10 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   return _incognito;
 }
 
+- (BOOL)shouldDeferBackgroundMedia {
+  return (!_tabActiveState && !_hasEverBeenActivated);
+}
+
 - (void)handlePrivacyEvent:(SXPrivacyEvent *)event {
   if (_isClosed || !event) return;
   if ([self.delegate respondsToSelector:@selector(browserTab:didRecordPrivacyEvent:)]) {
@@ -5721,6 +5758,18 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
                                         parentView:(nullable NSView *)parentView
                                           delegate:(nullable id<SXBrowserTabDelegate>)delegate
                                          incognito:(BOOL)incognito {
+  return [self createTabWithInitialURL:initialURL
+                            parentView:parentView
+                              delegate:delegate
+                             incognito:incognito
+                                active:YES];
+}
+
+- (nullable SXBrowserTab *)createTabWithInitialURL:(nullable NSURL *)initialURL
+                                        parentView:(nullable NSView *)parentView
+                                          delegate:(nullable id<SXBrowserTabDelegate>)delegate
+                                         incognito:(BOOL)incognito
+                                            active:(BOOL)active {
   if (!self.initialized) {
     return nil;
   }
@@ -5728,7 +5777,8 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
                                                  initialURL:initialURL
                                                  parentView:parentView
                                                    delegate:delegate
-                                                  incognito:incognito];
+                                                  incognito:incognito
+                                                     active:active];
   [self.mutableTabs addObject:tab];
   [tab createChromiumBrowserIfNeeded];
   return tab;

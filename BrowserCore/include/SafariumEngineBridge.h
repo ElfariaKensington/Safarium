@@ -603,6 +603,14 @@ SX_EXPORT
                                           delegate:(nullable id<SXBrowserTabDelegate>)delegate
                                          incognito:(BOOL)incognito;
 
+/// Creates a new Chromium tab with explicit initial active state (`active == NO` hides the view and
+/// defers background media playback before `CreateBrowser` starts loading the page).
+- (nullable SXBrowserTab *)createTabWithInitialURL:(nullable NSURL *)initialURL
+                                        parentView:(nullable NSView *)parentView
+                                          delegate:(nullable id<SXBrowserTabDelegate>)delegate
+                                         incognito:(BOOL)incognito
+                                            active:(BOOL)active;
+
 /// Drops the shared in-memory Incognito `CefRequestContext` (called when the last Private Window closes)
 /// so cookies, storage, and session data are completely wiped before the next Private Window opens.
 - (void)resetIncognitoSession;

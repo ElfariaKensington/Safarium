@@ -149,6 +149,7 @@ class SXBrowserClient;
 - (void)syncDockedDevToolsWindowFrame;
 - (void)setDevToolsDockMode:(SXDevToolsDockMode)mode;
 - (BOOL)isPrivateBrowsing;
+- (BOOL)shouldDeferBackgroundMedia;
 - (void)handlePrivacyEvent:(SXPrivacyEvent *)event;
 - (void)handleConnectionSecurityState:(SXConnectionSecurityState)state host:(NSString *)host;
 - (void)sendPrivacyConfigUpdateDictionary:(CefRefPtr<CefDictionaryValue>)configDict;

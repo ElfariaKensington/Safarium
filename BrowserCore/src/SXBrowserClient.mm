@@ -1784,6 +1784,11 @@ void SXBrowserClient::OnLoadStart(CefRefPtr<CefBrowser> browser,
         cfgMsg->GetArgumentList()->SetDictionary(0, cfg);
         frame->SendProcessMessage(PID_RENDERER, cfgMsg);
       }
+      SXBrowserTab *strongTab = RetainTab();
+      BOOL deferMedia = strongTab ? [strongTab shouldDeferBackgroundMedia] : NO;
+      CefRefPtr<CefProcessMessage> mediaMsg = CefProcessMessage::Create("sx.bg_media_gate");
+      mediaMsg->GetArgumentList()->SetBool(0, deferMedia ? true : false);
+      frame->SendProcessMessage(PID_RENDERER, mediaMsg);
     }
   }
 

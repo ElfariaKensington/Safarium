@@ -511,6 +511,7 @@ protocol BrowserEngine: AnyObject {
     func start() throws
     func shutdown()
     func createTab(initialURL: URL?, parentView: NSView?, isPrivate: Bool) -> BrowserTabEngine
+    func createTab(initialURL: URL?, parentView: NSView?, isPrivate: Bool, active: Bool) -> BrowserTabEngine
     func resetPrivateSession()
     func applySettings(_ preferences: [String: Any])
     func clearWebsiteData(completion: @escaping (Bool) -> Void)
@@ -568,6 +569,14 @@ extension BrowserEngine {
 
     func createTab(initialURL: URL?, parentView: NSView?) -> BrowserTabEngine {
         createTab(initialURL: initialURL, parentView: parentView, isPrivate: false)
+    }
+
+    func createTab(initialURL: URL?, parentView: NSView?, isPrivate: Bool, active: Bool) -> BrowserTabEngine {
+        let tab = createTab(initialURL: initialURL, parentView: parentView, isPrivate: isPrivate)
+        if !active {
+            tab.setTabActive(false)
+        }
+        return tab
     }
 
     func resetPrivateSession() {}

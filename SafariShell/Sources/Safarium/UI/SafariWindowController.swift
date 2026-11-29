@@ -231,6 +231,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var lastScrollProbePoint: NSPoint = .zero
     /// Tracks the last unvisited tab opened next to the current tab so consecutive new tabs chain in order.
     private var unvisitedChildTabChainEndID: String?
+    /// Maps a link-opened tab's ID to the tab that opened it so closing the child returns to its opener.
+    private var tabOpenerID: [String: String] = [:]
 
     private let pinchCoordinator = PinchGestureCoordinator()
     private var overviewOpenTarget: Bool {
@@ -2634,9 +2636,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         activate: Bool = true,
         atIndex insertionIndex: Int? = nil,
         pinned: Bool = false,
-        openedFromLink: Bool = false
+        openedFromLink: Bool = false,
+        openerTabID: String? = nil
     ) -> BrowserTabEngine {
-        let tab = engine.createTab(initialURL: url, parentView: webContentHost, isPrivate: isPrivate)
+        let resolvedOpenerID: String? = openedFromLink ? (openerTabID ?? activeTab?.tabID) : nil
+        let tab = engine.createTab(initialURL: url, parentView: webContentHost, isPrivate: isPrivate, active: activate)
         tab.delegate = self
         if let url, url.isWebURL, let rawHost = url.host, !rawHost.isEmpty {
             let cleanHost = PrivacyDomainClassifier.sanitizeHostForStorage(rawHost)
@@ -2673,17 +2677,21 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             // next to the tab they came from.
             targetIndex = tabs.count
         } else if !tabs.isEmpty {
+            let anchorIndex = resolvedOpenerID.flatMap { id in tabs.firstIndex(where: { $0.tabID == id }) } ?? activeTabIndex
             if let chainID = unvisitedChildTabChainEndID,
                let chainIdx = tabs.firstIndex(where: { $0.tabID == chainID }),
-               chainIdx >= activeTabIndex {
+               chainIdx >= anchorIndex {
                 targetIndex = max(pinnedCount, min(tabs.count, chainIdx + 1))
             } else {
-                targetIndex = max(pinnedCount, min(tabs.count, activeTabIndex + 1))
+                targetIndex = max(pinnedCount, min(tabs.count, anchorIndex + 1))
             }
         } else {
             targetIndex = tabs.count
         }
         tabs.insert(tab, at: targetIndex)
+        if let resolvedOpenerID, resolvedOpenerID != tab.tabID {
+            tabOpenerID[tab.tabID] = resolvedOpenerID
+        }
         if pinned {
             pinnedTabIDs.insert(tab.tabID)
         } else if !activate && openedFromLink {
@@ -3327,12 +3335,32 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         refreshPrivacyShieldUI()
     }
 
+    private func detachOpenerLinks(forRemovedTabID removedID: String) -> String? {
+        let openerID = tabOpenerID.removeValue(forKey: removedID)
+        for (childID, parentID) in tabOpenerID where parentID == removedID {
+            if let openerID, openerID != childID {
+                tabOpenerID[childID] = openerID
+            } else {
+                tabOpenerID.removeValue(forKey: childID)
+            }
+        }
+        return openerID
+    }
+
+    private func nextTabIndexAfterClosing(removedAt index: Int, openerID: String?) -> Int {
+        if let openerID, let openerIndex = tabs.firstIndex(where: { $0.tabID == openerID }) {
+            return openerIndex
+        }
+        return min(index, tabs.count - 1)
+    }
+
     func closeTab(at index: Int, keepOverviewOpen: Bool = false) {
         guard index >= 0 && index < tabs.count else { return }
         tabHoverPreviewController.dismiss(animated: false)
         verticalTabRailView.dismissHoverPill()
         let wasActive = (index == activeTabIndex)
         let removed = tabs.remove(at: index)
+        let openerID = detachOpenerLinks(forRemovedTabID: removed.tabID)
         if isHTMLFullscreenActive, htmlFullscreenTabID == removed.tabID {
             setHTMLFullscreenActive(false, for: removed, toggleWindowIfNeeded: true)
         }
@@ -3376,7 +3404,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         if keepOverviewOpen {
             if wasActive {
-                let nextIndex = min(index, tabs.count - 1)
+                let nextIndex = nextTabIndexAfterClosing(removedAt: index, openerID: openerID)
                 selectTab(at: nextIndex, skipOverviewClose: true)
             } else {
                 if index < activeTabIndex {
@@ -3397,7 +3425,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         // Switch to the surviving tab BEFORE tearing down the closed tab's Chromium view so there is
         // never a 1-frame blank/white flash between removing the old WebView and revealing the next tab.
-        let nextIndex = min(index, tabs.count - 1)
+        let nextIndex = nextTabIndexAfterClosing(removedAt: index, openerID: openerID)
         selectTab(at: nextIndex)
         removed.closeTab()
     }
@@ -3632,6 +3660,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let currentActiveID = activeTab?.tabID
         preTearOffActiveTabID = nil
         let tab = tabs.remove(at: idx)
+        _ = detachOpenerLinks(forRemovedTabID: tabID)
         tab.delegate = nil
         tab.detachFromParentView()
 
@@ -7279,9 +7308,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let activatePref = BrowserSettings.shared.activateNewTabsOnOpen
         switch disposition {
         case .newBackgroundTab:
-            createNewTab(url: url, activate: activatePref, openedFromLink: true)
+            createNewTab(url: url, activate: activatePref, openedFromLink: true, openerTabID: tab.tabID)
         case .newForegroundTab:
-            createNewTab(url: url, activate: !activatePref, openedFromLink: true)
+            createNewTab(url: url, activate: !activatePref, openedFromLink: true, openerTabID: tab.tabID)
         case .newWindow:
             (NSApp.delegate as? AppDelegate)?.openNewWindow(url: url, isPrivate: isPrivate)
         case .offTheRecord:
@@ -7291,7 +7320,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 (NSApp.delegate as? AppDelegate)?.openNewWindow(url: url, isPrivate: isPrivate)
             } else {
                 createNewTab(url: url, activate: Self.activatesPageOpenedTab(
-                    modifiers: NSEvent.modifierFlags, activatePref: activatePref), openedFromLink: true)
+                    modifiers: NSEvent.modifierFlags, activatePref: activatePref),
+                    openedFromLink: true, openerTabID: tab.tabID)
             }
         }
     }

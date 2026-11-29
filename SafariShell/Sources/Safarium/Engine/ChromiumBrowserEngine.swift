@@ -59,6 +59,10 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
     }
 
     func createTab(initialURL: URL?, parentView: NSView?, isPrivate: Bool = false) -> BrowserTabEngine {
+        createTab(initialURL: initialURL, parentView: parentView, isPrivate: isPrivate, active: true)
+    }
+
+    func createTab(initialURL: URL?, parentView: NSView?, isPrivate: Bool = false, active: Bool = true) -> BrowserTabEngine {
         let adapter = ChromiumTabAdapter(isPrivate: isPrivate)
         let inspectSection = InspectPageURL.parse(initialURL)
         let wantsHistory = (initialURL?.scheme == "safarium" && initialURL?.host == "history")
@@ -73,7 +77,14 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
         let resolvedURL: URL = (wantsStartPage || wantsHistory || inspectSection != nil)
             ? URL(string: "about:blank")!
             : (initialURL ?? URL(string: "https://www.google.com")!)
-        let tab = runtime.createTab(withInitialURL: resolvedURL, parentView: parentView, delegate: adapter, incognito: isPrivate)
+        let initialWebActive = active && !wantsStartPage && !wantsHistory && inspectSection == nil
+        let tab = runtime.createTab(
+            withInitialURL: resolvedURL,
+            parentView: parentView,
+            delegate: adapter,
+            incognito: isPrivate,
+            active: initialWebActive
+        )
         adapter.bind(tab: tab)
         return adapter
     }

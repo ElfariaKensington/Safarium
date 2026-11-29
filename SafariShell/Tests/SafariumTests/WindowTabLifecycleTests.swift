@@ -872,4 +872,73 @@ final class WindowTabLifecycleTests: T8WindowTestCase {
         wc.selectTab(at: 0)
         XCTAssertEqual(wc.activeHostDisplayName, "first.example.net")
     }
+
+    // MARK: - Link Opener Return on Close
+
+    func testClosingLinkOpenedTabReturnsToOpenerInsteadOfNextRightTab() {
+        let (wc, _) = makeWindow()
+        let tabA = wc.createNewTab(url: url("https://a.example.com/"), activate: true)
+        _ = wc.createNewTab(url: url("https://b.example.com/"), activate: false)
+
+        wc.tabEngine(tabA, didRequestOpenURL: url("https://child.example.com/"), disposition: .newTabDefault)
+        XCTAssertEqual(wc.openTabCount, 3)
+        XCTAssertEqual(t8ActiveIndex(wc), 1)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://child.example.com/")
+
+        wc.closeActiveTab()
+        XCTAssertEqual(wc.openTabCount, 2)
+        XCTAssertEqual(t8ActiveIndex(wc), 0)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://a.example.com/")
+    }
+
+    func testClosingBackgroundLinkOpenedTabAfterVisitingReturnsToOpener() {
+        let (wc, _) = makeWindow()
+        let tabA = wc.createNewTab(url: url("https://a.example.com/"), activate: true)
+        _ = wc.createNewTab(url: url("https://b.example.com/"), activate: false)
+
+        _ = wc.createNewTab(
+            url: url("https://bg.example.com/"),
+            activate: false,
+            openedFromLink: true,
+            openerTabID: tabA.tabID
+        )
+        XCTAssertEqual(t8ActiveIndex(wc), 0)
+
+        wc.selectTab(at: 1)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://bg.example.com/")
+        wc.closeActiveTab()
+        XCTAssertEqual(t8ActiveIndex(wc), 0)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://a.example.com/")
+    }
+
+    func testChainedLinkOpenedTabsUnwindThroughOpenerOrSurvivingAncestor() {
+        let (wc, _) = makeWindow()
+        let tabA = wc.createNewTab(url: url("https://a.example.com/"), activate: true)
+        _ = wc.createNewTab(url: url("https://other.example.com/"), activate: false)
+
+        wc.tabEngine(tabA, didRequestOpenURL: url("https://b.example.com/"), disposition: .newTabDefault)
+        let tabB = t8Tabs(wc)[1]
+        wc.tabEngine(tabB, didRequestOpenURL: url("https://c.example.com/"), disposition: .newTabDefault)
+        XCTAssertEqual(t8ActiveIndex(wc), 2)
+
+        // Closing middle tab B while C is active re-parents C to A; closing C returns to A.
+        wc.closeTab(at: 1)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://c.example.com/")
+        wc.closeActiveTab()
+        XCTAssertEqual(wc.activeWebPageURLString, "https://a.example.com/")
+    }
+
+    func testClosingLinkOpenedTabFallsBackToAdjacentWhenOpenerWasClosed() {
+        let (wc, _) = makeWindow()
+        let tabA = wc.createNewTab(url: url("https://a.example.com/"), activate: true)
+        _ = wc.createNewTab(url: url("https://b.example.com/"), activate: false)
+
+        wc.tabEngine(tabA, didRequestOpenURL: url("https://child.example.com/"), disposition: .newTabDefault)
+        wc.closeTab(at: 0) // close opener A while child is active
+        XCTAssertEqual(wc.activeWebPageURLString, "https://child.example.com/")
+
+        wc.closeActiveTab()
+        XCTAssertEqual(wc.openTabCount, 1)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://b.example.com/")
+    }
 }
