@@ -285,6 +285,10 @@ protocol BrowserTabEngine: AnyObject {
     func showDevTools()
     func executeJavaScript(_ script: String)
     func executeJavaScriptInAllFrames(_ script: String)
+    /// In-process DevTools protocol call on the web page (no remote-debugging port). Completion on main:
+    /// ok + the result object (or `["message": ...]` on failure). Native pages (Start Page, History) fail.
+    func sendDevToolsMethod(_ method: String, params: [String: Any]?, timeout: TimeInterval,
+                            completion: @escaping (Bool, [String: Any]) -> Void)
     var authPopupContainerView: NSView? { get }
     var hasActiveAuthPopup: Bool { get }
     var activeAuthPopupURL: URL? { get }
@@ -328,6 +332,10 @@ protocol BrowserTabEngine: AnyObject {
 }
 
 extension BrowserTabEngine {
+    func sendDevToolsMethod(_ method: String, params: [String: Any]?, timeout: TimeInterval,
+                            completion: @escaping (Bool, [String: Any]) -> Void) {
+        DispatchQueue.main.async { completion(false, ["message": "not supported by this tab engine"]) }
+    }
     var isStartPage: Bool { currentURL?.scheme == "safarium" && currentURL?.host != "history" }
     var isHistoryPage: Bool { currentURL?.scheme == "safarium" && currentURL?.host == "history" }
     var isInspectPage: Bool { InspectPageURL.isInspectURL(currentURL) }

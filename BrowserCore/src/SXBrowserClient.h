@@ -82,6 +82,13 @@ class SXBrowserClient : public CefClient,
   // Thread-safe state mirrored from UI thread for TID_IO resource filtering.
   void SetDevToolsOpen(bool open) { devtools_open_.store(open, std::memory_order_relaxed); }
 
+  // In-process DevTools protocol call (no remote-debugging port). `callback(success, resultJSON)` runs on the UI
+  // thread; resultJSON is the method's result object, or an error object when !success. Used by the AI gate.
+  void ExecuteDevToolsCall(const std::string& method,
+                           CefRefPtr<CefDictionaryValue> params,
+                           std::function<void(bool, const std::string&)> callback,
+                           int timeoutMs);
+
   // CefClient:
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
@@ -294,6 +301,9 @@ class SXBrowserClient : public CefClient,
                              bool priority = false);
   void StartNextCaptureIfIdle();
   void TimeoutCaptureIfStillInFlight(int reqId);
+  void TimeoutDevToolsCall(int reqId);
+  // Pending generic DevTools calls by message id (guarded by pending_mutex_).
+  std::unordered_map<int, std::function<void(bool, const std::string&)>> devtools_calls_;
 
   __weak SXBrowserTab* tab_ = nil;
   mutable std::mutex tab_mutex_;

@@ -7,6 +7,8 @@ import QuartzCore
 /// modernized with native macOS 27 Liquid Glass AppKit controls (`bezelStyle = .glass`,
 /// `NSGlassEffectView`, capsule popups, continuous-corner cards, and rounded selection highlights).
 final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegate, NSWindowDelegate {
+    private weak var aiApprovedList: NSStackView?
+    private var aiStoreObserver: NSObjectProtocol?
 
     enum Pane: String, CaseIterable {
         case general = "General"
@@ -15,6 +17,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         case search = "Search"
         case security = "Security"
         case privacy = "Privacy"
+        case ai = "AI"
         case websites = "Websites"
         case extensions = "Extensions"
         case advanced = "Advanced"
@@ -32,6 +35,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             case .search: return "magnifyingglass"
             case .security: return "lock"
             case .privacy: return "hand.raised"
+            case .ai: return "sparkles"
             case .websites: return "globe"
             case .extensions: return "puzzlepiece.extension"
             case .advanced: return "gearshape.2"
@@ -47,6 +51,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             case .search: return 318
             case .security: return 256
             case .privacy: return 384
+            case .ai: return 470
             case .websites: return 456
             case .extensions: return 520
             case .advanced: return 436
@@ -436,6 +441,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         case .search: view = buildSearchPane()
         case .security: view = buildSecurityPane()
         case .privacy: view = buildPrivacyPane()
+        case .ai: view = buildAIPane()
         case .websites: view = buildWebsitesPane()
         case .extensions:
             view = buildExtensionsPane()
@@ -1087,6 +1093,132 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         ])
 
         return pane
+    }
+
+    // MARK: - AI Pane (AI gate access & privacy)
+
+    private func buildAIPane() -> NSView {
+        let pane = makeFormPaneBase(helpTopic: "AI Settings", showHelp: false)
+        let stack = makeFormStack(in: pane, topInset: 20)
+        let notify: (Any) -> Void = { _ in NotificationCenter.default.post(name: AIGateStore.didChange, object: nil) }
+
+        addFormRow(makeFormCheckboxRow(
+            label: "AI access:",
+            title: "Allow AI assistants to control Safarium",
+            caption: "Local AIs (Claude, Codex, Gemini, …) can open and use web pages through Safarium's AI gate.",
+            key: AIGateStore.Key.enabled, defaultValue: true, onChange: notify
+        ), to: stack, spacingAfter: 12)
+
+        let policyRow = makeFormPopupRowWithControl(
+            label: "New AI connections:",
+            options: AIGateStore.Policy.allCases.map(\.title),
+            key: AIGateStore.Key.policy, defaultIndex: 0, popupWidth: 260,
+            onChange: { _ in notify(0) }
+        ).0
+        addFormRow(policyRow, to: stack, spacingAfter: 12)
+
+        addFormRow(makeFormCheckboxRow(
+            label: "Private Browsing:",
+            title: "Let AIs see and use Private windows",
+            caption: nil, key: AIGateStore.Key.allowPrivate, defaultValue: false, onChange: notify
+        ), to: stack, spacingAfter: 7)
+
+        addFormRow(makeFormCheckboxRow(
+            label: "Page scripts:",
+            title: "Let AIs run JavaScript in web pages",
+            caption: "Passwords, payment card fields, saved logins and extension data are never shared with AIs.",
+            key: AIGateStore.Key.allowScripts, defaultValue: true, onChange: notify
+        ), to: stack, spacingAfter: 14)
+
+        let list = NSStackView()
+        list.orientation = .vertical
+        list.alignment = .leading
+        list.spacing = 6
+        list.translatesAutoresizingMaskIntoConstraints = false
+        aiApprovedList = list
+        addFormRow(makeTwoColumnRow(label: "Approved AIs:", control: list, labelAlignTop: true), to: stack, spacingAfter: 12)
+        rebuildAIApprovedList()
+
+        let buttons = NSStackView(views: [
+            makeGlassButton(title: "Revoke All", target: self, action: #selector(aiRevokeAllClicked)),
+            makeGlassButton(title: "Disconnect All", target: self, action: #selector(aiDisconnectAllClicked)),
+            makeGlassButton(title: "Copy AI Instructions", target: self, action: #selector(aiCopyInstructionsClicked)),
+        ])
+        buttons.spacing = 8
+        addFormRow(makeTwoColumnRow(label: nil, control: buttons), to: stack, spacingAfter: 10)
+
+        let where_ = NSTextField(wrappingLabelWithString: "AIs find the gate at \(AIGate.shared.directory.path) (README.md, safarium-ai, safarium-ai-mcp). New AIs ask for permission in a popup.")
+        where_.font = NSFont.systemFont(ofSize: 11.5)
+        where_.textColor = .secondaryLabelColor
+        where_.preferredMaxLayoutWidth = 420
+        where_.translatesAutoresizingMaskIntoConstraints = false
+        where_.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        addFormRow(makeTwoColumnRow(label: nil, control: where_), to: stack, spacingAfter: 0)
+
+        if aiStoreObserver == nil {
+            aiStoreObserver = NotificationCenter.default.addObserver(forName: AIGateStore.didChange, object: nil, queue: .main) { [weak self] _ in
+                self?.rebuildAIApprovedList()
+            }
+        }
+        return pane
+    }
+
+    private func rebuildAIApprovedList() {
+        guard let list = aiApprovedList else { return }
+        list.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let approved = AIGateStore.shared.approvedClients
+        let live = Set(AIGate.shared.sessions.values.map(\.key))
+        if approved.isEmpty {
+            let none = NSTextField(labelWithString: live.isEmpty ? "None yet" : "None saved (\(live.count) connected for this session)")
+            none.textColor = .secondaryLabelColor
+            list.addArrangedSubview(none)
+            return
+        }
+        let fmt = RelativeDateTimeFormatter()
+        fmt.unitsStyle = .short
+        for (i, c) in approved.enumerated() {
+            var detail = (c.executable as NSString).lastPathComponent
+            if !c.app.isEmpty { detail += " in \(c.app)" }
+            if let used = c.lastUsed { detail += " · used \(fmt.localizedString(for: used, relativeTo: Date()))" }
+            if live.contains(c.key) { detail += " · connected" }
+            let title = NSTextField(labelWithString: c.name)
+            title.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+            let sub = NSTextField(labelWithString: detail)
+            sub.font = NSFont.systemFont(ofSize: 11)
+            sub.textColor = .secondaryLabelColor
+            let texts = NSStackView(views: [title, sub])
+            texts.orientation = .vertical
+            texts.alignment = .leading
+            texts.spacing = 1
+            let revoke = makeGlassButton(title: "Revoke", target: self, action: #selector(aiRevokeClicked(_:)))
+            revoke.tag = i
+            let row = NSStackView(views: [texts, revoke])
+            row.spacing = 12
+            list.addArrangedSubview(row)
+        }
+    }
+
+    @objc private func aiRevokeClicked(_ sender: NSButton) {
+        let approved = AIGateStore.shared.approvedClients
+        guard approved.indices.contains(sender.tag) else { return }
+        let key = approved[sender.tag].key
+        AIGateStore.shared.revoke(key: key)
+        AIGate.shared.disconnect(key: key)
+    }
+
+    @objc private func aiRevokeAllClicked() {
+        AIGateStore.shared.revokeAll()
+        AIGate.shared.disconnectAll()
+    }
+
+    @objc private func aiDisconnectAllClicked() {
+        AIGate.shared.disconnectAll()
+    }
+
+    @objc private func aiCopyInstructionsClicked() {
+        let text = "Safarium (my browser) has a local AI gate. Read \(AIGate.shared.directory.appendingPathComponent("README.md").path) and use \(AIGate.shared.cliPath) (e.g. `safarium-ai tabs`, `safarium-ai snapshot`) to control it. I will approve the connection in a popup."
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     @objc private func manageWebsiteDataClicked() {

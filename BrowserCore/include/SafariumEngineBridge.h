@@ -455,6 +455,13 @@ SX_EXPORT
 /// so scrolled content refracts behind the glass while ToolbarGlassView smoothly gradients into fixed bars.
 @property (nonatomic) BOOL refractiveGlassToolbar;
 - (void)executeJavaScript:(NSString *)script;
+/// In-process Chrome DevTools Protocol call on this tab — no remote-debugging port is opened. `paramsJSON` is a JSON
+/// object (or nil). The completion runs on the main thread with the method's result object as JSON, or an error
+/// object (`{"message": ...}`) when `ok` is NO. The session detaches as soon as no call is pending (keeps BFCache).
+- (void)sendDevToolsMethod:(NSString *)method
+                paramsJSON:(nullable NSString *)paramsJSON
+                   timeout:(NSTimeInterval)timeout
+                completion:(void (^)(BOOL ok, NSString *resultJSON))completion;
 /// Evaluates a JavaScript snippet across the main frame and all subframes (and any active auth popup).
 - (void)executeJavaScriptInAllFrames:(NSString *)script;
 /// Evaluates a JavaScript snippet across all frames of the active Sign in with Apple / OAuth popup.

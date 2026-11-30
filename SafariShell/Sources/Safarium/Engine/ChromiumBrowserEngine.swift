@@ -850,6 +850,27 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         sxTab?.executeJavaScript(inAllFrames: script)
     }
 
+    func sendDevToolsMethod(_ method: String, params: [String: Any]?, timeout: TimeInterval,
+                            completion: @escaping (Bool, [String: Any]) -> Void) {
+        guard !showingStartPage, let sxTab else {
+            DispatchQueue.main.async { completion(false, ["message": "no web page in this tab"]) }
+            return
+        }
+        var paramsJSON: String?
+        if let params {
+            guard JSONSerialization.isValidJSONObject(params),
+                  let data = try? JSONSerialization.data(withJSONObject: params) else {
+                DispatchQueue.main.async { completion(false, ["message": "params are not JSON"]) }
+                return
+            }
+            paramsJSON = String(data: data, encoding: .utf8)
+        }
+        sxTab.sendDevToolsMethod(method, paramsJSON: paramsJSON, timeout: timeout) { ok, json in
+            let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+            completion(ok, obj)
+        }
+    }
+
     func executeJavaScriptInAuthPopup(_ script: String) {
         guard !showingStartPage else { return }
         sxTab?.executeJavaScript(inAuthPopup: script)

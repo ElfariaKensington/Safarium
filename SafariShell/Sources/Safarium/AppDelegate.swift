@@ -62,6 +62,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var openWindowCount: Int { windowControllers.count }
 
+    /// Windows front to back (AI gate).
+    var aiWindowControllers: [SafariWindowController] {
+        let ordered = NSApp.orderedWindows.compactMap { $0.windowController as? SafariWindowController }
+        return ordered + windowControllers.filter { wc in !ordered.contains { $0 === wc } }
+    }
+
     /// Returns true if another open Safarium window with matching privacy mode exists besides `controller`.
     func hasOtherCompatibleWindow(besides controller: SafariWindowController) -> Bool {
         windowControllers.contains { other in
@@ -195,6 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Safarium's native SwipeNavigationController owns 120Hz Safari page-slide gestures exclusively.
         UserDefaults.standard.set(false, forKey: "AppleEnableSwipeNavigateWithScrolls")
         setupMainMenu()
+        DispatchQueue.main.async { [weak self] in if let self { AIGate.shared.start(app: self) } }
         if ProcessInfo.processInfo.environment["SAFARIUM_FREEZE_DEBUG"] != nil {
             // Debug-only hook for automated animation measurements (scripts/flicker): toggles Tab Overview through the
             // same path as the toolbar button while the app stays in the background.
@@ -306,6 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminatingApp = true
+        AIGate.shared.stop()
         if ProcessInfo.processInfo.environment["SAFARIUM_QUIT_DEBUG"] != nil {
             FileHandle.standardError.write(String(format: "[Quit] %.3f applicationWillTerminate\n", CFAbsoluteTimeGetCurrent()).data(using: .utf8)!)
         }

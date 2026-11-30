@@ -10419,3 +10419,37 @@ extension SafariWindowController {
         }
     }
 }
+
+// MARK: - AI gate access (AI/AIGate.swift)
+
+extension SafariWindowController {
+    /// Tabs in order, and which one is active. Locked private windows report nothing.
+    var aiTabs: [BrowserTabEngine] { isPrivateWindowLocked ? [] : tabs }
+    var aiActiveTabID: String? { aiTabs.indices.contains(activeTabIndex) ? aiTabs[activeTabIndex].tabID : nil }
+    var aiIsLocked: Bool { isPrivateWindowLocked }
+
+    func aiSelectTab(id: String) -> Bool {
+        guard let i = tabs.firstIndex(where: { $0.tabID == id }) else { return false }
+        if i != activeTabIndex { selectTab(at: i) }
+        return true
+    }
+
+    func aiCloseTab(id: String) -> Bool {
+        guard let i = tabs.firstIndex(where: { $0.tabID == id }) else { return false }
+        closeTab(at: i)
+        return true
+    }
+
+    @discardableResult
+    func aiOpenTab(url: URL, activate: Bool) -> BrowserTabEngine {
+        createNewTab(url: url, activate: activate)
+    }
+
+    /// Same path as typing in the address bar (HTTP warning, HTTPS upgrade, native pages).
+    func aiNavigate(tabID: String, to url: URL) -> Bool {
+        guard let i = tabs.firstIndex(where: { $0.tabID == tabID }) else { return false }
+        if i != activeTabIndex { selectTab(at: i) }
+        navigateActiveTab(to: url)
+        return true
+    }
+}
