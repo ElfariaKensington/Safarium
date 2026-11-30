@@ -7595,7 +7595,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     }
                 }
 
-                fsController.beginEnter(tab: tab, screen: screen) { [weak self, weak tab] in
+                fsController.beginEnter(tab: tab, screen: screen, browserWindowNumber: win.windowNumber) { [weak self, weak tab] in
                     guard let self, let tab else { return .zero }
                     return self.htmlFullscreenSourceScreenRect(for: tab)
                 }
