@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var recentlyClosedWindows: [ClosedWindowRecord] = []
     private var isTerminatingApp = false
+    private var sigtermSource: DispatchSourceSignal?
     private var bookmarksMenuRef: NSMenu?
     private var favoritesSubmenu: NSMenu?
     private var windowMenuRef: NSMenu?
@@ -183,6 +184,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // SIGTERM (scripts/run.sh redeploys, `kill`, logout scripts) quits normally so the session is saved;
+        // tabs are only persisted when windows close or the app quits.
+        signal(SIGTERM, SIG_IGN)
+        let sigterm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sigterm.setEventHandler { NSApp.terminate(nil) }
+        sigterm.resume()
+        sigtermSource = sigterm
         // Disable macOS/Chromium built-in HistorySwiper circular Back/Forward arrow overlay;
         // Safarium's native SwipeNavigationController owns 120Hz Safari page-slide gestures exclusively.
         UserDefaults.standard.set(false, forKey: "AppleEnableSwipeNavigateWithScrolls")
