@@ -16,10 +16,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var viewMenuRef: NSMenu?
     private var toggleSidebarMenuItem: NSMenuItem?
     private var toggleOverviewMenuItem: NSMenuItem?
+    private var toggleFavoritesBarMenuItem: NSMenuItem?
     private var tabLayoutSubmenu: NSMenu?
     private var textEncodingSubmenu: NSMenu?
     private var historyMenuRef: NSMenu?
     private var recentlyClosedSubmenu: NSMenu?
+    /// Windows closed this session (most recent last), as Safari lists them under History > Recently Closed.
+    private struct ClosedWindowRecord {
+        let tabs: [(url: URL, title: String)]
+        let frame: NSRect?
+        let closedAt: CFAbsoluteTime
+    }
+    private var recentlyClosedWindows: [ClosedWindowRecord] = []
+    private var isTerminatingApp = false
     private var bookmarksMenuRef: NSMenu?
     private var favoritesSubmenu: NSMenu?
     private var windowMenuRef: NSMenu?
@@ -139,6 +148,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let targetURL = url ?? URL(string: "safarium://start")!
         controller.createNewTab(url: targetURL, activate: true)
         return controller
+    }
+
+    func recordClosedWindow(tabs: [(url: URL, title: String)], frame: NSRect?) {
+        guard !isTerminatingApp, !tabs.isEmpty else { return }
+        recentlyClosedWindows.append(ClosedWindowRecord(tabs: tabs, frame: frame, closedAt: CFAbsoluteTimeGetCurrent()))
+        if recentlyClosedWindows.count > 10 { recentlyClosedWindows.removeFirst(recentlyClosedWindows.count - 10) }
+    }
+
+    /// True when the most recent close was a window (not a tab in the active window).
+    private var lastClosedWasWindow: Bool {
+        guard let last = recentlyClosedWindows.last else { return false }
+        return last.closedAt > (activeWindowController?.lastTabClosedAt ?? 0)
+    }
+
+    private func reopenClosedWindow(at index: Int) {
+        guard recentlyClosedWindows.indices.contains(index) else { return }
+        let record = recentlyClosedWindows.remove(at: index)
+        guard let first = record.tabs.first, let controller = openNewWindow(url: first.url) else { return }
+        for tab in record.tabs.dropFirst() {
+            controller.createNewTab(url: tab.url, activate: false)
+        }
+        if let frame = record.frame, let window = controller.window {
+            window.setFrame(frame, display: true)
+        }
     }
 
     func windowControllerDidClose(_ controller: SafariWindowController) {
@@ -264,6 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isTerminatingApp = true
         if ProcessInfo.processInfo.environment["SAFARIUM_QUIT_DEBUG"] != nil {
             FileHandle.standardError.write(String(format: "[Quit] %.3f applicationWillTerminate\n", CFAbsoluteTimeGetCurrent()).data(using: .utf8)!)
         }
@@ -495,6 +529,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.tabLayoutSubmenu = tabLayoutMenu
         tabLayoutItem.submenu = tabLayoutMenu
         viewMenu.addItem(tabLayoutItem)
+        let favoritesBarItem = makeMenuItem("Show Favorites Bar", action: #selector(toggleFavoritesBarAction), keyEquivalent: "B", modifiers: [.command, .shift])
+        self.toggleFavoritesBarMenuItem = favoritesBarItem
+        viewMenu.addItem(favoritesBarItem)
         viewMenu.addItem(.separator())
 
         let sidebarItem = makeMenuItem("Show Sidebar", action: #selector(toggleSidebarAction), keyEquivalent: "L", modifiers: [.command, .shift])
@@ -650,29 +687,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(makeMenuItem("Home", action: #selector(goHomeAction), keyEquivalent: "H", modifiers: [.command, .shift]))
         menu.addItem(.separator())
 
-        let reopenItem = makeMenuItem("Reopen Last Closed Tab", action: #selector(reopenClosedTabAction), keyEquivalent: "T", modifiers: [.command, .shift])
-        reopenItem.isEnabled = activeWindowController?.hasRecentlyClosedTabs ?? false
-        menu.addItem(reopenItem)
-
+        // Safari: Recently Closed first, then ⇧⌘T reopens whichever closed last (a tab or a whole window).
         let recentClosedMenuItem = NSMenuItem(title: "Recently Closed", action: nil, keyEquivalent: "")
         let closedSub = NSMenu(title: "Recently Closed")
-        let closedURLs = activeWindowController?.recentClosedURLsForMenu ?? []
-        if closedURLs.isEmpty {
+        let closedTabs = activeWindowController?.recentClosedTabsForMenu ?? []
+        func menuTitle(_ title: String, _ url: URL) -> String {
+            let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = t.isEmpty ? URLInputNormalizer.displayDomain(for: url) : t
+            return label.count > 64 ? String(label.prefix(63)) + "…" : label
+        }
+        func favicon(_ url: URL) -> NSImage? {
+            let icon = FaviconCache.shared.cachedImage(forURLString: url.absoluteString) ?? menuIcon("globe")
+            icon?.size = NSSize(width: 16, height: 16)
+            return icon
+        }
+        for (windowIdx, record) in recentlyClosedWindows.enumerated().reversed() {
+            guard let first = record.tabs.first else { continue }
+            let more = record.tabs.count - 1
+            let header = menuTitle(first.title, first.url) + (more > 0 ? " (and \(more) more tab\(more == 1 ? "" : "s"))" : "")
+            let item = makeMenuItem(header, action: #selector(reopenClosedWindowAction(_:)), tag: windowIdx)
+            item.image = favicon(first.url)
+            closedSub.addItem(item)
+            if more > 0 {
+                for (tabIdx, tab) in record.tabs.enumerated() {
+                    let tabItem = makeMenuItem(menuTitle(tab.title, tab.url), action: #selector(reopenTabFromClosedWindowAction(_:)))
+                    tabItem.indentationLevel = 1
+                    tabItem.representedObject = [windowIdx, tabIdx]
+                    tabItem.image = favicon(tab.url)
+                    closedSub.addItem(tabItem)
+                }
+            }
+            closedSub.addItem(.separator())
+        }
+        for (idx, tab) in closedTabs.enumerated() {
+            let item = makeMenuItem(menuTitle(tab.title, tab.url), action: #selector(reopenSpecificClosedTabAction(_:)), tag: idx)
+            item.image = favicon(tab.url)
+            closedSub.addItem(item)
+        }
+        if closedSub.items.last?.isSeparatorItem == true { closedSub.removeItem(at: closedSub.items.count - 1) }
+        if closedSub.items.isEmpty {
             let none = NSMenuItem(title: "No Recently Closed Tabs", action: nil, keyEquivalent: "")
             none.isEnabled = false
             closedSub.addItem(none)
-        } else {
-            for (idx, url) in closedURLs.enumerated() {
-                let label = URLInputNormalizer.displayDomain(for: url)
-                let item = makeMenuItem(label, action: #selector(reopenSpecificClosedTabAction(_:)), tag: idx)
-                item.image = FaviconCache.shared.cachedImage(forURLString: url.absoluteString) ?? menuIcon("globe")
-                item.image?.size = NSSize(width: 16, height: 16)
-                closedSub.addItem(item)
-            }
         }
         recentClosedMenuItem.submenu = closedSub
         self.recentlyClosedSubmenu = closedSub
         menu.addItem(recentClosedMenuItem)
+
+        let reopenTitle = lastClosedWasWindow ? "Reopen Last Closed Window" : "Reopen Last Closed Tab"
+        let reopenItem = makeMenuItem(reopenTitle, action: #selector(reopenClosedTabAction), keyEquivalent: "T", modifiers: [.command, .shift])
+        reopenItem.isEnabled = lastClosedWasWindow || (activeWindowController?.hasRecentlyClosedTabs ?? false)
+        menu.addItem(reopenItem)
 
         let recentHistory = Array(AssetLoader.shared.browsingHistory().prefix(15))
         if !recentHistory.isEmpty {
@@ -767,6 +832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if menu === viewMenuRef {
             let sidebarOpen = activeWindowController?.isSidebarCurrentlyOpen ?? false
             toggleSidebarMenuItem?.title = sidebarOpen ? "Hide Sidebar" : "Show Sidebar"
+            toggleFavoritesBarMenuItem?.title = BrowserSettings.shared.showFavoritesBar ? "Hide Favorites Bar" : "Show Favorites Bar"
             let overviewOpen = activeWindowController?.isTabOverviewCurrentlyOpen ?? false
             toggleOverviewMenuItem?.title = overviewOpen ? "Hide Tab Overview" : "Show Tab Overview"
             return
@@ -880,7 +946,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func reopenClosedTabAction() {
         dismissAllExtensionPopovers()
-        activeWindowController?.reopenLastClosedTab()
+        if lastClosedWasWindow || activeWindowController == nil {
+            reopenClosedWindow(at: recentlyClosedWindows.count - 1)
+        } else {
+            activeWindowController?.reopenLastClosedTab()
+        }
+    }
+
+    @objc private func reopenClosedWindowAction(_ sender: NSMenuItem) {
+        dismissAllExtensionPopovers()
+        reopenClosedWindow(at: sender.tag)
+    }
+
+    @objc private func reopenTabFromClosedWindowAction(_ sender: NSMenuItem) {
+        dismissAllExtensionPopovers()
+        guard let pair = sender.representedObject as? [Int], pair.count == 2,
+              recentlyClosedWindows.indices.contains(pair[0]) else { return }
+        let record = recentlyClosedWindows[pair[0]]
+        guard record.tabs.indices.contains(pair[1]) else { return }
+        let tab = record.tabs[pair[1]]
+        var remaining = record.tabs
+        remaining.remove(at: pair[1])
+        if remaining.isEmpty {
+            recentlyClosedWindows.remove(at: pair[0])
+        } else {
+            recentlyClosedWindows[pair[0]] = ClosedWindowRecord(tabs: remaining, frame: record.frame, closedAt: record.closedAt)
+        }
+        if let controller = activeWindowController {
+            controller.createNewTab(url: tab.url, activate: true)
+            controller.window?.makeKeyAndOrderFront(nil)
+        } else {
+            openNewWindow(url: tab.url)
+        }
     }
 
     @objc private func reopenSpecificClosedTabAction(_ sender: NSMenuItem) {
@@ -924,6 +1021,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func printPageAction() {
         activeWindowController?.printActiveTab()
+    }
+
+    @objc private func toggleFavoritesBarAction() {
+        BrowserSettings.shared.showFavoritesBar.toggle()
     }
 
     @objc private func toggleSidebarAction() {

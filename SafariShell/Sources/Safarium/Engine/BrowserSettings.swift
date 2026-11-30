@@ -35,6 +35,7 @@ final class BrowserSettings {
         static let softEdgeToolbar = "Safarium.Pref.SoftEdgeToolbar"
         static let disableToolbarGlassHDR = "Safarium.Pref.DisableToolbarGlassHDR"
         static let alwaysShowTabTitles = "Safarium.Pref.AlwaysShowTabTitles"
+        static let showFavoritesBar = "Safarium.Pref.ShowFavoritesBar"
         static let activateNewTabs = "Safarium.Pref.ActivateNewTabs"
         static let cmdNumberSwitch = "Safarium.Pref.CmdNumberSwitch"
 
@@ -383,6 +384,11 @@ final class BrowserSettings {
         }
     }
     var tabLayout: String { string(Key.tabLayout, default: "compact") }
+    /// View > Show Favorites Bar (⇧⌘B).
+    var showFavoritesBar: Bool {
+        get { bool(Key.showFavoritesBar, default: false) }
+        set { set(newValue, forKey: Key.showFavoritesBar) }
+    }
     var refractiveGlassToolbar: Bool {
         get { bool(Key.refractiveGlassToolbar, default: false) }
         set { set(newValue, forKey: Key.refractiveGlassToolbar) }

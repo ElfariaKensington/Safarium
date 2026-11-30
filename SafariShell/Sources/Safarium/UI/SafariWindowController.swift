@@ -123,7 +123,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var tornOffTabID: String?
     private var closedTabURLs: [URL] = []
     /// Parallel stack matching `closedTabURLs` so reopened tabs restore at their exact original index & pinned state.
-    private var closedTabMeta: [(index: Int, wasPinned: Bool)] = []
+    private var closedTabMeta: [(index: Int, wasPinned: Bool, title: String)] = []
+    /// When this window last closed a tab (the History menu reopens whichever of tab / window closed last).
+    private(set) var lastTabClosedAt: CFAbsoluteTime = 0
     private var didOpenInitialTabs = false
     private var pendingMockColorSampleWorkItem: DispatchWorkItem?
 
@@ -199,6 +201,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let toolbarBarView = NSView()
     private let separateTabStripView = SeparateTabStripView()
     private var separateTabStripHeightConstraint: NSLayoutConstraint?
+    private let favoritesBarView = FavoritesBarView()
+    private var favoritesBarHeightConstraint: NSLayoutConstraint?
+    /// Rows stacked under the toolbar (separate tab strip, Favorites Bar), all on the toolbar's glass.
+    private var extraChromeRowsHeight: CGFloat {
+        (separateTabStripHeightConstraint?.constant ?? 0) + (favoritesBarHeightConstraint?.constant ?? 0)
+    }
     private let verticalTabRailView = VerticalTabRailView()
     private var verticalTabRailWidthConstraint: NSLayoutConstraint?
     private let toolbarSDRClampOverlay = ToolbarSDRClampOverlayView()
@@ -820,6 +828,22 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             sepH
         ])
 
+        // 6b1. Favorites Bar (View > Show Favorites Bar, ⇧⌘B) under the toolbar / separate tab strip.
+        favoritesBarView.translatesAutoresizingMaskIntoConstraints = false
+        favoritesBarView.isHidden = true
+        mainPaneView.addSubview(favoritesBarView)
+        let favH = favoritesBarView.heightAnchor.constraint(equalToConstant: 0)
+        self.favoritesBarHeightConstraint = favH
+        NSLayoutConstraint.activate([
+            favoritesBarView.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
+            favoritesBarView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
+            favoritesBarView.topAnchor.constraint(equalTo: separateTabStripView.bottomAnchor),
+            favH
+        ])
+        favoritesBarView.onOpenURL = { [weak self] url, newTab in
+            self?.openURL(url, inTabID: nil, newTab: newTab)
+        }
+
         toolbarBottomHairline.translatesAutoresizingMaskIntoConstraints = false
         toolbarBottomHairline.wantsLayer = true
         toolbarBottomHairline.isHidden = true
@@ -827,7 +851,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         NSLayoutConstraint.activate([
             toolbarBottomHairline.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
             toolbarBottomHairline.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
-            toolbarBottomHairline.topAnchor.constraint(equalTo: separateTabStripView.bottomAnchor, constant: -0.5),
+            toolbarBottomHairline.topAnchor.constraint(equalTo: favoritesBarView.bottomAnchor, constant: -0.5),
             toolbarBottomHairline.heightAnchor.constraint(equalToConstant: 0.5)
         ])
 
@@ -837,7 +861,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             toolbarSDRClampOverlay.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
             toolbarSDRClampOverlay.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
             toolbarSDRClampOverlay.topAnchor.constraint(equalTo: mainPaneView.topAnchor),
-            toolbarSDRClampOverlay.bottomAnchor.constraint(equalTo: separateTabStripView.bottomAnchor)
+            toolbarSDRClampOverlay.bottomAnchor.constraint(equalTo: favoritesBarView.bottomAnchor)
         ])
         mainPaneView.addSubview(verticalRailSDRClampOverlay, positioned: .above, relativeTo: verticalTabRailView)
         NSLayoutConstraint.activate([
@@ -856,7 +880,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         mainPaneView.addSubview(findBarView)
         NSLayoutConstraint.activate([
             findBarView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor, constant: -14),
-            findBarView.topAnchor.constraint(equalTo: separateTabStripView.bottomAnchor, constant: 8),
+            findBarView.topAnchor.constraint(equalTo: favoritesBarView.bottomAnchor, constant: 8),
             findBarView.widthAnchor.constraint(equalToConstant: 312),
             findBarView.heightAnchor.constraint(equalToConstant: 36)
         ])
@@ -1657,10 +1681,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         ) { [weak self] note in
             guard let self else { return }
             let key = note.userInfo?["key"] as? String ?? ""
-            if key == BrowserSettings.Key.showFullAddress || key == BrowserSettings.Key.alwaysShowTabTitles {
+            if key == BrowserSettings.Key.showFavoritesBar {
+                self.updateSeparateTabStripVisibility(animated: true)
+            } else if key == BrowserSettings.Key.showFullAddress || key == BrowserSettings.Key.alwaysShowTabTitles {
                 self.refreshToolbarUI()
             } else if key == BrowserSettings.Key.refractiveGlassToolbar || key == BrowserSettings.Key.refractiveGlassFrost || key == BrowserSettings.Key.disableToolbarGlassHDR || key == BrowserSettings.Key.softEdgeToolbar {
-                let stripH = self.separateTabStripHeightConstraint?.constant ?? 0
+                let stripH = self.extraChromeRowsHeight
                 self.toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
                 self.webViewportScrollerTopConstraint?.constant = self.webPageTopInset
                 for tab in self.tabs { self.syncPageTopInset(for: tab) }
@@ -3493,7 +3519,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         PrivacyReportStore.shared.removeTabStats(forTabID: removed.tabID)
         if !isPrivate, let url = removed.currentURL, !removed.isStartPage, url.isWebURL {
             closedTabURLs.append(url)
-            closedTabMeta.append((index: index, wasPinned: wasPinned))
+            closedTabMeta.append((index: index, wasPinned: wasPinned, title: removed.title))
+            lastTabClosedAt = CFAbsoluteTimeGetCurrent()
             if closedTabURLs.count > 50 {
                 let drop = closedTabURLs.count - 50
                 closedTabURLs.removeFirst(drop)
@@ -4417,11 +4444,25 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     var recentClosedURLsForMenu: [URL] { Array(closedTabURLs.reversed().prefix(10)) }
 
+    /// Closed tabs, most recent first, with the title each had (for the Recently Closed menu).
+    var recentClosedTabsForMenu: [(url: URL, title: String)] {
+        let n = min(closedTabURLs.count, closedTabMeta.count)
+        return (0..<n).reversed().prefix(10).map { (closedTabURLs[$0], closedTabMeta[$0].title) }
+    }
+
+    /// The window's web tabs, in order, for the Recently Closed record of this window.
+    var tabsForClosedWindowRecord: [(url: URL, title: String)] {
+        tabs.compactMap { tab in
+            guard let url = tab.currentURL, !tab.isStartPage, url.isWebURL else { return nil }
+            return (url, tab.title)
+        }
+    }
+
     func reopenClosedTab(atReversedIndex idx: Int) {
         let actualIdx = closedTabURLs.count - 1 - idx
         guard actualIdx >= 0 && actualIdx < closedTabURLs.count else { return }
         let url = closedTabURLs.remove(at: actualIdx)
-        let meta: (index: Int, wasPinned: Bool)? = (actualIdx < closedTabMeta.count)
+        let meta: (index: Int, wasPinned: Bool, title: String)? = (actualIdx < closedTabMeta.count)
             ? closedTabMeta.remove(at: actualIdx)
             : nil
         createNewTab(url: url, activate: true, atIndex: meta?.index, pinned: meta?.wasPinned ?? false)
@@ -6013,6 +6054,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabAddressBar.apply(theme: effectiveTheme, animated: animated)
         if !separateTabStripView.isHidden {
             separateTabStripView.apply(theme: effectiveTheme)
+            favoritesBarView.apply(theme: effectiveTheme)
         }
         if !verticalTabRailView.isHidden {
             verticalTabRailView.apply(theme: effectiveTheme)
@@ -6727,10 +6769,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     private func updateSeparateTabStripVisibility(animated: Bool) {
         let showSeparate = !isHTMLFullscreenActive && (BrowserSettings.shared.tabLayout == "separate") && (tabs.count > 1)
-        let stripH: CGFloat = showSeparate ? SeparateTabStripView.barHeight : 0.0
+        let sepH: CGFloat = showSeparate ? SeparateTabStripView.barHeight : 0.0
+        let showFavorites = !isHTMLFullscreenActive && BrowserSettings.shared.showFavoritesBar
+        let favH: CGFloat = showFavorites ? FavoritesBarView.barHeight : 0.0
+        let stripH = sepH + favH
         separateTabStripView.isHidden = !showSeparate
-        if separateTabStripHeightConstraint?.constant != stripH {
-            separateTabStripHeightConstraint?.constant = stripH
+        favoritesBarView.isHidden = !showFavorites
+        if separateTabStripHeightConstraint?.constant != sepH || favoritesBarHeightConstraint?.constant != favH {
+            separateTabStripHeightConstraint?.constant = sepH
+            favoritesBarHeightConstraint?.constant = favH
             toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + stripH + ToolbarGlassView.activeSoftEdgeExtraHeight
             toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
             for tab in tabs { syncPageTopInset(for: tab) }
@@ -6761,7 +6808,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // Switch toolbarFrostView between top-only and unified L-shape (top toolbar + vertical rail as ONE glass surface).
         toolbarFrostHeightConstraint?.isActive = !showRail
         toolbarFrostBottomConstraint?.isActive = showRail
-        toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + (separateTabStripHeightConstraint?.constant ?? 0)
+        toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + extraChromeRowsHeight
             + ToolbarGlassView.activeSoftEdgeExtraHeight
         toolbarFrostView.verticalRailWidth = railW
 
@@ -6868,6 +6915,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         autoCloseTimer?.invalidate()
         autoCloseTimer = nil
         persistCurrentSession()
+        if !isPrivate {
+            (NSApp.delegate as? AppDelegate)?.recordClosedWindow(tabs: tabsForClosedWindowRecord, frame: window?.frame)
+        }
         dismissAddressBarPopover(animated: false)
         extensionPopoverController.close()
         verticalTabRailView.dismissHoverPill()
@@ -7008,7 +7058,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
-        if !isLoading && tab === activeTab && separateTabStripHeightConstraint?.constant ?? 0 > 0 {
+        if !isLoading && tab === activeTab && extraChromeRowsHeight > 0 {
             syncPageTopInset(for: tab)
         }
         refreshToolbarUI()
@@ -7227,7 +7277,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// Height of everything above the page (toolbar + separate tab strip). The web view runs behind it and the
     /// page gets this as its top inset (`__sxSetTopInset`, BrowserCore `installUnderToolbarInset`).
     private var toolbarStackHeight: CGFloat {
-        SafariMetrics.toolbarHeight + (separateTabStripHeightConstraint?.constant ?? 0)
+        SafariMetrics.toolbarHeight + extraChromeRowsHeight
     }
 
     /// Page top inset in points: matches the exact toolbar stack in Default mode, and adds
