@@ -6356,9 +6356,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let shown = self.activeTab?.displayedContentFrameSize ?? .zero
             if matchedAt == nil, abs(shown.width - finalSize.width) < 2, abs(shown.height - finalSize.height) < 2 { matchedAt = now }
             if relaidOutAt == nil, abs((self.activeTab?.viewportHeight ?? 0) - baselineViewport) > 2 { relaidOutAt = now }
-            let ready = (matchedAt.map { now - $0 > 0.16 } ?? false)
-                && ((relaidOutAt.map { now - $0 > 0.08 } ?? false) || (matchedAt.map { now - $0 > 0.4 } ?? false))
-            guard ready || now - started > 0.9 else { return }
+            // The renderer reports its new viewport from the second animation frame after the resize, i.e. once a
+            // frame at the new size exists; it reaches the screen a frame or two later. A busy page (still loading)
+            // can take far longer than any fixed wait, and a mirror shown earlier displays the old frame.
+            let ready = matchedAt != nil && (relaidOutAt.map { now - $0 > 0.05 } ?? false)
+            guard ready || now - started > 1.6 else { return }
             t.invalidate()
             self.htmlFullscreenSwapTimer = nil
             self.fsDebugLog("prepared \(Int(finalSize.width))x\(Int(finalSize.height)) in \(Int((now - started) * 1000)) ms matched=\(matchedAt.map { Int(($0 - started) * 1000) } ?? -1) relaid=\(relaidOutAt.map { Int(($0 - started) * 1000) } ?? -1)")

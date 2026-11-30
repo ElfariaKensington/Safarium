@@ -5979,6 +5979,11 @@ class SXHelperApp : public CefApp,
         window.addEventListener('resize', function() {
           docDimensionsDirty = true;
           scheduleMetrics();
+          // Report again once the first frame at the new size has been produced (second rAF): the browser's
+          // fullscreen transition waits for this before it shows Chromium's layer at the new size.
+          requestAnimationFrame(function() {
+            requestAnimationFrame(function() { emitMetrics(false, true); });
+          });
         }, { passive: true });
 
         if (window.visualViewport) {
