@@ -82,22 +82,47 @@ PREV_PIDS="$(pgrep -f "$MACOS_DIR/Safarium" || true)"
 if [[ -n "$PREV_PIDS" ]]; then
     echo "[Safarium] Stopping previous Safarium PID(s): $PREV_PIDS"
     kill $PREV_PIDS 2>/dev/null || true
-    for _ in 1 2 3 4 5; do
+    for _ in $(seq 1 30); do
         if ! pgrep -f "$MACOS_DIR/Safarium" >/dev/null 2>&1; then
             break
         fi
         sleep 0.15
     done
+    REMAINING_PIDS="$(pgrep -f "$MACOS_DIR/Safarium" || true)"
+    if [[ -n "$REMAINING_PIDS" ]]; then
+        echo "[Safarium] Force-stopping remaining PID(s): $REMAINING_PIDS"
+        kill -9 $REMAINING_PIDS 2>/dev/null || true
+        for _ in $(seq 1 10); do
+            if ! pgrep -f "$MACOS_DIR/Safarium" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.15
+        done
+    fi
 fi
 
-echo "[Safarium] Launching $APP_BUNDLE in background..."
+echo "[Safarium] Launching $APP_BUNDLE..."
 if [[ -n "${SAFARIUM_DESKTOP:-}" ]]; then
     SAFARIUM_DESKTOP="$SAFARIUM_DESKTOP" open -g -n "$APP_BUNDLE"
 elif [[ -n "${SAFARIUM_BACKGROUND:-}" ]]; then
     # Launch without activating (keeps the user's focus; used by automated checks).
-    open -g -n ${SAFARIUM_FREEZE_DEBUG:+--env SAFARIUM_FREEZE_DEBUG=1} "$APP_BUNDLE"
+    open -g -n ${SAFARIUM_FREEZE_DEBUG:+--env SAFARIUM_FREEZE_DEBUG=1} ${SAFARIUM_USER_DATA_DIR:+--env SAFARIUM_USER_DATA_DIR="$SAFARIUM_USER_DATA_DIR"} "$APP_BUNDLE"
 else
     open -n "$APP_BUNDLE"
 fi
 
-echo "[Safarium] Launched successfully."
+NEW_PID=""
+for _ in $(seq 1 20); do
+    NEW_PID="$(pgrep -f "$MACOS_DIR/Safarium" | head -n 1 || true)"
+    if [[ -n "$NEW_PID" ]]; then
+        break
+    fi
+    sleep 0.15
+done
+sleep 0.6
+if [[ -z "$NEW_PID" ]] || ! kill -0 "$NEW_PID" 2>/dev/null; then
+    echo "[Safarium] ERROR: $APP_BUNDLE failed to stay running after launch." >&2
+    exit 1
+fi
+
+echo "[Safarium] Launched successfully (PID $NEW_PID)."
