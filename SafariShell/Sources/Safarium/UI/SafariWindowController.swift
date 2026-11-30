@@ -6208,7 +6208,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         return (t, sx)
     }
 
+    /// Full-screen frames AppKit actually used, per screen: on notched displays it differs by a point from what the
+    /// screen metrics give, and Chromium sized 1 pt off had to resize (stale frame) at the end of the transition.
+    private static var observedFullScreenFrames: [String: NSRect] = [:]
+    private static func screenKey(_ screen: NSScreen) -> String {
+        "\((screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0):\(NSStringFromRect(screen.frame))"
+    }
+
     private func exactFullScreenTargetFrame(for screen: NSScreen) -> NSRect {
+        if let observed = Self.observedFullScreenFrames[Self.screenKey(screen)] { return observed }
         let targetW = proposedFullScreenContentSize?.width ?? screen.frame.width
         let targetH: CGFloat
         if let proposedH = proposedFullScreenContentSize?.height, proposedH > 1.0 {
@@ -6286,55 +6294,126 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func customWindowsToEnterFullScreen(for window: NSWindow, on screen: NSScreen) -> [NSWindow]? {
-        guard useCustomHTMLFullscreenAnimation else { return nil }
+        guard useCustomHTMLFullscreenAnimation, htmlFullscreenOverlayLayer != nil else { return nil }
         fsDebugLog("customWindowsToEnterFullScreen frame=\(NSStringFromRect(window.frame)) screen=\(NSStringFromRect(screen.frame))")
         return [window]
     }
 
-    /// Entering: give the page a couple of frames to lay its fullscreen element out in the window before the
-    /// transition starts from it (Safari waits for the page too).
-    /// Entering: give the page a couple of frames to lay its fullscreen element out in the window before the
-    /// transition starts from it (Safari waits for the page too).
+    func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? {
+        guard useCustomHTMLFullscreenAnimation, htmlFullscreenOverlayLayer != nil else { return nil }
+        fsDebugLog("customWindowsToExitFullScreen frame=\(NSStringFromRect(window.frame))")
+        return [window]
+    }
+
+    /// The HTML fullscreen transition never resizes Chromium while anything moves. Every resize shows stale frames
+    /// for 100-400 ms (the old size anchored top-left, white around it) at moments the browser can't observe, and
+    /// a zoom across them showed crops, white edges and shifts. So, before the window toggles: cover the page in
+    /// black, resize Chromium to the size it will have at the end (pinned, extending past the window if needed),
+    /// wait until that frame is on screen, then show a live mirror of it fitted to the current page area. The
+    /// transition only moves/scales the mirror, and at the end the pane shows exactly the same picture.
     private func toggleHTMLFullscreenWindow(_ win: NSWindow, entering: Bool) {
         let token = htmlFullscreenAnimationToken
+        let screen = win.screen ?? NSScreen.main
+        // Entering: give the page a couple of frames to lay its fullscreen element out in the window first.
         DispatchQueue.main.asyncAfter(deadline: .now() + (entering ? 0.06 : 0)) { [weak self, weak win] in
-            guard let self, let win, self.htmlFullscreenAnimationToken == token, !self.isFullScreenTransitionInFlight,
-                  win.styleMask.contains(.fullScreen) != entering else { return }
-            self.useCustomHTMLFullscreenAnimation = true
-            win.toggleFullScreen(nil)
+            guard let self, let win, let screen, self.htmlFullscreenAnimationToken == token,
+                  !self.isFullScreenTransitionInFlight, win.styleMask.contains(.fullScreen) != entering else { return }
+            let finalWindowFrame = entering ? self.exactFullScreenTargetFrame(for: screen) : self.clampedWindowedExitFrame(for: win)
+            self.htmlFullscreenExitTargetFrame = entering ? nil : finalWindowFrame
+            self.prepareHTMLFullscreenContent(window: win, finalSize: finalWindowFrame.size, token: token) { [weak self, weak win] ready in
+                guard let self, let win, self.htmlFullscreenAnimationToken == token,
+                      win.styleMask.contains(.fullScreen) != entering else { return }
+                self.fsDebugLog("toggle entering=\(entering) prepared=\(ready)")
+                if !ready { self.cleanupHTMLFullscreenTransitionLayers(window: win) }
+                self.useCustomHTMLFullscreenAnimation = true
+                win.toggleFullScreen(nil)
+            }
         }
     }
 
-    /// Black backdrop plus a live mirror of Chromium's layer (the video keeps playing while it zooms), above
-    /// everything in the window. Plain sublayers: AppKit resets the geometry of view-backing layers on layout,
-    /// never of these. Chromium itself is not resized while they animate: every resize shows stale frames (old
-    /// size anchored top-left, white elsewhere) for a while, which is what the Space switch used to show.
-    private func installHTMLFullscreenOverlay(window: NSWindow, contentRectInRoot: NSRect, backdropOpacity: Float) {
+    private func prepareHTMLFullscreenContent(window: NSWindow, finalSize: NSSize, token: UInt64, completion: @escaping (Bool) -> Void) {
+        guard let tab = activeTab, !tab.isNativeInternalPage else { completion(false); return }
+        let started = CACurrentMediaTime()
+        isHTMLFullscreenLayerAnimating = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        installHTMLFullscreenBackdrop(opacity: 1)
+        CATransaction.commit()
+        CATransaction.flush()  // black is on screen before Chromium starts resizing
+
+        let host = webContentHost.bounds
+        webContentHost.pinnedContentRect = NSRect(x: (host.midX - finalSize.width / 2).rounded(),
+                                                  y: (host.midY - finalSize.height / 2).rounded(),
+                                                  width: finalSize.width, height: finalSize.height)
+        for t in tabs { t.contentView.frame = webContentHost.contentFrame }
+        let baselineViewport = tab.viewportHeight
+        var matchedAt: CFTimeInterval?
+        var relaidOutAt: CFTimeInterval?
+        htmlFullscreenSwapTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0 / 240.0, repeats: true) { [weak self, weak window] t in
+            guard let self, let window, self.htmlFullscreenAnimationToken == token else { t.invalidate(); return }
+            let now = CACurrentMediaTime()
+            let shown = self.activeTab?.displayedContentFrameSize ?? .zero
+            if matchedAt == nil, abs(shown.width - finalSize.width) < 2, abs(shown.height - finalSize.height) < 2 { matchedAt = now }
+            if relaidOutAt == nil, abs((self.activeTab?.viewportHeight ?? 0) - baselineViewport) > 2 { relaidOutAt = now }
+            let ready = (matchedAt.map { now - $0 > 0.16 } ?? false)
+                && ((relaidOutAt.map { now - $0 > 0.08 } ?? false) || (matchedAt.map { now - $0 > 0.4 } ?? false))
+            guard ready || now - started > 0.9 else { return }
+            t.invalidate()
+            self.htmlFullscreenSwapTimer = nil
+            self.fsDebugLog("prepared \(Int(finalSize.width))x\(Int(finalSize.height)) in \(Int((now - started) * 1000)) ms matched=\(matchedAt.map { Int(($0 - started) * 1000) } ?? -1) relaid=\(relaidOutAt.map { Int(($0 - started) * 1000) } ?? -1)")
+            // The page area now: the whole window (chrome is hidden in either direction at this point).
+            let pageScreen = window.convertToScreen(self.webContentHost.convert(self.webContentHost.bounds, to: nil))
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let ok = self.installHTMLFullscreenMirror(window: window, contentSize: finalSize, fitIn: pageScreen)
+            CATransaction.commit()
+            completion(ok)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        htmlFullscreenSwapTimer = timer
+    }
+
+    private func installHTMLFullscreenBackdrop(opacity: Float) {
         rootView.wantsLayer = true
         guard let rootLayer = rootView.layer else { return }
         htmlFullscreenTransitionBackdropLayer?.removeFromSuperlayer()
-        htmlFullscreenOverlayLayer?.removeFromSuperlayer()
-        let noActions: [String: CAAction] = ["position": NSNull(), "bounds": NSNull(), "opacity": NSNull(),
-                                             "transform": NSNull(), "hidden": NSNull()]
         let backdrop = CALayer()
-        backdrop.actions = noActions
+        backdrop.actions = ["position": NSNull(), "bounds": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
         backdrop.backgroundColor = NSColor.black.cgColor
         backdrop.frame = rootLayer.bounds
         backdrop.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        backdrop.opacity = backdropOpacity
+        backdrop.opacity = opacity
         backdrop.zPosition = 900
         rootLayer.addSublayer(backdrop)
         htmlFullscreenTransitionBackdropLayer = backdrop
-        guard let mirror = activeTab?.makeLiveContentMirrorLayer() else { return }
-        mirror.bounds = CGRect(origin: .zero, size: contentRectInRoot.size)
-        mirror.position = CGPoint(x: contentRectInRoot.midX, y: contentRectInRoot.midY)
+    }
+
+    /// Live mirror of Chromium's layer (content of `contentSize`), scaled to fit and centred in `fitIn` (screen).
+    @discardableResult
+    private func installHTMLFullscreenMirror(window: NSWindow, contentSize: NSSize, fitIn screenRect: NSRect) -> Bool {
+        guard let rootLayer = rootView.layer, let mirror = activeTab?.makeLiveContentMirrorLayer() else { return false }
+        htmlFullscreenOverlayLayer?.removeFromSuperlayer()
+        mirror.actions = ["position": NSNull(), "bounds": NSNull(), "opacity": NSNull(), "transform": NSNull()]
+        mirror.bounds = CGRect(origin: .zero, size: contentSize)
         mirror.zPosition = 901
         rootLayer.addSublayer(mirror)
         htmlFullscreenOverlayLayer = mirror
+        placeHTMLFullscreenMirror(window: window, fitIn: screenRect)
+        return true
     }
 
-    /// Moves/scales the mirror so its content (sized `mirror.bounds`) covers `rect` (`fill`) or fits in it.
-    private func animateHTMLFullscreenOverlay(to rect: NSRect, fill: Bool, backdropTo: Float, duration: TimeInterval, token: UInt64, completion: @escaping () -> Void) {
+    private func placeHTMLFullscreenMirror(window: NSWindow, fitIn screenRect: NSRect) {
+        guard let mirror = htmlFullscreenOverlayLayer else { return }
+        let r = rootView.convert(window.convertFromScreen(screenRect), from: nil)
+        let b = mirror.bounds.size
+        let s = min(r.width / max(1, b.width), r.height / max(1, b.height))
+        mirror.position = CGPoint(x: r.midX, y: r.midY)
+        mirror.transform = CATransform3DMakeScale(s, s, 1)
+    }
+
+    /// Moves the mirror (with explicit animations) so it fits `screenRect`, and fades the backdrop.
+    private func animateHTMLFullscreenMirror(window: NSWindow, to screenRect: NSRect, backdropTo: Float, duration: TimeInterval, token: UInt64, completion: @escaping () -> Void) {
         let timing = CAMediaTimingFunction(controlPoints: 0.32, 0.08, 0.24, 1.0)
         CATransaction.begin()
         CATransaction.setAnimationDuration(duration)
@@ -6344,12 +6423,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             completion()
         }
         if let mirror = htmlFullscreenOverlayLayer {
-            let b = mirror.bounds.size
-            let sx = rect.width / max(1, b.width), sy = rect.height / max(1, b.height)
-            let s = fill ? max(sx, sy) : min(sx, sy)
             let fromPos = mirror.position, fromT = mirror.transform
-            mirror.position = CGPoint(x: rect.midX, y: rect.midY)
-            mirror.transform = CATransform3DMakeScale(s, s, 1)
+            placeHTMLFullscreenMirror(window: window, fitIn: screenRect)
             let pos = CABasicAnimation(keyPath: "position")
             pos.fromValue = NSValue(point: fromPos)
             pos.toValue = NSValue(point: mirror.position)
@@ -6360,7 +6435,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             mirror.add(pos, forKey: "sxFSPosition")
             mirror.add(tr, forKey: "sxFSTransform")
         }
-        if let backdrop = htmlFullscreenTransitionBackdropLayer {
+        if let backdrop = htmlFullscreenTransitionBackdropLayer, backdrop.opacity != backdropTo {
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = backdrop.opacity
             fade.toValue = backdropTo
@@ -6370,87 +6445,26 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             backdrop.add(fade, forKey: "sxFSBackdrop")
         }
         CATransaction.commit()
-        // Commit now: Chromium work right after this (page relayout, resize) can hold the main thread for a few
-        // hundred ms, and an uncommitted animation then started only after the Space switch had finished.
+        // Commit now: Chromium work right after this can hold the main thread, and an uncommitted animation then
+        // started only after the Space switch had finished.
         CATransaction.flush()
     }
 
-    /// After Chromium was resized under the mirror: hand over to the live pane on the first display frame whose
-    /// Chromium frame has the new size (its browser-side layer is resized with that frame), or after a timeout.
-    /// Earlier, the pane shows the stale old-size frame (white around it); later, the mirror shows the new frame
-    /// scaled for the old one.
-    private func handOverHTMLFullscreenOverlay(window: NSWindow?, token: UInt64, targetRect: NSRect, fill: Bool) {
-        htmlFullscreenSwapTimer?.invalidate()
-        let started = CACurrentMediaTime()
-        let expected = activeTab?.contentView.frame.size ?? .zero
-        let baselineViewport = activeTab?.viewportHeight ?? 0
-        var matchedAt: CFTimeInterval?
-        var relaidOutAt: CFTimeInterval?
-        // Chromium was just resized: its next frames (old size, then new) reach the pane and the mirror at moments
-        // the browser can't observe, and either one shown at the wrong scale is a visible jump. Dip the mirror into
-        // the backdrop now; the live page fades in from it once it has surely been presented at the new size.
-        if let mirror = htmlFullscreenOverlayLayer {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = mirror.opacity
-            fade.toValue = Float(0)
-            fade.duration = 0.1
-            mirror.opacity = 0
-            mirror.add(fade, forKey: "sxFSFadeOut")
-        }
-        let timer = Timer(timeInterval: 1.0 / 240.0, repeats: true) { [weak self, weak window] t in
-            guard let self, self.htmlFullscreenLayerAnimToken == token else { t.invalidate(); return }
-            let now = CACurrentMediaTime()
-            let shown = self.activeTab?.displayedContentFrameSize ?? .zero
-            let matches = abs(shown.width - expected.width) < 2 && abs(shown.height - expected.height) < 2
-            if matches, matchedAt == nil { matchedAt = now }
-            // The renderer reports the new viewport once it has laid the page out at the new size; the frame with
-            // that layout is on screen a few frames later.
-            if relaidOutAt == nil, abs((self.activeTab?.viewportHeight ?? 0) - baselineViewport) > 2 { relaidOutAt = now }
-            let settled = (matchedAt.map { now - $0 > 0.18 } ?? false)
-                && ((relaidOutAt.map { now - $0 > 0.08 } ?? false) || (matchedAt.map { now - $0 > 0.4 } ?? false))
-            guard settled || now - started > 0.8 || shown == .zero else { return }
-            t.invalidate()
-            self.htmlFullscreenSwapTimer = nil
-            self.fsDebugLog("hand over after \(Int((now - started) * 1000)) ms relaid=\(relaidOutAt.map { Int(($0 - started) * 1000) } ?? -1) matched=\(matchedAt.map { Int(($0 - started) * 1000) } ?? -1) shown=\(Int(shown.width))x\(Int(shown.height)) expected=\(Int(expected.width))x\(Int(expected.height))")
-            self.finishHTMLFullscreenOverlay(window: window, token: token)
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        htmlFullscreenSwapTimer = timer
-    }
-
-    /// Shows the live page again under the mirror, then fades the mirror (and backdrop) out.
-    private func finishHTMLFullscreenOverlay(window: NSWindow?, token: UInt64) {
-        htmlFullscreenSwapTimer?.invalidate()
-        htmlFullscreenSwapTimer = nil
-        mainPaneView.alphaValue = 1
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(0.12)
-        CATransaction.setCompletionBlock { [weak self, weak window] in
-            guard let self, self.htmlFullscreenLayerAnimToken == token else { return }
-            self.cleanupHTMLFullscreenTransitionLayers(window: window)
-            for tab in self.tabs {
-                tab.contentView.frame = self.webContentHost.contentFrame
-            }
-            self.fsDebugLog("transition done frame=\(NSStringFromRect(window?.frame ?? .zero)) resizes=\(self.htmlFullscreenResizeCountDuringTransition)")
-        }
-        for layer in [htmlFullscreenOverlayLayer, htmlFullscreenTransitionBackdropLayer].compactMap({ $0 }) where layer.opacity > 0 {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = layer.opacity
-            fade.toValue = Float(0)
-            fade.duration = 0.12
-            layer.opacity = 0
-            layer.add(fade, forKey: "sxFSFadeOut")
-        }
-        CATransaction.commit()
+    /// End of a transition: the pane already shows the same picture as the mirror (same size, same place).
+    private func finishHTMLFullscreenTransition(window: NSWindow?) {
+        webContentHost.pinnedContentRect = nil
+        for tab in tabs { tab.contentView.frame = webContentHost.contentFrame }
+        cleanupHTMLFullscreenTransitionLayers(window: window)
+        fsDebugLog("transition done frame=\(NSStringFromRect(window?.frame ?? .zero)) resizes=\(htmlFullscreenResizeCountDuringTransition)")
     }
 
     func window(_ window: NSWindow, startCustomAnimationToEnterFullScreenOn screen: NSScreen, withDuration duration: TimeInterval) {
-        let startScreen = window.convertToScreen(webContentHost.convert(webContentHost.bounds, to: nil))
         let targetFrame = exactFullScreenTargetFrame(for: screen)
+        let mirrorScreen = htmlFullscreenOverlayLayer.map { window.convertToScreen(rootView.convert($0.frame, to: nil)) }
         htmlFullscreenResizeCountDuringTransition = 0
         isHTMLFullscreenLayerAnimating = true
         fsProbeFrames("enter")
-        fsDebugLog("startCustomEnter duration=\(duration) start=\(NSStringFromRect(startScreen)) target=\(NSStringFromRect(targetFrame))")
+        fsDebugLog("startCustomEnter duration=\(duration) target=\(NSStringFromRect(targetFrame))")
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -6460,108 +6474,55 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         window.backgroundColor = .clear
         window.setFrame(targetFrame, display: false)
         window.contentView?.layoutSubtreeIfNeeded()
-        // Chromium keeps its windowed size (pinned where it was on screen) until the zoom has landed.
-        let startInHost = webContentHost.convert(window.convertFromScreen(startScreen), from: nil)
-        webContentHost.pinnedContentRect = startInHost
-        for tab in tabs {
-            tab.contentView.frame = webContentHost.contentFrame
-        }
-        // The pane stays visible (black around its pinned page, under the zooming mirror): a pane hidden for the
-        // transition showed a stale frame for ~4 frames when revealed, even after Chromium had presented the new one.
-        installHTMLFullscreenOverlay(window: window, contentRectInRoot: rootView.convert(window.convertFromScreen(startScreen), from: nil), backdropOpacity: 0)
+        // Chromium already has this size: pin it to the full page area (same size, no resize).
+        webContentHost.pinnedContentRect = webContentHost.bounds
+        for tab in tabs { tab.contentView.frame = webContentHost.contentFrame }
+        htmlFullscreenTransitionBackdropLayer?.frame = rootView.layer?.bounds ?? rootView.bounds
+        if let mirrorScreen { placeHTMLFullscreenMirror(window: window, fitIn: mirrorScreen) }
         CATransaction.commit()
 
         htmlFullscreenLayerAnimToken &+= 1
         let token = htmlFullscreenLayerAnimToken
-        // Runs during the Space switch (the window stays live), as Safari's video zoom does.
-        animateHTMLFullscreenOverlay(to: rootView.bounds, fill: true, backdropTo: 1, duration: duration, token: token) { [weak self, weak window] in
-            guard let self else { return }
-            self.webContentHost.pinnedContentRect = nil
-            for tab in self.tabs {
-                tab.contentView.frame = self.webContentHost.contentFrame
-            }
-            self.handOverHTMLFullscreenOverlay(window: window, token: token, targetRect: self.rootView.bounds, fill: true)
+        let fullScreen = window.convertToScreen(webContentHost.convert(webContentHost.bounds, to: nil))
+        animateHTMLFullscreenMirror(window: window, to: fullScreen, backdropTo: 1, duration: duration, token: token) { [weak self, weak window] in
+            self?.finishHTMLFullscreenTransition(window: window)
         }
     }
 
-    func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? {
-        guard useCustomHTMLFullscreenAnimation else { return nil }
-        fsDebugLog("customWindowsToExitFullScreen frame=\(NSStringFromRect(window.frame))")
-        return [window]
-    }
-
     func window(_ window: NSWindow, startCustomAnimationToExitFullScreenWithDuration duration: TimeInterval) {
-        let startFrame = window.frame
-        let targetFrame = clampedWindowedExitFrame(for: window)
+        let targetFrame = htmlFullscreenExitTargetFrame ?? clampedWindowedExitFrame(for: window)
         htmlFullscreenExitTargetFrame = targetFrame
         htmlFullscreenResizeCountDuringTransition = 0
         isHTMLFullscreenLayerAnimating = true
         fsProbeFrames("exit")
-        fsDebugLog("startCustomExit duration=\(duration) start=\(NSStringFromRect(startFrame)) target=\(NSStringFromRect(targetFrame))")
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        fsDebugLog("startCustomExit duration=\(duration) target=\(NSStringFromRect(targetFrame))")
         window.isOpaque = false
         window.hasShadow = false
         window.backgroundColor = .clear
-        let fullInRoot = rootView.convert(webContentHost.convert(webContentHost.bounds, to: nil), from: nil)
-        installHTMLFullscreenOverlay(window: window, contentRectInRoot: fullInRoot, backdropOpacity: 1)
-        if htmlFullscreenOverlayLayer != nil { mainPaneView.alphaValue = 0 }
-        CATransaction.commit()
-
         htmlFullscreenLayerAnimToken &+= 1
         let token = htmlFullscreenLayerAnimToken
-        // The shrink runs once the desktop Space has landed: during the switch YouTube relays its watch page out at
-        // full width on the main thread, so nothing committed then reached the screen (the switch showed the
-        // full-screen page, then cut to the window).
-        htmlFullscreenPendingExitShrink = { [weak self, weak window] in
-            guard let self, let window, self.htmlFullscreenLayerAnimToken == token else { return }
-            self.runHTMLFullscreenExitShrink(window: window, targetFrame: targetFrame, token: token)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.4) { [weak self] in
-            guard let self, let run = self.htmlFullscreenPendingExitShrink else { return }
-            self.htmlFullscreenPendingExitShrink = nil
-            run()
-        }
+        // Chromium already relaid the page out at its windowed size (before the toggle), so the main thread is free
+        // and the shrink runs during the Space switch, as Safari's does.
+        runHTMLFullscreenExitShrink(window: window, targetFrame: targetFrame, token: token, duration: duration)
     }
 
-    private func runHTMLFullscreenExitShrink(window: NSWindow, targetFrame: NSRect, token: UInt64) {
-        // Land where the page's content will be: below the toolbar stack that comes back with the window.
-        let inset = min(targetFrame.height * 0.5, webPageTopInset)
-        let contentScreen = NSRect(x: targetFrame.minX, y: targetFrame.minY, width: targetFrame.width, height: targetFrame.height - inset)
-        let endRect = rootView.convert(window.convertFromScreen(contentScreen), from: nil)
-        animateHTMLFullscreenOverlay(to: endRect, fill: false, backdropTo: 0, duration: 0.42, token: token) { [weak self, weak window] in
-            guard let self else { return }
-            // Land: shrink the window to where the mirror now sits; Chromium resizes under the mirror.
+    private func runHTMLFullscreenExitShrink(window: NSWindow, targetFrame: NSRect, token: UInt64, duration: TimeInterval) {
+        // The page's area in the window it returns to is the whole window (the toolbar sits over its top band).
+        animateHTMLFullscreenMirror(window: window, to: targetFrame, backdropTo: 0, duration: duration, token: token) { [weak self, weak window] in
+            guard let self, let window else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            if let win = window, win.frame != targetFrame {
-                let mirrorScreen = self.htmlFullscreenOverlayLayer.map { win.convertToScreen(self.rootView.convert($0.frame, to: nil)) }
-                win.setFrame(targetFrame, display: false)
-                if let mirror = self.htmlFullscreenOverlayLayer, let ms = mirrorScreen {
-                    let r = self.rootView.convert(win.convertFromScreen(ms), from: nil)
-                    mirror.position = CGPoint(x: r.midX, y: r.midY)
-                }
+            if window.frame != targetFrame {
+                window.setFrame(targetFrame, display: false)
             }
-            for tab in self.tabs {
-                tab.contentView.frame = self.webContentHost.contentFrame
-            }
-            // Behind the mirror while Chromium resizes: the page's background, not the desktop.
-            if let backdrop = self.htmlFullscreenTransitionBackdropLayer, let win = window {
-                // Only the page area: the toolbar that comes back with the window stays visible above it.
-                backdrop.autoresizingMask = []
-                backdrop.frame = self.rootView.convert(win.convertFromScreen(contentScreen), from: nil)
-                let bg = self.activeTab?.pageBackgroundColor
-                backdrop.backgroundColor = ((bg?.alphaComponent ?? 0) > 0.5 ? bg! : self.defaultWebPrepaintCanvasColor).cgColor
-                backdrop.removeAnimation(forKey: "sxFSBackdrop")
-                backdrop.opacity = 1
-            }
-            CATransaction.commit()
+            self.webContentHost.pinnedContentRect = nil
+            for tab in self.tabs { tab.contentView.frame = self.webContentHost.contentFrame }
             if self.restoreChromeAfterExitZoom {
                 self.restoreChromeAfterExitZoom = false
-                self.restoreHTMLFullscreenChrome(animated: window?.isVisible == true)
+                self.restoreHTMLFullscreenChrome(animated: false)
             }
-            self.handOverHTMLFullscreenOverlay(window: window, token: token, targetRect: self.rootView.bounds, fill: false)
+            self.finishHTMLFullscreenTransition(window: window)
+            CATransaction.commit()
         }
     }
 
@@ -6572,6 +6533,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        if let win = window, let screen = win.screen {
+            Self.observedFullScreenFrames[Self.screenKey(screen)] = win.frame
+        }
         isFullScreenTransitionInFlight = false
         useCustomHTMLFullscreenAnimation = false
         // A zoom still in flight finishes and cleans up itself; cutting it here snapped the last frames.
