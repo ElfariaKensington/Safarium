@@ -2761,6 +2761,7 @@ class SXHelperApp : public CefApp,
             if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
             if (isFullscreenActive()) {
               restoreAppShell();
+              restoreAllAnchorFlips();
               if (shifted.size > 0) {
                 for (const el of Array.from(shifted.keys())) unshift(el);
               }
@@ -2944,6 +2945,7 @@ class SXHelperApp : public CefApp,
             sxTopInset.px = v;
             for (const el of Array.from(shifted.keys())) unshift(el);
             restoreAppShell();
+            restoreAllAnchorFlips();
             watchedUnshifted.clear();
             writeSheet();
             probe(false);
@@ -3061,6 +3063,121 @@ class SXHelperApp : public CefApp,
             });
             observer.observe(document, OBSERVE_OPTS);
           } catch (_) {}
+          // Anchor-positioned popovers (e.g. `popover="hint"` tooltips with `position-area: block-start` / `top`)
+          // evaluate available space against the full viewport (`y >= 0`) rather than `y >= sxTopInset.px`,
+          // so items anchored just below the toolbar place their popup into `0..sxTopInset.px` instead of
+          // flipping to the opposite side. When a popover opens overlapping the toolbar band, flip its
+          // `position-area` to the opposite block side and mirror any anchor gap margin; restore on close.
+          const flippedPopoverAnchors = new WeakMap();
+          const activeFlippedPopovers = new Set();
+
+          function restoreAnchorFlip(s) {
+            const rec = flippedPopoverAnchors.get(s);
+            if (!rec) return;
+            flippedPopoverAnchors.delete(s);
+            activeFlippedPopovers.delete(s);
+            selfMutating++;
+            try {
+              if (rec.area[0]) s.style.setProperty('position-area', rec.area[0], rec.area[1]);
+              else s.style.removeProperty('position-area');
+              if (rec.fallbacks[0]) s.style.setProperty('position-try-fallbacks', rec.fallbacks[0], rec.fallbacks[1]);
+              else s.style.removeProperty('position-try-fallbacks');
+              if (rec.mt[0]) s.style.setProperty('margin-top', rec.mt[0], rec.mt[1]);
+              else s.style.removeProperty('margin-top');
+              if (rec.mb[0]) s.style.setProperty('margin-bottom', rec.mb[0], rec.mb[1]);
+              else s.style.removeProperty('margin-bottom');
+            } catch (_) {} finally { selfMutating--; }
+          }
+
+          function restoreAllAnchorFlips() {
+            for (const s of Array.from(activeFlippedPopovers)) {
+              restoreAnchorFlip(s);
+            }
+          }
+
+          function restorePopoverTree(root) {
+            if (!root || root.nodeType !== 1) return;
+            restoreAnchorFlip(root);
+            const kids = root.children;
+            for (let i = 0; kids && i < kids.length && i < 6; i++) {
+              restoreAnchorFlip(kids[i]);
+            }
+          }
+
+          function flipTopAreaToken(area) {
+            return area
+              .replace(/\bblock-start\b/g, 'block-end')
+              .replace(/\btop\b/g, 'bottom')
+              .replace(/\by-start\b/g, 'y-end');
+          }
+
+          function adjustPopoverElement(root) {
+            if (!root || root.nodeType !== 1) return;
+            const h = sxTopInset.px;
+            if (h <= 0 || isFullscreenActive()) {
+              restorePopoverTree(root);
+              return;
+            }
+            const vh = window.innerHeight || 1;
+            const cands = [root];
+            const kids = root.children;
+            for (let i = 0; kids && i < kids.length && i < 6; i++) cands.push(kids[i]);
+            for (let i = 0; i < cands.length; i++) {
+              const s = cands[i];
+              restoreAnchorFlip(s);
+              let cs;
+              try { cs = window.getComputedStyle(s); } catch (_) { continue; }
+              if (cs.position !== 'fixed') continue;
+              if (!cs.positionAnchor || cs.positionAnchor === 'none') continue;
+              const r = s.getBoundingClientRect();
+              if (r.width < 1 || r.height < 1 || r.height > vh * 0.45 || r.top >= h) continue;
+              const area = cs.positionArea || '';
+              const nextArea = flipTopAreaToken(area);
+              if (!nextArea || nextArea === area) continue;
+              const rec = {
+                area: [s.style.getPropertyValue('position-area'), s.style.getPropertyPriority('position-area')],
+                fallbacks: [s.style.getPropertyValue('position-try-fallbacks'), s.style.getPropertyPriority('position-try-fallbacks')],
+                mt: [s.style.getPropertyValue('margin-top'), s.style.getPropertyPriority('margin-top')],
+                mb: [s.style.getPropertyValue('margin-bottom'), s.style.getPropertyPriority('margin-bottom')]
+              };
+              flippedPopoverAnchors.set(s, rec);
+              activeFlippedPopovers.add(s);
+              selfMutating++;
+              try {
+                s.style.setProperty('position-area', nextArea, 'important');
+                s.style.setProperty('position-try-fallbacks', 'none', 'important');
+                const mb = parseFloat(cs.marginBottom) || 0;
+                const mt = parseFloat(cs.marginTop) || 0;
+                if (mb > 0 && mt === 0) {
+                  s.style.setProperty('margin-top', cs.marginBottom, 'important');
+                  s.style.setProperty('margin-bottom', '0px', 'important');
+                }
+              } catch (_) {} finally { selfMutating--; }
+              const r2 = s.getBoundingClientRect();
+              if (r2.top < h || r2.bottom > vh) {
+                restoreAnchorFlip(s);
+              }
+            }
+          }
+
+          document.addEventListener('beforetoggle', function(e) {
+            const t = e && e.target;
+            if (!t || t.nodeType !== 1) return;
+            if (e.newState === 'open') {
+              requestAnimationFrame(function() {
+                try {
+                  if (t.isConnected && t.matches && t.matches(':popover-open')) adjustPopoverElement(t);
+                } catch (_) {}
+              });
+            }
+          }, true);
+          document.addEventListener('toggle', function(e) {
+            const t = e && e.target;
+            if (!t || t.nodeType !== 1) return;
+            if (e.newState === 'open') adjustPopoverElement(t);
+            else if (e.newState === 'closed') restorePopoverTree(t);
+          }, true);
+
           window.addEventListener('scroll', function() { schedule(true); }, { passive: true, capture: true });
           window.addEventListener('resize', function() { schedule(false); }, { passive: true });
           window.addEventListener('load', function() { schedule(false); }, { passive: true });
