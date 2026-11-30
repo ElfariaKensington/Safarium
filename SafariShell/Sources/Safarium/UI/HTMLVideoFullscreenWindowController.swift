@@ -277,13 +277,20 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         pendingExitAfterEnter = false
         isCustomAnimationActive = false
         isTransitionInFlight = false
-        resetLayerAnimations()
+        if let win = window {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            win.alphaValue = 0.0
+            win.orderOut(nil)
+            CATransaction.commit()
+            CATransaction.flush()
+        }
         returnTabToBrowserIfNeeded()
+        resetLayerAnimations()
         if let win = window {
             if win.styleMask.contains(.fullScreen) {
                 win.toggleFullScreen(nil)
             }
-            win.orderOut(nil)
             win.close()
         }
         onDidFinishExit?()
@@ -437,12 +444,20 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private func finishExitAndClose() {
         isTransitionInFlight = false
         isCustomAnimationActive = false
-        resetLayerAnimations()
-        returnTabToBrowserIfNeeded()
+        // Hide and order out the fullscreen window FIRST while `contentHostView.layer.transform`
+        // is still pinned at `endTransform`, so resetting animations never pops the video back to
+        // fullscreen for a frame right before the window disappears.
         if let win = window {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            win.alphaValue = 0.0
             win.orderOut(nil)
-            win.close()
+            CATransaction.commit()
+            CATransaction.flush()
         }
+        returnTabToBrowserIfNeeded()
+        resetLayerAnimations()
+        window?.close()
         onDidFinishExit?()
     }
 

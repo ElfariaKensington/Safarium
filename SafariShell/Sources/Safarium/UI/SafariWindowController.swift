@@ -282,6 +282,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var htmlFullscreenLayerAnimToken: UInt64 = 0
     private var htmlVideoFullscreenController: HTMLVideoFullscreenWindowController?
     private var htmlFullscreenBrowserPlaceholderLayer: CALayer?
+    private var htmlFullscreenPlaceholderTimer: Timer?
+    private var htmlFullscreenSavedSourceLocalRect: NSRect?
     private var lastKnownNativeVideoRectByTabID: [String: (rect: NSRect, updatedAt: CFTimeInterval)] = [:]
 
     private var recentSites: [StartPageView.RecentEntry] = [
@@ -7369,6 +7371,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNativeVideo id: String, srcURL: String, rect: NSRect, visible: Bool, autoplay: Bool) {
+        // Do not overwrite the pre-fullscreen windowed video rect with fullscreen coordinates.
+        if isHTMLFullscreenActive && htmlFullscreenTabID == tab.tabID {
+            return
+        }
         if visible && rect.width > 40 && rect.height > 40 {
             lastKnownNativeVideoRectByTabID[tab.tabID] = (rect, CACurrentMediaTime())
         } else {
@@ -7480,8 +7486,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             width: hostBounds.width,
             height: max(1.0, hostBounds.height - topInset)
         )
-        let visiblePageScreen = win.convertToScreen(webContentHost.convert(visiblePageLocal, to: nil))
-
+        if let saved = htmlFullscreenSavedSourceLocalRect {
+            let clipped = saved.intersection(visiblePageLocal)
+            if clipped.width > 40 && clipped.height > 40 {
+                return win.convertToScreen(webContentHost.convert(clipped, to: nil))
+            }
+        }
         if let cached = lastKnownNativeVideoRectByTabID[tab.tabID],
            (CACurrentMediaTime() - cached.updatedAt) < 30.0 {
             let zoom = max(0.25, CGFloat(tab.pageZoomFactor))
@@ -7492,13 +7502,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let yAppKit = hostBounds.height - yTopDown - h
             let localVideo = NSRect(x: x, y: yAppKit, width: w, height: h).intersection(visiblePageLocal)
             if localVideo.width > 40 && localVideo.height > 40 {
+                htmlFullscreenSavedSourceLocalRect = localVideo
                 return win.convertToScreen(webContentHost.convert(localVideo, to: nil))
             }
         }
-        return visiblePageScreen
+        return win.convertToScreen(webContentHost.convert(visiblePageLocal, to: nil))
     }
 
     private func installHTMLFullscreenBrowserPlaceholder(for tab: BrowserTabEngine) {
+        htmlFullscreenPlaceholderTimer?.invalidate()
+        htmlFullscreenPlaceholderTimer = nil
         webContentHost.wantsLayer = true
         guard let hostLayer = webContentHost.layer else { return }
         htmlFullscreenBrowserPlaceholderLayer?.removeFromSuperlayer()
@@ -7519,11 +7532,44 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func removeHTMLFullscreenBrowserPlaceholder() {
+        htmlFullscreenPlaceholderTimer?.invalidate()
+        htmlFullscreenPlaceholderTimer = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         htmlFullscreenBrowserPlaceholderLayer?.removeFromSuperlayer()
         htmlFullscreenBrowserPlaceholderLayer = nil
         CATransaction.commit()
+    }
+
+    private func scheduleHTMLFullscreenPlaceholderRemoval(for returnedTab: BrowserTabEngine) {
+        htmlFullscreenPlaceholderTimer?.invalidate()
+        let targetSize = webContentHost.contentFrame.size
+        let started = CACurrentMediaTime()
+        var matchedAt: CFTimeInterval?
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self, weak returnedTab] t in
+            guard let self else { t.invalidate(); return }
+            if self.isHTMLFullscreenActive {
+                t.invalidate()
+                self.htmlFullscreenPlaceholderTimer = nil
+                return
+            }
+            let now = CACurrentMediaTime()
+            if let tab = returnedTab {
+                let shown = tab.displayedContentFrameSize
+                if matchedAt == nil,
+                   abs(shown.width - targetSize.width) < 2.0,
+                   abs(shown.height - targetSize.height) < 2.0 {
+                    matchedAt = now
+                }
+            }
+            let settled = matchedAt.map { (now - $0) >= 0.032 } ?? false
+            guard settled || (now - started) >= 0.45 else { return }
+            t.invalidate()
+            self.htmlFullscreenPlaceholderTimer = nil
+            self.removeHTMLFullscreenBrowserPlaceholder()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        htmlFullscreenPlaceholderTimer = timer
     }
 
     private func setHTMLFullscreenActive(_ active: Bool, for tab: BrowserTabEngine?, toggleWindowIfNeeded: Bool) {
@@ -7548,6 +7594,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                let tab, !tab.isNativeInternalPage,
                let screen = win.screen ?? NSScreen.main {
                 enteredMacFullScreenForHTMLVideo = true
+                htmlFullscreenSavedSourceLocalRect = nil
+                _ = htmlFullscreenSourceScreenRect(for: tab)
                 installHTMLFullscreenBrowserPlaceholder(for: tab)
                 tab.setPageTopInset(0)
 
@@ -7579,14 +7627,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                             return .orderedSame
                         }, context: Unmanaged.passUnretained(returnedTab.contentView).toOpaque())
                     }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                        guard let self, self.htmlVideoFullscreenController == nil || !self.isHTMLFullscreenActive else { return }
-                        self.removeHTMLFullscreenBrowserPlaceholder()
-                    }
+                    self.scheduleHTMLFullscreenPlaceholderRemoval(for: returnedTab)
                 }
                 fsController.onDidFinishExit = { [weak self, weak tab] in
                     guard let self else { return }
                     self.htmlVideoFullscreenController = nil
+                    self.htmlFullscreenSavedSourceLocalRect = nil
                     self.enteredMacFullScreenForHTMLVideo = false
                     self.window?.makeKeyAndOrderFront(nil)
                     if let tab, tab === self.activeTab {
