@@ -6406,7 +6406,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             // The renderer reports the new viewport once it has laid the page out at the new size; the frame with
             // that layout is on screen a few frames later.
             if relaidOutAt == nil, abs((self.activeTab?.viewportHeight ?? 0) - baselineViewport) > 2 { relaidOutAt = now }
-            let settled = (matchedAt.map { now - $0 > 0.18 } ?? false) && (relaidOutAt.map { now - $0 > 0.1 } ?? false)
+            let settled = (matchedAt.map { now - $0 > 0.18 } ?? false)
+                && ((relaidOutAt.map { now - $0 > 0.08 } ?? false) || (matchedAt.map { now - $0 > 0.4 } ?? false))
             guard settled || now - started > 0.8 || shown == .zero else { return }
             t.invalidate()
             self.htmlFullscreenSwapTimer = nil
@@ -6525,7 +6526,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func runHTMLFullscreenExitShrink(window: NSWindow, targetFrame: NSRect, token: UInt64) {
-        let endRect = rootView.convert(window.convertFromScreen(targetFrame), from: nil)
+        // Land where the page's content will be: below the toolbar stack that comes back with the window.
+        let inset = min(targetFrame.height * 0.5, webPageTopInset)
+        let contentScreen = NSRect(x: targetFrame.minX, y: targetFrame.minY, width: targetFrame.width, height: targetFrame.height - inset)
+        let endRect = rootView.convert(window.convertFromScreen(contentScreen), from: nil)
         animateHTMLFullscreenOverlay(to: endRect, fill: false, backdropTo: 0, duration: 0.42, token: token) { [weak self, weak window] in
             guard let self else { return }
             // Land: shrink the window to where the mirror now sits; Chromium resizes under the mirror.
@@ -6543,8 +6547,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 tab.contentView.frame = self.webContentHost.contentFrame
             }
             // Behind the mirror while Chromium resizes: the page's background, not the desktop.
-            if let backdrop = self.htmlFullscreenTransitionBackdropLayer {
-                backdrop.frame = self.rootView.layer?.bounds ?? self.rootView.bounds
+            if let backdrop = self.htmlFullscreenTransitionBackdropLayer, let win = window {
+                // Only the page area: the toolbar that comes back with the window stays visible above it.
+                backdrop.autoresizingMask = []
+                backdrop.frame = self.rootView.convert(win.convertFromScreen(contentScreen), from: nil)
                 let bg = self.activeTab?.pageBackgroundColor
                 backdrop.backgroundColor = ((bg?.alphaComponent ?? 0) > 0.5 ? bg! : self.defaultWebPrepaintCanvasColor).cgColor
                 backdrop.removeAnimation(forKey: "sxFSBackdrop")
