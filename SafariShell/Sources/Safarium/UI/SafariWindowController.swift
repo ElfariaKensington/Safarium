@@ -222,6 +222,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var keyDownMonitor: Any?
     private var engineNewTabObserver: NSObjectProtocol?
     private var spaceScrollObserver: NSObjectProtocol?
+    /// Where the Space glide's synthetic wheel events land, as fractions of the web view (top-left origin). The page
+    /// picks a point over its real scroller: the view centre can sit on a fixed overlay above an inner scroller, and
+    /// wheel events there scrolled nothing ("Space blocked until I move the cursor"). nil = centre.
+    private var spaceGlideTargetFraction: CGPoint?
     private var settingsObserver: NSObjectProtocol?
     private var websitePolicyObserver: NSObjectProtocol?
     private var toolbarCustomizationObserver: NSObjectProtocol?
@@ -657,7 +661,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         NSLayoutConstraint.activate([
             pullToRefreshView.leadingAnchor.constraint(equalTo: contentStageView.leadingAnchor),
             pullToRefreshView.trailingAnchor.constraint(equalTo: contentStageView.trailingAnchor),
-            pullToRefreshView.topAnchor.constraint(equalTo: contentStageView.topAnchor, constant: SafariMetrics.toolbarHeight),
+            pullToRefreshView.topAnchor.constraint(equalTo: contentStageView.topAnchor),
             pullToRefreshView.bottomAnchor.constraint(equalTo: contentStageView.bottomAnchor)
         ])
 
@@ -678,7 +682,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self?.activeTab?.scrollToY(targetY)
         }
         elasticScrollEngine.onOverscrollChanged = { [weak self] overscrollY in
-            self?.webViewportScrollerView.updateOverscrollY(overscrollY)
+            guard let self else { return }
+            self.webViewportScrollerView.updateOverscrollY(overscrollY)
+            self.pullToRefreshView.contentTopInset = self.toolbarStackHeight
+            let pageBg = self.activeTab?.pageBackgroundColor
+            self.pullToRefreshView.setReveal(
+                overscrollY,
+                fill: (pageBg?.alphaComponent ?? 0) > 0.5 ? pageBg! : self.defaultWebPrepaintCanvasColor
+            )
         }
 
         // 4c. Native Start Page (`safarium://start`) full-bleed behind the 52pt frosted toolbar so its color & wallpaper match seamlessly
@@ -2099,6 +2110,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     if event.isARepeat && !self.startPageView.canScrollVertically(direction: dir) {
                         return nil
                     }
+                    self.spaceGlideTargetFraction = nil
                     self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: event.isARepeat, isStartPage: true)
                     return nil
                 }
@@ -2148,6 +2160,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                event.keyCode == 49 && (primaryMods.isEmpty || primaryMods == .shift) {
                 let dir = primaryMods == .shift ? 1 : -1
                 let isRepeat = event.isARepeat
+                self.spaceGlideTargetFraction = nil
                 if isRepeat {
                     self.syncElasticMetrics(for: tab, isFreshTelemetry: false)
                     self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: true, isStartPage: false)
@@ -2345,6 +2358,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                   !self.addressBarPopover.isShown else { return }
             let dir = (note.userInfo?["direction"] as? NSNumber)?.intValue ?? -1
             let isRepeat = (note.userInfo?["isRepeat"] as? NSNumber)?.boolValue ?? false
+            let fx = (note.userInfo?["fractionX"] as? NSNumber)?.doubleValue ?? -1
+            let fy = (note.userInfo?["fractionY"] as? NSNumber)?.doubleValue ?? -1
+            self.spaceGlideTargetFraction = (0...1).contains(fx) && (0...1).contains(fy) ? CGPoint(x: fx, y: fy) : nil
             let syncFresh = !self.elasticScrollEngine.isAnimatingKeyboardScroll
                 && !self.elasticScrollEngine.isAnimatingRubberBand
                 && !self.elasticScrollEngine.isOverscrolling
@@ -2454,10 +2470,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                                wheel1: Int32(clamping: intPoints), wheel2: 0, wheel3: 0) else { return }
         // Keyboard Space / Shift+Space scrolls the page itself (never an unrelated sidebar under an idle cursor).
-        let pointInWindow = webContentHost.convert(
-            NSPoint(x: webContentHost.bounds.midX, y: webContentHost.bounds.midY),
-            to: nil
-        )
+        let b = webContentHost.bounds
+        var local = NSPoint(x: b.midX, y: b.midY)
+        if let f = spaceGlideTargetFraction {
+            local.x = b.minX + f.x * b.width
+            local.y = webContentHost.isFlipped ? b.minY + f.y * b.height : b.maxY - f.y * b.height
+        }
+        let pointInWindow = webContentHost.convert(local, to: nil)
         let screenPoint = window.convertPoint(toScreen: pointInWindow)
         let primaryH = NSScreen.screens.first?.frame.height ?? 900.0
         cg.location = CGPoint(x: screenPoint.x, y: primaryH - screenPoint.y)

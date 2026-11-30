@@ -4113,14 +4113,19 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   }
 }
 
-- (void)handleSpaceScrollDirection:(int)direction isRepeat:(BOOL)isRepeat {
+- (void)handleSpaceScrollDirection:(int)direction
+                          isRepeat:(BOOL)isRepeat
+                         fractionX:(double)fx
+                         fractionY:(double)fy {
   [[NSNotificationCenter defaultCenter]
       postNotificationName:@"SXBrowserTabRequestSpaceScrollNotification"
                     object:self
                   userInfo:@{
                     @"tabIdentifier" : self.tabIdentifier ?: @"",
                     @"direction" : @(direction),
-                    @"isRepeat" : @(isRepeat)
+                    @"isRepeat" : @(isRepeat),
+                    @"fractionX" : @(fx),
+                    @"fractionY" : @(fy)
                   }];
 }
 

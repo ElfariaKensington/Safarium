@@ -581,6 +581,9 @@ class SXTelemetryV8Handler : public CefV8Handler {
       CefRefPtr<CefListValue> args = msg->GetArgumentList();
       args->SetInt(0, arguments[0]->GetIntValue());
       args->SetBool(1, arguments.size() >= 2 ? arguments[1]->GetBoolValue() : false);
+      // Optional glide delivery point as viewport fractions (-1 = centre of the view).
+      args->SetDouble(2, arguments.size() >= 3 && arguments[2]->IsDouble() ? arguments[2]->GetDoubleValue() : -1.0);
+      args->SetDouble(3, arguments.size() >= 4 && arguments[3]->IsDouble() ? arguments[3]->GetDoubleValue() : -1.0);
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
@@ -2468,6 +2471,15 @@ class SXHelperApp : public CefApp,
             return !!(cs.positionAnchor && cs.positionAnchor !== 'none' && cs.positionAnchor !== 'normal');
           }
 
+          // True when the element's own transform or a non-viewport containing block (not our inline top) put it
+          // at least 1px past its authored top and at/below the toolbar. `isShifted`: rect includes our offset.
+          function selfPlacedBelowToolbar(el, cs, base, isShifted) {
+            const h = sxTopInset.px;
+            const u = el.getBoundingClientRect().top - (isShifted ? h : 0);
+            if (u < h - 1 || u - base <= 1) return false;
+            return cs.transform !== 'none' || (cs.position === 'fixed' && !onFixedContainingBlock(el));
+          }
+
           function qualifies(el, cs) {
             const pos = cs.position;
             if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') return null;
@@ -2482,9 +2494,11 @@ class SXHelperApp : public CefApp,
             if (pos === 'sticky' && !stickyNeedsInset(el)) return null;
             const r = el.getBoundingClientRect();
             if (r.width < 1 || r.height < 1) return null;
-            // Elements already positioned below the toolbar (e.g. via `transform: translate(...)` on Floating UI /
-            // Radix poppers or inside an already-shifted `contain: layout` portal) must not be shifted a second time.
-            if (r.top >= sxTopInset.px - 1) return null;
+            // Elements a transform (Floating UI / Radix poppers) or a local containing block (an already-shifted
+            // `contain: layout` portal) already placed below the toolbar must not be shifted a second time. Plain
+            // fixed bars whose authored top is merely >= the inset (YouTube's chips bar at top: 56px under the
+            // masthead) still shift with the bars above them.
+            if (selfPlacedBelowToolbar(el, cs, top, false)) return null;
             if (pos === 'absolute') {
               // Only full-width app chrome: tooltips/menus placed from getBoundingClientRect already include it.
               if (r.width < (window.innerWidth || 1) * 0.6 || !onInitialContainingBlock(el)) return null;
@@ -2640,8 +2654,7 @@ class SXHelperApp : public CefApp,
                   hasPositionAnchor(cs) ||
                   (pos === 'absolute' && !onInitialContainingBlock(el)) ||
                   (pos === 'sticky' && !stickyNeedsInset(el)) ||
-                  ((cs.transform !== 'none' || (pos === 'fixed' && !onFixedContainingBlock(el))) &&
-                   (el.getBoundingClientRect().top - sxTopInset.px) >= sxTopInset.px - 1)) {
+                  selfPlacedBelowToolbar(el, cs, rec.base, true)) {
                 unshift(el);
                 rememberUnshifted(el);
                 continue;
@@ -3009,8 +3022,7 @@ class SXHelperApp : public CefApp,
                     // unless a transform update placed the element at or below the toolbar on its own.
                     let cs;
                     try { cs = window.getComputedStyle(el); } catch (_) { continue; }
-                    const selfBelowToolbar = cs.transform !== 'none' &&
-                        (el.getBoundingClientRect().top - sxTopInset.px) >= sxTopInset.px - 1;
+                    const selfBelowToolbar = cs.transform !== 'none' && selfPlacedBelowToolbar(el, cs, srec.base, true);
                     if (!selfBelowToolbar && cs.position === srec.pos && matchesOurShift(el, srec)) continue;
                   }
                   toRefresh.add(el);
@@ -6209,11 +6221,73 @@ class SXHelperApp : public CefApp,
             }
             return false;
           }
-          function probeSpaceScrollTarget() {
+          // dir: -1 = down (Space), +1 = up (Shift+Space).
+          function boxHasRoom(el, dir) {
+            const sh = el.scrollHeight || 0, ch = el.clientHeight || 0;
+            if (sh <= ch + 2) return false;
+            return dir > 0 ? el.scrollTop > 0.5 : el.scrollTop + ch < sh - 0.5;
+          }
+          function isScrollBoxY(el) {
+            const oy = (window.getComputedStyle(el).overflowY) || '';
+            return oy === 'auto' || oy === 'scroll' || oy === 'overlay';
+          }
+          // Nearest vertical scroll box with room in `dir` on el's ancestor chain (stops at the root scroller).
+          function scrollerWithRoom(el, dir) {
+            for (let n = el, hops = 0; n && n.nodeType === 1 && hops < 48; n = parentOrShadowHost(n), hops++) {
+              if (n === document.body || n === document.documentElement) break;
+              if (boxHasRoom(n, dir) && isScrollBoxY(n)) return n;
+            }
+            return null;
+          }
+          function rootHasRoom(dir) {
+            const se = document.scrollingElement || document.documentElement;
+            if (!se) return false;
+            const top = Math.max(window.scrollY || 0, se.scrollTop || 0);
+            const vh = window.innerHeight || se.clientHeight || 1;
+            return dir > 0 ? top > 0.5 : top + vh < Math.max(se.scrollHeight || 0, document.body ? document.body.scrollHeight || 0 : 0) - 0.5;
+          }
+          function insideDeep(ancestor, el) {
+            for (let n = el, hops = 0; n && hops < 64; n = parentOrShadowHost(n), hops++) {
+              if (n === ancestor) return true;
+            }
+            return false;
+          }
+          // Picks where the native glide's wheel events land: the view centre, unless the element there scrolls
+          // nothing (a fixed overlay over an inner app scroller) — then a visible point over the scroller beneath.
+          // Returns { el, fx, fy } (viewport fractions) or { el, fx: -1 } when no point reaches the scroller.
+          function pickSpaceTarget(dir) {
+            const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
+            if (vw <= 0 || vh <= 0) return null;
+            const cx = vw / 2, cy = vh / 2;
+            const hit = deepElementFromPoint(cx, cy);
+            if (!hit || scrollerWithRoom(hit, dir) || rootHasRoom(dir)) return { el: hit, fx: 0.5, fy: 0.5 };
+            let scroller = null;
+            try {
+              const stack = document.elementsFromPoint(cx, cy) || [];
+              for (let i = 0; i < stack.length && i < 24 && !scroller; i++) scroller = scrollerWithRoom(stack[i], dir);
+            } catch (_) {}
+            if (!scroller && pageScroller && pageScroller.isConnected && boxHasRoom(pageScroller, dir)) scroller = pageScroller;
+            if (!scroller) return { el: hit, fx: 0.5, fy: 0.5 };
+            const r = scroller.getBoundingClientRect();
+            const top = Math.max(r.top, sxTopInset.px || 0), bottom = Math.min(r.bottom, vh);
+            const left = Math.max(r.left, 0), right = Math.min(r.right, vw);
+            if (bottom - top > 4 && right - left > 4) {
+              const ys = [0.5, 0.3, 0.7, 0.15, 0.85], xs = [0.5, 0.25, 0.75, 0.08, 0.92];
+              for (const fy of ys) {
+                for (const fx of xs) {
+                  const x = left + (right - left) * fx, y = top + (bottom - top) * fy;
+                  const h = deepElementFromPoint(x, y);
+                  if (h && insideDeep(scroller, h)) return { el: h, fx: x / vw, fy: y / vh };
+                }
+              }
+            }
+            return { el: scroller, fx: -1, fy: -1 };
+          }
+          function probeSpaceScrollTarget(hitOverride) {
             try {
               const vw = window.innerWidth || 0, vh = window.innerHeight || 0;
               if (vw <= 0 || vh <= 0) return;
-              const hit = deepElementFromPoint(vw / 2, vh / 2);
+              const hit = hitOverride || deepElementFromPoint(vw / 2, vh / 2);
               if (!hit) return;
               for (let el = hit, hops = 0; el && el.nodeType === 1 && hops < 48; el = parentOrShadowHost(el), hops++) {
                 if (el === document.body || el === document.documentElement) break;
@@ -6270,11 +6344,19 @@ class SXHelperApp : public CefApp,
             // state belongs to whatever was last under the cursor, so on pages whose real scroller is an inner
             // element (web apps) Space looked "pinned at the edge" and only bounced until the user hovered or
             // clicked the list.
-            probeSpaceScrollTarget();
-            emitMetrics(false, true);
             const dir = e.shiftKey ? 1 : -1;
+            let target = null;
+            try { target = pickSpaceTarget(dir); } catch (_) {}
+            if (target && target.fx < 0) {
+              // Nothing visible reaches the scroller (fully covered): scroll it directly.
+              try { target.el.scrollBy({ top: -dir * Math.max(40, target.el.clientHeight * 0.85), behavior: 'smooth' }); } catch (_) {}
+              return;
+            }
+            probeSpaceScrollTarget(target && target.el);
+            emitMetrics(false, true);
             if (e.repeat && !canRepeatSpaceInDirection(dir)) return;
-            spaceScroll(dir, !!e.repeat);
+            if (target) spaceScroll(dir, !!e.repeat, target.fx, target.fy);
+            else spaceScroll(dir, !!e.repeat);
           }, false);
         })();
 

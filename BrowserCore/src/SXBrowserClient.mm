@@ -1019,8 +1019,10 @@ bool SXBrowserClient::OnProcessMessageReceived(
     CefRefPtr<CefListValue> args = message->GetArgumentList();
     int direction = (args && args->GetSize() >= 1) ? args->GetInt(0) : -1;
     BOOL isRepeat = (args && args->GetSize() >= 2 && args->GetBool(1)) ? YES : NO;
+    double fx = (args && args->GetSize() >= 4) ? args->GetDouble(2) : -1.0;
+    double fy = (args && args->GetSize() >= 4) ? args->GetDouble(3) : -1.0;
     dispatch_async(dispatch_get_main_queue(), ^{
-      [strongTab handleSpaceScrollDirection:direction isRepeat:isRepeat];
+      [strongTab handleSpaceScrollDirection:direction isRepeat:isRepeat fractionX:fx fractionY:fy];
     });
     return true;
   }

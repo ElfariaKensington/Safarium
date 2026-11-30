@@ -376,7 +376,9 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
 
         // Real Safari: overview backdrop becomes solid quickly as soon as the page detaches from full-bleed edges
         // Fades go straight to layer opacity: NSView.alphaValue re-renders the views' contents (icons, text) every frame.
-        backdropView.setLayerOpacity(cardProgress * 3.2)
+        // Solid within the first few % of travel: the full-size live page sits behind the backdrop, so a partly
+        // transparent backdrop showed it as a ghost "double image" around a held, slightly shrunken pinch card.
+        backdropView.setLayerOpacity(cardProgress * 30)
         searchPillContainer.setLayerOpacity((cardProgress - 0.45) / 0.45)
 
         if let layer = gridCanvasView.layer {

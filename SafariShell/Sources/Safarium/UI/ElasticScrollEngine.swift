@@ -151,6 +151,7 @@ final class ElasticScrollEngine: NSObject {
         static let refreshTriggerOffset: CGFloat = 106.0
         static let refreshFlingProgressDenominator: CGFloat = 162.0
         static let refreshHoldOffset: CGFloat = 68.0
+        static let refreshDismissOmega: CGFloat = 15.0
         static let refreshFadeHighOffset: CGFloat = 66.0
         static let refreshFadeLowOffset: CGFloat = 22.0
         static let refreshPopDuration: TimeInterval = 0.155
@@ -182,6 +183,9 @@ final class ElasticScrollEngine: NSObject {
         var initialScrollVelocityY: CGFloat
         /// WebKit `m_targetOverscroll` (`0` normally, `-68 pt` while Pull-to-Refresh is holding).
         var targetStretchY: CGFloat
+        /// Pull-to-Refresh dismissal starts from a resting hold: a critically damped curve with zero initial slope.
+        /// AppKit's elastic decay has its peak speed at t = 0, which read as a ~23 pt jump the frame the reload ended.
+        var easeFromRest: Bool = false
     }
 
     private enum RefreshControlState {
@@ -1216,11 +1220,14 @@ final class ElasticScrollEngine: NSObject {
             // `relativeInitial = initialOverscroll - targetOverscroll`
             // `offset = elasticDeltaForTimeDelta(relativeInitial, -initialVelocity, elapsed) + targetOverscroll`
             let relativeInitial = rb.initialStretchY - rb.targetStretchY
-            let relativeStretch = AppKitElasticity.elasticDelta(
-                initialPosition: relativeInitial,
-                initialVelocity: -rb.initialScrollVelocityY,
-                elapsedTime: elapsed
-            )
+            let relativeStretch = rb.easeFromRest
+                ? relativeInitial * (1 + Parameters.refreshDismissOmega * CGFloat(elapsed))
+                    * CGFloat(Foundation.exp(-Double(Parameters.refreshDismissOmega) * elapsed))
+                : AppKitElasticity.elasticDelta(
+                    initialPosition: relativeInitial,
+                    initialVelocity: -rb.initialScrollVelocityY,
+                    elapsedTime: elapsed
+                )
             let nextStretch = relativeStretch + rb.targetStretchY
 
             let settled = elapsed > Parameters.rubberBandMinElapsedBeforeSettle
@@ -1654,7 +1661,8 @@ final class ElasticScrollEngine: NSObject {
                 initialScrollVelocityY: 0,
                 initialStretchY: stretchY,
                 targetStretchY: 0,
-                now: now
+                now: now,
+                easeFromRest: true
             )
         }
         updateDisplayLinkRunningState()
@@ -1730,7 +1738,8 @@ final class ElasticScrollEngine: NSObject {
         initialScrollVelocityY: CGFloat,
         initialStretchY: CGFloat,
         targetStretchY: CGFloat,
-        now: CFTimeInterval = CACurrentMediaTime()
+        now: CFTimeInterval = CACurrentMediaTime(),
+        easeFromRest: Bool = false
     ) {
         let clampedVel = min(
             max(initialScrollVelocityY, -Parameters.maxMomentumVelocity),
@@ -1753,7 +1762,8 @@ final class ElasticScrollEngine: NSObject {
             startTime: now,
             initialStretchY: initialStretchY,
             initialScrollVelocityY: clampedVel,
-            targetStretchY: targetStretchY
+            targetStretchY: targetStretchY,
+            easeFromRest: easeFromRest && clampedVel == 0
         )
 
         if ScrollDebugLog.isEnabled && abs(clampedVel) > 0 {

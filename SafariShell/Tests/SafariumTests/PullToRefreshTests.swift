@@ -18,9 +18,13 @@ final class PullToRefreshTests: HermeticTestCase {
         return view
     }
 
-    /// The spinner host is the only sublayer the view adds; its mask carries the frame contents.
+    /// The view's only sublayer is the reveal gap; the spinner host (mask = frame contents) lives inside it.
+    private func gapLayer(_ view: PullToRefreshView) -> CALayer {
+        view.layer?.sublayers?.first ?? CALayer()
+    }
+
     private func hostLayer(_ view: PullToRefreshView) -> CALayer {
-        guard let host = view.layer?.sublayers?.first else {
+        guard let host = view.layer?.sublayers?.first?.sublayers?.first else {
             XCTFail("spinner host layer missing")
             return CALayer()
         }
@@ -74,12 +78,21 @@ final class PullToRefreshTests: HermeticTestCase {
         XCTAssertEqual(host.opacity, 0)
     }
 
-    func testLayoutCentersSpinnerHorizontallyAndThirtyTwoBelowTopEdge() {
-        let view = makeView(width: 100, height: 52)
+    func testRevealGapCoversInsetPlusPullAndCentersSpinnerThirtyTwoBelowInset() {
+        let view = makeView(width: 100, height: 400)
+        view.contentTopInset = 48
+        XCTAssertTrue(gapLayer(view).isHidden, "no gap at rest")
+        view.setReveal(68, fill: .white)
+        let gap = gapLayer(view)
+        XCTAssertFalse(gap.isHidden)
+        // Non-flipped: the gap spans the top 48 + 68 pt of the view; spinner centre 48 + 32 pt below the view top.
+        XCTAssertEqual(gap.frame.minY, 400 - 116, accuracy: 1e-9)
+        XCTAssertEqual(gap.frame.height, 116, accuracy: 1e-9)
         let host = hostLayer(view)
-        // AppKit non-flipped: y = bounds.height - 32 = 20
         XCTAssertEqual(host.position.x, 50, accuracy: 1e-9)
-        XCTAssertEqual(host.position.y, 20, accuracy: 1e-9)
+        XCTAssertEqual(host.position.y, 116 - 80, accuracy: 1e-9)
+        view.setReveal(-20, fill: .white)
+        XCTAssertTrue(gap.isHidden, "bottom overscroll hides the gap")
     }
 
     func testLayoutWithZeroBoundsKeepsPreviousPosition() {

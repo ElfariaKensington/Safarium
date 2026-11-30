@@ -89,7 +89,10 @@ class SXBrowserClient;
 - (void)handleRenderProcessResponsivenessChanged:(BOOL)responsive;
 /// Content size the page asked for in window.open features (0 = not given); used for the popup window.
 - (void)setRequestedAuthPopupSize:(NSSize)size;
-- (void)handleSpaceScrollDirection:(int)direction isRepeat:(BOOL)isRepeat;
+- (void)handleSpaceScrollDirection:(int)direction
+                          isRepeat:(BOOL)isRepeat
+                         fractionX:(double)fx
+                         fractionY:(double)fy;
 - (void)handleDragImageInfoNaturalWidth:(double)naturalWidth
                           naturalHeight:(double)naturalHeight
                                boxWidth:(double)boxWidth
