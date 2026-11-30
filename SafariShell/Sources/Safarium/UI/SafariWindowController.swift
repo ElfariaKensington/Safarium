@@ -235,6 +235,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var unvisitedChildTabChainEndID: String?
     /// Maps a link-opened tab's ID to the tab that opened it so closing the child returns to its opener.
     private var tabOpenerID: [String: String] = [:]
+    /// Tracks tabs opened from a link so a swipe-back gesture at the start of their history can close them.
+    private var linkOpenedTabIDs: Set<String> = []
 
     private let pinchCoordinator = PinchGestureCoordinator()
     private var overviewOpenTarget: Bool {
@@ -1135,7 +1137,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
 
         swipeNavigationController.canGoBack = { [weak self] in
-            guard let tab = self?.activeTab, tab.canGoBack else { return false }
+            guard let self, let tab = self.activeTab else { return false }
+            guard tab.canGoBack || self.canSwipeBackToClose(tab) else { return false }
             if !tab.isNativeInternalPage && tab.canScrollLeft { return false }
             return true
         }
@@ -1153,9 +1156,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self?.resolveSwipeSnapshot(for: direction)
         }
         swipeNavigationController.onCommitNavigation = { [weak self] direction in
+            guard let self else { return }
             switch direction {
-            case .back: self?.navigateBackInActiveTab()
-            case .forward: self?.navigateForwardInActiveTab()
+            case .back:
+                if let tab = self.activeTab, !tab.canGoBack, self.canSwipeBackToClose(tab) {
+                    self.closeActiveTab()
+                } else {
+                    self.navigateBackInActiveTab()
+                }
+            case .forward:
+                self.navigateForwardInActiveTab()
             }
         }
         tabAddressBar.onShowPageMenu = { [weak self] anchor in
@@ -2183,8 +2193,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 return event
             }
             if event.type == .swipe {
-                if event.deltaX > 0 && tab.canGoBack {
-                    self.navigateBackInActiveTab()
+                if event.deltaX > 0 {
+                    if tab.canGoBack {
+                        self.navigateBackInActiveTab()
+                    } else if self.canSwipeBackToClose(tab) {
+                        self.closeActiveTab()
+                    }
                 } else if event.deltaX < 0 && tab.canGoForward {
                     self.navigateForwardInActiveTab()
                 }
@@ -2705,6 +2719,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             targetIndex = tabs.count
         }
         tabs.insert(tab, at: targetIndex)
+        if openedFromLink {
+            linkOpenedTabIDs.insert(tab.tabID)
+        }
         if let resolvedOpenerID, resolvedOpenerID != tab.tabID {
             tabOpenerID[tab.tabID] = resolvedOpenerID
         }
@@ -3035,8 +3052,61 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
     }
 
+    func canSwipeBackToClose(_ tab: BrowserTabEngine) -> Bool {
+        !tab.canGoBack && tabs.count > 1 && linkOpenedTabIDs.contains(tab.tabID)
+    }
+
+    private func swipeBackCloseDestinationTab(for tab: BrowserTabEngine) -> BrowserTabEngine? {
+        guard canSwipeBackToClose(tab),
+              let idx = tabs.firstIndex(where: { $0.tabID == tab.tabID }) else { return nil }
+        if let openerID = tabOpenerID[tab.tabID],
+           let opener = tabs.first(where: { $0.tabID == openerID }) {
+            return opener
+        }
+        let fallbackIdx = (idx + 1 < tabs.count) ? (idx + 1) : (idx - 1)
+        guard fallbackIdx >= 0 && fallbackIdx < tabs.count, fallbackIdx != idx else { return nil }
+        return tabs[fallbackIdx]
+    }
+
+    private func snapshotPayload(forBackgroundTab tab: BrowserTabEngine) -> NavigationSnapshotPayload? {
+        if tab.isStartPage {
+            guard let img = captureStartPageSnapshot(allowCached: true) else { return nil }
+            return NavigationSnapshotPayload(
+                image: img,
+                logicalSize: startPageView.bounds.size,
+                backgroundColor: startPageView.effectiveTopColor,
+                isFullBleedBehindToolbar: true
+            )
+        }
+        if tab.isHistoryPage {
+            guard let img = captureHistoryPageSnapshot() else { return nil }
+            return NavigationSnapshotPayload(
+                image: img,
+                logicalSize: historyPageView.bounds.size,
+                backgroundColor: historyPageView.effectiveTopColor,
+                isFullBleedBehindToolbar: true
+            )
+        }
+        if let stored = NavigationSnapshotStore.shared.snapshot(tabID: tab.tabID, entryID: tab.currentNavigationEntryID) {
+            return stored
+        }
+        if let cached = tab.cachedSnapshot {
+            let bg = tab.pageBackgroundColor ?? tab.lastTopEdgeColorSample?.color ?? defaultWebPrepaintCanvasColor
+            return NavigationSnapshotPayload(
+                image: cached,
+                logicalSize: webContentHost.bounds.size,
+                backgroundColor: bg,
+                isFullBleedBehindToolbar: true
+            )
+        }
+        return nil
+    }
+
     private func resolveSwipeSnapshot(for direction: SwipeNavigationController.Direction) -> NavigationSnapshotPayload? {
         guard let tab = activeTab else { return nil }
+        if direction == .back, !tab.canGoBack, let destTab = swipeBackCloseDestinationTab(for: tab) {
+            return snapshotPayload(forBackgroundTab: destTab)
+        }
         let targetEntryID = (direction == .back) ? tab.previousNavigationEntryID : tab.nextNavigationEntryID
         if let payload = NavigationSnapshotStore.shared.snapshot(tabID: tab.tabID, entryID: targetEntryID) {
             return payload
@@ -3376,6 +3446,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         verticalTabRailView.dismissHoverPill()
         let wasActive = (index == activeTabIndex)
         let removed = tabs.remove(at: index)
+        linkOpenedTabIDs.remove(removed.tabID)
         let openerID = detachOpenerLinks(forRemovedTabID: removed.tabID)
         if isHTMLFullscreenActive, htmlFullscreenTabID == removed.tabID {
             setHTMLFullscreenActive(false, for: removed, toggleWindowIfNeeded: true)
@@ -3677,6 +3748,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let currentActiveID = activeTab?.tabID
         preTearOffActiveTabID = nil
         let tab = tabs.remove(at: idx)
+        linkOpenedTabIDs.remove(tabID)
         _ = detachOpenerLinks(forRemovedTabID: tabID)
         tab.delegate = nil
         tab.detachFromParentView()

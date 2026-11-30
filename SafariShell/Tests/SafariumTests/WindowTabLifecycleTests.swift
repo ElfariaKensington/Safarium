@@ -970,4 +970,63 @@ final class WindowTabLifecycleTests: T8WindowTestCase {
         XCTAssertEqual(wc.openTabCount, 1)
         XCTAssertEqual(wc.activeWebPageURLString, "https://b.example.com/")
     }
+
+    // MARK: - Swipe-Back Gesture Close for Link-Opened Tabs
+
+    private func swipeController(of wc: SafariWindowController) -> SwipeNavigationController? {
+        Mirror(reflecting: wc).children.first(where: { $0.label == "swipeNavigationController" })?.value as? SwipeNavigationController
+    }
+
+    func testSwipeBackGestureClosesLinkOpenedTabAndReturnsToOpener() throws {
+        let (wc, _) = makeWindow()
+        let tabA = wc.createNewTab(url: url("https://a.example.com/"), activate: true)
+        _ = wc.createNewTab(url: url("https://b.example.com/"), activate: false)
+
+        wc.tabEngine(tabA, didRequestOpenURL: url("https://child.example.com/"), disposition: .newTabDefault)
+        let child = try XCTUnwrap(t8Tabs(wc)[1] as? T8SpyTab)
+        child.canGoBack = false
+
+        XCTAssertTrue(wc.canSwipeBackToClose(child))
+        let swipe = try XCTUnwrap(swipeController(of: wc))
+        XCTAssertEqual(swipe.canGoBack?(), true)
+
+        // Programmatic back (Back button / Cmd+[) must NOT close the tab ("only the gesture").
+        wc.navigateBack()
+        XCTAssertEqual(wc.openTabCount, 3)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://child.example.com/")
+
+        // Committing the swipe-back gesture closes the link-opened tab and returns to its opener.
+        swipe.onCommitNavigation?(.back)
+        XCTAssertEqual(wc.openTabCount, 2)
+        XCTAssertEqual(t8ActiveIndex(wc), 0)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://a.example.com/")
+    }
+
+    func testSwipeBackDoesNotCloseRegularTabOrLinkTabWithBackHistoryOrSingleTab() throws {
+        let (wc, _) = makeWindow()
+        let tabA = wc.createNewTab(url: url("https://a.example.com/"), activate: true)
+        let regular = wc.createNewTab(url: url("https://regular.example.com/"), activate: true)
+        (regular as? T8SpyTab)?.canGoBack = false
+
+        let swipe = try XCTUnwrap(swipeController(of: wc))
+        XCTAssertFalse(wc.canSwipeBackToClose(regular))
+        XCTAssertEqual(swipe.canGoBack?(), false)
+
+        // Link-opened tab with back history navigates back instead of closing.
+        wc.tabEngine(tabA, didRequestOpenURL: url("https://child.example.com/"), disposition: .newTabDefault)
+        let child = try XCTUnwrap(t8Tabs(wc)[1] as? T8SpyTab)
+        child.canGoBack = true
+        XCTAssertFalse(wc.canSwipeBackToClose(child))
+        XCTAssertEqual(swipe.canGoBack?(), true)
+        swipe.onCommitNavigation?(.back)
+        XCTAssertEqual(wc.openTabCount, 3, "swipe back with history must navigate back, not close the tab")
+
+        // When a link-opened tab is the only tab left, swipe-back must not close the window.
+        child.canGoBack = false
+        wc.closeTab(at: 0)
+        wc.closeTab(at: 1)
+        XCTAssertEqual(wc.openTabCount, 1)
+        XCTAssertFalse(wc.canSwipeBackToClose(child))
+        XCTAssertEqual(swipe.canGoBack?(), false)
+    }
 }

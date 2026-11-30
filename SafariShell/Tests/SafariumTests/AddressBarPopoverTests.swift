@@ -1104,4 +1104,65 @@ final class AddressBarPopoverTests: HermeticTestCase {
         let privSearch = build("sw", isPrivate: true)
         XCTAssertEqual(privSearch.filter { $0.style == .googleSuggestion }.map(\.title), ["sw"])
     }
+
+    func testStationaryCursorHoverDoesNotStealHighlightUntilCursorMoves() {
+        seedHistory([
+            (title: "Alpha One", url: "https://alpha.example/one"),
+            (title: "Alpha Two", url: "https://alpha.example/two"),
+            (title: "Alpha Three", url: "https://alpha.example/three"),
+        ])
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 900, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let anchor = NSView(frame: NSRect(x: 200, y: 540, width: 420, height: 32))
+        win.contentView?.addSubview(anchor)
+
+        let popover = AddressBarPopoverController()
+        popover.show(
+            below: anchor,
+            in: win,
+            query: "alpha",
+            isDark: false,
+            isPrivate: false,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        defer { popover.close(animated: false) }
+
+        XCTAssertGreaterThanOrEqual(popover.suggestions.count, 3)
+        XCTAssertEqual(popover.selectedIndex, 0)
+
+        let parked = NSPoint(x: 400, y: 400)
+        popover.suppressHoverUntilCursorMoves(at: parked)
+
+        // Synthetic mouseEntered at the stationary cursor (or sub-2pt jitter) must not steal selection.
+        popover.handleRowHover(at: 2, mouseLocation: parked)
+        XCTAssertEqual(popover.selectedIndex, 0)
+        popover.handleRowHover(at: 2, mouseLocation: NSPoint(x: parked.x + 1.0, y: parked.y + 0.5))
+        XCTAssertEqual(popover.selectedIndex, 0)
+
+        // Actually moving the cursor unlocks hover highlighting.
+        let moved = NSPoint(x: parked.x + 6.0, y: parked.y)
+        popover.handleRowHover(at: 2, mouseLocation: moved)
+        XCTAssertEqual(popover.selectedIndex, 2)
+
+        // Typing a new query re-suppresses hover at the cursor's location until it moves again.
+        popover.update(
+            query: "alph",
+            isDark: false,
+            isPrivate: false,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        XCTAssertEqual(popover.selectedIndex, 0)
+        popover.suppressHoverUntilCursorMoves(at: moved)
+        popover.handleRowHover(at: 1, mouseLocation: moved)
+        XCTAssertEqual(popover.selectedIndex, 0)
+    }
 }

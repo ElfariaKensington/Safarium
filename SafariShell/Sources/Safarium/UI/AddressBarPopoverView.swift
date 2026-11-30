@@ -122,7 +122,9 @@ final class AddressBarPopoverController: NSObject {
     private var activeDomain: String = ""
     var suggestions: [SuggestionItem] = []
     private var autocompleteRowViews: [PopoverAutocompleteRowView] = []
-    private var selectedIndex: Int = -1
+    private(set) var selectedIndex: Int = -1
+    /// Screen-space cursor location where hover highlighting is suppressed until the pointer actually moves.
+    private var hoverSuppressedAtMouseLocation: NSPoint?
 
     // Real live Google Suggestions cache + debounced fetch
     var googleSuggestCache: [String: [String]] = [:]
@@ -331,6 +333,7 @@ final class AddressBarPopoverController: NSObject {
         googleSuggestTask = nil
         removeDismissMonitors()
         selectedIndex = -1
+        hoverSuppressedAtMouseLocation = nil
         isFavoritesManuallyExpanded = false
         guard let panel else { return }
         if !animated || !panel.isVisible {
@@ -388,7 +391,22 @@ final class AddressBarPopoverController: NSObject {
     func moveSelection(delta: Int) {
         guard isShown, !suggestions.isEmpty else { return }
         guard let next = Self.nextSelectionIndex(current: selectedIndex, delta: delta, count: suggestions.count) else { return }
+        suppressHoverUntilCursorMoves()
         updateSelectionHighlight(to: next)
+    }
+
+    func suppressHoverUntilCursorMoves(at mouseLocation: NSPoint = NSEvent.mouseLocation) {
+        hoverSuppressedAtMouseLocation = mouseLocation
+    }
+
+    func handleRowHover(at index: Int, mouseLocation: NSPoint = NSEvent.mouseLocation) {
+        if let suppressed = hoverSuppressedAtMouseLocation {
+            guard hypot(mouseLocation.x - suppressed.x, mouseLocation.y - suppressed.y) >= 2.0 else {
+                return
+            }
+            hoverSuppressedAtMouseLocation = nil
+        }
+        updateSelectionHighlight(to: index, scrollIntoView: false)
     }
 
     private func updateSelectionHighlight(to index: Int, scrollIntoView: Bool = true) {
@@ -705,6 +723,7 @@ final class AddressBarPopoverController: NSObject {
         let startMode = isStartPopoverMode()
         let width = startMode ? startPopoverWidth() : max(540, min(640, max(580, (anchorField?.bounds.width ?? 520) + 44)))
         autocompleteRowViews.removeAll()
+        suppressHoverUntilCursorMoves()
 
         if startMode {
             // Exact Safarium Start Page Popover: Interactive Reorderable Favorites 6x2 Squircle Grid
@@ -901,7 +920,7 @@ final class AddressBarPopoverController: NSObject {
                 )
                 rowView.onClick = { [weak self] in self?.trigger(item, openInNewTab: false) }
                 rowView.onCommandClick = { [weak self] in self?.trigger(item, openInNewTab: true) }
-                rowView.onHover = { [weak self] in self?.updateSelectionHighlight(to: idx, scrollIntoView: false) }
+                rowView.onHover = { [weak self] in self?.handleRowHover(at: idx) }
                 container.addSubview(rowView)
                 autocompleteRowViews.append(rowView)
                 y += rowH + (item.style == .googleSuggestion ? 1 : 2)
@@ -3059,12 +3078,16 @@ final class PopoverAutocompleteRowView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let t = trackingRef { removeTrackingArea(t) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
         addTrackingArea(area)
         trackingRef = area
     }
 
     override func mouseEntered(with event: NSEvent) {
+        onHover?()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
         onHover?()
     }
 
