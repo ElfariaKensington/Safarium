@@ -2418,6 +2418,23 @@ class SXHelperApp : public CefApp,
             return true;
           }
 
+          // For `position: fixed`, only transform/filter/perspective/contain(layout|paint|strict|content)
+          // or backdrop-filter create a local containing block instead of the viewport.
+          function onFixedContainingBlock(el) {
+            for (let p = el.parentElement || (el.parentNode && el.parentNode.host) || null;
+                 p && p !== document.documentElement;
+                 p = p.parentElement || (p.parentNode && p.parentNode.host) || null) {
+              const cs = window.getComputedStyle(p);
+              if (cs.transform !== 'none' || cs.filter !== 'none' || cs.perspective !== 'none' ||
+                  cs.backdropFilter !== 'none' ||
+                  cs.contain === 'layout' || cs.contain === 'paint' ||
+                  cs.contain === 'strict' || cs.contain === 'content') {
+                return false;
+              }
+            }
+            return true;
+          }
+
           function hasAutoTop(el) {
             try {
               if (el.computedStyleMap) {
@@ -2447,9 +2464,15 @@ class SXHelperApp : public CefApp,
             return true;
           }
 
+          function hasPositionAnchor(cs) {
+            return !!(cs.positionAnchor && cs.positionAnchor !== 'none' && cs.positionAnchor !== 'normal');
+          }
+
           function qualifies(el, cs) {
             const pos = cs.position;
             if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') return null;
+            // Anchor-positioned overlays already compute placement from their anchor's screen rect.
+            if (hasPositionAnchor(cs)) return null;
             // A fixed/absolute/sticky element with authored `top: auto` already inherits its static flow position
             // below `html { border-top }`; `getComputedStyle(el).top` resolves that static offset to px, so shifting
             // it would double-offset elements like Reddit's `#flex-left-nav-container`.
@@ -2459,6 +2482,9 @@ class SXHelperApp : public CefApp,
             if (pos === 'sticky' && !stickyNeedsInset(el)) return null;
             const r = el.getBoundingClientRect();
             if (r.width < 1 || r.height < 1) return null;
+            // Elements already positioned below the toolbar (e.g. via `transform: translate(...)` on Floating UI /
+            // Radix poppers or inside an already-shifted `contain: layout` portal) must not be shifted a second time.
+            if (r.top >= sxTopInset.px - 1) return null;
             if (pos === 'absolute') {
               // Only full-width app chrome: tooltips/menus placed from getBoundingClientRect already include it.
               if (r.width < (window.innerWidth || 1) * 0.6 || !onInitialContainingBlock(el)) return null;
@@ -2611,8 +2637,11 @@ class SXHelperApp : public CefApp,
               try { cs = window.getComputedStyle(el); } catch (_) { continue; }
               const pos = cs.position;
               if ((pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') ||
+                  hasPositionAnchor(cs) ||
                   (pos === 'absolute' && !onInitialContainingBlock(el)) ||
-                  (pos === 'sticky' && !stickyNeedsInset(el))) {
+                  (pos === 'sticky' && !stickyNeedsInset(el)) ||
+                  ((cs.transform !== 'none' || (pos === 'fixed' && !onFixedContainingBlock(el))) &&
+                   (el.getBoundingClientRect().top - sxTopInset.px) >= sxTopInset.px - 1)) {
                 unshift(el);
                 rememberUnshifted(el);
                 continue;
@@ -2800,11 +2829,16 @@ class SXHelperApp : public CefApp,
             const visit = function(stack, x, y, depth, roots, intoShadow) {
               for (let j = 0; j < stack.length && j < 32; j++) {
                 const hit = stack[j];
+                const chain = [];
                 for (let n = hit, hop = 0; n && n !== document.body && n !== document.documentElement && hop < 12;
                      n = n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
-                  if (seen.has(n)) continue;
-                  seen.add(n);
-                  shift(n);
+                  if (!seen.has(n)) {
+                    seen.add(n);
+                    chain.push(n);
+                  }
+                }
+                for (let ci = chain.length - 1; ci >= 0; ci--) {
+                  shift(chain[ci]);
                 }
                 const root = hit && hit.shadowRoot;
                 if (intoShadow && root && j < 4 && depth < maxShadowDepth && !roots.has(root) && root.elementsFromPoint) {
@@ -2971,10 +3005,13 @@ class SXHelperApp : public CefApp,
                 for (const [el, srec] of shifted.entries()) {
                   if (el !== t && !(t.contains && t.contains(el))) continue;
                   if (el === t && rec.attributeName === 'style') {
-                    // Skip reflow on per-frame inline style animations (opacity/transform) when position & top are unchanged.
+                    // Skip reflow on per-frame inline style animations (opacity/transform) when position & top are unchanged,
+                    // unless a transform update placed the element at or below the toolbar on its own.
                     let cs;
                     try { cs = window.getComputedStyle(el); } catch (_) { continue; }
-                    if (cs.position === srec.pos && matchesOurShift(el, srec)) continue;
+                    const selfBelowToolbar = cs.transform !== 'none' &&
+                        (el.getBoundingClientRect().top - sxTopInset.px) >= sxTopInset.px - 1;
+                    if (!selfBelowToolbar && cs.position === srec.pos && matchesOurShift(el, srec)) continue;
                   }
                   toRefresh.add(el);
                 }
@@ -3128,7 +3165,7 @@ class SXHelperApp : public CefApp,
               let cs;
               try { cs = window.getComputedStyle(s); } catch (_) { continue; }
               if (cs.position !== 'fixed') continue;
-              if (!cs.positionAnchor || cs.positionAnchor === 'none') continue;
+              if (!hasPositionAnchor(cs)) continue;
               const r = s.getBoundingClientRect();
               if (r.width < 1 || r.height < 1 || r.height > vh * 0.45 || r.top >= h) continue;
               const area = cs.positionArea || '';
