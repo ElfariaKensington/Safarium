@@ -892,4 +892,70 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         let cancelled = SafariWindowController.scrollEvent(base, withVerticalPointDelta: 0, forceScrollPhase: 8)
         XCTAssertEqual(cancelled.phase, .cancelled, "CGScrollPhase cancelled must be 8 so AppKit decodes .cancelled")
     }
+
+    func testNonScrollablePageOpposingScrollInterruptsSnapBackImmediately() {
+        // Repro: non-scrollable page (`contentHeight == viewportHeight`, e.g. Speedometer 3.1 `#summary`).
+        let engine = makeEngine(scrollY: 0, contentHeight: 800, viewportHeight: 800)
+
+        // 1. Trigger top elastic scroll, lift fingers so snap-back animation runs.
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 1000.000))
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: 120, timestamp: 1000.008))
+        let topPull = engine.currentOverscrollY
+        XCTAssertGreaterThan(topPull, 30.0)
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .ended, deltaX: 0, deltaY: 0, timestamp: 1000.016))
+        XCTAssertTrue(engine.isAnimatingRubberBand)
+
+        engine.stepAnimation(at: 1000.040)
+        let midSnap = engine.currentOverscrollY
+        XCTAssertGreaterThan(midSnap, 10.0)
+
+        // 2. Before snap-back settles, scroll in the opposite direction (downward, deltaY < 0):
+        //    must cancel snap-back immediately, unwind 1:1, and cross into bottom overscroll.
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .mayBegin, deltaX: 0, deltaY: 0, timestamp: 1000.044))
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 1000.048))
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -10, timestamp: 1000.056))
+        XCTAssertFalse(engine.isAnimatingRubberBand, "opposing scroll on non-scrollable page must cancel snap-back")
+        XCTAssertEqual(engine.currentOverscrollY, midSnap - 10, accuracy: 0.05)
+
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -(midSnap + 60), timestamp: 1000.064))
+        XCTAssertLessThan(engine.currentOverscrollY, -15.0, "opposing scroll must immediately stretch into bottom overscroll")
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .ended, deltaX: 0, deltaY: 0, timestamp: 1000.072))
+        XCTAssertTrue(engine.isAnimatingRubberBand)
+
+        // 3. Symmetric: mid bottom snap-back, scroll upward (deltaY > 0) immediately stretches into top overscroll.
+        engine.stepAnimation(at: 1000.096)
+        let bottomMid = engine.currentOverscrollY
+        XCTAssertLessThan(bottomMid, -5.0)
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: abs(bottomMid) + 80, timestamp: 1000.104))
+        XCTAssertFalse(engine.isAnimatingRubberBand)
+        XCTAssertGreaterThan(engine.currentOverscrollY, 15.0, "opposing upward scroll must immediately stretch into top overscroll")
+    }
+
+    func testNonScrollablePageOpposingMomentumCrossesIntoOppositeOverscroll() {
+        let engine = makeEngine(scrollY: 0, contentHeight: 800, viewportHeight: 800)
+        // Start top bounce via upward momentum.
+        XCTAssertTrue(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 80, timestamp: 1100.000))
+        engine.stepAnimation(at: 1100.050)
+        XCTAssertGreaterThan(engine.currentOverscrollY, 15.0)
+
+        // Strong opposing downward momentum on a non-scrollable page must drive the bounce across 0 into bottom overscroll.
+        XCTAssertTrue(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: -90, timestamp: 1100.058))
+        XCTAssertTrue(engine.isAnimatingRubberBand)
+        engine.stepAnimation(at: 1100.130)
+        XCTAssertLessThan(engine.currentOverscrollY, -5.0)
+    }
+
+    func testNonScrollableOuterPageWithInnerScrollerStillForwardsOpposingScroll() {
+        let engine = makeEngine(scrollY: 0, contentHeight: 800, viewportHeight: 800, canUp: false, canDown: true)
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 1200.000))
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: 90, timestamp: 1200.008))
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .ended, deltaX: 0, deltaY: 0, timestamp: 1200.016))
+        engine.stepAnimation(at: 1200.040)
+        XCTAssertGreaterThan(engine.currentOverscrollY, 10.0)
+
+        // Inner scroller can scroll down, so opposing downward scroll must forward to Chromium while recoiling.
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 1200.048))
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -25, timestamp: 1200.056))
+        XCTAssertTrue(engine.isAnimatingRubberBand)
+    }
 }
