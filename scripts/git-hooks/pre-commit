@@ -11,7 +11,7 @@ media=$(git diff --cached --name-only --diff-filter=AMR | grep -iE '\.(png|jpe?g
 [ -n "$media" ] && say "images/videos may show personal data and are blocked:" && printf '  %s\n' $media >&2
 
 added=$(git diff --cached -U0 --no-color --diff-filter=AM -- . ':!scripts/git-hooks/pre-commit' | grep -E '^\+[^+]')
-hits=$(printf '%s\n' "$added" | grep -nE '\.(com|org|net|gov|edu|gen|biz|web|bel|k12)\.tr\b|/Users/[A-Za-z]|@(gmail|googlemail|hotmail|outlook|yahoo|icloud|me|proton)\.(com|me)|\.local>' | head -20)
+hits=$(printf '%s\n' "$added" | perl -CSD -ne 'print "$.: $_" if /[\x{011E}\x{011F}\x{015E}\x{015F}\x{0130}\x{0131}]|\bT[u\x{00FC}]rk|\.(com|org|net|gov|edu|gen|biz|web|bel|k12)\.tr\b|\/Users\/[A-Za-z]|\@(gmail|googlemail|hotmail|outlook|yahoo|icloud|me|proton)\.(com|me)\b|\.local>/' | head -20)
 [ -n "$hits" ] && say "personal or locale-revealing text in added lines:" && printf '%s\n' "$hits" | cut -c1-160 >&2
 
 author=$(git var GIT_AUTHOR_IDENT)
