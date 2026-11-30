@@ -32,7 +32,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private weak var hostedTab: BrowserTabEngine?
     private var sourceScreenRectProvider: (() -> NSRect)?
     private var fullScreenTargetFrame: NSRect = .zero
-    private var observedFullScreenFrame: NSRect?
+    private static var observedFullScreenFrames: [String: NSRect] = [:]
 
     private var prepareTimer: Timer?
     private var transitionToken: UInt64 = 0
@@ -150,7 +150,8 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         contentHostView.isHidden = false
         contentHostView.alphaValue = 1.0
 
-        tab.detachFromParentView()
+        // Reparent directly without `detachFromParentView()` (which calls `SetFocus(false)` and causes
+        // Chromium to drop `document.fullscreenElement`!).
         tab.attach(to: contentHostView)
         tab.contentView.frame = contentHostView.bounds
         tab.contentView.isHidden = false
@@ -421,7 +422,6 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private func returnTabToBrowserIfNeeded() {
         guard !hasReturnedTab, let tab = hostedTab else { return }
         hasReturnedTab = true
-        tab.detachFromParentView()
         onReturnTabToBrowser?(tab)
     }
 
@@ -445,10 +445,17 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         return f.insetBy(dx: f.width * 0.12, dy: f.height * 0.12)
     }
 
+    private static func screenKey(_ screen: NSScreen) -> String {
+        let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0
+        return "\(id):\(Int(screen.frame.width))x\(Int(screen.frame.height))"
+    }
+
     private static func fullScreenFrame(for screen: NSScreen) -> NSRect {
+        if let observed = observedFullScreenFrames[screenKey(screen)] {
+            return observed
+        }
         if screen.safeAreaInsets.top > 0 {
-            let belowNotchH = screen.visibleFrame.maxY - screen.frame.minY
-            let targetH = belowNotchH > 200 ? belowNotchH : max(1.0, screen.frame.height - screen.safeAreaInsets.top)
+            let targetH = max(200.0, Foundation.floor(screen.frame.height - screen.safeAreaInsets.top))
             return NSRect(x: screen.frame.minX, y: screen.frame.minY, width: screen.frame.width, height: targetH)
         }
         return screen.frame
@@ -474,7 +481,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     func window(_ window: NSWindow, startCustomAnimationToEnterFullScreenOn screen: NSScreen, withDuration duration: TimeInterval) {
         dbg("startCustomEnter duration=\(duration) winFrame=\(NSStringFromRect(window.frame)) screen=\(NSStringFromRect(screen.frame))")
-        let targetFrame = observedFullScreenFrame ?? Self.fullScreenFrame(for: screen)
+        let targetFrame = Self.fullScreenFrame(for: screen)
         fullScreenTargetFrame = targetFrame
 
         CATransaction.begin()
@@ -544,10 +551,13 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        dbg("windowDidEnterFullScreen frame=\(NSStringFromRect(window?.frame ?? .zero)) hasAnimLayer=\(animationLayer != nil)")
         isTransitionInFlight = false
         isCustomAnimationActive = false
         if let win = window {
-            observedFullScreenFrame = win.frame
+            if let scr = win.screen {
+                Self.observedFullScreenFrames[Self.screenKey(scr)] = win.frame
+            }
             fullScreenTargetFrame = win.frame
             if animationLayer == nil {
                 CATransaction.begin()
