@@ -106,7 +106,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         }
 
         rootView.wantsLayer = true
-        rootView.layer?.masksToBounds = true
+        rootView.layer?.masksToBounds = false
         rootView.layer?.backgroundColor = NSColor.clear.cgColor
         rootView.frame = NSRect(origin: .zero, size: initialFrame.size)
         win.contentView = rootView
@@ -119,15 +119,15 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         backdropView.layer?.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull()]
         rootView.addSubview(backdropView)
 
-        // Keep `contentHostView` at `rootView.bounds`, non-hidden, and `alphaValue = 1.0` at all times
-        // so Chromium's `RenderWidgetHostViewCocoa` keeps its single active IOSurface & `CALayerHost`
-        // without off-screen throttling, duplicate `CAContext` fighting, or white-flash reveals.
+        // Keep `contentHostView` at `rootView.bounds`, non-hidden, `alphaValue = 1.0`, and unclipped
+        // (`masksToBounds = false`) so macOS WindowServer can promote Chromium's HDR/EDR video
+        // `CALayerHost` directly to a hardware display overlay without brightness oscillation.
         contentHostView.wantsLayer = true
         contentHostView.frame = rootView.bounds
         contentHostView.autoresizingMask = [.width, .height]
         contentHostView.isHidden = false
         contentHostView.alphaValue = 1.0
-        contentHostView.layer?.masksToBounds = true
+        contentHostView.layer?.masksToBounds = false
         contentHostView.layer?.actions = ["transform": NSNull(), "bounds": NSNull(), "position": NSNull()]
         rootView.addSubview(contentHostView)
 
@@ -320,6 +320,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        backdropView.isHidden = false
         backdropView.layer?.removeAllAnimations()
         backdropView.layer?.opacity = 0.0
         contentHostView.layer?.removeAllAnimations()
@@ -342,6 +343,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private func prepareExitTransitionState() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        backdropView.isHidden = false
         backdropView.layer?.removeAllAnimations()
         backdropView.layer?.opacity = 1.0
         contentHostView.layer?.removeAllAnimations()
@@ -414,6 +416,9 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         contentHostView.layer?.transform = CATransform3DIdentity
         backdropView.layer?.removeAnimation(forKey: Self.backdropAnimKey)
         backdropView.layer?.opacity = 1.0
+        // Hide the auxiliary backdrop view once the window itself is opaque black so WindowServer
+        // keeps Chromium's HDR/EDR video CALayerHost in direct hardware overlay without brightness flicker.
+        backdropView.isHidden = true
         if let win = window {
             win.isOpaque = true
             win.backgroundColor = .black
