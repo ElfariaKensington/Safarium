@@ -1,10 +1,10 @@
 import AppKit
 import QuartzCore
 
-/// Borderless, unconstrained window used for Safari-style dedicated-Space HTML5 video fullscreen.
-/// Keeping video fullscreen in its own `NSWindow` lets macOS WindowServer slide the intact browser
-/// window (toolbar, tabs, and page) off to the left with Desktop 1 while the video lifts out and
-/// zooms smoothly into a new black Full Screen Space — and shrinks right back on exit.
+/// Dedicated unconstrained window used for Safari-style separate-Space HTML5 video fullscreen.
+/// Uses `.titled` + `.fullSizeContentView` with hidden titlebar buttons (matching WebKit's
+/// `WebFullScreenWindow`) so AppKit's `customWindowsToEnterFullScreen` / `startCustomAnimation`
+/// runs live at 120 Hz during the Space slide rather than using a static borderless snapshot.
 final class HTMLVideoFullscreenWindow: NSWindow {
     var onEscapeKeyPressed: (() -> Void)?
 
@@ -21,7 +21,7 @@ final class HTMLVideoFullscreenWindow: NSWindow {
 }
 
 /// Manages a dedicated macOS Full Screen Space window for HTML5 `<video>` / element fullscreen,
-/// matching native macOS Safari's GPU zoom-out / Space-slide enter and exit transitions.
+/// matching native macOS Safari's GPU zoom / Space-slide enter and exit transitions.
 final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDelegate {
 
     private let rootView = NSView()
@@ -58,12 +58,18 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         let initialFrame = Self.fullScreenFrame(for: screen)
         let win = HTMLVideoFullscreenWindow(
             contentRect: initialFrame,
-            styleMask: [.borderless, .resizable],
+            styleMask: [.titled, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false,
             screen: screen
         )
         win.title = "Safarium Fullscreen"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.titlebarSeparatorStyle = .none
+        win.standardWindowButton(.closeButton)?.isHidden = true
+        win.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        win.standardWindowButton(.zoomButton)?.isHidden = true
         win.collectionBehavior = [.fullScreenPrimary]
         win.backgroundColor = .clear
         win.isOpaque = false
@@ -86,9 +92,11 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         rootView.frame = NSRect(origin: .zero, size: initialFrame.size)
         win.contentView = rootView
 
+        // Keep `contentHostView` non-hidden and `alphaValue = 1.0` at all times so Chromium's
+        // RenderWidgetHostViewCocoa never drops its IOSurface or flashes white on reveal.
+        // During zoom animations, we park it off-origin (clipped by `rootView.layer.masksToBounds`).
         contentHostView.wantsLayer = true
         contentHostView.frame = rootView.bounds
-        contentHostView.autoresizingMask = [.width, .height]
         contentHostView.isHidden = false
         contentHostView.alphaValue = 1.0
         rootView.addSubview(contentHostView)
@@ -127,12 +135,10 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         transitionToken &+= 1
         let token = transitionToken
 
-        // Keep the window ordered behind the browser window with near-zero alpha and
-        // `contentHostView.isHidden = false` so Chromium's RenderWidgetHostViewCocoa actively
-        // composites the `:fullscreen` video layout and `makeLiveContentMirrorLayer()` succeeds.
-        win.alphaValue = 0.005
+        win.alphaValue = 0.001
         win.isOpaque = false
         win.backgroundColor = .clear
+        win.hasShadow = false
         win.setFrame(fullScreenTargetFrame, display: true)
         contentHostView.frame = rootView.bounds
         contentHostView.isHidden = false
@@ -187,10 +193,11 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     /// Exits fullscreen with a smooth GPU shrink back into `sourceScreenRectProvider()` while
     /// macOS slides Desktop 1 (with the untouched browser window) back in from the left.
+    /// Keeps `tab` at fullscreen size until the shrink finishes so the live mirror never crops
+    /// or shows the windowed watch page during the exit animation.
     func beginExit() {
         guard let win = window, !isExiting else { return }
         if prepareTimer != nil {
-            // Still waiting to enter fullscreen — cancel cleanly without ever toggling Spaces.
             cancelImmediately()
             return
         }
@@ -201,9 +208,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         isExiting = true
         transitionToken &+= 1
 
-        // Capture the live fullscreen video mirror BEFORE returning the tab to the browser window.
-        installExitSnapshotLayers(window: win)
-        returnTabToBrowserIfNeeded()
+        installExitAnimationLayers(window: win)
 
         if win.styleMask.contains(.fullScreen) {
             isCustomAnimationActive = true
@@ -236,19 +241,32 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     // MARK: - Enter / Exit Animation Plumbing
 
+    private func parkContentHostOffscreen() {
+        let size = fullScreenTargetFrame.size
+        contentHostView.frame = NSRect(x: -10_000, y: 0, width: max(1, size.width), height: max(1, size.height))
+        hostedTab?.contentView.frame = contentHostView.bounds
+    }
+
+    private func restoreContentHostOnscreen() {
+        contentHostView.frame = rootView.bounds
+        contentHostView.isHidden = false
+        contentHostView.alphaValue = 1.0
+        hostedTab?.contentView.frame = contentHostView.bounds
+    }
+
     private func launchFullScreenEnter(window: NSWindow, tab: BrowserTabEngine, token: UInt64) {
         guard transitionToken == token, !isExiting else { return }
         let sourceRect = resolvedSourceScreenRect(for: window)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // `contentHostView` MUST remain non-hidden while creating the live CALayerHost mirror.
         contentHostView.isHidden = false
+        contentHostView.alphaValue = 1.0
         installBackdropLayer(opacity: 0.0)
         installMirrorLayer(for: tab, contentSize: fullScreenTargetFrame.size, fitIn: sourceRect, window: window)
-        // Fade `contentHostView` out via alpha (not `isHidden`) so Chromium keeps compositing live video
-        // into the CALayerHost mirror during the zoom without showing behind the transparent window.
-        contentHostView.alphaValue = 0.0
+        // Park `contentHostView` off-origin (clipped by `rootView.layer.masksToBounds`) instead of
+        // hiding it or setting alpha=0, so Chromium keeps its active IOSurface and never flashes white.
+        parkContentHostOffscreen()
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -258,44 +276,18 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
         window.orderFrontRegardless()
         isCustomAnimationActive = true
-        // Yield one runloop turn so WindowServer commits the initial `sourceRect` frame before
-        // `startCustomAnimationToEnterFullScreenOn` starts the GPU zoom animation.
-        DispatchQueue.main.async { [weak self, weak window] in
-            guard let self, let window, self.transitionToken == token, !self.isExiting else { return }
-            window.toggleFullScreen(nil)
-        }
+        window.toggleFullScreen(nil)
     }
 
-    private func installExitSnapshotLayers(window: NSWindow) {
+    private func installExitAnimationLayers(window: NSWindow) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        contentHostView.isHidden = false
+        restoreContentHostOnscreen()
         installBackdropLayer(opacity: 1.0)
-
-        animationLayer?.removeFromSuperlayer()
-        let contentSize = fullScreenTargetFrame.size
-        let layer: CALayer
-        if let tab = hostedTab, let mirror = tab.makeLiveContentMirrorLayer() {
-            layer = mirror
-        } else {
-            let fallback = CALayer()
-            fallback.backgroundColor = NSColor.black.cgColor
-            fallback.contentsGravity = .resizeAspect
-            if let surface = hostedTab?.currentFrameSurface {
-                fallback.contents = surface
-            } else if let snap = hostedTab?.cachedSnapshot {
-                fallback.contents = snap
-            }
-            layer = fallback
+        if let tab = hostedTab {
+            installMirrorLayer(for: tab, contentSize: fullScreenTargetFrame.size, fitIn: window.frame, window: window)
         }
-        layer.actions = ["position": NSNull(), "bounds": NSNull(), "opacity": NSNull(), "transform": NSNull()]
-        layer.bounds = CGRect(origin: .zero, size: contentSize)
-        layer.masksToBounds = true
-        layer.zPosition = 901
-        rootView.layer?.addSublayer(layer)
-        animationLayer = layer
-        placeAnimationLayer(window: window, fitIn: window.frame)
-        contentHostView.alphaValue = 0.0
+        parkContentHostOffscreen()
         CATransaction.commit()
         CATransaction.flush()
     }
@@ -364,9 +356,10 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         token: UInt64,
         completion: @escaping () -> Void
     ) {
+        let animDuration = max(0.28, duration)
         let timing = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
         CATransaction.begin()
-        CATransaction.setAnimationDuration(duration)
+        CATransaction.setAnimationDuration(animDuration)
         CATransaction.setAnimationTimingFunction(timing)
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, self.transitionToken == token else { return }
@@ -380,13 +373,13 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             let posAnim = CABasicAnimation(keyPath: "position")
             posAnim.fromValue = NSValue(point: fromPos)
             posAnim.toValue = NSValue(point: layer.position)
-            posAnim.duration = duration
+            posAnim.duration = animDuration
             posAnim.timingFunction = timing
 
             let trAnim = CABasicAnimation(keyPath: "transform")
             trAnim.fromValue = NSValue(caTransform3D: fromTransform)
             trAnim.toValue = NSValue(caTransform3D: layer.transform)
-            trAnim.duration = duration
+            trAnim.duration = animDuration
             trAnim.timingFunction = timing
 
             layer.add(posAnim, forKey: "sxVideoFSPosition")
@@ -396,7 +389,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = backdrop.opacity
             fade.toValue = backdropTo
-            fade.duration = backdropTo > 0.5 ? duration * 0.72 : duration * 0.85
+            fade.duration = backdropTo > 0.5 ? animDuration * 0.72 : animDuration * 0.85
             fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             backdrop.opacity = backdropTo
             backdrop.add(fade, forKey: "sxVideoFSBackdrop")
@@ -473,15 +466,18 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         let targetFrame = observedFullScreenFrame ?? Self.fullScreenFrame(for: screen)
         fullScreenTargetFrame = targetFrame
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        window.isOpaque = false
+        window.hasShadow = false
+        window.backgroundColor = .clear
         if window.frame != targetFrame {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
             window.setFrame(targetFrame, display: true)
             backdropLayer?.frame = rootView.layer?.bounds ?? rootView.bounds
             placeAnimationLayer(window: window, fitIn: resolvedSourceScreenRect(for: window))
-            CATransaction.commit()
-            CATransaction.flush()
         }
+        CATransaction.commit()
+        CATransaction.flush()
 
         transitionToken &+= 1
         let token = transitionToken
@@ -495,14 +491,12 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             guard let self, let window else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            self.contentHostView.frame = self.rootView.bounds
-            self.hostedTab?.contentView.frame = self.contentHostView.bounds
-            self.contentHostView.isHidden = false
-            self.contentHostView.alphaValue = 1.0
+            self.restoreContentHostOnscreen()
             window.isOpaque = true
             window.backgroundColor = .black
             self.cleanupAnimationLayers()
             CATransaction.commit()
+            CATransaction.flush()
             window.makeKeyAndOrderFront(nil)
             self.hostedTab?.focusWebContent()
         }
@@ -518,6 +512,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         backdropLayer?.frame = rootView.layer?.bounds ?? rootView.bounds
         placeAnimationLayer(window: window, fitIn: window.frame)
         CATransaction.commit()
+        CATransaction.flush()
 
         transitionToken &+= 1
         let token = transitionToken
@@ -542,13 +537,13 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         if let win = window {
             observedFullScreenFrame = win.frame
             fullScreenTargetFrame = win.frame
-            contentHostView.frame = rootView.bounds
-            hostedTab?.contentView.frame = contentHostView.bounds
             if animationLayer == nil {
-                contentHostView.isHidden = false
-                contentHostView.alphaValue = 1.0
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                restoreContentHostOnscreen()
                 win.isOpaque = true
                 win.backgroundColor = .black
+                CATransaction.commit()
                 win.makeKeyAndOrderFront(nil)
                 hostedTab?.focusWebContent()
             }
@@ -568,13 +563,11 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     func windowWillExitFullScreen(_ notification: Notification) {
         isTransitionInFlight = true
         if !isExiting {
-            // User exited via macOS Mission Control / Menu Bar / ^⌘F directly on the fullscreen window.
             isExiting = true
             isCustomAnimationActive = true
             if let win = window {
-                installExitSnapshotLayers(window: win)
+                installExitAnimationLayers(window: win)
             }
-            returnTabToBrowserIfNeeded()
             onUserInitiatedExit?()
         }
     }
