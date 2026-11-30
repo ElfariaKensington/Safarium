@@ -4814,6 +4814,15 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   return container;
 }
 
+- (NSSize)displayedContentFrameSize {
+  if (_isClosed) return NSZeroSize;
+  NSView *rwhv = SXFindVisibleRenderWidgetView(self.hostView);
+  CALayer *source = SXFindRemoteLayerHost(rwhv.layer, 0);
+  if (!source) return NSZeroSize;
+  CALayer *sized = source.superlayer ?: source;
+  return NSSizeFromCGSize(sized.bounds.size);
+}
+
 - (void)refreshCurrentFrameWithCompletion:(void (^)(id _Nullable surface, NSSize size))completion {
   if (!completion) return;
   if (![self freezeFrameEligibleForCapture] || !_tabActiveState) {

@@ -255,6 +255,7 @@ protocol BrowserTabEngine: AnyObject {
     func refreshCurrentFrame(_ completion: @escaping (IOSurface?, CGSize) -> Void)
     /// A layer mirroring the web content live (GPU-composited, no copy); nil when the tab isn't rendering.
     func makeLiveContentMirrorLayer() -> CALayer?
+    var displayedContentFrameSize: CGSize { get }
     var currentNavigationEntryID: Int { get }
     var previousNavigationEntryID: Int { get }
     var nextNavigationEntryID: Int { get }
@@ -344,6 +345,7 @@ extension BrowserTabEngine {
     var currentFrameSize: CGSize { .zero }
     func refreshCurrentFrame(_ completion: @escaping (IOSurface?, CGSize) -> Void) { completion(nil, .zero) }
     func makeLiveContentMirrorLayer() -> CALayer? { nil }
+    var displayedContentFrameSize: CGSize { .zero }
     var currentNavigationEntryID: Int { 0 }
     var previousNavigationEntryID: Int { 0 }
     var nextNavigationEntryID: Int { 0 }

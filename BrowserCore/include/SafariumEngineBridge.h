@@ -442,6 +442,9 @@ SX_EXPORT
 /// out top-down; scale it with a transform to draw it smaller. Nil when the tab isn't rendering (hidden tabs are
 /// not drawn by Chromium) or during a navigation. Stops updating if Chromium replaces its view (navigation).
 - (nullable CALayer *)makeLiveContentMirrorLayer;
+/// Size (points) of the frame Chromium currently displays: its browser-side layer around the remote CALayerHost is
+/// resized when a frame of a new size is shown. NSZeroSize when unknown.
+- (NSSize)displayedContentFrameSize;
 /// Takes a fresh exact copy now (~80-100 ms) and hands it back on the main thread (nil if the tab isn't on screen).
 - (void)refreshCurrentFrameWithCompletion:(void (^)(id _Nullable surface, NSSize size))completion;
 

@@ -415,6 +415,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         return (surface as AnyObject) as? IOSurface
     }
     var currentFrameSize: CGSize { sxTab?.currentFrameSize ?? .zero }
+    var displayedContentFrameSize: CGSize {
+        showingStartPage ? .zero : (sxTab?.displayedContentFrameSize() ?? .zero)
+    }
+
     func makeLiveContentMirrorLayer() -> CALayer? {
         showingStartPage ? nil : sxTab?.makeLiveContentMirrorLayer()
     }
