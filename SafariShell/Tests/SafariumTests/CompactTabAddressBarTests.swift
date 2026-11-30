@@ -946,7 +946,76 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         }
         pop.close(animated: true)
         pop.close(animated: true)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.30))
+        // Poll instead of a fixed 0.3 s sleep: the close animation finishes later on loaded CI runners.
+        let deadline = Date().addingTimeInterval(3.0)
+        while (panel?.isVisible ?? false) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
         XCTAssertFalse(panel?.isVisible ?? true, "Double animated close must still orderOut the panel cleanly")
+    }
+
+    func testExplicitReloadShowsLoadingUIImmediatelyWithoutGraceDelay() throws {
+        let url = URL(string: "https://example.com")!
+        bar.update(items: [
+            TabPresentationItem(id: "t1", title: "Example", url: url, favicon: nil, isLoading: false, progress: 1.0, isActive: true)
+        ], animated: false)
+        container.layoutSubtreeIfNeeded()
+
+        let progressHost: NSView = try XCTUnwrap(uiPrivate(bar!, "progressBarHostView"))
+        let pageMenuButton: NSButton = try XCTUnwrap(uiPrivate(bar!, "pageMenuButton"))
+        let hoverReloadButton: NSButton = try XCTUnwrap(uiPrivate(bar!, "hoverReloadButton"))
+
+        XCTAssertTrue(progressHost.isHidden)
+        XCTAssertEqual(pageMenuButton.toolTip, "Page Menu")
+
+        // Non-reload navigation keeps the 140 ms grace delay so fast/BFCache transitions don't flash.
+        bar.update(items: [
+            TabPresentationItem(id: "t2", title: "Next", url: URL(string: "https://apple.com")!, favicon: nil, isLoading: true, progress: 0.0, isActive: true)
+        ], animated: false)
+        XCTAssertTrue(progressHost.isHidden, "Non-reload navigation must defer loading bar via grace delay")
+        XCTAssertEqual(pageMenuButton.toolTip, "Page Menu")
+
+        // Reset to idle state, then simulate an explicit user reload.
+        bar.update(items: [
+            TabPresentationItem(id: "t1", title: "Example", url: url, favicon: nil, isLoading: false, progress: 1.0, isActive: true)
+        ], animated: false)
+        bar.beginImmediateReloadFeedback(forTabID: "t1")
+        bar.update(items: [
+            TabPresentationItem(id: "t1", title: "Example", url: url, favicon: nil, isLoading: true, progress: 0.0, isActive: true)
+        ], animated: false)
+
+        XCTAssertFalse(progressHost.isHidden, "Explicit reload must show progress bar immediately with zero grace delay")
+        XCTAssertEqual(progressHost.alphaValue, 1.0, accuracy: 0.01)
+        XCTAssertEqual(pageMenuButton.toolTip, "Stop Loading")
+        XCTAssertTrue(hoverReloadButton.isHidden)
+    }
+
+    func testWindowControllerReloadActiveTabShowsTabLoadingStatusImmediately() throws {
+        let engine = MockBrowserEngine()
+        let wc = SafariWindowController(engine: engine)
+        let win = try XCTUnwrap(wc.window)
+        defer { win.close() }
+        win.setContentSize(NSSize(width: 960, height: 680))
+        wc.openInitialTabsIfNeeded()
+        wc.openURLInActiveOrNewTab(URL(string: "https://example.com")!)
+
+        let allTabs: [BrowserTabEngine] = try XCTUnwrap(uiPrivate(wc, "tabs"))
+        let activeIdx: Int = try XCTUnwrap(uiPrivate(wc, "activeTabIndex"))
+        let tab = allTabs[activeIdx]
+        let deadline = Date().addingTimeInterval(2.0)
+        while tab.isLoading && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertFalse(tab.isLoading)
+
+        let bar: CompactTabAddressBar = try XCTUnwrap(uiPrivate(wc, "tabAddressBar"))
+        let progressHost: NSView = try XCTUnwrap(uiPrivate(bar, "progressBarHostView"))
+        let pageMenuButton: NSButton = try XCTUnwrap(uiPrivate(bar, "pageMenuButton"))
+
+        wc.reloadActiveTab()
+
+        XCTAssertTrue(tab.isLoading)
+        XCTAssertFalse(progressHost.isHidden, "reloadActiveTab() must immediately show the loading bar on the active tab")
+        XCTAssertEqual(pageMenuButton.toolTip, "Stop Loading")
     }
 }

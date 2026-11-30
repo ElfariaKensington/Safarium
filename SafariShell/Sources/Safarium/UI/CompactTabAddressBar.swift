@@ -139,6 +139,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private var progressFadeWorkItem: DispatchWorkItem?
     private var progressShowWorkItem: DispatchWorkItem?
     private var isShowingLoadingUI: Bool = false
+    private var pendingImmediateLoadingTabID: String?
     private var progressTrickleTimer: Timer?
     private let focusRingOverlay = SafariFocusRingOverlayView()
 
@@ -1423,6 +1424,11 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         syncProgressBarWidthIfNeeded()
     }
 
+    func beginImmediateReloadFeedback(forTabID tabID: String) {
+        guard !tabID.isEmpty else { return }
+        pendingImmediateLoadingTabID = tabID
+    }
+
     /// Lightweight fast-path for high-frequency Chromium `OnLoadingProgressChange` ticks:
     /// updates only the active tab's progress bar without tearing down or relayouting any tab/sidebar views.
     func updateActiveProgress(_ progress: Double, isLoading: Bool, url: URL?, tabID: String) {
@@ -2133,7 +2139,13 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             }
         }
 
+        let immediate = isLoading && (pendingImmediateLoadingTabID == tabID)
+        if pendingImmediateLoadingTabID == tabID {
+            pendingImmediateLoadingTabID = nil
+        }
+
         let restartedNavigation = isLoading && (
+            immediate ||
             !wasProgressLoading ||
             (clampedRaw <= 0.05 && lastRawProgress >= 0.20) ||
             (!urlString.isEmpty && urlString != progressURLString && clampedRaw <= 0.15 && displayedProgress > 0.35)
@@ -2152,11 +2164,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 wasProgressLoading = true
                 progressShowWorkItem?.cancel()
                 progressShowWorkItem = nil
-                isShowingLoadingUI = false
-                updateActiveHoverControls()
                 progressBarLayer.removeAllAnimations()
-                progressBarHostView.isHidden = true
-                progressBarHostView.alphaValue = 0.0
 
                 // If Chromium hasn't reset progress from a prior page yet (`>= 0.99`), start cleanly at 0.08
                 let effectiveRaw = (clampedRaw >= 0.99) ? 0.0 : clampedRaw
@@ -2170,27 +2178,46 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 progressBarLayer.frame = CGRect(x: 0, y: 0, width: 0.0, height: 2.5)
                 CATransaction.commit()
 
-                // Safari-style 140ms grace delay: fast/cached/BFCache navigations finish silently without flashing
-                // a progress bar or swapping the Page Menu icon to an X.
-                let showWork = DispatchWorkItem { [weak self] in
-                    guard let self, self.wasProgressLoading else { return }
-                    self.isShowingLoadingUI = true
-                    self.updateActiveHoverControls()
-                    self.progressBarHostView.isHidden = false
-                    NSAnimationContext.runAnimationGroup { ctx in
-                        ctx.duration = 0.14
-                        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                        self.progressBarHostView.animator().alphaValue = 1.0
-                    }
-                    self.updateProgressBarFrame(animated: true, duration: 0.18)
-                    if self.displayedProgress < 0.28 {
-                        self.startPreResponseTrickleTimer()
+                if immediate {
+                    // Explicit user reload: show the progress bar and Stop control immediately (0 ms grace delay).
+                    isShowingLoadingUI = true
+                    updateActiveHoverControls()
+                    progressBarHostView.isHidden = false
+                    progressBarHostView.alphaValue = 1.0
+                    updateProgressBarFrame(animated: true, duration: 0.14)
+                    if displayedProgress < 0.28 {
+                        startPreResponseTrickleTimer()
                     } else {
-                        self.stopProgressTrickleTimer()
+                        stopProgressTrickleTimer()
                     }
+                } else {
+                    isShowingLoadingUI = false
+                    updateActiveHoverControls()
+                    progressBarHostView.isHidden = true
+                    progressBarHostView.alphaValue = 0.0
+
+                    // Safari-style 140ms grace delay: fast/cached/BFCache navigations finish silently without flashing
+                    // a progress bar or swapping the Page Menu icon to an X.
+                    let showWork = DispatchWorkItem { [weak self] in
+                        guard let self, self.wasProgressLoading else { return }
+                        self.isShowingLoadingUI = true
+                        self.updateActiveHoverControls()
+                        self.progressBarHostView.isHidden = false
+                        NSAnimationContext.runAnimationGroup { ctx in
+                            ctx.duration = 0.14
+                            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                            self.progressBarHostView.animator().alphaValue = 1.0
+                        }
+                        self.updateProgressBarFrame(animated: true, duration: 0.18)
+                        if self.displayedProgress < 0.28 {
+                            self.startPreResponseTrickleTimer()
+                        } else {
+                            self.stopProgressTrickleTimer()
+                        }
+                    }
+                    progressShowWorkItem = showWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: showWork)
                 }
-                progressShowWorkItem = showWork
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: showWork)
             } else {
                 // Real Chromium progress update during active navigation: track monotonically up to 0.98
                 let nextTarget = min(0.98, clampedRaw)
@@ -2544,7 +2571,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
     // MARK: - Actions & NSTextFieldDelegate
 
-    @objc private func reloadClicked() { onReloadOrStop?() }
+    @objc private func reloadClicked() {
+        if !activeTabID.isEmpty && !activeIsStartPage {
+            beginImmediateReloadFeedback(forTabID: activeTabID)
+        }
+        onReloadOrStop?()
+    }
     @objc private func activeCloseClicked() {
         if isEditingAddress {
             endAddressEditing(restoreURL: false)
@@ -2553,7 +2585,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         onCloseTab?(activeTabID)
     }
     @objc private func pageMenuClicked() {
-        if activeIsLoading {
+        if activeIsLoading && isShowingLoadingUI {
             onReloadOrStop?()
         } else {
             onShowPageMenu?(pageMenuButton)

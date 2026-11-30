@@ -1129,15 +1129,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             guard let self, let tab = self.activeTab else { return }
             if tab.isLoading {
                 tab.stopLoading()
-            } else if let err = self.tabLoadErrors[tab.tabID] {
-                self.reloadingErrorTabIDs.insert(tab.tabID)
-                self.resetTabPrivacyStatsBeforeReload(for: tab)
-                self.refreshPrivacyShieldUI()
-                tab.loadURL(err.failedURL)
             } else {
-                self.resetTabPrivacyStatsBeforeReload(for: tab)
-                self.refreshPrivacyShieldUI()
-                tab.reload()
+                self.performReload(for: tab)
             }
         }
 
@@ -1271,7 +1264,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
             self.engine.syncPrivacyPolicy(BrowserSettings.shared.privacyPolicyDictionary())
             self.refreshPrivacyShieldUI()
-            self.activeTab?.reload()
+            if let tab = self.activeTab {
+                self.tabAddressBar.beginImmediateReloadFeedback(forTabID: tab.tabID)
+                tab.reload()
+            }
         }
         privacyPopover.onOpenPrivacyReport = { [weak self] in
             self?.onOpenPrivacyReport?()
@@ -1320,7 +1316,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
 
         elasticScrollEngine.onTriggerRefresh = { [weak self] in
-            self?.activeTab?.reload()
+            self?.reloadActiveTab()
         }
         elasticScrollEngine.onSyntheticScroll = { [weak self] deltaY, phase in
             self?.dispatchSyntheticMomentumScroll(deltaY, phase: phase)
@@ -3770,31 +3766,33 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         extensionPopoverController.close()
         tabAddressBar.focusAddressBar()
     }
+    private func performReload(for tab: BrowserTabEngine, ignoringCache: Bool = false) {
+        resetTabPrivacyStatsBeforeReload(for: tab)
+        refreshPrivacyShieldUI()
+        if tab === activeTab {
+            tabAddressBar.beginImmediateReloadFeedback(forTabID: tab.tabID)
+        }
+        if let err = tabLoadErrors[tab.tabID] {
+            reloadingErrorTabIDs.insert(tab.tabID)
+            tab.loadURL(err.failedURL)
+        } else if ignoringCache {
+            tab.reloadIgnoringCache()
+        } else {
+            tab.reload()
+        }
+    }
+
     func reloadActiveTab() {
         extensionPopoverController.close()
         if let tab = activeTab {
-            resetTabPrivacyStatsBeforeReload(for: tab)
-            refreshPrivacyShieldUI()
-            if let err = tabLoadErrors[tab.tabID] {
-                reloadingErrorTabIDs.insert(tab.tabID)
-                tab.loadURL(err.failedURL)
-            } else {
-                tab.reload()
-            }
+            performReload(for: tab, ignoringCache: false)
         }
     }
 
     func reloadActiveTabIgnoringCache() {
         extensionPopoverController.close()
         if let tab = activeTab {
-            resetTabPrivacyStatsBeforeReload(for: tab)
-            refreshPrivacyShieldUI()
-            if let err = tabLoadErrors[tab.tabID] {
-                reloadingErrorTabIDs.insert(tab.tabID)
-                tab.loadURL(err.failedURL)
-            } else {
-                tab.reloadIgnoringCache()
-            }
+            performReload(for: tab, ignoringCache: true)
         }
     }
 
@@ -4265,7 +4263,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
             self.engine.syncPrivacyPolicy(BrowserSettings.shared.privacyPolicyDictionary())
             self.refreshPrivacyShieldUI()
-            tab?.reload()
+            if let tab {
+                if tab === self.activeTab {
+                    self.tabAddressBar.beginImmediateReloadFeedback(forTabID: tab.tabID)
+                }
+                tab.reload()
+            }
         }
         websiteSettingsPopover.show(forHost: host, relativeTo: tabAddressBar.activePillAnchorView)
     }

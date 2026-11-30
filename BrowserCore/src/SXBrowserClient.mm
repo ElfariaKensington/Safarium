@@ -2306,7 +2306,13 @@ bool SXBrowserClient::OnContextMenuCommand(
       if (browser->CanGoForward()) browser->GoForward();
       return true;
     case kSXMenuReload:
-      browser->Reload();
+      if (strongTab) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [strongTab reload];
+        });
+      } else {
+        browser->Reload();
+      }
       return true;
     case kSXMenuShowSource:
       if (activeFrame) activeFrame->ViewSource();

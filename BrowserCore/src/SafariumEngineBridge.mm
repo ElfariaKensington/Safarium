@@ -1396,6 +1396,7 @@ static void SXApplyPreferencesDictionaryToContext(
   BOOL _hasEverBeenActivated;
   BOOL _autoMutedForBackgroundLoad;
   BOOL _mainFrameLoading;
+  BOOL _pendingMainFrameNavigation;
   BOOL _scrollInteractionActive;
   BOOL _pinchInteractionActive;
   BOOL _pendingOriginThemeReset;
@@ -2520,38 +2521,42 @@ class SXAuthPopupClient : public CefClient,
   }
 }
 
+- (void)beginPendingMainFrameReloadSuppressingFreeze:(BOOL)suppressFreeze {
+  _pendingMainFrameNavigation = YES;
+  self.estimatedProgress = 0.0;
+  self.loading = YES;
+  [self handleMainFrameNavigationWillStartSuppressingFreeze:suppressFreeze];
+  if ([self.delegate respondsToSelector:@selector(browserTab:didChangeLoadingState:canGoBack:canGoForward:)]) {
+    [self.delegate browserTab:self
+        didChangeLoadingState:YES
+                    canGoBack:self.canGoBack
+                 canGoForward:self.canGoForward];
+  }
+  if ([self.delegate respondsToSelector:@selector(browserTab:didUpdateProgress:)]) {
+    [self.delegate browserTab:self didUpdateProgress:0.0];
+  }
+}
+
 - (void)reload {
   if (_browser) {
-    self.estimatedProgress = 0.0;
-    if ([self.delegate respondsToSelector:@selector(browserTab:didUpdateProgress:)]) {
-      [self.delegate browserTab:self didUpdateProgress:0.0];
-    }
-    [self handleMainFrameNavigationWillStartSuppressingFreeze:NO];
+    [self beginPendingMainFrameReloadSuppressingFreeze:NO];
     _browser->Reload();
   }
 }
 
 - (void)reloadIgnoringCache {
   if (_browser) {
-    self.estimatedProgress = 0.0;
-    if ([self.delegate respondsToSelector:@selector(browserTab:didUpdateProgress:)]) {
-      [self.delegate browserTab:self didUpdateProgress:0.0];
-    }
-    [self handleMainFrameNavigationWillStartSuppressingFreeze:NO];
+    [self beginPendingMainFrameReloadSuppressingFreeze:NO];
     _browser->ReloadIgnoreCache();
   }
 }
 
 - (void)reloadAfterRenderProcessTermination {
   if (!_browser || _isClosed) return;
-  self.estimatedProgress = 0.0;
-  if ([self.delegate respondsToSelector:@selector(browserTab:didUpdateProgress:)]) {
-    [self.delegate browserTab:self didUpdateProgress:0.0];
-  }
-  [self handleMainFrameNavigationWillStartSuppressingFreeze:YES];
   CefRefPtr<CefNavigationEntry> entry = _browser->GetHost() ? _browser->GetHost()->GetVisibleNavigationEntry() : nullptr;
   BOOL hasEntry = entry && entry->IsValid() && !entry->GetURL().empty();
   if (hasEntry) {
+    [self beginPendingMainFrameReloadSuppressingFreeze:YES];
     _browser->Reload();
   } else if (self.currentURL) {
     [self loadURL:self.currentURL];
@@ -2565,6 +2570,7 @@ class SXAuthPopupClient : public CefClient,
 }
 
 - (void)stopLoading {
+  _pendingMainFrameNavigation = NO;
   if (_browser) {
     _browser->StopLoad();
   }
@@ -3964,7 +3970,9 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 
   // Ignore subframe-only loading bursts (e.g. Bitwarden password-field autofill iframe injection)
   // so clicking a password input never flashes the address bar progress bar.
-  if (isLoading && !_mainFrameLoading) {
+  // Allow loading=YES whenever the main frame is loading or a main-frame navigation is in flight
+  // awaiting its response/commit (_pendingMainFrameNavigation).
+  if (isLoading && !_mainFrameLoading && !_pendingMainFrameNavigation) {
     if ([self.delegate respondsToSelector:@selector(browserTab:didChangeLoadingState:canGoBack:canGoForward:)]) {
       [self.delegate browserTab:self
           didChangeLoadingState:self.loading
@@ -3975,13 +3983,14 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   }
 
   BOOL wasLoading = self.loading;
-  if (isLoading && !wasLoading && !_mainFrameLoading) {
+  if (isLoading && !wasLoading && !_mainFrameLoading && !_pendingMainFrameNavigation) {
     // Renderer-initiated history navigations (history.back(), back/forward cache) never reach OnBeforeBrowse.
     [self handleMainFrameNavigationWillStart];
   }
   BOOL wasMainLoading = NO;
   if (!isLoading) {
-    wasMainLoading = _mainFrameLoading;
+    wasMainLoading = _mainFrameLoading || _pendingMainFrameNavigation;
+    _pendingMainFrameNavigation = NO;
     _mainFrameLoading = NO;
     if (_freezeCommittedGeneration != _freezeGeneration) {
       // Navigation ended without committing a new document (download, 204, cancelled): unfreeze.
@@ -4063,6 +4072,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     [weakFocusSelf restoreWebContentFocusAfterCommit];
   });
   [self installFreezeFrameForCommitIfReady];
+  _pendingMainFrameNavigation = NO;
   _mainFrameLoading = YES;
   [self.runtime notifyNavigationBurst];
   [self.colorSampler notifyNavigationStarted];
@@ -4165,6 +4175,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 }
 
 - (void)handleMainFrameLoadEnd:(int)httpStatusCode {
+  _pendingMainFrameNavigation = NO;
   _mainFrameLoading = NO;
   [self releaseFreezeFrameAfterLoadIfStillHeld];
   [self flushPendingOriginThemeResetIfNeeded];
@@ -4182,6 +4193,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 - (void)handleMainFrameLoadError:(NSInteger)errorCode
                        errorText:(NSString *)errorText
                        failedURL:(NSURL *)failedURL {
+  _pendingMainFrameNavigation = NO;
   _mainFrameLoading = NO;
   [self discardFreezeFrame];
   [self flushPendingOriginThemeResetIfNeeded];
@@ -4197,6 +4209,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 
 - (void)handleRenderProcessTerminatedWithStatus:(NSInteger)status errorCode:(NSInteger)errorCode {
   if (_isClosed) return;
+  _pendingMainFrameNavigation = NO;
   _mainFrameLoading = NO;
   [self discardFreezeFrame];
   self.loading = NO;
@@ -4524,6 +4537,7 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
 
 - (void)handleMainFrameNavigationWillStartSuppressingFreeze:(BOOL)suppressFreeze {
   if (_isClosed) return;
+  _pendingMainFrameNavigation = YES;
   CFTimeInterval now = CACurrentMediaTime();
   if (!suppressFreeze && _freezeCommittedGeneration != _freezeGeneration && (now - _freezeRequestedAt) < 0.25) return;
   _freezeGeneration += 1;
@@ -4556,13 +4570,24 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
       SXBrowserTab *strongSelf = weakSelf;
       if (!strongSelf || strongSelf->_freezeGeneration != startGen) return;
       if (strongSelf->_freezeCommittedGeneration == startGen || strongSelf->_freezeIncomingGeneration == startGen) return;
-      if (strongSelf.loading || (strongSelf->_browser && strongSelf->_browser->IsLoading())) return;
+      if (strongSelf->_mainFrameLoading || (strongSelf->_browser && strongSelf->_browser->IsLoading())) return;
       SXFreezeLog(@"abandon gen=%lu", (unsigned long)startGen);
       BOOL wasSuppressed = strongSelf->_suppressFreezeForActiveNavigation;
+      strongSelf->_pendingMainFrameNavigation = NO;
       strongSelf->_suppressFreezeForActiveNavigation = NO;
       strongSelf->_freezeCommittedGeneration = startGen;
       strongSelf->_freezeImage = nil;
       [strongSelf removeFreezeFrame];
+      if (strongSelf.loading) {
+        strongSelf.loading = NO;
+        strongSelf.estimatedProgress = 1.0;
+        if ([strongSelf.delegate respondsToSelector:@selector(browserTab:didChangeLoadingState:canGoBack:canGoForward:)]) {
+          [strongSelf.delegate browserTab:strongSelf
+              didChangeLoadingState:NO
+                          canGoBack:strongSelf.canGoBack
+                       canGoForward:strongSelf.canGoForward];
+        }
+      }
       if (wasSuppressed && [strongSelf.delegate respondsToSelector:@selector(browserTab:didBecomeVisuallyReadyForNavigation:)]) {
         [strongSelf.delegate browserTab:strongSelf didBecomeVisuallyReadyForNavigation:NO];
       }
