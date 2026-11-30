@@ -22,12 +22,18 @@ final class HTMLVideoFullscreenWindow: NSWindow {
 
 /// Manages a dedicated macOS Full Screen Space window for HTML5 `<video>` / element fullscreen,
 /// matching native macOS Safari's GPU zoom / Space-slide enter and exit transitions.
+///
+/// Animates `contentHostView.layer.transform` directly (single live Chromium `CALayerHost` with
+/// zero duplicate `CALayerHost` mirrors, zero off-screen parking, and zero post-animation layer
+/// swaps) to avoid `CAContext` ownership flicker and white-frame flashes.
 final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDelegate {
 
+    private static let transformAnimKey = "sxVideoFSTransform"
+    private static let backdropAnimKey = "sxVideoFSBackdrop"
+
     private let rootView = NSView()
+    private let backdropView = NSView()
     private let contentHostView = NSView()
-    private var backdropLayer: CALayer?
-    private var animationLayer: CALayer?
 
     private weak var hostedTab: BrowserTabEngine?
     private var sourceScreenRectProvider: (() -> NSRect)?
@@ -38,6 +44,12 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private var transitionToken: UInt64 = 0
     private var isTransitionInFlight: Bool = false
     private var isCustomAnimationActive: Bool = false
+    private var didStartCustomEnterAnimation: Bool = false
+    private var didStartCustomExitAnimation: Bool = false
+    private var enterAnimationFinished: Bool = false
+    private var didEnterFullScreenReceived: Bool = false
+    private var exitAnimationFinished: Bool = false
+    private var didExitFullScreenReceived: Bool = false
     private var isExiting: Bool = false
     private var pendingExitAfterEnter: Bool = false
     private var hasReturnedTab: Bool = false
@@ -95,16 +107,28 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
         rootView.wantsLayer = true
         rootView.layer?.masksToBounds = true
+        rootView.layer?.backgroundColor = NSColor.clear.cgColor
         rootView.frame = NSRect(origin: .zero, size: initialFrame.size)
         win.contentView = rootView
 
-        // Keep `contentHostView` non-hidden and `alphaValue = 1.0` at all times so Chromium's
-        // RenderWidgetHostViewCocoa never drops its IOSurface or flashes white on reveal.
-        // During zoom animations, we park it off-origin (clipped by `rootView.layer.masksToBounds`).
+        backdropView.wantsLayer = true
+        backdropView.frame = rootView.bounds
+        backdropView.autoresizingMask = [.width, .height]
+        backdropView.layer?.backgroundColor = NSColor.black.cgColor
+        backdropView.layer?.opacity = 0.0
+        backdropView.layer?.actions = ["opacity": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        rootView.addSubview(backdropView)
+
+        // Keep `contentHostView` at `rootView.bounds`, non-hidden, and `alphaValue = 1.0` at all times
+        // so Chromium's `RenderWidgetHostViewCocoa` keeps its single active IOSurface & `CALayerHost`
+        // without off-screen throttling, duplicate `CAContext` fighting, or white-flash reveals.
         contentHostView.wantsLayer = true
         contentHostView.frame = rootView.bounds
+        contentHostView.autoresizingMask = [.width, .height]
         contentHostView.isHidden = false
         contentHostView.alphaValue = 1.0
+        contentHostView.layer?.masksToBounds = true
+        contentHostView.layer?.actions = ["transform": NSNull(), "bounds": NSNull(), "position": NSNull()]
         rootView.addSubview(contentHostView)
 
         self.fullScreenTargetFrame = initialFrame
@@ -136,6 +160,12 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         self.isExiting = false
         self.pendingExitAfterEnter = false
         self.hasReturnedTab = false
+        self.didStartCustomEnterAnimation = false
+        self.didStartCustomExitAnimation = false
+        self.enterAnimationFinished = false
+        self.didEnterFullScreenReceived = false
+        self.exitAnimationFinished = false
+        self.didExitFullScreenReceived = false
         self.fullScreenTargetFrame = Self.fullScreenFrame(for: screen)
 
         transitionToken &+= 1
@@ -145,10 +175,19 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = false
-        win.setFrame(fullScreenTargetFrame, display: true)
+        if win.frame != fullScreenTargetFrame {
+            win.setFrame(fullScreenTargetFrame, display: false)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropView.layer?.removeAllAnimations()
+        backdropView.layer?.opacity = 0.0
+        contentHostView.layer?.removeAllAnimations()
+        contentHostView.layer?.transform = CATransform3DIdentity
         contentHostView.frame = rootView.bounds
         contentHostView.isHidden = false
         contentHostView.alphaValue = 1.0
+        CATransaction.commit()
 
         // Reparent directly without `detachFromParentView()` (which calls `SetFocus(false)` and causes
         // Chromium to drop `document.fullscreenElement`!).
@@ -172,7 +211,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         var relaidOutAt: CFTimeInterval?
 
         prepareTimer?.invalidate()
-        let timer = Timer(timeInterval: 1.0 / 240.0, repeats: true) { [weak self, weak win] t in
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self, weak win] t in
             guard let self, let win, self.transitionToken == token, let tab = self.hostedTab else {
                 t.invalidate()
                 return
@@ -187,13 +226,13 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             if relaidOutAt == nil, abs(tab.viewportHeight - baselineViewport) > 2.0 {
                 relaidOutAt = now
             }
-            let ready = (matchedAt.map { now - $0 > 0.08 } ?? false)
-                && ((relaidOutAt.map { now - $0 > 0.06 } ?? false) || (matchedAt.map { now - $0 > 0.16 } ?? false))
-            guard ready || (now - started) > 0.55 else { return }
+            let ready = (matchedAt.map { now - $0 > 0.032 } ?? false)
+                && ((relaidOutAt.map { now - $0 > 0.032 } ?? false) || (matchedAt.map { now - $0 > 0.085 } ?? false))
+            guard ready || (now - started) > 0.35 else { return }
             t.invalidate()
             self.prepareTimer = nil
             self.dbg("enter prepared in \(Int((now - started)*1000))ms shown=\(shown) target=\(targetSize) matched=\(matchedAt != nil) relaid=\(relaidOutAt != nil)")
-            self.launchFullScreenEnter(window: win, tab: tab, token: token)
+            self.launchFullScreenEnter(window: win, token: token)
         }
         RunLoop.main.add(timer, forMode: .common)
         prepareTimer = timer
@@ -201,7 +240,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     /// Exits fullscreen with a smooth GPU shrink back into `sourceScreenRectProvider()` while
     /// macOS slides Desktop 1 (with the untouched browser window) back in from the left.
-    /// Keeps `tab` at fullscreen size until the shrink finishes so the live mirror never crops
+    /// Keeps `tab` at fullscreen size until the shrink finishes so the live view never crops
     /// or shows the windowed watch page during the exit animation.
     func beginExit() {
         guard let win = window, !isExiting else { return }
@@ -214,9 +253,12 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             return
         }
         isExiting = true
+        didStartCustomExitAnimation = false
+        exitAnimationFinished = false
+        didExitFullScreenReceived = false
         transitionToken &+= 1
 
-        installExitAnimationLayers(window: win)
+        prepareExitTransitionState()
 
         if win.styleMask.contains(.fullScreen) {
             isCustomAnimationActive = true
@@ -235,8 +277,8 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         pendingExitAfterEnter = false
         isCustomAnimationActive = false
         isTransitionInFlight = false
+        resetLayerAnimations()
         returnTabToBrowserIfNeeded()
-        cleanupAnimationLayers()
         if let win = window {
             if win.styleMask.contains(.fullScreen) {
                 win.toggleFullScreen(nil)
@@ -249,32 +291,34 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     // MARK: - Enter / Exit Animation Plumbing
 
-    private func parkContentHostOffscreen() {
-        let size = fullScreenTargetFrame.size
-        contentHostView.frame = NSRect(x: -10_000, y: 0, width: max(1, size.width), height: max(1, size.height))
-        hostedTab?.contentView.frame = contentHostView.bounds
+    private func transformForFittingContent(in screenRect: NSRect, window: NSWindow) -> CATransform3D {
+        let localRect = rootView.convert(window.convertFromScreen(screenRect), from: nil)
+        let w = max(1.0, contentHostView.bounds.width)
+        let h = max(1.0, contentHostView.bounds.height)
+        let scale = min(localRect.width / w, localRect.height / h)
+        let scaledW = w * scale
+        let scaledH = h * scale
+        let dx = localRect.midX - scaledW * 0.5
+        let dy = localRect.midY - scaledH * 0.5
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, dx, dy, 0.0)
+        t = CATransform3DScale(t, scale, scale, 1.0)
+        return t
     }
 
-    private func restoreContentHostOnscreen() {
-        contentHostView.frame = rootView.bounds
-        contentHostView.isHidden = false
-        contentHostView.alphaValue = 1.0
-        hostedTab?.contentView.frame = contentHostView.bounds
-    }
-
-    private func launchFullScreenEnter(window: NSWindow, tab: BrowserTabEngine, token: UInt64) {
+    private func launchFullScreenEnter(window: NSWindow, token: UInt64) {
         guard transitionToken == token, !isExiting else { return }
         let sourceRect = resolvedSourceScreenRect(for: window)
+        let startTransform = transformForFittingContent(in: sourceRect, window: window)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        backdropView.layer?.removeAllAnimations()
+        backdropView.layer?.opacity = 0.0
+        contentHostView.layer?.removeAllAnimations()
+        contentHostView.layer?.transform = startTransform
         contentHostView.isHidden = false
         contentHostView.alphaValue = 1.0
-        installBackdropLayer(opacity: 0.0)
-        installMirrorLayer(for: tab, contentSize: fullScreenTargetFrame.size, fitIn: sourceRect, window: window)
-        // Park `contentHostView` off-origin (clipped by `rootView.layer.masksToBounds`) instead of
-        // hiding it or setting alpha=0, so Chromium keeps its active IOSurface and never flashes white.
-        parkContentHostOffscreen()
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -282,84 +326,24 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         CATransaction.commit()
         CATransaction.flush()
 
-        dbg("launchFullScreenEnter sourceRect=\(NSStringFromRect(sourceRect)) mirror=\(animationLayer != nil) winFrame=\(NSStringFromRect(window.frame))")
+        dbg("launchFullScreenEnter sourceRect=\(NSStringFromRect(sourceRect)) winFrame=\(NSStringFromRect(window.frame))")
         window.orderFrontRegardless()
         isCustomAnimationActive = true
         window.toggleFullScreen(nil)
     }
 
-    private func installExitAnimationLayers(window: NSWindow) {
+    private func prepareExitTransitionState() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        restoreContentHostOnscreen()
-        installBackdropLayer(opacity: 1.0)
-        if let tab = hostedTab {
-            installMirrorLayer(for: tab, contentSize: fullScreenTargetFrame.size, fitIn: window.frame, window: window)
-        }
-        parkContentHostOffscreen()
+        backdropView.layer?.removeAllAnimations()
+        backdropView.layer?.opacity = 1.0
+        contentHostView.layer?.removeAllAnimations()
+        contentHostView.layer?.transform = CATransform3DIdentity
         CATransaction.commit()
-        CATransaction.flush()
     }
 
-    private func installBackdropLayer(opacity: Float) {
-        rootView.wantsLayer = true
-        guard let rootLayer = rootView.layer else { return }
-        backdropLayer?.removeFromSuperlayer()
-        let backdrop = CALayer()
-        backdrop.actions = ["position": NSNull(), "bounds": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
-        backdrop.backgroundColor = NSColor.black.cgColor
-        backdrop.frame = rootLayer.bounds
-        backdrop.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        backdrop.opacity = opacity
-        backdrop.zPosition = 900
-        rootLayer.addSublayer(backdrop)
-        backdropLayer = backdrop
-    }
-
-    private func installMirrorLayer(
-        for tab: BrowserTabEngine,
-        contentSize: NSSize,
-        fitIn screenRect: NSRect,
-        window: NSWindow
-    ) {
-        guard let rootLayer = rootView.layer else { return }
-        animationLayer?.removeFromSuperlayer()
-
-        let layer: CALayer
-        if let mirror = tab.makeLiveContentMirrorLayer() {
-            layer = mirror
-        } else {
-            let fallback = CALayer()
-            fallback.backgroundColor = NSColor.black.cgColor
-            fallback.contentsGravity = .resizeAspect
-            if let surface = tab.currentFrameSurface {
-                fallback.contents = surface
-            } else if let snap = tab.cachedSnapshot {
-                fallback.contents = snap
-            }
-            layer = fallback
-        }
-        layer.actions = ["position": NSNull(), "bounds": NSNull(), "opacity": NSNull(), "transform": NSNull()]
-        layer.bounds = CGRect(origin: .zero, size: contentSize)
-        layer.masksToBounds = true
-        layer.zPosition = 901
-        rootLayer.addSublayer(layer)
-        animationLayer = layer
-        placeAnimationLayer(window: window, fitIn: screenRect)
-    }
-
-    private func placeAnimationLayer(window: NSWindow, fitIn screenRect: NSRect) {
-        guard let layer = animationLayer else { return }
-        let localRect = rootView.convert(window.convertFromScreen(screenRect), from: nil)
-        let b = layer.bounds.size
-        let scale = min(localRect.width / max(1.0, b.width), localRect.height / max(1.0, b.height))
-        layer.position = CGPoint(x: localRect.midX, y: localRect.midY)
-        layer.transform = CATransform3DMakeScale(scale, scale, 1.0)
-    }
-
-    private func animateTransitionLayer(
-        window: NSWindow,
-        to screenRect: NSRect,
+    private func animateContentTransform(
+        to targetTransform: CATransform3D,
         backdropTo: Float,
         duration: TimeInterval,
         token: UInt64,
@@ -367,6 +351,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     ) {
         let animDuration = max(0.28, duration)
         let timing = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
+
         CATransaction.begin()
         CATransaction.setAnimationDuration(animDuration)
         CATransaction.setAnimationTimingFunction(timing)
@@ -374,49 +359,73 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             guard let self, self.transitionToken == token else { return }
             completion()
         }
-        if let layer = animationLayer {
-            let fromPos = layer.position
-            let fromTransform = layer.transform
-            placeAnimationLayer(window: window, fitIn: screenRect)
-
-            let posAnim = CABasicAnimation(keyPath: "position")
-            posAnim.fromValue = NSValue(point: fromPos)
-            posAnim.toValue = NSValue(point: layer.position)
-            posAnim.duration = animDuration
-            posAnim.timingFunction = timing
-
-            let trAnim = CABasicAnimation(keyPath: "transform")
-            trAnim.fromValue = NSValue(caTransform3D: fromTransform)
-            trAnim.toValue = NSValue(caTransform3D: layer.transform)
-            trAnim.duration = animDuration
-            trAnim.timingFunction = timing
-
-            layer.add(posAnim, forKey: "sxVideoFSPosition")
-            layer.add(trAnim, forKey: "sxVideoFSTransform")
+        if let contentLayer = contentHostView.layer {
+            let fromTransform = contentLayer.presentation()?.transform ?? contentLayer.transform
+            let anim = CABasicAnimation(keyPath: "transform")
+            anim.fromValue = NSValue(caTransform3D: fromTransform)
+            anim.toValue = NSValue(caTransform3D: targetTransform)
+            anim.duration = animDuration
+            anim.timingFunction = timing
+            anim.fillMode = .forwards
+            anim.isRemovedOnCompletion = false
+            contentLayer.transform = targetTransform
+            contentLayer.add(anim, forKey: Self.transformAnimKey)
         }
-        if let backdrop = backdropLayer, backdrop.opacity != backdropTo {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = backdrop.opacity
-            fade.toValue = backdropTo
-            fade.duration = backdropTo > 0.5 ? animDuration * 0.72 : animDuration * 0.85
-            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            backdrop.opacity = backdropTo
-            backdrop.add(fade, forKey: "sxVideoFSBackdrop")
+        if let backdropLayer = backdropView.layer {
+            let fromOpacity = backdropLayer.presentation()?.opacity ?? backdropLayer.opacity
+            if abs(fromOpacity - backdropTo) > 0.001 {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = fromOpacity
+                fade.toValue = backdropTo
+                fade.duration = backdropTo > 0.5 ? animDuration * 0.72 : animDuration * 0.85
+                fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                fade.fillMode = .forwards
+                fade.isRemovedOnCompletion = false
+                backdropLayer.opacity = backdropTo
+                backdropLayer.add(fade, forKey: Self.backdropAnimKey)
+            }
         }
         CATransaction.commit()
         CATransaction.flush()
     }
 
-    private func cleanupAnimationLayers() {
+    private func resetLayerAnimations() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        animationLayer?.removeAllAnimations()
-        animationLayer?.removeFromSuperlayer()
-        animationLayer = nil
-        backdropLayer?.removeAllAnimations()
-        backdropLayer?.removeFromSuperlayer()
-        backdropLayer = nil
+        contentHostView.layer?.removeAnimation(forKey: Self.transformAnimKey)
+        contentHostView.layer?.transform = CATransform3DIdentity
+        backdropView.layer?.removeAnimation(forKey: Self.backdropAnimKey)
         CATransaction.commit()
+    }
+
+    private func finalizeEnterIfReady() {
+        guard enterAnimationFinished && didEnterFullScreenReceived, !isExiting else { return }
+        dbg("finalizeEnterIfReady frame=\(NSStringFromRect(window?.frame ?? .zero))")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentHostView.layer?.removeAnimation(forKey: Self.transformAnimKey)
+        contentHostView.layer?.transform = CATransform3DIdentity
+        backdropView.layer?.removeAnimation(forKey: Self.backdropAnimKey)
+        backdropView.layer?.opacity = 1.0
+        if let win = window {
+            win.isOpaque = true
+            win.backgroundColor = .black
+        }
+        CATransaction.commit()
+        CATransaction.flush()
+        window?.makeKeyAndOrderFront(nil)
+        hostedTab?.focusWebContent()
+
+        if pendingExitAfterEnter {
+            pendingExitAfterEnter = false
+            beginExit()
+        }
+    }
+
+    private func finalizeExitIfReady() {
+        guard exitAnimationFinished && didExitFullScreenReceived else { return }
+        dbg("finalizeExitIfReady")
+        finishExitAndClose()
     }
 
     private func returnTabToBrowserIfNeeded() {
@@ -428,8 +437,8 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private func finishExitAndClose() {
         isTransitionInFlight = false
         isCustomAnimationActive = false
+        resetLayerAnimations()
         returnTabToBrowserIfNeeded()
-        cleanupAnimationLayers()
         if let win = window {
             win.orderOut(nil)
             win.close()
@@ -455,7 +464,9 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             return observed
         }
         if screen.safeAreaInsets.top > 0 {
-            let targetH = max(200.0, Foundation.floor(screen.frame.height - screen.safeAreaInsets.top))
+            // AppKit places notched-display Full Screen windows 1 pt below the safe area top edge
+            // (e.g. 1329 - 38 - 1 = 1290), avoiding a 1 pt resize flash at `windowDidEnterFullScreen`.
+            let targetH = max(200.0, Foundation.floor(screen.frame.height - screen.safeAreaInsets.top - 1.0))
             return NSRect(x: screen.frame.minX, y: screen.frame.minY, width: screen.frame.width, height: targetH)
         }
         return screen.frame
@@ -468,19 +479,21 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     }
 
     func customWindowsToEnterFullScreen(for window: NSWindow, on screen: NSScreen) -> [NSWindow]? {
-        dbg("customWindowsToEnterFullScreen active=\(isCustomAnimationActive) hasLayer=\(animationLayer != nil)")
-        guard isCustomAnimationActive, animationLayer != nil else { return nil }
+        dbg("customWindowsToEnterFullScreen active=\(isCustomAnimationActive)")
+        guard isCustomAnimationActive else { return nil }
         return [window]
     }
 
     func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? {
-        dbg("customWindowsToExitFullScreen active=\(isCustomAnimationActive) hasLayer=\(animationLayer != nil)")
-        guard isCustomAnimationActive, animationLayer != nil else { return nil }
+        dbg("customWindowsToExitFullScreen active=\(isCustomAnimationActive)")
+        guard isCustomAnimationActive else { return nil }
         return [window]
     }
 
     func window(_ window: NSWindow, startCustomAnimationToEnterFullScreenOn screen: NSScreen, withDuration duration: TimeInterval) {
         dbg("startCustomEnter duration=\(duration) winFrame=\(NSStringFromRect(window.frame)) screen=\(NSStringFromRect(screen.frame))")
+        didStartCustomEnterAnimation = true
+        enterAnimationFinished = false
         let targetFrame = Self.fullScreenFrame(for: screen)
         fullScreenTargetFrame = targetFrame
 
@@ -490,59 +503,57 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         window.hasShadow = false
         window.backgroundColor = .clear
         if window.frame != targetFrame {
-            window.setFrame(targetFrame, display: true)
-            backdropLayer?.frame = rootView.layer?.bounds ?? rootView.bounds
-            placeAnimationLayer(window: window, fitIn: resolvedSourceScreenRect(for: window))
+            window.setFrame(targetFrame, display: false)
+            contentHostView.frame = rootView.bounds
+            hostedTab?.contentView.frame = contentHostView.bounds
+            contentHostView.layer?.transform = transformForFittingContent(
+                in: resolvedSourceScreenRect(for: window),
+                window: window
+            )
         }
         CATransaction.commit()
-        CATransaction.flush()
 
         transitionToken &+= 1
         let token = transitionToken
-        animateTransitionLayer(
-            window: window,
-            to: targetFrame,
+        animateContentTransform(
+            to: CATransform3DIdentity,
             backdropTo: 1.0,
             duration: duration,
             token: token
-        ) { [weak self, weak window] in
-            guard let self, let window else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            self.restoreContentHostOnscreen()
-            window.isOpaque = true
-            window.backgroundColor = .black
-            self.cleanupAnimationLayers()
-            CATransaction.commit()
-            CATransaction.flush()
-            window.makeKeyAndOrderFront(nil)
-            self.hostedTab?.focusWebContent()
+        ) { [weak self] in
+            guard let self else { return }
+            self.enterAnimationFinished = true
+            self.finalizeEnterIfReady()
         }
     }
 
     func window(_ window: NSWindow, startCustomAnimationToExitFullScreenWithDuration duration: TimeInterval) {
         dbg("startCustomExit duration=\(duration) winFrame=\(NSStringFromRect(window.frame))")
+        didStartCustomExitAnimation = true
+        exitAnimationFinished = false
         let targetRect = resolvedSourceScreenRect(for: window)
+        let endTransform = transformForFittingContent(in: targetRect, window: window)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         window.isOpaque = false
         window.hasShadow = false
         window.backgroundColor = .clear
-        backdropLayer?.frame = rootView.layer?.bounds ?? rootView.bounds
-        placeAnimationLayer(window: window, fitIn: window.frame)
+        backdropView.layer?.opacity = 1.0
+        contentHostView.layer?.transform = CATransform3DIdentity
         CATransaction.commit()
-        CATransaction.flush()
 
         transitionToken &+= 1
         let token = transitionToken
-        animateTransitionLayer(
-            window: window,
-            to: targetRect,
+        animateContentTransform(
+            to: endTransform,
             backdropTo: 0.0,
             duration: duration,
             token: token
         ) { [weak self] in
-            self?.finishExitAndClose()
+            guard let self else { return }
+            self.exitAnimationFinished = true
+            self.finalizeExitIfReady()
         }
     }
 
@@ -551,29 +562,20 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
-        dbg("windowDidEnterFullScreen frame=\(NSStringFromRect(window?.frame ?? .zero)) hasAnimLayer=\(animationLayer != nil)")
+        dbg("windowDidEnterFullScreen frame=\(NSStringFromRect(window?.frame ?? .zero)) animDone=\(enterAnimationFinished)")
         isTransitionInFlight = false
         isCustomAnimationActive = false
+        didEnterFullScreenReceived = true
         if let win = window {
             if let scr = win.screen {
                 Self.observedFullScreenFrames[Self.screenKey(scr)] = win.frame
             }
             fullScreenTargetFrame = win.frame
-            if animationLayer == nil {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                restoreContentHostOnscreen()
-                win.isOpaque = true
-                win.backgroundColor = .black
-                CATransaction.commit()
-                win.makeKeyAndOrderFront(nil)
-                hostedTab?.focusWebContent()
-            }
         }
-        if pendingExitAfterEnter {
-            pendingExitAfterEnter = false
-            beginExit()
+        if !didStartCustomEnterAnimation {
+            enterAnimationFinished = true
         }
+        finalizeEnterIfReady()
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
@@ -586,20 +588,24 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         isTransitionInFlight = true
         if !isExiting {
             isExiting = true
+            didStartCustomExitAnimation = false
+            exitAnimationFinished = false
+            didExitFullScreenReceived = false
             isCustomAnimationActive = true
-            if let win = window {
-                installExitAnimationLayers(window: win)
-            }
+            prepareExitTransitionState()
             onUserInitiatedExit?()
         }
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        dbg("windowDidExitFullScreen animDone=\(exitAnimationFinished)")
         isTransitionInFlight = false
         isCustomAnimationActive = false
-        if animationLayer == nil {
-            finishExitAndClose()
+        didExitFullScreenReceived = true
+        if !didStartCustomExitAnimation {
+            exitAnimationFinished = true
         }
+        finalizeExitIfReady()
     }
 
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
