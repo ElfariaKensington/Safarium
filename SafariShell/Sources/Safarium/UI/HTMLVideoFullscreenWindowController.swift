@@ -42,6 +42,12 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private var pendingExitAfterEnter: Bool = false
     private var hasReturnedTab: Bool = false
 
+    private static let debugEnabled = ProcessInfo.processInfo.environment["SAFARIUM_FS_DEBUG"] == "1"
+    private func dbg(_ msg: String) {
+        guard Self.debugEnabled else { return }
+        fputs(String(format: "[vfs %.3f] %@\n", CACurrentMediaTime(), msg), stderr)
+    }
+
     /// Called when the user exits macOS Full Screen directly (e.g., Mission Control, ^⌘F, or Esc).
     var onUserInitiatedExit: (() -> Void)?
     /// Called to return the hosted tab back to its owning browser window's `webContentHost`.
@@ -185,6 +191,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             guard ready || (now - started) > 0.55 else { return }
             t.invalidate()
             self.prepareTimer = nil
+            self.dbg("enter prepared in \(Int((now - started)*1000))ms shown=\(shown) target=\(targetSize) matched=\(matchedAt != nil) relaid=\(relaidOutAt != nil)")
             self.launchFullScreenEnter(window: win, tab: tab, token: token)
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -274,6 +281,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         CATransaction.commit()
         CATransaction.flush()
 
+        dbg("launchFullScreenEnter sourceRect=\(NSStringFromRect(sourceRect)) mirror=\(animationLayer != nil) winFrame=\(NSStringFromRect(window.frame))")
         window.orderFrontRegardless()
         isCustomAnimationActive = true
         window.toggleFullScreen(nil)
@@ -453,16 +461,19 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     }
 
     func customWindowsToEnterFullScreen(for window: NSWindow, on screen: NSScreen) -> [NSWindow]? {
+        dbg("customWindowsToEnterFullScreen active=\(isCustomAnimationActive) hasLayer=\(animationLayer != nil)")
         guard isCustomAnimationActive, animationLayer != nil else { return nil }
         return [window]
     }
 
     func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? {
+        dbg("customWindowsToExitFullScreen active=\(isCustomAnimationActive) hasLayer=\(animationLayer != nil)")
         guard isCustomAnimationActive, animationLayer != nil else { return nil }
         return [window]
     }
 
     func window(_ window: NSWindow, startCustomAnimationToEnterFullScreenOn screen: NSScreen, withDuration duration: TimeInterval) {
+        dbg("startCustomEnter duration=\(duration) winFrame=\(NSStringFromRect(window.frame)) screen=\(NSStringFromRect(screen.frame))")
         let targetFrame = observedFullScreenFrame ?? Self.fullScreenFrame(for: screen)
         fullScreenTargetFrame = targetFrame
 
@@ -503,6 +514,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     }
 
     func window(_ window: NSWindow, startCustomAnimationToExitFullScreenWithDuration duration: TimeInterval) {
+        dbg("startCustomExit duration=\(duration) winFrame=\(NSStringFromRect(window.frame))")
         let targetRect = resolvedSourceScreenRect(for: window)
         CATransaction.begin()
         CATransaction.setDisableActions(true)

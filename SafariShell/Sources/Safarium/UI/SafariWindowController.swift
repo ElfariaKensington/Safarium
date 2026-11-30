@@ -7588,7 +7588,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     guard let self else { return }
                     self.htmlVideoFullscreenController = nil
                     self.enteredMacFullScreenForHTMLVideo = false
-                    self.removeHTMLFullscreenBrowserPlaceholder()
                     self.window?.makeKeyAndOrderFront(nil)
                     if let tab, tab === self.activeTab {
                         tab.focusWebContent()
