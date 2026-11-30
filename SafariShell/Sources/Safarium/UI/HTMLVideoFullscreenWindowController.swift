@@ -69,11 +69,60 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private var pendingExitAfterEnter: Bool = false
     private var hasReturnedTab: Bool = false
 
+    // Exit "pre-shrink": macOS sometimes switches Spaces with an instant cut as soon as the exit starts (seen on
+    // SDR YouTube videos; HDR ones slid), so a shrink run during AppKit's exit plays on a window that is no longer
+    // on screen. And Blink leaves fullscreen first, so the live content at that point is YouTube's windowed page
+    // laid out at screen size, not the video. So the exit shrink runs BEFORE toggleFullScreen, inside the
+    // fullscreen Space, on a still of the video (kept fresh by the page's still stream, ~20-30/s).
+    private let exitStillLayer = CALayer()
+    private var latestStill: (image: CGImage, at: CFTimeInterval)?
+    private var stillWaiter: ((CGImage?) -> Void)?
+    private var didPreShrinkExit = false
+
     private static let debugEnabled = ProcessInfo.processInfo.environment["SAFARIUM_FS_DEBUG"] == "1"
     private func dbg(_ msg: String) {
         guard Self.debugEnabled else { return }
         fputs(String(format: "[vfs %.3f] %@\n", CACurrentMediaTime(), msg), stderr)
     }
+
+    /// The source rect is the video's displayed picture (not a container): scale the fullscreen content so its
+    /// centered, aspect-fitted video lands exactly on that rect (letterbox bars overhang it) instead of fitting
+    /// the whole screen inside it, which left the video smaller than the in-page one at hand-over.
+    var fillsSourceRect = false
+
+    /// Latest still of the page's video (from the page's still stream).
+    func receiveVideoStill(_ image: CGImage) {
+        latestStill = (image, CACurrentMediaTime())
+        if !exitStillLayer.isHidden {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            exitStillLayer.contents = image
+            CATransaction.commit()
+        }
+        if let waiter = stillWaiter {
+            stillWaiter = nil
+            waiter(image)
+        }
+    }
+
+    /// The returned tab has painted in the browser window: stop covering it while AppKit finishes the exit.
+    func hideExitOverlay() {
+        guard didPreShrinkExit, let win = window, win.isVisible else { return }
+        dbg("exit overlay hidden (browser page painted)")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        win.alphaValue = 0.0
+        CATransaction.commit()
+        // Take it off screen now, not at windowDidExitFullScreen: a (transparent) window over the page's HDR video
+        // kept it out of the display overlay, and its removal later re-promoted it with 2 black frames.
+        win.orderOut(nil)
+    }
+
+    /// Called once the enter has settled (fullscreen, live, focused).
+    var onDidFinishEnter: (() -> Void)?
+
+    /// Called right before the enter zoom makes this window visible.
+    var onWillStartEnterZoom: (() -> Void)?
 
     /// Called when the user exits macOS Full Screen directly (e.g., Mission Control, ^⌘F, or Esc).
     var onUserInitiatedExit: (() -> Void)?
@@ -146,6 +195,15 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         contentHostView.layer?.masksToBounds = false
         contentHostView.layer?.actions = ["transform": NSNull(), "bounds": NSNull(), "position": NSNull()]
         rootView.addSubview(contentHostView)
+
+        exitStillLayer.isHidden = true
+        exitStillLayer.contentsGravity = .resizeAspectFill
+        exitStillLayer.masksToBounds = true
+        exitStillLayer.backgroundColor = NSColor.black.cgColor
+        exitStillLayer.zPosition = 100
+        exitStillLayer.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(),
+                                  "hidden": NSNull(), "opacity": NSNull()]
+        rootView.layer?.addSublayer(exitStillLayer)
 
         self.fullScreenTargetFrame = initialFrame
     }
@@ -283,14 +341,88 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         didExitFullScreenReceived = false
         transitionToken &+= 1
 
-        prepareExitTransitionState()
-
-        if win.styleMask.contains(.fullScreen) {
-            isCustomAnimationActive = true
-            win.toggleFullScreen(nil)
-        } else {
+        guard win.styleMask.contains(.fullScreen) else {
+            prepareExitTransitionState()
             finishExitAndClose()
+            return
         }
+        let token = transitionToken
+        let requestedAt = CACurrentMediaTime()
+        // The shell asked the page for a still just before calling us; wait for it (<=200 ms).
+        var fired = false
+        let proceed: (CGImage?) -> Void = { [weak self, weak win] image in
+            guard !fired else { return }
+            fired = true
+            guard let self, let win, self.transitionToken == token, self.isExiting else { return }
+            self.dbg("exit still \(image != nil ? "ready" : "missing") after \(Int((CACurrentMediaTime() - requestedAt) * 1000))ms")
+            if let image {
+                self.preShrinkExit(window: win, still: image, token: token)
+            } else {
+                self.prepareExitTransitionState()
+                self.isCustomAnimationActive = true
+                win.toggleFullScreen(nil)
+            }
+        }
+        // A still from the in-fullscreen periodic grab (<=0.4 s old) covers at once: waiting let YouTube's windowed
+        // relayout of the live view show for a few frames.
+        if let s = latestStill, requestedAt - s.at < 0.4 {
+            proceed(s.image)
+        } else {
+            stillWaiter = proceed
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self else { return }
+                self.stillWaiter = nil
+                // No fresh still: an older one (<2 s) still beats the stale placeholder; none -> old path.
+                proceed(self.latestStill.flatMap { requestedAt - $0.at < 2.0 ? $0.image : nil })
+            }
+        }
+    }
+
+    private func preShrinkExit(window win: NSWindow, still: CGImage, token: UInt64) {
+        let bounds = rootView.bounds
+        let iw = CGFloat(still.width), ih = CGFloat(still.height)
+        let fit = min(bounds.width / max(1, iw), bounds.height / max(1, ih))
+        let from = NSRect(x: bounds.midX - iw * fit / 2, y: bounds.midY - ih * fit / 2, width: iw * fit, height: ih * fit)
+        let to = rootView.convert(win.convertFromScreen(resolvedSourceScreenRect(for: win)), from: nil)
+        dbg("pre-shrink exit from=\(NSStringFromRect(from)) to=\(NSStringFromRect(to))")
+        didPreShrinkExit = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropView.isHidden = false
+        backdropView.layer?.removeAllAnimations()
+        backdropView.layer?.opacity = 1.0
+        // Hide (not detach) the live view: Chromium keeps compositing, so the still stream keeps flowing.
+        contentHostView.layer?.opacity = 0.0
+        exitStillLayer.contents = still
+        exitStillLayer.frame = from
+        exitStillLayer.isHidden = false
+        CATransaction.commit()
+        CATransaction.flush()
+
+        let duration = 0.32
+        let timing = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        CATransaction.setAnimationTimingFunction(timing)
+        CATransaction.setCompletionBlock { [weak self, weak win] in
+            guard let self, let win, self.transitionToken == token, self.isExiting else { return }
+            // The tab stays here (hidden, still compositing, so stills keep flowing) until windowDidExitFullScreen:
+            // handing it back earlier (2026-11-30) didn't let it paint sooner (the browser window's Space isn't
+            // visible yet) and froze the stills for the whole AppKit hold.
+            self.isCustomAnimationActive = true
+            win.toggleFullScreen(nil)
+        }
+        let pos = CABasicAnimation(keyPath: "position")
+        pos.fromValue = NSValue(point: NSPoint(x: from.midX, y: from.midY))
+        pos.toValue = NSValue(point: NSPoint(x: to.midX, y: to.midY))
+        let size = CABasicAnimation(keyPath: "bounds.size")
+        size.fromValue = NSValue(size: from.size)
+        size.toValue = NSValue(size: to.size)
+        exitStillLayer.position = NSPoint(x: to.midX, y: to.midY)
+        exitStillLayer.bounds = NSRect(origin: .zero, size: to.size)
+        exitStillLayer.add(pos, forKey: "sxExitPos")
+        exitStillLayer.add(size, forKey: "sxExitSize")
+        CATransaction.commit()
     }
 
     /// Aborts any in-flight preparation/transition immediately and returns the tab to the browser window.
@@ -327,7 +459,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         let localRect = rootView.convert(window.convertFromScreen(screenRect), from: nil)
         let w = max(1.0, contentHostView.bounds.width)
         let h = max(1.0, contentHostView.bounds.height)
-        let scale = min(localRect.width / w, localRect.height / h)
+        let scale = fillsSourceRect ? max(localRect.width / w, localRect.height / h) : min(localRect.width / w, localRect.height / h)
         let scaledW = w * scale
         let scaledH = h * scale
         let dx = localRect.midX - scaledW * 0.5
@@ -340,6 +472,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     private func launchFullScreenEnter(window: NSWindow, token: UInt64) {
         guard transitionToken == token, !isExiting else { return }
+        onWillStartEnterZoom?()
         let sourceRect = resolvedSourceScreenRect(for: window)
         let startTransform = transformForFittingContent(in: sourceRect, window: window)
 
@@ -428,6 +561,10 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         contentHostView.layer?.removeAnimation(forKey: Self.transformAnimKey)
         contentHostView.pinnedTransform = CATransform3DIdentity
         backdropView.layer?.removeAnimation(forKey: Self.backdropAnimKey)
+        exitStillLayer.removeAllAnimations()
+        exitStillLayer.isHidden = true
+        exitStillLayer.contents = nil
+        contentHostView.layer?.opacity = 1.0
         CATransaction.commit()
     }
 
@@ -449,6 +586,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         CATransaction.commit()
         window?.makeKeyAndOrderFront(nil)
         hostedTab?.focusWebContent()
+        onDidFinishEnter?()
 
         if pendingExitAfterEnter {
             pendingExitAfterEnter = false
@@ -474,6 +612,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         // Hide and order out the fullscreen window FIRST while `contentHostView.layer.transform`
         // is still pinned at `endTransform`, so resetting animations never pops the video back to
         // fullscreen for a frame right before the window disappears.
+        // (Returning the tab before ordering out was tried 2026-11-30: Chromium showed white MORE often.)
         if let win = window {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -527,7 +666,8 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     }
 
     func customWindowsToExitFullScreen(for window: NSWindow) -> [NSWindow]? {
-        dbg("customWindowsToExitFullScreen active=\(isCustomAnimationActive)")
+        dbg("customWindowsToExitFullScreen active=\(isCustomAnimationActive) preShrunk=\(didPreShrinkExit)")
+        // (Returning nil after a pre-shrink to get AppKit's default exit was tried 2026-11-30: ~1 s frozen hold.)
         guard isCustomAnimationActive else { return nil }
         return [window]
     }
@@ -571,8 +711,42 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     func window(_ window: NSWindow, startCustomAnimationToExitFullScreenWithDuration duration: TimeInterval) {
         dbg("startCustomExit duration=\(duration) winFrame=\(NSStringFromRect(window.frame))")
+        if Self.debugEnabled {
+            // SAFARIUM_FS_DEBUG: sample what the exit actually shows (window + presented content scale).
+            let t0 = CACurrentMediaTime()
+            Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self, weak window] t in
+                guard let self, let window, CACurrentMediaTime() - t0 < 1.2 else { t.invalidate(); return }
+                let p = self.contentHostView.layer?.presentation()?.transform ?? CATransform3DIdentity
+                self.dbg(String(format: "exit probe t=%.0f scale=%.3f tx=%.0f ty=%.0f vis=%d active=%d alpha=%.2f occl=%d key=%d frame=%@",
+                                (CACurrentMediaTime() - t0) * 1000, p.m11, p.m41, p.m42, window.isVisible ? 1 : 0,
+                                window.isOnActiveSpace ? 1 : 0, window.alphaValue,
+                                window.occlusionState.contains(.visible) ? 1 : 0, window.isKeyWindow ? 1 : 0,
+                                NSStringFromRect(window.frame)))
+            }
+        }
         didStartCustomExitAnimation = true
         exitAnimationFinished = false
+        if didPreShrinkExit {
+            // Already shrunk: just let the black fade so a sliding desktop shows; the still stays on the rect.
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            transitionToken &+= 1
+            let token = transitionToken
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(max(0.24, duration - 0.03))
+            CATransaction.setCompletionBlock { [weak self] in
+                guard let self, self.transitionToken == token else { return }
+                self.exitAnimationFinished = true
+                self.finalizeExitIfReady()
+            }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1.0
+            fade.toValue = 0.0
+            backdropView.layer?.opacity = 0.0
+            backdropView.layer?.add(fade, forKey: Self.backdropAnimKey)
+            CATransaction.commit()
+            return
+        }
         let targetRect = resolvedSourceScreenRect(for: window)
         let endTransform = transformForFittingContent(in: targetRect, window: window)
 
@@ -595,6 +769,8 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         ) { [weak self] in
             guard let self else { return }
             self.exitAnimationFinished = true
+            // (Handing the tab back here, ~0.3 s before windowDidExitFullScreen, was tried 2026-11-30: white
+            // frames and longer video freezes. The browser window isn't settled until AppKit finishes.)
             self.finalizeExitIfReady()
         }
     }

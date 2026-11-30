@@ -1,6 +1,6 @@
 // node cdpx.mjs <match> <json-array-of-[method,params]>  — runs CDP commands sequentially on one session
 const [,, match, cmds] = process.argv;
-const list = await (await fetch('http://localhost:9222/json')).json();
+const list = await (await fetch(`http://localhost:${process.env.CDP_PORT || 9222}/json`)).json();
 const t = list.find(t => t.type === 'page' && t.url.includes(match));
 if (!t) { console.error('no target'); process.exit(1); }
 const ws = new WebSocket(t.webSocketDebuggerUrl);

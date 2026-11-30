@@ -2089,6 +2089,132 @@ class SXHelperApp : public CefApp,
     CefRefPtr<CefV8Exception> exception;
     const char* kInstallerJS = R"JS(
       (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode, _unusedDeferMedia) {
+        // Fullscreen source rect: report the element's on-screen rect right before the page asks for
+        // fullscreen, so the shell zooms from (and back into) the real player, not the whole page area.
+        // Only the top frame: an iframe's client rect isn't in the tab's viewport space.
+        if (typeof reportNativeVideo === 'function' && window.top === window && typeof Element !== 'undefined' &&
+            !window.__sxFsSourceHooked) {
+          window.__sxFsSourceHooked = true;
+          // Still of the video's current picture (JPEG data URL, <=960 px wide) so the shell's browser-window
+          // placeholder shows the frame the user just saw, not a minutes-old page copy. Tainted/DRM video throws
+          // or draws black: skipped / harmless.
+          let sxStillCanvas = null, sxStillLastTime = -1;
+          const sxGrabVideoFrame = function(video, tag) {
+            try {
+              const iw = video && video.videoWidth, ih = video && video.videoHeight;
+              if (!iw || !ih || video.readyState < 2) return;
+              if (tag === 'stream' && video.currentTime === sxStillLastTime) return;  // no new picture
+              sxStillLastTime = video.currentTime;
+              const s = Math.min(1, 960 / iw);  // toDataURL is a sync GPU readback + encode: ~25-70 ms at 4K HDR
+              const c = sxStillCanvas || (sxStillCanvas = document.createElement('canvas'));
+              const cw = Math.max(1, Math.round(iw * s)), ch = Math.max(1, Math.round(ih * s));
+              if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+              c.getContext('2d').drawImage(video, 0, 0, cw, ch);
+              reportNativeVideo('fullscreen-frame', c.toDataURL('image/jpeg', 0.8), 0, 0, cw, ch, true, false);
+            } catch (_) {}
+          };
+          // Streams stills (~8/s, only new pictures) during the exit, while the shell shows them in place of the live
+          // view. Each one blocks this page's main thread ~25-70 ms (4K HDR), so never faster: at ~30/s it starved
+          // YouTube's own exit relayout and the stills themselves arrived >1 s late.
+          let sxStillVideo = null, sxStillUntil = 0, sxStillTimer = 0;
+          const sxStillTick = function() {
+            sxStillTimer = 0;
+            if (!sxStillVideo || !sxStillVideo.isConnected || performance.now() > sxStillUntil) { sxStillVideo = null; return; }
+            sxGrabVideoFrame(sxStillVideo, 'stream');
+            sxStillTimer = setTimeout(sxStillTick, 125);
+          };
+          const sxStartStillStream = function(video, ms) {
+            sxStillVideo = video;
+            sxStillUntil = performance.now() + ms;
+            sxStillLastTime = -1;
+            if (sxStillTimer) clearTimeout(sxStillTimer);
+            sxStillTick();
+          };
+          const sxLargestVideo = function(root) {
+            const vw = window.innerWidth, vh = window.innerHeight;
+            let best = null, bestArea = 0;
+            const vids = root.tagName === 'VIDEO' ? [root] : (root.getElementsByTagName ? root.getElementsByTagName('video') : []);
+            for (let i = 0; i < vids.length; i++) {
+              const r = vids[i].getBoundingClientRect();
+              const a = Math.max(0, Math.min(vw, r.right) - Math.max(0, r.left)) * Math.max(0, Math.min(vh, r.bottom) - Math.max(0, r.top));
+              if (a > bestArea) { bestArea = a; best = vids[i]; }
+            }
+            return bestArea > 1600 ? best : null;
+          };
+          Object.defineProperty(window, '__sxFsFrameGrab', { value: function(ms) {
+            const v = sxLargestVideo(document.fullscreenElement || document.webkitFullscreenElement || document.documentElement);
+            if (v) sxStartStillStream(v, ms || 2500);
+          }, configurable: true });
+          // Exit hand-back paint signal: two rAFs after the page is back at its windowed size (rAF only runs while
+          // the view is visible and compositing), so the shell can drop its placeholder without a slow surface copy.
+          Object.defineProperty(window, '__sxFsNotifyPainted', { value: function(expectW) {
+            const t0 = performance.now();
+            const check = function() {
+              if (performance.now() - t0 > 3000) return;
+              if (Math.abs(window.innerWidth - expectW) > 2 || document.fullscreenElement) { setTimeout(check, 16); return; }
+              requestAnimationFrame(function() { requestAnimationFrame(function() {
+                reportNativeVideo('fullscreen-painted', '', 0, 0, window.innerWidth, window.innerHeight, true, false);
+              }); });
+            };
+            check();
+          }, configurable: true });
+          // While in the shell's video fullscreen: keep a recent still (~4/s, new pictures only) so the exit can cover
+          // the live view at once. YouTube re-lays out its watch page ~1 frame after an exit starts, long before an
+          // on-demand still can come back (the page's main thread is busy with that relayout for ~0.3-0.4 s).
+          let sxPeriodicTimer = 0;
+          Object.defineProperty(window, '__sxFsStillPeriodic', { value: function(on) {
+            if (sxPeriodicTimer) { clearInterval(sxPeriodicTimer); sxPeriodicTimer = 0; }
+            if (!on) return;
+            sxPeriodicTimer = setInterval(function() {
+              const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+              if (!fsEl) { clearInterval(sxPeriodicTimer); sxPeriodicTimer = 0; return; }
+              if (sxStillVideo) return;  // the exit stream is running
+              const v = sxLargestVideo(fsEl);
+              if (v) sxGrabVideoFrame(v, 'stream');
+            }, 250);
+          }, configurable: true });
+          Object.defineProperty(window, '__sxFsStillStop', { value: function() {
+            sxStillVideo = null;
+            if (sxStillTimer) { clearTimeout(sxStillTimer); sxStillTimer = 0; }
+          }, configurable: true });
+          // Reports the largest visible <video>'s displayed picture rect (object-fit applied) inside the element
+          // ('video'), else the element's own rect ('element'); YouTube asks for fullscreen on <html>.
+          const sxReportFsSource = function(el) {
+            try {
+              if (!el || document.fullscreenElement || document.webkitFullscreenElement) return;
+              const vw = window.innerWidth, vh = window.innerHeight;
+              const best = sxLargestVideo(el);
+              let kind = 'element', r = el.getBoundingClientRect();
+              let x = r.left, y = r.top, w = r.width, h = r.height;
+              if (best) {
+                kind = 'video';
+                const b = best.getBoundingClientRect();
+                x = b.left; y = b.top; w = b.width; h = b.height;
+                const iw = best.videoWidth, ih = best.videoHeight, fit = getComputedStyle(best).objectFit;
+                if (iw > 0 && ih > 0 && w > 0 && h > 0 && fit !== 'fill') {
+                  const s = (fit === 'cover') ? Math.max(w / iw, h / ih) : Math.min(w / iw, h / ih);
+                  const cw = iw * s, ch = ih * s;
+                  if (fit !== 'cover') { x += (w - cw) / 2; y += (h - ch) / 2; w = cw; h = ch; }
+                }
+              } else if (el === document.documentElement || el === document.body) {
+                return;
+              }
+              const cx = Math.max(0, x), cy = Math.max(0, y);
+              const cw2 = Math.min(vw, x + w) - cx, ch2 = Math.min(vh, y + h) - cy;
+              // Small rect message first, then the still: the shell waits (<=80 ms) for both before reparenting.
+              if (cw2 > 40 && ch2 > 40) reportNativeVideo('fullscreen-source', kind, cx, cy, cw2, ch2, true, false);
+              if (best) { sxStillLastTime = -1; sxGrabVideoFrame(best, 'enter'); }  // one still for the enter prep
+            } catch (_) {}
+          };
+          ['requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen'].forEach(function(name) {
+            const orig = Element.prototype[name];
+            if (typeof orig !== 'function') return;
+            const wrapped = ({ [name](...args) { sxReportFsSource(this); return orig.apply(this, args); } })[name];
+            try {
+              Object.defineProperty(Element.prototype, name, { value: wrapped, writable: true, configurable: true, enumerable: true });
+            } catch (_) {}
+          });
+        }
         if (typeof reportDragImageInfo === 'function') {
           window.addEventListener('dragstart', function(ev) {
             try {

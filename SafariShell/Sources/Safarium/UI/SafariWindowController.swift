@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import Darwin
 import LocalAuthentication
 import UniformTypeIdentifiers
@@ -283,6 +284,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var htmlVideoFullscreenController: HTMLVideoFullscreenWindowController?
     private var htmlFullscreenBrowserPlaceholderLayer: CALayer?
     private var htmlFullscreenPlaceholderTimer: Timer?
+    /// Tabs whose cached fullscreen source rect is a video picture rect (see `fillsSourceRect`).
+    private var htmlFullscreenSourceFillTabIDs = Set<String>()
+    /// Latest video still the page grabbed at the fullscreen request / exit start (see `__sxFsFrameGrab`).
+    private var htmlFullscreenVideoStill: (tabID: String, image: CGImage, at: CFTimeInterval)?
+    private var htmlFullscreenVideoStillLayer: CALayer?
+    private var htmlFullscreenPlaceholderTabID: String?
+    private var htmlFullscreenPaintedSignalAt: CFTimeInterval?
+    /// Dedicated video fullscreen was requested and waits (<=80 ms) for the page's rect + still.
+    private var htmlFullscreenLaunchPending = false
     private var htmlFullscreenSavedSourceLocalRect: NSRect?
     private var lastKnownNativeVideoRectByTabID: [String: (rect: NSRect, updatedAt: CFTimeInterval)] = [:]
 
@@ -7371,6 +7381,33 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNativeVideo id: String, srcURL: String, rect: NSRect, visible: Bool, autoplay: Bool) {
+        if id == "fullscreen-painted" {
+            htmlFullscreenPaintedSignalAt = CACurrentMediaTime()
+            fsLog("page painted signal (double rAF) at windowed size")
+            return
+        }
+        if id == "fullscreen-frame" {
+            receiveHTMLFullscreenVideoStill(dataURL: srcURL, for: tab)
+            return
+        }
+        // Sent by the page script right before `requestFullscreen()`: the element's pre-fullscreen rect.
+        if id == "fullscreen-source" {
+            fsLog("fullscreen-source rect=\(NSStringFromRect(rect)) active=\(isHTMLFullscreenActive)")
+            guard rect.width > 40 && rect.height > 40 else { return }
+            lastKnownNativeVideoRectByTabID[tab.tabID] = (rect, CACurrentMediaTime())
+            if srcURL == "video" { htmlFullscreenSourceFillTabIDs.insert(tab.tabID) } else { htmlFullscreenSourceFillTabIDs.remove(tab.tabID) }
+            if htmlFullscreenTabID == tab.tabID, htmlFullscreenSavedSourceLocalRect == nil {
+                htmlVideoFullscreenController?.fillsSourceRect = htmlFullscreenSourceFillTabIDs.contains(tab.tabID)
+            }
+            if isHTMLFullscreenActive && htmlFullscreenTabID == tab.tabID {
+                // The fullscreen mode change won the race: lock the rect before the zoom reads it.
+                if htmlFullscreenSavedSourceLocalRect == nil {
+                    _ = htmlFullscreenSourceScreenRect(for: tab)
+                    applyHTMLFullscreenVideoStill()
+                }
+            }
+            return
+        }
         // Do not overwrite the pre-fullscreen windowed video rect with fullscreen coordinates.
         if isHTMLFullscreenActive && htmlFullscreenTabID == tab.tabID {
             return
@@ -7509,6 +7546,57 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         return win.convertToScreen(webContentHost.convert(visiblePageLocal, to: nil))
     }
 
+    private func fsLog(_ msg: @autoclosure () -> String) {
+        guard Self.fsDebugEnabled else { return }
+        fputs(String(format: "[vfs %.3f] %@\n", CACurrentMediaTime(), msg()), stderr)
+    }
+
+    private func receiveHTMLFullscreenVideoStill(dataURL: String, for tab: BrowserTabEngine) {
+        guard let comma = dataURL.firstIndex(of: ","), dataURL.hasPrefix("data:image/") else { return }
+        let b64 = String(dataURL[dataURL.index(after: comma)...])
+        // Decode inline: the still is <=1280 px (1-4 ms), and the main thread is busy with the reparent right
+        // after, so an async hop landed ~120 ms late and the stale copy showed meanwhile.
+        let started = CACurrentMediaTime()
+        guard let data = Data(base64Encoded: b64),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else { return }
+        htmlFullscreenVideoStill = (tab.tabID, image, started)
+        if tab.tabID == htmlFullscreenPlaceholderTabID { htmlVideoFullscreenController?.receiveVideoStill(image) }
+        fsLog("video still \(image.width)x\(image.height) decoded in \(Int((CACurrentMediaTime() - started) * 1000))ms")
+        applyHTMLFullscreenVideoStill()
+    }
+
+    /// Paints the latest video still over the placeholder's video rect, so the browser window shows the frame
+    /// the user just saw (the standby page copy can be ~40 s old: a different scene, or the page-load spinner).
+    private func applyHTMLFullscreenVideoStill() {
+        guard let placeholder = htmlFullscreenBrowserPlaceholderLayer,
+              let still = htmlFullscreenVideoStill, still.tabID == htmlFullscreenPlaceholderTabID,
+              CACurrentMediaTime() - still.at < 5.0,
+              let rect = htmlFullscreenSavedSourceLocalRect else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let layer = htmlFullscreenVideoStillLayer ?? CALayer()
+        layer.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "opacity": NSNull()]
+        layer.contentsGravity = .resizeAspectFill
+        layer.masksToBounds = true
+        layer.backgroundColor = NSColor.black.cgColor
+        layer.frame = rect
+        layer.contents = still.image
+        if layer.superlayer !== placeholder { placeholder.addSublayer(layer) }
+        htmlFullscreenVideoStillLayer = layer
+        CATransaction.commit()
+    }
+
+    /// Starts the page's still stream for the exit: the placeholder keeps showing the current picture through
+    /// the shrink and the hand-back gap. Stopped on removal. (Chromium stops producing video frames while the
+    /// web view changes windows, so the stills freeze there too; the remaining jump is Chromium's repaint time.)
+    /// (Pausing the video until the hand-back was tried 2026-11-30 and rejected by the user: looked worse.)
+    private func requestHTMLFullscreenExitVideoStill(for tab: BrowserTabEngine?) {
+        let target = tab ?? tabs.first(where: { $0.tabID == htmlFullscreenPlaceholderTabID })
+        target?.executeJavaScript("window.__sxFsFrameGrab && window.__sxFsFrameGrab(2500);")
+    }
+
     private func installHTMLFullscreenBrowserPlaceholder(for tab: BrowserTabEngine, freshSurface: IOSurface? = nil) {
         htmlFullscreenPlaceholderTimer?.invalidate()
         htmlFullscreenPlaceholderTimer = nil
@@ -7527,8 +7615,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if let surface = freshSurface ?? tab.currentFrameSurface {
             placeholder.contents = surface
         }
+        fsLog("placeholder installed fresh=\(freshSurface != nil) standby=\(freshSurface == nil && tab.currentFrameSurface != nil)")
         hostLayer.addSublayer(placeholder)
         htmlFullscreenBrowserPlaceholderLayer = placeholder
+        htmlFullscreenPlaceholderTabID = tab.tabID
+        htmlFullscreenVideoStillLayer = nil
+        applyHTMLFullscreenVideoStill()
         CATransaction.commit()
         CATransaction.flush()
     }
@@ -7538,6 +7630,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         htmlFullscreenPlaceholderTimer = nil
         guard let placeholder = htmlFullscreenBrowserPlaceholderLayer else { return }
         htmlFullscreenBrowserPlaceholderLayer = nil
+        htmlFullscreenVideoStillLayer = nil
+        htmlFullscreenVideoStill = nil
+        htmlFullscreenPlaceholderTabID = nil
         if animated {
             CATransaction.begin()
             CATransaction.setAnimationDuration(0.10)
@@ -7554,11 +7649,47 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
     }
 
+    /// True when the copied page is pure white across the video rect (no frame yet: Chromium's blank surface).
+    /// Without a video rect it samples the page centre band.
+    private static func surfaceLooksUnpainted(_ surface: IOSurface, videoRect: NSRect?, hostSize: NSSize) -> Bool {
+        let w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface)
+        guard w > 0, h > 0, hostSize.width > 0, hostSize.height > 0,
+              IOSurfaceGetBytesPerElement(surface) == 4 else { return false }
+        let sx = CGFloat(w) / hostSize.width, sy = CGFloat(h) / hostSize.height
+        let r = videoRect ?? NSRect(x: hostSize.width * 0.25, y: hostSize.height * 0.3,
+                                    width: hostSize.width * 0.5, height: hostSize.height * 0.4)
+        guard IOSurfaceLock(surface, .readOnly, nil) == kIOReturnSuccess else { return false }
+        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+        let base = IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: UInt8.self)
+        let rowBytes = IOSurfaceGetBytesPerRow(surface)
+        for fy in [0.2, 0.35, 0.5, 0.65, 0.8] {
+            for fx in [0.2, 0.35, 0.5, 0.65, 0.8] {
+                // AppKit y-up host coordinates -> y-down surface rows.
+                let px = Int((r.minX + r.width * fx) * sx), py = Int((hostSize.height - (r.minY + r.height * fy)) * sy)
+                guard px >= 0, px < w, py >= 0, py < h else { continue }
+                let p = base + py * rowBytes + px * 4
+                if p[0] < 245 || p[1] < 245 || p[2] < 245 { return false }
+            }
+        }
+        return true
+    }
+
     private func scheduleHTMLFullscreenPlaceholderRemoval(for returnedTab: BrowserTabEngine) {
         htmlFullscreenPlaceholderTimer?.invalidate()
         let targetSize = webContentHost.contentFrame.size
         let started = CACurrentMediaTime()
         var matchedAt: CFTimeInterval?
+        // Paint barrier: Chromium drops its displayed surface when the web view changes windows, and the first
+        // frame at the windowed size took 0.03-1 s on YouTube under load (white after the placeholder left; a
+        // size match is not a paint). Primary signal: the page's double rAF at the windowed size
+        // (`__sxFsNotifyPainted`, matched the real end of white within ~20 ms in recordings). Fallback when it
+        // doesn't come: a surface copy with a non-white video area. That copy itself takes ~350 ms, and holding the
+        // frozen placeholder that long made the video visibly jump ahead when it left, so it only starts at 0.6 s.
+        var paintedAt: CFTimeInterval?
+        var copyInFlight = false
+        var lastCopyAt: CFTimeInterval = 0
+        let videoRect = htmlFullscreenSavedSourceLocalRect
+        let hostSize = webContentHost.contentFrame.size
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self, weak returnedTab] t in
             guard let self else { t.invalidate(); return }
             if self.isHTMLFullscreenActive {
@@ -7573,15 +7704,36 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                    abs(shown.width - targetSize.width) < 2.0,
                    abs(shown.height - targetSize.height) < 2.0 {
                     matchedAt = now
+                    self.fsLog("returned tab size matched after \(Int((now - started) * 1000))ms")
+                }
+                if matchedAt != nil, paintedAt == nil, !copyInFlight, now - lastCopyAt >= 0.05,
+                   self.htmlFullscreenPaintedSignalAt == nil, now - started >= 0.6 {
+                    copyInFlight = true
+                    lastCopyAt = now
+                    tab.refreshCurrentFrame { surface, _ in
+                        copyInFlight = false
+                        guard let surface else { return }
+                        if Self.surfaceLooksUnpainted(surface, videoRect: videoRect, hostSize: hostSize) {
+                            self.fsLog("returned tab copy still blank after \(Int((CACurrentMediaTime() - started) * 1000))ms")
+                            return
+                        }
+                        paintedAt = CACurrentMediaTime()
+                        self.fsLog("returned tab painted after \(Int((paintedAt! - started) * 1000))ms")
+                    }
                 }
             }
-            // Wait ~180 ms after the windowed frame size matches so Chromium finishes painting past
-            // any initial blank/white prepaint surface before crossfading the placeholder away.
-            let settled = matchedAt.map { (now - $0) >= 0.18 } ?? false
-            guard settled || (now - started) >= 0.55 else { return }
+            // Two frames of margin after the rAF signal (it lands ~1 frame before the paint is on screen).
+            let signalled = self.htmlFullscreenPaintedSignalAt.map { now - $0 >= 0.034 } ?? false
+            let copied = paintedAt.map { now - $0 >= 0.017 } ?? false
+            let settled = matchedAt != nil && (signalled || copied)
+            let debugNoHold = ProcessInfo.processInfo.environment["SAFARIUM_FS_DEBUG_NO_HOLD"] == "1" && matchedAt != nil
+            guard settled || debugNoHold || (now - started) >= 1.5 else { return }
             t.invalidate()
             self.htmlFullscreenPlaceholderTimer = nil
+            self.fsLog("placeholder removal after \(Int((now - started) * 1000))ms matched=\(matchedAt != nil) signal=\(self.htmlFullscreenPaintedSignalAt.map { Int(($0 - started) * 1000) } ?? -1) copy=\(paintedAt.map { Int(($0 - started) * 1000) } ?? -1)")
             self.removeHTMLFullscreenBrowserPlaceholder(animated: true)
+            self.htmlVideoFullscreenController?.hideExitOverlay()
+            returnedTab?.executeJavaScript("window.__sxFsStillStop && window.__sxFsStillStop(); window.__sxFsStillPeriodic && window.__sxFsStillPeriodic(false);")
         }
         RunLoop.main.add(timer, forMode: .common)
         htmlFullscreenPlaceholderTimer = timer
@@ -7598,10 +7750,20 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
                 htmlVideoFullscreenController?.cancelImmediately()
                 let fsController = HTMLVideoFullscreenWindowController(screen: screen)
+                fsController.fillsSourceRect = htmlFullscreenSavedSourceLocalRect != nil && htmlFullscreenSourceFillTabIDs.contains(tab.tabID)
                 htmlVideoFullscreenController = fsController
 
+                // The page's still stream only feeds the placeholder during the prep; stop its canvas readbacks of
+                // the HDR video before the zoom shows the live video (a black first zoom frame was seen with it on).
+                fsController.onWillStartEnterZoom = { [weak tab] in
+                    tab?.executeJavaScript("window.__sxFsStillStop && window.__sxFsStillStop();")
+                }
+                fsController.onDidFinishEnter = { [weak tab] in
+                    tab?.executeJavaScript("window.__sxFsStillPeriodic && window.__sxFsStillPeriodic(true);")
+                }
                 fsController.onUserInitiatedExit = { [weak self, weak tab] in
                     guard let self else { return }
+                    self.requestHTMLFullscreenExitVideoStill(for: tab)
                     self.isHTMLFullscreenActive = false
                     self.htmlFullscreenTabID = nil
                     self.enteredMacFullScreenForHTMLVideo = false
@@ -7624,6 +7786,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                             return .orderedSame
                         }, context: Unmanaged.passUnretained(returnedTab.contentView).toOpaque())
                     }
+                    self.htmlFullscreenPaintedSignalAt = nil
+                    returnedTab.executeJavaScript("window.__sxFsNotifyPainted && window.__sxFsNotifyPainted(\(Int(self.webContentHost.contentFrame.width)));")
                     self.scheduleHTMLFullscreenPlaceholderRemoval(for: returnedTab)
                 }
                 fsController.onDidFinishExit = { [weak self, weak tab] in
@@ -7669,7 +7833,27 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 enteredMacFullScreenForHTMLVideo = true
                 htmlFullscreenSavedSourceLocalRect = nil
                 _ = htmlFullscreenSourceScreenRect(for: tab)
-                launchDedicatedHTMLVideoFullscreen(tab: tab, win: win, screen: screen, freshSurface: nil)
+                // The page reports the video rect and a still right before requesting fullscreen, but those
+                // messages can lose the race to the mode change; reparenting without them showed the minutes-old
+                // standby copy (other scene) for ~10 frames. Wait for both, at most 80 ms (usually 0).
+                htmlFullscreenLaunchPending = true
+                let deadline = CACurrentMediaTime() + 0.08
+                func attempt() {
+                    guard htmlFullscreenLaunchPending, htmlFullscreenAnimationToken == token, isHTMLFullscreenActive,
+                          tabs.contains(where: { $0 === tab }) else { return }
+                    let now = CACurrentMediaTime()
+                    let haveStill = htmlFullscreenVideoStill.map { $0.tabID == tab.tabID && now - $0.at < 1.0 } ?? false
+                    let haveRect = lastKnownNativeVideoRectByTabID[tab.tabID].map { now - $0.updatedAt < 1.0 } ?? false
+                    guard (haveStill && haveRect) || now >= deadline else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.005) { attempt() }
+                        return
+                    }
+                    htmlFullscreenLaunchPending = false
+                    if htmlFullscreenSavedSourceLocalRect == nil { _ = htmlFullscreenSourceScreenRect(for: tab) }
+                    fsLog("launch after waiting \(Int((now - deadline + 0.08) * 1000))ms still=\(haveStill) rect=\(haveRect)")
+                    launchDedicatedHTMLVideoFullscreen(tab: tab, win: win, screen: screen, freshSurface: nil)
+                }
+                attempt()
                 return
             }
 
@@ -7761,8 +7945,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
         } else {
             pendingEnterMacFullScreenAfterExit = false
+            if htmlFullscreenLaunchPending {
+                // Exited while waiting for the page's rect/still: nothing was reparented or hidden yet.
+                htmlFullscreenLaunchPending = false
+                enteredMacFullScreenForHTMLVideo = false
+                htmlFullscreenSavedSourceLocalRect = nil
+                return
+            }
             if let fsController = htmlVideoFullscreenController {
                 enteredMacFullScreenForHTMLVideo = false
+                requestHTMLFullscreenExitVideoStill(for: tab)
                 fsController.beginExit()
                 return
             }
