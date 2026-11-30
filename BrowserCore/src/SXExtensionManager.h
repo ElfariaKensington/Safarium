@@ -21,6 +21,17 @@ NS_ASSUME_NONNULL_BEGIN
 /// Returns comma-joinable absolute paths of all enabled extensions to pass via `--load-extension`.
 - (NSArray<NSString *> *)startupExtensionDirectories;
 
+/// Makes Chromium's per-extension incognito access match the registry's `allowInPrivate`. Cheap when in sync
+/// (reads the prefs file only). Call after the global context is initialized.
+- (void)reconcilePrivateBrowsingAccessWithRetries:(int)retries;
+
+/// Shows an extension page that Chromium refused to load in a private tab (spanning-mode extension pages are
+/// blocked in off-the-record profiles) over that tab. Returns NO when it does not apply (not an installed,
+/// private-allowed extension's web-accessible page), in which case the caller shows the normal error.
+- (BOOL)presentBlockedExtensionPageURL:(NSURL *)url inPrivateTab:(SXBrowserTab *)tab;
+/// Removes the overlay for `tab` unless it is showing `url` (nil removes it unconditionally).
+- (void)dismissExtensionPageOverlayForTab:(SXBrowserTab *)tab unlessURL:(nullable NSString *)url;
+
 /// Returns current list of installed extensions with resolved icons, localized names, and `chrome-extension://` popup URLs.
 - (NSArray<SXExtensionItem *> *)installedExtensions;
 

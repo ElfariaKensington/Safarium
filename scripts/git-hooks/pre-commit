@@ -1,0 +1,20 @@
+#!/bin/bash
+# Refuses commits that would publish personal or locale-revealing data in this public repo:
+# screenshots/recordings (they show real browsing, accounts, bookmarks), home-directory paths, personal
+# e-mail addresses, locale-revealing text or country domains, and commits not using the GitHub noreply address.
+# Enabled with: git config core.hooksPath scripts/git-hooks
+fail=0
+say() { printf 'pre-commit: %s\n' "$*" >&2; fail=1; }
+
+media=$(git diff --cached --name-only --diff-filter=AMR | grep -iE '\.(png|jpe?g|heic|gif|webp|tiff?|mp4|mov|m4v)$' \
+        | grep -vE '^SafariShell/Resources/|^BrowserCore/resources/')
+[ -n "$media" ] && say "images/videos may show personal data and are blocked:" && printf '  %s\n' $media >&2
+
+added=$(git diff --cached -U0 --no-color --diff-filter=AM -- . ':!scripts/git-hooks/pre-commit' | grep -E '^\+[^+]')
+hits=$(printf '%s\n' "$added" | grep -nE '\.(com|org|net|gov|edu|gen|biz|web|bel|k12)\.tr\b|/Users/[A-Za-z]|@(gmail|googlemail|hotmail|outlook|yahoo|icloud|me|proton)\.(com|me)|\.local>' | head -20)
+[ -n "$hits" ] && say "personal or locale-revealing text in added lines:" && printf '%s\n' "$hits" | cut -c1-160 >&2
+
+author=$(git var GIT_AUTHOR_IDENT)
+case "$author" in *@users.noreply.github.com*) ;; *) say "author must use the GitHub noreply e-mail (got: ${author%%>*}>)";; esac
+
+[ $fail = 0 ] || { echo "pre-commit: fix the above (or bypass knowingly with --no-verify)." >&2; exit 1; }

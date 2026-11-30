@@ -73,11 +73,11 @@ function evaluate(r) {
     c.local = S;
     c.inset = !r.inset ? S : r.inset.ok ? P : F;
     if (r.inset && !r.inset.ok) why.push(`toolbar inset missing: html border-top-width = ${r.inset.value}px`);
-    const badSteps = (r.steps || []).filter(s => (s.y > 40 || s.inner > 40) && s.header.headers.some(h => (!h.opaque && h.textUnder >= 3) || h.textOver >= 3));
+    const badSteps = (r.steps || []).filter(s => (s.y > 40 || s.inner > 40) && s.header.headers.some(h => (!h.opaque && h.textUnder >= 3) || h.textOver >= 3 || h.bleed >= 3));
     const unshifted = new Map(); for (const s of r.steps || []) for (const u of s.header.unshifted) unshifted.set(u.sel, u);
     c.sticky = !r.steps?.length ? S : badSteps.length ? F : unshifted.size ? W : P;
-    for (const s of badSteps.slice(0, 2)) for (const h of s.header.headers.filter(h => (!h.opaque && h.textUnder >= 3) || h.textOver >= 3))
-      why.push(`step ${s.step} (y=${s.y || s.inner}): ${h.textOver >= 3 ? `page text paints OVER ${h.pos || 'fixed'} bar` : `transparent ${h.pos} bar (bg ${h.bg}) shows page text through it`} \`${h.sel}\` at ${h.textUnder || h.textOver}/48 points: "${h.samples.join('" / "')}"`);
+    for (const s of badSteps.slice(0, 2)) for (const h of s.header.headers.filter(h => (!h.opaque && h.textUnder >= 3) || h.textOver >= 3 || h.bleed >= 3))
+      why.push(`step ${s.step} (y=${s.y || s.inner}): ${h.textOver >= 3 ? `page text paints OVER ${h.pos || 'fixed'} bar` : h.bleed >= 3 && !(!h.opaque && h.textUnder >= 3) ? `page text shows through the lower part of ${h.pos} bar (its background stops short)` : `transparent ${h.pos} bar (bg ${h.bg}) shows page text through it`} \`${h.sel}\` at ${h.textUnder || h.textOver || h.bleed}/48 points: "${h.samples.join('" / "')}"`);
     for (const u of [...unshifted.values()].slice(0, 2)) why.push(`fixed bar starts under the toolbar (not shifted by inset): \`${u.sel}\` top=${u.top} bottom=${u.bottom} style top=${u.styleTop}`);
     if (!r.steps?.length) c.scroll = S;
     else {

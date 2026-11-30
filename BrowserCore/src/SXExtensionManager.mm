@@ -20,6 +20,7 @@
 #include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
 
+#include <fnmatch.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
 
@@ -1165,6 +1166,136 @@ class SXExtensionPopupClient : public CefClient,
 
 @end
 
+
+#pragma mark - Extension page inside a private tab
+
+/// Chromium refuses top-level navigations to a spanning-mode extension's pages inside an off-the-record
+/// profile (ERR_BLOCKED_BY_CLIENT), even when the extension is allowed in private browsing. Extensions that
+/// block a whole site redirect the tab to one of their own pages (uBO Lite strict blocking -> strictblock.html,
+/// site blockers, ...), so in a private window the page simply vanished behind an error. This view shows that
+/// extension page over the private tab in a regular-profile browser: the page talks to its extension as usual
+/// (chrome.runtime works), and wherever it tries to send the user next (uBO Lite's "Proceed") is loaded in the
+/// private tab instead -- the overlay itself never loads a web page.
+@class SXExtensionPageOverlayView;
+static void SXExtensionPageOverlayRequestedNavigation(SXExtensionPageOverlayView *view, NSString *url);
+static void SXExtensionPageOverlayRequestedClose(SXExtensionPageOverlayView *view);
+
+class SXExtensionPageOverlayClient : public CefClient, public CefLifeSpanHandler, public CefRequestHandler {
+ public:
+  SXExtensionPageOverlayClient(SXExtensionPageOverlayView *view, const std::string &extOrigin)
+      : view_(view), ext_origin_(extOrigin) {}
+  CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    browser_ = browser;
+    if (close_requested_ && browser->GetHost()) browser->GetHost()->CloseBrowser(true);
+  }
+  bool DoClose(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (!close_requested_) {
+      // window.close() from the page (uBO Lite's "Close this window"): act on the private tab instead.
+      close_requested_ = true;
+      SXExtensionPageOverlayView *v = view_;
+      if (v) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          SXExtensionPageOverlayRequestedClose(v);
+        });
+      }
+    }
+    // Same as tab browsers: detach CEF's view first so closing never sends performClose: to the host window.
+    NSView *cefView = browser && browser->GetHost()
+                          ? CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(browser->GetHost()->GetWindowHandle())
+                          : nil;
+    if (cefView && cefView.superview) [cefView removeFromSuperview];
+    return cefView && cefView.window != nil;
+  }
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    browser_ = nullptr;
+  }
+  bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int, const CefString &target_url,
+                     const CefString &, WindowOpenDisposition, bool, const CefPopupFeatures &, CefWindowInfo &,
+                     CefRefPtr<CefClient> &, CefBrowserSettings &, CefRefPtr<CefDictionaryValue> &,
+                     bool *) override {
+    CEF_REQUIRE_UI_THREAD();
+    Forward(target_url.ToString());
+    return true;
+  }
+  bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool,
+                      bool) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (!frame || !frame->IsMain() || !request) return false;
+    std::string url = request->GetURL().ToString();
+    if (url.rfind(ext_origin_, 0) == 0) return false;  // the extension's own pages load here
+    Forward(url);
+    return true;  // never load a web page in the regular profile
+  }
+  void Close() {
+    if (!CefCurrentlyOn(TID_UI)) {
+      CefRefPtr<SXExtensionPageOverlayClient> selfRef(this);
+      CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(&SXExtensionPageOverlayClient::Close, selfRef)));
+      return;
+    }
+    close_requested_ = true;
+    view_ = nil;
+    if (browser_ && browser_->GetHost()) browser_->GetHost()->CloseBrowser(true);
+  }
+
+ private:
+  void Forward(const std::string &url) {
+    if (url.empty() || url.rfind("http", 0) != 0) return;
+    NSString *target = [NSString stringWithUTF8String:url.c_str()];
+    SXExtensionPageOverlayView *v = view_;
+    if (!target || !v) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SXExtensionPageOverlayRequestedNavigation(v, target);
+    });
+  }
+  __weak SXExtensionPageOverlayView *view_;
+  std::string ext_origin_;
+  CefRefPtr<CefBrowser> browser_;
+  bool close_requested_ = false;
+  IMPLEMENT_REFCOUNTING(SXExtensionPageOverlayClient);
+};
+
+@interface SXExtensionPageOverlayView : NSView {
+ @public
+  CefRefPtr<SXExtensionPageOverlayClient> _client;
+}
+@property (nonatomic, weak) SXBrowserTab *tab;
+@property (nonatomic, copy) NSString *blockedURL;
+@end
+
+@implementation SXExtensionPageOverlayView
+- (BOOL)isFlipped {
+  return NO;
+}
+- (void)layout {
+  [super layout];
+  for (NSView *sub in self.subviews) {
+    if (!NSEqualRects(sub.frame, self.bounds)) sub.frame = self.bounds;
+  }
+}
+- (void)setFrameSize:(NSSize)newSize {
+  [super setFrameSize:newSize];
+  NSRect b = NSMakeRect(0, 0, newSize.width, newSize.height);
+  for (NSView *sub in self.subviews) {
+    if (!NSEqualRects(sub.frame, b)) sub.frame = b;
+  }
+}
+- (void)closeEmbeddedBrowser {
+  if (_client) {
+    _client->Close();
+    _client = nullptr;
+  }
+}
+- (void)dealloc {
+  [self closeEmbeddedBrowser];
+}
+@end
+
 #pragma mark - Genuine Chromium Live Extension Loader (chrome://extensions + CefDialogHandler)
 
 /// Loads unpacked MV3 extensions & uninstalls extensions LIVE inside the running
@@ -1183,7 +1314,7 @@ class SXLiveExtensionLoader : public CefClient,
  public:
   using ResultCallback = std::function<void(bool success, const std::string& loadedId)>;
 
-  enum class Op { kLoadUnpacked, kUninstall, kSetEnabled, kSetIncognitoAccess, kReload };
+  enum class Op { kLoadUnpacked, kUninstall, kSetEnabled, kSetIncognitoAccess, kSyncIncognito, kReload };
 
   struct Task {
     int reqId = 0;
@@ -1218,6 +1349,13 @@ class SXLiveExtensionLoader : public CefClient,
 
   void Reload(const std::string& extId, ResultCallback cb) {
     Enqueue(Op::kReload, extId, false, std::move(cb));
+  }
+
+  /// `specJSON`: JSON array of {id, path, allow}. Makes Chromium's per-extension incognito access match
+  /// `allow` (matched by id, else by unpacked path). The callback's string is the raw result JSON
+  /// ({changed, failed, missing}).
+  void SyncIncognitoAccess(const std::string& specJSON, ResultCallback cb) {
+    Enqueue(Op::kSyncIncognito, specJSON, false, std::move(cb));
   }
 
   bool HasOpenBrowsers() const {
@@ -1555,6 +1693,29 @@ class SXLiveExtensionLoader : public CefClient,
            "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'setIncognito', ok: false, err: String(e) }));"
            "  }"
            "})();";
+    } else if (active_task_->op == Op::kSyncIncognito) {
+      js = "(async () => {"
+           "  const reqId = " + std::to_string(reqId) + ";"
+           "  const want = " + active_task_->arg + ";"
+           "  const norm = (p) => String(p || '').replace(/\\/{2,}/g, '/').replace(/\\/+$/, '').replace(/^\\/private(?=\\/(var|tmp|etc)\\/)/, '');"
+           "  const changed = [], failed = [], missing = [];"
+           "  try {"
+           "    const list = (await chrome.developerPrivate.getExtensionsInfo({ includeDisabled: true })) || [];"
+           "    for (const w of want) {"
+           "      const x = list.find(e => e.id === w.id) || list.find(e => norm(e.path) === norm(w.path));"
+           "      if (!x) { missing.push(w.id); continue; }"
+           "      const ia = x.incognitoAccess || {};"
+           "      if (!ia.isEnabled || !!ia.isActive === !!w.allow) continue;"
+           "      try {"
+           "        await chrome.developerPrivate.updateExtensionConfiguration({ extensionId: x.id, incognitoAccess: !!w.allow });"
+           "        changed.push(x.id);"
+           "      } catch (e) { failed.push(x.id + ': ' + String(e)); }"
+           "    }"
+           "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'syncIncognito', ok: failed.length === 0, changed, failed, missing }));"
+           "  } catch (e) {"
+           "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'syncIncognito', ok: false, err: String(e), changed, failed, missing }));"
+           "  }"
+           "})();";
     } else if (active_task_->op == Op::kReload) {
       std::string extId = active_task_->arg;
       js = "(async () => {"
@@ -1623,6 +1784,9 @@ class SXLiveExtensionLoader : public CefClient,
           }
         }
       }
+    } else if (active_task_->op == Op::kSyncIncognito) {
+      matchedId = jsonStr;
+      ok = true;  // partial failures are reported inside the JSON; the caller decides
     } else if (ok) {
       matchedId = active_task_->arg;
     }
@@ -1754,6 +1918,7 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
 @property (nonatomic, strong) NSMutableSet<NSString *> *nativelyLoadedIDs;
 @property (nonatomic, strong) NSMutableSet<NSString *> *inFlightStoreIDs;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, SXExtensionPopupView *> *activePopups;
+@property (nonatomic, strong) NSMapTable<SXBrowserTab *, SXExtensionPageOverlayView *> *privatePageOverlays;
 @property (nonatomic, strong) NSMutableArray<NSWindow *> *popoutWindows;
 /// URL each popout was opened with (its extension id is the host); lets the service-worker bridge list, focus and
 /// close popouts, which chrome.tabs / chrome.windows cannot see.
@@ -2973,12 +3138,19 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
   NSString *safeExtID = [[extID lowercaseString] stringByReplacingOccurrencesOfString:@"'" withString:@""];
   NSString *dirCopy = [dir copy];
   NSArray *scriptsCopy = [contentScripts copy];
+  NSDictionary *regEntry = [self registryEntryForID:extID];
+  const bool allowPrivate = regEntry && [regEntry[@"allowInPrivate"] boolValue];
 
   CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(
-      [](SXExtensionManager *mgr, NSString *eid, NSString *baseDir, NSArray *csEntries) {
+      [](SXExtensionManager *mgr, NSString *eid, NSString *baseDir, NSArray *csEntries, bool allowInPrivate) {
         if (!mgr) return;
+        CefRefPtr<CefRequestContext> globalCtx = CefRequestContext::GetGlobalContext();
         for (const auto& b : mgr->_liveBrowsers) {
           if (!b) continue;
+          if (!allowInPrivate && b->GetHost()) {
+            CefRefPtr<CefRequestContext> ctx = b->GetHost()->GetRequestContext();
+            if (ctx && globalCtx && !ctx->IsSame(globalCtx)) continue;  // private window
+          }
           CefRefPtr<CefFrame> mainFrame = b->GetMainFrame();
           if (!mainFrame || !mainFrame->IsValid()) continue;
           std::string mainURLStd = mainFrame->GetURL().ToString();
@@ -3068,7 +3240,7 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
           }
         }
       },
-      self, safeExtID, dirCopy, scriptsCopy)));
+      self, safeExtID, dirCopy, scriptsCopy, allowPrivate)));
 }
 
 - (void)removeInjectedCSSForExtensionID:(NSString *)extID {
@@ -4489,14 +4661,127 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
 
   _liveLoader->SetIncognitoAccess(
       runtimeID.UTF8String, allowInPrivate ? true : false,
-      [self, completion](bool success, const std::string& updatedId) {
-        (void)success;
+      [self, runtimeID, completion](bool success, const std::string& updatedId) {
         (void)updatedId;
         dispatch_async(dispatch_get_main_queue(), ^{
+          if (!success) {
+            // The registry keeps the user's choice; re-read Chromium's real state and enforce it (the direct
+            // call can fail when the extension's runtime ID drifted from the registry, or on a loader timeout).
+            NSLog(@"[Safarium] incognito access update failed for %@; reconciling", runtimeID);
+            [self reconcilePrivateBrowsingAccessWithRetries:1];
+          }
           [[SXEngineRuntime sharedRuntime] notifyExtensionsUpdated];
           if (completion) completion(YES, nil);
         });
       });
+}
+
+/// Chromium keeps its own per-extension "allowed in incognito" flag (Secure Preferences). The registry's
+/// `allowInPrivate` is what the UI shows (and decides whether the toolbar offers the extension in private
+/// windows), but nothing pushed it into Chromium except a live toggle, so extensions the UI showed as
+/// allowed were silently dead in private windows: no DNR blocking, no content scripts (uBO Lite blocked
+/// nothing). This makes Chromium match the registry. It reads Chromium's prefs file first and only spins
+/// up the hidden admin page when something actually differs.
+/// Comparable form of an extension directory: Chromium stores realpaths (/private/var/...), the registry may not.
+static NSString *SXComparableExtensionPath(NSString *path) {
+  if (![path isKindOfClass:[NSString class]] || !path.length) return @"";
+  NSString *p = [path stringByStandardizingPath];
+  char resolved[PATH_MAX];
+  if (realpath(p.fileSystemRepresentation, resolved)) p = [NSString stringWithUTF8String:resolved] ?: p;
+  for (NSString *prefix in @[ @"/private/var/", @"/private/tmp/", @"/private/etc/" ]) {
+    if ([p hasPrefix:prefix]) return [p substringFromIndex:8];
+  }
+  return p;
+}
+
+static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
+  NSMutableDictionary *merged = [NSMutableDictionary dictionary];
+  BOOL readAny = NO;
+  for (NSString *name in @[ @"Preferences", @"Secure Preferences" ]) {
+    NSString *file = [[profileRoot stringByAppendingPathComponent:@"Default"] stringByAppendingPathComponent:name];
+    NSData *d = [NSData dataWithContentsOfFile:file];
+    if (!d) continue;
+    NSDictionary *root = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![root isKindOfClass:[NSDictionary class]]) continue;
+    readAny = YES;
+    NSDictionary *settings = [root[@"extensions"] isKindOfClass:[NSDictionary class]] ? root[@"extensions"][@"settings"] : nil;
+    if (![settings isKindOfClass:[NSDictionary class]]) continue;
+    for (NSString *eid in settings) {
+      NSDictionary *one = settings[eid];
+      if (![one isKindOfClass:[NSDictionary class]]) continue;
+      NSMutableDictionary *m = [merged[eid] mutableCopy] ?: [NSMutableDictionary dictionary];
+      [m addEntriesFromDictionary:one];
+      merged[eid] = m;
+    }
+  }
+  return readAny ? merged : nil;
+}
+
+- (void)reconcilePrivateBrowsingAccessWithRetries:(int)retries {
+  if (!_liveLoader || !self.profileRootDir.length) return;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSMutableArray<NSDictionary *> *want = [NSMutableArray array];
+  for (NSDictionary *entry in self.registryEntries) {
+    BOOL enabled = entry[@"enabled"] ? [entry[@"enabled"] boolValue] : YES;
+    NSString *path = [entry[@"path"] isKindOfClass:[NSString class]] ? SXComparableExtensionPath(entry[@"path"]) : nil;
+    NSString *eid = [entry[@"extensionID"] isKindOfClass:[NSString class]] ? [entry[@"extensionID"] lowercaseString] : @"";
+    if (!enabled || !path.length || ![fm fileExistsAtPath:[path stringByAppendingPathComponent:@"manifest.json"]]) continue;
+    [want addObject:@{ @"id" : eid, @"path" : path, @"allow" : @([entry[@"allowInPrivate"] boolValue]) }];
+  }
+  if (!want.count) return;
+
+  NSDictionary *chromium = SXChromiumExtensionSettings(self.profileRootDir);
+  if (chromium) {
+    BOOL allMatch = YES;
+    for (NSDictionary *w in want) {
+      // Path first: a registry ID can be stale (unpacked IDs derive from the path) while Chromium still
+      // holds a leftover settings entry under it.
+      NSDictionary *found = nil;
+      for (NSDictionary *s in chromium.allValues) {
+        if ([s isKindOfClass:[NSDictionary class]] && [s[@"path"] isKindOfClass:[NSString class]] &&
+            [SXComparableExtensionPath(s[@"path"]) isEqualToString:w[@"path"]]) {
+          found = s;
+          break;
+        }
+      }
+      if (!found && [chromium[w[@"id"]] isKindOfClass:[NSDictionary class]]) found = chromium[w[@"id"]];
+      if (!found || [found[@"incognito"] boolValue] != [w[@"allow"] boolValue]) {
+        allMatch = NO;
+        break;
+      }
+    }
+    if (allMatch) return;
+  }
+
+  NSData *specData = [NSJSONSerialization dataWithJSONObject:want options:0 error:nil];
+  NSString *spec = specData ? [[NSString alloc] initWithData:specData encoding:NSUTF8StringEncoding] : nil;
+  if (!spec.length) return;
+  __weak SXExtensionManager *weakSelf = self;
+  _liveLoader->SyncIncognitoAccess(spec.UTF8String, [weakSelf, retries](bool success, const std::string& resultJSON) {
+    NSString *res = [NSString stringWithUTF8String:resultJSON.c_str()] ?: @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SXExtensionManager *strongSelf = weakSelf;
+      if (!strongSelf) return;
+      NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:[res dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data]
+                                                          options:0
+                                                            error:nil];
+      NSArray *changed = [obj isKindOfClass:[NSDictionary class]] ? obj[@"changed"] : nil;
+      NSArray *failed = [obj isKindOfClass:[NSDictionary class]] ? obj[@"failed"] : nil;
+      NSArray *missing = [obj isKindOfClass:[NSDictionary class]] ? obj[@"missing"] : nil;
+      fprintf(stderr, "[ExtIncognitoSync] ok=%d changed=%lu failed=%lu missing=%lu %s\n", success ? 1 : 0,
+              (unsigned long)[changed count], (unsigned long)[failed count], (unsigned long)[missing count],
+              res.length ? res.UTF8String : "(no result: loader timeout)");
+      if ([changed count] > 0) [[SXEngineRuntime sharedRuntime] notifyExtensionsUpdated];
+      // Command-line extensions may still be loading right after startup; a timeout or a not-yet-listed
+      // extension gets one more pass.
+      BOOL incomplete = !success || !obj || [missing count] > 0 || [failed count] > 0;
+      if (incomplete && retries > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+          [weakSelf reconcilePrivateBrowsingAccessWithRetries:retries - 1];
+        });
+      }
+    });
+  });
 }
 
 - (void)clearStorageForExtensionWithID:(NSString *)extensionID
@@ -4831,6 +5116,116 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
     [view removeFromSuperview];
   }
   [self.activePopups removeAllObjects];
+}
+
+
+#pragma mark - Extension pages in private tabs
+
+/// The registry item for an extension origin host. Unpacked IDs derive from the load path, so a registry ID
+/// that drifted from Chromium's runtime ID is matched through its path too.
+- (nullable SXExtensionItem *)installedExtensionForRuntimeHost:(NSString *)host {
+  if (host.length != 32) return nil;
+  NSString *lower = host.lowercaseString;
+  SXExtensionItem *item = [self extensionWithIDOrStoreID:lower];
+  if (item) return item;
+  for (NSDictionary *entry in self.registryEntries) {
+    NSString *path = [entry[@"path"] isKindOfClass:[NSString class]] ? entry[@"path"] : nil;
+    if (!path.length) continue;
+    NSString *std = [path stringByStandardizingPath];
+    if ([SXChromiumIDFromPath(path) isEqualToString:lower] ||
+        [SXChromiumIDFromBytes(path.UTF8String, strlen(path.UTF8String)) isEqualToString:lower] ||
+        [SXChromiumIDFromBytes(std.UTF8String, strlen(std.UTF8String)) isEqualToString:lower]) {
+      return [self buildItemFromEntry:entry];
+    }
+  }
+  return nil;
+}
+
+/// Same rule Chromium applies to web-initiated navigations: only resources the manifest lists as web accessible.
+static BOOL SXExtensionResourceIsWebAccessible(NSString *extDir, NSString *resourcePath) {
+  NSDictionary *manifest = SXReadManifestInDirectory(extDir);
+  NSArray *war = [manifest[@"web_accessible_resources"] isKindOfClass:[NSArray class]] ? manifest[@"web_accessible_resources"] : nil;
+  NSString *rel = [resourcePath hasPrefix:@"/"] ? [resourcePath substringFromIndex:1] : resourcePath;
+  if (!rel.length || [rel containsString:@".."]) return NO;
+  for (id e in war) {
+    NSArray *resources = [e isKindOfClass:[NSString class]] ? @[ e ]
+                         : ([e isKindOfClass:[NSDictionary class]] && [e[@"resources"] isKindOfClass:[NSArray class]] ? e[@"resources"] : nil);
+    for (id r in resources) {
+      if (![r isKindOfClass:[NSString class]]) continue;
+      NSString *pat = [(NSString *)r hasPrefix:@"/"] ? [(NSString *)r substringFromIndex:1] : (NSString *)r;
+      if (fnmatch(pat.UTF8String, rel.UTF8String, 0) == 0) return YES;
+    }
+  }
+  return NO;
+}
+
+- (BOOL)presentBlockedExtensionPageURL:(NSURL *)url inPrivateTab:(SXBrowserTab *)tab {
+  if (!url || !tab || ![tab isPrivateBrowsing] || ![url.scheme isEqualToString:@"chrome-extension"]) return NO;
+  SXExtensionItem *item = [self installedExtensionForRuntimeHost:url.host ?: @""];
+  if (!item || !item.isEnabled || !item.allowInPrivate) return NO;
+  if (!SXExtensionResourceIsWebAccessible(item.installPath, url.path ?: @"")) return NO;
+  NSView *host = tab.contentView;
+  if (!host) return NO;
+
+  if (!self.privatePageOverlays) self.privatePageOverlays = [NSMapTable weakToStrongObjectsMapTable];
+  [self dismissExtensionPageOverlayForTab:tab unlessURL:nil];
+
+  // Keep the page clear of the toolbar that floats over the top of the web view.
+  CGFloat inset = MAX(0.0, MIN(tab.topContentInset, host.bounds.size.height / 2));
+  NSRect frame = host.bounds;
+  frame.size.height = MAX(1.0, frame.size.height - inset);
+  if (host.isFlipped) frame.origin.y = inset;
+  SXExtensionPageOverlayView *overlay = [[SXExtensionPageOverlayView alloc] initWithFrame:frame];
+  overlay.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;  // both margins stay fixed
+  overlay.wantsLayer = YES;
+  overlay.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+  overlay.tab = tab;
+  overlay.blockedURL = url.absoluteString;
+  [host addSubview:overlay positioned:NSWindowAbove relativeTo:nil];
+  [self.privatePageOverlays setObject:overlay forKey:tab];
+
+  std::string origin = std::string("chrome-extension://") + url.host.lowercaseString.UTF8String + "/";
+  CefRefPtr<SXExtensionPageOverlayClient> client = new SXExtensionPageOverlayClient(overlay, origin);
+  overlay->_client = client;
+  CefWindowInfo windowInfo;
+  windowInfo.SetAsChild(CAST_NSVIEW_TO_CEF_WINDOW_HANDLE(overlay),
+                        CefRect(0, 0, (int)std::round(frame.size.width), (int)std::round(frame.size.height)));
+  CefBrowserSettings settings;
+  // nullptr request context = the regular profile: the only place Chromium renders this extension's pages.
+  CefBrowserHost::CreateBrowser(windowInfo, client, CefString(url.absoluteString.UTF8String), settings, nullptr, nullptr);
+  fprintf(stderr, "[ExtPrivatePage] showing %s for private tab\n", url.absoluteString.UTF8String);
+  return YES;
+}
+
+- (void)dismissExtensionPageOverlayForTab:(SXBrowserTab *)tab unlessURL:(nullable NSString *)url {
+  if (!tab || !self.privatePageOverlays) return;
+  SXExtensionPageOverlayView *overlay = [self.privatePageOverlays objectForKey:tab];
+  if (!overlay) return;
+  if (url.length && [url isEqualToString:overlay.blockedURL]) return;
+  [self.privatePageOverlays removeObjectForKey:tab];
+  [overlay closeEmbeddedBrowser];
+  [overlay removeFromSuperview];
+}
+
+static void SXExtensionPageOverlayRequestedClose(SXExtensionPageOverlayView *view) {
+  SXBrowserTab *tab = view.tab;
+  if (!tab) return;
+  [[SXExtensionManager sharedManager] dismissExtensionPageOverlayForTab:tab unlessURL:nil];
+  // The page offers "Go back" when it has history and "Close this window" when not; in the overlay its own
+  // history is always empty, so honour the tab's history first.
+  if (tab.canGoBack) {
+    [tab goBack];
+  } else {
+    [tab closeTab];
+  }
+}
+
+static void SXExtensionPageOverlayRequestedNavigation(SXExtensionPageOverlayView *view, NSString *url) {
+  SXBrowserTab *tab = view.tab;
+  if (!tab) return;
+  [[SXExtensionManager sharedManager] dismissExtensionPageOverlayForTab:tab unlessURL:nil];
+  NSURL *target = [NSURL URLWithString:url];
+  if (target) [tab loadURL:target];
 }
 
 - (void)shutdown {

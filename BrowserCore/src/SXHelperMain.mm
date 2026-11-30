@@ -2359,6 +2359,12 @@ class SXHelperApp : public CefApp,
           let edgeColor = 'transparent';
           let fixedEdgeColor = null;
           const shifted = new Map();            // element -> { base, pos, inline, prio, selfMaxH, clamped }
+          // Hosts whose ::before/::after is a fixed layer at the top of the viewport (header backgrounds drawn as
+          // a pseudo-element, e.g. a store header's `#hdr::before { position: fixed; top: 0; height: 72px }`). A pseudo
+          // cannot take an inline `top`, so the host gets a `data-sx-pshift` token and the sheet translates that
+          // pseudo down by the inset. Without this the bar's content moved below the toolbar while its background
+          // stayed under it, and the page scrolled visibly through a "transparent" header.
+          const pseudoShifted = new Map();      // host element -> 'b' | 'a' | 'b a'
           const dirtyShifted = new Set();
           const watchedUnshifted = new Set();   // previously-shifted elements that switched to relative/static
           const watchedAttrNodes = new WeakSet();
@@ -2439,7 +2445,9 @@ class SXHelperApp : public CefApp,
                  'left:0 !important;right:0 !important;height:' + h + 'px !important;background:' + fixedEdgeColor +
                  ' !important;pointer-events:none !important;z-index:2147483645 !important;margin:0 !important;padding:0 !important;border:0 !important;}')
               : '[data-sx-fixed-shelf]{display:none !important;}';
-            return '@media screen{' + obRule +
+            const pseudoRule = '[data-sx-pshift~="b"]::before{translate:0 ' + h + 'px !important;}' +
+                               '[data-sx-pshift~="a"]::after{translate:0 ' + h + 'px !important;}';
+            return '@media screen{' + obRule + pseudoRule +
                    'html{border-top:' + h + 'px solid ' + edgeColor + ' !important;' +
                    'scroll-padding-top:' + h + 'px !important;box-sizing:border-box !important;' +
                    'scrollbar-width:none !important;}' +
@@ -2632,7 +2640,55 @@ class SXHelperApp : public CefApp,
             return top;
           }
 
+          // A fixed ::before/::after drawn under the toolbar. `top` must be authored (an auto top resolves to its
+          // static position, which html's border-top already keeps below the toolbar, so it is never < inset), the
+          // host must not give it a local containing block, and it must not use `translate` itself.
+          function pseudoQualifies(el, which, ours) {
+            let pcs;
+            try { pcs = window.getComputedStyle(el, which); } catch (_) { return false; }
+            if (!pcs || pcs.content === 'none' || pcs.content === 'normal' || pcs.display === 'none') return false;
+            if (pcs.position !== 'fixed') return false;
+            if (!ours && pcs.translate && pcs.translate !== 'none') return false;
+            const top = pxTop(pcs);
+            if (top === null || top < -1 || top >= sxTopInset.px - 1) return false;
+            if ((parseFloat(pcs.height) || 0) < 1 || (parseFloat(pcs.width) || 0) < 1) return false;
+            let hcs;
+            try { hcs = window.getComputedStyle(el); } catch (_) { return false; }
+            if (hcs.transform !== 'none' || hcs.filter !== 'none' || hcs.perspective !== 'none' ||
+                hcs.backdropFilter !== 'none' || hcs.contain === 'layout' || hcs.contain === 'paint' ||
+                hcs.contain === 'strict' || hcs.contain === 'content') return false;
+            return onFixedContainingBlock(el);
+          }
+
+          function writePseudoToken(el, token) {
+            selfMutating++;
+            try {
+              if (token) el.setAttribute('data-sx-pshift', token); else el.removeAttribute('data-sx-pshift');
+            } catch (_) {} finally { selfMutating--; }
+          }
+
+          function updatePseudoShift(el) {
+            if (!el || el === document.documentElement || !el.getAttribute) return;
+            const cur = pseudoShifted.get(el) || '';
+            if (!el.isConnected) {
+              if (cur) { pseudoShifted.delete(el); writePseudoToken(el, null); }
+              return;
+            }
+            const parts = [];
+            if (pseudoQualifies(el, '::before', cur.indexOf('b') >= 0)) parts.push('b');
+            if (pseudoQualifies(el, '::after', cur.indexOf('a') >= 0)) parts.push('a');
+            const next = parts.join(' ');
+            if (next === cur) return;
+            if (next) { pseudoShifted.set(el, next); watchElementChain(el); } else pseudoShifted.delete(el);
+            writePseudoToken(el, next || null);
+          }
+
+          function reconcilePseudoShifted() {
+            for (const el of Array.from(pseudoShifted.keys())) updatePseudoShift(el);
+          }
+
           function shift(el) {
+            if (el !== document.body) updatePseudoShift(el);
             if (shifted.has(el) || el === document.documentElement || el === document.body) return;
             let cs;
             try { cs = window.getComputedStyle(el); } catch (_) { return; }
@@ -2771,6 +2827,7 @@ class SXHelperApp : public CefApp,
           // between fixed/sticky and relative/static (e.g. YouTube `#chips-wrapper` toggling `[not-sticky]`
           // at scrollY = 0) never keep a stale `top: Npx !important` offset.
           function reconcileShifted(allowClampChildren) {
+            reconcilePseudoShifted();
             for (const [el, rec] of Array.from(shifted.entries())) {
               if (!el.isConnected) { unshift(el); continue; }
               let cs;
@@ -3140,7 +3197,7 @@ class SXHelperApp : public CefApp,
               for (let i = 0; i < records.length; i++) {
                 const rec = records[i];
                 const t = rec.target;
-                if (!t || t === styleEl || t === shelfEl || rec.attributeName === 'data-sx-shifted-top') continue;
+                if (!t || t === styleEl || t === shelfEl || rec.attributeName === 'data-sx-shifted-top' || rec.attributeName === 'data-sx-pshift') continue;
                 for (const [el, srec] of shifted.entries()) {
                   if (el !== t && !(t.contains && t.contains(el))) continue;
                   if (el === t && rec.attributeName === 'style') {
@@ -3156,6 +3213,9 @@ class SXHelperApp : public CefApp,
                 for (const el of watchedUnshifted) {
                   if (!el.isConnected) { watchedUnshifted.delete(el); continue; }
                   if (el === t || (t.contains && t.contains(el))) toCheckUnshifted.add(el);
+                }
+                for (const el of Array.from(pseudoShifted.keys())) {
+                  if (el === t || (t.contains && t.contains(el))) updatePseudoShift(el);
                 }
               }
               for (const el of toRefresh) {

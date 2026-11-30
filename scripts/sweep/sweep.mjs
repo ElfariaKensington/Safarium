@@ -162,6 +162,13 @@ const HEADER_CHECK = `(() => {
     return null;
   };
   const paintsOpaque = e => { const s = getComputedStyle(e); return alpha(s.backgroundColor) >= 0.5 || s.backgroundImage !== 'none' || (s.backdropFilter && s.backdropFilter !== 'none') || (s.webkitBackdropFilter && s.webkitBackdropFilter !== 'none'); };
+  // header backgrounds drawn as a fixed ::before/::after of some wrapper (e.g. `#header::before`): hit-testing reports
+  // the host, so test whether one of its fixed pseudos paints an opaque box at y (top + translate, as rendered)
+  const pseudoOpaqueAt = (e, y) => ['::before', '::after'].some(w => { const s = getComputedStyle(e, w);
+    if (s.content === 'none' || s.content === 'normal' || s.position !== 'fixed' || s.display === 'none') return false;
+    if (alpha(s.backgroundColor) < 0.5 && s.backgroundImage === 'none') return false;
+    const ty = s.translate && s.translate !== 'none' ? parseFloat(s.translate.split(' ')[1] || '0') || 0 : 0;
+    const t = (parseFloat(s.top) || 0) + ty, h = parseFloat(s.height) || 0; return y >= t && y <= t + h; });
   const textAt = (e, x, y) => {
     const s = getComputedStyle(e);
     if (alpha(s.color) < 0.3 || s.visibility !== 'visible') return null;
@@ -172,7 +179,7 @@ const HEADER_CHECK = `(() => {
     }
     return null;
   };
-  const headers = new Map(), unshifted = new Map();
+  const headers = new Map(), unshifted = new Map(), headerEls = new Map();
   const xs = []; for (let i = 0; i < 24; i++) xs.push(Math.round(8 + (W - 16) * i / 23));
   for (const rowY of [H + 4, H + 16]) for (const x of xs) {
     const stack = document.elementsFromPoint(x, rowY).filter(e => e !== de && e !== document.body);
@@ -185,19 +192,38 @@ const HEADER_CHECK = `(() => {
         if (t) { const h = headerRoot(stack[hi], rowY); const k = desc(h); const o = headers.get(k) || { sel: k, opaque: true, points: 0, textUnder: 0, textOver: 0, samples: [] }; o.textOver++; if (o.samples.length < 3) o.samples.push(t); headers.set(k, o); } }
       continue;
     }
-    const k = desc(top);
+    const k = desc(top); headerEls.set(k, top);
     const o = headers.get(k) || { sel: k, opaque: false, points: 0, textUnder: 0, textOver: 0, samples: [], bg: getComputedStyle(top).backgroundColor, top: Math.round(top.getBoundingClientRect().top), pos: getComputedStyle(top).position };
     o.points++;
     let opaqueHere = false, i = 0;
-    for (; i < stack.length && (stack[i] === top || top.contains(stack[i]) || (top.shadowRoot && top.shadowRoot.contains(stack[i])) || headerRoot(stack[i], rowY) === top); i++) if (paintsOpaque(stack[i])) opaqueHere = true;
+    for (; i < stack.length && (stack[i] === top || top.contains(stack[i]) || (top.shadowRoot && top.shadowRoot.contains(stack[i])) || headerRoot(stack[i], rowY) === top); i++) if (paintsOpaque(stack[i]) || pseudoOpaqueAt(stack[i], rowY)) opaqueHere = true;
     if (paintsOpaque(top)) opaqueHere = true;
     if (opaqueHere) o.opaque = true;
     else for (; i < stack.length; i++) { // first page element under the header: text visible through it?
       const e = stack[i]; if (headerRoot(e, rowY)) continue;
+      if (pseudoOpaqueAt(e, rowY)) break;
       const t = textAt(e, x, rowY); if (t) { o.textUnder++; if (o.samples.length < 3 && !o.samples.includes(t)) o.samples.push(t); break; }
       if (paintsOpaque(e)) break;
     }
     headers.set(k, o);
+  }
+  // Rows just above each header's bottom edge: a bar whose background covers only its top part (background box
+  // shorter than the bar, or left under the toolbar while the bar moved below it) shows page text there.
+  for (const [k, el] of headerEls) {
+    const o = headers.get(k); const r = el.getBoundingClientRect(); const y = Math.round(r.bottom - 3);
+    if (y <= H + 18 || r.height > VH * 0.45) continue;
+    o.bleed = 0;
+    for (const x of xs) {
+      if (x < r.left || x > r.right) continue;
+      const stack = document.elementsFromPoint(x, y).filter(e => e !== de && e !== document.body);
+      let covered = false;
+      for (const e of stack) {
+        if (paintsOpaque(e) || pseudoOpaqueAt(e, y)) { covered = true; break; }
+        if (e === el || el.contains(e) || headerRoot(e, y) === el) continue;
+        const t = textAt(e, x, y); if (t) { o.bleed++; if (o.samples.length < 3 && !o.samples.includes(t)) o.samples.push(t); break; }
+      }
+      if (covered) continue;
+    }
   }
   // fixed/sticky bar that starts inside the toolbar band (not shifted by the inset)
   if (H > 0) for (const x of xs) {
@@ -259,7 +285,7 @@ async function navigate(rec, url) {
 }
 
 // a scrolled step where a transparent fixed/sticky header shows page text through it (or text paints over it)
-const stickyBad = s => (s.y > 40 || s.inner > 40) && s.header.headers.some(h => (!h.opaque && h.textUnder >= 3) || h.textOver >= 3);
+const stickyBad = s => (s.y > 40 || s.inner > 40) && s.header.headers.some(h => (!h.opaque && h.textUnder >= 3) || h.textOver >= 3 || h.bleed >= 3);
 
 async function runStandard(rec, url) {
   await navigate(rec, url);

@@ -11,6 +11,7 @@
 
 #include "include/base/cef_callback.h"
 #include "include/cef_app.h"
+#include "include/cef_parser.h"
 #include "include/cef_application_mac.h"
 #include "include/cef_browser.h"
 #include "include/cef_cookie.h"
@@ -3835,6 +3836,34 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   });
 }
 
+- (void)sendDevToolsMethod:(NSString *)method
+                paramsJSON:(nullable NSString *)paramsJSON
+                   timeout:(NSTimeInterval)timeout
+                completion:(void (^)(BOOL ok, NSString *resultJSON))completion {
+  void (^done)(BOOL, NSString *) = [completion copy];
+  if (!done) return;
+  if (!_client || !_browser || _isClosed || method.length == 0) {
+    dispatch_async(dispatch_get_main_queue(), ^{ done(NO, @"{\"message\":\"tab is not live\"}"); });
+    return;
+  }
+  CefRefPtr<CefDictionaryValue> params = nullptr;
+  if (paramsJSON.length > 0) {
+    CefRefPtr<CefValue> parsed = CefParseJSON(CefString(paramsJSON.UTF8String), JSON_PARSER_RFC);
+    if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) {
+      dispatch_async(dispatch_get_main_queue(), ^{ done(NO, @"{\"message\":\"params must be a JSON object\"}"); });
+      return;
+    }
+    params = parsed->GetDictionary();
+  }
+  _client->ExecuteDevToolsCall(
+      method.UTF8String, params,
+      [done](bool ok, const std::string &json) {
+        NSString *s = [[NSString alloc] initWithBytes:json.data() length:json.size() encoding:NSUTF8StringEncoding] ?: @"{}";
+        dispatch_async(dispatch_get_main_queue(), ^{ done(ok ? YES : NO, s); });
+      },
+      (int)llround(MAX(0.5, timeout) * 1000.0));
+}
+
 - (void)captureSnapshotWithCompletion:(void (^)(NSImage * _Nullable image))completion {
   if (!completion) {
     return;
@@ -5641,6 +5670,10 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   for (SXBrowserTab *tab in [self.mutableTabs copy]) {
     [tab createChromiumBrowserIfNeeded];
   }
+  // Command-line extensions finish loading shortly after the context is up.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [[SXExtensionManager sharedManager] reconcilePrivateBrowsingAccessWithRetries:2];
+  });
 }
 
 - (void)notifyNavigationBurst {

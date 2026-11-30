@@ -1,0 +1,11 @@
+import { connect, targets, evalIn } from './cdp.mjs';
+const port = 9444, path = process.argv[2];
+const v = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+const b = connect(v.webSocketDebuggerUrl); await b.ready;
+const { id } = await b.send('Extensions.loadUnpacked', { path });
+const { targetId: ext } = await b.send('Target.createTarget', { url: 'chrome://extensions/' });
+await new Promise(r => setTimeout(r, 2000));
+console.log('ext', id, await evalIn(port, ext, `chrome.developerPrivate.updateExtensionConfiguration({extensionId:'${id}', incognitoAccess:true}).then(()=>chrome.developerPrivate.getExtensionInfo('${id}')).then(x=>JSON.stringify(x.incognitoAccess))`));
+await new Promise(r => setTimeout(r, 8000));
+console.log('ctx of ext page', (await b.send('Target.getTargets')).targetInfos.filter(t=>t.type==='page').map(t=>t.targetId.slice(0,8)+' '+t.browserContextId.slice(0,8)+' '+t.url.slice(0,40)).join(' | '));
+b.close();

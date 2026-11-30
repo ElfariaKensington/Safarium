@@ -32,6 +32,7 @@ cloudflare        https://www.cloudflare.com/
 ebay              https://www.ebay.com/
 microsoft         https://www.microsoft.com/
 openai            https://openai.com/
+chatgpt           https://chatgpt.com/
 local-fedcm       local:fedcm
 local-popup       local:popup
 local-dark        http://localhost:8765/dark.html

@@ -562,11 +562,16 @@ void SXBrowserClient::DetachTab() {
   }
   std::function<void(const std::string&)> inflight;
   std::deque<PendingCapture> queued;
+  std::unordered_map<int, std::function<void(bool, const std::string&)>> calls;
   {
     std::lock_guard<std::mutex> lock(pending_mutex_);
     inflight_capture_id_ = 0;
     inflight.swap(inflight_capture_callback_);
     queued.swap(capture_queue_);
+    calls.swap(devtools_calls_);
+  }
+  for (auto& c : calls) {
+    if (c.second) c.second(false, "{\"message\":\"devtools session ended\"}");
   }
   if (inflight) {
     inflight(std::string());
@@ -593,7 +598,7 @@ void SXBrowserClient::ScheduleDevToolsDetachIfIdle() {
   }
   {
     std::lock_guard<std::mutex> lock(pending_mutex_);
-    if (inflight_capture_id_ != 0 || !capture_queue_.empty()) {
+    if (inflight_capture_id_ != 0 || !capture_queue_.empty() || !devtools_calls_.empty()) {
       return;
     }
   }
@@ -671,6 +676,50 @@ void SXBrowserClient::StartNextCaptureIfIdle() {
                          &SXBrowserClient::TimeoutCaptureIfStillInFlight,
                          selfRef, reqId)),
                      2000);
+}
+
+void SXBrowserClient::ExecuteDevToolsCall(const std::string& method,
+                                          CefRefPtr<CefDictionaryValue> params,
+                                          std::function<void(bool, const std::string&)> callback,
+                                          int timeoutMs) {
+  if (!CefCurrentlyOn(TID_UI)) {
+    CefRefPtr<SXBrowserClient> selfRef(this);
+    CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(&SXBrowserClient::ExecuteDevToolsCall, selfRef,
+                                                            method, params, std::move(callback), timeoutMs)));
+    return;
+  }
+  if (!browser_ || !browser_->GetHost()) {
+    if (callback) callback(false, "{\"message\":\"tab has no browser\"}");
+    return;
+  }
+  const int reqId = next_devtools_id_.fetch_add(1);
+  {
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    devtools_calls_[reqId] = std::move(callback);
+  }
+  EnsureDevToolsObserverRegistered(browser_);
+  const int assigned = browser_->GetHost()->ExecuteDevToolsMethod(reqId, method, params);
+  if (assigned == 0) {
+    TimeoutDevToolsCall(reqId);
+    return;
+  }
+  CefRefPtr<SXBrowserClient> selfRef(this);
+  CefPostDelayedTask(TID_UI, CefCreateClosureTask(base::BindOnce(&SXBrowserClient::TimeoutDevToolsCall, selfRef, reqId)),
+                     std::max(500, timeoutMs));
+}
+
+void SXBrowserClient::TimeoutDevToolsCall(int reqId) {
+  CEF_REQUIRE_UI_THREAD();
+  std::function<void(bool, const std::string&)> cb;
+  {
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    auto it = devtools_calls_.find(reqId);
+    if (it == devtools_calls_.end()) return;
+    cb = std::move(it->second);
+    devtools_calls_.erase(it);
+  }
+  if (cb) cb(false, "{\"message\":\"timed out\"}");
+  ScheduleDevToolsDetachIfIdle();
 }
 
 void SXBrowserClient::TimeoutCaptureIfStillInFlight(int reqId) {
@@ -1603,6 +1652,9 @@ void SXBrowserClient::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
   SXBrowserTab* strongTab = RetainTab();
   DetachTab();
   if (strongTab) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [[SXExtensionManager sharedManager] dismissExtensionPageOverlayForTab:strongTab unlessURL:nil];
+    });
     if ([NSThread isMainThread]) {
       [strongTab handleBrowserClosed];
     } else {
@@ -1625,6 +1677,16 @@ void SXBrowserClient::OnAddressChange(CefRefPtr<CefBrowser> browser,
   NSString* urlStr = NSStringFromCefString(url);
   if ([urlStr hasPrefix:@"chrome-error://"]) {
     return;
+  }
+  if (is_incognito_.load(std::memory_order_acquire)) {
+    // The tab committed somewhere else: drop an extension page shown over it (see OnLoadError).
+    SXBrowserTab* overlayTab = RetainTab();
+    NSString* committed = [urlStr copy];
+    if (overlayTab) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [[SXExtensionManager sharedManager] dismissExtensionPageOverlayForTab:overlayTab unlessURL:committed];
+      });
+    }
   }
   // Preserve `view-source:` prefix when Chromium reports the underlying document URL.
   if (browser && browser->GetHost()) {
@@ -2034,9 +2096,18 @@ void SXBrowserClient::OnLoadError(CefRefPtr<CefBrowser> browser,
   NSString* urlStr = NSStringFromCefString(failedUrl);
   NSURL* url = [NSURL URLWithString:urlStr] ?: [NSURL URLWithString:@"about:blank"];
   NSInteger code = (NSInteger)errorCode;
+  // A private-window tab sent to an extension's own page (uBO Lite strict blocking and other site blockers
+  // redirect there): Chromium refuses to render spanning-mode extension pages off the record. Show the page
+  // over the tab instead of an error that leaves the user nowhere to go.
+  const bool blockedExtensionPage = errorCode == ERR_BLOCKED_BY_CLIENT && scheme == "chrome-extension" &&
+                                    is_incognito_.load(std::memory_order_acquire);
   SXBrowserTab* strongTab = RetainTab();
   if (strongTab) {
     dispatch_async(dispatch_get_main_queue(), ^{
+      if (blockedExtensionPage &&
+          [[SXExtensionManager sharedManager] presentBlockedExtensionPageURL:url inPrivateTab:strongTab]) {
+        return;
+      }
       [strongTab handleMainFrameLoadError:code errorText:errText failedURL:url];
     });
   }
@@ -3461,6 +3532,22 @@ void SXBrowserClient::OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser,
             message_id, success ? 1 : 0, result_size);
     fflush(stderr);
   }
+  {
+    std::function<void(bool, const std::string&)> call;
+    {
+      std::lock_guard<std::mutex> lock(pending_mutex_);
+      auto it = devtools_calls_.find(message_id);
+      if (it != devtools_calls_.end()) {
+        call = std::move(it->second);
+        devtools_calls_.erase(it);
+      }
+    }
+    if (call) {
+      call(success, result && result_size ? std::string(static_cast<const char*>(result), result_size) : std::string("{}"));
+      ScheduleDevToolsDetachIfIdle();
+      return;
+    }
+  }
   std::function<void(const std::string&)> callback;
   {
     std::lock_guard<std::mutex> lock(pending_mutex_);
@@ -3511,11 +3598,16 @@ void SXBrowserClient::OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) {
   devtools_open_.store(false, std::memory_order_relaxed);
   std::function<void(const std::string&)> inflight;
   std::deque<PendingCapture> queued;
+  std::unordered_map<int, std::function<void(bool, const std::string&)>> calls;
   {
     std::lock_guard<std::mutex> lock(pending_mutex_);
     inflight_capture_id_ = 0;
     inflight.swap(inflight_capture_callback_);
     queued.swap(capture_queue_);
+    calls.swap(devtools_calls_);
+  }
+  for (auto& c : calls) {
+    if (c.second) c.second(false, "{\"message\":\"devtools session ended\"}");
   }
   if (inflight) {
     inflight(std::string());
