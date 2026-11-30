@@ -321,6 +321,7 @@ protocol BrowserTabEngine: AnyObject {
     func startDownload(at url: URL)
     func captureSnapshot(completion: @escaping (NSImage?) -> Void)
     func setPreviewSnapshotPaused(_ paused: Bool)
+    func setAutomaticTopEdgeSamplingEnabled(_ enabled: Bool)
 
     /// Samples a thin 2–4pt strip from the top of the rendered view surface (NEVER `<meta name="theme-color">`).
     func sampleTopEdgeColor(stripHeight: CGFloat, completion: @escaping (TopEdgeColorSample?) -> Void)
@@ -386,6 +387,7 @@ extension BrowserTabEngine {
     func probeScrollState(atCSSPoint point: NSPoint) {}
     func startDownload(at url: URL) {}
     func setPreviewSnapshotPaused(_ paused: Bool) {}
+    func setAutomaticTopEdgeSamplingEnabled(_ enabled: Bool) {}
     func prewarmOrigin(_ url: URL) {}
 
     func captureSnapshot(completion: @escaping (NSImage?) -> Void) {

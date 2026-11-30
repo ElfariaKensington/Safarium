@@ -62,6 +62,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private var didStartCustomExitAnimation: Bool = false
     private var enterAnimationFinished: Bool = false
     private var didEnterFullScreenReceived: Bool = false
+    private var didFinalizeEnter: Bool = false
     private var exitAnimationFinished: Bool = false
     private var didExitFullScreenReceived: Bool = false
     private var isExiting: Bool = false
@@ -102,6 +103,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         win.standardWindowButton(.closeButton)?.isHidden = true
         win.standardWindowButton(.miniaturizeButton)?.isHidden = true
         win.standardWindowButton(.zoomButton)?.isHidden = true
+        win.standardWindowButton(.closeButton)?.superview?.isHidden = true
         win.collectionBehavior = [.fullScreenPrimary]
         win.backgroundColor = .clear
         win.isOpaque = false
@@ -178,6 +180,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         self.didStartCustomExitAnimation = false
         self.enterAnimationFinished = false
         self.didEnterFullScreenReceived = false
+        self.didFinalizeEnter = false
         self.exitAnimationFinished = false
         self.didExitFullScreenReceived = false
         self.fullScreenTargetFrame = Self.fullScreenFrame(for: screen)
@@ -380,7 +383,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         token: UInt64,
         completion: @escaping () -> Void
     ) {
-        let animDuration = max(0.28, duration)
+        let animDuration = max(0.24, duration - 0.03)
         let timing = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
 
         CATransaction.begin()
@@ -417,7 +420,6 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             }
         }
         CATransaction.commit()
-        CATransaction.flush()
     }
 
     private func resetLayerAnimations() {
@@ -430,7 +432,8 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     }
 
     private func finalizeEnterIfReady() {
-        guard enterAnimationFinished && didEnterFullScreenReceived, !isExiting else { return }
+        guard !didFinalizeEnter, enterAnimationFinished && didEnterFullScreenReceived, !isExiting else { return }
+        didFinalizeEnter = true
         dbg("finalizeEnterIfReady frame=\(NSStringFromRect(window?.frame ?? .zero))")
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -438,16 +441,12 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         contentHostView.pinnedTransform = CATransform3DIdentity
         backdropView.layer?.removeAnimation(forKey: Self.backdropAnimKey)
         backdropView.layer?.opacity = 1.0
-        // Hide the auxiliary backdrop view and titlebar container once the window is opaque black so
-        // macOS Tahoe's glass titlebar layer never overlaps Chromium's HDR/EDR video plane.
         backdropView.isHidden = true
         if let win = window {
-            win.standardWindowButton(.closeButton)?.superview?.isHidden = true
             win.isOpaque = true
             win.backgroundColor = .black
         }
         CATransaction.commit()
-        CATransaction.flush()
         window?.makeKeyAndOrderFront(nil)
         hostedTab?.focusWebContent()
 
@@ -615,9 +614,9 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             }
             fullScreenTargetFrame = win.frame
         }
-        if !didStartCustomEnterAnimation {
-            enterAnimationFinished = true
-        }
+        // Finalize immediately when AppKit finishes the Space transition so WindowServer never
+        // holds a lingering fillMode=.forwards animation on the live video layer (which caused black frames).
+        enterAnimationFinished = true
         finalizeEnterIfReady()
     }
 

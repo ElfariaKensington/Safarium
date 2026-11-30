@@ -7509,7 +7509,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         return win.convertToScreen(webContentHost.convert(visiblePageLocal, to: nil))
     }
 
-    private func installHTMLFullscreenBrowserPlaceholder(for tab: BrowserTabEngine) {
+    private func installHTMLFullscreenBrowserPlaceholder(for tab: BrowserTabEngine, freshSurface: IOSurface? = nil) {
         htmlFullscreenPlaceholderTimer?.invalidate()
         htmlFullscreenPlaceholderTimer = nil
         webContentHost.wantsLayer = true
@@ -7524,10 +7524,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         placeholder.contentsGravity = .resizeAspectFill
         placeholder.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.08, alpha: 1.0).cgColor
         placeholder.zPosition = 50
-        if let surface = tab.currentFrameSurface {
+        if let surface = freshSurface ?? tab.currentFrameSurface {
             placeholder.contents = surface
-        } else if let snap = tab.cachedSnapshot {
-            placeholder.contents = snap
         }
         hostLayer.addSublayer(placeholder)
         htmlFullscreenBrowserPlaceholderLayer = placeholder
@@ -7589,32 +7587,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         htmlFullscreenPlaceholderTimer = timer
     }
 
-    private func setHTMLFullscreenActive(_ active: Bool, for tab: BrowserTabEngine?, toggleWindowIfNeeded: Bool) {
-        guard active != isHTMLFullscreenActive else { return }
-        isHTMLFullscreenActive = active
-        htmlFullscreenTabID = active ? tab?.tabID : nil
-        htmlFullscreenAnimationToken &+= 1
-        let token = htmlFullscreenAnimationToken
+    private func launchDedicatedHTMLVideoFullscreen(tab: BrowserTabEngine, win: NSWindow, screen: NSScreen, freshSurface: IOSurface?) {
+        // Pause top-edge GPU readbacks & preview snapshots while in dedicated video fullscreen so
+        // CopyFromSurface never demotes the HDR video overlay (brightness flicker) or stalls zoom frames.
+        tab.setAutomaticTopEdgeSamplingEnabled(false)
+        tab.setPreviewSnapshotPaused(true)
+        installHTMLFullscreenBrowserPlaceholder(for: tab, freshSurface: freshSurface)
+        tab.setPageTopInset(0)
 
-        if active {
-            htmlFullscreenChromeRestorePending = false
-            pendingExitMacFullScreenAfterEnter = false
-            dismissAddressBarPopover()
-            extensionPopoverController.close()
-            tabHoverPreviewController.dismiss(animated: false)
-            elasticScrollEngine.resetImmediately()
-
-            // Native macOS Safari video fullscreen: keep the browser window completely intact on Desktop 1
-            // while a dedicated fullscreen NSWindow lifts the video out and zooms smoothly into a new Space.
-            if toggleWindowIfNeeded,
-               let win = window, win.isVisible, !win.styleMask.contains(.fullScreen),
-               let tab, !tab.isNativeInternalPage,
-               let screen = win.screen ?? NSScreen.main {
-                enteredMacFullScreenForHTMLVideo = true
-                htmlFullscreenSavedSourceLocalRect = nil
-                _ = htmlFullscreenSourceScreenRect(for: tab)
-                installHTMLFullscreenBrowserPlaceholder(for: tab)
-                tab.setPageTopInset(0)
 
                 htmlVideoFullscreenController?.cancelImmediately()
                 let fsController = HTMLVideoFullscreenWindowController(screen: screen)
@@ -7651,6 +7631,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     self.htmlVideoFullscreenController = nil
                     self.htmlFullscreenSavedSourceLocalRect = nil
                     self.enteredMacFullScreenForHTMLVideo = false
+                    tab?.setPreviewSnapshotPaused(false)
+                    tab?.setAutomaticTopEdgeSamplingEnabled(true)
                     self.window?.makeKeyAndOrderFront(nil)
                     if let tab, tab === self.activeTab {
                         tab.focusWebContent()
@@ -7661,6 +7643,33 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     guard let self, let tab else { return .zero }
                     return self.htmlFullscreenSourceScreenRect(for: tab)
                 }
+    }
+
+    private func setHTMLFullscreenActive(_ active: Bool, for tab: BrowserTabEngine?, toggleWindowIfNeeded: Bool) {
+        guard active != isHTMLFullscreenActive else { return }
+        isHTMLFullscreenActive = active
+        htmlFullscreenTabID = active ? tab?.tabID : nil
+        htmlFullscreenAnimationToken &+= 1
+        let token = htmlFullscreenAnimationToken
+
+        if active {
+            htmlFullscreenChromeRestorePending = false
+            pendingExitMacFullScreenAfterEnter = false
+            dismissAddressBarPopover()
+            extensionPopoverController.close()
+            tabHoverPreviewController.dismiss(animated: false)
+            elasticScrollEngine.resetImmediately()
+
+            // Native macOS Safari video fullscreen: keep the browser window completely intact on Desktop 1
+            // while a dedicated fullscreen NSWindow lifts the video out and zooms smoothly into a new Space.
+            if toggleWindowIfNeeded,
+               let win = window, win.isVisible, !win.styleMask.contains(.fullScreen),
+               let tab, !tab.isNativeInternalPage,
+               let screen = win.screen ?? NSScreen.main {
+                enteredMacFullScreenForHTMLVideo = true
+                htmlFullscreenSavedSourceLocalRect = nil
+                _ = htmlFullscreenSourceScreenRect(for: tab)
+                launchDedicatedHTMLVideoFullscreen(tab: tab, win: win, screen: screen, freshSurface: nil)
                 return
             }
 

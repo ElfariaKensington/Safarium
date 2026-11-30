@@ -615,6 +615,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         sxTab?.isPreviewSnapshotPaused = paused
     }
 
+    func setAutomaticTopEdgeSamplingEnabled(_ enabled: Bool) {
+        sxTab?.automaticTopEdgeSamplingEnabled = enabled
+    }
+
     func loadURL(_ url: URL) {
         renderProcessGone = false
         if let inspectSection = InspectPageURL.parse(url) {
