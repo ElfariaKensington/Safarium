@@ -45,8 +45,12 @@ fi
 
 # Expose Reference/ assets inside the app bundle (copy when SAFARIUM_BUNDLE_COPY_ASSETS=1, else symlink for fast dev)
 if [[ "${SAFARIUM_BUNDLE_COPY_ASSETS:-0}" == "1" ]]; then
+    # Only what the app reads at runtime. Never ship Reference/Screenshots or video frames: they are captures of
+    # real browsing sessions and must not end up in a downloadable build.
     rm -rf "$RESOURCES_DIR/Reference"
-    ditto "$ROOT_DIR/Reference" "$RESOURCES_DIR/Reference"
+    mkdir -p "$RESOURCES_DIR/Reference/Animations"
+    ditto "$ROOT_DIR/Reference/Components" "$RESOURCES_DIR/Reference/Components"
+    ditto "$ROOT_DIR/Reference/Animations/spinner" "$RESOURCES_DIR/Reference/Animations/spinner"
 else
     ln -sfn "$ROOT_DIR/Reference" "$RESOURCES_DIR/Reference"
 fi
