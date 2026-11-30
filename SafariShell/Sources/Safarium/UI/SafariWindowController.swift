@@ -7515,12 +7515,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         webContentHost.wantsLayer = true
         guard let hostLayer = webContentHost.layer else { return }
         htmlFullscreenBrowserPlaceholderLayer?.removeFromSuperlayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         let placeholder = CALayer()
         placeholder.actions = ["position": NSNull(), "bounds": NSNull(), "opacity": NSNull(), "contents": NSNull()]
         placeholder.frame = hostLayer.bounds
         placeholder.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         placeholder.contentsGravity = .resizeAspectFill
-        placeholder.backgroundColor = (tab.pageBackgroundColor ?? defaultWebPrepaintCanvasColor).cgColor
+        placeholder.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.08, alpha: 1.0).cgColor
         placeholder.zPosition = 50
         if let surface = tab.currentFrameSurface {
             placeholder.contents = surface
@@ -7529,16 +7531,29 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         hostLayer.addSublayer(placeholder)
         htmlFullscreenBrowserPlaceholderLayer = placeholder
+        CATransaction.commit()
+        CATransaction.flush()
     }
 
-    private func removeHTMLFullscreenBrowserPlaceholder() {
+    private func removeHTMLFullscreenBrowserPlaceholder(animated: Bool = false) {
         htmlFullscreenPlaceholderTimer?.invalidate()
         htmlFullscreenPlaceholderTimer = nil
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        htmlFullscreenBrowserPlaceholderLayer?.removeFromSuperlayer()
+        guard let placeholder = htmlFullscreenBrowserPlaceholderLayer else { return }
         htmlFullscreenBrowserPlaceholderLayer = nil
-        CATransaction.commit()
+        if animated {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.10)
+            CATransaction.setCompletionBlock {
+                placeholder.removeFromSuperlayer()
+            }
+            placeholder.opacity = 0.0
+            CATransaction.commit()
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            placeholder.removeFromSuperlayer()
+            CATransaction.commit()
+        }
     }
 
     private func scheduleHTMLFullscreenPlaceholderRemoval(for returnedTab: BrowserTabEngine) {
@@ -7562,11 +7577,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     matchedAt = now
                 }
             }
-            let settled = matchedAt.map { (now - $0) >= 0.032 } ?? false
-            guard settled || (now - started) >= 0.45 else { return }
+            // Wait ~180 ms after the windowed frame size matches so Chromium finishes painting past
+            // any initial blank/white prepaint surface before crossfading the placeholder away.
+            let settled = matchedAt.map { (now - $0) >= 0.18 } ?? false
+            guard settled || (now - started) >= 0.55 else { return }
             t.invalidate()
             self.htmlFullscreenPlaceholderTimer = nil
-            self.removeHTMLFullscreenBrowserPlaceholder()
+            self.removeHTMLFullscreenBrowserPlaceholder(animated: true)
         }
         RunLoop.main.add(timer, forMode: .common)
         htmlFullscreenPlaceholderTimer = timer

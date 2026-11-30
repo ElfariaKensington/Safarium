@@ -26,6 +26,20 @@ final class HTMLVideoFullscreenWindow: NSWindow {
 /// Animates `contentHostView.layer.transform` directly (single live Chromium `CALayerHost` with
 /// zero duplicate `CALayerHost` mirrors, zero off-screen parking, and zero post-animation layer
 /// swaps) to avoid `CAContext` ownership flicker and white-frame flashes.
+/// Host view that preserves an explicit GPU `layer.transform` across AppKit's internal
+/// `_enterFullScreen` layout pass so `toggleFullScreen` never flashes 1 frame at identity.
+private final class FullscreenContentHostView: NSView {
+    var pinnedTransform: CATransform3D = CATransform3DIdentity {
+        didSet { layer?.transform = pinnedTransform }
+    }
+    override func layout() {
+        super.layout()
+        if let l = layer, l.animation(forKey: "sxVideoFSTransform") == nil {
+            l.transform = pinnedTransform
+        }
+    }
+}
+
 final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDelegate {
 
     private static let transformAnimKey = "sxVideoFSTransform"
@@ -33,7 +47,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     private let rootView = NSView()
     private let backdropView = NSView()
-    private let contentHostView = NSView()
+    private let contentHostView = FullscreenContentHostView()
 
     private weak var hostedTab: BrowserTabEngine?
     private var sourceScreenRectProvider: (() -> NSRect)?
@@ -171,22 +185,30 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         transitionToken &+= 1
         let token = transitionToken
 
-        win.alphaValue = 0.001
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = false
         if win.frame != fullScreenTargetFrame {
             win.setFrame(fullScreenTargetFrame, display: false)
         }
+        let initialSourceRect = resolvedSourceScreenRect(for: win)
+        let initialTransform = transformForFittingContent(in: initialSourceRect, window: win)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        backdropView.isHidden = false
         backdropView.layer?.removeAllAnimations()
         backdropView.layer?.opacity = 0.0
         contentHostView.layer?.removeAllAnimations()
-        contentHostView.layer?.transform = CATransform3DIdentity
         contentHostView.frame = rootView.bounds
+        contentHostView.pinnedTransform = initialTransform
         contentHostView.isHidden = false
         contentHostView.alphaValue = 1.0
+        // Order `win` above `browserWindow` with `alphaValue = 0.01` during prep:
+        // macOS treats it as un-occluded so Chromium composites live fullscreen video frames
+        // (preventing a solid-black zoom), while keeping the intermediate resize invisible
+        // until `#movie_player` has actually laid out at fullscreen dimensions.
+        win.alphaValue = 0.01
         CATransaction.commit()
 
         // Reparent directly without `detachFromParentView()` (which calls `SetFocus(false)` and causes
@@ -199,9 +221,9 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         tab.setTabActive(true)
 
         if browserWindowNumber > 0 {
-            win.order(.below, relativeTo: browserWindowNumber)
+            win.order(.above, relativeTo: browserWindowNumber)
         } else {
-            win.orderBack(nil)
+            win.orderFrontRegardless()
         }
 
         let targetSize = fullScreenTargetFrame.size
@@ -226,9 +248,9 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             if relaidOutAt == nil, abs(tab.viewportHeight - baselineViewport) > 2.0 {
                 relaidOutAt = now
             }
-            let ready = (matchedAt.map { now - $0 > 0.032 } ?? false)
-                && ((relaidOutAt.map { now - $0 > 0.032 } ?? false) || (matchedAt.map { now - $0 > 0.085 } ?? false))
-            guard ready || (now - started) > 0.35 else { return }
+            let ready = (matchedAt.map { now - $0 > 0.050 } ?? false)
+                && ((relaidOutAt.map { now - $0 > 0.050 } ?? false) || (matchedAt.map { now - $0 > 0.20 } ?? false))
+            guard ready || (now - started) > 0.40 else { return }
             t.invalidate()
             self.prepareTimer = nil
             self.dbg("enter prepared in \(Int((now - started)*1000))ms shown=\(shown) target=\(targetSize) matched=\(matchedAt != nil) relaid=\(relaidOutAt != nil)")
@@ -324,7 +346,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         backdropView.layer?.removeAllAnimations()
         backdropView.layer?.opacity = 0.0
         contentHostView.layer?.removeAllAnimations()
-        contentHostView.layer?.transform = startTransform
+        contentHostView.pinnedTransform = startTransform
         contentHostView.isHidden = false
         contentHostView.alphaValue = 1.0
         window.isOpaque = false
@@ -347,7 +369,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         backdropView.layer?.removeAllAnimations()
         backdropView.layer?.opacity = 1.0
         contentHostView.layer?.removeAllAnimations()
-        contentHostView.layer?.transform = CATransform3DIdentity
+        contentHostView.pinnedTransform = CATransform3DIdentity
         CATransaction.commit()
     }
 
@@ -377,7 +399,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             anim.timingFunction = timing
             anim.fillMode = .forwards
             anim.isRemovedOnCompletion = false
-            contentLayer.transform = targetTransform
+            contentHostView.pinnedTransform = targetTransform
             contentLayer.add(anim, forKey: Self.transformAnimKey)
         }
         if let backdropLayer = backdropView.layer {
@@ -402,7 +424,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contentHostView.layer?.removeAnimation(forKey: Self.transformAnimKey)
-        contentHostView.layer?.transform = CATransform3DIdentity
+        contentHostView.pinnedTransform = CATransform3DIdentity
         backdropView.layer?.removeAnimation(forKey: Self.backdropAnimKey)
         CATransaction.commit()
     }
@@ -413,13 +435,14 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contentHostView.layer?.removeAnimation(forKey: Self.transformAnimKey)
-        contentHostView.layer?.transform = CATransform3DIdentity
+        contentHostView.pinnedTransform = CATransform3DIdentity
         backdropView.layer?.removeAnimation(forKey: Self.backdropAnimKey)
         backdropView.layer?.opacity = 1.0
-        // Hide the auxiliary backdrop view once the window itself is opaque black so WindowServer
-        // keeps Chromium's HDR/EDR video CALayerHost in direct hardware overlay without brightness flicker.
+        // Hide the auxiliary backdrop view and titlebar container once the window is opaque black so
+        // macOS Tahoe's glass titlebar layer never overlaps Chromium's HDR/EDR video plane.
         backdropView.isHidden = true
         if let win = window {
+            win.standardWindowButton(.closeButton)?.superview?.isHidden = true
             win.isOpaque = true
             win.backgroundColor = .black
         }
