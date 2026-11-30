@@ -257,6 +257,7 @@ final class SafariTabDragCoordinator: NSObject {
         guard let hostView = dragPanel?.contentView else { return }
         lastFrameTime = CACurrentMediaTime()
         let link = hostView.displayLink(target: self, selector: #selector(handleDragDisplayLink(_:)))
+        link.preferFullRefreshRate()
         link.add(to: .main, forMode: .common)
         link.add(to: .main, forMode: .eventTracking)
         dragDisplayLink = link
@@ -661,6 +662,7 @@ final class SafariTabDragCoordinator: NSObject {
             return
         }
         let link = hostView.displayLink(target: self, selector: #selector(handleSettleDisplayLink(_:)))
+        link.preferFullRefreshRate()
         link.add(to: .main, forMode: .common)
         settleDisplayLink = link
     }

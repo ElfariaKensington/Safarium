@@ -152,6 +152,7 @@ final class HDRPillHighlightView: NSView {
             metalLayer?.isHidden = true
             metalLayer?.opacity = 0.0
             metalLayer?.wantsExtendedDynamicRangeContent = false
+            lastSheenKey = nil
             if #available(macOS 26.0, *) {
                 metalLayer?.preferredDynamicRange = .standard
                 layer?.preferredDynamicRange = .standard
@@ -182,20 +183,27 @@ final class HDRPillHighlightView: NSView {
         renderMetalEDRSheen()
     }
 
+    /// The sheen is a flat fill: identical inputs give an identical drawable. Toolbar refreshes and every layout pass
+    /// of a window resize re-rendered it, and `nextDrawable()` can block the main thread waiting for a free drawable.
+    private var lastSheenKey: String?
+
     private func renderMetalEDRSheen() {
         guard !isFocused,
               !BrowserSettings.shared.isToolbarGlassHDRDisabled,
               let ml = metalLayer,
               let queue = commandQueue,
               ml.drawableSize.width >= 2,
-              ml.drawableSize.height >= 2,
-              let drawable = ml.nextDrawable(),
-              let cmdBuffer = queue.makeCommandBuffer() else {
+              ml.drawableSize.height >= 2 else {
             return
         }
-
         let screen = window?.screen ?? NSScreen.main
         let exposure = Double(SafariMetrics.activeTabLinearExposure(for: screen))
+        let key = "\(ml.drawableSize.width)x\(ml.drawableSize.height)|\(exposure)|\(isLightInkOnDark)"
+        guard key != lastSheenKey, let drawable = ml.nextDrawable(), let cmdBuffer = queue.makeCommandBuffer() else {
+            return
+        }
+        lastSheenKey = key
+
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .clear

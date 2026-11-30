@@ -1854,9 +1854,7 @@ final class ElasticScrollEngine: NSObject {
         if displayLink == nil, let view = targetView {
             let link: CADisplayLink = (ScrollDebugLog.isEnabled ? NSScreen.main?.displayLink(target: self, selector: #selector(handleDisplayLinkTick(_:))) : nil)
                 ?? view.displayLink(target: self, selector: #selector(handleDisplayLinkTick(_:)))
-            if #available(macOS 14.0, *) {
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
-            }
+            link.preferFullRefreshRate()
             link.add(to: .main, forMode: .common)
             displayLink = link
         }

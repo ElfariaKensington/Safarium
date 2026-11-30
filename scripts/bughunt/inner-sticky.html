@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>INNER-STICKY</title>
+<!-- ChatGPT-like layout: the document never scrolls; a thread scroller does, with a sticky header inside it. -->
+<style>
+  html, body { height: 100%; margin: 0; overflow: hidden; font: 15px -apple-system; }
+  #thread { height: 100%; overflow-y: auto; }
+  #page-header { position: sticky; top: 0; height: 52px; background: #fff; border-bottom: 1px solid #ddd; display: flex; align-items: center; padding: 0 16px; z-index: 2; }
+  p { margin: 0; padding: 14px 16px; border-bottom: 1px solid #f0f0f0; }
+  #docsticky { position: sticky; top: 0; }
+</style>
+<div id=thread>
+  <div id=page-header>Thread header</div>
+  <script>for (let i = 0; i < 80; i++) document.write('<p>message ' + i + '</p>');</script>
+</div>

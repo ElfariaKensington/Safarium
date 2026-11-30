@@ -1624,7 +1624,11 @@ void SXBrowserApp::OnBeforeCommandLineProcessing(
   // Safari has no FedCM either; with the API hidden (disable-blink-features) Google Identity
   // Services and other IdPs fall back to their iframe / popup flows.
   command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,InterestFeedContentSuggestions,FedCm");
-  command_line->AppendSwitchWithValue("disable-blink-features", "FedCm");
+  // Web Share has no share sheet behind it in this embedding: navigator.share() never settled, so share buttons
+  // on sites (YouTube, news) silently did nothing. Hidden, sites fall back to their own copy-link / share menus.
+  // Document Picture-in-Picture likewise has no window behind it here (requestWindow() rejects with an internal
+  // error), so sites that feature-detect it (Meet, players' mini views) broke instead of using video PiP.
+  command_line->AppendSwitchWithValue("disable-blink-features", "FedCm,WebShare,DocumentPictureInPictureAPI");
 
   // Disable Chromium's built-in macOS HistorySwiper / HistoryOverlayView (circular Back/Forward arrows);
   // Safarium's native AppKit SwipeNavigationController handles 120Hz Safari page-slide gestures exclusively.

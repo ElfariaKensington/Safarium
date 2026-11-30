@@ -878,11 +878,30 @@ final class FaviconCache {
         touchCacheDir.appendingPathComponent("\(safeFilename(host)).meta.json")
     }
 
+    private static let diskWriteQueue = DispatchQueue(label: "safarium.favicon.disk", qos: .utility)
+
+    /// Blocks until queued favicon PNG writes have landed (tests, and anything that reads the files right away).
+    func waitForPendingDiskWrites() {
+        Self.diskWriteQueue.sync {}
+    }
+    private var lastSavedImageByHost: [String: ObjectIdentifier] = [:]
+
+    /// PNG-encodes and writes off the main thread, once per delivered image: pages re-announce their favicon (and a
+    /// window resize re-delivered it), and each main-thread encode + atomic write cost a frame.
     private func saveToDisk(image: NSImage, host: String) {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else { return }
-        try? png.write(to: diskURL(forHost: host), options: .atomic)
+        lock.lock()
+        let id = ObjectIdentifier(image)
+        let unchanged = lastSavedImageByHost[host] == id
+        lastSavedImageByHost[host] = id
+        lock.unlock()
+        guard !unchanged else { return }
+        let url = diskURL(forHost: host)
+        Self.diskWriteQueue.async {
+            guard let tiff = image.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let png = rep.representation(using: .png, properties: [:]) else { return }
+            try? png.write(to: url, options: .atomic)
+        }
     }
 
     private func saveTouchIconToDisk(_ result: TouchIconResult, host: String) {

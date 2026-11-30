@@ -38,6 +38,7 @@ final class FaviconCacheTests: HermeticTestCase {
     private var cache: FaviconCache { FaviconCache.shared }
 
     override func tearDown() {
+        cache.waitForPendingDiskWrites()
         for host in hosts {
             try? FileManager.default.removeItem(at: cache.diskURL(forHost: host))
             try? FileManager.default.removeItem(at: cache.touchImageDiskURL(forHost: host))
@@ -119,6 +120,7 @@ final class FaviconCacheTests: HermeticTestCase {
     func testStoreWritesPNGToTheDiskCache() throws {
         let host = freshHost()
         cache.store(FaviconFixtures.solid(20), forURL: URL(string: "https://\(host)/")!)
+        cache.waitForPendingDiskWrites()
         let written = try XCTUnwrap(NSImage(contentsOf: cache.diskURL(forHost: host)))
         XCTAssertEqual(FaviconCache.pixelSize(of: written)?.width, 20)
     }

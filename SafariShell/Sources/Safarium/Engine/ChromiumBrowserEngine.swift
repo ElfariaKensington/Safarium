@@ -318,6 +318,8 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
 
     private let isPrivate: Bool
     private var sxTab: SXBrowserTab?
+    /// Set when the shell closes the tab, so `browserTabDidClose` can tell a page-initiated close apart.
+    private var shellRequestedClose = false
     private let fallbackView = NSView()
     private var nativePageMode: NativePageMode = .none
     private var showingStartPage: Bool { nativePageMode != .none }
@@ -885,7 +887,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     var isAudioMuted: Bool {
         sxTab?.isAudioMuted() ?? false
     }
-    func closeTab() { sxTab?.close() }
+    func closeTab() {
+        shellRequestedClose = true
+        sxTab?.close()
+    }
 
     func sampleTopEdgeColor(stripHeight: CGFloat, completion: @escaping (TopEdgeColorSample?) -> Void) {
         if showingStartPage {
@@ -1040,6 +1045,13 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
 
     func browserTabDidCloseAuthPopup(_ tab: SXBrowserTab) {
         delegate?.tabEngineDidCloseAuthPopup(self)
+    }
+
+    /// Fires after the CEF browser is gone. When the shell did not close it, the page did (`window.close()`).
+    func browserTabDidClose(_ tab: SXBrowserTab) {
+        guard tab === sxTab, !shellRequestedClose else { return }
+        shellRequestedClose = true
+        delegate?.tabEngineDidCloseFromPage(self)
     }
 
     func browserTab(_ tab: SXBrowserTab, didUpdateScrollY scrollY: CGFloat, contentHeight: CGFloat) {

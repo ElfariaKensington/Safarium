@@ -101,4 +101,56 @@ enum DebugTrackpadReplay {
         activeTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
+
+    /// Replays a trackpad pinch ("<totalMagnification> <seconds> [holdSec] [xf] [yf]") through the app's event queue at
+    /// 120 Hz, so the magnify monitor and the Tab Overview pinch see it like a real one. Logs to stderr.
+    static func pinch(spec: String, in window: NSWindow) {
+        activeTimer?.invalidate()
+        activeTimer = nil
+        let p = spec.split(separator: " ").compactMap { Double($0) }
+        let total = p.count > 0 ? p[0] : -1.2
+        let dur = p.count > 1 ? p[1] : 0.45
+        let hold = p.count > 2 ? p[2] : 0
+        let xf = p.count > 3 ? p[3] : 0.5
+        let yf = p.count > 4 ? p[4] : 0.5
+        let n = max(2, Int(dur * 120))
+        var steps: [(Double, Int64)] = [(0, 1)]
+        for i in 0..<n {
+            let t = (Double(i) + 0.5) / Double(n)
+            steps.append((total / Double(n) * 1.5 * (1 - pow(2 * t - 1, 2)), 2))
+        }
+        for _ in 0..<Int(hold * 120) { steps.append((0, 2)) }
+        steps.append((0, 4))
+        let frame = window.frame
+        let screenH = NSScreen.screens.first?.frame.height ?? frame.maxY
+        let pt = CGPoint(x: frame.minX + frame.width * xf, y: screenH - (frame.minY + frame.height * (1 - yf)))
+        var i = 0
+        var reported = false
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { t in
+            guard i < steps.count else {
+                t.invalidate()
+                if activeTimer === t { activeTimer = nil }
+                return
+            }
+            let (mag, phase) = steps[i]; i += 1
+            guard let e = CGEvent(source: nil) else { return }
+            e.type = CGEventType(rawValue: 29)!                                  // gesture; AppKit maps HID zoom to .magnify
+            e.location = pt
+            e.setIntegerValueField(CGEventField(rawValue: 110)!, value: 8)       // gesture HID type: zoom
+            e.setDoubleValueField(CGEventField(rawValue: 113)!, value: mag)      // magnification
+            e.setIntegerValueField(CGEventField(rawValue: 132)!, value: phase)   // 1 began, 2 changed, 4 ended
+            e.timestamp = CGEventTimestamp(ProcessInfo.processInfo.systemUptime * 1e9)
+            SyntheticEventTargeting.target(e, window: window,
+                                           pointInWindow: NSPoint(x: frame.width * xf, y: frame.height * (1 - yf)))
+            guard let ev = NSEvent(cgEvent: e) else { return }
+            if !reported {
+                reported = true
+                fputs("[pinch-replay] type=\(ev.type.rawValue) mag=\(ev.type == .magnify ? ev.magnification : -99) phase=\(ev.type == .magnify ? ev.phase.rawValue : 0)\n", stderr)
+            }
+            // Posted gesture events skip local monitors; dispatch directly (monitors run inside sendEvent).
+            NSApp.sendEvent(ev)
+        }
+        activeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
 }

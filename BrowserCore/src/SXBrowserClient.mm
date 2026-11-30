@@ -206,6 +206,32 @@ static NSString* SXMediaQuestion(uint32_t mediaMask, NSString* displayHost) {
 
 // Shows the sheet on the tab's window (or app-modal without one). `completion` runs once on the main thread with
 // YES for Allow; it does not run if the alert is closed by `SXDismissPermissionAlert`.
+static NSHashTable<NSAlert*>* SXCancelledPermissionAlerts() {
+  static NSHashTable<NSAlert*>* table;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ table = [NSHashTable weakObjectsHashTable]; });
+  return table;
+}
+
+// Safari asks when you are looking at the page: a prompt from a background tab (or a window not on screen) waits
+// until its tab is shown. Before, it went to a window that showed another tab, or to an app-modal alert, and requests
+// such as MIDI or window management from a background tab never got an answer.
+static void SXPresentPermissionSheetWhenVisible(NSAlert* alert, __weak SXBrowserTab* weakTab,
+                                                void (^finish)(NSModalResponse)) {
+  if ([SXCancelledPermissionAlerts() containsObject:alert]) return;
+  SXBrowserTab* tab = weakTab;
+  if (!tab) return;
+  NSView* view = tab.contentView;
+  NSWindow* window = view.window;
+  if (window && window.isVisible && !view.isHiddenOrHasHiddenAncestor) {
+    [alert beginSheetModalForWindow:window completionHandler:finish];
+    return;
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    SXPresentPermissionSheetWhenVisible(alert, weakTab, finish);
+  });
+}
+
 static NSAlert* SXPresentPermissionAlert(SXBrowserTab* tab, NSString* question, NSString* detail,
                                          void (^completion)(BOOL allow)) {
   NSAlert* alert = [[NSAlert alloc] init];
@@ -224,21 +250,17 @@ static NSAlert* SXPresentPermissionAlert(SXBrowserTab* tab, NSString* question, 
       completion(resp == NSAlertFirstButtonReturn);
     }
   };
-  NSWindow* hostWindow = tab.contentView.window;
-  if (hostWindow) {
-    [alert beginSheetModalForWindow:hostWindow completionHandler:finish];
-  } else {
-    finish([alert runModal]);
-  }
+  SXPresentPermissionSheetWhenVisible(alert, tab, finish);
   return alert;
 }
 
 static void SXDismissPermissionAlert(NSAlert* alert) {
+  [SXCancelledPermissionAlerts() addObject:alert];  // still waiting for its tab: never show it
   NSWindow* sheet = alert.window;
   NSWindow* parent = sheet.sheetParent;
   if (parent) {
     [parent endSheet:sheet returnCode:NSModalResponseAbort];
-  } else {
+  } else if (sheet.isVisible) {
     [sheet orderOut:nil];
   }
 }

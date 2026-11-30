@@ -82,8 +82,8 @@ function evaluate(r) {
     if (!r.steps?.length) c.scroll = S;
     else {
       const tall = r.page && r.page.scrollH > r.page.vh * 1.3;
-      c.scroll = r.scroll?.moved ? (r.scroll.backAtTop ? P : W) : (tall ? W : P);
-      if (!r.scroll?.moved && tall) why.push(`wheel did not scroll (scrollHeight ${r.page.scrollH}, vh ${r.page.vh})`);
+      c.scroll = r.scroll?.moved ? (r.scroll.backAtTop ? P : W) : (tall && !r.scroll?.locked ? W : P);
+      if (!r.scroll?.moved && tall && !r.scroll?.locked) why.push(`wheel did not scroll (scrollHeight ${r.page.scrollH}, vh ${r.page.vh})`);
       if (r.scroll?.moved && !r.scroll.backAtTop) why.push(`did not return to top after scrolling back (y=${r.scroll.backPos?.y}, inner=${r.scroll.backPos?.inner})`);
     }
   }

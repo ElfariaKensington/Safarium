@@ -2428,6 +2428,25 @@ class SXHelperApp : public CefApp,
             return false;
           }
 
+          // A sticky element sticks to its nearest scroll container. Only one that sticks to the viewport, or to an
+          // inner scroller whose top edge itself sits under the toolbar, needs the inset. ChatGPT's `#page-header`
+          // sticks inside the thread scroller, which already starts below `html { border-top }`: shifting it left an
+          // inset-high band of scrolling text between the toolbar and the header.
+          function stickyNeedsInset(el) {
+            const h = sxTopInset.px;
+            for (let n = el.assignedSlot || el.parentElement || (el.parentNode && el.parentNode.host) || null, hop = 0;
+                 n && n !== document.body && n !== document.documentElement && hop < 48;
+                 n = n.assignedSlot || n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
+              let ncs;
+              try { ncs = window.getComputedStyle(n); } catch (_) { return true; }
+              const ox = ncs.overflowX, oy = ncs.overflowY;
+              if ((ox === 'visible' || ox === 'clip') && (oy === 'visible' || oy === 'clip')) continue;
+              const top = n.getBoundingClientRect().top + (parseFloat(ncs.borderTopWidth) || 0);
+              return top >= -1 && top < h - 1;
+            }
+            return true;
+          }
+
           function qualifies(el, cs) {
             const pos = cs.position;
             if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') return null;
@@ -2437,6 +2456,7 @@ class SXHelperApp : public CefApp,
             if (hasAutoTop(el)) return null;
             const top = pxTop(cs);
             if (top === null || top < -1 || top > MAX_SHIFTED_TOP) return null;
+            if (pos === 'sticky' && !stickyNeedsInset(el)) return null;
             const r = el.getBoundingClientRect();
             if (r.width < 1 || r.height < 1) return null;
             if (pos === 'absolute') {
@@ -2591,7 +2611,8 @@ class SXHelperApp : public CefApp,
               try { cs = window.getComputedStyle(el); } catch (_) { continue; }
               const pos = cs.position;
               if ((pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') ||
-                  (pos === 'absolute' && !onInitialContainingBlock(el))) {
+                  (pos === 'absolute' && !onInitialContainingBlock(el)) ||
+                  (pos === 'sticky' && !stickyNeedsInset(el))) {
                 unshift(el);
                 rememberUnshifted(el);
                 continue;
@@ -2673,10 +2694,73 @@ class SXHelperApp : public CefApp,
             if (c !== edgeColor) { edgeColor = c; writeSheet(); }
           }
 
+          // Viewport-tall app shells (ChatGPT: body > div > div { height: 100svh }, the page never scrolls in Chrome)
+          // start below `html { border-top }`, so their bottom inset-high strip (composer, sidebar footer) sat below
+          // the window and the document scrolled by the inset. When the document overflows by exactly the inset,
+          // shrink the shell's viewport-tall boxes to the visible height and stop the document scroll (as in Chrome);
+          // keep the fit only if the shell's root then ends at the viewport bottom.
+          let appShell = null;   // { h, els: [{ el, height:[v,prio], maxHeight:[v,prio] }], overflow:[v,prio] }
+          function restoreAppShell() {
+            if (!appShell) return;
+            const s = appShell; appShell = null;
+            selfMutating++;
+            try {
+              for (const r of s.els) {
+                r.el.style.setProperty('height', r.height[0], r.height[1]);
+                r.el.style.setProperty('max-height', r.maxHeight[0], r.maxHeight[1]);
+              }
+              document.documentElement.style.setProperty('overflow', s.overflow[0], s.overflow[1]);
+            } catch (_) {} finally { selfMutating--; }
+          }
+          function fitAppShell() {
+            const h = sxTopInset.px;
+            if (appShell && (appShell.h !== h || !appShell.els.every(r => r.el.isConnected))) restoreAppShell();
+            if (appShell || h <= 0 || !document.body) return;
+            const vh = window.innerHeight || 0;
+            const de = document.documentElement;
+            const se = document.scrollingElement || de;
+            const over = se.scrollHeight - vh;
+            if (vh <= h || over < h - 2 || over > h + 2) return;
+            // Every in-flow, viewport-tall box in the shell's top levels (display:contents wrappers are see-through).
+            const found = [];
+            let level = Array.from(document.body.children), visited = 0;
+            for (let depth = 0; depth < 10 && level.length && visited < 600; depth++) {
+              const next = [];
+              for (const el of level) {
+                if (++visited > 600) break;
+                const cs = window.getComputedStyle(el);
+                if (cs.display === 'contents') { for (const c of el.children) next.push(c); continue; }
+                const r = el.getBoundingClientRect();
+                if (Math.abs(r.top - h) > 1 || r.height < vh - 1) continue;
+                if (cs.position !== 'static' && cs.position !== 'relative') continue;
+                if (Math.abs(r.height - vh) <= 1) found.push(el);
+                for (const c of el.children) next.push(c);
+              }
+              level = next;
+            }
+            if (!found.length) return;
+            const v = 'calc(100dvh - ' + h + 'px)';
+            appShell = { h: h, els: [], overflow: [de.style.getPropertyValue('overflow'), de.style.getPropertyPriority('overflow')] };
+            selfMutating++;
+            try {
+              for (const el of found) {
+                appShell.els.push({ el: el,
+                                    height: [el.style.getPropertyValue('height'), el.style.getPropertyPriority('height')],
+                                    maxHeight: [el.style.getPropertyValue('max-height'), el.style.getPropertyPriority('max-height')] });
+                el.style.setProperty('height', v, 'important');
+                el.style.setProperty('max-height', v, 'important');
+              }
+              de.style.setProperty('overflow', 'hidden', 'important');
+            } catch (_) {} finally { selfMutating--; }
+            if (found[0].getBoundingClientRect().bottom > vh + 1) restoreAppShell();
+            else if (window.scrollY) window.scrollTo(0, 0);
+          }
+
           function probe(compactTopOnly) {
             if (observer) observer.takeRecords();
             if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
             if (isFullscreenActive()) {
+              restoreAppShell();
               if (shifted.size > 0) {
                 for (const el of Array.from(shifted.keys())) unshift(el);
               }
@@ -2688,7 +2772,8 @@ class SXHelperApp : public CefApp,
             }
             writeSheet();
             const h = sxTopInset.px;
-            if (h <= 0 || !document.body || !document.elementsFromPoint) return;
+            if (h <= 0 || !document.body || !document.elementsFromPoint) { restoreAppShell(); return; }
+            if (!compactTopOnly) fitAppShell();
             const preShiftedCount = shifted.size;
             if (dirtyShifted.size > 0) {
               const toRefresh = Array.from(dirtyShifted);
@@ -2739,6 +2824,19 @@ class SXHelperApp : public CefApp,
                 let stack;
                 try { stack = document.elementsFromPoint(x, ys[yi]); } catch (_) { continue; }
                 visit(stack, x, ys[yi], 0, new Set(), yi < TOP_BAND_YS);
+              }
+            }
+            // Hit-testing skips `pointer-events: none` layers, so a click-through title bar whose own controls miss
+            // the probe columns (ChatGPT's fixed `header.shell-header-controls`: chat title, Share, menu) stayed at
+            // top 0 under the toolbar. Offer page header landmarks to shift() directly; it applies the same rules.
+            if (!compactTopOnly) {
+              let landmarks = null;
+              try { landmarks = document.querySelectorAll('header, [role="banner"]'); } catch (_) {}
+              for (let i = 0; landmarks && i < landmarks.length && i < 40; i++) {
+                const el = landmarks[i];
+                if (seen.has(el)) continue;
+                seen.add(el);
+                shift(el);
               }
             }
             if ((window.scrollY || 0) < h + 2) updateEdgeColor();
@@ -2845,6 +2943,7 @@ class SXHelperApp : public CefApp,
             if (v === sxTopInset.px) return;
             sxTopInset.px = v;
             for (const el of Array.from(shifted.keys())) unshift(el);
+            restoreAppShell();
             watchedUnshifted.clear();
             writeSheet();
             probe(false);

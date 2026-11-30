@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SHELL_DIR="$ROOT_DIR/SafariShell"
-BUILD_DIR="$ROOT_DIR/build"
+BUILD_DIR="${SAFARIUM_BUILD_DIR:-$ROOT_DIR/build}"
 APP_BUNDLE="$BUILD_DIR/Safarium.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"

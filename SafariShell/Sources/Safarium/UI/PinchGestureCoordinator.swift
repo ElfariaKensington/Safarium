@@ -30,7 +30,7 @@ final class PinchGestureCoordinator {
         case closingOverview
     }
 
-    private static let debugPinch = ProcessInfo.processInfo.environment["SAFARIUM_DEBUG_PINCH"] == "1"
+    static let debugPinch = ProcessInfo.processInfo.environment["SAFARIUM_DEBUG_PINCH"] == "1"
 
     private var mode: Mode = .idle
     private var beganPassedToChromium: Bool = false
@@ -51,6 +51,7 @@ final class PinchGestureCoordinator {
     private var overshootAccum: CGFloat = 0.0
     private var overshootAnchorInWindow: NSPoint = .zero
     private var needsResetPageScaleOnEnd: Bool = false
+    private var pinchEndGeneration = 0
 
     /// Reflects whether Tab Overview is currently targeted open (used by both pinch and button toggles).
     var overviewOpenTarget: Bool = false
@@ -93,6 +94,7 @@ final class PinchGestureCoordinator {
         let ended = e.phase.contains(.ended) || e.phase.contains(.cancelled)
 
         if began {
+            pinchEndGeneration += 1
             let currentScale = tab.isNativeInternalPage ? 1.0 : max(1.0, tab.pageScale)
             tab.setPinchInteractionActive(true)
             mode = .undecided
@@ -126,7 +128,18 @@ final class PinchGestureCoordinator {
             return false
         }
         if ended {
-            tab.setPinchInteractionActive(false)
+            if mode == .openingOverview || mode == .closingOverview {
+                // Ending the pinch lets the page sample its top-edge color (a GPU readback) ~30 ms later, which
+                // dropped frames of the zoom that is about to run: signal it once the zoom has landed.
+                pinchEndGeneration += 1
+                let gen = pinchEndGeneration
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    guard let self, self.pinchEndGeneration == gen else { return }
+                    tab.setPinchInteractionActive(false)
+                }
+            } else {
+                tab.setPinchInteractionActive(false)
+            }
         }
         pinchAccum += e.magnification
 
@@ -173,7 +186,6 @@ final class PinchGestureCoordinator {
                     pinchTabID = tab.tabID
                     overviewOpenTarget = true
                     context.onSetOverviewSnapshotCapturePaused(true)
-                    context.onUpdateToolbarForOverview(true)
                     overview.apply(theme: context.currentTheme)
                     overview.beginZoomTransition(
                         cards: context.buildOverviewCards(),
@@ -335,14 +347,21 @@ final class PinchGestureCoordinator {
         let span = max(0.001, 1.0 - minRatio)
         let t = (1.0 - ratio) / span
         let posT = max(0.0, min(1.0, t))
+        overview.setInteractiveZoomFrame(Self.pinchFrame(ratio: ratio, posT: posT, page: page, card: card), backdrop: posT)
+    }
+
+    /// The zooming page's rect for a pinch ratio. Its shape morphs from the page's to the card's as it travels, and
+    /// at the card's width it IS the card rect: the card's title never slides up under the toolbar mid-pinch, and
+    /// neither releasing (spring to the card) nor starting a pinch-out from the grid jumps the card's height.
+    static func pinchFrame(ratio: CGFloat, posT: CGFloat, page: NSRect, card: NSRect) -> NSRect {
         let w = page.width * ratio
-        let h = page.height * ratio
+        let pageShapeH = page.height * ratio
+        let cardShapeH = card.height * (w / max(1, card.width))
+        let h = pageShapeH + (cardShapeH - pageShapeH) * posT
         let cx = page.midX + (card.midX - page.midX) * posT
-        let cy = page.midY + (card.midY - page.midY) * posT
-        overview.setZoomFrame(
-            NSRect(x: cx - w * 0.5, y: cy - h * 0.5, width: w, height: h),
-            backdrop: posT
-        )
+        let centeredTop = page.midY - h * 0.5
+        let y = centeredTop + (card.minY - centeredTop) * posT
+        return NSRect(x: cx - w * 0.5, y: y, width: w, height: h)
     }
 
     private func finishPinchTransition(opening: Bool, context: Context) {

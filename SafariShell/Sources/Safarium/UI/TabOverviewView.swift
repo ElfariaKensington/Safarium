@@ -98,6 +98,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     }
 
     deinit {
+        interactiveLink?.invalidate()
         springDisplayLink?.invalidate()
         springDisplayLink = nil
         releaseCachedCards()
@@ -294,6 +295,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     }
 
     func beginZoomTransition(cards: [CardModel], tabId: String?, progress: CGFloat) {
+        stopInteractiveRendering(flush: false)
         springDisplayLink?.invalidate()
         springDisplayLink = nil
         springState = nil
@@ -330,6 +332,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
                 width: max(1, card.frame.width),
                 height: max(1, card.frame.height - hh)
             )
+            prepareZoomCard(card)
         } else {
             let p = fullPageRect
             zoomAnchorInDoc = NSRect(x: p.midX - p.width * 0.175, y: p.midY - p.height * 0.175, width: p.width * 0.35, height: p.height * 0.35)
@@ -371,18 +374,10 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        if let card = zoomTargetCard, zoomCardRestFrame.width > 1 {
-            var f = zoomCardRestFrame
-            f.size.height = TabOverviewCardView.headerHeight + max(1, rect.height / k)
-            if abs(card.frame.height - f.height) > 0.01 || card.frame.origin != f.origin {
-                card.frame = f
-                card.layoutZoomSnapshotOnly()
-            }
-        }
-
         // Real Safari: overview backdrop becomes solid quickly as soon as the page detaches from full-bleed edges
-        backdropView.alphaValue = max(0, min(1, cardProgress * 3.2))
-        searchPillContainer.alphaValue = max(0, min(1, (cardProgress - 0.45) / 0.45))
+        // Fades go straight to layer opacity: NSView.alphaValue re-renders the views' contents (icons, text) every frame.
+        backdropView.setLayerOpacity(cardProgress * 3.2)
+        searchPillContainer.setLayerOpacity((cardProgress - 0.45) / 0.45)
 
         if let layer = gridCanvasView.layer {
             let b = gridCanvasView.bounds
@@ -400,11 +395,67 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             t = CATransform3DScale(t, k, k, 1)
             layer.transform = t
         }
-        zoomTargetCard?.setZoomPresentation(cardProgress: cardProgress)
+        if let card = zoomTargetCard {
+            card.setZoomPresentation(cardProgress: cardProgress)
+            // The card was laid out once at its tallest zoom height: per frame only its clip moves (no view geometry,
+            // layout, tracking-area or redraw work), which kept pinch frames over the 120 Hz budget.
+            card.setZoomVisibleBodyHeight(rect.height / k)
+        }
         CATransaction.commit()
     }
 
+    /// Lays the zooming card out once at the tallest height the zoom can show (the page's shape at the card's width)
+    /// and clips it from there on.
+    private func prepareZoomCard(_ card: TabOverviewCardView) {
+        let page = fullPageRect
+        let anchorW = max(1, zoomAnchorInDoc.width)
+        let tallest = max(zoomAnchorInDoc.height, ceil(anchorW * page.height / max(1, page.width)) + 2)
+        var f = zoomCardRestFrame
+        f.size.height = TabOverviewCardView.headerHeight + tallest
+        if card.frame != f {
+            card.frame = f
+            card.layoutSubtreeIfNeeded()
+        }
+        card.beginZoomClip()
+    }
+
+    // MARK: - Interactive (pinch) frames: drawn once per display refresh
+
+    private var interactiveLink: CADisplayLink?
+    private var pendingInteractiveFrame: (rect: NSRect, backdrop: CGFloat)?
+
+    /// Pinch input records the newest frame; a 120 Hz display link draws it. Trackpad events arrive off-vsync and
+    /// committing a Core Animation transaction per event both wasted work and judders against the display.
+    func setInteractiveZoomFrame(_ rect: NSRect, backdrop: CGFloat) {
+        zoomRect = rect
+        backdropLevel = backdrop
+        pendingInteractiveFrame = (rect, backdrop)
+        guard interactiveLink == nil else { return }
+        let link = displayLink(target: self, selector: #selector(handleInteractiveDisplayLink(_:)))
+        link.preferFullRefreshRate()
+        link.add(to: .main, forMode: .common)
+        link.add(to: .main, forMode: .eventTracking)
+        interactiveLink = link
+    }
+
+    @objc private func handleInteractiveDisplayLink(_ link: CADisplayLink) {
+        guard let p = pendingInteractiveFrame else { return }
+        pendingInteractiveFrame = nil
+        let t0 = CACurrentMediaTime()
+        setZoomFrame(p.rect, backdrop: p.backdrop)
+        if Self.debugFrames { pinchStats.add(start: t0, end: CACurrentMediaTime()) }
+    }
+
+    private func stopInteractiveRendering(flush: Bool) {
+        if Self.debugFrames { pinchStats.flush() }
+        if flush, let p = pendingInteractiveFrame, zoomCardId != nil { setZoomFrame(p.rect, backdrop: p.backdrop) }
+        pendingInteractiveFrame = nil
+        interactiveLink?.invalidate()
+        interactiveLink = nil
+    }
+
     private func restoreZoomCardFrame(_ card: TabOverviewCardView) {
+        card.endZoomClip()
         guard zoomCardRestFrame.width > 1, card.frame != zoomCardRestFrame else { return }
         card.frame = zoomCardRestFrame
         card.layoutSubtreeIfNeeded()
@@ -414,7 +465,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         let p = max(0, min(1, raw))
         transitionProgress = p
         guard zoomCardId != nil else {
-            backdropView.alphaValue = p
+            backdropView.setLayerOpacity(p)
             return
         }
         let a = fullPageRect
@@ -439,6 +490,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         velocity: Double = 0,
         completion: @escaping () -> Void
     ) {
+        stopInteractiveRendering(flush: true)
         springDisplayLink?.invalidate()
         springDisplayLink = nil
 
@@ -459,16 +511,40 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         )
 
         let link = displayLink(target: self, selector: #selector(handleSpringDisplayLink(_:)))
+        link.preferFullRefreshRate()
         link.add(to: .main, forMode: .common)
         link.add(to: .main, forMode: .eventTracking)
         springDisplayLink = link
     }
+
+    /// `SAFARIUM_DEBUG_OVERVIEW=1`: per-animation frame cadence and main-thread cost, printed to stderr.
+    static let debugFrames = ProcessInfo.processInfo.environment["SAFARIUM_DEBUG_OVERVIEW"] == "1"
+    private var debugFrameTimes: [CFTimeInterval] = []
+    private var debugMaxWork: CFTimeInterval = 0
+    private var pinchStats = FrameStats(label: "pinch")
 
     @objc private func handleSpringDisplayLink(_ link: CADisplayLink) {
         guard let st = springState else {
             link.invalidate()
             springDisplayLink = nil
             return
+        }
+        let workStart = CACurrentMediaTime()
+        defer {
+            if Self.debugFrames {
+                debugFrameTimes.append(workStart)
+                debugMaxWork = max(debugMaxWork, CACurrentMediaTime() - workStart)
+                if springState == nil, debugFrameTimes.count > 1 {
+                    let gaps = zip(debugFrameTimes.dropFirst(), debugFrameTimes).map { $0 - $1 }
+                    let mean = gaps.reduce(0, +) / Double(gaps.count)
+                    let slow = gaps.enumerated().filter { $0.element > 0.0125 }.map { String(format: "#%d:%.1f", $0.offset, $0.element * 1000) }
+                    fputs(String(format: "[overview] frames=%d meanGap=%.2fms maxGap=%.2fms maxWork=%.2fms fps=%.0f slow=%@\n",
+                                 debugFrameTimes.count, mean * 1000, (gaps.max() ?? 0) * 1000, debugMaxWork * 1000, 1 / mean,
+                                 slow.joined(separator: ",")), stderr)
+                    debugFrameTimes.removeAll()
+                    debugMaxWork = 0
+                }
+            }
         }
         let t = max(0.0, CACurrentMediaTime() - st.startTime)
         let x: Double
@@ -502,6 +578,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     }
 
     func endZoomTransition(keepPresented: Bool) {
+        stopInteractiveRendering(flush: false)
         springDisplayLink?.invalidate()
         springDisplayLink = nil
         springState = nil
@@ -519,8 +596,8 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         zoomAnchorInDoc = .zero
         zoomCardRestFrame = .zero
         scrollView.contentView.layer?.masksToBounds = true
-        backdropView.alphaValue = 1.0
-        searchPillContainer.alphaValue = 1.0
+        backdropView.setLayerOpacity(1)
+        searchPillContainer.setLayerOpacity(1)
         if !keepPresented {
             isHidden = true
             keyboardSelectedIndex = -1
@@ -544,9 +621,9 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
 
     func openAnimated(cards: [CardModel], completion: (() -> Void)? = nil) {
         isPresented = true
-        onPresentationStateChanged?(true)
         let activeId = cards.first(where: { $0.isActive })?.id ?? cards.first?.id
         beginZoomTransition(cards: cards, tabId: activeId, progress: 0.0)
+        onPresentationStateChanged?(true)
         springZoom(
             to: cardRect(for: activeId),
             backdrop: 1.0,
@@ -597,6 +674,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             return
         }
 
+        stopInteractiveRendering(flush: false)
         springDisplayLink?.invalidate()
         springDisplayLink = nil
         springState = nil
@@ -656,6 +734,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             width: max(1, targetFrame.width),
             height: max(1, targetFrame.height - hh)
         )
+        prepareZoomCard(newCard)
         zoomScrollOrigin = scrollView.contentView.bounds.origin
 
         scrollView.contentView.wantsLayer = true
@@ -794,7 +873,11 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             maxY = max(maxY, y + cardH)
         }
 
-        gridCanvasView.frame = NSRect(x: 0, y: 0, width: viewW, height: max(viewH, maxY + 60))
+        // The scroll view insets its content below the toolbar automatically: a canvas as tall as the view was always
+        // scrollable by that inset, so an overlay scroll bar flashed on every open.
+        let insets = scrollView.contentInsets
+        let visibleH = max(1, bounds.height - insets.top - insets.bottom)
+        gridCanvasView.frame = NSRect(x: 0, y: 0, width: viewW, height: max(visibleH, maxY + 60))
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -1055,7 +1138,7 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         let clamped = max(0, min(1, p))
         let radius = 12.0 * clamped
         cardSurface.layer?.cornerRadius = radius
-        headerBar.alphaValue = max(0, min(1, (clamped - 0.12) / 0.38))
+        headerBar.setLayerOpacity((clamped - 0.12) / 0.38)
         layer?.shadowOpacity = Float(0.14 * clamped)
         if bounds.width > 1, bounds.height > 1 {
             let r = min(radius, min(bounds.width, bounds.height) * 0.5)
@@ -1063,8 +1146,36 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         }
     }
 
-    func layoutZoomSnapshotOnly() {
-        snapshotView.layoutSubtreeIfNeeded()
+    private var zoomClip: CALayer?
+
+    func beginZoomClip() {
+        guard zoomClip == nil, let surface = cardSurface.layer else { return }
+        let m = CALayer()
+        m.backgroundColor = NSColor.black.cgColor
+        m.cornerCurve = .continuous
+        m.cornerRadius = surface.cornerRadius
+        m.frame = surface.bounds
+        surface.mask = m
+        zoomClip = m
+    }
+
+    /// Shows the header plus `bodyHeight` of the picture, top-anchored, without touching view geometry.
+    func setZoomVisibleBodyHeight(_ bodyHeight: CGFloat) {
+        guard let m = zoomClip else { return }
+        let total = min(bounds.height, Self.headerHeight + max(1, bodyHeight))
+        let r = CGRect(x: 0, y: bounds.height - total, width: bounds.width, height: total)
+        m.frame = r
+        m.cornerRadius = cardSurface.layer?.cornerRadius ?? 12.0
+        let cr = min(m.cornerRadius, min(r.width, r.height) * 0.5)
+        layer?.shadowPath = CGPath(roundedRect: r, cornerWidth: cr, cornerHeight: cr, transform: nil)
+        snapshotView.zoomVisibleHeight = total - Self.headerHeight
+    }
+
+    func endZoomClip() {
+        guard zoomClip != nil else { return }
+        cardSurface.layer?.mask = nil
+        zoomClip = nil
+        snapshotView.zoomVisibleHeight = nil
     }
 
     override func layout() {
@@ -1134,6 +1245,11 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
 
     var snapshotImage: NSImage? {
         didSet { updateImageContents() }
+    }
+
+    /// During a zoom the view keeps its tallest frame and is clipped; the picture is scaled for the visible height.
+    var zoomVisibleHeight: CGFloat? {
+        didSet { if zoomVisibleHeight != oldValue { layoutImageLayer() } }
     }
 
     private var liveLayer: CALayer?
@@ -1214,7 +1330,8 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
             ? min(0.30, trimPoints / imagePointSize.height)
             : 0.0
         let visibleH = imagePointSize.height * (1.0 - topTrimFraction)
-        let scale = max(bounds.width / imagePointSize.width, bounds.height / max(1.0, visibleH))
+        let fitH = min(bounds.height, zoomVisibleHeight ?? bounds.height)
+        let scale = max(bounds.width / imagePointSize.width, fitH / max(1.0, visibleH))
         let drawW = imagePointSize.width * scale
         let drawH = imagePointSize.height * scale
         let trimPts = drawH * topTrimFraction
@@ -1234,7 +1351,7 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
                 ? min(0.30, trimPoints / liveH)
                 : 0.0
             let liveVisibleH = liveH * (1.0 - liveTrimFrac)
-            let liveScale = max(bounds.width / liveW, bounds.height / max(1.0, liveVisibleH))
+            let liveScale = max(bounds.width / liveW, fitH / max(1.0, liveVisibleH))
             let liveDrawW = liveW * liveScale
             let liveDrawH = liveH * liveScale
             let liveTrimPts = liveDrawH * liveTrimFrac
@@ -1294,4 +1411,44 @@ private final class TabOverviewAddCardView: NSView {
     }
 
     @objc private func tapped() { onClick() }
+}
+
+extension CADisplayLink {
+    /// AppKit display links may settle at 60 Hz on ProMotion screens unless asked: UI animations want every refresh.
+    func preferFullRefreshRate() {
+        preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+    }
+}
+
+/// Debug frame-cadence recorder (`SAFARIUM_DEBUG_OVERVIEW=1`).
+struct FrameStats {
+    let label: String
+    private var starts: [CFTimeInterval] = []
+    private var maxWork: CFTimeInterval = 0
+    private var slowWork: [String] = []
+    init(label: String) { self.label = label }
+    mutating func add(start: CFTimeInterval, end: CFTimeInterval) {
+        if end - start > 0.004 { slowWork.append(String(format: "#%d:%.1f", starts.count, (end - start) * 1000)) }
+        starts.append(start)
+        maxWork = max(maxWork, end - start)
+    }
+    mutating func flush() {
+        defer { starts.removeAll(); maxWork = 0; slowWork.removeAll() }
+        guard starts.count > 1 else { return }
+        let gaps = zip(starts.dropFirst(), starts).map { $0 - $1 }
+        let mean = gaps.reduce(0, +) / Double(gaps.count)
+        let slowGaps = gaps.enumerated().filter { $0.element > 0.0125 }.map { String(format: "#%d:%.1f", $0.offset, $0.element * 1000) }
+        fputs(String(format: "[overview-%@] frames=%d fps=%.0f maxGap=%.1fms maxWork=%.1fms slowGaps=%@ slowWork=%@\n",
+                     label, starts.count, 1 / mean, (gaps.max() ?? 0) * 1000, maxWork * 1000,
+                     slowGaps.joined(separator: ","), slowWork.joined(separator: ",")), stderr)
+    }
+}
+
+extension NSView {
+    /// Per-frame fades: sets the backing layer's opacity only (alphaValue also re-renders the view's contents).
+    func setLayerOpacity(_ value: CGFloat) {
+        let v = Float(max(0, min(1, value)))
+        if alphaValue != 1 { alphaValue = 1 }
+        if let layer, layer.opacity != v { layer.opacity = v }
+    }
 }

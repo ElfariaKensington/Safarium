@@ -24,8 +24,14 @@ final class ToolbarGlassView: NSView {
     /// Extra top page clearance in Liquid Glass mode so initial page content & fixed headers sit cleanly below the toolbar.
     static let refractiveContentClearance: CGFloat = 10.0
     static var refractiveTotalHeight: CGFloat { SafariMetrics.toolbarHeight + refractiveEdgeHeight }
+    /// Soft Edge mode: the band runs this much below the toolbar (values picked by the user with live sliders,
+    /// 2026-11-30). The page inset grows by the same amount, so the fade never covers page content.
+    static let softEdgeExtraHeight: CGFloat = 4.0
+    static var activeSoftEdgeExtraHeight: CGFloat {
+        BrowserSettings.shared.isSoftEdgeToolbarActive ? softEdgeExtraHeight : 0.0
+    }
     static var activeTotalHeight: CGFloat {
-        BrowserSettings.shared.refractiveGlassToolbar ? refractiveTotalHeight : totalHeight
+        BrowserSettings.shared.refractiveGlassToolbar ? refractiveTotalHeight : totalHeight + activeSoftEdgeExtraHeight
     }
 
     static let blurRadius: Double = 18.0
@@ -178,10 +184,11 @@ final class ToolbarGlassView: NSView {
 
     /// Opacity profile from the top of the view (y = 0) to its bottom: solid through the toolbar, then a soft fade
     /// when `edgeHeight > 0` (Liquid Glass mode). Default mode (`edgeHeight == 0`) stays solid across the toolbar.
-    /// Soft Edge mode: blur and tint stay full under every toolbar control (they end 4 pt above the band's bottom)
-    /// and ease out to zero over the band's last `softEdgeFadeHeight` points, so the bar has no hard line, controls
-    /// never float over clear page, and nothing is drawn below the toolbar. `y` from the top of the band.
-    static let softEdgeFadeHeight: Double = 7.0
+    /// Soft Edge mode: blur and tint stay full under every toolbar control (controls end at y = 44, the band at
+    /// 48 + `softEdgeExtraHeight`) and ease out to zero over the band's last `softEdgeFadeHeight` points, so the bar
+    /// has no hard line, controls never float over clear page, and nothing is drawn below the page inset.
+    /// `y` from the top of the band.
+    static let softEdgeFadeHeight: Double = 5.5
     static func softEdgeProfile(atY y: Double, bandHeight h: Double) -> Double {
         let fade = min(softEdgeFadeHeight, max(1.0, h))
         let solidEnd = max(0.0, h - fade)

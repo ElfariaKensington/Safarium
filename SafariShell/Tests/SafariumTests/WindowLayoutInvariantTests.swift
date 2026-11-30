@@ -332,7 +332,8 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
         XCTAssertFalse(fwdBtn?.isEnabled ?? true, "Unavailable Forward button must be disabled")
 
         wc.toggleTabOverview()
-        spinRunLoop(0.05)
+        // The toolbar takes its overview look once the zoom has landed (restyling mid-zoom dropped its frames).
+        spinRunLoop(0.75)
         XCTAssertFalse(bfCluster?.isHidden ?? true)
         XCTAssertFalse(backBtn?.isHidden ?? true)
         XCTAssertFalse(backBtn?.isEnabled ?? true, "Existent Back button must become inactive in Tab Overview")

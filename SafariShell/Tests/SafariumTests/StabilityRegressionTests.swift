@@ -38,11 +38,14 @@ final class StabilityRegressionTests: HermeticTestCase {
     // MARK: Soft Edge toolbar: full frost at the top, none at the toolbar line, monotonic in between
 
     func testSoftEdgeProfileStaysInsideTheBand() {
-        let h = 48.0
+        let h = Double(SafariMetrics.toolbarHeight + ToolbarGlassView.softEdgeExtraHeight)
         // Full frost under every control (controls end at y = 44), fading out only in the band's last points.
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: 0, bandHeight: h), 1.0)
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: h - ToolbarGlassView.softEdgeFadeHeight, bandHeight: h), 1.0)
-        XCTAssertGreaterThan(ToolbarGlassView.softEdgeProfile(atY: 44, bandHeight: h), 0.5)
+        XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: 44, bandHeight: h), 1.0)
+        // User-picked values (live sliders, 2026-11-30): band ends 4 pt under the toolbar, 5.5 pt fade.
+        XCTAssertEqual(ToolbarGlassView.softEdgeExtraHeight, 4)
+        XCTAssertEqual(ToolbarGlassView.softEdgeFadeHeight, 5.5)
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: h, bandHeight: h), 0.0, accuracy: 1e-9)
         var last = 1.0
         for i in 0...96 {
@@ -51,7 +54,7 @@ final class StabilityRegressionTests: HermeticTestCase {
             XCTAssertGreaterThanOrEqual(v, 0)
             last = v
         }
-        // Soft Edge never adds an edge below the toolbar or extra page clearance.
+        // Soft Edge's deeper band is matched by the page inset (webPageTopInset), never drawn over the page.
         XCTAssertEqual(ToolbarGlassView.edgeHeight, 0)
     }
 
@@ -106,6 +109,32 @@ final class StabilityRegressionTests: HermeticTestCase {
             XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 200.060))
             XCTAssertFalse(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: awayDY, timestamp: 200.068))
             XCTAssertNotEqual(engine.estimatedScrollY, before, "scroll away from the edge must move the page immediately")
+        }
+    }
+
+    // MARK: pinch to Tab Overview: the zooming page lands exactly on its card, title never under the toolbar
+
+    func testPinchFrameMorphsIntoTheCardWithoutRisingAboveIt() {
+        let page = NSRect(x: 0, y: 0, width: 1200, height: 1322)   // tall window (the recorded case)
+        let card = NSRect(x: 96, y: 79, width: 381, height: 305)   // card picture rect below its title
+        let minRatio = card.width / page.width
+        // Start: the page itself. End: exactly the card (no height jump on release or on a pinch-out from the grid).
+        XCTAssertEqual(PinchGestureCoordinator.pinchFrame(ratio: 1, posT: 0, page: page, card: card), page)
+        let end = PinchGestureCoordinator.pinchFrame(ratio: minRatio, posT: 1, page: page, card: card)
+        XCTAssertEqual(end.minX, card.minX, accuracy: 0.001)
+        XCTAssertEqual(end.minY, card.minY, accuracy: 0.001)
+        XCTAssertEqual(end.width, card.width, accuracy: 0.001)
+        XCTAssertEqual(end.height, card.height, accuracy: 0.001)
+        // Approaching the grid, the top edge comes down onto the card slot from below and never rises above it (the
+        // old centred tall frame pushed the card title up under the toolbar), and the frame shrinks continuously.
+        var lastHeight = CGFloat.infinity
+        for i in 0...40 {
+            let posT = CGFloat(i) / 40
+            let ratio = 1 - posT * (1 - minRatio)
+            let f = PinchGestureCoordinator.pinchFrame(ratio: ratio, posT: posT, page: page, card: card)
+            if posT >= 0.5 { XCTAssertGreaterThanOrEqual(f.minY, card.minY - 0.001) }
+            XCTAssertLessThanOrEqual(f.height, lastHeight + 0.001)
+            lastHeight = f.height
         }
     }
 

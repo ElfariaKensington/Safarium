@@ -875,6 +875,35 @@ final class WindowTabLifecycleTests: T8WindowTestCase {
 
     // MARK: - Link Opener Return on Close
 
+    /// Regression (smoke sweep local:blank, 2026-11-30): `window.close()` in a target=_blank tab destroyed the
+    /// browser but left a blank, still-selected tab in the strip and never showed the opener again.
+    func testPageInitiatedCloseRemovesTabAndReturnsToOpener() {
+        let (wc, eng) = makeWindow()
+        let tabA = wc.createNewTab(url: url("https://a.example.com/"), activate: true)
+        _ = wc.createNewTab(url: url("https://b.example.com/"), activate: false)
+        wc.tabEngine(tabA, didRequestOpenURL: url("https://child.example.com/"), disposition: .newTabDefault)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://child.example.com/")
+        guard let child = eng.created.last else { return XCTFail("no child tab") }
+
+        wc.tabEngineDidCloseFromPage(child)
+        XCTAssertEqual(wc.openTabCount, 2)
+        XCTAssertEqual(t8ActiveIndex(wc), 0)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://a.example.com/")
+
+        wc.tabEngineDidCloseFromPage(child) // late duplicate notification: no-op
+        XCTAssertEqual(wc.openTabCount, 2)
+    }
+
+    func testPageInitiatedCloseOfBackgroundTabKeepsActiveTab() {
+        let (wc, eng) = makeWindow()
+        _ = openTabs(wc, count: 3)
+        let bg = eng.created[2]
+        wc.tabEngineDidCloseFromPage(bg)
+        XCTAssertEqual(wc.openTabCount, 2)
+        XCTAssertEqual(t8ActiveIndex(wc), 0)
+        XCTAssertEqual(wc.activeWebPageURLString, "https://t0.example.com/")
+    }
+
     func testClosingLinkOpenedTabReturnsToOpenerInsteadOfNextRightTab() {
         let (wc, _) = makeWindow()
         let tabA = wc.createNewTab(url: url("https://a.example.com/"), activate: true)

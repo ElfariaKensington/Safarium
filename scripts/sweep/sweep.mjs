@@ -131,7 +131,9 @@ const PROBE = `(() => {
   return { href: location.href, title: document.title, ready: document.readyState, vis: document.visibilityState,
     inset: parseFloat(getComputedStyle(de).borderTopWidth) || 0, vw: innerWidth, vh: innerHeight, dpr: devicePixelRatio,
     scrollY: Math.round(scrollY), scrollH: se.scrollHeight, textLen: (b && b.innerText || '').length,
-    bg: getComputedStyle(b || de).backgroundColor, htmlBg: getComputedStyle(de).backgroundColor };
+    bg: getComputedStyle(b || de).backgroundColor, htmlBg: getComputedStyle(de).backgroundColor,
+    // a page modal (sign-in wall, consent) that locks scrolling the same way in every browser
+    scrollLocked: [de, b].some(e => e && /hidden|clip/.test(getComputedStyle(e).overflowY)) };
 })()`;
 
 // Sticky/fixed header check along two rows just below the toolbar inset, plus a row inside the inset band.
@@ -149,6 +151,9 @@ const HEADER_CHECK = `(() => {
     for (let e = el; e && e.nodeType === 1 && e !== de && e !== document.body; e = parentOf(e)) {
       const s = getComputedStyle(e);
       if (s.position !== 'fixed' && s.position !== 'sticky') continue;
+      // click-through overlay (pointer-events:none, e.g. cloudflare.com's floating logo/CTA layer): see-through by
+      // design, identical in stock Chrome — not a header that should hide the page
+      if (s.pointerEvents === 'none' && alpha(s.backgroundColor) < 0.5) return null;
       const r = e.getBoundingClientRect();
       if (s.position === 'sticky' && !(s.top !== 'auto' && Math.abs(r.top - parseFloat(s.top)) < 2)) continue;
       if (r.height > VH * 0.45 || r.top > rowY || r.bottom < rowY) return null; // full-height layer or not on this row
@@ -259,7 +264,10 @@ const stickyBad = s => (s.y > 40 || s.inner > 40) && s.header.headers.some(h => 
 async function runStandard(rec, url) {
   await navigate(rec, url);
   if (rec.aborted) return;
-  const p = await evalIn(PROBE); rec.page = p;
+  let p = await evalIn(PROBE);
+  // client-side challenge/redirect pages fire load, then navigate again: give the real document up to 10 s
+  for (let i = 0; i < 20 && p.ready === 'loading' && !rec.aborted; i++) { await sleep(500); p = await evalIn(PROBE); }
+  rec.page = p;
   rec.load.ok = !rec.load.error && p.ready !== 'loading' && !p.href.startsWith('chrome-error://');
   rec.inset = { value: p.inset, ok: p.inset >= 40 };
   rec.shots.top = capture(`${rec.idx}-${rec.name}-top`, p.inset);
@@ -275,7 +283,7 @@ async function runStandard(rec, url) {
     else if (!rec.shots.stickyFlag && stickyBad(st)) rec.shots.stickyFlag = capture(`${rec.idx}-${rec.name}-sticky-step${i}`, p.inset);
   }
   const last = rec.steps[rec.steps.length - 1];
-  rec.scroll = { moved: last.y > 0 || last.inner > 0, maxY: Math.max(...rec.steps.map(s => s.y)), maxInner: Math.max(...rec.steps.map(s => s.inner)) };
+  rec.scroll = { locked: (await evalIn(PROBE)).scrollLocked, moved: last.y > 0 || last.inner > 0, maxY: Math.max(...rec.steps.map(s => s.y)), maxInner: Math.max(...rec.steps.map(s => s.inner)) };
   for (let i = 1; i <= 6; i++) { if (rec.aborted) return; await wheel(-stepPx, p.vw, p.vh); await sleep(350); }
   await sleep(600);
   let back = await evalIn(SCROLL_POS);

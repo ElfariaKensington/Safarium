@@ -94,6 +94,9 @@ protocol BrowserTabEngineDelegate: AnyObject {
     func tabEngine(_ tab: BrowserTabEngine, didBecomeVisuallyReadyForNavigation fromBFCache: Bool)
     func tabEngine(_ tab: BrowserTabEngine, renderProcessDidTerminate reason: RenderProcessTerminationReason)
     func tabEngine(_ tab: BrowserTabEngine, renderProcessDidChangeResponsiveness responsive: Bool)
+    /// The page closed its own browser (`window.close()` in a script-opened tab). The shell did not ask for it,
+    /// so the tab must leave the tab strip (Safari removes it and returns to the opener).
+    func tabEngineDidCloseFromPage(_ tab: BrowserTabEngine)
 }
 
 /// Why a tab's web content process went away. `.evictedForMemory` is Chromium discarding a background
@@ -136,6 +139,7 @@ extension BrowserTabEngineDelegate {
     func tabEngine(_ tab: BrowserTabEngine, didBecomeVisuallyReadyForNavigation fromBFCache: Bool) {}
     func tabEngine(_ tab: BrowserTabEngine, renderProcessDidTerminate reason: RenderProcessTerminationReason) {}
     func tabEngine(_ tab: BrowserTabEngine, renderProcessDidChangeResponsiveness responsive: Bool) {}
+    func tabEngineDidCloseFromPage(_ tab: BrowserTabEngine) {}
 }
 
 /// Sections inside `chrome://inspect` (matching Chromium 146+/156's `chrome://inspect` & `chrome://inspect/#remote-debugging`).

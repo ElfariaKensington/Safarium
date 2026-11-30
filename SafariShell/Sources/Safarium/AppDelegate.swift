@@ -184,6 +184,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if (note.object as? String) == "back" { window.orderBack(nil) } else { window.orderFrontRegardless() }
             }
             DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("SafariumDebugPinch"), object: nil, queue: .main
+            ) { [weak self] note in
+                guard let window = self?.activeWindowController?.window else { return }
+                DebugTrackpadReplay.pinch(spec: (note.object as? String) ?? "-1.2 0.45", in: window)
+            }
+            DistributedNotificationCenter.default().addObserver(
                 forName: Notification.Name("SafariumDebugNewTab"), object: nil, queue: .main
             ) { [weak self] _ in
                 _ = self?.activeWindowController?.createNewTab(url: nil, activate: true)
