@@ -4,7 +4,7 @@ import QuartzCore
 /// Native macOS Tahoe Liquid Glass Privacy Report window displaying 30-day cross-site tracker
 /// prevention metrics, HTTPS upgrades, link-tracking cleaning, anti-fingerprinting stats, and
 /// interactive Websites / Trackers master-detail breakdown.
-final class PrivacyReportWindowController: NSWindowController {
+final class PrivacyReportWindowController: NSWindowController, NSWindowDelegate {
 
     enum DisplayMode: Int {
         case websites = 0
@@ -93,9 +93,14 @@ final class PrivacyReportWindowController: NSWindowController {
         win.titlebarAppearsTransparent = true
         win.minSize = NSSize(width: 680, height: 460)
         win.isReleasedWhenClosed = false
-        win.center()
+        if let saved = BrowserSettings.shared.savedPrivacyReportWindowFrame() {
+            win.setFrame(saved, display: false)
+        } else {
+            win.center()
+        }
 
         super.init(window: win)
+        win.delegate = self
         buildUI()
 
         reportObserver = NotificationCenter.default.addObserver(
@@ -126,10 +131,37 @@ final class PrivacyReportWindowController: NSWindowController {
         reloadData()
         guard let win = window else { return }
         if !win.isVisible {
-            win.center()
+            if let saved = BrowserSettings.shared.savedPrivacyReportWindowFrame() {
+                win.setFrame(saved, display: false)
+            } else {
+                win.center()
+            }
         }
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        persistWindowFrame(allowHidden: false)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if window?.inLiveResize == false {
+            persistWindowFrame(allowHidden: false)
+        }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        persistWindowFrame(allowHidden: false)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        persistWindowFrame(allowHidden: true)
+    }
+
+    func persistWindowFrame(allowHidden: Bool = true) {
+        guard let win = window, (allowHidden || win.isVisible), !win.isMiniaturized else { return }
+        BrowserSettings.shared.savePrivacyReportWindowFrame(win.frame)
     }
 
     func reloadData() {

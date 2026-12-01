@@ -51,7 +51,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             case .search: return 318
             case .security: return 256
             case .privacy: return 384
-            case .ai: return 470
+            case .ai: return 320
             case .websites: return 456
             case .extensions: return 520
             case .advanced: return 436
@@ -318,6 +318,22 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
 
         reloadExtensions(selectID: nil)
         selectPane(initialPane, animated: false)
+        if let savedTopLeft = BrowserSettings.shared.savedSettingsWindowTopLeft(for: win.frame.size) {
+            win.setFrameTopLeftPoint(savedTopLeft)
+        }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        persistWindowPosition(allowHidden: false)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        persistWindowPosition(allowHidden: true)
+    }
+
+    func persistWindowPosition(allowHidden: Bool = true) {
+        guard let win = window, (allowHidden || win.isVisible), !win.isMiniaturized else { return }
+        BrowserSettings.shared.saveSettingsWindowTopLeft(NSPoint(x: win.frame.minX, y: win.frame.maxY))
     }
 
     deinit {
@@ -342,8 +358,13 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         if let extID {
             selectedExtensionID = extID
         }
+        let wasVisible = window?.isVisible == true
         reloadExtensions(selectID: extID ?? selectedExtensionID)
-        selectPane(pane, animated: window?.isVisible == true)
+        selectPane(pane, animated: wasVisible)
+        if !wasVisible, let win = window,
+           let savedTopLeft = BrowserSettings.shared.savedSettingsWindowTopLeft(for: win.frame.size) {
+            win.setFrameTopLeftPoint(savedTopLeft)
+        }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -461,17 +482,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         ])
         activePaneView = view
 
-        // Auto-measure form stack height so controls & captions NEVER clip at the bottom edge.
-        var targetHeight = pane.preferredContentHeight
-        if pane != .websites && pane != .extensions {
-            view.frame = NSRect(x: 0, y: 0, width: Self.windowWidth, height: max(targetHeight, 600))
-            view.layoutSubtreeIfNeeded()
-            if let stack = view.subviews.first(where: { $0 is NSStackView }) {
-                let topInset = max(16, view.bounds.maxY - stack.frame.maxY)
-                let needed = ceil(topInset + stack.fittingSize.height + 34)
-                targetHeight = max(targetHeight, needed)
-            }
-        }
+        let targetHeight = measuredContentHeight(for: pane, view: view)
         resizeWindowContent(height: targetHeight, animated: animated)
 
         if animated {
@@ -482,6 +493,22 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
                 view.animator().alphaValue = 1.0
             }
         }
+    }
+
+    private func measuredContentHeight(for pane: Pane, view: NSView) -> CGFloat {
+        // Auto-measure form stack height so controls & captions NEVER clip at the bottom edge.
+        var targetHeight = pane.preferredContentHeight
+        if pane != .websites && pane != .extensions {
+            view.frame = NSRect(x: 0, y: 0, width: Self.windowWidth, height: max(targetHeight, 600))
+            view.layoutSubtreeIfNeeded()
+            if let stack = view.subviews.first(where: { $0 is NSStackView }) {
+                let topInset = max(16, view.bounds.maxY - stack.frame.maxY)
+                let bottomPad: CGFloat = (pane == .ai) ? 22 : 34
+                let needed = ceil(topInset + stack.fittingSize.height + bottomPad)
+                targetHeight = max(targetHeight, needed)
+            }
+        }
+        return targetHeight
     }
 
     private func resizeWindowContent(height targetContentHeight: CGFloat, animated: Bool) {
@@ -1172,6 +1199,9 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             let none = NSTextField(labelWithString: live.isEmpty ? "None yet" : "None saved (\(live.count) connected for this session)")
             none.textColor = .secondaryLabelColor
             list.addArrangedSubview(none)
+            if selectedPane == .ai, let paneView = activePaneView, window?.isVisible == true {
+                resizeWindowContent(height: measuredContentHeight(for: .ai, view: paneView), animated: true)
+            }
             return
         }
         let fmt = RelativeDateTimeFormatter()
@@ -1195,6 +1225,9 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             let row = NSStackView(views: [texts, revoke])
             row.spacing = 12
             list.addArrangedSubview(row)
+        }
+        if selectedPane == .ai, let paneView = activePaneView, window?.isVisible == true {
+            resizeWindowContent(height: measuredContentHeight(for: .ai, view: paneView), animated: true)
         }
     }
 

@@ -46,7 +46,7 @@ final class SettingsWindowTests: HermeticTestCase {
     func testEveryPaneHasUniqueStableToolbarIdentifier() {
         let ids = Pane.allCases.map { $0.toolbarID.rawValue }
         XCTAssertEqual(Set(ids).count, Pane.allCases.count)
-        XCTAssertEqual(Pane.allCases.count, 10)
+        XCTAssertEqual(Pane.allCases.count, 11)
         for pane in Pane.allCases {
             XCTAssertEqual(pane.toolbarID.rawValue, "com.safarium.settings.\(pane.rawValue)")
         }
@@ -62,7 +62,7 @@ final class SettingsWindowTests: HermeticTestCase {
 
     func testPanePreferredHeightsMatchTable() {
         let expected: [Pane: CGFloat] = [
-            .general: 468, .tabs: 446, .autoFill: 206, .search: 318, .security: 256, .privacy: 384,
+            .general: 468, .tabs: 446, .autoFill: 206, .search: 318, .security: 256, .privacy: 384, .ai: 320,
             .websites: 456, .extensions: 520, .advanced: 436, .developer: 238
         ]
         for pane in Pane.allCases {

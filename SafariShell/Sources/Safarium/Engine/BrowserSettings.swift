@@ -85,6 +85,17 @@ final class BrowserSettings {
 
         static let savedSessionTabs = "Safarium.Session.SavedTabs.v1"
         static let savedSessionActiveIndex = "Safarium.Session.ActiveIndex.v1"
+        static let savedSessionWindows = "Safarium.Session.Windows.v1"
+        static let savedWindowFrame = "Safarium.Session.WindowFrame.v1"
+        static let savedSettingsWindowTopLeft = "Safarium.Session.SettingsWindowTopLeft.v1"
+        static let savedPrivacyReportWindowFrame = "Safarium.Session.PrivacyReportWindowFrame.v1"
+    }
+
+    struct SavedWindowState: Codable, Equatable {
+        var frame: String?
+        var urls: [String]
+        var activeIndex: Int
+        var isSidebarOpen: Bool
     }
 
     // MARK: - Search Engines
@@ -369,6 +380,146 @@ final class BrowserSettings {
         // Remap through any malformed entries dropped by compactMap so the active tab stays the same.
         let idx = raw.prefix(min(storedIdx, raw.count)).filter { URL(string: $0) != nil }.count
         return (urls, max(0, min(max(0, urls.count - 1), idx)))
+    }
+
+    func clampWindowFrame(
+        _ parsed: NSRect,
+        minSize: NSSize = NSSize(width: SafariMetrics.minWindowWidth, height: SafariMetrics.minWindowHeight),
+        screens: [NSScreen] = NSScreen.screens
+    ) -> NSRect? {
+        guard parsed.origin.x.isFinite, parsed.origin.y.isFinite,
+              parsed.width.isFinite, parsed.height.isFinite,
+              parsed.width >= minSize.width - 0.5,
+              parsed.height >= minSize.height - 0.5 else { return nil }
+
+        let visibleFrames = screens.map(\.visibleFrame).filter { $0.width > 0 && $0.height > 0 }
+        let targetVisible: NSRect? = visibleFrames.max { a, b in
+            let ia = a.intersection(parsed)
+            let ib = b.intersection(parsed)
+            let areaA = ia.isNull ? 0 : ia.width * ia.height
+            let areaB = ib.isNull ? 0 : ib.width * ib.height
+            return areaA < areaB
+        }.flatMap { best in
+            let inter = best.intersection(parsed)
+            if !inter.isNull && inter.width * inter.height > 0 { return best }
+            return NSScreen.main?.visibleFrame ?? visibleFrames.first
+        } ?? NSScreen.main?.visibleFrame
+
+        guard let visible = targetVisible, visible.width > 0, visible.height > 0 else { return parsed }
+        let w = min(max(parsed.width, minSize.width), visible.width)
+        let h = min(max(parsed.height, minSize.height), visible.height)
+        let x = min(max(parsed.origin.x, visible.minX), max(visible.minX, visible.maxX - w))
+        let y = min(max(parsed.origin.y, visible.minY), max(visible.minY, visible.maxY - h))
+        return NSRect(x: round(x), y: round(y), width: round(w), height: round(h))
+    }
+
+    func saveWindowSession(_ windows: [SavedWindowState], updatePrimaryFrame: Bool = true) {
+        let sanitized: [SavedWindowState] = windows.compactMap { win in
+            let filtered = win.urls.filter { !$0.isEmpty }
+            guard !filtered.isEmpty else { return nil }
+            let preceding = win.urls.prefix(max(0, min(win.activeIndex, win.urls.count))).filter { !$0.isEmpty }.count
+            let clampedIdx = max(0, min(max(0, filtered.count - 1), preceding))
+            return SavedWindowState(
+                frame: win.frame,
+                urls: filtered,
+                activeIndex: clampedIdx,
+                isSidebarOpen: win.isSidebarOpen
+            )
+        }
+        guard !sanitized.isEmpty else { return }
+        if let data = try? JSONEncoder().encode(sanitized) {
+            defaults.set(data, forKey: Key.savedSessionWindows)
+        }
+        // Keep single-window legacy keys synced with the frontmost (last) saved window.
+        if let primary = sanitized.last {
+            saveSession(urls: primary.urls, activeIndex: primary.activeIndex)
+            if updatePrimaryFrame, let frameStr = primary.frame {
+                saveWindowFrame(NSRectFromString(frameStr))
+            }
+        }
+    }
+
+    func savedWindowSession(
+        screens: [NSScreen] = NSScreen.screens
+    ) -> [(frame: NSRect?, urls: [URL], activeIndex: Int, isSidebarOpen: Bool)] {
+        if let data = defaults.data(forKey: Key.savedSessionWindows),
+           let decoded = try? JSONDecoder().decode([SavedWindowState].self, from: data) {
+            let restored: [(frame: NSRect?, urls: [URL], activeIndex: Int, isSidebarOpen: Bool)] = decoded.compactMap { win in
+                let urls = win.urls.compactMap { URL(string: $0) }
+                guard !urls.isEmpty else { return nil }
+                let storedIdx = max(0, win.activeIndex)
+                let idx = win.urls.prefix(min(storedIdx, win.urls.count)).filter { URL(string: $0) != nil }.count
+                let clampedIdx = max(0, min(max(0, urls.count - 1), idx))
+                let frame = win.frame.flatMap { clampWindowFrame(NSRectFromString($0), screens: screens) }
+                return (frame: frame, urls: urls, activeIndex: clampedIdx, isSidebarOpen: win.isSidebarOpen)
+            }
+            if !restored.isEmpty {
+                return restored
+            }
+        }
+        let legacy = savedSession()
+        guard !legacy.urls.isEmpty else { return [] }
+        return [(frame: savedWindowFrame(screens: screens), urls: legacy.urls, activeIndex: legacy.activeIndex, isSidebarOpen: false)]
+    }
+
+    func saveWindowFrame(_ frame: NSRect) {
+        guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width.isFinite, frame.height.isFinite,
+              frame.width >= SafariMetrics.minWindowWidth - 0.5,
+              frame.height >= SafariMetrics.minWindowHeight - 0.5 else { return }
+        defaults.set(NSStringFromRect(frame), forKey: Key.savedWindowFrame)
+    }
+
+    func savedWindowFrame(screens: [NSScreen] = NSScreen.screens) -> NSRect? {
+        guard let raw = defaults.string(forKey: Key.savedWindowFrame), !raw.isEmpty else { return nil }
+        return clampWindowFrame(NSRectFromString(raw), screens: screens)
+    }
+
+    func savePrivacyReportWindowFrame(_ frame: NSRect) {
+        guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width.isFinite, frame.height.isFinite,
+              frame.width >= 680 - 0.5,
+              frame.height >= 460 - 0.5 else { return }
+        defaults.set(NSStringFromRect(frame), forKey: Key.savedPrivacyReportWindowFrame)
+    }
+
+    func savedPrivacyReportWindowFrame(screens: [NSScreen] = NSScreen.screens) -> NSRect? {
+        guard let raw = defaults.string(forKey: Key.savedPrivacyReportWindowFrame), !raw.isEmpty else { return nil }
+        return clampWindowFrame(NSRectFromString(raw), minSize: NSSize(width: 680, height: 460), screens: screens)
+    }
+
+    func flushToDisk() {
+        defaults.synchronize()
+    }
+
+    func saveSettingsWindowTopLeft(_ topLeft: NSPoint) {
+        guard topLeft.x.isFinite, topLeft.y.isFinite else { return }
+        defaults.set(NSStringFromPoint(topLeft), forKey: Key.savedSettingsWindowTopLeft)
+    }
+
+    func savedSettingsWindowTopLeft(for windowSize: NSSize, screens: [NSScreen] = NSScreen.screens) -> NSPoint? {
+        guard let raw = defaults.string(forKey: Key.savedSettingsWindowTopLeft), !raw.isEmpty else { return nil }
+        let parsed = NSPointFromString(raw)
+        guard parsed.x.isFinite, parsed.y.isFinite else { return nil }
+        let candidate = NSRect(x: parsed.x, y: parsed.y - windowSize.height, width: windowSize.width, height: windowSize.height)
+        let visibleFrames = screens.map(\.visibleFrame).filter { $0.width > 0 && $0.height > 0 }
+        let targetVisible: NSRect? = visibleFrames.max { a, b in
+            let ia = a.intersection(candidate)
+            let ib = b.intersection(candidate)
+            let areaA = ia.isNull ? 0 : ia.width * ia.height
+            let areaB = ib.isNull ? 0 : ib.width * ib.height
+            return areaA < areaB
+        }.flatMap { best in
+            let inter = best.intersection(candidate)
+            if !inter.isNull && inter.width * inter.height > 0 { return best }
+            return NSScreen.main?.visibleFrame ?? visibleFrames.first
+        } ?? NSScreen.main?.visibleFrame
+
+        guard let visible = targetVisible, visible.width > 0, visible.height > 0 else { return parsed }
+        let x = min(max(parsed.x, visible.minX), max(visible.minX, visible.maxX - windowSize.width))
+        let minTopY = min(visible.maxY, visible.minY + windowSize.height)
+        let topY = min(max(parsed.y, minTopY), visible.maxY)
+        return NSPoint(x: round(x), y: round(topY))
     }
 
     // MARK: - Tabs

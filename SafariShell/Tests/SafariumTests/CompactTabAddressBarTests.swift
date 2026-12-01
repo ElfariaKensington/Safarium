@@ -376,16 +376,16 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(bar.computeFillWidth(), SafariMetrics.activePillSingleTabSidebarWidth)
     }
 
-    func testFillWidthGrowsWithEachRegularTabUntilAvailableWidth() {
+    func testFillWidthFillsAvailableWidthForMultipleTabs() {
         load([item("a", active: true), item("b"), item("c")])
         XCTAssertEqual(bar.computeFillWidth(), 760.0, accuracy: 0.0001)
         load([item("a", active: true), item("b")])
-        XCTAssertEqual(bar.computeFillWidth(), 2 * SafariMetrics.activePillSingleTabWidth, accuracy: 0.0001)
+        XCTAssertEqual(bar.computeFillWidth(), 760.0, accuracy: 0.0001)
     }
 
     func testFillWidthForSlotCountOverridesDisplayedCount() {
         load([item("a", active: true)])
-        XCTAssertEqual(bar.computeFillWidth(forSlotCount: 2), 2 * SafariMetrics.activePillSingleTabWidth, accuracy: 0.0001)
+        XCTAssertEqual(bar.computeFillWidth(forSlotCount: 2), 760.0, accuracy: 0.0001)
     }
 
     func testFillWidthNeverExceedsBarBoundsOnNarrowTrack() {
@@ -399,12 +399,12 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         place(x: 100, width: 30)
         load([item("a", active: true), item("b")])
         // bounds.width <= 40 falls back to 760 as the available width.
-        XCTAssertEqual(bar.computeFillWidth(), 580.0, accuracy: 0.0001)
+        XCTAssertEqual(bar.computeFillWidth(), 760.0, accuracy: 0.0001)
     }
 
-    func testFillWidthCountsInactivePinnedTabsAsThirtySixPoints() {
+    func testFillWidthFillsAvailableWidthWithPinnedAndRegularTabs() {
         load([item("a", active: true), item("p", pinned: true), item("b")])
-        XCTAssertEqual(bar.computeFillWidth(), 36.0 + 2 * SafariMetrics.activePillSingleTabWidth, accuracy: 0.0001)
+        XCTAssertEqual(bar.computeFillWidth(), 760.0, accuracy: 0.0001)
     }
 
     func testFillWidthPinnedOnlyTabsKeepActivePinnedAtFullWidth() {

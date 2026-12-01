@@ -29,7 +29,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var recentlyClosedWindows: [ClosedWindowRecord] = []
     private var isTerminatingApp = false
-    private var sigtermSource: DispatchSourceSignal?
+    private var isHandlingExternalTermination = false
+    private var isRestoringInitialSession = false
+    private var terminationSignalSources: [DispatchSourceSignal] = []
+    private var workspacePowerOffObserver: NSObjectProtocol?
+    private var workspaceSessionResignObserver: NSObjectProtocol?
+    private var sessionPersistWorkItem: DispatchWorkItem?
+    private var lastPrivateWindowFrame: NSRect?
     private var bookmarksMenuRef: NSMenu?
     private var favoritesSubmenu: NSMenu?
     private var windowMenuRef: NSMenu?
@@ -110,6 +116,122 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controller.onOpenPrivacyReport = { [weak self] in
             self?.openPrivacyReportAction()
         }
+        controller.onSessionStateDidChange = { [weak self] in
+            self?.scheduleSessionPersistence()
+        }
+    }
+
+    func recordLastPrivateWindowFrame(_ frame: NSRect) {
+        guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width >= SafariMetrics.minWindowWidth - 0.5,
+              frame.height >= SafariMetrics.minWindowHeight - 0.5 else { return }
+        lastPrivateWindowFrame = frame
+    }
+
+    private func preferredFrameForNewWindow(isPrivate: Bool) -> NSRect? {
+        let visibleOpenFrames: [NSRect] = windowControllers.compactMap { wc in
+            guard let win = wc.window, win.isVisible, !win.isMiniaturized else { return nil }
+            return win.frame
+        }
+        let savedCandidate: NSRect? = isPrivate
+            ? (lastPrivateWindowFrame.flatMap { BrowserSettings.shared.clampWindowFrame($0) } ?? BrowserSettings.shared.savedWindowFrame())
+            : BrowserSettings.shared.savedWindowFrame()
+
+        if let candidate = savedCandidate {
+            let collides = visibleOpenFrames.contains { existing in
+                abs(existing.origin.x - candidate.origin.x) < 16 && abs(existing.origin.y - candidate.origin.y) < 16
+            }
+            if !collides {
+                return candidate
+            }
+        }
+
+        guard let refFrame = (NSApp.keyWindow?.windowController is SafariWindowController ? NSApp.keyWindow?.frame : nil)
+            ?? windowControllers.last?.window?.frame
+            ?? savedCandidate else {
+            return nil
+        }
+        let refScreen = NSScreen.screens.first { $0.frame.intersects(refFrame) } ?? NSScreen.main
+        let screen = refScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let w = min(max(refFrame.width, SafariMetrics.minWindowWidth), screen.width)
+        let h = min(max(refFrame.height, SafariMetrics.minWindowHeight), screen.height)
+        let nextX = min(max(screen.minX, refFrame.origin.x + 28), max(screen.minX, screen.maxX - w - 12))
+        let nextY = min(max(screen.minY + 12, refFrame.origin.y - 28), max(screen.minY, screen.maxY - h))
+        return NSRect(x: round(nextX), y: round(nextY), width: round(w), height: round(h))
+    }
+
+    private func scheduleSessionPersistence() {
+        guard !isRestoringInitialSession, !isWipingAllData, !isTerminatingApp else { return }
+        sessionPersistWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.persistAllStateImmediately(flushDisk: true)
+        }
+        sessionPersistWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: item)
+    }
+
+    func persistAllStateImmediately(flushDisk: Bool = true, preserveLastWindowFrame: Bool = false) {
+        sessionPersistWorkItem?.cancel()
+        sessionPersistWorkItem = nil
+        guard !isWipingAllData, !isRestoringInitialSession else { return }
+
+        // Save in back-to-front order so the frontmost window is last (and restored on top).
+        let orderedFrontToBack = aiWindowControllers.filter { !$0.isPrivate }
+        let snapshots = orderedFrontToBack.reversed().compactMap { $0.sessionSnapshot(allowHidden: true) }
+        if !snapshots.isEmpty {
+            BrowserSettings.shared.saveWindowSession(snapshots, updatePrimaryFrame: !preserveLastWindowFrame)
+        }
+        settingsWindowController?.persistWindowPosition(allowHidden: true)
+        privacyReportWindowController?.persistWindowFrame(allowHidden: true)
+        if flushDisk {
+            BrowserSettings.shared.flushToDisk()
+        }
+    }
+
+    private func installTerminationSignalHandlers() {
+        let signalsToCatch: [Int32] = [SIGTERM, SIGINT, SIGHUP, SIGQUIT]
+        for source in terminationSignalSources {
+            source.cancel()
+        }
+        terminationSignalSources.removeAll()
+        for sig in signalsToCatch {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.handleExternalTerminationSignal(sig)
+            }
+            source.resume()
+            terminationSignalSources.append(source)
+        }
+    }
+
+    private func handleExternalTerminationSignal(_ sig: Int32) {
+        NSLog("[Safarium] Received signal %d — saving state and attempting graceful quit", sig)
+        // Always flush state immediately before anything can block or escalate to SIGKILL.
+        persistAllStateImmediately(flushDisk: true)
+        guard !isHandlingExternalTermination else { return }
+        isHandlingExternalTermination = true
+        isTerminatingApp = true
+
+        // Unblock any active modal/sheet/popover so AppKit executes NSApp.terminate(nil) instead of ignoring it.
+        dismissAllExtensionPopovers(restoreParentKey: false)
+        for window in NSApp.windows {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet, returnCode: .cancel)
+            }
+        }
+        if NSApp.modalWindow != nil {
+            NSApp.abortModal()
+        }
+
+        // Detached watchdog: if AppKit or Chromium stalls past 3s during an external quit, state is already saved;
+        // flush once more and exit cleanly rather than hanging until the caller escalates to SIGKILL.
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 3.0) {
+            UserDefaults.standard.synchronize()
+            _exit(0)
+        }
+
+        NSApp.terminate(nil)
     }
 
     /// Spawns a new `SafariWindowController` at `frame` and adopts a detached live tab without reloading.
@@ -136,24 +258,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @discardableResult
-    func openNewWindow(url: URL? = nil, isPrivate: Bool = false) -> SafariWindowController? {
+    func openNewWindow(url: URL? = nil, isPrivate: Bool = false, frame: NSRect? = nil) -> SafariWindowController? {
         guard let engine else { return nil }
-        let controller = SafariWindowController(engine: engine, isPrivate: isPrivate)
+        let targetFrame = frame ?? preferredFrameForNewWindow(isPrivate: isPrivate)
+        let controller = SafariWindowController(engine: engine, isPrivate: isPrivate, initialFrameOverride: targetFrame)
         configureWindowController(controller)
         controller.markInitialTabsHandled()
         windowControllers.append(controller)
-        controller.showWindow(nil)
         if let window = controller.window {
-            if let refFrame = NSApp.keyWindow?.frame ?? windowControllers.dropLast().last?.window?.frame {
-                let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-                let nextX = min(screen.maxX - window.frame.width - 12, refFrame.origin.x + 28)
-                let nextY = max(screen.minY + 12, refFrame.origin.y - 28)
-                window.setFrameOrigin(NSPoint(x: nextX, y: nextY))
+            if let targetFrame = targetFrame.flatMap({ BrowserSettings.shared.clampWindowFrame($0) }) {
+                window.setFrame(targetFrame, display: false)
             }
+            controller.showWindow(nil)
             window.makeKeyAndOrderFront(nil)
+        } else {
+            controller.showWindow(nil)
         }
         let targetURL = url ?? URL(string: "safarium://start")!
         controller.createNewTab(url: targetURL, activate: true)
+        if !isPrivate {
+            scheduleSessionPersistence()
+        }
         return controller
     }
 
@@ -172,13 +297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func reopenClosedWindow(at index: Int) {
         guard recentlyClosedWindows.indices.contains(index) else { return }
         let record = recentlyClosedWindows.remove(at: index)
-        guard let first = record.tabs.first, let controller = openNewWindow(url: first.url) else { return }
+        guard let first = record.tabs.first,
+              let controller = openNewWindow(url: first.url, isPrivate: false, frame: record.frame) else { return }
         for tab in record.tabs.dropFirst() {
             controller.createNewTab(url: tab.url, activate: false)
         }
-        if let frame = record.frame, let window = controller.window {
-            window.setFrame(frame, display: true)
-        }
+        scheduleSessionPersistence()
     }
 
     func windowControllerDidClose(_ controller: SafariWindowController) {
@@ -187,16 +311,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !hasAnyPrivateOpen {
             engine?.resetPrivateSession()
         }
+        if !isTerminatingApp && !isWipingAllData {
+            // Preserve the just-closed window's frame as the next new-window position,
+            // while updating the saved multi-window session list if other windows remain open.
+            if windowControllers.contains(where: { !$0.isPrivate }) {
+                persistAllStateImmediately(flushDisk: true, preserveLastWindowFrame: true)
+            } else {
+                BrowserSettings.shared.flushToDisk()
+            }
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // SIGTERM (scripts/run.sh redeploys, `kill`, logout scripts) quits normally so the session is saved;
-        // tabs are only persisted when windows close or the app quits.
-        signal(SIGTERM, SIG_IGN)
-        let sigterm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        sigterm.setEventHandler { NSApp.terminate(nil) }
-        sigterm.resume()
-        sigtermSource = sigterm
+        // Prevent macOS Sudden Termination from SIGKILLing us without saving state or closing Chromium cleanly.
+        ProcessInfo.processInfo.disableSuddenTermination()
+        // Catch external termination signals (SIGTERM, SIGINT, SIGHUP, SIGQUIT) so state is saved & quit is graceful.
+        installTerminationSignalHandlers()
+        workspacePowerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.persistAllStateImmediately(flushDisk: true)
+        }
+        workspaceSessionResignObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.persistAllStateImmediately(flushDisk: true)
+        }
         // Disable macOS/Chromium built-in HistorySwiper circular Back/Forward arrow overlay;
         // Safarium's native SwipeNavigationController owns 120Hz Safari page-slide gestures exclusively.
         UserDefaults.standard.set(false, forKey: "AppleEnableSwipeNavigateWithScrolls")
@@ -265,6 +409,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.engine = mock
         }
 
+        // Re-assert POSIX signal handlers after Chromium/CEF initialization in case CEF installed its own handlers.
+        installTerminationSignalHandlers()
+
         AssetLoader.shared.pruneHistoryIfNeeded()
         engine.applySettings(BrowserSettings.shared.enginePreferencesDictionary())
         engine.syncPrivacyPolicy(BrowserSettings.shared.privacyPolicyDictionary())
@@ -293,22 +440,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.engine?.syncPrivacyPolicy(BrowserSettings.shared.privacyPolicyDictionary())
         }
 
-        let startPrivate = (ProcessInfo.processInfo.environment["SAFARIUM_INITIAL_URL"] == nil) &&
-                           (BrowserSettings.shared.opensWithIndex == 3)
-        let controller = SafariWindowController(engine: engine, isPrivate: startPrivate)
-        configureWindowController(controller)
-        self.windowControllers.append(controller)
-        controller.showWindow(nil)
-        if let window = controller.window {
-            DesktopSpacePlacer.moveWindowToDesktopIfRequested(window)
-            window.makeKeyAndOrderFront(nil)
+        let hasInitialURLOverride = (ProcessInfo.processInfo.environment["SAFARIUM_INITIAL_URL"] != nil)
+        let opensMode = BrowserSettings.shared.opensWithIndex
+        let startPrivate = !hasInitialURLOverride && (opensMode == 3)
+        let savedSessionWindows = (!hasInitialURLOverride && !startPrivate && engine.isRealChromium && (opensMode == 0 || opensMode == 1))
+            ? BrowserSettings.shared.savedWindowSession()
+            : []
+
+        if savedSessionWindows.count > 1 {
+            isRestoringInitialSession = true
+            defer { isRestoringInitialSession = false }
+            for saved in savedSessionWindows {
+                let controller = SafariWindowController(engine: engine, isPrivate: false, initialFrameOverride: saved.frame)
+                configureWindowController(controller)
+                controller.markInitialTabsHandled()
+                self.windowControllers.append(controller)
+                if let window = controller.window {
+                    if let savedFrame = saved.frame {
+                        window.setFrame(savedFrame, display: false)
+                    }
+                    DesktopSpacePlacer.moveWindowToDesktopIfRequested(window)
+                    controller.showWindow(nil)
+                    window.makeKeyAndOrderFront(nil)
+                } else {
+                    controller.showWindow(nil)
+                }
+                for (idx, u) in saved.urls.enumerated() {
+                    controller.createNewTab(url: u, activate: idx == saved.activeIndex)
+                }
+            }
+        } else {
+            isRestoringInitialSession = true
+            let singleFrameOverride = savedSessionWindows.first?.frame
+            let controller = SafariWindowController(engine: engine, isPrivate: startPrivate, initialFrameOverride: singleFrameOverride)
+            configureWindowController(controller)
+            self.windowControllers.append(controller)
+            if let window = controller.window {
+                if let singleFrameOverride {
+                    window.setFrame(singleFrameOverride, display: false)
+                }
+                DesktopSpacePlacer.moveWindowToDesktopIfRequested(window)
+                controller.showWindow(nil)
+                window.makeKeyAndOrderFront(nil)
+            } else {
+                controller.showWindow(nil)
+            }
+            controller.openInitialTabsIfNeeded()
+            isRestoringInitialSession = false
         }
-        controller.openInitialTabsIfNeeded()
 
         // Only activate onto foreground if not explicitly targeting background Desktop 2
         if ProcessInfo.processInfo.environment["SAFARIUM_DESKTOP"] == nil {
             NSApp.activate(ignoringOtherApps: true)
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if !isWipingAllData {
+            persistAllStateImmediately(flushDisk: true)
+        }
+        return .terminateNow
+    }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        persistAllStateImmediately(flushDisk: true)
+    }
+
+    func applicationWillHide(_ notification: Notification) {
+        persistAllStateImmediately(flushDisk: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -325,10 +524,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NotificationCenter.default.removeObserver(websitePolicyObserver)
             self.websitePolicyObserver = nil
         }
-        guard !isWipingAllData else { return }
-        if let primary = windowControllers.first(where: { !$0.isPrivate }) {
-            primary.persistCurrentSession()
+        if let workspacePowerOffObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspacePowerOffObserver)
+            self.workspacePowerOffObserver = nil
         }
+        if let workspaceSessionResignObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceSessionResignObserver)
+            self.workspaceSessionResignObserver = nil
+        }
+        guard !isWipingAllData else { return }
+        persistAllStateImmediately(flushDisk: true)
         // Take every window off screen first: the engine shutdown below waits for page processes to close (up to a
         // second for a busy page), and quitting used to leave the windows up for that whole time.
         for window in NSApp.windows where window.isVisible {

@@ -118,6 +118,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let engine: BrowserEngine
     let isPrivate: Bool
     var onOpenPrivacyReport: (() -> Void)?
+    var onSessionStateDidChange: (() -> Void)?
+    private var lastEligibleWindowFrame: NSRect?
     private var tabs: [BrowserTabEngine] = []
     private var activeTabIndex: Int = 0
     private var preTearOffActiveTabID: String?
@@ -482,20 +484,29 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         return result
     }
 
-    init(engine: BrowserEngine, isPrivate: Bool = false) {
+    init(engine: BrowserEngine, isPrivate: Bool = false, initialFrameOverride: NSRect? = nil) {
         self.engine = engine
         self.isPrivate = isPrivate
 
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 944)
-        let winW = min(SafariMetrics.defaultWindowWidth, screenFrame.width - 80)
-        let winH = min(SafariMetrics.defaultWindowHeight, screenFrame.height - 60)
-        let origin = NSPoint(
-            x: screenFrame.midX - winW / 2.0,
-            y: screenFrame.midY - winH / 2.0
-        )
+        let restoredFrame = initialFrameOverride.flatMap { BrowserSettings.shared.clampWindowFrame($0) }
+            ?? BrowserSettings.shared.savedWindowFrame()
+        let initialFrame: NSRect
+        if let restoredFrame {
+            initialFrame = restoredFrame
+        } else {
+            let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1512, height: 944)
+            let winW = floor(min(SafariMetrics.defaultWindowWidth, screenFrame.width - 80))
+            let winH = floor(min(SafariMetrics.defaultWindowHeight, screenFrame.height - 60))
+            let origin = NSPoint(
+                x: round(screenFrame.midX - winW / 2.0),
+                y: round(screenFrame.midY - winH / 2.0)
+            )
+            initialFrame = NSRect(origin: origin, size: NSSize(width: winW, height: winH))
+        }
+        self.lastEligibleWindowFrame = initialFrame
 
         let window = SafariWindow(
-            contentRect: NSRect(origin: origin, size: NSSize(width: winW, height: winH)),
+            contentRect: initialFrame,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -527,6 +538,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         nativeToolbar.allowsUserCustomization = false
         window.toolbar = nativeToolbar
         window.toolbarStyle = .unified
+        if let restoredFrame {
+            window.setFrame(restoredFrame, display: false)
+        }
 
         setupUI()
         if isPrivate {
@@ -2694,8 +2708,43 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         return NSEvent(cgEvent: cg) ?? event
     }
 
+    func sessionSnapshot(allowHidden: Bool = true) -> BrowserSettings.SavedWindowState? {
+        guard !isPrivate else { return nil }
+        var urls: [String] = []
+        var savedActive = 0  // index of the active tab *within the saved list* (local/unsaveable tabs are skipped)
+        for (i, tab) in tabs.enumerated() {
+            if i == activeTabIndex { savedActive = urls.count }
+            if tab.isStartPage { urls.append("safarium://start"); continue }
+            guard let u = tab.currentURL, u.isWebURL else { continue }
+            urls.append(u.absoluteString)
+        }
+        guard !urls.isEmpty else { return nil }
+        let frameToSave: NSRect?
+        if let window,
+           (allowHidden || window.isVisible),
+           !window.isMiniaturized,
+           !window.styleMask.contains(.fullScreen),
+           !isFullScreenTransitionInFlight,
+           !isHTMLFullscreenActive,
+           !isHTMLFullscreenLayerAnimating {
+            lastEligibleWindowFrame = window.frame
+            frameToSave = window.frame
+        } else {
+            frameToSave = lastEligibleWindowFrame
+        }
+        return BrowserSettings.SavedWindowState(
+            frame: frameToSave.map { NSStringFromRect($0) },
+            urls: urls,
+            activeIndex: savedActive,
+            isSidebarOpen: isSidebarOpen
+        )
+    }
+
     func persistCurrentSession() {
-        guard !isPrivate else { return }
+        if isPrivate {
+            persistWindowFrameIfEligible(allowHidden: true)
+            return
+        }
         var urls: [String] = []
         var savedActive = 0  // index of the active tab *within the saved list* (local/unsaveable tabs are skipped)
         for (i, tab) in tabs.enumerated() {
@@ -2705,6 +2754,24 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             urls.append(u.absoluteString)
         }
         BrowserSettings.shared.saveSession(urls: urls, activeIndex: savedActive)
+        persistWindowFrameIfEligible(allowHidden: true)
+    }
+
+    func persistWindowFrameIfEligible(allowHidden: Bool = false) {
+        guard let window,
+              (allowHidden || window.isVisible),
+              !window.isMiniaturized,
+              !window.styleMask.contains(.fullScreen),
+              !isFullScreenTransitionInFlight,
+              !isHTMLFullscreenActive,
+              !isHTMLFullscreenLayerAnimating else { return }
+        lastEligibleWindowFrame = window.frame
+        if isPrivate {
+            (NSApp.delegate as? AppDelegate)?.recordLastPrivateWindowFrame(window.frame)
+            return
+        }
+        BrowserSettings.shared.saveWindowFrame(window.frame)
+        onSessionStateDidChange?()
     }
 
     func showDevToolsForActiveTab() {
@@ -2844,6 +2911,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             setTabViewVisible(tab, visible: false)
             refreshToolbarUI()
         }
+        if !isPrivate { onSessionStateDidChange?() }
         return tab
     }
 
@@ -3309,7 +3377,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func selectTab(at index: Int, animatedTabBar: Bool? = nil, skipOverviewClose: Bool = false) {
         guard index >= 0 && index < tabs.count else { return }
-        if index != activeTabIndex {
+        let didChangeActiveTab = (index != activeTabIndex)
+        if didChangeActiveTab {
             unvisitedChildTabChainEndID = nil
         }
         tabHoverPreviewController.dismiss(animated: false)
@@ -3357,6 +3426,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
         }
         activeTabIndex = index
+        if didChangeActiveTab && !isPrivate { onSessionStateDidChange?() }
         syncElasticMetrics(for: tabs[index])
 
         deferredHiddenTabIDs.remove(tabs[index].tabID)
@@ -3580,6 +3650,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let nextIndex = nextTabIndexAfterClosing(removedAt: index, openerID: openerID)
         selectTab(at: nextIndex)
         removed.closeTab()
+        if !isPrivate { onSessionStateDidChange?() }
     }
 
     func closeActiveTab() { closeTab(at: activeTabIndex) }
@@ -3595,6 +3666,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             activeTabIndex = newIdx
         }
         refreshToolbarUI()
+        if !isPrivate { onSessionStateDidChange?() }
     }
 
     // MARK: - 1:1 macOS 27 Safari Tab Drag-and-Drop & Cross-Window Reparenting
@@ -6163,6 +6235,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             syncElasticMetrics(for: tab)
         }
         addressBarPopover.repositionIfShown()
+        if window?.inLiveResize == false {
+            persistWindowFrameIfEligible()
+        }
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        persistWindowFrameIfEligible()
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        persistWindowFrameIfEligible()
     }
 
     private static let fsDebugEnabled: Bool = {
@@ -6657,6 +6740,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 useCustomHTMLFullscreenAnimation = true
                 win.toggleFullScreen(nil)
             }
+        } else {
+            persistWindowFrameIfEligible()
         }
     }
 
@@ -6676,6 +6761,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if tabs.isEmpty {
             openInitialTabsIfNeeded()
         }
+        persistWindowFrameIfEligible()
         if isPrivate && BrowserSettings.shared.requireTouchIDForPrivate {
             if let resignedAt = privateResignTime, Date().timeIntervalSince(resignedAt) >= 60.0 {
                 lockPrivateWindow()
@@ -6955,6 +7041,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didChangeURL url: URL?) {
+        if !isPrivate { onSessionStateDidChange?() }
         if tab === activeTab, url != nil {
             extensionPopoverController.close()
         }

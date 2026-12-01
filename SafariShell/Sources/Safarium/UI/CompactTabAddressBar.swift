@@ -1580,12 +1580,11 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             let desired = max(380.0, min(520.0, round(avail * 0.72)))
             return min(avail, desired)
         }
-        let visible = displayedItems
-        let inactivePinnedCount = visible.filter { $0.isPinned && !$0.isActive }.count
         let totalCount = max(1, slotCount ?? effectiveSlotCount)
-        let fullSizeCount = max(1, totalCount - inactivePinnedCount)
-        let natural = CGFloat(inactivePinnedCount) * 36.0 + CGFloat(fullSizeCount) * singleW
-        return min(avail, natural)
+        if totalCount > 1 {
+            return avail
+        }
+        return min(avail, singleW)
     }
 
     /// True horizontal centering for single-tab mode: aligns the single address pill to the
