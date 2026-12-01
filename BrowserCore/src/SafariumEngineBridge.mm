@@ -4618,6 +4618,9 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   self.currentURL = url;
   // Re-sync top inset and scroll metrics on every URL commit (including BFCache Back/Forward restores,
   // where the cached renderer closure may otherwise hold stale pre-navigation scroll heights or insets).
+  if (originChanged) {
+    _hasRendererScaleTelemetry = NO;
+  }
   [self pushTopContentInsetToMainFrame];
   [self probeScrollStateAtCSSPoint:NSMakePoint(-1, -1)];
   if (originChanged) {

@@ -6343,7 +6343,7 @@ class SXHelperApp : public CefApp,
           const vvMaxLeft = (vv && vvScale > 1.001) ? Math.max(0, layoutW - vvWidth) : 0;
           const canLeft = lastCanInnerLeft || docScrollLeft > 1.0 || vvOffsetLeft > 1.0;
           const canRight = lastCanInnerRight || (docScrollLeft < docMaxLeft - 1.0) || (vvScale > 1.001 && vvOffsetLeft < vvMaxLeft - 1.0);
-          const consumesPinch = lastSurfaceConsumesPinch || ((performance.now() - lastCtrlWheelPreventedAt) < 30000);
+          const consumesPinch = lastSurfaceConsumesPinch || ((performance.now() - lastCtrlWheelPreventedAt) < 8000);
 
           if (!force &&
               Math.abs(y - lastY) < 0.25 &&
@@ -6369,74 +6369,20 @@ class SXHelperApp : public CefApp,
         let lastSurfaceConsumesPinch = false;
         let lastSentConsumesPinch = false;
 
-        // Catch `wheel` + `ctrlKey` `preventDefault()` even when custom image lightboxes or Shadow DOM
-        // viewers (e.g. Reddit `#shreddit-media-lightbox`, Google Photos, ChatGPT) call `e.stopPropagation()`
-        // before the event bubbles to `window`.
-        try {
-          const origPreventDefault = Event.prototype.preventDefault;
-          if (typeof origPreventDefault === 'function' && !origPreventDefault.__sxPinchWrapped) {
-            const wrappedPD = function() {
-              try {
-                if (this && this.type === 'wheel' && this.ctrlKey) {
-                  lastCtrlWheelPreventedAt = performance.now();
-                  emitMetrics(false, false);
-                }
-              } catch (_) {}
-              return origPreventDefault.apply(this, arguments);
-            };
-            wrappedPD.__sxPinchWrapped = true;
-            Event.prototype.preventDefault = wrappedPD;
-          }
-        } catch (_) {}
-
-        function hasZoomedTransform(cs) {
-          if (!cs) return false;
-          const tr = cs.transform;
-          if (!tr || tr === 'none') return false;
-          if (tr.indexOf('matrix(') === 0) {
-            const parts = tr.slice(7, -1).split(',');
-            if (parts.length >= 4) {
-              const a = parseFloat(parts[0]) || 0;
-              const b = parseFloat(parts[1]) || 0;
-              const c = parseFloat(parts[2]) || 0;
-              const d = parseFloat(parts[3]) || 0;
-              const sx = Math.hypot(a, b);
-              const sy = Math.hypot(c, d);
-              return sx > 1.015 || sy > 1.015;
-            }
-          } else if (tr.indexOf('matrix3d(') === 0) {
-            const parts = tr.slice(9, -1).split(',');
-            if (parts.length >= 6) {
-              const sx = Math.hypot(parseFloat(parts[0]) || 0, parseFloat(parts[1]) || 0, parseFloat(parts[2]) || 0);
-              const sy = Math.hypot(parseFloat(parts[4]) || 0, parseFloat(parts[5]) || 0, parseFloat(parts[6]) || 0);
-              return sx > 1.015 || sy > 1.015;
-            }
-          }
-          return false;
-        }
-
         function updatePinchSurface(target) {
           let el = (target && target.nodeType === 1) ? target : null;
           let consumes = false;
-          let sawMedia = false;
           let hops = 0;
           while (el && hops < 12) {
             const tag = el.tagName;
-            if (tag === 'IMG' || tag === 'PICTURE' || tag === 'SVG' || tag === 'VIDEO') {
-              sawMedia = true;
-            }
             if (tag === 'CANVAS' || tag === 'PDF-VIEWER' || (tag === 'EMBED' && (el.type || '').indexOf('pdf') !== -1)) {
               const r = el.getBoundingClientRect();
-              if (r.width >= 160 && r.height >= 120) { consumes = true; break; }
+              if (r.width >= 200 && r.height >= 160) { consumes = true; break; }
             }
             const cs = window.getComputedStyle(el);
-            if (cs && (cs.touchAction === 'none' || cs.touchAction === 'pinch-zoom')) {
+            if (cs && cs.touchAction === 'none') {
               const r = el.getBoundingClientRect();
-              if (r.width >= 160 && r.height >= 120) { consumes = true; break; }
-            }
-            if (cs && hasZoomedTransform(cs) && (sawMedia || (el.querySelector && el.querySelector('img, svg, canvas, video')))) {
-              consumes = true;
-              break;
+              if (r.width >= 200 && r.height >= 160) { consumes = true; break; }
             }
             el = parentOrShadowHost(el);
             hops++;
