@@ -24,6 +24,7 @@ var targetLinkerSettings: [LinkerSetting] = [
     .linkedFramework("CoreGraphics"),
     .linkedFramework("LocalAuthentication"),
     .linkedFramework("LocalAuthenticationEmbeddedUI"),
+    .linkedFramework("OpenDirectory"),
     .linkedFramework("Security"),
     .linkedFramework("AuthenticationServices"),
     .linkedFramework("UniformTypeIdentifiers"),

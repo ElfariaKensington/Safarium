@@ -36,6 +36,8 @@ fi
 mkdir -p "${FRAMEWORKS_DIR}"
 
 # 1. Copy libSafariumBrowserCore.dylib
+# rm first: cp -f would rewrite the dylib a running Safarium has mapped (SIGKILL on page-in).
+rm -f "${FRAMEWORKS_DIR}/libSafariumBrowserCore.dylib"
 cp -f "${BUILD_DIR}/libSafariumBrowserCore.dylib" "${FRAMEWORKS_DIR}/libSafariumBrowserCore.dylib"
 
 # 2. Sync Chromium Embedded Framework.framework incrementally (fast on repeated builds!)

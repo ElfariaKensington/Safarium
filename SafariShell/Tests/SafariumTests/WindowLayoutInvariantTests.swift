@@ -321,15 +321,15 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
         wc.toggleTabOverview()
         spinRunLoop(0.75)
 
-        // 2. Only back exists -> Back and Forward appear together (Forward disabled), and Tab Overview disables both.
+        // 2. Only back exists in Compact mode -> ONLY Back `<` appears (Forward `>` stays hidden until canGoForward),
+        //    and Tab Overview disables Back without spawning Forward (`14_back_appear.png`).
         tab.canGoBack = true
         tab.canGoForward = false
         wc.tabEngine(tab, didChangeLoading: false, canGoBack: true, canGoForward: false)
         XCTAssertFalse(bfCluster?.isHidden ?? true)
         XCTAssertFalse(backBtn?.isHidden ?? true)
         XCTAssertTrue(backBtn?.isEnabled ?? false)
-        XCTAssertFalse(fwdBtn?.isHidden ?? true, "Forward must appear alongside Back when at least one history button is visible")
-        XCTAssertFalse(fwdBtn?.isEnabled ?? true, "Unavailable Forward button must be disabled")
+        XCTAssertTrue(fwdBtn?.isHidden ?? false, "Forward must stay hidden in Compact mode until canGoForward is true")
 
         wc.toggleTabOverview()
         // The toolbar takes its overview look once the zoom has landed (restyling mid-zoom dropped its frames).
@@ -337,15 +337,20 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
         XCTAssertFalse(bfCluster?.isHidden ?? true)
         XCTAssertFalse(backBtn?.isHidden ?? true)
         XCTAssertFalse(backBtn?.isEnabled ?? true, "Existent Back button must become inactive in Tab Overview")
-        XCTAssertFalse(fwdBtn?.isHidden ?? true)
-        XCTAssertFalse(fwdBtn?.isEnabled ?? true)
+        XCTAssertTrue(fwdBtn?.isHidden ?? false, "Tab Overview must not spawn Forward when only Back existed")
 
-        // 3. Exiting overview re-enables existent Back button while keeping Forward paired and disabled.
+        // 3. Exiting overview re-enables existent Back button while keeping Forward hidden until forward history exists.
         wc.toggleTabOverview()
         spinRunLoop(0.75)
         XCTAssertTrue(backBtn?.isEnabled ?? false)
+        XCTAssertTrue(fwdBtn?.isHidden ?? false)
+
+        // 4. Once Forward history exists, BOTH `< | >` appear together (`15_fwd_appear.png`).
+        tab.canGoForward = true
+        wc.tabEngine(tab, didChangeLoading: false, canGoBack: true, canGoForward: true)
+        XCTAssertFalse(backBtn?.isHidden ?? true)
         XCTAssertFalse(fwdBtn?.isHidden ?? true)
-        XCTAssertFalse(fwdBtn?.isEnabled ?? true)
+        XCTAssertTrue(fwdBtn?.isEnabled ?? false)
     }
 }
 

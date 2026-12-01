@@ -180,4 +180,23 @@ final class VisualSnapshotTests: HermeticTestCase {
         _ = rows
         w.close()
     }
+
+    func testPrivateBrowsingLockOverlayVisuals() {
+        let size = NSSize(width: 1168, height: 914)
+        for dark in [false, true] {
+            let suffix = dark ? "dark" : "light"
+            let overlay = PrivateWindowLockOverlayView(frame: NSRect(origin: .zero, size: size))
+            let w = host(overlay, size: size, dark: dark)
+            spinRunLoop(0.1)
+            XCTAssertTrue(allFramesValid(overlay).isEmpty, "invalid frames in biometric \(suffix)")
+            save(image(of: overlay), "private_lock_biometric_\(suffix)")
+
+            overlay.switchToPasswordMode(focusField: false)
+            overlay.layoutSubtreeIfNeeded()
+            spinRunLoop(0.1)
+            XCTAssertTrue(allFramesValid(overlay).isEmpty, "invalid frames in password \(suffix)")
+            save(image(of: overlay), "private_lock_password_\(suffix)")
+            w.close()
+        }
+    }
 }

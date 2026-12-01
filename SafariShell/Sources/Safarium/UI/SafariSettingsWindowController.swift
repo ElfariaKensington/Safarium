@@ -251,6 +251,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         win.center()
 
         super.init(window: win)
+        shouldCascadeWindows = false
         win.delegate = self
 
         let toolbar = NSToolbar(identifier: NSToolbar.Identifier("com.safarium.settings.preference.toolbar"))

@@ -78,15 +78,29 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         func setPinchInteractionActive(_ active: Bool) {
             pinchInteractionStates.append(active)
         }
+        var engineScaleRefreshCount = 0
+        var simulatedEngineScale: CGFloat?
+        func refreshPageScaleFromEngine() {
+            engineScaleRefreshCount += 1
+            if let s = simulatedEngineScale {
+                pageScale = s
+            }
+        }
     }
 
-    private func makeMagnifyEvent(magnification: CGFloat, phase: NSEvent.Phase, time: TimeInterval) throws -> NSEvent {
+    private func makeMagnifyEvent(
+        magnification: CGFloat,
+        phase: NSEvent.Phase,
+        time: TimeInterval,
+        location: NSPoint = NSPoint(x: 600, y: 400),
+        windowNumber: Int = 0
+    ) throws -> NSEvent {
         guard let ev = NSEvent.otherEvent(
             with: .appKitDefined,
-            location: NSPoint(x: 600, y: 400),
+            location: location,
             modifierFlags: [],
             timestamp: time,
-            windowNumber: 0,
+            windowNumber: windowNumber,
             context: nil,
             subtype: 0,
             data1: 0,
@@ -99,7 +113,7 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         return SyntheticMagnifyEvent(
             magnificationValue: magnification,
             phaseValue: phase,
-            locationValue: NSPoint(x: 600, y: 400),
+            locationValue: location,
             timestampValue: time
         )
     }
@@ -254,6 +268,256 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         t += 0.008
         XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx))
         XCTAssertEqual(tab.pinchInteractionStates, [true, false])
+    }
+
+    func testPinchOutIntoTabCancelledByReversalStaysInOverview() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.translatesAutoresizingMaskIntoConstraints = true
+        mainPane.addSubview(overview)
+        let cardA = TabOverviewView.CardModel(id: tab.tabID, title: "Active", url: tab.currentURL, favicon: nil, snapshot: nil, isActive: true)
+        let cardB = TabOverviewView.CardModel(id: "tab-2", title: "Other", url: URL(string: "https://example.com"), favicon: nil, snapshot: nil, isActive: false)
+        overview.openAnimated(cards: [cardA, cardB])
+        overview.endZoomTransition(keepPresented: true)
+
+        let coordinator = PinchGestureCoordinator()
+        coordinator.overviewOpenTarget = true
+        var selectedTabID: String?
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [cardA, cardB] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in },
+            onSelectTabByID: { tid in selectedTabID = tid }
+        )
+
+        var t: TimeInterval = 30.0
+        XCTAssertTrue(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.001, phase: .began, time: t), context: ctx))
+        // User spreads fingers outward (zooming ~35% into the tab, past the old buggy 0.72 threshold)...
+        for _ in 0..<6 {
+            t += 0.008
+            _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.045, phase: .changed, time: t), context: ctx)
+        }
+        // ...then reverses fingers back inward to CANCEL returning to Tab Overview!
+        for _ in 0..<4 {
+            t += 0.008
+            _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.04, phase: .changed, time: t), context: ctx)
+        }
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx)
+
+        XCTAssertTrue(coordinator.overviewOpenTarget, "Reversing a pinch-out into a tab must cancel and stay in Tab Overview")
+        XCTAssertNil(selectedTabID, "Cancelled pinch-out must never switch into the tab")
+    }
+
+    func testPinchOutIntoSecondTabCancelledNeverEntersTab() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        win.contentView = mainPane
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.translatesAutoresizingMaskIntoConstraints = true
+        mainPane.addSubview(overview)
+        let cardA = TabOverviewView.CardModel(id: tab.tabID, title: "Active", url: tab.currentURL, favicon: nil, snapshot: nil, isActive: true)
+        let cardB = TabOverviewView.CardModel(id: "tab-2", title: "Second", url: URL(string: "https://example.com"), favicon: nil, snapshot: nil, isActive: false)
+        overview.openAnimated(cards: [cardA, cardB])
+        overview.endZoomTransition(keepPresented: true)
+        mainPane.layoutSubtreeIfNeeded()
+
+        let coordinator = PinchGestureCoordinator()
+        coordinator.overviewOpenTarget = true
+        var selectedTabID: String?
+        var prewarmedTabID: String?
+        var cancelCalled = false
+        // Mirror SafariWindowController: onBeginSelectTab sets overviewOpenTarget = false (only for committed clicks),
+        // while onPrewarmTabForPinch must NEVER flip overviewOpenTarget.
+        overview.onBeginSelectTab = { _ in
+            coordinator.overviewOpenTarget = false
+        }
+        overview.onPrewarmTabForPinch = { tid in
+            prewarmedTabID = tid
+        }
+        overview.onCancelPinchSelectTab = {
+            cancelCalled = true
+        }
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [cardA, cardB] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in },
+            onSelectTabByID: { tid in selectedTabID = tid }
+        )
+
+        let cardBRectInOverview = overview.cardRect(for: "tab-2")
+        let cardBCenterInWin = overview.convert(NSPoint(x: cardBRectInOverview.midX, y: cardBRectInOverview.midY), to: nil)
+        XCTAssertEqual(overview.tabId(atWindowPoint: cardBCenterInWin), "tab-2")
+        XCTAssertTrue(mainPane.bounds.contains(mainPane.convert(cardBCenterInWin, from: nil)),
+                      "cardBCenterInWin=\(cardBCenterInWin) mainPane.bounds=\(mainPane.bounds) overview.frame=\(overview.frame)")
+
+        var t: TimeInterval = 40.0
+        let beganConsumed = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.001, phase: .began, time: t, location: cardBCenterInWin, windowNumber: win.windowNumber), context: ctx)
+        XCTAssertTrue(beganConsumed, "began must be consumed when overview is visible (hidden=\(overview.isHidden) target=\(coordinator.overviewOpenTarget))")
+        for _ in 0..<5 {
+            t += 0.008
+            _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.045, phase: .changed, time: t, location: cardBCenterInWin, windowNumber: win.windowNumber), context: ctx)
+        }
+        // Flush async prewarm before reversing (reproduces the exact SafariWindowController race!).
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        for _ in 0..<5 {
+            t += 0.008
+            _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.045, phase: .changed, time: t, location: cardBCenterInWin, windowNumber: win.windowNumber), context: ctx)
+        }
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t, location: cardBCenterInWin, windowNumber: win.windowNumber), context: ctx)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+
+        XCTAssertEqual(prewarmedTabID, "tab-2", "Pinch-out over second tab must prewarm tab-2 without flipping overviewOpenTarget")
+        XCTAssertTrue(cancelCalled, "Cancelled pinch-out must notify onCancelPinchSelectTab to re-hide prewarmed background tabs")
+        XCTAssertTrue(coordinator.overviewOpenTarget, "Cancelled pinch-out over second tab must keep overviewOpenTarget == true")
+        XCTAssertFalse(overview.isHidden, "Cancelled pinch-out over second tab must keep Tab Overview visible")
+        XCTAssertNil(selectedTabID, "Cancelled pinch-out over second tab must never switch into tab-2")
+    }
+
+    func testTabOverviewCloseButtonsVisibleAndMiddleClickClosesOnlyWhenMultipleTabs() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        win.contentView = overview
+        let cardA = TabOverviewView.CardModel(id: "t1", title: "One", url: URL(string: "https://one.example"), favicon: nil, snapshot: nil, isActive: true)
+        let cardB = TabOverviewView.CardModel(id: "t2", title: "Two", url: URL(string: "https://two.example"), favicon: nil, snapshot: nil, isActive: false)
+        var closedIDs: [String] = []
+        overview.onCloseTab = { closedIDs.append($0) }
+
+        overview.openAnimated(cards: [cardA, cardB])
+        overview.endZoomTransition(keepPresented: true)
+        overview.layoutSubtreeIfNeeded()
+
+        // Verify ALL closable cards (including active card) show their close button without hover.
+        func findButtons(in root: NSView) -> [NSButton] {
+            var out: [NSButton] = []
+            for sub in root.subviews {
+                if let btn = sub as? NSButton { out.append(btn) }
+                out.append(contentsOf: findButtons(in: sub))
+            }
+            return out
+        }
+        let closeButtons = findButtons(in: overview).filter { $0.action != nil && $0.image != nil }
+        XCTAssertGreaterThanOrEqual(closeButtons.count, 2)
+        for btn in closeButtons {
+            XCTAssertFalse(btn.isHidden, "Close button in Tab Overview must be visible on all cards when >1 tab is open")
+        }
+
+        // Middle-click on cardB closes t2 (real center-button CGEvent so buttonNumber == 2)
+        func makeMiddleMouseEvent(type: CGEventType, windowPt: NSPoint, windowNumber: Int) throws -> NSEvent {
+            let cg = try XCTUnwrap(CGEvent(
+                mouseEventSource: nil,
+                mouseType: type,
+                mouseCursorPosition: CGPoint(x: windowPt.x, y: windowPt.y),
+                mouseButton: .center
+            ))
+            let ev = try XCTUnwrap(NSEvent(cgEvent: cg))
+            _ = windowNumber
+            return ev
+        }
+        let rectB = overview.cardRect(for: "t2")
+        let ptBInWin = overview.convert(NSPoint(x: rectB.midX, y: rectB.midY), to: nil)
+        let hitB = try XCTUnwrap(overview.hitTest(overview.convert(NSPoint(x: rectB.midX, y: rectB.midY), to: overview.superview)))
+        let midDown = try makeMiddleMouseEvent(type: .otherMouseDown, windowPt: ptBInWin, windowNumber: win.windowNumber)
+        let midUp = try makeMiddleMouseEvent(type: .otherMouseUp, windowPt: ptBInWin, windowNumber: win.windowNumber)
+        // Use SyntheticOtherMouseEvent so locationInWindow is exact regardless of window screen origin.
+        final class SyntheticMiddleEvent: NSEvent {
+            private let t: NSEvent.EventType
+            private let loc: NSPoint
+            init(type: NSEvent.EventType, location: NSPoint) { self.t = type; self.loc = location; super.init() }
+            required init?(coder: NSCoder) { fatalError() }
+            override var type: NSEvent.EventType { t }
+            override var buttonNumber: Int { 2 }
+            override var locationInWindow: NSPoint { loc }
+        }
+        _ = (midDown, midUp)
+        hitB.otherMouseDown(with: SyntheticMiddleEvent(type: .otherMouseDown, location: ptBInWin))
+        hitB.otherMouseUp(with: SyntheticMiddleEvent(type: .otherMouseUp, location: ptBInWin))
+        XCTAssertEqual(closedIDs, ["t2"], "Middle-clicking a tab card in Tab Overview must close it when >1 tab")
+
+        // With only 1 tab remaining, middle-clicking must NOT close it.
+        closedIDs.removeAll()
+        overview.update(cards: [cardA])
+        overview.layoutSubtreeIfNeeded()
+        let rectA = overview.cardRect(for: "t1")
+        let ptAInWin = overview.convert(NSPoint(x: rectA.midX, y: rectA.midY), to: nil)
+        let hitA = try XCTUnwrap(overview.hitTest(overview.convert(NSPoint(x: rectA.midX, y: rectA.midY), to: overview.superview)))
+        hitA.otherMouseDown(with: SyntheticMiddleEvent(type: .otherMouseDown, location: ptAInWin))
+        hitA.otherMouseUp(with: SyntheticMiddleEvent(type: .otherMouseUp, location: ptAInWin))
+        XCTAssertTrue(closedIDs.isEmpty, "Middle-clicking the sole remaining tab in Tab Overview must not close it")
+    }
+
+    func testSandboxedImageDocumentZoomInThenZoomOutNeverOpensTabOverview() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.translatesAutoresizingMaskIntoConstraints = true
+        overview.isHidden = true
+        let coordinator = PinchGestureCoordinator()
+        var overviewActivated = false
+
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { active in if active { overviewActivated = true } },
+            onSelectTabByID: { _ in }
+        )
+
+        // Simulate CSP-sandboxed GitHub PNG (script-src 'none'; sandbox;): renderer JS never updates pageScale,
+        // so only Page.getLayoutMetrics (`refreshPageScaleFromEngine`) updates pageScale during/after zoom-in.
+        tab.simulatedEngineScale = 2.15
+        var t: TimeInterval = 50.0
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.001, phase: .began, time: t), context: ctx))
+        for _ in 0..<5 {
+            t += 0.016
+            XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.06, phase: .changed, time: t), context: ctx))
+        }
+        t += 0.016
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx))
+        XCTAssertGreaterThan(tab.engineScaleRefreshCount, 0)
+        XCTAssertEqual(tab.pageScale, 2.15, accuracy: 0.01)
+
+        // Now user pinches IN to zoom out of the image: must pass to Chromium and NEVER open Tab Overview.
+        t += 0.5
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.001, phase: .began, time: t), context: ctx))
+        for _ in 0..<6 {
+            t += 0.016
+            XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.05, phase: .changed, time: t), context: ctx))
+        }
+        t += 0.016
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx))
+        XCTAssertFalse(overviewActivated, "Zooming out on a CSP-sandboxed direct image must never trigger Tab Overview")
+        XCTAssertTrue(overview.isHidden)
     }
 
     // MARK: - 2. Native WebViewportScrollerView Stays Strictly Below Toolbar

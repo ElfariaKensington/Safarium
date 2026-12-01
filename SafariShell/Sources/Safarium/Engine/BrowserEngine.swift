@@ -320,10 +320,16 @@ protocol BrowserTabEngine: AnyObject {
     func resetOverscroll()
     func setScrollInteractionActive(_ active: Bool)
     func setPinchInteractionActive(_ active: Bool)
+    /// Refreshes `pageScale` directly from Chromium `Page.getLayoutMetrics` on sandboxed pages without JS telemetry.
+    func refreshPageScaleFromEngine()
     func probeScrollState(atCSSPoint point: NSPoint)
     func scrollToY(_ y: CGFloat)
     func startDownload(at url: URL)
     func captureSnapshot(completion: @escaping (NSImage?) -> Void)
+    func captureSnapshot(forceRefresh: Bool, completion: @escaping (NSImage?) -> Void)
+    func prewarmHiddenSurfaceForReveal()
+    func setLiveOverviewMirrorActive(_ active: Bool)
+    func requestRedrawForLayoutChange()
     func setPreviewSnapshotPaused(_ paused: Bool)
     func setAutomaticTopEdgeSamplingEnabled(_ enabled: Bool)
 
@@ -391,12 +397,24 @@ extension BrowserTabEngine {
     func resetOverscroll() {}
     func setScrollInteractionActive(_ active: Bool) {}
     func setPinchInteractionActive(_ active: Bool) {}
+    func refreshPageScaleFromEngine() {}
     func scrollToY(_ y: CGFloat) {}
     func probeScrollState(atCSSPoint point: NSPoint) {}
     func startDownload(at url: URL) {}
     func setPreviewSnapshotPaused(_ paused: Bool) {}
     func setAutomaticTopEdgeSamplingEnabled(_ enabled: Bool) {}
     func prewarmOrigin(_ url: URL) {}
+
+    func captureSnapshot(forceRefresh: Bool, completion: @escaping (NSImage?) -> Void) {
+        captureSnapshot(completion: completion)
+    }
+
+    func prewarmHiddenSurfaceForReveal() {}
+    func setLiveOverviewMirrorActive(_ active: Bool) {}
+    func requestRedrawForLayoutChange() {
+        contentView.needsLayout = true
+        contentView.needsDisplay = true
+    }
 
     func captureSnapshot(completion: @escaping (NSImage?) -> Void) {
         let view = contentView

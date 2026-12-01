@@ -256,12 +256,14 @@ final class AddressBarPopoverTests: HermeticTestCase {
     // MARK: - Popover width
 
     func testPopoverWidthWithoutHostUsesDefaultWidthCap() {
-        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: nil), 620)
+        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: nil), 576)
+        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: nil, standaloneLayout: true), 652)
     }
 
-    func testPopoverWidthCapsAtSixHundredTwenty() {
-        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 1000), 620)
-        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 644), 620)
+    func testPopoverWidthCapsAtSafariMeasuredWidth() {
+        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 1000), 576)
+        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 600), 576)
+        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 1200, standaloneLayout: true), 652)
     }
 
     func testPopoverWidthShrinksWithNarrowHostButNotBelowFourEighty() {
@@ -272,10 +274,10 @@ final class AddressBarPopoverTests: HermeticTestCase {
         XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: -100), 480)
     }
 
-    func testPopoverWidthBoundaryAtFiveOhFiveAndSixFortyFour() {
+    func testPopoverWidthBoundaryAtFiveOhFiveAndSixHundred() {
         XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 505), 481)
-        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 643), 619)
-        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 644), 620)
+        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 599), 575)
+        XCTAssertEqual(Ctl.popoverWidth(hostWindowWidth: 600), 576)
     }
 
     // MARK: - Start popover mode (blank / URL query)
@@ -1164,5 +1166,105 @@ final class AddressBarPopoverTests: HermeticTestCase {
         popover.suppressHoverUntilCursorMoves(at: moved)
         popover.handleRowHover(at: 1, mouseLocation: moved)
         XCTAssertEqual(popover.selectedIndex, 0)
+    }
+
+    func testPopoverHeightAdaptsDynamicallyToSuggestionCount() throws {
+        seedHistory([
+            (title: "Alpha One", url: "https://alpha1.example/one"),
+            (title: "Alpha Two", url: "https://alpha2.example/two"),
+            (title: "Alpha Three", url: "https://alpha3.example/three"),
+            (title: "Alpha Four", url: "https://alpha4.example/four"),
+        ])
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 1000, height: 700),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let anchor = NSView(frame: NSRect(x: 200, y: 630, width: 420, height: 32))
+        win.contentView?.addSubview(anchor)
+
+        let popover = AddressBarPopoverController()
+        popover.show(
+            below: anchor,
+            in: win,
+            query: "zzzunmatched999",
+            isDark: false,
+            isPrivate: true,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        defer { popover.close(animated: false) }
+
+        let singleH = try XCTUnwrap(popover.currentPanelFrame?.height)
+        XCTAssertEqual(popover.suggestions.count, 1)
+        XCTAssertLessThan(singleH, 100, "1-item suggestion popover should stay compact")
+
+        popover.update(
+            query: "alpha",
+            isDark: false,
+            isPrivate: false,
+            recentGroups: [],
+            openTabs: [
+                tab("t1", "Alpha Tab", "https://alpha-open.example/"),
+            ],
+            activeDomain: ""
+        )
+        let multiH = try XCTUnwrap(popover.currentPanelFrame?.height)
+        XCTAssertGreaterThanOrEqual(popover.suggestions.count, 5)
+        XCTAssertGreaterThan(multiH, singleH + 120, "popover height must grow when more suggestions match")
+
+        popover.update(
+            query: "zzzunmatched999",
+            isDark: false,
+            isPrivate: true,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        let shrunkH = try XCTUnwrap(popover.currentPanelFrame?.height)
+        XCTAssertEqual(shrunkH, singleH, accuracy: 1.0, "popover height must shrink back when query narrows")
+    }
+
+    func testAutocompleteRowConfiguresHDRDynamicRangeAccordingToSetting() {
+        let prevRefractive = BrowserSettings.shared.refractiveGlassToolbar
+        let prevDisabled = BrowserSettings.shared.disableToolbarGlassHDR
+        defer {
+            BrowserSettings.shared.refractiveGlassToolbar = prevRefractive
+            BrowserSettings.shared.disableToolbarGlassHDR = prevDisabled
+        }
+
+        let item = Ctl.SuggestionItem(
+            title: "Example",
+            subtitle: "example.com",
+            iconURLString: "https://example.com/",
+            prefetchedIcon: nil,
+            symbolName: "globe",
+            style: .topHit,
+            kind: .url(URL(string: "https://example.com/")!)
+        )
+
+        BrowserSettings.shared.refractiveGlassToolbar = true
+        BrowserSettings.shared.disableToolbarGlassHDR = false
+        let hdrRow = PopoverAutocompleteRowView(
+            frame: NSRect(x: 0, y: 0, width: 560, height: 48),
+            item: item,
+            query: "ex",
+            isSelected: true,
+            isDark: false
+        )
+        if #available(macOS 26.0, *) {
+            XCTAssertEqual(hdrRow.layer?.preferredDynamicRange, .constrainedHigh)
+            XCTAssertEqual(hdrRow.layer?.contentsFormat, .RGBA16Float)
+        }
+
+        BrowserSettings.shared.disableToolbarGlassHDR = true
+        hdrRow.syncDynamicRange()
+        if #available(macOS 26.0, *) {
+            XCTAssertEqual(hdrRow.layer?.preferredDynamicRange, .standard)
+            XCTAssertEqual(hdrRow.layer?.contentsFormat, .RGBA8Uint)
+        }
     }
 }

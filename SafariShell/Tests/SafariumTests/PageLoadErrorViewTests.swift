@@ -265,4 +265,15 @@ final class PageLoadErrorViewTests: HermeticTestCase {
         XCTAssertTrue(labels(in: view)[1].stringValue.hasSuffix("because your Mac is not connected to the Internet."))
         XCTAssertTrue(labels(in: view)[1].stringValue.contains("/end”"))
     }
+
+    func testBlockedByClientUsesCleanSafariCopyWithoutChromiumText() {
+        let extErr = err(-20, url: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html", text: "ERR_BLOCKED_BY_CLIENT")
+        XCTAssertEqual(extErr.headingText, "Safarium Can’t Open the Page")
+        XCTAssertEqual(extErr.detailText, "Safarium can’t open this extension page because access to it was blocked.")
+        XCTAssertFalse(extErr.detailText.contains("Chromium"))
+        XCTAssertFalse(extErr.detailText.contains("ERR_BLOCKED_BY_CLIENT"))
+
+        let webErr = err(-20, url: "https://blocked.example/page", text: "ERR_BLOCKED_BY_CLIENT")
+        XCTAssertEqual(webErr.detailText, "Safarium can’t open the page “https://blocked.example/page” because access to this page was blocked.")
+    }
 }

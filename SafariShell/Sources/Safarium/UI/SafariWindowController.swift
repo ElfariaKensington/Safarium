@@ -2,6 +2,7 @@ import AppKit
 import ImageIO
 import Darwin
 import LocalAuthentication
+import OpenDirectory
 import UniformTypeIdentifiers
 
 /// Native macOS 27.3 Safari `NSWindow` with attached unified `NSToolbar` (`toolbarStyle = .unified`)
@@ -160,6 +161,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let nativeVideoOverlay = NativeVideoOverlayContainerView()
     private var webContentTopConstraint: NSLayoutConstraint?
     private let startPageView = StartPageView()
+    private var startPageTrailingConstraint: NSLayoutConstraint?
+    private var separateTabStripTrailingConstraint: NSLayoutConstraint?
+    private var favoritesBarTrailingConstraint: NSLayoutConstraint?
+    private var findBarTrailingConstraint: NSLayoutConstraint?
     private let historyPageView = HistoryPageView()
     private let inspectPageView = InspectPageView()
     private let pageLoadErrorView = PageLoadErrorView()
@@ -195,6 +200,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var privacySummaryWorkItem: DispatchWorkItem?
     private var lastPrivacySummaryRefreshTime: CFTimeInterval = 0
     private let findBarView = PageFindBarView()
+    private var findBarHeightConstraint: NSLayoutConstraint?
+    private var isFindBarVisible: Bool = false
     private let customizeToolbarSheet = CustomizeToolbarSheetView()
     private let downloadController = DownloadAnimationController()
 
@@ -204,11 +211,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let toolbarBarView = NSView()
     private let separateTabStripView = SeparateTabStripView()
     private var separateTabStripHeightConstraint: NSLayoutConstraint?
+    private var separateStripAnimToken: Int = 0
+    private var verticalRailAnimToken: Int = 0
+    private var findBarAnimToken: Int = 0
     private let favoritesBarView = FavoritesBarView()
     private var favoritesBarHeightConstraint: NSLayoutConstraint?
-    /// Rows stacked under the toolbar (separate tab strip, Favorites Bar), all on the toolbar's glass.
+    /// Rows stacked under the toolbar (separate tab strip, Favorites Bar, Find Banner), all below the 52pt toolbar.
     private var extraChromeRowsHeight: CGFloat {
-        (separateTabStripHeightConstraint?.constant ?? 0) + (favoritesBarHeightConstraint?.constant ?? 0)
+        (separateTabStripHeightConstraint?.constant ?? 0)
+            + (favoritesBarHeightConstraint?.constant ?? 0)
+            + (findBarHeightConstraint?.constant ?? 0)
     }
     private let verticalTabRailView = VerticalTabRailView()
     private var verticalTabRailWidthConstraint: NSLayoutConstraint?
@@ -336,7 +348,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private lazy var backForwardCapsule: GlassActionCapsule = GlassActionCapsule(specs: [
         .init(id: "back", symbolName: "chevron.backward", tooltip: "Back (⌘[)", width: 36, pointSize: 15.5, weight: .regular, onClick: { [weak self] in self?.navigateBackInActiveTab() }),
         .init(id: "forward", symbolName: "chevron.forward", tooltip: "Forward (⌘])", width: 36, pointSize: 15.5, weight: .regular, onClick: { [weak self] in self?.navigateForwardInActiveTab() })
-    ], horizontalPadding: 0, fullSlotHover: true)
+    ], horizontalPadding: 0, fullSlotHover: true, showsSegmentDivider: true)
 
     private let extensionsCoordinator = ExtensionsToolbarCoordinator()
     private let extensionPopoverController = ExtensionPopoverController()
@@ -528,6 +540,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         window.registerForDraggedTypes([.URL, .fileURL, .string])
 
         super.init(window: window)
+        // We manage window placement explicitly (restored/closed positions + manual cascade);
+        // AppKit's default shouldCascadeWindows=true silently shifts frames inside showWindow(nil).
+        shouldCascadeWindows = false
         window.delegate = self
 
         // Attach real unified NSToolbar so macOS 27 Tahoe natively renders glossy 3D 16pt traffic lights
@@ -624,7 +639,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         //    ZERO Auto Layout solves and ZERO Chromium resizes across all 120Hz frames!
         sidebarView.isHidden = true
         sidebarView.wantsLayer = true
-        sidebarView.layer?.masksToBounds = true
+        sidebarView.layer?.masksToBounds = false
         rootView.addSubview(sidebarView)
 
         NSLayoutConstraint.activate([
@@ -735,9 +750,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // 4c. Native Start Page (`safarium://start`) full-bleed behind the 52pt frosted toolbar so its color & wallpaper match seamlessly
         startPageView.isHidden = true
         contentStageView.addSubview(startPageView)
+        let spTrailing = startPageView.trailingAnchor.constraint(equalTo: contentStageView.trailingAnchor)
+        self.startPageTrailingConstraint = spTrailing
         NSLayoutConstraint.activate([
             startPageView.leadingAnchor.constraint(equalTo: contentStageView.leadingAnchor),
-            startPageView.trailingAnchor.constraint(equalTo: contentStageView.trailingAnchor),
+            spTrailing,
             startPageView.topAnchor.constraint(equalTo: contentStageView.topAnchor),
             startPageView.bottomAnchor.constraint(equalTo: contentStageView.bottomAnchor)
         ])
@@ -847,14 +864,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         ])
 
         // 6b. Separate Tab Strip (shown directly beneath the 52pt toolbar when Tab Layout == "separate")
+        // Positioned BELOW `toolbarBarView` in z-order so it slides cleanly out from behind the toolbar!
         separateTabStripView.translatesAutoresizingMaskIntoConstraints = false
         separateTabStripView.isHidden = true
-        mainPaneView.addSubview(separateTabStripView)
+        mainPaneView.addSubview(separateTabStripView, positioned: .below, relativeTo: toolbarBarView)
         let sepH = separateTabStripView.heightAnchor.constraint(equalToConstant: 0)
         self.separateTabStripHeightConstraint = sepH
+        let sepTrailing = separateTabStripView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor)
+        self.separateTabStripTrailingConstraint = sepTrailing
         NSLayoutConstraint.activate([
             separateTabStripView.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
-            separateTabStripView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
+            sepTrailing,
             separateTabStripView.topAnchor.constraint(equalTo: toolbarBarView.bottomAnchor),
             sepH
         ])
@@ -865,15 +885,38 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         mainPaneView.addSubview(favoritesBarView)
         let favH = favoritesBarView.heightAnchor.constraint(equalToConstant: 0)
         self.favoritesBarHeightConstraint = favH
+        let favTrailing = favoritesBarView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor)
+        self.favoritesBarTrailingConstraint = favTrailing
         NSLayoutConstraint.activate([
             favoritesBarView.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
-            favoritesBarView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
+            favTrailing,
             favoritesBarView.topAnchor.constraint(equalTo: separateTabStripView.bottomAnchor),
             favH
         ])
         favoritesBarView.onOpenURL = { [weak self] url, newTab in
             self?.openURL(url, inTabID: nil, newTab: newTab)
         }
+        favoritesBarView.onOpenStartPage = { [weak self] in
+            guard let self, let startURL = URL(string: "safarium://start") else { return }
+            self.navigateActiveTab(to: startURL)
+        }
+
+        // 6c. Exact macOS 27.3 Safari Full-Width `43 pt` Find Banner (`⌘F` / `⌘G` / `⌘⇧G`)
+        // Positioned directly below `favoritesBarView` and BELOW `toolbarBarView` in z-order so it slides
+        // cleanly out from behind the toolbar / favorites bar without ever clipping over toolbar controls.
+        findBarView.translatesAutoresizingMaskIntoConstraints = false
+        findBarView.isHidden = true
+        mainPaneView.addSubview(findBarView, positioned: .below, relativeTo: toolbarBarView)
+        let findH = findBarView.heightAnchor.constraint(equalToConstant: 0)
+        self.findBarHeightConstraint = findH
+        let findTrailing = findBarView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor)
+        self.findBarTrailingConstraint = findTrailing
+        NSLayoutConstraint.activate([
+            findBarView.leadingAnchor.constraint(equalTo: verticalTabRailView.trailingAnchor),
+            findTrailing,
+            findBarView.topAnchor.constraint(equalTo: favoritesBarView.bottomAnchor),
+            findH
+        ])
 
         toolbarBottomHairline.translatesAutoresizingMaskIntoConstraints = false
         toolbarBottomHairline.wantsLayer = true
@@ -882,12 +925,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         NSLayoutConstraint.activate([
             toolbarBottomHairline.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
             toolbarBottomHairline.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
-            toolbarBottomHairline.topAnchor.constraint(equalTo: favoritesBarView.bottomAnchor, constant: -0.5),
+            toolbarBottomHairline.topAnchor.constraint(equalTo: findBarView.bottomAnchor, constant: -0.5),
             toolbarBottomHairline.heightAnchor.constraint(equalToConstant: 0.5)
         ])
 
         // 6b2. Passthrough SDR clamp overlays over the toolbar and vertical tab rail when Disable HDR is enabled in Glass mode.
-        mainPaneView.addSubview(toolbarSDRClampOverlay, positioned: .above, relativeTo: separateTabStripView)
+        mainPaneView.addSubview(toolbarSDRClampOverlay, positioned: .above, relativeTo: toolbarBarView)
         NSLayoutConstraint.activate([
             toolbarSDRClampOverlay.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
             toolbarSDRClampOverlay.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
@@ -905,17 +948,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         toolbarSDRClampOverlay.isClampActive = initialDisableHDR
         verticalRailSDRClampOverlay.isClampActive = initialDisableHDR && !verticalTabRailView.isHidden
 
-        // 6c. Liquid Glass Find-on-Page Bar (`⌘F` / `⌘G` / `⌘⇧G`)
-        findBarView.translatesAutoresizingMaskIntoConstraints = false
-        findBarView.isHidden = true
-        mainPaneView.addSubview(findBarView)
-        NSLayoutConstraint.activate([
-            findBarView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor, constant: -14),
-            findBarView.topAnchor.constraint(equalTo: favoritesBarView.bottomAnchor, constant: 8),
-            findBarView.widthAnchor.constraint(equalToConstant: 312),
-            findBarView.heightAnchor.constraint(equalToConstant: 36)
-        ])
-
         // 6d. Native Tahoe Liquid Glass "Customize Toolbar…" Sheet (slides beneath the 52pt toolbar)
         customizeToolbarSheet.translatesAutoresizingMaskIntoConstraints = false
         customizeToolbarSheet.isHidden = true
@@ -927,9 +959,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             customizeToolbarSheet.bottomAnchor.constraint(equalTo: mainPaneView.bottomAnchor)
         ])
 
-        // Left Group 1: `[sidebar | v]` (`64 × 38 pt` at `x = 95, y = 7`) in its own independent container
+        // Left Group 1: `[sidebar | v]` (`64 × 36 pt` at `x = 95, y = 8`) mounted in `rootView` ABOVE `sidebarView`
+        // so it glides smoothly on top of the incoming/outgoing sidebar with ZERO occlusion or pop!
         sidebarCluster.addArrangedView(sidebarCapsule)
-        toolbarBarView.addSubview(sidebarCluster)
+        rootView.addSubview(sidebarCluster, positioned: .above, relativeTo: sidebarView)
         ToolbarGlassHDRGuard.shared.register(sidebarCluster)
         ToolbarGlassHDRGuard.shared.register(backForwardCluster)
         ToolbarGlassHDRGuard.shared.register(privacyShieldCluster)
@@ -1049,7 +1082,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         let dragView = ToolbarWindowDragView()
         dragView.translatesAutoresizingMaskIntoConstraints = false
-        toolbarBarView.addSubview(dragView, positioned: .below, relativeTo: sidebarCluster)
+        toolbarBarView.addSubview(dragView, positioned: .below, relativeTo: afterSidebarExt)
         NSLayoutConstraint.activate([
             dragView.leadingAnchor.constraint(equalTo: toolbarBarView.leadingAnchor),
             dragView.trailingAnchor.constraint(equalTo: toolbarBarView.trailingAnchor),
@@ -1099,7 +1132,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if let safariWin = window as? SafariWindow {
             safariWin.onDropURL = { [weak self] url, openInNewTab in
                 guard let self else { return }
-                self.openURLInActiveOrNewTab(url, newTab: openInNewTab)
+                self.openURL(
+                    url,
+                    inTabID: nil,
+                    newTab: openInNewTab,
+                    activateNewTab: BrowserSettings.shared.activateNewTabsOnOpen
+                )
             }
             safariWin.onPerformKeyEquivalent = { [weak self] event in
                 self?.handleWindowKeyEquivalent(event) ?? false
@@ -1107,7 +1145,32 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         tabAddressBar.onDropURL = { [weak self] url, targetTabID, openInNewTab in
             guard let self else { return }
-            self.openURL(url, inTabID: targetTabID, newTab: openInNewTab)
+            self.openURL(
+                url,
+                inTabID: targetTabID,
+                newTab: openInNewTab,
+                activateNewTab: BrowserSettings.shared.activateNewTabsOnOpen
+            )
+        }
+        rightActionCapsule.dropTargetSpecIDs = ["newTab"]
+        rightActionCapsule.onDropURLOnSpec = { [weak self] specID, url in
+            guard let self, specID == "newTab" else { return }
+            self.openURL(
+                url,
+                inTabID: nil,
+                newTab: true,
+                activateNewTab: BrowserSettings.shared.activateNewTabsOnOpen
+            )
+        }
+        leftCustomActionCapsule.dropTargetSpecIDs = ["newTab"]
+        leftCustomActionCapsule.onDropURLOnSpec = { [weak self] specID, url in
+            guard let self, specID == "newTab" else { return }
+            self.openURL(
+                url,
+                inTabID: nil,
+                newTab: true,
+                activateNewTab: BrowserSettings.shared.activateNewTabsOnOpen
+            )
         }
         nativeVideoOverlay.scrollForwardTarget = webContentHost
         nativeVideoOverlay.onVideoCommand = { [weak self] tabID, videoID, cmd, val in
@@ -1245,7 +1308,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 // Defer briefly so Core Animation commits frame 0 of focus-glide & ring animations to the render server before the popover opens.
                 if self.activeTab?.isStartPage != true {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-                        guard let self, self.tabAddressBar.isAddressBarEditing, self.activeTab?.isStartPage != true else { return }
+                        guard let self,
+                              self.tabAddressBar.isAddressBarEditing,
+                              self.activeTab?.isStartPage != true,
+                              !self.addressBarPopover.isShown else { return }
                         self.showAddressBarPopover()
                     }
                 } else {
@@ -1257,7 +1323,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         tabAddressBar.onAddressQueryChanged = { [weak self] query in
             guard let self else { return }
-            if !self.addressBarPopover.isShown && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.activeTab?.isStartPage == true && trimmed.isEmpty {
+                self.dismissAddressBarPopover()
+                return
+            }
+            if !self.addressBarPopover.isShown && !trimmed.isEmpty {
                 self.showAddressBarPopover(initialQuery: query)
             } else {
                 self.addressBarPopover.update(
@@ -1278,6 +1349,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         tabAddressBar.onCommitSelectedSuggestion = { [weak self] in
             self?.addressBarPopover.commitSelectedSuggestionIfAny() ?? false
+        }
+        tabAddressBar.onDismissPopoverOnly = { [weak self] in
+            guard let self, self.addressBarPopover.isShown else { return false }
+            self.dismissAddressBarPopover()
+            return true
         }
 
         sidebarView.onSelectTab = { [weak self] id in
@@ -1305,7 +1381,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         sidebarView.onDropURL = { [weak self] url, targetTabID, openInNewTab in
             guard let self else { return }
-            self.openURL(url, inTabID: targetTabID, newTab: openInNewTab)
+            self.openURL(
+                url,
+                inTabID: targetTabID,
+                newTab: openInNewTab,
+                activateNewTab: BrowserSettings.shared.activateNewTabsOnOpen
+            )
         }
 
         startPageView.onSelectURL = { [weak self] url in
@@ -1507,20 +1588,74 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
         }
 
+        let prewarmInactiveTab: (String) -> Void = { [weak self] id in
+            guard let self else { return }
+            if let idx = self.tabs.firstIndex(where: { $0.tabID == id }), idx != self.activeTabIndex {
+                let targetTab = self.tabs[idx]
+                if !targetTab.isNativeInternalPage && self.tabLoadErrors[id] == nil {
+                    let activeView = self.activeTab?.contentView
+                    if targetTab.contentView.superview !== self.webContentHost {
+                        targetTab.attach(to: self.webContentHost)
+                    }
+                    if let activeView, activeView.superview === self.webContentHost, targetTab.contentView !== activeView {
+                        self.webContentHost.addSubview(targetTab.contentView, positioned: .below, relativeTo: activeView)
+                    }
+                    targetTab.contentView.frame = self.webContentHost.contentFrame
+                    targetTab.prewarmHiddenSurfaceForReveal()
+                }
+            }
+        }
+        let hideInactiveWebTabs: () -> Void = { [weak self] in
+            guard let self else { return }
+            let activeID = self.activeTab?.tabID
+            for tab in self.tabs where tab.tabID != activeID && !tab.isNativeInternalPage {
+                if !tab.contentView.isHidden {
+                    self.setTabViewVisible(tab, visible: false)
+                }
+            }
+            if let active = self.activeTab, !active.isNativeInternalPage {
+                active.endPageOvershoot()
+                active.contentView.frame = self.webContentHost.contentFrame
+            }
+        }
+        tabOverviewView.onPrewarmTabForPinch = { id in
+            prewarmInactiveTab(id)
+        }
+        tabOverviewView.onCancelPinchSelectTab = {
+            hideInactiveWebTabs()
+        }
+        tabOverviewView.onBeginSelectTab = { [weak self] id in
+            guard let self else { return }
+            self.overviewOpenTarget = false
+            self.overviewRefreshToken += 1
+            self.overviewResizeRecapture?.cancel()
+            // Lightweight (<1 ms) GPU wake-up behind the opaque overview backdrop so an inactive destination tab
+            // composites in parallel during the 180 ms exit zoom without stalling frame 0 on `selectTab`.
+            prewarmInactiveTab(id)
+        }
+        tabOverviewView.onWillBeginExitZoom = { [weak self] _ in
+            guard let self else { return }
+            // Non-target CALayerHosts are already detached in <0.1 ms by TabOverviewView;
+            // defer synchronous Chromium WasHidden(true) teardown until after the exit zoom finishes.
+            self.overviewRefreshToken += 1
+            self.overviewResizeRecapture?.cancel()
+        }
         tabOverviewView.onSelectTab = { [weak self] id in
             guard let self else { return }
             self.overviewOpenTarget = false
             self.updateToolbarForTabOverview(false)
-            if let idx = self.tabs.firstIndex(where: { $0.tabID == id }) {
-                self.selectTab(at: idx)
+            if let idx = self.tabs.firstIndex(where: { $0.tabID == id }), idx != self.activeTabIndex {
+                self.selectTab(at: idx, skipOverviewClose: true)
             }
         }
         tabOverviewView.onCloseTab = { [weak self] id in
             guard let self else { return }
             if let idx = self.tabs.firstIndex(where: { $0.tabID == id }) {
+                self.liveOverviewMirrorTabIDs.remove(id)
                 self.closeTab(at: idx, keepOverviewOpen: true)
                 if self.tabOverviewView.isPresented {
                     self.tabOverviewView.update(cards: self.buildOverviewCardModels())
+                    self.beginLiveOverviewMirrors()
                 }
             }
         }
@@ -1538,13 +1673,34 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self.updateToolbarForTabOverview(active)
             self.setOverviewSnapshotCapturePaused(active)
             if !active {
+                self.overviewRefreshToken += 1
+                self.overviewResizeRecapture?.cancel()
                 self.pendingActiveCardFrameRefresh = false
-            } else if self.pendingActiveCardFrameRefresh && !self.tabOverviewView.isTransitioning {
+                // Immediately hide any prewarmed/mirrored non-active web tabs so an inactive tab can never
+                // show behind the active tab if overshoot/resize occurs after Tab Overview closes.
+                let activeID = self.activeTab?.tabID
+                for tab in self.tabs where tab.tabID != activeID && !tab.isNativeInternalPage {
+                    if !tab.contentView.isHidden {
+                        self.setTabViewVisible(tab, visible: false)
+                    }
+                }
+                if let activeTab = self.activeTab, !activeTab.isNativeInternalPage {
+                    activeTab.endPageOvershoot()
+                    activeTab.contentView.frame = self.webContentHost.contentFrame
+                    activeTab.contentView.needsLayout = true
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.tabOverviewView.isPresented, !self.tabOverviewView.isTransitioning else { return }
+                    self.endLiveOverviewMirrors()
+                    self.pruneOrphanedTabSnapshots()
+                }
+            } else if !self.tabOverviewView.isTransitioning {
                 self.pendingActiveCardFrameRefresh = false
-                self.refreshActiveOverviewCardFrame()
-            }
-            if !active {
-                self.pruneOrphanedTabSnapshots()
+                // Defer by one runloop tick so the final displayLink frame commits immediately.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.tabOverviewView.isPresented else { return }
+                    self.beginLiveOverviewMirrors()
+                }
             }
         }
 
@@ -1720,9 +1876,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 let stripH = self.extraChromeRowsHeight
                 self.toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
                 self.webViewportScrollerTopConstraint?.constant = self.webPageTopInset
-                for tab in self.tabs { self.syncPageTopInset(for: tab) }
-                if let tab = self.activeTab { self.syncElasticMetrics(for: tab, isFreshTelemetry: false) }
                 self.updateVerticalTabRailVisibility(animated: false)
+                self.syncAndRedrawTabsAfterLayoutChange()
                 self.applyAdaptiveTheme(self.chromeController.currentTheme, animated: key != BrowserSettings.Key.refractiveGlassFrost && key != BrowserSettings.Key.disableToolbarGlassHDR)
 
             } else if key == BrowserSettings.Key.tabLayout {
@@ -1772,7 +1927,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         separateTabStripView.onDropURL = { [weak self] url, targetTabID, openInNewTab in
             guard let self else { return }
-            self.openURL(url, inTabID: targetTabID, newTab: openInNewTab)
+            self.openURL(
+                url,
+                inTabID: targetTabID,
+                newTab: openInNewTab,
+                activateNewTab: BrowserSettings.shared.activateNewTabsOnOpen
+            )
         }
         separateTabStripView.onTabAnimationBegan = { [weak self] in
             self?.tabAddressBar.beginExternalAnimation()
@@ -1805,7 +1965,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         verticalTabRailView.onDropURL = { [weak self] url, targetTabID, openInNewTab in
             guard let self else { return }
-            self.openURL(url, inTabID: targetTabID, newTab: openInNewTab)
+            self.openURL(
+                url,
+                inTabID: targetTabID,
+                newTab: openInNewTab,
+                activateNewTab: BrowserSettings.shared.activateNewTabsOnOpen
+            )
         }
         verticalTabRailView.onTabHoverChanged = { [weak self] id, anchorView, hovered in
             self?.handleTabHoverPreview(tabID: id, anchorView: anchorView, hovered: hovered, isVertical: true)
@@ -2562,7 +2727,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             currentTheme: chromeController.currentTheme,
             buildOverviewCards: { [weak self] in self?.buildOverviewCardModels() ?? [] },
             onDismissAddressBarPopover: { [weak self] in self?.dismissAddressBarPopover() },
-            onSetOverviewSnapshotCapturePaused: { [weak self] paused in self?.setOverviewSnapshotCapturePaused(paused) },
+            onSetOverviewSnapshotCapturePaused: { [weak self] paused in
+                self?.setOverviewSnapshotCapturePaused(paused)
+            },
             onUpdateToolbarForOverview: { [weak self] active in self?.updateToolbarForTabOverview(active) },
             onSelectTabByID: { [weak self] tid in
                 guard let self, let idx = self.tabs.firstIndex(where: { $0.tabID == tid }) else { return }
@@ -2757,20 +2924,27 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         persistWindowFrameIfEligible(allowHidden: true)
     }
 
+    func eligibleFrameForPersistence(allowHidden: Bool = true) -> NSRect? {
+        if let window,
+           (allowHidden || window.isVisible),
+           !window.isMiniaturized,
+           !window.styleMask.contains(.fullScreen),
+           !isFullScreenTransitionInFlight,
+           !isHTMLFullscreenActive,
+           !isHTMLFullscreenLayerAnimating {
+            lastEligibleWindowFrame = window.frame
+            return window.frame
+        }
+        return lastEligibleWindowFrame
+    }
+
     func persistWindowFrameIfEligible(allowHidden: Bool = false) {
-        guard let window,
-              (allowHidden || window.isVisible),
-              !window.isMiniaturized,
-              !window.styleMask.contains(.fullScreen),
-              !isFullScreenTransitionInFlight,
-              !isHTMLFullscreenActive,
-              !isHTMLFullscreenLayerAnimating else { return }
-        lastEligibleWindowFrame = window.frame
+        guard let frame = eligibleFrameForPersistence(allowHidden: allowHidden) else { return }
         if isPrivate {
-            (NSApp.delegate as? AppDelegate)?.recordLastPrivateWindowFrame(window.frame)
+            (NSApp.delegate as? AppDelegate)?.recordLastPrivateWindowFrame(frame)
             return
         }
-        BrowserSettings.shared.saveWindowFrame(window.frame)
+        BrowserSettings.shared.saveWindowFrame(frame)
         onSessionStateDidChange?()
     }
 
@@ -2802,6 +2976,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let resolvedOpenerID: String? = openedFromLink ? (openerTabID ?? activeTab?.tabID) : nil
         let tab = engine.createTab(initialURL: url, parentView: webContentHost, isPrivate: isPrivate, active: activate)
         tab.delegate = self
+        syncPageTopInset(for: tab)
         if let url, url.isWebURL, let rawHost = url.host, !rawHost.isEmpty {
             let cleanHost = PrivacyDomainClassifier.sanitizeHostForStorage(rawHost)
             let sec = resolvedSecurityState(for: tab, url: url, cleanHost: cleanHost)
@@ -4019,8 +4194,64 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     func showFindBar() {
         guard let tab = activeTab, !tab.isStartPage else { return }
         findBarView.apply(isDark: chromeController.currentTheme.prefersLightInk)
+        let wasHidden = !isFindBarVisible || findBarView.isHidden
+        isFindBarVisible = true
         findBarView.isHidden = false
-        findBarView.focusSearchField()
+        if !favoritesBarView.isHidden {
+            favoritesBarView.apply(theme: chromeController.currentTheme, isStartPage: activeTab?.isStartPage == true, hasFindBarBelow: true)
+        }
+        if wasHidden {
+            let targetH = SafariMetrics.findBannerHeight
+            let animate = !MotionPreference.reduced && (window?.isVisible == true)
+            let stripBefore = (separateTabStripHeightConstraint?.constant ?? 0) + (favoritesBarHeightConstraint?.constant ?? 0)
+            let totalExtra = stripBefore + targetH
+            findBarAnimToken += 1
+            let tok = findBarAnimToken
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            findBarHeightConstraint?.constant = targetH
+            tabOverviewTopConstraint?.constant = SafariMetrics.toolbarHeight + totalExtra
+            webViewportScrollerTopConstraint?.constant = SafariMetrics.toolbarHeight + totalExtra
+            findBarView.resetSlideTransform()
+            mainPaneView.layoutSubtreeIfNeeded()
+            CATransaction.commit()
+
+            tabOverviewView.toolbarTopInsetPoints = SafariMetrics.toolbarHeight + totalExtra
+            startPageView.setExtraTopInset(totalExtra, animated: animate)
+
+            if animate, let layer = findBarView.slideContentLayer {
+                let startT = CATransform3DMakeTranslation(0.0, targetH, 0.0)
+                let slide = CABasicAnimation(keyPath: "transform")
+                slide.fromValue = NSValue(caTransform3D: startT)
+                slide.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+                slide.duration = SafariMetrics.findBarShowDuration
+                slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0.0
+                fade.toValue = 1.0
+                fade.duration = SafariMetrics.findBarShowDuration * 0.70
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self] in
+                    guard let self, self.findBarAnimToken == tok, self.isFindBarVisible else { return }
+                    self.syncAndRedrawTabsAfterLayoutChange()
+                    // Exact Safari 27.3 (`24_findbar_show.png` #041 -> #047): focus search field as slide lands
+                    // so macOS never renders a detached blue focus ring ahead of the sliding bar.
+                    self.findBarView.focusSearchField()
+                }
+                layer.transform = CATransform3DIdentity
+                layer.opacity = 1.0
+                layer.add(slide, forKey: "findBannerSlideY")
+                layer.add(fade, forKey: "findBannerFade")
+                CATransaction.commit()
+            } else {
+                syncAndRedrawTabsAfterLayoutChange()
+                findBarView.focusSearchField()
+            }
+        } else {
+            findBarView.focusSearchField()
+        }
         let q = findBarView.queryText
         if !q.isEmpty {
             tab.findText(q, forward: true, matchCase: false, findNext: false)
@@ -4028,7 +4259,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func findNextMatch() {
-        if findBarView.isHidden {
+        if !isFindBarVisible || findBarView.isHidden {
             showFindBar()
             return
         }
@@ -4039,7 +4270,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func findPreviousMatch() {
-        if findBarView.isHidden {
+        if !isFindBarVisible || findBarView.isHidden {
             showFindBar()
             return
         }
@@ -4050,10 +4281,59 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func hideFindBar() {
-        guard !findBarView.isHidden else { return }
-        findBarView.isHidden = true
+        guard isFindBarVisible || !findBarView.isHidden else { return }
+        isFindBarVisible = false
+        if !favoritesBarView.isHidden {
+            favoritesBarView.apply(theme: chromeController.currentTheme, isStartPage: activeTab?.isStartPage == true, hasFindBarBelow: false)
+        }
         activeTab?.stopFinding(clearSelection: true)
         activeTab?.focusWebContent()
+        let stripAfter = (separateTabStripHeightConstraint?.constant ?? 0) + (favoritesBarHeightConstraint?.constant ?? 0)
+        let animate = !MotionPreference.reduced && (window?.isVisible == true)
+        findBarAnimToken += 1
+        let tok = findBarAnimToken
+        tabOverviewView.toolbarTopInsetPoints = SafariMetrics.toolbarHeight + stripAfter
+        startPageView.setExtraTopInset(stripAfter, animated: animate)
+        if animate, let layer = findBarView.slideContentLayer {
+            let endT = CATransform3DMakeTranslation(0.0, SafariMetrics.findBannerHeight, 0.0)
+            let slide = CABasicAnimation(keyPath: "transform")
+            slide.fromValue = NSValue(caTransform3D: layer.presentation()?.transform ?? CATransform3DIdentity)
+            slide.toValue = NSValue(caTransform3D: endT)
+            slide.duration = SafariMetrics.findBarHideDuration
+            slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.40, 0.0, 0.20, 1.0)
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = layer.presentation()?.opacity ?? 1.0
+            fade.toValue = 0.0
+            fade.duration = SafariMetrics.findBarHideDuration * 0.85
+            fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                guard let self, self.findBarAnimToken == tok, !self.isFindBarVisible else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.findBarView.resetSlideTransform()
+                self.findBarView.isHidden = true
+                self.findBarHeightConstraint?.constant = 0.0
+                self.tabOverviewTopConstraint?.constant = SafariMetrics.toolbarHeight + stripAfter
+                self.webViewportScrollerTopConstraint?.constant = SafariMetrics.toolbarHeight + stripAfter
+                self.mainPaneView.layoutSubtreeIfNeeded()
+                CATransaction.commit()
+                self.syncAndRedrawTabsAfterLayoutChange()
+            }
+            layer.transform = endT
+            layer.opacity = 0.0
+            layer.add(slide, forKey: "findBannerSlideY")
+            layer.add(fade, forKey: "findBannerFade")
+            CATransaction.commit()
+        } else {
+            findBarView.resetSlideTransform()
+            findBarHeightConstraint?.constant = 0.0
+            tabOverviewTopConstraint?.constant = SafariMetrics.toolbarHeight + stripAfter
+            webViewportScrollerTopConstraint?.constant = SafariMetrics.toolbarHeight + stripAfter
+            findBarView.isHidden = true
+            mainPaneView.layoutSubtreeIfNeeded()
+            syncAndRedrawTabsAfterLayoutChange()
+        }
     }
 
     func copyCurrentPageURL() {
@@ -4140,9 +4420,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         openURL(url, inTabID: nil, newTab: newTab)
     }
 
-    func openURL(_ url: URL, inTabID targetTabID: String?, newTab: Bool = false) {
+    func openURL(_ url: URL, inTabID targetTabID: String?, newTab: Bool = false, activateNewTab: Bool? = nil) {
         if newTab || tabs.isEmpty {
-            createNewTab(url: url, activate: true)
+            let shouldActivate = tabs.isEmpty || (activateNewTab ?? true)
+            createNewTab(url: url, activate: shouldActivate)
             return
         }
         if let targetTabID, let idx = tabs.firstIndex(where: { $0.tabID == targetTabID }) {
@@ -4594,8 +4875,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         } else if tabOverviewView.isPresented {
             toggleTabOverview()
         } else if addressBarPopover.isShown {
-            tabAddressBar.endAddressEditing(restoreURL: true)
+            // Exact Safari 2-stage Esc: 1st Esc dismisses the popover while keeping the address bar focused.
             dismissAddressBarPopover()
+        } else if tabAddressBar.isCurrentlyEditingAddress {
+            tabAddressBar.endAddressEditing(restoreURL: true)
+            window?.makeFirstResponder(nil)
         } else {
             activeTab?.stopLoading()
         }
@@ -4673,29 +4957,161 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         pendingOverviewOpenToken += 1
         let openToken = pendingOverviewOpenToken
 
-        // Launch the overview zoom-out animation immediately on frame 0 using only
-        // the pre-cached in-RAM preview snapshots (zero live captures during animation).
+        // Launch the overview zoom-out animation immediately on frame 0; background tabs wake as live GPU mirrors
+        // only after `endZoomTransition(keepPresented: true)` settles so heavy background tabs never drop pinch/zoom frames.
         if self.overviewOpenTarget, self.pendingOverviewOpenToken == openToken {
             self.setOverviewSnapshotCapturePaused(true)
-            // The toolbar switches to its overview look when the zoom lands (onPresentationStateChanged): restyling it
-            // costs ~20 ms on the main thread plus a heavy first render, which stalled the zoom's opening frames.
             self.tabOverviewView.apply(theme: self.chromeController.currentTheme)
-            self.tabOverviewView.openAnimated(cards: self.buildOverviewCardModels()) { [weak self] in
-                self?.fillMissingOverviewSnapshotsIfNeeded()
-            }
+            self.tabOverviewView.openAnimated(cards: self.buildOverviewCardModels())
         }
     }
 
-    private func fillMissingOverviewSnapshotsIfNeeded() {
-        guard tabOverviewView.isPresented else { return }
-        for tab in tabs where !tab.isNativeInternalPage {
-            guard tab.cachedSnapshot == nil else { continue }
-            let tabID = tab.tabID
-            tab.captureSnapshot { [weak self] image in
-                guard let self, let image, self.tabOverviewView.isPresented else { return }
-                self.tabOverviewView.updateSnapshot(image, forTabID: tabID)
+    private var overviewRefreshToken: Int = 0
+    private var liveOverviewMirrorTabIDs: Set<String> = []
+    private static let maxLiveOverviewMirrorTabs = 16
+
+    func debugOverviewSelectTab(at index: Int) {
+        guard tabOverviewView.isPresented, index >= 0, index < tabs.count else { return }
+        let targetID = tabs[index].tabID
+        tabOverviewView.closeAnimated(
+            selectingTabID: targetID,
+            beforeHide: { [weak self] in
+                self?.tabOverviewView.onSelectTab?(targetID)
+            }
+        )
+    }
+
+    /// Wakes visible background web tabs invisibly behind the active tab in small staggered batches AFTER the
+    /// overview zoom/pinch has settled so Chromium never spikes CPU/GPU mid-gesture.
+    private func beginLiveOverviewMirrors() {
+        guard tabOverviewView.isPresented, !tabOverviewView.isTransitioning, !pinchCoordinator.isActive else { return }
+        let activeIdx = max(0, min(activeTabIndex, max(0, tabs.count - 1)))
+        let activeID = activeTab?.tabID
+        let backgroundCandidates = tabs.enumerated()
+            .filter {
+                let t = $0.element
+                guard !t.isNativeInternalPage,
+                      tabLoadErrors[t.tabID] == nil,
+                      t.tabID != activeID else { return false }
+                // Background tabs that already have a crisp zero-copy IOSurface or cached snapshot stay
+                // frozen like Safari so heavy YouTube/Reddit background tabs never burn GPU/CPU or wake video.
+                if t.currentFrameSurface != nil && t.currentFrameSize.width > 1 { return false }
+                if t.cachedSnapshot != nil { return false }
+                return true
+            }
+            .sorted { abs($0.offset - activeIdx) < abs($1.offset - activeIdx) }
+            .prefix(Self.maxLiveOverviewMirrorTabs)
+            .map(\.element)
+
+        overviewRefreshToken += 1
+        let token = overviewRefreshToken
+
+        if backgroundCandidates.isEmpty {
+            syncLiveOverviewMirrors(token: token, fallbackAfterSync: true)
+            return
+        }
+
+        // Immediately kick parallel snapshot capture for any background tabs still missing a preview,
+        // rather than waiting 240ms+ behind mirror batches.
+        syncLiveOverviewMirrors(token: token, fallbackAfterSync: true)
+    }
+
+    private func syncLiveOverviewMirrors(token: Int, fallbackAfterSync: Bool) {
+        guard overviewRefreshToken == token,
+              tabOverviewView.isPresented,
+              !tabOverviewView.isTransitioning,
+              !pinchCoordinator.isActive,
+              !tabOverviewView.isHidden else { return }
+
+        let activeID = activeTab?.tabID
+        var missingLiveTabs: [BrowserTabEngine] = []
+        for tab in tabs where !tab.isNativeInternalPage && tabLoadErrors[tab.tabID] == nil {
+            let isLiveCandidate = (tab.tabID == activeID) || liveOverviewMirrorTabIDs.contains(tab.tabID)
+            if isLiveCandidate, let live = tab.makeLiveContentMirrorLayer() {
+                tabOverviewView.updateLiveLayer(live, forTabID: tab.tabID)
+            } else if fallbackAfterSync && !tabOverviewView.hasLiveLayer(forTabID: tab.tabID) {
+                let hasCrispPreview = (tab.currentFrameSurface != nil && tab.currentFrameSize.width > 1) || (tab.cachedSnapshot != nil)
+                if !hasCrispPreview {
+                    missingLiveTabs.append(tab)
+                }
             }
         }
+
+        guard fallbackAfterSync, !missingLiveTabs.isEmpty,
+              tabOverviewView.isPresented, !tabOverviewView.isTransitioning else { return }
+
+        // Ensure detached background tabs are attached (hidden behind active tab) so captureSnapshot can paint them.
+        for tab in missingLiveTabs where tab.contentView.superview !== webContentHost {
+            tab.contentView.isHidden = true
+            tab.attach(to: webContentHost)
+            tab.contentView.frame = webContentHost.contentFrame
+        }
+        if let activeView = activeTab?.contentView, activeView.superview === webContentHost {
+            webContentHost.sortSubviews({ v1, v2, ctx in
+                let target = Unmanaged<NSView>.fromOpaque(ctx!).takeUnretainedValue()
+                if v1 === target { return .orderedDescending }
+                if v2 === target { return .orderedAscending }
+                return .orderedSame
+            }, context: Unmanaged.passUnretained(activeView).toOpaque())
+        }
+
+        // Capture up to 3 missing tab thumbnails concurrently instead of serially one-by-one.
+        var nextIndex = 0
+        let maxConcurrent = 3
+        func launchNext() {
+            guard nextIndex < missingLiveTabs.count,
+                  self.overviewRefreshToken == token,
+                  self.tabOverviewView.isPresented,
+                  !self.tabOverviewView.isTransitioning else { return }
+            let tab = missingLiveTabs[nextIndex]
+            nextIndex += 1
+            let tabID = tab.tabID
+            tab.captureSnapshot(forceRefresh: true) { [weak self] image in
+                guard let self else { return }
+                if let image, self.overviewRefreshToken == token, self.tabOverviewView.isPresented {
+                    self.tabOverviewView.updateSnapshot(image, forTabID: tabID)
+                }
+                launchNext()
+            }
+        }
+        for _ in 0..<min(maxConcurrent, missingLiveTabs.count) {
+            launchNext()
+        }
+    }
+
+    private func endLiveOverviewMirrors(exceptTabID keptTabID: String? = nil) {
+        let ids = liveOverviewMirrorTabIDs
+        let activeID = activeTab?.tabID
+        for tab in tabs where ids.contains(tab.tabID) && tab.tabID != activeID && tab.tabID != keptTabID {
+            tab.setLiveOverviewMirrorActive(false)
+            liveOverviewMirrorTabIDs.remove(tab.tabID)
+        }
+        if keptTabID == nil {
+            liveOverviewMirrorTabIDs.removeAll()
+        }
+    }
+
+    private func refreshOverviewNativePagesAndMirrors() {
+        guard tabOverviewView.isPresented, !tabOverviewView.isTransitioning else { return }
+        if tabs.contains(where: { $0.isStartPage }),
+           let startSnap = captureStartPageSnapshot(allowCached: false) {
+            for tab in tabs where tab.isStartPage {
+                tabOverviewView.updateSnapshot(startSnap, forTabID: tab.tabID)
+            }
+        }
+        if tabs.contains(where: { $0.isHistoryPage }),
+           let histSnap = captureHistoryPageSnapshot() {
+            for tab in tabs where tab.isHistoryPage {
+                tabOverviewView.updateSnapshot(histSnap, forTabID: tab.tabID)
+            }
+        }
+        for tab in tabs where !tab.isNativeInternalPage {
+            if let err = tabLoadErrors[tab.tabID], let errSnap = captureErrorPageSnapshot(for: err) {
+                tabOverviewView.updateSnapshot(errSnap, forTabID: tab.tabID)
+            }
+        }
+        overviewRefreshToken += 1
+        syncLiveOverviewMirrors(token: overviewRefreshToken, fallbackAfterSync: true)
     }
 
     private func setOverviewSnapshotCapturePaused(_ paused: Bool) {
@@ -4728,11 +5144,21 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let needsHistorySnap = tabs.contains(where: { $0.isHistoryPage })
         let historySnap: NSImage? = needsHistorySnap ? captureHistoryPageSnapshot() : nil
         let models = tabs.enumerated().map { idx, tab in
+            let loadErr = tab.isNativeInternalPage ? nil : tabLoadErrors[tab.tabID]
+            let useLiveWeb = !tab.isNativeInternalPage && loadErr == nil
+            let frameSurface = useLiveWeb ? tab.currentFrameSurface : nil
+            let frameSize = useLiveWeb ? tab.currentFrameSize : .zero
+            let hasZeroCopySurface = (frameSurface != nil && frameSize.width > 1)
             let snap: NSImage?
             if tab.isStartPage {
                 snap = startSnap
             } else if tab.isHistoryPage {
                 snap = historySnap
+            } else if let loadErr {
+                snap = captureErrorPageSnapshot(for: loadErr)
+            } else if hasZeroCopySurface {
+                // Zero-copy GPU IOSurface is already available; skip synchronous warm JPEG/PNG decode on pinch frame 0.
+                snap = nil
             } else {
                 snap = tab.cachedSnapshot ?? NavigationSnapshotStore.shared.snapshot(tabID: tab.tabID, entryID: tab.currentNavigationEntryID)?.image
             }
@@ -4743,11 +5169,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 favicon: tab.favicon,
                 snapshot: snap,
                 isActive: idx == activeTabIndex,
-                frameSurface: tab.isNativeInternalPage ? nil : tab.currentFrameSurface,
-                frameSize: tab.currentFrameSize,
+                frameSurface: frameSurface,
+                frameSize: frameSize,
                 liveLayer: {
-                    guard idx == activeTabIndex, !tab.isNativeInternalPage, let live = tab.makeLiveContentMirrorLayer() else { return nil }
-                    activeCardIsLive = true
+                    let isLive = (idx == activeTabIndex) || liveOverviewMirrorTabIDs.contains(tab.tabID)
+                    guard isLive, useLiveWeb, let live = tab.makeLiveContentMirrorLayer() else { return nil }
+                    if idx == activeTabIndex { activeCardIsLive = true }
                     return live
                 }()
             )
@@ -4769,6 +5196,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         defer { historyPageView.isHidden = wasHidden }
         return captureViewBitmap(historyPageView)
+    }
+
+    private func captureErrorPageSnapshot(for error: BrowserPageLoadError) -> NSImage? {
+        let wasHidden = pageLoadErrorView.isHidden
+        pageLoadErrorView.configure(error: error)
+        if wasHidden {
+            pageLoadErrorView.isHidden = false
+            pageLoadErrorView.layoutSubtreeIfNeeded()
+        }
+        defer { pageLoadErrorView.isHidden = wasHidden }
+        return captureViewBitmap(pageLoadErrorView)
     }
 
     private func captureStartPageSnapshot(allowCached: Bool = false) -> NSImage? {
@@ -4801,16 +5239,42 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         isSidebarOpen.toggle()
         tabAddressBar.isSidebarOpen = isSidebarOpen
 
+        if MotionPreference.reduced || window?.isVisible != true {
+            sidebarDisplayLink?.invalidate()
+            sidebarDisplayLink = nil
+            sidebarProgress = isSidebarOpen ? 1.0 : 0.0
+            sidebarAnimTargetProgress = sidebarProgress
+            sidebarAnimating = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            resetSidebarGPUTransforms()
+            mainPaneLeadingConstraint?.constant = isSidebarOpen ? SafariMetrics.sidebarDefaultWidth : 0.0
+            toolbarChainSidebarOpen = isSidebarOpen
+            applyToolbarChainConstants(animated: false)
+            sidebarView.isHidden = !isSidebarOpen
+            sidebarView.setHeaderControlsHiddenForSlide(false)
+            sidebarCluster.isHidden = isSidebarOpen
+            if isSidebarOpen { sidebarView.flushPendingRebuildIfNeeded() }
+            rootView.layoutSubtreeIfNeeded()
+            CATransaction.commit()
+            updateVerticalTabRailVisibility(animated: false)
+            syncAndRedrawTabsAfterLayoutChange()
+            return
+        }
+
+        let sidebarW = SafariMetrics.sidebarDefaultWidth
+        let fullWinW = max(SafariMetrics.minWindowWidth, rootView.bounds.width)
         if !sidebarAnimating {
             sidebarAnimating = true
             tabAddressBar.beginExternalAnimation()
             // Keep mainPaneView at full window width (`leading = 0`) across the entire 120Hz slide
-            // so ZERO Auto Layout solves and ZERO Chromium IPC resizes happen on any animation frame!
+            // so ZERO Chromium IPC resizes happen on any animation frame!
             // When closing from settled open state, expand mainPaneView ONCE at frame 0 while applying
             // the matching `p = 1.0` GPU transforms in the exact same transaction (zero visual jump).
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             if (mainPaneLeadingConstraint?.constant ?? 0) > 0.5 {
+                let preOpenBarFrame = tabAddressBar.frame
                 mainPaneLeadingConstraint?.constant = 0.0
                 toolbarChainSidebarOpen = false
                 applyToolbarChainConstants(animated: false)
@@ -4818,8 +5282,23 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 for tab in tabs {
                     tab.contentView.frame = webContentHost.contentFrame
                 }
+                // Keep trackHostView at its exact open-sidebar screen rect at frame 0 before sliding back closed!
+                let openBarInClosedCoords = NSRect(
+                    x: preOpenBarFrame.minX + sidebarW,
+                    y: preOpenBarFrame.minY,
+                    width: preOpenBarFrame.width,
+                    height: preOpenBarFrame.height
+                )
+                tabAddressBar.animateForSidebarTransition(
+                    targetBarFrameInToolbar: openBarInClosedCoords,
+                    targetToolbarWidth: max(320.0, fullWinW - sidebarW),
+                    duration: 0.0,
+                    timingFunction: SafariMetrics.tabReflowTimingFunction()
+                )
             }
             sidebarView.isHidden = false
+            sidebarCluster.isHidden = false
+            sidebarCluster.alphaValue = 1.0
             applySidebarGPUTransforms(progress: sidebarProgress)
             CATransaction.commit()
         }
@@ -4827,9 +5306,34 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if isSidebarOpen {
             sidebarView.isHidden = false
             sidebarView.flushPendingRebuildIfNeeded()
-            sidebarCluster.isHidden = true
-            updateVerticalTabRailVisibility(animated: false)
         }
+
+        // Compute exact target bar rect in window coordinates so `tabAddressBar`'s track & slots glide
+        // smoothly to their exact final open/closed width & center with ZERO overlap and ZERO end snap!
+        let closedBarFrame = tabAddressBar.frame
+        let leftGroupDelta = (sidebarW + 8.0) - closedLeftChainLeading
+        let targetBarFrameInWindow: NSRect
+        let targetPaneWidth: CGFloat
+        if isSidebarOpen {
+            let newLeadingX = closedBarFrame.minX + leftGroupDelta
+            let newTrailingX = closedBarFrame.maxX
+            targetBarFrameInWindow = NSRect(
+                x: newLeadingX,
+                y: closedBarFrame.minY,
+                width: max(80.0, newTrailingX - newLeadingX),
+                height: closedBarFrame.height
+            )
+            targetPaneWidth = max(320.0, fullWinW - sidebarW)
+        } else {
+            targetBarFrameInWindow = closedBarFrame
+            targetPaneWidth = fullWinW
+        }
+        tabAddressBar.animateForSidebarTransition(
+            targetBarFrameInToolbar: targetBarFrameInWindow,
+            targetToolbarWidth: targetPaneWidth,
+            duration: SafariMetrics.sidebarSlideDuration,
+            timingFunction: CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+        )
 
         sidebarAnimStartProgress = sidebarProgress
         sidebarAnimTargetProgress = isSidebarOpen ? 1.0 : 0.0
@@ -4846,19 +5350,74 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private func applySidebarGPUTransforms(progress p: CGFloat) {
         let sidebarW = SafariMetrics.sidebarDefaultWidth
         let leftGroupDelta = (sidebarW + 8.0) - closedLeftChainLeading
-        let tabCenterDelta = sidebarW * 0.5
+        // Exact Safari 27.3 sidebar capsule glide (`29_vert_sb_open.png`):
+        // `[sidebar | v]` (above sidebarView) glides smoothly `x = 95 -> 157.5` while crossfading seamlessly into
+        // `[+ | sidebar]` (`headerGlassCluster`, unclipped on sidebarView) across `p = 0.45..0.90`.
+        let closedX = SafariMetrics.leftGroup1StartX
+        let openX = sidebarW - 4.5 - SafariMetrics.sidebarHeaderCapsuleWidth
+        let screenX = closedX + (openX - closedX) * p
+        let cross = max(0.0, min(1.0, (p - 0.45) / 0.45))
 
         sidebarView.layer?.transform = CATransform3DMakeTranslation(-sidebarW * (1.0 - p), 0.0, 0.0)
         contentStageView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
+        verticalTabRailView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
+        separateTabStripView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
+        favoritesBarView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
+        findBarView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
+
+        // Continuously adjust lightweight native AppKit views' trailing bounds (`-sidebarW * p`) so Start Page
+        // Favorites, Separate Tab Strip, Favorites Bar, and Find Bar stay right-aligned with ZERO end-of-slide snap
+        // and ZERO Chromium WebView IPC resizes.
+        let trailingDelta = -sidebarW * p
+        var needsMainPaneLayout = false
+        if !startPageView.isHidden {
+            startPageTrailingConstraint?.constant = trailingDelta
+            contentStageView.layoutSubtreeIfNeeded()
+        }
+        if !separateTabStripView.isHidden {
+            separateTabStripTrailingConstraint?.constant = trailingDelta
+            needsMainPaneLayout = true
+        }
+        if !favoritesBarView.isHidden {
+            favoritesBarTrailingConstraint?.constant = trailingDelta
+            needsMainPaneLayout = true
+        }
+        if !findBarView.isHidden {
+            findBarTrailingConstraint?.constant = trailingDelta
+            needsMainPaneLayout = true
+        }
+        if needsMainPaneLayout {
+            mainPaneView.layoutSubtreeIfNeeded()
+        }
+
+        sidebarCluster.layer?.transform = CATransform3DMakeTranslation(screenX - closedX, 0.0, 0.0)
+        let closedAlpha = 1.0 - cross
+        sidebarCluster.alphaValue = closedAlpha
+        sidebarCluster.isHidden = closedAlpha <= 0.001
+
+        let headerLocalDelta = (closedX - openX + sidebarW) * (1.0 - p)
+        sidebarView.applyHeaderSlideTransform(deltaX: headerLocalDelta, alpha: cross)
+
         for v in chainLeftSlidingViews {
             v.layer?.transform = CATransform3DMakeTranslation(leftGroupDelta * p, 0.0, 0.0)
         }
-        tabAddressBar.layer?.transform = CATransform3DMakeTranslation(tabCenterDelta * p, 0.0, 0.0)
     }
 
     private func resetSidebarGPUTransforms() {
         sidebarView.layer?.transform = CATransform3DIdentity
         contentStageView.layer?.transform = CATransform3DIdentity
+        verticalTabRailView.layer?.transform = CATransform3DIdentity
+        separateTabStripView.layer?.transform = CATransform3DIdentity
+        favoritesBarView.layer?.transform = CATransform3DIdentity
+        findBarView.layer?.transform = CATransform3DIdentity
+        startPageTrailingConstraint?.constant = 0.0
+        separateTabStripTrailingConstraint?.constant = 0.0
+        favoritesBarTrailingConstraint?.constant = 0.0
+        findBarTrailingConstraint?.constant = 0.0
+        sidebarCluster.layer?.transform = CATransform3DIdentity
+        sidebarCluster.alphaValue = 1.0
+        sidebarCluster.layer?.zPosition = 0
+        sidebarView.setHeaderControlsHiddenForSlide(false)
         for v in [extensionsCoordinator.capsule(for: .afterSidebar), backForwardCluster, privacyShieldCluster,
                   leftCustomActionCluster, extensionsCoordinator.capsule(for: .leftOfAddressBar)] as [NSView] {
             v.layer?.transform = CATransform3DIdentity
@@ -4867,13 +5426,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     @objc private func handleSidebarDisplayLink(_ link: CADisplayLink) {
-        let duration: CFTimeInterval = 0.24
+        let duration: CFTimeInterval = SafariMetrics.sidebarSlideDuration
         let elapsed = max(0.0, CACurrentMediaTime() - sidebarAnimStartTime)
         let rawT = min(1.0, elapsed / duration)
 
-        // Silky quartic ease-out driven purely on GPU layer transforms at 120Hz (0 Auto Layout calls!)
-        let inv = 1.0 - rawT
-        let eased = CGFloat(1.0 - inv * inv * inv * inv)
+        // Exact macOS 27.3 Safari critically damped spring (`16_sidebar_open_1tab`: 0.35s, ω=20.5, ζ=1.0).
+        let eased = SafariMetrics.criticallyDampedProgress(
+            elapsed: elapsed,
+            duration: duration,
+            omega: SafariMetrics.sidebarSpringOmega
+        )
         let progress = sidebarAnimStartProgress + (sidebarAnimTargetProgress - sidebarAnimStartProgress) * eased
         sidebarProgress = progress
 
@@ -4892,18 +5454,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         sidebarDisplayLink = nil
         sidebarProgress = sidebarAnimTargetProgress
 
-
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         resetSidebarGPUTransforms()
+        sidebarView.setHeaderControlsHiddenForSlide(false)
         if isSidebarOpen {
             mainPaneLeadingConstraint?.constant = SafariMetrics.sidebarDefaultWidth
             toolbarChainSidebarOpen = true
             applyToolbarChainConstants(animated: false)
+            sidebarCluster.isHidden = true
             rootView.layoutSubtreeIfNeeded()
-            for tab in tabs {
-                tab.contentView.frame = webContentHost.contentFrame
-            }
         } else {
             mainPaneLeadingConstraint?.constant = 0.0
             toolbarChainSidebarOpen = false
@@ -4919,6 +5479,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             tabAddressBar.endExternalAnimation()
         }
         updateVerticalTabRailVisibility(animated: false)
+        syncAndRedrawTabsAfterLayoutChange()
     }
 
     // MARK: - Popovers & Auxiliary Actions
@@ -5664,7 +6225,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             return TabPresentationItem(
                 id: tab.tabID,
                 title: tab.title,
-                url: tab.currentURL,
+                url: tabLoadErrors[tab.tabID]?.failedURL ?? tab.currentURL, // failed load: show the address that failed, like Safari
                 favicon: tab.favicon,
                 isLoading: tab.isLoading,
                 progress: tab.estimatedProgress,
@@ -5695,13 +6256,21 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let canShare = !(activeTab?.isNativeInternalPage ?? true)
             rightActionCapsule.setEnabled(canShare, for: "share")
         }
-        // Update tab bar item identity BEFORE animating the back/forward capsule width change so a tab switch
-        // never runs `tabAddressBar.update` while `activeLayoutAnimationCount > 0` from the width animation.
-        tabAddressBar.update(items: items, animated: animatedTabBar)
-        updateToolbarExtensionConstraints(animated: animateBackForwardPop)
+        // Apply toolbar chain width changes FIRST so `tabAddressBar.frame` already holds its exact final
+        // origin & width when `tabAddressBar.update` runs in the same animation group — preventing the track
+        // from animating to stale bounds and overflowing into the right capsule when `< >` pops in/out.
+        updateToolbarExtensionConstraints(animated: animateBackForwardPop) { [self] syncDuration, syncTiming in
+            self.tabAddressBar.update(
+                items: items,
+                animated: animatedTabBar,
+                synchronizedDuration: syncDuration,
+                synchronizedTimingFunction: syncTiming
+            )
+        }
         sidebarView.update(tabs: items)
-        updateSeparateTabStripVisibility(animated: false)
-        updateVerticalTabRailVisibility(animated: false)
+        let animateStripTransition = (animatedTabBar ?? true) && (window?.isVisible == true) && !MotionPreference.reduced
+        updateSeparateTabStripVisibility(animated: animateStripTransition)
+        updateVerticalTabRailVisibility(animated: animateStripTransition)
         if layout == "separate" {
             separateTabStripView.update(items: items, animated: animatedTabBar ?? true)
         }
@@ -5737,28 +6306,38 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     // MARK: - Chrome Web Store Extensions UI
 
-    private func updateToolbarExtensionConstraints(animated rawAnimated: Bool) {
-        let animated = rawAnimated && (window?.isVisible == true) && toolbarBarView.bounds.width > 1.0
+    private func updateToolbarExtensionConstraints(
+        animated rawAnimated: Bool,
+        afterLayout: ((TimeInterval?, CAMediaTimingFunction?) -> Void)? = nil
+    ) {
+        let animated = rawAnimated && !MotionPreference.reduced && (window?.isVisible == true) && toolbarBarView.bounds.width > 1.0
         let store = ToolbarCustomizationStore.shared
         let canBack = activeTab?.canGoBack ?? false
         let canFwd = activeTab?.canGoForward ?? false
         let backFwdEnabled = store.isVisibleInToolbar(.backForward)
-        let forceShowDisabledArrows = customizeToolbarSheet.isPresented
+        let isStandaloneLayout = BrowserSettings.shared.tabLayout != "compact"
+        let forceShowDisabledArrows = customizeToolbarSheet.isPresented || isStandaloneLayout
         let hasHistory = backFwdEnabled && (canBack || canFwd || forceShowDisabledArrows)
         let hasBackForwardContent = hasHistory || backForwardCapsule.hasMergedExtensions || backForwardCapsule.hasPlaceholder
         let wasBackForwardClusterHidden = backForwardCluster.isHidden
 
         let animateButtonsInsideCluster = animated && !wasBackForwardClusterHidden && hasBackForwardContent
         if backFwdEnabled && forceShowDisabledArrows {
-            backForwardCapsule.setHidden(false, for: "back", animated: false)
-            backForwardCapsule.setHidden(false, for: "forward", animated: false)
+            // Exact macOS 27.3 Safari (`sep3_unfoc`, `vert3`): Separate & Vertical layouts ALWAYS display both `< | >`.
+            backForwardCapsule.setHidden(false, for: "back", animated: animateButtonsInsideCluster)
+            backForwardCapsule.setHidden(false, for: "forward", animated: animateButtonsInsideCluster)
         } else if !backFwdEnabled {
             backForwardCapsule.setHidden(true, for: "back", animated: animateButtonsInsideCluster)
             backForwardCapsule.setHidden(true, for: "forward", animated: animateButtonsInsideCluster)
         } else {
-            let showPair = canBack || canFwd
-            backForwardCapsule.setHidden(!showPair, for: "back", animated: animateButtonsInsideCluster)
-            backForwardCapsule.setHidden(!showPair, for: "forward", animated: animateButtonsInsideCluster)
+            // Exact macOS 27.3 Safari Compact mode (`14_back_appear`, `15_fwd_appear`):
+            // - No history -> BOTH hidden
+            // - canBack && !canFwd -> ONLY Back `<` shown (circular 36pt glass pill)
+            // - canFwd -> BOTH `< | >` shown in merged 72pt capsule with center hairline divider!
+            let showBack = canBack || canFwd
+            let showForward = canFwd
+            backForwardCapsule.setHidden(!showBack, for: "back", animated: animateButtonsInsideCluster)
+            backForwardCapsule.setHidden(!showForward, for: "forward", animated: animateButtonsInsideCluster)
         }
         let targetBackW: CGFloat = hasBackForwardContent ? backForwardCapsule.currentRequiredWidth : 0.0
         // Tab events (load state, favicon, title of any tab) refresh the toolbar many times while the back/forward
@@ -5821,17 +6400,25 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if animated {
             let isHidingCluster = !hasBackForwardContent && !wasBackForwardClusterHidden
             let duration: TimeInterval = isHidingCluster ? 0.16 : 0.22
+            let timing = SafariMetrics.tabReflowTimingFunction()
             toolbarChainAnimatingUntil = CACurrentMediaTime() + duration
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = duration
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.20, 1.0, 0.32, 1.0)
+                ctx.timingFunction = timing
                 ctx.allowsImplicitAnimation = true
                 // Final constants + ONE layout pass inside the implicit context: every view (and the address bar)
-                // gets its final frame now and animates to it on the GPU. Animating the constants instead re-solves
-                // layout per frame, which the tab strip can't follow and later refreshes snap to the end.
-                tabAddressBar.animateNextWidthChange(duration: duration, timingFunction: ctx.timingFunction)
+                // gets its final frame now and animates to it on the GPU.
+                if afterLayout != nil {
+                    tabAddressBar.suppressNextBoundsLayout = true
+                } else {
+                    tabAddressBar.animateNextWidthChange(duration: duration, timingFunction: timing)
+                }
                 apply(false)
                 self.toolbarBarView.layoutSubtreeIfNeeded()
+                if let afterLayout {
+                    tabAddressBar.suppressNextBoundsLayout = false
+                    afterLayout(duration, timing)
+                }
                 if hasBackForwardContent && wasBackForwardClusterHidden {
                     self.backForwardCluster.animator().alphaValue = 1.0
                 } else if isHidingCluster {
@@ -5875,7 +6462,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 layer.add(shrink, forKey: "backForwardClusterPopOut")
             }
         } else {
-            apply(false)
+            if let afterLayout {
+                tabAddressBar.suppressNextBoundsLayout = true
+                apply(false)
+                if self.toolbarBarView.bounds.width > 1.0 {
+                    self.toolbarBarView.layoutSubtreeIfNeeded()
+                }
+                tabAddressBar.suppressNextBoundsLayout = false
+                afterLayout(nil, nil)
+            } else {
+                apply(false)
+            }
         }
     }
 
@@ -6143,8 +6740,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabAddressBar.apply(theme: effectiveTheme, animated: animated)
         if !separateTabStripView.isHidden {
             separateTabStripView.apply(theme: effectiveTheme)
-            favoritesBarView.apply(theme: effectiveTheme)
         }
+        favoritesBarView.apply(
+            theme: effectiveTheme,
+            isStartPage: activeTab?.isStartPage == true,
+            hasFindBarBelow: isFindBarVisible
+        )
         if !verticalTabRailView.isHidden {
             verticalTabRailView.apply(theme: effectiveTheme)
         }
@@ -6238,6 +6839,26 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if window?.inLiveResize == false {
             persistWindowFrameIfEligible()
         }
+        if tabOverviewView.isPresented {
+            let liveSize = webContentHost.contentFrame.size
+            for tab in tabs where !tab.isNativeInternalPage && tabLoadErrors[tab.tabID] == nil {
+                tabOverviewView.updateLiveLayerSize(liveSize, forTabID: tab.tabID)
+            }
+            scheduleOverviewRecaptureAfterResize()
+        }
+    }
+
+    /// Re-syncs native Start/History/Error cards and any non-live cards after window resize settles
+    /// (live web cards already reflow at 120 Hz via `CALayerHost`).
+    private var overviewResizeRecapture: DispatchWorkItem?
+    private func scheduleOverviewRecaptureAfterResize() {
+        overviewResizeRecapture?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.tabOverviewView.isPresented, !self.tabOverviewView.isTransitioning else { return }
+            self.refreshOverviewNativePagesAndMirrors()
+        }
+        overviewResizeRecapture = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
@@ -6649,6 +7270,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if isHTMLFullscreenActive {
             window?.toolbar?.isVisible = false
             toolbarBarView.isHidden = true
+            sidebarCluster.isHidden = true
             toolbarFrostView.isHidden = true
             toolbarBottomHairline.isHidden = true
             toolbarSDRClampOverlay.isHidden = true
@@ -6757,11 +7379,27 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
     }
 
+    private func syncWindowFocusAppearance() {
+        let focused = (window?.isMainWindow == true) || (window?.isKeyWindow == true)
+        tabAddressBar.setWindowFocused(focused)
+        separateTabStripView.setWindowFocused(focused)
+    }
+
+    func windowDidBecomeMain(_ notification: Notification) {
+        syncWindowFocusAppearance()
+        engine.setForegroundTab(activeTab)
+    }
+
+    func windowDidResignMain(_ notification: Notification) {
+        syncWindowFocusAppearance()
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
+        syncWindowFocusAppearance()
         if tabs.isEmpty {
             openInitialTabsIfNeeded()
         }
-        persistWindowFrameIfEligible()
+        engine.setForegroundTab(activeTab)
         if isPrivate && BrowserSettings.shared.requireTouchIDForPrivate {
             if let resignedAt = privateResignTime, Date().timeIntervalSince(resignedAt) >= 60.0 {
                 lockPrivateWindow()
@@ -6774,6 +7412,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        syncWindowFocusAppearance()
         window?.isMovable = true
         verticalTabRailView.dismissHoverPill()
         tabHoverPreviewController.dismiss(animated: false)
@@ -6833,6 +7472,30 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     // MARK: - Tab Layout (`Compact` / `Separate` / `Vertical`), Auto-Close, & Private Touch ID Lock
 
+    /// Re-syncs viewport frames, top content insets, and triggers a clean Chromium layout/compositor redraw
+    /// (without reloading pages) whenever browser UI chrome changes (sidebar, tab layout, favorites bar, find bar).
+    private func syncAndRedrawTabsAfterLayoutChange() {
+        let frame = webContentHost.contentFrame
+        let activeID = activeTab?.tabID
+        for tab in tabs {
+            tab.contentView.frame = frame
+            syncPageTopInset(for: tab)
+            if !tab.isNativeInternalPage && (tab.tabID == activeID || liveOverviewMirrorTabIDs.contains(tab.tabID)) {
+                tab.requestRedrawForLayoutChange()
+            }
+        }
+        if let tab = activeTab {
+            syncElasticMetrics(for: tab, isFreshTelemetry: false)
+        }
+        if tabOverviewView.isPresented {
+            let liveSize = frame.size
+            for tab in tabs where !tab.isNativeInternalPage && tabLoadErrors[tab.tabID] == nil {
+                tabOverviewView.updateLiveLayerSize(liveSize, forTabID: tab.tabID)
+            }
+            scheduleOverviewRecaptureAfterResize()
+        }
+    }
+
     private func applyTabLayoutPreference(animated: Bool) {
         let layout = BrowserSettings.shared.tabLayout
         tabAddressBar.singleAddressOnlyMode = (layout == "separate" || layout == "vertical")
@@ -6843,39 +7506,138 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func updateSeparateTabStripVisibility(animated: Bool) {
-        let showSeparate = !isHTMLFullscreenActive && (BrowserSettings.shared.tabLayout == "separate") && (tabs.count > 1)
+        let showSeparate = !isHTMLFullscreenActive && (BrowserSettings.shared.tabLayout == "separate") && (tabs.count > 1 || !pinnedTabIDs.isEmpty)
         let sepH: CGFloat = showSeparate ? SeparateTabStripView.barHeight : 0.0
         let showFavorites = !isHTMLFullscreenActive && BrowserSettings.shared.showFavoritesBar
         let favH: CGFloat = showFavorites ? FavoritesBarView.barHeight : 0.0
+        let findH: CGFloat = isFindBarVisible ? SafariMetrics.findBannerHeight : 0.0
         let stripH = sepH + favH
-        separateTabStripView.isHidden = !showSeparate
+        let totalExtra = stripH + findH
+
+        let oldSepH = separateTabStripHeightConstraint?.constant ?? 0.0
+        let oldFavH = favoritesBarHeightConstraint?.constant ?? 0.0
+        let sepChanged = abs(oldSepH - sepH) > 0.5
+        let favChanged = abs(oldFavH - favH) > 0.5
+
+        if showSeparate { separateTabStripView.isHidden = false }
         favoritesBarView.isHidden = !showFavorites
-        if separateTabStripHeightConstraint?.constant != sepH || favoritesBarHeightConstraint?.constant != favH {
+        if showFavorites {
+            favoritesBarView.apply(
+                theme: chromeController.currentTheme,
+                isStartPage: activeTab?.isStartPage == true,
+                hasFindBarBelow: isFindBarVisible
+            )
+        }
+
+        guard sepChanged || favChanged else {
+            if !showSeparate { separateTabStripView.isHidden = true }
+            return
+        }
+
+        // Favorites Bar toggles crisply (~1 frame, exact Safari `22_favbar_show.png`); Separate Tab Strip animates smoothly!
+        let shouldAnimateSep = animated && sepChanged && !MotionPreference.reduced && (window?.isVisible == true)
+        toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + stripH + ToolbarGlassView.activeSoftEdgeExtraHeight
+        tabOverviewView.toolbarTopInsetPoints = SafariMetrics.toolbarHeight + totalExtra
+        startPageView.setExtraTopInset(totalExtra, animated: shouldAnimateSep)
+
+        if shouldAnimateSep, let layer = separateTabStripView.slideContentLayer {
+            separateStripAnimToken += 1
+            let tok = separateStripAnimToken
+            if showSeparate {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.removeAnimation(forKey: "sepStripSlide")
+                layer.removeAnimation(forKey: "sepStripFade")
+                separateTabStripView.isHidden = false
+                separateTabStripView.alphaValue = 1.0
+                separateTabStripHeightConstraint?.constant = sepH
+                favoritesBarHeightConstraint?.constant = favH
+                toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
+                tabOverviewTopConstraint?.constant = SafariMetrics.toolbarHeight + totalExtra
+                webViewportScrollerTopConstraint?.constant = SafariMetrics.toolbarHeight + totalExtra
+                mainPaneView.layoutSubtreeIfNeeded()
+                CATransaction.commit()
+
+                // Slide `trackView` cleanly inside clipped `separateTabStripView` so ZERO pixels ever bleed behind the toolbar.
+                let startT = CATransform3DMakeTranslation(0.0, sepH, 0.0)
+                let slide = CABasicAnimation(keyPath: "transform")
+                slide.fromValue = NSValue(caTransform3D: startT)
+                slide.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+                slide.duration = 0.22
+                slide.timingFunction = SafariMetrics.tabReflowTimingFunction()
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0.0
+                fade.toValue = 1.0
+                fade.duration = 0.16
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self] in
+                    guard let self, self.separateStripAnimToken == tok else { return }
+                    self.syncAndRedrawTabsAfterLayoutChange()
+                }
+                layer.transform = CATransform3DIdentity
+                layer.opacity = 1.0
+                layer.add(slide, forKey: "sepStripSlide")
+                layer.add(fade, forKey: "sepStripFade")
+                CATransaction.commit()
+            } else {
+                favoritesBarHeightConstraint?.constant = favH
+                let endT = CATransform3DMakeTranslation(0.0, oldSepH, 0.0)
+                let slide = CABasicAnimation(keyPath: "transform")
+                slide.fromValue = NSValue(caTransform3D: layer.presentation()?.transform ?? CATransform3DIdentity)
+                slide.toValue = NSValue(caTransform3D: endT)
+                slide.duration = 0.20
+                slide.timingFunction = SafariMetrics.tabReflowTimingFunction()
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = layer.presentation()?.opacity ?? 1.0
+                fade.toValue = 0.0
+                fade.duration = 0.16
+                fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self] in
+                    guard let self, self.separateStripAnimToken == tok else { return }
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.separateTabStripView.resetSlideTransform()
+                    self.separateTabStripView.isHidden = true
+                    self.separateTabStripHeightConstraint?.constant = 0.0
+                    self.toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + favH
+                    self.tabOverviewTopConstraint?.constant = SafariMetrics.toolbarHeight + totalExtra
+                    self.webViewportScrollerTopConstraint?.constant = SafariMetrics.toolbarHeight + totalExtra
+                    self.mainPaneView.layoutSubtreeIfNeeded()
+                    CATransaction.commit()
+                    self.syncAndRedrawTabsAfterLayoutChange()
+                }
+                layer.transform = endT
+                layer.opacity = 0.0
+                layer.add(slide, forKey: "sepStripSlide")
+                layer.add(fade, forKey: "sepStripFade")
+                CATransaction.commit()
+            }
+        } else {
+            separateStripAnimToken += 1
+            separateTabStripView.resetSlideTransform()
+            separateTabStripView.alphaValue = 1.0
+            separateTabStripView.isHidden = !showSeparate
             separateTabStripHeightConstraint?.constant = sepH
             favoritesBarHeightConstraint?.constant = favH
-            toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + stripH + ToolbarGlassView.activeSoftEdgeExtraHeight
             toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
-            for tab in tabs { syncPageTopInset(for: tab) }
-            tabOverviewTopConstraint?.constant = SafariMetrics.toolbarHeight + stripH
-            webViewportScrollerTopConstraint?.constant = webPageTopInset
-            tabOverviewView.toolbarTopInsetPoints = SafariMetrics.toolbarHeight + stripH
-            startPageView.setExtraTopInset(stripH, animated: animated)
-            if animated {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.18
-                    mainPaneView.layoutSubtreeIfNeeded()
-                }
-            }
-            for tab in tabs {
-                tab.contentView.frame = webContentHost.contentFrame
-            }
+            tabOverviewTopConstraint?.constant = SafariMetrics.toolbarHeight + totalExtra
+            webViewportScrollerTopConstraint?.constant = SafariMetrics.toolbarHeight + totalExtra
+            mainPaneView.layoutSubtreeIfNeeded()
+            syncAndRedrawTabsAfterLayoutChange()
         }
     }
 
     private func updateVerticalTabRailVisibility(animated: Bool) {
-        let showRail = !isHTMLFullscreenActive && (BrowserSettings.shared.tabLayout == "vertical") && !isSidebarOpen
+        // Exact macOS 27.3 Safari (`vertical_1tab_1200`, `vertical_3tabs_1200`, `29_vert_sb_open.png`):
+        // - Vertical tab rail shows for 2+ tabs (or pinned tabs) in Vertical layout.
+        // - Vertical tab rail DOES NOT hide when Sidebar opens; it stays visible beside the open sidebar!
+        let showRail = !isHTMLFullscreenActive
+            && (BrowserSettings.shared.tabLayout == "vertical")
+            && (tabs.count > 1 || !pinnedTabIDs.isEmpty)
         let railW: CGFloat = showRail ? VerticalTabRailView.railWidth : 0.0
-        verticalTabRailView.isHidden = !showRail
+        if showRail { verticalTabRailView.isHidden = false }
         verticalRailSDRClampOverlay.isClampActive = BrowserSettings.shared.isToolbarGlassHDRDisabled && showRail
         if !showRail {
             verticalTabRailView.dismissHoverPill()
@@ -6883,24 +7645,95 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // Switch toolbarFrostView between top-only and unified L-shape (top toolbar + vertical rail as ONE glass surface).
         toolbarFrostHeightConstraint?.isActive = !showRail
         toolbarFrostBottomConstraint?.isActive = showRail
-        toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + extraChromeRowsHeight
+        let topStripH = (separateTabStripHeightConstraint?.constant ?? 0) + (favoritesBarHeightConstraint?.constant ?? 0)
+        toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + topStripH
             + ToolbarGlassView.activeSoftEdgeExtraHeight
         toolbarFrostView.verticalRailWidth = railW
 
-        if verticalTabRailWidthConstraint?.constant != railW {
-            verticalTabRailWidthConstraint?.constant = railW
-            for tab in tabs { syncPageTopInset(for: tab) }
-            if animated {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.18
+        if abs((verticalTabRailWidthConstraint?.constant ?? 0) - railW) > 0.5 {
+            let shouldAnimate = animated && !MotionPreference.reduced && (window?.isVisible == true)
+            verticalRailAnimToken += 1
+            let tok = verticalRailAnimToken
+            if shouldAnimate, let layer = verticalTabRailView.layer {
+                if showRail {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    layer.removeAnimation(forKey: "vertRailSlide")
+                    layer.removeAnimation(forKey: "vertRailFade")
+                    verticalTabRailView.isHidden = false
+                    verticalTabRailView.alphaValue = 1.0
+                    verticalTabRailWidthConstraint?.constant = railW
                     mainPaneView.layoutSubtreeIfNeeded()
+                    CATransaction.commit()
+
+                    let startT = CATransform3DMakeTranslation(-railW, 0.0, 0.0)
+                    let slide = CABasicAnimation(keyPath: "transform")
+                    slide.fromValue = NSValue(caTransform3D: startT)
+                    slide.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+                    slide.duration = 0.20
+                    slide.timingFunction = SafariMetrics.tabReflowTimingFunction()
+                    let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.fromValue = 0.0
+                    fade.toValue = 1.0
+                    fade.duration = 0.14
+                    fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    CATransaction.begin()
+                    CATransaction.setCompletionBlock { [weak self] in
+                        guard let self, self.verticalRailAnimToken == tok else { return }
+                        self.syncAndRedrawTabsAfterLayoutChange()
+                    }
+                    layer.transform = CATransform3DIdentity
+                    layer.opacity = 1.0
+                    layer.add(slide, forKey: "vertRailSlide")
+                    layer.add(fade, forKey: "vertRailFade")
+                    CATransaction.commit()
+                } else {
+                    let oldW = verticalTabRailWidthConstraint?.constant ?? VerticalTabRailView.railWidth
+                    let endT = CATransform3DMakeTranslation(-oldW, 0.0, 0.0)
+                    let slide = CABasicAnimation(keyPath: "transform")
+                    slide.fromValue = NSValue(caTransform3D: layer.presentation()?.transform ?? CATransform3DIdentity)
+                    slide.toValue = NSValue(caTransform3D: endT)
+                    slide.duration = 0.18
+                    slide.timingFunction = SafariMetrics.tabReflowTimingFunction()
+                    let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.fromValue = layer.presentation()?.opacity ?? 1.0
+                    fade.toValue = 0.0
+                    fade.duration = 0.14
+                    fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                    CATransaction.begin()
+                    CATransaction.setCompletionBlock { [weak self] in
+                        guard let self, self.verticalRailAnimToken == tok else { return }
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.verticalTabRailView.layer?.removeAnimation(forKey: "vertRailSlide")
+                        self.verticalTabRailView.layer?.removeAnimation(forKey: "vertRailFade")
+                        self.verticalTabRailView.layer?.transform = CATransform3DIdentity
+                        self.verticalTabRailView.layer?.opacity = 1.0
+                        self.verticalTabRailView.isHidden = true
+                        self.verticalTabRailWidthConstraint?.constant = 0.0
+                        self.mainPaneView.layoutSubtreeIfNeeded()
+                        CATransaction.commit()
+                        self.syncAndRedrawTabsAfterLayoutChange()
+                    }
+                    layer.transform = endT
+                    layer.opacity = 0.0
+                    layer.add(slide, forKey: "vertRailSlide")
+                    layer.add(fade, forKey: "vertRailFade")
+                    CATransaction.commit()
                 }
             } else {
+                verticalTabRailView.layer?.removeAnimation(forKey: "vertRailSlide")
+                verticalTabRailView.layer?.removeAnimation(forKey: "vertRailFade")
+                verticalTabRailView.layer?.transform = CATransform3DIdentity
+                verticalTabRailView.layer?.opacity = 1.0
+                verticalTabRailView.alphaValue = 1.0
+                verticalTabRailView.isHidden = !showRail
+                verticalTabRailWidthConstraint?.constant = railW
                 mainPaneView.layoutSubtreeIfNeeded()
+                syncAndRedrawTabsAfterLayoutChange()
             }
-            for tab in tabs {
-                tab.contentView.frame = webContentHost.contentFrame
-            }
+        } else if !showRail {
+            verticalTabRailView.isHidden = true
         }
     }
 
@@ -7120,6 +7953,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func tabEngine(_ tab: BrowserTabEngine, didChangeTitle title: String) {
         refreshToolbarUI()
+        if tabOverviewView.isPresented {
+            tabOverviewView.updateCardMetadata(title: title, url: tab.currentURL, favicon: tab.favicon, forTabID: tab.tabID)
+        }
         if !isPrivate, let url = tab.currentURL, url.isWebURL,
            !title.isEmpty, title.lowercased() != "about:blank" {
             let domain = URLInputNormalizer.displayDomain(for: url)
@@ -7134,8 +7970,23 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
-        if !isLoading && tab === activeTab && extraChromeRowsHeight > 0 {
+        if !isLoading {
             syncPageTopInset(for: tab)
+        }
+        if !isLoading && !tab.isNativeInternalPage && tabLoadErrors[tab.tabID] == nil &&
+            tabOverviewView.isPresented && !tabOverviewView.isTransitioning {
+            if let live = tab.makeLiveContentMirrorLayer() {
+                tabOverviewView.updateLiveLayer(live, forTabID: tab.tabID)
+            } else if !tabOverviewView.hasLiveLayer(forTabID: tab.tabID) {
+                let tabID = tab.tabID
+                let token = overviewRefreshToken
+                tab.captureSnapshot(forceRefresh: true) { [weak self] image in
+                    guard let self, let image,
+                          self.overviewRefreshToken == token,
+                          self.tabOverviewView.isPresented else { return }
+                    self.tabOverviewView.updateSnapshot(image, forTabID: tabID)
+                }
+            }
         }
         refreshToolbarUI()
         if tab === activeTab {
@@ -7394,7 +8245,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabAddressBar.updateActiveProgress(
             progress,
             isLoading: tab.isLoading,
-            url: tab.currentURL,
+            url: tabLoadErrors[tab.tabID]?.failedURL ?? tab.currentURL,
             tabID: tab.tabID
         )
     }
@@ -7533,12 +8384,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         webContentHost.layer?.backgroundColor = nil
 
         window?.toolbar?.isVisible = true
-        let chromeViews: [NSView] = [
+        var chromeViews: [NSView] = [
             toolbarBarView,
             toolbarFrostView,
             toolbarSDRClampOverlay,
             verticalRailSDRClampOverlay,
         ]
+        if !savedSidebarOpenBeforeHTMLFullscreen && !isSidebarOpen {
+            chromeViews.append(sidebarCluster)
+        }
         if animated {
             for v in chromeViews {
                 v.alphaValue = 0.0
@@ -7970,6 +8824,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let hideChromeNow = { [weak self] in
                 guard let self else { return }
                 self.toolbarBarView.isHidden = true
+                self.sidebarCluster.isHidden = true
                 self.toolbarFrostView.isHidden = true
                 self.toolbarBottomHairline.isHidden = true
                 self.toolbarSDRClampOverlay.isHidden = true
@@ -8137,10 +8992,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
 // MARK: - Native macOS 27 Tahoe Separate Tab Bar (1:1 Liquid Glass Capsule Track)
 
-private final class SeparateTabStripView: NSView {
-    static let barHeight: CGFloat = 34.0
-    private static let trackHeight: CGFloat = 28.0
-    private static let trackHorizontalInset: CGFloat = 10.0
+final class SeparateTabStripView: NSView, NSSpringLoadingDestination {
+    static let barHeight: CGFloat = SafariMetrics.separateTabStripBarHeight
+    private static let trackHeight: CGFloat = SafariMetrics.separateTabStripTrackHeight
+    private static let trackHorizontalInset: CGFloat = SafariMetrics.separateTabStripHorizontalInset
 
     var onSelectTab: ((String) -> Void)?
     var onCloseTab: ((String) -> Void)?
@@ -8153,6 +9008,14 @@ private final class SeparateTabStripView: NSView {
     var onTabAnimationEnded: (() -> Void)?
 
     var isTabDragActive: Bool { draggingTabID != nil || SafariTabDragCoordinator.shared.isDragging }
+    var slideContentLayer: CALayer? { trackView.layer }
+
+    func resetSlideTransform() {
+        trackView.layer?.removeAnimation(forKey: "sepStripSlide")
+        trackView.layer?.removeAnimation(forKey: "sepStripFade")
+        trackView.layer?.transform = CATransform3DIdentity
+        trackView.layer?.opacity = 1.0
+    }
 
     private let trackView = NSView()
     private var trackGlassView: NSView?
@@ -8168,6 +9031,31 @@ private final class SeparateTabStripView: NSView {
     private var lastSlotCount: Int = 0
     private var theme: AdaptiveChromeTheme = .defaultLight
     private var hoveredTabID: String?
+    private(set) var isWindowFocused: Bool = true
+
+    func setWindowFocused(_ focused: Bool) {
+        guard isWindowFocused != focused else { return }
+        isWindowFocused = focused
+        applyAppearance(animated: false)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncWindowFocusStateIfVisible()
+    }
+
+    override func viewWillDraw() {
+        super.viewWillDraw()
+        syncWindowFocusStateIfVisible()
+    }
+
+    private func syncWindowFocusStateIfVisible() {
+        guard let win = window, win.isVisible else { return }
+        let focused = win.isMainWindow || win.isKeyWindow
+        if focused != isWindowFocused {
+            setWindowFocused(focused)
+        }
+    }
 
     private var draggingTabID: String?
     private var hiddenDraggedTabID: String?
@@ -8182,7 +9070,7 @@ private final class SeparateTabStripView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.masksToBounds = false
+        layer?.masksToBounds = true
 
         trackView.wantsLayer = true
         trackView.layer?.cornerRadius = Self.trackHeight * 0.5
@@ -8255,18 +9143,89 @@ private final class SeparateTabStripView: NSView {
 
         trackView.addSubview(activePillSurface)
         applyAppearance(animated: false)
-        registerForDraggedTypes([.URL, .fileURL, .string])
+        registerForDraggedTypes([.URL, .fileURL, .string, .tiff, .png])
+    }
+
+    private var springLoadTargetTabID: String?
+
+    private func inactiveSlot(atWindowPoint loc: NSPoint) -> SeparateTabSlotView? {
+        let ptInTrack = trackView.convert(loc, from: nil)
+        guard let hit = slotViews.first(where: { $0.frame.contains(ptInTrack) }) else { return nil }
+        let isActive = items.first(where: { $0.id == hit.tabID })?.isActive ?? false
+        return isActive ? nil : hit
+    }
+
+    private func clearSpringLoadState() {
+        springLoadTargetTabID = nil
+        for slot in slotViews {
+            slot.setSpringLoadHighlight(.none)
+        }
+    }
+
+    private func updateSpringLoadTarget(for sender: NSDraggingInfo) -> NSSpringLoadingOptions {
+        guard let hit = inactiveSlot(atWindowPoint: sender.draggingLocation) else {
+            clearSpringLoadState()
+            return []
+        }
+        if springLoadTargetTabID != hit.tabID {
+            for slot in slotViews where slot.tabID != hit.tabID {
+                slot.setSpringLoadHighlight(.none)
+            }
+            springLoadTargetTabID = hit.tabID
+        }
+        return .enabled
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        return SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) != nil ? .copy : []
+        if SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) != nil { return .copy }
+        return inactiveSlot(atWindowPoint: sender.draggingLocation) != nil ? .generic : []
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        return SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) != nil ? .copy : []
+        if SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) != nil { return .copy }
+        return inactiveSlot(atWindowPoint: sender.draggingLocation) != nil ? .generic : []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        clearSpringLoadState()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        clearSpringLoadState()
+    }
+
+    func springLoadingEntered(_ draggingInfo: NSDraggingInfo) -> NSSpringLoadingOptions {
+        updateSpringLoadTarget(for: draggingInfo)
+    }
+
+    func springLoadingUpdated(_ draggingInfo: NSDraggingInfo) -> NSSpringLoadingOptions {
+        updateSpringLoadTarget(for: draggingInfo)
+    }
+
+    func springLoadingHighlightChanged(_ draggingInfo: NSDraggingInfo) {
+        let highlight = draggingInfo.springLoadingHighlight
+        guard let targetID = springLoadTargetTabID else {
+            clearSpringLoadState()
+            return
+        }
+        for slot in slotViews {
+            slot.setSpringLoadHighlight(slot.tabID == targetID ? highlight : .none)
+        }
+    }
+
+    func springLoadingActivated(_ activated: Bool, draggingInfo: NSDraggingInfo) {
+        let targetID = springLoadTargetTabID
+        clearSpringLoadState()
+        guard activated, let targetID else { return }
+        onSelectTab?(targetID)
+    }
+
+    func springLoadingExited(_ draggingInfo: NSDraggingInfo) {
+        clearSpringLoadState()
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        clearSpringLoadState()
         guard let url = SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) else { return false }
         let ptInTrack = trackView.convert(sender.draggingLocation, from: nil)
         let cmdHeld = NSEvent.modifierFlags.contains(.command)
@@ -8584,8 +9543,8 @@ private final class SeparateTabStripView: NSView {
                     vLayer.add(fade, forKey: "sepSlotCloseFade")
                 }
                 NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.21
-                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.92, 0.26, 1.0)
+                    ctx.duration = MotionPreference.reduced ? 0.0 : SafariMetrics.tabReflowDuration
+                    ctx.timingFunction = SafariMetrics.tabReflowTimingFunction()
                     view.animator().frame = collapseFrame
                     view.animator().alphaValue = 0.0
                 }, completionHandler: {
@@ -8650,7 +9609,8 @@ private final class SeparateTabStripView: NSView {
 
     private func layoutTrackAndSlots(animated: Bool) {
         let trackW = max(40.0, bounds.width - Self.trackHorizontalInset * 2.0)
-        let trackY = floor((bounds.height - Self.trackHeight) * 0.5)
+        // Exact macOS 27.3 Safari (`separate_3tabs_1200`): `32 pt` track flush below `52 pt` toolbar (`6 pt` bottom breathing room).
+        let trackY = max(0.0, bounds.height - Self.trackHeight)
         trackView.frame = NSRect(x: Self.trackHorizontalInset, y: trackY, width: trackW, height: Self.trackHeight)
 
         lastExternalPlaceholderRectInTrack = .zero
@@ -8677,14 +9637,11 @@ private final class SeparateTabStripView: NSView {
 
         let prevSlotCount = lastSlotCount
         let structureChanged = (prevSlotCount != 0 && prevSlotCount != totalSlots) || draggingTabID != nil || phIndex != nil
-        let isClosingTab = prevSlotCount > 0 && totalSlots < prevSlotCount
-        let stripDuration: TimeInterval = isClosingTab ? 0.21 : 0.24
-        let stripCurve = isClosingTab
-            ? CAMediaTimingFunction(controlPoints: 0.22, 0.92, 0.26, 1.0)
-            : CAMediaTimingFunction(controlPoints: 0.20, 0.90, 0.25, 1.0)
+        let stripDuration: TimeInterval = MotionPreference.reduced ? 0.0 : SafariMetrics.tabReflowDuration
+        let stripCurve = SafariMetrics.tabReflowTimingFunction()
         lastSlotCount = totalSlots
 
-        let canAnimate = animated && !isHidden && (window?.isVisible == true) && !(window?.inLiveResize ?? true)
+        let canAnimate = animated && !MotionPreference.reduced && !isHidden && (window?.isVisible == true) && !(window?.inLiveResize ?? true)
         var animatedFrames: [(NSView, NSRect)] = []
         if let aPos = activeSlotPos {
             activePillSurface.isHidden = false
@@ -8799,6 +9756,9 @@ private final class SeparateTabStripView: NSView {
                 }
                 return NSColor.clear.cgColor
             }
+            if !isWindowFocused && !isDark {
+                return NSColor.black.withAlphaComponent(0.095).cgColor
+            }
             return theme.tabTrackBackgroundColor.cgColor
         }()
         if lastTrackBgColor != targetTrackCg {
@@ -8843,7 +9803,20 @@ private final class SeparateTabStripView: NSView {
             gv.layer?.preferredDynamicRange = pillRange
             gv.appearance = theme.preferredAppearance
             gv.cornerRadius = Self.trackHeight * 0.5
-            if isDark {
+            activePillGlassHost.isHidden = false
+            if !isWindowFocused {
+                // Pure translucent white lift over the track (never opaque), matching real macOS 27 Safari unfocused pill.
+                activePillGlassHost.isHidden = true
+                gv.tintColor = nil
+                activePillSurface.layer?.backgroundColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.14)
+                    : NSColor.white.withAlphaComponent(0.42)).cgColor
+                activePillSurface.layer?.borderWidth = 0.5
+                activePillSurface.layer?.borderColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.22)
+                    : NSColor.black.withAlphaComponent(0.155)).cgColor
+                activePillSurface.layer?.shadowOpacity = 0.0
+            } else if isDark {
                 if hdrDisabled {
                     let r = min(1.0, fill.redComponent * 0.45 + 0.22)
                     let g = min(1.0, fill.greenComponent * 0.45 + 0.22)
@@ -8873,6 +9846,7 @@ private final class SeparateTabStripView: NSView {
                     activePillSurface.layer?.shadowOpacity = 0.0
                 }
             } else if hdrDisabled {
+                activePillGlassHost.isHidden = false
                 gv.tintColor = NSColor(
                     srgbRed: fill.redComponent,
                     green: fill.greenComponent,
@@ -8889,6 +9863,7 @@ private final class SeparateTabStripView: NSView {
                 activePillSurface.layer?.borderColor = NSColor.black.withAlphaComponent(0.16).cgColor
                 activePillSurface.layer?.shadowOpacity = 0.0
             } else {
+                activePillGlassHost.isHidden = false
                 gv.tintColor = NSColor(
                     red: fill.redComponent,
                     green: fill.greenComponent,
@@ -8943,9 +9918,16 @@ private final class SeparateTabSlotView: NSView {
     private var tracking: NSTrackingArea?
     private var isHovered = false
     private var isCloseHovered = false
+    private var springLoadHighlight: NSSpringLoadingHighlight = .none
     private var isActive = false
     private var isDark = false
     private var hasCustomFavicon = false
+
+    func setSpringLoadHighlight(_ highlight: NSSpringLoadingHighlight) {
+        guard springLoadHighlight != highlight else { return }
+        springLoadHighlight = highlight
+        updateHoverVisuals(animated: false)
+    }
 
     private var closeHitRect: NSRect {
         let s: CGFloat = 18.0
@@ -9155,6 +10137,10 @@ private final class SeparateTabSlotView: NSView {
             hoverFillView.layer?.backgroundColor = (isDark
                 ? NSColor.white.withAlphaComponent(0.16)
                 : NSColor.white.withAlphaComponent(0.88)).cgColor
+        } else if springLoadHighlight == .emphasized {
+            hoverFillView.layer?.backgroundColor = (isDark
+                ? NSColor.white.withAlphaComponent(0.16)
+                : NSColor.black.withAlphaComponent(0.12)).cgColor
         } else {
             hoverFillView.layer?.backgroundColor = (isDark
                 ? NSColor.white.withAlphaComponent(0.08)
@@ -9162,7 +10148,7 @@ private final class SeparateTabSlotView: NSView {
         }
 
         let applyState = {
-            self.hoverFillView.alphaValue = (self.isHovered || self.isDraggingElevated) ? 1.0 : 0.0
+            self.hoverFillView.alphaValue = (self.isHovered || self.isDraggingElevated || self.springLoadHighlight != .none) ? 1.0 : 0.0
             self.closeGlyphView.alphaValue = (self.isHovered && !self.isDraggingElevated) ? 1.0 : 0.0
             self.closePlateView.alphaValue = (self.isCloseHovered && !self.isDraggingElevated) ? 1.0 : 0.0
         }
@@ -9180,8 +10166,8 @@ private final class SeparateTabSlotView: NSView {
 
 // MARK: - Native macOS 27 Tahoe Vertical Tab Icon Rail + Interactive Floating Glass Hover Pill
 
-private final class VerticalTabRailView: NSView {
-    static let railWidth: CGFloat = 44.0
+final class VerticalTabRailView: NSView, NSSpringLoadingDestination {
+    static let railWidth: CGFloat = SafariMetrics.verticalTabRailWidth
 
     var onSelectTab: ((String) -> Void)?
     var onCloseTab: ((String) -> Void)?
@@ -9217,15 +10203,87 @@ private final class VerticalTabRailView: NSView {
         return items.filter { $0.id != hiddenID }
     }
 
+    private var springLoadTargetTabID: String?
+
+    private func inactiveRow(atWindowPoint loc: NSPoint) -> VerticalTabIconRowView? {
+        rowViews.first { row in
+            guard !row.currentItem.isActive else { return false }
+            let pt = row.convert(loc, from: nil)
+            return row.bounds.contains(pt)
+        }
+    }
+
+    private func clearSpringLoadState() {
+        springLoadTargetTabID = nil
+        for row in rowViews {
+            row.setSpringLoadHighlight(.none)
+        }
+    }
+
+    private func updateSpringLoadTarget(for sender: NSDraggingInfo) -> NSSpringLoadingOptions {
+        guard let hit = inactiveRow(atWindowPoint: sender.draggingLocation) else {
+            clearSpringLoadState()
+            return []
+        }
+        if springLoadTargetTabID != hit.tabID {
+            for row in rowViews where row.tabID != hit.tabID {
+                row.setSpringLoadHighlight(.none)
+            }
+            springLoadTargetTabID = hit.tabID
+        }
+        return .enabled
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        return SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) != nil ? .copy : []
+        if SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) != nil { return .copy }
+        return inactiveRow(atWindowPoint: sender.draggingLocation) != nil ? .generic : []
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        return SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) != nil ? .copy : []
+        if SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) != nil { return .copy }
+        return inactiveRow(atWindowPoint: sender.draggingLocation) != nil ? .generic : []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        clearSpringLoadState()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        clearSpringLoadState()
+    }
+
+    func springLoadingEntered(_ draggingInfo: NSDraggingInfo) -> NSSpringLoadingOptions {
+        updateSpringLoadTarget(for: draggingInfo)
+    }
+
+    func springLoadingUpdated(_ draggingInfo: NSDraggingInfo) -> NSSpringLoadingOptions {
+        updateSpringLoadTarget(for: draggingInfo)
+    }
+
+    func springLoadingHighlightChanged(_ draggingInfo: NSDraggingInfo) {
+        let highlight = draggingInfo.springLoadingHighlight
+        guard let targetID = springLoadTargetTabID else {
+            clearSpringLoadState()
+            return
+        }
+        for row in rowViews {
+            row.setSpringLoadHighlight(row.tabID == targetID ? highlight : .none)
+        }
+    }
+
+    func springLoadingActivated(_ activated: Bool, draggingInfo: NSDraggingInfo) {
+        let targetID = springLoadTargetTabID
+        clearSpringLoadState()
+        guard activated, let targetID else { return }
+        onSelectTab?(targetID)
+    }
+
+    func springLoadingExited(_ draggingInfo: NSDraggingInfo) {
+        clearSpringLoadState()
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        clearSpringLoadState()
         guard let url = SafariWindow.extractDroppedURL(from: sender.draggingPasteboard) else { return false }
         let cmdHeld = NSEvent.modifierFlags.contains(.command)
         let hitRow = rowViews.first(where: { row in
@@ -9239,7 +10297,7 @@ private final class VerticalTabRailView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        registerForDraggedTypes([.URL, .fileURL, .string])
+        registerForDraggedTypes([.URL, .fileURL, .string, .tiff, .png])
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.drawsBackground = false
@@ -10014,7 +11072,14 @@ private final class VerticalTabIconRowView: NSView {
     private let iconView = NSImageView()
     private var tracking: NSTrackingArea?
     private var isHovered = false
+    private var springLoadHighlight: NSSpringLoadingHighlight = .none
     private var isDark: Bool
+
+    func setSpringLoadHighlight(_ highlight: NSSpringLoadingHighlight) {
+        guard springLoadHighlight != highlight else { return }
+        springLoadHighlight = highlight
+        apply(isDark: isDark)
+    }
 
     func configure(item: TabPresentationItem, isDark: Bool) {
         self.item = item
@@ -10081,9 +11146,11 @@ private final class VerticalTabIconRowView: NSView {
 
         if isDraggingElevated {
             circleFill.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.24) : NSColor.black.withAlphaComponent(0.14)).cgColor
+        } else if springLoadHighlight == .emphasized {
+            circleFill.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.22) : NSColor.black.withAlphaComponent(0.14)).cgColor
         } else if item.isActive {
             circleFill.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.075)).cgColor
-        } else if isHovered {
+        } else if isHovered || springLoadHighlight == .standard {
             circleFill.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.045)).cgColor
         } else {
             circleFill.layer?.backgroundColor = NSColor.clear.cgColor
@@ -10154,69 +11221,372 @@ private final class VerticalFlippedClipView: NSClipView {
 
 // MARK: - Private Browsing Native Safari Biometric Touch ID Lock Overlay
 
-final class PrivateWindowLockOverlayView: NSView {
-    var onUnlockRequested: (() -> Void)?
-    var authenticatorFactory: () -> BiometricAuthEvaluating = {
-        SystemBiometricAuthenticator()
-    }
+/// Clean solid padlock silhouette matching macOS 27 Safari's Private Browsing Locked screen (`55 × 77.5 pt`).
+private final class SafariLockedPadlockGlyphView: NSView {
+    override var isFlipped: Bool { true }
 
-    let scannerView = SafariBiometricScannerView()
-    private var activeAuthenticator: BiometricAuthEvaluating?
-    private var evaluationInFlight = false
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let fillColor = isDark
+            ? NSColor.white.withAlphaComponent(0.18)
+            : NSColor(srgbRed: 230.0 / 255.0, green: 230.0 / 255.0, blue: 230.0 / 255.0, alpha: 1.0)
+        fillColor.setFill()
+        fillColor.setStroke()
+
+        let w = bounds.width
+        let h = bounds.height
+
+        // Shackle arc (top rounded U-arch entering the padlock body).
+        let shackleStroke: CGFloat = round(w * 0.135)
+        let archW = w * 0.54
+        let archR = archW * 0.5
+        let archCx = w * 0.5
+        let archCy = shackleStroke * 0.5 + archR
+        let bodyTop = round(h * 0.415)
+
+        let shackle = NSBezierPath()
+        shackle.lineWidth = shackleStroke
+        shackle.lineCapStyle = .butt
+        shackle.move(to: NSPoint(x: archCx - archR, y: bodyTop + 4))
+        shackle.line(to: NSPoint(x: archCx - archR, y: archCy))
+        shackle.appendArc(
+            withCenter: NSPoint(x: archCx, y: archCy),
+            radius: archR,
+            startAngle: 180,
+            endAngle: 0,
+            clockwise: false
+        )
+        shackle.line(to: NSPoint(x: archCx + archR, y: bodyTop + 4))
+        shackle.stroke()
+
+        // Solid rounded-rectangle padlock body.
+        let bodyRect = NSRect(x: 0, y: bodyTop, width: w, height: h - bodyTop)
+        let bodyRadius = round(w * 0.155)
+        NSBezierPath(roundedRect: bodyRect, xRadius: bodyRadius, yRadius: bodyRadius).fill()
+    }
+}
+
+/// Full-capsule `"Use Password..."` pill button matching macOS 27 Safari's Private Browsing Locked screen (`220 × 28 pt`).
+final class SafariLockPillButton: NSView {
+    var onClick: (() -> Void)?
+    private let titleLabel = NSTextField(labelWithString: "Use Password...")
+    private var isPressedInside = false { didSet { if oldValue != isPressedInside { needsDisplay = true } } }
+    private var isTrackingPress = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        let vev = NSVisualEffectView()
-        vev.translatesAutoresizingMaskIntoConstraints = false
-        vev.material = .hudWindow
-        vev.blendingMode = .withinWindow
-        vev.state = .active
-        addSubview(vev)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
 
-        let lockIcon = NSImageView()
-        lockIcon.translatesAutoresizingMaskIntoConstraints = false
-        lockIcon.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Locked")?
-            .withSymbolConfiguration(.init(pointSize: 32, weight: .regular))
-        lockIcon.contentTintColor = .secondaryLabelColor
-
-        let title = NSTextField(labelWithString: "Private Browsing Is Locked")
-        title.translatesAutoresizingMaskIntoConstraints = false
-        title.font = NSFont.systemFont(ofSize: 19, weight: .semibold)
-        title.textColor = .labelColor
-
-        let subtitle = NSTextField(labelWithString: "Use Touch ID or enter your password to view your Private Browsing tabs.")
-        subtitle.translatesAutoresizingMaskIntoConstraints = false
-        subtitle.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-        subtitle.textColor = .secondaryLabelColor
-
-        scannerView.defaultPromptText = "Unlock with Touch ID"
-        scannerView.onActivateScanner = { [weak self] in
-            self?.onUnlockRequested?()
-        }
-
-        let stack = NSStackView(views: [lockIcon, title, subtitle, scannerView])
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 12
-        stack.setCustomSpacing(6, after: title)
-        stack.setCustomSpacing(20, after: subtitle)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 13.0, weight: .medium)
+        titleLabel.textColor = .labelColor
+        titleLabel.alignment = .center
+        titleLabel.isSelectable = false
+        addSubview(titleLabel)
 
         NSLayoutConstraint.activate([
-            vev.leadingAnchor.constraint(equalTo: leadingAnchor),
-            vev.trailingAnchor.constraint(equalTo: trailingAnchor),
-            vev.topAnchor.constraint(equalTo: topAnchor),
-            vev.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor)
+            widthAnchor.constraint(equalToConstant: 220),
+            heightAnchor.constraint(equalToConstant: 28),
+            titleLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
+
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Use Password...")
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let bg: NSColor
+        if isPressedInside {
+            bg = isDark
+                ? NSColor.white.withAlphaComponent(0.22)
+                : NSColor(srgbRed: 218.0 / 255.0, green: 218.0 / 255.0, blue: 218.0 / 255.0, alpha: 1.0)
+        } else {
+            bg = isDark
+                ? NSColor.white.withAlphaComponent(0.14)
+                : NSColor(srgbRed: 236.0 / 255.0, green: 236.0 / 255.0, blue: 236.0 / 255.0, alpha: 1.0)
+        }
+        let path = NSBezierPath(roundedRect: bounds, xRadius: bounds.height * 0.5, yRadius: bounds.height * 0.5)
+        bg.setFill()
+        path.fill()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isTrackingPress = true
+        isPressedInside = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isTrackingPress else { return }
+        isPressedInside = bounds.contains(convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let shouldFire = isTrackingPress && bounds.contains(convert(event.locationInWindow, from: nil))
+        isTrackingPress = false
+        isPressedInside = false
+        if shouldFire {
+            onClick?()
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+}
+
+final class PrivateWindowLockOverlayView: NSView, NSTextFieldDelegate {
+    enum Mode: Equatable {
+        case biometric
+        case password
+    }
+
+    var onUnlockRequested: (() -> Void)?
+    var authenticatorFactory: () -> BiometricAuthEvaluating = {
+        SystemBiometricAuthenticator()
+    }
+    /// Verifies a password entered into the inline field. Defaults to macOS OpenDirectory local-user verification.
+    var passwordVerifier: (String) -> Bool = { password in
+        PrivateWindowLockOverlayView.verifyCurrentUserLoginPassword(password)
+    }
+
+    let scannerView = SafariBiometricScannerView()
+    private(set) var mode: Mode = .biometric
+    private var activeAuthenticator: BiometricAuthEvaluating?
+    private var evaluationInFlight = false
+    private var pendingUnlockHandler: (() -> Void)?
+    private var pendingReason: String = "Unlock Private Browsing"
+
+    private let titlebarHairline = NSView()
+    private let iconContainer = NSView()
+    private let padlockView = SafariLockedPadlockGlyphView()
+    private let touchIDBadgeCircle = NSView()
+    private let titleLabel = NSTextField(labelWithString: "Private Browsing Is Locked")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let actionSlot = NSView()
+    let usePasswordButton = SafariLockPillButton()
+    let passwordField = NSSecureTextField()
+
+    private static var currentUserDisplayName: String {
+        let full = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        return full.isEmpty ? NSUserName() : full
+    }
+
+    static func verifyCurrentUserLoginPassword(_ password: String) -> Bool {
+        guard !password.isEmpty else { return false }
+        do {
+            let session = ODSession.default()
+            let node = try ODNode(session: session, type: ODNodeType(kODNodeTypeLocalNodes))
+            let record = try node.record(
+                withRecordType: kODRecordTypeUsers,
+                name: NSUserName(),
+                attributes: nil
+            )
+            try record.verifyPassword(password)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        // Subtle 0.5pt hairline beneath the clean 52pt titlebar (traffic lights stay visible above).
+        titlebarHairline.translatesAutoresizingMaskIntoConstraints = false
+        titlebarHairline.wantsLayer = true
+        addSubview(titlebarHairline)
+
+        // Centered content container below the 52pt titlebar.
+        let contentArea = NSView()
+        contentArea.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(contentArea)
+
+        // Padlock (55 x 77.5 pt) + bottom-right overlapping circular white Touch ID badge (40 x 40 pt).
+        iconContainer.translatesAutoresizingMaskIntoConstraints = false
+        iconContainer.wantsLayer = true
+        iconContainer.layer?.masksToBounds = false
+
+        padlockView.translatesAutoresizingMaskIntoConstraints = false
+        iconContainer.addSubview(padlockView)
+
+        touchIDBadgeCircle.translatesAutoresizingMaskIntoConstraints = false
+        touchIDBadgeCircle.wantsLayer = true
+        touchIDBadgeCircle.layer?.cornerRadius = 18.0
+        touchIDBadgeCircle.layer?.masksToBounds = false
+        touchIDBadgeCircle.layer?.shadowColor = NSColor.black.cgColor
+        touchIDBadgeCircle.layer?.shadowOpacity = 0.16
+        touchIDBadgeCircle.layer?.shadowRadius = 4.5
+        touchIDBadgeCircle.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        iconContainer.addSubview(touchIDBadgeCircle)
+
+        scannerView.defaultPromptText = "Unlock with Touch ID"
+        scannerView.configureBadgeOnlyMode(stageDiameter: 30, glyphDiameter: 28)
+        scannerView.onActivateScanner = { [weak self] in
+            self?.onUnlockRequested?()
+        }
+        touchIDBadgeCircle.addSubview(scannerView)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 22.0, weight: .bold)
+        titleLabel.textColor = .labelColor
+        titleLabel.alignment = .center
+        titleLabel.isSelectable = false
+
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleLabel.font = NSFont.systemFont(ofSize: 16.0, weight: .regular)
+        subtitleLabel.textColor = .labelColor
+        subtitleLabel.alignment = .center
+        subtitleLabel.isSelectable = false
+
+        actionSlot.translatesAutoresizingMaskIntoConstraints = false
+        usePasswordButton.onClick = { [weak self] in
+            self?.switchToPasswordMode(focusField: true)
+        }
+        actionSlot.addSubview(usePasswordButton)
+
+        passwordField.translatesAutoresizingMaskIntoConstraints = false
+        passwordField.placeholderString = "Password"
+        passwordField.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+        passwordField.bezelStyle = .roundedBezel
+        passwordField.controlSize = .regular
+        passwordField.focusRingType = .default
+        passwordField.delegate = self
+        passwordField.target = self
+        passwordField.action = #selector(submitInlinePassword)
+        passwordField.isHidden = true
+        actionSlot.addSubview(passwordField)
+
+        contentArea.addSubview(iconContainer)
+        contentArea.addSubview(titleLabel)
+        contentArea.addSubview(subtitleLabel)
+        contentArea.addSubview(actionSlot)
+
+        NSLayoutConstraint.activate([
+            titlebarHairline.leadingAnchor.constraint(equalTo: leadingAnchor),
+            titlebarHairline.trailingAnchor.constraint(equalTo: trailingAnchor),
+            titlebarHairline.topAnchor.constraint(equalTo: topAnchor, constant: SafariMetrics.toolbarHeight),
+            titlebarHairline.heightAnchor.constraint(equalToConstant: 0.5),
+
+            contentArea.leadingAnchor.constraint(equalTo: leadingAnchor),
+            contentArea.trailingAnchor.constraint(equalTo: trailingAnchor),
+            contentArea.topAnchor.constraint(equalTo: titlebarHairline.bottomAnchor),
+            contentArea.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            // Title sits right around the vertical center of the content area (matching Safari PNG1/PNG2 y=468..489).
+            titleLabel.centerXAnchor.constraint(equalTo: contentArea.centerXAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: contentArea.centerYAnchor, constant: -5),
+
+            // Padlock sits 34pt above title, centered horizontally (matching Safari y=358..433).
+            iconContainer.centerXAnchor.constraint(equalTo: contentArea.centerXAnchor),
+            iconContainer.bottomAnchor.constraint(equalTo: titleLabel.topAnchor, constant: -34),
+            iconContainer.widthAnchor.constraint(equalToConstant: 54),
+            iconContainer.heightAnchor.constraint(equalToConstant: 76),
+
+            padlockView.leadingAnchor.constraint(equalTo: iconContainer.leadingAnchor),
+            padlockView.trailingAnchor.constraint(equalTo: iconContainer.trailingAnchor),
+            padlockView.topAnchor.constraint(equalTo: iconContainer.topAnchor),
+            padlockView.bottomAnchor.constraint(equalTo: iconContainer.bottomAnchor),
+
+            // Circular Touch ID badge overlaps bottom-right corner of the padlock (exact Safari geometry).
+            touchIDBadgeCircle.widthAnchor.constraint(equalToConstant: 36),
+            touchIDBadgeCircle.heightAnchor.constraint(equalToConstant: 36),
+            touchIDBadgeCircle.leadingAnchor.constraint(equalTo: padlockView.trailingAnchor, constant: -14),
+            touchIDBadgeCircle.topAnchor.constraint(equalTo: padlockView.bottomAnchor, constant: -24),
+
+            scannerView.centerXAnchor.constraint(equalTo: touchIDBadgeCircle.centerXAnchor),
+            scannerView.centerYAnchor.constraint(equalTo: touchIDBadgeCircle.centerYAnchor),
+
+            subtitleLabel.centerXAnchor.constraint(equalTo: contentArea.centerXAnchor),
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
+            subtitleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: contentArea.leadingAnchor, constant: 32),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: contentArea.trailingAnchor, constant: -32),
+
+            actionSlot.centerXAnchor.constraint(equalTo: contentArea.centerXAnchor),
+            actionSlot.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 19),
+            actionSlot.widthAnchor.constraint(equalToConstant: 220),
+            actionSlot.heightAnchor.constraint(equalToConstant: 28),
+
+            usePasswordButton.centerXAnchor.constraint(equalTo: actionSlot.centerXAnchor),
+            usePasswordButton.centerYAnchor.constraint(equalTo: actionSlot.centerYAnchor),
+
+            passwordField.leadingAnchor.constraint(equalTo: actionSlot.leadingAnchor),
+            passwordField.trailingAnchor.constraint(equalTo: actionSlot.trailingAnchor),
+            passwordField.centerYAnchor.constraint(equalTo: actionSlot.centerYAnchor),
+            passwordField.heightAnchor.constraint(equalToConstant: 26)
+        ])
+
+        applyModeUI(focusField: false)
+        syncSurfaceColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncSurfaceColors()
+    }
+
+    private func syncSurfaceColors() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        layer?.backgroundColor = (isDark
+            ? NSColor(srgbRed: 30.0 / 255.0, green: 30.0 / 255.0, blue: 30.0 / 255.0, alpha: 1.0)
+            : NSColor.white).cgColor
+        titlebarHairline.layer?.backgroundColor = (isDark
+            ? NSColor.white.withAlphaComponent(0.08)
+            : NSColor(srgbRed: 244.0 / 255.0, green: 244.0 / 255.0, blue: 244.0 / 255.0, alpha: 1.0)).cgColor
+        touchIDBadgeCircle.layer?.backgroundColor = (isDark
+            ? NSColor(srgbRed: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0, alpha: 1.0)
+            : NSColor.white).cgColor
+        padlockView.needsDisplay = true
+        usePasswordButton.needsDisplay = true
+    }
+
+    private func applyModeUI(focusField: Bool) {
+        let user = Self.currentUserDisplayName
+        switch mode {
+        case .biometric:
+            touchIDBadgeCircle.isHidden = false
+            usePasswordButton.isHidden = false
+            passwordField.isHidden = true
+            passwordField.stringValue = ""
+            subtitleLabel.stringValue = "Touch ID or enter the password for the user “\(user)” to view locked tabs."
+        case .password:
+            touchIDBadgeCircle.isHidden = true
+            usePasswordButton.isHidden = true
+            passwordField.isHidden = false
+            subtitleLabel.stringValue = "Enter the password for the user “\(user)” to view locked tabs."
+            if focusField {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.mode == .password, !self.isHidden else { return }
+                    self.window?.makeFirstResponder(self.passwordField)
+                }
+            }
+        }
+    }
+
+    func switchToPasswordMode(focusField: Bool = true) {
+        mode = .password
+        applyModeUI(focusField: focusField)
+    }
+
+    func switchToBiometricMode() {
+        mode = .biometric
+        applyModeUI(focusField: false)
+    }
+
     func resetScannerState() {
         cancelPendingAuthentication()
+        passwordField.stringValue = ""
+        mode = .biometric
+        applyModeUI(focusField: false)
         scannerView.setState(.idle, animated: false)
     }
 
@@ -10227,10 +11597,17 @@ final class PrivateWindowLockOverlayView: NSView {
     }
 
     func beginBiometricUnlock(reason: String, onUnlocked: @escaping () -> Void) {
+        pendingReason = reason
+        pendingUnlockHandler = onUnlocked
         guard !evaluationInFlight else { return }
         let auth = authenticatorFactory()
         guard auth.canEvaluateDeviceOwnerAuth || auth.canEvaluateBiometricsOrWatch else {
             onUnlocked()
+            return
+        }
+        if !auth.canEvaluateBiometricsOrWatch {
+            switchToPasswordMode(focusField: true)
+            scannerView.setState(.fallbackPassword, animated: false)
             return
         }
         evaluationInFlight = true
@@ -10239,32 +11616,70 @@ final class PrivateWindowLockOverlayView: NSView {
         if let laView = auth.makeEmbeddedAuthView(controlSize: .regular) {
             scannerView.attachEmbeddedAuthenticationView(laView)
         }
-        let allowPw: Bool
-        switch scannerView.state {
-        case .failed, .fallbackPassword:
-            allowPw = true
-        default:
-            allowPw = !auth.canEvaluateBiometricsOrWatch
+        if mode != .password {
+            mode = .biometric
+            applyModeUI(focusField: false)
         }
         scannerView.setState(.scanning)
-        auth.evaluate(reason: reason, allowPasswordFallback: allowPw) { [weak self] outcome in
+        auth.evaluate(reason: reason, allowPasswordFallback: false) { [weak self] outcome in
             guard let self else { return }
             self.evaluationInFlight = false
             switch outcome {
             case .matched:
                 self.scannerView.setState(.matched)
                 onUnlocked()
-            case .fallbackRequested:
+            case .fallbackRequested, .unavailable:
                 self.scannerView.setState(.fallbackPassword)
-                self.beginBiometricUnlock(reason: reason, onUnlocked: onUnlocked)
+                self.switchToPasswordMode(focusField: true)
             case .failed(let msg):
                 self.scannerView.setState(.failed(msg))
-            case .unavailable:
-                self.scannerView.setState(.fallbackPassword)
             case .cancelled:
                 self.scannerView.setState(.idle)
             }
         }
+    }
+
+    @objc func submitInlinePassword() {
+        let entered = passwordField.stringValue
+        guard !entered.isEmpty else {
+            shakePasswordField()
+            return
+        }
+        if passwordVerifier(entered) {
+            passwordField.stringValue = ""
+            cancelPendingAuthentication()
+            scannerView.setState(.matched)
+            pendingUnlockHandler?()
+        } else {
+            shakePasswordField()
+            passwordField.selectText(nil)
+        }
+    }
+
+    private func shakePasswordField() {
+        guard !MotionPreference.reduced, let l = passwordField.layer else {
+            NSSound.beep()
+            return
+        }
+        let anim = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        anim.duration = 0.36
+        anim.values = [0, -10, 10, -7, 7, -4, 4, 0]
+        l.add(anim, forKey: "sxLockPwShake")
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            let auth = authenticatorFactory()
+            if auth.canEvaluateBiometricsOrWatch {
+                switchToBiometricMode()
+                if let handler = pendingUnlockHandler {
+                    beginBiometricUnlock(reason: pendingReason, onUnlocked: handler)
+                }
+                return true
+            }
+        }
+        return false
     }
 
     override func mouseDown(with event: NSEvent) {}
@@ -10272,131 +11687,194 @@ final class PrivateWindowLockOverlayView: NSView {
     override func scrollWheel(with event: NSEvent) {}
 }
 
-// MARK: - Native macOS 27 Tahoe Liquid Glass Find-on-Page Bar (`⌘F` / `⌘G` / `⌘⇧G`)
+// MARK: - Exact macOS 27.3 Safari Full-Width `43 pt` Sliding Find Banner (`⌘F` / `⌘G` / `⌘⇧G`)
 
-private final class PageFindBarView: NSView, NSTextFieldDelegate {
+private final class PageFindBarView: NSView, NSSearchFieldDelegate {
     var onSearchChanged: ((String) -> Void)?
     var onFindNext: (() -> Void)?
     var onFindPrevious: (() -> Void)?
     var onDismiss: (() -> Void)?
 
     var queryText: String { searchField.stringValue }
+    var slideContentLayer: CALayer? { slideHost.layer }
 
-    private let contentHost = NSView()
-    private var glassView: NSView?
-    private let searchIcon = NSImageView()
-    private let searchField = NSTextField()
-    private let prevBtn = NSButton()
-    private let nextBtn = NSButton()
-    private let closeBtn = NSButton()
+    private let slideHost = NSView()
+    private let blurView = NSVisualEffectView()
+    private let bgTintView = NSView()
+    private let topHairline = NSView()
+    private let bottomHairline = NSView()
+    private let controlsRow = NSView()
+    private let matchPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let searchField = NSSearchField()
+    private let navSegmented = NSSegmentedControl()
+    private let doneBtn = NSButton(title: "Done", target: nil, action: nil)
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.16
-        layer?.shadowRadius = 12
-        layer?.shadowOffset = CGSize(width: 0, height: -4)
+        layer?.masksToBounds = true
 
-        contentHost.translatesAutoresizingMaskIntoConstraints = false
-        contentHost.wantsLayer = true
+        slideHost.translatesAutoresizingMaskIntoConstraints = false
+        slideHost.wantsLayer = true
+        addSubview(slideHost)
+        NSLayoutConstraint.activate([
+            slideHost.leadingAnchor.constraint(equalTo: leadingAnchor),
+            slideHost.trailingAnchor.constraint(equalTo: trailingAnchor),
+            slideHost.bottomAnchor.constraint(equalTo: bottomAnchor),
+            slideHost.heightAnchor.constraint(equalToConstant: SafariMetrics.findBannerHeight)
+        ])
 
-        if #available(macOS 26.0, *) {
-            let gv = NSGlassEffectView()
-            gv.translatesAutoresizingMaskIntoConstraints = false
-            gv.style = .regular
-            gv.cornerRadius = 18.0
-            gv.contentView = contentHost
-            addSubview(gv)
-            NSLayoutConstraint.activate([
-                gv.leadingAnchor.constraint(equalTo: leadingAnchor),
-                gv.trailingAnchor.constraint(equalTo: trailingAnchor),
-                gv.topAnchor.constraint(equalTo: topAnchor),
-                gv.bottomAnchor.constraint(equalTo: bottomAnchor)
-            ])
-            self.glassView = gv
-        } else {
-            let vev = NSVisualEffectView()
-            vev.translatesAutoresizingMaskIntoConstraints = false
-            vev.material = .popover
-            vev.blendingMode = .withinWindow
-            vev.state = .active
-            vev.wantsLayer = true
-            vev.layer?.cornerRadius = 18.0
-            vev.layer?.cornerCurve = .continuous
-            vev.layer?.masksToBounds = true
-            addSubview(vev)
-            vev.addSubview(contentHost)
-            NSLayoutConstraint.activate([
-                vev.leadingAnchor.constraint(equalTo: leadingAnchor),
-                vev.trailingAnchor.constraint(equalTo: trailingAnchor),
-                vev.topAnchor.constraint(equalTo: topAnchor),
-                vev.bottomAnchor.constraint(equalTo: bottomAnchor),
-                contentHost.leadingAnchor.constraint(equalTo: vev.leadingAnchor),
-                contentHost.trailingAnchor.constraint(equalTo: vev.trailingAnchor),
-                contentHost.topAnchor.constraint(equalTo: vev.topAnchor),
-                contentHost.bottomAnchor.constraint(equalTo: vev.bottomAnchor)
-            ])
-            self.glassView = vev
-        }
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        blurView.material = .headerView
+        blurView.blendingMode = .withinWindow
+        blurView.state = .active
+        slideHost.addSubview(blurView)
 
-        searchIcon.translatesAutoresizingMaskIntoConstraints = false
-        searchIcon.image = AssetLoader.shared.symbol(named: "magnifyingglass", pointSize: 12.5, weight: .medium)
-        contentHost.addSubview(searchIcon)
+        bgTintView.translatesAutoresizingMaskIntoConstraints = false
+        bgTintView.wantsLayer = true
+        slideHost.addSubview(bgTintView)
+
+        topHairline.translatesAutoresizingMaskIntoConstraints = false
+        topHairline.wantsLayer = true
+        slideHost.addSubview(topHairline)
+
+        bottomHairline.translatesAutoresizingMaskIntoConstraints = false
+        bottomHairline.wantsLayer = true
+        slideHost.addSubview(bottomHairline)
+
+        controlsRow.translatesAutoresizingMaskIntoConstraints = false
+        slideHost.addSubview(controlsRow)
+
+        // Exact macOS 27.3 Safari FindBanner controls (`compact_3tabs_findbar.json`):
+        // [Contains/Begins with 102×22] + [Search Field up to 482×22] + [< | > 40×24] + [Done 54×24]
+        matchPopup.translatesAutoresizingMaskIntoConstraints = false
+        matchPopup.controlSize = .small
+        matchPopup.font = NSFont.systemFont(ofSize: 12.0)
+        matchPopup.addItems(withTitles: ["Contains", "Starts With"])
+        matchPopup.selectItem(at: 0)
+        controlsRow.addSubview(matchPopup)
 
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.isBordered = false
-        searchField.drawsBackground = false
-        searchField.focusRingType = .none
-        searchField.font = NSFont.systemFont(ofSize: 13.0)
-        searchField.placeholderString = "Find on Page"
+        searchField.controlSize = .small
+        searchField.font = NSFont.systemFont(ofSize: 12.5)
+        searchField.placeholderString = "Search"
+        searchField.sendsSearchStringImmediately = true
         searchField.delegate = self
-        contentHost.addSubview(searchField)
+        controlsRow.addSubview(searchField)
 
-        for (btn, sym, tip, action) in [
-            (prevBtn, "chevron.up", "Previous Match (⇧⌘G)", #selector(prevClicked)),
-            (nextBtn, "chevron.down", "Next Match (⌘G)", #selector(nextClicked)),
-            (closeBtn, "xmark", "Done (Esc)", #selector(closeClicked))
-        ] as [(NSButton, String, String, Selector)] {
-            btn.translatesAutoresizingMaskIntoConstraints = false
-            btn.isBordered = false
-            btn.image = AssetLoader.shared.symbol(named: sym, pointSize: 11.5, weight: .semibold)
-            btn.toolTip = tip
-            btn.target = self
-            btn.action = action
-            contentHost.addSubview(btn)
-        }
+        navSegmented.translatesAutoresizingMaskIntoConstraints = false
+        navSegmented.segmentCount = 2
+        navSegmented.trackingMode = .momentary
+        navSegmented.segmentStyle = .rounded
+        navSegmented.controlSize = .small
+        navSegmented.setImage(AssetLoader.shared.symbol(named: "chevron.left", pointSize: 10.5, weight: .semibold), forSegment: 0)
+        navSegmented.setImage(AssetLoader.shared.symbol(named: "chevron.right", pointSize: 10.5, weight: .semibold), forSegment: 1)
+        navSegmented.setWidth(20, forSegment: 0)
+        navSegmented.setWidth(20, forSegment: 1)
+        navSegmented.setToolTip("Previous Match (⇧⌘G)", forSegment: 0)
+        navSegmented.setToolTip("Next Match (⌘G)", forSegment: 1)
+        navSegmented.target = self
+        navSegmented.action = #selector(segmentedClicked(_:))
+        controlsRow.addSubview(navSegmented)
+
+        doneBtn.translatesAutoresizingMaskIntoConstraints = false
+        doneBtn.bezelStyle = .rounded
+        doneBtn.controlSize = .small
+        doneBtn.font = NSFont.systemFont(ofSize: 12.0, weight: .medium)
+        doneBtn.title = "Done"
+        doneBtn.toolTip = "Done (Esc)"
+        doneBtn.target = self
+        doneBtn.action = #selector(closeClicked)
+        controlsRow.addSubview(doneBtn)
+
+        let searchPrefW = searchField.widthAnchor.constraint(equalToConstant: 482)
+        searchPrefW.priority = .init(740)
 
         NSLayoutConstraint.activate([
-            searchIcon.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 12),
-            searchIcon.centerYAnchor.constraint(equalTo: contentHost.centerYAnchor),
-            searchIcon.widthAnchor.constraint(equalToConstant: 14),
-            searchIcon.heightAnchor.constraint(equalToConstant: 14),
+            blurView.leadingAnchor.constraint(equalTo: slideHost.leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: slideHost.trailingAnchor),
+            blurView.topAnchor.constraint(equalTo: slideHost.topAnchor),
+            blurView.bottomAnchor.constraint(equalTo: slideHost.bottomAnchor),
 
-            searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 6),
-            searchField.trailingAnchor.constraint(equalTo: prevBtn.leadingAnchor, constant: -4),
-            searchField.centerYAnchor.constraint(equalTo: contentHost.centerYAnchor),
+            bgTintView.leadingAnchor.constraint(equalTo: slideHost.leadingAnchor),
+            bgTintView.trailingAnchor.constraint(equalTo: slideHost.trailingAnchor),
+            bgTintView.topAnchor.constraint(equalTo: slideHost.topAnchor),
+            bgTintView.bottomAnchor.constraint(equalTo: slideHost.bottomAnchor),
 
-            closeBtn.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -8),
-            closeBtn.centerYAnchor.constraint(equalTo: contentHost.centerYAnchor),
-            closeBtn.widthAnchor.constraint(equalToConstant: 24),
-            closeBtn.heightAnchor.constraint(equalToConstant: 24),
+            topHairline.leadingAnchor.constraint(equalTo: slideHost.leadingAnchor),
+            topHairline.trailingAnchor.constraint(equalTo: slideHost.trailingAnchor),
+            topHairline.topAnchor.constraint(equalTo: slideHost.topAnchor),
+            topHairline.heightAnchor.constraint(equalToConstant: 0.5),
 
-            nextBtn.trailingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: -2),
-            nextBtn.centerYAnchor.constraint(equalTo: contentHost.centerYAnchor),
-            nextBtn.widthAnchor.constraint(equalToConstant: 24),
-            nextBtn.heightAnchor.constraint(equalToConstant: 24),
+            bottomHairline.leadingAnchor.constraint(equalTo: slideHost.leadingAnchor),
+            bottomHairline.trailingAnchor.constraint(equalTo: slideHost.trailingAnchor),
+            bottomHairline.bottomAnchor.constraint(equalTo: slideHost.bottomAnchor),
+            bottomHairline.heightAnchor.constraint(equalToConstant: 0.5),
 
-            prevBtn.trailingAnchor.constraint(equalTo: nextBtn.leadingAnchor, constant: -2),
-            prevBtn.centerYAnchor.constraint(equalTo: contentHost.centerYAnchor),
-            prevBtn.widthAnchor.constraint(equalToConstant: 24),
-            prevBtn.heightAnchor.constraint(equalToConstant: 24)
+            controlsRow.centerXAnchor.constraint(equalTo: slideHost.centerXAnchor),
+            controlsRow.centerYAnchor.constraint(equalTo: slideHost.centerYAnchor),
+            controlsRow.leadingAnchor.constraint(greaterThanOrEqualTo: slideHost.leadingAnchor, constant: 16),
+            controlsRow.trailingAnchor.constraint(lessThanOrEqualTo: slideHost.trailingAnchor, constant: -16),
+            controlsRow.heightAnchor.constraint(equalToConstant: 28),
+
+            matchPopup.leadingAnchor.constraint(equalTo: controlsRow.leadingAnchor),
+            matchPopup.centerYAnchor.constraint(equalTo: controlsRow.centerYAnchor),
+            matchPopup.widthAnchor.constraint(equalToConstant: 102),
+
+            searchField.leadingAnchor.constraint(equalTo: matchPopup.trailingAnchor, constant: 6),
+            searchField.centerYAnchor.constraint(equalTo: controlsRow.centerYAnchor),
+            searchField.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
+            searchField.widthAnchor.constraint(lessThanOrEqualToConstant: 482),
+            searchPrefW,
+
+            navSegmented.leadingAnchor.constraint(equalTo: searchField.trailingAnchor, constant: 8),
+            navSegmented.centerYAnchor.constraint(equalTo: controlsRow.centerYAnchor),
+
+            doneBtn.leadingAnchor.constraint(equalTo: navSegmented.trailingAnchor, constant: 6),
+            doneBtn.trailingAnchor.constraint(equalTo: controlsRow.trailingAnchor),
+            doneBtn.centerYAnchor.constraint(equalTo: controlsRow.centerYAnchor),
+            doneBtn.widthAnchor.constraint(greaterThanOrEqualToConstant: 52)
         ])
 
         apply(isDark: false)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    func prepareSlideIn() {
+        slideHost.layer?.removeAnimation(forKey: "findBannerSlide")
+        slideHost.layer?.opacity = 0.0
+    }
+
+    func animateSlideIn(duration: TimeInterval) {
+        guard let layer = slideHost.layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = duration * 0.75
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.opacity = 1.0
+        layer.add(fade, forKey: "findBannerSlide")
+    }
+
+    func animateSlideOut(duration: TimeInterval) {
+        guard let layer = slideHost.layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = layer.presentation()?.opacity ?? 1.0
+        fade.toValue = 0.0
+        fade.duration = duration * 0.85
+        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        layer.opacity = 0.0
+        layer.add(fade, forKey: "findBannerSlide")
+    }
+
+    func resetSlideTransform() {
+        slideHost.layer?.removeAnimation(forKey: "findBannerSlide")
+        slideHost.layer?.removeAnimation(forKey: "findBannerSlideY")
+        slideHost.layer?.removeAnimation(forKey: "findBannerFade")
+        slideHost.layer?.transform = CATransform3DIdentity
+        slideHost.layer?.opacity = 1.0
+    }
 
     func focusSearchField() {
         window?.makeFirstResponder(searchField)
@@ -10407,14 +11885,17 @@ private final class PageFindBarView: NSView, NSTextFieldDelegate {
 
     func apply(isDark: Bool) {
         let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-        glassView?.appearance = appearance
-        let primary = isDark ? NSColor.white.withAlphaComponent(0.94) : NSColor.black.withAlphaComponent(0.88)
-        let secondary = isDark ? NSColor.white.withAlphaComponent(0.62) : NSColor.black.withAlphaComponent(0.54)
-        searchField.textColor = primary
-        searchIcon.contentTintColor = secondary
-        prevBtn.contentTintColor = primary
-        nextBtn.contentTintColor = primary
-        closeBtn.contentTintColor = secondary
+        self.appearance = appearance
+        blurView.appearance = appearance
+        bgTintView.layer?.backgroundColor = isDark
+            ? NSColor(srgbRed: 0.145, green: 0.145, blue: 0.155, alpha: 0.86).cgColor
+            : NSColor(srgbRed: 0.990, green: 0.992, blue: 0.996, alpha: 0.90).cgColor
+        topHairline.layer?.backgroundColor = isDark
+            ? NSColor.white.withAlphaComponent(0.10).cgColor
+            : NSColor.black.withAlphaComponent(0.08).cgColor
+        bottomHairline.layer?.backgroundColor = isDark
+            ? NSColor.white.withAlphaComponent(0.14).cgColor
+            : NSColor.black.withAlphaComponent(0.12).cgColor
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -10434,8 +11915,13 @@ private final class PageFindBarView: NSView, NSTextFieldDelegate {
         return false
     }
 
-    @objc private func prevClicked() { onFindPrevious?() }
-    @objc private func nextClicked() { onFindNext?() }
+    @objc private func segmentedClicked(_ sender: NSSegmentedControl) {
+        if sender.selectedSegment == 0 {
+            onFindPrevious?()
+        } else {
+            onFindNext?()
+        }
+    }
     @objc private func closeClicked() { onDismiss?() }
 }
 

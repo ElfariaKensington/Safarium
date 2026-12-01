@@ -87,6 +87,7 @@ final class BrowserSettings {
         static let savedSessionActiveIndex = "Safarium.Session.ActiveIndex.v1"
         static let savedSessionWindows = "Safarium.Session.Windows.v1"
         static let savedWindowFrame = "Safarium.Session.WindowFrame.v1"
+        static let savedLastClosedWindowFrame = "Safarium.Session.LastClosedWindowFrame.v1"
         static let savedSettingsWindowTopLeft = "Safarium.Session.SettingsWindowTopLeft.v1"
         static let savedPrivacyReportWindowFrame = "Safarium.Session.PrivacyReportWindowFrame.v1"
     }
@@ -475,6 +476,19 @@ final class BrowserSettings {
         return clampWindowFrame(NSRectFromString(raw), screens: screens)
     }
 
+    func saveLastClosedWindowFrame(_ frame: NSRect) {
+        guard frame.origin.x.isFinite, frame.origin.y.isFinite,
+              frame.width.isFinite, frame.height.isFinite,
+              frame.width >= SafariMetrics.minWindowWidth - 0.5,
+              frame.height >= SafariMetrics.minWindowHeight - 0.5 else { return }
+        defaults.set(NSStringFromRect(frame), forKey: Key.savedLastClosedWindowFrame)
+    }
+
+    func savedLastClosedWindowFrame(screens: [NSScreen] = NSScreen.screens) -> NSRect? {
+        guard let raw = defaults.string(forKey: Key.savedLastClosedWindowFrame), !raw.isEmpty else { return nil }
+        return clampWindowFrame(NSRectFromString(raw), screens: screens)
+    }
+
     func savePrivacyReportWindowFrame(_ frame: NSRect) {
         guard frame.origin.x.isFinite, frame.origin.y.isFinite,
               frame.width.isFinite, frame.height.isFinite,
@@ -486,6 +500,10 @@ final class BrowserSettings {
     func savedPrivacyReportWindowFrame(screens: [NSScreen] = NSScreen.screens) -> NSRect? {
         guard let raw = defaults.string(forKey: Key.savedPrivacyReportWindowFrame), !raw.isEmpty else { return nil }
         return clampWindowFrame(NSRectFromString(raw), minSize: NSSize(width: 680, height: 460), screens: screens)
+    }
+
+    func clearSavedWindowSession() {
+        defaults.removeObject(forKey: Key.savedSessionWindows)
     }
 
     func flushToDisk() {

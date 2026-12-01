@@ -25,6 +25,17 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     }
 
     var onSelectTab: ((String) -> Void)?
+    /// Called asynchronously right after frame 0 of a committed exit zoom starts, so an inactive destination tab
+    /// can wake and composite behind the opaque overview backdrop in parallel with the zoom animation.
+    var onBeginSelectTab: ((String) -> Void)?
+    /// Called during an uncommitted interactive pinch-out over an inactive tab to prewarm its GPU surface
+    /// without altering `overviewOpenTarget` (so cancelling the pinch always stays in Tab Overview).
+    var onPrewarmTabForPinch: ((String) -> Void)?
+    /// Called when an interactive pinch-out into a tab is cancelled so any prewarmed inactive tab is re-hidden.
+    var onCancelPinchSelectTab: (() -> Void)?
+    /// Called immediately before frame 0 of an exit zoom from the settled grid so non-target background live
+    /// mirrors can be quiesced before the GPU scales all cards at 120Hz.
+    var onWillBeginExitZoom: ((String) -> Void)?
     var onCloseTab: ((String) -> Void)?
     var onNewTab: (() -> Void)?
     var onDismiss: (() -> Void)?
@@ -62,7 +73,8 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         let omega: Double
         let zeta: Double
         let velocity: Double
-        let startTime: CFTimeInterval
+        var elapsed: Double
+        var lastTickTime: CFTimeInterval
         let completion: () -> Void
     }
     private var springDisplayLink: CADisplayLink?
@@ -124,6 +136,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     private func setupHierarchy() {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
+        layer?.masksToBounds = true
         isHidden = true
 
         backdropView.translatesAutoresizingMaskIntoConstraints = false
@@ -140,10 +153,10 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         gridCanvasView.wantsLayer = true
         scrollView.documentView = gridCanvasView
 
-        // Top-right `Search Tabs` rounded pill (184 × 24 pt, r = 12 pt, 8 pt below toolbar, 12 pt from right)
+        // Top-right `Search Tabs` rounded pill (exact Safari 27.3 AX: 182 × 26 pt, r = 13 pt, y = 58 = 6 pt below 52 pt toolbar, 9 pt from right)
         searchPillContainer.translatesAutoresizingMaskIntoConstraints = false
         searchPillContainer.wantsLayer = true
-        searchPillContainer.layer?.cornerRadius = 12.0
+        searchPillContainer.layer?.cornerRadius = 13.0
         searchPillContainer.layer?.cornerCurve = .continuous
         searchPillContainer.layer?.borderWidth = 0.5
         addSubview(searchPillContainer)
@@ -171,10 +184,10 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             scrollView.topAnchor.constraint(equalTo: topAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            searchPillContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            searchPillContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
             searchPillContainer.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            searchPillContainer.widthAnchor.constraint(equalToConstant: 184),
-            searchPillContainer.heightAnchor.constraint(equalToConstant: 24),
+            searchPillContainer.widthAnchor.constraint(equalToConstant: 182),
+            searchPillContainer.heightAnchor.constraint(equalToConstant: 26),
 
             searchIconView.leadingAnchor.constraint(equalTo: searchPillContainer.leadingAnchor, constant: 8),
             searchIconView.centerYAnchor.constraint(equalTo: searchPillContainer.centerYAnchor),
@@ -199,14 +212,15 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     }
 
     private func applyThemeStyle() {
+        // Exact macOS 27.3 Safari Tab Overview backdrop (`ov_settled_6tabs_2x`: RGB 228,228,228 = #E4E4E4 light, #1C1C1E dark).
         backdropView.layer?.backgroundColor = isDarkMode
             ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.118, alpha: 1.0).cgColor
-            : NSColor(srgbRed: 0.914, green: 0.910, blue: 0.910, alpha: 1.0).cgColor
+            : NSColor(srgbRed: 0.894, green: 0.894, blue: 0.894, alpha: 1.0).cgColor
 
         searchPillContainer.appearance = NSAppearance(named: isDarkMode ? .darkAqua : .aqua)
         searchPillContainer.layer?.backgroundColor = isDarkMode
             ? NSColor.white.withAlphaComponent(0.14).cgColor
-            : NSColor.white.withAlphaComponent(0.95).cgColor
+            : NSColor(srgbRed: 0.988, green: 0.988, blue: 0.988, alpha: 1.0).cgColor
         searchPillContainer.layer?.borderColor = isDarkMode
             ? NSColor.white.withAlphaComponent(0.18).cgColor
             : NSColor.black.withAlphaComponent(0.14).cgColor
@@ -233,6 +247,8 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     func updateSnapshot(_ image: NSImage?, forTabID id: String) {
         if let idx = cards.firstIndex(where: { $0.id == id }) {
             let old = cards[idx]
+            // Clear stale frameSurface when a fresher snapshot arrives so any later rebuild never reverts to an old IOSurface.
+            let keepSurface = (image == nil)
             cards[idx] = CardModel(
                 id: old.id,
                 title: old.title,
@@ -240,8 +256,8 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
                 favicon: old.favicon,
                 snapshot: image,
                 isActive: old.isActive,
-                frameSurface: old.frameSurface,
-                frameSize: old.frameSize,
+                frameSurface: keepSurface ? old.frameSurface : nil,
+                frameSize: keepSurface ? old.frameSize : .zero,
                 liveLayer: old.liveLayer
             )
         }
@@ -255,6 +271,56 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             cards[idx].frameSize = size
         }
         cardViews[id]?.setFrameSurface(surface, size: size)
+    }
+
+    /// Keeps an active card's live GPU mirror container sized to the current window bounds during live resize.
+    func updateLiveLayerSize(_ size: CGSize, forTabID id: String) {
+        guard size.width > 1, size.height > 1 else { return }
+        cardViews[id]?.updateLiveLayerSize(size)
+    }
+
+    /// Attaches or refreshes a live `CALayerHost` GPU mirror on a card (used for all visible overview tabs).
+    func updateLiveLayer(_ layer: CALayer?, forTabID id: String) {
+        if let idx = cards.firstIndex(where: { $0.id == id }) {
+            cards[idx].liveLayer = layer
+        }
+        cardViews[id]?.setLiveLayer(layer)
+    }
+
+    /// Returns whether a card already displays an active live GPU mirror layer.
+    func hasLiveLayer(forTabID id: String) -> Bool {
+        cardViews[id]?.hasLiveLayer ?? false
+    }
+
+    /// Detaches live remote `CALayerHost` mirrors from every card except `keepingTabID` while leaving their
+    /// static `IOSurface`/`CGImage` thumbnails intact so exit pinches and zoom springs never scale 6+ live
+    /// Chromium GPU surfaces simultaneously.
+    func detachNonTargetLiveLayers(keepingTabID targetID: String?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (id, card) in cardViews where id != targetID && card.hasLiveLayer {
+            card.setLiveLayer(nil)
+        }
+        CATransaction.commit()
+    }
+
+    /// Updates a card's header title/metadata live (e.g. background tab finishing navigation while overview is open).
+    func updateCardMetadata(title: String, url: URL?, favicon: NSImage?, forTabID id: String) {
+        if let idx = cards.firstIndex(where: { $0.id == id }) {
+            let old = cards[idx]
+            cards[idx] = CardModel(
+                id: old.id,
+                title: title,
+                url: url,
+                favicon: favicon ?? old.favicon,
+                snapshot: old.snapshot,
+                isActive: old.isActive,
+                frameSurface: old.frameSurface,
+                frameSize: old.frameSize,
+                liveLayer: old.liveLayer
+            )
+        }
+        cardViews[id]?.updateTitle(title, url: url)
     }
 
     // MARK: - Safarium 120Hz GPU-Camera Page <-> Grid Zoom Geometry
@@ -312,16 +378,19 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         self.keyboardSelectedIndex = -1
         self.zoomCardId = tabId ?? cards.first(where: { $0.isActive })?.id ?? cards.first?.id
 
+        let tSetup0 = Self.debugFrames ? CACurrentMediaTime() : 0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         gridCanvasView.layer?.transform = CATransform3DIdentity
-        layoutSubtreeIfNeeded()
         rebuildGrid()
-        // Force immediate card subview layout BEFORE frame 0 so GPU snapshot layers are sized cleanly with zero frame-1 pop
-        gridCanvasView.layoutSubtreeIfNeeded()
+        let tAfterRebuild = Self.debugFrames ? CACurrentMediaTime() : 0
 
         let targetCard = zoomCardId.flatMap { cardViews[$0] } ?? cardViews.values.first
         zoomTargetCard = targetCard
+        for card in cardViews.values where card !== targetCard {
+            card.layoutSubtreeIfNeeded()
+        }
+        let tAfterOtherLayout = Self.debugFrames ? CACurrentMediaTime() : 0
         if let card = targetCard {
             card.layer?.zPosition = 20
             let hh = TabOverviewCardView.headerHeight
@@ -346,7 +415,63 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
 
         setTransitionProgress(progress)
         self.isHidden = false
+        let tBeforeCommit = Self.debugFrames ? CACurrentMediaTime() : 0
         CATransaction.commit()
+        if Self.debugFrames {
+            let tEnd = CACurrentMediaTime()
+            fputs(String(format: "[overview-setup] enter cards=%d total=%.2fms rebuild=%.2fms otherLayout=%.2fms prep+prog=%.2fms commit=%.2fms\n",
+                         cards.count,
+                         (tEnd - tSetup0) * 1000,
+                         (tAfterRebuild - tSetup0) * 1000,
+                         (tAfterOtherLayout - tAfterRebuild) * 1000,
+                         (tBeforeCommit - tAfterOtherLayout) * 1000,
+                         (tEnd - tBeforeCommit) * 1000), stderr)
+        }
+    }
+
+    /// Starts an exit zoom directly from the already-mounted card grid with ZERO view teardown or thumbnail reset.
+    @discardableResult
+    func beginExitZoomFromCurrentGrid(tabId: String?) -> Bool {
+        guard !isHidden, !isTransitioning else { return false }
+        let resolvedID = tabId ?? cards.first(where: { $0.isActive })?.id ?? cards.first?.id
+        guard let resolvedID, let card = cardViews[resolvedID],
+              card.frame.width > 1, card.frame.height > 1 else {
+            return false
+        }
+
+        stopInteractiveRendering(flush: false)
+        springDisplayLink?.invalidate()
+        springDisplayLink = nil
+        springState = nil
+        detachNonTargetLiveLayers(keepingTabID: resolvedID)
+        onWillBeginExitZoom?(resolvedID)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gridCanvasView.layer?.transform = CATransform3DIdentity
+        zoomCardId = resolvedID
+        zoomTargetCard = card
+        card.layer?.zPosition = 20
+
+        let hh = TabOverviewCardView.headerHeight
+        zoomCardRestFrame = card.frame
+        zoomAnchorInDoc = NSRect(
+            x: card.frame.minX,
+            y: card.frame.minY + hh,
+            width: max(1, card.frame.width),
+            height: max(1, card.frame.height - hh)
+        )
+        prepareZoomCard(card)
+        zoomScrollOrigin = scrollView.contentView.bounds.origin
+
+        scrollView.contentView.wantsLayer = true
+        scrollView.contentView.layer?.masksToBounds = false
+        scrollView.layer?.masksToBounds = false
+        gridCanvasView.layer?.masksToBounds = false
+
+        setTransitionProgress(1.0)
+        CATransaction.commit()
+        return true
     }
 
     func interruptSpringForInteractivePinch() {
@@ -379,7 +504,9 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         // Solid within the first few % of travel: the full-size live page sits behind the backdrop, so a partly
         // transparent backdrop showed it as a ghost "double image" around a held, slightly shrunken pinch card.
         backdropView.setLayerOpacity(cardProgress * 30)
-        searchPillContainer.setLayerOpacity((cardProgress - 0.45) / 0.45)
+        // Exact macOS 27.3 Safari (`01_ov_enter_6tabs.png` / `05_ov_exit_esc.png`):
+        // Search Tabs stays hidden during the zoom-out and fades in cleanly as the grid lands; disappears immediately on exit.
+        searchPillContainer.setLayerOpacity((cardProgress - 0.82) / 0.18)
 
         if let layer = gridCanvasView.layer {
             let b = gridCanvasView.bounds
@@ -496,7 +623,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         springDisplayLink?.invalidate()
         springDisplayLink = nil
 
-        let omega = 2.0 * Double.pi / max(0.05, duration)
+        let omega = 5.0 / max(0.05, duration)
         let zeta = max(0.05, 1.0 - bounce)
 
         springState = SpringZoomState(
@@ -508,7 +635,8 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             omega: omega,
             zeta: zeta,
             velocity: velocity,
-            startTime: CACurrentMediaTime(),
+            elapsed: 0,
+            lastTickTime: 0,
             completion: completion
         )
 
@@ -526,7 +654,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     private var pinchStats = FrameStats(label: "pinch")
 
     @objc private func handleSpringDisplayLink(_ link: CADisplayLink) {
-        guard let st = springState else {
+        guard var st = springState else {
             link.invalidate()
             springDisplayLink = nil
             return
@@ -548,24 +676,63 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
                 }
             }
         }
-        let t = max(0.0, CACurrentMediaTime() - st.startTime)
-        let x: Double
-        if st.zeta < 1.0 {
-            let wd = st.omega * sqrt(1.0 - st.zeta * st.zeta)
-            x = exp(-st.zeta * st.omega * t) * (cos(wd * t) + ((st.zeta * st.omega - st.velocity) / wd) * sin(wd * t))
+        // Anchor real wall-clock elapsed time on the first displayLink tick so setup work never skips frame 0,
+        // while keeping identical wall-clock speed across 60 Hz and 120 Hz displays and clamping any single hitch.
+        let dt: Double
+        if st.lastTickTime == 0 {
+            let nominal = link.targetTimestamp > link.timestamp ? (link.targetTimestamp - link.timestamp) : (1.0 / 120.0)
+            dt = max(0.004, min(1.0 / 60.0, nominal))
         } else {
-            x = exp(-st.omega * t) * (1.0 + (st.omega - st.velocity) * t)
+            dt = max(0.001, min(1.0 / 30.0, workStart - st.lastTickTime))
         }
-        let f = CGFloat(1.0 - x)
-        let done = (t > st.duration * 0.55 && abs(x) < 0.0014) || t > st.duration * 2.6
+        st.elapsed += dt
+        st.lastTickTime = workStart
+        springState = st
+
+        let dur = max(0.05, st.duration)
+        let t = st.elapsed
+        let f: CGFloat
+        let done: Bool
+        if abs(st.velocity) > 0.05 {
+            // Preserve trackpad pinch release velocity with a crisp analytical spring that finishes without tail crawl.
+            let x: Double
+            if st.zeta < 0.999 {
+                let wd = st.omega * sqrt(1.0 - st.zeta * st.zeta)
+                x = exp(-st.zeta * st.omega * t) * (cos(wd * t) + ((st.zeta * st.omega - st.velocity) / wd) * sin(wd * t))
+            } else {
+                x = exp(-st.omega * t) * (1.0 + (st.omega - st.velocity) * t)
+            }
+            done = (t >= dur * 0.45 && abs(x) < 0.008) || t >= dur * 1.25
+            f = done ? 1.0 : CGFloat(1.0 - x)
+        } else {
+            // Matches Safari 27.3 (`20_overview_enter` ~150 ms / `21_overview_exit` ~165 ms): pure log-scale
+            // exponential ease-out normalized over [0, duration] so it arrives cleanly with zero 95%-99.8% crawl.
+            let kExp = 3.8
+            let u = min(1.0, t / dur)
+            let raw = 1.0 - exp(-kExp * u)
+            let norm = 1.0 - exp(-kExp)
+            done = u >= 1.0
+            f = done ? 1.0 : CGFloat(min(1.0, max(0.0, raw / norm)))
+        }
         let ff: CGFloat = done ? 1.0 : f
+
+        let anchorW = max(1.0, zoomAnchorInDoc.width)
+        let kStart = max(0.2, st.startRect.width / anchorW)
+        let kTarget = max(0.2, st.targetRect.width / anchorW)
+        let rectProgress: CGFloat
+        if !done && abs(kTarget - kStart) > 0.01 {
+            let kCur = exp(log(kStart) + (log(kTarget) - log(kStart)) * ff)
+            rectProgress = (kCur - kStart) / (kTarget - kStart)
+        } else {
+            rectProgress = ff
+        }
 
         setZoomFrame(
             NSRect(
-                x: st.startRect.minX + (st.targetRect.minX - st.startRect.minX) * ff,
-                y: st.startRect.minY + (st.targetRect.minY - st.startRect.minY) * ff,
-                width: st.startRect.width + (st.targetRect.width - st.startRect.width) * ff,
-                height: st.startRect.height + (st.targetRect.height - st.startRect.height) * ff
+                x: st.startRect.minX + (st.targetRect.minX - st.startRect.minX) * rectProgress,
+                y: st.startRect.minY + (st.targetRect.minY - st.startRect.minY) * rectProgress,
+                width: st.startRect.width + (st.targetRect.width - st.startRect.width) * rectProgress,
+                height: st.startRect.height + (st.targetRect.height - st.startRect.height) * rectProgress
             ),
             backdrop: st.startBackdrop + (st.targetBackdrop - st.startBackdrop) * max(0, min(1, ff))
         )
@@ -589,9 +756,14 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         CATransaction.setDisableActions(true)
         gridCanvasView.layer?.transform = CATransform3DIdentity
         if let card = zoomTargetCard {
-            card.setZoomPresentation(cardProgress: 1.0)
             card.layer?.zPosition = 0
-            restoreZoomCardFrame(card)
+            if keepPresented {
+                card.setZoomPresentation(cardProgress: 1.0)
+                restoreZoomCardFrame(card)
+            } else {
+                // Overview is about to hide and release all cards; skip redundant frame/layout churn on the final tick.
+                card.endZoomClip()
+            }
         }
         zoomTargetCard = nil
         zoomCardId = nil
@@ -603,17 +775,23 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         if !keepPresented {
             isHidden = true
             keyboardSelectedIndex = -1
-            releaseCachedCards()
         }
         CATransaction.commit()
-        onPresentationStateChanged?(keepPresented)
-        if keepPresented {
-            // Focus Search Tabs pill (matching macOS Safari Tab Overview) unless user is typing in the address bar.
+        if !keepPresented {
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.isPresented, !self.isHidden, let win = self.window else { return }
-                let frIsText = (win.firstResponder is NSTextView)
-                if !frIsText {
-                    win.makeFirstResponder(self.searchField)
+                guard let self, self.isHidden, !self.isPresented, !self.isTransitioning else { return }
+                self.onPresentationStateChanged?(false)
+                self.releaseCachedCards()
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isPresented, !self.isHidden, !self.isTransitioning else { return }
+                self.onPresentationStateChanged?(true)
+                if let win = self.window {
+                    let frIsText = (win.firstResponder is NSTextView)
+                    if !frIsText {
+                        win.makeFirstResponder(self.searchField)
+                    }
                 }
             }
         }
@@ -624,13 +802,19 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     func openAnimated(cards: [CardModel], completion: (() -> Void)? = nil) {
         isPresented = true
         let activeId = cards.first(where: { $0.isActive })?.id ?? cards.first?.id
+        if MotionPreference.reduced {
+            beginZoomTransition(cards: cards, tabId: activeId, progress: 1.0)
+            endZoomTransition(keepPresented: true)
+            completion?()
+            return
+        }
         beginZoomTransition(cards: cards, tabId: activeId, progress: 0.0)
         onPresentationStateChanged?(true)
         springZoom(
             to: cardRect(for: activeId),
             backdrop: 1.0,
-            duration: 0.38,
-            bounce: 0.06
+            duration: SafariMetrics.tabOverviewOpenDuration,
+            bounce: SafariMetrics.tabOverviewOpenBounce
         ) { [weak self] in
             self?.endZoomTransition(keepPresented: true)
             completion?()
@@ -645,21 +829,38 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             completion?()
             return
         }
+        if MotionPreference.reduced {
+            isPresented = false
+            beforeHide?()
+            endZoomTransition(keepPresented: false)
+            completion?()
+            return
+        }
         let chosen = targetID ?? cards.first(where: { $0.isActive })?.id ?? cards.first?.id
         if !isTransitioning {
-            beginZoomTransition(cards: cards, tabId: chosen, progress: 1.0)
+            if !beginExitZoomFromCurrentGrid(tabId: chosen) {
+                beginZoomTransition(cards: cards, tabId: chosen, progress: 1.0)
+            }
         }
         isPresented = false
         springZoom(
             to: fullPageRect,
             backdrop: 0.0,
-            duration: 0.34,
-            bounce: 0.0
+            duration: SafariMetrics.tabOverviewCloseDuration,
+            bounce: SafariMetrics.tabOverviewCloseBounce
         ) { [weak self] in
             // Switch underlying live tab BEFORE hiding overview so the old tab never flashes for a frame!
             beforeHide?()
             self?.endZoomTransition(keepPresented: false)
             completion?()
+        }
+        if let chosen, let onBeginSelectTab {
+            // Wake & prepare an inactive destination tab behind the opaque overview backdrop on the next turn
+            // so Chromium paints it during the 180 ms exit zoom instead of stalling or flashing when overview hides.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isHidden else { return }
+                onBeginSelectTab(chosen)
+            }
         }
     }
 
@@ -748,11 +949,17 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         CATransaction.commit()
 
         isPresented = false
+        if MotionPreference.reduced {
+            beforeHide?()
+            endZoomTransition(keepPresented: false)
+            completion?()
+            return
+        }
         springZoom(
             to: fullPageRect,
             backdrop: 0.0,
-            duration: 0.34,
-            bounce: 0.0
+            duration: SafariMetrics.tabOverviewCloseDuration,
+            bounce: SafariMetrics.tabOverviewCloseBounce
         ) { [weak self] in
             beforeHide?()
             self?.endZoomTransition(keepPresented: false)
@@ -767,6 +974,26 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         if !isHidden && !isTransitioning {
             layoutGridCards()
         }
+    }
+
+    private func makeCardView(for model: CardModel, allowClose: Bool) -> TabOverviewCardView {
+        TabOverviewCardView(
+            model: model,
+            isDarkMode: isDarkMode,
+            showCloseButton: allowClose,
+            toolbarTopInsetPoints: toolbarTopInsetPoints,
+            onSelect: { [weak self] in
+                self?.closeAnimated(
+                    selectingTabID: model.id,
+                    beforeHide: {
+                        self?.onSelectTab?(model.id)
+                    }
+                )
+            },
+            onClose: { [weak self] in
+                self?.onCloseTab?(model.id)
+            }
+        )
     }
 
     private func rebuildGrid() {
@@ -786,23 +1013,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
 
         let allowClose = cards.count > 1
         for model in visibleCards {
-            let card = TabOverviewCardView(
-                model: model,
-                isDarkMode: isDarkMode,
-                showCloseButton: allowClose,
-                toolbarTopInsetPoints: toolbarTopInsetPoints,
-                onSelect: { [weak self] in
-                    self?.closeAnimated(
-                        selectingTabID: model.id,
-                        beforeHide: {
-                            self?.onSelectTab?(model.id)
-                        }
-                    )
-                },
-                onClose: { [weak self] in
-                    self?.onCloseTab?(model.id)
-                }
-            )
+            let card = makeCardView(for: model, allowClose: allowClose)
             gridCanvasView.addSubview(card)
             cardViews[model.id] = card
         }
@@ -820,7 +1031,6 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
 
     private func layoutGridCards() {
         let viewW = max(bounds.width, 640)
-        let viewH = max(bounds.height, 440)
 
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let orderedIDs: [String] = cards.compactMap { model in
@@ -829,10 +1039,12 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         self.orderedVisibleIDs = orderedIDs
         let totalItems = orderedIDs.count + (q.isEmpty ? 1 : 0)
 
+        // Exact macOS 27.3 Safari grid (`ov_settled_2tabs_2x` & `ov_settled_6tabs_2x` @ 1200×800):
+        // 4 columns for 4+ items at >=900pt width (50pt side margins, 20pt column gap, 45pt row gap, 63pt top margin -> 260×181pt cards).
         let cols: Int
         if totalItems <= 2 {
             cols = 2
-        } else if totalItems <= 6 {
+        } else if totalItems == 3 || viewW < 900.0 {
             cols = 3
         } else {
             cols = 4
@@ -840,16 +1052,19 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         self.currentColumnCount = cols
         syncKeyboardSelectionRing()
 
-        let horizontalMargin: CGFloat = (cols == 2) ? 72.0 : 52.0
-        let interColGap: CGFloat = (cols == 2) ? 46.0 : 28.0
-        let interRowGap: CGFloat = 28.0
-        let topMargin: CGFloat = 54.0
+        let horizontalMargin: CGFloat = (cols >= 4) ? 50.0 : ((cols == 3) ? 52.0 : 72.0)
+        let interColGap: CGFloat = (cols >= 4) ? 20.0 : ((cols == 3) ? 24.0 : 40.0)
+        let interRowGap: CGFloat = 45.0
+        let topMargin: CGFloat = 63.0
 
         let usableW = max(320, viewW - horizontalMargin * 2 - interColGap * CGFloat(cols - 1))
-        let cardW = floor(min(usableW / CGFloat(cols), (cols == 2) ? 480.0 : 380.0))
-        // Match visible viewport aspect ratio so the zoomed card lands 1:1 on the live page with zero bottom gap or distortion
-        let viewportAspect = max(1.25, min(1.95, viewW / max(1.0, viewH)))
-        let cardH = round(cardW / viewportAspect + TabOverviewCardView.headerHeight)
+        let maxCardW: CGFloat = (cols == 2) ? 460.0 : ((cols == 3) ? 360.0 : 320.0)
+        let cardW = floor(min(usableW / CGFloat(cols), maxCardW))
+        // Safari 27.3: the thumbnail has the window's live content aspect (260 x 156 at 1200 x 800 = the 1200 x 720
+        // page area under the toolbar), so cards reshape with the window while the overview is open. 5:3 fallback.
+        let page = fullPageRect
+        let contentAspect = (page.width > 1 && page.height > 1) ? max(0.4, min(4.0, page.width / page.height)) : 5.0 / 3.0
+        let cardH = round(cardW / contentAspect + TabOverviewCardView.headerHeight)
 
         let rowWidth = CGFloat(cols) * cardW + CGFloat(cols - 1) * interColGap
         let startX = floor((viewW - rowWidth) / 2.0)
@@ -984,22 +1199,25 @@ private final class FlippedOverviewCanvas: NSView {
     override var isFlipped: Bool { true }
 }
 
-private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
+private final class TabOverviewCardView: NSView {
     static let headerHeight: CGFloat = 25.0
+    private static let closeSymbol: NSImage? = AssetLoader.shared.symbol(named: "xmark", pointSize: 10.0, weight: .semibold)
+    private static let titleFont: NSFont = NSFont.systemFont(ofSize: 12.0, weight: .semibold)
 
     private let onSelect: () -> Void
     private let onClose: () -> Void
 
     private let cardSurface = NSView()
     private let headerBar = NSView()
-    private let headerCenterStack = NSStackView()
-    private let faviconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let closeButton = NSButton()
     private let snapshotView = EdgeToEdgeTopSnapshotView()
+    var shownImageAspect: CGFloat? { snapshotView.shownImageAspect }
     private let fallbackPlaceholder = NSView()
     private var trackingArea: NSTrackingArea?
     private var isDarkMode: Bool
+    private let canCloseCard: Bool
+    private let isActiveCard: Bool
     private var isKeyboardSelected: Bool = false
 
     func setKeyboardSelected(_ selected: Bool) {
@@ -1007,8 +1225,8 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         // Never draw a bright blue border around overview cards (matches native Safari Tab Overview).
         cardSurface.layer?.borderWidth = 0.0
         cardSurface.layer?.borderColor = nil
-        layer?.shadowOpacity = selected ? 0.28 : 0.14
-        layer?.shadowRadius = selected ? 18 : 12
+        layer?.shadowOpacity = selected ? 0.14 : 0.05
+        layer?.shadowRadius = selected ? 8 : 4
     }
 
     func setToolbarTopInsetPoints(_ points: CGFloat) {
@@ -1026,19 +1244,21 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         self.onSelect = onSelect
         self.onClose = onClose
         self.isDarkMode = isDarkMode
-        let initSize = NSSize(width: 240, height: 180)
+        self.canCloseCard = showCloseButton
+        self.isActiveCard = model.isActive
+        let initSize = NSSize(width: 260, height: 181)
         super.init(frame: NSRect(origin: .zero, size: initSize))
 
         wantsLayer = true
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.14
-        layer?.shadowRadius = 12
-        layer?.shadowOffset = CGSize(width: 0, height: -4)
+        layer?.shadowOpacity = 0.05
+        layer?.shadowRadius = 4
+        layer?.shadowOffset = CGSize(width: 0, height: -1)
 
         cardSurface.frame = NSRect(origin: .zero, size: initSize)
         cardSurface.autoresizingMask = [.width, .height]
         cardSurface.wantsLayer = true
-        cardSurface.layer?.cornerRadius = 12.0
+        cardSurface.layer?.cornerRadius = 11.0
         cardSurface.layer?.cornerCurve = .continuous
         cardSurface.layer?.masksToBounds = true
         addSubview(cardSurface)
@@ -1048,36 +1268,17 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         headerBar.wantsLayer = true
         cardSurface.addSubview(headerBar)
 
-        faviconView.translatesAutoresizingMaskIntoConstraints = false
-        faviconView.imageScaling = .scaleProportionallyDown
-        if let fav = model.favicon {
-            faviconView.image = fav
-        } else {
-            faviconView.image = AssetLoader.shared.symbol(
-                named: (model.url?.scheme == "safarium") ? "star" : "globe",
-                pointSize: 13.0,
-                weight: .regular
-            )
-            faviconView.contentTintColor = NSColor.secondaryLabelColor
-        }
-
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        // Exact macOS 27.3 Safari (`ov_settled_6tabs_2x.png`): card header displays ONLY centered title text (no favicon).
         titleLabel.stringValue = model.title.isEmpty ? URLInputNormalizer.displayDomain(for: model.url) : model.title
-        titleLabel.font = NSFont.systemFont(ofSize: 12.0, weight: .semibold)
+        titleLabel.font = Self.titleFont
+        titleLabel.alignment = .center
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
+        headerBar.addSubview(titleLabel)
 
-        headerCenterStack.orientation = .horizontal
-        headerCenterStack.alignment = .centerY
-        headerCenterStack.spacing = 5
-        headerCenterStack.translatesAutoresizingMaskIntoConstraints = false
-        headerCenterStack.addArrangedSubview(faviconView)
-        headerCenterStack.addArrangedSubview(titleLabel)
-        headerBar.addSubview(headerCenterStack)
-
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
         closeButton.isBordered = false
-        closeButton.image = AssetLoader.shared.symbol(named: "xmark", pointSize: 10.5, weight: .semibold)
+        closeButton.image = Self.closeSymbol
+        // Show `×` consistently on every closable card (both active and inactive) whenever >1 tab is open.
         closeButton.isHidden = !showCloseButton
         closeButton.target = self
         closeButton.action = #selector(closeTapped)
@@ -1102,26 +1303,8 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         snapshotView.setLiveLayer(model.liveLayer)
         cardSurface.addSubview(snapshotView)
 
-        NSLayoutConstraint.activate([
-            faviconView.widthAnchor.constraint(equalToConstant: 14),
-            faviconView.heightAnchor.constraint(equalToConstant: 14),
-
-            headerCenterStack.centerXAnchor.constraint(equalTo: headerBar.centerXAnchor),
-            headerCenterStack.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-            headerCenterStack.leadingAnchor.constraint(greaterThanOrEqualTo: headerBar.leadingAnchor, constant: showCloseButton ? 28 : 10),
-            headerCenterStack.trailingAnchor.constraint(lessThanOrEqualTo: headerBar.trailingAnchor, constant: -10),
-
-            closeButton.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 6),
-            closeButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 16),
-            closeButton.heightAnchor.constraint(equalToConstant: 16)
-        ])
-
+        layoutHeaderSubviews(for: initSize)
         applyDarkMode(isDarkMode)
-
-        let click = NSClickGestureRecognizer(target: self, action: #selector(cardTapped))
-        click.delegate = self
-        addGestureRecognizer(click)
     }
 
     required init?(coder: NSCoder) {
@@ -1136,53 +1319,121 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         snapshotView.setFrameSurface(surface, size: size)
     }
 
+    func updateLiveLayerSize(_ size: CGSize) {
+        snapshotView.updateLiveLayerSize(size)
+    }
+
+    func setLiveLayer(_ layer: CALayer?) {
+        snapshotView.setLiveLayer(layer)
+    }
+
+    var hasLiveLayer: Bool { snapshotView.hasLiveLayer }
+
+    func updateTitle(_ title: String, url: URL?) {
+        let display = title.isEmpty ? URLInputNormalizer.displayDomain(for: url) : title
+        if titleLabel.stringValue != display {
+            titleLabel.stringValue = display
+        }
+    }
+
+    private var currentHeaderFraction: CGFloat = 1.0
+    private var lastClipHeight: CGFloat = -1
+    private var lastClipRadius: CGFloat = -1
+    private var lastClipHeaderFraction: CGFloat = -1
+
     func setZoomPresentation(cardProgress p: CGFloat) {
         let clamped = max(0, min(1, p))
-        let radius = 12.0 * clamped
-        cardSurface.layer?.cornerRadius = radius
-        headerBar.setLayerOpacity((clamped - 0.12) / 0.38)
-        layer?.shadowOpacity = Float(0.14 * clamped)
-        if bounds.width > 1, bounds.height > 1 {
+        let radius = 11.0 * clamped
+        if abs((cardSurface.layer?.cornerRadius ?? -1) - radius) > 0.05 {
+            cardSurface.layer?.cornerRadius = radius
+        }
+        // Match Safari 27.3 (`burst_exit_2t.png`): card header vanishes quickly as the card zooms up and only
+        // fades in as the card settles into its grid slot, preventing a giant scaled header bar during zoom.
+        let headerAlpha = max(0, min(1, (clamped - 0.58) / 0.42))
+        currentHeaderFraction = headerAlpha
+        headerBar.setLayerOpacity(headerAlpha)
+        layer?.shadowOpacity = Float(0.05 * clamped)
+        // When `zoomClipActive` is true, `setZoomVisibleBodyHeight` updates `shadowPath` immediately after.
+        if !zoomClipActive, bounds.width > 1, bounds.height > 1 {
             let r = min(radius, min(bounds.width, bounds.height) * 0.5)
             layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
         }
     }
 
-    private var zoomClip: CALayer?
+    private var zoomClipActive: Bool = false
 
+    /// Clips the zooming card using `cardSurface.layer`'s own `bounds` + `position` (`masksToBounds = true` +
+    /// continuous `cornerRadius`) instead of a `CALayer.mask`, avoiding a full-Retina offscreen render pass on
+    /// WindowServer every 120 Hz frame while scaling a live Chromium `CALayerHost`.
     func beginZoomClip() {
-        guard zoomClip == nil, let surface = cardSurface.layer else { return }
-        let m = CALayer()
-        m.backgroundColor = NSColor.black.cgColor
-        m.cornerCurve = .continuous
-        m.cornerRadius = surface.cornerRadius
-        m.frame = surface.bounds
-        surface.mask = m
-        zoomClip = m
+        guard !zoomClipActive else { return }
+        zoomClipActive = true
+        lastClipHeight = -1
+        lastClipRadius = -1
+        lastClipHeaderFraction = -1
     }
 
-    /// Shows the header plus `bodyHeight` of the picture, top-anchored, without touching view geometry.
+    /// Shows the visible header portion plus `bodyHeight` of the picture, top-anchored, without touching view geometry.
+    /// Collapsing the clip top flush with `snapshotView` as `headerBar` fades out eliminates any transparent gray gap
+    /// or floating top shadow above the zooming page.
     func setZoomVisibleBodyHeight(_ bodyHeight: CGFloat) {
-        guard let m = zoomClip else { return }
-        let total = min(bounds.height, Self.headerHeight + max(1, bodyHeight))
-        let r = CGRect(x: 0, y: bounds.height - total, width: bounds.width, height: total)
-        m.frame = r
-        m.cornerRadius = cardSurface.layer?.cornerRadius ?? 12.0
-        let cr = min(m.cornerRadius, min(r.width, r.height) * 0.5)
+        guard zoomClipActive, let surface = cardSurface.layer else { return }
+        let maxBody = max(1, bounds.height - Self.headerHeight)
+        let clampedBody = max(1, min(maxBody, bodyHeight))
+        let radius = surface.cornerRadius
+        if abs(clampedBody - lastClipHeight) < 0.25 &&
+           abs(radius - lastClipRadius) < 0.1 &&
+           abs(currentHeaderFraction - lastClipHeaderFraction) < 0.005 {
+            return
+        }
+        lastClipHeight = clampedBody
+        lastClipRadius = radius
+        lastClipHeaderFraction = currentHeaderFraction
+        let visibleHeader = Self.headerHeight * currentHeaderFraction
+        let yBottom = bounds.height - Self.headerHeight - clampedBody
+        let visH = max(1, clampedBody + visibleHeader)
+        let r = CGRect(x: 0, y: yBottom, width: bounds.width, height: visH)
+        let ap = surface.anchorPoint
+        surface.bounds = r
+        surface.position = CGPoint(x: r.origin.x + ap.x * r.width, y: r.origin.y + ap.y * r.height)
+        let cr = min(radius, min(r.width, r.height) * 0.5)
         layer?.shadowPath = CGPath(roundedRect: r, cornerWidth: cr, cornerHeight: cr, transform: nil)
-        snapshotView.zoomVisibleHeight = total - Self.headerHeight
+        snapshotView.zoomVisibleHeight = clampedBody
     }
 
     func endZoomClip() {
-        guard zoomClip != nil else { return }
-        cardSurface.layer?.mask = nil
-        zoomClip = nil
+        guard zoomClipActive else { return }
+        zoomClipActive = false
+        if let surface = cardSurface.layer {
+            let ap = surface.anchorPoint
+            surface.bounds = bounds
+            surface.position = CGPoint(x: ap.x * bounds.width, y: ap.y * bounds.height)
+        }
+        currentHeaderFraction = 1.0
+        lastClipHeight = -1
+        lastClipRadius = -1
+        lastClipHeaderFraction = -1
         snapshotView.zoomVisibleHeight = nil
+    }
+
+    private func layoutHeaderSubviews(for size: NSSize) {
+        let h = Self.headerHeight
+        let sidePad: CGFloat = canCloseCard ? 26.0 : 10.0
+        closeButton.frame = NSRect(x: 6.0, y: floor((h - 16.0) * 0.5), width: 16.0, height: 16.0)
+        let titleH: CGFloat = 16.0
+        let titleW = max(16.0, size.width - sidePad * 2.0)
+        titleLabel.frame = NSRect(x: sidePad, y: floor((h - titleH) * 0.5), width: titleW, height: titleH)
     }
 
     override func layout() {
         super.layout()
-        if bounds.width > 1, bounds.height > 1 {
+        layoutHeaderSubviews(for: bounds.size)
+        if !zoomClipActive, bounds.width > 1, bounds.height > 1 {
+            if let surface = cardSurface.layer {
+                let ap = surface.anchorPoint
+                surface.bounds = bounds
+                surface.position = CGPoint(x: ap.x * bounds.width, y: ap.y * bounds.height)
+            }
             let r = min(cardSurface.layer?.cornerRadius ?? 12.0, min(bounds.width, bounds.height) * 0.5)
             layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
         }
@@ -1200,12 +1451,33 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         closeButton.contentTintColor = dark ? NSColor.white.withAlphaComponent(0.76) : NSColor.black.withAlphaComponent(0.62)
     }
 
-    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        let ptInHeader = headerBar.convert(local, from: self)
+        if !closeButton.isHidden && closeButton.frame.insetBy(dx: -4, dy: -4).contains(ptInHeader) {
+            return closeButton
+        }
+        return self
+    }
+
+    override func mouseDown(with event: NSEvent) {
         let pt = headerBar.convert(event.locationInWindow, from: nil)
         if !closeButton.isHidden && closeButton.frame.insetBy(dx: -4, dy: -4).contains(pt) {
-            return false
+            super.mouseDown(with: event)
+            return
         }
-        return true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(local) else { return }
+        let pt = headerBar.convert(event.locationInWindow, from: nil)
+        if !closeButton.isHidden && closeButton.frame.insetBy(dx: -4, dy: -4).contains(pt) {
+            return
+        }
+        onSelect()
     }
 
     override func updateTrackingAreas() {
@@ -1216,12 +1488,36 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
         trackingArea = area
     }
 
+    private var middlePressed = false
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard event.buttonNumber == 2, canCloseCard else {
+            super.otherMouseDown(with: event)
+            return
+        }
+        middlePressed = true
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard event.buttonNumber == 2 else {
+            super.otherMouseUp(with: event)
+            return
+        }
+        let wasPressed = middlePressed
+        middlePressed = false
+        let local = convert(event.locationInWindow, from: nil)
+        if wasPressed && canCloseCard && bounds.contains(local) {
+            onClose()
+        }
+    }
+
     override func mouseEntered(with event: NSEvent) {
+        if canCloseCard { closeButton.isHidden = false }
         closeButton.contentTintColor = isDarkMode ? .white : .black
     }
 
     override func mouseExited(with event: NSEvent) {
-        closeButton.contentTintColor = isDarkMode ? NSColor.white.withAlphaComponent(0.68) : NSColor.black.withAlphaComponent(0.55)
+        closeButton.contentTintColor = isDarkMode ? NSColor.white.withAlphaComponent(0.76) : NSColor.black.withAlphaComponent(0.62)
     }
 
     @objc private func cardTapped() { onSelect() }
@@ -1233,6 +1529,19 @@ private final class TabOverviewCardView: NSView, NSGestureRecognizerDelegate {
 private final class EdgeToEdgeTopSnapshotView: NSView {
     private let imageLayer = CALayer()
     private var imagePointSize: CGSize = .zero
+    /// Width / visible height (below toolbar trim) of the shown page image; nil when unknown.
+    var shownImageAspect: CGFloat? {
+        let trim = max(0.0, toolbarTopInsetPoints)
+        if let live = liveLayer, !live.isHidden, live.bounds.width > 1, live.bounds.height > 1 {
+            let visH = (trimsToolbarTopInset && trim > 0.5 && live.bounds.height > trim + 100.0)
+                ? (live.bounds.height - trim) : live.bounds.height
+            return live.bounds.width / max(1.0, visH)
+        }
+        guard imagePointSize.width > 1, imagePointSize.height > 1 else { return nil }
+        let visH = (trimsToolbarTopInset && trim > 0.5 && imagePointSize.height > trim + 100.0)
+            ? (imagePointSize.height - trim) : imagePointSize.height
+        return imagePointSize.width / max(1.0, visH)
+    }
 
     var trimsToolbarTopInset: Bool = false {
         didSet { layoutImageLayer() }
@@ -1255,19 +1564,60 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
     }
 
     private var liveLayer: CALayer?
+    var hasLiveLayer: Bool { liveLayer != nil }
+    private var lastAppliedImageFrame: CGRect = .null
+    private var lastAppliedLiveScale: CGFloat = -1
+    private var lastAppliedLivePos: CGPoint = .zero
+    private var lastAppliedLiveHidden: Bool?
+    private var lastAppliedImageHidden: Bool?
+
+    private static func remoteContextID(of container: CALayer?) -> UInt32 {
+        guard let sub = container?.sublayers?.first else { return 0 }
+        return (sub.value(forKey: "contextId") as? NSNumber)?.uint32Value ?? 0
+    }
 
     /// Live web content (a mirror of Chromium's GPU layer) drawn over the snapshot, scaled with one transform.
     func setLiveLayer(_ layer: CALayer?) {
+        // Avoid tearing down and re-hosting the exact same remote CAContext when syncing mirrors.
+        if let existing = liveLayer, let incoming = layer {
+            let oldCtx = Self.remoteContextID(of: existing)
+            let newCtx = Self.remoteContextID(of: incoming)
+            if oldCtx != 0 && oldCtx == newCtx {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if incoming.bounds.width > 1, incoming.bounds.height > 1 {
+                    existing.bounds = incoming.bounds
+                }
+                layoutImageLayer()
+                CATransaction.commit()
+                return
+            }
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         liveLayer?.removeFromSuperlayer()
         liveLayer = layer
+        lastAppliedLiveScale = -1
+        lastAppliedLiveHidden = nil
+        lastAppliedImageHidden = nil
         if let layer {
             layer.anchorPoint = .zero
             self.layer?.addSublayer(layer)
             if imagePointSize.width < 1 { imagePointSize = layer.bounds.size }
             layoutImageLayer()
+        } else {
+            imageLayer.isHidden = false
         }
+        CATransaction.commit()
+    }
+
+    /// Updates the live mirror's logical bounds on window resize so active cards reflow at 120 Hz.
+    func updateLiveLayerSize(_ size: CGSize) {
+        guard let live = liveLayer, size.width > 1, size.height > 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        live.bounds = CGRect(origin: .zero, size: size)
+        layoutImageLayer()
         CATransaction.commit()
     }
 
@@ -1276,6 +1626,8 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imagePointSize = size
+        lastAppliedImageFrame = .null
+        lastAppliedImageHidden = nil
         imageLayer.contents = surface
         layoutImageLayer()
         CATransaction.commit()
@@ -1288,7 +1640,7 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
         wantsLayer = true
         layer?.masksToBounds = true
         imageLayer.contentsGravity = .resize
-        imageLayer.minificationFilter = .trilinear
+        imageLayer.minificationFilter = .linear
         imageLayer.magnificationFilter = .linear
         layer?.addSublayer(imageLayer)
     }
@@ -1312,6 +1664,8 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
         let ptW = image.size.width > 1 ? image.size.width : CGFloat(cgImage.width) * 0.5
         let ptH = image.size.height > 1 ? image.size.height : CGFloat(cgImage.height) * 0.5
         imagePointSize = CGSize(width: ptW, height: ptH)
+        lastAppliedImageFrame = .null
+        lastAppliedImageHidden = nil
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1341,9 +1695,13 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
         // Non-flipped coords: top of `snapshotView` is `bounds.height`, so shifting up by `trimPts` clips the top 52pt cleanly
         let drawY = (bounds.height + trimPts) - drawH
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        imageLayer.frame = CGRect(x: drawX, y: drawY, width: drawW, height: drawH)
+        let newImgFrame = CGRect(x: drawX, y: drawY, width: drawW, height: drawH)
+        let imgFrameChanged = lastAppliedImageFrame.isNull ||
+            abs(newImgFrame.origin.x - lastAppliedImageFrame.origin.x) > 0.25 ||
+            abs(newImgFrame.origin.y - lastAppliedImageFrame.origin.y) > 0.25 ||
+            abs(newImgFrame.width - lastAppliedImageFrame.width) > 0.25 ||
+            abs(newImgFrame.height - lastAppliedImageFrame.height) > 0.25
+
         if let live = liveLayer, live.bounds.width > 1, live.bounds.height > 1 {
             // Compute uniform aspect-fill scale strictly from the live layer's own bounds so a stale
             // snapshot aspect ratio can never non-uniformly stretch the live Chromium surface.
@@ -1359,10 +1717,53 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
             let liveTrimPts = liveDrawH * liveTrimFrac
             let liveDrawX = (bounds.width - liveDrawW) * 0.5
             let liveDrawY = (bounds.height + liveTrimPts) - liveDrawH
-            live.transform = CATransform3DMakeScale(liveScale, liveScale, 1)
-            live.position = CGPoint(x: liveDrawX, y: liveDrawY)
+            let cardAspect = bounds.width / max(1.0, fitH)
+            let liveAspect = liveW / max(1.0, liveVisibleH)
+            let liveFits = zoomVisibleHeight != nil || abs(liveAspect / cardAspect - 1.0) < 0.06  // zooming card: keep live
+            let imageAspect = imagePointSize.width / max(1.0, visibleH)
+            let imageMatches = imagePointSize.width > 1 && imagePointSize.height > 1 && abs(imageAspect / cardAspect - 1.0) < 0.06
+            let wantLiveHidden = !liveFits
+            let wantImageHidden = liveFits && !imageMatches
+            let livePos = CGPoint(x: liveDrawX, y: liveDrawY)
+            let liveChanged = abs(liveScale - lastAppliedLiveScale) > 0.0005 ||
+                abs(livePos.x - lastAppliedLivePos.x) > 0.25 ||
+                abs(livePos.y - lastAppliedLivePos.y) > 0.25 ||
+                lastAppliedLiveHidden != wantLiveHidden ||
+                lastAppliedImageHidden != wantImageHidden
+            guard imgFrameChanged || liveChanged else { return }
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if imgFrameChanged {
+                imageLayer.frame = newImgFrame
+                lastAppliedImageFrame = newImgFrame
+            }
+            if liveChanged {
+                live.transform = CATransform3DMakeScale(liveScale, liveScale, 1)
+                live.position = livePos
+                live.isHidden = wantLiveHidden
+                imageLayer.isHidden = wantImageHidden
+                lastAppliedLiveScale = liveScale
+                lastAppliedLivePos = livePos
+                lastAppliedLiveHidden = wantLiveHidden
+                lastAppliedImageHidden = wantImageHidden
+            }
+            CATransaction.commit()
+        } else {
+            let needShowImage = lastAppliedImageHidden != false
+            guard imgFrameChanged || needShowImage else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if imgFrameChanged {
+                imageLayer.frame = newImgFrame
+                lastAppliedImageFrame = newImgFrame
+            }
+            if needShowImage {
+                imageLayer.isHidden = false
+                lastAppliedImageHidden = false
+            }
+            CATransaction.commit()
         }
-        CATransaction.commit()
     }
 }
 
@@ -1377,19 +1778,19 @@ private final class TabOverviewAddCardView: NSView {
         super.init(frame: .zero)
 
         wantsLayer = true
-        layer?.cornerRadius = 12.0
+        layer?.cornerRadius = 11.0
         layer?.cornerCurve = .continuous
 
         plusImageView.translatesAutoresizingMaskIntoConstraints = false
-        plusImageView.image = AssetLoader.shared.symbol(named: "plus", pointSize: 46.0, weight: .light)
+        plusImageView.image = AssetLoader.shared.symbol(named: "plus", pointSize: 34.0, weight: .light)
         plusImageView.imageScaling = .scaleProportionallyDown
         addSubview(plusImageView)
 
         NSLayoutConstraint.activate([
             plusImageView.centerXAnchor.constraint(equalTo: centerXAnchor),
             plusImageView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            plusImageView.widthAnchor.constraint(equalToConstant: 56),
-            plusImageView.heightAnchor.constraint(equalToConstant: 56)
+            plusImageView.widthAnchor.constraint(equalToConstant: 44),
+            plusImageView.heightAnchor.constraint(equalToConstant: 44)
         ])
 
         applyDarkMode(isDarkMode)
@@ -1404,12 +1805,13 @@ private final class TabOverviewAddCardView: NSView {
 
     func applyDarkMode(_ dark: Bool) {
         self.isDarkMode = dark
+        // Exact macOS 27.3 Safari `+` card (`ov_settled_6tabs_2x`: RGB 206,206,206 = 0.808 light, #2C2C2E dark).
         layer?.backgroundColor = dark
             ? NSColor(srgbRed: 0.173, green: 0.173, blue: 0.180, alpha: 1.0).cgColor
-            : NSColor(srgbRed: 0.839, green: 0.839, blue: 0.835, alpha: 1.0).cgColor
+            : NSColor(srgbRed: 0.808, green: 0.808, blue: 0.808, alpha: 1.0).cgColor
         plusImageView.contentTintColor = dark
             ? NSColor(srgbRed: 0.596, green: 0.596, blue: 0.616, alpha: 1.0)
-            : NSColor(srgbRed: 0.431, green: 0.431, blue: 0.451, alpha: 1.0)
+            : NSColor(srgbRed: 0.365, green: 0.365, blue: 0.380, alpha: 1.0)
     }
 
     @objc private func tapped() { onClick() }

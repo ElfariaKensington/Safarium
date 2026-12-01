@@ -24,6 +24,11 @@ struct BrowserPageLoadError: Equatable {
         }
 
         switch errorCode {
+        case -20, -27, -30: // ERR_BLOCKED_BY_CLIENT / ERR_BLOCKED_BY_RESPONSE / ERR_BLOCKED_BY_CSP
+            if failedURL.scheme?.lowercased() == "chrome-extension" {
+                return "Safarium can’t open this extension page because access to it was blocked."
+            }
+            return "Safarium can’t open the page “\(urlDisplay)” because access to this page was blocked."
         case -105, -137: // ERR_NAME_NOT_RESOLVED / ERR_NAME_RESOLUTION_FAILED
             return "Safarium can’t open the page “\(urlDisplay)” because Safarium can’t find the server “\(host)”."
         case -106: // ERR_INTERNET_DISCONNECTED

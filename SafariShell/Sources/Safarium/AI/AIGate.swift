@@ -78,7 +78,8 @@ final class AIGate {
         server.stop()
         running = false
         sessions.removeAll()
-        if isPrimaryInstance { try? FileManager.default.removeItem(at: directory.appendingPathComponent("gate.json")) }
+        let suffix = isPrimaryInstance ? "" : "-\(getpid())"
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent("gate\(suffix).json"))
     }
 
     /// Ends every live AI session (Settings > AI "Disconnect All").
@@ -143,7 +144,11 @@ final class AIGate {
         if let data = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: directory.appendingPathComponent("gate\(suffix).json"), options: .atomic)
         }
-        try? manual().write(to: directory.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        // README describes the default socket; a secondary instance must not repoint it at its own short-lived one.
+        if isPrimaryInstance {
+            try? manual().write(to: directory.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        }
+        removeFilesOfExitedInstances()
         for (name, body) in [("safarium-ai", AIGateClients.cli), ("safarium-ai-mcp", AIGateClients.mcp)] {
             let dest = directory.appendingPathComponent(name)
             let data = Data(body.utf8)
@@ -151,6 +156,19 @@ final class AIGate {
             chmod(dest.path, 0o755)
         }
         _ = fm
+    }
+
+    /// `gate-<pid>.json` / `.sock` of instances that crashed or were killed stay behind and pile up.
+    private func removeFilesOfExitedInstances() {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names where name.hasPrefix("gate-") && (name.hasSuffix(".json") || name.hasSuffix(".sock")) {
+            let pidText = name.dropFirst("gate-".count).dropLast(5)
+            guard let pid = pid_t(pidText), pid > 0, pid != getpid() else { continue }
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                try? fm.removeItem(at: directory.appendingPathComponent(name))
+            }
+        }
     }
 
     // MARK: Routing

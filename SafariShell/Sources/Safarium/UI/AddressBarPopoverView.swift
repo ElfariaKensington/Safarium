@@ -89,6 +89,8 @@ final class AddressBarPopoverController: NSObject {
     var onDismissRequested: (() -> Void)?
 
     var isShown: Bool { panel?.isVisible == true && panel?.parent != nil && !isClosing }
+    var currentPanelFrame: NSRect? { panel?.frame }
+    var currentAutocompleteRowViews: [PopoverAutocompleteRowView] { autocompleteRowViews }
 
     private var panel: NSPanel?
     private var transitionToken: Int = 0
@@ -175,13 +177,9 @@ final class AddressBarPopoverController: NSObject {
 
         ensurePanel()
         rebuildContent()
-        let targetFrame = repositionPanel(applyFrame: !wasHiddenOrClosing)
+        let targetFrame = repositionPanel(applyFrame: !wasHiddenOrClosing, resetScroll: true)
         scheduleGoogleSuggestionsFetchIfNeeded()
 
-        if let sv = scrollView {
-            sv.contentView.scroll(to: .zero)
-            sv.reflectScrolledClipView(sv.contentView)
-        }
         installDismissMonitors(parentWindow: parentWindow)
 
         guard let panel else { return }
@@ -189,36 +187,31 @@ final class AddressBarPopoverController: NSObject {
         glassBackground?.layer?.removeAnimation(forKey: "popoverScale")
         glassBackground?.layer?.transform = CATransform3DIdentity
         if wasHiddenOrClosing, let targetFrame {
-            let startFrame = targetFrame.offsetBy(dx: 0, dy: 10)
-            panel.alphaValue = 0.0
-            panel.setFrame(startFrame, display: false)
+            // Exact macOS 27.3 Safari (`08_addr_focus.png`): pure opacity fade-in in place (~0.15s ease-out,
+            // zero vertical slide and zero scale bounce). Instant when Reduce Motion is enabled.
+            panel.setFrame(targetFrame, display: false)
+            syncPanelLayout(
+                for: targetFrame,
+                contentHeight: contentContainer?.preferredHeight ?? targetFrame.height,
+                resetScroll: true
+            )
             if panel.parent == nil {
                 parentWindow.addChildWindow(panel, ordered: .above)
             }
-            panel.orderFront(nil)
-            DispatchQueue.main.async { [weak self, weak panel] in
-                guard let self, let panel, self.transitionToken == token, !self.isClosing else { return }
-                if let layer = self.glassBackground?.layer {
-                    let cx = layer.bounds.midX
-                    let topY = layer.bounds.height
-                    var startT = CATransform3DIdentity
-                    startT = CATransform3DTranslate(startT, cx, topY, 0)
-                    startT = CATransform3DScale(startT, 0.96, 0.96, 1.0)
-                    startT = CATransform3DTranslate(startT, -cx, -topY, 0)
-                    let anim = CABasicAnimation(keyPath: "transform")
-                    anim.fromValue = NSValue(caTransform3D: startT)
-                    anim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-                    anim.duration = 0.22
-                    anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                    layer.transform = CATransform3DIdentity
-                    layer.add(anim, forKey: "popoverScale")
-                }
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.22
-                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                    ctx.allowsImplicitAnimation = true
-                    panel.animator().alphaValue = 1.0
-                    panel.animator().setFrame(targetFrame, display: false)
+            if MotionPreference.reduced {
+                panel.alphaValue = 1.0
+                panel.orderFront(nil)
+            } else {
+                panel.alphaValue = 0.0
+                panel.orderFront(nil)
+                DispatchQueue.main.async { [weak self, weak panel] in
+                    guard let self, let panel, self.transitionToken == token, !self.isClosing else { return }
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = SafariMetrics.addressPopoverOpenDuration
+                        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        ctx.allowsImplicitAnimation = true
+                        panel.animator().alphaValue = 1.0
+                    }
                 }
             }
         } else {
@@ -251,7 +244,7 @@ final class AddressBarPopoverController: NSObject {
         guard panel != nil else { return }
         applyBackdropAppearanceImmediately()
         rebuildContent()
-        repositionPanel()
+        repositionPanel(applyFrame: true, resetScroll: queryChanged)
         if queryChanged {
             scheduleGoogleSuggestionsFetchIfNeeded()
         }
@@ -296,6 +289,16 @@ final class AddressBarPopoverController: NSObject {
                     targetGV.contentView = wrapper
                     panel.contentView = targetGV
                     glassBackground = targetGV
+                }
+                let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
+                HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: targetGV.layer)
+                let contentRange: CALayer.DynamicRange = hdrDisabled ? .standard : .constrainedHigh
+                wrapper.layer?.preferredDynamicRange = contentRange
+                scrollView?.layer?.preferredDynamicRange = contentRange
+                scrollView?.contentView.layer?.preferredDynamicRange = contentRange
+                contentContainer?.layer?.preferredDynamicRange = contentRange
+                for row in autocompleteRowViews {
+                    row.syncDynamicRange()
                 }
             } else if let vev = glassBackground as? NSVisualEffectView {
                 vev.appearance = appearance
@@ -350,42 +353,15 @@ final class AddressBarPopoverController: NSObject {
 
         guard !isClosing else { return }
         transitionToken += 1
-        let token = transitionToken
-        isClosing = true
-        // Detach from parent window immediately so closing the parent window or quitting the app
-        // can never race with a child-window teardown while the fade-out animation is in flight.
+        isClosing = false
+        // Exact macOS 27.3 Safari (`09_addr_unfocus.png`, `s2_addr_unfocus_click.png`):
+        // crisp single-frame dismissal on Esc or click-outside with zero lagging shrink/slide.
+        glassBackground?.layer?.removeAnimation(forKey: "popoverScale")
+        glassBackground?.layer?.transform = CATransform3DIdentity
         panel.parent?.removeChildWindow(panel)
         panel.level = .floating
-        let endFrame = panel.frame.offsetBy(dx: 0, dy: 8)
-        if let layer = glassBackground?.layer {
-            let cx = layer.bounds.midX
-            let topY = layer.bounds.height
-            var endT = CATransform3DIdentity
-            endT = CATransform3DTranslate(endT, cx, topY, 0)
-            endT = CATransform3DScale(endT, 0.96, 0.96, 1.0)
-            endT = CATransform3DTranslate(endT, -cx, -topY, 0)
-            let anim = CABasicAnimation(keyPath: "transform")
-            anim.fromValue = NSValue(caTransform3D: layer.presentation()?.transform ?? CATransform3DIdentity)
-            anim.toValue = NSValue(caTransform3D: endT)
-            anim.duration = 0.16
-            anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0)
-            layer.transform = endT
-            layer.add(anim, forKey: "popoverScale")
-        }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.16
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0)
-            ctx.allowsImplicitAnimation = true
-            panel.animator().alphaValue = 0.0
-            panel.animator().setFrame(endFrame, display: false)
-        }, completionHandler: { [weak self, weak panel] in
-            guard let self, let panel, self.transitionToken == token else { return }
-            self.isClosing = false
-            self.glassBackground?.layer?.removeAnimation(forKey: "popoverScale")
-            self.glassBackground?.layer?.transform = CATransform3DIdentity
-            if panel.parent == nil { panel.orderOut(nil) }
-            panel.alphaValue = 1.0
-        })
+        panel.orderOut(nil)
+        panel.alphaValue = 1.0
     }
 
     func moveSelection(delta: Int) {
@@ -535,6 +511,7 @@ final class AddressBarPopoverController: NSObject {
         p.isExcludedFromWindowsMenu = true
         p.isReleasedWhenClosed = false
         p.animationBehavior = .none
+        p.minSize = NSSize(width: 240, height: 40)
 
         let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: 620, height: 540))
         sv.autoresizingMask = [.width, .height]
@@ -566,6 +543,10 @@ final class AddressBarPopoverController: NSObject {
             darkGV.appearance = NSAppearance(named: .darkAqua)
             darkGV.tintColor = NSColor(srgbRed: 0.17, green: 0.17, blue: 0.19, alpha: 0.56)
             darkGV.autoresizingMask = [.width, .height]
+            MainActor.assumeIsolated {
+                ToolbarGlassHDRGuard.shared.register(lightGV)
+                ToolbarGlassHDRGuard.shared.register(darkGV)
+            }
 
             let contentWrapper = NSView(frame: frameRect)
             contentWrapper.autoresizingMask = [.width, .height]
@@ -619,13 +600,16 @@ final class AddressBarPopoverController: NSObject {
         }
     }
 
-    static func popoverWidth(hostWindowWidth: CGFloat?) -> CGFloat {
+    static func popoverWidth(hostWindowWidth: CGFloat?, standaloneLayout: Bool = false) -> CGFloat {
+        // Exact macOS 27.3 Safari measured widths: 576 pt in Compact mode, 652 pt in Separate/Vertical mode.
+        let target: CGFloat = standaloneLayout ? 652.0 : 576.0
         let maxW = max(480, (hostWindowWidth ?? 1280) - 24)
-        return min(620, maxW)
+        return min(target, maxW)
     }
 
     private func startPopoverWidth() -> CGFloat {
-        Self.popoverWidth(hostWindowWidth: hostWindow?.frame.width)
+        let standalone = BrowserSettings.shared.tabLayout != "compact"
+        return Self.popoverWidth(hostWindowWidth: hostWindow?.frame.width, standaloneLayout: standalone)
     }
 
     /// Index after moving the selection by `delta` (same arithmetic as `moveSelection(delta:)`).
@@ -666,7 +650,7 @@ final class AddressBarPopoverController: NSObject {
     }
 
     @discardableResult
-    private func repositionPanel(applyFrame: Bool = true) -> NSRect? {
+    private func repositionPanel(applyFrame: Bool = true, resetScroll: Bool = false, animated: Bool = false) -> NSRect? {
         guard let panel, let field = anchorField, let win = hostWindow else { return nil }
         if field.bounds.width < 10 {
             win.contentView?.layoutSubtreeIfNeeded()
@@ -677,27 +661,67 @@ final class AddressBarPopoverController: NSObject {
         let isStartPopover = isStartPopoverMode()
         let panelW = isStartPopover ? startPopoverWidth() : max(540, min(640, max(580, fieldRectOnScreen.width + 44)))
         let contentH = contentContainer?.preferredHeight ?? 280
-        let maxH = isStartPopover
-            ? min(560, max(300, win.frame.height - 84))
+        let isStandalone = BrowserSettings.shared.tabLayout != "compact"
+        let verticalGap: CGFloat = isStandalone ? 8.0 : 5.0
+        let baseMaxH = isStartPopover
+            ? min(isStandalone ? 626 : 560, max(300, win.frame.height - 84))
             : min(520, max(240, win.frame.height - 88))
-        let panelH = min(contentH, maxH)
+        let screenVisibleMinY = (win.screen ?? NSScreen.main)?.visibleFrame.minY
+        let maxH: CGFloat
+        if let visibleMinY = screenVisibleMinY, fieldRectOnScreen.minY > visibleMinY + 60 {
+            let availableBelowField = max(56, fieldRectOnScreen.minY - verticalGap - visibleMinY - 12)
+            maxH = min(baseMaxH, availableBelowField)
+        } else {
+            maxH = baseMaxH
+        }
+        let panelH = max(48, min(ceil(contentH), maxH))
 
         let rawX = round(fieldRectOnScreen.midX - panelW * 0.5)
         let minX = win.frame.minX + 12
         let maxX = max(minX, win.frame.maxX - panelW - 12)
         let x = min(maxX, max(minX, rawX))
-        let y = round(fieldRectOnScreen.minY - panelH - 6)
+        // Exact macOS 27.3 Safari (`y = 49` under `y = 8..44` pill -> `5 pt` gap in Compact, `8 pt` in Separate).
+        let y = round(fieldRectOnScreen.minY - panelH - verticalGap)
         let targetFrame = NSRect(x: x, y: y, width: panelW, height: panelH)
 
         applyBackdropAppearanceImmediately()
         if applyFrame {
-            panel.setFrame(targetFrame, display: true)
+            if animated && !MotionPreference.reduced {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.24
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    panel.animator().setFrame(targetFrame, display: true)
+                }
+            } else {
+                panel.setFrame(targetFrame, display: true)
+            }
+            syncPanelLayout(for: targetFrame, contentHeight: contentH, resetScroll: resetScroll || contentH <= panelH)
             panel.invalidateShadow()
-        }
-        if let container = contentContainer {
+        } else if let container = contentContainer {
             container.frame = NSRect(x: 0, y: 0, width: panelW, height: max(panelH, contentH))
         }
         return targetFrame
+    }
+
+    private func syncPanelLayout(for targetFrame: NSRect, contentHeight: CGFloat, resetScroll: Bool) {
+        let localBounds = NSRect(origin: .zero, size: targetFrame.size)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        glassBackground?.frame = localBounds
+        glassContentWrapper?.frame = localBounds
+        tintOverlayView?.frame = localBounds
+        scrollView?.frame = localBounds
+        if let container = contentContainer {
+            container.frame = NSRect(x: 0, y: 0, width: targetFrame.width, height: max(targetFrame.height, contentHeight))
+        }
+        CATransaction.commit()
+        glassBackground?.layoutSubtreeIfNeeded()
+        if let sv = scrollView {
+            if resetScroll || contentHeight <= targetFrame.height {
+                sv.contentView.scroll(to: .zero)
+            }
+            sv.reflectScrolledClipView(sv.contentView)
+        }
     }
 
     private static func makePopoverMaskImage(cornerRadius r: CGFloat) -> NSImage {
@@ -842,7 +866,7 @@ final class AddressBarPopoverController: NSObject {
                     url: url
                 )
             }
-            let effectiveReadingList = readingListEntries.isEmpty ? defaultReadingList : readingListEntries
+            let effectiveReadingList = (readingListEntries.isEmpty && !currentIsPrivate) ? defaultReadingList : readingListEntries
             if !effectiveReadingList.isEmpty {
                 belowBox.addSubview(makeStartPopoverHeader("Reading List", isDark: isDark, x: sidePad, y: by, width: contentW))
                 by += 38
@@ -1974,6 +1998,9 @@ final class AddressBarPopoverController: NSObject {
                 container.frame.size.height = targetDocH
             }
         }
+        if isShown {
+            repositionPanel(applyFrame: true, resetScroll: false, animated: animated)
+        }
         guard let below = belowFavoritesContainer else { return }
         if !animated {
             below.frame.origin.y = newBelowY
@@ -2063,6 +2090,7 @@ final class PopoverFavoritesReorderGridView: NSView {
             self.resignActiveObserver = nil
         }
         guard window != nil else {
+            clearPressedTile()
             setOptionJiggling(false, animated: false)
             return
         }
@@ -2075,9 +2103,19 @@ final class PopoverFavoritesReorderGridView: NSView {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.clearPressedTile()
             self?.setOptionJiggling(false, animated: true)
         }
         setOptionJiggling(NSEvent.modifierFlags.contains(.option), animated: false)
+    }
+
+    private func clearPressedTile() {
+        pressedTile?.setPressed(false)
+        pressedTile = nil
+        pressedIndex = nil
+        if !isDragging {
+            CATransaction.flush()
+        }
     }
 
     private func setOptionJiggling(_ jiggling: Bool, animated: Bool) {
@@ -2230,11 +2268,10 @@ final class PopoverFavoritesReorderGridView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        clearPressedTile()
         let pt = convert(event.locationInWindow, from: nil)
         if let badgeIdx = deleteBadgeTileIndex(at: pt) {
             pressedDeleteBadgeIndex = badgeIdx
-            pressedIndex = nil
-            pressedTile = nil
             isDragging = false
             return
         }
@@ -2245,9 +2282,15 @@ final class PopoverFavoritesReorderGridView: NSView {
         }
         pressedIndex = idx
         pressedTile = tileViews[idx]
+        pressedTile?.setPressed(true)
         mouseDownPoint = pt
         grabOffset = NSPoint(x: pt.x - tileViews[idx].frame.origin.x, y: pt.y - tileViews[idx].frame.origin.y)
         isDragging = false
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        clearPressedTile()
+        super.rightMouseDown(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -2259,7 +2302,11 @@ final class PopoverFavoritesReorderGridView: NSView {
 
         if !isDragging {
             let dist = hypot(pt.x - mouseDownPoint.x, pt.y - mouseDownPoint.y)
-            guard dist >= 5.0 else { return }
+            if dist < 5.0 {
+                tile.setPressed(tile.frame.contains(pt))
+                return
+            }
+            tile.setPressed(false)
             beginDrag(tile: tile, index: startIdx)
         }
 
@@ -2289,15 +2336,21 @@ final class PopoverFavoritesReorderGridView: NSView {
             }
             return
         }
-        defer {
-            pressedTile = nil
-            pressedIndex = nil
+        guard let tile = pressedTile, let idx = pressedIndex else {
+            clearPressedTile()
             isDragging = false
+            return
         }
-        guard let tile = pressedTile, let idx = pressedIndex else { return }
+        let wasDragging = isDragging
         let pt = convert(event.locationInWindow, from: nil)
+        // Clear pressed highlight BEFORE dismissing popover / navigating so tiles never stay stuck darkened.
+        tile.setPressed(false)
+        pressedTile = nil
+        pressedIndex = nil
+        isDragging = false
+        CATransaction.flush()
 
-        if !isDragging {
+        if !wasDragging {
             if idx < entries.count, tile.frame.contains(pt), let url = URL(string: entries[idx].url) {
                 onSelectURL?(url)
             }
@@ -2571,10 +2624,13 @@ private final class PopoverFavoriteSquircleButton: NSView {
     private let jiggleHost = PopoverFlippedContainer()
     private let shadowHost = NSView()
     private let squircleCanvas = PopoverSquircleCanvasView()
+    private let pressOverlayView = NSView()
     private let deleteBadgeView = NSView()
     private let deleteBadgeIcon = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private var isJiggling: Bool = false
+    private(set) var isPressed: Bool = false
+    private var didPressInside: Bool = false
 
     override var isFlipped: Bool { true }
 
@@ -2626,6 +2682,16 @@ private final class PopoverFavoriteSquircleButton: NSView {
         squircleCanvas.isDark = isDark
         squircleCanvas.touchIcon = FaviconCache.shared.cachedTouchIcon(forURLString: urlString)
         shadowHost.addSubview(squircleCanvas)
+
+        pressOverlayView.frame = shadowHost.bounds
+        pressOverlayView.wantsLayer = true
+        pressOverlayView.layer?.cornerRadius = cr
+        pressOverlayView.layer?.cornerCurve = .continuous
+        pressOverlayView.layer?.masksToBounds = true
+        pressOverlayView.layer?.backgroundColor = NSColor.black.withAlphaComponent(isDark ? 0.30 : 0.22).cgColor
+        pressOverlayView.alphaValue = 0.0
+        pressOverlayView.isHidden = true
+        shadowHost.addSubview(pressOverlayView)
 
         // jiggleHost is flipped (y=0 top); badge sits cleanly inside jiggleHost overlapping icon top-left corner
         deleteBadgeView.frame = NSRect(x: max(0, tileX - 4), y: 0, width: 20, height: 20)
@@ -2810,12 +2876,45 @@ private final class PopoverFavoriteSquircleButton: NSView {
         }
     }
 
+    func setPressed(_ pressed: Bool) {
+        guard isPressed != pressed else { return }
+        isPressed = pressed
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pressOverlayView.isHidden = !pressed
+        pressOverlayView.alphaValue = pressed ? 1.0 : 0.0
+        CATransaction.commit()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard handlesOwnClick else {
+            super.mouseDown(with: event)
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        didPressInside = bounds.contains(pt)
+        setPressed(didPressInside)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard handlesOwnClick else {
+            super.mouseDragged(with: event)
+            return
+        }
+        guard didPressInside else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        setPressed(bounds.contains(pt))
+    }
+
     override func mouseUp(with event: NSEvent) {
         guard handlesOwnClick else {
             super.mouseUp(with: event)
             return
         }
-        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+        let wasPressed = didPressInside
+        didPressInside = false
+        setPressed(false)
+        if wasPressed && bounds.contains(convert(event.locationInWindow, from: nil)) {
             onClick?()
         }
     }
@@ -2849,6 +2948,10 @@ private final class PopoverRecentlyViewedCardView: NSView {
     let isDark: Bool
     var onClick: (() -> Void)?
     private var iconImage: NSImage?
+    private var didPressInside: Bool = false
+    private var isPressedInside: Bool = false
+    private var pressedOnPill: Bool = false
+    private var isPillHighlighted: Bool = false
 
     override var isFlipped: Bool { true }
 
@@ -2872,8 +2975,54 @@ private final class PopoverRecentlyViewedCardView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private func computedPillRect() -> NSRect {
+        let padX: CGFloat = 14.5
+        let pillText = "\(tabCount) \(tabCount == 1 ? "Tab" : "Tabs")"
+        let pillAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        ]
+        let tSz = NSString(string: pillText).size(withAttributes: pillAttrs)
+        let pillW = tSz.width + 5.5 + 21
+        return NSRect(x: padX, y: bounds.height - 12 - 22, width: pillW, height: 22)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt) else {
+            super.mouseDown(with: event)
+            return
+        }
+        didPressInside = true
+        isPressedInside = true
+        pressedOnPill = computedPillRect().contains(pt)
+        isPillHighlighted = pressedOnPill
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard didPressInside else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        let inside = bounds.contains(pt)
+        let pillHit = pressedOnPill && computedPillRect().contains(pt)
+        if inside != isPressedInside || pillHit != isPillHighlighted {
+            isPressedInside = inside
+            isPillHighlighted = pillHit
+            needsDisplay = true
+        }
+    }
+
     override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+        let wasPressed = didPressInside
+        let pt = convert(event.locationInWindow, from: nil)
+        didPressInside = false
+        isPressedInside = false
+        pressedOnPill = false
+        isPillHighlighted = false
+        needsDisplay = true
+        if wasPressed && bounds.contains(pt) {
             onClick?()
         }
     }
@@ -2883,6 +3032,11 @@ private final class PopoverRecentlyViewedCardView: NSView {
         let fill = isDark ? NSColor(white: 1.0, alpha: 0.10) : NSColor(white: 1.0, alpha: 0.78)
         fill.setFill()
         path.fill()
+        if isPressedInside {
+            let overlayAlpha: CGFloat = isPillHighlighted ? (isDark ? 0.04 : 0.03) : (isDark ? 0.10 : 0.08)
+            (isDark ? NSColor(white: 1.0, alpha: overlayAlpha) : NSColor(white: 0.0, alpha: overlayAlpha)).setFill()
+            path.fill()
+        }
 
         let padX: CGFloat = 14.5
         let iconSize: CGFloat = 33
@@ -2891,6 +3045,10 @@ private final class PopoverRecentlyViewedCardView: NSView {
         NSGraphicsContext.saveGraphicsState()
         iconClip.addClip()
         PopoverBrandArtwork.drawSiteBadge(in: iconRect, urlString: urlString, favicon: iconImage, isDark: isDark)
+        if isPressedInside && !isPillHighlighted {
+            NSColor.black.withAlphaComponent(0.16).setFill()
+            iconRect.fill()
+        }
         NSGraphicsContext.restoreGraphicsState()
 
         let domColor = isDark ? NSColor(white: 1.0, alpha: 0.92) : NSColor(white: 0.133, alpha: 1.0)
@@ -2922,7 +3080,13 @@ private final class PopoverRecentlyViewedCardView: NSView {
         let pillW = tSz.width + chevW + 21
         let pillRect = NSRect(x: padX, y: bounds.height - 12 - 22, width: pillW, height: 22)
         let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 11, yRadius: 11)
-        (isDark ? NSColor(white: 1.0, alpha: 0.12) : NSColor(white: 0.0, alpha: 0.045)).setFill()
+        let pillBg: NSColor
+        if isPillHighlighted {
+            pillBg = isDark ? NSColor(white: 1.0, alpha: 0.22) : NSColor(white: 0.0, alpha: 0.12)
+        } else {
+            pillBg = isDark ? NSColor(white: 1.0, alpha: 0.12) : NSColor(white: 0.0, alpha: 0.045)
+        }
+        pillBg.setFill()
         pillPath.fill()
         NSString(string: pillText).draw(at: CGPoint(x: pillRect.minX + 9, y: pillRect.midY - tSz.height * 0.5), withAttributes: pillAttrs)
         if let chev {
@@ -2937,6 +3101,8 @@ private final class PopoverReadingListRowView: NSView {
     let isDark: Bool
     var onClick: (() -> Void)?
     private var iconImage: NSImage?
+    private var didPressInside: Bool = false
+    private var isPressedInside: Bool = false
 
     override var isFlipped: Bool { true }
 
@@ -2957,8 +3123,36 @@ private final class PopoverReadingListRowView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt) else {
+            super.mouseDown(with: event)
+            return
+        }
+        didPressInside = true
+        isPressedInside = true
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard didPressInside else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        if inside != isPressedInside {
+            isPressedInside = inside
+            needsDisplay = true
+        }
+    }
+
     override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+        let wasPressed = didPressInside
+        let pt = convert(event.locationInWindow, from: nil)
+        didPressInside = false
+        isPressedInside = false
+        needsDisplay = true
+        if wasPressed && bounds.contains(pt) {
             onClick?()
         }
     }
@@ -2968,6 +3162,10 @@ private final class PopoverReadingListRowView: NSView {
         let fill = isDark ? NSColor(white: 1.0, alpha: 0.10) : NSColor(white: 1.0, alpha: 0.78)
         fill.setFill()
         path.fill()
+        if isPressedInside {
+            (isDark ? NSColor(white: 1.0, alpha: 0.10) : NSColor(white: 0.0, alpha: 0.08)).setFill()
+            path.fill()
+        }
 
         let iconSize: CGFloat = 28
         let iconRect = NSRect(x: 14, y: (bounds.height - iconSize) * 0.5, width: iconSize, height: iconSize)
@@ -3043,6 +3241,8 @@ final class PopoverAutocompleteRowView: NSView {
     private var trackingRef: NSTrackingArea?
     private var fetchedFavicon: NSImage?
     private var faviconIsOpaque: Bool = false
+    private var didPressInside: Bool = false
+    private var isPressedInside: Bool = false
 
     override var isFlipped: Bool { true }
 
@@ -3055,6 +3255,8 @@ final class PopoverAutocompleteRowView: NSView {
         self.fetchedFavicon = initialIcon
         self.faviconIsOpaque = initialIcon.map { FaviconCache.hasOpaqueCorners($0) } ?? false
         super.init(frame: frame)
+        wantsLayer = true
+        syncDynamicRange()
 
         // Always fetch the real site favicon for any URL item (even when `symbolName` is a fallback like `globe`).
         if fetchedFavicon == nil && !item.iconURLString.isEmpty {
@@ -3069,9 +3271,31 @@ final class PopoverAutocompleteRowView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func syncDynamicRange() {
+        wantsLayer = true
+        let hdrEnabled = !BrowserSettings.shared.isToolbarGlassHDRDisabled
+        if #available(macOS 26.0, *) {
+            layer?.contentsFormat = hdrEnabled ? .RGBA16Float : .RGBA8Uint
+            layer?.preferredDynamicRange = hdrEnabled ? .constrainedHigh : .standard
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncDynamicRange()
+        needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncDynamicRange()
+        needsDisplay = true
+    }
+
     func setSelected(_ selected: Bool) {
         guard isSelected != selected else { return }
         isSelected = selected
+        syncDynamicRange()
         needsDisplay = true
     }
 
@@ -3091,8 +3315,36 @@ final class PopoverAutocompleteRowView: NSView {
         onHover?()
     }
 
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt) else {
+            super.mouseDown(with: event)
+            return
+        }
+        didPressInside = true
+        isPressedInside = true
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard didPressInside else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        if inside != isPressedInside {
+            isPressedInside = inside
+            needsDisplay = true
+        }
+    }
+
     override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+        let wasPressed = didPressInside
+        let pt = convert(event.locationInWindow, from: nil)
+        didPressInside = false
+        isPressedInside = false
+        needsDisplay = true
+        if wasPressed && bounds.contains(pt) {
             if event.modifierFlags.contains(.command), let onCommandClick {
                 onCommandClick()
             } else {
@@ -3101,24 +3353,42 @@ final class PopoverAutocompleteRowView: NSView {
         }
     }
 
+    private func hdrSymbolImage(_ name: String, pointSize: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSImage? {
+        let base = AssetLoader.shared.symbol(named: name, pointSize: pointSize, weight: weight)
+        let cfg = NSImage.SymbolConfiguration(paletteColors: [color])
+        if let styled = base.withSymbolConfiguration(cfg) {
+            return styled
+        }
+        return tintedSymbol(name, pointSize: pointSize, weight: weight, color: color)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let active = isSelected
+        let screen = window?.screen ?? NSScreen.main
+        let cornerR: CGFloat = (item.style == .topHit) ? 12.0 : (item.style == .googleSuggestion ? 8.5 : 10.0)
         if active {
-            let cornerR: CGFloat = (item.style == .topHit) ? 12.0 : (item.style == .googleSuggestion ? 8.5 : 10.0)
             let path = NSBezierPath(roundedRect: bounds, xRadius: cornerR, yRadius: cornerR)
-            NSColor.controlAccentColor.setFill()
+            HDRColorFactory.controlAccentColor(for: screen, alpha: 1.0).setFill()
+            path.fill()
+            if isPressedInside {
+                NSColor.black.withAlphaComponent(0.14).setFill()
+                path.fill()
+            }
+        } else if isPressedInside {
+            let path = NSBezierPath(roundedRect: bounds, xRadius: cornerR, yRadius: cornerR)
+            (isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.08)).setFill()
             path.fill()
         }
 
         let primaryColor: NSColor = active
-            ? .white
-            : (isDark ? NSColor(white: 1.0, alpha: 0.92) : NSColor(srgbRed: 0.10, green: 0.10, blue: 0.11, alpha: 1.0))
+            ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 1.0)
+            : (isDark ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.94) : NSColor(srgbRed: 0.10, green: 0.10, blue: 0.11, alpha: 1.0))
         let secondaryColor: NSColor = active
-            ? NSColor(white: 1.0, alpha: 0.84)
-            : (isDark ? NSColor(white: 1.0, alpha: 0.54) : NSColor(white: 0.0, alpha: 0.52))
+            ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.88)
+            : (isDark ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.62) : NSColor(white: 0.0, alpha: 0.52))
         let iconTintColor: NSColor = active
-            ? .white
-            : (isDark ? NSColor(white: 1.0, alpha: 0.72) : NSColor(white: 0.22, alpha: 0.82))
+            ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 1.0)
+            : (isDark ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.78) : NSColor(white: 0.22, alpha: 0.82))
 
         let isTwoLine = !item.subtitle.isEmpty
         let iconSize: CGFloat = (item.style == .topHit && isTwoLine) ? 22.0 : (isTwoLine ? 20.0 : 14.0)
@@ -3138,7 +3408,7 @@ final class PopoverAutocompleteRowView: NSView {
                 // Crisp contrast plate so dark transparent favicons (GitHub, Apple, X, Notion) stay legible
                 // in Dark Mode and over the blue accent selection highlight.
                 let plateColor: NSColor = active
-                    ? NSColor.white.withAlphaComponent(0.95)
+                    ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.96)
                     : (isDark ? NSColor.white.withAlphaComponent(0.92) : NSColor.white.withAlphaComponent(0.96))
                 plateColor.setFill()
                 iconRect.fill()
@@ -3153,7 +3423,7 @@ final class PopoverAutocompleteRowView: NSView {
                 clip.lineWidth = 0.5
                 clip.stroke()
             }
-        } else if let sym = item.symbolName, let img = tintedSymbol(sym, pointSize: isTwoLine ? 15.0 : 12.5, weight: .regular, color: iconTintColor) {
+        } else if let sym = item.symbolName, let img = hdrSymbolImage(sym, pointSize: isTwoLine ? 15.0 : 12.5, weight: .regular, color: iconTintColor) {
             let drawRect = NSRect(
                 x: iconRect.midX - img.size.width * 0.5,
                 y: iconRect.midY - img.size.height * 0.5,
@@ -3161,7 +3431,7 @@ final class PopoverAutocompleteRowView: NSView {
                 height: img.size.height
             )
             img.draw(in: drawRect)
-        } else if let globe = tintedSymbol("globe", pointSize: 15.0, weight: .regular, color: iconTintColor) {
+        } else if let globe = hdrSymbolImage("globe", pointSize: 15.0, weight: .regular, color: iconTintColor) {
             let drawRect = NSRect(
                 x: iconRect.midX - globe.size.width * 0.5,
                 y: iconRect.midY - globe.size.height * 0.5,
@@ -3174,7 +3444,8 @@ final class PopoverAutocompleteRowView: NSView {
         // Optional trailing affordances: subtle return hint on selected row or bookmark star.
         var trailingInset: CGFloat = 12.0
         if active {
-            if let retImg = tintedSymbol("return", pointSize: 11.0, weight: .medium, color: NSColor.white.withAlphaComponent(0.85)) {
+            let retColor = HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.90)
+            if let retImg = hdrSymbolImage("return", pointSize: 11.0, weight: .medium, color: retColor) {
                 let rx = bounds.width - 12.0 - retImg.size.width
                 let ry = (bounds.height - retImg.size.height) * 0.5
                 retImg.draw(in: NSRect(x: rx, y: ry, width: retImg.size.width, height: retImg.size.height))
@@ -3182,7 +3453,7 @@ final class PopoverAutocompleteRowView: NSView {
             }
         } else if item.style == .bookmarkOrHistory && item.isBookmarked {
             let starColor = isDark ? NSColor(white: 1.0, alpha: 0.34) : NSColor(white: 0.0, alpha: 0.28)
-            if let star = tintedSymbol("star.fill", pointSize: 10.0, weight: .regular, color: starColor) {
+            if let star = hdrSymbolImage("star.fill", pointSize: 10.0, weight: .regular, color: starColor) {
                 let sx = bounds.width - 12.0 - star.size.width
                 let sy = (bounds.height - star.size.height) * 0.5
                 star.draw(in: NSRect(x: sx, y: sy, width: star.size.width, height: star.size.height))

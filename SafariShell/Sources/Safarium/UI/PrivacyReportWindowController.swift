@@ -100,6 +100,7 @@ final class PrivacyReportWindowController: NSWindowController, NSWindowDelegate 
         }
 
         super.init(window: win)
+        shouldCascadeWindows = false
         win.delegate = self
         buildUI()
 

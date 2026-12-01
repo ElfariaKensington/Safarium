@@ -173,13 +173,48 @@ final class WindowDragDropTests: T8WindowTestCase {
         XCTAssertEqual(wc.activeWebPageURLString, "https://dropped.example.com/")
     }
 
-    func testDropWithCommandModifierOpensNewActiveTab() {
+    func testDropWithCommandModifierOpensNewBackgroundTabByDefault() {
+        let key = BrowserSettings.Key.activateNewTabs
+        let prev = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(false, forKey: key)
+        defer {
+            if let prev { UserDefaults.standard.set(prev, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+
+        let (wc, eng) = makeWindow()
+        _ = openTabs(wc, count: 1)
+        dropWindow(wc).onDropURL?(url("https://new.example.com/"), true)
+        XCTAssertEqual(wc.openTabCount, 2)
+        XCTAssertEqual(t8ActiveIndex(wc), 0, "drag-and-drop new tab should stay in background by default")
+        XCTAssertEqual(wc.activeWebPageURLString, "https://t0.example.com/")
+        XCTAssertEqual(eng.created.last?.loadedURLs.last, url("https://new.example.com/"))
+    }
+
+    func testDropWithCommandModifierActivatesWhenSettingEnabled() {
+        let key = BrowserSettings.Key.activateNewTabs
+        let prev = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        defer {
+            if let prev { UserDefaults.standard.set(prev, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+
         let (wc, _) = makeWindow()
         _ = openTabs(wc, count: 1)
         dropWindow(wc).onDropURL?(url("https://new.example.com/"), true)
         XCTAssertEqual(wc.openTabCount, 2)
         XCTAssertEqual(t8ActiveIndex(wc), 1)
         XCTAssertEqual(wc.activeWebPageURLString, "https://new.example.com/")
+    }
+
+    func testTabNavigationViewsConformToSpringLoadingDestination() {
+        let compact: Any = CompactTabAddressBar(frame: NSRect(x: 0, y: 0, width: 800, height: 36))
+        let separate: Any = SeparateTabStripView(frame: NSRect(x: 0, y: 0, width: 800, height: 28))
+        let vertical: Any = VerticalTabRailView(frame: NSRect(x: 0, y: 0, width: 52, height: 600))
+        let sidebar: Any = SafariSidebarView(frame: NSRect(x: 0, y: 0, width: 240, height: 600))
+        XCTAssertTrue(compact is NSSpringLoadingDestination)
+        XCTAssertTrue(separate is NSSpringLoadingDestination)
+        XCTAssertTrue(vertical is NSSpringLoadingDestination)
+        XCTAssertTrue(sidebar is NSSpringLoadingDestination)
     }
 
     func testDropOntoEmptyWindowCreatesFirstTab() {

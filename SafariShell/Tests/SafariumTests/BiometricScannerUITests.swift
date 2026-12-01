@@ -84,4 +84,50 @@ final class BiometricScannerUITests: HermeticTestCase {
         overlay.resetScannerState()
         XCTAssertEqual(overlay.scannerView.state, .idle)
     }
+
+    func testPrivateBrowsingLockOverlayPasswordModeAndUnlock() {
+        let overlay = PrivateWindowLockOverlayView(frame: NSRect(x: 0, y: 0, width: 1168, height: 914))
+        overlay.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(overlay.mode, .biometric)
+        XCTAssertFalse(overlay.usePasswordButton.isHidden)
+        XCTAssertTrue(overlay.passwordField.isHidden)
+
+        let stub = StubEvaluator()
+        stub.canEvaluateBiometricsOrWatch = false
+        stub.canEvaluateDeviceOwnerAuth = true
+        overlay.authenticatorFactory = { stub }
+
+        var unlockedCount = 0
+        overlay.passwordVerifier = { $0 == "valid-secret" }
+        overlay.beginBiometricUnlock(reason: "Unlock Private Browsing") {
+            unlockedCount += 1
+        }
+
+        // Without biometrics available, beginBiometricUnlock switches directly to inline password entry.
+        XCTAssertEqual(overlay.mode, .password)
+        XCTAssertTrue(overlay.usePasswordButton.isHidden)
+        XCTAssertFalse(overlay.passwordField.isHidden)
+
+        // Wrong password must keep overlay locked.
+        overlay.passwordField.stringValue = "wrong-secret"
+        overlay.submitInlinePassword()
+        XCTAssertEqual(unlockedCount, 0)
+
+        // Correct password unlocks immediately.
+        overlay.passwordField.stringValue = "valid-secret"
+        overlay.submitInlinePassword()
+        XCTAssertEqual(unlockedCount, 1)
+
+        // Switching back to biometric mode hides the inline field and restores the pill button.
+        overlay.switchToBiometricMode()
+        XCTAssertEqual(overlay.mode, .biometric)
+        XCTAssertFalse(overlay.usePasswordButton.isHidden)
+        XCTAssertTrue(overlay.passwordField.isHidden)
+
+        overlay.switchToPasswordMode(focusField: false)
+        XCTAssertEqual(overlay.mode, .password)
+        XCTAssertTrue(overlay.usePasswordButton.isHidden)
+        XCTAssertFalse(overlay.passwordField.isHidden)
+    }
 }

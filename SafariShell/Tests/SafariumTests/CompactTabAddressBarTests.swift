@@ -365,27 +365,35 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(bar.effectiveSlotCount, 3)
     }
 
-    func testFillWidthSingleTabIsSingleTabPillWidth() {
+    func testFillWidthSingleTabScalesWithContentWidth() {
+        // Fixture container is 1000 pt -> Safari 27.3 floors natural tab width at 280 pt.
         load([item("a", active: true)])
-        XCTAssertEqual(bar.computeFillWidth(), SafariMetrics.activePillSingleTabWidth)
+        XCTAssertEqual(bar.computeFillWidth(), 280.0, accuracy: 0.0001)
+        // At 1200 pt -> 290 pt; at 1440 pt -> 348 pt; at 1600 pt -> 387 pt.
+        container.frame = NSRect(origin: .zero, size: NSSize(width: 1200, height: 120))
+        XCTAssertEqual(bar.computeFillWidth(), 290.0, accuracy: 0.0001)
+        container.frame = NSRect(origin: .zero, size: NSSize(width: 1440, height: 120))
+        XCTAssertEqual(bar.computeFillWidth(), 348.0, accuracy: 0.0001)
     }
 
     func testFillWidthSingleTabWithSidebarOpenUsesSidebarWidth() {
+        container.frame = NSRect(origin: .zero, size: NSSize(width: 1200, height: 120))
         bar.isSidebarOpen = true
         load([item("a", active: true)])
         XCTAssertEqual(bar.computeFillWidth(), SafariMetrics.activePillSingleTabSidebarWidth)
     }
 
-    func testFillWidthFillsAvailableWidthForMultipleTabs() {
+    func testFillWidthGrowsWithEachRegularTabUntilAvailableWidth() {
+        // Container 1000 pt -> natural singleW = 280 pt, 1 pt inter-tab gap.
         load([item("a", active: true), item("b"), item("c")])
         XCTAssertEqual(bar.computeFillWidth(), 760.0, accuracy: 0.0001)
         load([item("a", active: true), item("b")])
-        XCTAssertEqual(bar.computeFillWidth(), 760.0, accuracy: 0.0001)
+        XCTAssertEqual(bar.computeFillWidth(), 2 * 280.0 + 1.0, accuracy: 0.0001)
     }
 
     func testFillWidthForSlotCountOverridesDisplayedCount() {
         load([item("a", active: true)])
-        XCTAssertEqual(bar.computeFillWidth(forSlotCount: 2), 760.0, accuracy: 0.0001)
+        XCTAssertEqual(bar.computeFillWidth(forSlotCount: 2), 2 * 280.0 + 1.0, accuracy: 0.0001)
     }
 
     func testFillWidthNeverExceedsBarBoundsOnNarrowTrack() {
@@ -398,39 +406,42 @@ final class CompactTabAddressBarTests: HermeticTestCase {
     func testFillWidthUsesDefaultTrackWhenBoundsTooSmall() {
         place(x: 100, width: 30)
         load([item("a", active: true), item("b")])
-        // bounds.width <= 40 falls back to 760 as the available width.
-        XCTAssertEqual(bar.computeFillWidth(), 760.0, accuracy: 0.0001)
+        // bounds.width <= 40 falls back to 760 available; natural 2 tabs at 1000 pt container = 2*280 + 1 = 561.
+        XCTAssertEqual(bar.computeFillWidth(), 561.0, accuracy: 0.0001)
     }
 
-    func testFillWidthFillsAvailableWidthWithPinnedAndRegularTabs() {
+    func testFillWidthCountsInactivePinnedTabsAsThirtySixPointsPlusFourPtGap() {
         load([item("a", active: true), item("p", pinned: true), item("b")])
-        XCTAssertEqual(bar.computeFillWidth(), 760.0, accuracy: 0.0001)
+        // 36 (pinned) + 4 (pinned group gap) + 280 + 1 + 280 = 601.
+        XCTAssertEqual(bar.computeFillWidth(), 36.0 + 4.0 + 2 * 280.0 + 1.0, accuracy: 0.0001)
     }
 
     func testFillWidthPinnedOnlyTabsKeepActivePinnedAtFullWidth() {
+        container.frame = NSRect(origin: .zero, size: NSSize(width: 1200, height: 120))
         load([item("a", active: true, pinned: true)])
         // An active pinned tab is not an inactive pinned slot: it still takes a full slot.
         XCTAssertEqual(bar.computeFillWidth(), SafariMetrics.activePillSingleTabWidth, accuracy: 0.0001)
     }
 
-    func testFillWidthSingleAddressOnlyModeClampsToCompactRange() {
+    func testFillWidthSingleAddressOnlyModeMatchesSafariStandaloneFormula() {
+        container.frame = NSRect(origin: .zero, size: NSSize(width: 1200, height: 120))
         bar.singleAddressOnlyMode = true
         load([item("a", active: true), item("b")])
-        // round(760 * 0.72) = 547 -> capped at 520.
-        XCTAssertEqual(bar.computeFillWidth(), 520.0, accuracy: 0.0001)
+        // round(1200 * 0.365) + 40 = 478.
+        XCTAssertEqual(bar.computeFillWidth(), 478.0, accuracy: 0.0001)
     }
 
-    func testFillWidthSingleAddressOnlyModeFloorsAtThreeEighty() {
-        place(x: 100, width: 500)
+    func testFillWidthSingleAddressOnlyModeClampsToAvailableOnNarrowBar() {
+        place(x: 100, width: 320)
         bar.singleAddressOnlyMode = true
         load([item("a", active: true)])
-        // round(500 * 0.72) = 360 -> floored at 380, then limited by 500 available.
-        XCTAssertEqual(bar.computeFillWidth(), 380.0, accuracy: 0.0001)
+        XCTAssertEqual(bar.computeFillWidth(), 320.0, accuracy: 0.0001)
     }
 
-    func testTrackCenterOffsetIsZeroForMultipleSlots() {
+    func testTrackCenterOffsetCentersMultipleSlotsOnParentMidX() {
+        // Parent midX = 500; bar frame midX = 100 + 380 = 480 -> offset +20 (clamped within +/-90 half-travel).
         load([item("a", active: true), item("b")])
-        XCTAssertEqual(bar.computeTrackCenterOffset(slotCount: 2, trackWidth: 580), 0)
+        XCTAssertEqual(bar.computeTrackCenterOffset(slotCount: 2, trackWidth: 580), 20, accuracy: 0.0001)
     }
 
     func testTrackCenterOffsetIsZeroWithoutSuperviewOrTinyParent() {
@@ -476,16 +487,17 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(last.width, 200, accuracy: 0.0001)
     }
 
-    func testPlaceholderGeometryWithActiveTabMatchesEqualWidths() {
+    func testPlaceholderGeometryWithActiveTabUsesSafariSlotMetricsAndOnePtGaps() {
         let items = [item("a", active: true), item("b")]
+        // 3 slots on 600 pt: interGaps = 2, rem = 598, equalW = 199, activeMin = floor(600/3) = 200 -> active=200, inactive=199.
         let at0 = bar.computeHypotheticalPlaceholderGeometry(totalSlots: 3, trackWidth: 600, insertionIndex: 0, visibleItems: items)
         let at1 = bar.computeHypotheticalPlaceholderGeometry(totalSlots: 3, trackWidth: 600, insertionIndex: 1, visibleItems: items)
         let at2 = bar.computeHypotheticalPlaceholderGeometry(totalSlots: 3, trackWidth: 600, insertionIndex: 2, visibleItems: items)
         XCTAssertEqual(at0.x, 0, accuracy: 0.0001)
-        XCTAssertEqual(at0.width, 200, accuracy: 0.0001)
-        XCTAssertEqual(at1.x, 200, accuracy: 0.0001)
-        XCTAssertEqual(at1.width, 200, accuracy: 0.0001)
-        XCTAssertEqual(at2.x, 400, accuracy: 0.0001)
+        XCTAssertEqual(at0.width, 199, accuracy: 0.0001)
+        XCTAssertEqual(at1.x, 201, accuracy: 0.0001)
+        XCTAssertEqual(at1.width, 199, accuracy: 0.0001)
+        XCTAssertEqual(at2.x, 401, accuracy: 0.0001)
     }
 
     func testPlaceholderGeometrySingleSlotTakesWholeTrack() {
@@ -502,14 +514,31 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(g.width, 100.0 / 3.0, accuracy: 0.0001)
     }
 
-    func testSlotMetricsMatchesActiveAndInactiveTabWidthsEqually() {
-        let m4 = CompactTabAddressBar.slotMetrics(trackWidth: 760, totalSlots: 4, inactivePinnedCount: 0, hasVisibleActive: true)
-        XCTAssertEqual(m4.activeW, 190, accuracy: 0.0001)
-        XCTAssertEqual(m4.eachOtherW, 190, accuracy: 0.0001)
+    func testSlotMetricsMatchesExactSafariActiveReservationAcrossTabCountsAndWidths() {
+        // Exact Safari 27.3 measurements (0.0 pt error):
+        // 4 tabs @ 1200 (slot=797): active=265, inactive=176
+        let m4 = CompactTabAddressBar.slotMetrics(trackWidth: 797, totalSlots: 4, inactivePinnedCount: 0, hasVisibleActive: true)
+        XCTAssertEqual(m4.activeW, 265, accuracy: 0.0001)
+        XCTAssertEqual(m4.eachOtherW, 176, accuracy: 0.0001)
+
+        // 5 tabs @ 1200 (slot=797): active=265, inactive=132
+        let m5 = CompactTabAddressBar.slotMetrics(trackWidth: 797, totalSlots: 5, inactivePinnedCount: 0, hasVisibleActive: true)
+        XCTAssertEqual(m5.activeW, 265, accuracy: 0.0001)
+        XCTAssertEqual(m5.eachOtherW, 132, accuracy: 0.0001)
+
+        // 5 tabs @ 1440 (slot=1037): active=280, inactive=188
+        let m5w1440 = CompactTabAddressBar.slotMetrics(trackWidth: 1037, totalSlots: 5, inactivePinnedCount: 0, hasVisibleActive: true)
+        XCTAssertEqual(m5w1440.activeW, 280, accuracy: 0.0001)
+        XCTAssertEqual(m5w1440.eachOtherW, 188, accuracy: 0.0001)
+
+        // 10 tabs @ 1200 (slot=797): active=265, inactive=58
+        let m10 = CompactTabAddressBar.slotMetrics(trackWidth: 797, totalSlots: 10, inactivePinnedCount: 0, hasVisibleActive: true)
+        XCTAssertEqual(m10.activeW, 265, accuracy: 0.0001)
+        XCTAssertEqual(m10.eachOtherW, 58, accuracy: 0.0001)
 
         let items = [item("a", active: true), item("b"), item("c")]
-        let g = bar.computeHypotheticalPlaceholderGeometry(totalSlots: 4, trackWidth: 760, insertionIndex: 0, visibleItems: items)
-        XCTAssertEqual(g.width, 190, accuracy: 0.0001)
+        let g = bar.computeHypotheticalPlaceholderGeometry(totalSlots: 4, trackWidth: 797, insertionIndex: 0, visibleItems: items)
+        XCTAssertEqual(g.width, 176, accuracy: 0.0001)
     }
 
     func testPlaceholderGeometryPinnedMixMatchesDrawnSlotsWhenNotCrowded() {
@@ -679,7 +708,7 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         load([item("a", active: true), item("b")])
         let fallback = bar.screenRectForTab(id: "does-not-exist")
         XCTAssertNotNil(fallback)
-        XCTAssertEqual(fallback?.height ?? 0, SafariMetrics.tabPillHeight - 5, accuracy: 0.5)
+        XCTAssertEqual(fallback?.height ?? 0, SafariMetrics.tabInnerHeight, accuracy: 0.5)
     }
 
     func testScreenRectForInactiveTabIsAdjacentToActivePill() {
@@ -885,18 +914,21 @@ final class CompactTabAddressBarTests: HermeticTestCase {
                           "clip rect must inset on the right for the hover reload button")
     }
 
-    func testAllRegularTabsMatchWidthEquallyActiveOrInactive() {
+    func testCrowdedRegularTabsReserveActiveMinimumAndSplitInactiveEqually() {
         load([
             item("a", active: true, url: "https://youtube.com", title: "YouTube"),
             item("b", active: false, url: "https://github.com", title: "GitHub"),
             item("c", active: false, url: "https://apple.com", title: "Apple"),
             item("d", active: false, url: "https://webkit.org", title: "WebKit")
         ])
-        let activeSlotW = bar.activePillAnchorView.frame.width + 5.0
+        // Exact Safari 27.3 4-tab layout on 760 pt track: active = floor(760/3) = 253 pt,
+        // 3 inactive tabs split (760 - 3 - 253)/3 = 168 pt each.
+        let activeSlotW = bar.activePillAnchorView.frame.width + SafariMetrics.tabInnerInset * 2.0
+        XCTAssertEqual(activeSlotW, 253.0, accuracy: 1.0, "active tab must reserve floor(slotW/3) when crowded")
         let inactiveViews: [NSView] = uiPrivate(bar!, "inactiveTabViews") ?? []
         XCTAssertEqual(inactiveViews.count, 3)
         for v in inactiveViews {
-            XCTAssertEqual(v.frame.width, activeSlotW, accuracy: 1.0, "every inactive tab must match the active tab width")
+            XCTAssertEqual(v.frame.width, 168.0, accuracy: 1.0, "every inactive tab must share remaining width evenly")
         }
     }
 
@@ -1017,5 +1049,28 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertTrue(tab.isLoading)
         XCTAssertFalse(progressHost.isHidden, "reloadActiveTab() must immediately show the loading bar on the active tab")
         XCTAssertEqual(pageMenuButton.toolTip, "Stop Loading")
+    }
+
+    func testUnfocusedWindowUsesTranslucentLiftedPillWithoutOpaqueFill() throws {
+        load([item("a", active: true), item("b")])
+        let unwrappedBar = try XCTUnwrap(bar)
+        let glassHost: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "activePillGlassHost"))
+        let surface: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "activePillSurfaceView"))
+
+        for theme in [AdaptiveChromeTheme.defaultLight, AdaptiveChromeTheme.defaultDark] {
+            bar.apply(theme: theme, animated: false)
+            bar.setWindowFocused(false)
+            XCTAssertFalse(bar.isWindowFocused)
+            XCTAssertTrue(glassHost.isHidden, "unfocused window must hide NSGlassEffectView so Tahoe never renders an inverted dark-gray pill")
+            let bg = try XCTUnwrap(surface.layer?.backgroundColor)
+            let srgb = try XCTUnwrap(NSColor(cgColor: bg)?.usingColorSpace(.sRGB))
+            XCTAssertGreaterThan(srgb.alphaComponent, 0.05)
+            XCTAssertLessThan(srgb.alphaComponent, 0.60, "unfocused active pill must be translucent, never opaque")
+            XCTAssertGreaterThan(srgb.redComponent, 0.95)
+            XCTAssertEqual(surface.layer?.borderWidth ?? 0, 0.5, accuracy: 0.01)
+
+            bar.setWindowFocused(true)
+            XCTAssertFalse(glassHost.isHidden)
+        }
     }
 }

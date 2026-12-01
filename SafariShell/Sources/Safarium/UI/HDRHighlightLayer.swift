@@ -288,6 +288,36 @@ enum HDRColorFactory {
         return NSColor.systemBlue.withAlphaComponent(alpha)
     }
 
+    static func controlAccentColor(for screen: NSScreen?, alpha: CGFloat = 1.0) -> NSColor {
+        if BrowserSettings.shared.isToolbarGlassHDRDisabled {
+            return NSColor.controlAccentColor.withAlphaComponent(alpha)
+        }
+        let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB)
+            ?? NSColor(srgbRed: 0.0, green: 0.478, blue: 1.0, alpha: 1.0)
+        let exposure = SafariMetrics.accentLinearExposure(for: screen)
+        if #available(macOS 26.0, *) {
+            return NSColor(
+                red: srgb.redComponent,
+                green: srgb.greenComponent,
+                blue: srgb.blueComponent,
+                alpha: alpha,
+                linearExposure: exposure
+            )
+        }
+        return NSColor.controlAccentColor.withAlphaComponent(alpha)
+    }
+
+    static func popoverHDRWhite(for screen: NSScreen?, alpha: CGFloat = 1.0) -> NSColor {
+        if BrowserSettings.shared.isToolbarGlassHDRDisabled {
+            return NSColor(white: 1.0, alpha: alpha)
+        }
+        let exposure = SafariMetrics.popoverTextLinearExposure(for: screen)
+        if #available(macOS 26.0, *), exposure > 1.01 {
+            return NSColor(red: 1.0, green: 1.0, blue: 1.0, alpha: alpha, linearExposure: exposure)
+        }
+        return NSColor(white: 1.0, alpha: alpha)
+    }
+
     /// Returns `nil` on white light pages so `NSGlassEffectView` renders native raised `#FEFDFE` white Liquid Glass,
     /// and a restrained `+0.037` lift (`#2A2A2A` over `#212121`) on dark pages without washing out!
     static func activeTabTint(base: NSColor?, lightOnDark: Bool, screen: NSScreen?) -> NSColor? {

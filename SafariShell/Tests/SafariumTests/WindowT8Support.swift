@@ -149,7 +149,7 @@ func t8Pasteboard() -> NSPasteboard {
 }
 
 /// UserDefaults keys the controller writes through BrowserSettings (cleaned in tearDown).
-let t8SessionKeys = ["Safarium.Session.SavedTabs.v1", "Safarium.Session.ActiveIndex.v1", "Safarium.Session.Windows.v1", "Safarium.Session.WindowFrame.v1", "Safarium.Session.SettingsWindowTopLeft.v1", "Safarium.Session.PrivacyReportWindowFrame.v1"]
+let t8SessionKeys = ["Safarium.Session.SavedTabs.v1", "Safarium.Session.ActiveIndex.v1", "Safarium.Session.Windows.v1", "Safarium.Session.WindowFrame.v1", "Safarium.Session.LastClosedWindowFrame.v1", "Safarium.Session.SettingsWindowTopLeft.v1", "Safarium.Session.PrivacyReportWindowFrame.v1"]
 
 /// Base for every T8 window test class: owns controllers, closes them and cleans defaults.
 @MainActor

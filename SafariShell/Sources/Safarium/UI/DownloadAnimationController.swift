@@ -1167,50 +1167,207 @@ private final class DownloadsRootView: FlippedDownloadsView {
     }
 }
 
-private final class DownloadsHeaderView: FlippedDownloadsView {
-    var onClear: (() -> Void)?
-    var clearEnabled = false {
-        didSet { if oldValue != clearEnabled { needsDisplay = true } }
+private final class DownloadsGlassClearButton: NSView {
+    var isEnabled: Bool = false {
+        didSet {
+            if oldValue != isEnabled {
+                updateAppearance()
+            }
+        }
     }
-    private var pressed = false
-    private var clearRect: NSRect {
-        NSRect(x: bounds.width - DLMetrics.clearWidth - DLMetrics.clearRightInset, y: 7.75, width: DLMetrics.clearWidth, height: 24)
+    var onClick: (() -> Void)?
+
+    private var glassView: NSView?
+    private let glassContent = FlippedDownloadsView()
+    private let iconView = NSImageView()
+    private var tracking: NSTrackingArea?
+    private var isHovered = false
+    private var isPressed = false
+    private var didPressInside = false
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        toolTip = "Clear"
+        setAccessibilityLabel("Clear Downloads")
+        setAccessibilityRole(.button)
+
+        iconView.imageScaling = .scaleProportionallyDown
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        iconView.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Clear")?
+            .withSymbolConfiguration(cfg)
+        glassContent.addSubview(iconView)
+
+        if #available(macOS 26.0, *) {
+            let gv = NSGlassEffectView()
+            gv.style = .regular
+            gv.cornerRadius = 12.0
+            #if compiler(>=6.4)
+            if #available(macOS 27.0, *) {
+                gv.effectIsInteractive = true
+            }
+            #endif
+            gv.contentView = glassContent
+            addSubview(gv)
+            self.glassView = gv
+        } else {
+            let vev = NSVisualEffectView()
+            vev.material = .hudWindow
+            vev.blendingMode = .withinWindow
+            vev.state = .active
+            vev.wantsLayer = true
+            vev.layer?.cornerRadius = 12.0
+            vev.layer?.masksToBounds = true
+            vev.addSubview(glassContent)
+            addSubview(vev)
+            self.glassView = vev
+        }
+
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let r = min(bounds.width, bounds.height) * 0.5
+        glassView?.frame = bounds
+        glassContent.frame = bounds
+        if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
+            gv.cornerRadius = r
+        } else {
+            glassView?.layer?.cornerRadius = r
+        }
+        let iconSide: CGFloat = 12.0
+        iconView.frame = NSRect(
+            x: round((bounds.width - iconSide) * 0.5),
+            y: round((bounds.height - iconSide) * 0.5),
+            width: iconSide,
+            height: iconSide
+        )
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        if !didPressInside { updateAppearance() }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        didPressInside = true
+        isPressed = true
+        updateAppearance()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard didPressInside else { return }
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        if inside != isPressed {
+            isPressed = inside
+            updateAppearance()
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasPressed = didPressInside
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        didPressInside = false
+        isPressed = false
+        isHovered = inside
+        updateAppearance()
+        if wasPressed && inside && isEnabled {
+            onClick?()
+        }
+    }
+
+    private func updateAppearance() {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        alphaValue = isEnabled ? (isPressed ? 0.78 : 1.0) : 0.42
+        iconView.contentTintColor = isEnabled
+            ? (dark ? NSColor.white.withAlphaComponent(isHovered ? 1.0 : 0.90) : NSColor.black.withAlphaComponent(isHovered ? 0.90 : 0.72))
+            : (dark ? NSColor.white.withAlphaComponent(0.45) : NSColor.black.withAlphaComponent(0.35))
+        if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
+            if isPressed && isEnabled {
+                gv.tintColor = dark ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.12)
+            } else if isHovered && isEnabled {
+                gv.tintColor = dark ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.06)
+            } else {
+                gv.tintColor = nil
+            }
+        }
+    }
+}
+
+private final class DownloadsHeaderView: FlippedDownloadsView {
+    private static let clearButtonSize: CGFloat = 24.0
+    private static let clearButtonRightInset: CGFloat = 10.0
+
+    var onClear: (() -> Void)? {
+        didSet { clearButton.onClick = onClear }
+    }
+    var clearEnabled = false {
+        didSet { clearButton.isEnabled = clearEnabled }
+    }
+
+    private let clearButton = DownloadsGlassClearButton()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        addSubview(clearButton)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        let s = Self.clearButtonSize
+        clearButton.frame = NSRect(
+            x: bounds.width - s - Self.clearButtonRightInset,
+            y: round((bounds.height - s) * 0.5),
+            width: s,
+            height: s
+        )
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let titleColor: NSColor = dark ? NSColor.white.withAlphaComponent(0.96) : .labelColor
-        let sidePad = DLMetrics.clearWidth + DLMetrics.clearRightInset + 8
+        let sidePad = Self.clearButtonSize + Self.clearButtonRightInset + 8
         drawString("Downloads", font: DLMetrics.titleFont, color: titleColor, baseline: DLMetrics.titleBaseline,
                    x: sidePad, width: max(60, bounds.width - sidePad * 2), alignment: .center)
-
-        let pill = NSBezierPath(roundedRect: clearRect, xRadius: 6, yRadius: 6)
-        let base: CGFloat = pressed && clearEnabled ? 0.22 : 0.14
-        (dark ? NSColor.white.withAlphaComponent(base + 0.04) : NSColor.black.withAlphaComponent(base)).setFill()
-        pill.fill()
-        let clearColor: NSColor = clearEnabled
-            ? (dark ? NSColor.white.withAlphaComponent(0.96) : .labelColor)
-            : (dark ? NSColor.white.withAlphaComponent(0.50) : .tertiaryLabelColor)
-        drawString("Clear", font: DLMetrics.titleFont, color: clearColor,
-                   baseline: DLMetrics.titleBaseline, x: clearRect.minX, width: clearRect.width, alignment: .center)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        let p = convert(event.locationInWindow, from: nil)
-        guard clearEnabled, clearRect.contains(p) else { return }
-        pressed = true
-        needsDisplay = true
-        while let next = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) {
-            let q = convert(next.locationInWindow, from: nil)
-            let inside = clearRect.contains(q)
-            if inside != pressed { pressed = inside; needsDisplay = true }
-            if next.type == .leftMouseUp {
-                pressed = false
-                needsDisplay = true
-                if inside { onClear?() }
-                break
-            }
-        }
     }
 }
 

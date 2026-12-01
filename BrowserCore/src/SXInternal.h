@@ -136,6 +136,10 @@ class SXBrowserClient;
 - (void)handleAuthPopupBrowserCreated:(CefRefPtr<CefBrowser>)browser;
 - (void)handleAuthPopupURLChanged:(NSURL *)url;
 - (void)handleAuthPopupClosed:(CefRefPtr<CefBrowser>)browser;
+- (void)handleAuthPopupLoadStarted;
+- (void)handleAuthPopupLoadError:(NSInteger)errorCode
+                       errorText:(NSString *)errorText
+                       failedURL:(NSURL *)failedURL;
 - (void)handleDownloadStarted:(SXDownloadItem *)item;
 - (void)handleDownloadUpdated:(SXDownloadItem *)item;
 - (nullable SXBrowserTab *)handlePopupRequestURL:(NSURL *)url
@@ -208,6 +212,15 @@ CefRefPtr<CefDictionaryValue> SXBuildPrivacyConfigUpdateDictionary(bool isPrivat
 // Stealth blocker for internal/rogue Chromium windows (e.g. chrome://extensions admin loader).
 // Ensures they can never be ordered on screen, shown in the Window menu, Mission Control, or Exposé.
 void SXInstallStealthWindowBlocker(void);
+
+// Native Safari-styled error overlay for secondary/extension/auth CEF views so Chromium's built-in
+// sad-face error page ("This page has been blocked by Chromium") is never displayed anywhere.
+void SXShowNativeLoadErrorOverlay(NSView * _Nullable hostView,
+                                  NSInteger errorCode,
+                                  NSString * _Nullable errorText,
+                                  NSURL * _Nullable failedURL);
+void SXHideNativeLoadErrorOverlay(NSView * _Nullable hostView);
+void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame);
 void SXLockWindowPermanentlyHidden(NSWindow * _Nullable window);
 void SXBeginHiddenChromeWindowCreation(void);
 void SXEndHiddenChromeWindowCreation(void);

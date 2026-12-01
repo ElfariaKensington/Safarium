@@ -36,6 +36,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var workspaceSessionResignObserver: NSObjectProtocol?
     private var sessionPersistWorkItem: DispatchWorkItem?
     private var lastPrivateWindowFrame: NSRect?
+    private var closedNormalWindowFrames: [NSRect] = []
+    private var closedPrivateWindowFrames: [NSRect] = []
     private var bookmarksMenuRef: NSMenu?
     private var favoritesSubmenu: NSMenu?
     private var windowMenuRef: NSMenu?
@@ -128,16 +130,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastPrivateWindowFrame = frame
     }
 
+    private func recordClosedWindowFrame(_ frame: NSRect?, isPrivate: Bool) {
+        guard !isTerminatingApp, !isWipingAllData, let frame,
+              let clamped = BrowserSettings.shared.clampWindowFrame(frame) else { return }
+        if isPrivate {
+            lastPrivateWindowFrame = clamped
+            closedPrivateWindowFrames.removeAll {
+                abs($0.origin.x - clamped.origin.x) < 4 && abs($0.origin.y - clamped.origin.y) < 4
+            }
+            closedPrivateWindowFrames.append(clamped)
+            if closedPrivateWindowFrames.count > 10 {
+                closedPrivateWindowFrames.removeFirst(closedPrivateWindowFrames.count - 10)
+            }
+        } else {
+            BrowserSettings.shared.saveLastClosedWindowFrame(clamped)
+            BrowserSettings.shared.saveWindowFrame(clamped)
+            closedNormalWindowFrames.removeAll {
+                abs($0.origin.x - clamped.origin.x) < 4 && abs($0.origin.y - clamped.origin.y) < 4
+            }
+            closedNormalWindowFrames.append(clamped)
+            if closedNormalWindowFrames.count > 10 {
+                closedNormalWindowFrames.removeFirst(closedNormalWindowFrames.count - 10)
+            }
+        }
+    }
+
+    private func popNonCollidingClosedFrame(from stack: inout [NSRect], visibleOpenFrames: [NSRect]) -> NSRect? {
+        for idx in stride(from: stack.count - 1, through: 0, by: -1) {
+            guard let candidate = BrowserSettings.shared.clampWindowFrame(stack[idx]) else {
+                stack.remove(at: idx)
+                continue
+            }
+            let collides = visibleOpenFrames.contains { existing in
+                abs(existing.origin.x - candidate.origin.x) < 16 && abs(existing.origin.y - candidate.origin.y) < 16
+            }
+            if !collides {
+                stack.remove(at: idx)
+                return candidate
+            }
+        }
+        return nil
+    }
+
     private func preferredFrameForNewWindow(isPrivate: Bool) -> NSRect? {
         let visibleOpenFrames: [NSRect] = windowControllers.compactMap { wc in
             guard let win = wc.window, win.isVisible, !win.isMiniaturized else { return nil }
             return win.frame
         }
-        let savedCandidate: NSRect? = isPrivate
-            ? (lastPrivateWindowFrame.flatMap { BrowserSettings.shared.clampWindowFrame($0) } ?? BrowserSettings.shared.savedWindowFrame())
-            : BrowserSettings.shared.savedWindowFrame()
 
-        if let candidate = savedCandidate {
+        // 1. Prefer the most recently closed window's exact position (LIFO stack) when unobstructed.
+        if isPrivate {
+            if let closed = popNonCollidingClosedFrame(from: &closedPrivateWindowFrames, visibleOpenFrames: visibleOpenFrames) {
+                return closed
+            }
+            if let closed = popNonCollidingClosedFrame(from: &closedNormalWindowFrames, visibleOpenFrames: visibleOpenFrames) {
+                return closed
+            }
+        } else {
+            if let closed = popNonCollidingClosedFrame(from: &closedNormalWindowFrames, visibleOpenFrames: visibleOpenFrames) {
+                return closed
+            }
+        }
+
+        // 2. Fall back to persisted last-closed / last-saved frame (e.g. across relaunches or after closing the only window).
+        let persistedCandidates: [NSRect] = isPrivate
+            ? [lastPrivateWindowFrame.flatMap { BrowserSettings.shared.clampWindowFrame($0) },
+               BrowserSettings.shared.savedLastClosedWindowFrame(),
+               BrowserSettings.shared.savedWindowFrame()].compactMap { $0 }
+            : [BrowserSettings.shared.savedLastClosedWindowFrame(),
+               BrowserSettings.shared.savedWindowFrame()].compactMap { $0 }
+
+        for candidate in persistedCandidates {
             let collides = visibleOpenFrames.contains { existing in
                 abs(existing.origin.x - candidate.origin.x) < 16 && abs(existing.origin.y - candidate.origin.y) < 16
             }
@@ -146,9 +209,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        // 3. All remembered slots are occupied by open windows: cascade cleanly from the active window.
         guard let refFrame = (NSApp.keyWindow?.windowController is SafariWindowController ? NSApp.keyWindow?.frame : nil)
             ?? windowControllers.last?.window?.frame
-            ?? savedCandidate else {
+            ?? persistedCandidates.first else {
             return nil
         }
         let refScreen = NSScreen.screens.first { $0.frame.intersects(refFrame) } ?? NSScreen.main
@@ -306,14 +370,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func windowControllerDidClose(_ controller: SafariWindowController) {
+        let closedFrame = controller.eligibleFrameForPersistence(allowHidden: true)
         windowControllers.removeAll { $0 === controller }
         let hasAnyPrivateOpen = windowControllers.contains { $0.isPrivate }
         if !hasAnyPrivateOpen {
             engine?.resetPrivateSession()
         }
         if !isTerminatingApp && !isWipingAllData {
-            // Preserve the just-closed window's frame as the next new-window position,
-            // while updating the saved multi-window session list if other windows remain open.
+            recordClosedWindowFrame(closedFrame, isPrivate: controller.isPrivate)
             if windowControllers.contains(where: { !$0.isPrivate }) {
                 persistAllStateImmediately(flushDisk: true, preserveLastWindowFrame: true)
             } else {
@@ -1737,12 +1801,20 @@ extension AppDelegate {
             guard let url = note.object as? String else { return }
             self?.activeWindowController?.debugNavigateActiveTab(to: url)
         }
+        center.addObserver(forName: Notification.Name("SafariumDebugNewBackgroundTab"), object: nil, queue: .main) { [weak self] note in
+            let url = (note.object as? String).flatMap { URL(string: $0) }
+            _ = self?.activeWindowController?.createNewTab(url: url, activate: false)
+        }
         center.addObserver(forName: Notification.Name("SafariumDebugCloseTab"), object: nil, queue: .main) { [weak self] _ in
             self?.activeWindowController?.debugCloseActiveTab()
         }
         center.addObserver(forName: Notification.Name("SafariumDebugSelectTab"), object: nil, queue: .main) { [weak self] note in
             guard let idx = Int((note.object as? String) ?? "") else { return }
             self?.activeWindowController?.selectTab(at: idx)
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugOverviewSelectTab"), object: nil, queue: .main) { [weak self] note in
+            guard let idx = Int((note.object as? String) ?? "") else { return }
+            self?.activeWindowController?.debugOverviewSelectTab(at: idx)
         }
         center.addObserver(forName: Notification.Name("SafariumDebugInstallExtension"), object: nil, queue: .main) { [weak self] note in
             guard let self, let engine = self.engine, let path = note.object as? String else { return }

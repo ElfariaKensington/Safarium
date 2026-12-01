@@ -1224,6 +1224,8 @@ private final class WallpaperThumbnailButton: NSButton {
 
 private final class FlippedStartDocView: NSView {
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// Interactive macOS 27.3 Safari Favorites 8-column grid matching `Screen_Recording_2026-11-25_at_07.16.47.mov`:
@@ -1252,6 +1254,8 @@ final class FavoritesReorderGridView: NSView {
     var onExpandStateChanged: (() -> Void)?
 
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private var entries: [AssetLoader.BookmarkEntry] = []
     private var tileViews: [FavoriteTileView] = []
@@ -1294,6 +1298,7 @@ final class FavoritesReorderGridView: NSView {
             self.resignActiveObserver = nil
         }
         guard window != nil else {
+            clearPressedTile()
             setOptionJiggling(false, animated: false)
             return
         }
@@ -1306,9 +1311,19 @@ final class FavoritesReorderGridView: NSView {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.clearPressedTile()
             self?.setOptionJiggling(false, animated: true)
         }
         setOptionJiggling(NSEvent.modifierFlags.contains(.option), animated: false)
+    }
+
+    private func clearPressedTile() {
+        pressedTile?.setPressed(false)
+        pressedTile = nil
+        pressedIndex = nil
+        if !isDragging {
+            CATransaction.flush()
+        }
     }
 
     private func setOptionJiggling(_ jiggling: Bool, animated: Bool) {
@@ -1534,11 +1549,10 @@ final class FavoritesReorderGridView: NSView {
     override func mouseDown(with event: NSEvent) {
         hoverPrewarmWorkItem?.cancel()
         hoverPrewarmWorkItem = nil
+        clearPressedTile()
         let pt = convert(event.locationInWindow, from: nil)
         if let badgeIdx = deleteBadgeTileIndex(at: pt) {
             pressedDeleteBadgeIndex = badgeIdx
-            pressedIndex = nil
-            pressedTile = nil
             isDragging = false
             return
         }
@@ -1552,9 +1566,15 @@ final class FavoritesReorderGridView: NSView {
         }
         pressedIndex = idx
         pressedTile = tileViews[idx]
+        pressedTile?.setPressed(true)
         mouseDownPoint = pt
         grabOffset = NSPoint(x: pt.x - tileViews[idx].frame.origin.x, y: pt.y - tileViews[idx].frame.origin.y)
         isDragging = false
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        clearPressedTile()
+        super.rightMouseDown(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -1563,7 +1583,11 @@ final class FavoritesReorderGridView: NSView {
 
         if !isDragging {
             let dist = hypot(pt.x - mouseDownPoint.x, pt.y - mouseDownPoint.y)
-            guard dist >= 5.0 else { return }
+            if dist < 5.0 {
+                tile.setPressed(tile.frame.contains(pt))
+                return
+            }
+            tile.setPressed(false)
             beginDrag(tile: tile, index: startIdx)
         }
 
@@ -1593,15 +1617,22 @@ final class FavoritesReorderGridView: NSView {
             }
             return
         }
-        defer {
-            pressedTile = nil
-            pressedIndex = nil
+        guard let tile = pressedTile, let idx = pressedIndex else {
+            clearPressedTile()
             isDragging = false
+            return
         }
-        guard let tile = pressedTile, let idx = pressedIndex else { return }
+        let wasDragging = isDragging
         let pt = convert(event.locationInWindow, from: nil)
+        // Clear pressed highlight and flush BEFORE navigation/snapshot callbacks so the Start Page
+        // transition snapshot or returned Start Page never stays stuck in a darkened mouse-down state.
+        tile.setPressed(false)
+        pressedTile = nil
+        pressedIndex = nil
+        isDragging = false
+        CATransaction.flush()
 
-        if !isDragging {
+        if !wasDragging {
             if idx < entries.count, tile.frame.contains(pt), let url = URL(string: entries[idx].url) {
                 if event.modifierFlags.contains(.command) {
                     onOpenInNewTab?(url)
@@ -1873,18 +1904,25 @@ final class FavoriteTileView: NSView {
     private let jiggleHost = FlippedStartDocView()
     private let shadowHost = NSView()
     private let squircleArtworkView = SquircleArtworkCanvasView()
+    private let pressOverlayView = NSView()
     private let deleteBadgeView = NSView()
     private let deleteBadgeIcon = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private var isJiggling: Bool = false
+    private(set) var isPressed: Bool = false
+    private var didPressInside: Bool = false
+    private let isDarkBackdrop: Bool
 
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     init(title: String, urlString: String, size: CGFloat = 72.0, titleColor: NSColor? = nil, isDarkBackdrop: Bool = false, onClick: @escaping () -> Void) {
         self.title = title
         self.urlString = urlString
         self.tileSize = size
         self.titleColor = titleColor ?? NSColor(white: 0.20, alpha: 1.0)
+        self.isDarkBackdrop = isDarkBackdrop
         self.onClick = onClick
         self.touchIcon = FaviconCache.shared.cachedTouchIcon(forURLString: urlString)
         super.init(frame: .zero)
@@ -1929,6 +1967,16 @@ final class FavoriteTileView: NSView {
         squircleArtworkView.urlString = urlString
         squircleArtworkView.touchIcon = touchIcon
         shadowHost.addSubview(squircleArtworkView)
+
+        pressOverlayView.translatesAutoresizingMaskIntoConstraints = false
+        pressOverlayView.wantsLayer = true
+        pressOverlayView.layer?.cornerRadius = cornerRadius
+        pressOverlayView.layer?.cornerCurve = .continuous
+        pressOverlayView.layer?.masksToBounds = true
+        pressOverlayView.layer?.backgroundColor = NSColor.black.withAlphaComponent(isDarkBackdrop ? 0.30 : 0.22).cgColor
+        pressOverlayView.alphaValue = 0.0
+        pressOverlayView.isHidden = true
+        shadowHost.addSubview(pressOverlayView)
 
         deleteBadgeView.translatesAutoresizingMaskIntoConstraints = false
         deleteBadgeView.wantsLayer = true
@@ -1982,6 +2030,11 @@ final class FavoriteTileView: NSView {
             squircleArtworkView.trailingAnchor.constraint(equalTo: shadowHost.trailingAnchor),
             squircleArtworkView.topAnchor.constraint(equalTo: shadowHost.topAnchor),
             squircleArtworkView.bottomAnchor.constraint(equalTo: shadowHost.bottomAnchor),
+
+            pressOverlayView.leadingAnchor.constraint(equalTo: shadowHost.leadingAnchor),
+            pressOverlayView.trailingAnchor.constraint(equalTo: shadowHost.trailingAnchor),
+            pressOverlayView.topAnchor.constraint(equalTo: shadowHost.topAnchor),
+            pressOverlayView.bottomAnchor.constraint(equalTo: shadowHost.bottomAnchor),
 
             deleteBadgeView.widthAnchor.constraint(equalToConstant: 20),
             deleteBadgeView.heightAnchor.constraint(equalToConstant: 20),
@@ -2097,12 +2150,45 @@ final class FavoriteTileView: NSView {
         }
     }
 
+    func setPressed(_ pressed: Bool) {
+        guard isPressed != pressed else { return }
+        isPressed = pressed
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pressOverlayView.isHidden = !pressed
+        pressOverlayView.alphaValue = pressed ? 1.0 : 0.0
+        CATransaction.commit()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard handlesOwnClick else {
+            super.mouseDown(with: event)
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        didPressInside = bounds.contains(pt)
+        setPressed(didPressInside)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard handlesOwnClick else {
+            super.mouseDragged(with: event)
+            return
+        }
+        guard didPressInside else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        setPressed(bounds.contains(pt))
+    }
+
     override func mouseUp(with event: NSEvent) {
         guard handlesOwnClick else {
             super.mouseUp(with: event)
             return
         }
-        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+        let wasPressed = didPressInside
+        didPressInside = false
+        setPressed(false)
+        if wasPressed && bounds.contains(convert(event.locationInWindow, from: nil)) {
             onClick()
         }
     }
@@ -2166,6 +2252,8 @@ private final class SquircleArtworkCanvasView: NSView {
     var urlString: String = ""
     var touchIcon: FaviconCache.TouchIconResult?
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
         PopoverBrandArtwork.drawFavoriteSquircle(
@@ -2179,12 +2267,18 @@ private final class SquircleArtworkCanvasView: NSView {
 }
 
 /// Exact 1:1 Safarium tall frosted Recently Viewed card (`236 × 156 pt`, `r = 14 pt`, clock + relative time + `"1 Tab ›"` pill)
-private final class RecentSiteCardView: NSView {
+final class RecentSiteCardView: NSView {
     private let entry: StartPageView.RecentEntry
     private let onClick: () -> Void
     private var iconImage: NSImage?
+    private var didPressInside: Bool = false
+    private(set) var isPressedInside: Bool = false
+    private var pressedOnPill: Bool = false
+    private(set) var isPillHighlighted: Bool = false
 
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     init(entry: StartPageView.RecentEntry, onClick: @escaping () -> Void) {
         self.entry = entry
@@ -2211,16 +2305,69 @@ private final class RecentSiteCardView: NSView {
         fatalError("init(coder:) not supported")
     }
 
+    private func computedPillRect() -> NSRect {
+        let padX: CGFloat = 14.5
+        let pillText = "1 Tab"
+        let pillAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        ]
+        let tSz = NSString(string: pillText).size(withAttributes: pillAttrs)
+        let chevW: CGFloat = 5.5
+        let pillW = tSz.width + chevW + 21
+        return NSRect(x: padX, y: bounds.height - 12 - 22, width: pillW, height: 22)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt) else {
+            super.mouseDown(with: event)
+            return
+        }
+        didPressInside = true
+        isPressedInside = true
+        pressedOnPill = computedPillRect().contains(pt)
+        isPillHighlighted = pressedOnPill
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard didPressInside else {
+            super.mouseDragged(with: event)
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        let inside = bounds.contains(pt)
+        let pillHit = pressedOnPill && computedPillRect().contains(pt)
+        if inside != isPressedInside || pillHit != isPillHighlighted {
+            isPressedInside = inside
+            isPillHighlighted = pillHit
+            needsDisplay = true
+        }
+    }
+
     override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) {
+        let wasPressed = didPressInside
+        let pt = convert(event.locationInWindow, from: nil)
+        didPressInside = false
+        isPressedInside = false
+        pressedOnPill = false
+        isPillHighlighted = false
+        needsDisplay = true
+        if wasPressed && bounds.contains(pt) {
             onClick()
         }
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let path = NSBezierPath(roundedRect: bounds, xRadius: 14, yRadius: 14)
-        NSColor(white: 1.0, alpha: 0.78).setFill()
+        (isDark ? NSColor(white: 1.0, alpha: 0.10) : NSColor(white: 1.0, alpha: 0.78)).setFill()
         path.fill()
+        if isPressedInside {
+            let overlayAlpha: CGFloat = isPillHighlighted ? (isDark ? 0.04 : 0.03) : (isDark ? 0.10 : 0.08)
+            (isDark ? NSColor(white: 1.0, alpha: overlayAlpha) : NSColor(white: 0.0, alpha: overlayAlpha)).setFill()
+            path.fill()
+        }
 
         let padX: CGFloat = 14.5
         let iconSize: CGFloat = 33
@@ -2228,16 +2375,20 @@ private final class RecentSiteCardView: NSView {
         let iconClip = NSBezierPath(roundedRect: iconRect, xRadius: 8, yRadius: 8)
         NSGraphicsContext.saveGraphicsState()
         iconClip.addClip()
-        PopoverBrandArtwork.drawSiteBadge(in: iconRect, urlString: entry.url.absoluteString, favicon: iconImage, isDark: false)
+        PopoverBrandArtwork.drawSiteBadge(in: iconRect, urlString: entry.url.absoluteString, favicon: iconImage, isDark: isDark)
+        if isPressedInside && !isPillHighlighted {
+            NSColor.black.withAlphaComponent(0.16).setFill()
+            iconRect.fill()
+        }
         NSGraphicsContext.restoreGraphicsState()
 
         let domAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13.0, weight: .semibold),
-            .foregroundColor: NSColor(white: 0.133, alpha: 1.0)
+            .foregroundColor: isDark ? NSColor(white: 1.0, alpha: 0.92) : NSColor(white: 0.133, alpha: 1.0)
         ]
         NSString(string: entry.domain).draw(in: NSRect(x: padX, y: 56.5, width: bounds.width - padX * 2, height: 18), withAttributes: domAttrs)
 
-        let secColor = NSColor(srgbRed: 0.478, green: 0.490, blue: 0.510, alpha: 1.0)
+        let secColor = isDark ? NSColor(white: 1.0, alpha: 0.55) : NSColor(srgbRed: 0.478, green: 0.490, blue: 0.510, alpha: 1.0)
         if let clock = tintedSymbol("clock", pointSize: 11.0, weight: .regular, color: secColor) {
             clock.draw(in: NSRect(x: padX, y: 95.5, width: clock.size.width, height: clock.size.height))
         }
@@ -2248,7 +2399,7 @@ private final class RecentSiteCardView: NSView {
         NSString(string: "Just now").draw(at: CGPoint(x: padX + 16, y: 94.5), withAttributes: timeAttrs)
 
         let pillText = "1 Tab"
-        let pillTextColor = NSColor(white: 0.20, alpha: 1.0)
+        let pillTextColor = isDark ? NSColor(white: 1.0, alpha: 0.88) : NSColor(white: 0.20, alpha: 1.0)
         let pillAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
             .foregroundColor: pillTextColor
@@ -2259,7 +2410,13 @@ private final class RecentSiteCardView: NSView {
         let pillW = tSz.width + chevW + 21
         let pillRect = NSRect(x: padX, y: bounds.height - 12 - 22, width: pillW, height: 22)
         let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 11, yRadius: 11)
-        NSColor(white: 0.0, alpha: 0.045).setFill()
+        let pillBg: NSColor
+        if isPillHighlighted {
+            pillBg = isDark ? NSColor(white: 1.0, alpha: 0.22) : NSColor(white: 0.0, alpha: 0.12)
+        } else {
+            pillBg = isDark ? NSColor(white: 1.0, alpha: 0.12) : NSColor(white: 0.0, alpha: 0.045)
+        }
+        pillBg.setFill()
         pillPath.fill()
         NSString(string: pillText).draw(at: CGPoint(x: pillRect.minX + 9, y: pillRect.midY - tSz.height * 0.5), withAttributes: pillAttrs)
         if let chev {

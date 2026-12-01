@@ -30,6 +30,8 @@ fi
 echo "[Safarium] Packaging $APP_BUNDLE..."
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$FRAMEWORKS_DIR"
 
+# rm first: cp -f rewrites the existing inode, which a still-running Safarium may have mapped.
+rm -f "$MACOS_DIR/Safarium"
 cp -f "$BUILT_BINARY" "$MACOS_DIR/Safarium"
 cp -f "$SHELL_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
 if [[ -f "$SHELL_DIR/Resources/AppIcon.icns" ]]; then

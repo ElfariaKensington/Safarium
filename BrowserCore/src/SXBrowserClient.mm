@@ -10,6 +10,7 @@
 #include "include/base/cef_callback.h"
 #include "include/cef_image.h"
 #include "include/cef_parser.h"
+#include "include/cef_urlrequest.h"
 #include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
 
@@ -374,6 +375,449 @@ class SXFaviconDownloadCallback : public CefDownloadImageCallback {
   size_t index_;
   NSUInteger generation_;
   IMPLEMENT_REFCOUNTING(SXFaviconDownloadCallback);
+};
+
+static void SXWriteImageBytesToGeneralPasteboard(NSData* rawData, BOOL alreadyPNG) {
+  if (!rawData || rawData.length == 0) return;
+  NSData* pngData = alreadyPNG ? rawData : nil;
+  NSImage* img = [[NSImage alloc] initWithData:rawData];
+  NSData* tiffData = nil;
+  if (img) {
+    tiffData = [img TIFFRepresentation];
+    if (!pngData && tiffData.length > 0) {
+      NSBitmapImageRep* rep = [NSBitmapImageRep imageRepWithData:tiffData];
+      if (rep) {
+        pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+      }
+    }
+  }
+  if (!pngData.length && !tiffData.length) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSPasteboard* pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    NSMutableArray<NSPasteboardType>* types = [NSMutableArray array];
+    if (pngData.length > 0) [types addObject:NSPasteboardTypePNG];
+    if (tiffData.length > 0) [types addObject:NSPasteboardTypeTIFF];
+    [pb declareTypes:types owner:nil];
+    if (pngData.length > 0) [pb setData:pngData forType:NSPasteboardTypePNG];
+    if (tiffData.length > 0) [pb setData:tiffData forType:NSPasteboardTypeTIFF];
+  });
+}
+
+class SXCopyImageDownloadCallback : public CefDownloadImageCallback {
+ public:
+  SXCopyImageDownloadCallback(CefRefPtr<CefFrame> frame, int x, int y, std::string srcUrl)
+      : frame_(frame), x_(x), y_(y), src_url_(std::move(srcUrl)) {}
+
+  void OnDownloadImageFinished(const CefString& image_url,
+                               int http_status_code,
+                               CefRefPtr<CefImage> image) override {
+    (void)image_url;
+    (void)http_status_code;
+    if (image && !image->IsEmpty()) {
+      int pixelW = 0;
+      int pixelH = 0;
+      CefRefPtr<CefBinaryValue> png = image->GetAsPNG(1.0f, true, pixelW, pixelH);
+      if (png && png->GetSize() > 0) {
+        std::vector<uint8_t> bytes(png->GetSize());
+        png->GetData(bytes.data(), bytes.size(), 0);
+        NSData* data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
+        SXWriteImageBytesToGeneralPasteboard(data, YES);
+        return;
+      }
+    }
+    // Fallback for blob:, data: SVG, canvas-backed, or referer-gated images: copy directly inside the tab's frame
+    // so incognito cookies/context are preserved without ever touching the shared NSURLSession.
+    if (frame_ && frame_->IsValid()) {
+      CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.copy_image_at");
+      CefRefPtr<CefListValue> args = msg->GetArgumentList();
+      args->SetInt(0, x_);
+      args->SetInt(1, y_);
+      args->SetString(2, src_url_);
+      frame_->SendProcessMessage(PID_RENDERER, msg);
+    }
+  }
+
+ private:
+  CefRefPtr<CefFrame> frame_;
+  int x_ = 0;
+  int y_ = 0;
+  std::string src_url_;
+  IMPLEMENT_REFCOUNTING(SXCopyImageDownloadCallback);
+};
+
+static std::string SXLowerASCII(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  }
+  return s;
+}
+
+static std::string SXExtractLowerExtension(const std::string& urlOrName) {
+  std::string s = urlOrName;
+  size_t q = s.find_first_of("?#");
+  if (q != std::string::npos) s.resize(q);
+  size_t slash = s.find_last_of('/');
+  if (slash != std::string::npos) s = s.substr(slash + 1);
+  size_t dot = s.find_last_of('.');
+  if (dot == std::string::npos || dot + 1 >= s.size()) return "";
+  return SXLowerASCII(s.substr(dot + 1));
+}
+
+/// Returns an inline-displayable MIME type when a navigation hit OnBeforeDownload only because the server sent
+/// a non-Chromium media MIME (e.g. video/quicktime, video/x-m4v, video/x-matroska), application/octet-stream,
+/// or Content-Disposition: attachment on a direct viewable video/audio/image/PDF/text URL.
+static std::string SXInferInlineViewableMIME(const std::string& url,
+                                             const std::string& suggestedName,
+                                             const std::string& serverMimeRaw) {
+  std::string mime = SXLowerASCII(serverMimeRaw);
+  size_t semi = mime.find(';');
+  if (semi != std::string::npos) mime.resize(semi);
+  while (!mime.empty() && mime.back() == ' ') mime.pop_back();
+
+  auto mimeForExt = [](const std::string& ext) -> std::string {
+    if (ext == "mp4" || ext == "m4v" || ext == "mov" || ext == "qt" || ext == "3gp" || ext == "ts") {
+      return "video/mp4";
+    }
+    if (ext == "webm" || ext == "mkv") return "video/webm";
+    if (ext == "ogv") return "video/ogg";
+    if (ext == "mp3") return "audio/mpeg";
+    if (ext == "m4a") return "audio/mp4";
+    if (ext == "aac") return "audio/aac";
+    if (ext == "wav") return "audio/wav";
+    if (ext == "ogg" || ext == "oga") return "audio/ogg";
+    if (ext == "opus") return "audio/opus";
+    if (ext == "flac") return "audio/flac";
+    if (ext == "png") return "image/png";
+    if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
+    if (ext == "gif") return "image/gif";
+    if (ext == "webp") return "image/webp";
+    if (ext == "avif") return "image/avif";
+    if (ext == "svg") return "image/svg+xml";
+    if (ext == "bmp") return "image/bmp";
+    if (ext == "ico") return "image/x-icon";
+    if (ext == "pdf") return "application/pdf";
+    if (ext == "txt") return "text/plain";
+    if (ext == "json") return "application/json";
+    if (ext == "xml") return "application/xml";
+    return "";
+  };
+
+  if (mime == "video/quicktime" || mime == "video/x-m4v" || mime == "video/mp4") return "video/mp4";
+  if (mime == "video/x-matroska" || mime == "video/webm") return "video/webm";
+  if (mime == "video/ogg") return "video/ogg";
+  if (mime.rfind("video/", 0) == 0) return "video/mp4";
+  if (mime == "audio/x-m4a") return "audio/mp4";
+  if (mime.rfind("audio/", 0) == 0) return mime;
+  if (mime.rfind("image/", 0) == 0 && mime != "image/heic" && mime != "image/heif") return mime;
+  if (mime == "application/pdf") return "application/pdf";
+
+  std::string ext = SXExtractLowerExtension(suggestedName);
+  if (ext.empty()) ext = SXExtractLowerExtension(url);
+  if (ext.empty()) return "";
+
+  if (mime.empty() || mime == "application/octet-stream" || mime == "binary/octet-stream" ||
+      mime == "application/force-download" || mime == "application/download" ||
+      mime == "application/x-download" || mime == "text/plain") {
+    return mimeForExt(ext);
+  }
+  return "";
+}
+
+/// Streams a direct viewable media/document resource through the tab's own CefRequestContext (preserving
+/// cookies, Range seeks, and incognito isolation) while rewriting Content-Type and stripping
+/// Content-Disposition: attachment so Chromium renders it inline instead of downloading.
+class SXInlineMediaResourceHandler : public CefResourceHandler,
+                                     public CefURLRequestClient {
+ public:
+  SXInlineMediaResourceHandler(CefRefPtr<CefRequestContext> requestContext,
+                               std::string forcedMime)
+      : request_context_(requestContext),
+        forced_mime_(std::move(forcedMime)) {}
+
+  bool Open(CefRefPtr<CefRequest> request,
+            bool& handle_request,
+            CefRefPtr<CefCallback> callback) override {
+    handle_request = false;
+    if (!request) {
+      return false;
+    }
+    CefRefPtr<CefRequest> upstream = CefRequest::Create();
+    upstream->SetURL(request->GetURL());
+    upstream->SetMethod(request->GetMethod());
+    CefRequest::HeaderMap inHeaders;
+    request->GetHeaderMap(inHeaders);
+    CefRequest::HeaderMap outHeaders;
+    for (const auto& kv : inHeaders) {
+      std::string k = SXLowerASCII(kv.first.ToString());
+      if (k == "range" || k == "if-range" || k == "accept" || k == "accept-language" ||
+          k == "referer" || k == "origin") {
+        outHeaders.emplace(kv.first, kv.second);
+      }
+    }
+    upstream->SetHeaderMap(outHeaders);
+    upstream->SetFlags(UR_FLAG_ALLOW_STORED_CREDENTIALS);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (canceled_) {
+        return false;
+      }
+      open_callback_ = callback;
+    }
+    CefRefPtr<SXInlineMediaResourceHandler> self(this);
+    CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(
+        [](CefRefPtr<SXInlineMediaResourceHandler> handler, CefRefPtr<CefRequest> req) {
+          handler->StartUpstreamRequestOnUI(req);
+        },
+        self, upstream)));
+    return true;
+  }
+
+  void GetResponseHeaders(CefRefPtr<CefResponse> response,
+                          int64_t& response_length,
+                          CefString& redirectUrl) override {
+    (void)redirectUrl;
+    int status = 200;
+    std::string statusText = "OK";
+    CefResponse::HeaderMap outHeaders;
+    response_length = -1;
+
+    CefRefPtr<CefResponse> upstreamResp;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      upstreamResp = upstream_response_;
+    }
+
+    if (upstreamResp) {
+      status = upstreamResp->GetStatus();
+      if (status <= 0) status = 200;
+      std::string st = upstreamResp->GetStatusText().ToString();
+      if (!st.empty()) statusText = st;
+
+      CefResponse::HeaderMap inHeaders;
+      upstreamResp->GetHeaderMap(inHeaders);
+      for (const auto& kv : inHeaders) {
+        std::string k = SXLowerASCII(kv.first.ToString());
+        if (k == "content-disposition" || k == "content-type" || k == "transfer-encoding" ||
+            k == "content-encoding") {
+          continue;
+        }
+        if (k == "content-length") {
+          long long cl = std::atoll(kv.second.ToString().c_str());
+          if (cl >= 0) response_length = (int64_t)cl;
+        }
+        outHeaders.emplace(kv.first, kv.second);
+      }
+    }
+
+    outHeaders.emplace("Content-Type", forced_mime_);
+    outHeaders.emplace("Content-Disposition", "inline");
+    if (response) {
+      response->SetStatus(status);
+      response->SetStatusText(statusText);
+      response->SetMimeType(forced_mime_);
+      response->SetHeaderMap(outHeaders);
+    }
+  }
+
+  bool Read(void* data_out,
+            int bytes_to_read,
+            int& bytes_read,
+            CefRefPtr<CefResourceReadCallback> callback) override {
+    bytes_read = 0;
+    if (!data_out || bytes_to_read <= 0) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (canceled_) {
+      return false;
+    }
+    if (read_offset_ < buffer_.size()) {
+      size_t avail = buffer_.size() - read_offset_;
+      size_t toCopy = std::min(static_cast<size_t>(bytes_to_read), avail);
+      std::memcpy(data_out, buffer_.data() + read_offset_, toCopy);
+      read_offset_ += toCopy;
+      if (read_offset_ > 262144 && read_offset_ == buffer_.size()) {
+        buffer_.clear();
+        read_offset_ = 0;
+      } else if (read_offset_ > 1048576) {
+        buffer_.erase(buffer_.begin(), buffer_.begin() + (ptrdiff_t)read_offset_);
+        read_offset_ = 0;
+      }
+      bytes_read = static_cast<int>(toCopy);
+      return true;
+    }
+    if (completed_) {
+      bytes_read = 0;
+      return false;
+    }
+    pending_out_ = data_out;
+    pending_max_ = bytes_to_read;
+    read_callback_ = callback;
+    return true;
+  }
+
+  void Cancel() override {
+    CefRefPtr<CefURLRequest> reqToCancel;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      canceled_ = true;
+      read_callback_ = nullptr;
+      open_callback_ = nullptr;
+      pending_out_ = nullptr;
+      pending_max_ = 0;
+      reqToCancel = url_request_;
+      url_request_ = nullptr;
+    }
+    if (reqToCancel) {
+      CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(
+          [](CefRefPtr<CefURLRequest> req) {
+            if (req) req->Cancel();
+          },
+          reqToCancel)));
+    }
+  }
+
+  // CefURLRequestClient (invoked on TID_UI):
+  void OnUploadProgress(CefRefPtr<CefURLRequest> request, int64_t current, int64_t total) override {
+    (void)request; (void)current; (void)total;
+  }
+
+  void OnDownloadProgress(CefRefPtr<CefURLRequest> request, int64_t current, int64_t total) override {
+    (void)current; (void)total;
+    EnsureHeadersDispatched(request);
+  }
+
+  void OnDownloadData(CefRefPtr<CefURLRequest> request, const void* data, size_t data_length) override {
+    EnsureHeadersDispatched(request);
+    CefRefPtr<CefResourceReadCallback> readCb;
+    int readResult = -1;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (canceled_) return;
+      if (data && data_length > 0) {
+        const uint8_t* ptr = static_cast<const uint8_t*>(data);
+        buffer_.insert(buffer_.end(), ptr, ptr + data_length);
+      }
+      DequeuePendingReadLocked(readCb, readResult);
+    }
+    if (readCb && readResult >= 0) {
+      readCb->Continue(readResult);
+    }
+  }
+
+  void OnRequestComplete(CefRefPtr<CefURLRequest> request) override {
+    EnsureHeadersDispatched(request);
+    CefRefPtr<CefResourceReadCallback> readCb;
+    int readResult = -1;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      url_request_ = nullptr;
+      if (canceled_) return;
+      completed_ = true;
+      DequeuePendingReadLocked(readCb, readResult);
+    }
+    if (readCb && readResult >= 0) {
+      readCb->Continue(readResult);
+    }
+  }
+
+  bool GetAuthCredentials(bool isProxy,
+                          const CefString& host,
+                          int port,
+                          const CefString& realm,
+                          const CefString& scheme,
+                          CefRefPtr<CefAuthCallback> callback) override {
+    (void)isProxy; (void)host; (void)port; (void)realm; (void)scheme; (void)callback;
+    return false;
+  }
+
+ private:
+  void StartUpstreamRequestOnUI(CefRefPtr<CefRequest> upstream) {
+    CEF_REQUIRE_UI_THREAD();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (canceled_) return;
+    }
+    CefRefPtr<CefURLRequest> req = CefURLRequest::Create(upstream, this, request_context_);
+    CefRefPtr<CefCallback> failCb;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (canceled_) {
+        if (req) req->Cancel();
+        return;
+      }
+      if (!req) {
+        completed_ = true;
+        headers_dispatched_ = true;
+        failCb = open_callback_;
+        open_callback_ = nullptr;
+      } else {
+        url_request_ = req;
+      }
+    }
+    if (failCb) {
+      failCb->Cancel();
+    }
+  }
+
+  void EnsureHeadersDispatched(CefRefPtr<CefURLRequest> request) {
+    CefRefPtr<CefCallback> cb;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (canceled_ || headers_dispatched_) return;
+      if (request && request->GetResponse()) {
+        upstream_response_ = request->GetResponse();
+      }
+      headers_dispatched_ = true;
+      cb = open_callback_;
+      open_callback_ = nullptr;
+    }
+    if (cb) {
+      cb->Continue();
+    }
+  }
+
+  void DequeuePendingReadLocked(CefRefPtr<CefResourceReadCallback>& outCb, int& outBytes) {
+    if (!read_callback_ || !pending_out_ || pending_max_ <= 0) return;
+    if (read_offset_ < buffer_.size()) {
+      size_t avail = buffer_.size() - read_offset_;
+      size_t toCopy = std::min(static_cast<size_t>(pending_max_), avail);
+      std::memcpy(pending_out_, buffer_.data() + read_offset_, toCopy);
+      read_offset_ += toCopy;
+      if (read_offset_ == buffer_.size()) {
+        buffer_.clear();
+        read_offset_ = 0;
+      }
+      outCb = read_callback_;
+      read_callback_ = nullptr;
+      pending_out_ = nullptr;
+      pending_max_ = 0;
+      outBytes = static_cast<int>(toCopy);
+    } else if (completed_) {
+      outCb = read_callback_;
+      read_callback_ = nullptr;
+      pending_out_ = nullptr;
+      pending_max_ = 0;
+      outBytes = 0;
+    }
+  }
+
+  std::mutex mutex_;
+  CefRefPtr<CefRequestContext> request_context_;
+  std::string forced_mime_;
+  CefRefPtr<CefURLRequest> url_request_;
+  CefRefPtr<CefResponse> upstream_response_;
+  CefRefPtr<CefCallback> open_callback_;
+  CefRefPtr<CefResourceReadCallback> read_callback_;
+  void* pending_out_ = nullptr;
+  int pending_max_ = 0;
+  std::vector<uint8_t> buffer_;
+  size_t read_offset_ = 0;
+  bool headers_dispatched_ = false;
+  bool completed_ = false;
+  bool canceled_ = false;
+  IMPLEMENT_REFCOUNTING(SXInlineMediaResourceHandler);
 };
 
 class SXSurrogateJSResourceHandler : public CefResourceHandler {
@@ -845,6 +1289,26 @@ bool SXBrowserClient::OnProcessMessageReceived(
   SXBrowserTab* strongTab = RetainTab();
   if (!strongTab) {
     return false;
+  }
+
+  if (name == "sx.copy_image_data") {
+    CefRefPtr<CefListValue> args = message->GetArgumentList();
+    if (args && args->GetSize() >= 1 && args->GetType(0) == VTYPE_STRING) {
+      std::string dataUrl = args->GetString(0).ToString();
+      size_t comma = dataUrl.find(',');
+      if (comma != std::string::npos && comma + 1 < dataUrl.size()) {
+        std::string meta = SXLowerASCII(dataUrl.substr(0, comma));
+        bool isPNG = (meta.find("image/png") != std::string::npos);
+        CefRefPtr<CefBinaryValue> decoded = CefBase64Decode(dataUrl.substr(comma + 1));
+        if (decoded && decoded->GetSize() > 0) {
+          std::vector<uint8_t> bytes(decoded->GetSize());
+          decoded->GetData(bytes.data(), bytes.size(), 0);
+          NSData* nsData = [NSData dataWithBytes:bytes.data() length:bytes.size()];
+          SXWriteImageBytesToGeneralPasteboard(nsData, isPNG ? YES : NO);
+        }
+      }
+    }
+    return true;
   }
 
   if (name == "sx.telemetry") {
@@ -1950,7 +2414,14 @@ void SXBrowserClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
             (frame && frame->IsMain()) ? 1 : 0, httpStatusCode);
     fflush(stderr);
   }
-  if (!frame || !frame->IsMain()) {
+  if (!frame) {
+    return;
+  }
+  if (!frame->IsMain()) {
+    std::string subUrl = frame->GetURL().ToString();
+    if (httpStatusCode == 0 || subUrl.rfind("chrome-error://", 0) == 0) {
+      SXEraseChromiumErrorPageInFrame(frame);
+    }
     return;
   }
 
@@ -1965,28 +2436,44 @@ void SXBrowserClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
   // 3) Advanced -> Custom CSS Style Sheet
   // 4) Advanced -> Press Tab to highlight each item on a webpage
   NSString* pageUrlStr = NSStringFromCefString(frame->GetURL());
-  if ([pageUrlStr hasPrefix:@"chrome-error://"]) {
-    // Erase Chromium's built-in "This site can't be reached" page completely so it can never be seen.
-    frame->ExecuteJavaScript(
-        "(function(){try{document.documentElement.innerHTML='<head></head><body style=\"margin:0;background:#F5F5F7;\"></body>';}catch(_){}})();",
-        frame->GetURL(), 0);
-    return;
+  if (httpStatusCode == 0 || [pageUrlStr hasPrefix:@"chrome-error://"]) {
+    // Erase Chromium's built-in "This site can't be reached" / "This page has been blocked by Chromium" page completely.
+    // CEF often reports the virtual failed URL rather than "chrome-error://" in frame->GetURL(); the JS itself checks
+    // `location.protocol === 'chrome-error:'` before clearing so normal non-HTTP pages are untouched.
+    SXEraseChromiumErrorPageInFrame(frame);
+    if ([pageUrlStr hasPrefix:@"chrome-error://"]) {
+      return;
+    }
   }
   if ([pageUrlStr hasPrefix:@"http://"] || [pageUrlStr hasPrefix:@"https://"]) {
     NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
     NSString* host = NormalizedHostFromURLString(pageUrlStr);
     NSMutableString* js = [NSMutableString string];
 
+    NSString* hostPolicyKey = host.length > 0 ? [NSString stringWithFormat:@"Safarium.SitePolicy.Auto-Play.%@", host] : nil;
+    NSString* globalPolicyKey = @"Safarium.SiteDefault.Auto-Play";
+    BOOL hasExplicitAutoPlayPolicy =
+        (hostPolicyKey && [ud objectForKey:hostPolicyKey] != nil) ||
+        ([ud objectForKey:globalPolicyKey] != nil);
     NSInteger autoPlayPolicy = SitePolicyIndexForCategory(@"Auto-Play", host, 1);
-    if (autoPlayPolicy == 1 || autoPlayPolicy == 2) {
+    // Never silently mute playing videos (`m.muted = true`) — that caused videos to start muted on load.
+    // Enforce playback pausing only when explicitly restricted to Never Auto-Play (2), or when the user
+    // explicitly configured Stop Media with Sound (1), and never block standalone media docs or user-activated pages.
+    if (autoPlayPolicy == 2 || (autoPlayPolicy == 1 && hasExplicitAutoPlayPolicy)) {
       [js appendFormat:
-        @"(function(){const mode=%ld;let interacted=false;"
+        @"(function(){try{"
+        @"const ct=(document.contentType||'').toLowerCase();"
+        @"if(ct.indexOf('video/')===0||ct.indexOf('audio/')===0)return;"
+        @"const mode=%ld;"
+        @"let interacted=!!(navigator.userActivation&&navigator.userActivation.hasBeenActive);"
         @"const mark=()=>{interacted=true;};"
         @"['pointerdown','keydown','click'].forEach(e=>window.addEventListener(e,mark,{capture:true,once:true,passive:true}));"
-        @"const enforce=(m)=>{if(!m||interacted)return;if(mode===2){if(!m.paused)try{m.pause();}catch(_){}}else if(mode===1){if(!m.muted&&!m.paused){m.muted=true;}}};"
+        @"const enforce=(m)=>{if(!m||interacted||(navigator.userActivation&&navigator.userActivation.hasBeenActive))return;"
+        @"if(mode===2){if(!m.paused)try{m.pause();}catch(_){}}"
+        @"else if(mode===1){if(!m.muted&&!m.paused)try{m.pause();}catch(_){}}};"
         @"document.querySelectorAll('video,audio').forEach(enforce);"
         @"window.addEventListener('play',e=>enforce(e.target),true);"
-        @"})();",
+        @"}catch(_){}})();",
         (long)autoPlayPolicy];
     }
 
@@ -2032,7 +2519,14 @@ void SXBrowserClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
 
     if (js.length > 0) {
       frame->ExecuteJavaScript(CefString(js.UTF8String), frame->GetURL(), 0);
+    } else {
+      // Scriptless documents (e.g. direct ImageDocument / MediaDocument / static HTML) defer V8 context creation
+      // in Blink until JS runs, which prevents `OnContextCreated` from installing `visualViewport.scale` telemetry.
+      // Force V8 context initialization with a no-op so pinch-to-zoom `pageScale` always reports accurately.
+      frame->ExecuteJavaScript("void 0;", frame->GetURL(), 0);
     }
+  } else if ([pageUrlStr hasPrefix:@"file://"] || [pageUrlStr hasPrefix:@"blob:"] || [pageUrlStr hasPrefix:@"data:"]) {
+    frame->ExecuteJavaScript("void 0;", frame->GetURL(), 0);
   }
 
   SXBrowserTab* strongTab = RetainTab();
@@ -2323,8 +2817,10 @@ void SXBrowserClient::OnBeforeContextMenu(
   NSArray<SXExtensionItem*>* extensions = [[SXExtensionManager sharedManager] installedExtensions];
   int nextExtCmd = kSXMenuExtensionBase;
   bool addedExtSep = false;
+  const bool isPrivateTab = is_incognito_.load(std::memory_order_acquire);
   for (SXExtensionItem* ext in extensions) {
     if (!ext.isEnabled) continue;
+    if (isPrivateTab && !ext.allowInPrivate) continue;
     NSArray<SXExtensionContextMenuItem*>* items =
         [[SXExtensionManager sharedManager] contextMenuItemsForExtensionID:ext.extensionID];
     if (!items.count) continue;
@@ -2441,6 +2937,7 @@ bool SXBrowserClient::OnContextMenuCommand(
     case kSXMenuDownloadLinkedFile: {
       std::string linkUrl = params->GetLinkUrl().ToString();
       if (!linkUrl.empty() && browser->GetHost()) {
+        explicit_download_urls_.insert(linkUrl);
         browser->GetHost()->StartDownload(CefString(linkUrl));
       }
       return true;
@@ -2448,6 +2945,7 @@ bool SXBrowserClient::OnContextMenuCommand(
     case kSXMenuDownloadLinkedFileAs: {
       std::string linkUrl = params->GetLinkUrl().ToString();
       if (!linkUrl.empty() && browser->GetHost()) {
+        explicit_download_urls_.insert(linkUrl);
         force_save_dialog_url_ = linkUrl;
         browser->GetHost()->StartDownload(CefString(linkUrl));
       }
@@ -2496,6 +2994,7 @@ bool SXBrowserClient::OnContextMenuCommand(
     case kSXMenuSaveImageToDownloads: {
       std::string imgUrl = params->GetSourceUrl().ToString();
       if (!imgUrl.empty() && browser->GetHost()) {
+        explicit_download_urls_.insert(imgUrl);
         browser->GetHost()->StartDownload(CefString(imgUrl));
       }
       return true;
@@ -2503,6 +3002,7 @@ bool SXBrowserClient::OnContextMenuCommand(
     case kSXMenuSaveImageAs: {
       std::string imgUrl = params->GetSourceUrl().ToString();
       if (!imgUrl.empty() && browser->GetHost()) {
+        explicit_download_urls_.insert(imgUrl);
         force_save_dialog_url_ = imgUrl;
         browser->GetHost()->StartDownload(CefString(imgUrl));
       }
@@ -2520,23 +3020,27 @@ bool SXBrowserClient::OnContextMenuCommand(
       return true;
     }
     case kSXMenuCopyImage: {
-      NSString* imgStr = NSStringFromCefString(params->GetSourceUrl());
-      NSURL* url = imgStr.length > 0 ? [NSURL URLWithString:imgStr] : nil;
-      if (url) {
-        NSURLSessionDataTask* task = [[NSURLSession sharedSession]
-            dataTaskWithURL:url
-          completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
-            (void)resp;
-            if (err || !data.length) return;
-            NSImage* img = [[NSImage alloc] initWithData:data];
-            if (!img) return;
-            dispatch_async(dispatch_get_main_queue(), ^{
-              NSPasteboard* pb = [NSPasteboard generalPasteboard];
-              [pb clearContents];
-              [pb writeObjects:@[img]];
-            });
-          }];
-        [task resume];
+      std::string imgUrl = params->GetSourceUrl().ToString();
+      int clickX = params->GetXCoord();
+      int clickY = params->GetYCoord();
+      if (!imgUrl.empty() && browser && browser->GetHost()) {
+        std::string lowerUrl = SXLowerASCII(imgUrl);
+        if (lowerUrl.rfind("blob:", 0) == 0 || lowerUrl.rfind("data:image/svg", 0) == 0) {
+          if (activeFrame && activeFrame->IsValid()) {
+            CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.copy_image_at");
+            CefRefPtr<CefListValue> args = msg->GetArgumentList();
+            args->SetInt(0, clickX);
+            args->SetInt(1, clickY);
+            args->SetString(2, imgUrl);
+            activeFrame->SendProcessMessage(PID_RENDERER, msg);
+          }
+        } else {
+          // DownloadImage uses this tab's own CefRequestContext (incognito cookies/session + Blink WebP/AVIF/PNG
+          // decoders) and falls back to the renderer frame if needed — never leaking through NSURLSession.
+          browser->GetHost()->DownloadImage(
+              CefString(imgUrl), false, 0, false,
+              new SXCopyImageDownloadCallback(activeFrame, clickX, clickY, imgUrl));
+        }
       }
       return true;
     }
@@ -2663,10 +3167,49 @@ bool SXBrowserClient::OnBeforeDownload(
     return true;  // Explicitly denied in Websites Settings
   }
 
+  std::string dlURL = download_item->GetURL().ToString();
+  std::string origURL = download_item->GetOriginalUrl().ToString();
+  const bool isExplicitDownload =
+      (explicit_download_urls_.erase(dlURL) > 0) ||
+      (!origURL.empty() && explicit_download_urls_.erase(origURL) > 0) ||
+      (!force_save_dialog_url_.empty() && (dlURL == force_save_dialog_url_ || origURL == force_save_dialog_url_));
+
+  // Direct video links and other browser-viewable files (e.g. .mov, .m4v, .mkv, or .mp4/.pdf/images served as
+  // application/octet-stream or Content-Disposition: attachment) should open inline in the tab like Safari
+  // unless the user explicitly requested a download.
+  if (!isExplicitDownload && browser && browser->GetMainFrame()) {
+    std::string inlineScheme = sx::privacy::ExtractSchemeFromURL(dlURL);
+    if (inlineScheme == "http" || inlineScheme == "https") {
+      std::string inferredMime = SXInferInlineViewableMIME(
+          dlURL, suggested_name.ToString(), download_item->GetMimeType().ToString());
+      if (!inferredMime.empty()) {
+        bool shouldIntercept = false;
+        {
+          std::lock_guard<std::mutex> lock(inline_media_mutex_);
+          if (inline_override_attempted_urls_.find(dlURL) == inline_override_attempted_urls_.end()) {
+            inline_override_attempted_urls_.insert(dlURL);
+            inline_override_mime_by_url_[dlURL] = inferredMime;
+            shouldIntercept = true;
+          }
+        }
+        if (shouldIntercept) {
+          CefRefPtr<CefFrame> mainFrame = browser->GetMainFrame();
+          CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(
+              [](CefRefPtr<CefFrame> f, std::string targetUrl) {
+                if (f && f->IsValid()) {
+                  f->LoadURL(CefString(targetUrl));
+                }
+              },
+              mainFrame, dlURL)));
+          return true;  // Cancel download silently without calling callback->Continue.
+        }
+      }
+    }
+  }
+
   NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
   NSInteger dlMode = [ud objectForKey:@"Safarium.Pref.DownloadLocation"] ? [ud integerForKey:@"Safarium.Pref.DownloadLocation"] : 0;
   bool showSaveDialog = (dlMode == 2);
-  std::string dlURL = download_item->GetURL().ToString();
   if (!force_save_dialog_url_.empty() && dlURL == force_save_dialog_url_) {
     showSaveDialog = true;
     force_save_dialog_url_.clear();
@@ -2998,6 +3541,13 @@ bool SXBrowserClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
   if (frame && frame->IsMain() && request) {
     std::string urlUtf8 = request->GetURL().ToString();
     if (!urlUtf8.empty() && urlUtf8.rfind("chrome-error://", 0) != 0 && !is_redirect) {
+      {
+        std::lock_guard<std::mutex> lock(inline_media_mutex_);
+        if (inline_override_mime_by_url_.find(urlUtf8) == inline_override_mime_by_url_.end()) {
+          inline_override_mime_by_url_.clear();
+          inline_override_attempted_urls_.clear();
+        }
+      }
       std::lock_guard<std::mutex> lock(nav_privacy_mutex_);
       last_cert_error_url_.clear();
       suppressed_fallback_error_url_.clear();
@@ -3252,6 +3802,25 @@ CefRefPtr<CefResourceHandler> SXBrowserClient::GetResourceHandler(
   CefRefPtr<CefResourceHandler> mediaHandler = CreateSXMediaResourceHandler(request);
   if (mediaHandler) {
     return mediaHandler;
+  }
+
+  if (browser && request) {
+    cef_resource_type_t rtype = request->GetResourceType();
+    if (rtype == RT_MAIN_FRAME || rtype == RT_MEDIA || rtype == RT_OBJECT || rtype == RT_IMAGE) {
+      std::string reqUrl = request->GetURL().ToString();
+      std::string forcedMime;
+      {
+        std::lock_guard<std::mutex> lock(inline_media_mutex_);
+        auto it = inline_override_mime_by_url_.find(reqUrl);
+        if (it != inline_override_mime_by_url_.end()) {
+          forcedMime = it->second;
+        }
+      }
+      if (!forcedMime.empty() && browser->GetHost()) {
+        return new SXInlineMediaResourceHandler(browser->GetHost()->GetRequestContext(),
+                                                std::move(forcedMime));
+      }
+    }
   }
 
   if (!request || request->GetResourceType() == RT_MAIN_FRAME) {

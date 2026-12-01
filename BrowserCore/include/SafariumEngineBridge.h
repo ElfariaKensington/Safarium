@@ -552,8 +552,22 @@ SX_EXPORT
 - (void)stopFindingAndClearSelection:(BOOL)clearSelection;
 
 /// Captures a crisp Retina snapshot of the rendered tab surface (for Tab Overview cards).
-/// If the tab is currently hidden, returns `cachedSnapshot` if available.
+/// If the tab is currently hidden and `forceRefresh` is NO, returns `cachedSnapshot` when its size still matches.
 - (void)captureSnapshotWithCompletion:(void (^)(NSImage * _Nullable image))completion;
+- (void)captureSnapshotForceRefresh:(BOOL)forceRefresh
+                         completion:(void (^)(NSImage * _Nullable image))completion;
+/// Lightweight (<1 ms) wake-up for a hidden tab behind the active tab/overview so Chromium composites
+/// a fresh frame at the current bounds in parallel while Tab Overview's exit zoom runs.
+- (void)prewarmHiddenSurfaceForReveal;
+/// Keeps a background tab rendering invisibly behind the active tab/overview so Tab Overview can display
+/// its live 120 Hz `CALayerHost` GPU mirror without stealing focus, audio mute state, or active tab state.
+- (void)setLiveOverviewMirrorActive:(BOOL)active;
+/// Forces Chromium to re-sync viewport/top-inset layout and repaint its view without reloading the page
+/// (called when browser chrome layout changes: sidebar, tab layout, favorites bar, find bar, toolbar style).
+- (void)requestRedrawForLayoutChange;
+/// Queries Chromium's `Page.getLayoutMetrics` when renderer JS scale telemetry is unavailable (e.g.
+/// CSP `sandbox` / `script-src 'none'` image documents like GitHub user images) so `pageScale` stays accurate.
+- (void)refreshPageScaleFromEngine;
 
 @end
 

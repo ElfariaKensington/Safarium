@@ -424,7 +424,7 @@ final class NavigationContinuityTests: HermeticTestCase {
             return XCTFail("missing tabOverviewView")
         }
         XCTAssertEqual(wcOverview.toolbarTopInsetPoints,
-                       SafariMetrics.toolbarHeight + 34.0,
+                       SafariMetrics.toolbarHeight + SafariMetrics.separateTabStripBarHeight,
                        accuracy: 0.5)
     }
 

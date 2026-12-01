@@ -12,7 +12,7 @@ import AppKit
 ///   indented tabs (`18×18 pt` favicon at `x = 41` + `13.5 pt` `#000000` at `x = 65`), `iCloud Tabs` & `Saved`
 ///   (`13 pt` gap, `12 pt` semibold secondary at `x = 17`), and `16.5 pt` `#007AFF` rows (`iphone`, `book`,
 ///   `eyeglasses`, `shared.with.you`) + interactive `Bookmarks` drill-down from `bookmarks.json`.
-final class SafariSidebarView: NSView, NSSearchFieldDelegate {
+final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDestination {
     var onSelectTab: ((String) -> Void)?
     var onCloseTab: ((String) -> Void)?
     var onNewTab: (() -> Void)?
@@ -40,6 +40,25 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate {
     // 52pt top header with 76x38 Liquid Glass capsule [plus.square.on.square | sidebar.left]
     private let headerBar = NSView()
     private let headerGlassCluster = GlassToolbarClusterView(spacing: 0, mergeSpacing: 0)
+
+    /// Hides the sidebar header capsule during the 120Hz open/close slide while the toolbar's own
+    /// sidebar capsule glides seamlessly across the same pixels (zero pop / zero double vision).
+    func setHeaderControlsHiddenForSlide(_ hidden: Bool) {
+        headerGlassCluster.isHidden = hidden
+        headerGlassCluster.alphaValue = hidden ? 0.0 : 1.0
+        headerGlassCluster.layer?.transform = CATransform3DIdentity
+    }
+
+    /// Positions and fades the unclipped sidebar header capsule during the 120Hz sidebar slide
+    /// so `[+ | sidebar]` crossfades directly in lockstep with the sliding toolbar sidebar button.
+    func applyHeaderSlideTransform(deltaX: CGFloat, alpha: CGFloat) {
+        let clampedAlpha = max(0.0, min(1.0, alpha))
+        headerGlassCluster.isHidden = clampedAlpha <= 0.001
+        headerGlassCluster.alphaValue = clampedAlpha
+        headerGlassCluster.layer?.transform = abs(deltaX) > 0.01
+            ? CATransform3DMakeTranslation(deltaX, 0.0, 0.0)
+            : CATransform3DIdentity
+    }
     private lazy var headerCapsule: GlassActionCapsule = GlassActionCapsule(specs: [
         .init(id: "newTabGroup", symbolName: "plus.square.on.square", tooltip: "New Tab (⌘T)", width: 33, pointSize: 16.0, weight: .regular, onClick: { [weak self] in self?.onNewTab?() }),
         .init(id: "hideSidebar", symbolName: "sidebar.left", tooltip: "Hide Sidebar (⌘⇧L)", width: 33, pointSize: 16.0, weight: .regular, onClick: { [weak self] in self?.onToggleSidebar?() })
@@ -54,7 +73,7 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate {
         super.init(frame: frameRect)
         setupHierarchy()
         rebuildContent()
-        registerForDraggedTypes([.URL, .fileURL, .string])
+        registerForDraggedTypes([.URL, .fileURL, .string, .tiff, .png])
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(favoritesDidChange),
@@ -73,23 +92,96 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate {
         NotificationCenter.default.removeObserver(self)
     }
 
+    private var springLoadTargetTabID: String?
+
+    private func liveTabRow(atWindowPoint loc: NSPoint) -> SidebarLiveTabRowView? {
+        contentStack.arrangedSubviews
+            .compactMap { $0 as? SidebarLiveTabRowView }
+            .first { row in
+                let pt = row.convert(loc, from: nil)
+                return row.bounds.contains(pt)
+            }
+    }
+
+    private func clearSpringLoadState() {
+        springLoadTargetTabID = nil
+        for case let row as SidebarLiveTabRowView in contentStack.arrangedSubviews {
+            row.setSpringLoadHighlight(.none)
+        }
+    }
+
+    private func updateSpringLoadTarget(for sender: NSDraggingInfo) -> NSSpringLoadingOptions {
+        guard let hit = liveTabRow(atWindowPoint: sender.draggingLocation) else {
+            clearSpringLoadState()
+            return []
+        }
+        let isActive = tabItems.first(where: { $0.id == hit.tabID })?.isActive ?? false
+        if isActive {
+            clearSpringLoadState()
+            return []
+        }
+        if springLoadTargetTabID != hit.tabID {
+            for case let row as SidebarLiveTabRowView in contentStack.arrangedSubviews where row.tabID != hit.tabID {
+                row.setSpringLoadHighlight(.none)
+            }
+            springLoadTargetTabID = hit.tabID
+        }
+        return .enabled
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        return CompactTabAddressBar.extractDroppedURL(from: sender.draggingPasteboard) != nil ? .copy : []
+        if CompactTabAddressBar.extractDroppedURL(from: sender.draggingPasteboard) != nil { return .copy }
+        return liveTabRow(atWindowPoint: sender.draggingLocation) != nil ? .generic : []
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        return CompactTabAddressBar.extractDroppedURL(from: sender.draggingPasteboard) != nil ? .copy : []
+        if CompactTabAddressBar.extractDroppedURL(from: sender.draggingPasteboard) != nil { return .copy }
+        return liveTabRow(atWindowPoint: sender.draggingLocation) != nil ? .generic : []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        clearSpringLoadState()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        clearSpringLoadState()
+    }
+
+    func springLoadingEntered(_ draggingInfo: NSDraggingInfo) -> NSSpringLoadingOptions {
+        updateSpringLoadTarget(for: draggingInfo)
+    }
+
+    func springLoadingUpdated(_ draggingInfo: NSDraggingInfo) -> NSSpringLoadingOptions {
+        updateSpringLoadTarget(for: draggingInfo)
+    }
+
+    func springLoadingHighlightChanged(_ draggingInfo: NSDraggingInfo) {
+        let highlight = draggingInfo.springLoadingHighlight
+        guard let targetID = springLoadTargetTabID else {
+            clearSpringLoadState()
+            return
+        }
+        for case let row as SidebarLiveTabRowView in contentStack.arrangedSubviews {
+            row.setSpringLoadHighlight(row.tabID == targetID ? highlight : .none)
+        }
+    }
+
+    func springLoadingActivated(_ activated: Bool, draggingInfo: NSDraggingInfo) {
+        let targetID = springLoadTargetTabID
+        clearSpringLoadState()
+        guard activated, let targetID else { return }
+        onSelectTab?(targetID)
+    }
+
+    func springLoadingExited(_ draggingInfo: NSDraggingInfo) {
+        clearSpringLoadState()
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        clearSpringLoadState()
         guard let url = CompactTabAddressBar.extractDroppedURL(from: sender.draggingPasteboard) else { return false }
         let cmdHeld = NSEvent.modifierFlags.contains(.command)
-        let hitRow = contentStack.arrangedSubviews
-            .compactMap { $0 as? SidebarLiveTabRowView }
-            .first { row in
-                let pt = row.convert(sender.draggingLocation, from: nil)
-                return row.bounds.contains(pt)
-            }
+        let hitRow = liveTabRow(atWindowPoint: sender.draggingLocation)
         onDropURL?(url, hitRow?.tabID, cmdHeld || hitRow == nil)
         return true
     }
@@ -113,9 +205,12 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate {
     private func setupHierarchy() {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
+        layer?.masksToBounds = false
 
         // Native macOS 27 `.sidebar` vibrancy + adaptive dark mode tint overlay
         visualEffectView.translatesAutoresizingMaskIntoConstraints = false
+        visualEffectView.wantsLayer = true
+        visualEffectView.layer?.masksToBounds = true
         visualEffectView.material = .sidebar
         visualEffectView.blendingMode = .behindWindow
         visualEffectView.state = .active
@@ -152,17 +247,21 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate {
             separatorLine.widthAnchor.constraint(equalToConstant: 0.5)
         ])
 
-        // 52pt top header bar aligned cleanly with unified NSToolbar
+        // 52pt top header bar aligned cleanly with unified NSToolbar (sibling above visualEffectView so
+        // `headerGlassCluster` can slide unclipped across the sidebar edge during open/close animations).
         headerBar.translatesAutoresizingMaskIntoConstraints = false
-        visualEffectView.addSubview(headerBar)
+        headerBar.wantsLayer = true
+        headerBar.layer?.masksToBounds = false
+        addSubview(headerBar, positioned: .above, relativeTo: visualEffectView)
         NSLayoutConstraint.activate([
-            headerBar.leadingAnchor.constraint(equalTo: visualEffectView.leadingAnchor),
-            headerBar.trailingAnchor.constraint(equalTo: visualEffectView.trailingAnchor, constant: -0.5),
-            headerBar.topAnchor.constraint(equalTo: visualEffectView.topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -0.5),
+            headerBar.topAnchor.constraint(equalTo: topAnchor),
             headerBar.heightAnchor.constraint(equalToConstant: SafariMetrics.toolbarHeight)
         ])
 
         headerGlassCluster.addArrangedView(headerCapsule)
+        headerGlassCluster.wantsLayer = true
         headerBar.addSubview(headerGlassCluster)
         NSLayoutConstraint.activate([
             headerGlassCluster.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -4.5),
@@ -180,7 +279,7 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate {
         NSLayoutConstraint.activate([
             scrollView.leadingAnchor.constraint(equalTo: visualEffectView.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: visualEffectView.trailingAnchor, constant: -0.5),
-            scrollView.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
+            scrollView.topAnchor.constraint(equalTo: visualEffectView.topAnchor, constant: SafariMetrics.toolbarHeight),
             scrollView.bottomAnchor.constraint(equalTo: visualEffectView.bottomAnchor)
         ])
 
@@ -1125,6 +1224,24 @@ private final class SidebarLiveTabRowView: NSView, NSGestureRecognizerDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         pillView.layer?.backgroundColor = NSColor.clear.cgColor
+        CATransaction.commit()
+    }
+
+    func setSpringLoadHighlight(_ highlight: NSSpringLoadingHighlight) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch highlight {
+        case .emphasized:
+            pillView.layer?.backgroundColor = isDarkMode
+                ? NSColor.white.withAlphaComponent(0.18).cgColor
+                : NSColor.black.withAlphaComponent(0.12).cgColor
+        case .standard:
+            pillView.layer?.backgroundColor = isDarkMode
+                ? NSColor.white.withAlphaComponent(0.08).cgColor
+                : NSColor.black.withAlphaComponent(0.05).cgColor
+        default:
+            pillView.layer?.backgroundColor = NSColor.clear.cgColor
+        }
         CATransaction.commit()
     }
 

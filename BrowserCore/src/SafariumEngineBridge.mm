@@ -25,6 +25,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 #import <IOSurface/IOSurface.h>
@@ -1060,6 +1061,69 @@ static id SXWebContentsBeginDraggingSession(
   return gSXOrigWebContentsBeginDrag(self, _cmd, items, event, source);
 }
 
+static BOOL SXSafeMSVCheckEntitlement(id self,
+                                      SEL _cmd,
+                                      NSString *entitlement,
+                                      NSString *group,
+                                      BOOL shouldLog) {
+  if (entitlement.length == 0) {
+    return NO;
+  }
+  SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
+  if (!task) {
+    return NO;
+  }
+  BOOL entitled = NO;
+  CFErrorRef error = NULL;
+  if (group.length > 0) {
+    CFTypeRef value =
+        SecTaskCopyValueForEntitlement(task, (__bridge CFStringRef)group, &error);
+    if (value) {
+      if (CFGetTypeID(value) == CFArrayGetTypeID()) {
+        entitled = [(__bridge NSArray *)value containsObject:entitlement];
+      }
+      CFRelease(value);
+    }
+  } else {
+    CFTypeRef value =
+        SecTaskCopyValueForEntitlement(task, (__bridge CFStringRef)entitlement, &error);
+    if (value) {
+      if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+        entitled = CFBooleanGetValue((CFBooleanRef)value) ? YES : NO;
+      }
+      CFRelease(value);
+    }
+  }
+  if (error) {
+    // Release exactly once (macOS MediaServices double-releases error when non-NULL).
+    CFRelease(error);
+  }
+  CFRelease(task);
+  return entitled;
+}
+
+static void SXInstallMediaServicesEntitlementCrashGuard(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    // macOS MediaServices +[MSVEntitlementUtilities _checkBooleanEntitlement:task:] and
+    // _checkArrayEntitlement:group:task: double-release the CFErrorRef returned by
+    // SecTaskCopyValueForEntitlement (ARC __bridge_transfer + manual CFRelease), causing
+    // SIGSEGV in -[_EntitlementCheckResult .cxx_destruct] on MediaRemote artwork threads.
+    Class cls = NSClassFromString(@"MSVEntitlementUtilities");
+    if (!cls) {
+      dlopen("/System/Library/PrivateFrameworks/MediaServices.framework/MediaServices",
+             RTLD_LAZY | RTLD_LOCAL);
+      cls = NSClassFromString(@"MSVEntitlementUtilities");
+    }
+    if (!cls) return;
+    SEL sel = NSSelectorFromString(@"_checkEntitlement:inGroup:shouldLogForMissingEntitlement:");
+    Method m = class_getClassMethod(cls, sel);
+    if (m) {
+      method_setImplementation(m, (IMP)SXSafeMSVCheckEntitlement);
+    }
+  });
+}
+
 static void SXInstallWebContentsDragHook(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -1394,6 +1458,7 @@ static void SXApplyPreferencesDictionaryToContext(
   BOOL _closeNotified;
   BOOL _incognito;
   BOOL _tabActiveState;
+  BOOL _liveOverviewMirrorActive;
   BOOL _hasEverBeenActivated;
   BOOL _autoMutedForBackgroundLoad;
   BOOL _mainFrameLoading;
@@ -1425,6 +1490,8 @@ static void SXApplyPreferencesDictionaryToContext(
   CGFloat _standbyScale;
   CFTimeInterval _standbyCapturedAt;
   CGFloat _standbyScrollY;
+  BOOL _hasRendererScaleTelemetry;
+  BOOL _layoutMetricsQueryInFlight;
 }
 
 @property (nonatomic, weak) SXEngineRuntime *runtime;
@@ -1678,12 +1745,298 @@ class SXAuthPopupClient : public CefClient,
     }
   }
 
+  void OnLoadStart(CefRefPtr<CefBrowser> browser,
+                   CefRefPtr<CefFrame> frame,
+                   TransitionType transition_type) override {
+    (void)browser;
+    (void)transition_type;
+    if (!frame || !frame->IsMain()) return;
+    std::string u = frame->GetURL().ToString();
+    if (u.rfind("chrome-error://", 0) == 0) return;
+    if (suppress_next_load_start_clear_) {
+      suppress_next_load_start_clear_ = false;
+      return;
+    }
+    SXBrowserTab *strongTab = tab_;
+    if (strongTab) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [strongTab handleAuthPopupLoadStarted];
+      });
+    }
+  }
+
+  void OnLoadEnd(CefRefPtr<CefBrowser> browser,
+                 CefRefPtr<CefFrame> frame,
+                 int httpStatusCode) override {
+    (void)browser;
+    if (!frame) return;
+    std::string u = frame->GetURL().ToString();
+    if (httpStatusCode == 0 || u.rfind("chrome-error://", 0) == 0) {
+      SXEraseChromiumErrorPageInFrame(frame);
+    }
+  }
+
+  void OnLoadError(CefRefPtr<CefBrowser> browser,
+                   CefRefPtr<CefFrame> frame,
+                   ErrorCode errorCode,
+                   const CefString& errorText,
+                   const CefString& failedUrl) override {
+    (void)browser;
+    if (!frame || !frame->IsMain() || errorCode == ERR_ABORTED) return;
+    suppress_next_load_start_clear_ = true;
+    SXEraseChromiumErrorPageInFrame(frame);
+    std::string errUtf8 = errorText.ToString();
+    std::string urlUtf8 = failedUrl.ToString();
+    NSString *errText = [NSString stringWithUTF8String:errUtf8.c_str()] ?: @"";
+    NSString *urlStr = [NSString stringWithUTF8String:urlUtf8.c_str()] ?: @"";
+    NSURL *url = urlStr.length > 0 ? [NSURL URLWithString:urlStr] : nil;
+    NSInteger code = (NSInteger)errorCode;
+    SXBrowserTab *strongTab = tab_;
+    if (strongTab) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [strongTab handleAuthPopupLoadError:code errorText:errText failedURL:url];
+      });
+    }
+  }
+
  private:
   __weak SXBrowserTab *tab_;
+  bool suppress_next_load_start_clear_ = false;
   IMPLEMENT_REFCOUNTING(SXAuthPopupClient);
 };
 
 }  // namespace
+
+@interface SXNativeLoadErrorOverlayView : NSView
+@property (nonatomic, strong) NSTextField *headingLabel;
+@property (nonatomic, strong) NSTextField *detailLabel;
+- (void)configureWithErrorCode:(NSInteger)errorCode
+                     errorText:(nullable NSString *)errorText
+                     failedURL:(nullable NSURL *)failedURL;
+@end
+
+static NSString *SXNativeLoadErrorDetailText(NSInteger errorCode,
+                                             NSString * _Nullable errorText,
+                                             NSURL * _Nullable failedURL) {
+  NSString *rawURL = failedURL.absoluteString ?: @"";
+  NSString *urlDisplay = [rawURL stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
+  NSString *scheme = failedURL.scheme.lowercaseString ?: @"";
+  NSString *host = failedURL.host.length > 0 ? failedURL.host : urlDisplay;
+
+  switch (errorCode) {
+    case -20:   // ERR_BLOCKED_BY_CLIENT
+    case -27:   // ERR_BLOCKED_BY_RESPONSE
+    case -30:   // ERR_BLOCKED_BY_CSP
+      if ([scheme isEqualToString:@"chrome-extension"]) {
+        return @"Safarium can’t open this extension page because access to it was blocked.";
+      }
+      if (urlDisplay.length > 0) {
+        return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because access to this page was blocked.", urlDisplay];
+      }
+      return @"Safarium can’t open this page because access to it was blocked.";
+    case -105:
+    case -137:
+      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because Safarium can’t find the server “%@”.", urlDisplay, host];
+    case -106:
+      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because your Mac is not connected to the Internet.", urlDisplay];
+    case -102:
+      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because Safarium can’t connect to the server “%@”.", urlDisplay, host];
+    case -118:
+    case -7:
+      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because the server where this page is located isn’t responding.", urlDisplay];
+    case -100:
+    case -101:
+    case -103:
+    case -104:
+    case -324:
+      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because the server unexpectedly dropped the connection. This sometimes occurs when the server is busy. Wait for a few minutes, and then try again.", urlDisplay];
+    case -310:
+      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because too many redirects occurred trying to open “%@”.", urlDisplay, urlDisplay];
+    case -300:
+    case -301:
+    case -302:
+      return [NSString stringWithFormat:@"Safarium can’t open “%@” because macOS doesn’t recognize Internet addresses starting with “%@”.", urlDisplay, scheme];
+    default:
+      if ((errorCode >= -217 && errorCode <= -200) || errorCode == -107 || errorCode == -113 || errorCode == -117) {
+        return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because Safarium can’t establish a secure connection to the server “%@”.", urlDisplay, host];
+      }
+      break;
+  }
+
+  NSString *cleaned = [errorText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+  if ([scheme isEqualToString:@"chrome-extension"]) {
+    return @"Safarium can’t open this extension page because access to it was blocked.";
+  }
+  if (cleaned.length == 0 || [cleaned rangeOfString:@"BLOCKED" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+    if (urlDisplay.length > 0) {
+      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because access to this page was blocked.", urlDisplay];
+    }
+    return @"Safarium can’t open this page right now.";
+  }
+  if (urlDisplay.length > 0) {
+    return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because an error occurred (%@).", urlDisplay, cleaned];
+  }
+  return [NSString stringWithFormat:@"Safarium can’t open this page because an error occurred (%@).", cleaned];
+}
+
+@implementation SXNativeLoadErrorOverlayView
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+  self = [super initWithFrame:frameRect];
+  if (self) {
+    self.wantsLayer = YES;
+    self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    NSStackView *stack = [[NSStackView alloc] initWithFrame:NSZeroRect];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeCenterX;
+    stack.spacing = 12.0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:stack];
+
+    _headingLabel = [NSTextField labelWithString:@"Safarium Can’t Open the Page"];
+    _headingLabel.font = [NSFont systemFontOfSize:22.0 weight:NSFontWeightBold];
+    _headingLabel.alignment = NSTextAlignmentCenter;
+    _headingLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    _headingLabel.maximumNumberOfLines = 2;
+
+    _detailLabel = [NSTextField wrappingLabelWithString:@""];
+    _detailLabel.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular];
+    _detailLabel.alignment = NSTextAlignmentCenter;
+    _detailLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    _detailLabel.maximumNumberOfLines = 6;
+    [_detailLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    [stack addArrangedSubview:_headingLabel];
+    [stack addArrangedSubview:_detailLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+      [stack.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+      [stack.centerYAnchor constraintEqualToAnchor:self.centerYAnchor constant:4.0],
+      [stack.widthAnchor constraintLessThanOrEqualToConstant:480.0],
+      [stack.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor constant:28.0],
+      [stack.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-28.0],
+      [_detailLabel.widthAnchor constraintLessThanOrEqualToConstant:440.0],
+    ]];
+    [self syncColors];
+  }
+  return self;
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+  [super viewDidChangeEffectiveAppearance];
+  [self syncColors];
+}
+
+- (void)layout {
+  [super layout];
+  CGFloat w = self.bounds.size.width;
+  CGFloat headingSize = (w >= 560.0) ? 26.0 : ((w >= 420.0) ? 22.0 : 19.0);
+  if (fabs(_headingLabel.font.pointSize - headingSize) > 0.1) {
+    _headingLabel.font = [NSFont systemFontOfSize:headingSize weight:NSFontWeightBold];
+  }
+}
+
+- (void)syncColors {
+  NSAppearanceName match = [self.effectiveAppearance bestMatchFromAppearancesWithNames:@[
+    NSAppearanceNameDarkAqua, NSAppearanceNameAqua
+  ]];
+  BOOL isDark = [match isEqualToString:NSAppearanceNameDarkAqua];
+  NSColor *bg = isDark
+                    ? [NSColor colorWithSRGBRed:30.0 / 255.0 green:30.0 / 255.0 blue:30.0 / 255.0 alpha:1.0]
+                    : [NSColor colorWithSRGBRed:0.965 green:0.965 blue:0.965 alpha:1.0];
+  NSColor *ink = isDark
+                     ? [NSColor colorWithSRGBRed:0.60 green:0.60 blue:0.62 alpha:1.0]
+                     : [NSColor colorWithSRGBRed:0.495 green:0.495 blue:0.498 alpha:1.0];
+  self.layer.backgroundColor = bg.CGColor;
+  _headingLabel.textColor = ink;
+  if (_detailLabel.stringValue.length > 0) {
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.alignment = NSTextAlignmentCenter;
+    para.lineSpacing = 3.0;
+    _detailLabel.attributedStringValue = [[NSAttributedString alloc]
+        initWithString:_detailLabel.stringValue
+            attributes:@{
+              NSFontAttributeName : [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular],
+              NSForegroundColorAttributeName : ink,
+              NSParagraphStyleAttributeName : para,
+            }];
+  } else {
+    _detailLabel.textColor = ink;
+  }
+}
+
+- (void)configureWithErrorCode:(NSInteger)errorCode
+                     errorText:(nullable NSString *)errorText
+                     failedURL:(nullable NSURL *)failedURL {
+  _headingLabel.stringValue = @"Safarium Can’t Open the Page";
+  _detailLabel.stringValue = SXNativeLoadErrorDetailText(errorCode, errorText, failedURL);
+  [self syncColors];
+}
+
+@end
+
+void SXShowNativeLoadErrorOverlay(NSView * _Nullable hostView,
+                                  NSInteger errorCode,
+                                  NSString * _Nullable errorText,
+                                  NSURL * _Nullable failedURL) {
+  if (!hostView) return;
+  void (^present)(void) = ^{
+    SXNativeLoadErrorOverlayView *overlay = nil;
+    for (NSView *sub in hostView.subviews) {
+      if ([sub isKindOfClass:[SXNativeLoadErrorOverlayView class]]) {
+        overlay = (SXNativeLoadErrorOverlayView *)sub;
+        break;
+      }
+    }
+    if (!overlay) {
+      overlay = [[SXNativeLoadErrorOverlayView alloc] initWithFrame:hostView.bounds];
+      [hostView addSubview:overlay positioned:NSWindowAbove relativeTo:nil];
+    } else {
+      overlay.frame = hostView.bounds;
+      if (hostView.subviews.lastObject != overlay) {
+        [overlay removeFromSuperview];
+        [hostView addSubview:overlay positioned:NSWindowAbove relativeTo:nil];
+      }
+    }
+    overlay.hidden = NO;
+    [overlay configureWithErrorCode:errorCode errorText:errorText failedURL:failedURL];
+  };
+  if (NSThread.isMainThread) {
+    present();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), present);
+  }
+}
+
+void SXHideNativeLoadErrorOverlay(NSView * _Nullable hostView) {
+  if (!hostView) return;
+  void (^hide)(void) = ^{
+    for (NSView *sub in [hostView.subviews copy]) {
+      if ([sub isKindOfClass:[SXNativeLoadErrorOverlayView class]]) {
+        [sub removeFromSuperview];
+      }
+    }
+  };
+  if (NSThread.isMainThread) {
+    hide();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), hide);
+  }
+}
+
+void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
+  if (!frame || !frame->IsValid()) return;
+  static const char kWipeJS[] =
+      "(function(){try{"
+      "if((location.protocol||'')!=='chrome-error:')return;"
+      "var d=window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches;"
+      "var bg=d?'#1E1E1E':'#F6F6F6';"
+      "document.documentElement.innerHTML='<head></head><body style=\"margin:0;background:'+bg+';\"></body>';"
+      "}catch(_){}})();";
+  frame->ExecuteJavaScript(kWipeJS, frame->GetURL(), 0);
+}
 
 @interface SXDevToolsWindowDelegate : NSObject <NSWindowDelegate>
 @property (nonatomic, weak, nullable) SXBrowserTab *ownerTab;
@@ -1777,7 +2130,7 @@ class SXAuthPopupClient : public CefClient,
   if (self) {
     _runtime = runtime;
     _incognito = incognito;
-    _topContentInset = 48.0;  // SafariMetrics.toolbarHeight; the shell updates it (e.g. separate tab strip)
+    _topContentInset = 52.0;  // SafariMetrics.toolbarHeight; the shell updates it (e.g. Soft Edge / separate tab strip)
     _tabActiveState = active;
     _hasEverBeenActivated = active;
     _tabIdentifier = [[NSUUID UUID] UUIDString];
@@ -1957,22 +2310,44 @@ class SXAuthPopupClient : public CefClient,
   }
 }
 
+- (void)clearAutoMuteIfNeeded {
+  if (_autoMutedForBackgroundLoad && _browser && _browser->GetHost()) {
+    _autoMutedForBackgroundLoad = NO;
+    _browser->GetHost()->SetAudioMuted(false);
+  }
+}
+
 - (void)setTabActive:(BOOL)active {
   if (_isClosed) {
     return;
   }
+  _liveOverviewMirrorActive = NO;
   if (active) {
     _hasEverBeenActivated = YES;
+    [self clearAutoMuteIfNeeded];
   }
   BOOL currentlyVisible = !self.hostView.isHidden &&
                           self.hostView.alphaValue > 0.99 &&
                           !self.hostView.layer.hidden;
   if (active && currentlyVisible && _tabActiveState) {
-    // Already active & visible: avoid redundant needsDisplay / NotifyScreenInfoChanged / colorSampler thrash
-    // that causes a visible page flicker on every link click.
-    if (self.hostView.superview && !NSEqualRects(self.hostView.frame, self.hostView.superview.bounds)) {
-      self.hostView.frame = self.hostView.superview.bounds;
+    // Already active & visible: ensure host audio/visibility gate is released without triggering
+    // redundant needsDisplay / NotifyScreenInfoChanged / colorSampler thrash on link clicks.
+    if (_browser && _browser->GetHost()) {
+      _browser->GetHost()->WasHidden(false);
+    }
+    [self pushBackgroundMediaGateToMainFrame];
+    if (_currentOvershootScale < 0.9995) {
+      [self stopOvershootAnimation];
+      [self applyHostOvershootTransform:1.0];
+    }
+    if (self.hostView.superview) {
+      if (!NSEqualRects(self.hostView.frame, self.hostView.superview.bounds)) {
+        self.hostView.frame = self.hostView.superview.bounds;
+      }
       SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
+      if (_browser && _browser->GetHost()) {
+        _browser->GetHost()->WasResized();
+      }
     }
     return;
   }
@@ -2016,9 +2391,16 @@ class SXAuthPopupClient : public CefClient,
       }
     }
     [self pushBackgroundMediaGateToMainFrame];
+    if (_currentOvershootScale < 0.9995) {
+      [self stopOvershootAnimation];
+      [self applyHostOvershootTransform:1.0];
+    }
     if (self.hostView.superview) {
       self.hostView.frame = self.hostView.superview.bounds;
       SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
+      if (_browser && _browser->GetHost()) {
+        _browser->GetHost()->WasResized();
+      }
     }
     [self handleHostViewVisibilityChanged:NO];
     [self presentStandbyForTabShow];
@@ -2069,10 +2451,20 @@ class SXAuthPopupClient : public CefClient,
       }
     }
   } else {
+    // Only a truly activated tab may transition out of background-deferred media / unmute / take focus.
+    // Temporary unhides (e.g. overview live mirroring or snapshot capture) must never wake or play media
+    // in a background tab the user has not switched to.
+    if (!_tabActiveState) {
+      return;
+    }
+    _hasEverBeenActivated = YES;
     if (_browser && _browser->GetHost()) {
+      _browser->GetHost()->WasHidden(false);
+      [self clearAutoMuteIfNeeded];
       _browser->GetHost()->NotifyScreenInfoChanged();
       _browser->GetHost()->SetFocus(true);
     }
+    [self pushBackgroundMediaGateToMainFrame];
     // Restore first responder to Chromium's RenderWidgetHostViewCocoa unless the user
     // is actively typing in an AppKit text field (such as the address bar or search bar).
     NSWindow *window = self.hostView.window;
@@ -2108,6 +2500,36 @@ class SXAuthPopupClient : public CefClient,
   if (_browser && _browser->GetHost()) {
     _browser->GetHost()->NotifyScreenInfoChanged();
   }
+}
+
+- (void)requestRedrawForLayoutChange {
+  if (_isClosed) {
+    return;
+  }
+  if (self.hostView.superview && !NSEqualRects(self.hostView.frame, self.hostView.superview.bounds)) {
+    self.hostView.frame = self.hostView.superview.bounds;
+  }
+  [self.hostView syncLayoutAndVisibility];
+  [self pushTopContentInsetToMainFrame];
+  [self.hostView setNeedsLayout:YES];
+  [self.hostView layoutSubtreeIfNeeded];
+  [self.hostView setNeedsDisplay:YES];
+  [self.hostView.layer setNeedsDisplay];
+  NSView *rwhv = SXFindFocusableWebView(self.hostView, self.hostView.devToolsContainer);
+  if (rwhv) {
+    [rwhv setNeedsLayout:YES];
+    [rwhv setNeedsDisplay:YES];
+    [rwhv.layer setNeedsDisplay];
+  }
+  if (_tabActiveState) {
+    [self.colorSampler notifyResizeActivity];
+  }
+  if (_browser && _browser->GetHost()) {
+    _browser->GetHost()->NotifyScreenInfoChanged();
+    _browser->GetHost()->WasResized();
+    _browser->GetHost()->Invalidate(PET_VIEW);
+  }
+  [self.runtime scheduleMessagePumpWorkWithDelayMs:0];
 }
 
 - (void)createChromiumBrowserIfNeeded {
@@ -2222,18 +2644,19 @@ class SXAuthPopupClient : public CefClient,
       cefView.layer.hidden = self.hostView.isHidden;
     }
     browser->GetHost()->NotifyScreenInfoChanged();
-    if (!self.hostView.isHidden) {
+    if (!self.hostView.isHidden || _tabActiveState || _hasEverBeenActivated) {
       _hasEverBeenActivated = YES;
+      _autoMutedForBackgroundLoad = NO;
       browser->GetHost()->WasHidden(false);
-      browser->GetHost()->SetFocus(true);
+      if (!self.hostView.isHidden) {
+        browser->GetHost()->SetFocus(true);
+      }
     } else {
       browser->GetHost()->SetFocus(false);
-      if (!_hasEverBeenActivated) {
-        browser->GetHost()->WasHidden(true);
-        if (!browser->GetHost()->IsAudioMuted()) {
-          browser->GetHost()->SetAudioMuted(true);
-          _autoMutedForBackgroundLoad = YES;
-        }
+      browser->GetHost()->WasHidden(true);
+      if (!browser->GetHost()->IsAudioMuted()) {
+        browser->GetHost()->SetAudioMuted(true);
+        _autoMutedForBackgroundLoad = YES;
       }
     }
   }
@@ -3375,6 +3798,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 }
 
 - (void)setAudioMuted:(BOOL)muted {
+  _autoMutedForBackgroundLoad = NO;
   if (!_browser || !_browser->GetHost()) {
     return;
   }
@@ -3585,6 +4009,51 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     dispatch_source_cancel(_scrollSnapshotTimer);
     _scrollSnapshotTimer = nil;
   }
+  if (!_hasRendererScaleTelemetry) {
+    [self refreshPageScaleFromEngine];
+    if (!active) {
+      __weak SXBrowserTab *weakSelf = self;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                     dispatch_get_main_queue(), ^{
+        [weakSelf refreshPageScaleFromEngine];
+      });
+    }
+  }
+}
+
+- (void)refreshPageScaleFromEngine {
+  if (_isClosed || !_client || !_browser || _hasRendererScaleTelemetry) return;
+  if (_layoutMetricsQueryInFlight) return;
+  _layoutMetricsQueryInFlight = YES;
+  __weak SXBrowserTab *weakSelf = self;
+  [self sendDevToolsMethod:@"Page.getLayoutMetrics"
+                paramsJSON:nil
+                   timeout:0.4
+                completion:^(BOOL ok, NSString *resultJSON) {
+    SXBrowserTab *strongSelf = weakSelf;
+    if (!strongSelf) return;
+    strongSelf->_layoutMetricsQueryInFlight = NO;
+    if (!ok || resultJSON.length == 0 || strongSelf->_isClosed) return;
+    NSData *data = [resultJSON dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+    NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![dict isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *vv = [dict[@"visualViewport"] isKindOfClass:[NSDictionary class]] ? dict[@"visualViewport"] : nil;
+    if (!vv) return;
+    NSNumber *scaleNum = [vv[@"scale"] isKindOfClass:[NSNumber class]] ? vv[@"scale"] : nil;
+    if (!scaleNum) return;
+    CGFloat s = (CGFloat)scaleNum.doubleValue;
+    CGFloat normalizedScale = (s <= 1.001) ? 1.0 : s;
+    CGFloat prevScale = strongSelf->_pageScale;
+    strongSelf->_pageScale = normalizedScale;
+    [strongSelf.colorSampler notifyPageZoomed:(normalizedScale > 1.01)];
+    if ((fabs(normalizedScale - prevScale) > 0.0005 || ((prevScale > 1.001) != (normalizedScale > 1.001))) &&
+        [strongSelf.delegate respondsToSelector:@selector(browserTab:didUpdatePageScale:isPinching:)]) {
+      [strongSelf.delegate browserTab:strongSelf
+                   didUpdatePageScale:normalizedScale
+                           isPinching:strongSelf->_pinchInteractionActive];
+    }
+  }];
 }
 
 - (void)resetOverscroll {
@@ -3627,9 +4096,9 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     return;
   }
   const uint64_t intervalNs = (uint64_t)(12.0 * NSEC_PER_SEC);
-  const uint64_t leewayNs = (uint64_t)(2.0 * NSEC_PER_SEC);
+  const uint64_t leewayNs = (uint64_t)(1.0 * NSEC_PER_SEC);
   dispatch_source_set_timer(timer,
-                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
                             intervalNs,
                             leewayNs);
   __weak SXBrowserTab *weakSelf = self;
@@ -3864,7 +4333,185 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
       (int)llround(MAX(0.5, timeout) * 1000.0));
 }
 
+static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
+                                            __kindof NSView * _Nonnull v2,
+                                            void * _Nullable context) {
+  NSView *target = (__bridge NSView *)context;
+  if (v1 == target) return NSOrderedAscending;
+  if (v2 == target) return NSOrderedDescending;
+  return NSOrderedSame;
+}
+
 - (void)captureSnapshotWithCompletion:(void (^)(NSImage * _Nullable image))completion {
+  [self captureSnapshotForceRefresh:NO completion:completion];
+}
+
+- (void)prewarmHiddenSurfaceForReveal {
+  if (_isClosed || _tabActiveState || !self.hostView.isHidden ||
+      !self.hostView.superview || !self.hostView.window) {
+    return;
+  }
+  NSView *superview = self.hostView.superview;
+  if (superview.subviews.count > 1 && superview.subviews.firstObject != self.hostView) {
+    [superview sortSubviewsUsingFunction:SXOrderViewToBack context:(__bridge void *)self.hostView];
+  }
+  if (!NSEqualRects(self.hostView.frame, superview.bounds)) {
+    self.hostView.frame = superview.bounds;
+  }
+  self.hostView.hidden = NO;
+  self.hostView.alphaValue = 1.0;
+  self.hostView.layer.hidden = NO;
+  SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
+  if (_browser && _browser->GetHost()) {
+    _browser->GetHost()->WasHidden(false);
+    _browser->GetHost()->NotifyScreenInfoChanged();
+  }
+  [self.runtime scheduleMessagePumpWorkWithDelayMs:0];
+}
+
+- (void)setLiveOverviewMirrorActive:(BOOL)active {
+  if (_isClosed) {
+    _liveOverviewMirrorActive = NO;
+    return;
+  }
+  if (active) {
+    // Never wake a background tab the user has not visited yet: unhiding it switches Blink's
+    // document.visibilityState to 'visible' and causes sites like YouTube to start playing video.
+    if (_tabActiveState || _liveOverviewMirrorActive || !_hasEverBeenActivated) {
+      return;
+    }
+    NSView *superview = self.hostView.superview;
+    if (!superview || !self.hostView.window) {
+      return;
+    }
+    _liveOverviewMirrorActive = YES;
+    // Order behind the active tab inside webContentHost so even under translucent chrome the active tab stays frontmost.
+    if (superview.subviews.count > 1 && superview.subviews.firstObject != self.hostView) {
+      [superview sortSubviewsUsingFunction:SXOrderViewToBack context:(__bridge void *)self.hostView];
+    }
+    if (!NSEqualRects(self.hostView.frame, superview.bounds)) {
+      self.hostView.frame = superview.bounds;
+    }
+    self.hostView.hidden = NO;
+    self.hostView.alphaValue = 1.0;
+    self.hostView.layer.hidden = NO;
+    SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
+    if (_browser && _browser->GetHost()) {
+      _browser->GetHost()->WasHidden(false);
+      _browser->GetHost()->NotifyScreenInfoChanged();
+    }
+    [self.runtime scheduleMessagePumpWorkWithDelayMs:0];
+  } else {
+    if (!_liveOverviewMirrorActive) {
+      return;
+    }
+    _liveOverviewMirrorActive = NO;
+    if (_tabActiveState) {
+      return;
+    }
+    self.hostView.hidden = YES;
+    self.hostView.alphaValue = 0.0;
+    self.hostView.layer.hidden = YES;
+    SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, YES);
+    if (!_hasEverBeenActivated && _browser && _browser->GetHost()) {
+      _browser->GetHost()->WasHidden(true);
+    }
+  }
+}
+
+- (void)runSnapshotCaptureAttempt:(int)attempt
+              temporarilyUnhidden:(BOOL)needTemporaryUnhide
+                 finishAndRestore:(void (^)(NSImage * _Nullable))finishAndRestore {
+  if (!_client || !_browser || _isClosed) {
+    finishAndRestore(nil);
+    return;
+  }
+  NSSize curLogicalSize = self.hostView.bounds.size;
+  CGFloat backingScale = self.hostView.window ? self.hostView.window.backingScaleFactor : 2.0;
+  if (backingScale < 1.0) backingScale = 2.0;
+  CGFloat capturedScrollY = self.scrollY;
+  NSInteger capturedEntryID = self.currentNavigationEntryID;
+  __weak SXBrowserTab *weakSelf = self;
+
+  _client->CaptureFullSnapshotPNG(
+      (double)curLogicalSize.width, (double)curLogicalSize.height,
+      [weakSelf, curLogicalSize, backingScale, capturedScrollY, capturedEntryID, needTemporaryUnhide, attempt, finishAndRestore](const std::string& pngBytes) {
+    if (pngBytes.empty()) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        finishAndRestore(nil);
+      });
+      return;
+    }
+    NSData *data = [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
+    dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
+      NSImage *image = nil;
+      id standbySurface = nil;
+      NSSize pointSize = curLogicalSize;
+      @autoreleasepool {
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (src) {
+          NSDictionary *opts = @{ (__bridge NSString *)kCGImageSourceShouldCacheImmediately : @YES };
+          CGImageRef cgImg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+          CFRelease(src);
+          if (cgImg) {
+            CGFloat pw = (CGFloat)CGImageGetWidth(cgImg);
+            CGFloat ph = (CGFloat)CGImageGetHeight(cgImg);
+            if (pw >= 2.0 && ph >= 2.0) {
+              pointSize = NSMakeSize(pw / backingScale, ph / backingScale);
+            }
+            image = [[NSImage alloc] initWithCGImage:cgImg size:pointSize];
+            standbySurface = SXCopyImageToIOSurface(cgImg);
+            CGImageRelease(cgImg);
+          }
+        }
+      }
+      dispatch_async(dispatch_get_main_queue(), ^{
+        SXBrowserTab *inner = weakSelf;
+        if (!inner || inner->_isClosed) {
+          finishAndRestore(image);
+          return;
+        }
+        NSSize latestSize = inner.hostView.bounds.size;
+        BOOL sizeMismatched = image != nil &&
+                              latestSize.width > 10.0 && latestSize.height > 10.0 &&
+                              (fabs(pointSize.width - latestSize.width) > 8.0 ||
+                               fabs(pointSize.height - latestSize.height) > 8.0);
+        // Heavy responsive pages (e.g. YouTube) can commit their resized compositor frame slightly after
+        // the initial wake-up window. Retry once before re-hiding so the thumbnail matches the new size.
+        if (needTemporaryUnhide && sizeMismatched && attempt == 0 &&
+            !inner->_tabActiveState && inner.hostView.window != nil) {
+          if (inner->_browser && inner->_browser->GetHost()) {
+            inner->_browser->GetHost()->NotifyScreenInfoChanged();
+          }
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                         dispatch_get_main_queue(), ^{
+            [weakSelf runSnapshotCaptureAttempt:1
+                            temporarilyUnhidden:needTemporaryUnhide
+                               finishAndRestore:finishAndRestore];
+          });
+          return;
+        }
+        if (image) {
+          inner.cachedSnapshot = image;
+          if (standbySurface && !sizeMismatched &&
+              capturedEntryID == inner.currentNavigationEntryID &&
+              !inner->_freezeOverlay) {
+            inner->_standbyImage = standbySurface;
+            inner->_standbyScale = backingScale;
+            inner->_standbyCapturedAt = CACurrentMediaTime();
+            inner->_standbyScrollY = capturedScrollY;
+          } else if (sizeMismatched) {
+            inner->_standbyImage = nil;
+          }
+        }
+        finishAndRestore(image);
+      });
+    });
+  });
+}
+
+- (void)captureSnapshotForceRefresh:(BOOL)forceRefresh
+                         completion:(void (^)(NSImage * _Nullable image))completion {
   if (!completion) {
     return;
   }
@@ -3875,58 +4522,88 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     });
     return;
   }
-  // If tab is currently hidden, return cached crisp Retina snapshot immediately when available.
-  if (self.hostView.isHidden && self.cachedSnapshot) {
-    NSImage *cached = self.cachedSnapshot;
+
+  NSSize logicalSize = self.hostView.bounds.size;
+  if (self.hostView.superview && (logicalSize.width < 10.0 || logicalSize.height < 10.0)) {
+    logicalSize = self.hostView.superview.bounds.size;
+  }
+  NSImage *existing = self.cachedSnapshot;
+  BOOL existingSizeMatches = existing != nil &&
+                             logicalSize.width > 10.0 && logicalSize.height > 10.0 &&
+                             fabs(existing.size.width - logicalSize.width) <= 6.0 &&
+                             fabs(existing.size.height - logicalSize.height) <= 6.0;
+
+  // For lightweight non-forced callers (e.g. hover previews), return cached crisp snapshot when size still matches.
+  if (!forceRefresh && self.hostView.isHidden && existing && existingSizeMatches) {
     dispatch_async(dispatch_get_main_queue(), ^{
-      completion(cached);
+      completion(existing);
     });
     return;
   }
 
-  NSSize logicalSize = self.hostView.bounds.size;
-  CGFloat backingScale = self.hostView.window ? self.hostView.window.backingScaleFactor : 2.0;
-  if (backingScale < 1.0) backingScale = 2.0;
+  BOOL needTemporaryUnhide = self.hostView.isHidden &&
+                             self.hostView.superview != nil &&
+                             self.hostView.window != nil &&
+                             !_tabActiveState;
+  if (self.hostView.isHidden && !needTemporaryUnhide) {
+    // Detached/windowless hidden tab cannot render a new surface; return cached fallback.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      completion(existing);
+    });
+    return;
+  }
+
+  if (needTemporaryUnhide) {
+    // Order behind the active tab (lowest z-index inside webContentHost) and unhide without stealing focus
+    // or audio mute state, so Chromium lays out and composites a fresh frame at the current window size invisibly.
+    NSView *superview = self.hostView.superview;
+    if (superview.subviews.count > 1 && superview.subviews.firstObject != self.hostView) {
+      [superview sortSubviewsUsingFunction:SXOrderViewToBack context:(__bridge void *)self.hostView];
+    }
+    if (!NSEqualRects(self.hostView.frame, superview.bounds)) {
+      self.hostView.frame = superview.bounds;
+    }
+    logicalSize = self.hostView.bounds.size;
+    self.hostView.hidden = NO;
+    self.hostView.alphaValue = 1.0;
+    self.hostView.layer.hidden = NO;
+    SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
+    if (_browser && _browser->GetHost()) {
+      _browser->GetHost()->WasHidden(false);
+      _browser->GetHost()->NotifyScreenInfoChanged();
+    }
+    [self.runtime scheduleMessagePumpWorkWithDelayMs:0];
+  }
 
   __weak SXBrowserTab *weakSelf = self;
-  _client->CaptureFullSnapshotPNG(
-      (double)logicalSize.width, (double)logicalSize.height,
-      [weakSelf, logicalSize, backingScale, completion](const std::string& pngBytes) {
-    if (pngBytes.empty()) {
-      dispatch_async(dispatch_get_main_queue(), ^{
-        SXBrowserTab *strongSelf = weakSelf;
-        completion(strongSelf.cachedSnapshot);
-      });
-      return;
-    }
-    NSData *data = [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
-    dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
-      NSImage *image = nil;
-      @autoreleasepool {
-        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:data];
-        if (rep) {
-          // Construct true Retina NSImage using the captured bitmap's own pixel aspect ratio so a
-          // deferred resize can never stretch the thumbnail in Tab Overview.
-          NSSize pointSize = NSMakeSize(rep.pixelsWide / backingScale,
-                                        rep.pixelsHigh / backingScale);
-          if (pointSize.width < 2.0 || pointSize.height < 2.0) {
-            pointSize = logicalSize;
-          }
-          image = [[NSImage alloc] initWithSize:pointSize];
-          [image addRepresentation:rep];
-        } else {
-          image = [[NSImage alloc] initWithData:data];
-        }
+  void (^finishAndRestore)(NSImage * _Nullable) = ^(NSImage * _Nullable resultImage) {
+    SXBrowserTab *strongSelf = weakSelf;
+    if (strongSelf && needTemporaryUnhide && !strongSelf->_tabActiveState && !strongSelf->_isClosed) {
+      strongSelf.hostView.hidden = YES;
+      strongSelf.hostView.alphaValue = 0.0;
+      strongSelf.hostView.layer.hidden = YES;
+      SXSyncSubviewHierarchy(strongSelf.hostView, strongSelf.hostView.bounds, YES);
+      if (!strongSelf->_hasEverBeenActivated && strongSelf->_browser && strongSelf->_browser->GetHost()) {
+        strongSelf->_browser->GetHost()->WasHidden(true);
       }
-      dispatch_async(dispatch_get_main_queue(), ^{
-        SXBrowserTab *strongSelf = weakSelf;
-        if (image && strongSelf) {
-          strongSelf.cachedSnapshot = image;
-        }
-        completion(image ?: strongSelf.cachedSnapshot);
-      });
+    }
+    completion(resultImage ?: strongSelf.cachedSnapshot);
+  };
+
+  if (needTemporaryUnhide) {
+    // Allow Blink + Viz to lay out and commit a fresh frame at the current bounds before CopyFromSurface.
+    NSTimeInterval settleDelay = existingSizeMatches ? 0.065 : 0.13;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(settleDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+      [weakSelf runSnapshotCaptureAttempt:0
+                      temporarilyUnhidden:needTemporaryUnhide
+                         finishAndRestore:finishAndRestore];
     });
-  });
+  } else {
+    [self runSnapshotCaptureAttempt:0
+                temporarilyUnhidden:NO
+                   finishAndRestore:finishAndRestore];
+  }
 }
 
 #pragma mark Internal Delegate Dispatchers
@@ -3939,6 +4616,10 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   BOOL originChanged = ![prevHost isEqualToString:newHost] || ![prevScheme isEqualToString:newScheme];
 
   self.currentURL = url;
+  // Re-sync top inset and scroll metrics on every URL commit (including BFCache Back/Forward restores,
+  // where the cached renderer closure may otherwise hold stale pre-navigation scroll heights or insets).
+  [self pushTopContentInsetToMainFrame];
+  [self probeScrollStateAtCSSPoint:NSMakePoint(-1, -1)];
   if (originChanged) {
     _previewCaptureGeneration += 1;
     self.pageBackgroundColor = nil;
@@ -4089,6 +4770,8 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 }
 
 - (void)handleMainFrameLoadStart {
+  _hasRendererScaleTelemetry = NO;
+  _pageScale = 1.0;
   [self pushTopContentInsetToMainFrame];
   [self restoreWebContentFocusAfterCommit];
   [CATransaction begin];
@@ -4272,6 +4955,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
                  canScrollLeft:(BOOL)canScrollLeft
                 canScrollRight:(BOOL)canScrollRight
          pageConsumesPinchZoom:(BOOL)pageConsumesPinchZoom {
+  _hasRendererScaleTelemetry = YES;
   CGFloat normalizedY = scrollY < 0.01 ? 0.0 : scrollY;
   CGFloat normalizedScale = (pageScale <= 1.001) ? 1.0 : pageScale;
   if (_freezeOverlay && _freezeCommittedGeneration != _freezeGeneration &&
@@ -4795,6 +5479,15 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
 
 - (nullable id)currentFrameSurface {
   if (_isClosed || !_standbyImage) return nil;
+  // Never serve a pre-resize standby surface whose viewport dimensions no longer match the current hostView.
+  NSSize curSize = [self.hostView webContentRectForBounds:self.hostView.bounds].size;
+  if (curSize.width > 10.0 && curSize.height > 10.0) {
+    NSSize standbySize = [self currentFrameSize];
+    if (fabs(standbySize.width - curSize.width) > 8.0 ||
+        fabs(standbySize.height - curSize.height) > 8.0) {
+      return nil;
+    }
+  }
   if (!_tabActiveState || self.hostView.isHiddenOrHasHiddenAncestor) return _standbyImage;  // as it last appeared
   if (_freezeOverlay || _freezeCommittedGeneration != _freezeGeneration) return nil;      // mid-navigation
   // Same document and scroll position as now (age doesn't matter here: an older exact copy still beats the preview).
@@ -4823,12 +5516,13 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
 }
 
 - (nullable CALayer *)makeLiveContentMirrorLayer {
-  if (_isClosed || !_tabActiveState || _freezeOverlay || self.hostView.isHiddenOrHasHiddenAncestor) return nil;
+  if (_isClosed || (!_tabActiveState && !_liveOverviewMirrorActive) || _freezeOverlay || self.hostView.isHiddenOrHasHiddenAncestor) return nil;
   NSView *rwhv = SXFindVisibleRenderWidgetView(self.hostView);
   CALayer *source = SXFindRemoteLayerHost(rwhv.layer, 0);
   id contextId = [source valueForKey:@"contextId"];
   Class hostClass = NSClassFromString(@"CALayerHost");
   if (!rwhv || !source || !contextId || !hostClass) return nil;
+  if ([contextId respondsToSelector:@selector(unsignedIntValue)] && [contextId unsignedIntValue] == 0) return nil;
   // A second host of the same remote context: the window server draws Chromium's live frames in both places.
   CALayer *mirror = [[hostClass alloc] init];
   [mirror setValue:contextId forKey:@"contextId"];
@@ -5225,6 +5919,18 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   }
 }
 
+- (void)handleAuthPopupLoadStarted {
+  if (_isClosed) return;
+  SXHideNativeLoadErrorOverlay(self.authPopupContainerView);
+}
+
+- (void)handleAuthPopupLoadError:(NSInteger)errorCode
+                       errorText:(NSString *)errorText
+                       failedURL:(NSURL *)failedURL {
+  if (_isClosed) return;
+  SXShowNativeLoadErrorOverlay(self.authPopupContainerView, errorCode, errorText, failedURL);
+}
+
 - (void)handleAuthPopupClosed:(CefRefPtr<CefBrowser>)browser {
   if (_authPopupBrowser && browser && _authPopupBrowser->GetIdentifier() != browser->GetIdentifier()) {
     return;
@@ -5422,6 +6128,8 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
         method_setImplementation(sendEventMethod, (IMP)SXSwizzledSendEvent);
       }
     }
+
+    SXInstallMediaServicesEntitlementCrashGuard();
   });
 }
 

@@ -54,6 +54,8 @@ final class GlassActionCapsule: NSView {
     private var theme: AdaptiveChromeTheme = .defaultLight
     private let forceSystemLightAppearance: Bool
     private let fullSlotHover: Bool
+    private let showsSegmentDivider: Bool
+    private var segmentDividerView: NSView?
 
     // Merged extension icon slots + clean invisible drag placeholder (zero ring/circle)
     private var mergedButtons: [String: ExtensionToolbarIconButton] = [:]
@@ -90,12 +92,14 @@ final class GlassActionCapsule: NSView {
         specs: [ActionSpec],
         horizontalPadding: CGFloat = 3.0,
         forceSystemLightAppearance: Bool = false,
-        fullSlotHover: Bool = false
+        fullSlotHover: Bool = false,
+        showsSegmentDivider: Bool = false
     ) {
         self.specs = specs
         self.horizontalPadding = horizontalPadding
         self.forceSystemLightAppearance = forceSystemLightAppearance
         self.fullSlotHover = fullSlotHover
+        self.showsSegmentDivider = showsSegmentDivider
 
         if #available(macOS 26.0, *) {
             let gv = NSGlassEffectView()
@@ -272,7 +276,8 @@ final class GlassActionCapsule: NSView {
             self.totalWidthConstraint?.constant = targetWidth
         }
 
-        if animated && window?.isVisible == true && bounds.width > 1.0 {
+        let useAnim = animated && !MotionPreference.reduced && window?.isVisible == true && bounds.width > 1.0
+        if useAnim {
             layoutSubtreeIfNeeded()
             btn.wantsLayer = true
             if !hidden {
@@ -281,7 +286,7 @@ final class GlassActionCapsule: NSView {
             }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = hidden ? 0.16 : 0.22
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.20, 1.0, 0.32, 1.0)
+                ctx.timingFunction = SafariMetrics.tabReflowTimingFunction()
                 ctx.allowsImplicitAnimation = true
                 btn.animator().alphaValue = hidden ? 0.0 : 1.0
                 self.buttonWidthConstraints[id]?.animator().constant = hidden ? 0 : spec.width
@@ -293,19 +298,21 @@ final class GlassActionCapsule: NSView {
                     btn.isHidden = true
                     btn.alphaValue = 1.0
                 }
+                self.updateSegmentDivider(animated: false)
             })
             if let layer = btn.layer {
                 let cx = max(16.0, btn.bounds.midX)
                 let cy = max(16.0, btn.bounds.midY)
                 var scaledT = CATransform3DIdentity
                 scaledT = CATransform3DTranslate(scaledT, cx, cy, 0)
-                scaledT = CATransform3DScale(scaledT, hidden ? 0.65 : 0.55, hidden ? 0.65 : 0.55, 1.0)
+                // Match live macOS 27.3 Safari (`14_back_appear.png`): incoming chevron scales up from ~0.35 -> 1.0 cleanly.
+                scaledT = CATransform3DScale(scaledT, hidden ? 0.55 : 0.35, hidden ? 0.55 : 0.35, 1.0)
                 scaledT = CATransform3DTranslate(scaledT, -cx, -cy, 0)
                 if !hidden {
                     let spring = CASpringAnimation(keyPath: "transform")
                     spring.mass = 1.0
-                    spring.stiffness = 460.0
-                    spring.damping = 28.0
+                    spring.stiffness = 620.0
+                    spring.damping = 44.0
                     spring.initialVelocity = 0.0
                     spring.fromValue = NSValue(caTransform3D: scaledT)
                     spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
@@ -315,7 +322,7 @@ final class GlassActionCapsule: NSView {
                     let shrink = CABasicAnimation(keyPath: "transform")
                     shrink.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
                     shrink.toValue = NSValue(caTransform3D: scaledT)
-                    shrink.duration = 0.16
+                    shrink.duration = 0.14
                     shrink.timingFunction = CAMediaTimingFunction(name: .easeIn)
                     layer.add(shrink, forKey: "navPopOut")
                 }
@@ -324,7 +331,62 @@ final class GlassActionCapsule: NSView {
             btn.alphaValue = 1.0
             apply()
         }
+        updateSegmentDivider(animated: useAnim)
         updateFullSlotHoverCorners()
+    }
+
+    override func layout() {
+        super.layout()
+        updateSegmentDivider(animated: false)
+    }
+
+    private func updateSegmentDivider(animated: Bool) {
+        guard showsSegmentDivider else { return }
+        let visibleNativeCount = specs.filter { !hiddenIDs.contains($0.id) }.count
+        let effectiveW = max(bounds.width, currentRequiredWidth)
+        let shouldShow = visibleNativeCount >= 2 && effectiveW >= SafariMetrics.glassButtonSize * 1.5
+        if shouldShow {
+            let div: NSView
+            if let existing = segmentDividerView {
+                div = existing
+            } else {
+                let v = NSView()
+                v.wantsLayer = true
+                v.alphaValue = 0.0
+                addSubview(v, positioned: .above, relativeTo: stackView)
+                segmentDividerView = v
+                div = v
+            }
+            let divH: CGFloat = 17.0
+            let effectiveTheme = forceSystemLightAppearance ? AdaptiveChromeTheme.defaultLight : theme
+            let divColor = effectiveTheme.prefersLightInk
+                ? NSColor.white.withAlphaComponent(0.22).cgColor
+                : NSColor.black.withAlphaComponent(0.16).cgColor
+            let centerW = bounds.width >= SafariMetrics.glassButtonSize * 1.5 ? bounds.width : effectiveW
+            div.frame = NSRect(x: round(centerW * 0.5) - 0.5, y: round((bounds.height - divH) * 0.5), width: 1.0, height: divH)
+            div.layer?.backgroundColor = divColor
+            div.isHidden = false
+            if animated && !MotionPreference.reduced {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    div.animator().alphaValue = 1.0
+                }
+            } else {
+                div.alphaValue = 1.0
+            }
+        } else if let div = segmentDividerView {
+            if animated && !MotionPreference.reduced {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.10
+                    div.animator().alphaValue = 0.0
+                }, completionHandler: { [weak div] in
+                    if let div, div.alphaValue <= 0.01 { div.isHidden = true }
+                })
+            } else {
+                div.alphaValue = 0.0
+                div.isHidden = true
+            }
+        }
     }
 
     // MARK: - Merged Extension Icon Slots (Free Drag & Drop into Liquid Glass Button Groups)
@@ -653,6 +715,7 @@ final class GlassActionCapsule: NSView {
                 recursivelyTo: gv.layer
             )
         }
+        updateSegmentDivider(animated: false)
         sdrOutlineView.apply(enabled: hdrDisabled, isDark: effectiveTheme.prefersLightInk)
 
         for spec in specs {
@@ -819,6 +882,80 @@ final class GlassActionCapsule: NSView {
         }
     }
 
+    var dropTargetSpecIDs: Set<String> = [] {
+        didSet {
+            if dropTargetSpecIDs.isEmpty {
+                unregisterDraggedTypes()
+            } else {
+                registerForDraggedTypes([.URL, .fileURL, .string])
+            }
+        }
+    }
+    var onDropURLOnSpec: ((String, URL) -> Void)?
+    private var dragHighlightedSpecID: String?
+
+    private func dropSpecID(atWindowPoint loc: NSPoint) -> String? {
+        guard !dropTargetSpecIDs.isEmpty else { return nil }
+        for id in dropTargetSpecIDs {
+            guard !hiddenIDs.contains(id), let btn = buttons[id], !btn.isHidden else { continue }
+            let pt = btn.convert(loc, from: nil)
+            if btn.bounds.contains(pt) {
+                return id
+            }
+        }
+        return nil
+    }
+
+    private func setDragHighlightedSpec(_ id: String?) {
+        guard dragHighlightedSpecID != id else { return }
+        if let prev = dragHighlightedSpecID, let btn = buttons[prev] as? HoverableToolbarGlyphButton {
+            btn.setExternalHoverHighlight(false)
+        }
+        dragHighlightedSpecID = id
+        if let id, let btn = buttons[id] as? HoverableToolbarGlyphButton {
+            btn.setExternalHoverHighlight(true)
+        }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard CompactTabAddressBar.extractDroppedURL(from: sender.draggingPasteboard) != nil,
+              let id = dropSpecID(atWindowPoint: sender.draggingLocation) else {
+            setDragHighlightedSpec(nil)
+            return []
+        }
+        setDragHighlightedSpec(id)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard CompactTabAddressBar.extractDroppedURL(from: sender.draggingPasteboard) != nil,
+              let id = dropSpecID(atWindowPoint: sender.draggingLocation) else {
+            setDragHighlightedSpec(nil)
+            return []
+        }
+        setDragHighlightedSpec(id)
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        setDragHighlightedSpec(nil)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        setDragHighlightedSpec(nil)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let hitID = dropSpecID(atWindowPoint: sender.draggingLocation)
+        setDragHighlightedSpec(nil)
+        guard let hitID,
+              let url = CompactTabAddressBar.extractDroppedURL(from: sender.draggingPasteboard) else {
+            return false
+        }
+        onDropURLOnSpec?(hitID, url)
+        return true
+    }
+
     @objc private func handleButtonClick(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue,
               enabledState[id] ?? true else { return }
@@ -916,6 +1053,14 @@ private final class HoverableToolbarGlyphButton: NSButton {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hoverCircleLayer.backgroundColor = NSColor.clear.cgColor
+        CATransaction.commit()
+    }
+
+    func setExternalHoverHighlight(_ highlighted: Bool) {
+        isHovered = highlighted
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hoverCircleLayer.backgroundColor = highlighted ? hoverBackgroundColor.cgColor : NSColor.clear.cgColor
         CATransaction.commit()
     }
 }

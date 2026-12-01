@@ -124,9 +124,9 @@ final class TabOverviewViewTests: HermeticTestCase {
         XCTAssertEqual(overview.currentColumnCount, 3)
     }
 
-    func testFiveCardsPlusAddStillUsesThreeColumns() {
+    func testFiveCardsPlusAddUsesFourColumnsAtDesktopWidth() {
         layoutCards((0..<5).map { card("c\($0)") })
-        XCTAssertEqual(overview.currentColumnCount, 3)
+        XCTAssertEqual(overview.currentColumnCount, 4)
     }
 
     func testSixCardsPlusAddSwitchesToFourColumns() {
@@ -203,22 +203,22 @@ final class TabOverviewViewTests: HermeticTestCase {
 
     // MARK: - card geometry
 
-    func testCardFramesStepByColumnGapForThreeColumns() {
-        layoutCards([card("a"), card("b"), card("c")]) // 4 items -> 3 columns, gap 28
+    func testCardFramesStepByColumnGapForFourColumns() {
+        layoutCards([card("a"), card("b"), card("c")]) // 4 items @ 1000pt -> 4 columns, gap 20 (exact Safari 27.3)
         guard let r0 = overview.cardRect(for: "a") as NSRect?, let r1 = overview.cardRect(for: "b") as NSRect? else {
             return XCTFail("missing rects")
         }
-        XCTAssertEqual(r1.minX - r0.minX, r0.width + 28, accuracy: 0.0001)
+        XCTAssertEqual(r1.minX - r0.minX, r0.width + 20, accuracy: 0.0001)
         XCTAssertEqual(r1.minY, r0.minY, accuracy: 0.0001)
     }
 
     func testCardFramesStepByRowGapBetweenRows() {
-        layoutCards((0..<4).map { card("c\($0)") }) // 5 items -> 3 columns, row gap 28
+        layoutCards((0..<5).map { card("c\($0)") }) // 6 items -> 4 columns, row gap 45 (exact Safari 27.3)
         let r0 = overview.cardRect(for: "c0")
-        let r3 = overview.cardRect(for: "c3")
+        let r4 = overview.cardRect(for: "c4")
         let cardHeight = r0.height + TabOverviewCardView_headerHeight
-        XCTAssertEqual(r3.minY - r0.minY, cardHeight + 28, accuracy: 0.0001)
-        XCTAssertEqual(r3.minX, r0.minX, accuracy: 0.0001)
+        XCTAssertEqual(r4.minY - r0.minY, cardHeight + 45, accuracy: 0.0001)
+        XCTAssertEqual(r4.minX, r0.minX, accuracy: 0.0001)
     }
 
     func testTwoColumnLayoutUsesWiderGap() {
@@ -229,24 +229,24 @@ final class TabOverviewViewTests: HermeticTestCase {
         overview.layoutSubtreeIfNeeded()
         let r0 = overview.cardRect(for: "a")
         let r1 = overview.cardRect(for: "b")
-        XCTAssertEqual(r1.minX - r0.minX, r0.width + 46, accuracy: 0.0001)
+        XCTAssertEqual(r1.minX - r0.minX, r0.width + 40, accuracy: 0.0001)
     }
 
-    func testTwoColumnCardWidthCapsAtFourEightyOnWideView() {
+    func testTwoColumnCardWidthCapsAtFourSixtyOnWideView() {
         window.setContentSize(NSSize(width: 2000, height: 700))
         overview.frame = NSRect(x: 0, y: 0, width: 2000, height: 700)
         let cards = [card("a", title: "x one"), card("b", title: "x two")]
         setSearch("x")
         overview.update(cards: cards)
         overview.layoutSubtreeIfNeeded()
-        XCTAssertEqual(overview.cardRect(for: "a").width, 480, accuracy: 0.0001)
+        XCTAssertEqual(overview.cardRect(for: "a").width, 460, accuracy: 0.0001)
     }
 
-    func testThreeColumnCardWidthCapsAtThreeEightyOnWideView() {
+    func testThreeColumnCardWidthCapsAtThreeSixtyOnWideView() {
         window.setContentSize(NSSize(width: 2000, height: 700))
         overview.frame = NSRect(x: 0, y: 0, width: 2000, height: 700)
         layoutCards([card("a"), card("b")])
-        XCTAssertEqual(overview.cardRect(for: "a").width, 380, accuracy: 0.0001)
+        XCTAssertEqual(overview.cardRect(for: "a").width, 360, accuracy: 0.0001)
     }
 
     func testNarrowViewFallsBackToMinimumViewportWidth() {
@@ -256,8 +256,8 @@ final class TabOverviewViewTests: HermeticTestCase {
         setSearch("x")
         overview.update(cards: cards)
         overview.layoutSubtreeIfNeeded()
-        // viewW = max(100, 640) = 640; usable = 640 - 144 - 46 = 450; cardW = floor(450 / 2) = 225.
-        XCTAssertEqual(overview.cardRect(for: "a").width, 225, accuracy: 0.0001)
+        // viewW = max(100, 640) = 640; usable = 640 - 144 - 40 = 456; cardW = floor(456 / 2) = 228.
+        XCTAssertEqual(overview.cardRect(for: "a").width, 228, accuracy: 0.0001)
     }
 
     func testCanvasGrowsToContainLastRow() {
@@ -496,6 +496,99 @@ final class TabOverviewViewTests: HermeticTestCase {
     func testZeroSizeSnapshotImageClearsLayerContents() {
         let (_, layer) = snapshotLayer(for: "z", image: TabUIHost.solidImage(width: 0, height: 0))
         XCTAssertNil(layer?.contents)
+    }
+
+    // MARK: - regression tests: live mirrors, zero-teardown exit, no bogus alpha fade
+
+    func testUpdateSnapshotClearsStaleFrameSurface() {
+        let surf = IOSurface(properties: [
+            .width: 64,
+            .height: 64,
+            .bytesPerElement: 4,
+            .pixelFormat: kCVPixelFormatType_32BGRA,
+        ])!
+        var m = card("a", active: true)
+        m.frameSurface = surf
+        m.frameSize = CGSize(width: 64, height: 64)
+        layoutCards([m])
+        XCTAssertNotNil(storedCards().first?.frameSurface)
+
+        let fresh = TabUIHost.solidImage(width: 800, height: 600)
+        overview.updateSnapshot(fresh, forTabID: "a")
+        XCTAssertNil(storedCards().first?.frameSurface, "fresh snapshot must clear stale IOSurface")
+        XCTAssertEqual(storedCards().first?.frameSize, .zero)
+        XCTAssertTrue(storedCards().first?.snapshot === fresh)
+    }
+
+    func testBeginExitZoomFromCurrentGridReusesExistingCardViews() {
+        overview.openAnimated(cards: [card("a", active: true), card("b")])
+        overview.endZoomTransition(keepPresented: true)
+        let beforeViews = canvas.subviews.map { ObjectIdentifier($0) }
+
+        let reused = overview.beginExitZoomFromCurrentGrid(tabId: "b")
+        XCTAssertTrue(reused)
+        let afterViews = canvas.subviews.map { ObjectIdentifier($0) }
+        XCTAssertEqual(beforeViews, afterViews, "exit zoom must reuse mounted cards without rebuilding grid")
+        overview.endZoomTransition(keepPresented: false)
+    }
+
+    func testCloseAnimatedAlwaysZoomsNeverAlphaFades() {
+        // Even with a mismatched snapshot aspect, closeAnimated must run the zoom transition at alphaValue == 1.
+        let wideSnap = TabUIHost.solidImage(width: 1600, height: 600)
+        overview.openAnimated(cards: [card("a", active: true, snapshot: wideSnap), card("b", snapshot: wideSnap)])
+        overview.endZoomTransition(keepPresented: true)
+
+        overview.closeAnimated(selectingTabID: "b")
+        XCTAssertEqual(overview.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertTrue(overview.isTransitioning, "closeAnimated must drive zoom transition, not an alpha fade")
+        overview.endZoomTransition(keepPresented: false)
+    }
+
+    func testUpdateLiveLayerAttachesAndResizesWithoutRebuild() {
+        layoutCards([card("a", active: true), card("b")])
+        let beforeViews = canvas.subviews.map { ObjectIdentifier($0) }
+        let live = CALayer()
+        live.bounds = CGRect(x: 0, y: 0, width: 1000, height: 752)
+        overview.updateLiveLayer(live, forTabID: "b")
+        XCTAssertTrue(overview.hasLiveLayer(forTabID: "b"))
+
+        overview.updateLiveLayerSize(CGSize(width: 820, height: 900), forTabID: "b")
+        XCTAssertEqual(live.bounds.size.width, 820, accuracy: 0.01)
+        XCTAssertEqual(live.bounds.size.height, 900, accuracy: 0.01)
+        XCTAssertEqual(canvas.subviews.map { ObjectIdentifier($0) }, beforeViews)
+    }
+
+    func testUpdateCardMetadataUpdatesStoredTitleWithoutRebuildingGrid() {
+        layoutCards([card("a", title: "Loading...", active: true)])
+        let beforeViews = canvas.subviews.map { ObjectIdentifier($0) }
+        overview.updateCardMetadata(title: "YouTube", url: URL(string: "https://youtube.com"), favicon: nil, forTabID: "a")
+        XCTAssertEqual(storedCards().first?.title, "YouTube")
+        XCTAssertEqual(canvas.subviews.map { ObjectIdentifier($0) }, beforeViews)
+    }
+
+    func testBeginExitZoomDetachesNonTargetLiveLayersAndFiresHook() {
+        overview.openAnimated(cards: [card("a", active: true), card("b"), card("c")])
+        overview.endZoomTransition(keepPresented: true)
+
+        for id in ["a", "b", "c"] {
+            let live = CALayer()
+            live.bounds = CGRect(x: 0, y: 0, width: 1000, height: 752)
+            overview.updateLiveLayer(live, forTabID: id)
+            XCTAssertTrue(overview.hasLiveLayer(forTabID: id))
+        }
+
+        var firedKeptID: String?
+        overview.onWillBeginExitZoom = { id in
+            firedKeptID = id
+        }
+
+        let started = overview.beginExitZoomFromCurrentGrid(tabId: "b")
+        XCTAssertTrue(started)
+        XCTAssertEqual(firedKeptID, "b")
+        XCTAssertTrue(overview.hasLiveLayer(forTabID: "b"), "target card must keep its live layer")
+        XCTAssertFalse(overview.hasLiveLayer(forTabID: "a"), "non-target live layers must detach before exit zoom")
+        XCTAssertFalse(overview.hasLiveLayer(forTabID: "c"), "non-target live layers must detach before exit zoom")
+        overview.endZoomTransition(keepPresented: false)
     }
 }
 

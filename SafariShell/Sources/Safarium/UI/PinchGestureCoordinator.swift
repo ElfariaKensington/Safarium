@@ -52,6 +52,7 @@ final class PinchGestureCoordinator {
     private var overshootAnchorInWindow: NSPoint = .zero
     private var needsResetPageScaleOnEnd: Bool = false
     private var pinchEndGeneration = 0
+    private var lastEngineScaleRefreshTime: TimeInterval = 0
 
     /// Reflects whether Tab Overview is currently targeted open (used by both pinch and button toggles).
     var overviewOpenTarget: Bool = false
@@ -160,11 +161,18 @@ final class PinchGestureCoordinator {
                     } else {
                         pinchTabID = overview.tabId(atWindowPoint: e.locationInWindow) ?? tab.tabID
                         overview.apply(theme: context.currentTheme)
-                        overview.beginZoomTransition(
-                            cards: context.buildOverviewCards(),
-                            tabId: pinchTabID,
-                            progress: 1.0
-                        )
+                        if !overview.beginExitZoomFromCurrentGrid(tabId: pinchTabID) {
+                            overview.beginZoomTransition(
+                                cards: context.buildOverviewCards(),
+                                tabId: pinchTabID,
+                                progress: 1.0
+                            )
+                        }
+                        if let targetID = pinchTabID, targetID != tab.tabID, let prewarm = overview.onPrewarmTabForPinch {
+                            DispatchQueue.main.async {
+                                prewarm(targetID)
+                            }
+                        }
                     }
                     mode = .closingOverview
                     let pageW = max(1, overview.fullPageRect.width)
@@ -215,9 +223,14 @@ final class PinchGestureCoordinator {
         case .chromiumZoom:
             if ended {
                 mode = .idle
+                tab.refreshPageScaleFromEngine()
                 return false
             }
             passThroughAccum += e.magnification
+            if (e.timestamp - lastEngineScaleRefreshTime) >= 0.032 {
+                lastEngineScaleRefreshTime = e.timestamp
+                tab.refreshPageScaleFromEngine()
+            }
             // Chromium's RenderWidgetHostViewCocoa absorbs a ~0.35–0.40 magnification deadzone before unlocking
             // GesturePinchBegin, and once unlocked reports visualViewport.scale at 120Hz with ~1 frame of IPC latency.
             // Anchor strictly to `reportedScale` plus at most 2 frames of post-unlock delta so zooming back out from
@@ -298,7 +311,12 @@ final class PinchGestureCoordinator {
             let opening = (mode == .openingOverview)
             let nextRatio = computeOpticalPinchRatio(accum: pinchAccum, opening: opening, overview: overview)
             let dt = max(0.004, e.timestamp - pinchLastTime)
-            pinchVelocity = pinchVelocity * 0.45 + ((nextRatio - pinchProgress) / CGFloat(dt)) * 0.55
+            if ended && dt > 0.05 && abs(e.magnification) < 0.0001 {
+                // Fingers paused >50ms before lifting: drop stale momentum so a cancelled pinch never snaps forward.
+                pinchVelocity = 0
+            } else {
+                pinchVelocity = pinchVelocity * 0.45 + ((nextRatio - pinchProgress) / CGFloat(dt)) * 0.55
+            }
             pinchLastTime = e.timestamp
             pinchProgress = nextRatio
             if !ended {
@@ -359,8 +377,10 @@ final class PinchGestureCoordinator {
         let cardShapeH = card.height * (w / max(1, card.width))
         let h = pageShapeH + (cardShapeH - pageShapeH) * posT
         let cx = page.midX + (card.midX - page.midX) * posT
-        let centeredTop = page.midY - h * 0.5
-        let y = centeredTop + (card.minY - centeredTop) * posT
+        // Safari 27.3 pinch (60 fps capture): the page body's top edge stays pinned
+        // under the toolbar (the card header starts hidden behind it) and the card shrinks about the top-centre, then
+        // glides to its slot. Centring it vertically made the card drop down and climb back up to the grid.
+        let y = page.minY + (card.minY - page.minY) * posT
         return NSRect(x: cx - w * 0.5, y: y, width: w, height: h)
     }
 
@@ -384,7 +404,15 @@ final class PinchGestureCoordinator {
         let widthVel = page.width * v
 
         if opening {
-            let commit = t > 0.30 || projectedT > 0.42
+            // Pinching inward from page (t: 0 -> 1). Reversing back outward (v > 0.10) cancels unless already near grid.
+            let commit: Bool
+            if v > 0.10 {
+                commit = t > 0.72 && projectedT > 0.55
+            } else if v < -0.10 {
+                commit = projectedT > 0.42
+            } else {
+                commit = t > 0.50
+            }
             overviewOpenTarget = commit
             context.onUpdateToolbarForOverview(commit)
             let target = commit ? card : page
@@ -392,7 +420,7 @@ final class PinchGestureCoordinator {
             overview.springZoom(
                 to: target,
                 backdrop: commit ? 1.0 : 0.0,
-                duration: commit ? 0.38 : 0.34,
+                duration: commit ? SafariMetrics.tabOverviewOpenDuration : SafariMetrics.tabOverviewCloseDuration,
                 bounce: commit ? 0.06 : 0.0,
                 velocity: v0
             ) { [weak self] in
@@ -400,25 +428,35 @@ final class PinchGestureCoordinator {
                 overview.endZoomTransition(keepPresented: self.overviewOpenTarget)
             }
         } else {
-            let commit = t < 0.72 || projectedT < 0.58
+            // Pinching outward from Tab Overview into a tab (t: 1 -> 0). Reversing back inward (v < -0.10)
+            // cancels cleanly back to Tab Overview instead of committing into the page.
+            let commit: Bool
+            if v < -0.10 {
+                commit = t < 0.28 && projectedT < 0.45
+            } else if v > 0.10 {
+                commit = projectedT < 0.58
+            } else {
+                commit = t < 0.50
+            }
             let target = commit ? page : card
             let v0 = Self.unitVelocity(widthVelocity: widthVel, from: from, to: target, cap: 12)
             let chosenTabID = pinchTabID
-            if commit {
-                overviewOpenTarget = false
+            overviewOpenTarget = !commit
+            if !commit {
+                overview.onCancelPinchSelectTab?()
             }
             overview.springZoom(
                 to: target,
                 backdrop: commit ? 0.0 : 1.0,
-                duration: commit ? 0.35 : 0.34,
+                duration: commit ? SafariMetrics.tabOverviewCloseDuration : SafariMetrics.tabOverviewOpenDuration,
                 bounce: commit ? 0.0 : 0.05,
                 velocity: v0
             ) { [weak self] in
-                guard let self else { return }
+                guard self != nil else { return }
                 if commit, let tid = chosenTabID, tid != context.activeTab.tabID {
                     context.onSelectTabByID(tid)
                 }
-                overview.endZoomTransition(keepPresented: self.overviewOpenTarget)
+                overview.endZoomTransition(keepPresented: !commit)
             }
         }
     }

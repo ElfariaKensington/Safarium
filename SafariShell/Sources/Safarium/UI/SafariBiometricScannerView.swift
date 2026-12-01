@@ -145,6 +145,7 @@ final class SafariBiometricScannerView: NSView {
     }
 
     static let coralPink = NSColor(srgbRed: 1.0, green: 0.392, blue: 0.459, alpha: 1.0) // #FF6475 Safari Touch ID coral
+    static let safariLockTouchIDRed = NSColor(srgbRed: 1.0, green: 0.200, blue: 0.353, alpha: 1.0) // #FF335A Private Lock Touch ID badge
     static let matchedGreen = NSColor(srgbRed: 0.204, green: 0.780, blue: 0.349, alpha: 1.0)
 
     var defaultPromptText: String = "Continue with Touch ID" {
@@ -156,11 +157,20 @@ final class SafariBiometricScannerView: NSView {
 
     private(set) var state: State = .idle
     static let stageSide: CGFloat = 48
+    private var stageSideLength: CGFloat = SafariBiometricScannerView.stageSide
+    private var glyphStrokeColor: NSColor = SafariBiometricScannerView.coralPink
     private let iconStage = NSView()
     private let embeddedScaleHost = EmbeddedAuthScaleHost()
     private let vectorGlyphView = TouchIDVectorGlyphView(frame: NSRect(x: 0, y: 0, width: 42, height: 42))
     private var embeddedLAView: NSView?
     private let captionLabel = NSTextField(labelWithString: "Continue with Touch ID")
+    private var stageWidthConstraint: NSLayoutConstraint?
+    private var stageHeightConstraint: NSLayoutConstraint?
+    private var vectorWidthConstraint: NSLayoutConstraint?
+    private var vectorHeightConstraint: NSLayoutConstraint?
+    private var captionTopConstraint: NSLayoutConstraint?
+    private var captionBottomConstraint: NSLayoutConstraint?
+    private var stageBottomConstraint: NSLayoutConstraint?
     private var pulseTimer: Timer?
     private var trackingArea: NSTrackingArea?
     private var isHovered: Bool = false
@@ -203,11 +213,26 @@ final class SafariBiometricScannerView: NSView {
         captionLabel.maximumNumberOfLines = 2
         addSubview(captionLabel)
 
+        let sw = iconStage.widthAnchor.constraint(equalToConstant: Self.stageSide)
+        let sh = iconStage.heightAnchor.constraint(equalToConstant: Self.stageSide)
+        let vw = vectorGlyphView.widthAnchor.constraint(equalToConstant: 42)
+        let vh = vectorGlyphView.heightAnchor.constraint(equalToConstant: 42)
+        let cTop = captionLabel.topAnchor.constraint(equalTo: iconStage.bottomAnchor, constant: 10)
+        let cBot = captionLabel.bottomAnchor.constraint(equalTo: bottomAnchor)
+        let sBot = iconStage.bottomAnchor.constraint(equalTo: bottomAnchor)
+        sBot.isActive = false
+        stageWidthConstraint = sw
+        stageHeightConstraint = sh
+        vectorWidthConstraint = vw
+        vectorHeightConstraint = vh
+        captionTopConstraint = cTop
+        captionBottomConstraint = cBot
+        stageBottomConstraint = sBot
+
         NSLayoutConstraint.activate([
             iconStage.topAnchor.constraint(equalTo: topAnchor),
             iconStage.centerXAnchor.constraint(equalTo: centerXAnchor),
-            iconStage.widthAnchor.constraint(equalToConstant: Self.stageSide),
-            iconStage.heightAnchor.constraint(equalToConstant: Self.stageSide),
+            sw, sh,
 
             embeddedScaleHost.leadingAnchor.constraint(equalTo: iconStage.leadingAnchor),
             embeddedScaleHost.trailingAnchor.constraint(equalTo: iconStage.trailingAnchor),
@@ -216,14 +241,13 @@ final class SafariBiometricScannerView: NSView {
 
             vectorGlyphView.centerXAnchor.constraint(equalTo: iconStage.centerXAnchor),
             vectorGlyphView.centerYAnchor.constraint(equalTo: iconStage.centerYAnchor),
-            vectorGlyphView.widthAnchor.constraint(equalToConstant: 42),
-            vectorGlyphView.heightAnchor.constraint(equalToConstant: 42),
+            vw, vh,
 
-            captionLabel.topAnchor.constraint(equalTo: iconStage.bottomAnchor, constant: 10),
+            cTop,
             captionLabel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
             captionLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
             captionLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            captionLabel.bottomAnchor.constraint(equalTo: bottomAnchor)
+            cBot
         ])
 
         setAccessibilityElement(true)
@@ -231,9 +255,30 @@ final class SafariBiometricScannerView: NSView {
         setAccessibilityLabel(defaultPromptText)
     }
 
+    /// Configures the scanner as a caption-free circular Touch ID badge (used on the Private Browsing lock padlock).
+    func configureBadgeOnlyMode(stageDiameter: CGFloat, glyphDiameter: CGFloat, tintColor: NSColor = SafariBiometricScannerView.safariLockTouchIDRed) {
+        stageSideLength = stageDiameter
+        glyphStrokeColor = tintColor
+        captionLabel.isHidden = true
+        captionTopConstraint?.isActive = false
+        captionBottomConstraint?.isActive = false
+        stageWidthConstraint?.constant = stageDiameter
+        stageHeightConstraint?.constant = stageDiameter
+        vectorWidthConstraint?.constant = glyphDiameter
+        vectorHeightConstraint?.constant = glyphDiameter
+        stageBottomConstraint?.isActive = true
+        if let view = embeddedLAView {
+            var natural = view.fittingSize
+            if natural.width < 1 || natural.height < 1 { natural = view.frame.size }
+            if natural.width < 1 || natural.height < 1 { natural = CGSize(width: stageDiameter, height: stageDiameter) }
+            embeddedScaleHost.scale = stageDiameter / max(natural.width, natural.height)
+        }
+        vectorGlyphView.setVisualMode(.fingerprint, strokeColor: tintColor, animated: false)
+    }
+
     /// Hosts the live `LAAuthenticationView` (Apple's own Touch ID glyph, drawn in-process with
     /// CAShapeLayers). It only ships at 16/32/64/128 pt, so the 64 pt `.regular` view is scaled into the
-    /// 48 pt stage Safari uses. The vector glyph is only a fallback for Macs without Touch ID/Watch.
+    /// stage Safari uses. The vector glyph is only a fallback for Macs without Touch ID/Watch.
     func attachEmbeddedAuthenticationView(_ view: NSView?) {
         if let view, view === embeddedLAView { return }
         embeddedLAView?.removeFromSuperview()
@@ -245,10 +290,10 @@ final class SafariBiometricScannerView: NSView {
         }
         var natural = view.fittingSize
         if natural.width < 1 || natural.height < 1 { natural = view.frame.size }
-        if natural.width < 1 || natural.height < 1 { natural = CGSize(width: Self.stageSide, height: Self.stageSide) }
+        if natural.width < 1 || natural.height < 1 { natural = CGSize(width: stageSideLength, height: stageSideLength) }
         view.translatesAutoresizingMaskIntoConstraints = true
         view.frame = NSRect(origin: .zero, size: natural)
-        embeddedScaleHost.scale = Self.stageSide / max(natural.width, natural.height)
+        embeddedScaleHost.scale = stageSideLength / max(natural.width, natural.height)
         embeddedScaleHost.addSubview(view)
         embeddedScaleHost.isHidden = false
         embeddedScaleHost.needsLayout = true
@@ -279,17 +324,17 @@ final class SafariBiometricScannerView: NSView {
 
         switch newState {
         case .idle:
-            vectorGlyphView.setVisualMode(.fingerprint, strokeColor: Self.coralPink, animated: shouldAnimate)
+            vectorGlyphView.setVisualMode(.fingerprint, strokeColor: glyphStrokeColor, animated: shouldAnimate)
             vectorGlyphView.setScanningPulse(false)
         case .scanning:
-            vectorGlyphView.setVisualMode(.fingerprint, strokeColor: Self.coralPink, animated: shouldAnimate)
+            vectorGlyphView.setVisualMode(.fingerprint, strokeColor: glyphStrokeColor, animated: shouldAnimate)
             vectorGlyphView.setScanningPulse(shouldAnimate)
         case .matched:
             vectorGlyphView.setVisualMode(.checkmark, strokeColor: Self.matchedGreen, animated: shouldAnimate)
             vectorGlyphView.setScanningPulse(false)
         case .failed:
             vectorGlyphView.setScanningPulse(false)
-            vectorGlyphView.setVisualMode(.fingerprint, strokeColor: Self.coralPink, animated: false)
+            vectorGlyphView.setVisualMode(.fingerprint, strokeColor: glyphStrokeColor, animated: false)
             if shouldAnimate {
                 playHorizontalShake()
             }

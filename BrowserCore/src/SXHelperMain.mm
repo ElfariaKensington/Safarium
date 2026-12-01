@@ -621,6 +621,13 @@ class SXTelemetryV8Handler : public CefV8Handler {
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
+    if (name == "sendCopyImageData" && arguments.size() >= 1) {
+      CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.copy_image_data");
+      CefRefPtr<CefListValue> args = msg->GetArgumentList();
+      args->SetString(0, arguments[0]->GetStringValue());
+      frame_->SendProcessMessage(PID_BROWSER, msg);
+      return true;
+    }
     if (name == "reportAuthEvent" && arguments.size() >= 1) {
       CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.auth_event");
       CefRefPtr<CefListValue> args = msg->GetArgumentList();
@@ -656,6 +663,7 @@ class SXTelemetryV8Handler : public CefV8Handler {
 };
 
 struct SXFrameHooks {
+  int browserId = 0;
   CefRefPtr<CefV8Context> context;
   CefRefPtr<CefV8Value> onScrollPhaseFn;
   CefRefPtr<CefV8Value> onResetOverscrollFn;
@@ -675,6 +683,7 @@ struct SXPopupContextInfo {
   std::string activeUrl;
   std::string activeTitle;
   int activeTabId = 1;
+  bool activeIncognito = false;
   bool activeLoading = false;
   bool isPopout = false;
   int hostWinLeft = 120;
@@ -864,6 +873,8 @@ class SXHelperApp : public CefApp,
         info.activeTitle = extra_info->GetString("sx_active_tab_title").ToString();
       if (extra_info->HasKey("sx_active_tab_id"))
         info.activeTabId = extra_info->GetInt("sx_active_tab_id");
+      if (extra_info->HasKey("sx_active_tab_incognito"))
+        info.activeIncognito = extra_info->GetBool("sx_active_tab_incognito");
       if (extra_info->HasKey("sx_active_tab_loading"))
         info.activeLoading = extra_info->GetBool("sx_active_tab_loading");
       if (extra_info->HasKey("sx_is_ext_popout"))
@@ -899,7 +910,13 @@ class SXHelperApp : public CefApp,
         main_frame_nav_nonces_.erase(bid);
       }
     }
-    frame_hooks_.erase(bid);
+    for (auto it = frame_hooks_.begin(); it != frame_hooks_.end(); ) {
+      if (it->second.browserId == bid) {
+        it = frame_hooks_.erase(it);
+      } else {
+        ++it;
+      }
+    }
     privacy_realm_caches_.erase(bid);
     main_frame_names_.erase(bid);
     subframe_names_.erase(bid);
@@ -1179,6 +1196,40 @@ class SXHelperApp : public CefApp,
     }
 
     if (!frame->IsMain()) {
+      // Keep wheel scrolling inside chrome-extension:// overlay iframes (e.g. Bitwarden inline autofill list)
+      // from chaining out to the host page while still letting the list itself scroll freely.
+      const std::string subURL = frame->GetURL().ToString();
+      if (subURL.rfind("chrome-extension://", 0) == 0 &&
+          (!frameMainCtx || frameMainCtx->IsSame(context)) &&
+          context->Enter()) {
+        CefRefPtr<CefV8Value> subRes;
+        CefRefPtr<CefV8Exception> subEx;
+        context->Eval(
+            "(function(){try{"
+            "if(window.__sxExtSubScrollGuard)return;window.__sxExtSubScrollGuard=true;"
+            "const addCss=()=>{"
+            "  if(document.getElementById('__sx_ext_sub_ob'))return;"
+            "  const st=document.createElement('style');st.id='__sx_ext_sub_ob';"
+            "  st.textContent='html,body{overscroll-behavior:contain !important;}';"
+            "  (document.head||document.documentElement).appendChild(st);"
+            "};"
+            "if(document.documentElement)addCss();else document.addEventListener('DOMContentLoaded',addCss,{once:true});"
+            "window.addEventListener('wheel',function(e){"
+            "  const path=e.composedPath?e.composedPath():[e.target];"
+            "  for(let i=0;i<path.length;i++){"
+            "    const n=path[i];"
+            "    if(!n||n.nodeType!==1)continue;"
+            "    const cs=getComputedStyle(n);"
+            "    if(cs&&(cs.overflowY==='auto'||cs.overflowY==='scroll'||cs.overflowY==='overlay')){"
+            "      if(cs.overscrollBehaviorY==='auto')try{n.style.setProperty('overscroll-behavior-y','contain','important');}catch(_){}"
+            "      break;"
+            "    }"
+            "  }"
+            "},{passive:true,capture:true});"
+            "}catch(_){}})();",
+            CefString(), 0, subRes, subEx);
+        context->Exit();
+      }
       return;
     }
 
@@ -1198,7 +1249,8 @@ class SXHelperApp : public CefApp,
         CefRefPtr<CefV8Value> popupInstaller;
         CefRefPtr<CefV8Exception> pEx;
         const char* kPopupBridgeJS = R"JS(
-          (function(activeUrl, activeTitle, activeTabId, activeLoading, isPopout, hostWinLeft, hostWinTop, hostWinWidth, hostWinHeight, reportSize, doReload, doCreate, doCreateWindow, doCloseWindow) {
+          (function(activeUrl, activeTitle, activeTabId, activeLoading, isPopout, hostWinLeft, hostWinTop, hostWinWidth, hostWinHeight, reportSize, doReload, doCreate, doCreateWindow, doCloseWindow, activeIncognito) {
+            const isIncog = !!activeIncognito;
             const tabObj = {
               id: activeTabId > 0 ? activeTabId : 1,
               index: 0,
@@ -1207,7 +1259,7 @@ class SXHelperApp : public CefApp,
               highlighted: true,
               selected: true,
               pinned: false,
-              incognito: false,
+              incognito: isIncog,
               status: activeLoading ? 'loading' : 'complete',
               url: activeUrl || 'about:blank',
               pendingUrl: activeUrl || 'about:blank',
@@ -1222,7 +1274,7 @@ class SXHelperApp : public CefApp,
               left: Number.isFinite(hostWinLeft) ? hostWinLeft : 120,
               width: hostWinWidth > 200 ? hostWinWidth : 1200,
               height: hostWinHeight > 200 ? hostWinHeight : 800,
-              incognito: false,
+              incognito: isIncog,
               type: isPopout ? 'popup' : 'normal',
               state: 'normal',
               alwaysOnTop: false,
@@ -1271,33 +1323,57 @@ class SXHelperApp : public CefApp,
 
               const resolveActiveTab = () => {
                 const synth = Object.assign({}, tabObj);
-                if (origQuery) {
+                const tryOrigGet = () => new Promise(resolve => {
+                  if (!origGet || !(activeTabId > 0)) return resolve(null);
                   try {
-                    const p = origQuery({});
-                    if (p && typeof p.then === 'function') {
-                      return p.then(allTabs => {
-                        if (Array.isArray(allTabs)) {
-                          const exact = allTabs.find(t => t && normUrl(t.url) === targetNorm);
-                          const sameHost = !exact && targetHost
-                            ? allTabs.find(t => t && hostOf(t.url) === targetHost)
-                            : null;
-                          const match = exact || sameHost;
-                          if (match) {
-                            return Object.assign({}, match, {
-                              url: activeUrl || match.url,
-                              title: activeTitle || match.title || '',
-                              active: true,
-                              highlighted: true,
-                              selected: true
-                            });
+                    origGet(activeTabId, t => {
+                      if (ns.runtime && ns.runtime.lastError) return resolve(null);
+                      if (t && !!t.incognito === isIncog) {
+                        return resolve(Object.assign({}, t, {
+                          url: activeUrl || t.url,
+                          title: activeTitle || t.title || '',
+                          incognito: isIncog,
+                          active: true,
+                          highlighted: true,
+                          selected: true
+                        }));
+                      }
+                      resolve(null);
+                    });
+                  } catch (_) { resolve(null); }
+                });
+                return tryOrigGet().then(direct => {
+                  if (direct) return direct;
+                  if (origQuery) {
+                    try {
+                      const p = origQuery({});
+                      if (p && typeof p.then === 'function') {
+                        return p.then(allTabs => {
+                          if (Array.isArray(allTabs)) {
+                            const sameMode = allTabs.filter(t => t && !!t.incognito === isIncog);
+                            const exact = sameMode.find(t => normUrl(t.url) === targetNorm);
+                            const sameHost = !exact && targetHost
+                              ? sameMode.find(t => hostOf(t.url) === targetHost)
+                              : null;
+                            const match = exact || sameHost;
+                            if (match) {
+                              return Object.assign({}, match, {
+                                url: activeUrl || match.url,
+                                title: activeTitle || match.title || '',
+                                incognito: isIncog,
+                                active: true,
+                                highlighted: true,
+                                selected: true
+                              });
+                            }
                           }
-                        }
-                        return synth;
-                      }).catch(() => synth);
-                    }
-                  } catch (_) {}
-                }
-                return Promise.resolve(synth);
+                          return synth;
+                        }).catch(() => synth);
+                      }
+                    } catch (_) {}
+                  }
+                  return synth;
+                });
               };
 
               const wrappedQuery = function(queryInfo, cb) {
@@ -1833,6 +1909,7 @@ class SXHelperApp : public CefApp,
           args.push_back(CefV8Value::CreateFunction("extTabCreate", handler));
           args.push_back(CefV8Value::CreateFunction("extWindowCreate", handler));
           args.push_back(CefV8Value::CreateFunction("extWindowClose", handler));
+          args.push_back(CefV8Value::CreateBool(pit->second.activeIncognito));
           popupInstaller->ExecuteFunction(nullptr, args);
         }
         context->Exit();
@@ -2089,6 +2166,9 @@ class SXHelperApp : public CefApp,
     CefRefPtr<CefV8Exception> exception;
     const char* kInstallerJS = R"JS(
       (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode, _unusedDeferMedia) {
+        // Shared hook so calling `video.requestFullscreen()` directly (even on a `<video>` without `controls`)
+        // promotes Safarium's Liquid Glass `.sx-vp-host` wrapper into fullscreen instead of showing Chromium's gray controls.
+        let sxEnsureVideoFullscreenHost = null;
         // Fullscreen source rect: report the element's on-screen rect right before the page asks for
         // fullscreen, so the shell zooms from (and back into) the real player, not the whole page area.
         // Only the top frame: an iframe's client rect isn't in the tab's viewport space.
@@ -2206,14 +2286,48 @@ class SXHelperApp : public CefApp,
               if (best) { sxStillLastTime = -1; sxGrabVideoFrame(best, 'enter'); }  // one still for the enter prep
             } catch (_) {}
           };
+          let origRequestFullscreen = null;
           ['requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen'].forEach(function(name) {
             const orig = Element.prototype[name];
             if (typeof orig !== 'function') return;
-            const wrapped = ({ [name](...args) { sxReportFsSource(this); return orig.apply(this, args); } })[name];
+            if (!origRequestFullscreen) origRequestFullscreen = orig;
+            const wrapped = ({ [name](...args) {
+              let target = this;
+              try {
+                if (target && target.tagName === 'VIDEO' && typeof sxEnsureVideoFullscreenHost === 'function') {
+                  const host = sxEnsureVideoFullscreenHost(target);
+                  if (host && host.isConnected) target = host;
+                }
+              } catch (_) {}
+              sxReportFsSource(target);
+              return orig.apply(target, args);
+            } })[name];
             try {
               Object.defineProperty(Element.prototype, name, { value: wrapped, writable: true, configurable: true, enumerable: true });
             } catch (_) {}
           });
+          if (typeof HTMLVideoElement !== 'undefined' && origRequestFullscreen) {
+            ['webkitEnterFullscreen', 'webkitEnterFullScreen'].forEach(function(name) {
+              const orig = HTMLVideoElement.prototype[name];
+              if (typeof orig !== 'function') return;
+              const wrapped = ({ [name](...args) {
+                try {
+                  if (this && this.tagName === 'VIDEO' && typeof sxEnsureVideoFullscreenHost === 'function') {
+                    const host = sxEnsureVideoFullscreenHost(this);
+                    if (host && host.isConnected) {
+                      sxReportFsSource(host);
+                      return origRequestFullscreen.apply(host, []);
+                    }
+                  }
+                } catch (_) {}
+                sxReportFsSource(this);
+                return orig.apply(this, args);
+              } })[name];
+              try {
+                Object.defineProperty(HTMLVideoElement.prototype, name, { value: wrapped, writable: true, configurable: true, enumerable: true });
+              } catch (_) {}
+            });
+          }
         }
         if (typeof reportDragImageInfo === 'function') {
           window.addEventListener('dragstart', function(ev) {
@@ -2350,7 +2464,7 @@ class SXHelperApp : public CefApp,
 
         (function installUnderToolbarInset() {
           const MAX_SHIFTED_TOP = 160;          // bars pinned lower than this (dialogs, toasts) are left alone
-          const PROBE_XS = [0.02, 0.2, 0.5, 0.8, 0.98];
+          const PROBE_XS = [0.02, 0.08, 0.16, 0.35, 0.5, 0.65, 0.84, 0.92, 0.98];
           const SCROLL_PROBE_XS = [0.2, 0.5, 0.8];
           let sheet = null;
           let styleEl = null;
@@ -2583,11 +2697,13 @@ class SXHelperApp : public CefApp,
           }
 
           // A sticky element sticks to its nearest scroll container. Only one that sticks to the viewport, or to an
-          // inner scroller whose top edge itself sits under the toolbar, needs the inset. ChatGPT's `#page-header`
-          // sticks inside the thread scroller, which already starts below `html { border-top }`: shifting it left an
-          // inset-high band of scrolling text between the toolbar and the header.
+          // inner scroller whose natural document-space top sits under the toolbar, needs the inset. ChatGPT's
+          // `#page-header` sticks inside the thread scroller, which already starts below `html { border-top }`:
+          // even if the document temporarily scrolls by a few pixels, shifting `#page-header` by `+h` drops it
+          // directly over scrolled conversation text.
           function stickyNeedsInset(el) {
             const h = sxTopInset.px;
+            const sy = window.scrollY || 0;
             for (let n = el.assignedSlot || el.parentElement || (el.parentNode && el.parentNode.host) || null, hop = 0;
                  n && n !== document.body && n !== document.documentElement && hop < 48;
                  n = n.assignedSlot || n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
@@ -2596,6 +2712,8 @@ class SXHelperApp : public CefApp,
               const ox = ncs.overflowX, oy = ncs.overflowY;
               if ((ox === 'visible' || ox === 'clip') && (oy === 'visible' || oy === 'clip')) continue;
               const top = n.getBoundingClientRect().top + (parseFloat(ncs.borderTopWidth) || 0);
+              const docTop = top + sy;
+              if (docTop >= h - 1) return false;
               return top >= -1 && top < h - 1;
             }
             return true;
@@ -2617,8 +2735,12 @@ class SXHelperApp : public CefApp,
           function qualifies(el, cs) {
             const pos = cs.position;
             if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') return null;
-            // Anchor-positioned overlays already compute placement from their anchor's screen rect.
+            // Anchor-positioned and top-layer popover overlays (including extension autofill menus like Bitwarden)
+            // compute placement directly from their anchor's getBoundingClientRect() which already includes the inset.
             if (hasPositionAnchor(cs)) return null;
+            if (el.hasAttribute && el.hasAttribute('popover')) return null;
+            if (pos === 'fixed' && el.tagName && el.tagName.indexOf('-') > 0 && !el.shadowRoot &&
+                (parseInt(cs.zIndex, 10) || 0) >= 2000000000) return null;
             // A fixed/absolute/sticky element with authored `top: auto` already inherits its static flow position
             // below `html { border-top }`; `getComputedStyle(el).top` resolves that static offset to px, so shifting
             // it would double-offset elements like Reddit's `#flex-left-nav-container`.
@@ -2723,8 +2845,8 @@ class SXHelperApp : public CefApp,
             }
             const vh = window.innerHeight || 1;
             const preRect = el.getBoundingClientRect();
-            const wasViewportHeightFixed = (cs.position === 'fixed' && baseTop <= 1 &&
-                                            preRect.bottom >= vh - 2 && preRect.bottom <= vh + 2);
+            const wasViewportHeightFixed = (cs.position === 'fixed' &&
+                                            preRect.bottom >= vh - 2 && preRect.height >= vh * 0.5);
             const appliedTop = baseTop + sxTopInset.px;
             const rec = { base: baseTop, pos: cs.position, inline: origInline, prio: origPrio,
                           selfMaxH: null, clamped: null };
@@ -2741,32 +2863,76 @@ class SXHelperApp : public CefApp,
                                prio: el.style.getPropertyPriority('max-height') };
               el.style.setProperty('max-height', 'calc(100dvh - ' + appliedTop + 'px)', 'important');
             }
-            clampViewportTallChildren(el, rec, baseTop);
+            if (cs.position === 'fixed') {
+              clampViewportTallChildren(el, rec, baseTop);
+            }
           }
 
-          // A full-viewport overlay (top 0, inset 0) shrinks once its top moves below the toolbar, but a panel inside
-          // it sized to the viewport (100vh/100dvh, e.g. Reddit's lightbox .dialog-panel) is still centred in it and
-          // spills back under the toolbar by half the inset, with the close button. Cap such direct children
-          // (light DOM and shadow tree) to the overlay's height; restored when the overlay is unshifted.
+          // A full-viewport fixed overlay or fixed sidebar (top 0, inset 0) shrinks once its top moves below the
+          // toolbar, but descendants inside it sized to `100vh`/`100dvh` (e.g. ChatGPT's `#ds-sidebar > div` or
+          // Reddit's lightbox `.dialog-panel`) still evaluate to the full window height and clip their bottom footer
+          // off-screen. Only ever run on `position: fixed` viewport-bounded containers (NEVER `position: absolute`
+          // document roots like YouTube's `<ytd-app>`) and only clamp true `100vh`/`100dvh` boxes (never taller
+          // scrolling feeds); restored on `unshift`.
           function clampViewportTallChildren(el, rec, top) {
-            if (top > 1) return;
+            if (top > 1 || rec.pos !== 'fixed') return;
+            const h = sxTopInset.px;
             const vh = window.innerHeight || 1;
-            const kids = [];
+            const er = el.getBoundingClientRect();
+            if (er.height > vh + 2) return;
+            const capExpr = 'calc(100dvh - ' + h + 'px)';
+            let queue = [];
             try {
-              if (el.shadowRoot) kids.push.apply(kids, el.shadowRoot.children);
-              kids.push.apply(kids, el.children);
+              if (el.shadowRoot) {
+                for (let i = 0; i < el.shadowRoot.children.length && i < 24; i++) queue.push(el.shadowRoot.children[i]);
+              }
+              for (let i = 0; i < el.children.length && i < 24; i++) queue.push(el.children[i]);
             } catch (_) { return; }
-            for (let i = 0; i < kids.length && i < 24; i++) {
-              const kid = kids[i];
-              if (rec.clamped && rec.clamped.some(function(c) { return c.el === kid; })) continue;
-              let kcs;
-              try { kcs = window.getComputedStyle(kid); } catch (_) { continue; }
-              if (kcs.position === 'fixed' || kcs.position === 'absolute' || kcs.display === 'none') continue;
-              if (kid.getBoundingClientRect().height < vh - 1) continue;
-              if (!rec.clamped) rec.clamped = [];
-              rec.clamped.push({ el: kid, value: kid.style.getPropertyValue('max-height'),
-                                 prio: kid.style.getPropertyPriority('max-height') });
-              kid.style.setProperty('max-height', '100%', 'important');
+            let visited = 0;
+            for (let depth = 0; depth < 5 && queue.length && visited < 80; depth++) {
+              const next = [];
+              for (let i = 0; i < queue.length && visited < 80; i++) {
+                const kid = queue[i];
+                visited++;
+                if (!kid || kid.nodeType !== 1) continue;
+                let kcs;
+                try { kcs = window.getComputedStyle(kid); } catch (_) { continue; }
+                if (kcs.display === 'none' || kcs.position === 'fixed') continue;
+                if (kcs.display === 'contents') {
+                  for (let j = 0; j < kid.children.length && j < 16; j++) next.push(kid.children[j]);
+                  continue;
+                }
+                const kr = kid.getBoundingClientRect();
+                if (kcs.position === 'absolute') {
+                  // Full-height inset-0 absolute wrappers (like ChatGPT `#ds-sidebar`) host 100dvh inner flex columns.
+                  if (kr.height >= vh - h - 4 && kr.height <= vh + 4 && kr.top <= h + 4) {
+                    for (let j = 0; j < kid.children.length && j < 16; j++) next.push(kid.children[j]);
+                  }
+                  continue;
+                }
+                if (kr.height >= vh - 2 && kr.height <= vh + 4 && kr.bottom > vh + 1) {
+                  if (!rec.clamped || !rec.clamped.some(function(c) { return c.el === kid; })) {
+                    if (!rec.clamped) rec.clamped = [];
+                    const isExactVh = Math.abs(kr.height - vh) <= 2;
+                    rec.clamped.push({
+                      el: kid,
+                      value: kid.style.getPropertyValue('max-height'),
+                      prio: kid.style.getPropertyPriority('max-height'),
+                      hVal: isExactVh ? kid.style.getPropertyValue('height') : null,
+                      hPrio: isExactVh ? kid.style.getPropertyPriority('height') : null
+                    });
+                    selfMutating++;
+                    try {
+                      kid.style.setProperty('max-height', capExpr, 'important');
+                      if (isExactVh) kid.style.setProperty('height', capExpr, 'important');
+                    } catch (_) {} finally { selfMutating--; }
+                  }
+                  for (let j = 0; j < kid.children.length && j < 16; j++) next.push(kid.children[j]);
+                } else if (kr.height >= vh - h - 4 && kr.height <= vh + 4 && kr.top <= h + 4) {
+                  for (let j = 0; j < kid.children.length && j < 16; j++) next.push(kid.children[j]);
+                }
+              }
+              queue = next;
             }
           }
 
@@ -2794,6 +2960,10 @@ class SXHelperApp : public CefApp,
                   if (!c.el) continue;
                   try {
                     if (c.value) c.el.style.setProperty('max-height', c.value, c.prio); else c.el.style.removeProperty('max-height');
+                    if (c.hVal !== null && c.hVal !== undefined) {
+                      if (c.hVal) c.el.style.setProperty('height', c.hVal, c.hPrio || '');
+                      else c.el.style.removeProperty('height');
+                    }
                   } catch (_) {}
                 }
               } finally { selfMutating--; }
@@ -2846,7 +3016,7 @@ class SXHelperApp : public CefApp,
                 refresh(el);
                 continue;
               }
-              if (allowClampChildren && rec.base <= 1) {
+              if (allowClampChildren && rec.pos === 'fixed' && rec.base <= 1) {
                 clampViewportTallChildren(el, rec, rec.base);
               }
             }
@@ -2893,6 +3063,19 @@ class SXHelperApp : public CefApp,
                 const el = candidates[i];
                 const elCS = window.getComputedStyle(el);
                 if (elCS.visibility === 'hidden' || parseFloat(elCS.opacity) <= 0.01) continue;
+                const isRoot = (el === document.body || el === document.documentElement);
+                if (!isRoot) {
+                  // Only let full-width, non-transformed, solid-colored wrappers color `html { border-top }`.
+                  // Centered navbars/cards (e.g. `.topnav` animating into place) must not paint a full-width
+                  // solid bar over a gradient/canvas background.
+                  if (elCS.transform !== 'none' || (elCS.backgroundImage && elCS.backgroundImage !== 'none')) continue;
+                  const er = el.getBoundingClientRect();
+                  if (er.left > 2 || er.right < vw - 2) continue;
+                } else if (remA > 0.99 && elCS.backgroundImage && elCS.backgroundImage !== 'none') {
+                  // Root/body canvas gradient or image paints cleanly through `border-top: solid transparent`.
+                  accR = 0; accG = 0; accB = 0; remA = 1.0;
+                  break;
+                }
                 const rgba = parseRgba(elCS.backgroundColor);
                 if (!rgba) continue;
                 const effA = remA * rgba[3];
@@ -2919,35 +3102,85 @@ class SXHelperApp : public CefApp,
             if (c !== edgeColor) { edgeColor = c; writeSheet(); }
           }
 
-          // Viewport-tall app shells (ChatGPT: body > div > div { height: 100svh }, the page never scrolls in Chrome)
-          // start below `html { border-top }`, so their bottom inset-high strip (composer, sidebar footer) sat below
-          // the window and the document scrolled by the inset. When the document overflows by exactly the inset,
-          // shrink the shell's viewport-tall boxes to the visible height and stop the document scroll (as in Chrome);
-          // keep the fit only if the shell's root then ends at the viewport bottom.
-          let appShell = null;   // { h, els: [{ el, height:[v,prio], maxHeight:[v,prio] }], overflow:[v,prio] }
+          // Viewport-tall app shells (ChatGPT: `body`/`#web-mobile-root`/`div` { height: 100svh/100dvh },
+          // the document never scrolls in Chrome) start below `html { border-top }`, so their bottom inset-high
+          // strip (composer, sidebar footer) sat below the window and the document scrolled by the inset. When
+          // the document overflows by exactly the inset, shrink the shell's viewport-tall boxes (including `body`
+          // and `calc(100dvh - headerH)` main containers) to the visible height and stop document scroll; keep the
+          // fit only while the shell ends at the viewport bottom without clipping normal document content.
+          let appShell = null;   // { h, els: [{ el, height:[v,prio], minHeight:[v,prio], maxHeight:[v,prio] }], overflow:[v,prio], ro }
           function restoreAppShell() {
             if (!appShell) return;
             const s = appShell; appShell = null;
+            if (s.ro) { try { s.ro.disconnect(); } catch (_) {} }
             selfMutating++;
             try {
               for (const r of s.els) {
-                r.el.style.setProperty('height', r.height[0], r.height[1]);
-                r.el.style.setProperty('max-height', r.maxHeight[0], r.maxHeight[1]);
+                if (r.height[0]) r.el.style.setProperty('height', r.height[0], r.height[1]);
+                else r.el.style.removeProperty('height');
+                if (r.minHeight[0]) r.el.style.setProperty('min-height', r.minHeight[0], r.minHeight[1]);
+                else r.el.style.removeProperty('min-height');
+                if (r.maxHeight[0]) r.el.style.setProperty('max-height', r.maxHeight[0], r.maxHeight[1]);
+                else r.el.style.removeProperty('max-height');
               }
-              document.documentElement.style.setProperty('overflow', s.overflow[0], s.overflow[1]);
+              if (s.overflow[0]) document.documentElement.style.setProperty('overflow', s.overflow[0], s.overflow[1]);
+              else document.documentElement.style.removeProperty('overflow');
             } catch (_) {} finally { selfMutating--; }
+          }
+          function appShellOverflowsViewport(s, vh) {
+            try {
+              const de = document.documentElement;
+              const se = document.scrollingElement || de;
+              if (se && se.scrollHeight > vh + 2) return true;
+              if (document.body && document.body.scrollHeight > vh + 2) return true;
+              for (let i = 0; i < s.els.length; i++) {
+                const el = s.els[i].el;
+                if (!el || !el.isConnected) return true;
+                const cs = window.getComputedStyle(el);
+                if (!cs) continue;
+                const oy = cs.overflowY || 'visible';
+                if (oy === 'visible' && el.scrollHeight > el.clientHeight + 2) return true;
+              }
+            } catch (_) {}
+            return false;
           }
           function fitAppShell() {
             const h = sxTopInset.px;
-            if (appShell && (appShell.h !== h || !appShell.els.every(r => r.el.isConnected))) restoreAppShell();
-            if (appShell || h <= 0 || !document.body) return;
             const vh = window.innerHeight || 0;
+            if (appShell && (appShell.h !== h || !appShell.els.every(r => r.el.isConnected) ||
+                             vh <= h || appShellOverflowsViewport(appShell, vh))) {
+              restoreAppShell();
+            }
+            if (appShell || h <= 0 || !document.body) return;
+            // Never lock a partially-loaded document (e.g. Google Search before results populate).
+            if (document.readyState !== 'complete') return;
             const de = document.documentElement;
             const se = document.scrollingElement || de;
             const over = se.scrollHeight - vh;
             if (vh <= h || over < h - 2 || over > h + 2) return;
-            // Every in-flow, viewport-tall box in the shell's top levels (display:contents wrappers are see-through).
-            const found = [];
+            // Every in-flow, viewport-tall box in the shell's top levels (display:contents wrappers are see-through),
+            // plus `body` itself and header-offset `main`/`div` shells ending at `vh + h`.
+            const found = [];      // [{ el, targetExpr }]
+            const foundSet = new Set();
+            let hasAppShellSignal = false;
+            let hasViewportRoot = false;
+            try {
+              const deOy = window.getComputedStyle(de).overflowY;
+              const bodyCs = window.getComputedStyle(document.body);
+              const bodyOy = bodyCs.overflowY;
+              // Pages that explicitly opt into document scrolling (`body { overflow-y: scroll }` on YouTube)
+              // are never viewport-locked app shells.
+              if (deOy === 'scroll' || bodyOy === 'scroll') return;
+              if (deOy === 'hidden' || deOy === 'clip' || bodyOy === 'hidden' || bodyOy === 'clip') {
+                hasAppShellSignal = true;
+              }
+              const br = document.body.getBoundingClientRect();
+              if (Math.abs(br.top - h) <= 2 && Math.abs(br.height - vh) <= 2) {
+                found.push({ el: document.body, targetExpr: 'calc(100dvh - ' + h + 'px)' });
+                foundSet.add(document.body);
+                hasViewportRoot = true;
+              }
+            } catch (_) {}
             let level = Array.from(document.body.children), visited = 0;
             for (let depth = 0; depth < 10 && level.length && visited < 600; depth++) {
               const next = [];
@@ -2956,30 +3189,92 @@ class SXHelperApp : public CefApp,
                 const cs = window.getComputedStyle(el);
                 if (cs.display === 'contents') { for (const c of el.children) next.push(c); continue; }
                 const r = el.getBoundingClientRect();
-                if (Math.abs(r.top - h) > 1 || r.height < vh - 1) continue;
-                if (cs.position !== 'static' && cs.position !== 'relative') continue;
-                if (Math.abs(r.height - vh) <= 1) found.push(el);
-                for (const c of el.children) next.push(c);
+                if (r.height < vh * 0.45) continue;
+                const isClippedOrScroll = (cs.overflowY === 'hidden' || cs.overflowY === 'clip' ||
+                                           cs.overflowY === 'auto' || cs.overflowY === 'scroll');
+                // Only treat a full-height fixed clipped pane (e.g. ChatGPT's fixed sidebar) as an app-shell
+                // signal when an in-flow `100vh`/`100dvh` root (`body` / `#web-mobile-root`) was already matched.
+                // Document-scrolling sites with fixed sidebars (YouTube `ytd-mini-guide-renderer`) have no such root.
+                if (cs.position === 'fixed') {
+                  if (hasViewportRoot && isClippedOrScroll && r.height >= vh - h - 8) {
+                    hasAppShellSignal = true;
+                  }
+                  continue;
+                }
+                if (cs.overflowY === 'hidden' || cs.overflowY === 'clip' ||
+                    ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && r.height >= vh * 0.55)) {
+                  hasAppShellSignal = true;
+                }
+                if (cs.position === 'static' || cs.position === 'relative' || cs.position === 'sticky' ||
+                    (cs.position === 'absolute' && (hasViewportRoot || isClippedOrScroll))) {
+                  if (Math.abs(r.top - h) <= 2 && Math.abs(r.height - vh) <= 2) {
+                    if (!foundSet.has(el)) {
+                      found.push({ el: el, targetExpr: 'calc(100dvh - ' + h + 'px)' });
+                      foundSet.add(el);
+                      if (cs.position !== 'absolute') hasViewportRoot = true;
+                    }
+                  } else if (hasViewportRoot && cs.position !== 'absolute' &&
+                             r.top > h + 2 && r.top < h + 160 && Math.abs(r.bottom - (vh + h)) <= 2) {
+                    // Header-offset shell pane (`height: calc(100dvh - headerH)` inside an already-matched in-flow
+                    // 100dvh shell root like ChatGPT): shrink by `h` so its bottom aligns with `vh`.
+                    const extraTop = Math.round(r.top);
+                    if (!foundSet.has(el)) {
+                      found.push({ el: el, targetExpr: 'calc(100dvh - ' + extraTop + 'px)' });
+                      foundSet.add(el);
+                    }
+                  }
+                }
+                if (r.bottom >= vh - 2) {
+                  for (const c of el.children) next.push(c);
+                }
               }
               level = next;
             }
-            if (!found.length) return;
-            const v = 'calc(100dvh - ' + h + 'px)';
-            appShell = { h: h, els: [], overflow: [de.style.getPropertyValue('overflow'), de.style.getPropertyPriority('overflow')] };
+            // Genuine viewport-locked app shells clip or host an inner scroller; ordinary overflow:visible
+            // page wrappers (e.g. YouTube `<ytd-page-manager>`, Google Search `#main`/`#cnt`) must never get locked.
+            if (!found.length || !hasAppShellSignal) return;
+            appShell = { h: h, els: [], overflow: [de.style.getPropertyValue('overflow'), de.style.getPropertyPriority('overflow')], ro: null };
             selfMutating++;
             try {
-              for (const el of found) {
-                appShell.els.push({ el: el,
-                                    height: [el.style.getPropertyValue('height'), el.style.getPropertyPriority('height')],
-                                    maxHeight: [el.style.getPropertyValue('max-height'), el.style.getPropertyPriority('max-height')] });
+              for (const item of found) {
+                const el = item.el;
+                const v = item.targetExpr;
+                appShell.els.push({
+                  el: el,
+                  height: [el.style.getPropertyValue('height'), el.style.getPropertyPriority('height')],
+                  minHeight: [el.style.getPropertyValue('min-height'), el.style.getPropertyPriority('min-height')],
+                  maxHeight: [el.style.getPropertyValue('max-height'), el.style.getPropertyPriority('max-height')]
+                });
                 el.style.setProperty('height', v, 'important');
+                el.style.setProperty('min-height', '0px', 'important');
                 el.style.setProperty('max-height', v, 'important');
               }
               de.style.setProperty('overflow', 'hidden', 'important');
             } catch (_) {} finally { selfMutating--; }
-            if (found[0].getBoundingClientRect().bottom > vh + 1) restoreAppShell();
-            else if (window.scrollY) window.scrollTo(0, 0);
+            if (found[0].el.getBoundingClientRect().bottom > vh + 1 || appShellOverflowsViewport(appShell, vh)) {
+              restoreAppShell();
+            } else {
+              if (window.scrollY) window.scrollTo(0, 0);
+              if (typeof ResizeObserver !== 'undefined') {
+                try {
+                  const ro = new ResizeObserver(() => {
+                    if (appShell && appShellOverflowsViewport(appShell, window.innerHeight || 0)) {
+                      restoreAppShell();
+                    }
+                  });
+                  ro.observe(document.body);
+                  if (found[0].el && found[0].el !== document.body) ro.observe(found[0].el);
+                  if (found[0].el && found[0].el.firstElementChild) ro.observe(found[0].el.firstElementChild);
+                  appShell.ro = ro;
+                } catch (_) {}
+              }
+            }
           }
+          sxTopInset.recheckAppShell = function() {
+            if (appShell && appShellOverflowsViewport(appShell, window.innerHeight || 0)) {
+              restoreAppShell();
+            }
+          };
 
           function probe(compactTopOnly) {
             if (observer) observer.takeRecords();
@@ -3055,6 +3350,20 @@ class SXHelperApp : public CefApp,
                 let stack;
                 try { stack = document.elementsFromPoint(x, ys[yi]); } catch (_) { continue; }
                 visit(stack, x, ys[yi], 0, new Set(), yi < TOP_BAND_YS);
+              }
+            }
+            if (!compactTopOnly && vw > 140) {
+              // Fixed corner controls (e.g. `top: 18px; right: 32px` account/menu buttons) can fall between
+              // fractional columns at arbitrary window widths; probe fixed pixel offsets along the top band.
+              const cornerXs = [24, 64, vw - 64, vw - 24];
+              const cornerYs = [Math.min(h - 1, 16), h * 0.5, h - 1];
+              for (let ci = 0; ci < cornerXs.length; ci++) {
+                const cx = Math.min(vw - 1, Math.max(0, cornerXs[ci]));
+                for (let cyi = 0; cyi < cornerYs.length; cyi++) {
+                  let stack;
+                  try { stack = document.elementsFromPoint(cx, cornerYs[cyi]); } catch (_) { continue; }
+                  visit(stack, cx, cornerYs[cyi], 0, new Set(), true);
+                }
               }
             }
             // Hit-testing skips `pointer-events: none` layers, so a click-through title bar whose own controls miss
@@ -3417,6 +3726,7 @@ class SXHelperApp : public CefApp,
           window.addEventListener('resize', function() { schedule(false); }, { passive: true });
           window.addEventListener('load', function() { schedule(false); }, { passive: true });
           window.addEventListener('pageshow', function() { schedule(false); }, { passive: true });
+          document.addEventListener('animationend', function() { schedule(false); }, { passive: true, capture: true });
           document.addEventListener('fullscreenchange', function() { schedule(false); }, { passive: true });
           document.addEventListener('webkitfullscreenchange', function() { schedule(false); }, { passive: true });
         })();
@@ -4441,6 +4751,9 @@ class SXHelperApp : public CefApp,
               position: relative;
               box-sizing: border-box;
             }
+            :host(.sx-vp-fs-only:not(:fullscreen):not(:-webkit-full-screen)) .hud {
+              display: none !important;
+            }
             .hud {
               position: absolute;
               inset: 0;
@@ -4759,17 +5072,26 @@ class SXHelperApp : public CefApp,
             else checkNoVideoTrack();
           }
 
-          function embedVideoPlayer(video) {
-            if (!video || !video.isConnected || embeddedVideos.has(video)) return;
-            if (!video.hasAttribute("controls")) { installBareTranscodeFallback(video); return; }
-            if (!video.parentNode) return;
+          function embedVideoPlayer(video, forceForFullscreen) {
+            if (!video || !video.isConnected) return null;
+            if (embeddedVideos.has(video)) {
+              const existingHost = (video.parentElement && video.parentElement.classList && video.parentElement.classList.contains("sx-vp-host"))
+                ? video.parentElement : null;
+              if (existingHost && video.hasAttribute("controls")) {
+                existingHost.classList.remove("sx-vp-fs-only");
+              }
+              return existingHost;
+            }
+            if (!forceForFullscreen && !video.hasAttribute("controls")) { installBareTranscodeFallback(video); return null; }
+            if (!video.parentNode) return null;
+            injectNativeControlStyles();
             embeddedVideos.add(video);
 
             const cs = window.getComputedStyle ? window.getComputedStyle(video) : null;
             const standalone = isStandaloneMediaDoc(video);
 
             const host = document.createElement("div");
-            host.className = "sx-vp-host";
+            host.className = video.hasAttribute("controls") ? "sx-vp-host" : "sx-vp-host sx-vp-fs-only";
             host.setAttribute("data-sx-vp-host", "1");
 
             if (standalone) {
@@ -5345,7 +5667,13 @@ class SXHelperApp : public CefApp,
             if (standalone && isLikelyUnsupportedFormat(resolveOriginalMediaURL(video))) {
               startTranscode(0, true);
             }
+            return host;
           }
+
+          sxEnsureVideoFullscreenHost = function(video) {
+            if (!video || video.tagName !== "VIDEO" || !video.isConnected) return null;
+            return embedVideoPlayer(video, true);
+          };
 
           function pickPackagedMediaInfo(host) {
             try {
@@ -5757,6 +6085,24 @@ class SXHelperApp : public CefApp,
 
         let activeInnerScrollers = [];
 
+        function isOpaqueInnerScrollSurface(el) {
+          if (!el || el.nodeType !== 1) return false;
+          const tag = el.tagName || '';
+          if (tag === 'IFRAME') return true;
+          // Closed shadow-DOM overlay hosts (e.g. Bitwarden inline autofill menu host) hide an internal
+          // scrollable chrome-extension:// iframe that elementFromPoint cannot pierce.
+          if (tag.indexOf('-') > 0 && !el.shadowRoot) {
+            if (el.hasAttribute && el.hasAttribute('popover')) return true;
+            try {
+              const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+              if (cs && (cs.position === 'fixed' || (parseInt(cs.zIndex, 10) || 0) >= 100000)) {
+                return true;
+              }
+            } catch (_) {}
+          }
+          return false;
+        }
+
         function refreshCachedInnerScrollState() {
           if (activeInnerScrollers.length === 0) {
             lastCanUp = false;
@@ -5771,6 +6117,10 @@ class SXHelperApp : public CefApp,
             const rec = activeInnerScrollers[i];
             const el = rec.el;
             if (!el || !el.isConnected) continue;
+            if (rec.opaqueInner) {
+              canUp = true; canDown = true; canLeft = true; canRight = true;
+              break;
+            }
             if (rec.scrollY) {
               const ch = el.clientHeight || 0;
               const sh = el.scrollHeight || 0;
@@ -5822,6 +6172,14 @@ class SXHelperApp : public CefApp,
           let hops = 0;
           while (el && el !== root && el !== document.body && el !== document.documentElement && hops++ < 48) {
             if (el.nodeType === 1) {
+              if (isOpaqueInnerScrollSurface(el)) {
+                canUp = true;
+                canDown = true;
+                canLeft = true;
+                canRight = true;
+                nextScrollers.push({ el: el, opaqueInner: true, scrollY: true, scrollX: true, containY: true, containX: true, authorAutoY: false, authorAutoX: false });
+                break;
+              }
               const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
               if (cs) {
                 const oy = cs.overflowY || '';
@@ -5913,7 +6271,10 @@ class SXHelperApp : public CefApp,
         let cachedDocScrollH = 0, cachedDocScrollW = 0, docDimensionsDirty = true;
         if (typeof ResizeObserver !== 'undefined') {
           try {
-            const ro = new ResizeObserver(function() { docDimensionsDirty = true; });
+            const ro = new ResizeObserver(function() {
+              docDimensionsDirty = true;
+              scheduleMetrics();
+            });
             const attachRO = function() {
               try {
                 if (document.documentElement) ro.observe(document.documentElement);
@@ -5926,6 +6287,23 @@ class SXHelperApp : public CefApp,
             }
           } catch (_) {}
         }
+        // SPAs with `body { height: 0 }` and `position: absolute` app roots (e.g. YouTube `<ytd-app>`) grow
+        // `documentElement.scrollHeight` asynchronously without resizing `html`/`body` boxes; re-check once
+        // DOM mutations settle whenever the last reported height was non-scrollable (`<= vh + 2`).
+        let dimGrowthTimer = 0;
+        const prevDomMut = sxTopInset.onDomChildMutation;
+        sxTopInset.onDomChildMutation = function(nodes) {
+          if (prevDomMut) { try { prevDomMut(nodes); } catch (_) {} }
+          const vhNow = window.innerHeight || 1;
+          if (cachedDocScrollH <= vhNow + 2 && !dimGrowthTimer) {
+            dimGrowthTimer = setTimeout(function() {
+              dimGrowthTimer = 0;
+              if (sxTopInset.recheckAppShell) sxTopInset.recheckAppShell();
+              docDimensionsDirty = true;
+              scheduleMetrics();
+            }, 120);
+          }
+        };
 
         function emitMetrics(isPinching, force) {
           const se = document.scrollingElement || document.documentElement || document.body;
@@ -5965,7 +6343,7 @@ class SXHelperApp : public CefApp,
           const vvMaxLeft = (vv && vvScale > 1.001) ? Math.max(0, layoutW - vvWidth) : 0;
           const canLeft = lastCanInnerLeft || docScrollLeft > 1.0 || vvOffsetLeft > 1.0;
           const canRight = lastCanInnerRight || (docScrollLeft < docMaxLeft - 1.0) || (vvScale > 1.001 && vvOffsetLeft < vvMaxLeft - 1.0);
-          const consumesPinch = lastSurfaceConsumesPinch || ((performance.now() - lastCtrlWheelPreventedAt) < 8000);
+          const consumesPinch = lastSurfaceConsumesPinch || ((performance.now() - lastCtrlWheelPreventedAt) < 30000);
 
           if (!force &&
               Math.abs(y - lastY) < 0.25 &&
@@ -5990,20 +6368,75 @@ class SXHelperApp : public CefApp,
         let lastCtrlWheelPreventedAt = -1e9;
         let lastSurfaceConsumesPinch = false;
         let lastSentConsumesPinch = false;
+
+        // Catch `wheel` + `ctrlKey` `preventDefault()` even when custom image lightboxes or Shadow DOM
+        // viewers (e.g. Reddit `#shreddit-media-lightbox`, Google Photos, ChatGPT) call `e.stopPropagation()`
+        // before the event bubbles to `window`.
+        try {
+          const origPreventDefault = Event.prototype.preventDefault;
+          if (typeof origPreventDefault === 'function' && !origPreventDefault.__sxPinchWrapped) {
+            const wrappedPD = function() {
+              try {
+                if (this && this.type === 'wheel' && this.ctrlKey) {
+                  lastCtrlWheelPreventedAt = performance.now();
+                  emitMetrics(false, false);
+                }
+              } catch (_) {}
+              return origPreventDefault.apply(this, arguments);
+            };
+            wrappedPD.__sxPinchWrapped = true;
+            Event.prototype.preventDefault = wrappedPD;
+          }
+        } catch (_) {}
+
+        function hasZoomedTransform(cs) {
+          if (!cs) return false;
+          const tr = cs.transform;
+          if (!tr || tr === 'none') return false;
+          if (tr.indexOf('matrix(') === 0) {
+            const parts = tr.slice(7, -1).split(',');
+            if (parts.length >= 4) {
+              const a = parseFloat(parts[0]) || 0;
+              const b = parseFloat(parts[1]) || 0;
+              const c = parseFloat(parts[2]) || 0;
+              const d = parseFloat(parts[3]) || 0;
+              const sx = Math.hypot(a, b);
+              const sy = Math.hypot(c, d);
+              return sx > 1.015 || sy > 1.015;
+            }
+          } else if (tr.indexOf('matrix3d(') === 0) {
+            const parts = tr.slice(9, -1).split(',');
+            if (parts.length >= 6) {
+              const sx = Math.hypot(parseFloat(parts[0]) || 0, parseFloat(parts[1]) || 0, parseFloat(parts[2]) || 0);
+              const sy = Math.hypot(parseFloat(parts[4]) || 0, parseFloat(parts[5]) || 0, parseFloat(parts[6]) || 0);
+              return sx > 1.015 || sy > 1.015;
+            }
+          }
+          return false;
+        }
+
         function updatePinchSurface(target) {
           let el = (target && target.nodeType === 1) ? target : null;
           let consumes = false;
+          let sawMedia = false;
           let hops = 0;
           while (el && hops < 12) {
             const tag = el.tagName;
+            if (tag === 'IMG' || tag === 'PICTURE' || tag === 'SVG' || tag === 'VIDEO') {
+              sawMedia = true;
+            }
             if (tag === 'CANVAS' || tag === 'PDF-VIEWER' || (tag === 'EMBED' && (el.type || '').indexOf('pdf') !== -1)) {
               const r = el.getBoundingClientRect();
-              if (r.width >= 200 && r.height >= 160) { consumes = true; break; }
+              if (r.width >= 160 && r.height >= 120) { consumes = true; break; }
             }
             const cs = window.getComputedStyle(el);
-            if (cs && cs.touchAction === 'none') {
+            if (cs && (cs.touchAction === 'none' || cs.touchAction === 'pinch-zoom')) {
               const r = el.getBoundingClientRect();
-              if (r.width >= 200 && r.height >= 160) { consumes = true; break; }
+              if (r.width >= 160 && r.height >= 120) { consumes = true; break; }
+            }
+            if (cs && hasZoomedTransform(cs) && (sawMedia || (el.querySelector && el.querySelector('img, svg, canvas, video')))) {
+              consumes = true;
+              break;
             }
             el = parentOrShadowHost(el);
             hops++;
@@ -6053,17 +6486,25 @@ class SXHelperApp : public CefApp,
         }
 
         function onProbePoint(x, y) {
-          lastPtrX = Number(x) || 0;
-          lastPtrY = Number(y) || 0;
-          const hit = deepElementFromPoint(lastPtrX, lastPtrY);
-          lastOverscrollTarget = hit;
-          // Always sync before computing state at gesture start (never skip due to recent scrolling),
-          // so an inner scroller that just reached its boundary immediately releases containment to chain.
-          syncInnerScrollerOverscroll(hit);
-          computeInnerScrollState(hit, false);
-          updatePinchSurface(hit);
+          if (sxTopInset.recheckAppShell) sxTopInset.recheckAppShell();
+          const nx = Number(x);
+          const ny = Number(y);
+          if (isFinite(nx) && isFinite(ny) && nx >= 0 && ny >= 0) {
+            lastPtrX = nx;
+            lastPtrY = ny;
+            const hit = deepElementFromPoint(lastPtrX, lastPtrY);
+            lastOverscrollTarget = hit;
+            // Always sync before computing state at gesture start (never skip due to recent scrolling),
+            // so an inner scroller that just reached its boundary immediately releases containment to chain.
+            syncInnerScrollerOverscroll(hit);
+            computeInnerScrollState(hit, false);
+            updatePinchSurface(hit);
+          }
           docDimensionsDirty = true;
-          emitMetrics(false, false);
+          // Force telemetry send at gesture start / BFCache navigation commit so cached renderer closures
+          // (whose `lastH`/`lastY` still match before leaving) immediately re-sync `SXBrowserTab.contentHeight`
+          // and `ElasticScrollEngine` instead of leaving the previous short page's height cached.
+          emitMetrics(false, true);
         }
 
         window.addEventListener('pointerover', function(e) {
@@ -6105,6 +6546,7 @@ class SXHelperApp : public CefApp,
             return;
           }
           sxTopInset.noteScroll();
+          if (sxTopInset.recheckAppShell) sxTopInset.recheckAppShell();
           // Fast O(1) check against the cached inner scroller chain probed at gesture start (`sx.probe_point`),
           // avoiding 120 Hz Shadow-DOM elementFromPoint / getComputedStyle walks during flings.
           refreshCachedInnerScrollState();
@@ -6186,7 +6628,28 @@ class SXHelperApp : public CefApp,
 
         window.addEventListener('load', function() {
           disableRootBlinkOverscroll();
+          docDimensionsDirty = true;
           emitMetrics(false, true);
+        }, { passive: true });
+        // BFCache restores (`history.back()` / swipe back) fire `pageshow`, NOT `load`, while keeping
+        // this closure's `lastH`/`lastY` from before the user left the page. Always clear the dedupe cache
+        // and force-emit fresh metrics so `ElasticScrollEngine` never stays stuck with the departed page's
+        // `contentHeight` (e.g. returning from a short page back to Google Search).
+        window.addEventListener('pageshow', function() {
+          disableRootBlinkOverscroll();
+          docDimensionsDirty = true;
+          lastY = -1; lastH = -1; lastVH = -1; lastS = -1;
+          emitMetrics(false, true);
+          requestAnimationFrame(function() {
+            docDimensionsDirty = true;
+            emitMetrics(false, true);
+          });
+        }, { passive: true });
+        document.addEventListener('visibilitychange', function() {
+          if (document.visibilityState === 'visible' && !document.prerendering) {
+            docDimensionsDirty = true;
+            emitMetrics(false, true);
+          }
         }, { passive: true });
         setTimeout(function() { emitMetrics(false, true); }, 60);
 
@@ -6695,6 +7158,9 @@ class SXHelperApp : public CefApp,
         if (pit != privacy_configs_.end()) {
           topInset = pit->second.top_inset;
           glassMode = pit->second.glass_mode;
+          // The DevTools frontend (docked or detached) never sits under the toolbar; giving it the tab's inset
+          // made installUnderToolbarInset add `html { border-top: 52px }`, a blank band above its tab row.
+          if (SXStartsWithCaseInsensitive(frame->GetURL().ToString(), "devtools://")) topInset = 0;
           deferMedia = pit->second.defer_media;
         }
         args.push_back(CefV8Value::CreateInt(topInset));
@@ -6706,6 +7172,7 @@ class SXHelperApp : public CefApp,
       CefRefPtr<CefV8Value> ret = installer->ExecuteFunction(nullptr, args);
       if (ret && ret->IsArray() && ret->GetArrayLength() >= 3) {
         SXFrameHooks hooks;
+        hooks.browserId = browser->GetIdentifier();
         hooks.context = context;
         hooks.onScrollPhaseFn = ret->GetValue(0);
         hooks.onResetOverscrollFn = ret->GetValue(1);
@@ -6716,7 +7183,7 @@ class SXHelperApp : public CefApp,
         if (ret->GetArrayLength() >= 5) {
           hooks.onScrollToFn = ret->GetValue(4);
         }
-        frame_hooks_[browser->GetIdentifier()] = std::move(hooks);
+        frame_hooks_[frame->GetIdentifier().ToString()] = std::move(hooks);
       }
 
     }
@@ -6730,7 +7197,7 @@ class SXHelperApp : public CefApp,
     if (!browser || !frame || !frame->IsMain()) {
       return;
     }
-    auto it = frame_hooks_.find(browser->GetIdentifier());
+    auto it = frame_hooks_.find(frame->GetIdentifier().ToString());
     if (it != frame_hooks_.end() && it->second.context &&
         it->second.context->IsSame(context)) {
       frame_hooks_.erase(it);
@@ -6750,6 +7217,92 @@ class SXHelperApp : public CefApp,
       return false;
     }
     const std::string name = message->GetName().ToString();
+    if (name == "sx.copy_image_at") {
+      CefRefPtr<CefListValue> args = message->GetArgumentList();
+      CefRefPtr<CefFrame> targetFrame = (frame && frame->IsValid()) ? frame : browser->GetMainFrame();
+      if (args && args->GetSize() >= 3 && targetFrame && targetFrame->IsValid()) {
+        int clickX = args->GetInt(0);
+        int clickY = args->GetInt(1);
+        std::string srcUrl = args->GetString(2).ToString();
+        CefRefPtr<CefV8Context> ctx = targetFrame->GetV8Context();
+        if (ctx && ctx->Enter()) {
+          CefRefPtr<CefV8Value> fn;
+          CefRefPtr<CefV8Exception> ex;
+          const char* kCopyImgJS = R"JS(
+            (function(x, y, srcUrl, sendData) {
+              function deepHit(px, py) {
+                let el = null;
+                try { el = document.elementFromPoint(px, py); } catch (_) { return null; }
+                let guard = 0;
+                while (el && el.shadowRoot && el.shadowRoot.elementFromPoint && guard++ < 6) {
+                  let inner = null;
+                  try { inner = el.shadowRoot.elementFromPoint(px, py); } catch (_) {}
+                  if (!inner || inner === el) break;
+                  el = inner;
+                }
+                return el;
+              }
+              function drawToPng(imgEl) {
+                const w = imgEl.naturalWidth || imgEl.width || 0;
+                const h = imgEl.naturalHeight || imgEl.height || 0;
+                if (w <= 0 || h <= 0) return null;
+                const c = document.createElement('canvas');
+                c.width = w; c.height = h;
+                const g = c.getContext('2d');
+                if (!g) return null;
+                g.drawImage(imgEl, 0, 0, w, h);
+                return c.toDataURL('image/png');
+              }
+              try {
+                let target = deepHit(x, y);
+                if (target && target.tagName !== 'IMG' && target.tagName !== 'CANVAS') {
+                  const imgs = document.querySelectorAll('img');
+                  for (let i = 0; i < imgs.length; i++) {
+                    if (imgs[i].currentSrc === srcUrl || imgs[i].src === srcUrl) { target = imgs[i]; break; }
+                  }
+                }
+                if (target && target.tagName === 'CANVAS') {
+                  try { const d = target.toDataURL('image/png'); if (d) { sendData(d); return; } } catch (_) {}
+                }
+                if (target && target.tagName === 'IMG' && target.complete) {
+                  try { const d = drawToPng(target); if (d) { sendData(d); return; } } catch (_) {}
+                }
+              } catch (_) {}
+              if (srcUrl) {
+                fetch(srcUrl, { credentials: 'include' }).then(r => r.ok ? r.blob() : null).then(blob => {
+                  if (!blob) return;
+                  if (blob.type === 'image/svg+xml') {
+                    const objUrl = URL.createObjectURL(blob);
+                    const im = new Image();
+                    im.onload = () => {
+                      try { const d = drawToPng(im); if (d) sendData(d); } catch (_) {}
+                      URL.revokeObjectURL(objUrl);
+                    };
+                    im.onerror = () => URL.revokeObjectURL(objUrl);
+                    im.src = objUrl;
+                    return;
+                  }
+                  const fr = new FileReader();
+                  fr.onloadend = () => { if (typeof fr.result === 'string') sendData(fr.result); };
+                  fr.readAsDataURL(blob);
+                }).catch(() => {});
+              }
+            })
+          )JS";
+          if (ctx->Eval(kCopyImgJS, CefString(), 0, fn, ex) && fn && fn->IsFunction()) {
+            CefRefPtr<CefV8Handler> handler = new SXTelemetryV8Handler(browser, targetFrame);
+            CefV8ValueList vargs;
+            vargs.push_back(CefV8Value::CreateInt(clickX));
+            vargs.push_back(CefV8Value::CreateInt(clickY));
+            vargs.push_back(CefV8Value::CreateString(srcUrl));
+            vargs.push_back(CefV8Value::CreateFunction("sendCopyImageData", handler));
+            fn->ExecuteFunction(nullptr, vargs);
+          }
+          ctx->Exit();
+        }
+      }
+      return true;
+    }
     if (name == "sx.bg_media_gate") {
       CefRefPtr<CefListValue> args = message->GetArgumentList();
       if (args && args->GetSize() >= 1) {
@@ -6794,6 +7347,7 @@ class SXHelperApp : public CefApp,
           if (hasGlass) pit->second.glass_mode = glassMode;
         }
         CefRefPtr<CefFrame> main = browser->GetMainFrame();
+        if (main && SXStartsWithCaseInsensitive(main->GetURL().ToString(), "devtools://")) inset = 0;
         if (main) {
           std::string js = "window.__sxSetTopInset && window.__sxSetTopInset(" + std::to_string(inset) + ");";
           if (hasGlass) {
@@ -6875,7 +7429,10 @@ class SXHelperApp : public CefApp,
         name != "sx.cws_state" && name != "sx.probe_point" && name != "sx.scroll_to") {
       return false;
     }
-    auto it = frame_hooks_.find(browser->GetIdentifier());
+    auto it = frame ? frame_hooks_.find(frame->GetIdentifier().ToString()) : frame_hooks_.end();
+    if (it == frame_hooks_.end() && browser && browser->GetMainFrame()) {
+      it = frame_hooks_.find(browser->GetMainFrame()->GetIdentifier().ToString());
+    }
     if (it == frame_hooks_.end() || !it->second.context) {
       return true;
     }
@@ -7977,7 +8534,7 @@ class SXHelperApp : public CefApp,
     SXSetProcessDisplayName(SXLS().default_name);
   }
 
-  std::unordered_map<int, SXFrameHooks> frame_hooks_;
+  std::unordered_map<std::string, SXFrameHooks> frame_hooks_;
   std::unordered_map<int, SXPrivacyRealmCache> privacy_realm_caches_;
   std::unordered_map<int, SXPopupContextInfo> popup_contexts_;
   std::unordered_map<int, SXPrivacyRenderConfig> privacy_configs_;

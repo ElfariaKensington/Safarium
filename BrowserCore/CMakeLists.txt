@@ -62,6 +62,7 @@ target_link_libraries(SafariumBrowserCore PRIVATE
   "-framework ImageIO"
   "-framework IOSurface"
   "-framework QuartzCore"
+  "-framework Security"
   "-framework UniformTypeIdentifiers"
 )
 

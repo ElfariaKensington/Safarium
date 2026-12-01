@@ -14,7 +14,7 @@ final class SafariMetricsTests: HermeticTestCase {
     }
 
     func testToolbarConstants() {
-        XCTAssertEqual(SafariMetrics.toolbarHeight, 48)
+        XCTAssertEqual(SafariMetrics.toolbarHeight, 52)
         XCTAssertEqual(SafariMetrics.backgroundExtensionBleedHeight, 52)
         XCTAssertEqual(SafariMetrics.trafficLightTrailingEdge, 80)
     }
@@ -44,10 +44,10 @@ final class SafariMetricsTests: HermeticTestCase {
 
     func testLeftGroupConstants() {
         XCTAssertEqual(SafariMetrics.leftGroup1StartX, 95)
-        XCTAssertEqual(SafariMetrics.sidebarCapsuleWidth, 62)
+        XCTAssertEqual(SafariMetrics.sidebarCapsuleWidth, 64)
         XCTAssertEqual(SafariMetrics.backButtonWidth, 36)
         XCTAssertEqual(SafariMetrics.backForwardCapsuleWidth, 72)
-        XCTAssertEqual(SafariMetrics.leftGroupInterGap, 7)
+        XCTAssertEqual(SafariMetrics.leftGroupInterGap, 7.5)
     }
 
     func testBackForwardCapsuleIsTwoButtonsWide() {
@@ -69,10 +69,30 @@ final class SafariMetricsTests: HermeticTestCase {
         XCTAssertEqual(SafariMetrics.tabBarTopInset, 8)
         XCTAssertEqual(SafariMetrics.tabPillHeight, 36)
         XCTAssertEqual(SafariMetrics.tabPillCornerRadius, 18)
-        XCTAssertEqual(SafariMetrics.tabInnerInset, 2.5)
-        XCTAssertEqual(SafariMetrics.tabInnerHeight, 31)
-        XCTAssertEqual(SafariMetrics.tabInnerCornerRadius, 15.5)
-        XCTAssertEqual(SafariMetrics.tabPillSpacing, 0)
+        XCTAssertEqual(SafariMetrics.tabInnerInset, 3.0)
+        XCTAssertEqual(SafariMetrics.tabInnerHeight, 30)
+        XCTAssertEqual(SafariMetrics.tabInnerCornerRadius, 15.0)
+        XCTAssertEqual(SafariMetrics.tabPillSpacing, 1.0)
+        XCTAssertEqual(SafariMetrics.pinnedGroupGap, 4.0)
+    }
+
+    func testSafari273ResponsiveTabFormulas() {
+        // Exact macOS 27.3 Safari measured Compact natural tab widths:
+        XCTAssertEqual(SafariMetrics.compactNaturalTabWidth(forContentWidth: 800), 280)
+        XCTAssertEqual(SafariMetrics.compactNaturalTabWidth(forContentWidth: 1000), 280)
+        XCTAssertEqual(SafariMetrics.compactNaturalTabWidth(forContentWidth: 1200), 290)
+        XCTAssertEqual(SafariMetrics.compactNaturalTabWidth(forContentWidth: 1440), 348)
+        XCTAssertEqual(SafariMetrics.compactNaturalTabWidth(forContentWidth: 1600), 387)
+        // Exact macOS 27.3 Safari measured active tab minimum reservations:
+        XCTAssertEqual(SafariMetrics.compactActiveMinWidth(forAvailableSlotWidth: 397), 132)
+        XCTAssertEqual(SafariMetrics.compactActiveMinWidth(forAvailableSlotWidth: 597), 199)
+        XCTAssertEqual(SafariMetrics.compactActiveMinWidth(forAvailableSlotWidth: 797), 265)
+        XCTAssertEqual(SafariMetrics.compactActiveMinWidth(forAvailableSlotWidth: 1037), 280)
+        XCTAssertEqual(SafariMetrics.compactActiveMinWidth(forAvailableSlotWidth: 1197), 280)
+        // Critically damped sidebar spring endpoints and monotonicity:
+        XCTAssertEqual(SafariMetrics.criticallyDampedProgress(elapsed: 0, duration: 0.35, omega: 20.5), 0, accuracy: 1e-6)
+        XCTAssertEqual(SafariMetrics.criticallyDampedProgress(elapsed: 0.35, duration: 0.35, omega: 20.5), 1, accuracy: 1e-6)
+        XCTAssertGreaterThan(SafariMetrics.criticallyDampedProgress(elapsed: 0.10, duration: 0.35, omega: 20.5), 0.5)
     }
 
     func testInnerPillFitsInsideOuterTrack() {
@@ -100,7 +120,7 @@ final class SafariMetricsTests: HermeticTestCase {
     }
 
     func testInactiveTabAndFieldConstants() {
-        XCTAssertEqual(SafariMetrics.inactiveTabMinWidth, 80)
+        XCTAssertEqual(SafariMetrics.inactiveTabMinWidth, 58)
         XCTAssertEqual(SafariMetrics.fieldIconSize, 16)
         XCTAssertEqual(SafariMetrics.fieldIconBadgeSize, 20)
         XCTAssertEqual(SafariMetrics.addressFieldHeight, 28)

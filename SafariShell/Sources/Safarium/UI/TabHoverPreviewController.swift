@@ -55,8 +55,8 @@ final class TabHoverPreviewController {
     static let cardHeight: CGFloat = 224.0
     private static let footerHeight: CGFloat = 60.0
     private static let cornerRadius: CGFloat = 18.0
-    private static let initialHoverDelay: TimeInterval = 0.42
-    private static let verticalHoverDelay: TimeInterval = 0.10
+    private static let initialHoverDelay: TimeInterval = 0.65
+    private static let verticalHoverDelay: TimeInterval = 0.12
     private static let switchHoverDelay: TimeInterval = 0.04
 
     var panel: NSPanel?
@@ -184,10 +184,10 @@ final class TabHoverPreviewController {
         isPointerInCard = false
 
         guard let p = panel else { return }
-        if animated && p.isVisible && p.alphaValue > 0.05 {
+        if animated && !MotionPreference.reduced && p.isVisible && p.alphaValue > 0.05 {
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.11
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                ctx.duration = 0.15
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 p.animator().alphaValue = 0.0
             }, completionHandler: { [weak self, weak p] in
                 guard let self, let p else { return }
@@ -328,28 +328,37 @@ final class TabHoverPreviewController {
         if panel.parent !== window {
             panel.parent?.removeChildWindow(panel)
             panel.setFrame(targetFrame, display: true)
-            panel.alphaValue = 0.0
             window.addChildWindow(panel, ordered: .above)
-            panel.orderFront(nil)
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1.0
+            if MotionPreference.reduced {
+                panel.alphaValue = 1.0
+                panel.orderFront(nil)
+            } else {
+                panel.alphaValue = 0.0
+                panel.orderFront(nil)
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.10
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().alphaValue = 1.0
+                }
             }
-        } else if glide && panel.isVisible && panel.alphaValue > 0.1 {
+        } else if glide && !MotionPreference.reduced && panel.isVisible && panel.alphaValue > 0.1 {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.15
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                ctx.timingFunction = SafariMetrics.tabReflowTimingFunction()
                 panel.animator().setFrame(targetFrame, display: true)
                 panel.animator().alphaValue = 1.0
             }
         } else {
             panel.setFrame(targetFrame, display: true)
             panel.orderFront(nil)
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1.0
+            if MotionPreference.reduced {
+                panel.alphaValue = 1.0
+            } else {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.10
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().alphaValue = 1.0
+                }
             }
         }
     }

@@ -587,6 +587,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         sxTab?.setPinchInteractionActive(active)
     }
 
+    func refreshPageScaleFromEngine() {
+        sxTab?.refreshPageScaleFromEngine()
+    }
+
     func probeScrollState(atCSSPoint point: NSPoint) {
         guard !isNativeInternalPage else { return }
         sxTab?.probeScrollState(atCSSPoint: point)
@@ -602,13 +606,29 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     }
 
     func captureSnapshot(completion: @escaping (NSImage?) -> Void) {
+        captureSnapshot(forceRefresh: false, completion: completion)
+    }
+
+    func captureSnapshot(forceRefresh: Bool, completion: @escaping (NSImage?) -> Void) {
         guard let sxTab else {
             completion(nil)
             return
         }
-        sxTab.captureSnapshot { image in
+        sxTab.captureSnapshotForceRefresh(forceRefresh) { image in
             completion(image ?? sxTab.cachedSnapshot)
         }
+    }
+
+    func prewarmHiddenSurfaceForReveal() {
+        sxTab?.prewarmHiddenSurfaceForReveal()
+    }
+
+    func setLiveOverviewMirrorActive(_ active: Bool) {
+        sxTab?.setLiveOverviewMirrorActive(active)
+    }
+
+    func requestRedrawForLayoutChange() {
+        sxTab?.requestRedrawForLayoutChange()
     }
 
     func setPreviewSnapshotPaused(_ paused: Bool) {

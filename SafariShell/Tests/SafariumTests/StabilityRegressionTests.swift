@@ -125,15 +125,18 @@ final class StabilityRegressionTests: HermeticTestCase {
         XCTAssertEqual(end.minY, card.minY, accuracy: 0.001)
         XCTAssertEqual(end.width, card.width, accuracy: 0.001)
         XCTAssertEqual(end.height, card.height, accuracy: 0.001)
-        // Approaching the grid, the top edge comes down onto the card slot from below and never rises above it (the
-        // old centred tall frame pushed the card title up under the toolbar), and the frame shrinks continuously.
+        // Safari 27.3 pinch: the top edge stays pinned at `page.minY` and descends monotonically to `card.minY`
+        // (never rising above `page.minY` or dropping below `card.minY` and climbing back up), while shrinking smoothly.
         var lastHeight = CGFloat.infinity
+        var lastMinY = page.minY
         for i in 0...40 {
             let posT = CGFloat(i) / 40
             let ratio = 1 - posT * (1 - minRatio)
             let f = PinchGestureCoordinator.pinchFrame(ratio: ratio, posT: posT, page: page, card: card)
-            if posT >= 0.5 { XCTAssertGreaterThanOrEqual(f.minY, card.minY - 0.001) }
+            XCTAssertGreaterThanOrEqual(f.minY, lastMinY - 0.001)
+            XCTAssertLessThanOrEqual(f.minY, card.minY + 0.001)
             XCTAssertLessThanOrEqual(f.height, lastHeight + 0.001)
+            lastMinY = f.minY
             lastHeight = f.height
         }
     }

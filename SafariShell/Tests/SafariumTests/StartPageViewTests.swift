@@ -794,4 +794,163 @@ final class StartPageViewTests: HermeticTestCase {
         view.scrollByDeltaY(-1_000_000)
         XCTAssertEqual(sv.contentView.bounds.origin.y, maxY, accuracy: 0.5)
     }
+
+    // MARK: - Safari mouse-down press states
+
+    func testFavoriteTileViewMouseDownPressStateAndClickValidation() throws {
+        var clicks = 0
+        let tile = FavoriteTileView(title: "Example", urlString: "https://example.com/", size: 72.0) {
+            clicks += 1
+        }
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        tile.translatesAutoresizingMaskIntoConstraints = true
+        tile.frame = NSRect(x: 40, y: 40, width: 80, height: 108)
+        win.contentView?.addSubview(tile)
+        tile.layoutSubtreeIfNeeded()
+
+        let inside = tile.convert(NSPoint(x: 40, y: 40), to: nil)
+        let outside = tile.convert(NSPoint(x: 150, y: 150), to: nil)
+
+        let downEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: inside, modifierFlags: [], timestamp: 1,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        let dragOutEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: outside, modifierFlags: [], timestamp: 2,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 1
+        ))
+        let upOutEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: outside, modifierFlags: [], timestamp: 3,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 3, clickCount: 1, pressure: 0
+        ))
+
+        tile.mouseDown(with: downEvent)
+        XCTAssertTrue(tile.isPressed)
+        tile.mouseDragged(with: dragOutEvent)
+        XCTAssertFalse(tile.isPressed)
+        tile.mouseUp(with: upOutEvent)
+        XCTAssertFalse(tile.isPressed)
+        XCTAssertEqual(clicks, 0, "releasing outside must cancel click")
+
+        let upInEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: inside, modifierFlags: [], timestamp: 4,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 4, clickCount: 1, pressure: 0
+        ))
+        tile.mouseDown(with: downEvent)
+        XCTAssertTrue(tile.isPressed)
+        tile.mouseUp(with: upInEvent)
+        XCTAssertFalse(tile.isPressed)
+        XCTAssertEqual(clicks, 1)
+    }
+
+    func testRecentSiteCardViewMouseDownPressStateAndPillHighlight() throws {
+        var clicks = 0
+        let entry = StartPageView.RecentEntry(
+            title: "Example",
+            domain: "example.com",
+            url: URL(string: "https://example.com/")!,
+            favicon: nil
+        )
+        let card = RecentSiteCardView(entry: entry) { clicks += 1 }
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        card.translatesAutoresizingMaskIntoConstraints = true
+        card.frame = NSRect(x: 20, y: 20, width: 236, height: 156)
+        win.contentView?.addSubview(card)
+        card.layoutSubtreeIfNeeded()
+
+        let cardBodyPt = card.convert(NSPoint(x: 120, y: 40), to: nil)
+        let pillPt = card.convert(NSPoint(x: 26, y: 132), to: nil)
+        let outsidePt = card.convert(NSPoint(x: 280, y: 200), to: nil)
+
+        let bodyDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: cardBodyPt, modifierFlags: [], timestamp: 1,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        let bodyUp = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: cardBodyPt, modifierFlags: [], timestamp: 2,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0
+        ))
+        card.mouseDown(with: bodyDown)
+        XCTAssertTrue(card.isPressedInside)
+        XCTAssertFalse(card.isPillHighlighted)
+        card.mouseUp(with: bodyUp)
+        XCTAssertFalse(card.isPressedInside)
+        XCTAssertEqual(clicks, 1)
+
+        let pillDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: pillPt, modifierFlags: [], timestamp: 3,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 3, clickCount: 1, pressure: 1
+        ))
+        let dragOut = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: outsidePt, modifierFlags: [], timestamp: 4,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 4, clickCount: 1, pressure: 1
+        ))
+        let upOut = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: outsidePt, modifierFlags: [], timestamp: 5,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 5, clickCount: 1, pressure: 0
+        ))
+        card.mouseDown(with: pillDown)
+        XCTAssertTrue(card.isPressedInside)
+        XCTAssertTrue(card.isPillHighlighted)
+        card.mouseDragged(with: dragOut)
+        XCTAssertFalse(card.isPressedInside)
+        XCTAssertFalse(card.isPillHighlighted)
+        card.mouseUp(with: upOut)
+        XCTAssertEqual(clicks, 1)
+    }
+
+    func testFavoritesGridClearsPressedStateBeforeNavigation() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let grid = FavoritesReorderGridView(frame: NSRect(x: 0, y: 0, width: 960, height: 220))
+        grid.translatesAutoresizingMaskIntoConstraints = true
+        win.contentView?.addSubview(grid)
+        grid.configure(
+            entries: [
+                AssetLoader.BookmarkEntry(id: "fav-1", title: "Example", url: "https://example.com", color: "#007AFF")
+            ],
+            titleColor: .labelColor,
+            isDarkBackdrop: false,
+            expanded: false
+        )
+        grid.layoutSubtreeIfNeeded()
+        XCTAssertFalse(grid.mouseDownCanMoveWindow)
+        XCTAssertTrue(grid.acceptsFirstMouse(for: nil))
+
+        let firstTile = try XCTUnwrap(grid.subviews.compactMap { $0 as? FavoriteTileView }.first)
+        var wasPressedDuringOnSelect: Bool?
+        grid.onSelectURL = { _ in
+            wasPressedDuringOnSelect = firstTile.isPressed
+        }
+
+        let ptInGrid = NSPoint(x: firstTile.frame.midX, y: firstTile.frame.midY)
+        let ptInWin = grid.convert(ptInGrid, to: nil)
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: ptInWin, modifierFlags: [], timestamp: 1,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: ptInWin, modifierFlags: [], timestamp: 1.05,
+            windowNumber: win.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0
+        ))
+        grid.mouseDown(with: down)
+        XCTAssertTrue(firstTile.isPressed)
+        grid.mouseUp(with: up)
+        XCTAssertEqual(wasPressedDuringOnSelect, false, "Favorite tile must clear pressed highlight BEFORE onSelectURL fires")
+        XCTAssertFalse(firstTile.isPressed, "Favorite tile must never remain stuck in pressed state after click")
+    }
 }

@@ -318,6 +318,10 @@ class SXBrowserClient : public CefClient,
   NSMutableDictionary<NSNumber*, NSAlert*>* permission_alerts_ = nil;
   std::atomic<bool> devtools_open_{false};
   std::string force_save_dialog_url_;
+  std::unordered_set<std::string> explicit_download_urls_;
+  std::mutex inline_media_mutex_;
+  std::unordered_map<std::string, std::string> inline_override_mime_by_url_;
+  std::unordered_set<std::string> inline_override_attempted_urls_;
   std::unordered_map<uint32_t, std::string> pending_save_dialog_downloads_;
   std::unordered_set<uint32_t> started_download_ids_;
   std::unordered_map<int, std::pair<std::string, std::string>> ext_menu_commands_;
