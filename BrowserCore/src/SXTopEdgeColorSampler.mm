@@ -211,7 +211,7 @@ static NSColor * _Nullable SXTrimmedMeanStripColorAtOffset(NSData *imageData,
 #pragma mark - SXTopEdgeColorSampler
 
 static constexpr CFTimeInterval kMinSampleIntervalSec = 0.09;
-static constexpr NSTimeInterval kScrollSettleDelaySec = 0.03;
+static constexpr NSTimeInterval kScrollSettleDelaySec = 0.12;
 static constexpr NSTimeInterval kResizeSettleDelaySec = 0.24;
 static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
 

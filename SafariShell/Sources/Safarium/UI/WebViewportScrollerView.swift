@@ -19,6 +19,7 @@ final class WebViewportScrollerView: NSView {
     private var trackingAreaRef: NSTrackingArea?
     private var autoHideTimer: DispatchSourceTimer?
     private var autoHideArmed: Bool = false
+    private var lastAutoHideScheduleAt: CFTimeInterval = 0
     private var scrollerStyleObserver: NSObjectProtocol?
 
     private var scrollY: CGFloat = 0
@@ -359,7 +360,10 @@ final class WebViewportScrollerView: NSView {
         } else {
             CATransaction.setDisableActions(true)
         }
-        trackLayer.frame = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
+        let trackRect = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
+        if trackLayer.frame != trackRect {
+            trackLayer.frame = trackRect
+        }
         thumbLayer.frame = NSRect(x: thumbX, y: geom.thumbY, width: thumbW, height: geom.thumbH)
         thumbLayer.cornerRadius = thumbW * 0.5
         CATransaction.commit()
@@ -374,6 +378,7 @@ final class WebViewportScrollerView: NSView {
 
     private func cancelAutoHide() {
         autoHideArmed = false
+        lastAutoHideScheduleAt = 0
         autoHideTimer?.schedule(deadline: .distantFuture)
     }
 
@@ -393,7 +398,17 @@ final class WebViewportScrollerView: NSView {
 
     private func scheduleAutoHide(delay: TimeInterval = 0.78) {
         guard !prefersAlwaysVisible, !isHoverExpanded, !isDraggingThumb else { return }
+        let now = CACurrentMediaTime()
+        if autoHideArmed, let timer = autoHideTimer {
+            if (now - lastAutoHideScheduleAt) < 0.08 {
+                return
+            }
+            lastAutoHideScheduleAt = now
+            timer.schedule(deadline: .now() + delay, leeway: .milliseconds(30))
+            return
+        }
         autoHideArmed = true
+        lastAutoHideScheduleAt = now
         if let timer = autoHideTimer {
             timer.schedule(deadline: .now() + delay, leeway: .milliseconds(30))
             return

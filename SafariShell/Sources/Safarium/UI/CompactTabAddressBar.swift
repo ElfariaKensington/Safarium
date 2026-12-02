@@ -1517,6 +1517,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             let targetView: NSView = isEditingAddress ? editingIconView : centeredFaviconBadge
             if !targetView.isHidden, let layer = targetView.layer {
                 let fade = CABasicAnimation(keyPath: "opacity")
+                fade.preferFullRefreshRate()
                 fade.fromValue = 0.0
                 fade.toValue = 1.0
                 fade.duration = SafariMetrics.activeHoverFaviconFadeInDuration
@@ -1933,6 +1934,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let iconDeltaX = max(0, iconStartX - editingIconView.frame.minX)
         if !reduceMotion && !editingIconView.isHidden && iconDeltaX > 3 {
             let iconGlide = CABasicAnimation(keyPath: "transform.translation.x")
+            iconGlide.preferFullRefreshRate()
             iconGlide.fromValue = iconDeltaX
             iconGlide.toValue = 0.0
             iconGlide.duration = 0.24
@@ -1955,6 +1957,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let textDeltaX = fullTextTravel > 3 ? max(min(fullTextTravel, 28.0), rawTextDeltaX) : 0.0
         if !reduceMotion && textDeltaX > 3 {
             let textGlide = CABasicAnimation(keyPath: "transform.translation.x")
+            textGlide.preferFullRefreshRate()
             textGlide.fromValue = textDeltaX
             textGlide.toValue = 0.0
             textGlide.duration = 0.25
@@ -1962,6 +1965,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             addressTextField.layer?.add(textGlide, forKey: "focusGlide")
 
             let textFade = CABasicAnimation(keyPath: "opacity")
+            textFade.preferFullRefreshRate()
             textFade.fromValue = 0.25
             textFade.toValue = 1.0
             textFade.duration = 0.16
@@ -1995,6 +1999,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let deltaX = startIconX - centeredTitleStack.frame.minX
         if !reduceMotion && abs(deltaX) > 4 {
             let glideBack = CABasicAnimation(keyPath: "transform.translation.x")
+            glideBack.preferFullRefreshRate()
             glideBack.fromValue = deltaX
             glideBack.toValue = 0.0
             glideBack.duration = 0.20
@@ -2371,6 +2376,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             let isCollapsingToSingle = (totalSlots <= 1 || singleAddressOnlyMode)
             if let gLayer = ghost.layer {
                 let fade = CABasicAnimation(keyPath: "opacity")
+                fade.preferFullRefreshRate()
                 fade.fromValue = isCollapsingToSingle ? 0.45 : 0.65
                 fade.toValue = 0.0
                 fade.duration = isCollapsingToSingle ? 0.05 : 0.075
@@ -2416,6 +2422,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 let collapseFrame = NSRect(x: collapseX, y: startGoneFrame.minY, width: 0, height: startGoneFrame.height)
                 if let goneLayer = goneClip.layer {
                     let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.preferFullRefreshRate()
                     fade.fromValue = goneAlpha
                     fade.toValue = 0.0
                     fade.duration = (totalSlots <= 1 || singleAddressOnlyMode) ? 0.055 : 0.085
@@ -2569,6 +2576,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         } else if !trackBgView.isHidden, let bgLayer = trackBgView.layer {
             // Smooth GPU fade-out of the outer gray track on 2 -> 1 collapse so no gray tail lingers behind the single pill.
             let fade = CABasicAnimation(keyPath: "opacity")
+            fade.preferFullRefreshRate()
             fade.fromValue = Float(trackBgView.alphaValue)
             fade.toValue = 0.0
             fade.duration = 0.075
@@ -2673,6 +2681,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         let fromPos = CGPoint(x: startF.minX + startF.width * ap.x, y: startF.minY + startF.height * ap.y)
                         let toPos = CGPoint(x: targetF.minX + targetF.width * ap.x, y: targetF.minY + targetF.height * ap.y)
                         let pa = CABasicAnimation(keyPath: "position")
+                        pa.preferFullRefreshRate()
                         pa.fromValue = NSValue(point: fromPos)
                         pa.toValue = NSValue(point: toPos)
                         pa.duration = duration
@@ -2680,6 +2689,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         layer.add(pa, forKey: "position")
 
                         let ba = CABasicAnimation(keyPath: "bounds")
+                        ba.preferFullRefreshRate()
                         ba.fromValue = NSValue(rect: NSRect(origin: .zero, size: startF.size))
                         ba.toValue = NSValue(rect: NSRect(origin: .zero, size: targetF.size))
                         ba.duration = duration
@@ -2690,6 +2700,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         let toPos = CGPoint(x: targetF.minX + targetF.width * ap.x, y: targetF.minY + targetF.height * ap.y)
                         let fromPos = CGPoint(x: toPos.x - 16.0, y: toPos.y)
                         let pa = CABasicAnimation(keyPath: "position")
+                        pa.preferFullRefreshRate()
                         pa.fromValue = NSValue(point: fromPos)
                         pa.toValue = NSValue(point: toPos)
                         pa.duration = duration
@@ -2697,6 +2708,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         layer.add(pa, forKey: "position")
 
                         let op = CABasicAnimation(keyPath: "opacity")
+                        op.preferFullRefreshRate()
                         op.fromValue = 0.0
                         op.toValue = 1.0
                         op.duration = min(0.15, duration)
@@ -2758,6 +2770,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         let newPath = CGPath(roundedRect: NSRect(origin: .zero, size: f.size), cornerWidth: cr, cornerHeight: cr, transform: nil)
                         if canAnimate, let layer = activePillSurfaceView.layer, let oldPath = layer.presentation()?.shadowPath ?? layer.shadowPath {
                             let sp = CABasicAnimation(keyPath: "shadowPath")
+                            sp.preferFullRefreshRate()
                             sp.fromValue = oldPath
                             sp.toValue = newPath
                             sp.duration = duration
@@ -3115,6 +3128,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         if lastTrackBgColor != targetTrackCg {
             if animated, let prev = lastTrackBgColor, let layer = trackBgView.layer {
                 let anim = CABasicAnimation(keyPath: "backgroundColor")
+                anim.preferFullRefreshRate()
                 anim.fromValue = prev
                 anim.toValue = targetTrackCg
                 anim.duration = 0.22
@@ -4096,6 +4110,7 @@ private final class SafariFocusRingOverlayView: NSView {
                 activeAppearDelayEnd = 0
                 activeAppearEndTime = 0
                 let opacityAnim = CABasicAnimation(keyPath: "opacity")
+                opacityAnim.preferFullRefreshRate()
                 opacityAnim.fromValue = ringLayer.presentation()?.opacity ?? 1.0
                 opacityAnim.toValue = 0.0
                 opacityAnim.duration = 0.14
@@ -4147,18 +4162,21 @@ private final class SafariFocusRingOverlayView: NSView {
         activeAppearEndTime = activeAppearDelayEnd + animDuration
 
         let pathAnim = CABasicAnimation(keyPath: "path")
+        pathAnim.preferFullRefreshRate()
         pathAnim.fromValue = loosePath
         pathAnim.toValue = tightPath
         pathAnim.duration = animDuration
         pathAnim.fillMode = .backwards
 
         let widthAnim = CABasicAnimation(keyPath: "lineWidth")
+        widthAnim.preferFullRefreshRate()
         widthAnim.fromValue = lineWidth + 1.6
         widthAnim.toValue = lineWidth
         widthAnim.duration = animDuration
         widthAnim.fillMode = .backwards
 
         let opacityAnim = CABasicAnimation(keyPath: "opacity")
+        opacityAnim.preferFullRefreshRate()
         opacityAnim.fromValue = 0.0
         opacityAnim.toValue = 1.0
         opacityAnim.duration = animDuration

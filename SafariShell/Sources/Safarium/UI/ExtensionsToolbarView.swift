@@ -1276,6 +1276,7 @@ private final class FloatingDraggedExtensionView: NSView {
         guard let layer else { return }
         let t = centeredScaleTransform(1.12)
         let anim = CABasicAnimation(keyPath: "transform")
+        anim.preferFullRefreshRate()
         anim.fromValue = CATransform3DIdentity
         anim.toValue = t
         anim.duration = 0.14
@@ -1290,6 +1291,7 @@ private final class FloatingDraggedExtensionView: NSView {
         let targetOpacity: Float = marked ? 0.62 : 1.0
 
         let scaleAnim = CABasicAnimation(keyPath: "transform")
+        scaleAnim.preferFullRefreshRate()
         scaleAnim.fromValue = layer.presentation()?.transform ?? layer.transform
         scaleAnim.toValue = targetTransform
         scaleAnim.duration = 0.14
@@ -1298,6 +1300,7 @@ private final class FloatingDraggedExtensionView: NSView {
         layer.add(scaleAnim, forKey: "removeCueScale")
 
         let fadeAnim = CABasicAnimation(keyPath: "opacity")
+        fadeAnim.preferFullRefreshRate()
         fadeAnim.fromValue = layer.presentation()?.opacity ?? layer.opacity
         fadeAnim.toValue = targetOpacity
         fadeAnim.duration = 0.14
@@ -1315,6 +1318,7 @@ private final class FloatingDraggedExtensionView: NSView {
 
         let targetTransform = centeredScaleTransform(0.25)
         let scaleAnim = CABasicAnimation(keyPath: "transform")
+        scaleAnim.preferFullRefreshRate()
         scaleAnim.fromValue = layer.presentation()?.transform ?? layer.transform
         scaleAnim.toValue = targetTransform
         scaleAnim.duration = 0.16
@@ -1323,6 +1327,7 @@ private final class FloatingDraggedExtensionView: NSView {
         layer.add(scaleAnim, forKey: "poofScale")
 
         let fadeAnim = CABasicAnimation(keyPath: "opacity")
+        fadeAnim.preferFullRefreshRate()
         fadeAnim.fromValue = layer.presentation()?.opacity ?? layer.opacity
         fadeAnim.toValue = Float(0.0)
         fadeAnim.duration = 0.16
@@ -1336,6 +1341,7 @@ private final class FloatingDraggedExtensionView: NSView {
     func animateSettleOut(duration: CFTimeInterval) {
         guard let layer else { return }
         let anim = CABasicAnimation(keyPath: "transform")
+        anim.preferFullRefreshRate()
         anim.fromValue = layer.presentation()?.transform ?? layer.transform
         anim.toValue = CATransform3DIdentity
         anim.duration = duration
@@ -1344,6 +1350,7 @@ private final class FloatingDraggedExtensionView: NSView {
         layer.add(anim, forKey: "settleScale")
 
         let fadeAnim = CABasicAnimation(keyPath: "opacity")
+        fadeAnim.preferFullRefreshRate()
         fadeAnim.fromValue = layer.presentation()?.opacity ?? layer.opacity
         fadeAnim.toValue = Float(1.0)
         fadeAnim.duration = duration
@@ -2312,6 +2319,7 @@ final class ExtensionPopoverController: NSObject, NSPopoverDelegate {
                     endT = CATransform3DTranslate(endT, -ax, -apexY, 0)
 
                     let shrink = CABasicAnimation(keyPath: "transform")
+                    shrink.preferFullRefreshRate()
                     shrink.fromValue = NSValue(caTransform3D: layer.presentation()?.transform ?? CATransform3DIdentity)
                     shrink.toValue = NSValue(caTransform3D: endT)
                     shrink.duration = Self.closeDuration
@@ -2321,6 +2329,7 @@ final class ExtensionPopoverController: NSObject, NSPopoverDelegate {
                     layer.add(shrink, forKey: "sxCloseShrink")
 
                     let fadeOut = CABasicAnimation(keyPath: "opacity")
+                    fadeOut.preferFullRefreshRate()
                     fadeOut.fromValue = 1.0
                     fadeOut.toValue = 0.0
                     fadeOut.beginTime = CACurrentMediaTime() + 0.042
@@ -2484,6 +2493,7 @@ final class ExtensionPopoverController: NSObject, NSPopoverDelegate {
             startT = CATransform3DTranslate(startT, -ax, -apexY, 0)
 
             let spring = CASpringAnimation(keyPath: "transform")
+            spring.preferFullRefreshRate()
             spring.fromValue = NSValue(caTransform3D: startT)
             spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
             spring.mass = 1.0
@@ -2495,6 +2505,7 @@ final class ExtensionPopoverController: NSObject, NSPopoverDelegate {
             stageLayer.add(spring, forKey: "sxBloomSpring")
 
             let fadeAnim = CABasicAnimation(keyPath: "opacity")
+            fadeAnim.preferFullRefreshRate()
             fadeAnim.fromValue = 0.0
             fadeAnim.toValue = 1.0
             fadeAnim.duration = 0.045

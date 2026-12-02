@@ -2521,9 +2521,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             guard !tab.isNativeInternalPage, self.tabLoadErrors[tab.tabID] == nil else {
                 return event
             }
-            self.syncElasticMetrics(for: tab, isFreshTelemetry: false)
             let phase = event.phase
             let momPhase = event.momentumPhase
+            if phase.contains(.mayBegin) || phase.contains(.began) || (phase.isEmpty && momPhase.isEmpty) {
+                self.syncElasticMetrics(for: tab, isFreshTelemetry: false)
+            }
             if phase.contains(.mayBegin) || phase.contains(.began) {
                 let winPt: NSPoint
                 if let cgLoc = event.cgEvent?.location, let win = self.window {
@@ -3729,11 +3731,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 }
                 continue
             }
-            setTabViewVisible(tab, visible: isActive)
             if isActive {
-                tab.contentView.frame = webContentHost.contentFrame
+                let targetFrame = webContentHost.contentFrame
+                if tab.contentView.frame != targetFrame {
+                    tab.contentView.frame = targetFrame
+                }
                 tab.contentView.needsLayout = true
             }
+            setTabViewVisible(tab, visible: isActive)
         }
         // Ensure active tab's hostView is ordered frontmost inside webContentHost
         let activeView = tabs[index].contentView
@@ -4329,11 +4334,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if animate, let layer = findBarView.slideContentLayer {
                 let startT = CATransform3DMakeTranslation(0.0, targetH, 0.0)
                 let slide = CABasicAnimation(keyPath: "transform")
+                slide.preferFullRefreshRate()
                 slide.fromValue = NSValue(caTransform3D: startT)
                 slide.toValue = NSValue(caTransform3D: CATransform3DIdentity)
                 slide.duration = SafariMetrics.findBarShowDuration
                 slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 let fade = CABasicAnimation(keyPath: "opacity")
+                fade.preferFullRefreshRate()
                 fade.fromValue = 0.0
                 fade.toValue = 1.0
                 fade.duration = SafariMetrics.findBarShowDuration * 0.70
@@ -4403,11 +4410,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if animate, let layer = findBarView.slideContentLayer {
             let endT = CATransform3DMakeTranslation(0.0, SafariMetrics.findBannerHeight, 0.0)
             let slide = CABasicAnimation(keyPath: "transform")
+            slide.preferFullRefreshRate()
             slide.fromValue = NSValue(caTransform3D: layer.presentation()?.transform ?? CATransform3DIdentity)
             slide.toValue = NSValue(caTransform3D: endT)
             slide.duration = SafariMetrics.findBarHideDuration
             slide.timingFunction = CAMediaTimingFunction(controlPoints: 0.40, 0.0, 0.20, 1.0)
             let fade = CABasicAnimation(keyPath: "opacity")
+            fade.preferFullRefreshRate()
             fade.fromValue = layer.presentation()?.opacity ?? 1.0
             fade.toValue = 0.0
             fade.duration = SafariMetrics.findBarHideDuration * 0.85
@@ -5385,8 +5394,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 toolbarChainSidebarOpen = false
                 applyToolbarChainConstants(animated: false)
                 rootView.layoutSubtreeIfNeeded()
-                for tab in tabs {
-                    tab.contentView.frame = webContentHost.contentFrame
+                if let active = activeTab, !active.isNativeInternalPage {
+                    let targetFrame = webContentHost.contentFrame
+                    if active.contentView.frame != targetFrame {
+                        active.contentView.frame = targetFrame
+                    }
                 }
                 // Keep trackHostView at its exact open-sidebar screen rect at frame 0 before sliding back closed!
                 let openBarInClosedCoords = NSRect(
@@ -5443,12 +5455,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         sidebarAnimStartProgress = sidebarProgress
         sidebarAnimTargetProgress = isSidebarOpen ? 1.0 : 0.0
-        sidebarAnimStartTime = CACurrentMediaTime()
+        sidebarAnimStartTime = 0.0
 
         if sidebarDisplayLink == nil {
             let link = rootView.displayLink(target: self, selector: #selector(handleSidebarDisplayLink(_:)))
             link.preferFullRefreshRate()
             link.add(to: .main, forMode: .common)
+            link.add(to: .main, forMode: .eventTracking)
             sidebarDisplayLink = link
         }
     }
@@ -5474,11 +5487,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // Continuously adjust lightweight native AppKit views' trailing bounds (`-sidebarW * p`) so Start Page
         // Favorites, Separate Tab Strip, Favorites Bar, and Find Bar stay right-aligned with ZERO end-of-slide snap
         // and ZERO Chromium WebView IPC resizes.
-        let trailingDelta = -sidebarW * p
+        let shrinkW = sidebarW * p
+        let trailingDelta = -shrinkW
         var needsMainPaneLayout = false
         if !startPageView.isHidden {
-            startPageTrailingConstraint?.constant = trailingDelta
-            contentStageView.layoutSubtreeIfNeeded()
+            startPageView.applySidebarSlideTransform(paneShrinkWidth: shrinkW)
         }
         if !separateTabStripView.isHidden {
             separateTabStripTrailingConstraint?.constant = trailingDelta
@@ -5496,10 +5509,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             mainPaneView.layoutSubtreeIfNeeded()
         }
 
-        sidebarCluster.layer?.transform = CATransform3DMakeTranslation(screenX - closedX, 0.0, 0.0)
-        let closedAlpha = 1.0 - cross
-        sidebarCluster.alphaValue = closedAlpha
-        sidebarCluster.isHidden = closedAlpha <= 0.001
+        if sidebarCluster.isHidden {
+            sidebarCluster.isHidden = false
+            sidebarCluster.alphaValue = 1.0
+        }
+        if let clusterLayer = sidebarCluster.layer {
+            clusterLayer.transform = CATransform3DMakeTranslation(screenX - closedX, 0.0, 0.0)
+            let closedAlpha = Float(1.0 - cross)
+            if abs(clusterLayer.opacity - closedAlpha) > 0.002 {
+                clusterLayer.opacity = closedAlpha
+            }
+        }
 
         let headerLocalDelta = (closedX - openX + sidebarW) * (1.0 - p)
         sidebarView.applyHeaderSlideTransform(deltaX: headerLocalDelta, alpha: cross)
@@ -5516,12 +5536,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         separateTabStripView.layer?.transform = CATransform3DIdentity
         favoritesBarView.layer?.transform = CATransform3DIdentity
         findBarView.layer?.transform = CATransform3DIdentity
+        startPageView.resetSidebarSlideTransform()
         startPageTrailingConstraint?.constant = 0.0
         separateTabStripTrailingConstraint?.constant = 0.0
         favoritesBarTrailingConstraint?.constant = 0.0
         findBarTrailingConstraint?.constant = 0.0
         sidebarCluster.layer?.transform = CATransform3DIdentity
         sidebarCluster.alphaValue = 1.0
+        sidebarCluster.layer?.opacity = 1.0
         sidebarCluster.layer?.zPosition = 0
         sidebarView.setHeaderControlsHiddenForSlide(false)
         for v in [extensionsCoordinator.capsule(for: .afterSidebar), backForwardCluster, privacyShieldCluster,
@@ -5533,7 +5555,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     @objc private func handleSidebarDisplayLink(_ link: CADisplayLink) {
         let duration: CFTimeInterval = SafariMetrics.sidebarSlideDuration
-        let elapsed = max(0.0, CACurrentMediaTime() - sidebarAnimStartTime)
+        let frameT = link.targetTimestamp > link.timestamp ? link.targetTimestamp : link.timestamp
+        if sidebarAnimStartTime <= 0.0 {
+            let nominalStep = link.targetTimestamp > link.timestamp ? min(1.0 / 60.0, link.targetTimestamp - link.timestamp) : (1.0 / 120.0)
+            sidebarAnimStartTime = frameT - nominalStep
+        }
+        let elapsed = max(0.0, frameT - sidebarAnimStartTime)
         let rawT = min(1.0, elapsed / duration)
 
         // Exact macOS 27.3 Safari critically damped spring (`16_sidebar_open_1tab`: 0.35s, ω=20.5, ζ=1.0).
@@ -6632,6 +6659,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 fromT = CATransform3DScale(fromT, 0.55, 0.55, 1.0)
                 fromT = CATransform3DTranslate(fromT, -cx, -cy, 0)
                 let spring = CASpringAnimation(keyPath: "transform")
+                spring.preferFullRefreshRate()
                 spring.mass = 1.0
                 spring.stiffness = 460.0
                 spring.damping = 28.0
@@ -6648,6 +6676,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 toT = CATransform3DScale(toT, 0.65, 0.65, 1.0)
                 toT = CATransform3DTranslate(toT, -cx, -cy, 0)
                 let shrink = CABasicAnimation(keyPath: "transform")
+                shrink.preferFullRefreshRate()
                 shrink.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
                 shrink.toValue = NSValue(caTransform3D: toT)
                 shrink.duration = 0.16
@@ -7356,9 +7385,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let fromPos = mirror.position, fromT = mirror.transform
             placeHTMLFullscreenMirror(window: window, fitIn: screenRect)
             let pos = CABasicAnimation(keyPath: "position")
+            pos.preferFullRefreshRate()
             pos.fromValue = NSValue(point: fromPos)
             pos.toValue = NSValue(point: mirror.position)
             let tr = CABasicAnimation(keyPath: "transform")
+            tr.preferFullRefreshRate()
             tr.fromValue = NSValue(caTransform3D: fromT)
             tr.toValue = NSValue(caTransform3D: mirror.transform)
             for a in [pos, tr] { a.duration = duration; a.timingFunction = timing }
@@ -7367,6 +7398,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         if let backdrop = htmlFullscreenTransitionBackdropLayer, backdrop.opacity != backdropTo {
             let fade = CABasicAnimation(keyPath: "opacity")
+            fade.preferFullRefreshRate()
             fade.fromValue = backdrop.opacity
             fade.toValue = backdropTo
             fade.duration = duration * 0.8
@@ -7768,11 +7800,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 // Slide `trackView` cleanly inside clipped `separateTabStripView` so ZERO pixels ever bleed behind the toolbar.
                 let startT = CATransform3DMakeTranslation(0.0, sepH, 0.0)
                 let slide = CABasicAnimation(keyPath: "transform")
+                slide.preferFullRefreshRate()
                 slide.fromValue = NSValue(caTransform3D: startT)
                 slide.toValue = NSValue(caTransform3D: CATransform3DIdentity)
                 slide.duration = 0.22
                 slide.timingFunction = SafariMetrics.tabReflowTimingFunction()
                 let fade = CABasicAnimation(keyPath: "opacity")
+                fade.preferFullRefreshRate()
                 fade.fromValue = 0.0
                 fade.toValue = 1.0
                 fade.duration = 0.16
@@ -7791,11 +7825,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 favoritesBarHeightConstraint?.constant = favH
                 let endT = CATransform3DMakeTranslation(0.0, oldSepH, 0.0)
                 let slide = CABasicAnimation(keyPath: "transform")
+                slide.preferFullRefreshRate()
                 slide.fromValue = NSValue(caTransform3D: layer.presentation()?.transform ?? CATransform3DIdentity)
                 slide.toValue = NSValue(caTransform3D: endT)
                 slide.duration = 0.20
                 slide.timingFunction = SafariMetrics.tabReflowTimingFunction()
                 let fade = CABasicAnimation(keyPath: "opacity")
+                fade.preferFullRefreshRate()
                 fade.fromValue = layer.presentation()?.opacity ?? 1.0
                 fade.toValue = 0.0
                 fade.duration = 0.16
@@ -7875,11 +7911,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
                     let startT = CATransform3DMakeTranslation(-railW, 0.0, 0.0)
                     let slide = CABasicAnimation(keyPath: "transform")
+                    slide.preferFullRefreshRate()
                     slide.fromValue = NSValue(caTransform3D: startT)
                     slide.toValue = NSValue(caTransform3D: CATransform3DIdentity)
                     slide.duration = 0.20
                     slide.timingFunction = SafariMetrics.tabReflowTimingFunction()
                     let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.preferFullRefreshRate()
                     fade.fromValue = 0.0
                     fade.toValue = 1.0
                     fade.duration = 0.14
@@ -7898,11 +7936,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     let oldW = verticalTabRailWidthConstraint?.constant ?? VerticalTabRailView.railWidth
                     let endT = CATransform3DMakeTranslation(-oldW, 0.0, 0.0)
                     let slide = CABasicAnimation(keyPath: "transform")
+                    slide.preferFullRefreshRate()
                     slide.fromValue = NSValue(caTransform3D: layer.presentation()?.transform ?? CATransform3DIdentity)
                     slide.toValue = NSValue(caTransform3D: endT)
                     slide.duration = 0.18
                     slide.timingFunction = SafariMetrics.tabReflowTimingFunction()
                     let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.preferFullRefreshRate()
                     fade.fromValue = layer.presentation()?.opacity ?? 1.0
                     fade.toValue = 0.0
                     fade.duration = 0.14
@@ -9798,6 +9838,7 @@ final class SeparateTabStripView: NSView, NSSpringLoadingDestination {
                 // Collapse the real transparent slot directly over the live glass track (never paint an opaque pill ghost).
                 if let vLayer = view.layer {
                     let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.preferFullRefreshRate()
                     fade.fromValue = Float(view.alphaValue)
                     fade.toValue = 0.0
                     fade.duration = 0.105
@@ -10029,6 +10070,7 @@ final class SeparateTabStripView: NSView, NSSpringLoadingDestination {
         if lastTrackBgColor != targetTrackCg {
             if animated, !useGlassTrack, let prev = lastTrackBgColor, let layer = trackView.layer {
                 let anim = CABasicAnimation(keyPath: "backgroundColor")
+                anim.preferFullRefreshRate()
                 anim.fromValue = prev
                 anim.toValue = targetTrackCg
                 anim.duration = 0.22
@@ -10930,6 +10972,7 @@ final class VerticalTabRailView: NSView, NSSpringLoadingDestination {
                 let deltaY = oldY - r.frame.origin.y
                 if abs(deltaY) > 0.5, let layer = r.layer {
                     let anim = CABasicAnimation(keyPath: "transform.translation.y")
+                    anim.preferFullRefreshRate()
                     anim.fromValue = deltaY
                     anim.toValue = 0.0
                     anim.duration = 0.16
@@ -12114,6 +12157,7 @@ private final class PageFindBarView: NSView, NSSearchFieldDelegate {
     func animateSlideIn(duration: TimeInterval) {
         guard let layer = slideHost.layer else { return }
         let fade = CABasicAnimation(keyPath: "opacity")
+        fade.preferFullRefreshRate()
         fade.fromValue = 0.0
         fade.toValue = 1.0
         fade.duration = duration * 0.75
@@ -12125,6 +12169,7 @@ private final class PageFindBarView: NSView, NSSearchFieldDelegate {
     func animateSlideOut(duration: TimeInterval) {
         guard let layer = slideHost.layer else { return }
         let fade = CABasicAnimation(keyPath: "opacity")
+        fade.preferFullRefreshRate()
         fade.fromValue = layer.presentation()?.opacity ?? 1.0
         fade.toValue = 0.0
         fade.duration = duration * 0.85

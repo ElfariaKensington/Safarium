@@ -1226,6 +1226,19 @@ void SXBrowserClient::CaptureFreezeFramePNG(
   ExecuteCaptureRequest(params, std::move(callback), priority);
 }
 
+void SXBrowserClient::CaptureFreezeFrameFast(
+    std::function<void(const std::string& imageBytes)> callback,
+    bool priority) {
+  // High-quality JPEG (q=94) shrinks full-Retina CDP screenshot IPC by ~6-10x so navigation freeze frames
+  // and BFCache Viz barriers finish in ~15-30ms instead of ~130-180ms without visible artifacts.
+  CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+  params->SetString("format", "jpeg");
+  params->SetInt("quality", 94);
+  params->SetBool("fromSurface", true);
+  params->SetBool("captureBeyondViewport", false);
+  ExecuteCaptureRequest(params, std::move(callback), priority);
+}
+
 void SXBrowserClient::CapturePreviewSnapshotJPEG(
     std::function<void(const std::string& jpegBytes)> callback) {
   // Low-overhead JPEG capture for periodic Tab Overview RAM previews.

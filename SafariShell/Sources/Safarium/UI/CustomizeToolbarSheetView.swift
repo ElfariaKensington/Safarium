@@ -726,6 +726,7 @@ final class CustomizeToolbarSheetView: NSView {
             let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
             if let cardLayer = self.sheetCard.layer {
                 let scaleAnim = CABasicAnimation(keyPath: "transform")
+                scaleAnim.preferFullRefreshRate()
                 scaleAnim.fromValue = NSValue(caTransform3D: self.topCenteredScaleTransform(scale: 0.975, translateY: 0.0))
                 scaleAnim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
                 scaleAnim.duration = 0.36
@@ -776,6 +777,7 @@ final class CustomizeToolbarSheetView: NSView {
         if let cardLayer = sheetCard.layer {
             let endT = topCenteredScaleTransform(scale: 0.975, translateY: 0.0)
             let scaleAnim = CABasicAnimation(keyPath: "transform")
+            scaleAnim.preferFullRefreshRate()
             scaleAnim.fromValue = NSValue(caTransform3D: cardLayer.presentation()?.transform ?? cardLayer.transform)
             scaleAnim.toValue = NSValue(caTransform3D: endT)
             scaleAnim.duration = 0.24

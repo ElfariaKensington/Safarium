@@ -346,6 +346,7 @@ final class StartPageView: NSView {
         contentStack.alignment = .leading
         contentStack.spacing = 24
         contentStack.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.wantsLayer = true
         documentView.addSubview(contentStack)
 
         // Favorites header row: left "Favorites" + right "Show All >" / "Show Less" toggle
@@ -485,6 +486,46 @@ final class StartPageView: NSView {
             editButton.widthAnchor.constraint(equalToConstant: 54),
             editButton.heightAnchor.constraint(equalToConstant: 26)
         ])
+    }
+
+    /// Pure GPU 120Hz sidebar slide transform - keeps Favorites/Recents/Privacy smoothly centered,
+    /// wallpaper centered, and the Edit pill & overlay scrollbar pinned to the right edge of the window
+    /// with ZERO per-frame Auto Layout solver passes or favorite tile shadowPath rebuilds.
+    func applySidebarSlideTransform(paneShrinkWidth shrink: CGFloat) {
+        let d = max(0.0, shrink)
+        let fullW = bounds.width
+        let w0 = max(Self.minWidth, fullW)
+        let wd = max(Self.minWidth, fullW - d)
+        let centerShift = (wd - w0) * 0.5
+
+        if contentStack.layer == nil { contentStack.wantsLayer = true }
+        contentStack.layer?.transform = abs(centerShift) > 0.01
+            ? CATransform3DMakeTranslation(centerShift, 0.0, 0.0)
+            : CATransform3DIdentity
+
+        editButton.layer?.transform = d > 0.01
+            ? CATransform3DMakeTranslation(-d, 0.0, 0.0)
+            : CATransform3DIdentity
+
+        if !wallpaperView.isHidden {
+            let wpShift = -d * 0.5
+            wallpaperView.layer?.transform = abs(wpShift) > 0.01
+                ? CATransform3DMakeTranslation(wpShift, 0.0, 0.0)
+                : CATransform3DIdentity
+        }
+        if let scroller = scrollView.verticalScroller {
+            if scroller.layer == nil { scroller.wantsLayer = true }
+            scroller.layer?.transform = d > 0.01
+                ? CATransform3DMakeTranslation(-d, 0.0, 0.0)
+                : CATransform3DIdentity
+        }
+    }
+
+    func resetSidebarSlideTransform() {
+        contentStack.layer?.transform = CATransform3DIdentity
+        editButton.layer?.transform = CATransform3DIdentity
+        wallpaperView.layer?.transform = CATransform3DIdentity
+        scrollView.verticalScroller?.layer?.transform = CATransform3DIdentity
     }
 
     func setExtraTopInset(_ extra: CGFloat, animated: Bool) {

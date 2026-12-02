@@ -325,6 +325,7 @@ final class GlassActionCapsule: NSView {
                 scaledT = CATransform3DTranslate(scaledT, -cx, -cy, 0)
                 if !hidden {
                     let spring = CASpringAnimation(keyPath: "transform")
+                    spring.preferFullRefreshRate()
                     spring.mass = 1.0
                     spring.stiffness = 620.0
                     spring.damping = 44.0
@@ -335,6 +336,7 @@ final class GlassActionCapsule: NSView {
                     layer.add(spring, forKey: "navPopIn")
                 } else {
                     let shrink = CABasicAnimation(keyPath: "transform")
+                    shrink.preferFullRefreshRate()
                     shrink.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
                     shrink.toValue = NSValue(caTransform3D: scaledT)
                     shrink.duration = 0.14

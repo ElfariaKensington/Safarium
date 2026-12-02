@@ -33,6 +33,7 @@ final class PullToRefreshView: NSView {
     }
     private var revealHeight: CGFloat = 0
     private var gapFillColor: CGColor?
+    private var lastFillInputColor: NSColor?
     private let spinnerMaskLayer = CALayer()
 
     private(set) var pullImages: [CGImage] = []
@@ -70,12 +71,24 @@ final class PullToRefreshView: NSView {
     /// `overscroll` > 0: the page is pulled down by that many points. `fill`: the document background colour.
     func setReveal(_ overscroll: CGFloat, fill: NSColor) {
         let reveal = max(0, overscroll)
-        let rgb = fill.usingColorSpace(.sRGB) ?? fill
-        let cg = rgb.withAlphaComponent(1).cgColor
-        let colorChanged = gapFillColor.map { !CFEqual($0, cg) } ?? true
+        if reveal <= 0.01 && revealHeight <= 0.01 {
+            return
+        }
+        let sameInputColor = (lastFillInputColor === fill) || (lastFillInputColor?.isEqual(fill) == true)
+        var colorChanged = false
+        var newCG: CGColor?
+        var newRGB: NSColor?
+        if !sameInputColor || gapFillColor == nil {
+            let rgb = fill.usingColorSpace(.sRGB) ?? fill
+            let cg = rgb.withAlphaComponent(1).cgColor
+            colorChanged = gapFillColor.map { !CFEqual($0, cg) } ?? true
+            lastFillInputColor = fill
+            newCG = cg
+            newRGB = rgb
+        }
         guard abs(reveal - revealHeight) > 0.01 || colorChanged else { return }
         revealHeight = reveal
-        if colorChanged {
+        if colorChanged, let cg = newCG, let rgb = newRGB {
             gapFillColor = cg
             let luma = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
             let tint: NSColor = luma < 0.5 ? NSColor(white: 0.94, alpha: 0.85) : NSColor(white: 0.36, alpha: 0.88)

@@ -1826,6 +1826,13 @@ extension CADisplayLink {
     }
 }
 
+extension CAAnimation {
+    /// Opts Core Animation layer animations into full 120 Hz ProMotion cadence instead of defaulting to 60 Hz.
+    func preferFullRefreshRate() {
+        preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+    }
+}
+
 /// Debug frame-cadence recorder (`SAFARIUM_DEBUG_OVERVIEW=1`).
 struct FrameStats {
     let label: String

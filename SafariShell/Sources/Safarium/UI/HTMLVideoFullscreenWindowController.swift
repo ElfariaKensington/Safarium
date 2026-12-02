@@ -413,9 +413,11 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             win.toggleFullScreen(nil)
         }
         let pos = CABasicAnimation(keyPath: "position")
+        pos.preferFullRefreshRate()
         pos.fromValue = NSValue(point: NSPoint(x: from.midX, y: from.midY))
         pos.toValue = NSValue(point: NSPoint(x: to.midX, y: to.midY))
         let size = CABasicAnimation(keyPath: "bounds.size")
+        size.preferFullRefreshRate()
         size.fromValue = NSValue(size: from.size)
         size.toValue = NSValue(size: to.size)
         exitStillLayer.position = NSPoint(x: to.midX, y: to.midY)
@@ -529,6 +531,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         if let contentLayer = contentHostView.layer {
             let fromTransform = contentLayer.presentation()?.transform ?? contentLayer.transform
             let anim = CABasicAnimation(keyPath: "transform")
+            anim.preferFullRefreshRate()
             anim.fromValue = NSValue(caTransform3D: fromTransform)
             anim.toValue = NSValue(caTransform3D: targetTransform)
             anim.duration = animDuration
@@ -542,6 +545,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             let fromOpacity = backdropLayer.presentation()?.opacity ?? backdropLayer.opacity
             if abs(fromOpacity - backdropTo) > 0.001 {
                 let fade = CABasicAnimation(keyPath: "opacity")
+                fade.preferFullRefreshRate()
                 fade.fromValue = fromOpacity
                 fade.toValue = backdropTo
                 fade.duration = backdropTo > 0.5 ? animDuration * 0.72 : animDuration * 0.85
@@ -740,6 +744,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
                 self.finalizeExitIfReady()
             }
             let fade = CABasicAnimation(keyPath: "opacity")
+            fade.preferFullRefreshRate()
             fade.fromValue = 1.0
             fade.toValue = 0.0
             backdropView.layer?.opacity = 0.0

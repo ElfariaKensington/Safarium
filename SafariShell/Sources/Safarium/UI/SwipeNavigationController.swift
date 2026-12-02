@@ -406,6 +406,7 @@ final class SwipeNavigationController: NSObject {
         let currentTransform = layer.presentation()?.transform ?? layer.transform
         let targetTransform = CATransform3DMakeTranslation(targetX, 0, 0)
         let anim = CABasicAnimation(keyPath: "transform")
+        anim.preferFullRefreshRate()
         anim.fromValue = NSValue(caTransform3D: currentTransform)
         anim.toValue = NSValue(caTransform3D: targetTransform)
         anim.duration = duration
@@ -418,6 +419,7 @@ final class SwipeNavigationController: NSObject {
         guard let layer else { return }
         let currentOpacity = layer.presentation()?.opacity ?? layer.opacity
         let anim = CABasicAnimation(keyPath: "opacity")
+        anim.preferFullRefreshRate()
         anim.fromValue = currentOpacity
         anim.toValue = targetOpacity
         anim.duration = duration

@@ -3015,7 +3015,7 @@ class SXHelperApp : public CefApp,
             sxTopInset.noteScroll();
             const now = performance.now();
             const sy = window.scrollY || 0;
-            if ((sy < 400 || lastKey === '0') && (now - lastScrollProbeAt >= 300)) {
+            if (sy < 400 && (now - lastScrollProbeAt >= 300)) {
               lastScrollProbeAt = now;
               requestAnimationFrame(function() { probeFixedHeader(true); });
             }
@@ -5063,7 +5063,7 @@ class SXHelperApp : public CefApp,
         }
         let lastSentCanUp = false, lastSentCanDown = false, lastSentCanLeft = false, lastSentCanRight = false;
         let pinchEndTimer = null;
-        let cachedDocScrollH = 0, cachedDocScrollW = 0, docDimensionsDirty = true;
+        let cachedDocScrollH = 0, cachedDocScrollW = 0, docDimensionsDirty = true, lastBottomDimCheckAt = 0;
         if (typeof ResizeObserver !== 'undefined') {
           try {
             const ro = new ResizeObserver(function() {
@@ -5123,7 +5123,10 @@ class SXHelperApp : public CefApp,
           // Trust ResizeObserver (`docDimensionsDirty`) to avoid forcing synchronous Blink layout on
           // middle-page scroll frames, but refresh near the bottom edge in case dynamic page content
           // changed `scrollHeight` without changing `<html>`/`<body>` CSS box dimensions.
-          if (force || docDimensionsDirty || cachedDocScrollH <= 0 || y >= cachedDocScrollH - vh - 200) {
+          const nearBottom = cachedDocScrollH > 0 && y >= cachedDocScrollH - vh - 200;
+          const nowDim = nearBottom ? performance.now() : 0;
+          if (force || docDimensionsDirty || cachedDocScrollH <= 0 || (nearBottom && (nowDim - lastBottomDimCheckAt) >= 120)) {
+            if (nearBottom) lastBottomDimCheckAt = nowDim;
             cachedDocScrollH = Math.max(vh, (se ? se.scrollHeight : 0) || (document.body ? document.body.scrollHeight : 0) || vh);
             cachedDocScrollW = Math.max(layoutW, (se ? se.scrollWidth : 0) || (document.body ? document.body.scrollWidth : 0) || layoutW);
             docDimensionsDirty = false;

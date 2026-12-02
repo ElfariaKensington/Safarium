@@ -547,6 +547,7 @@ private final class TouchIDVectorGlyphView: NSView {
 
         if !showFingerprint && animated {
             let strokeAnim = CABasicAnimation(keyPath: "strokeEnd")
+            strokeAnim.preferFullRefreshRate()
             strokeAnim.fromValue = 0.0
             strokeAnim.toValue = 1.0
             strokeAnim.duration = 0.22
@@ -563,6 +564,7 @@ private final class TouchIDVectorGlyphView: NSView {
             sl.removeAnimation(forKey: "ridgeShimmer")
             if active {
                 let anim = CABasicAnimation(keyPath: "opacity")
+                anim.preferFullRefreshRate()
                 anim.fromValue = 1.0
                 anim.toValue = 0.58
                 anim.duration = 0.95

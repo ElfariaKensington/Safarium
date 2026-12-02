@@ -45,19 +45,28 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
     /// sidebar capsule glides seamlessly across the same pixels (zero pop / zero double vision).
     func setHeaderControlsHiddenForSlide(_ hidden: Bool) {
         headerGlassCluster.isHidden = hidden
-        headerGlassCluster.alphaValue = hidden ? 0.0 : 1.0
+        headerGlassCluster.alphaValue = 1.0
+        headerGlassCluster.layer?.opacity = hidden ? 0.0 : 1.0
         headerGlassCluster.layer?.transform = CATransform3DIdentity
     }
 
     /// Positions and fades the unclipped sidebar header capsule during the 120Hz sidebar slide
-    /// so `[+ | sidebar]` crossfades directly in lockstep with the sliding toolbar sidebar button.
+    /// using pure GPU `layer.opacity` + `layer.transform` (never mutating `NSView.alphaValue`/`isHidden`
+    /// mid-slide, which forces 11ms+ NSGlassEffectView re-rasterization hitches).
     func applyHeaderSlideTransform(deltaX: CGFloat, alpha: CGFloat) {
-        let clampedAlpha = max(0.0, min(1.0, alpha))
-        headerGlassCluster.isHidden = clampedAlpha <= 0.001
-        headerGlassCluster.alphaValue = clampedAlpha
-        headerGlassCluster.layer?.transform = abs(deltaX) > 0.01
-            ? CATransform3DMakeTranslation(deltaX, 0.0, 0.0)
-            : CATransform3DIdentity
+        let clampedAlpha = Float(max(0.0, min(1.0, alpha)))
+        if headerGlassCluster.isHidden {
+            headerGlassCluster.isHidden = false
+            headerGlassCluster.alphaValue = 1.0
+        }
+        if let layer = headerGlassCluster.layer {
+            if abs(layer.opacity - clampedAlpha) > 0.002 {
+                layer.opacity = clampedAlpha
+            }
+            layer.transform = abs(deltaX) > 0.01
+                ? CATransform3DMakeTranslation(deltaX, 0.0, 0.0)
+                : CATransform3DIdentity
+        }
     }
     private lazy var headerCapsule: GlassActionCapsule = GlassActionCapsule(specs: [
         .init(id: "newTabGroup", symbolName: "plus.square.on.square", tooltip: "New Tab (⌘T)", width: 33, pointSize: 16.0, weight: .regular, onClick: { [weak self] in self?.onNewTab?() }),

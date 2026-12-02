@@ -70,6 +70,11 @@ class SXBrowserClient : public CefClient,
   void CaptureFreezeFramePNG(std::function<void(const std::string& pngBytes)> callback,
                              bool priority = true);
 
+  // Low-latency high-quality JPEG capture jumped to the front of the queue (~4-5x faster than PNG)
+  // so navigation freeze frames, BFCache presentation barriers, and tab-switch standby captures beat view swaps.
+  void CaptureFreezeFrameFast(std::function<void(const std::string& imageBytes)> callback,
+                              bool priority = true);
+
   // Fast, low-overhead JPEG surface capture for periodic RAM-cached Tab Overview previews.
   // Never passes `clip` or `scale != 1.0` so Chromium's viewport scale is never mutated.
   void CapturePreviewSnapshotJPEG(

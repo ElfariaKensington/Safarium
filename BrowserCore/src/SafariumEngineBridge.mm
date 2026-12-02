@@ -1509,6 +1509,8 @@ static void SXApplyPreferencesDictionaryToContext(
   BOOL _scrollInteractionActive;
   BOOL _pinchInteractionActive;
   BOOL _pendingOriginThemeReset;
+  BOOL _pendingPageBackgroundReset;
+  void (^_pendingFreezeStartAction)(void);
   NSString *_lastPrewarmedOrigin;
   CFTimeInterval _lastPrewarmedAt;
   dispatch_source_t _previewSnapshotTimer;
@@ -2820,6 +2822,11 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 }
 
 - (void)flushPendingOriginThemeResetIfNeeded {
+  if (_pendingPageBackgroundReset) {
+    _pendingPageBackgroundReset = NO;
+    self.pageBackgroundColor = nil;
+    [self syncHostCanvasBackgroundColor];
+  }
   if (!_pendingOriginThemeReset) return;
   _pendingOriginThemeReset = NO;
   self.domFixedHeaderColor = nil;
@@ -2860,8 +2867,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   }
   if (originChanged) {
     _previewCaptureGeneration += 1;  // invalidate any snapshot still decoding for the previous page
-    self.pageBackgroundColor = nil;
-    [self syncHostCanvasBackgroundColor];
+    _pendingPageBackgroundReset = YES;
     self.faviconGeneration += 1;
     if (self.favicon != nil) {
       self.favicon = nil;
@@ -2986,6 +2992,30 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   [self goBackSkippingFreezeOverlay:NO];
 }
 
+- (void)runAfterFreezePinnedOrTimeout:(void (^)(void))action {
+  if (!action) return;
+  if (_freezeOverlay || _suppressFreezeForActiveNavigation || ![self freezeFrameEligibleForCapture]) {
+    action();
+    return;
+  }
+  NSUInteger gen = _freezeGeneration;
+  __block BOOL fired = NO;
+  void (^fireOnce)(void) = ^{
+    if (fired) return;
+    fired = YES;
+    action();
+  };
+  _pendingFreezeStartAction = fireOnce;
+  __weak SXBrowserTab *weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(55 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+    SXBrowserTab *strongSelf = weakSelf;
+    if (strongSelf && strongSelf->_freezeGeneration == gen && strongSelf->_pendingFreezeStartAction == fireOnce) {
+      strongSelf->_pendingFreezeStartAction = nil;
+    }
+    fireOnce();
+  });
+}
+
 - (void)goBackSkippingFreezeOverlay:(BOOL)skipFreeze {
   if (_browser && _browser->CanGoBack()) {
     [self.runtime notifyNavigationBurst];
@@ -3001,7 +3031,13 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
       // pin the standing copy (identical to the screen) right away.
       [self presentFreezeFrameIfReady];
     }
-    _browser->GoBack();
+    __weak SXBrowserTab *weakSelf = self;
+    [self runAfterFreezePinnedOrTimeout:^{
+      SXBrowserTab *strongSelf = weakSelf;
+      if (strongSelf && !strongSelf->_isClosed && strongSelf->_browser && strongSelf->_browser->CanGoBack()) {
+        strongSelf->_browser->GoBack();
+      }
+    }];
   }
 }
 
@@ -3024,7 +3060,13 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
       // pin the standing copy (identical to the screen) right away.
       [self presentFreezeFrameIfReady];
     }
-    _browser->GoForward();
+    __weak SXBrowserTab *weakSelf = self;
+    [self runAfterFreezePinnedOrTimeout:^{
+      SXBrowserTab *strongSelf = weakSelf;
+      if (strongSelf && !strongSelf->_isClosed && strongSelf->_browser && strongSelf->_browser->CanGoForward()) {
+        strongSelf->_browser->GoForward();
+      }
+    }];
   }
 }
 
@@ -3033,6 +3075,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   self.estimatedProgress = 0.0;
   self.loading = YES;
   [self handleMainFrameNavigationWillStartSuppressingFreeze:suppressFreeze];
+  if (!suppressFreeze) {
+    [self presentFreezeFrameIfReady];
+  }
   if ([self.delegate respondsToSelector:@selector(browserTab:didChangeLoadingState:canGoBack:canGoForward:)]) {
     [self.delegate browserTab:self
         didChangeLoadingState:YES
@@ -3050,7 +3095,13 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   }
   if (_browser) {
     [self beginPendingMainFrameReloadSuppressingFreeze:NO];
-    _browser->Reload();
+    __weak SXBrowserTab *weakSelf = self;
+    [self runAfterFreezePinnedOrTimeout:^{
+      SXBrowserTab *strongSelf = weakSelf;
+      if (strongSelf && !strongSelf->_isClosed && strongSelf->_browser) {
+        strongSelf->_browser->Reload();
+      }
+    }];
   }
 }
 
@@ -3060,7 +3111,13 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   }
   if (_browser) {
     [self beginPendingMainFrameReloadSuppressingFreeze:NO];
-    _browser->ReloadIgnoreCache();
+    __weak SXBrowserTab *weakSelf = self;
+    [self runAfterFreezePinnedOrTimeout:^{
+      SXBrowserTab *strongSelf = weakSelf;
+      if (strongSelf && !strongSelf->_isClosed && strongSelf->_browser) {
+        strongSelf->_browser->ReloadIgnoreCache();
+      }
+    }];
   }
 }
 
@@ -4730,8 +4787,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   [self probeScrollStateAtCSSPoint:NSMakePoint(-1, -1)];
   if (originChanged) {
     _previewCaptureGeneration += 1;
-    self.pageBackgroundColor = nil;
-    [self syncHostCanvasBackgroundColor];
+    _pendingPageBackgroundReset = YES;
     if (self.fixedHeaderColor != nil) {
       _pendingOriginThemeReset = YES;
     }
@@ -4812,11 +4868,10 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
     _mainFrameLoading = NO;
     if (_freezeCommittedGeneration != _freezeGeneration) {
       // Navigation ended without committing a new document (download, 204, cancelled): unfreeze.
-      // Ignore unrelated subframe bursts finishing while a swipe navigation is still awaiting its
-      // cross-document commit or same-document SPA `navigatesuccess` readiness signal.
+      // Ignore unrelated subframe bursts finishing while a main-frame navigation is still awaiting commit.
       if (_freezeIncomingGeneration == _freezeGeneration) {
         [self releaseFreezeFrameAfterLoadIfStillHeld];
-      } else if (wasMainLoading || !_suppressFreezeForActiveNavigation) {
+      } else if (wasMainLoading) {
         [self discardFreezeFrame];
       }
     } else if (wasMainLoading || _freezeOverlay || _suppressFreezeForActiveNavigation) {
@@ -5180,7 +5235,8 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
                        nextID:nextID
                 validEntryIDs:self.validNavigationEntryIDs];
   }
-  if (_standbyEntryID > 0 && currentID > 0 && _standbyEntryID != currentID) {
+  if (_standbyEntryID > 0 && currentID > 0 && _standbyEntryID != currentID &&
+      _freezeCommittedGeneration == _freezeGeneration && !_freezeOverlay && !_pendingMainFrameNavigation) {
     _standbyImage = nil;
     _standbyEntryID = 0;
   }
@@ -5229,7 +5285,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
         [strongSelf.colorSampler notifyMainFrameLoadEnded];
       }
     });
-    _client->CaptureFreezeFramePNG([weakSelf, readyGen, scale, capturedScrollY, capturedEntryID, capturedHiddenGen](const std::string& pngBytes) {
+    _client->CaptureFreezeFrameFast([weakSelf, readyGen, scale, capturedScrollY, capturedEntryID, capturedHiddenGen](const std::string& pngBytes) {
       NSData *data = pngBytes.empty() ? nil : [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
       dispatch_async(dispatch_get_main_queue(), ^{
         SXBrowserTab *strongSelf = weakSelf;
@@ -5444,7 +5500,7 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
                                      (self.lastSnapshotEntryID != departingEntryID ||
                                       fabs(self.lastSnapshotScrollY - departingScrollY) > 2.0));
   __weak SXBrowserTab *weakSelf = self;
-  _client->CaptureFreezeFramePNG([weakSelf, gen, scale, departingEntryID, departingScrollY, departingLogicalSize, departingBg, saveDepartingEntrySnapshot](const std::string& pngBytes) {
+  _client->CaptureFreezeFrameFast([weakSelf, gen, scale, departingEntryID, departingScrollY, departingLogicalSize, departingBg, saveDepartingEntrySnapshot](const std::string& pngBytes) {
     if (pngBytes.empty()) return;
     NSData *data = [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
     if (SXFreezeDebugFile()) {
@@ -5458,20 +5514,10 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
       CFRelease(src);
       if (!img) return;
       id image = SXCopyImageToIOSurface(img);
-      NSData *departingJpeg = nil;
-      if (saveDepartingEntrySnapshot) {
-        NSMutableData *jpeg = [NSMutableData data];
-        CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpeg,
-                                                                     CFSTR("public.jpeg"), 1, NULL);
-        if (dst) {
-          NSDictionary *jopts = @{ (__bridge NSString *)kCGImageDestinationLossyCompressionQuality : @0.65 };
-          CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)jopts);
-          if (CGImageDestinationFinalize(dst)) departingJpeg = jpeg;
-          CFRelease(dst);
-        }
-      }
       CGImageRelease(img);
       if (!image) return;
+      // `data` is already JPEG from `CaptureFreezeFrameFast`; reuse directly without blocking freeze-frame handoff on a second full-Retina encode.
+      NSData *departingJpeg = saveDepartingEntrySnapshot ? data : nil;
       dispatch_async(dispatch_get_main_queue(), ^{
         SXBrowserTab *strongSelf = weakSelf;
         if (!strongSelf || strongSelf->_isClosed) return;
@@ -5496,6 +5542,11 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
         // frame (service-worker responses never reach OnResourceResponse, and Chromium empties the old view a
         // task before it toggles visibility). Scrolling the old page before the new one arrives unpins it.
         [strongSelf presentFreezeFrameIfReady];
+        if (strongSelf->_pendingFreezeStartAction) {
+          void (^pendingAction)(void) = strongSelf->_pendingFreezeStartAction;
+          strongSelf->_pendingFreezeStartAction = nil;
+          pendingAction();
+        }
       });
     });
   });
@@ -5520,6 +5571,10 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
 }
 
 - (void)presentFreezeFrameIfReady {
+  [self presentFreezeFrameIfReadyAllowSizeMismatch:NO];
+}
+
+- (void)presentFreezeFrameIfReadyAllowSizeMismatch:(BOOL)allowSizeMismatch {
   if (_freezeOverlay || _suppressFreezeForActiveNavigation) return;
   id image = _freezeImage;
   if (!image || (CACurrentMediaTime() - _freezeCapturedAt) > kSXFreezeFrameMaxImageAge) return;
@@ -5528,15 +5583,22 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   NSRect webRect = [self.hostView webContentRectForBounds:host.bounds];
 
   CGFloat scale = _freezeImageScale;
-  // The copy must line up pixel for pixel with the live page; after a resize it would not.
-  if (fabs((CGFloat)SXFreezeImageWidth(image) - webRect.size.width * scale) > 2.0 ||
-      fabs((CGFloat)SXFreezeImageHeight(image) - webRect.size.height * scale) > 2.0) {
+  BOOL sizeMatches = (fabs((CGFloat)SXFreezeImageWidth(image) - webRect.size.width * scale) <= 2.0 &&
+                      fabs((CGFloat)SXFreezeImageHeight(image) - webRect.size.height * scale) <= 2.0);
+  if (!sizeMatches && !allowSizeMismatch) {
     return;
   }
   SXFreezeFrameView *overlay = [[SXFreezeFrameView alloc] initWithFrame:webRect];
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
   overlay.layer.contentsScale = scale;
+  if (!sizeMatches) {
+    NSColor *bg = self.pageBackgroundColor ?: [self defaultPrepaintCanvasColor];
+    NSColor *srgb = [bg colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: bg;
+    overlay.layer.backgroundColor = srgb.CGColor;
+    overlay.layer.contentsGravity = kCAGravityTopLeft;
+    overlay.layer.masksToBounds = YES;
+  }
   overlay.layer.contents = image;
   [host addSubview:overlay positioned:NSWindowAbove relativeTo:nil];
   [CATransaction commit];
@@ -5591,7 +5653,7 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   _freezeImage = _standbyImage;
   _freezeImageScale = _standbyScale;
   _freezeCapturedAt = CACurrentMediaTime();
-  [self presentFreezeFrameIfReady];
+  [self presentFreezeFrameIfReadyAllowSizeMismatch:YES];
   _freezeImage = nil;
   if (!_freezeOverlay) return;
   SXFreezeLog(@"tabshow present gen=%lu", (unsigned long)_freezeGeneration);
@@ -5767,12 +5829,12 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
     finishOnce();
   });
   __weak SXBrowserTab *weakSelf = self;
-  _client->CaptureFreezeFramePNG([weakSelf, backingScale, capturedScrollY, capturedEntryID, captureGen, logicalSize, finishOnce](const std::string& pngBytes) {
+  _client->CaptureFreezeFrameFast([weakSelf, backingScale, capturedScrollY, capturedEntryID, captureGen, logicalSize, finishOnce](const std::string& pngBytes) {
     NSData *data = pngBytes.empty() ? nil : [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
-    dispatch_async(dispatch_get_main_queue(), ^{
-      finishOnce();
-    });
-    if (!data) return;
+    if (!data) {
+      dispatch_async(dispatch_get_main_queue(), ^{ finishOnce(); });
+      return;
+    }
     dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
       id surface = nil;
       NSImage *decoded = nil;
@@ -5791,27 +5853,26 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
           }
         }
       }
-      if (!surface) return;
       dispatch_async(dispatch_get_main_queue(), ^{
         SXBrowserTab *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf->_isClosed) return;
-        if (strongSelf->_previewCaptureGeneration != captureGen) return;
-        if (strongSelf->_pendingMainFrameNavigation) return;
-        if (capturedEntryID > 0 && strongSelf.currentNavigationEntryID > 0 &&
-            capturedEntryID != strongSelf.currentNavigationEntryID) {
-          return;
+        if (surface && strongSelf && !strongSelf->_isClosed &&
+            strongSelf->_previewCaptureGeneration == captureGen &&
+            !strongSelf->_pendingMainFrameNavigation &&
+            !(capturedEntryID > 0 && strongSelf.currentNavigationEntryID > 0 &&
+              capturedEntryID != strongSelf.currentNavigationEntryID) &&
+            !(strongSelf.pageScale > 1.01 || fabs(capturedScrollY - strongSelf.scrollY) > 1.0)) {
+          strongSelf->_standbyImage = surface;
+          strongSelf->_standbyScale = backingScale;
+          strongSelf->_standbyCapturedAt = CACurrentMediaTime();
+          strongSelf->_standbyScrollY = capturedScrollY;
+          strongSelf->_standbyEntryID = capturedEntryID;
+          if (decoded) {
+            strongSelf.cachedSnapshot = decoded;
+            strongSelf.lastSnapshotEntryID = capturedEntryID;
+            strongSelf.lastSnapshotScrollY = capturedScrollY;
+          }
         }
-        if (strongSelf.pageScale > 1.01 || fabs(capturedScrollY - strongSelf.scrollY) > 1.0) return;
-        strongSelf->_standbyImage = surface;
-        strongSelf->_standbyScale = backingScale;
-        strongSelf->_standbyCapturedAt = CACurrentMediaTime();
-        strongSelf->_standbyScrollY = capturedScrollY;
-        strongSelf->_standbyEntryID = capturedEntryID;
-        if (decoded) {
-          strongSelf.cachedSnapshot = decoded;
-          strongSelf.lastSnapshotEntryID = capturedEntryID;
-          strongSelf.lastSnapshotScrollY = capturedScrollY;
-        }
+        finishOnce();
       });
     });
   }, /*priority=*/true);
@@ -5830,7 +5891,7 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
 
 - (BOOL)standbyImageMatchesScreen {
   if (!_standbyImage || ![self freezeFrameEligibleForCapture]) return NO;
-  if ((CACurrentMediaTime() - _standbyCapturedAt) > 30.0) return NO;
+  if ((CACurrentMediaTime() - _standbyCapturedAt) > 600.0) return NO;
   // The copy is dropped at every commit, so it always shows the current document; the history entry ID can't be
   // compared here because Chromium has already switched it to the destination by the time the views swap.
   if (fabs(_standbyScrollY - self.scrollY) > 1.0) return NO;
@@ -5900,6 +5961,7 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   _freezeGeneration += 1;
   _freezeCommittedGeneration = _freezeGeneration;
   _freezeImage = nil;
+  _pendingFreezeStartAction = nil;
   _suppressFreezeForActiveNavigation = NO;
   [self removeFreezeFrame];
 }
@@ -5996,6 +6058,7 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
 
 - (void)handlePageBackgroundColor:(NSColor *)color {
   if (_isClosed || !color) return;
+  _pendingPageBackgroundReset = NO;
   NSColor *srgb = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: color;
   self.pageBackgroundColor = srgb;
   [self syncHostCanvasBackgroundColor];

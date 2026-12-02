@@ -1894,6 +1894,7 @@ final class ElasticScrollEngine: NSObject {
                 ?? view.displayLink(target: self, selector: #selector(handleDisplayLinkTick(_:)))
             link.preferFullRefreshRate()
             link.add(to: .main, forMode: .common)
+            link.add(to: .main, forMode: .eventTracking)
             displayLink = link
         }
         displayLink?.isPaused = false
@@ -1905,7 +1906,8 @@ final class ElasticScrollEngine: NSObject {
     }
 
     @objc private func handleDisplayLinkTick(_ link: CADisplayLink) {
-        stepAnimation(at: link.timestamp)
+        let presentationTime = link.targetTimestamp > link.timestamp ? link.targetTimestamp : link.timestamp
+        stepAnimation(at: presentationTime)
     }
 
     private func logWheelStepIfEnabled(phase: UInt, momentumPhase: UInt, wheelDY: CGFloat) {
