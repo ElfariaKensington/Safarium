@@ -1256,7 +1256,7 @@ final class AddressBarPopoverTests: HermeticTestCase {
             isDark: false
         )
         if #available(macOS 26.0, *) {
-            XCTAssertEqual(hdrRow.layer?.preferredDynamicRange, .constrainedHigh)
+            XCTAssertEqual(hdrRow.layer?.preferredDynamicRange, .high)
             XCTAssertEqual(hdrRow.layer?.contentsFormat, .RGBA16Float)
         }
 

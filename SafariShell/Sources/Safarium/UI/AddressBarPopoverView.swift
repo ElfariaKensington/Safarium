@@ -126,7 +126,7 @@ final class AddressBarPopoverController: NSObject {
     private var lightGlassBackground: NSView?
     private var darkGlassBackground: NSView?
     private var glassContentWrapper: NSView?
-    private var tintOverlayView: NSView?
+    private var tintOverlayView: PopoverGlassOverlayView?
     private var scrollView: NSScrollView?
     private var contentContainer: PopoverFlippedContainer?
 
@@ -338,7 +338,7 @@ final class AddressBarPopoverController: NSObject {
                 }
                 let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
                 HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: targetGV.layer)
-                let contentRange: CALayer.DynamicRange = hdrDisabled ? .standard : .constrainedHigh
+                let contentRange: CALayer.DynamicRange = hdrDisabled ? .standard : .high
                 wrapper.layer?.preferredDynamicRange = contentRange
                 scrollView?.layer?.preferredDynamicRange = contentRange
                 scrollView?.contentView.layer?.preferredDynamicRange = contentRange
@@ -354,9 +354,7 @@ final class AddressBarPopoverController: NSObject {
                     : NSColor.black.withAlphaComponent(0.08)).cgColor
             }
             if let tintView = tintOverlayView {
-                tintView.layer?.backgroundColor = (isDark
-                    ? NSColor(srgbRed: 0.19, green: 0.19, blue: 0.21, alpha: 0.34)
-                    : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.62)).cgColor
+                tintView.isDark = isDark
             }
             if let sv = scrollView {
                 sv.wantsLayer = true
@@ -590,14 +588,14 @@ final class AddressBarPopoverController: NSObject {
             lightGV.style = .regular
             lightGV.cornerRadius = 22.0
             lightGV.appearance = NSAppearance(named: .aqua)
-            lightGV.tintColor = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.84)
+            lightGV.tintColor = NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.42)
             lightGV.autoresizingMask = [.width, .height]
 
             let darkGV = NSGlassEffectView(frame: frameRect)
             darkGV.style = .regular
             darkGV.cornerRadius = 22.0
             darkGV.appearance = NSAppearance(named: .darkAqua)
-            darkGV.tintColor = NSColor(srgbRed: 0.17, green: 0.17, blue: 0.19, alpha: 0.56)
+            darkGV.tintColor = NSColor(srgbRed: 0.17, green: 0.17, blue: 0.19, alpha: 0.48)
             darkGV.autoresizingMask = [.width, .height]
             MainActor.assumeIsolated {
                 ToolbarGlassHDRGuard.shared.register(lightGV)
@@ -611,8 +609,8 @@ final class AddressBarPopoverController: NSObject {
             contentWrapper.layer?.cornerCurve = .continuous
             contentWrapper.layer?.masksToBounds = true
 
-            let tintView = NSView(frame: frameRect)
-            tintView.wantsLayer = true
+            let tintView = PopoverGlassOverlayView(frame: frameRect)
+            tintView.isDark = currentIsDark
             tintView.autoresizingMask = [.width, .height]
             contentWrapper.addSubview(tintView)
             contentWrapper.addSubview(sv)
@@ -641,8 +639,8 @@ final class AddressBarPopoverController: NSObject {
             vev.layer?.borderWidth = 0.5
             vev.autoresizingMask = [.width, .height]
 
-            let tintView = NSView(frame: NSRect(x: 0, y: 0, width: 620, height: 540))
-            tintView.wantsLayer = true
+            let tintView = PopoverGlassOverlayView(frame: NSRect(x: 0, y: 0, width: 620, height: 540))
+            tintView.isDark = currentIsDark
             tintView.autoresizingMask = [.width, .height]
             vev.addSubview(tintView)
             vev.addSubview(sv)
@@ -972,7 +970,7 @@ final class AddressBarPopoverController: NSObject {
 
             let activeEngine = BrowserSettings.shared.effectiveSearchEngine(isPrivate: currentIsPrivate)
             let searchSectionTitle = "\(activeEngine.displayName) Suggestions"
-            var y: CGFloat = 10
+            var y: CGFloat = 8
             var currentSection = ""
             for (idx, item) in suggestions.enumerated() {
                 let sectionName: String
@@ -985,23 +983,23 @@ final class AddressBarPopoverController: NSObject {
 
                 if !sectionName.isEmpty && sectionName != currentSection {
                     if idx > 0 {
-                        y += 10
+                        y += 9
                     }
-                    container.addSubview(makeSectionHeader(sectionName, isDark: isDark, x: 18, y: y, width: width - 36))
-                    y += 20
+                    container.addSubview(makeQuerySectionHeader(sectionName, isDark: isDark, x: 20, y: y, width: width - 40))
+                    y += 19
                     currentSection = sectionName
                 }
 
                 let rowH: CGFloat
                 switch item.style {
-                case .topHit: rowH = item.subtitle.isEmpty ? 36 : 48
-                case .switchToTab: rowH = 44
-                case .googleSuggestion: rowH = 28
-                case .bookmarkOrHistory: rowH = 44
+                case .topHit: rowH = item.subtitle.isEmpty ? 34 : 44
+                case .switchToTab: rowH = 40
+                case .googleSuggestion: rowH = 26
+                case .bookmarkOrHistory: rowH = 40
                 }
 
                 let rowView = PopoverAutocompleteRowView(
-                    frame: NSRect(x: 10, y: y, width: width - 20, height: rowH),
+                    frame: NSRect(x: 8, y: y, width: width - 16, height: rowH),
                     item: item,
                     query: trimmed,
                     isSelected: idx == selectedIndex,
@@ -1012,7 +1010,7 @@ final class AddressBarPopoverController: NSObject {
                 rowView.onHover = { [weak self] in self?.handleRowHover(at: idx) }
                 container.addSubview(rowView)
                 autocompleteRowViews.append(rowView)
-                y += rowH + (item.style == .googleSuggestion ? 1 : 2)
+                y += rowH + (item.style == .googleSuggestion ? 0 : 1)
             }
             container.preferredHeight = y + 8
         }
@@ -2141,6 +2139,14 @@ final class AddressBarPopoverController: NSObject {
         lbl.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
         lbl.textColor = isDark ? NSColor(white: 1.0, alpha: 0.62) : NSColor(white: 0.0, alpha: 0.52)
         lbl.frame = NSRect(x: x, y: y, width: width, height: 18)
+        return lbl
+    }
+
+    private func makeQuerySectionHeader(_ text: String, isDark: Bool, x: CGFloat, y: CGFloat, width: CGFloat) -> NSTextField {
+        let lbl = NSTextField(labelWithString: text)
+        lbl.font = NSFont.systemFont(ofSize: 11.0, weight: .medium)
+        lbl.textColor = isDark ? NSColor(white: 1.0, alpha: 0.48) : NSColor(white: 0.0, alpha: 0.40)
+        lbl.frame = NSRect(x: x, y: y, width: width, height: 16)
         return lbl
     }
 
@@ -3391,6 +3397,89 @@ private final class PopoverReadingListRowView: NSView {
 }
 
 /// Native macOS 27 Tahoe Safari Autocomplete Row (Top Hit / Switch to Tab / Google Suggestions / Bookmarks & History)
+/// Liquid Glass surface overlay for the address bar popover:
+/// white-tinted luminous body veil (0.54 -> 0.38 -> 0.42), top specular reflection + bottom bounce light,
+/// directional 1.25pt caustic inner bevel stroke, and 0.5pt outer contact hairline.
+final class PopoverGlassOverlayView: NSView {
+    var isDark: Bool = false {
+        didSet {
+            if oldValue != isDark { needsDisplay = true }
+        }
+    }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 22.0
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds
+        guard rect.width > 0, rect.height > 0 else { return }
+
+        let clip = NSBezierPath(roundedRect: rect, xRadius: 22.0, yRadius: 22.0)
+        NSGraphicsContext.saveGraphicsState()
+        clip.addClip()
+
+        // 1. White-tinted luminous Liquid Glass body veil
+        let bodyColors: [NSColor] = isDark
+            ? [
+                NSColor(srgbRed: 0.18, green: 0.18, blue: 0.21, alpha: 0.42),
+                NSColor(srgbRed: 0.15, green: 0.15, blue: 0.18, alpha: 0.28),
+                NSColor(srgbRed: 0.17, green: 0.17, blue: 0.20, alpha: 0.34)
+            ]
+            : [
+                NSColor(white: 1.0, alpha: 0.54),
+                NSColor(white: 1.0, alpha: 0.38),
+                NSColor(white: 1.0, alpha: 0.42)
+            ]
+        if let bodyGrad = NSGradient(colors: bodyColors) {
+            bodyGrad.draw(in: rect, angle: 45.0)
+        }
+
+        // 2. Curved top glass specular reflection + bottom internal bounce light
+        let bounceColors: [NSColor] = isDark
+            ? [
+                NSColor(white: 1.0, alpha: 0.14),
+                NSColor(white: 1.0, alpha: 0.0),
+                NSColor(white: 1.0, alpha: 0.0),
+                NSColor(white: 1.0, alpha: 0.10)
+            ]
+            : [
+                NSColor(white: 1.0, alpha: 0.32),
+                NSColor(white: 1.0, alpha: 0.0),
+                NSColor(white: 1.0, alpha: 0.0),
+                NSColor(white: 1.0, alpha: 0.22)
+            ]
+        if let bounceGrad = NSGradient(colors: bounceColors) {
+            bounceGrad.draw(in: rect, angle: 90.0)
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        // 3. Specular caustic inner bevel highlight (1.25pt)
+        let bevelRect = rect.insetBy(dx: 0.75, dy: 0.75)
+        let bevelPath = NSBezierPath(roundedRect: bevelRect, xRadius: 21.25, yRadius: 21.25)
+        bevelPath.lineWidth = 1.25
+        (isDark ? NSColor(white: 1.0, alpha: 0.26) : NSColor(white: 1.0, alpha: 0.90)).setStroke()
+        bevelPath.stroke()
+
+        // 4. Hairline outer contact edge (0.5pt)
+        let outerRect = rect.insetBy(dx: 0.25, dy: 0.25)
+        let outerPath = NSBezierPath(roundedRect: outerRect, xRadius: 21.75, yRadius: 21.75)
+        outerPath.lineWidth = 0.5
+        (isDark ? NSColor(white: 0.0, alpha: 0.35) : NSColor(white: 0.0, alpha: 0.14)).setStroke()
+        outerPath.stroke()
+    }
+}
+
 final class PopoverAutocompleteRowView: NSView {
     /// UTF-16 length of the typed prefix to emphasize, or nil when the title does not start with the query (case-insensitive).
     static func boldPrefixLength(title: String, query: String) -> Int? {
@@ -3469,7 +3558,11 @@ final class PopoverAutocompleteRowView: NSView {
         let hdrEnabled = !BrowserSettings.shared.isToolbarGlassHDRDisabled
         if #available(macOS 26.0, *) {
             layer?.contentsFormat = hdrEnabled ? .RGBA16Float : .RGBA8Uint
-            layer?.preferredDynamicRange = hdrEnabled ? .constrainedHigh : .standard
+            if hdrEnabled {
+                layer?.preferredDynamicRange = (isSelected && item.style == .topHit) ? .high : .constrainedHigh
+            } else {
+                layer?.preferredDynamicRange = .standard
+            }
         }
     }
 
@@ -3555,14 +3648,31 @@ final class PopoverAutocompleteRowView: NSView {
         return tintedSymbol(name, pointSize: pointSize, weight: weight, color: color)
     }
 
+    private static func topHitHDRWhite(alpha: CGFloat) -> NSColor {
+        if #available(macOS 26.0, *), !BrowserSettings.shared.isToolbarGlassHDRDisabled {
+            return NSColor(red: 1.0, green: 1.0, blue: 1.0, alpha: alpha, linearExposure: 2.24)
+        }
+        return NSColor(white: 1.0, alpha: alpha)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let active = isSelected
         let screen = window?.screen ?? NSScreen.main
-        let cornerR: CGFloat = (item.style == .topHit) ? 12.0 : (item.style == .googleSuggestion ? 8.5 : 10.0)
+        let cornerR: CGFloat = (item.style == .topHit) ? 14.0 : (item.style == .googleSuggestion ? 10.0 : 12.0)
         if active {
             let path = NSBezierPath(roundedRect: bounds, xRadius: cornerR, yRadius: cornerR)
-            HDRColorFactory.controlAccentColor(for: screen, alpha: 1.0).setFill()
-            path.fill()
+            NSGraphicsContext.saveGraphicsState()
+            path.addClip()
+            if let grad = NSGradient(
+                starting: NSColor(srgbRed: 0.16, green: 0.51, blue: 1.0, alpha: 1.0),
+                ending: NSColor(srgbRed: 0.11, green: 0.45, blue: 0.99, alpha: 1.0)
+            ) {
+                grad.draw(in: bounds, angle: 90.0)
+            } else {
+                HDRColorFactory.controlAccentColor(for: screen, alpha: 1.0).setFill()
+                path.fill()
+            }
+            NSGraphicsContext.restoreGraphicsState()
             if isPressedInside {
                 NSColor.black.withAlphaComponent(0.14).setFill()
                 path.fill()
@@ -3573,20 +3683,31 @@ final class PopoverAutocompleteRowView: NSView {
             path.fill()
         }
 
-        let primaryColor: NSColor = active
-            ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 1.0)
-            : (isDark ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.94) : NSColor(srgbRed: 0.10, green: 0.10, blue: 0.11, alpha: 1.0))
-        let secondaryColor: NSColor = active
-            ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.88)
-            : (isDark ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.62) : NSColor(white: 0.0, alpha: 0.52))
+        let isHDRTopHit = active && item.style == .topHit
+        let primaryColor: NSColor = isHDRTopHit
+            ? Self.topHitHDRWhite(alpha: 1.0)
+            : (active
+                ? NSColor(white: 1.0, alpha: 1.0)
+                : (isDark ? NSColor(white: 1.0, alpha: 0.92) : NSColor(white: 0.0, alpha: 0.88)))
+        let secondaryColor: NSColor = isHDRTopHit
+            ? Self.topHitHDRWhite(alpha: 0.84)
+            : (active
+                ? NSColor(white: 1.0, alpha: 0.84)
+                : (isDark ? NSColor(white: 1.0, alpha: 0.56) : NSColor(white: 0.0, alpha: 0.46)))
         let iconTintColor: NSColor = active
-            ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 1.0)
-            : (isDark ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.78) : NSColor(white: 0.22, alpha: 0.82))
+            ? NSColor(white: 1.0, alpha: 1.0)
+            : (isDark ? NSColor(white: 1.0, alpha: 0.78) : NSColor(white: 0.0, alpha: 0.72))
 
         let isTwoLine = !item.subtitle.isEmpty
-        let iconSize: CGFloat = (item.style == .topHit && isTwoLine) ? 22.0 : (isTwoLine ? 20.0 : 14.0)
-        let iconX: CGFloat = isTwoLine ? 11.0 : 10.0
-        let iconRect = NSRect(x: iconX, y: (bounds.height - iconSize) * 0.5, width: iconSize, height: iconSize)
+        let iconSlotX: CGFloat = 12.0
+        let iconSlotW: CGFloat = 20.0
+        let iconSize: CGFloat = isTwoLine ? 18.0 : 14.0
+        let iconRect = NSRect(
+            x: iconSlotX + (iconSlotW - iconSize) * 0.5,
+            y: (bounds.height - iconSize) * 0.5,
+            width: iconSize,
+            height: iconSize
+        )
 
         // Prefer the real site favicon whenever available; fall back to `symbolName` (e.g. `magnifyingglass` or `globe`).
         if let fav = fetchedFavicon {
@@ -3654,17 +3775,17 @@ final class PopoverAutocompleteRowView: NSView {
             }
         }
 
-        let textX: CGFloat = isTwoLine ? (iconRect.maxX + 10.0) : 32.0
+        let textX: CGFloat = iconSlotX + iconSlotW + 9.0
         let textW = max(40.0, bounds.width - textX - trailingInset)
         let pStyle = NSMutableParagraphStyle()
         pStyle.lineBreakMode = .byTruncatingTail
 
         if isTwoLine {
-            let titleSize: CGFloat = (item.style == .topHit) ? 13.5 : 13.0
+            let titleSize: CGFloat = (item.style == .topHit) ? 13.0 : 12.5
             let titleBaseFont = NSFont.systemFont(ofSize: titleSize, weight: (item.style == .topHit) ? .medium : .regular)
-            let titleHighlightFont = NSFont.systemFont(ofSize: titleSize, weight: .semibold)
-            let subBaseFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-            let subHighlightFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            let titleHighlightFont = NSFont.systemFont(ofSize: titleSize, weight: .bold)
+            let subBaseFont = NSFont.systemFont(ofSize: 11.0, weight: .regular)
+            let subHighlightFont = NSFont.systemFont(ofSize: 11.0, weight: .semibold)
 
             let titleAttr = Self.highlightedAttributedString(
                 item.title,
@@ -3682,18 +3803,18 @@ final class PopoverAutocompleteRowView: NSView {
                 color: secondaryColor,
                 paragraphStyle: pStyle
             )
-            let topY: CGFloat = (bounds.height - 34.0) * 0.5
-            titleAttr.draw(in: NSRect(x: textX, y: topY, width: textW, height: 18))
-            subAttr.draw(in: NSRect(x: textX, y: topY + 18.0, width: textW, height: 16))
+            let topY: CGFloat = (bounds.height - 32.0) * 0.5
+            titleAttr.draw(in: NSRect(x: textX, y: topY, width: textW, height: 17))
+            subAttr.draw(in: NSRect(x: textX, y: topY + 17.0, width: textW, height: 15))
         } else {
-            // Single-line search suggestion row: subtle weight emphasis on typed prefix
+            // Single-line search suggestion row: crisp bold emphasis on typed prefix
             let attr = NSMutableAttributedString(string: item.title, attributes: [
-                .font: NSFont.systemFont(ofSize: 13.0, weight: .regular),
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
                 .foregroundColor: primaryColor,
                 .paragraphStyle: pStyle
             ])
             if let prefixLen = Self.boldPrefixLength(title: item.title, query: query), prefixLen <= attr.length {
-                attr.addAttribute(.font, value: NSFont.systemFont(ofSize: 13.0, weight: .medium), range: NSRange(location: 0, length: prefixLen))
+                attr.addAttribute(.font, value: NSFont.systemFont(ofSize: 12.5, weight: .bold), range: NSRange(location: 0, length: prefixLen))
             }
             let sz = attr.size()
             attr.draw(in: NSRect(x: textX, y: (bounds.height - sz.height) * 0.5, width: textW, height: sz.height + 2))
