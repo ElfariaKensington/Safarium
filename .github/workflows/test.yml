@@ -33,19 +33,19 @@ jobs:
           XCODE_VER="$(xcodebuild -version 2>/dev/null | tr '\n' '-' | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
           echo "version=${XCODE_VER:-unknown}" >> "$GITHUB_OUTPUT"
 
-      - name: Verify Reference assets & symlink portability
+      - name: Verify bundled assets & symlink portability
         run: |
           set -euo pipefail
-          broken=$(find Reference scripts -type l ! -exec test -e {} \; -print)
+          broken=$(find SafariShell/Resources/Assets scripts -type l ! -exec test -e {} \; -print)
           if [[ -n "$broken" ]]; then
             echo "Broken symlinks detected:"
             echo "$broken"
             exit 1
           fi
-          test -f Reference/Components/bookmarks.json
-          test -d Reference/Components/symbols
-          test -d Reference/Components/wallpapers
-          test -d Reference/Animations/spinner
+          test -f SafariShell/Resources/Assets/Components/bookmarks.json
+          test -d SafariShell/Resources/Assets/Components/symbols
+          test -d SafariShell/Resources/Assets/Components/wallpapers
+          test -d SafariShell/Resources/Assets/Animations/spinner
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

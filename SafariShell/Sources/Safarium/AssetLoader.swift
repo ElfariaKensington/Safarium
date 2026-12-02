@@ -6,8 +6,8 @@ extension Notification.Name {
     static let safariumHistoryDidChange = Notification.Name("Safarium.HistoryDidChange")
 }
 
-/// Cleanly loads pre-extracted Safari 27 assets from `Reference/Components/` and `Reference/Animations/`
-/// (both when bundled inside `Safarium.app/Contents/Resources/Reference` and during local workspace runs).
+/// Loads bundled Safarium UI assets from `SafariShell/Resources/Assets/`
+/// (both when bundled inside `Safarium.app/Contents/Resources/Assets` and during local workspace runs).
 final class AssetLoader {
     static let shared = AssetLoader()
 
@@ -53,18 +53,17 @@ final class AssetLoader {
         var candidates: [URL] = []
 
         if let resURL = Bundle.main.resourceURL {
-            candidates.append(resURL.appendingPathComponent("Reference", isDirectory: true))
+            candidates.append(resURL.appendingPathComponent("Assets", isDirectory: true))
         }
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
-        candidates.append(cwd.appendingPathComponent("Reference", isDirectory: true))
-        candidates.append(cwd.deletingLastPathComponent().appendingPathComponent("Reference", isDirectory: true))
-        candidates.append(URL(fileURLWithPath: "./Reference", isDirectory: true))
-        candidates.append(URL(fileURLWithPath: "./Reference", isDirectory: true))
+        candidates.append(cwd.appendingPathComponent("SafariShell/Resources/Assets", isDirectory: true))
+        candidates.append(cwd.appendingPathComponent("Resources/Assets", isDirectory: true))
+        candidates.append(cwd.deletingLastPathComponent().appendingPathComponent("SafariShell/Resources/Assets", isDirectory: true))
 
         if let found = candidates.first(where: { fm.fileExists(atPath: $0.appendingPathComponent("Components").path) }) {
             self.referenceRootURL = found
         } else {
-            self.referenceRootURL = URL(fileURLWithPath: "./Reference", isDirectory: true)
+            self.referenceRootURL = cwd.appendingPathComponent("SafariShell/Resources/Assets", isDirectory: true)
         }
     }
 

@@ -45,16 +45,13 @@ if command -v vtool >/dev/null 2>&1; then
     vtool -set-build-version macos 26.0 27.2 -replace -output "$MACOS_DIR/Safarium" "$MACOS_DIR/Safarium"
 fi
 
-# Expose Reference/ assets inside the app bundle (copy when SAFARIUM_BUNDLE_COPY_ASSETS=1, else symlink for fast dev)
+# Expose SafariShell/Resources/Assets inside the app bundle (copy when SAFARIUM_BUNDLE_COPY_ASSETS=1, else symlink for fast dev)
+rm -rf "$RESOURCES_DIR/Reference"
 if [[ "${SAFARIUM_BUNDLE_COPY_ASSETS:-0}" == "1" ]]; then
-    # Only what the app reads at runtime. Never ship Reference/Screenshots or video frames: they are captures of
-    # real browsing sessions and must not end up in a downloadable build.
-    rm -rf "$RESOURCES_DIR/Reference"
-    mkdir -p "$RESOURCES_DIR/Reference/Animations"
-    ditto "$ROOT_DIR/Reference/Components" "$RESOURCES_DIR/Reference/Components"
-    ditto "$ROOT_DIR/Reference/Animations/spinner" "$RESOURCES_DIR/Reference/Animations/spinner"
+    rm -rf "$RESOURCES_DIR/Assets"
+    ditto "$SHELL_DIR/Resources/Assets" "$RESOURCES_DIR/Assets"
 else
-    ln -sfn "$ROOT_DIR/Reference" "$RESOURCES_DIR/Reference"
+    ln -sfn "$SHELL_DIR/Resources/Assets" "$RESOURCES_DIR/Assets"
 fi
 
 # If BrowserCore is built and its bundler helper exists, embed Chromium/CEF frameworks cleanly
