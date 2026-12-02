@@ -352,6 +352,44 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
         XCTAssertFalse(fwdBtn?.isHidden ?? true)
         XCTAssertTrue(fwdBtn?.isEnabled ?? false)
     }
+
+    func testNativeTopContentInsetUsesAppKitPointsAtZoomAndAvoidsDoubleSubtractingViewport() {
+        let eng = T8SpyEngine()
+        let (wc, _) = makeWindow(engine: eng)
+        _ = openTabs(wc, count: 1)
+        let tab = eng.created[0]
+        let baseInset = tab.appliedTopContentInsets.last ?? SafariMetrics.toolbarHeight
+        XCTAssertGreaterThanOrEqual(baseInset, SafariMetrics.toolbarHeight)
+
+        // 1. Legacy fallback mode (`usesNativeTopContentInset == false`): CSS inset divides by pageZoomFactor.
+        tab.usesNativeTopContentInset = false
+        wc.zoomInActiveTab()
+        let zoom1 = tab.pageZoomFactor
+        XCTAssertGreaterThan(zoom1, 1.01)
+        let legacyInset = tab.appliedTopContentInsets.last ?? -1
+        XCTAssertEqual(legacyInset, (baseInset / CGFloat(zoom1)).rounded(), accuracy: 1.0)
+
+        // 2. Native Chromium inset mode (`usesNativeTopContentInset == true`): AppKit DIP inset stays unscaled by page zoom.
+        tab.usesNativeTopContentInset = true
+        wc.zoomInActiveTab()
+        let zoom2 = tab.pageZoomFactor
+        XCTAssertGreaterThan(zoom2, zoom1)
+        let nativeInset = tab.appliedTopContentInsets.last ?? -1
+        XCTAssertEqual(nativeInset, baseInset.rounded(), accuracy: 0.5,
+                       "Native top content inset must pass AppKit points without dividing by page zoom")
+
+        // 3. Once Blink reports unobstructed `viewportHeight` (`hostHeight - baseInset`),
+        //    `syncElasticMetrics` must NOT subtract `baseInset` a second time.
+        wc.resetZoomActiveTab()
+        setContent(wc, 1200, 800)
+        tab.viewportHeight = 800 - baseInset
+        tab.contentHeight = 2000
+        wc.tabEngine(tab, didUpdateScrollY: 0, contentHeight: 2000)
+        let scroller = t8Mirror(wc, "webViewportScrollerView") as? WebViewportScrollerView
+        XCTAssertNotNil(scroller)
+        wc.tabEngine(tab, didUpdateScrollY: 2000 - (800 - baseInset), contentHeight: 2000)
+        XCTAssertEqual(scroller?.frame.height ?? 0, 800 - baseInset, accuracy: 0.5)
+    }
 }
 
 /// The optical pinch curve now lives on `PinchGestureCoordinator`; with an empty overview (zero-size page/card) it

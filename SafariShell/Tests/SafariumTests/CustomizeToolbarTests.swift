@@ -20,12 +20,14 @@ final class CustomizeToolbarTests: HermeticTestCase {
             savedDefaults = UIDefaultsSandbox.snapshot()
             UIDefaultsSandbox.clear()
             store.resetToDefaults()
+            ToolbarCustomizationStore.privateShared.resetToDefaults()
         }
     }
 
     override func tearDown() {
         MainActor.assumeIsolated {
             store.resetToDefaults()
+            ToolbarCustomizationStore.privateShared.resetToDefaults()
             UIDefaultsSandbox.restore(savedDefaults)
         }
         super.tearDown()
@@ -377,6 +379,96 @@ final class CustomizeToolbarTests: HermeticTestCase {
         let migrated = ToolbarCustomizationStore()
         XCTAssertEqual(migrated.rightActionOrder, Item.defaultRightActionOrder)
         XCTAssertTrue(migrated.hiddenDefaultIDs.isEmpty)
+    }
+
+    func testPrivateAndRegularToolbarStoresStayCompletelySeparate() {
+        let regular = ToolbarCustomizationStore.shared(isPrivate: false)
+        let priv = ToolbarCustomizationStore.shared(isPrivate: true)
+        XCTAssertFalse(regular.isPrivate)
+        XCTAssertTrue(priv.isPrivate)
+
+        // Mutate regular toolbar
+        regular.setVisible(false, for: .sidebar)
+        regular.placeAction(.zoom, on: .left)
+        regular.addSpacer(.fixedSpace, on: .right)
+        regular.setVisible(false, for: .privacyReport)
+
+        // Private toolbar must remain untouched at factory defaults
+        XCTAssertTrue(priv.isVisibleInToolbar(.sidebar))
+        XCTAssertTrue(priv.leftActionOrder.isEmpty)
+        XCTAssertEqual(priv.rightActionOrder, Item.defaultRightActionOrder)
+        XCTAssertTrue(priv.rightSpacers.isEmpty)
+        XCTAssertTrue(priv.showsStandalonePrivacyShield)
+
+        // Mutate private toolbar differently
+        priv.setVisible(false, for: .backForward)
+        priv.placeAction(.print, on: .left)
+        priv.addSpacer(.flexibleSpace, on: .left)
+
+        // Regular toolbar keeps its own layout
+        XCTAssertFalse(regular.isVisibleInToolbar(.sidebar))
+        XCTAssertTrue(regular.isVisibleInToolbar(.backForward))
+        XCTAssertEqual(regular.leftActionOrder, [.zoom])
+        XCTAssertTrue(regular.leftSpacers.isEmpty)
+
+        // Persistence round-trip keeps both profiles separate
+        let reloadedRegular = ToolbarCustomizationStore(isPrivate: false)
+        let reloadedPrivate = ToolbarCustomizationStore(isPrivate: true)
+        XCTAssertEqual(reloadedRegular.leftActionOrder, [.zoom])
+        XCTAssertFalse(reloadedRegular.isVisibleInToolbar(.sidebar))
+        XCTAssertEqual(reloadedPrivate.leftActionOrder, [.print])
+        XCTAssertFalse(reloadedPrivate.isVisibleInToolbar(.backForward))
+        XCTAssertTrue(reloadedPrivate.isVisibleInToolbar(.sidebar))
+
+        // Notifications scope strictly to the mutated store
+        let regCounter = Counter()
+        let privCounter = Counter()
+        let regTok = NotificationCenter.default.addObserver(forName: ToolbarCustomizationStore.didChangeNotification, object: regular, queue: nil) { _ in
+            regCounter.count += 1
+        }
+        let privTok = NotificationCenter.default.addObserver(forName: ToolbarCustomizationStore.didChangeNotification, object: priv, queue: nil) { _ in
+            privCounter.count += 1
+        }
+        defer {
+            NotificationCenter.default.removeObserver(regTok)
+            NotificationCenter.default.removeObserver(privTok)
+        }
+        priv.resetToDefaults()
+        XCTAssertEqual(privCounter.count, 1)
+        XCTAssertEqual(regCounter.count, 0)
+        XCTAssertEqual(regular.leftActionOrder, [.zoom], "resetting Private must not wipe Regular")
+    }
+
+    func testRegularAndPrivateWindowControllersKeepToolbarCustomizationIsolated() throws {
+        let engine = MockBrowserEngine()
+        let regularWC = SafariWindowController(engine: engine, isPrivate: false)
+        let privateWC = SafariWindowController(engine: engine, isPrivate: true)
+        defer {
+            regularWC.window?.close()
+            privateWC.window?.close()
+        }
+
+        let regSheet: CustomizeToolbarSheetView = try XCTUnwrap(uiPrivate(regularWC, "$__lazy_storage_$_customizeToolbarSheet"))
+        let privSheet: CustomizeToolbarSheetView = try XCTUnwrap(uiPrivate(privateWC, "$__lazy_storage_$_customizeToolbarSheet"))
+        let regSheetStore: ToolbarCustomizationStore = try XCTUnwrap(uiPrivate(regSheet, "toolbarStore"))
+        let privSheetStore: ToolbarCustomizationStore = try XCTUnwrap(uiPrivate(privSheet, "toolbarStore"))
+        XCTAssertFalse(regSheetStore.isPrivate)
+        XCTAssertTrue(privSheetStore.isPrivate)
+
+        let regExtCoord: ExtensionsToolbarCoordinator = try XCTUnwrap(uiPrivate(regularWC, "$__lazy_storage_$_extensionsCoordinator"))
+        let privExtCoord: ExtensionsToolbarCoordinator = try XCTUnwrap(uiPrivate(privateWC, "$__lazy_storage_$_extensionsCoordinator"))
+        XCTAssertFalse(regExtCoord.isPrivate)
+        XCTAssertTrue(privExtCoord.isPrivate)
+
+        // Customize Private window: hide privacy shield and sidebar
+        ToolbarCustomizationStore.privateShared.setVisible(false, for: .privacyReport)
+        ToolbarCustomizationStore.privateShared.setVisible(false, for: .sidebar)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+        let regShield: NSView = try XCTUnwrap(uiPrivate(regularWC, "privacyShieldCluster"))
+        let privShield: NSView = try XCTUnwrap(uiPrivate(privateWC, "privacyShieldCluster"))
+        XCTAssertTrue(privShield.isHidden, "Private window must hide privacy shield when customized off")
+        XCTAssertFalse(regShield.isHidden, "Regular window must keep privacy shield visible")
     }
 
     // MARK: - Sheet: transform & palette geometry

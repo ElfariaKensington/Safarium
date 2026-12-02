@@ -183,6 +183,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var tabLastBackgroundedAt: [String: CFTimeInterval] = [:]
     /// Tabs switched away from whose Chromium view is hidden only once the new tab is on screen (see `selectTab`).
     private var deferredHiddenTabIDs: Set<String> = []
+    private var standbyCaptureInFlightTabIDs: Set<String> = []
+    private var deferredHideReadyToFlush: Bool = false
     private var deferredTabHideGeneration: Int = 0
     private var deferredRevealWebToolbarSyncTabID: String?
     private let tabOverviewView = TabOverviewView()
@@ -194,6 +196,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let tabHoverPreviewController = TabHoverPreviewController()
     private let addressBarPopover = AddressBarPopoverController()
     private let pageMenuPopover = PageMenuPopoverController()
+    private var isDistractionControlActive: Bool = false
+    private var distractionSessionTabID: String?
+    private var distractionSessionHost: String = ""
+    private var distractionSessionSelectors: [String] = []
+    private let distractionDustOverlayView = DistractionDustOverlayView()
     private let websiteSettingsPopover = WebsiteSettingsPopoverController()
     private let privacyPopover = PrivacyPopoverController()
     private var cachedPrivacySummary: PrivacyReportSummary = .empty
@@ -202,7 +209,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let findBarView = PageFindBarView()
     private var findBarHeightConstraint: NSLayoutConstraint?
     private var isFindBarVisible: Bool = false
-    private let customizeToolbarSheet = CustomizeToolbarSheetView()
+    private var toolbarCustomizationStore: ToolbarCustomizationStore {
+        ToolbarCustomizationStore.shared(isPrivate: isPrivate)
+    }
+    private lazy var customizeToolbarSheet = CustomizeToolbarSheetView(toolbarStore: toolbarCustomizationStore)
     private let downloadController = DownloadAnimationController()
 
     private let toolbarFrostView = ToolbarGlassView()
@@ -250,6 +260,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// wheel events there scrolled nothing ("Space blocked until I move the cursor"). nil = centre.
     private var spaceGlideTargetFraction: CGPoint?
     private var settingsObserver: NSObjectProtocol?
+    private var extensionsObserver: NSObjectProtocol?
     private var websitePolicyObserver: NSObjectProtocol?
     private var toolbarCustomizationObserver: NSObjectProtocol?
     private var autoOpenedDownloadIDs: Set<UInt32> = []
@@ -317,7 +328,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     // All toolbar capsules strictly equalized to 36 pt height (y = 8..44), matching the 36 pt tab track 1:1
     private var effectiveSidebarCapsuleWidth: CGFloat {
-        let sidebarEnabled = ToolbarCustomizationStore.shared.isVisibleInToolbar(.sidebar)
+        let sidebarEnabled = toolbarCustomizationStore.isVisibleInToolbar(.sidebar)
         if !sidebarEnabled && !sidebarCapsule.hasMergedExtensions && !sidebarCapsule.hasPlaceholder {
             return 0.0
         }
@@ -329,14 +340,37 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private lazy var sidebarCapsule: GlassActionCapsule = {
         if isPrivate {
             return GlassActionCapsule(specs: [
-                .init(id: "sidebar", symbolName: "sidebar.left", tooltip: "Show or Hide Sidebar (⌘⇧L)", width: 34, pointSize: 16.0, weight: .regular, onClick: { [weak self] in self?.toggleSidebar() }),
+                .init(id: "sidebar", symbolName: "sidebar.left", tooltip: "Show or Hide Sidebar (⌘⇧L)", width: 34, pointSize: 16.8, weight: .medium, fullContrastInk: true, onClick: { [weak self] in self?.toggleSidebar() }),
                 .init(id: "privateLabel", title: "Private", tooltip: "Private Browsing", width: 58, pointSize: 13.5, weight: .semibold, onClick: { [weak self] in self?.toggleSidebar() })
             ], horizontalPadding: 6)
         }
         return GlassActionCapsule(specs: [
-            .init(id: "sidebar", symbolName: "sidebar.left", tooltip: "Show or Hide Sidebar (⌘⇧L)", width: 36, pointSize: 16.0, weight: .regular, onClick: { [weak self] in self?.toggleSidebar() }),
-            .init(id: "tabGroups", symbolName: "chevron.down", tooltip: "Tab Groups", width: 20, pointSize: 10.5, weight: .medium, onClick: { [weak self] in self?.showTabGroupsMenu() })
-        ], horizontalPadding: 3)
+            .init(
+                id: "sidebar",
+                symbolName: "sidebar.left",
+                tooltip: "Show or Hide Sidebar (⌘⇧L)",
+                width: 35,
+                pointSize: 16.8,
+                weight: .medium,
+                imageOffsetX: 1.0,
+                fullContrastInk: true,
+                hoverPillSize: NSSize(width: 34.0, height: 33.0),
+                hoverPillOffsetX: 1.0,
+                onClick: { [weak self] in self?.toggleSidebar() }
+            ),
+            .init(
+                id: "tabGroups",
+                symbolName: "chevron.down",
+                tooltip: "Tab Groups",
+                width: 29,
+                pointSize: 10.5,
+                weight: .semibold,
+                imageOffsetX: -4.0,
+                hoverPillSize: NSSize(width: 34.0, height: 33.0),
+                hoverPillOffsetX: -4.0,
+                onClick: { [weak self] in self?.showTabGroupsMenu() }
+            )
+        ], horizontalPadding: 0)
     }()
 
     private let backForwardCluster = GlassToolbarClusterView(spacing: 0, mergeSpacing: 0)
@@ -350,7 +384,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         .init(id: "forward", symbolName: "chevron.forward", tooltip: "Forward (⌘])", width: 36, pointSize: 15.5, weight: .regular, onClick: { [weak self] in self?.navigateForwardInActiveTab() })
     ], horizontalPadding: 0, fullSlotHover: true, showsSegmentDivider: true)
 
-    private let extensionsCoordinator = ExtensionsToolbarCoordinator()
+    private lazy var extensionsCoordinator = ExtensionsToolbarCoordinator(isPrivate: isPrivate)
     private let extensionPopoverController = ExtensionPopoverController()
     // Toolbar chain (see `rebuildToolbarChain`): clusters can sit on either side of the address bar.
     private let sidebarSlotGuide = NSLayoutGuide()
@@ -590,6 +624,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if let engineNewTabObserver { NotificationCenter.default.removeObserver(engineNewTabObserver) }
         if let spaceScrollObserver { NotificationCenter.default.removeObserver(spaceScrollObserver) }
         if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) }
+        if let extensionsObserver { NotificationCenter.default.removeObserver(extensionsObserver) }
         if let websitePolicyObserver { NotificationCenter.default.removeObserver(websitePolicyObserver) }
         if let toolbarCustomizationObserver { NotificationCenter.default.removeObserver(toolbarCustomizationObserver) }
     }
@@ -948,6 +983,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         toolbarSDRClampOverlay.isClampActive = initialDisableHDR
         verticalRailSDRClampOverlay.isClampActive = initialDisableHDR && !verticalTabRailView.isHidden
 
+        // 6b3. Distraction Control HDR sand-cloud overlay above toolbarFrostView & toolbarBarView so
+        //      billowing particles float smoothly upward over the toolbar without hard-clipping at y = 52.
+        distractionDustOverlayView.translatesAutoresizingMaskIntoConstraints = false
+        mainPaneView.addSubview(distractionDustOverlayView)
+        NSLayoutConstraint.activate([
+            distractionDustOverlayView.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
+            distractionDustOverlayView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
+            distractionDustOverlayView.topAnchor.constraint(equalTo: mainPaneView.topAnchor),
+            distractionDustOverlayView.bottomAnchor.constraint(equalTo: mainPaneView.bottomAnchor)
+        ])
+
         // 6d. Native Tahoe Liquid Glass "Customize Toolbar…" Sheet (slides beneath the 52pt toolbar)
         customizeToolbarSheet.translatesAutoresizingMaskIntoConstraints = false
         customizeToolbarSheet.isHidden = true
@@ -1301,6 +1347,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabAddressBar.onShowPageMenu = { [weak self] anchor in
             self?.showPageMenu(relativeTo: anchor)
         }
+        tabAddressBar.onDistractionControlCancel = { [weak self] in
+            self?.finishDistractionControl(commit: false)
+        }
+        tabAddressBar.onDistractionControlDone = { [weak self] in
+            self?.finishDistractionControl(commit: true)
+        }
         tabAddressBar.onAddressFocusChanged = { [weak self] focused in
             guard let self else { return }
             if focused {
@@ -1334,10 +1386,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 self.addressBarPopover.update(
                     query: query,
                     isDark: self.chromeController.currentTheme.prefersLightInk,
-                    isPrivate: self.isPrivate,
-                    recentGroups: self.buildPopoverRecentGroups(),
-                    openTabs: self.buildPopoverOpenTabs(),
-                    activeDomain: self.activeTabDomain()
+                    isPrivate: self.isPrivate
                 )
             }
         }
@@ -1629,6 +1678,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self.overviewOpenTarget = false
             self.overviewRefreshToken += 1
             self.overviewResizeRecapture?.cancel()
+            self.updateToolbarForTabOverview(false)
             // Lightweight (<1 ms) GPU wake-up behind the opaque overview backdrop so an inactive destination tab
             // composites in parallel during the 180 ms exit zoom without stalling frame 0 on `selectTab`.
             prewarmInactiveTab(id)
@@ -1695,7 +1745,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     self.pruneOrphanedTabSnapshots()
                 }
             } else if !self.tabOverviewView.isTransitioning {
-                self.pendingActiveCardFrameRefresh = false
+                if self.pendingActiveCardFrameRefresh {
+                    self.pendingActiveCardFrameRefresh = false
+                    self.refreshActiveOverviewCardFrame()
+                }
                 // Defer by one runloop tick so the final displayLink frame commits immediately.
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.tabOverviewView.isPresented else { return }
@@ -1720,7 +1773,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 relativeTo: anchor,
                 isDark: systemIsDark
             ) { [weak self] width, height, host in
-                self?.engine.createExtensionPopupView(forExtensionID: item.id, width: width, height: height, parentView: host)
+                guard let self else { return nil }
+                return self.engine.createExtensionPopupView(
+                    forExtensionID: item.id,
+                    width: width,
+                    height: height,
+                    parentView: host,
+                    isPrivate: self.isPrivate
+                )
             }
         }
         extensionsCoordinator.onManageExtension = { [weak self] item, anchor in
@@ -1756,8 +1816,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             return self.toolbarBarView.convert(self.toolbarBarView.bounds, to: nil)
         }
         customizeToolbarSheet.onToggleNativeItem = { [weak self] id, visible in
-            ToolbarCustomizationStore.shared.setVisible(visible, for: id)
-            self?.applyToolbarCustomization(animated: true)
+            guard let self else { return }
+            self.toolbarCustomizationStore.setVisible(visible, for: id)
+            self.applyToolbarCustomization(animated: true)
         }
         customizeToolbarSheet.onDropNativeItem = { [weak self] id, ptInWindow in
             self?.handleDropNativeToolbarItem(id, atWindowPoint: ptInWindow)
@@ -1777,9 +1838,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
         }
         customizeToolbarSheet.onResetDefaultSet = { [weak self] in
-            ToolbarCustomizationStore.shared.resetToDefaults()
-            self?.extensionsCoordinator.resetLayoutToDefault()
-            self?.applyToolbarCustomization(animated: true)
+            guard let self else { return }
+            self.toolbarCustomizationStore.resetToDefaults()
+            self.extensionsCoordinator.resetLayoutToDefault()
+            self.applyToolbarCustomization(animated: true)
         }
         customizeToolbarSheet.onDismiss = { [weak self] in
             self?.cancelNativeToolbarDrag()
@@ -1788,7 +1850,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         extensionsCoordinator.onToolbarItemsDidChange = { [weak self] in
             guard let self, self.customizeToolbarSheet.isPresented else { return }
-            let installed = self.engine.installedExtensions()
+            let installed = self.visibleExtensionsForWindow(self.engine.installedExtensions(for: self.activeTab))
             let hiddenIDs = Set(installed.map(\.id).filter { self.extensionsCoordinator.isHiddenFromToolbar($0) })
             self.customizeToolbarSheet.refreshState(
                 extensions: installed,
@@ -1799,7 +1861,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         toolbarCustomizationObserver = NotificationCenter.default.addObserver(
             forName: ToolbarCustomizationStore.didChangeNotification,
-            object: nil,
+            object: toolbarCustomizationStore,
             queue: .main
         ) { [weak self] _ in
             self?.applyToolbarCustomization(animated: true)
@@ -1822,7 +1884,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
             // Zone hit-testing assumes sidebar / back-forward sit left of the address bar; once the user moves them
             // behind it they are replaced by hidden stand-ins so extension drags keep resolving sensibly.
-            let store = ToolbarCustomizationStore.shared
+            let store = self.toolbarCustomizationStore
             let hiddenStandIn = NSView()
             hiddenStandIn.isHidden = true
             return ToolbarExtensionLandmarks(
@@ -1854,12 +1916,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self?.extensionsCoordinator.setHiddenFromToolbar(!showInToolbar, forExtensionID: extID)
         }
 
-        engine.onExtensionsDidUpdate = { [weak self] exts in
-            DispatchQueue.main.async {
-                self?.scheduleCoalescedExtensionsRefresh(exts)
-            }
+        extensionsObserver = NotificationCenter.default.addObserver(
+            forName: .safariumExtensionsDidUpdate,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.scheduleCoalescedExtensionsRefresh(self.engine.installedExtensions(for: self.activeTab))
         }
-        refreshExtensionsUI(engine.installedExtensions(), animated: false)
+        refreshExtensionsUI(engine.installedExtensions(for: activeTab), animated: false)
 
         settingsObserver = NotificationCenter.default.addObserver(
             forName: .safariumSettingsDidChange,
@@ -2470,8 +2535,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 let ptInTab = tab.contentView.convert(winPt, from: nil)
                 let h = tab.contentView.bounds.height
                 let topDownY = tab.contentView.isFlipped ? ptInTab.y : (h - ptInTab.y)
+                let nativeInset = tab.usesNativeTopContentInset ? self.webPageTopInset : 0.0
                 let zoom = max(0.25, CGFloat(tab.pageZoomFactor))
-                let cssPt = NSPoint(x: ptInTab.x / zoom, y: topDownY / zoom)
+                let cssPt = NSPoint(x: ptInTab.x / zoom, y: (topDownY - nativeInset) / zoom)
                 let nowProbe = CACurrentMediaTime()
                 let isDuplicateBegan = phase.contains(.began)
                     && (nowProbe - self.lastScrollProbeAt) < 0.06
@@ -2551,10 +2617,24 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             queue: .main
         ) { [weak self] note in
             guard let self else { return }
-            if let appDel = NSApp.delegate as? AppDelegate,
-               let activeWC = appDel.activeWindowController,
-               activeWC !== self {
-                return
+            let requestedPrivate = (note.userInfo?["isPrivate"] as? Bool)
+                ?? (note.userInfo?["isPrivate"] as? NSNumber)?.boolValue
+            if let appDel = NSApp.delegate as? AppDelegate {
+                if let requestedPrivate {
+                    let targetWC: SafariWindowController?
+                    if let activeWC = appDel.activeWindowController, activeWC.isPrivate == requestedPrivate {
+                        targetWC = activeWC
+                    } else {
+                        targetWC = appDel.aiWindowControllers.first(where: { $0.isPrivate == requestedPrivate })
+                    }
+                    if let targetWC {
+                        guard targetWC === self else { return }
+                    } else if let activeWC = appDel.activeWindowController, activeWC !== self {
+                        return
+                    }
+                } else if let activeWC = appDel.activeWindowController, activeWC !== self {
+                    return
+                }
             }
             let url: URL? = (note.userInfo?["url"] as? URL)
                 ?? (note.userInfo?["url"] as? String).flatMap { URL(string: $0) }
@@ -2652,8 +2732,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// Asks the renderer for the inner-scroll state at the centre of the page (CSS px), where Space glides land.
     private func probeScrollStateAtPageCenter(of tab: BrowserTabEngine) {
         let host = tab.contentView
+        let nativeInset = tab.usesNativeTopContentInset ? webPageTopInset : 0.0
         let zoom = max(0.25, CGFloat(tab.pageZoomFactor))
-        let center = NSPoint(x: host.bounds.midX / zoom, y: host.bounds.midY / zoom)
+        let visibleHeight = max(0.0, host.bounds.height - nativeInset)
+        let center = NSPoint(x: host.bounds.midX / zoom, y: (visibleHeight * 0.5) / zoom)
         tab.probeScrollState(atCSSPoint: center)
     }
 
@@ -3104,10 +3186,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func flushDeferredTabHides() {
-        let ids = deferredHiddenTabIDs
-        deferredHiddenTabIDs.removeAll()
+        deferredHideReadyToFlush = true
+        let readyIDs = deferredHiddenTabIDs.subtracting(standbyCaptureInFlightTabIDs)
+        deferredHiddenTabIDs.subtract(readyIDs)
         let activeID = activeTab?.tabID
-        for tab in tabs where ids.contains(tab.tabID) && tab.tabID != activeID {
+        for tab in tabs where readyIDs.contains(tab.tabID) && tab.tabID != activeID {
             setTabViewVisible(tab, visible: false)
         }
     }
@@ -3555,6 +3638,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let didChangeActiveTab = (index != activeTabIndex)
         if didChangeActiveTab {
             unvisitedChildTabChainEndID = nil
+            if isDistractionControlActive {
+                finishDistractionControl(commit: false)
+            }
         }
         tabHoverPreviewController.dismiss(animated: false)
         verticalTabRailView.dismissHoverPill()
@@ -3567,6 +3653,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let onScreenTabID = activeTab?.tabID
         if let outgoingTab = activeTab {
             outgoingTab.endPageOvershoot()
+            outgoingTab.setScrollInteractionActive(false)
             outgoingTab.setPinchInteractionActive(false)
             if outgoingTab.tabID != tabs[index].tabID {
                 if isHTMLFullscreenActive, htmlFullscreenTabID == outgoingTab.tabID {
@@ -3604,12 +3691,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if didChangeActiveTab && !isPrivate { onSessionStateDidChange?() }
         syncElasticMetrics(for: tabs[index])
 
+        deferredHideReadyToFlush = false
         deferredHiddenTabIDs.remove(tabs[index].tabID)
+        standbyCaptureInFlightTabIDs.remove(tabs[index].tabID)
         // Only the tab that is on screen right now needs to stay under the incoming one; tabs deferred by an earlier,
         // already-superseded switch are hidden now (rapid switching would otherwise keep many views visible).
         let previouslyDeferred = deferredHiddenTabIDs
         deferredHiddenTabIDs.removeAll()
         for tab in tabs where previouslyDeferred.contains(tab.tabID) && tab.tabID != onScreenTabID && tab.tabID != tabs[index].tabID {
+            standbyCaptureInFlightTabIDs.remove(tab.tabID)
             setTabViewVisible(tab, visible: false)
         }
         for (idx, tab) in tabs.enumerated() {
@@ -3620,9 +3710,23 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if !isActive && !tab.contentView.isHidden && !tab.isNativeInternalPage {
                 // Hiding a Chromium view makes the GPU process drop its picture at once, while this switch reaches
                 // the screen only when the main thread finishes the frame (~100+ ms on a busy switch): the gap showed
-                // as a blank page. The new tab is ordered in front below, so this one stays visible underneath
-                // until the new one is on screen.
+                // as a blank page. Keep it visible underneath until the new tab is on screen AND its standby surface
+                // has been captured at the current scroll position so returning never flashes a stale frame.
                 deferredHiddenTabIDs.insert(tab.tabID)
+                standbyCaptureInFlightTabIDs.insert(tab.tabID)
+                let capturedTabID = tab.tabID
+                tab.captureStandbyBeforeHide { [weak self] in
+                    guard let self else { return }
+                    self.standbyCaptureInFlightTabIDs.remove(capturedTabID)
+                    if self.deferredHideReadyToFlush &&
+                        self.deferredHiddenTabIDs.contains(capturedTabID) &&
+                        self.activeTab?.tabID != capturedTabID {
+                        self.deferredHiddenTabIDs.remove(capturedTabID)
+                        if let targetTab = self.tabs.first(where: { $0.tabID == capturedTabID }) {
+                            self.setTabViewVisible(targetTab, visible: false)
+                        }
+                    }
+                }
                 continue
             }
             setTabViewVisible(tab, visible: isActive)
@@ -3774,6 +3878,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         pageProblemBanner.dismiss(tabID: removed.tabID)
         tabLastActiveAt.removeValue(forKey: removed.tabID)
         tabLastBackgroundedAt.removeValue(forKey: removed.tabID)
+        deferredHiddenTabIDs.remove(removed.tabID)
+        standbyCaptureInFlightTabIDs.remove(removed.tabID)
         reloadingErrorTabIDs.remove(removed.tabID)
         let wasPinned = pinnedTabIDs.contains(removed.tabID)
         NavigationSnapshotStore.shared.removeTab(removed.tabID)
@@ -5552,7 +5658,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func privacyPopoverAnchorView() -> NSView {
-        if ToolbarCustomizationStore.shared.side(for: .privacyReport) != nil {
+        if toolbarCustomizationStore.side(for: .privacyReport) != nil {
             if !leftCustomActionCluster.isHidden,
                let leftBtn = leftCustomActionCapsule.button(for: "privacyReport"),
                !leftBtn.isHidden {
@@ -5776,9 +5882,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private func showPageMenu(relativeTo anchor: NSButton) {
         let tab = activeTab
         let domain = activeTabDomain()
+        let host = DistractionControlStore.normalizedHost(for: tab?.currentURL)
+        let isDistractionAvailable = (tab != nil && tab?.isStartPage != true && tab?.isNativeInternalPage != true && !host.isEmpty)
+        let hiddenCount = isDistractionAvailable ? DistractionControlStore.shared.hiddenCount(forHost: host) : 0
         let zoom = tab?.pageZoomFactor ?? 1.0
         let isDarkAppearance = chromeController.currentTheme.prefersLightInk
 
+        pageMenuPopover.onHideDistractingItems = { [weak self] in
+            self?.startDistractionControl()
+        }
+        pageMenuPopover.onShowHiddenItems = { [weak self] in
+            self?.showHiddenDistractingItems()
+        }
         pageMenuPopover.onSelectZoom = { [weak self] factor in
             self?.activeTab?.setPageZoomFactor(factor)
         }
@@ -5797,9 +5912,85 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             state: .init(
                 domain: domain,
                 zoomFactor: zoom,
-                isDarkAppearance: isDarkAppearance
+                isDarkAppearance: isDarkAppearance,
+                hiddenItemCount: hiddenCount,
+                isDistractionControlAvailable: isDistractionAvailable
             )
         )
+    }
+
+    // MARK: - Distraction Control ("Hide Distracting Items")
+
+    func startDistractionControl() {
+        guard let tab = activeTab, !tab.isStartPage, !tab.isNativeInternalPage else { return }
+        let host = DistractionControlStore.normalizedHost(for: tab.currentURL)
+        guard !host.isEmpty else { return }
+
+        dismissAddressBarPopover()
+        extensionPopoverController.close()
+        pageMenuPopover.close()
+
+        isDistractionControlActive = true
+        distractionSessionTabID = tab.tabID
+        distractionSessionHost = host
+        distractionSessionSelectors = []
+
+        let existing = DistractionControlStore.shared.selectors(forHost: host)
+        tab.executeJavaScript(DistractionControlStore.enterPickerScript(existingSelectors: existing))
+        tabAddressBar.setDistractionControlMode(active: true, sessionHiddenCount: 0)
+        if let win: NSWindow = self.window {
+            win.makeFirstResponder(tab.contentView)
+        }
+    }
+
+    func finishDistractionControl(commit: Bool) {
+        guard isDistractionControlActive else { return }
+        let tabID = distractionSessionTabID
+        let host = distractionSessionHost
+        let pendingSelectors = distractionSessionSelectors
+
+        isDistractionControlActive = false
+        distractionSessionTabID = nil
+        distractionSessionHost = ""
+        distractionSessionSelectors = []
+
+        if commit && !pendingSelectors.isEmpty && !host.isEmpty {
+            DistractionControlStore.shared.addSelectors(pendingSelectors, forHost: host)
+        }
+        if let tab = tabs.first(where: { $0.tabID == tabID }) ?? activeTab {
+            tab.executeJavaScript(DistractionControlStore.exitPickerScript(commit: commit))
+        }
+        tabAddressBar.setDistractionControlMode(active: false, sessionHiddenCount: 0)
+        syncDistractionControlBadge()
+    }
+
+    func showHiddenDistractingItems() {
+        guard let tab = activeTab, !tab.isStartPage, !tab.isNativeInternalPage else { return }
+        let host = DistractionControlStore.normalizedHost(for: tab.currentURL)
+        guard !host.isEmpty else { return }
+        let selectors = DistractionControlStore.shared.selectors(forHost: host)
+        DistractionControlStore.shared.clearSelectors(forHost: host)
+        tab.executeJavaScript(DistractionControlStore.showHiddenItemsScript(selectors: selectors))
+        syncDistractionControlBadge()
+    }
+
+    private func applySavedDistractionRules(for tab: BrowserTabEngine) {
+        guard !tab.isStartPage, !tab.isNativeInternalPage else { return }
+        let host = DistractionControlStore.normalizedHost(for: tab.currentURL)
+        guard !host.isEmpty else { return }
+        let selectors = DistractionControlStore.shared.selectors(forHost: host)
+        guard !selectors.isEmpty else { return }
+        tab.executeJavaScript(DistractionControlStore.applyRulesScript(selectors: selectors))
+    }
+
+    private func syncDistractionControlBadge() {
+        guard let tab = activeTab, !tab.isStartPage, !tab.isNativeInternalPage else {
+            tabAddressBar.setHiddenDistractingItemsCount(0)
+            return
+        }
+        let host = DistractionControlStore.normalizedHost(for: tab.currentURL)
+        let count = host.isEmpty ? 0 : DistractionControlStore.shared.hiddenCount(forHost: host)
+        tabAddressBar.setHiddenDistractingItemsCount(count)
     }
 
     @objc private func menuCustomizeToolbarAction() { toggleCustomizeToolbarSheet() }
@@ -5815,7 +6006,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         extensionPopoverController.close()
         pageMenuPopover.close()
 
-        let installed = visibleExtensionsForWindow(engine.installedExtensions())
+        let installed = visibleExtensionsForWindow(engine.installedExtensions(for: activeTab))
         let hiddenIDs = Set(installed.map(\.id).filter { extensionsCoordinator.isHiddenFromToolbar($0) })
         let isDark = chromeController.currentTheme.prefersLightInk
         // Update toolbar slots FIRST (without refreshing the sheet) so the sheet's opening animation is never interrupted.
@@ -5864,7 +6055,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     /// Side (in front of / behind the address bar) and slot among that side's clusters for a drop at `ptInWindow`.
     private func clusterDropPlacement(forWindowPoint ptInWindow: NSPoint, moving cluster: ToolbarCluster) -> (side: ToolbarActionSide, index: Int) {
-        let store = ToolbarCustomizationStore.shared
+        let store = toolbarCustomizationStore
         let side = resolvedToolbarSide(forWindowPoint: ptInWindow)
         let x = toolbarBarView.convert(ptInWindow, from: nil).x
         let others = (side == .left ? store.leftClusters : store.rightClusters).filter { $0 != cluster }
@@ -5878,7 +6069,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// Dropping the address bar re-splits the clusters around it: everything whose centre lies behind the drop point
     /// goes behind the address bar, the rest stays in front, each keeping its order.
     private func repositionAddressBar(atWindowPoint ptInWindow: NSPoint) {
-        let store = ToolbarCustomizationStore.shared
+        let store = toolbarCustomizationStore
         let x = toolbarBarView.convert(ptInWindow, from: nil).x
         var toRight = Set(store.rightClusters)
         for cluster in ToolbarCluster.allCases where isShowingCluster(cluster) {
@@ -5888,7 +6079,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func handleDropNativeToolbarItem(_ id: CustomizableToolbarItemID, atWindowPoint ptInWindow: NSPoint) {
-        let store = ToolbarCustomizationStore.shared
+        let store = toolbarCustomizationStore
         if id == .addressBar {
             repositionAddressBar(atWindowPoint: ptInWindow)
             applyToolbarCustomization(animated: true)
@@ -6097,7 +6288,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let ptWin = event.locationInWindow
         let toolbarRect = toolbarBarView.convert(toolbarBarView.bounds, to: nil)
         let insideToolbar = toolbarRect.insetBy(dx: -24, dy: -26).contains(ptWin)
-        let store = ToolbarCustomizationStore.shared
+        let store = toolbarCustomizationStore
 
         if !insideToolbar {
             // Dragged off the toolbar -> remove item cleanly (poof/haptic) and un-dim it in the sheet!
@@ -6153,7 +6344,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         isCustomizingOverride: Bool? = nil,
         refreshSheet: Bool = true
     ) {
-        let store = ToolbarCustomizationStore.shared
+        let store = toolbarCustomizationStore
         let isCustomizing = isCustomizingOverride ?? customizeToolbarSheet.isPresented
 
         // 1. Sidebar group
@@ -6206,7 +6397,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         updateToolbarExtensionConstraints(animated: animated)
 
         if isCustomizing && refreshSheet {
-            let installed = visibleExtensionsForWindow(engine.installedExtensions())
+            let installed = visibleExtensionsForWindow(engine.installedExtensions(for: activeTab))
             let hiddenIDs = Set(installed.map(\.id).filter { extensionsCoordinator.isHiddenFromToolbar($0) })
             customizeToolbarSheet.refreshState(
                 extensions: installed,
@@ -6234,6 +6425,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             )
         }
         let layout = BrowserSettings.shared.tabLayout
+        syncDistractionControlBadge()
 
         // Back/forward first: when its capsule appears or collapses the address bar's width changes, and the tab strip
         // must lay out against that final width in the same frame (otherwise it settles ~0.4 s later in one jump).
@@ -6292,16 +6484,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         publishForegroundTabForExtensions()
     }
 
-    /// Extension badges show the counts of the tab the user is looking at. The engine cannot tell from view visibility
-    /// (the outgoing web view stays on screen ~0.5 s after a switch and native pages have no web view), so the active
-    /// tab of the frontmost window is reported here, and badges are refreshed in the same frame when it changes.
+    /// Reports the active tab of the frontmost window to the engine (for extension popups / `chrome.tabs.query`),
+    /// and refreshes THIS window's toolbar badges strictly for its own `activeTab` so per-tab badges never leak
+    /// across windows.
     private func publishForegroundTabForExtensions() {
-        guard let window, NSApp.mainWindow == nil || NSApp.mainWindow === window else { return }
-        let key = activeTab.map { "\($0.tabID)|\($0.isNativeInternalPage)" } ?? "none"
-        engine.setForegroundTab(activeTab)
+        if let window, NSApp.mainWindow == nil || NSApp.mainWindow === window {
+            engine.setForegroundTab(activeTab)
+        }
+        let key = activeTab.map { "\($0.tabID)|\($0.isNativeInternalPage)|\($0.currentURL?.absoluteString ?? "")" } ?? "none"
         guard key != lastPublishedForegroundTabKey else { return }
         lastPublishedForegroundTabKey = key
-        refreshExtensionsUI(engine.installedExtensions(), animated: false)
+        refreshExtensionsUI(engine.installedExtensions(for: activeTab), animated: false)
     }
 
     // MARK: - Chrome Web Store Extensions UI
@@ -6311,7 +6504,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         afterLayout: ((TimeInterval?, CAMediaTimingFunction?) -> Void)? = nil
     ) {
         let animated = rawAnimated && !MotionPreference.reduced && (window?.isVisible == true) && toolbarBarView.bounds.width > 1.0
-        let store = ToolbarCustomizationStore.shared
+        let store = toolbarCustomizationStore
         let canBack = activeTab?.canGoBack ?? false
         let canFwd = activeTab?.canGoForward ?? false
         let backFwdEnabled = store.isVisibleInToolbar(.backForward)
@@ -6497,7 +6690,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// Re-links the toolbar as `[left clusters][left actions][left ext] ADDRESS [right ext][right actions][trailing
     /// ext][right clusters]`. Cheap no-op unless the user's cluster placement changed.
     private func rebuildToolbarChain() {
-        let store = ToolbarCustomizationStore.shared
+        let store = toolbarCustomizationStore
         let signature = (store.leftClusters.map(\.rawValue) + ["|"] + store.rightClusters.map(\.rawValue)).joined(separator: ",")
         guard signature != chainSignature else { return }
         chainSignature = signature
@@ -6571,14 +6764,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     /// Where the first non-sidebar item on the left sits while the sidebar pane is closed.
     private var closedLeftChainLeading: CGFloat {
-        let sidebarOnLeft = ToolbarCustomizationStore.shared.clusterSide(.sidebar) == .left
+        let sidebarOnLeft = toolbarCustomizationStore.clusterSide(.sidebar) == .left
         return SafariMetrics.leftGroup1StartX + (sidebarOnLeft ? effectiveSidebarCapsuleWidth + SafariMetrics.leftGroupInterGap : 0.0)
     }
 
     /// Left-chain views that slide with the sidebar pane (everything except the sidebar toggle itself).
     private var chainLeftSlidingViews: [NSView] {
         var views: [NSView] = []
-        for cluster in ToolbarCustomizationStore.shared.leftClusters {
+        for cluster in toolbarCustomizationStore.leftClusters {
             switch cluster {
             case .sidebar: views.append(extensionsCoordinator.capsule(for: .afterSidebar))
             case .backForward: views.append(backForwardCluster)
@@ -6594,9 +6787,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var lastAppliedExtensionIDs: [String] = []
     private var lastAppliedExtensionDigest: String = ""
 
+    private func extensionsDigest(_ extensions: [BrowserExtensionItem]) -> String {
+        extensions.map {
+            let colorDesc = $0.badgeColor?.description ?? ""
+            return "\($0.id)|\($0.name)|\($0.badgeText ?? "")|\(colorDesc)|\($0.enabled)|\($0.allowInPrivate)"
+        }.joined(separator: ";")
+    }
+
     private func scheduleCoalescedExtensionsRefresh(_ extensions: [BrowserExtensionItem]) {
         let ids = extensions.map(\.id)
-        let digest = extensions.map { "\($0.id)|\($0.name)|\($0.badgeText ?? "")|\($0.enabled)" }.joined(separator: ";")
+        let digest = extensionsDigest(extensions)
         if ids == lastAppliedExtensionIDs {
             // Skip identical refreshes completely, and coalesce rapid uBlock badge count storms (150ms)
             // so tracker-heavy infinite scroll never spams main-thread CATransactions and Auto Layout.
@@ -6605,7 +6805,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.pendingExtensionsRefreshWorkItem = nil
-                self.lastAppliedExtensionDigest = digest
                 self.refreshExtensionsUI(extensions, animated: false)
             }
             pendingExtensionsRefreshWorkItem = work
@@ -6614,12 +6813,20 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         pendingExtensionsRefreshWorkItem?.cancel()
         pendingExtensionsRefreshWorkItem = nil
-        lastAppliedExtensionIDs = ids
-        lastAppliedExtensionDigest = digest
         refreshExtensionsUI(extensions)
     }
 
+    func refreshExtensionsForActiveTab(animated: Bool = true) {
+        refreshExtensionsUI(engine.installedExtensions(for: activeTab), animated: animated)
+    }
+
+    internal var renderedToolbarExtensions: [BrowserExtensionItem] {
+        extensionsCoordinator.allCapsules.flatMap(\.extensions)
+    }
+
     func refreshExtensionsUI(_ extensions: [BrowserExtensionItem], animated: Bool = true) {
+        lastAppliedExtensionIDs = extensions.map(\.id)
+        lastAppliedExtensionDigest = extensionsDigest(extensions)
         let prevWidths = ExtensionToolbarZone.allCases.map { extensionsCoordinator.requiredWidth(for: $0) }
         let visibleExtensions = visibleExtensionsForWindow(extensions)
         extensionsCoordinator.update(extensions: visibleExtensions)
@@ -6658,7 +6865,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             ?? sidebarCluster
         extensionPopoverController.showManageExtensionsPopover(
             relativeTo: targetAnchor,
-            extensions: visibleExtensionsForWindow(engine.installedExtensions()),
+            extensions: visibleExtensionsForWindow(engine.installedExtensions(for: activeTab)),
             isDark: chromeController.currentTheme.prefersLightInk,
             isHiddenInToolbar: { [weak self] id in
                 self?.extensionsCoordinator.isHiddenFromToolbar(id) ?? false
@@ -6677,7 +6884,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         panel.beginSheetModal(for: win) { [weak self] response in
             guard let self, response == .OK, let dirURL = panel.url else { return }
             _ = self.engine.loadUnpackedExtension(atPath: dirURL.path)
-            self.refreshExtensionsUI(self.engine.installedExtensions())
+            self.refreshExtensionsForActiveTab()
         }
     }
 
@@ -6693,7 +6900,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             guard let self, response == .OK, let fileURL = panel.url else { return }
             self.engine.installExtensionFromCRX(atPath: fileURL.path) { [weak self] success, errorMessage in
                 guard let self else { return }
-                self.refreshExtensionsUI(self.engine.installedExtensions())
+                self.refreshExtensionsForActiveTab()
                 if !success, let win = self.window {
                     let alert = NSAlert()
                     alert.alertStyle = .warning
@@ -6709,7 +6916,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     func removeExtension(withID extensionID: String) {
         extensionPopoverController.close()
         _ = engine.uninstallExtension(withID: extensionID)
-        refreshExtensionsUI(engine.installedExtensions(), animated: false)
+        refreshExtensionsForActiveTab(animated: false)
     }
 
     private func applyAdaptiveTheme(_ theme: AdaptiveChromeTheme, animated: Bool) {
@@ -6764,7 +6971,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             findBarView.apply(isDark: effectiveTheme.prefersLightInk)
         }
         if customizeToolbarSheet.isPresented {
-            let installed = visibleExtensionsForWindow(engine.installedExtensions())
+            let installed = visibleExtensionsForWindow(engine.installedExtensions(for: activeTab))
             let hiddenIDs = Set(installed.map(\.id).filter { extensionsCoordinator.isHiddenFromToolbar($0) })
             customizeToolbarSheet.refreshState(
                 extensions: installed,
@@ -7877,6 +8084,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if !isPrivate { onSessionStateDidChange?() }
         if tab === activeTab, url != nil {
             extensionPopoverController.close()
+            if isDistractionControlActive && tab.tabID == distractionSessionTabID {
+                let newHost = DistractionControlStore.normalizedHost(for: url)
+                if newHost != distractionSessionHost {
+                    finishDistractionControl(commit: false)
+                }
+            }
         }
         if url?.scheme != "chrome-error" && url != tabLoadErrors[tab.tabID]?.failedURL {
             tabLoadErrors.removeValue(forKey: tab.tabID)
@@ -7972,6 +8185,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     func tabEngine(_ tab: BrowserTabEngine, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
         if !isLoading {
             syncPageTopInset(for: tab)
+            applySavedDistractionRules(for: tab)
         }
         if !isLoading && !tab.isNativeInternalPage && tabLoadErrors[tab.tabID] == nil &&
             tabOverviewView.isPresented && !tabOverviewView.isTransitioning {
@@ -8171,8 +8385,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     /// `isFreshTelemetry: false` for the pre-event sync of cached values (see `ElasticScrollEngine.updateMetrics`).
     private func syncElasticMetrics(for tab: BrowserTabEngine, isFreshTelemetry: Bool = true) {
-        let vh = tab.viewportHeight > 1.0 ? tab.viewportHeight : webContentHost.bounds.height
-        let topH = webPageTopInset
+        let hasReportedViewport = tab.viewportHeight > 1.0
+        let vh = hasReportedViewport ? tab.viewportHeight : webContentHost.bounds.height
+        // When native Chromium top content inset is active, Blink's `window.innerHeight` (`tab.viewportHeight`)
+        // is already the unobscured viewport height (`hostHeight - webPageTopInset`), so avoid subtracting twice.
+        let topH: CGFloat = (tab.usesNativeTopContentInset && hasReportedViewport) ? 0.0 : webPageTopInset
         elasticScrollEngine.obscuredTopInset = topH
         elasticScrollEngine.updateMetrics(
             scrollY: tab.scrollY,
@@ -8216,10 +8433,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func syncPageTopInset(for tab: BrowserTabEngine, zoomOverride: Double? = nil) {
-        // The inset is in CSS px of the page, so page zoom must not scale it.
-        let zoom = max(0.25, zoomOverride ?? tab.pageZoomFactor)
         tab.setRefractiveGlassToolbar(BrowserSettings.shared.refractiveGlassToolbar)
-        tab.setPageTopInset((webPageTopInset / CGFloat(zoom)).rounded())
+        if tab.usesNativeTopContentInset {
+            // Native Chromium obscured top content inset operates in AppKit points (DIPs), independent of page zoom.
+            tab.setPageTopInset(webPageTopInset.rounded())
+        } else {
+            // Legacy CSS border-top fallback is in CSS px, so divide by page zoom.
+            let zoom = max(0.25, zoomOverride ?? tab.pageZoomFactor)
+            tab.setPageTopInset((webPageTopInset / CGFloat(zoom)).rounded())
+        }
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateScrollY scrollY: CGFloat, contentHeight: CGFloat) {
@@ -8260,6 +8482,48 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             FaviconCache.shared.store(favicon, forURL: url)
         }
         refreshToolbarUI()
+    }
+
+    func tabEngine(_ tab: BrowserTabEngine, didReceiveDistractionEventJSON jsonString: String) {
+        guard isDistractionControlActive,
+              tab.tabID == distractionSessionTabID,
+              let data = jsonString.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = obj["type"] as? String else { return }
+
+        if type == "escape" {
+            finishDistractionControl(commit: false)
+            return
+        }
+        if type == "hid", let selector = obj["selector"] as? String, !selector.isEmpty {
+            if !distractionSessionSelectors.contains(selector) {
+                distractionSessionSelectors.append(selector)
+            }
+            if let rDict = obj["rect"] as? [String: Any],
+               let rx = (rDict["x"] as? NSNumber)?.doubleValue,
+               let ry = (rDict["y"] as? NSNumber)?.doubleValue,
+               let rw = (rDict["w"] as? NSNumber)?.doubleValue,
+               let rh = (rDict["h"] as? NSNumber)?.doubleValue,
+               rw > 2, rh > 2 {
+                // Convert CSS viewport coordinates (relative to the inset page origin) into
+                // flipped `distractionDustOverlayView` coordinates (top-left origin inside `mainPaneView`).
+                let webFrameInOverlay = distractionDustOverlayView.convert(tab.contentView.bounds, from: tab.contentView)
+                let topInset = tab.usesNativeTopContentInset ? webPageTopInset.rounded() : 0
+                let zoom = CGFloat(max(0.25, tab.pageZoomFactor))
+                let rectInOverlay = NSRect(
+                    x: webFrameInOverlay.minX + CGFloat(rx) * zoom,
+                    y: webFrameInOverlay.minY + topInset + CGFloat(ry) * zoom,
+                    width: CGFloat(rw) * zoom,
+                    height: CGFloat(rh) * zoom
+                )
+                distractionDustOverlayView.spawnBurst(
+                    in: rectInOverlay,
+                    surface: tab.currentFrameSurface,
+                    surfaceSize: tab.currentFrameSize
+                )
+            }
+            tabAddressBar.setDistractionControlMode(active: true, sessionHiddenCount: distractionSessionSelectors.count)
+        }
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didSampleTopEdgeColor sample: TopEdgeColorSample) {
@@ -8655,6 +8919,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                         copyInFlight = false
                         guard let surface else { return }
                         if Self.surfaceLooksUnpainted(surface, videoRect: videoRect, hostSize: hostSize) {
+                            tab.clearStandbyFrame()
                             self.fsLog("returned tab copy still blank after \(Int((CACurrentMediaTime() - started) * 1000))ms")
                             return
                         }
@@ -11989,6 +12254,65 @@ extension SafariWindowController {
     func debugTabSummary() -> [[String: Any]] {
         tabs.enumerated().map { idx, t in
             ["index": idx, "title": t.title, "url": t.currentURL?.absoluteString ?? "", "active": idx == activeTabIndex]
+        }
+    }
+
+    func debugSetActivePillHovered(_ hovered: Bool) {
+        tabAddressBar.debugSetActivePillHovered(hovered)
+    }
+
+    func debugRunJS(_ js: String) {
+        activeTab?.executeJavaScript(js)
+    }
+
+    func debugRefreshCurrentFrame() {
+        activeTab?.refreshCurrentFrame { _, _ in }
+    }
+
+    func debugShowPopover(spec: String) {
+        if spec == "close" {
+            addressBarPopover.close(animated: true)
+            return
+        }
+        if spec == "close-now" {
+            addressBarPopover.close(animated: false)
+            return
+        }
+        let isDark = spec.hasPrefix("dark:")
+        let query = spec.contains(":") ? String(spec.split(separator: ":", maxSplits: 1).last ?? "") : spec
+        guard let win = window else { return }
+        let sampleTabs: [AddressBarPopoverController.OpenTabInfo] = [
+            .init(id: "tab-gh-pulls", title: "GitHub — Pull Requests", url: URL(string: "https://github.com/pulls")!, favicon: nil, isActive: false, isStartPage: false),
+            .init(id: "tab-gl-ci", title: "GitLab CI Pipelines", url: URL(string: "https://gitlab.com")!, favicon: nil, isActive: false, isStartPage: false)
+        ]
+        addressBarPopover.show(
+            below: tabAddressBar,
+            in: win,
+            query: query,
+            isDark: isDark,
+            isPrivate: isPrivate,
+            recentGroups: [],
+            openTabs: sampleTabs,
+            activeDomain: ""
+        )
+    }
+
+    func debugOpenExtensionPopup(extensionID: String) {
+        guard let item = engine.installedExtensions().first(where: { $0.id == extensionID }) else { return }
+        let systemIsDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        extensionPopoverController.toggleExtensionPopup(
+            for: item,
+            relativeTo: tabAddressBar,
+            isDark: systemIsDark
+        ) { [weak self] width, height, host in
+            guard let self else { return nil }
+            return self.engine.createExtensionPopupView(
+                forExtensionID: item.id,
+                width: width,
+                height: height,
+                parentView: host,
+                isPrivate: self.isPrivate
+            )
         }
     }
 }

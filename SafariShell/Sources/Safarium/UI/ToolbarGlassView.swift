@@ -24,9 +24,9 @@ final class ToolbarGlassView: NSView {
     /// Extra top page clearance in Liquid Glass mode so initial page content & fixed headers sit cleanly below the toolbar.
     static let refractiveContentClearance: CGFloat = 10.0
     static var refractiveTotalHeight: CGFloat { SafariMetrics.toolbarHeight + refractiveEdgeHeight }
-    /// Soft Edge mode: the band runs this much below the toolbar (values picked by the user with live sliders,
-    /// 2026-11-30). The page inset grows by the same amount, so the fade never covers page content.
-    static let softEdgeExtraHeight: CGFloat = 4.0
+    /// Soft Edge mode: the band runs this much below the toolbar, feathered smoothly beneath the unified toolbar.
+    /// The page inset grows by the same amount, so the fade never covers page content.
+    static let softEdgeExtraHeight: CGFloat = 8.0
     static var activeSoftEdgeExtraHeight: CGFloat {
         BrowserSettings.shared.isSoftEdgeToolbarActive ? softEdgeExtraHeight : 0.0
     }
@@ -35,6 +35,7 @@ final class ToolbarGlassView: NSView {
     }
 
     static let blurRadius: Double = 18.0
+    static let softEdgeBlurRadius: Double = 22.0
     static let refractiveDisplacementAmount: Double = 6.5
     static let refractiveChromaticAmount: Double = 3.98
     static let refractiveSaturationAmount: Double = 1.98
@@ -188,7 +189,7 @@ final class ToolbarGlassView: NSView {
     /// 48 + `softEdgeExtraHeight`) and ease out to zero over the band's last `softEdgeFadeHeight` points, so the bar
     /// has no hard line, controls never float over clear page, and nothing is drawn below the page inset.
     /// `y` from the top of the band.
-    static let softEdgeFadeHeight: Double = 5.5
+    static let softEdgeFadeHeight: Double = 11.0
     static func softEdgeProfile(atY y: Double, bandHeight h: Double) -> Double {
         let fade = min(softEdgeFadeHeight, max(1.0, h))
         let solidEnd = max(0.0, h - fade)
@@ -627,7 +628,7 @@ final class ToolbarGlassView: NSView {
             // under a gradient layer mask barely blurs the faded band, leaving page text crisp behind the tabs.
             if let blur = filterClass.perform(NSSelectorFromString("filterWithType:"), with: isSoftEdgeEnabled ? "variableBlur" : "gaussianBlur")?
                 .takeUnretainedValue() as? NSObject {
-                blur.setValue(Self.blurRadius, forKey: "inputRadius")
+                blur.setValue(isSoftEdgeEnabled ? Self.softEdgeBlurRadius : Self.blurRadius, forKey: "inputRadius")
                 blur.setValue(true, forKey: "inputNormalizeEdges")
                 filters.append(blur)
             }

@@ -243,6 +243,10 @@ typedef NS_ENUM(NSInteger, SXWindowOpenDisposition) {
 - (void)browserTab:(SXBrowserTab *)tab
     didReceiveAuthEventJSON:(NSString *)jsonString;
 
+/// Fired when Distraction Control ("Hide Distracting Items") reports an element hide or escape event.
+- (void)browserTab:(SXBrowserTab *)tab
+    didReceiveDistractionEventJSON:(NSString *)jsonString;
+
 /// Fired when an opener-preserving Sign in with Apple / OAuth child popup is opened, navigates, or closes.
 - (void)browserTab:(SXBrowserTab *)tab didOpenAuthPopupWithURL:(NSURL *)url;
 - (void)browserTab:(SXBrowserTab *)tab didUpdateAuthPopupURL:(NSURL *)url;
@@ -447,10 +451,14 @@ SX_EXPORT
 - (NSSize)displayedContentFrameSize;
 /// Takes a fresh exact copy now (~80-100 ms) and hands it back on the main thread (nil if the tab isn't on screen).
 - (void)refreshCurrentFrameWithCompletion:(void (^)(id _Nullable surface, NSSize size))completion;
+/// Drops any cached standby surface so a blank or superseded capture can never resurface.
+- (void)clearStandbyFrame;
 
 /// How far the page is inset below Safarium's toolbar (the web view runs behind the toolbar). Default 48.
 /// Applied before the first paint of every document; changing it updates the current page too.
 @property (nonatomic) CGFloat topContentInset;
+/// Whether Chromium's native obscured top content inset is active on this tab (in DIPs, zoom-independent).
+@property (nonatomic, readonly) BOOL usesNativeTopContentInset;
 /// Whether Safarium's Liquid Glass toolbar mode is active; disables the opaque DOM fixed-header shelf
 /// so scrolled content refracts behind the glass while ToolbarGlassView smoothly gradients into fixed bars.
 @property (nonatomic) BOOL refractiveGlassToolbar;
@@ -556,6 +564,11 @@ SX_EXPORT
 - (void)captureSnapshotWithCompletion:(void (^)(NSImage * _Nullable image))completion;
 - (void)captureSnapshotForceRefresh:(BOOL)forceRefresh
                          completion:(void (^)(NSImage * _Nullable image))completion;
+/// Captures a fresh lossless standby surface before the tab is hidden on tab switch when the
+/// existing standby surface is missing or stale (e.g. after scrolling). Invokes `completion`
+/// on the main thread as soon as Chromium's `CopyFromSurface` finishes (or immediately if
+/// already current / ineligible), with a short safety timeout so hiding never stalls.
+- (void)captureStandbyBeforeHideWithCompletion:(void (^ _Nullable)(void))completion;
 /// Lightweight (<1 ms) wake-up for a hidden tab behind the active tab/overview so Chromium composites
 /// a fresh frame at the current bounds in parallel while Tab Overview's exit zoom runs.
 - (void)prewarmHiddenSurfaceForReveal;
@@ -684,6 +697,10 @@ SX_EXPORT
 /// Returns all currently installed MV3 extensions in the persistent Safarium profile.
 - (NSArray<SXExtensionItem *> *)installedExtensions;
 
+/// Returns all currently installed MV3 extensions with badges resolved specifically for `tab`
+/// (or global-only badges when `tab` is nil, e.g. while a window shows a native page).
+- (NSArray<SXExtensionItem *> *)installedExtensionsForTab:(nullable SXBrowserTab *)tab;
+
 /// Loads an unpacked MV3 extension folder into persistent storage and live Chromium ExtensionSystem.
 - (void)loadUnpackedExtensionAtPath:(NSString *)directoryPath
                          completion:(nullable void (^)(SXExtensionItem * _Nullable item,
@@ -728,6 +745,11 @@ SX_EXPORT
                                                       width:(CGFloat)width
                                                      height:(CGFloat)height
                                                  parentView:(nullable NSView *)parentView;
+- (nullable NSView *)createExtensionPopupViewForExtensionID:(NSString *)extensionID
+                                                      width:(CGFloat)width
+                                                     height:(CGFloat)height
+                                                 parentView:(nullable NSView *)parentView
+                                                  isPrivate:(BOOL)isPrivate;
 
 /// Closes an active extension popup view for `extensionID` (or all active popups if nil).
 - (void)closeExtensionPopupForExtensionID:(nullable NSString *)extensionID;

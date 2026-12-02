@@ -1073,4 +1073,66 @@ final class CompactTabAddressBarTests: HermeticTestCase {
             XCTAssertFalse(glassHost.isHidden)
         }
     }
+
+    func testSingleTabCompactModeShowsOuterTrackAndNestedInnerPill() throws {
+        load([item("a", active: true, url: "https://www.youtube.com", title: "YouTube")])
+        let unwrappedBar = try XCTUnwrap(bar)
+        let trackBg: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "trackBgView"))
+        let glassHost: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "activePillGlassHost"))
+        let surface: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "activePillSurfaceView"))
+        let sdrOutline: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "activePillSDROutlineView"))
+
+        bar.apply(theme: .defaultLight, animated: false)
+        bar.setWindowFocused(true)
+        XCTAssertFalse(trackBg.isHidden, "Single-tab Compact mode must show the outer 36pt rounded track capsule (double-pill Safari look)")
+        XCTAssertEqual(surface.frame.height, SafariMetrics.tabInnerHeight, accuracy: 0.1, "Single-tab Compact inner pill must be inset 3pt to 30pt height")
+        XCTAssertEqual(surface.frame.minY, SafariMetrics.tabInnerInset, accuracy: 0.1)
+        XCTAssertFalse(glassHost.isHidden, "Single-tab pill must render its native Liquid Glass host")
+        XCTAssertFalse(sdrOutline.isHidden, "Single-tab inner pill must render a crisp hairline outline in light mode")
+        let bgAlpha = surface.layer?.backgroundColor.flatMap { NSColor(cgColor: $0)?.alphaComponent } ?? 0
+        XCTAssertLessThan(bgAlpha, 0.05, "Single-tab pill must not paint an opaque slab over Liquid Glass")
+
+        // Separate/Vertical standalone address bar still hides the outer tab track and uses full 36pt height.
+        bar.singleAddressOnlyMode = true
+        container.layoutSubtreeIfNeeded()
+        XCTAssertTrue(trackBg.isHidden, "Standalone address bar mode must hide the multi-tab outer track")
+        XCTAssertEqual(surface.frame.height, SafariMetrics.tabPillHeight, accuracy: 0.1)
+
+        // Switching back to Compact multi-tab mode restores the outer track and nested inner pill.
+        bar.singleAddressOnlyMode = false
+        load([item("a", active: true), item("b")])
+        XCTAssertFalse(trackBg.isHidden, "Multi-tab mode must show the outer recessed track")
+    }
+
+    func testActiveTabDisplaysCleanDomainEvenWhenAlwaysShowTabTitlesEnabled() throws {
+        let prev = BrowserSettings.shared.alwaysShowWebsiteTitles
+        BrowserSettings.shared.set(true, forKey: BrowserSettings.Key.alwaysShowTabTitles)
+        defer { BrowserSettings.shared.set(prev, forKey: BrowserSettings.Key.alwaysShowTabTitles) }
+
+        load([
+            item("yt", active: false, url: "https://www.youtube.com/watch?v=123", title: "YouTube"),
+            item("gg", active: true, url: "https://www.google.com/", title: "Google")
+        ])
+
+        let unwrappedBar = try XCTUnwrap(bar)
+        let activeLabel: NSTextField = try XCTUnwrap(uiPrivate(unwrappedBar, "activeDisplayLabel"))
+        XCTAssertEqual(activeLabel.stringValue, "google.com", "Active tab in Compact mode must display the clean domain, not the page title")
+
+        let inactiveViews: [NSView] = uiPrivate(unwrappedBar, "inactiveTabViews") ?? []
+        let inactiveTitle: String? = inactiveViews.first.flatMap { uiPrivate($0, "title") }
+        XCTAssertEqual(inactiveTitle, "YouTube", "Inactive tabs must continue displaying the page title")
+    }
+
+    func testCompactTabTypographyUsesRegularWeight() throws {
+        load([item("a", active: true, url: "https://www.google.com/", title: "Google")])
+        bar.apply(theme: .defaultLight, animated: false)
+        let unwrappedBar = try XCTUnwrap(bar)
+        let activeLabel: NSTextField = try XCTUnwrap(uiPrivate(unwrappedBar, "activeDisplayLabel"))
+        let addressField: NSTextField = try XCTUnwrap(uiPrivate(unwrappedBar, "addressTextField"))
+
+        let expectedFont = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+        XCTAssertEqual(activeLabel.font?.pointSize ?? 0, 13.0, accuracy: 0.01)
+        XCTAssertEqual(activeLabel.font?.fontName, expectedFont.fontName, "Active tab label must use SF Pro Regular 13pt")
+        XCTAssertEqual(addressField.font?.fontName, expectedFont.fontName, "Address field must use SF Pro Regular 13pt")
+    }
 }

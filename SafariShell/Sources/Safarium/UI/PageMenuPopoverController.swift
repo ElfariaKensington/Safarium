@@ -8,26 +8,47 @@ final class PageMenuPopoverController: NSObject, NSPopoverDelegate {
         var domain: String
         var zoomFactor: Double
         var isDarkAppearance: Bool
+        var hiddenItemCount: Int = 0
+        var isDistractionControlAvailable: Bool = true
     }
 
+    var onHideDistractingItems: (() -> Void)?
+    var onShowHiddenItems: (() -> Void)?
     var onSelectZoom: ((Double) -> Void)?
     var onFindOnPage: (() -> Void)?
     var onReloadPage: (() -> Void)?
     var onWebsiteSettings: (() -> Void)?
 
     private var popover: NSPopover
-    private let contentVC = PageMenuContentViewController()
+    let contentVC = PageMenuContentViewController()
     private var currentState = State(domain: "", zoomFactor: 1.0, isDarkAppearance: false)
     private var lastPopoverDarkAppearance: Bool?
 
-    private static let popoverSize = NSSize(width: 228, height: 126)
+    static func popoverSize(for state: State) -> NSSize {
+        var h: CGFloat = 126
+        if state.isDistractionControlAvailable {
+            h += 34 // Hide Distracting Items row (26) + divider (8)
+            if state.hiddenItemCount > 0 {
+                h += 26 // Show Hidden Items row
+            }
+        }
+        return NSSize(width: 244, height: h)
+    }
 
     override init() {
-        self.popover = Self.makePopover(isDark: false)
+        self.popover = Self.makePopover(isDark: false, size: Self.popoverSize(for: State(domain: "", zoomFactor: 1.0, isDarkAppearance: false)))
         super.init()
         popover.delegate = self
         popover.contentViewController = contentVC
 
+        contentVC.onHideDistractingItems = { [weak self] in
+            self?.close()
+            self?.onHideDistractingItems?()
+        }
+        contentVC.onShowHiddenItems = { [weak self] in
+            self?.close()
+            self?.onShowHiddenItems?()
+        }
         contentVC.onSelectZoom = { [weak self] factor in
             guard let self else { return }
             self.currentState.zoomFactor = factor
@@ -53,11 +74,11 @@ final class PageMenuPopoverController: NSObject, NSPopoverDelegate {
 
     var isShown: Bool { popover.isShown }
 
-    private static func makePopover(isDark: Bool) -> NSPopover {
+    private static func makePopover(isDark: Bool, size: NSSize) -> NSPopover {
         let p = NSPopover()
         p.behavior = .transient
         p.animates = true
-        p.contentSize = popoverSize
+        p.contentSize = size
         p.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         return p
     }
@@ -65,8 +86,10 @@ final class PageMenuPopoverController: NSObject, NSPopoverDelegate {
     func applyTheme(isDark: Bool) {
         currentState.isDarkAppearance = isDark
         let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        let size = Self.popoverSize(for: currentState)
         if popover.isShown {
             popover.appearance = appearance
+            popover.contentSize = size
             contentVC.view.appearance = appearance
             contentVC.view.window?.appearance = appearance
             contentVC.apply(state: currentState)
@@ -74,7 +97,7 @@ final class PageMenuPopoverController: NSObject, NSPopoverDelegate {
         } else if lastPopoverDarkAppearance != isDark {
             popover.delegate = nil
             popover.contentViewController = nil
-            let fresh = Self.makePopover(isDark: isDark)
+            let fresh = Self.makePopover(isDark: isDark, size: size)
             fresh.delegate = self
             fresh.contentViewController = contentVC
             popover = fresh
@@ -91,18 +114,21 @@ final class PageMenuPopoverController: NSObject, NSPopoverDelegate {
         }
         currentState = state
         let appearance = NSAppearance(named: state.isDarkAppearance ? .darkAqua : .aqua)
+        let size = Self.popoverSize(for: state)
         if lastPopoverDarkAppearance != state.isDarkAppearance {
             popover.delegate = nil
             popover.contentViewController = nil
-            let fresh = Self.makePopover(isDark: state.isDarkAppearance)
+            let fresh = Self.makePopover(isDark: state.isDarkAppearance, size: size)
             fresh.delegate = self
             fresh.contentViewController = contentVC
             popover = fresh
             lastPopoverDarkAppearance = state.isDarkAppearance
         } else {
             popover.appearance = appearance
+            popover.contentSize = size
         }
         contentVC.view.appearance = appearance
+        contentVC.view.frame.size = size
         contentVC.apply(state: state)
         contentVC.resetKeyboardSelection()
         CATransaction.flush()
@@ -143,6 +169,8 @@ final class PageMenuKeyRootView: NSView {
 }
 
 final class PageMenuContentViewController: NSViewController {
+    var onHideDistractingItems: (() -> Void)?
+    var onShowHiddenItems: (() -> Void)?
     var onSelectZoom: ((Double) -> Void)?
     var onFindOnPage: (() -> Void)?
     var onReloadPage: (() -> Void)?
@@ -150,8 +178,16 @@ final class PageMenuContentViewController: NSViewController {
     var onDismiss: (() -> Void)?
 
     private let stackView = NSStackView()
+    private let distractionSeparatorWrap = NSView()
+    private let distractionSeparatorLine = NSView()
     private let separatorLine = NSView()
 
+    lazy var hideDistractingRow = PageMenuRowView(symbolName: "eye.slash", title: "Hide Distracting Items…") { [weak self] in
+        self?.onHideDistractingItems?()
+    }
+    lazy var showHiddenRow = PageMenuRowView(symbolName: "arrow.uturn.backward", title: "Show Hidden Items") { [weak self] in
+        self?.onShowHiddenItems?()
+    }
     lazy var zoomRow = PageMenuRowView(symbolName: "plus.magnifyingglass", title: "Zoom", showsChevronPair: true) { [weak self] in
         self?.presentZoomMenu()
     }
@@ -166,7 +202,11 @@ final class PageMenuContentViewController: NSViewController {
     }
 
     var allRows: [PageMenuRowView] {
-        [zoomRow, findRow, reloadRow, settingsRow]
+        var rows: [PageMenuRowView] = []
+        if !hideDistractingRow.isHidden { rows.append(hideDistractingRow) }
+        if !showHiddenRow.isHidden { rows.append(showHiddenRow) }
+        rows.append(contentsOf: [zoomRow, findRow, reloadRow, settingsRow])
+        return rows
     }
 
     private var currentZoomFactor: Double = 1.0
@@ -194,6 +234,26 @@ final class PageMenuContentViewController: NSViewController {
             stackView.topAnchor.constraint(equalTo: root.topAnchor),
             stackView.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
+
+        for row in [hideDistractingRow, showHiddenRow] {
+            stackView.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stackView.widthAnchor).isActive = true
+        }
+        showHiddenRow.isHidden = true
+
+        distractionSeparatorWrap.translatesAutoresizingMaskIntoConstraints = false
+        distractionSeparatorWrap.heightAnchor.constraint(equalToConstant: 8).isActive = true
+        distractionSeparatorLine.translatesAutoresizingMaskIntoConstraints = false
+        distractionSeparatorLine.wantsLayer = true
+        distractionSeparatorWrap.addSubview(distractionSeparatorLine)
+        NSLayoutConstraint.activate([
+            distractionSeparatorLine.leadingAnchor.constraint(equalTo: distractionSeparatorWrap.leadingAnchor, constant: 14),
+            distractionSeparatorLine.trailingAnchor.constraint(equalTo: distractionSeparatorWrap.trailingAnchor, constant: -14),
+            distractionSeparatorLine.centerYAnchor.constraint(equalTo: distractionSeparatorWrap.centerYAnchor),
+            distractionSeparatorLine.heightAnchor.constraint(equalToConstant: 0.5)
+        ])
+        stackView.addArrangedSubview(distractionSeparatorWrap)
+        distractionSeparatorWrap.widthAnchor.constraint(equalTo: stackView.widthAnchor).isActive = true
 
         for row in [zoomRow, findRow, reloadRow] {
             stackView.addArrangedSubview(row)
@@ -248,17 +308,29 @@ final class PageMenuContentViewController: NSViewController {
         currentZoomFactor = state.zoomFactor
         isDark = state.isDarkAppearance
 
+        hideDistractingRow.isHidden = !state.isDistractionControlAvailable
+        showHiddenRow.isHidden = !(state.isDistractionControlAvailable && state.hiddenItemCount > 0)
+        distractionSeparatorWrap.isHidden = !state.isDistractionControlAvailable
+        hideDistractingRow.setTrailingValue(
+            state.hiddenItemCount > 0 ? "\(state.hiddenItemCount)" : "",
+            emphasized: false,
+            isAccent: false,
+            isDark: isDark
+        )
+
         let pct = Int((state.zoomFactor * 100.0).rounded())
         zoomRow.setTrailingValue("\(pct)%", emphasized: true, isAccent: false, isDark: isDark)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        separatorLine.layer?.backgroundColor = isDark
+        let sepColor = isDark
             ? NSColor.white.withAlphaComponent(0.14).cgColor
             : NSColor.black.withAlphaComponent(0.10).cgColor
+        distractionSeparatorLine.layer?.backgroundColor = sepColor
+        separatorLine.layer?.backgroundColor = sepColor
         CATransaction.commit()
 
-        for row in allRows {
+        for row in [hideDistractingRow, showHiddenRow, zoomRow, findRow, reloadRow, settingsRow] {
             row.applyTheme(isDark: isDark)
         }
     }
@@ -388,29 +460,47 @@ final class PageMenuRowView: NSView {
 
     func applyTheme(isDark: Bool) {
         self.isDark = isDark
-        let ink = isDark ? NSColor.white.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.86)
-        let secondary = isDark ? NSColor.white.withAlphaComponent(0.55) : NSColor.black.withAlphaComponent(0.45)
-        iconView.contentTintColor = ink
-        titleLabel.textColor = ink
-        chevronView.contentTintColor = secondary
-        if trailingAccent {
-            trailingLabel.textColor = NSColor.controlAccentColor
-            trailingLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        } else {
-            trailingLabel.textColor = trailingEmphasized ? ink : secondary
-            trailingLabel.font = NSFont.systemFont(ofSize: 12.5, weight: trailingEmphasized ? .medium : .regular)
-        }
         updateHighlight()
     }
 
     private func updateHighlight() {
         let active = isHovered || isKeyboardSelected
         if active {
-            hoverPill.layer?.backgroundColor = (isDark
-                ? NSColor.white.withAlphaComponent(0.13)
-                : NSColor.black.withAlphaComponent(0.075)).cgColor
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                hoverPill.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            }
+            let activeInk = NSColor.white
+            let activeSecondary = NSColor.white.withAlphaComponent(0.85)
+            iconView.contentTintColor = activeInk
+            titleLabel.textColor = activeInk
+            chevronView.contentTintColor = activeSecondary
+            trailingLabel.textColor = trailingEmphasized || trailingAccent ? activeInk : activeSecondary
+            trailingLabel.font = NSFont.systemFont(
+                ofSize: 12.5,
+                weight: trailingAccent ? .semibold : (trailingEmphasized ? .medium : .regular)
+            )
         } else {
             hoverPill.layer?.backgroundColor = NSColor.clear.cgColor
+            let ink = isDark ? NSColor.white.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.86)
+            let secondary = isDark ? NSColor.white.withAlphaComponent(0.55) : NSColor.black.withAlphaComponent(0.45)
+            iconView.contentTintColor = ink
+            titleLabel.textColor = ink
+            chevronView.contentTintColor = secondary
+            if trailingAccent {
+                trailingLabel.textColor = NSColor.controlAccentColor
+                trailingLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+            } else {
+                trailingLabel.textColor = trailingEmphasized ? ink : secondary
+                trailingLabel.font = NSFont.systemFont(ofSize: 12.5, weight: trailingEmphasized ? .medium : .regular)
+            }
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil && isHovered {
+            isHovered = false
+            updateHighlight()
         }
     }
 

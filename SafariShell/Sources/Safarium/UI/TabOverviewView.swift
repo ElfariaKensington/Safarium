@@ -1719,11 +1719,13 @@ private final class EdgeToEdgeTopSnapshotView: NSView {
             let liveDrawY = (bounds.height + liveTrimPts) - liveDrawH
             let cardAspect = bounds.width / max(1.0, fitH)
             let liveAspect = liveW / max(1.0, liveVisibleH)
-            let liveFits = zoomVisibleHeight != nil || abs(liveAspect / cardAspect - 1.0) < 0.06  // zooming card: keep live
             let imageAspect = imagePointSize.width / max(1.0, visibleH)
             let imageMatches = imagePointSize.width > 1 && imagePointSize.height > 1 && abs(imageAspect / cardAspect - 1.0) < 0.06
+            // Keep the live GPU mirror visible whenever it's zooming, matches the card aspect within tolerance,
+            // or there is no aspect-matching snapshot to fall back to (avoids surfacing stale standby frames).
+            let liveFits = zoomVisibleHeight != nil || !imageMatches || abs(liveAspect / cardAspect - 1.0) < 0.12
             let wantLiveHidden = !liveFits
-            let wantImageHidden = liveFits && !imageMatches
+            let wantImageHidden = liveFits
             let livePos = CGPoint(x: liveDrawX, y: liveDrawY)
             let liveChanged = abs(liveScale - lastAppliedLiveScale) > 0.0005 ||
                 abs(livePos.x - lastAppliedLivePos.x) > 0.25 ||

@@ -27,13 +27,22 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Shows an extension page that Chromium refused to load in a private tab (spanning-mode extension pages are
 /// blocked in off-the-record profiles) over that tab. Returns NO when it does not apply (not an installed,
-/// private-allowed extension's web-accessible page), in which case the caller shows the normal error.
+/// private-allowed extension's web-accessible or explicitly browser-opened page), in which case the caller shows
+/// the normal error.
 - (BOOL)presentBlockedExtensionPageURL:(NSURL *)url inPrivateTab:(SXBrowserTab *)tab;
 /// Removes the overlay for `tab` unless it is showing `url` (nil removes it unconditionally).
 - (void)dismissExtensionPageOverlayForTab:(SXBrowserTab *)tab unlessURL:(nullable NSString *)url;
+/// Updates an active private extension-page overlay frame when `tab.topContentInset` changes.
+- (void)updateExtensionPageOverlayInsetForTab:(SXBrowserTab *)tab;
+/// Reloads an active private extension-page overlay if one is shown for `tab`.
+- (BOOL)reloadExtensionPageOverlayForTab:(SXBrowserTab *)tab ignoreCache:(BOOL)ignoreCache;
 
 /// Returns current list of installed extensions with resolved icons, localized names, and `chrome-extension://` popup URLs.
 - (NSArray<SXExtensionItem *> *)installedExtensions;
+
+/// Returns current list of installed extensions with badges resolved specifically for `tab`
+/// (or global-only badges when `tab` is nil).
+- (NSArray<SXExtensionItem *> *)installedExtensionsForTab:(nullable SXBrowserTab *)tab;
 
 - (nullable SXExtensionItem *)extensionWithIDOrStoreID:(NSString *)identifier;
 - (BOOL)isStoreIDInstalled:(NSString *)storeID;
@@ -73,6 +82,11 @@ NS_ASSUME_NONNULL_BEGIN
                                              width:(CGFloat)width
                                             height:(CGFloat)height
                                         parentView:(nullable NSView *)parentView;
+- (nullable NSView *)createPopupViewForExtensionID:(NSString *)extensionID
+                                             width:(CGFloat)width
+                                            height:(CGFloat)height
+                                        parentView:(nullable NSView *)parentView
+                                         isPrivate:(BOOL)isPrivate;
 
 - (void)closePopupForExtensionID:(nullable NSString *)extensionID;
 - (void)closeAllPopups;
@@ -82,6 +96,13 @@ NS_ASSUME_NONNULL_BEGIN
                                 height:(CGFloat)height
                                   left:(CGFloat)left
                                    top:(CGFloat)top;
+- (void)openPopoutWindowForExtensionID:(NSString *)extensionID
+                                   url:(NSURL *)url
+                                 width:(CGFloat)width
+                                height:(CGFloat)height
+                                  left:(CGFloat)left
+                                   top:(CGFloat)top
+                             isPrivate:(BOOL)isPrivate;
 - (void)closePopoutWindow:(NSWindow *)window;
 - (void)closeAllPopoutWindows;
 - (void)shutdown;

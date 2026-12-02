@@ -43,9 +43,9 @@ final class StabilityRegressionTests: HermeticTestCase {
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: 0, bandHeight: h), 1.0)
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: h - ToolbarGlassView.softEdgeFadeHeight, bandHeight: h), 1.0)
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: 44, bandHeight: h), 1.0)
-        // User-picked values (live sliders, 2026-11-30): band ends 4 pt under the toolbar, 5.5 pt fade.
-        XCTAssertEqual(ToolbarGlassView.softEdgeExtraHeight, 4)
-        XCTAssertEqual(ToolbarGlassView.softEdgeFadeHeight, 5.5)
+        // Soft Edge feather: band ends 8 pt under the toolbar, 11 pt fade (solidEnd = 49 pt, well below controls at y = 44).
+        XCTAssertEqual(ToolbarGlassView.softEdgeExtraHeight, 8)
+        XCTAssertEqual(ToolbarGlassView.softEdgeFadeHeight, 11.0)
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: h, bandHeight: h), 0.0, accuracy: 1e-9)
         var last = 1.0
         for i in 0...96 {

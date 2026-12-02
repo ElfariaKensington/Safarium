@@ -95,6 +95,33 @@ final class AddressBarPopoverController: NSObject {
     private var panel: NSPanel?
     private var transitionToken: Int = 0
     private var isClosing: Bool = false
+    private var lastAppliedBackdropIsDark: Bool?
+    private var lastAppliedBackdropHDRDisabled: Bool?
+    private weak var lastAppliedBackdropGlass: NSView?
+
+    private struct ParsedLowQualityHistoryEntry {
+        let url: URL
+        let domainLower: String
+        let title: String
+        let visitCount: Int
+        let lastVisited: Date
+    }
+    private struct HarvestedSearchHistoryEntry {
+        let normSearch: String
+        let display: String
+        let visitCount: Int
+        let lastVisited: Date
+    }
+    private struct HistoryCandidateSnapshot {
+        let key: (count: Int, firstURL: String, firstDate: TimeInterval, lastURL: String)
+        let baseCandidates: [String: URLCandidate]
+        let domainVisitTotals: [String: Int]
+        let harvestedSearches: [HarvestedSearchHistoryEntry]
+        let lowQualityEntries: [ParsedLowQualityHistoryEntry]
+        let nextOrder: Int
+    }
+    private var cachedHistorySnapshot: HistoryCandidateSnapshot?
+
     private var glassBackground: NSView?
     private var lightGlassBackground: NSView?
     private var darkGlassBackground: NSView?
@@ -187,9 +214,10 @@ final class AddressBarPopoverController: NSObject {
         glassBackground?.layer?.removeAnimation(forKey: "popoverScale")
         glassBackground?.layer?.transform = CATransform3DIdentity
         if wasHiddenOrClosing, let targetFrame {
-            // Exact macOS 27.3 Safari (`08_addr_focus.png`): pure opacity fade-in in place (~0.15s ease-out,
-            // zero vertical slide and zero scale bounce). Instant when Reduce Motion is enabled.
-            panel.setFrame(targetFrame, display: false)
+            // Native macOS WindowServer popover glide + fade: animates the entire Liquid Glass panel
+            // and its drop shadow together as one unified surface with zero resize or shadow detach.
+            let startFrame = MotionPreference.reduced ? targetFrame : targetFrame.offsetBy(dx: 0, dy: 6.0)
+            panel.setFrame(startFrame, display: false)
             syncPanelLayout(
                 for: targetFrame,
                 contentHeight: contentContainer?.preferredHeight ?? targetFrame.height,
@@ -207,10 +235,11 @@ final class AddressBarPopoverController: NSObject {
                 DispatchQueue.main.async { [weak self, weak panel] in
                     guard let self, let panel, self.transitionToken == token, !self.isClosing else { return }
                     NSAnimationContext.runAnimationGroup { ctx in
-                        ctx.duration = SafariMetrics.addressPopoverOpenDuration
-                        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        ctx.duration = 0.18
+                        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
                         ctx.allowsImplicitAnimation = true
                         panel.animator().alphaValue = 1.0
+                        panel.animator().setFrame(targetFrame, display: false)
                     }
                 }
             }
@@ -227,17 +256,17 @@ final class AddressBarPopoverController: NSObject {
         query: String,
         isDark: Bool,
         isPrivate: Bool = false,
-        recentGroups: [RecentGroup],
-        openTabs: [OpenTabInfo],
-        activeDomain: String
+        recentGroups: [RecentGroup]? = nil,
+        openTabs: [OpenTabInfo]? = nil,
+        activeDomain: String? = nil
     ) {
         let queryChanged = (self.currentQuery != query)
         self.currentQuery = query
         self.currentIsDark = isDark
         self.currentIsPrivate = isPrivate
-        self.recentGroups = recentGroups
-        self.openTabs = openTabs
-        self.activeDomain = activeDomain
+        if let recentGroups { self.recentGroups = recentGroups }
+        if let openTabs { self.openTabs = openTabs }
+        if let activeDomain { self.activeDomain = activeDomain }
         if queryChanged {
             selectedIndex = 0
         }
@@ -266,6 +295,23 @@ final class AddressBarPopoverController: NSObject {
     private func applyBackdropAppearanceImmediately() {
         guard let panel else { return }
         let isDark = currentIsDark
+        let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
+        let expectedGlass: NSView? = {
+            if #available(macOS 26.0, *) {
+                return isDark ? darkGlassBackground : lightGlassBackground
+            }
+            return glassBackground
+        }()
+        if lastAppliedBackdropIsDark == isDark,
+           lastAppliedBackdropHDRDisabled == hdrDisabled,
+           let expectedGlass,
+           lastAppliedBackdropGlass === expectedGlass,
+           glassBackground === expectedGlass {
+            return
+        }
+        lastAppliedBackdropIsDark = isDark
+        lastAppliedBackdropHDRDisabled = hdrDisabled
+        lastAppliedBackdropGlass = expectedGlass
         let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.0
@@ -339,7 +385,7 @@ final class AddressBarPopoverController: NSObject {
         hoverSuppressedAtMouseLocation = nil
         isFavoritesManuallyExpanded = false
         guard let panel else { return }
-        if !animated || !panel.isVisible {
+        if !animated || !panel.isVisible || MotionPreference.reduced {
             transitionToken += 1
             isClosing = false
             glassBackground?.layer?.removeAnimation(forKey: "popoverScale")
@@ -353,15 +399,25 @@ final class AddressBarPopoverController: NSObject {
 
         guard !isClosing else { return }
         transitionToken += 1
-        isClosing = false
-        // Exact macOS 27.3 Safari (`09_addr_unfocus.png`, `s2_addr_unfocus_click.png`):
-        // crisp single-frame dismissal on Esc or click-outside with zero lagging shrink/slide.
+        let token = transitionToken
+        isClosing = true
         glassBackground?.layer?.removeAnimation(forKey: "popoverScale")
         glassBackground?.layer?.transform = CATransform3DIdentity
-        panel.parent?.removeChildWindow(panel)
-        panel.level = .floating
-        panel.orderOut(nil)
-        panel.alphaValue = 1.0
+        let exitFrame = panel.frame.offsetBy(dx: 0, dy: 4.0)
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.13
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+            ctx.allowsImplicitAnimation = true
+            panel.animator().alphaValue = 0.0
+            panel.animator().setFrame(exitFrame, display: false)
+        }, completionHandler: { [weak self, weak panel] in
+            guard let self, let panel, self.transitionToken == token else { return }
+            self.isClosing = false
+            panel.parent?.removeChildWindow(panel)
+            panel.level = .floating
+            panel.orderOut(nil)
+            panel.alphaValue = 1.0
+        })
     }
 
     func moveSelection(delta: Int) {
@@ -686,17 +742,26 @@ final class AddressBarPopoverController: NSObject {
 
         applyBackdropAppearanceImmediately()
         if applyFrame {
-            if animated && !MotionPreference.reduced {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.24
-                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                    panel.animator().setFrame(targetFrame, display: true)
+            let curFrame = panel.frame
+            let frameChanged = abs(curFrame.origin.x - targetFrame.origin.x) > 0.5
+                || abs(curFrame.origin.y - targetFrame.origin.y) > 0.5
+                || abs(curFrame.size.width - targetFrame.size.width) > 0.5
+                || abs(curFrame.size.height - targetFrame.size.height) > 0.5
+            if frameChanged {
+                if animated && !MotionPreference.reduced {
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0.24
+                        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                        panel.animator().setFrame(targetFrame, display: false)
+                    }
+                } else {
+                    panel.setFrame(targetFrame, display: false)
                 }
-            } else {
-                panel.setFrame(targetFrame, display: true)
             }
             syncPanelLayout(for: targetFrame, contentHeight: contentH, resetScroll: resetScroll || contentH <= panelH)
-            panel.invalidateShadow()
+            if frameChanged {
+                panel.invalidateShadow()
+            }
         } else if let container = contentContainer {
             container.frame = NSRect(x: 0, y: 0, width: panelW, height: max(panelH, contentH))
         }
@@ -1017,7 +1082,8 @@ final class AddressBarPopoverController: NSObject {
     }
 
     func normalizedURLKey(_ url: URL) -> String {
-        let host = (url.host ?? "").lowercased().replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
+        let rawHost = (url.host ?? "").lowercased()
+        let host = (rawHost.hasPrefix("www.") && rawHost.count > 4) ? String(rawHost.dropFirst(4)) : rawHost
         let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
         // Distinct ports (dev server vs production) and distinct queries (?id=1 vs ?id=2) are different destinations.
         let defaultPort: Int? = { switch url.scheme?.lowercased() { case "http": return 80; case "https": return 443; default: return nil } }()
@@ -1040,10 +1106,16 @@ final class AddressBarPopoverController: NSObject {
 
     private struct URLCandidate {
         let urlKey: String
+        var canonicalUsageKey: String
         var url: URL
         let domain: String
+        let domainLower: String
         var displayURL: String
+        var displayURLLower: String
+        var fullURLLower: String
         var title: String
+        var titleLower: String
+        var shorthandInitials: [String]
         var visitCount: Int
         var lastVisited: Date?
         var isBookmarked: Bool
@@ -1146,45 +1218,51 @@ final class AddressBarPopoverController: NSObject {
         fullURLLower: String,
         titleRaw: String,
         titleLower: String,
+        precomputedInitials: [String]? = nil,
         isFamiliar: Bool
     ) -> MatchEvaluation? {
         guard !tokens.isEmpty else { return nil }
 
         if tokens.count == 1 {
             let q = queryLower
-            let hostLabels = domainLower.split(separator: ".").map(String.init)
-            let domainNoTLD = hostLabels.first ?? domainLower
+            let domainHasQ = domainLower.range(of: q, options: .literal) != nil
+            let displayHasQ = domainHasQ || displayURLLower.range(of: q, options: .literal) != nil
+            let titleHasQ = titleLower.range(of: q, options: .literal) != nil
 
-            if domainLower == q || domainNoTLD == q {
-                return MatchEvaluation(
-                    matchScore: 1000,
-                    isPrefixOrStrongTopHit: true,
-                    isDomainPrefixMatch: true,
-                    isExactDomainMatch: true,
-                    isPathOrTitleMatch: false
-                )
+            if domainHasQ {
+                let firstDot = domainLower.firstIndex(of: ".")
+                let domainNoTLD = firstDot.map { domainLower[..<$0] } ?? domainLower[...]
+                if domainLower == q || domainNoTLD == q {
+                    return MatchEvaluation(
+                        matchScore: 1000,
+                        isPrefixOrStrongTopHit: true,
+                        isDomainPrefixMatch: true,
+                        isExactDomainMatch: true,
+                        isPathOrTitleMatch: false
+                    )
+                }
+                if domainLower.hasPrefix(q) {
+                    return MatchEvaluation(
+                        matchScore: 760,
+                        isPrefixOrStrongTopHit: true,
+                        isDomainPrefixMatch: true,
+                        isExactDomainMatch: false,
+                        isPathOrTitleMatch: false
+                    )
+                }
+                // Subdomain label prefix (e.g. typing `mail` matches `mail.google.com`, `docs` matches `docs.swift.org`,
+                // or `swift` matches `forums.swift.org`)
+                if domainLower.split(separator: ".").dropFirst().contains(where: { $0.hasPrefix(q) }) {
+                    return MatchEvaluation(
+                        matchScore: 640,
+                        isPrefixOrStrongTopHit: true,
+                        isDomainPrefixMatch: true,
+                        isExactDomainMatch: false,
+                        isPathOrTitleMatch: false
+                    )
+                }
             }
-            if domainLower.hasPrefix(q) {
-                return MatchEvaluation(
-                    matchScore: 760,
-                    isPrefixOrStrongTopHit: true,
-                    isDomainPrefixMatch: true,
-                    isExactDomainMatch: false,
-                    isPathOrTitleMatch: false
-                )
-            }
-            // Subdomain label prefix (e.g. typing `mail` matches `mail.google.com`, `docs` matches `docs.swift.org`,
-            // or `swift` matches `forums.swift.org`)
-            if hostLabels.dropFirst().contains(where: { $0.hasPrefix(q) }) {
-                return MatchEvaluation(
-                    matchScore: 640,
-                    isPrefixOrStrongTopHit: true,
-                    isDomainPrefixMatch: true,
-                    isExactDomainMatch: false,
-                    isPathOrTitleMatch: false
-                )
-            }
-            if displayURLLower.hasPrefix(q) {
+            if displayHasQ && displayURLLower.hasPrefix(q) {
                 return MatchEvaluation(
                     matchScore: 700,
                     isPrefixOrStrongTopHit: true,
@@ -1193,27 +1271,29 @@ final class AddressBarPopoverController: NSObject {
                     isPathOrTitleMatch: q.contains("/")
                 )
             }
-            if titleLower.hasPrefix(q) {
-                return MatchEvaluation(
-                    matchScore: 560,
-                    isPrefixOrStrongTopHit: true,
-                    isDomainPrefixMatch: false,
-                    isExactDomainMatch: false,
-                    isPathOrTitleMatch: true
-                )
+            if titleHasQ {
+                if titleLower.hasPrefix(q) {
+                    return MatchEvaluation(
+                        matchScore: 560,
+                        isPrefixOrStrongTopHit: true,
+                        isDomainPrefixMatch: false,
+                        isExactDomainMatch: false,
+                        isPathOrTitleMatch: true
+                    )
+                }
+                // Word-boundary match in title (e.g. `overflow` in `Stack Overflow`)
+                let titleWords = titleLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                if titleWords.contains(where: { $0.hasPrefix(q) }) {
+                    return MatchEvaluation(
+                        matchScore: 420,
+                        isPrefixOrStrongTopHit: false,
+                        isDomainPrefixMatch: false,
+                        isExactDomainMatch: false,
+                        isPathOrTitleMatch: true
+                    )
+                }
             }
-            // Word-boundary match in title (e.g. `overflow` in `Stack Overflow`)
-            let titleWords = titleLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            if titleWords.contains(where: { $0.hasPrefix(q) }) {
-                return MatchEvaluation(
-                    matchScore: 420,
-                    isPrefixOrStrongTopHit: false,
-                    isDomainPrefixMatch: false,
-                    isExactDomainMatch: false,
-                    isPathOrTitleMatch: true
-                )
-            }
-            if domainLower.contains(q) || displayURLLower.contains(q) || fullURLLower.contains(q) {
+            if displayHasQ || fullURLLower.range(of: q, options: .literal) != nil {
                 return MatchEvaluation(
                     matchScore: 320,
                     isPrefixOrStrongTopHit: false,
@@ -1222,7 +1302,7 @@ final class AddressBarPopoverController: NSObject {
                     isPathOrTitleMatch: true
                 )
             }
-            if titleLower.contains(q) {
+            if titleHasQ {
                 return MatchEvaluation(
                     matchScore: 240,
                     isPrefixOrStrongTopHit: false,
@@ -1234,7 +1314,7 @@ final class AddressBarPopoverController: NSObject {
             // Shorthand / camelCase initials & 1-edit typo tolerance on familiar destinations
             if isFamiliar && !q.contains("/") && !q.contains("?") {
                 if q.count >= 2 && q.count <= 5 && q.allSatisfy(\.isLetter) {
-                    let initials = shorthandInitials(title: titleRaw, domain: domainLower)
+                    let initials = precomputedInitials ?? shorthandInitials(title: titleRaw, domain: domainLower)
                     if initials.contains(where: { $0 == q || $0.hasPrefix(q) }) {
                         return MatchEvaluation(
                             matchScore: 520,
@@ -1245,8 +1325,10 @@ final class AddressBarPopoverController: NSObject {
                         )
                     }
                 }
-                if q.count >= 4 && !q.contains(".") && domainNoTLD.count >= 4 {
-                    if isWithinOneTypo(q, domainNoTLD) {
+                if q.count >= 4 && !q.contains(".") {
+                    let firstDot = domainLower.firstIndex(of: ".")
+                    let domainNoTLD = String(firstDot.map { domainLower[..<$0] } ?? domainLower[...])
+                    if domainNoTLD.count >= 4 && abs(q.count - domainNoTLD.count) <= 1 && isWithinOneTypo(q, domainNoTLD) {
                         return MatchEvaluation(
                             matchScore: 620,
                             isPrefixOrStrongTopHit: true,
@@ -1401,7 +1483,7 @@ final class AddressBarPopoverController: NSObject {
             if let host = FaviconCache.shared.normalizedHost(for: url.absoluteString), let live = liveIconsByHost[host] {
                 return live
             }
-            return FaviconCache.shared.bestCachedIcon(forURLString: url.absoluteString)
+            return FaviconCache.shared.memoryCachedIcon(forURLString: url.absoluteString)
         }
 
         func userExplicitlyTypedLowQualityHint(for url: URL, domainLower: String) -> Bool {
@@ -1415,9 +1497,6 @@ final class AddressBarPopoverController: NSObject {
 
         // Aggregate domain visit stats & harvest past search queries from search-engine history URLs.
         var domainVisitTotals: [String: Int] = [:]
-        var domainUniquePages: [String: Int] = [:]
-        var domainLatestVisit: [String: Date] = [:]
-        var domainScheme: [String: String] = [:]
         var harvestedSearches: [String: (display: String, score: Double)] = [:]
 
         // Build unified, deduplicated URL candidate pool.
@@ -1426,6 +1505,9 @@ final class AddressBarPopoverController: NSObject {
         var nextOrder = 0
 
         func upsertCandidate(
+            into dict: inout [String: URLCandidate],
+            domainsWithRoot rootSet: inout Set<String>,
+            nextOrder orderCounter: inout Int,
             url rawURL: URL,
             title: String,
             visitCount: Int,
@@ -1443,19 +1525,25 @@ final class AddressBarPopoverController: NSObject {
             let domainLower = domain.lowercased()
             let pathTrimmed = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if pathTrimmed.isEmpty && url.query == nil && !domainLower.isEmpty {
-                domainsWithRoot.insert(domainLower)
+                rootSet.insert(domainLower)
             }
             let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            if var existing = candidatesByKey[key] {
-                if (existing.title.isEmpty || existing.title.lowercased() == domainLower) && !cleanTitle.isEmpty {
+            if var existing = dict[key] {
+                if (existing.title.isEmpty || existing.titleLower == domainLower) && !cleanTitle.isEmpty {
                     existing.title = cleanTitle
+                    existing.titleLower = cleanTitle.lowercased()
+                    existing.shorthandInitials = Self.shorthandInitials(title: cleanTitle, domain: domainLower)
                 }
                 if mergeVisitCounts {
                     existing.visitCount += visitCount
                     // Prefer the shorter/cleaner URL when merging tracking-param duplicates
                     if url.absoluteString.count < existing.url.absoluteString.count {
                         existing.url = url
-                        existing.displayURL = Self.cleanDisplayURL(for: url)
+                        existing.canonicalUsageKey = SuggestionUsageStore.normalizeURLKey(url)
+                        let dURL = Self.cleanDisplayURL(for: url)
+                        existing.displayURL = dURL
+                        existing.displayURLLower = dURL.lowercased()
+                        existing.fullURLLower = url.absoluteString.lowercased()
                     }
                 } else {
                     existing.visitCount = max(existing.visitCount, visitCount)
@@ -1473,94 +1561,201 @@ final class AddressBarPopoverController: NSObject {
                 if existing.favicon == nil, let fav = favicon {
                     existing.favicon = fav
                 }
-                candidatesByKey[key] = existing
+                dict[key] = existing
             } else {
+                let dURL = Self.cleanDisplayURL(for: url)
                 let candidate = URLCandidate(
                     urlKey: key,
+                    canonicalUsageKey: SuggestionUsageStore.normalizeURLKey(url),
                     url: url,
                     domain: domain,
-                    displayURL: Self.cleanDisplayURL(for: url),
+                    domainLower: domainLower,
+                    displayURL: dURL,
+                    displayURLLower: dURL.lowercased(),
+                    fullURLLower: url.absoluteString.lowercased(),
                     title: cleanTitle,
+                    titleLower: cleanTitle.lowercased(),
+                    shorthandInitials: Self.shorthandInitials(title: cleanTitle, domain: domainLower),
                     visitCount: visitCount,
                     lastVisited: lastVisited,
                     isBookmarked: isBookmarked,
                     isOpenTab: isOpenTab,
                     isSynthesizedRoot: isSynthesizedRoot,
                     favicon: favicon,
-                    orderIndex: nextOrder
+                    orderIndex: orderCounter
                 )
-                nextOrder += 1
-                candidatesByKey[key] = candidate
+                orderCounter += 1
+                dict[key] = candidate
             }
         }
 
-        // 1. Ingest browsing history (harvesting search-engine queries and filtering low-quality noise).
-        for hist in history {
-            guard let url = URL(string: hist.url) else { continue }
-            if let extractedQuery = SuggestionUsageStore.extractedSearchQuery(from: url) {
-                let normSearch = extractedQuery.lowercased()
-                if normSearch != q {
-                    let age = max(0, now.timeIntervalSince(hist.lastVisited))
-                    let decay = pow(0.5, age / (14.0 * 86_400.0))
-                    let score = Double(max(1, hist.visitCount)) * decay
-                    if let prev = harvestedSearches[normSearch] {
-                        harvestedSearches[normSearch] = (prev.display, prev.score + score)
-                    } else {
-                        harvestedSearches[normSearch] = (extractedQuery, score)
-                    }
-                }
-                continue
-            }
-            let domKey = URLInputNormalizer.displayDomain(for: url).lowercased()
-            let isLowQuality = SuggestionUsageStore.isLowQualitySuggestionURL(url)
-            if isLowQuality && !userExplicitlyTypedLowQualityHint(for: url, domainLower: domKey) {
-                continue
-            }
-            let visits = max(1, hist.visitCount)
-            if !domKey.isEmpty && !isLowQuality {
-                domainVisitTotals[domKey, default: 0] += visits
-                domainUniquePages[domKey, default: 0] += 1
-                if let prevDate = domainLatestVisit[domKey] {
-                    domainLatestVisit[domKey] = max(prevDate, hist.lastVisited)
-                } else {
-                    domainLatestVisit[domKey] = hist.lastVisited
-                }
-                if domainScheme[domKey] == nil, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                    domainScheme[domKey] = scheme
-                }
-            }
-            upsertCandidate(
-                url: url,
-                title: hist.title,
-                visitCount: visits,
-                lastVisited: hist.lastVisited,
-                isBookmarked: false,
-                isOpenTab: false,
-                mergeVisitCounts: true,
-                favicon: nil
+        // 1. Ingest browsing history via cached merged snapshot so keystrokes never re-parse thousands of URLs.
+        if !currentIsPrivate && !history.isEmpty {
+            let historyKey = (
+                count: history.count,
+                firstURL: history.first?.url ?? "",
+                firstDate: history.first?.lastVisited.timeIntervalSince1970 ?? 0,
+                lastURL: history.last?.url ?? ""
             )
+            let snapshot: HistoryCandidateSnapshot
+            if let existing = cachedHistorySnapshot, existing.key == historyKey {
+                snapshot = existing
+            } else {
+                var baseCandidates: [String: URLCandidate] = [:]
+                baseCandidates.reserveCapacity(history.count)
+                var baseDomainsWithRoot = Set<String>()
+                var baseNextOrder = 0
+                var baseDomainVisitTotals: [String: Int] = [:]
+                var baseDomainUniquePages: [String: Int] = [:]
+                var baseDomainLatestVisit: [String: Date] = [:]
+                var baseDomainScheme: [String: String] = [:]
+                var baseHarvested: [HarvestedSearchHistoryEntry] = []
+                var baseLowQuality: [ParsedLowQualityHistoryEntry] = []
+
+                for hist in history {
+                    guard let url = URL(string: hist.url) else { continue }
+                    let visits = max(1, hist.visitCount)
+                    if let extractedQuery = SuggestionUsageStore.extractedSearchQuery(from: url) {
+                        baseHarvested.append(HarvestedSearchHistoryEntry(
+                            normSearch: extractedQuery.lowercased(),
+                            display: extractedQuery,
+                            visitCount: visits,
+                            lastVisited: hist.lastVisited
+                        ))
+                        continue
+                    }
+                    let domKey = URLInputNormalizer.displayDomain(for: url).lowercased()
+                    if SuggestionUsageStore.isLowQualitySuggestionURL(url) {
+                        baseLowQuality.append(ParsedLowQualityHistoryEntry(
+                            url: url,
+                            domainLower: domKey,
+                            title: hist.title,
+                            visitCount: visits,
+                            lastVisited: hist.lastVisited
+                        ))
+                        continue
+                    }
+                    if !domKey.isEmpty {
+                        baseDomainVisitTotals[domKey, default: 0] += visits
+                        baseDomainUniquePages[domKey, default: 0] += 1
+                        if let prevDate = baseDomainLatestVisit[domKey] {
+                            baseDomainLatestVisit[domKey] = max(prevDate, hist.lastVisited)
+                        } else {
+                            baseDomainLatestVisit[domKey] = hist.lastVisited
+                        }
+                        if baseDomainScheme[domKey] == nil, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                            baseDomainScheme[domKey] = scheme
+                        }
+                    }
+                    upsertCandidate(
+                        into: &baseCandidates,
+                        domainsWithRoot: &baseDomainsWithRoot,
+                        nextOrder: &baseNextOrder,
+                        url: url,
+                        title: hist.title,
+                        visitCount: visits,
+                        lastVisited: hist.lastVisited,
+                        isBookmarked: false,
+                        isOpenTab: false,
+                        mergeVisitCounts: true,
+                        favicon: nil
+                    )
+                }
+
+                // Synthesize clean root origin candidates for frequently visited domains that only have deep pages in history.
+                for (domKey, totalVisits) in baseDomainVisitTotals {
+                    guard !baseDomainsWithRoot.contains(domKey) else { continue }
+                    let uniqueCount = baseDomainUniquePages[domKey] ?? 0
+                    guard uniqueCount >= 2 || totalVisits >= 3 else { continue }
+                    let scheme = baseDomainScheme[domKey] ?? "https"
+                    guard let rootURL = URL(string: "\(scheme)://\(domKey)/"),
+                          !SuggestionUsageStore.isLowQualitySuggestionURL(rootURL) else { continue }
+                    upsertCandidate(
+                        into: &baseCandidates,
+                        domainsWithRoot: &baseDomainsWithRoot,
+                        nextOrder: &baseNextOrder,
+                        url: rootURL,
+                        title: "",
+                        visitCount: max(1, min(totalVisits, max(2, totalVisits / 2))),
+                        lastVisited: baseDomainLatestVisit[domKey],
+                        isBookmarked: false,
+                        isOpenTab: false,
+                        isSynthesizedRoot: true,
+                        favicon: nil
+                    )
+                }
+
+                let built = HistoryCandidateSnapshot(
+                    key: historyKey,
+                    baseCandidates: baseCandidates,
+                    domainVisitTotals: baseDomainVisitTotals,
+                    harvestedSearches: baseHarvested,
+                    lowQualityEntries: baseLowQuality,
+                    nextOrder: baseNextOrder
+                )
+                cachedHistorySnapshot = built
+                snapshot = built
+            }
+
+            candidatesByKey = snapshot.baseCandidates
+            domainVisitTotals = snapshot.domainVisitTotals
+            nextOrder = snapshot.nextOrder
+
+            for entry in snapshot.harvestedSearches where entry.normSearch != q {
+                let age = max(0, now.timeIntervalSince(entry.lastVisited))
+                let decay = pow(0.5, age / (14.0 * 86_400.0))
+                let score = Double(entry.visitCount) * decay
+                if let prev = harvestedSearches[entry.normSearch] {
+                    harvestedSearches[entry.normSearch] = (prev.display, prev.score + score)
+                } else {
+                    harvestedSearches[entry.normSearch] = (entry.display, score)
+                }
+            }
+
+            for low in snapshot.lowQualityEntries {
+                if userExplicitlyTypedLowQualityHint(for: low.url, domainLower: low.domainLower) {
+                    upsertCandidate(
+                        into: &candidatesByKey,
+                        domainsWithRoot: &domainsWithRoot,
+                        nextOrder: &nextOrder,
+                        url: low.url,
+                        title: low.title,
+                        visitCount: low.visitCount,
+                        lastVisited: low.lastVisited,
+                        isBookmarked: false,
+                        isOpenTab: false,
+                        mergeVisitCounts: true,
+                        favicon: nil
+                    )
+                }
+            }
         }
 
-        // Synthesize clean root origin candidates for frequently visited domains that only have deep pages in history.
-        if !currentIsPrivate {
-            for (domKey, totalVisits) in domainVisitTotals {
-                guard !domainsWithRoot.contains(domKey) else { continue }
-                let uniqueCount = domainUniquePages[domKey] ?? 0
-                guard uniqueCount >= 2 || totalVisits >= 3 else { continue }
-                let scheme = domainScheme[domKey] ?? "https"
-                guard let rootURL = URL(string: "\(scheme)://\(domKey)/"),
-                      !SuggestionUsageStore.isLowQualitySuggestionURL(rootURL) else { continue }
-                upsertCandidate(
-                    url: rootURL,
-                    title: "",
-                    visitCount: max(1, min(totalVisits, max(2, totalVisits / 2))),
-                    lastVisited: domainLatestVisit[domKey],
-                    isBookmarked: false,
-                    isOpenTab: false,
-                    isSynthesizedRoot: true,
-                    favicon: nil
-                )
-            }
+        func upsertCandidate(
+            url rawURL: URL,
+            title: String,
+            visitCount: Int,
+            lastVisited: Date?,
+            isBookmarked: Bool,
+            isOpenTab: Bool,
+            isSynthesizedRoot: Bool = false,
+            mergeVisitCounts: Bool = false,
+            favicon: NSImage?
+        ) {
+            upsertCandidate(
+                into: &candidatesByKey,
+                domainsWithRoot: &domainsWithRoot,
+                nextOrder: &nextOrder,
+                url: rawURL,
+                title: title,
+                visitCount: visitCount,
+                lastVisited: lastVisited,
+                isBookmarked: isBookmarked,
+                isOpenTab: isOpenTab,
+                isSynthesizedRoot: isSynthesizedRoot,
+                mergeVisitCounts: mergeVisitCounts,
+                favicon: favicon
+            )
         }
 
         // 2. Ingest recent groups (skipped in Private mode).
@@ -1630,29 +1825,27 @@ final class AddressBarPopoverController: NSObject {
             }
         }
 
-        // Score all matching candidates with dynamic usage-learning boost (using unified canonical URL key!).
+        // Score all matching candidates with dynamic usage-learning boost (O(1) snapshot lookup per candidate!).
+        let usageSnapshot = currentIsPrivate ? nil : SuggestionUsageStore.shared.makeQuerySnapshot(forQuery: q, now: now)
         let queryPrefersSearch = !currentIsPrivate && SuggestionUsageStore.shared.prefersSearchIntent(forQuery: q, now: now)
         var scoredMatches: [(candidate: URLCandidate, eval: MatchEvaluation, score: Double, learnedTopHit: Bool)] = []
         for candidate in candidatesByKey.values {
-            let domVisits = domainVisitTotals[candidate.domain.lowercased()] ?? 0
-            let learned = currentIsPrivate
-                ? SuggestionUsageStore.LearnedBoost.zero
-                : SuggestionUsageStore.shared.learnedBoost(
-                    forQuery: q,
-                    url: candidate.url,
-                    domain: candidate.domain,
-                    now: now
-                )
+            let domVisits = domainVisitTotals[candidate.domainLower] ?? 0
+            let learned = usageSnapshot?.boost(
+                canonicalURLKey: candidate.canonicalUsageKey,
+                domainLower: candidate.domainLower
+            ) ?? SuggestionUsageStore.LearnedBoost.zero
             let isFamiliar = candidate.visitCount >= 2 || domVisits >= 3 || candidate.isBookmarked || candidate.isOpenTab || learned.isStrongDomainHabit || learned.hasStrongPrefixMatch
             let eval: MatchEvaluation
             if let directEval = Self.evaluateMatch(
                 queryLower: q,
                 tokens: tokens,
-                domainLower: candidate.domain.lowercased(),
-                displayURLLower: candidate.displayURL.lowercased(),
-                fullURLLower: candidate.url.absoluteString.lowercased(),
+                domainLower: candidate.domainLower,
+                displayURLLower: candidate.displayURLLower,
+                fullURLLower: candidate.fullURLLower,
                 titleRaw: candidate.title,
-                titleLower: candidate.title.lowercased(),
+                titleLower: candidate.titleLower,
+                precomputedInitials: candidate.shorthandInitials,
                 isFamiliar: isFamiliar
             ) {
                 eval = directEval
@@ -3251,7 +3444,7 @@ final class PopoverAutocompleteRowView: NSView {
         self.query = query
         self.isSelected = isSelected
         self.isDark = isDark
-        let initialIcon = item.prefetchedIcon ?? (item.iconURLString.isEmpty ? nil : FaviconCache.shared.bestCachedIcon(forURLString: item.iconURLString))
+        let initialIcon = item.prefetchedIcon ?? (item.iconURLString.isEmpty ? nil : FaviconCache.shared.memoryCachedIcon(forURLString: item.iconURLString))
         self.fetchedFavicon = initialIcon
         self.faviconIsOpaque = initialIcon.map { FaviconCache.hasOpaqueCorners($0) } ?? false
         super.init(frame: frame)

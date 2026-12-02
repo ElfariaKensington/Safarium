@@ -79,6 +79,11 @@ final class ClearHistorySheetController: NSObject {
         rangePopup.translatesAutoresizingMaskIntoConstraints = false
         rangePopup.controlSize = .regular
         rangePopup.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+        #if compiler(>=6.4)
+        if #available(macOS 26.0, *) {
+            rangePopup.borderShape = .capsule
+        }
+        #endif
         for range in AssetLoader.HistoryClearRange.allCases {
             rangePopup.addItem(withTitle: range.title)
             rangePopup.lastItem?.tag = range.rawValue

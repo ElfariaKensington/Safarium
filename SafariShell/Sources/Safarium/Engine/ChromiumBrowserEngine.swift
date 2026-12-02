@@ -150,6 +150,24 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
         runtime.installedExtensions().map(Self.mapExtension)
     }
 
+    func installedExtensions(for tab: BrowserTabEngine?) -> [BrowserExtensionItem] {
+        let sxTab = (tab as? ChromiumTabAdapter)?.foregroundWebTab
+        return runtime.installedExtensions(for: sxTab).map(Self.mapExtension)
+    }
+
+    private func notifyExtensionsDidUpdate(_ items: [BrowserExtensionItem]? = nil) {
+        let resolved = items ?? installedExtensions()
+        onExtensionsDidUpdate?(resolved)
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: .safariumExtensionsDidUpdate, object: self)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                NotificationCenter.default.post(name: .safariumExtensionsDidUpdate, object: self)
+            }
+        }
+    }
+
     func setForegroundTab(_ tab: BrowserTabEngine?) {
         runtime.setForegroundTab((tab as? ChromiumTabAdapter)?.foregroundWebTab)
     }
@@ -174,7 +192,7 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
                 NSLog("[Safarium] loadUnpackedExtension error: %@", error.localizedDescription)
             }
             if let self {
-                self.onExtensionsDidUpdate?(self.installedExtensions())
+                self.notifyExtensionsDidUpdate()
             }
             completion(item != nil && error == nil)
         }
@@ -194,7 +212,7 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
                 NSLog("[Safarium] installExtensionFromCRX error: %@", error.localizedDescription)
             }
             if let self {
-                self.onExtensionsDidUpdate?(self.installedExtensions())
+                self.notifyExtensionsDidUpdate()
             }
             completion(item != nil && error == nil, error?.localizedDescription)
         }
@@ -206,7 +224,7 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
                 NSLog("[Safarium] installExtensionFromChromeWebStoreID(%@) error: %@", storeID, error.localizedDescription)
             }
             if let self {
-                self.onExtensionsDidUpdate?(self.installedExtensions())
+                self.notifyExtensionsDidUpdate()
             }
             completion(item != nil && error == nil)
         }
@@ -220,7 +238,7 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
                 NSLog("[Safarium] uninstallExtension error: %@", error.localizedDescription)
             }
             guard let self else { return }
-            self.onExtensionsDidUpdate?(self.installedExtensions())
+            self.notifyExtensionsDidUpdate()
         }
         return true
     }
@@ -231,7 +249,7 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
                 NSLog("[Safarium] setExtensionEnabled error: %@", error.localizedDescription)
             }
             if let self {
-                self.onExtensionsDidUpdate?(self.installedExtensions())
+                self.notifyExtensionsDidUpdate()
             }
             completion(ok && error == nil)
         }
@@ -243,7 +261,7 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
                 NSLog("[Safarium] setExtensionAllowInPrivate error: %@", error.localizedDescription)
             }
             if let self {
-                self.onExtensionsDidUpdate?(self.installedExtensions())
+                self.notifyExtensionsDidUpdate()
             }
             completion(ok && error == nil)
         }
@@ -259,7 +277,11 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
     }
 
     func createExtensionPopupView(forExtensionID extensionID: String, width: CGFloat, height: CGFloat, parentView: NSView) -> NSView? {
-        runtime.createExtensionPopupView(forExtensionID: extensionID, width: width, height: height, parentView: parentView)
+        runtime.createExtensionPopupView(forExtensionID: extensionID, width: width, height: height, parentView: parentView, isPrivate: false)
+    }
+
+    func createExtensionPopupView(forExtensionID extensionID: String, width: CGFloat, height: CGFloat, parentView: NSView, isPrivate: Bool) -> NSView? {
+        runtime.createExtensionPopupView(forExtensionID: extensionID, width: width, height: height, parentView: parentView, isPrivate: isPrivate)
     }
 
     func closeExtensionPopupView(forExtensionID extensionID: String) {
@@ -275,7 +297,7 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
     }
 
     func engineRuntime(_ runtime: SXEngineRuntime, didUpdateExtensions extensions: [SXExtensionItem]) {
-        onExtensionsDidUpdate?(extensions.map(Self.mapExtension))
+        notifyExtensionsDidUpdate(extensions.map(Self.mapExtension))
     }
 
     private static func mapContextMenuItem(_ item: SXExtensionContextMenuItem) -> BrowserExtensionContextMenuItem {
@@ -429,6 +451,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
             completion((surface as AnyObject?) as? IOSurface, size)
         }
     }
+
+    func clearStandbyFrame() {
+        sxTab?.clearStandbyFrame()
+    }
     private func nativeEntryID(for mode: NativePageMode) -> Int {
         switch mode {
         case .start: return NavigationSnapshotStore.startPageEntryID
@@ -543,6 +569,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         sxTab?.topContentInset = inset
     }
 
+    var usesNativeTopContentInset: Bool {
+        sxTab?.usesNativeTopContentInset ?? false
+    }
+
     func setRefractiveGlassToolbar(_ enabled: Bool) {
         sxTab?.refractiveGlassToolbar = enabled
     }
@@ -617,6 +647,14 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         sxTab.captureSnapshotForceRefresh(forceRefresh) { image in
             completion(image ?? sxTab.cachedSnapshot)
         }
+    }
+
+    func captureStandbyBeforeHide(completion: @escaping () -> Void) {
+        guard !isNativeInternalPage, let sxTab else {
+            completion()
+            return
+        }
+        sxTab.captureStandbyBeforeHide(completion: completion)
     }
 
     func prewarmHiddenSurfaceForReveal() {
@@ -1080,6 +1118,11 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     func browserTab(_ tab: SXBrowserTab, didReceiveAuthEventJSON jsonString: String) {
         if showingStartPage { return }
         delegate?.tabEngine(self, didReceiveAuthEventJSON: jsonString)
+    }
+
+    func browserTab(_ tab: SXBrowserTab, didReceiveDistractionEventJSON jsonString: String) {
+        if showingStartPage { return }
+        delegate?.tabEngine(self, didReceiveDistractionEventJSON: jsonString)
     }
 
     func browserTab(_ tab: SXBrowserTab, didOpenAuthPopupWith url: URL) {

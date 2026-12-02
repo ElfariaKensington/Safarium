@@ -38,6 +38,13 @@ final class T8SpyTab: NSObject, BrowserTabEngine {
 
     var pageZoomFactor: Double { zoom }
     var isAudioMuted: Bool { muted }
+    var usesNativeTopContentInset: Bool = false
+    var viewportHeight: CGFloat = 0
+    private(set) var appliedTopContentInsets: [CGFloat] = []
+
+    func setPageTopInset(_ inset: CGFloat) {
+        appliedTopContentInsets.append(inset)
+    }
 
     func loadURL(_ url: URL) {
         loadedURLs.append(url)

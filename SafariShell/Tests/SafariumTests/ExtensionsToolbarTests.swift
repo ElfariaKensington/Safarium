@@ -320,6 +320,43 @@ final class ExtensionsToolbarTests: HermeticTestCase {
         XCTAssertEqual(resolved.standalone["leftOfAddressBar"], ["a"], "an unplaced extension falls back to leftOfAddressBar")
     }
 
+    func testPrivateAndRegularExtensionToolbarLayoutsStaySeparate() {
+        let exts = [uiExtension("extA"), uiExtension("extB")]
+        let regular = ExtensionsToolbarCoordinator(isPrivate: false)
+        let priv1 = ExtensionsToolbarCoordinator(isPrivate: true)
+        let priv2 = ExtensionsToolbarCoordinator(isPrivate: true)
+
+        regular.update(extensions: exts)
+        priv1.update(extensions: exts)
+        priv2.update(extensions: exts)
+
+        // Hide extA in Private only
+        priv1.setHiddenFromToolbar(true, forExtensionID: "extA")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+        XCTAssertTrue(priv1.isHiddenFromToolbar("extA"))
+        XCTAssertTrue(priv2.isHiddenFromToolbar("extA"), "sibling Private coordinator must sync")
+        XCTAssertFalse(regular.isHiddenFromToolbar("extA"), "Regular coordinator must stay unaffected")
+
+        // Hide extB in Regular only
+        regular.setHiddenFromToolbar(true, forExtensionID: "extB")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+        XCTAssertTrue(regular.isHiddenFromToolbar("extB"))
+        XCTAssertFalse(priv1.isHiddenFromToolbar("extB"), "Private coordinator must stay unaffected")
+
+        // Fresh instances reload each mode's persisted state independently
+        let freshRegular = ExtensionsToolbarCoordinator(isPrivate: false).resolvePersistedLayout(for: exts)
+        let freshPrivate = ExtensionsToolbarCoordinator(isPrivate: true).resolvePersistedLayout(for: exts)
+        XCTAssertEqual(freshRegular.hidden, ["extB"])
+        XCTAssertEqual(freshPrivate.hidden, ["extA"])
+
+        // Resetting Private must leave Regular layout untouched
+        priv1.resetLayoutToDefault()
+        XCTAssertFalse(priv1.isHiddenFromToolbar("extA"))
+        XCTAssertEqual(ExtensionsToolbarCoordinator(isPrivate: false).resolvePersistedLayout(for: exts).hidden, ["extB"])
+    }
+
     func testV2LayoutIsMigratedWhenV3IsAbsent() {
         UserDefaults.standard.removeObject(forKey: Self.v3Key)
         UserDefaults.standard.set(try! JSONEncoder().encode(["trailing": ["b"]]), forKey: Self.v2Key)

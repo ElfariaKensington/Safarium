@@ -152,23 +152,31 @@ enum CustomizableToolbarItemID: String, CaseIterable, Codable {
     ]
 }
 
-/// Persistent toolbar customization state shared across windows:
+/// Persistent toolbar customization state shared across windows of the same browsing mode
+/// (regular vs Private/Incognito are stored independently):
 /// supports hiding/showing EVERY native element, moving & reordering action items across left/right sides,
 /// and adding/removing real Flexible Space and Space elements.
 final class ToolbarCustomizationStore {
-    static let shared = ToolbarCustomizationStore()
+    static let shared = ToolbarCustomizationStore(isPrivate: false)
+    static let privateShared = ToolbarCustomizationStore(isPrivate: true)
     static let didChangeNotification = Notification.Name("SafariumToolbarCustomizationDidChange")
 
-    private static let hiddenDefaultsKey = "Safarium.Toolbar.HiddenNativeIDs.v2"
-    private static let leftOrderKey = "Safarium.Toolbar.LeftActionOrder.v2"
-    private static let rightOrderKey = "Safarium.Toolbar.RightActionOrder.v2"
-    private static let leftSpacersKey = "Safarium.Toolbar.LeftSpacers.v2"
-    private static let rightSpacersKey = "Safarium.Toolbar.RightSpacers.v2"
-    private static let shieldRemovedKey = "Safarium.Toolbar.StandaloneShieldRemoved.v1"
-    private static let leftClustersKey = "Safarium.Toolbar.LeftClusters.v1"
-    private static let rightClustersKey = "Safarium.Toolbar.RightClusters.v1"
+    static func shared(isPrivate: Bool) -> ToolbarCustomizationStore {
+        isPrivate ? privateShared : shared
+    }
 
-    // Legacy v1 migration keys
+    let isPrivate: Bool
+
+    private let hiddenDefaultsKey: String
+    private let leftOrderKey: String
+    private let rightOrderKey: String
+    private let leftSpacersKey: String
+    private let rightSpacersKey: String
+    private let shieldRemovedKey: String
+    private let leftClustersKey: String
+    private let rightClustersKey: String
+
+    // Legacy v1 migration keys (regular profile only)
     private static let v1HiddenDefaultsKey = "Safarium.Toolbar.HiddenNativeIDs.v1"
     private static let v1EnabledExtrasKey = "Safarium.Toolbar.EnabledExtraIDs.v1"
 
@@ -184,31 +192,42 @@ final class ToolbarCustomizationStore {
     private(set) var leftClusters: [ToolbarCluster]
     private(set) var rightClusters: [ToolbarCluster]
 
-    init() {
+    init(isPrivate: Bool = false) {
+        self.isPrivate = isPrivate
+        let prefix = isPrivate ? "Safarium.PrivateToolbar." : "Safarium.Toolbar."
+        self.hiddenDefaultsKey = prefix + "HiddenNativeIDs.v2"
+        self.leftOrderKey = prefix + "LeftActionOrder.v2"
+        self.rightOrderKey = prefix + "RightActionOrder.v2"
+        self.leftSpacersKey = prefix + "LeftSpacers.v2"
+        self.rightSpacersKey = prefix + "RightSpacers.v2"
+        self.shieldRemovedKey = prefix + "StandaloneShieldRemoved.v1"
+        self.leftClustersKey = prefix + "LeftClusters.v1"
+        self.rightClustersKey = prefix + "RightClusters.v1"
+
         let ud = UserDefaults.standard
-        self.standaloneShieldRemoved = ud.bool(forKey: Self.shieldRemovedKey)
-        let savedLeft = ud.stringArray(forKey: Self.leftClustersKey)
-        let savedRight = ud.stringArray(forKey: Self.rightClustersKey)
+        self.standaloneShieldRemoved = ud.bool(forKey: self.shieldRemovedKey)
+        let savedLeft = ud.stringArray(forKey: self.leftClustersKey)
+        let savedRight = ud.stringArray(forKey: self.rightClustersKey)
         (self.leftClusters, self.rightClusters) = Self.normalizedClusters(
             left: savedLeft?.compactMap { ToolbarCluster(rawValue: $0) } ?? Self.defaultLeftClusters,
             right: savedRight?.compactMap { ToolbarCluster(rawValue: $0) } ?? []
         )
-        if ud.object(forKey: Self.rightOrderKey) != nil {
-            let rawHidden = ud.stringArray(forKey: Self.hiddenDefaultsKey) ?? []
+        if ud.object(forKey: self.rightOrderKey) != nil {
+            let rawHidden = ud.stringArray(forKey: self.hiddenDefaultsKey) ?? []
             self.hiddenDefaultIDs = Set(rawHidden.compactMap { CustomizableToolbarItemID(rawValue: $0) })
-            self.leftActionOrder = (ud.stringArray(forKey: Self.leftOrderKey) ?? [])
+            self.leftActionOrder = (ud.stringArray(forKey: self.leftOrderKey) ?? [])
                 .compactMap { CustomizableToolbarItemID(rawValue: $0) }
                 .filter(\.isMovableAction)
-            self.rightActionOrder = (ud.stringArray(forKey: Self.rightOrderKey) ?? [])
+            self.rightActionOrder = (ud.stringArray(forKey: self.rightOrderKey) ?? [])
                 .compactMap { CustomizableToolbarItemID(rawValue: $0) }
                 .filter(\.isMovableAction)
-            self.leftSpacers = (ud.stringArray(forKey: Self.leftSpacersKey) ?? [])
+            self.leftSpacers = (ud.stringArray(forKey: self.leftSpacersKey) ?? [])
                 .compactMap { CustomizableToolbarItemID(rawValue: $0) }
                 .filter(\.isSpacer)
-            self.rightSpacers = (ud.stringArray(forKey: Self.rightSpacersKey) ?? [])
+            self.rightSpacers = (ud.stringArray(forKey: self.rightSpacersKey) ?? [])
                 .compactMap { CustomizableToolbarItemID(rawValue: $0) }
                 .filter(\.isSpacer)
-        } else {
+        } else if !isPrivate {
             let rawHidden = ud.stringArray(forKey: Self.v1HiddenDefaultsKey) ?? []
             let oldHidden = Set(rawHidden.compactMap { CustomizableToolbarItemID(rawValue: $0) })
             let oldExtras = (ud.stringArray(forKey: Self.v1EnabledExtrasKey) ?? [])
@@ -221,6 +240,12 @@ final class ToolbarCustomizationStore {
                 rightOrder.append(def)
             }
             self.rightActionOrder = rightOrder
+            self.leftSpacers = []
+            self.rightSpacers = []
+        } else {
+            self.hiddenDefaultIDs = []
+            self.leftActionOrder = []
+            self.rightActionOrder = CustomizableToolbarItemID.defaultRightActionOrder
             self.leftSpacers = []
             self.rightSpacers = []
         }
@@ -411,14 +436,14 @@ final class ToolbarCustomizationStore {
 
     private func persistAndNotify() {
         let ud = UserDefaults.standard
-        ud.set(hiddenDefaultIDs.map(\.rawValue), forKey: Self.hiddenDefaultsKey)
-        ud.set(leftActionOrder.map(\.rawValue), forKey: Self.leftOrderKey)
-        ud.set(rightActionOrder.map(\.rawValue), forKey: Self.rightOrderKey)
-        ud.set(leftSpacers.map(\.rawValue), forKey: Self.leftSpacersKey)
-        ud.set(rightSpacers.map(\.rawValue), forKey: Self.rightSpacersKey)
-        ud.set(standaloneShieldRemoved, forKey: Self.shieldRemovedKey)
-        ud.set(leftClusters.map(\.rawValue), forKey: Self.leftClustersKey)
-        ud.set(rightClusters.map(\.rawValue), forKey: Self.rightClustersKey)
+        ud.set(hiddenDefaultIDs.map(\.rawValue), forKey: hiddenDefaultsKey)
+        ud.set(leftActionOrder.map(\.rawValue), forKey: leftOrderKey)
+        ud.set(rightActionOrder.map(\.rawValue), forKey: rightOrderKey)
+        ud.set(leftSpacers.map(\.rawValue), forKey: leftSpacersKey)
+        ud.set(rightSpacers.map(\.rawValue), forKey: rightSpacersKey)
+        ud.set(standaloneShieldRemoved, forKey: shieldRemovedKey)
+        ud.set(leftClusters.map(\.rawValue), forKey: leftClustersKey)
+        ud.set(rightClusters.map(\.rawValue), forKey: rightClustersKey)
         NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 }
@@ -443,6 +468,7 @@ final class CustomizeToolbarSheetView: NSView {
 
     private(set) var isPresented: Bool = false
     private var isDarkMode: Bool = false
+    private let toolbarStore: ToolbarCustomizationStore
     private var extensions: [BrowserExtensionItem] = []
     private var hiddenExtensionIDs = Set<String>()
 
@@ -473,7 +499,8 @@ final class CustomizeToolbarSheetView: NSView {
         case defaultSet
     }
 
-    override init(frame frameRect: NSRect) {
+    init(frame frameRect: NSRect = .zero, toolbarStore: ToolbarCustomizationStore = .shared) {
+        self.toolbarStore = toolbarStore
         super.init(frame: frameRect)
         setupHierarchy()
     }
@@ -798,7 +825,7 @@ final class CustomizeToolbarSheetView: NSView {
         for v in tileViews { v.removeFromSuperview() }
         tileViews.removeAll()
 
-        let store = ToolbarCustomizationStore.shared
+        let store = toolbarStore
 
         func makeNativeTile(_ nativeID: CustomizableToolbarItemID, kindOverride: CustomizePaletteTileView.Kind? = nil) -> CustomizePaletteTileView {
             let active = store.isVisibleInToolbar(nativeID)
@@ -825,7 +852,7 @@ final class CustomizeToolbarSheetView: NSView {
             )
             tile.onClick = { [weak self] in
                 guard let self else { return }
-                let nextVisible = !ToolbarCustomizationStore.shared.isVisibleInToolbar(nativeID)
+                let nextVisible = !self.toolbarStore.isVisibleInToolbar(nativeID)
                 self.onToggleNativeItem?(nativeID, nextVisible)
                 NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
                 self.rebuildPalette()

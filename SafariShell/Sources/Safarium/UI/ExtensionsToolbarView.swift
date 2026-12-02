@@ -55,9 +55,17 @@ final class ExtensionsToolbarCoordinator {
     var onToolbarItemsDidChange: (() -> Void)?
     var landmarkProvider: (() -> ToolbarExtensionLandmarks)?
 
-    private static let layoutDefaultsKey = "Safarium.ExtensionToolbarLayout.v3"
+    static let layoutDidChangeNotification = Notification.Name("SafariumExtensionToolbarLayoutDidChange")
+    static let regularLayoutDefaultsKey = "Safarium.ExtensionToolbarLayout.v3"
+    static let privateLayoutDefaultsKey = "Safarium.Private.ExtensionToolbarLayout.v3"
     private static let v2LayoutDefaultsKey = "Safarium.ExtensionToolbarLayout.v2"
     private static let legacyOrderDefaultsKey = "Safarium.ExtensionToolbarOrder"
+
+    let isPrivate: Bool
+    private var layoutDefaultsKey: String {
+        isPrivate ? Self.privateLayoutDefaultsKey : Self.regularLayoutDefaultsKey
+    }
+    private var layoutSyncObserver: NSObjectProtocol?
 
     struct PersistedToolbarLayout: Codable {
         var standalone: [String: [String]]
@@ -93,7 +101,8 @@ final class ExtensionsToolbarCoordinator {
 
     var isDragSessionActive: Bool { dragSession != nil }
 
-    init() {
+    init(isPrivate: Bool = false) {
+        self.isPrivate = isPrivate
         var map: [ExtensionToolbarZone: ExtensionsToolbarCapsuleView] = [:]
         for zone in ExtensionToolbarZone.standaloneZones {
             map[zone] = ExtensionsToolbarCapsuleView(zone: zone)
@@ -123,6 +132,26 @@ final class ExtensionsToolbarCoordinator {
             cap.onTriggerContextMenuItem = { [weak self] extID, itemID in
                 self?.onTriggerContextMenuItem?(extID, itemID)
             }
+        }
+
+        layoutSyncObserver = NotificationCenter.default.addObserver(
+            forName: Self.layoutDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            if let sender = note.object as AnyObject?, sender === self { return }
+            guard (note.userInfo?["isPrivate"] as? Bool) == self.isPrivate else { return }
+            let items = Array(self.allExtensionsByID.values)
+            self.update(extensions: items)
+            self.onLayoutNeedsUpdate?(true)
+            self.onToolbarItemsDidChange?()
+        }
+    }
+
+    deinit {
+        if let layoutSyncObserver {
+            NotificationCenter.default.removeObserver(layoutSyncObserver)
         }
     }
 
@@ -278,9 +307,11 @@ final class ExtensionsToolbarCoordinator {
 
     func resetLayoutToDefault() {
         hiddenFromToolbarIDs.removeAll()
-        UserDefaults.standard.removeObject(forKey: Self.layoutDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.v2LayoutDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.legacyOrderDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: layoutDefaultsKey)
+        if !isPrivate {
+            UserDefaults.standard.removeObject(forKey: Self.v2LayoutDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: Self.legacyOrderDefaultsKey)
+        }
         let items = Array(allExtensionsByID.values).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         update(extensions: items)
         persistLayout()
@@ -354,7 +385,7 @@ final class ExtensionsToolbarCoordinator {
         var placed = Set<String>()
         var resolvedHidden = Set<String>()
 
-        if let data = UserDefaults.standard.data(forKey: Self.layoutDefaultsKey),
+        if let data = UserDefaults.standard.data(forKey: layoutDefaultsKey),
            let decoded = try? JSONDecoder().decode(PersistedToolbarLayout.self, from: data) {
             if let savedHidden = decoded.hidden {
                 for id in savedHidden where validIDs.contains(id) {
@@ -384,7 +415,8 @@ final class ExtensionsToolbarCoordinator {
                 }
                 mergedTokens[zone.rawValue] = cleanTokens
             }
-        } else if let data = UserDefaults.standard.data(forKey: Self.v2LayoutDefaultsKey),
+        } else if !isPrivate,
+                  let data = UserDefaults.standard.data(forKey: Self.v2LayoutDefaultsKey),
                   let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
             for zone in ExtensionToolbarZone.standaloneZones {
                 let ids = decoded[zone.rawValue] ?? []
@@ -393,7 +425,8 @@ final class ExtensionsToolbarCoordinator {
                     placed.insert(id)
                 }
             }
-        } else if let legacyOrder = UserDefaults.standard.stringArray(forKey: Self.legacyOrderDefaultsKey), !legacyOrder.isEmpty {
+        } else if !isPrivate,
+                  let legacyOrder = UserDefaults.standard.stringArray(forKey: Self.legacyOrderDefaultsKey), !legacyOrder.isEmpty {
             for id in legacyOrder where validIDs.contains(id) && !placed.contains(id) {
                 standalone[ExtensionToolbarZone.leftOfAddressBar.rawValue, default: []].append(id)
                 placed.insert(id)
@@ -428,8 +461,13 @@ final class ExtensionsToolbarCoordinator {
             hidden: Array(hiddenFromToolbarIDs).sorted()
         )
         if let data = try? JSONEncoder().encode(payload) {
-            UserDefaults.standard.set(data, forKey: Self.layoutDefaultsKey)
+            UserDefaults.standard.set(data, forKey: layoutDefaultsKey)
         }
+        NotificationCenter.default.post(
+            name: Self.layoutDidChangeNotification,
+            object: self,
+            userInfo: ["isPrivate": isPrivate]
+        )
     }
 
     // MARK: - Free Drag & Drop Across Standalone Zones & Merged Liquid Glass Button Groups

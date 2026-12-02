@@ -136,6 +136,11 @@ class SXBrowserClient : public CefClient,
                                double progress) override;
   void OnFullscreenModeChange(CefRefPtr<CefBrowser> browser,
                               bool fullscreen) override;
+  bool OnConsoleMessage(CefRefPtr<CefBrowser> browser,
+                        cef_log_severity_t level,
+                        const CefString& message,
+                        const CefString& source,
+                        int line) override;
 
   // CefLoadHandler:
   void OnLoadingStateChange(CefRefPtr<CefBrowser> browser,

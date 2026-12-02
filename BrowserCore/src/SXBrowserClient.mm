@@ -2214,6 +2214,32 @@ void SXBrowserClient::OnFullscreenModeChange(CefRefPtr<CefBrowser> browser,
   }
 }
 
+bool SXBrowserClient::OnConsoleMessage(CefRefPtr<CefBrowser> browser,
+                                       cef_log_severity_t level,
+                                       const CefString& message,
+                                       const CefString& source,
+                                       int line) {
+  CEF_REQUIRE_UI_THREAD();
+  (void)browser;
+  (void)level;
+  (void)source;
+  (void)line;
+  std::string raw = message.ToString();
+  static const char* kPrefix = "__SX_DISTRACT__:";
+  static const size_t kPrefixLen = 16;
+  if (raw.compare(0, kPrefixLen, kPrefix) == 0) {
+    NSString* payload = [NSString stringWithUTF8String:raw.c_str() + kPrefixLen];
+    SXBrowserTab* strongTab = RetainTab();
+    if (strongTab && payload.length > 0) {
+      SXDispatchMain(^{
+        [strongTab handleDistractionEventJSON:payload];
+      });
+    }
+    return true;
+  }
+  return false;
+}
+
 void SXBrowserClient::OnFaviconURLChange(
     CefRefPtr<CefBrowser> browser,
     const std::vector<CefString>& icon_urls) {

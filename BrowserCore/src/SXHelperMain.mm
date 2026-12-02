@@ -1378,22 +1378,47 @@ class SXHelperApp : public CefApp,
 
               const wrappedQuery = function(queryInfo, cb) {
                 const q = queryInfo || {};
-                const wantsActive = !queryInfo || q.active === true || q.currentWindow === true || q.lastFocusedWindow === true;
-                if (wantsActive && activeUrl && /^https?:\/\//i.test(activeUrl)) {
-                  const p = resolveActiveTab().then(t => [t]);
+                const finish = (list) => {
                   if (typeof cb === 'function') {
-                    p.then(res => cb(res));
+                    Promise.resolve().then(() => cb(list));
                     return;
                   }
-                  return p;
+                  return Promise.resolve(list);
+                };
+                if (typeof q.incognito === 'boolean' && q.incognito !== isIncog) {
+                  return finish([]);
                 }
-                if (origQuery) return origQuery(queryInfo, cb);
-                const fallback = [Object.assign({}, tabObj)];
-                if (typeof cb === 'function') {
-                  Promise.resolve().then(() => cb(fallback));
-                  return;
+                const wantsActive = !queryInfo || q.active === true || q.currentWindow === true || q.lastFocusedWindow === true;
+                if (wantsActive) {
+                  if (activeUrl && /^https?:\/\//i.test(activeUrl)) {
+                    const p = resolveActiveTab().then(t => [t]);
+                    if (typeof cb === 'function') {
+                      p.then(res => cb(res));
+                      return;
+                    }
+                    return p;
+                  }
+                  // Native page (e.g. Private Start Page): return the synthetic active tab with the
+                  // true incognito flag instead of falling through to regular-profile Chromium tabs.
+                  if (!q.url) {
+                    return finish([Object.assign({}, tabObj)]);
+                  }
                 }
-                return Promise.resolve(fallback);
+                if (origQuery) {
+                  if (typeof cb === 'function') {
+                    origQuery(queryInfo, (tabs) => {
+                      const filtered = Array.isArray(tabs) ? tabs.filter(t => t && !!t.incognito === isIncog) : [];
+                      cb(filtered);
+                    });
+                    return;
+                  }
+                  const r = origQuery(queryInfo);
+                  if (r && typeof r.then === 'function') {
+                    return r.then(tabs => Array.isArray(tabs) ? tabs.filter(t => t && !!t.incognito === isIncog) : []);
+                  }
+                  return r;
+                }
+                return finish([Object.assign({}, tabObj)]);
               };
 
               const wrappedGet = function(id, cb) {
@@ -1637,7 +1662,7 @@ class SXHelperApp : public CefApp,
                     left: reqL >= 0 ? reqL : hostWinObj.left + Math.max(0, hostWinObj.width - reqW - 20),
                     width: reqW,
                     height: reqH,
-                    incognito: false,
+                    incognito: typeof data.incognito === 'boolean' ? data.incognito : isIncog,
                     state: 'normal',
                     type: winType,
                     alwaysOnTop: false,
@@ -1720,6 +1745,44 @@ class SXHelperApp : public CefApp,
                   try {
                     Object.defineProperty(ns, 'runtime', { value: runtimeProxy, configurable: true, writable: true });
                   } catch (_) {}
+                }
+              }
+
+              // Expose accurate Private Browsing / Incognito context on chrome.extension.*
+              // (spanning-mode popups run in Chromium's global context where inIncognitoContext defaults to false).
+              if (isIncog) {
+                if (!ns.extension) {
+                  try { ns.extension = {}; } catch (_) {}
+                }
+                if (ns.extension) {
+                  const rawExt = ns.extension;
+                  const wrappedAllowedIncog = function(cb) {
+                    if (typeof cb === 'function') {
+                      Promise.resolve().then(() => cb(true));
+                      return;
+                    }
+                    return Promise.resolve(true);
+                  };
+                  try {
+                    Object.defineProperty(rawExt, 'inIncognitoContext', { value: true, configurable: true, writable: true });
+                    Object.defineProperty(rawExt, 'isAllowedIncognitoAccess', { value: wrappedAllowedIncog, configurable: true, writable: true });
+                  } catch (_) {
+                    try { rawExt.inIncognitoContext = true; } catch (_2) {}
+                    try { rawExt.isAllowedIncognitoAccess = wrappedAllowedIncog; } catch (_2) {}
+                  }
+                  if (rawExt.inIncognitoContext !== true) {
+                    const extProxy = new Proxy(rawExt, {
+                      get(target, prop) {
+                        if (prop === 'inIncognitoContext') return true;
+                        if (prop === 'isAllowedIncognitoAccess') return wrappedAllowedIncog;
+                        const v = Reflect.get(target, prop, target);
+                        return typeof v === 'function' ? v.bind(target) : v;
+                      }
+                    });
+                    try {
+                      Object.defineProperty(ns, 'extension', { value: extProxy, configurable: true, writable: true });
+                    } catch (_) {}
+                  }
                 }
               }
 
@@ -2398,182 +2461,38 @@ class SXHelperApp : public CefApp,
           document.addEventListener('DOMContentLoaded', disableRootBlinkOverscroll, { once: true, passive: true });
         }
 
-        // Page under the toolbar (Safari's obscured top inset). Safarium's web view runs behind its translucent
-        // toolbar, so the page gets a top inset of the toolbar's height: nothing is hidden at the top, and scrolled
-        // content slides under the glass. The band above the page is painted in the colour of whatever sits right
-        // below it (the glass blurs it). Fixed/sticky bars pinned near the top, and full-width app chrome placed
-        // absolutely on the initial containing block (which ignores the inset), move down by the same amount.
-        // The inset comes from native per tab (0 for sign-in popups); __sxSetTopInset(px) updates it.
+        // Obscured top content inset is handled natively in C++ by Chromium 156 (WebContentsViewCocoa /
+        // RenderWidgetHostViewCocoa / Blink WebViewImpl), so ZERO CSS border-top, ZERO fixed/sticky inline
+        // `top` shifting, ZERO 100vh child clamping, and ZERO IntersectionObserver proxying run in JS.
+        // Only root scrollbar hiding (`WebViewportScrollerView` renders the scrollbar below the toolbar in AppKit)
+        // and lightweight read-only scroll/DOM mutation hooks remain.
         const sxTopInset = {
-          px: Math.max(0, Math.round(Number(initialTopInset) || 0)),
-          glassMode: !!initialGlassMode,
+          px: 0,
           lastScrollAt: -1e9,
           noteScroll: function() { this.lastScrollAt = performance.now(); },
           isScrolling: function() { return (performance.now() - this.lastScrollAt) < 100; },
-          setFixedEdgeColor: null, onInsetChanged: null, onShiftedChanged: null, fixedBars: new Set()
+          onDomChildMutation: null,
+          probeNow: null,
+          forgetReported: null
         };
-        // Viewport-rooted IntersectionObservers: the visible viewport starts at the toolbar line, not at y=0
-        // (that band is the inset under the glass). Sites decide "header is stuck" or "section in view" with
-        // observers against the viewport top -- apple.com's local nav only turns on its frosted background
-        // when its observer (rootMargin -navHeight) stops intersecting, which never happened with the nav
-        // re-pinned at top:inset, so page text showed through it. Moving the implicit root's top edge down by
-        // the inset restores those semantics. A Proxy keeps name/length/prototype and [native code] intact.
-        (function adjustViewportIntersectionObservers() {
-          const NativeIO = window.IntersectionObserver;
-          if (typeof NativeIO !== 'function' || typeof Proxy !== 'function') return;
-          const KEYS = ['root', 'rootMargin', 'threshold', 'scrollMargin', 'trackVisibility', 'delay'];
-          function adjusted(opts) {
-            const h = sxTopInset.px;
-            if (h <= 0 || window.top !== window) return null;
-            const src = (opts && typeof opts === 'object') ? opts : {};
-            const root = src.root;
-            if (root !== undefined && root !== null && root !== document) return null;
-            const parts = String(src.rootMargin === undefined ? '0px' : src.rootMargin).trim().split(/\s+/);
-            if (parts.length < 1 || parts.length > 4 || parts[0] === '') return null;
-            const m = /^(-?\d*\.?\d+)(px|%)?$/.exec(parts[0]);
-            if (!m || (!m[2] && parseFloat(m[1]) !== 0)) return null;
-            const topPx = m[2] === '%' ? parseFloat(m[1]) * (window.innerHeight || 0) / 100 : parseFloat(m[1]);
-            const right = parts[1] || parts[0];
-            const bottom = parts[2] || parts[0];
-            const left = parts[3] || right;
-            const out = {};
-            for (const k of KEYS) { if (src[k] !== undefined) out[k] = src[k]; }
-            out.rootMargin = (topPx - h) + 'px ' + right + ' ' + bottom + ' ' + left;
-            return out;
-          }
-          const proxy = new Proxy(NativeIO, {
-            construct(target, args, newTarget) {
-              const nt = newTarget === proxy ? target : newTarget;
-              let next = null;
-              try { next = adjusted(args[1]); } catch (_) { next = null; }
-              if (next) {
-                try { return Reflect.construct(target, [args[0], next], nt); } catch (_) {}
-              }
-              return Reflect.construct(target, args, nt);
-            }
-          });
-          try {
-            Object.defineProperty(NativeIO.prototype, 'constructor', {
-              value: proxy, writable: true, enumerable: false, configurable: true
-            });
-            Object.defineProperty(window, 'IntersectionObserver', {
-              value: proxy, writable: true, enumerable: false, configurable: true
-            });
-          } catch (_) {}
-        })();
 
-        (function installUnderToolbarInset() {
-          const MAX_SHIFTED_TOP = 160;          // bars pinned lower than this (dialogs, toasts) are left alone
-          const PROBE_XS = [0.02, 0.08, 0.16, 0.35, 0.5, 0.65, 0.84, 0.92, 0.98];
-          const SCROLL_PROBE_XS = [0.2, 0.5, 0.8];
+        (function installRootScrollbarAndOverscrollStyle() {
           let sheet = null;
           let styleEl = null;
-          let shelfEl = null;
-          let lastSheetText = null;
-          let edgeColor = 'transparent';
-          let fixedEdgeColor = null;
-          const shifted = new Map();            // element -> { base, pos, inline, prio, selfMaxH, clamped }
-          // Hosts whose ::before/::after is a fixed layer at the top of the viewport (header backgrounds drawn as
-          // a pseudo-element, e.g. a store header's `#hdr::before { position: fixed; top: 0; height: 72px }`). A pseudo
-          // cannot take an inline `top`, so the host gets a `data-sx-pshift` token and the sheet translates that
-          // pseudo down by the inset. Without this the bar's content moved below the toolbar while its background
-          // stayed under it, and the page scrolled visibly through a "transparent" header.
-          const pseudoShifted = new Map();      // host element -> 'b' | 'a' | 'b a'
-          const dirtyShifted = new Set();
-          const watchedUnshifted = new Set();   // previously-shifted elements that switched to relative/static
-          const watchedAttrNodes = new WeakSet();
-          let selfMutating = 0;
-          let observer = null;
-          let rootAttrObserver = null;
-          let shiftedAttrObserver = null;
-          // Observe childList only across subtrees (never attributes:true on whole subtree, which forces
-          // Blink to allocate MutationRecords for every class/style change on every DOM element).
-          // Shifted elements + ancestors are watched directly by shiftedAttrObserver, and html/body
-          // attributes are watched directly without subtree by rootAttrObserver.
-          const OBSERVE_OPTS = { childList: true, subtree: true };
-          const observedRoots = new WeakSet();
-          // Mutations inside a shadow root never reach the document observer; watch each root the probe enters.
-          function observeRoot(root) {
-            if (!observer || observedRoots.has(root)) return;
-            observedRoots.add(root);
-            try { observer.observe(root, OBSERVE_OPTS); } catch (_) {}
-          }
-
-          function rememberUnshifted(el) {
-            if (!el || !el.isConnected) return;
-            watchedUnshifted.add(el);
-            if (watchedUnshifted.size > 24) {
-              const first = watchedUnshifted.values().next().value;
-              if (first) watchedUnshifted.delete(first);
-            }
-          }
-
-          // Watch all attributes (no subtree) directly on a shifted element and its close ancestors so
-          // framework state attributes like YouTube's `ytd-feed-filter-chip-bar-renderer[not-sticky]`
-          // unshift/reshift in the same frame's microtask before Chromium paints.
-          function watchElementChain(el) {
-            if (!shiftedAttrObserver || !el) return;
-            for (let p = el, hop = 0; p && p !== document.body && p !== document.documentElement && hop < 5;
-                 p = p.parentElement || (p.parentNode && p.parentNode.host) || null, hop++) {
-              if (watchedAttrNodes.has(p)) continue;
-              watchedAttrNodes.add(p);
-              try { shiftedAttrObserver.observe(p, { attributes: true }); } catch (_) {}
-            }
-          }
-
-          sxTopInset.setFixedEdgeColor = function(rgb) {
-            const next = (rgb && rgb.length >= 3)
-              ? ('rgb(' + Math.round(rgb[0]) + ', ' + Math.round(rgb[1]) + ', ' + Math.round(rgb[2]) + ')')
-              : null;
-            if (next !== fixedEdgeColor) {
-              fixedEdgeColor = next;
-              // In Liquid Glass mode, ToolbarGlassView draws the clear-glass -> opaque fixed bar gradient
-              // natively; never paint an opaque DOM shelf behind the glass or invalidate page stylesheets.
-              if (!sxTopInset.glassMode) {
-                writeSheet();
-              }
-            }
-          };
-
-          window.__sxSetGlassMode = function(on) {
-            const next = !!on;
-            if (next === sxTopInset.glassMode) return;
-            sxTopInset.glassMode = next;
-            writeSheet();
-          };
-
+          let lastText = null;
           function isFullscreenActive() {
             return !!(document.fullscreenElement || document.webkitFullscreenElement);
           }
-
-          function css() {
+          function syncStyle() {
             const obRule = '[data-sx-oby]{overscroll-behavior-y:contain !important;}' +
                            '[data-sx-obx]{overscroll-behavior-x:contain !important;}';
-            const h = sxTopInset.px;
-            if (h <= 0 || isFullscreenActive()) {
-              return '@media screen{' + obRule + '[data-sx-fixed-shelf]{display:none !important;}}';
-            }
-            const showShelf = !sxTopInset.glassMode && !!fixedEdgeColor;
-            const shelfRule = showShelf
-              ? ('[data-sx-fixed-shelf]{display:block !important;position:fixed !important;top:0 !important;' +
-                 'left:0 !important;right:0 !important;height:' + h + 'px !important;background:' + fixedEdgeColor +
-                 ' !important;pointer-events:none !important;z-index:2147483645 !important;margin:0 !important;padding:0 !important;border:0 !important;}')
-              : '[data-sx-fixed-shelf]{display:none !important;}';
-            const pseudoRule = '[data-sx-pshift~="b"]::before{translate:0 ' + h + 'px !important;}' +
-                               '[data-sx-pshift~="a"]::after{translate:0 ' + h + 'px !important;}';
-            return '@media screen{' + obRule + pseudoRule +
-                   'html{border-top:' + h + 'px solid ' + edgeColor + ' !important;' +
-                   'scroll-padding-top:' + h + 'px !important;box-sizing:border-box !important;' +
-                   'scrollbar-width:none !important;}' +
-                   shelfRule + '}';
-          }
-          // Both an adopted sheet (works before <html> exists) and a <style> under <html> (survives pages that
-          // reassign document.adoptedStyleSheets). Never call sheet.replaceSync when text is unchanged: replacing
-          // an adopted stylesheet invalidates style across the entire document and every shadow root.
-          function writeSheet() {
-            const text = css();
-            if (text !== lastSheetText) {
-              lastSheetText = text;
+            const hideRootSb = (!isFullscreenActive() && window.top === window && !window.opener &&
+                                location.protocol !== 'devtools:' && location.protocol !== 'chrome-extension:')
+              ? 'html{scrollbar-width:none !important;}'
+              : '';
+            const text = '@media screen{' + obRule + hideRootSb + '}';
+            if (text !== lastText) {
+              lastText = text;
               try {
                 if (!sheet) sheet = new CSSStyleSheet();
                 sheet.replaceSync(text);
@@ -2591,1144 +2510,28 @@ class SXHelperApp : public CefApp,
                 if (!styleEl) { styleEl = document.createElement('style'); styleEl.setAttribute('data-sx-inset', ''); }
                 if (styleEl.textContent !== text) styleEl.textContent = text;
                 if (styleEl.parentNode !== root) root.appendChild(styleEl);
-                if (!sxTopInset.glassMode && fixedEdgeColor && sxTopInset.px > 0 && !isFullscreenActive()) {
-                  if (!shelfEl) {
-                    shelfEl = document.createElement('div');
-                    shelfEl.setAttribute('data-sx-fixed-shelf', '');
-                    shelfEl.setAttribute('aria-hidden', 'true');
-                  }
-                  if (shelfEl.parentNode !== root) root.appendChild(shelfEl);
-                } else if (shelfEl && shelfEl.parentNode) {
-                  shelfEl.parentNode.removeChild(shelfEl);
-                }
               }
             } catch (_) {}
           }
-
-          function pxTop(cs) {
-            const t = cs.top;
-            if (!t || !/px$/.test(t)) return null;
-            const v = parseFloat(t);
-            return isFinite(v) ? v : null;
+          syncStyle();
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', syncStyle, { once: true, passive: true });
           }
-
-          // Our own writes must never animate (a page's `transition: all` would slide the bar down).
-          function writeTop(el, value, prio) {
-            selfMutating++;
-            try {
-              const prevTransition = el.style.getPropertyValue('transition');
-              const prevTransitionPrio = el.style.getPropertyPriority('transition');
-              let needsSuppress = false;
-              if (el.isConnected) {
-                if (prevTransition && prevTransition !== 'none') {
-                  needsSuppress = true;
-                } else {
-                  try {
-                    const td = window.getComputedStyle(el).transitionDuration;
-                    needsSuppress = !!(td && td !== '0s' && td !== '0ms');
-                  } catch (_) {}
-                }
-              }
-              if (needsSuppress) el.style.setProperty('transition', 'none', 'important');
-              if (value) el.style.setProperty('top', value, prio || ''); else el.style.removeProperty('top');
-              if (needsSuppress) {
-                void el.offsetTop;
-                if (prevTransition) el.style.setProperty('transition', prevTransition, prevTransitionPrio);
-                else el.style.removeProperty('transition');
-              }
-            } finally {
-              selfMutating--;
-            }
-          }
-
-          function encodeShiftMeta(base, applied, prio, inline) {
-            return String(base) + '|' + String(applied) + '|' + (prio || '') + '|' + (inline || '');
-          }
-
-          function decodeShiftMeta(raw) {
-            if (!raw) return null;
-            const p1 = raw.indexOf('|');
-            if (p1 < 0) return null;
-            const p2 = raw.indexOf('|', p1 + 1);
-            if (p2 < 0) return null;
-            const p3 = raw.indexOf('|', p2 + 1);
-            if (p3 < 0) return null;
-            const base = parseFloat(raw.slice(0, p1));
-            const applied = parseFloat(raw.slice(p1 + 1, p2));
-            if (!isFinite(base) || !isFinite(applied)) return null;
-            return { base: base, applied: applied, prio: raw.slice(p2 + 1, p3), inline: raw.slice(p3 + 1) };
-          }
-
-          function onInitialContainingBlock(el) {
-            for (let p = el.parentElement || (el.parentNode && el.parentNode.host) || null; p;
-                 p = p.parentElement || (p.parentNode && p.parentNode.host) || null) {
-              const cs = window.getComputedStyle(p);
-              if (cs.position !== 'static' || cs.transform !== 'none' || cs.filter !== 'none' ||
-                  cs.contain === 'paint' || cs.contain === 'strict' || cs.contain === 'content') return false;
-            }
-            return true;
-          }
-
-          // For `position: fixed`, only transform/filter/perspective/contain(layout|paint|strict|content)
-          // or backdrop-filter create a local containing block instead of the viewport.
-          function onFixedContainingBlock(el) {
-            for (let p = el.parentElement || (el.parentNode && el.parentNode.host) || null;
-                 p && p !== document.documentElement;
-                 p = p.parentElement || (p.parentNode && p.parentNode.host) || null) {
-              const cs = window.getComputedStyle(p);
-              if (cs.transform !== 'none' || cs.filter !== 'none' || cs.perspective !== 'none' ||
-                  cs.backdropFilter !== 'none' ||
-                  cs.contain === 'layout' || cs.contain === 'paint' ||
-                  cs.contain === 'strict' || cs.contain === 'content') {
-                return false;
-              }
-            }
-            return true;
-          }
-
-          function hasAutoTop(el) {
-            try {
-              if (el.computedStyleMap) {
-                const topVal = el.computedStyleMap().get('top');
-                if (topVal && String(topVal) === 'auto') return true;
-              }
-            } catch (_) {}
-            return false;
-          }
-
-          // A sticky element sticks to its nearest scroll container. Only one that sticks to the viewport, or to an
-          // inner scroller whose natural document-space top sits under the toolbar, needs the inset. ChatGPT's
-          // `#page-header` sticks inside the thread scroller, which already starts below `html { border-top }`:
-          // even if the document temporarily scrolls by a few pixels, shifting `#page-header` by `+h` drops it
-          // directly over scrolled conversation text.
-          function stickyNeedsInset(el) {
-            const h = sxTopInset.px;
-            const sy = window.scrollY || 0;
-            for (let n = el.assignedSlot || el.parentElement || (el.parentNode && el.parentNode.host) || null, hop = 0;
-                 n && n !== document.body && n !== document.documentElement && hop < 48;
-                 n = n.assignedSlot || n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
-              let ncs;
-              try { ncs = window.getComputedStyle(n); } catch (_) { return true; }
-              const ox = ncs.overflowX, oy = ncs.overflowY;
-              if ((ox === 'visible' || ox === 'clip') && (oy === 'visible' || oy === 'clip')) continue;
-              const top = n.getBoundingClientRect().top + (parseFloat(ncs.borderTopWidth) || 0);
-              const docTop = top + sy;
-              if (docTop >= h - 1) return false;
-              return top >= -1 && top < h - 1;
-            }
-            return true;
-          }
-
-          function hasPositionAnchor(cs) {
-            return !!(cs.positionAnchor && cs.positionAnchor !== 'none' && cs.positionAnchor !== 'normal');
-          }
-
-          // True when the element's own transform or a non-viewport containing block (not our inline top) put it
-          // at least 1px past its authored top and at/below the toolbar. `isShifted`: rect includes our offset.
-          function selfPlacedBelowToolbar(el, cs, base, isShifted) {
-            const h = sxTopInset.px;
-            const u = el.getBoundingClientRect().top - (isShifted ? h : 0);
-            if (u < h - 1 || u - base <= 1) return false;
-            return cs.transform !== 'none' || (cs.position === 'fixed' && !onFixedContainingBlock(el));
-          }
-
-          function qualifies(el, cs) {
-            const pos = cs.position;
-            if (pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') return null;
-            // Anchor-positioned and top-layer popover overlays (including extension autofill menus like Bitwarden)
-            // compute placement directly from their anchor's getBoundingClientRect() which already includes the inset.
-            if (hasPositionAnchor(cs)) return null;
-            if (el.hasAttribute && el.hasAttribute('popover')) return null;
-            if (pos === 'fixed' && el.tagName && el.tagName.indexOf('-') > 0 && !el.shadowRoot &&
-                (parseInt(cs.zIndex, 10) || 0) >= 2000000000) return null;
-            // A fixed/absolute/sticky element with authored `top: auto` already inherits its static flow position
-            // below `html { border-top }`; `getComputedStyle(el).top` resolves that static offset to px, so shifting
-            // it would double-offset elements like Reddit's `#flex-left-nav-container`.
-            if (hasAutoTop(el)) return null;
-            const top = pxTop(cs);
-            if (top === null || top < -1 || top > MAX_SHIFTED_TOP) return null;
-            if (pos === 'sticky' && !stickyNeedsInset(el)) return null;
-            const r = el.getBoundingClientRect();
-            if (r.width < 1 || r.height < 1) return null;
-            // Elements a transform (Floating UI / Radix poppers) or a local containing block (an already-shifted
-            // `contain: layout` portal) already placed below the toolbar must not be shifted a second time. Plain
-            // fixed bars whose authored top is merely >= the inset (YouTube's chips bar at top: 56px under the
-            // masthead) still shift with the bars above them.
-            if (selfPlacedBelowToolbar(el, cs, top, false)) return null;
-            if (pos === 'absolute') {
-              // Only full-width app chrome: tooltips/menus placed from getBoundingClientRect already include it.
-              if (r.width < (window.innerWidth || 1) * 0.6 || !onInitialContainingBlock(el)) return null;
-            }
-            return top;
-          }
-
-          // A fixed ::before/::after drawn under the toolbar. `top` must be authored (an auto top resolves to its
-          // static position, which html's border-top already keeps below the toolbar, so it is never < inset), the
-          // host must not give it a local containing block, and it must not use `translate` itself.
-          function pseudoQualifies(el, which, ours) {
-            let pcs;
-            try { pcs = window.getComputedStyle(el, which); } catch (_) { return false; }
-            if (!pcs || pcs.content === 'none' || pcs.content === 'normal' || pcs.display === 'none') return false;
-            if (pcs.position !== 'fixed') return false;
-            if (!ours && pcs.translate && pcs.translate !== 'none') return false;
-            const top = pxTop(pcs);
-            if (top === null || top < -1 || top >= sxTopInset.px - 1) return false;
-            if ((parseFloat(pcs.height) || 0) < 1 || (parseFloat(pcs.width) || 0) < 1) return false;
-            let hcs;
-            try { hcs = window.getComputedStyle(el); } catch (_) { return false; }
-            if (hcs.transform !== 'none' || hcs.filter !== 'none' || hcs.perspective !== 'none' ||
-                hcs.backdropFilter !== 'none' || hcs.contain === 'layout' || hcs.contain === 'paint' ||
-                hcs.contain === 'strict' || hcs.contain === 'content') return false;
-            return onFixedContainingBlock(el);
-          }
-
-          function writePseudoToken(el, token) {
-            selfMutating++;
-            try {
-              if (token) el.setAttribute('data-sx-pshift', token); else el.removeAttribute('data-sx-pshift');
-            } catch (_) {} finally { selfMutating--; }
-          }
-
-          function updatePseudoShift(el) {
-            if (!el || el === document.documentElement || !el.getAttribute) return;
-            const cur = pseudoShifted.get(el) || '';
-            if (!el.isConnected) {
-              if (cur) { pseudoShifted.delete(el); writePseudoToken(el, null); }
-              return;
-            }
-            const parts = [];
-            if (pseudoQualifies(el, '::before', cur.indexOf('b') >= 0)) parts.push('b');
-            if (pseudoQualifies(el, '::after', cur.indexOf('a') >= 0)) parts.push('a');
-            const next = parts.join(' ');
-            if (next === cur) return;
-            if (next) { pseudoShifted.set(el, next); watchElementChain(el); } else pseudoShifted.delete(el);
-            writePseudoToken(el, next || null);
-          }
-
-          function reconcilePseudoShifted() {
-            for (const el of Array.from(pseudoShifted.keys())) updatePseudoShift(el);
-          }
-
-          function shift(el) {
-            if (el !== document.body) updatePseudoShift(el);
-            if (shifted.has(el) || el === document.documentElement || el === document.body) return;
-            let cs;
-            try { cs = window.getComputedStyle(el); } catch (_) { return; }
-            let baseTop = null;
-            let origInline = el.style.getPropertyValue('top');
-            let origPrio = el.style.getPropertyPriority('top');
-            // Guard against cloned or re-attached nodes that already carry our shifted inline `top`:
-            // recover the original base/inline instead of adding sxTopInset.px a second time.
-            const meta = decodeShiftMeta(el.getAttribute && el.getAttribute('data-sx-shifted-top'));
-            if (meta) {
-              const curNum = parseFloat(origInline);
-              if (origPrio === 'important' && isFinite(curNum) && Math.abs(curNum - meta.applied) < 0.15) {
-                const pos = cs.position;
-                if ((pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') ||
-                    (pos === 'absolute' && !onInitialContainingBlock(el))) {
-                  writeTop(el, meta.inline, meta.prio);
-                  selfMutating++;
-                  try { el.removeAttribute('data-sx-shifted-top'); } catch (_) {} finally { selfMutating--; }
-                  return;
-                }
-                baseTop = meta.base;
-                origInline = meta.inline;
-                origPrio = meta.prio;
-              } else {
-                selfMutating++;
-                try { el.removeAttribute('data-sx-shifted-top'); } catch (_) {} finally { selfMutating--; }
-              }
-            }
-            if (baseTop === null) {
-              baseTop = qualifies(el, cs);
-              if (baseTop === null) return;
-            }
-            const vh = window.innerHeight || 1;
-            const preRect = el.getBoundingClientRect();
-            const wasViewportHeightFixed = (cs.position === 'fixed' &&
-                                            preRect.bottom >= vh - 2 && preRect.height >= vh * 0.5);
-            const appliedTop = baseTop + sxTopInset.px;
-            const rec = { base: baseTop, pos: cs.position, inline: origInline, prio: origPrio,
-                          selfMaxH: null, clamped: null };
-            shifted.set(el, rec);
-            watchedUnshifted.delete(el);
-            watchElementChain(el);
-            writeTop(el, appliedTop + 'px', 'important');
-            selfMutating++;
-            try { el.setAttribute('data-sx-shifted-top', encodeShiftMeta(baseTop, appliedTop, origPrio, origInline)); } catch (_) {} finally { selfMutating--; }
-            if (wasViewportHeightFixed && el.getBoundingClientRect().bottom > vh + 1) {
-              // Fixed 100vh/100dvh modals, <dialog> top-layer sheets, and full-height drawers lack bottom:0, so
-              // shifting top down by the toolbar inset would push their bottom controls off-screen.
-              rec.selfMaxH = { value: el.style.getPropertyValue('max-height'),
-                               prio: el.style.getPropertyPriority('max-height') };
-              el.style.setProperty('max-height', 'calc(100dvh - ' + appliedTop + 'px)', 'important');
-            }
-            if (cs.position === 'fixed') {
-              clampViewportTallChildren(el, rec, baseTop);
-            }
-          }
-
-          // A full-viewport fixed overlay or fixed sidebar (top 0, inset 0) shrinks once its top moves below the
-          // toolbar, but descendants inside it sized to `100vh`/`100dvh` (e.g. ChatGPT's `#ds-sidebar > div` or
-          // Reddit's lightbox `.dialog-panel`) still evaluate to the full window height and clip their bottom footer
-          // off-screen. Only ever run on `position: fixed` viewport-bounded containers (NEVER `position: absolute`
-          // document roots like YouTube's `<ytd-app>`) and only clamp true `100vh`/`100dvh` boxes (never taller
-          // scrolling feeds); restored on `unshift`.
-          function clampViewportTallChildren(el, rec, top) {
-            if (top > 1 || rec.pos !== 'fixed') return;
-            const h = sxTopInset.px;
-            const vh = window.innerHeight || 1;
-            const er = el.getBoundingClientRect();
-            if (er.height > vh + 2) return;
-            const capExpr = 'calc(100dvh - ' + h + 'px)';
-            let queue = [];
-            try {
-              if (el.shadowRoot) {
-                for (let i = 0; i < el.shadowRoot.children.length && i < 24; i++) queue.push(el.shadowRoot.children[i]);
-              }
-              for (let i = 0; i < el.children.length && i < 24; i++) queue.push(el.children[i]);
-            } catch (_) { return; }
-            let visited = 0;
-            for (let depth = 0; depth < 5 && queue.length && visited < 80; depth++) {
-              const next = [];
-              for (let i = 0; i < queue.length && visited < 80; i++) {
-                const kid = queue[i];
-                visited++;
-                if (!kid || kid.nodeType !== 1) continue;
-                let kcs;
-                try { kcs = window.getComputedStyle(kid); } catch (_) { continue; }
-                if (kcs.display === 'none' || kcs.position === 'fixed') continue;
-                if (kcs.display === 'contents') {
-                  for (let j = 0; j < kid.children.length && j < 16; j++) next.push(kid.children[j]);
-                  continue;
-                }
-                const kr = kid.getBoundingClientRect();
-                if (kcs.position === 'absolute') {
-                  // Full-height inset-0 absolute wrappers (like ChatGPT `#ds-sidebar`) host 100dvh inner flex columns.
-                  if (kr.height >= vh - h - 4 && kr.height <= vh + 4 && kr.top <= h + 4) {
-                    for (let j = 0; j < kid.children.length && j < 16; j++) next.push(kid.children[j]);
-                  }
-                  continue;
-                }
-                if (kr.height >= vh - 2 && kr.height <= vh + 4 && kr.bottom > vh + 1) {
-                  if (!rec.clamped || !rec.clamped.some(function(c) { return c.el === kid; })) {
-                    if (!rec.clamped) rec.clamped = [];
-                    const isExactVh = Math.abs(kr.height - vh) <= 2;
-                    rec.clamped.push({
-                      el: kid,
-                      value: kid.style.getPropertyValue('max-height'),
-                      prio: kid.style.getPropertyPriority('max-height'),
-                      hVal: isExactVh ? kid.style.getPropertyValue('height') : null,
-                      hPrio: isExactVh ? kid.style.getPropertyPriority('height') : null
-                    });
-                    selfMutating++;
-                    try {
-                      kid.style.setProperty('max-height', capExpr, 'important');
-                      if (isExactVh) kid.style.setProperty('height', capExpr, 'important');
-                    } catch (_) {} finally { selfMutating--; }
-                  }
-                  for (let j = 0; j < kid.children.length && j < 16; j++) next.push(kid.children[j]);
-                } else if (kr.height >= vh - h - 4 && kr.height <= vh + 4 && kr.top <= h + 4) {
-                  for (let j = 0; j < kid.children.length && j < 16; j++) next.push(kid.children[j]);
-                }
-              }
-              queue = next;
-            }
-          }
-
-          function unshift(el) {
-            const rec = shifted.get(el);
-            if (!rec) return;
-            shifted.delete(el);
-            dirtyShifted.delete(el);
-            // Restore inline styles even when `!el.isConnected`: SPA routers (Reddit Shreddit, Vue KeepAlive,
-            // Turbo) cache detached DOM trees in memory and re-attach them on Back/Forward. Leaving our shifted
-            // `top: Npx !important` on a detached node caused `shift()` to add `sxTopInset.px` a second time.
-            selfMutating++;
-            try {
-              writeTop(el, rec.inline, rec.prio);
-              if (el.removeAttribute) el.removeAttribute('data-sx-shifted-top');
-              if (rec.selfMaxH) {
-                if (rec.selfMaxH.value) el.style.setProperty('max-height', rec.selfMaxH.value, rec.selfMaxH.prio);
-                else el.style.removeProperty('max-height');
-              }
-            } catch (_) {} finally { selfMutating--; }
-            if (rec.clamped) {
-              selfMutating++;
-              try {
-                for (const c of rec.clamped) {
-                  if (!c.el) continue;
-                  try {
-                    if (c.value) c.el.style.setProperty('max-height', c.value, c.prio); else c.el.style.removeProperty('max-height');
-                    if (c.hVal !== null && c.hVal !== undefined) {
-                      if (c.hVal) c.el.style.setProperty('height', c.hVal, c.hPrio || '');
-                      else c.el.style.removeProperty('height');
-                    }
-                  } catch (_) {}
-                }
-              } finally { selfMutating--; }
-            }
-          }
-
-          function matchesOurShift(el, rec) {
-            const expectedNum = rec.base + sxTopInset.px;
-            const cur = el.style.getPropertyValue('top');
-            const curNum = parseFloat(cur);
-            return (el.style.getPropertyPriority('top') === 'important' &&
-                    isFinite(curNum) && Math.abs(curNum - expectedNum) < 0.15);
-          }
-
-          // Re-read a shifted element from the page's own styles (its class/attribute/style changed).
-          function refresh(el) {
-            const rec = shifted.get(el);
-            if (!rec) return;
-            if (!matchesOurShift(el, rec)) {
-              rec.inline = el.style.getPropertyValue('top');  // the page wrote its own inline top: keep it as the base
-              rec.prio = el.style.getPropertyPriority('top');
-            }
-            unshift(el);
-            shift(el);
-            if (!shifted.has(el) && el.isConnected) {
-              rememberUnshifted(el);
-            }
-          }
-
-          // Lightweight validation of already-shifted and recently-unshifted elements so elements switching
-          // between fixed/sticky and relative/static (e.g. YouTube `#chips-wrapper` toggling `[not-sticky]`
-          // at scrollY = 0) never keep a stale `top: Npx !important` offset.
-          function reconcileShifted(allowClampChildren) {
-            reconcilePseudoShifted();
-            for (const [el, rec] of Array.from(shifted.entries())) {
-              if (!el.isConnected) { unshift(el); continue; }
-              let cs;
-              try { cs = window.getComputedStyle(el); } catch (_) { continue; }
-              const pos = cs.position;
-              if ((pos !== 'fixed' && pos !== 'sticky' && pos !== 'absolute') ||
-                  hasPositionAnchor(cs) ||
-                  (pos === 'absolute' && !onInitialContainingBlock(el)) ||
-                  (pos === 'sticky' && !stickyNeedsInset(el)) ||
-                  selfPlacedBelowToolbar(el, cs, rec.base, true)) {
-                unshift(el);
-                rememberUnshifted(el);
-                continue;
-              }
-              if (pos !== rec.pos || !matchesOurShift(el, rec)) {
-                refresh(el);
-                continue;
-              }
-              if (allowClampChildren && rec.pos === 'fixed' && rec.base <= 1) {
-                clampViewportTallChildren(el, rec, rec.base);
-              }
-            }
-            for (const el of Array.from(watchedUnshifted)) {
-              if (!el.isConnected) { watchedUnshifted.delete(el); continue; }
-              if (shifted.has(el)) { watchedUnshifted.delete(el); continue; }
-              let cs;
-              try { cs = window.getComputedStyle(el); } catch (_) { continue; }
-              if (qualifies(el, cs) !== null) {
-                watchedUnshifted.delete(el);
-                shift(el);
-              }
-            }
-          }
-
-          function parseRgba(bg) {
-            if (!bg || bg === 'transparent') return null;
-            const m = bg.match(/rgba?\(([^)]+)\)/);
-            if (!m) return null;
-            const parts = m[1].split(/[\s,\/]+/).filter(Boolean);
-            if (parts.length < 3) return null;
-            const r = parseFloat(parts[0]), g = parseFloat(parts[1]), b = parseFloat(parts[2]);
-            const a = parts.length > 3 ? parseFloat(parts[3]) : 1;
-            if (!isFinite(r) || !isFinite(g) || !isFinite(b) || !isFinite(a) || a <= 0.005) return null;
-            return [r, g, b, Math.min(1, Math.max(0, a))];
-          }
-
-          function updateEdgeColor() {
-            let c = null;
-            try {
-              const vw = window.innerWidth || 1;
-              const stack = document.elementsFromPoint(vw * 0.5, sxTopInset.px + 2) || [];
-              let accR = 0, accG = 0, accB = 0, remA = 1.0;
-              const candidates = [];
-              for (let i = 0; i < stack.length && i < 16; i++) {
-                const el = stack[i];
-                if (!el || el === document.documentElement || el === shelfEl) continue;
-                candidates.push(el);
-              }
-              if (document.body && candidates.indexOf(document.body) === -1) candidates.push(document.body);
-              if (document.documentElement) candidates.push(document.documentElement);
-
-              for (let i = 0; i < candidates.length && remA > 0.015; i++) {
-                const el = candidates[i];
-                const elCS = window.getComputedStyle(el);
-                if (elCS.visibility === 'hidden' || parseFloat(elCS.opacity) <= 0.01) continue;
-                const isRoot = (el === document.body || el === document.documentElement);
-                if (!isRoot) {
-                  // Only let full-width, non-transformed, solid-colored wrappers color `html { border-top }`.
-                  // Centered navbars/cards (e.g. `.topnav` animating into place) must not paint a full-width
-                  // solid bar over a gradient/canvas background.
-                  if (elCS.transform !== 'none' || (elCS.backgroundImage && elCS.backgroundImage !== 'none')) continue;
-                  const er = el.getBoundingClientRect();
-                  if (er.left > 2 || er.right < vw - 2) continue;
-                } else if (remA > 0.99 && elCS.backgroundImage && elCS.backgroundImage !== 'none') {
-                  // Root/body canvas gradient or image paints cleanly through `border-top: solid transparent`.
-                  accR = 0; accG = 0; accB = 0; remA = 1.0;
-                  break;
-                }
-                const rgba = parseRgba(elCS.backgroundColor);
-                if (!rgba) continue;
-                const effA = remA * rgba[3];
-                accR += rgba[0] * effA;
-                accG += rgba[1] * effA;
-                accB += rgba[2] * effA;
-                remA *= (1.0 - rgba[3]);
-              }
-              if (remA < 0.995) {
-                if (remA > 0.001) {
-                  const rootCS = document.documentElement ? window.getComputedStyle(document.documentElement) : null;
-                  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-                  const scheme = (rootCS && rootCS.colorScheme) || '';
-                  const darkCanvas = prefersDark && scheme.indexOf('dark') !== -1;
-                  const baseVal = darkCanvas ? 28 : 255;
-                  accR += baseVal * remA;
-                  accG += baseVal * remA;
-                  accB += (darkCanvas ? 30 : 255) * remA;
-                }
-                c = 'rgb(' + Math.round(accR) + ', ' + Math.round(accG) + ', ' + Math.round(accB) + ')';
-              }
-            } catch (_) {}
-            c = c || 'transparent';
-            if (c !== edgeColor) { edgeColor = c; writeSheet(); }
-          }
-
-          // Viewport-tall app shells (ChatGPT: `body`/`#web-mobile-root`/`div` { height: 100svh/100dvh },
-          // the document never scrolls in Chrome) start below `html { border-top }`, so their bottom inset-high
-          // strip (composer, sidebar footer) sat below the window and the document scrolled by the inset. When
-          // the document overflows by exactly the inset, shrink the shell's viewport-tall boxes (including `body`
-          // and `calc(100dvh - headerH)` main containers) to the visible height and stop document scroll; keep the
-          // fit only while the shell ends at the viewport bottom without clipping normal document content.
-          let appShell = null;   // { h, els: [{ el, height:[v,prio], minHeight:[v,prio], maxHeight:[v,prio] }], overflow:[v,prio], ro }
-          function restoreAppShell() {
-            if (!appShell) return;
-            const s = appShell; appShell = null;
-            if (s.ro) { try { s.ro.disconnect(); } catch (_) {} }
-            selfMutating++;
-            try {
-              for (const r of s.els) {
-                if (r.height[0]) r.el.style.setProperty('height', r.height[0], r.height[1]);
-                else r.el.style.removeProperty('height');
-                if (r.minHeight[0]) r.el.style.setProperty('min-height', r.minHeight[0], r.minHeight[1]);
-                else r.el.style.removeProperty('min-height');
-                if (r.maxHeight[0]) r.el.style.setProperty('max-height', r.maxHeight[0], r.maxHeight[1]);
-                else r.el.style.removeProperty('max-height');
-              }
-              if (s.overflow[0]) document.documentElement.style.setProperty('overflow', s.overflow[0], s.overflow[1]);
-              else document.documentElement.style.removeProperty('overflow');
-            } catch (_) {} finally { selfMutating--; }
-          }
-          function appShellOverflowsViewport(s, vh) {
-            try {
-              const de = document.documentElement;
-              const se = document.scrollingElement || de;
-              if (se && se.scrollHeight > vh + 2) return true;
-              if (document.body && document.body.scrollHeight > vh + 2) return true;
-              for (let i = 0; i < s.els.length; i++) {
-                const el = s.els[i].el;
-                if (!el || !el.isConnected) return true;
-                const cs = window.getComputedStyle(el);
-                if (!cs) continue;
-                const oy = cs.overflowY || 'visible';
-                if (oy === 'visible' && el.scrollHeight > el.clientHeight + 2) return true;
-              }
-            } catch (_) {}
-            return false;
-          }
-          function fitAppShell() {
-            const h = sxTopInset.px;
-            const vh = window.innerHeight || 0;
-            if (appShell && (appShell.h !== h || !appShell.els.every(r => r.el.isConnected) ||
-                             vh <= h || appShellOverflowsViewport(appShell, vh))) {
-              restoreAppShell();
-            }
-            if (appShell || h <= 0 || !document.body) return;
-            // Never lock a partially-loaded document (e.g. Google Search before results populate).
-            if (document.readyState !== 'complete') return;
-            const de = document.documentElement;
-            const se = document.scrollingElement || de;
-            const over = se.scrollHeight - vh;
-            if (vh <= h || over < h - 2 || over > h + 2) return;
-            // Every in-flow, viewport-tall box in the shell's top levels (display:contents wrappers are see-through),
-            // plus `body` itself and header-offset `main`/`div` shells ending at `vh + h`.
-            const found = [];      // [{ el, targetExpr }]
-            const foundSet = new Set();
-            let hasAppShellSignal = false;
-            let hasViewportRoot = false;
-            try {
-              const deOy = window.getComputedStyle(de).overflowY;
-              const bodyCs = window.getComputedStyle(document.body);
-              const bodyOy = bodyCs.overflowY;
-              // Pages that explicitly opt into document scrolling (`body { overflow-y: scroll }` on YouTube)
-              // are never viewport-locked app shells.
-              if (deOy === 'scroll' || bodyOy === 'scroll') return;
-              if (deOy === 'hidden' || deOy === 'clip' || bodyOy === 'hidden' || bodyOy === 'clip') {
-                hasAppShellSignal = true;
-              }
-              const br = document.body.getBoundingClientRect();
-              if (Math.abs(br.top - h) <= 2 && Math.abs(br.height - vh) <= 2) {
-                found.push({ el: document.body, targetExpr: 'calc(100dvh - ' + h + 'px)' });
-                foundSet.add(document.body);
-                hasViewportRoot = true;
-              }
-            } catch (_) {}
-            let level = Array.from(document.body.children), visited = 0;
-            for (let depth = 0; depth < 10 && level.length && visited < 600; depth++) {
-              const next = [];
-              for (const el of level) {
-                if (++visited > 600) break;
-                const cs = window.getComputedStyle(el);
-                if (cs.display === 'contents') { for (const c of el.children) next.push(c); continue; }
-                const r = el.getBoundingClientRect();
-                if (r.height < vh * 0.45) continue;
-                const isClippedOrScroll = (cs.overflowY === 'hidden' || cs.overflowY === 'clip' ||
-                                           cs.overflowY === 'auto' || cs.overflowY === 'scroll');
-                // Only treat a full-height fixed clipped pane (e.g. ChatGPT's fixed sidebar) as an app-shell
-                // signal when an in-flow `100vh`/`100dvh` root (`body` / `#web-mobile-root`) was already matched.
-                // Document-scrolling sites with fixed sidebars (YouTube `ytd-mini-guide-renderer`) have no such root.
-                if (cs.position === 'fixed') {
-                  if (hasViewportRoot && isClippedOrScroll && r.height >= vh - h - 8) {
-                    hasAppShellSignal = true;
-                  }
-                  continue;
-                }
-                if (cs.overflowY === 'hidden' || cs.overflowY === 'clip' ||
-                    ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && r.height >= vh * 0.55)) {
-                  hasAppShellSignal = true;
-                }
-                if (cs.position === 'static' || cs.position === 'relative' || cs.position === 'sticky' ||
-                    (cs.position === 'absolute' && (hasViewportRoot || isClippedOrScroll))) {
-                  if (Math.abs(r.top - h) <= 2 && Math.abs(r.height - vh) <= 2) {
-                    if (!foundSet.has(el)) {
-                      found.push({ el: el, targetExpr: 'calc(100dvh - ' + h + 'px)' });
-                      foundSet.add(el);
-                      if (cs.position !== 'absolute') hasViewportRoot = true;
-                    }
-                  } else if (hasViewportRoot && cs.position !== 'absolute' &&
-                             r.top > h + 2 && r.top < h + 160 && Math.abs(r.bottom - (vh + h)) <= 2) {
-                    // Header-offset shell pane (`height: calc(100dvh - headerH)` inside an already-matched in-flow
-                    // 100dvh shell root like ChatGPT): shrink by `h` so its bottom aligns with `vh`.
-                    const extraTop = Math.round(r.top);
-                    if (!foundSet.has(el)) {
-                      found.push({ el: el, targetExpr: 'calc(100dvh - ' + extraTop + 'px)' });
-                      foundSet.add(el);
-                    }
-                  }
-                }
-                if (r.bottom >= vh - 2) {
-                  for (const c of el.children) next.push(c);
-                }
-              }
-              level = next;
-            }
-            // Genuine viewport-locked app shells clip or host an inner scroller; ordinary overflow:visible
-            // page wrappers (e.g. YouTube `<ytd-page-manager>`, Google Search `#main`/`#cnt`) must never get locked.
-            if (!found.length || !hasAppShellSignal) return;
-            appShell = { h: h, els: [], overflow: [de.style.getPropertyValue('overflow'), de.style.getPropertyPriority('overflow')], ro: null };
-            selfMutating++;
-            try {
-              for (const item of found) {
-                const el = item.el;
-                const v = item.targetExpr;
-                appShell.els.push({
-                  el: el,
-                  height: [el.style.getPropertyValue('height'), el.style.getPropertyPriority('height')],
-                  minHeight: [el.style.getPropertyValue('min-height'), el.style.getPropertyPriority('min-height')],
-                  maxHeight: [el.style.getPropertyValue('max-height'), el.style.getPropertyPriority('max-height')]
-                });
-                el.style.setProperty('height', v, 'important');
-                el.style.setProperty('min-height', '0px', 'important');
-                el.style.setProperty('max-height', v, 'important');
-              }
-              de.style.setProperty('overflow', 'hidden', 'important');
-            } catch (_) {} finally { selfMutating--; }
-            if (found[0].el.getBoundingClientRect().bottom > vh + 1 || appShellOverflowsViewport(appShell, vh)) {
-              restoreAppShell();
-            } else {
-              if (window.scrollY) window.scrollTo(0, 0);
-              if (typeof ResizeObserver !== 'undefined') {
-                try {
-                  const ro = new ResizeObserver(() => {
-                    if (appShell && appShellOverflowsViewport(appShell, window.innerHeight || 0)) {
-                      restoreAppShell();
-                    }
-                  });
-                  ro.observe(document.body);
-                  if (found[0].el && found[0].el !== document.body) ro.observe(found[0].el);
-                  if (found[0].el && found[0].el.firstElementChild) ro.observe(found[0].el.firstElementChild);
-                  appShell.ro = ro;
-                } catch (_) {}
-              }
-            }
-          }
-          sxTopInset.recheckAppShell = function() {
-            if (appShell && appShellOverflowsViewport(appShell, window.innerHeight || 0)) {
-              restoreAppShell();
-            }
-          };
-
-          function probe(compactTopOnly) {
-            if (observer) observer.takeRecords();
-            if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
-            if (isFullscreenActive()) {
-              restoreAppShell();
-              restoreAllAnchorFlips();
-              if (shifted.size > 0) {
-                for (const el of Array.from(shifted.keys())) unshift(el);
-              }
-              watchedUnshifted.clear();
-              writeSheet();
-              if (observer) observer.takeRecords();
-              if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
-              return;
-            }
-            writeSheet();
-            const h = sxTopInset.px;
-            if (h <= 0 || !document.body || !document.elementsFromPoint) { restoreAppShell(); return; }
-            if (!compactTopOnly) fitAppShell();
-            const preShiftedCount = shifted.size;
-            if (dirtyShifted.size > 0) {
-              const toRefresh = Array.from(dirtyShifted);
-              dirtyShifted.clear();
-              for (let i = 0; i < toRefresh.length; i++) {
-                if (toRefresh[i] && toRefresh[i].isConnected) refresh(toRefresh[i]);
-              }
-            }
-            reconcileShifted(!compactTopOnly);
-            const vw = window.innerWidth || 1;
-            const vh = window.innerHeight || 1;
-            const seen = new Set();
-            const xs = compactTopOnly ? SCROLL_PROBE_XS : PROBE_XS;
-            const ys = compactTopOnly
-              ? [2, h + 12]
-              : [1, h * 0.5, h - 1, h + 24, h + 60, h + 110, vh * 0.35, vh * 0.65, vh * 0.92];
-            const TOP_BAND_YS = compactTopOnly ? 2 : 6;
-            const maxShadowDepth = compactTopOnly ? 1 : 2;
-            // document.elementsFromPoint stops at shadow hosts, so bars and overlays inside a shadow root (Reddit's
-            // image lightbox: a fixed inset:0 div in #shreddit-media-lightbox's shadow root) were never shifted and
-            // their controls sat under the toolbar. In the top band, hit-test the shadow roots of the front-most hits
-            // too (each root once per point; a root's own result repeats the outer elements, hence the visited set).
-            const visit = function(stack, x, y, depth, roots, intoShadow) {
-              for (let j = 0; j < stack.length && j < 32; j++) {
-                const hit = stack[j];
-                const chain = [];
-                for (let n = hit, hop = 0; n && n !== document.body && n !== document.documentElement && hop < 12;
-                     n = n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
-                  if (!seen.has(n)) {
-                    seen.add(n);
-                    chain.push(n);
-                  }
-                }
-                for (let ci = chain.length - 1; ci >= 0; ci--) {
-                  shift(chain[ci]);
-                }
-                const root = hit && hit.shadowRoot;
-                if (intoShadow && root && j < 4 && depth < maxShadowDepth && !roots.has(root) && root.elementsFromPoint) {
-                  roots.add(root);
-                  const preShadowShifted = shifted.size;
-                  let inner;
-                  try { inner = root.elementsFromPoint(x, y); } catch (_) { inner = null; }
-                  if (inner) visit(inner, x, y, depth + 1, roots, true);
-                  if (y <= MAX_SHIFTED_TOP && shifted.size > preShadowShifted) {
-                    observeRoot(root);
-                  }
-                }
-              }
-            };
-            for (let xi = 0; xi < xs.length; xi++) {
-              const x = Math.min(vw - 1, Math.max(0, vw * xs[xi]));
-              for (let yi = 0; yi < ys.length; yi++) {
-                let stack;
-                try { stack = document.elementsFromPoint(x, ys[yi]); } catch (_) { continue; }
-                visit(stack, x, ys[yi], 0, new Set(), yi < TOP_BAND_YS);
-              }
-            }
-            if (!compactTopOnly && vw > 140) {
-              // Fixed corner controls (e.g. `top: 18px; right: 32px` account/menu buttons) can fall between
-              // fractional columns at arbitrary window widths; probe fixed pixel offsets along the top band.
-              const cornerXs = [24, 64, vw - 64, vw - 24];
-              const cornerYs = [Math.min(h - 1, 16), h * 0.5, h - 1];
-              for (let ci = 0; ci < cornerXs.length; ci++) {
-                const cx = Math.min(vw - 1, Math.max(0, cornerXs[ci]));
-                for (let cyi = 0; cyi < cornerYs.length; cyi++) {
-                  let stack;
-                  try { stack = document.elementsFromPoint(cx, cornerYs[cyi]); } catch (_) { continue; }
-                  visit(stack, cx, cornerYs[cyi], 0, new Set(), true);
-                }
-              }
-            }
-            // Hit-testing skips `pointer-events: none` layers, so a click-through title bar whose own controls miss
-            // the probe columns (ChatGPT's fixed `header.shell-header-controls`: chat title, Share, menu) stayed at
-            // top 0 under the toolbar. Offer page header landmarks to shift() directly; it applies the same rules.
-            if (!compactTopOnly) {
-              let landmarks = null;
-              try { landmarks = document.querySelectorAll('header, [role="banner"]'); } catch (_) {}
-              for (let i = 0; landmarks && i < landmarks.length && i < 40; i++) {
-                const el = landmarks[i];
-                if (seen.has(el)) continue;
-                seen.add(el);
-                shift(el);
-              }
-            }
-            if ((window.scrollY || 0) < h + 2) updateEdgeColor();
-            if (observer) observer.takeRecords();  // drop records of our own writes
-            if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
-            if (shifted.size !== preShiftedCount && typeof sxTopInset.onShiftedChanged === 'function') {
-              sxTopInset.onShiftedChanged();
-            }
-          }
-
-          // Lightweight light-DOM check during active scroll so sticky bars (e.g. Apple's localnav) shift down
-          // near the top of the page without burning Blink main-thread frames on deep infinite-scroll feeds.
-          function fastStickyDockCheck() {
-            const h = sxTopInset.px;
-            if (h <= 0 || !document.body || !document.elementFromPoint || isFullscreenActive()) return;
-            const sy = window.scrollY || 0;
-            if (sy >= 400 && shifted.size > 0) return;
-            const preCount = shifted.size;
-            if (shifted.size > 0 || watchedUnshifted.size > 0) {
-              reconcileShifted(false);
-            }
-            // Sticky headers dock/undock near the top of the document; avoid hit-testing deep feed scrolls
-            // when a top bar is already shifted.
-            if (sy < 400 || shifted.size === 0) {
-              const vw = window.innerWidth || 1;
-              const x = Math.min(vw - 1, Math.max(0, vw * 0.5));
-              const seen = new Set();
-              const hit = document.elementFromPoint(x, 4);
-              for (let n = hit, hop = 0; n && n !== document.body && n !== document.documentElement && hop < 8;
-                   n = n.parentElement || (n.parentNode && n.parentNode.host) || null, hop++) {
-                if (seen.has(n)) continue;
-                seen.add(n);
-                shift(n);
-              }
-            }
-            if (observer) observer.takeRecords();
-            if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
-            if (shifted.size !== preCount && typeof sxTopInset.onShiftedChanged === 'function') {
-              sxTopInset.onShiftedChanged();
-            }
-          }
-
-          // Probe in a frame callback (before paint) so a bar never shows under the toolbar first.
-          // During active scrolling run only a minimal throttled sticky check (>=350ms near top) and defer
-          // the full sweep until scrolling settles so 120 Hz flings keep full main-thread budget.
-          let queued = false;
-          let pendingFullProbe = false;
-          let lastProbe = 0;
-          let lastFastScrollCheck = 0;
-          let scrollSettleId = 0;
-          function schedule(fromScroll) {
-            if (fromScroll) {
-              sxTopInset.noteScroll();
-              const sy = window.scrollY || 0;
-              const now = performance.now();
-              if (sy < 400 && (now - lastFastScrollCheck >= 350)) {
-                lastFastScrollCheck = now;
-                requestAnimationFrame(fastStickyDockCheck);
-              }
-            } else {
-              pendingFullProbe = true;
-            }
-            if (fromScroll || sxTopInset.isScrolling()) {
-              if (scrollSettleId) clearTimeout(scrollSettleId);
-              scrollSettleId = setTimeout(function() {
-                scrollSettleId = 0;
-                if (sxTopInset.isScrolling()) {
-                  schedule(true);
-                  return;
-                }
-                const compact = !pendingFullProbe;
-                pendingFullProbe = false;
-                requestAnimationFrame(function() {
-                  lastProbe = performance.now();
-                  probe(compact);
-                });
-              }, 140);
-              return;
-            }
-            if (queued) return;
-            queued = true;
-            const now = performance.now();
-            const settled = document.readyState !== 'loading' && (now > 1500);
-            const minInterval = settled ? 420 : 0;
-            const wait = minInterval > 0 ? Math.max(0, minInterval - (now - lastProbe)) : 0;
-            const run = function() {
-              requestAnimationFrame(function() {
-                queued = false;
-                if (sxTopInset.isScrolling()) {
-                  schedule(true);
-                  return;
-                }
-                const compact = !pendingFullProbe;
-                pendingFullProbe = false;
-                lastProbe = performance.now();
-                probe(compact);
-              });
-            };
-            if (wait > 0) setTimeout(run, wait); else run();
-          }
-
-          window.__sxSetTopInset = function(px) {
-            const v = Math.max(0, Math.round(Number(px) || 0));
-            if (v === sxTopInset.px) return;
-            sxTopInset.px = v;
-            for (const el of Array.from(shifted.keys())) unshift(el);
-            restoreAppShell();
-            restoreAllAnchorFlips();
-            watchedUnshifted.clear();
-            writeSheet();
-            probe(false);
-            if (typeof sxTopInset.onInsetChanged === 'function') sxTopInset.onInsetChanged();
-          };
-          sxTopInset.shiftNow = function() {
-            pendingFullProbe = false;
-            lastProbe = performance.now();
-            probe(false);
-          };
-
-          writeSheet();
+          document.addEventListener('fullscreenchange', syncStyle, { passive: true });
+          document.addEventListener('webkitfullscreenchange', syncStyle, { passive: true });
           try {
-            shiftedAttrObserver = new MutationObserver(function(records) {
-              if (selfMutating > 0 || sxTopInset.px <= 0 || isFullscreenActive()) return;
-              const preCount = shifted.size;
-              const toRefresh = new Set();
-              const toCheckUnshifted = new Set();
-              for (let i = 0; i < records.length; i++) {
-                const rec = records[i];
-                const t = rec.target;
-                if (!t || t === styleEl || t === shelfEl || rec.attributeName === 'data-sx-shifted-top' || rec.attributeName === 'data-sx-pshift') continue;
-                for (const [el, srec] of shifted.entries()) {
-                  if (el !== t && !(t.contains && t.contains(el))) continue;
-                  if (el === t && rec.attributeName === 'style') {
-                    // Skip reflow on per-frame inline style animations (opacity/transform) when position & top are unchanged,
-                    // unless a transform update placed the element at or below the toolbar on its own.
-                    let cs;
-                    try { cs = window.getComputedStyle(el); } catch (_) { continue; }
-                    const selfBelowToolbar = cs.transform !== 'none' && selfPlacedBelowToolbar(el, cs, srec.base, true);
-                    if (!selfBelowToolbar && cs.position === srec.pos && matchesOurShift(el, srec)) continue;
-                  }
-                  toRefresh.add(el);
-                }
-                for (const el of watchedUnshifted) {
-                  if (!el.isConnected) { watchedUnshifted.delete(el); continue; }
-                  if (el === t || (t.contains && t.contains(el))) toCheckUnshifted.add(el);
-                }
-                for (const el of Array.from(pseudoShifted.keys())) {
-                  if (el === t || (t.contains && t.contains(el))) updatePseudoShift(el);
-                }
-              }
-              for (const el of toRefresh) {
-                if (el.isConnected) refresh(el); else unshift(el);
-              }
-              for (const el of toCheckUnshifted) {
-                if (!el.isConnected) { watchedUnshifted.delete(el); continue; }
-                if (shifted.has(el)) { watchedUnshifted.delete(el); continue; }
-                let cs;
-                try { cs = window.getComputedStyle(el); } catch (_) { continue; }
-                if (qualifies(el, cs) !== null) {
-                  watchedUnshifted.delete(el);
-                  shift(el);
-                }
-              }
-              if (observer) observer.takeRecords();
-              if (shiftedAttrObserver) shiftedAttrObserver.takeRecords();
-              if (shifted.size !== preCount && typeof sxTopInset.onShiftedChanged === 'function') {
-                sxTopInset.onShiftedChanged();
-              }
-            });
-          } catch (_) {}
-          try {
-            rootAttrObserver = new MutationObserver(function(records) {
-              if (selfMutating > 0 || sxSuppressRootAttr > 0) return;
-              for (let i = 0; i < records.length; i++) {
-                const t = records[i].target;
-                if (t === document.documentElement || t === document.body) {
-                  schedule(false);
-                  return;
-                }
-              }
-            });
-            if (document.documentElement) {
-              rootAttrObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
-            }
-            const watchBodyAttrs = function() {
-              if (document.body && rootAttrObserver) {
-                try { rootAttrObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] }); } catch (_) {}
-              }
-            };
-            if (document.body) watchBodyAttrs();
-            else document.addEventListener('DOMContentLoaded', watchBodyAttrs, { once: true, passive: true });
-          } catch (_) {}
-          try {
-            observer = new MutationObserver(function(records) {
-              if (sxTopInset.isScrolling()) {
-                if (observer) observer.takeRecords();
-                return;
-              }
-              let dirty = false;
-              const onMediaCheck = sxTopInset.onDomChildMutation;
+            const childObserver = new MutationObserver(function(records) {
+              const onMut = sxTopInset.onDomChildMutation;
+              if (!onMut) return;
               for (let r = 0; r < records.length; r++) {
                 const rec = records[r];
-                const t = rec.target;
-                if (!t || rec.type !== 'childList' || !rec.addedNodes || rec.addedNodes.length === 0) continue;
-                if (onMediaCheck) onMediaCheck(rec.addedNodes);
-                if (dirty) continue;
-                // Ignore infinite-scroll feed item insertions deep inside the page while scrolling.
-                if (sxTopInset.isScrolling() && t !== document.body && t !== document.documentElement) continue;
-                const isRootTarget = (t === document.body || t === document.documentElement);
-                for (let i = 0; i < rec.addedNodes.length; i++) {
-                  const n = rec.addedNodes[i];
-                  if (n && n.nodeType === 1 && n !== styleEl && n !== shelfEl) {
-                    const tag = n.tagName;
-                    if (tag === 'IFRAME' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META' || tag === 'NOSCRIPT') {
-                      continue;
-                    }
-                    if (isRootTarget ||
-                        tag === 'HEADER' || tag === 'NAV' || tag === 'DIALOG' ||
-                        (n.style && (n.style.position === 'fixed' || n.style.position === 'sticky'))) {
-                      dirty = true;
-                      break;
-                    }
-                  }
+                if (rec.type === 'childList' && rec.addedNodes && rec.addedNodes.length > 0) {
+                  onMut(rec.addedNodes);
                 }
               }
-              if (observer) observer.takeRecords();
-              if (dirty) schedule(false);
             });
-            observer.observe(document, OBSERVE_OPTS);
+            childObserver.observe(document, { childList: true, subtree: true });
           } catch (_) {}
-          // Anchor-positioned popovers (e.g. `popover="hint"` tooltips with `position-area: block-start` / `top`)
-          // evaluate available space against the full viewport (`y >= 0`) rather than `y >= sxTopInset.px`,
-          // so items anchored just below the toolbar place their popup into `0..sxTopInset.px` instead of
-          // flipping to the opposite side. When a popover opens overlapping the toolbar band, flip its
-          // `position-area` to the opposite block side and mirror any anchor gap margin; restore on close.
-          const flippedPopoverAnchors = new WeakMap();
-          const activeFlippedPopovers = new Set();
-
-          function restoreAnchorFlip(s) {
-            const rec = flippedPopoverAnchors.get(s);
-            if (!rec) return;
-            flippedPopoverAnchors.delete(s);
-            activeFlippedPopovers.delete(s);
-            selfMutating++;
-            try {
-              if (rec.area[0]) s.style.setProperty('position-area', rec.area[0], rec.area[1]);
-              else s.style.removeProperty('position-area');
-              if (rec.fallbacks[0]) s.style.setProperty('position-try-fallbacks', rec.fallbacks[0], rec.fallbacks[1]);
-              else s.style.removeProperty('position-try-fallbacks');
-              if (rec.mt[0]) s.style.setProperty('margin-top', rec.mt[0], rec.mt[1]);
-              else s.style.removeProperty('margin-top');
-              if (rec.mb[0]) s.style.setProperty('margin-bottom', rec.mb[0], rec.mb[1]);
-              else s.style.removeProperty('margin-bottom');
-            } catch (_) {} finally { selfMutating--; }
-          }
-
-          function restoreAllAnchorFlips() {
-            for (const s of Array.from(activeFlippedPopovers)) {
-              restoreAnchorFlip(s);
-            }
-          }
-
-          function restorePopoverTree(root) {
-            if (!root || root.nodeType !== 1) return;
-            restoreAnchorFlip(root);
-            const kids = root.children;
-            for (let i = 0; kids && i < kids.length && i < 6; i++) {
-              restoreAnchorFlip(kids[i]);
-            }
-          }
-
-          function flipTopAreaToken(area) {
-            return area
-              .replace(/\bblock-start\b/g, 'block-end')
-              .replace(/\btop\b/g, 'bottom')
-              .replace(/\by-start\b/g, 'y-end');
-          }
-
-          function adjustPopoverElement(root) {
-            if (!root || root.nodeType !== 1) return;
-            const h = sxTopInset.px;
-            if (h <= 0 || isFullscreenActive()) {
-              restorePopoverTree(root);
-              return;
-            }
-            const vh = window.innerHeight || 1;
-            const cands = [root];
-            const kids = root.children;
-            for (let i = 0; kids && i < kids.length && i < 6; i++) cands.push(kids[i]);
-            for (let i = 0; i < cands.length; i++) {
-              const s = cands[i];
-              restoreAnchorFlip(s);
-              let cs;
-              try { cs = window.getComputedStyle(s); } catch (_) { continue; }
-              if (cs.position !== 'fixed') continue;
-              if (!hasPositionAnchor(cs)) continue;
-              const r = s.getBoundingClientRect();
-              if (r.width < 1 || r.height < 1 || r.height > vh * 0.45 || r.top >= h) continue;
-              const area = cs.positionArea || '';
-              const nextArea = flipTopAreaToken(area);
-              if (!nextArea || nextArea === area) continue;
-              const rec = {
-                area: [s.style.getPropertyValue('position-area'), s.style.getPropertyPriority('position-area')],
-                fallbacks: [s.style.getPropertyValue('position-try-fallbacks'), s.style.getPropertyPriority('position-try-fallbacks')],
-                mt: [s.style.getPropertyValue('margin-top'), s.style.getPropertyPriority('margin-top')],
-                mb: [s.style.getPropertyValue('margin-bottom'), s.style.getPropertyPriority('margin-bottom')]
-              };
-              flippedPopoverAnchors.set(s, rec);
-              activeFlippedPopovers.add(s);
-              selfMutating++;
-              try {
-                s.style.setProperty('position-area', nextArea, 'important');
-                s.style.setProperty('position-try-fallbacks', 'none', 'important');
-                const mb = parseFloat(cs.marginBottom) || 0;
-                const mt = parseFloat(cs.marginTop) || 0;
-                if (mb > 0 && mt === 0) {
-                  s.style.setProperty('margin-top', cs.marginBottom, 'important');
-                  s.style.setProperty('margin-bottom', '0px', 'important');
-                }
-              } catch (_) {} finally { selfMutating--; }
-              const r2 = s.getBoundingClientRect();
-              if (r2.top < h || r2.bottom > vh) {
-                restoreAnchorFlip(s);
-              }
-            }
-          }
-
-          document.addEventListener('beforetoggle', function(e) {
-            const t = e && e.target;
-            if (!t || t.nodeType !== 1) return;
-            if (e.newState === 'open') {
-              requestAnimationFrame(function() {
-                try {
-                  if (t.isConnected && t.matches && t.matches(':popover-open')) adjustPopoverElement(t);
-                } catch (_) {}
-              });
-            }
-          }, true);
-          document.addEventListener('toggle', function(e) {
-            const t = e && e.target;
-            if (!t || t.nodeType !== 1) return;
-            if (e.newState === 'open') adjustPopoverElement(t);
-            else if (e.newState === 'closed') restorePopoverTree(t);
-          }, true);
-
-          window.addEventListener('scroll', function() { schedule(true); }, { passive: true, capture: true });
-          window.addEventListener('resize', function() { schedule(false); }, { passive: true });
-          window.addEventListener('load', function() { schedule(false); }, { passive: true });
-          window.addEventListener('pageshow', function() { schedule(false); }, { passive: true });
-          document.addEventListener('animationend', function() { schedule(false); }, { passive: true, capture: true });
-          document.addEventListener('fullscreenchange', function() { schedule(false); }, { passive: true });
-          document.addEventListener('webkitfullscreenchange', function() { schedule(false); }, { passive: true });
         })();
 
         // Read-only detector: checks if the webpage has an opaque fixed/sticky bar docked at y=0
@@ -4160,9 +2963,6 @@ class SXHelperApp : public CefApp,
                 ];
               }
               notify(!!matchedRGB, matchedRGB);
-              if (typeof sxTopInset.setFixedEdgeColor === 'function') {
-                sxTopInset.setFixedEdgeColor(effectiveFixedRGB || null);
-              }
 
               // Always report true page canvas background (from body/html, never skipping when a fixed
               // header exists and never sampling a hero banner image) so zoom-out overshoot & backdrop
@@ -4233,11 +3033,6 @@ class SXHelperApp : public CefApp,
               if (!sxTopInset.isScrolling()) scheduleProbe();
             }, 300);
           }
-
-          sxTopInset.onInsetChanged = scheduleProbe;
-          sxTopInset.onShiftedChanged = function() {
-            probeFixedHeader(false);
-          };
           sxTopInset.probeNow = function() { probeFixedHeader(false); };
           // A page restored from the back/forward cache keeps this closure's dedupe state, but the toolbar has
           // shown other pages since: report its colours again.
@@ -6298,7 +5093,6 @@ class SXHelperApp : public CefApp,
           if (cachedDocScrollH <= vhNow + 2 && !dimGrowthTimer) {
             dimGrowthTimer = setTimeout(function() {
               dimGrowthTimer = 0;
-              if (sxTopInset.recheckAppShell) sxTopInset.recheckAppShell();
               docDimensionsDirty = true;
               scheduleMetrics();
             }, 120);
@@ -6432,7 +5226,6 @@ class SXHelperApp : public CefApp,
         }
 
         function onProbePoint(x, y) {
-          if (sxTopInset.recheckAppShell) sxTopInset.recheckAppShell();
           const nx = Number(x);
           const ny = Number(y);
           if (isFinite(nx) && isFinite(ny) && nx >= 0 && ny >= 0) {
@@ -6492,7 +5285,6 @@ class SXHelperApp : public CefApp,
             return;
           }
           sxTopInset.noteScroll();
-          if (sxTopInset.recheckAppShell) sxTopInset.recheckAppShell();
           // Fast O(1) check against the cached inner scroller chain probed at gesture start (`sx.probe_point`),
           // avoiding 120 Hz Shadow-DOM elementFromPoint / getComputedStyle walks during flings.
           refreshCachedInnerScrollState();
@@ -6713,7 +5505,6 @@ class SXHelperApp : public CefApp,
             // restoration fired a scroll event), then signal readiness on the following frame after
             // Blink paints the shifted layout.
             requestAnimationFrame(function() {
-              try { if (typeof sxTopInset.shiftNow === 'function') sxTopInset.shiftNow(); } catch (_) {}
               requestAnimationFrame(function() {
                 try { if (typeof sxTopInset.forgetReported === 'function') sxTopInset.forgetReported(); } catch (_) {}
                 reportedReady = false;
@@ -6756,7 +5547,6 @@ class SXHelperApp : public CefApp,
               // Wait two animation frames so the thawed BFCache document has shifted any fixed headers,
               // painted, and submitted its composited IOSurface to Viz before lifting the freeze overlay.
               requestAnimationFrame(function() {
-                try { if (typeof sxTopInset.shiftNow === 'function') sxTopInset.shiftNow(); } catch (_) {}
                 requestAnimationFrame(function() {
                   emitNavReadyOnce(true);
                 });
@@ -7282,26 +6072,6 @@ class SXHelperApp : public CefApp,
       return true;
     }
     if (name == "sx.top_inset") {
-      CefRefPtr<CefListValue> args = message->GetArgumentList();
-      if (args && args->GetSize() >= 1) {
-        int inset = std::max(0, args->GetInt(0));
-        bool hasGlass = (args->GetSize() >= 2 && args->GetType(1) == VTYPE_BOOL);
-        bool glassMode = hasGlass ? args->GetBool(1) : false;
-        auto pit = privacy_configs_.find(browser->GetIdentifier());
-        if (pit != privacy_configs_.end()) {
-          pit->second.top_inset = inset;
-          if (hasGlass) pit->second.glass_mode = glassMode;
-        }
-        CefRefPtr<CefFrame> main = browser->GetMainFrame();
-        if (main && SXStartsWithCaseInsensitive(main->GetURL().ToString(), "devtools://")) inset = 0;
-        if (main) {
-          std::string js = "window.__sxSetTopInset && window.__sxSetTopInset(" + std::to_string(inset) + ");";
-          if (hasGlass) {
-            js += std::string("window.__sxSetGlassMode && window.__sxSetGlassMode(") + (glassMode ? "true" : "false") + ");";
-          }
-          main->ExecuteJavaScript(js, CefString(), 0);
-        }
-      }
       return true;
     }
     if (name == "sx_privacy_config_update") {

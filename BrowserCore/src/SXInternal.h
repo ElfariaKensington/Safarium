@@ -69,6 +69,7 @@ class SXBrowserClient;
 - (void)handleBrowserClosed;
 
 - (void)handleURLChanged:(NSURL *)url;
+- (nullable NSString *)explicitExtensionPageURL;
 - (void)handleTitleChanged:(NSString *)title;
 - (void)handleFullscreenModeChanged:(BOOL)fullscreen;
 - (void)handleLoadingStateChanged:(BOOL)isLoading
@@ -131,6 +132,7 @@ class SXBrowserClient;
                     visible:(BOOL)visible
                    autoplay:(BOOL)autoplay;
 - (void)handleAuthEventJSON:(NSString *)jsonString;
+- (void)handleDistractionEventJSON:(NSString *)jsonString;
 - (BOOL)hasRecentAppleSignInIntent;
 - (CefRefPtr<CefClient>)prepareAuthPopupClientWithInitialURL:(nullable NSURL *)url;
 - (void)handleAuthPopupBrowserCreated:(CefRefPtr<CefBrowser>)browser;
@@ -149,6 +151,7 @@ class SXBrowserClient;
                  userGesture:(BOOL)userGesture;
 - (void)handleHostViewVisibilityChanged:(BOOL)hidden;
 - (void)handleHostViewFrameChanged;
+- (void)syncNativeTopContentInsetIfNeeded;
 - (int)chromiumBrowserIdentifier;
 - (void)showDevToolsAtPoint:(NSPoint)point;
 - (void)closeDevTools;
@@ -201,6 +204,7 @@ class SXBrowserClient;
 - (NSArray<NSString *> *)startupExtensionDirectories;
 - (void)notifyExtensionsUpdated;
 - (void)postNewTabRequestForURL:(NSURL *)url;
+- (void)postNewTabRequestForURL:(NSURL *)url isPrivate:(BOOL)isPrivate;
 - (void)postNewWindowRequestForURL:(NSURL *)url;
 - (BOOL)isChromeWebStoreExtensionInstalled:(NSString *)storeID;
 - (void)dispatchPrivacyEvent:(SXPrivacyEvent *)event forTab:(nullable SXBrowserTab *)tab;

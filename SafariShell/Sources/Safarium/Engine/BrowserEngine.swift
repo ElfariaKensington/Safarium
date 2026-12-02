@@ -73,6 +73,7 @@ protocol BrowserTabEngineDelegate: AnyObject {
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFixedHeaderColor color: NSColor?)
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNativeVideo id: String, srcURL: String, rect: NSRect, visible: Bool, autoplay: Bool)
     func tabEngine(_ tab: BrowserTabEngine, didReceiveAuthEventJSON jsonString: String)
+    func tabEngine(_ tab: BrowserTabEngine, didReceiveDistractionEventJSON jsonString: String)
     func tabEngine(_ tab: BrowserTabEngine, didOpenAuthPopupWithURL url: URL)
     func tabEngine(_ tab: BrowserTabEngine, didUpdateAuthPopupURL url: URL)
     func tabEngineDidCloseAuthPopup(_ tab: BrowserTabEngine)
@@ -116,6 +117,7 @@ extension BrowserTabEngineDelegate {
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFixedHeaderColor color: NSColor?) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNativeVideo id: String, srcURL: String, rect: NSRect, visible: Bool, autoplay: Bool) {}
     func tabEngine(_ tab: BrowserTabEngine, didReceiveAuthEventJSON jsonString: String) {}
+    func tabEngine(_ tab: BrowserTabEngine, didReceiveDistractionEventJSON jsonString: String) {}
     func tabEngine(_ tab: BrowserTabEngine, didOpenAuthPopupWithURL url: URL) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateAuthPopupURL url: URL) {}
     func tabEngineDidCloseAuthPopup(_ tab: BrowserTabEngine) {}
@@ -253,6 +255,8 @@ protocol BrowserTabEngine: AnyObject {
     var currentFrameSize: CGSize { get }
     /// Takes a fresh exact frame copy now and reports it on the main thread (nil when not possible).
     func refreshCurrentFrame(_ completion: @escaping (IOSurface?, CGSize) -> Void)
+    /// Clears any cached standby frame surface so a stale or half-painted capture cannot resurface.
+    func clearStandbyFrame()
     /// A layer mirroring the web content live (GPU-composited, no copy); nil when the tab isn't rendering.
     func makeLiveContentMirrorLayer() -> CALayer?
     var displayedContentFrameSize: CGSize { get }
@@ -309,6 +313,8 @@ protocol BrowserTabEngine: AnyObject {
     func setPageZoomFactor(_ factor: Double)
     /// Height of the toolbar stack the page runs under; the page is inset by it (BrowserCore `installUnderToolbarInset`).
     func setPageTopInset(_ inset: CGFloat)
+    /// Whether Chromium's native obscured top content inset is active on this tab.
+    var usesNativeTopContentInset: Bool { get }
     /// Syncs Liquid Glass mode to BrowserCore so the opaque DOM fixed-header shelf stays off in Glass mode.
     func setRefractiveGlassToolbar(_ enabled: Bool)
     @discardableResult
@@ -327,6 +333,7 @@ protocol BrowserTabEngine: AnyObject {
     func startDownload(at url: URL)
     func captureSnapshot(completion: @escaping (NSImage?) -> Void)
     func captureSnapshot(forceRefresh: Bool, completion: @escaping (NSImage?) -> Void)
+    func captureStandbyBeforeHide(completion: @escaping () -> Void)
     func prewarmHiddenSurfaceForReveal()
     func setLiveOverviewMirrorActive(_ active: Bool)
     func requestRedrawForLayoutChange()
@@ -359,6 +366,7 @@ extension BrowserTabEngine {
     var currentFrameSurface: IOSurface? { nil }
     var currentFrameSize: CGSize { .zero }
     func refreshCurrentFrame(_ completion: @escaping (IOSurface?, CGSize) -> Void) { completion(nil, .zero) }
+    func clearStandbyFrame() {}
     func makeLiveContentMirrorLayer() -> CALayer? { nil }
     var displayedContentFrameSize: CGSize { .zero }
     var currentNavigationEntryID: Int { 0 }
@@ -381,6 +389,7 @@ extension BrowserTabEngine {
     func exitHTMLFullscreen() {}
     func setPageZoomFactor(_ factor: Double) {}
     func setPageTopInset(_ inset: CGFloat) {}
+    var usesNativeTopContentInset: Bool { false }
     func setRefractiveGlassToolbar(_ enabled: Bool) {}
 
     @discardableResult
@@ -407,6 +416,10 @@ extension BrowserTabEngine {
 
     func captureSnapshot(forceRefresh: Bool, completion: @escaping (NSImage?) -> Void) {
         captureSnapshot(completion: completion)
+    }
+
+    func captureStandbyBeforeHide(completion: @escaping () -> Void) {
+        completion()
     }
 
     func prewarmHiddenSurfaceForReveal() {}
@@ -536,6 +549,13 @@ struct BrowserExtensionItem: Identifiable, Equatable {
     }
 }
 
+extension Notification.Name {
+    /// Posted on the main queue (with `object` = the `BrowserEngine` instance) whenever installed extensions
+    /// or any extension action badge changes. Each browser window observes this notification and queries
+    /// `engine.installedExtensions(for: activeTab)` so per-tab badges stay isolated to their own window.
+    static let safariumExtensionsDidUpdate = Notification.Name("SafariumExtensionsDidUpdate")
+}
+
 /// Top-level browser engine runtime protocol creating and managing tabs & extensions.
 protocol BrowserEngine: AnyObject {
     var engineName: String { get }
@@ -560,6 +580,7 @@ protocol BrowserEngine: AnyObject {
 
     // MV3 Chrome Web Store & unpacked extension hooks
     func installedExtensions() -> [BrowserExtensionItem]
+    func installedExtensions(for tab: BrowserTabEngine?) -> [BrowserExtensionItem]
     @discardableResult func loadUnpackedExtension(atPath path: String) -> Bool
     func loadUnpackedExtension(atPath path: String, completion: @escaping (Bool) -> Void)
     @discardableResult func installExtensionFromCRX(atPath path: String) -> Bool
@@ -570,6 +591,7 @@ protocol BrowserEngine: AnyObject {
     func setExtensionAllowInPrivate(_ allowed: Bool, forID extensionID: String, completion: @escaping (Bool) -> Void)
     func clearExtensionStorage(forID extensionID: String, completion: @escaping (Bool) -> Void)
     func createExtensionPopupView(forExtensionID extensionID: String, width: CGFloat, height: CGFloat, parentView: NSView) -> NSView?
+    func createExtensionPopupView(forExtensionID extensionID: String, width: CGFloat, height: CGFloat, parentView: NSView, isPrivate: Bool) -> NSView?
     func closeExtensionPopupView(forExtensionID extensionID: String)
     func extensionContextMenuItems(forExtensionID extensionID: String) -> [BrowserExtensionContextMenuItem]
     func triggerExtensionContextMenuItem(itemID: String, forExtensionID extensionID: String, pageURL: URL?)
@@ -586,6 +608,9 @@ extension BrowserEngine {
     /// Tells the engine which tab is in front (its web content drives extension badges); nil-equivalent for native
     /// pages is decided by the engine adapter.
     func setForegroundTab(_ tab: BrowserTabEngine?) {}
+    func installedExtensions(for tab: BrowserTabEngine?) -> [BrowserExtensionItem] {
+        installedExtensions()
+    }
     var activeRemoteDebuggingPort: Int { 0 }
     var isRemoteDebuggingActive: Bool { activeRemoteDebuggingPort >= 1024 && activeRemoteDebuggingPort <= 65535 }
     var devToolsActivePortFilePath: String? { nil }
@@ -635,6 +660,9 @@ extension BrowserEngine {
     func setExtensionAllowInPrivate(_ allowed: Bool, forID extensionID: String, completion: @escaping (Bool) -> Void) { completion(false) }
     func clearExtensionStorage(forID extensionID: String, completion: @escaping (Bool) -> Void) { completion(false) }
     func createExtensionPopupView(forExtensionID extensionID: String, width: CGFloat, height: CGFloat, parentView: NSView) -> NSView? { nil }
+    func createExtensionPopupView(forExtensionID extensionID: String, width: CGFloat, height: CGFloat, parentView: NSView, isPrivate: Bool) -> NSView? {
+        createExtensionPopupView(forExtensionID: extensionID, width: width, height: height, parentView: parentView)
+    }
     func closeExtensionPopupView(forExtensionID extensionID: String) {}
     func extensionContextMenuItems(forExtensionID extensionID: String) -> [BrowserExtensionContextMenuItem] { [] }
     func triggerExtensionContextMenuItem(itemID: String, forExtensionID extensionID: String, pageURL: URL?) {}

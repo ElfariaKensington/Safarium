@@ -53,6 +53,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     var onSubmitURLString: ((String) -> Void)?
     var onReloadOrStop: (() -> Void)?
     var onShowPageMenu: ((NSButton) -> Void)?
+    var onDistractionControlCancel: (() -> Void)?
+    var onDistractionControlDone: (() -> Void)?
     var onAddressFocusChanged: ((Bool) -> Void)?
     var onAddressQueryChanged: ((String) -> Void)?
     var onActivePillLayoutChanged: (() -> Void)?
@@ -147,6 +149,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private let activePillSurfaceView = FlippedActivePillView()
     private let activePillGlassHost = PassthroughTrackView()
     private var activePillGlassView: NSView?
+    private let activePillSDROutlineView = PassthroughSDROutlineView(cornerRadius: SafariMetrics.tabInnerCornerRadius)
     private let activePillHoverTintView = PassthroughTrackView()
     private let hdrHighlightView = HDRPillHighlightView()
     private let activeCloseButton = CompactTabCloseButton()
@@ -159,6 +162,17 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private let addressTextField = NSTextField()
     private let hoverReloadButton = HoverablePillIconButton()
     private let pageMenuButton = HoverablePillIconButton()
+    private let distractionBadgeButton = HoverablePillIconButton()
+    private let distractionOverlayView = NSView()
+    private let distractionIconView = NSImageView()
+    private let distractionStatusLabel = NSTextField(labelWithString: "Click an item to hide")
+    private let distractionCancelButton = HoverablePillIconButton()
+    private let distractionDoneButton = HoverablePillIconButton()
+    private(set) var isDistractionControlActive: Bool = false
+    private(set) var distractionHiddenSessionCount: Int = 0
+    private(set) var hiddenDistractingItemsCount: Int = 0
+    private var compactBadgeTrailingConstraint: NSLayoutConstraint?
+    private var standaloneBadgeLeadingConstraint: NSLayoutConstraint?
     private let progressBarHostView = PassthroughTrackView()
     private let progressBarLayer = CALayer()
     private var displayedProgress: Double = 0.0
@@ -222,6 +236,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private var lastTrackBgColor: CGColor?
     private var lastActiveTargetFrame: NSRect = .zero
     private var lastReportedPillRectInWindow: NSRect = .zero
+    private var pendingActiveStartFrame: NSRect?
+    private var pendingActiveFadeInSlide: Bool = false
 
     /// Ref-counted deferral so the blue focus ring never floats ahead of concurrent tab/track/sidebar animations.
     private var activeLayoutAnimationCount: Int = 0
@@ -269,10 +285,50 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         if let hiddenID = hiddenDraggedTabID {
             base = base.filter { $0.id != hiddenID }
         }
-        if singleAddressOnlyMode, let active = base.first(where: { $0.isActive }) {
+        if (singleAddressOnlyMode || isDistractionControlActive), let active = base.first(where: { $0.isActive }) {
             return [active]
         }
         return base
+    }
+
+    var distractionStatusText: String {
+        distractionStatusLabel.stringValue
+    }
+
+    var isDistractionBadgeVisible: Bool {
+        !distractionBadgeButton.isHidden
+    }
+
+    func setDistractionControlMode(active: Bool, sessionHiddenCount: Int = 0) {
+        let stateChanged = (isDistractionControlActive != active)
+        isDistractionControlActive = active
+        distractionHiddenSessionCount = max(0, sessionHiddenCount)
+        if distractionHiddenSessionCount == 0 {
+            distractionStatusLabel.stringValue = "Click an item to hide"
+        } else if distractionHiddenSessionCount == 1 {
+            distractionStatusLabel.stringValue = "1 item hidden"
+        } else {
+            distractionStatusLabel.stringValue = "\(distractionHiddenSessionCount) items hidden"
+        }
+        if active && isEditingAddress {
+            endAddressEditing(restoreURL: true)
+        }
+        distractionDoneButton.isEnabled = distractionHiddenSessionCount > 0
+        if stateChanged {
+            rebuildAndLayout(forceAnimated: true)
+        }
+        updateActiveHoverControls()
+        applyAppearanceToSubviews(animated: stateChanged)
+    }
+
+    func setHiddenDistractingItemsCount(_ count: Int) {
+        let clamped = max(0, count)
+        guard hiddenDistractingItemsCount != clamped else { return }
+        hiddenDistractingItemsCount = clamped
+        distractionBadgeButton.toolTip = clamped == 1
+            ? "1 Hidden Distracting Item"
+            : "\(clamped) Hidden Distracting Items"
+        updateActiveHoverControls()
     }
 
     private func applyOverviewPresentationState() {
@@ -495,6 +551,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     }
 
     private func setupActivePill() {
+        activePillSurfaceView.frame = NSRect(x: 0, y: 0, width: SafariMetrics.activePillSingleTabWidth, height: SafariMetrics.tabPillHeight)
         activePillSurfaceView.wantsLayer = true
         activePillSurfaceView.layer?.cornerRadius = SafariMetrics.tabInnerCornerRadius
         activePillSurfaceView.layer?.cornerCurve = .continuous
@@ -538,6 +595,15 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             self.activePillGlassView = gv
         }
 
+        // Crisp capsule rim drawn ABOVE NSGlassEffectView via Auto Layout so it animates in GPU lockstep.
+        activePillSurfaceView.addSubview(activePillSDROutlineView, positioned: .above, relativeTo: activePillGlassHost)
+        NSLayoutConstraint.activate([
+            activePillSDROutlineView.leadingAnchor.constraint(equalTo: activePillSurfaceView.leadingAnchor),
+            activePillSDROutlineView.trailingAnchor.constraint(equalTo: activePillSurfaceView.trailingAnchor),
+            activePillSDROutlineView.topAnchor.constraint(equalTo: activePillSurfaceView.topAnchor),
+            activePillSDROutlineView.bottomAnchor.constraint(equalTo: activePillSurfaceView.bottomAnchor)
+        ])
+
         // Instant interior hover tint overlay (zero transition animation)
         activePillHoverTintView.translatesAutoresizingMaskIntoConstraints = false
         activePillHoverTintView.wantsLayer = true
@@ -559,7 +625,10 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
         activePillSurfaceView.interactiveControlsProvider = { [weak self] in
             guard let self else { return [] }
-            var controls: [NSView] = [self.activeCloseButton, self.hoverReloadButton, self.pageMenuButton]
+            if self.isDistractionControlActive {
+                return [self.distractionOverlayView]
+            }
+            var controls: [NSView] = [self.activeCloseButton, self.hoverReloadButton, self.distractionBadgeButton, self.pageMenuButton]
             if self.isEditingAddress {
                 controls.append(self.addressTextField)
             }
@@ -611,7 +680,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             centeredFaviconView.heightAnchor.constraint(equalToConstant: SafariMetrics.fieldIconSize)
         ])
 
-        activeDisplayLabel.font = NSFont.systemFont(ofSize: 13.0, weight: .medium)
+        activeDisplayLabel.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
         activeDisplayLabel.lineBreakMode = .byTruncatingMiddle
         activeDisplayLabel.maximumNumberOfLines = 1
         activeDisplayLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -639,7 +708,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         addressTextField.isBordered = false
         addressTextField.drawsBackground = false
         addressTextField.focusRingType = .none
-        addressTextField.font = NSFont.systemFont(ofSize: 13.0, weight: .medium)
+        addressTextField.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
         addressTextField.placeholderString = "Search or enter website name"
         addressTextField.cell?.usesSingleLineMode = true
         addressTextField.cell?.wraps = false
@@ -717,6 +786,88 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         self.standalonePageMenuLeadingConstraint = standalonePageLeading
         self.standaloneReloadTrailingConstraint = standaloneReloadTrailing
 
+        distractionBadgeButton.translatesAutoresizingMaskIntoConstraints = false
+        distractionBadgeButton.wantsLayer = true
+        distractionBadgeButton.isBordered = false
+        distractionBadgeButton.imagePosition = .imageOnly
+        distractionBadgeButton.image = AssetLoader.shared.symbol(named: "eye.slash", pointSize: 13.0, weight: .medium)
+        distractionBadgeButton.normalTintColor = NSColor.controlAccentColor
+        distractionBadgeButton.hoverTintColor = NSColor.controlAccentColor
+        distractionBadgeButton.target = self
+        distractionBadgeButton.action = #selector(pageMenuClicked)
+        distractionBadgeButton.isHidden = true
+        activePillSurfaceView.addSubview(distractionBadgeButton)
+
+        let compactBadgeTrailing = distractionBadgeButton.trailingAnchor.constraint(equalTo: pageMenuButton.leadingAnchor, constant: -6)
+        let standaloneBadgeLeading = distractionBadgeButton.leadingAnchor.constraint(equalTo: pageMenuButton.trailingAnchor, constant: 6)
+        self.compactBadgeTrailingConstraint = compactBadgeTrailing
+        self.standaloneBadgeLeadingConstraint = standaloneBadgeLeading
+
+        distractionOverlayView.translatesAutoresizingMaskIntoConstraints = false
+        distractionOverlayView.isHidden = true
+        activePillSurfaceView.addSubview(distractionOverlayView)
+
+        distractionIconView.translatesAutoresizingMaskIntoConstraints = false
+        distractionIconView.image = AssetLoader.shared.symbol(named: "eye.slash.fill", pointSize: 13.5, weight: .medium)
+        distractionOverlayView.addSubview(distractionIconView)
+
+        distractionStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        distractionStatusLabel.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+        distractionStatusLabel.lineBreakMode = .byTruncatingTail
+        distractionOverlayView.addSubview(distractionStatusLabel)
+
+        distractionCancelButton.translatesAutoresizingMaskIntoConstraints = false
+        distractionCancelButton.wantsLayer = true
+        distractionCancelButton.isBordered = false
+        distractionCancelButton.imagePosition = .imageOnly
+        distractionCancelButton.image = AssetLoader.shared.symbol(named: "xmark", pointSize: 12.0, weight: .regular)
+        distractionCancelButton.toolTip = "Cancel"
+        distractionCancelButton.target = self
+        distractionCancelButton.action = #selector(distractionCancelClicked)
+        distractionOverlayView.addSubview(distractionCancelButton)
+
+        distractionDoneButton.translatesAutoresizingMaskIntoConstraints = false
+        distractionDoneButton.wantsLayer = true
+        distractionDoneButton.isBordered = false
+        distractionDoneButton.imagePosition = .imageOnly
+        distractionDoneButton.image = AssetLoader.shared.symbol(named: "checkmark", pointSize: 12.0, weight: .regular)
+        distractionDoneButton.toolTip = "Done"
+        distractionDoneButton.isEnabled = false
+        distractionDoneButton.target = self
+        distractionDoneButton.action = #selector(distractionDoneClicked)
+        distractionOverlayView.addSubview(distractionDoneButton)
+
+        NSLayoutConstraint.activate([
+            compactBadgeTrailing,
+            distractionBadgeButton.centerYAnchor.constraint(equalTo: activePillSurfaceView.centerYAnchor),
+            distractionBadgeButton.widthAnchor.constraint(equalToConstant: 18),
+            distractionBadgeButton.heightAnchor.constraint(equalToConstant: 18),
+
+            distractionOverlayView.leadingAnchor.constraint(equalTo: activePillSurfaceView.leadingAnchor),
+            distractionOverlayView.trailingAnchor.constraint(equalTo: activePillSurfaceView.trailingAnchor),
+            distractionOverlayView.topAnchor.constraint(equalTo: activePillSurfaceView.topAnchor),
+            distractionOverlayView.bottomAnchor.constraint(equalTo: activePillSurfaceView.bottomAnchor),
+
+            distractionIconView.leadingAnchor.constraint(equalTo: distractionOverlayView.leadingAnchor, constant: 12),
+            distractionIconView.centerYAnchor.constraint(equalTo: distractionOverlayView.centerYAnchor),
+            distractionIconView.widthAnchor.constraint(equalToConstant: 15),
+            distractionIconView.heightAnchor.constraint(equalToConstant: 15),
+
+            distractionStatusLabel.leadingAnchor.constraint(equalTo: distractionIconView.trailingAnchor, constant: 8),
+            distractionStatusLabel.centerYAnchor.constraint(equalTo: distractionOverlayView.centerYAnchor),
+            distractionStatusLabel.trailingAnchor.constraint(lessThanOrEqualTo: distractionCancelButton.leadingAnchor, constant: -8),
+
+            distractionDoneButton.trailingAnchor.constraint(equalTo: distractionOverlayView.trailingAnchor, constant: -10),
+            distractionDoneButton.centerYAnchor.constraint(equalTo: distractionOverlayView.centerYAnchor),
+            distractionDoneButton.widthAnchor.constraint(equalToConstant: 20),
+            distractionDoneButton.heightAnchor.constraint(equalToConstant: 20),
+
+            distractionCancelButton.trailingAnchor.constraint(equalTo: distractionDoneButton.leadingAnchor, constant: -6),
+            distractionCancelButton.centerYAnchor.constraint(equalTo: distractionOverlayView.centerYAnchor),
+            distractionCancelButton.widthAnchor.constraint(equalToConstant: 20),
+            distractionCancelButton.heightAnchor.constraint(equalToConstant: 20)
+        ])
+
         NSLayoutConstraint.activate([
             activeCloseButton.leadingAnchor.constraint(equalTo: activePillSurfaceView.leadingAnchor, constant: 8),
             activeCloseButton.centerYAnchor.constraint(equalTo: activePillSurfaceView.centerYAnchor),
@@ -780,9 +931,11 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     // MARK: - Active & Inactive Tab Click, In-Track Reorder & Cross-Window Tear-Off (1:1 Safari macOS 27)
 
     private func handleActivePillMouseDown(_ event: NSEvent) {
+        if isDistractionControlActive { return }
         let pt = activePillSurfaceView.convert(event.locationInWindow, from: nil)
         if !activeCloseButton.isHidden && activeCloseButton.frame.insetBy(dx: -4, dy: -4).contains(pt) { return }
         if !pageMenuButton.isHidden && pageMenuButton.frame.insetBy(dx: -3, dy: -3).contains(pt) { return }
+        if !distractionBadgeButton.isHidden && distractionBadgeButton.frame.insetBy(dx: -3, dy: -3).contains(pt) { return }
         if !hoverReloadButton.isHidden && hoverReloadButton.frame.insetBy(dx: -3, dy: -3).contains(pt) { return }
 
         if isEditingAddress {
@@ -1265,13 +1418,31 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         return (labelInPill, clipInPill)
     }
 
+    func debugSetActivePillHovered(_ hovered: Bool) {
+        isActivePillHovered = hovered
+        updateActiveHoverControls(animateIconRestore: false)
+        activePillSurfaceView.layoutSubtreeIfNeeded()
+    }
+
     private func updateActiveHoverControls(animateIconRestore: Bool = false) {
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0
+        NSAnimationContext.current.allowsImplicitAnimation = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer {
+            CATransaction.commit()
+            NSAnimationContext.endGrouping()
+        }
         let isMultiTab = items.count > 1
         let isStandalone = singleAddressOnlyMode
         let showHoverVisuals = isActivePillHovered && !isEditingAddress
         let activeIsPinned = items.first(where: { $0.isActive })?.isPinned ?? false
         let showCloseButton = isActivePillHovered && isMultiTab && !activeIsPinned && !isStandalone && !isTabOverviewActive
         let wasCloseShown = !activeCloseButton.isHidden
+        if !showCloseButton {
+            activeCloseButton.layer?.removeAllAnimations()
+        }
         activeCloseButton.isHidden = !showCloseButton
         editingIconView.isHidden = !isEditingAddress || showCloseButton
         // NEVER show Reload or Page Menu on a Start Page, History Page, or Tab Overview; keep Page Menu visible on webpages.
@@ -1285,39 +1456,59 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         compactReloadTrailingConstraint?.isActive = !isStandalone
         standalonePageMenuLeadingConstraint?.isActive = isStandalone
         standaloneReloadTrailingConstraint?.isActive = isStandalone
+        compactBadgeTrailingConstraint?.isActive = !isStandalone
+        standaloneBadgeLeadingConstraint?.isActive = isStandalone
 
-        if isStandalone {
-            let showPageMenu = !hidePageControls && !isTabOverviewActive
-            pageMenuButton.isHidden = !showPageMenu
-            pageMenuButton.image = Self.makePageMenuIcon()
-            pageMenuButton.toolTip = "Page Menu"
-            hoverReloadButton.isHidden = hidePageControls && !showStopUI
-            hoverReloadButton.image = showStopUI
-                ? AssetLoader.shared.symbol(named: "xmark", pointSize: 13.0, weight: .regular)
-                : AssetLoader.shared.symbol(named: "arrow.clockwise", pointSize: 13.5, weight: .regular)
-            hoverReloadButton.toolTip = showStopUI ? "Stop Loading" : "Reload This Page (⌘R)"
-            editingIconLeadingConstraint?.constant = showPageMenu ? 34.0 : 10.5
-            addressTextFieldLeadingConstraint?.constant = showPageMenu ? 54.0 : 32.0
-            addressTextFieldTrailingConstraint?.constant = hoverReloadButton.isHidden ? -14 : -38
+        if isDistractionControlActive {
+            distractionOverlayView.isHidden = false
+            centeredTitleClipView.isHidden = true
+            addressTextField.isHidden = true
+            editingIconView.isHidden = true
+            activeCloseButton.isHidden = true
+            hoverReloadButton.isHidden = true
+            pageMenuButton.isHidden = true
+            distractionBadgeButton.isHidden = true
         } else {
-            hoverReloadButton.isHidden = !(isActivePillHovered && !showStopUI && !hidePageControls)
-            hoverReloadButton.image = AssetLoader.shared.symbol(named: "arrow.clockwise", pointSize: 13.5, weight: .regular)
-            hoverReloadButton.toolTip = "Reload This Page (⌘R)"
-            pageMenuButton.isHidden = (hidePageControls && !showStopUI) || isTabOverviewActive
-            editingIconLeadingConstraint?.constant = 10.5
-            addressTextFieldLeadingConstraint?.constant = 32.0
-            if !hidePageControls {
-                // Reserve generous breathing room before the refresh icon so URL text never crowds or jumps on hover
-                addressTextFieldTrailingConstraint?.constant = -72
-            } else if !pageMenuButton.isHidden {
-                addressTextFieldTrailingConstraint?.constant = -46
+            distractionOverlayView.isHidden = true
+            centeredTitleClipView.isHidden = isEditingAddress
+            if isStandalone {
+                let showPageMenu = !hidePageControls && !isTabOverviewActive
+                pageMenuButton.isHidden = !showPageMenu
+                pageMenuButton.image = Self.makePageMenuIcon()
+                pageMenuButton.toolTip = "Page Menu"
+                hoverReloadButton.isHidden = hidePageControls && !showStopUI
+                hoverReloadButton.image = showStopUI
+                    ? AssetLoader.shared.symbol(named: "xmark", pointSize: 13.0, weight: .regular)
+                    : AssetLoader.shared.symbol(named: "arrow.clockwise", pointSize: 13.5, weight: .regular)
+                hoverReloadButton.toolTip = showStopUI ? "Stop Loading" : "Reload This Page (⌘R)"
+                let showBadge = hiddenDistractingItemsCount > 0 && showPageMenu && !isEditingAddress
+                distractionBadgeButton.isHidden = !showBadge
+                editingIconLeadingConstraint?.constant = showPageMenu ? 34.0 : 10.5
+                addressTextFieldLeadingConstraint?.constant = showPageMenu ? 54.0 : 32.0
+                addressTextFieldTrailingConstraint?.constant = hoverReloadButton.isHidden ? -14 : -38
             } else {
-                addressTextFieldTrailingConstraint?.constant = -14
+                let showBadge = hiddenDistractingItemsCount > 0 && !hidePageControls && !showStopUI && !isTabOverviewActive && !isEditingAddress
+                distractionBadgeButton.isHidden = !showBadge
+                compactReloadTrailingConstraint?.constant = showBadge ? -30 : -8
+                hoverReloadButton.isHidden = !(isActivePillHovered && !showStopUI && !hidePageControls)
+                hoverReloadButton.image = AssetLoader.shared.symbol(named: "arrow.clockwise", pointSize: 13.5, weight: .regular)
+                hoverReloadButton.toolTip = "Reload This Page (⌘R)"
+                pageMenuButton.isHidden = (hidePageControls && !showStopUI) || isTabOverviewActive
+                editingIconLeadingConstraint?.constant = 10.5
+                addressTextFieldLeadingConstraint?.constant = 32.0
+                if !hidePageControls {
+                    // Reserve generous breathing room before the refresh icon so URL text never crowds or jumps on hover
+                    addressTextFieldTrailingConstraint?.constant = -72
+                } else if !pageMenuButton.isHidden {
+                    addressTextFieldTrailingConstraint?.constant = -46
+                } else {
+                    addressTextFieldTrailingConstraint?.constant = -14
+                }
+                pageMenuButton.image = showStopUI
+                    ? AssetLoader.shared.symbol(named: "xmark", pointSize: 13.0, weight: .regular)
+                    : Self.makePageMenuIcon()
+                pageMenuButton.toolTip = showStopUI ? "Stop Loading" : "Page Menu"
             }
-            pageMenuButton.image = showStopUI
-                ? AssetLoader.shared.symbol(named: "xmark", pointSize: 13.0, weight: .regular)
-                : Self.makePageMenuIcon()
-            pageMenuButton.toolTip = showStopUI ? "Stop Loading" : "Page Menu"
         }
 
         // Exact macOS 27.3 Safari (`12_hover_active.png` #66..#72): when exiting hover on a multi-tab active pill,
@@ -1350,11 +1541,14 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             centeredTitleClipLeadingConstraint?.constant = leadPad
             centeredTitleClipTrailingConstraint?.constant = trailPad
         } else {
+            let hasBadge = !distractionBadgeButton.isHidden
             centeredTitleLeadingConstraint?.constant = 10
-            centeredTitleTrailingConstraint?.constant = pageMenuButton.isHidden ? -12 : -34
+            centeredTitleTrailingConstraint?.constant = pageMenuButton.isHidden ? -12 : (hasBadge ? -56 : -34)
             centeredTitleClipLeadingConstraint?.constant = activeCloseButton.isHidden ? 10 : 28
             if !hoverReloadButton.isHidden {
-                centeredTitleClipTrailingConstraint?.constant = -60
+                centeredTitleClipTrailingConstraint?.constant = hasBadge ? -82 : -60
+            } else if hasBadge {
+                centeredTitleClipTrailingConstraint?.constant = -56
             } else if !pageMenuButton.isHidden {
                 centeredTitleClipTrailingConstraint?.constant = -34
             } else {
@@ -1623,8 +1817,6 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             } else {
                 if active.url?.scheme == "chrome-extension" && !active.title.isEmpty {
                     activeDisplayLabel.stringValue = active.title
-                } else if BrowserSettings.shared.alwaysShowWebsiteTitles, !activeIsStartPage, !active.title.isEmpty {
-                    activeDisplayLabel.stringValue = active.title
                 } else {
                     activeDisplayLabel.stringValue = URLInputNormalizer.displayDomain(for: active.url)
                 }
@@ -1754,7 +1946,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
            let range = activeURLString.range(of: restingDomainText, options: .caseInsensitive) {
             let prefix = String(activeURLString[..<range.lowerBound])
             if !prefix.isEmpty {
-                let font = addressTextField.font ?? NSFont.systemFont(ofSize: 13.0, weight: .medium)
+                let font = addressTextField.font ?? NSFont.systemFont(ofSize: 13.0, weight: .regular)
                 revealedPrefixWidth = (prefix as NSString).size(withAttributes: [.font: font]).width
             }
         }
@@ -1842,6 +2034,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         // Never wider than the bar itself: the track constraint no longer forces the window to grow, so a floor
         // above the real width made the manually laid-out slots spill into the right-hand capsule.
         let avail = bounds.width > 40 ? floor(bounds.width) : max(singleW, 760.0)
+        if isDistractionControlActive {
+            return min(avail, 428.0)
+        }
         if singleAddressOnlyMode {
             return SafariMetrics.standaloneAddressBarWidth(forContentWidth: contentW, availableWidth: avail)
         }
@@ -1923,7 +2118,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         // or toolbar-chain width changes — NEVER slide the active pill sideways on a plain tab switch!
         let phSig = externalDropPlaceholder.map { "\($0.tabID)@\($0.index)" } ?? ""
         let pinnedSig = visible.map { $0.isPinned ? ($0.isActive ? "PA" : "P") : "N" }.joined()
-        let structureSig = visible.map(\.id).joined(separator: ",") + "|p=\(pinnedSig)|h=\(hiddenDraggedTabID ?? "")|ph=\(phSig)|\(isSidebarOpen)"
+        let structureSig = visible.map(\.id).joined(separator: ",") + "|p=\(pinnedSig)|h=\(hiddenDraggedTabID ?? "")|ph=\(phSig)|\(isSidebarOpen)|dc=\(isDistractionControlActive)"
         let structureChanged = (structureSig != lastStructureSig)
         lastStructureSig = structureSig
         let defaultAnimate = !reduceMotion && (window?.isVisible == true) && bounds.width > 1.0 && !(window?.inLiveResize ?? true) && hasLaidOutOnce && (structureChanged || syncAnimatingFrame)
@@ -1949,6 +2144,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
 
         let prevActiveFrame = activePillSurfaceView.frame
+        let prevTrackFrame = trackHostView.frame
         var targetTrackFrame = computeTrackFrame(width: targetW, centerOffset: targetCenterX)
         if let lockedMinX = hoverLockedTrackMinX, hoverLockedRegularSlotWidth != nil {
             let clampedX = round(max(0.0, min(max(0.0, bounds.width - targetTrackFrame.width), lockedMinX)))
@@ -1961,6 +2157,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         // promoted pill onto its own old slot first, then animate the track + slots to the new bounds.
         let isPlainTabSwitch = activeChanged && !prevActiveWasClosed && !structureChanged
         let effectiveShouldAnimate = (isPlainTabSwitch && !syncAnimatingFrame) ? false : shouldAnimate
+        let isOpeningNewActiveTab = effectiveShouldAnimate && activeChanged && !prevActiveWasClosed && structureChanged && totalSlots > prevSlotCount
 
         for tab in visible where !tab.isActive {
             if let existing = reusable.removeValue(forKey: tab.id) {
@@ -2029,19 +2226,42 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                     width: max(40.0, promotedFrameInTrack.width - inset * 2.0),
                     height: SafariMetrics.tabPillHeight - inset * 2.0
                 )
+                // Disable BOTH NSAnimationContext implicit animation (we may be inside SafariWindowController's
+                // animated toolbar-chain group!) AND Core Animation actions so activePillSurfaceView truly snaps
+                // onto the surviving tab's exact slot before GPU reflow starts.
+                NSAnimationContext.beginGrouping()
+                NSAnimationContext.current.duration = 0
+                NSAnimationContext.current.allowsImplicitAnimation = false
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 activePillSurfaceView.layer?.removeAllAnimations()
+                activePillGlassHost.layer?.removeAllAnimations()
+                activePillGlassView?.layer?.removeAllAnimations()
+                activePillSDROutlineView.layer?.removeAllAnimations()
+                activePillHoverTintView.layer?.removeAllAnimations()
+                for sv in activePillSurfaceView.subviews {
+                    sv.layer?.removeAllAnimations()
+                }
                 activePillSurfaceView.frame = startFrame
-                activePillSurfaceView.layer?.cornerRadius = startFrame.height * 0.5
-                progressBarHostView.layer?.cornerRadius = startFrame.height * 0.5
-                hdrHighlightView.cornerRadius = startFrame.height * 0.5
+                let startCR = startFrame.height * 0.5
+                activePillSurfaceView.layer?.cornerRadius = startCR
+                activePillSDROutlineView.layer?.cornerRadius = startCR
+                activePillHoverTintView.layer?.cornerRadius = startCR
+                if #available(macOS 26.0, *), let gv = activePillGlassView as? NSGlassEffectView {
+                    gv.cornerRadius = startCR
+                } else {
+                    activePillGlassView?.layer?.cornerRadius = startCR
+                }
+                progressBarHostView.layer?.cornerRadius = startCR
+                hdrHighlightView.cornerRadius = startCR
                 activePillSurfaceView.layoutSubtreeIfNeeded()
+                pendingActiveStartFrame = startFrame
+                pendingActiveFadeInSlide = false
 
                 if prevActiveWasClosed && prevActiveFrame.width > 20, let closedItem = closingActiveItem {
                     let closedWasRightOfPromoted = prevActiveFrame.midX > promotedFrameInTrack.midX
                     let hadTabToLeftOfClosed = inactiveTabViews.contains(where: { $0.frame.midX < prevActiveFrame.midX })
-                    let targetInset: CGFloat = (totalSlots <= 1 || singleAddressOnlyMode) ? 0.0 : inset
+                    let targetInset: CGFloat = singleAddressOnlyMode ? 0.0 : inset
 
                     // Compute exact final frame of the newly active pill in trackHostView coordinates.
                     let targetActiveFrameInTrack: NSRect = {
@@ -2060,8 +2280,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         return NSRect(x: targetInset, y: targetInset, width: max(40.0, targetTrackFrame.width - targetInset * 2.0), height: SafariMetrics.tabPillHeight - targetInset * 2.0)
                     }()
 
-                    // Render the closing tab as a 100% transparent slot view directly over the live glass
-                    // track (ZERO opaque fill, ZERO opaque offscreen glass snapshot) using the active theme.
+                    // Render the closing tab inside a fixed-content clipping host so Auto Layout never
+                    // squeezes the title into a lone favicon as the ghost collapses.
                     let startGhostFrame = NSRect(
                         x: max(0.0, prevActiveFrame.minX - inset),
                         y: 0.0,
@@ -2069,12 +2289,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         height: SafariMetrics.tabPillHeight
                     )
                     let ghost = CompactInactiveTabView(tabID: closedItem.id)
-                    ghost.frame = startGhostFrame
                     let closedLabel: String
                     if closedItem.url?.scheme == "chrome-extension" && !closedItem.title.isEmpty {
-                        closedLabel = closedItem.title
-                    } else if BrowserSettings.shared.alwaysShowWebsiteTitles,
-                              let u = closedItem.url, u.scheme != "safarium", !closedItem.title.isEmpty {
                         closedLabel = closedItem.title
                     } else {
                         closedLabel = URLInputNormalizer.displayDomain(for: closedItem.url)
@@ -2089,10 +2305,21 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         isPinned: closedItem.isPinned,
                         theme: theme
                     )
-                    ghost.layer?.masksToBounds = true
-                    ghost.layer?.zPosition = 5
+                    let ghostClip = NSView(frame: startGhostFrame)
+                    ghostClip.wantsLayer = true
+                    ghostClip.layer?.masksToBounds = true
+                    ghostClip.layer?.cornerRadius = SafariMetrics.tabPillCornerRadius
+                    ghostClip.layer?.cornerCurve = .continuous
+                    ghostClip.layer?.zPosition = 5
+                    ghost.translatesAutoresizingMaskIntoConstraints = true
+                    // Anchor to trailing edge when closing rightmost tab so the expanding active pill covers
+                    // it cleanly from the left instead of slicing off the label and exposing a clipped favicon.
+                    ghost.autoresizingMask = closedWasRightOfPromoted ? [.minXMargin] : []
+                    ghost.frame = NSRect(origin: .zero, size: startGhostFrame.size)
+                    ghost.layoutSubtreeIfNeeded()
+                    ghostClip.addSubview(ghost)
                     activeClosingGhostView = ghost
-                    trackHostView.addSubview(ghost, positioned: .below, relativeTo: activePillSurfaceView)
+                    trackHostView.addSubview(ghostClip, positioned: .below, relativeTo: activePillSurfaceView)
 
                     // Collapse rightmost tab directly into the shrinking right edge of `trackHostView`,
                     // leftmost tab into the left edge (`0`), and middle tab into the seam between neighbors.
@@ -2105,17 +2332,26 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         collapsedX = max(0.0, targetActiveFrameInTrack.minX - 2.5)
                     }
                     let collapsedFrame = NSRect(x: collapsedX, y: 0.0, width: 0, height: SafariMetrics.tabPillHeight)
-                    pendingGhostCollapse = (ghost: ghost, targetFrame: collapsedFrame)
+                    pendingGhostCollapse = (ghost: ghostClip, targetFrame: collapsedFrame)
                 }
 
                 promoted.removeFromSuperview()
                 CATransaction.commit()
-                CATransaction.flush()
+                NSAnimationContext.endGrouping()
             } else {
                 promoted.removeFromSuperview()
             }
+        } else if isOpeningNewActiveTab && (window?.isVisible == true) && bounds.width > 1.0 && compactDraggingTabId != activeTabID {
+            // New tab opening: keep the new pill at full target width (zero squashed 64pt stub) and glide + fade
+            // it cleanly into its rightmost slot on WindowServer GPU without colliding with the demoted tab.
+            pendingActiveStartFrame = nil
+            pendingActiveFadeInSlide = true
+        } else {
+            pendingActiveStartFrame = nil
+            pendingActiveFadeInSlide = false
         }
         lastActiveTabID = activeTabID
+        lastLayoutFrame = frame
 
         // Animate trackHostView frame, closing ghost, closing inactive tabs, and surviving slots inside ONE
         // synchronized Core Animation group so the entire tab bar shrinks/centers smoothly at 120fps.
@@ -2132,11 +2368,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
         if let pending = pendingGhostCollapse {
             let ghost = pending.ghost
+            let isCollapsingToSingle = (totalSlots <= 1 || singleAddressOnlyMode)
             if let gLayer = ghost.layer {
                 let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = 1.0
+                fade.fromValue = isCollapsingToSingle ? 0.45 : 0.65
                 fade.toValue = 0.0
-                fade.duration = 0.105
+                fade.duration = isCollapsingToSingle ? 0.05 : 0.075
                 fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 fade.fillMode = .forwards
                 fade.isRemovedOnCompletion = false
@@ -2152,20 +2389,36 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             })
         }
 
-        // Closed inactive tabs collapse along the exact slot curve while clearing text opacity early (0.10s)
-        // so neighboring labels never overlap during the slide.
+        // Closed inactive tabs collapse inside a fixed-content clipping host so labels never squash into a lone favicon.
         for (goneID, gone) in reusable {
             if effectiveShouldAnimate && goneID != hiddenDraggedTabID {
-                gone.wantsLayer = true
-                let collapseX = gone.frame.maxX >= trackHostView.bounds.width - 2.0
+                let startGoneFrame = gone.frame
+                let goneAlpha = Float(gone.alphaValue)
+                let isRightmost = startGoneFrame.maxX >= trackHostView.bounds.width - 2.0
+                gone.removeFromSuperview()
+                let goneClip = NSView(frame: startGoneFrame)
+                goneClip.wantsLayer = true
+                goneClip.layer?.masksToBounds = true
+                goneClip.layer?.cornerRadius = SafariMetrics.tabPillCornerRadius
+                goneClip.layer?.cornerCurve = .continuous
+                goneClip.layer?.zPosition = 4
+                gone.translatesAutoresizingMaskIntoConstraints = true
+                gone.autoresizingMask = isRightmost ? [.minXMargin] : []
+                gone.frame = NSRect(origin: .zero, size: startGoneFrame.size)
+                gone.alphaValue = 1.0
+                gone.layoutSubtreeIfNeeded()
+                goneClip.addSubview(gone)
+                trackHostView.addSubview(goneClip, positioned: .below, relativeTo: activePillSurfaceView)
+
+                let collapseX = isRightmost
                     ? targetTrackFrame.width
-                    : min(gone.frame.minX, targetTrackFrame.width)
-                let collapseFrame = NSRect(x: collapseX, y: gone.frame.minY, width: 0, height: gone.frame.height)
-                if let goneLayer = gone.layer {
+                    : min(startGoneFrame.minX, targetTrackFrame.width)
+                let collapseFrame = NSRect(x: collapseX, y: startGoneFrame.minY, width: 0, height: startGoneFrame.height)
+                if let goneLayer = goneClip.layer {
                     let fade = CABasicAnimation(keyPath: "opacity")
-                    fade.fromValue = Float(gone.alphaValue)
+                    fade.fromValue = goneAlpha
                     fade.toValue = 0.0
-                    fade.duration = 0.105
+                    fade.duration = (totalSlots <= 1 || singleAddressOnlyMode) ? 0.055 : 0.085
                     fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     fade.fillMode = .forwards
                     fade.isRemovedOnCompletion = false
@@ -2175,9 +2428,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = layoutDuration
                     ctx.timingFunction = layoutCurve
-                    gone.animator().frame = collapseFrame
+                    goneClip.animator().frame = collapseFrame
                 }, completionHandler: {
-                    gone.removeFromSuperview()
+                    goneClip.removeFromSuperview()
                 })
             } else {
                 gone.removeFromSuperview()
@@ -2300,10 +2553,29 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let activeIsHidden = (hiddenDraggedTabID == activeTabID) || !visible.contains(where: { $0.isActive })
         activePillSurfaceView.isHidden = activeIsHidden && !visible.isEmpty
 
-        // Exact macOS 27.3 Safari active pill inset: 0 pt (full 36 pt glass pill) for single-tab or Separate/Vertical,
-        // 3.0 pt inset (30 pt inner pill, r=15) inside the 36 pt recessed grey outer track for multi-tab Compact mode!
-        let isSingleFullHeightPill = (totalSlots <= 1) || singleAddressOnlyMode
+        // Exact macOS 27.3 Safari active pill inset: 0 pt (full 36 pt glass pill) ONLY for Separate/Vertical standalone address bar;
+        // 3.0 pt inset (30 pt inner pill, r=15) inside the visible 36 pt recessed outer track for ALL Compact mode tab counts (1..N tabs)!
+        let isSingleFullHeightPill = singleAddressOnlyMode
         let innerInset: CGFloat = isSingleFullHeightPill ? 0.0 : SafariMetrics.tabInnerInset
+        let targetTrackVisible = !isSingleFullHeightPill
+        if targetTrackVisible {
+            trackBgView.layer?.removeAnimation(forKey: "trackBgCollapseFade")
+            trackBgView.isHidden = false
+            trackBgView.alphaValue = 1.0
+        } else if !canAnimate {
+            trackBgView.layer?.removeAnimation(forKey: "trackBgCollapseFade")
+            trackBgView.isHidden = true
+            trackBgView.alphaValue = 0.0
+        } else if !trackBgView.isHidden, let bgLayer = trackBgView.layer {
+            // Smooth GPU fade-out of the outer gray track on 2 -> 1 collapse so no gray tail lingers behind the single pill.
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = Float(trackBgView.alphaValue)
+            fade.toValue = 0.0
+            fade.duration = 0.075
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            bgLayer.add(fade, forKey: "trackBgCollapseFade")
+            trackBgView.alphaValue = 0.0
+        }
 
         guard totalSlots > 0 else {
             let f = NSRect(x: innerInset, y: innerInset, width: max(40, w - innerInset * 2.0), height: h - innerInset * 2.0)
@@ -2345,58 +2617,99 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         if canAnimate && abs(trackBgView.frame.width - trackRect.width) > 0.5 {
             animatedFrames.append((trackBgView, trackRect))
         }
+        let activeStartOverride = pendingActiveStartFrame
+        let activeFadeInSlide = pendingActiveFadeInSlide
+        pendingActiveStartFrame = nil
+        pendingActiveFadeInSlide = false
         defer {
             if !animatedFrames.isEmpty {
-                let activePillAnimates = animatedFrames.contains(where: { $0.0 === activePillSurfaceView })
-                var activeSubSnapshots: [(CALayer, CGPoint, CGRect)] = []
-                if activePillAnimates {
-                    let trackedViews: [NSView] = activePillSurfaceView.subviews + (activePillGlassView.map { [$0] } ?? [])
-                    for sv in trackedViews {
-                        guard let l = sv.layer else { continue }
-                        let p = l.presentation()?.position ?? l.position
-                        let b = l.presentation()?.bounds ?? l.bounds
-                        activeSubSnapshots.append((l, p, b))
-                    }
-                }
                 beginFocusRingDeferral()
+                // If opening a brand-new active tab, position and lay it out at its crisp full target width
+                // inside a zero-duration group first so Auto Layout never renders a cramped stub during GPU slide-in.
+                let newActiveTargetFrame = activeFadeInSlide
+                    ? animatedFrames.first(where: { $0.0 === activePillSurfaceView })?.1
+                    : nil
+                if let targetF = newActiveTargetFrame {
+                    NSAnimationContext.beginGrouping()
+                    NSAnimationContext.current.duration = 0
+                    NSAnimationContext.current.allowsImplicitAnimation = false
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    activePillSurfaceView.layer?.removeAllAnimations()
+                    activePillGlassHost.layer?.removeAllAnimations()
+                    activePillGlassView?.layer?.removeAllAnimations()
+                    activePillSDROutlineView.layer?.removeAllAnimations()
+                    activePillSurfaceView.frame = targetF
+                    activePillSurfaceView.alphaValue = 1.0
+                    activePillSurfaceView.layoutSubtreeIfNeeded()
+                    CATransaction.commit()
+                    NSAnimationContext.endGrouping()
+                }
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = duration
                     ctx.timingFunction = timingFunction
                     ctx.allowsImplicitAnimation = true
                     for (v, f) in animatedFrames {
+                        if v === activePillSurfaceView && newActiveTargetFrame != nil {
+                            continue
+                        }
                         v.animator().frame = f
-                        v.animator().alphaValue = 1.0
-                    }
-                    // Drive Auto Layout inside the implicit animation context so NSGlassEffectView's
-                    // internal glass sublayers animate width in 120fps lockstep instead of snapping at t=0.
-                    trackBgView.layoutSubtreeIfNeeded()
-                    activePillSurfaceView.layoutSubtreeIfNeeded()
-                    // Explicitly lock every active pill child (especially trailing Page Menu / Reload / glass)
-                    // onto the exact same Core Animation curve so nothing ever detaches outside the expanding pill.
-                    if activePillAnimates {
-                        for (layer, oldPos, oldBounds) in activeSubSnapshots {
-                            let newPos = layer.position
-                            let newBounds = layer.bounds
-                            if abs(newPos.x - oldPos.x) > 0.1 || abs(newPos.y - oldPos.y) > 0.1 {
-                                let pa = CABasicAnimation(keyPath: "position")
-                                pa.fromValue = NSValue(point: oldPos)
-                                pa.toValue = NSValue(point: newPos)
-                                pa.duration = duration
-                                pa.timingFunction = timingFunction
-                                layer.add(pa, forKey: "activePillSubPosition")
-                            }
-                            if abs(newBounds.width - oldBounds.width) > 0.1 || abs(newBounds.height - oldBounds.height) > 0.1 {
-                                let ba = CABasicAnimation(keyPath: "bounds")
-                                ba.fromValue = NSValue(rect: oldBounds)
-                                ba.toValue = NSValue(rect: newBounds)
-                                ba.duration = duration
-                                ba.timingFunction = timingFunction
-                                layer.add(ba, forKey: "activePillSubBounds")
-                            }
+                        if v !== trackBgView {
+                            v.animator().alphaValue = 1.0
                         }
                     }
+                    // Drive Auto Layout inside the implicit GPU animation context so NSGlassEffectView's
+                    // internal glass sublayers and trailing buttons animate in locked 120fps GPU sync.
+                    trackBgView.layoutSubtreeIfNeeded()
+                    if newActiveTargetFrame == nil {
+                        activePillSurfaceView.layoutSubtreeIfNeeded()
+                    }
+                    // Override activePillSurfaceView's GPU fromValue so a promoted tab glides cleanly from its own
+                    // former slot (never from the closed tab's stale committed WindowServer position) without flush().
+                    if let startF = activeStartOverride,
+                       let targetF = animatedFrames.first(where: { $0.0 === activePillSurfaceView })?.1,
+                       let layer = activePillSurfaceView.layer {
+                        let ap = layer.anchorPoint
+                        let fromPos = CGPoint(x: startF.minX + startF.width * ap.x, y: startF.minY + startF.height * ap.y)
+                        let toPos = CGPoint(x: targetF.minX + targetF.width * ap.x, y: targetF.minY + targetF.height * ap.y)
+                        let pa = CABasicAnimation(keyPath: "position")
+                        pa.fromValue = NSValue(point: fromPos)
+                        pa.toValue = NSValue(point: toPos)
+                        pa.duration = duration
+                        pa.timingFunction = timingFunction
+                        layer.add(pa, forKey: "position")
+
+                        let ba = CABasicAnimation(keyPath: "bounds")
+                        ba.fromValue = NSValue(rect: NSRect(origin: .zero, size: startF.size))
+                        ba.toValue = NSValue(rect: NSRect(origin: .zero, size: targetF.size))
+                        ba.duration = duration
+                        ba.timingFunction = timingFunction
+                        layer.add(ba, forKey: "bounds")
+                    } else if let targetF = newActiveTargetFrame, let layer = activePillSurfaceView.layer {
+                        let ap = layer.anchorPoint
+                        let toPos = CGPoint(x: targetF.minX + targetF.width * ap.x, y: targetF.minY + targetF.height * ap.y)
+                        let fromPos = CGPoint(x: toPos.x - 16.0, y: toPos.y)
+                        let pa = CABasicAnimation(keyPath: "position")
+                        pa.fromValue = NSValue(point: fromPos)
+                        pa.toValue = NSValue(point: toPos)
+                        pa.duration = duration
+                        pa.timingFunction = timingFunction
+                        layer.add(pa, forKey: "position")
+
+                        let op = CABasicAnimation(keyPath: "opacity")
+                        op.fromValue = 0.0
+                        op.toValue = 1.0
+                        op.duration = min(0.15, duration)
+                        op.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        layer.add(op, forKey: "opacity")
+                    }
                 }, completionHandler: { [weak self] in
-                    self?.endFocusRingDeferral()
+                    guard let self else { return }
+                    if self.singleAddressOnlyMode {
+                        self.trackBgView.isHidden = true
+                        self.trackBgView.alphaValue = 0.0
+                    }
+                    self.endFocusRingDeferral()
                 })
             } else {
                 flushDeferredFocusRingIfReady()
@@ -2432,6 +2745,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                     lastActiveTargetFrame = f
                     let cr = f.height * 0.5
                     activePillSurfaceView.layer?.cornerRadius = cr
+                    activePillSDROutlineView.layer?.cornerRadius = cr
                     activePillHoverTintView.layer?.cornerRadius = cr
                     if #available(macOS 26.0, *), let gv = activePillGlassView as? NSGlassEffectView {
                         gv.cornerRadius = cr
@@ -2440,6 +2754,18 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                     }
                     progressBarHostView.layer?.cornerRadius = cr
                     hdrHighlightView.cornerRadius = cr
+                    if (activePillSurfaceView.layer?.shadowOpacity ?? 0) > 0.001, f.width > 1, f.height > 1 {
+                        let newPath = CGPath(roundedRect: NSRect(origin: .zero, size: f.size), cornerWidth: cr, cornerHeight: cr, transform: nil)
+                        if canAnimate, let layer = activePillSurfaceView.layer, let oldPath = layer.presentation()?.shadowPath ?? layer.shadowPath {
+                            let sp = CABasicAnimation(keyPath: "shadowPath")
+                            sp.fromValue = oldPath
+                            sp.toValue = newPath
+                            sp.duration = duration
+                            sp.timingFunction = timingFunction
+                            layer.add(sp, forKey: "shadowPath")
+                        }
+                        activePillSurfaceView.layer?.shadowPath = newPath
+                    }
                     if compactDraggingTabId != tab.id {
                         if canAnimate {
                             animatedFrames.append((activePillSurfaceView, f))
@@ -2765,7 +3091,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 } else {
                     tgv.tintColor = theme.prefersLightInk
                         ? NSColor.black.withAlphaComponent(0.22)
-                        : NSColor.white.withAlphaComponent(0.18)
+                        : NSColor.black.withAlphaComponent(0.055)
                 }
             }
         }
@@ -2776,11 +3102,13 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         ? NSColor.white.withAlphaComponent(0.06)
                         : NSColor.black.withAlphaComponent(0.035)).cgColor
                 }
-                return NSColor.clear.cgColor
+                return (theme.prefersLightInk
+                    ? NSColor.clear
+                    : NSColor.black.withAlphaComponent(0.045)).cgColor
             }
-            if !isWindowFocused && !theme.prefersLightInk {
-                // Exact real macOS 27.3 Safari unfocused compact tab track (#E7E7E7 over #FFFFFF toolbar).
-                return NSColor.black.withAlphaComponent(0.095).cgColor
+            if !theme.prefersLightInk {
+                // Exact real macOS 27.3 Safari compact tab track (#E8E8E8 focused / #E7E7E7 unfocused over #FFFFFF toolbar).
+                return NSColor.black.withAlphaComponent(isWindowFocused ? 0.09 : 0.095).cgColor
             }
             return theme.tabTrackBackgroundColor.cgColor
         }()
@@ -2825,6 +3153,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         } else {
             CATransaction.setDisableActions(true)
         }
+        var showSinglePillSDROutline = false
+        var showSinglePillLightHairline = false
         if isEditingAddress {
             // Focused state: native macOS 27 Tahoe translucent Liquid Glass (SDR, zero opaque black/white block)
             if #available(macOS 26.0, *) {
@@ -2880,7 +3210,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             activePillSurfaceView.layer?.backgroundColor = privColor.cgColor
             activePillSurfaceView.layer?.borderWidth = 0.0
         } else if #available(macOS 26.0, *), let gv = activePillGlassView as? NSGlassEffectView {
-            let pillRange: CALayer.DynamicRange = (theme.prefersLightInk || hdrDisabled) ? .standard : .constrainedHigh
+            let isStandalone = singleAddressOnlyMode
+            let pillRange: CALayer.DynamicRange = (theme.prefersLightInk || hdrDisabled || isStandalone) ? .standard : .constrainedHigh
             HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: gv.layer)
             HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: trackGlassView?.layer)
             activePillSurfaceView.layer?.preferredDynamicRange = pillRange
@@ -2888,93 +3219,173 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             gv.layer?.preferredDynamicRange = pillRange
             activePillGlassHost.isHidden = false
             gv.style = .regular
+            #if compiler(>=6.4)
+            if #available(macOS 27.0, *) {
+                gv.effectIsInteractive = isStandalone
+            }
+            #endif
             gv.appearance = theme.preferredAppearance
             gv.cornerRadius = activePillSurfaceView.layer?.cornerRadius ?? SafariMetrics.tabInnerCornerRadius
             if !isWindowFocused {
-                // On macOS 27 Tahoe, `NSGlassEffectView` turns into a darker inactive gray slab (#DDDDDD) when
-                // unfocused, inverting contrast against the #E7E7E7 track. Match real macOS 27 Safari's unfocused
-                // pill (measured: track 232 -> pill 240 with 0.5pt 204 border on white; track 219 -> pill 235 with
-                // 196 border on Start Page) using a pure translucent white tint over the track—never an opaque fill—
-                // so page/toolbar colors always show through cleanly in light, colored, and dark modes.
-                activePillGlassHost.isHidden = true
-                gv.tintColor = nil
-                activePillSurfaceView.layer?.backgroundColor = (theme.prefersLightInk
-                    ? NSColor.white.withAlphaComponent(0.14)
-                    : NSColor.white.withAlphaComponent(0.42)).cgColor
-                activePillSurfaceView.layer?.borderWidth = 0.5
-                activePillSurfaceView.layer?.borderColor = (theme.prefersLightInk
-                    ? NSColor.white.withAlphaComponent(0.22)
-                    : NSColor.black.withAlphaComponent(0.155)).cgColor
-                activePillSurfaceView.layer?.shadowOpacity = 0.0
+                if isStandalone {
+                    activePillGlassHost.isHidden = false
+                    if hdrDisabled {
+                        gv.tintColor = theme.glassTintColor ?? (theme.prefersLightInk
+                            ? NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.42)
+                            : NSColor.black.withAlphaComponent(0.065))
+                    } else {
+                        gv.tintColor = theme.glassTintColor
+                    }
+                    activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
+                    activePillSurfaceView.layer?.borderWidth = 0.0
+                    activePillSurfaceView.layer?.borderColor = nil
+                    if !hdrDisabled && !theme.prefersLightInk {
+                        activePillSurfaceView.layer?.shadowColor = NSColor.black.cgColor
+                        activePillSurfaceView.layer?.shadowOpacity = 0.06
+                        activePillSurfaceView.layer?.shadowRadius = 3.5
+                        activePillSurfaceView.layer?.shadowOffset = CGSize(width: 0, height: -1.5)
+                        if activePillSurfaceView.bounds.width > 1, activePillSurfaceView.bounds.height > 1 {
+                            let r = activePillSurfaceView.bounds.height * 0.5
+                            activePillSurfaceView.layer?.shadowPath = CGPath(roundedRect: activePillSurfaceView.bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+                        }
+                        showSinglePillLightHairline = true
+                    } else {
+                        activePillSurfaceView.layer?.shadowOpacity = 0.0
+                        activePillSurfaceView.layer?.shadowPath = nil
+                    }
+                    showSinglePillSDROutline = hdrDisabled
+                } else {
+                    // On macOS 27 Tahoe, `NSGlassEffectView` turns into a darker inactive gray slab (#DDDDDD) when
+                    // unfocused, inverting contrast against the #E7E7E7 track. Match real macOS 27 Safari's unfocused
+                    // pill (measured: track 232 -> pill 240 with 0.5pt 204 border on white; track 219 -> pill 235 with
+                    // 196 border on Start Page) using a pure translucent white tint over the track—never an opaque fill—
+                    // so page/toolbar colors always show through cleanly in light, colored, and dark modes.
+                    activePillGlassHost.isHidden = true
+                    gv.tintColor = nil
+                    activePillSurfaceView.layer?.backgroundColor = (theme.prefersLightInk
+                        ? NSColor.white.withAlphaComponent(0.14)
+                        : NSColor.white.withAlphaComponent(0.42)).cgColor
+                    activePillSurfaceView.layer?.borderWidth = 0.5
+                    activePillSurfaceView.layer?.borderColor = (theme.prefersLightInk
+                        ? NSColor.white.withAlphaComponent(0.22)
+                        : NSColor.black.withAlphaComponent(0.155)).cgColor
+                    activePillSurfaceView.layer?.shadowOpacity = 0.0
+                    activePillSurfaceView.layer?.shadowPath = nil
+                }
             } else if theme.prefersLightInk {
                 if hdrDisabled {
-                    let r = min(1.0, fill.redComponent * 0.45 + 0.22)
-                    let g = min(1.0, fill.greenComponent * 0.45 + 0.22)
-                    let b = min(1.0, fill.blueComponent * 0.45 + 0.25)
-                    gv.tintColor = NSColor(srgbRed: r, green: g, blue: b, alpha: 0.46)
-                    activePillSurfaceView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
-                    activePillSurfaceView.layer?.borderWidth = 0.5
-                    activePillSurfaceView.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
-                    activePillSurfaceView.layer?.shadowColor = NSColor.black.cgColor
-                    activePillSurfaceView.layer?.shadowOpacity = 0.28
-                    activePillSurfaceView.layer?.shadowRadius = 3.0
-                    activePillSurfaceView.layer?.shadowOffset = CGSize(width: 0, height: -1)
-                    if activePillSurfaceView.bounds.width > 1, activePillSurfaceView.bounds.height > 1 {
-                        let r = activePillSurfaceView.bounds.height * 0.5
-                        activePillSurfaceView.layer?.shadowPath = CGPath(roundedRect: activePillSurfaceView.bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+                    if isStandalone {
+                        gv.tintColor = theme.glassTintColor ?? NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.42)
+                        activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
+                        activePillSurfaceView.layer?.borderWidth = 0.0
+                        activePillSurfaceView.layer?.borderColor = nil
+                        activePillSurfaceView.layer?.shadowOpacity = 0.0
+                        activePillSurfaceView.layer?.shadowPath = nil
+                        showSinglePillSDROutline = true
+                    } else {
+                        let r = min(1.0, fill.redComponent * 0.45 + 0.22)
+                        let g = min(1.0, fill.greenComponent * 0.45 + 0.22)
+                        let b = min(1.0, fill.blueComponent * 0.45 + 0.25)
+                        gv.tintColor = NSColor(srgbRed: r, green: g, blue: b, alpha: 0.46)
+                        activePillSurfaceView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+                        activePillSurfaceView.layer?.borderWidth = 0.5
+                        activePillSurfaceView.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+                        activePillSurfaceView.layer?.shadowColor = NSColor.black.cgColor
+                        activePillSurfaceView.layer?.shadowOpacity = 0.28
+                        activePillSurfaceView.layer?.shadowRadius = 3.0
+                        activePillSurfaceView.layer?.shadowOffset = CGSize(width: 0, height: -1)
+                        if activePillSurfaceView.bounds.width > 1, activePillSurfaceView.bounds.height > 1 {
+                            let r = activePillSurfaceView.bounds.height * 0.5
+                            activePillSurfaceView.layer?.shadowPath = CGPath(roundedRect: activePillSurfaceView.bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+                        }
                     }
+                } else {
+                    gv.tintColor = isStandalone
+                        ? theme.glassTintColor
+                        : NSColor(
+                            srgbRed: fill.redComponent,
+                            green: fill.greenComponent,
+                            blue: fill.blueComponent,
+                            alpha: 0.14
+                        )
+                    activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
+                    activePillSurfaceView.layer?.borderWidth = 0.0
+                    activePillSurfaceView.layer?.borderColor = nil
+                    activePillSurfaceView.layer?.shadowOpacity = 0.0
+                    activePillSurfaceView.layer?.shadowPath = nil
+                }
+            } else if hdrDisabled {
+                if isStandalone {
+                    gv.tintColor = theme.glassTintColor ?? NSColor.black.withAlphaComponent(0.065)
+                    activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
+                    activePillSurfaceView.layer?.borderWidth = 0.0
+                    activePillSurfaceView.layer?.borderColor = nil
+                    activePillSurfaceView.layer?.shadowOpacity = 0.0
+                    activePillSurfaceView.layer?.shadowPath = nil
+                    showSinglePillSDROutline = true
                 } else {
                     gv.tintColor = NSColor(
                         srgbRed: fill.redComponent,
                         green: fill.greenComponent,
                         blue: fill.blueComponent,
-                        alpha: 0.14
+                        alpha: 0.92
                     )
-                    activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
-                    let isStandaloneOrSingle = singleAddressOnlyMode || displayedItems.count <= 1
-                    activePillSurfaceView.layer?.borderWidth = isStandaloneOrSingle ? 0.5 : 0.0
-                    activePillSurfaceView.layer?.borderColor = isStandaloneOrSingle
-                        ? NSColor.white.withAlphaComponent(0.16).cgColor
-                        : nil
+                    activePillSurfaceView.layer?.backgroundColor = NSColor(
+                        srgbRed: fill.redComponent,
+                        green: fill.greenComponent,
+                        blue: fill.blueComponent,
+                        alpha: 0.88
+                    ).cgColor
+                    activePillSurfaceView.layer?.borderWidth = 0.5
+                    activePillSurfaceView.layer?.borderColor = NSColor.black.withAlphaComponent(0.16).cgColor
                     activePillSurfaceView.layer?.shadowOpacity = 0.0
+                    activePillSurfaceView.layer?.shadowPath = nil
                 }
-            } else if hdrDisabled {
-                gv.tintColor = NSColor(
-                    srgbRed: fill.redComponent,
-                    green: fill.greenComponent,
-                    blue: fill.blueComponent,
-                    alpha: 0.92
-                )
-                activePillSurfaceView.layer?.backgroundColor = NSColor(
-                    srgbRed: fill.redComponent,
-                    green: fill.greenComponent,
-                    blue: fill.blueComponent,
-                    alpha: 0.88
-                ).cgColor
-                activePillSurfaceView.layer?.borderWidth = 0.5
-                activePillSurfaceView.layer?.borderColor = NSColor.black.withAlphaComponent(0.16).cgColor
-                activePillSurfaceView.layer?.shadowOpacity = 0.0
             } else {
-                gv.tintColor = NSColor(
-                    red: fill.redComponent,
-                    green: fill.greenComponent,
-                    blue: fill.blueComponent,
-                    alpha: 0.42,
-                    linearExposure: exposure
-                )
+                if isStandalone {
+                    gv.tintColor = theme.glassTintColor
+                    activePillSurfaceView.layer?.shadowColor = NSColor.black.cgColor
+                    activePillSurfaceView.layer?.shadowOpacity = 0.075
+                    activePillSurfaceView.layer?.shadowRadius = 4.0
+                    activePillSurfaceView.layer?.shadowOffset = CGSize(width: 0, height: -1.5)
+                    if activePillSurfaceView.bounds.width > 1, activePillSurfaceView.bounds.height > 1 {
+                        let r = activePillSurfaceView.bounds.height * 0.5
+                        activePillSurfaceView.layer?.shadowPath = CGPath(roundedRect: activePillSurfaceView.bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+                    }
+                    showSinglePillLightHairline = true
+                } else {
+                    gv.tintColor = NSColor(
+                        red: fill.redComponent,
+                        green: fill.greenComponent,
+                        blue: fill.blueComponent,
+                        alpha: 0.78,
+                        linearExposure: exposure
+                    )
+                    activePillSurfaceView.layer?.shadowOpacity = 0.0
+                    activePillSurfaceView.layer?.shadowPath = nil
+                    showSinglePillLightHairline = true
+                }
                 activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
-                let isStandaloneOrSingle = singleAddressOnlyMode || displayedItems.count <= 1
-                activePillSurfaceView.layer?.borderWidth = isStandaloneOrSingle ? 0.5 : 0.0
-                activePillSurfaceView.layer?.borderColor = isStandaloneOrSingle
-                    ? NSColor.black.withAlphaComponent(0.11).cgColor
-                    : nil
-                activePillSurfaceView.layer?.shadowOpacity = 0.0
+                activePillSurfaceView.layer?.borderWidth = 0.0
+                activePillSurfaceView.layer?.borderColor = nil
             }
         } else {
             activePillGlassHost.isHidden = false
             activePillSurfaceView.layer?.backgroundColor = fill.withAlphaComponent(0.90).cgColor
             activePillSurfaceView.layer?.borderWidth = 0.0
             activePillSurfaceView.layer?.shadowOpacity = 0.0
+            activePillSurfaceView.layer?.shadowPath = nil
+        }
+        activePillSDROutlineView.layer?.cornerRadius = activePillSurfaceView.layer?.cornerRadius ?? SafariMetrics.tabInnerCornerRadius
+        if showSinglePillSDROutline {
+            activePillSDROutlineView.apply(enabled: true, isDark: theme.prefersLightInk)
+        } else if showSinglePillLightHairline {
+            activePillSDROutlineView.isHidden = false
+            activePillSDROutlineView.layer?.backgroundColor = NSColor.clear.cgColor
+            activePillSDROutlineView.layer?.borderWidth = 0.5
+            activePillSDROutlineView.layer?.borderColor = NSColor.black.withAlphaComponent(singleAddressOnlyMode ? 0.065 : 0.12).cgColor
+        } else {
+            activePillSDROutlineView.apply(enabled: false, isDark: theme.prefersLightInk)
         }
         activePillHoverTintView.layer?.backgroundColor = pillLightInk
             ? NSColor.white.withAlphaComponent(0.06).cgColor
@@ -2990,6 +3401,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         hdrHighlightView.isLightInkOnDark = pillLightInk
         hdrHighlightView.accentTintColor = theme.sampledColor
         hdrHighlightView.updateHDRColors()
+        if singleAddressOnlyMode && !isPrivateMode {
+            hdrHighlightView.isHidden = true
+        }
 
         if activeIsStartPage || isTabOverviewActive {
             let phInk = placeholderSecondaryInk()
@@ -2998,13 +3412,13 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         } else {
             activeDisplayLabel.textColor = pillLightInk
                 ? NSColor.white.withAlphaComponent(0.96)
-                : NSColor(srgbRed: 0.22, green: 0.22, blue: 0.24, alpha: 1.0)
+                : NSColor(srgbRed: 0.30, green: 0.30, blue: 0.30, alpha: 1.0)
         }
         addressTextField.textColor = pillLightInk ? NSColor.white.withAlphaComponent(0.96) : theme.primaryInkColor
         addressTextField.placeholderAttributedString = NSAttributedString(
             string: "Search or enter website name",
             attributes: [
-                .font: NSFont.systemFont(ofSize: 13.0, weight: .medium),
+                .font: NSFont.systemFont(ofSize: 13.0, weight: .regular),
                 .foregroundColor: placeholderSecondaryInk()
             ]
         )
@@ -3015,16 +3429,29 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             editingIconView.contentTintColor = placeholderSecondaryInk()
         }
 
+        let doneEnabled = distractionHiddenSessionCount > 0
         if pillLightInk {
             hoverReloadButton.normalTintColor = NSColor.white.withAlphaComponent(0.74)
             hoverReloadButton.hoverTintColor = NSColor.white.withAlphaComponent(0.98)
             pageMenuButton.normalTintColor = NSColor.white.withAlphaComponent(0.74)
             pageMenuButton.hoverTintColor = NSColor.white.withAlphaComponent(0.98)
+            distractionIconView.contentTintColor = NSColor.white.withAlphaComponent(0.84)
+            distractionStatusLabel.textColor = NSColor.white.withAlphaComponent(0.58)
+            distractionCancelButton.normalTintColor = NSColor.white.withAlphaComponent(0.84)
+            distractionCancelButton.hoverTintColor = NSColor.white.withAlphaComponent(1.0)
+            distractionDoneButton.normalTintColor = NSColor.white.withAlphaComponent(doneEnabled ? 0.86 : 0.28)
+            distractionDoneButton.hoverTintColor = NSColor.white.withAlphaComponent(doneEnabled ? 1.0 : 0.28)
         } else {
             hoverReloadButton.normalTintColor = NSColor(srgbRed: 0.34, green: 0.34, blue: 0.37, alpha: 0.80)
             hoverReloadButton.hoverTintColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.96)
             pageMenuButton.normalTintColor = NSColor(srgbRed: 0.34, green: 0.34, blue: 0.37, alpha: 0.80)
             pageMenuButton.hoverTintColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.96)
+            distractionIconView.contentTintColor = NSColor(srgbRed: 0.24, green: 0.24, blue: 0.27, alpha: 0.88)
+            distractionStatusLabel.textColor = NSColor(srgbRed: 0.46, green: 0.46, blue: 0.49, alpha: 1.0)
+            distractionCancelButton.normalTintColor = NSColor(srgbRed: 0.16, green: 0.16, blue: 0.19, alpha: 0.86)
+            distractionCancelButton.hoverTintColor = NSColor(srgbRed: 0.04, green: 0.04, blue: 0.06, alpha: 1.0)
+            distractionDoneButton.normalTintColor = NSColor(srgbRed: 0.16, green: 0.16, blue: 0.19, alpha: doneEnabled ? 0.86 : 0.28)
+            distractionDoneButton.hoverTintColor = NSColor(srgbRed: 0.04, green: 0.04, blue: 0.06, alpha: doneEnabled ? 1.0 : 0.28)
         }
         activeCloseButton.isDark = pillLightInk
 
@@ -3061,12 +3488,24 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
     }
 
+    @objc private func distractionCancelClicked() {
+        onDistractionControlCancel?()
+    }
+
+    @objc private func distractionDoneClicked() {
+        onDistractionControlDone?()
+    }
+
     private func syncAddressFieldSelectionAppearance() {
         let pillLightInk = activePillPrefersLightInk
         let targetAppearance = NSAppearance(named: pillLightInk ? .darkAqua : .aqua)
-        addressTextField.appearance = targetAppearance
+        if addressTextField.appearance?.name != targetAppearance?.name {
+            addressTextField.appearance = targetAppearance
+        }
         if let editor = addressTextField.currentEditor() as? NSTextView {
-            editor.appearance = targetAppearance
+            if editor.appearance?.name != targetAppearance?.name {
+                editor.appearance = targetAppearance
+            }
             editor.insertionPointColor = pillLightInk ? NSColor.white : NSColor.black
             let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB)
                 ?? NSColor(srgbRed: 0.0, green: 0.478, blue: 1.0, alpha: 1.0)
@@ -3089,7 +3528,6 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
     func controlTextDidChange(_ obj: Notification) {
         guard isEditingAddress else { return }
-        syncAddressFieldSelectionAppearance()
         updateEditingIcon(for: addressTextField.stringValue)
         onAddressQueryChanged?(addressTextField.stringValue)
     }
@@ -3478,8 +3916,8 @@ private final class CompactInactiveTabView: NSView {
         let rightPad: CGFloat = 10
         let availW = max(24, bounds.width - leftPad - rightPad)
 
-        let titleColor = isDark ? NSColor(white: 1.0, alpha: 0.88) : NSColor(white: 52.0 / 255.0, alpha: 1.0)
-        let font = NSFont.systemFont(ofSize: 13.0, weight: .medium)
+        let titleColor = isDark ? NSColor(white: 1.0, alpha: 0.88) : NSColor(white: 54.0 / 255.0, alpha: 1.0)
+        let font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
         let pStyle = NSMutableParagraphStyle()
         pStyle.lineBreakMode = .byTruncatingTail
         let attrs: [NSAttributedString.Key: Any] = [

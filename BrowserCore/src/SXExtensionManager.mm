@@ -685,12 +685,14 @@ class SXExtensionPopupClient : public CefClient,
                          NSString *extensionID,
                          double initialWidth,
                          double initialHeight,
-                         BOOL isPopout = NO)
+                         BOOL isPopout = NO,
+                         BOOL isPrivate = NO)
       : host_view_(hostView),
         extension_id_([extensionID copy] ?: @""),
         initial_width_(std::max(240.0, initialWidth)),
         initial_height_(std::max(120.0, initialHeight)),
-        is_popout_(isPopout ? true : false) {}
+        is_popout_(isPopout ? true : false),
+        is_private_(isPrivate ? true : false) {}
 
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
@@ -807,8 +809,9 @@ class SXExtensionPopupClient : public CefClient,
         NSString *nsUrl = [NSString stringWithUTF8String:urlStr.c_str()];
         NSURL *url = nsUrl.length > 0 ? [NSURL URLWithString:nsUrl] : nil;
         if (url) {
+          BOOL reqPrivate = is_private_ ? YES : NO;
           dispatch_async(dispatch_get_main_queue(), ^{
-            [[SXEngineRuntime sharedRuntime] postNewTabRequestForURL:url];
+            [[SXEngineRuntime sharedRuntime] postNewTabRequestForURL:url isPrivate:reqPrivate];
           });
         }
       }
@@ -825,6 +828,7 @@ class SXExtensionPopupClient : public CefClient,
         NSString *nsUrl = [NSString stringWithUTF8String:urlStr.c_str()];
         NSURL *url = nsUrl.length > 0 ? [NSURL URLWithString:nsUrl] : nil;
         NSString *extId = extension_id_;
+        BOOL reqPrivate = is_private_ ? YES : NO;
         if (url) {
           dispatch_async(dispatch_get_main_queue(), ^{
             [[NSNotificationCenter defaultCenter]
@@ -836,7 +840,8 @@ class SXExtensionPopupClient : public CefClient,
                                                                          width:(CGFloat)reqW
                                                                         height:(CGFloat)reqH
                                                                           left:(CGFloat)reqL
-                                                                           top:(CGFloat)reqT];
+                                                                           top:(CGFloat)reqT
+                                                                     isPrivate:reqPrivate];
           });
         }
       }
@@ -876,8 +881,9 @@ class SXExtensionPopupClient : public CefClient,
         NSString *nsUrl = [NSString stringWithUTF8String:urlStr.c_str()];
         NSURL *url = nsUrl.length > 0 ? [NSURL URLWithString:nsUrl] : nil;
         if (url) {
+          BOOL reqPrivate = is_private_ ? YES : NO;
           dispatch_async(dispatch_get_main_queue(), ^{
-            [[SXEngineRuntime sharedRuntime] postNewTabRequestForURL:url];
+            [[SXEngineRuntime sharedRuntime] postNewTabRequestForURL:url isPrivate:reqPrivate];
           });
         }
       }
@@ -1046,8 +1052,9 @@ class SXExtensionPopupClient : public CefClient,
       NSString *nsUrl = [NSString stringWithUTF8String:urlStr.c_str()];
       NSURL *url = [NSURL URLWithString:nsUrl];
       if (url) {
+        BOOL reqPrivate = is_private_ ? YES : NO;
         dispatch_async(dispatch_get_main_queue(), ^{
-          [[SXEngineRuntime sharedRuntime] postNewTabRequestForURL:url];
+          [[SXEngineRuntime sharedRuntime] postNewTabRequestForURL:url isPrivate:reqPrivate];
         });
       }
     }
@@ -1136,6 +1143,7 @@ class SXExtensionPopupClient : public CefClient,
   double initial_width_ = 380.0;
   double initial_height_ = 520.0;
   bool is_popout_ = false;
+  bool is_private_ = false;
   bool has_load_error_overlay_ = false;
   bool suppress_next_load_start_clear_ = false;
   bool has_painted_content_ = false;
@@ -1226,17 +1234,105 @@ class SXExtensionPopupClient : public CefClient,
 @class SXExtensionPageOverlayView;
 static void SXExtensionPageOverlayRequestedNavigation(SXExtensionPageOverlayView *view, NSString *url);
 static void SXExtensionPageOverlayRequestedClose(SXExtensionPageOverlayView *view);
+static void SXExtensionPageOverlayTitleChanged(SXExtensionPageOverlayView *view, NSString *title);
 
 class SXExtensionPageOverlayClient : public CefClient,
+                                     public CefDisplayHandler,
                                      public CefLifeSpanHandler,
                                      public CefLoadHandler,
                                      public CefRequestHandler {
  public:
-  SXExtensionPageOverlayClient(SXExtensionPageOverlayView *view, const std::string &extOrigin)
-      : view_(view), ext_origin_(extOrigin) {}
+  SXExtensionPageOverlayClient(SXExtensionPageOverlayView *view,
+                               const std::string &extOrigin,
+                               NSString *extensionID)
+      : view_(view), ext_origin_(extOrigin), extension_id_([extensionID copy] ?: @"") {}
+  CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  void OnTitleChange(CefRefPtr<CefBrowser>, const CefString &title) override {
+    CEF_REQUIRE_UI_THREAD();
+    std::string utf8 = title.ToString();
+    if (utf8.empty()) return;
+    NSString *nsTitle = [NSString stringWithUTF8String:utf8.c_str()];
+    SXExtensionPageOverlayView *v = view_;
+    if (nsTitle.length && v) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        SXExtensionPageOverlayTitleChanged(v, nsTitle);
+      });
+    }
+  }
+
+  bool OnProcessMessageReceived(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                                CefProcessId, CefRefPtr<CefProcessMessage> message) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (!message) return false;
+    const std::string name = message->GetName().ToString();
+    if (name == "sx.ext_tab_create") {
+      CefRefPtr<CefListValue> args = message->GetArgumentList();
+      if (args && args->GetSize() >= 1) {
+        std::string urlStr = args->GetString(0).ToString();
+        NSString *nsUrl = [NSString stringWithUTF8String:urlStr.c_str()];
+        NSURL *url = nsUrl.length > 0 ? [NSURL URLWithString:nsUrl] : nil;
+        if (url) {
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [[SXEngineRuntime sharedRuntime] postNewTabRequestForURL:url isPrivate:YES];
+          });
+        }
+      }
+      return true;
+    }
+    if (name == "sx.ext_window_create") {
+      CefRefPtr<CefListValue> args = message->GetArgumentList();
+      if (args && args->GetSize() >= 1) {
+        std::string urlStr = args->GetString(0).ToString();
+        double reqW = args->GetSize() >= 2 ? args->GetDouble(1) : 380.0;
+        double reqH = args->GetSize() >= 3 ? args->GetDouble(2) : 630.0;
+        double reqL = args->GetSize() >= 4 ? args->GetDouble(3) : -1.0;
+        double reqT = args->GetSize() >= 5 ? args->GetDouble(4) : -1.0;
+        NSString *nsUrl = [NSString stringWithUTF8String:urlStr.c_str()];
+        NSURL *url = nsUrl.length > 0 ? [NSURL URLWithString:nsUrl] : nil;
+        NSString *extId = extension_id_;
+        if (url) {
+          dispatch_async(dispatch_get_main_queue(), ^{
+            [[SXExtensionManager sharedManager] openPopoutWindowForExtensionID:extId ?: @""
+                                                                           url:url
+                                                                         width:(CGFloat)reqW
+                                                                        height:(CGFloat)reqH
+                                                                          left:(CGFloat)reqL
+                                                                           top:(CGFloat)reqT
+                                                                     isPrivate:YES];
+          });
+        }
+      }
+      return true;
+    }
+    if (name == "sx.ext_window_close") {
+      SXExtensionPageOverlayView *v = view_;
+      if (v) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          SXExtensionPageOverlayRequestedClose(v);
+        });
+      }
+      return true;
+    }
+    return false;
+  }
+
+  void Reload(bool ignoreCache) {
+    if (!CefCurrentlyOn(TID_UI)) {
+      CefRefPtr<SXExtensionPageOverlayClient> selfRef(this);
+      CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(&SXExtensionPageOverlayClient::Reload, selfRef, ignoreCache)));
+      return;
+    }
+    if (!browser_) return;
+    if (ignoreCache) {
+      browser_->ReloadIgnoreCache();
+    } else {
+      browser_->Reload();
+    }
+  }
 
   void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
     CEF_REQUIRE_UI_THREAD();
@@ -1343,6 +1439,7 @@ class SXExtensionPageOverlayClient : public CefClient,
   }
   __weak SXExtensionPageOverlayView *view_;
   std::string ext_origin_;
+  NSString *extension_id_;
   CefRefPtr<CefBrowser> browser_;
   bool close_requested_ = false;
   bool has_load_error_overlay_ = false;
@@ -1910,9 +2007,6 @@ struct SXLiveBadgeState {
   bool hasGlobalText = false;
   std::string globalText;
   std::string globalColorSpec;
-  bool hasLatestWebText = false;
-  std::string latestWebText;
-  std::string latestWebColorSpec;
   std::unordered_map<int, std::string> tabText;
   std::unordered_map<int, std::string> tabColorSpec;
   std::unordered_map<std::string, std::string> urlText;
@@ -2705,13 +2799,12 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
         if (st.urlText[normURL] != t || st.hostText[host] != t) changed = YES;
         st.urlText[normURL] = t;
         st.hostText[host] = t;
-        st.hasLatestWebText = true;
-        st.latestWebText = t;
+        if (hasTabId && tabId >= 0) {
+          st.tabText.erase(tabId);
+        }
       } else if (hasTabId && tabId >= 0) {
         if (st.tabText[tabId] != t) changed = YES;
         st.tabText[tabId] = t;
-        st.hasLatestWebText = true;
-        st.latestWebText = t;
       } else {
         if (!st.hasGlobalText || st.globalText != t) changed = YES;
         st.hasGlobalText = true;
@@ -2724,11 +2817,12 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
         if (st.urlColorSpec[normURL] != cs) changed = YES;
         st.urlColorSpec[normURL] = cs;
         st.hostColorSpec[host] = cs;
-        st.latestWebColorSpec = cs;
+        if (hasTabId && tabId >= 0) {
+          st.tabColorSpec.erase(tabId);
+        }
       } else if (hasTabId && tabId >= 0) {
         if (st.tabColorSpec[tabId] != cs) changed = YES;
         st.tabColorSpec[tabId] = cs;
-        st.latestWebColorSpec = cs;
       } else {
         if (st.globalColorSpec != cs) changed = YES;
         st.globalColorSpec = cs;
@@ -2945,6 +3039,11 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
 }
 
 - (nullable SXExtensionItem *)buildItemFromEntry:(NSDictionary *)entry {
+  return [self buildItemFromEntry:entry forTab:SXFindFrontmostShownTab()];
+}
+
+- (nullable SXExtensionItem *)buildItemFromEntry:(NSDictionary *)entry
+                                          forTab:(nullable SXBrowserTab *)activeTab {
   NSString *dir = entry[@"path"];
   if (!dir.length) return nil;
   NSString *manifestPath = [dir stringByAppendingPathComponent:@"manifest.json"];
@@ -3002,7 +3101,6 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
   NSString *badgeText = nil;
   NSColor *badgeColor = nil;
   {
-    SXBrowserTab *activeTab = SXFindFrontmostShownTab();
     int activeTabId = activeTab ? [activeTab chromiumBrowserIdentifier] : -1;
     std::string activeNormURL;
     std::string activeHost;
@@ -3022,43 +3120,45 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
           if (uit != st.urlText.end()) {
             rawText = uit->second;
             resolvedText = true;
-          } else {
+          } else if (activeTabId >= 0) {
+            auto tit = st.tabText.find(activeTabId);
+            if (tit != st.tabText.end()) {
+              rawText = tit->second;
+              resolvedText = true;
+            }
+          }
+          if (!resolvedText) {
             auto hit = st.hostText.find(activeHost);
             if (hit != st.hostText.end()) {
               rawText = hit->second;
               resolvedText = true;
             }
           }
-          if (!resolvedText) {
-            if (st.hasGlobalText) {
-              rawText = st.globalText;
-            } else if (activeTabId >= 0) {
-              auto tit = st.tabText.find(activeTabId);
-              if (tit != st.tabText.end()) {
-                rawText = tit->second;
-              } else if (st.hasLatestWebText && st.urlText.empty() && st.hostText.empty()) {
-                rawText = st.latestWebText;
-              }
-            }
+          if (!resolvedText && st.hasGlobalText) {
+            rawText = st.globalText;
           }
 
+          bool resolvedColor = false;
           auto ucit = st.urlColorSpec.find(activeNormURL);
           if (ucit != st.urlColorSpec.end()) {
             rawColor = ucit->second;
-          } else {
+            resolvedColor = true;
+          } else if (activeTabId >= 0) {
+            auto tcit = st.tabColorSpec.find(activeTabId);
+            if (tcit != st.tabColorSpec.end()) {
+              rawColor = tcit->second;
+              resolvedColor = true;
+            }
+          }
+          if (!resolvedColor) {
             auto hcit = st.hostColorSpec.find(activeHost);
             if (hcit != st.hostColorSpec.end()) {
               rawColor = hcit->second;
-            } else if (!st.globalColorSpec.empty()) {
-              rawColor = st.globalColorSpec;
-            } else if (activeTabId >= 0) {
-              auto tcit = st.tabColorSpec.find(activeTabId);
-              if (tcit != st.tabColorSpec.end()) {
-                rawColor = tcit->second;
-              } else if (!st.latestWebColorSpec.empty()) {
-                rawColor = st.latestWebColorSpec;
-              }
+              resolvedColor = true;
             }
+          }
+          if (!resolvedColor && !st.globalColorSpec.empty()) {
+            rawColor = st.globalColorSpec;
           }
         } else {
           // Non-web page (e.g. Start Page): show ONLY explicit global badges, never leak web-tab counts.
@@ -3096,9 +3196,13 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
 }
 
 - (NSArray<SXExtensionItem *> *)installedExtensions {
+  return [self installedExtensionsForTab:SXFindFrontmostShownTab()];
+}
+
+- (NSArray<SXExtensionItem *> *)installedExtensionsForTab:(nullable SXBrowserTab *)tab {
   NSMutableArray<SXExtensionItem *> *items = [NSMutableArray array];
   for (NSDictionary *entry in [self.registryEntries copy]) {
-    SXExtensionItem *item = [self buildItemFromEntry:entry];
+    SXExtensionItem *item = [self buildItemFromEntry:entry forTab:tab];
     if (item) {
       [items addObject:item];
     }
@@ -3876,8 +3980,8 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
       "  const st=synthTabs.get(tid);\n"
       "  if(st&&st.url){cb(st.url);return;}\n"
       "  if(sxActiveTab&&sxActiveTab.id===tid&&sxActiveTab.url){cb(sxActiveTab.url);return;}\n"
-      "  if(origGet){try{origGet(tid,(tab)=>{if(chrome.runtime&&chrome.runtime.lastError){cb(sxActiveTab?sxActiveTab.url:null);return;}if(tab&&typeof tab.url==='string'){tabUrls.set(tid,tab.url);cb(tab.url);}else{cb(sxActiveTab?sxActiveTab.url:null);}});return;}catch(_){}}\n"
-      "  cb(sxActiveTab?sxActiveTab.url:null);\n"
+      "  if(origGet){try{origGet(tid,(tab)=>{if(chrome.runtime&&chrome.runtime.lastError){cb(null);return;}if(tab&&typeof tab.url==='string'){tabUrls.set(tid,tab.url);cb(tab.url);}else{cb(null);}});return;}catch(_){}}\n"
+      "  cb(null);\n"
       "};\n"
       "const lastSentBadges=new Map();\n"
       "const reportBadge=(tid,url,txt)=>{\n"
@@ -5049,6 +5153,20 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
                                              width:(CGFloat)width
                                             height:(CGFloat)height
                                         parentView:(nullable NSView *)parentView {
+  SXBrowserTab *inferredTab = SXFindFrontmostShownTab() ?: SXFindActiveVisibleTab();
+  BOOL inferredPrivate = inferredTab ? [inferredTab isPrivateBrowsing] : NO;
+  return [self createPopupViewForExtensionID:extensionID
+                                       width:width
+                                      height:height
+                                  parentView:parentView
+                                   isPrivate:inferredPrivate];
+}
+
+- (nullable NSView *)createPopupViewForExtensionID:(NSString *)extensionID
+                                             width:(CGFloat)width
+                                            height:(CGFloat)height
+                                        parentView:(nullable NSView *)parentView
+                                         isPrivate:(BOOL)isPrivate {
   SXExtensionItem *item = [self extensionWithIDOrStoreID:extensionID];
   if (!item || !item.popupURL) {
     return nil;
@@ -5073,7 +5191,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
   CGFloat initW = popupView.bounds.size.width > 1 ? popupView.bounds.size.width : w;
   CGFloat initH = popupView.bounds.size.height > 1 ? popupView.bounds.size.height : h;
   CefRefPtr<SXExtensionPopupClient> client =
-      new SXExtensionPopupClient(popupView, item.extensionID, initW, initH);
+      new SXExtensionPopupClient(popupView, item.extensionID, initW, initH, NO, isPrivate);
   popupView->_popupClient = client;
   self.activePopups[item.extensionID] = popupView;
 
@@ -5084,10 +5202,11 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
   CefBrowserSettings browserSettings;
   browserSettings.background_color = CefColorSetARGB(0x00, 0x00, 0x00, 0x00);
 
-  // Pass the currently active SXBrowserTab's real URL, title, tab ID, and host window frame into the
-  // popup renderer so `chrome.tabs.query` and `chrome.windows.getCurrent` work natively (e.g. Bitwarden popout).
-  SXBrowserTab *activeTab = SXFindActiveVisibleTab();
-  NSWindow *hostWin = activeTab.contentView.window ?: NSApp.mainWindow ?: NSApp.keyWindow;
+  // Only bind the frontmost visible tab when its private/regular mode matches the window hosting this popup.
+  // On a Private Start Page (or History/Settings), activeTab MUST be nil rather than leaking a regular-window tab.
+  SXBrowserTab *frontmost = SXFindFrontmostShownTab();
+  SXBrowserTab *activeTab = (frontmost && ([frontmost isPrivateBrowsing] == isPrivate)) ? frontmost : nil;
+  NSWindow *hostWin = parentView.window.parentWindow ?: parentView.window ?: activeTab.contentView.window ?: NSApp.mainWindow ?: NSApp.keyWindow;
   NSRect hostFrame = hostWin ? hostWin.frame : NSMakeRect(120, 80, 1200, 800);
   NSScreen *primaryScreen = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
   CGFloat primaryH = primaryScreen ? primaryScreen.frame.size.height : 900.0;
@@ -5104,8 +5223,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
                        CefString((activeTab.currentURL.absoluteString ?: @"about:blank").UTF8String));
   extraInfo->SetString("sx_active_tab_title",
                        CefString((activeTab.title ?: @"").UTF8String));
-  extraInfo->SetInt("sx_active_tab_id", [self resolvedRealTabIdForTab:activeTab]);
-  extraInfo->SetBool("sx_active_tab_incognito", activeTab ? ([activeTab isPrivateBrowsing] ? true : false) : false);
+  extraInfo->SetInt("sx_active_tab_id", activeTab ? [self resolvedRealTabIdForTab:activeTab] : 1);
+  extraInfo->SetBool("sx_active_tab_incognito", isPrivate ? true : false);
   extraInfo->SetBool("sx_active_tab_loading", activeTab.isLoading ? true : false);
   extraInfo->SetInt("sx_host_win_left", chromeLeft);
   extraInfo->SetInt("sx_host_win_top", chromeTop);
@@ -5126,6 +5245,24 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
                                 height:(CGFloat)height
                                   left:(CGFloat)left
                                    top:(CGFloat)top {
+  SXBrowserTab *inferredTab = SXFindFrontmostShownTab() ?: SXFindActiveVisibleTab();
+  BOOL inferredPrivate = inferredTab ? [inferredTab isPrivateBrowsing] : NO;
+  [self openPopoutWindowForExtensionID:extensionID
+                                   url:url
+                                 width:width
+                                height:height
+                                  left:left
+                                   top:top
+                             isPrivate:inferredPrivate];
+}
+
+- (void)openPopoutWindowForExtensionID:(NSString *)extensionID
+                                   url:(NSURL *)url
+                                 width:(CGFloat)width
+                                height:(CGFloat)height
+                                  left:(CGFloat)left
+                                   top:(CGFloat)top
+                             isPrivate:(BOOL)isPrivate {
   if (!url) return;
   if (!NSThread.isMainThread) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -5134,7 +5271,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
                                                     width:width
                                                    height:height
                                                      left:left
-                                                      top:top];
+                                                      top:top
+                                                isPrivate:isPrivate];
     });
     return;
   }
@@ -5143,7 +5281,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
                                                       width:width
                                                      height:height
                                                        left:left
-                                                        top:top];
+                                                        top:top
+                                                  isPrivate:isPrivate];
 }
 
 - (nullable NSWindow *)openPopoutWindowReturningWindowForExtensionID:(NSString *)extensionID
@@ -5152,6 +5291,23 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
                                                               height:(CGFloat)height
                                                                 left:(CGFloat)left
                                                                  top:(CGFloat)top {
+  SXBrowserTab *inferredTab = SXFindFrontmostShownTab() ?: SXFindActiveVisibleTab();
+  return [self openPopoutWindowReturningWindowForExtensionID:extensionID
+                                                         url:url
+                                                       width:width
+                                                      height:height
+                                                        left:left
+                                                         top:top
+                                                   isPrivate:inferredTab ? [inferredTab isPrivateBrowsing] : NO];
+}
+
+- (nullable NSWindow *)openPopoutWindowReturningWindowForExtensionID:(NSString *)extensionID
+                                                                 url:(NSURL *)url
+                                                               width:(CGFloat)width
+                                                              height:(CGFloat)height
+                                                                left:(CGFloat)left
+                                                                 top:(CGFloat)top
+                                                           isPrivate:(BOOL)isPrivate {
   if (!url) return nil;
 
   SXExtensionItem *item = [self extensionWithIDOrStoreID:extensionID];
@@ -5207,7 +5363,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
   popoutWin.contentView = popupView;
 
   CefRefPtr<SXExtensionPopupClient> client =
-      new SXExtensionPopupClient(popupView, extID, w, h, YES);
+      new SXExtensionPopupClient(popupView, extID, w, h, YES, isPrivate);
   popupView->_popupClient = client;
 
   [self.popoutWindows addObject:popoutWin];
@@ -5220,7 +5376,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
   CefBrowserSettings browserSettings;
   browserSettings.background_color = CefColorSetARGB(0xFF, 0xFF, 0xFF, 0xFF);
 
-  SXBrowserTab *activeTab = SXFindActiveVisibleTab();
+  SXBrowserTab *frontmost = SXFindFrontmostShownTab();
+  SXBrowserTab *activeTab = (frontmost && ([frontmost isPrivateBrowsing] == isPrivate)) ? frontmost : nil;
   NSRect hostFrame = popoutWin.frame;
   int chromeLeft = (int)std::round(hostFrame.origin.x);
   int chromeTop = (int)std::round(MAX(0.0, primaryH - NSMaxY(hostFrame)));
@@ -5233,8 +5390,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
                        CefString((activeTab.currentURL.absoluteString ?: @"about:blank").UTF8String));
   extraInfo->SetString("sx_active_tab_title",
                        CefString((activeTab.title ?: @"").UTF8String));
-  extraInfo->SetInt("sx_active_tab_id", [self resolvedRealTabIdForTab:activeTab]);
-  extraInfo->SetBool("sx_active_tab_incognito", activeTab ? ([activeTab isPrivateBrowsing] ? true : false) : false);
+  extraInfo->SetInt("sx_active_tab_id", activeTab ? [self resolvedRealTabIdForTab:activeTab] : 1);
+  extraInfo->SetBool("sx_active_tab_incognito", isPrivate ? true : false);
   extraInfo->SetBool("sx_active_tab_loading", activeTab.isLoading ? true : false);
   extraInfo->SetInt("sx_host_win_left", chromeLeft);
   extraInfo->SetInt("sx_host_win_top", chromeTop);
@@ -5360,11 +5517,28 @@ static BOOL SXExtensionResourceIsWebAccessible(NSString *extDir, NSString *resou
   return NO;
 }
 
+/// Checks that `resourcePath` points to an existing non-directory file strictly inside `extDir`.
+static BOOL SXExtensionResourceExists(NSString *extDir, NSString *resourcePath) {
+  if (!extDir.length) return NO;
+  NSString *rel = [resourcePath hasPrefix:@"/"] ? [resourcePath substringFromIndex:1] : resourcePath;
+  if (!rel.length || [rel containsString:@".."]) return NO;
+  NSString *root = [extDir stringByResolvingSymlinksInPath];
+  NSString *rootPrefix = [root hasSuffix:@"/"] ? root : [root stringByAppendingString:@"/"];
+  NSString *candidate = [[root stringByAppendingPathComponent:rel] stringByResolvingSymlinksInPath];
+  if (![candidate hasPrefix:rootPrefix]) return NO;
+  BOOL isDir = NO;
+  return [[NSFileManager defaultManager] fileExistsAtPath:candidate isDirectory:&isDir] && !isDir;
+}
+
 - (BOOL)presentBlockedExtensionPageURL:(NSURL *)url inPrivateTab:(SXBrowserTab *)tab {
   if (!url || !tab || ![tab isPrivateBrowsing] || ![url.scheme isEqualToString:@"chrome-extension"]) return NO;
   SXExtensionItem *item = [self installedExtensionForRuntimeHost:url.host ?: @""];
   if (!item || !item.isEnabled || !item.allowInPrivate) return NO;
-  if (!SXExtensionResourceIsWebAccessible(item.installPath, url.path ?: @"")) return NO;
+  NSString *explicitURL = [tab explicitExtensionPageURL];
+  BOOL trustedExplicit = explicitURL.length > 0 && [explicitURL isEqualToString:url.absoluteString];
+  BOOL allowed = SXExtensionResourceIsWebAccessible(item.installPath, url.path ?: @"") ||
+                 (trustedExplicit && SXExtensionResourceExists(item.installPath, url.path ?: @""));
+  if (!allowed) return NO;
   NSView *host = tab.contentView;
   if (!host) return NO;
 
@@ -5385,17 +5559,65 @@ static BOOL SXExtensionResourceIsWebAccessible(NSString *extDir, NSString *resou
   [host addSubview:overlay positioned:NSWindowAbove relativeTo:nil];
   [self.privatePageOverlays setObject:overlay forKey:tab];
 
-  std::string origin = std::string("chrome-extension://") + url.host.lowercaseString.UTF8String + "/";
-  CefRefPtr<SXExtensionPageOverlayClient> client = new SXExtensionPageOverlayClient(overlay, origin);
+  NSString *runtimeHost = url.host.lowercaseString ?: @"";
+  std::string origin = std::string("chrome-extension://") + runtimeHost.UTF8String + "/";
+  CefRefPtr<SXExtensionPageOverlayClient> client = new SXExtensionPageOverlayClient(overlay, origin, item.extensionID ?: runtimeHost);
   overlay->_client = client;
   CefWindowInfo windowInfo;
   windowInfo.SetAsChild(CAST_NSVIEW_TO_CEF_WINDOW_HANDLE(overlay),
                         CefRect(0, 0, (int)std::round(frame.size.width), (int)std::round(frame.size.height)));
   CefBrowserSettings settings;
-  // nullptr request context = the regular profile: the only place Chromium renders this extension's pages.
-  CefBrowserHost::CreateBrowser(windowInfo, client, CefString(url.absoluteString.UTF8String), settings, nullptr, nullptr);
-  fprintf(stderr, "[ExtPrivatePage] showing %s for private tab\n", url.absoluteString.UTF8String);
+  CefRefPtr<CefDictionaryValue> extraInfo = CefDictionaryValue::Create();
+  extraInfo->SetBool("sx_is_ext_popup", true);
+  extraInfo->SetBool("sx_is_ext_popout", true);
+  extraInfo->SetString("sx_ext_id", runtimeHost.UTF8String);
+  extraInfo->SetString("sx_active_tab_url", url.absoluteString.UTF8String);
+  extraInfo->SetString("sx_active_tab_title", (tab.title ?: @"").UTF8String);
+  extraInfo->SetInt("sx_active_tab_id", 1);
+  extraInfo->SetBool("sx_active_tab_incognito", true);
+  extraInfo->SetBool("sx_active_tab_loading", false);
+  NSWindow *hostWin = host.window;
+  if (hostWin) {
+    NSRect wf = hostWin.frame;
+    CGFloat screenH = hostWin.screen ? hostWin.screen.frame.size.height
+                                     : (NSScreen.mainScreen ? NSScreen.mainScreen.frame.size.height : 1080.0);
+    extraInfo->SetInt("sx_host_win_left", (int)std::round(wf.origin.x));
+    extraInfo->SetInt("sx_host_win_top", (int)std::round(screenH - (wf.origin.y + wf.size.height)));
+    extraInfo->SetInt("sx_host_win_width", (int)std::round(wf.size.width));
+    extraInfo->SetInt("sx_host_win_height", (int)std::round(wf.size.height));
+  }
+  // nullptr request context = the regular profile: the only place Chromium renders spanning extension pages.
+  CefBrowserHost::CreateBrowser(windowInfo, client, CefString(url.absoluteString.UTF8String), settings, extraInfo, nullptr);
+  [tab handleLoadingStateChanged:NO canGoBack:tab.canGoBack canGoForward:tab.canGoForward];
+  fprintf(stderr, "[ExtPrivatePage] showing %s for private tab (trusted=%d)\n",
+          url.absoluteString.UTF8String, trustedExplicit ? 1 : 0);
   return YES;
+}
+
+- (void)updateExtensionPageOverlayInsetForTab:(SXBrowserTab *)tab {
+  if (!tab || !self.privatePageOverlays) return;
+  SXExtensionPageOverlayView *overlay = [self.privatePageOverlays objectForKey:tab];
+  NSView *host = tab.contentView;
+  if (!overlay || !host) return;
+  CGFloat inset = MAX(0.0, MIN(tab.topContentInset, host.bounds.size.height / 2));
+  NSRect frame = host.bounds;
+  frame.size.height = MAX(1.0, frame.size.height - inset);
+  if (host.isFlipped) frame.origin.y = inset;
+  overlay.frame = frame;
+}
+
+- (BOOL)reloadExtensionPageOverlayForTab:(SXBrowserTab *)tab ignoreCache:(BOOL)ignoreCache {
+  if (!tab || !self.privatePageOverlays) return NO;
+  SXExtensionPageOverlayView *overlay = [self.privatePageOverlays objectForKey:tab];
+  if (!overlay || !overlay->_client) return NO;
+  overlay->_client->Reload(ignoreCache ? true : false);
+  return YES;
+}
+
+static void SXExtensionPageOverlayTitleChanged(SXExtensionPageOverlayView *view, NSString *title) {
+  SXBrowserTab *tab = view.tab;
+  if (!tab || !title.length) return;
+  [tab handleTitleChanged:title];
 }
 
 - (void)dismissExtensionPageOverlayForTab:(SXBrowserTab *)tab unlessURL:(nullable NSString *)url {

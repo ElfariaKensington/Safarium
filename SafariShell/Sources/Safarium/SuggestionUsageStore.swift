@@ -548,6 +548,110 @@ final class SuggestionUsageStore {
 
     // MARK: - Scoring & Retrieval
 
+    struct LearnedQuerySnapshot {
+        fileprivate let prefersSearch: Bool
+        fileprivate let exactBucket: [String: UsageEntry]?
+        fileprivate let extendedBestByURLKey: [String: Double]
+        fileprivate let urlStats: [String: UsageEntry]
+        fileprivate let domainStats: [String: UsageEntry]
+        fileprivate let nowTs: TimeInterval
+
+        /// O(1) per-candidate lookup with zero locking, zero URL parsing, and zero prefix scanning.
+        func boost(canonicalURLKey urlKey: String, domainLower domKey: String) -> LearnedBoost {
+            var boost: Double = 0.0
+            var strongPrefix = false
+            var strongDomain = false
+
+            if let exactBucket, let entry = exactBucket[urlKey] {
+                let decayed = SuggestionUsageStore.decayedValue(entry.score, lastSelected: entry.lastSelected, now: nowTs)
+                if decayed > 0.05 {
+                    let prefixBoost = min(1_650.0, 450.0 + log2(decayed + 1.0) * 540.0)
+                    boost += prefixBoost
+                    if decayed >= 0.70 {
+                        strongPrefix = true
+                    }
+                }
+            } else if let bestExtended = extendedBestByURLKey[urlKey], bestExtended > 0.15 {
+                boost += min(700.0, 190.0 + log2(bestExtended + 1.0) * 250.0)
+                if bestExtended >= 1.35 {
+                    strongPrefix = true
+                }
+            }
+
+            if let entry = urlStats[urlKey] {
+                let decayed = SuggestionUsageStore.decayedValue(entry.score, lastSelected: entry.lastSelected, now: nowTs)
+                if decayed > 0.05 {
+                    boost += min(560.0, 110.0 + log2(decayed + 1.0) * 175.0)
+                }
+            }
+
+            if !domKey.isEmpty, let entry = domainStats[domKey] {
+                let decayed = SuggestionUsageStore.decayedValue(entry.score, lastSelected: entry.lastSelected, now: nowTs)
+                if decayed > 0.05 {
+                    boost += min(320.0, log2(decayed + 1.0) * 105.0)
+                    if decayed >= 2.0 {
+                        strongDomain = true
+                    }
+                }
+            }
+
+            if prefersSearch && !strongPrefix {
+                boost *= 0.65
+            }
+
+            return LearnedBoost(
+                totalScore: boost,
+                hasStrongPrefixMatch: strongPrefix,
+                isStrongDomainHabit: strongDomain,
+                prefersSearchOverURL: prefersSearch
+            )
+        }
+    }
+
+    /// Precomputes all prefix-level matches for `rawQuery` in a single lock acquisition so scoring
+    /// thousands of history candidates stays O(N) instead of O(N * M).
+    func makeQuerySnapshot(forQuery rawQuery: String, now: Date = Date()) -> LearnedQuerySnapshot {
+        let q = Self.normalizeQuery(rawQuery)
+        let prefixKey = String(q.prefix(24))
+        let nowTs = now.timeIntervalSince1970
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        var prefersSearch = false
+        var exactBucket: [String: UsageEntry]? = nil
+        var extendedBestByURLKey: [String: Double] = [:]
+
+        if !q.isEmpty {
+            if let intent = data.prefixIntentStats[prefixKey] {
+                let dURL = Self.decayedValue(intent.urlScore, lastSelected: intent.lastUpdated, now: nowTs)
+                let dSearch = Self.decayedValue(intent.searchScore, lastSelected: intent.lastUpdated, now: nowTs)
+                if dSearch >= 1.35 && dSearch > dURL * 1.55 {
+                    prefersSearch = true
+                }
+            }
+            exactBucket = data.prefixURLStats[prefixKey]
+            for (storedPrefix, bucket) in data.prefixURLStats {
+                guard storedPrefix.count > prefixKey.count, storedPrefix.hasPrefix(prefixKey) else { continue }
+                for (urlKey, entry) in bucket {
+                    let decayed = Self.decayedValue(entry.score, lastSelected: entry.lastSelected, now: nowTs)
+                    if decayed > (extendedBestByURLKey[urlKey] ?? 0.0) {
+                        extendedBestByURLKey[urlKey] = decayed
+                    }
+                }
+            }
+        }
+
+        return LearnedQuerySnapshot(
+            prefersSearch: prefersSearch,
+            exactBucket: exactBucket,
+            extendedBestByURLKey: extendedBestByURLKey,
+            urlStats: data.urlStats,
+            domainStats: data.domainStats,
+            nowTs: nowTs
+        )
+    }
+
     func learnedBoost(
         forQuery rawQuery: String,
         url: URL,

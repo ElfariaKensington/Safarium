@@ -552,6 +552,38 @@ static void SXSyncSubviewHierarchy(NSView *view, NSRect bounds, BOOL hidden) {
 
 @end
 
+@interface NSObject (SXSafariumNativeTopContentInset)
+- (void)setSafariumTopContentInset:(CGFloat)inset;
+- (CGFloat)safariumTopContentInset;
+@end
+
+static BOOL SXSupportsNativeTopContentInset(void) {
+  Class wcvCls = NSClassFromString(@"WebContentsViewCocoa");
+  if (wcvCls && [wcvCls instancesRespondToSelector:@selector(setSafariumTopContentInset:)]) {
+    return YES;
+  }
+  Class rwhvCls = NSClassFromString(@"RenderWidgetHostViewCocoa");
+  if (rwhvCls && [rwhvCls instancesRespondToSelector:@selector(setSafariumTopContentInset:)]) {
+    return YES;
+  }
+  return NO;
+}
+
+static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
+                                           NSView * _Nullable excludeSubtree,
+                                           CGFloat inset) {
+  if (!root || root == excludeSubtree) {
+    return;
+  }
+  if ([root respondsToSelector:@selector(setSafariumTopContentInset:)]) {
+    [(id)root setSafariumTopContentInset:inset];
+  }
+  for (NSView *sub in root.subviews) {
+    if (sub == excludeSubtree) continue;
+    SXApplyNativeTopInsetInSubtree(sub, excludeSubtree, inset);
+  }
+}
+
 @interface SXBrowserTab (SXHostCanvasInternal)
 - (void)handleHostEffectiveAppearanceChanged;
 @end
@@ -673,6 +705,7 @@ static void SXSyncSubviewHierarchy(NSView *view, NSRect bounds, BOOL hidden) {
     sub.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     if (!hidden && wasHidden) sub.needsLayout = YES;
   }
+  [self.ownerTab syncNativeTopContentInsetIfNeeded];
   [self.ownerTab syncDockedDevToolsWindowFrame];
 }
 
@@ -881,6 +914,16 @@ static void SXRWHVSetHidden(id self, SEL _cmd, BOOL hidden) {
   if (view.superview.layer) SXDisableLayerImplicitTransitions(view.superview.layer, 0);
   if (gSXOrigRWHVSetHidden) gSXOrigRWHVSetHidden(self, _cmd, hidden);
   if (view.layer) SXDisableLayerImplicitTransitions(view.layer, 0);
+  if (!hidden) {
+    for (NSView *v = view.superview; v; v = v.superview) {
+      if ([v isKindOfClass:[SXBrowserHostView class]]) {
+        SXBrowserHostView *host = (SXBrowserHostView *)v;
+        if (host.devToolsContainer && [view isDescendantOf:host.devToolsContainer]) break;
+        [host.ownerTab syncNativeTopContentInsetIfNeeded];
+        break;
+      }
+    }
+  }
   [CATransaction commit];
 }
 
@@ -1490,12 +1533,14 @@ static void SXApplyPreferencesDictionaryToContext(
   CGFloat _standbyScale;
   CFTimeInterval _standbyCapturedAt;
   CGFloat _standbyScrollY;
+  NSInteger _standbyEntryID;
   BOOL _hasRendererScaleTelemetry;
   BOOL _layoutMetricsQueryInFlight;
 }
 
 @property (nonatomic, weak) SXEngineRuntime *runtime;
 @property (nonatomic, strong, nullable) NSURL *pendingURL;
+@property (nonatomic, copy, nullable) NSString *explicitExtensionPageURL;
 @property (nonatomic, strong) SXBrowserHostView *hostView;
 @property (nonatomic, readwrite, strong) NSView *authPopupContainerView;
 @property (nonatomic, readwrite, strong, nullable) NSURL *activeAuthPopupURL;
@@ -2137,6 +2182,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     _delegate = delegate;
     _pendingURL = initialURL;
     _currentURL = initialURL;
+    if (initialURL && [initialURL.scheme.lowercaseString isEqualToString:@"chrome-extension"]) {
+      _explicitExtensionPageURL = [initialURL.absoluteString copy];
+    }
     _title = @"";
     _pageScale = 1.0;
     _currentOvershootScale = 1.0;
@@ -2195,6 +2243,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     _colorSampler.topOffsetPointsProvider = ^CGFloat {
       SXBrowserTab *s = weakSelf;
       if (!s) return 0.0;
+      if (s.usesNativeTopContentInset) {
+        return MAX(0.0, round(s->_topContentInset));
+      }
       double z = s.pageZoomFactor > 0.1 ? s.pageZoomFactor : 1.0;
       return MAX(0.0, round(s->_topContentInset * z));
     };
@@ -2360,17 +2411,28 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   _tabActiveState = active;
   SXFreezeLog(@"tabActive=%d url=%@", active, self.currentURL.host);
   if (!active) {
-    // Keep the standing copy: it is exactly what the tab showed and covers its repaint when it comes back.
+    // Keep the standing copy only when it still matches the tab's current document, scroll offset,
+    // and zoom level; never preserve a stale surface that would flash on return.
     id standby = _standbyImage;
+    BOOL standbyValid = standby != nil &&
+                        self.pageScale <= 1.01 &&
+                        fabs(_standbyScrollY - self.scrollY) <= 1.0 &&
+                        (_standbyEntryID <= 0 || self.currentNavigationEntryID <= 0 ||
+                         _standbyEntryID == self.currentNavigationEntryID);
     [self discardFreezeFrame];
-    _standbyImage = standby;
+    if (standbyValid) {
+      _standbyImage = standby;
+    } else {
+      _standbyEntryID = 0;
+    }
     CFTimeInterval hiddenAt = CACurrentMediaTime();
     _tabHiddenAt = hiddenAt;
     __weak SXBrowserTab *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       SXBrowserTab *strongSelf = weakSelf;
       if (strongSelf && !strongSelf->_tabActiveState && strongSelf->_tabHiddenAt == hiddenAt) {
         strongSelf->_standbyImage = nil;  // long in the background: free the memory
+        strongSelf->_standbyEntryID = 0;
       }
     });
   }
@@ -2600,7 +2662,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   CefRefPtr<CefDictionaryValue> extraInfo =
       SXBuildPrivacyExtraInfoDictionary(_incognito ? true : false);
   if (extraInfo) {
-    extraInfo->SetInt("sx_top_inset", (int)lround(_topContentInset));
+    int rendererInset = self.usesNativeTopContentInset ? 0 : (int)lround(_topContentInset);
+    extraInfo->SetInt("sx_top_inset", rendererInset);
+    extraInfo->SetBool("sx_native_top_inset", self.usesNativeTopContentInset ? true : false);
     extraInfo->SetBool("sx_glass_mode", _refractiveGlassToolbar ? true : false);
     extraInfo->SetBool("sx_defer_media", (!_tabActiveState && !_hasEverBeenActivated) ? true : false);
   }
@@ -2643,6 +2707,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
       cefView.alphaValue = self.hostView.isHidden ? 0.0 : 1.0;
       cefView.layer.hidden = self.hostView.isHidden;
     }
+    [self syncNativeTopContentInsetIfNeeded];
     browser->GetHost()->NotifyScreenInfoChanged();
     if (!self.hostView.isHidden || _tabActiveState || _hasEverBeenActivated) {
       _hasEverBeenActivated = YES;
@@ -2784,6 +2849,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   [self.colorSampler notifyNavigationStarted];
   self.pendingURL = url;
   self.currentURL = url;
+  self.explicitExtensionPageURL = [newScheme isEqualToString:@"chrome-extension"] ? url.absoluteString : nil;
   self.estimatedProgress = 0.0;
   self.loading = YES;
   self.domFixedHeaderColor = nil;
@@ -2858,10 +2924,24 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   _browser->GetMainFrame()->ExecuteJavaScript(CefString(js.UTF8String), CefString(), 0);
 }
 
+- (BOOL)usesNativeTopContentInset {
+  return SXSupportsNativeTopContentInset();
+}
+
+- (void)syncNativeTopContentInsetIfNeeded {
+  if (_isClosed || !SXSupportsNativeTopContentInset() || !self.hostView) {
+    return;
+  }
+  CGFloat effectiveInset = MAX(0.0, round(_topContentInset));
+  SXApplyNativeTopInsetInSubtree(self.hostView, self.hostView.devToolsContainer, effectiveInset);
+}
+
 - (void)pushTopContentInsetToMainFrame {
+  [self syncNativeTopContentInsetIfNeeded];
   if (_browser && _browser->GetMainFrame() && _browser->GetMainFrame()->IsValid()) {
+    int rendererInset = self.usesNativeTopContentInset ? 0 : (int)lround(_topContentInset);
     CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.top_inset");
-    msg->GetArgumentList()->SetInt(0, (int)lround(_topContentInset));
+    msg->GetArgumentList()->SetInt(0, rendererInset);
     msg->GetArgumentList()->SetBool(1, _refractiveGlassToolbar ? true : false);
     _browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, msg);
   }
@@ -2891,6 +2971,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   if (fabs(v - _topContentInset) < 0.5) return;
   _topContentInset = v;
   [self pushTopContentInsetToMainFrame];
+  if (_incognito) {
+    [[SXExtensionManager sharedManager] updateExtensionPageOverlayInsetForTab:self];
+  }
 }
 
 - (void)setRefractiveGlassToolbar:(BOOL)refractiveGlassToolbar {
@@ -2962,6 +3045,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 }
 
 - (void)reload {
+  if (_incognito && [[SXExtensionManager sharedManager] reloadExtensionPageOverlayForTab:self ignoreCache:NO]) {
+    return;
+  }
   if (_browser) {
     [self beginPendingMainFrameReloadSuppressingFreeze:NO];
     _browser->Reload();
@@ -2969,6 +3055,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 }
 
 - (void)reloadIgnoringCache {
+  if (_incognito && [[SXExtensionManager sharedManager] reloadExtensionPageOverlayForTab:self ignoreCache:YES]) {
+    return;
+  }
   if (_browser) {
     [self beginPendingMainFrameReloadSuppressingFreeze:NO];
     _browser->ReloadIgnoreCache();
@@ -4282,6 +4371,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
           strongSelf->_standbyScale = backingScale;
           strongSelf->_standbyCapturedAt = CACurrentMediaTime();
           strongSelf->_standbyScrollY = capturedScrollY;
+          strongSelf->_standbyEntryID = capturedEntryID;
         }
         if (decoded && data) {
           // Atomically replace previous cached preview so ARC frees old image immediately.
@@ -4500,8 +4590,10 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
             inner->_standbyScale = backingScale;
             inner->_standbyCapturedAt = CACurrentMediaTime();
             inner->_standbyScrollY = capturedScrollY;
+            inner->_standbyEntryID = capturedEntryID;
           } else if (sizeMismatched) {
             inner->_standbyImage = nil;
+            inner->_standbyEntryID = 0;
           }
         }
         finishAndRestore(image);
@@ -4613,9 +4705,22 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   NSString *newHost = url.host.lowercaseString ?: @"";
   NSString *prevScheme = self.currentURL.scheme.lowercaseString ?: @"";
   NSString *newScheme = url.scheme.lowercaseString ?: @"";
+  NSString *prevPath = self.currentURL.path ?: @"";
+  NSString *newPath = url.path ?: @"";
+  NSString *prevQuery = self.currentURL.query ?: @"";
+  NSString *newQuery = url.query ?: @"";
   BOOL originChanged = ![prevHost isEqualToString:newHost] || ![prevScheme isEqualToString:newScheme];
+  BOOL routeChanged = originChanged || ![prevPath isEqualToString:newPath] || ![prevQuery isEqualToString:newQuery];
 
   self.currentURL = url;
+  // Invalidate stale standby/cached previews on same-origin SPA route changes (e.g. YouTube /watch -> /)
+  // so Tab Overview and transitions never flash an earlier page's frame.
+  if (routeChanged) {
+    _standbyImage = nil;
+    _standbyEntryID = 0;
+    self.cachedSnapshot = nil;
+    _previewCaptureGeneration += 1;
+  }
   // Re-sync top inset and scroll metrics on every URL commit (including BFCache Back/Forward restores,
   // where the cached renderer closure may otherwise hold stale pre-navigation scroll heights or insets).
   if (originChanged) {
@@ -5027,8 +5132,10 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   BOOL returningToTop = (self.scrollY <= 1.0 && self.lastSnapshotScrollY > 1.0);
   if (_standbyImage &&
       self.lastSnapshotEntryID == self.currentNavigationEntryID &&
+      (_standbyEntryID <= 0 || _standbyEntryID == self.currentNavigationEntryID) &&
       !returningToTop &&
-      fabs(self.scrollY - self.lastSnapshotScrollY) < 24.0) {
+      fabs(self.scrollY - self.lastSnapshotScrollY) < 1.0 &&
+      fabs(self.scrollY - _standbyScrollY) < 1.0) {
     return;
   }
   if (_scrollSnapshotTimer) {
@@ -5036,8 +5143,8 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
     _scrollSnapshotTimer = nil;
   }
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)),
-                            DISPATCH_TIME_FOREVER, 40 * NSEC_PER_MSEC);
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                            DISPATCH_TIME_FOREVER, 30 * NSEC_PER_MSEC);
   __weak SXBrowserTab *weakSelf = self;
   dispatch_source_set_event_handler(timer, ^{
     SXBrowserTab *strongSelf = weakSelf;
@@ -5072,6 +5179,10 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
                    previousID:previousID
                        nextID:nextID
                 validEntryIDs:self.validNavigationEntryIDs];
+  }
+  if (_standbyEntryID > 0 && currentID > 0 && _standbyEntryID != currentID) {
+    _standbyImage = nil;
+    _standbyEntryID = 0;
   }
 }
 
@@ -5167,6 +5278,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
             strongSelf->_standbyScale = scale;
             strongSelf->_standbyCapturedAt = CACurrentMediaTime();
             strongSelf->_standbyScrollY = capturedScrollY;
+            strongSelf->_standbyEntryID = capturedEntryID;
           }
         });
       });
@@ -5462,6 +5574,17 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
 // `visibilitychange`), like Safari's instant tab switch.
 - (void)presentStandbyForTabShow {
   if (_isClosed || _freezeOverlay || !_standbyImage) return;
+  if (_standbyEntryID > 0 && self.currentNavigationEntryID > 0 &&
+      _standbyEntryID != self.currentNavigationEntryID) {
+    _standbyImage = nil;
+    _standbyEntryID = 0;
+    return;
+  }
+  if (self.pageScale > 1.01 || fabs(_standbyScrollY - self.scrollY) > 1.0) {
+    _standbyImage = nil;
+    _standbyEntryID = 0;
+    return;
+  }
   _freezeGeneration += 1;
   _freezeCommittedGeneration = _freezeGeneration;
   _freezeIncomingGeneration = _freezeGeneration;
@@ -5482,6 +5605,10 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
 
 - (nullable id)currentFrameSurface {
   if (_isClosed || !_standbyImage) return nil;
+  if (_standbyEntryID > 0 && self.currentNavigationEntryID > 0 &&
+      _standbyEntryID != self.currentNavigationEntryID) {
+    return nil;
+  }
   // Never serve a pre-resize standby surface whose viewport dimensions no longer match the current hostView.
   NSSize curSize = [self.hostView webContentRectForBounds:self.hostView.bounds].size;
   if (curSize.width > 10.0 && curSize.height > 10.0) {
@@ -5498,22 +5625,33 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   return _standbyImage;
 }
 
-static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
-  for (NSView *sub in root.subviews) {
-    if (sub.isHidden) continue;
-    if ([NSStringFromClass([sub class]) containsString:@"RenderWidgetHostViewCocoa"]) return sub;
-    NSView *nested = SXFindVisibleRenderWidgetView(sub);
-    if (nested) return nested;
+static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
+  if (!root || depth > 12 || root.isHidden || root.opacity < 0.01f) return nil;
+  if ([NSStringFromClass([root class]) isEqualToString:@"CALayerHost"]) {
+    id cid = [root valueForKey:@"contextId"];
+    if (cid && (![cid respondsToSelector:@selector(unsignedIntValue)] || [cid unsignedIntValue] != 0)) {
+      return root;
+    }
+  }
+  // Walk frontmost-first so an older covered remote layer never shadows the active page layer.
+  for (CALayer *sub in [root.sublayers reverseObjectEnumerator]) {
+    CALayer *found = SXFindRemoteLayerHost(sub, depth + 1);
+    if (found) return found;
   }
   return nil;
 }
 
-static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
-  if (!root || depth > 6) return nil;
-  if ([NSStringFromClass([root class]) isEqualToString:@"CALayerHost"]) return root;
-  for (CALayer *sub in root.sublayers) {
-    CALayer *found = SXFindRemoteLayerHost(sub, depth + 1);
-    if (found) return found;
+static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
+  // Walk frontmost-first and prefer a visible RenderWidgetHostViewCocoa that hosts a live CALayerHost.
+  for (NSView *sub in [root.subviews reverseObjectEnumerator]) {
+    if (sub.isHidden || sub.alphaValue < 0.01 || sub.bounds.size.width < 1.0 || sub.bounds.size.height < 1.0) {
+      continue;
+    }
+    if ([NSStringFromClass([sub class]) containsString:@"RenderWidgetHostViewCocoa"]) {
+      if (SXFindRemoteLayerHost(sub.layer, 0) != nil) return sub;
+    }
+    NSView *nested = SXFindVisibleRenderWidgetView(sub);
+    if (nested) return nested;
   }
   return nil;
 }
@@ -5584,10 +5722,104 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
         strongSelf->_standbyScale = scale;
         strongSelf->_standbyCapturedAt = CACurrentMediaTime();
         strongSelf->_standbyScrollY = capturedScrollY;
+        strongSelf->_standbyEntryID = strongSelf.currentNavigationEntryID;
         completion(surface, [strongSelf currentFrameSize]);
       });
     });
   });
+}
+
+- (void)captureStandbyBeforeHideWithCompletion:(void (^ _Nullable)(void))completion {
+  void (^done)(void) = ^{
+    if (completion) completion();
+  };
+  if (_isClosed || !_client || !_browser || ![self freezeFrameEligibleForCapture] ||
+      _freezeOverlay || self.pageScale > 1.01) {
+    done();
+    return;
+  }
+  NSRect webRect = [self.hostView webContentRectForBounds:self.hostView.bounds];
+  CGFloat backingScale = self.hostView.window.backingScaleFactor > 0.5 ? self.hostView.window.backingScaleFactor : 2.0;
+  if (_standbyImage &&
+      fabs(_standbyScrollY - self.scrollY) <= 1.0 &&
+      (_standbyEntryID <= 0 || self.currentNavigationEntryID <= 0 ||
+       _standbyEntryID == self.currentNavigationEntryID) &&
+      fabs((CGFloat)SXFreezeImageWidth(_standbyImage) - webRect.size.width * backingScale) <= 2.0 &&
+      fabs((CGFloat)SXFreezeImageHeight(_standbyImage) - webRect.size.height * backingScale) <= 2.0) {
+    done();
+    return;
+  }
+  if (_scrollSnapshotTimer) {
+    dispatch_source_cancel(_scrollSnapshotTimer);
+    _scrollSnapshotTimer = nil;
+  }
+  CGFloat capturedScrollY = self.scrollY;
+  NSInteger capturedEntryID = self.currentNavigationEntryID;
+  NSUInteger captureGen = _previewCaptureGeneration;
+  NSSize logicalSize = webRect.size;
+  __block BOOL completed = NO;
+  void (^finishOnce)(void) = ^{
+    if (completed) return;
+    completed = YES;
+    done();
+  };
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    finishOnce();
+  });
+  __weak SXBrowserTab *weakSelf = self;
+  _client->CaptureFreezeFramePNG([weakSelf, backingScale, capturedScrollY, capturedEntryID, captureGen, logicalSize, finishOnce](const std::string& pngBytes) {
+    NSData *data = pngBytes.empty() ? nil : [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      finishOnce();
+    });
+    if (!data) return;
+    dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
+      id surface = nil;
+      NSImage *decoded = nil;
+      @autoreleasepool {
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (src) {
+          NSDictionary *opts = @{ (__bridge NSString *)kCGImageSourceShouldCacheImmediately : @YES };
+          CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+          CFRelease(src);
+          if (img) {
+            surface = SXCopyImageToIOSurface(img);
+            if (logicalSize.width >= 32.0 && logicalSize.height >= 32.0) {
+              decoded = SXCreateDownscaledPreviewFromCGImage(img, logicalSize);
+            }
+            CGImageRelease(img);
+          }
+        }
+      }
+      if (!surface) return;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        SXBrowserTab *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_isClosed) return;
+        if (strongSelf->_previewCaptureGeneration != captureGen) return;
+        if (strongSelf->_pendingMainFrameNavigation) return;
+        if (capturedEntryID > 0 && strongSelf.currentNavigationEntryID > 0 &&
+            capturedEntryID != strongSelf.currentNavigationEntryID) {
+          return;
+        }
+        if (strongSelf.pageScale > 1.01 || fabs(capturedScrollY - strongSelf.scrollY) > 1.0) return;
+        strongSelf->_standbyImage = surface;
+        strongSelf->_standbyScale = backingScale;
+        strongSelf->_standbyCapturedAt = CACurrentMediaTime();
+        strongSelf->_standbyScrollY = capturedScrollY;
+        strongSelf->_standbyEntryID = capturedEntryID;
+        if (decoded) {
+          strongSelf.cachedSnapshot = decoded;
+          strongSelf.lastSnapshotEntryID = capturedEntryID;
+          strongSelf.lastSnapshotScrollY = capturedScrollY;
+        }
+      });
+    });
+  }, /*priority=*/true);
+}
+
+- (void)clearStandbyFrame {
+  _standbyImage = nil;
+  _standbyEntryID = 0;
 }
 
 - (NSSize)currentFrameSize {
@@ -5803,6 +6035,13 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   }
   if ([self.delegate respondsToSelector:@selector(browserTab:didReceiveAuthEventJSON:)]) {
     [self.delegate browserTab:self didReceiveAuthEventJSON:jsonString ?: @""];
+  }
+}
+
+- (void)handleDistractionEventJSON:(NSString *)jsonString {
+  if (_isClosed) return;
+  if ([self.delegate respondsToSelector:@selector(browserTab:didReceiveDistractionEventJSON:)]) {
+    [self.delegate browserTab:self didReceiveDistractionEventJSON:jsonString ?: @""];
   }
 }
 
@@ -6157,9 +6396,9 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
     NSString *buildDir = [dylibPath stringByDeletingLastPathComponent];
     NSString *browserCoreDir = [buildDir stringByDeletingLastPathComponent];
     [candidates addObject:[browserCoreDir
-                              stringByAppendingPathComponent:@"third_party/cef/Release/Chromium Embedded Framework.framework"]];
-    [candidates addObject:[browserCoreDir
                               stringByAppendingPathComponent:@"third_party/custom-chromium/Chromium Embedded Framework.framework"]];
+    [candidates addObject:[browserCoreDir
+                              stringByAppendingPathComponent:@"third_party/cef/Release/Chromium Embedded Framework.framework"]];
   }
 
   for (NSString *candidate in candidates) {
@@ -7137,6 +7376,10 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
   return [[SXExtensionManager sharedManager] installedExtensions];
 }
 
+- (NSArray<SXExtensionItem *> *)installedExtensionsForTab:(nullable SXBrowserTab *)tab {
+  return [[SXExtensionManager sharedManager] installedExtensionsForTab:tab];
+}
+
 - (void)loadUnpackedExtensionAtPath:(NSString *)directoryPath
                          completion:(nullable void (^)(SXExtensionItem * _Nullable,
                                                        NSError * _Nullable))completion {
@@ -7196,6 +7439,18 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
                                                                 parentView:parentView];
 }
 
+- (nullable NSView *)createExtensionPopupViewForExtensionID:(NSString *)extensionID
+                                                      width:(CGFloat)width
+                                                     height:(CGFloat)height
+                                                 parentView:(nullable NSView *)parentView
+                                                  isPrivate:(BOOL)isPrivate {
+  return [[SXExtensionManager sharedManager] createPopupViewForExtensionID:extensionID
+                                                                     width:width
+                                                                    height:height
+                                                                parentView:parentView
+                                                                 isPrivate:isPrivate];
+}
+
 - (void)closeExtensionPopupForExtensionID:(nullable NSString *)extensionID {
   [[SXExtensionManager sharedManager] closePopupForExtensionID:extensionID];
 }
@@ -7223,6 +7478,24 @@ static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {
         postNotificationName:SXEngineRuntimeRequestNewTabNotification
                       object:self
                     userInfo:@{@"url" : url}];
+  };
+  if (NSThread.isMainThread) {
+    work();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), work);
+  }
+}
+
+- (void)postNewTabRequestForURL:(NSURL *)url isPrivate:(BOOL)isPrivate {
+  if (!url) {
+    return;
+  }
+  dispatch_block_t work = ^{
+    [[SXExtensionManager sharedManager] closeAllPopups];
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:SXEngineRuntimeRequestNewTabNotification
+                      object:self
+                    userInfo:@{@"url" : url, @"isPrivate" : @(isPrivate)}];
   };
   if (NSThread.isMainThread) {
     work();

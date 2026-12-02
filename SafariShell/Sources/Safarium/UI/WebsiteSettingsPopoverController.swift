@@ -75,35 +75,35 @@ final class WebsiteSettingsPopoverViewController: NSViewController {
     required init?(coder: NSCoder) { fatalError() }
 
     override func loadView() {
-        let width: CGFloat = 336.0
+        let width: CGFloat = 360.0
         let root = FlippedWebsiteSettingsView(frame: NSRect(x: 0, y: 0, width: width, height: 390))
 
         let settings = BrowserSettings.shared
-        let labelColRight: CGFloat = 160.0
-        let controlX: CGFloat = 172.0
-        let controlW: CGFloat = width - controlX - 16.0
+        let labelColRight: CGFloat = 136.0
+        let controlX: CGFloat = 146.0
+        let controlW: CGFloat = width - controlX - 18.0
 
-        var y: CGFloat = 16.0
+        var y: CGFloat = 14.0
 
         // Centered header: "When visiting <host>:"
         let header = NSTextField(labelWithString: "When visiting \(host):")
-        header.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        header.font = NSFont.systemFont(ofSize: 13.0, weight: .semibold)
         header.textColor = .labelColor
         header.alignment = .center
         header.lineBreakMode = .byTruncatingMiddle
-        header.frame = NSRect(x: 16, y: y, width: width - 32, height: 18)
+        header.frame = NSRect(x: 18, y: y, width: width - 36, height: 18)
         root.addSubview(header)
-        y += 32.0
+        y += 28.0
 
-        // Section 1: 2 Checkboxes
+        // Section 1: 2 Checkboxes aligned cleanly with the control column
         func addCheckbox(title: String, isInitiallyOn: Bool, onToggle: @escaping (Bool) -> Void) {
             let btn = NSButton(checkboxWithTitle: title, target: self, action: #selector(checkboxChanged(_:)))
             btn.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
             btn.state = isInitiallyOn ? .on : .off
-            btn.frame = NSRect(x: 92, y: y, width: width - 108, height: 20)
+            btn.frame = NSRect(x: 92, y: y, width: width - 110, height: 20)
             checkboxHandlers[btn] = onToggle
             root.addSubview(btn)
-            y += 28.0
+            y += 25.0
         }
 
         func addBinaryPolicyCheckbox(title: String, category: String, defaultOn: Bool, onChange: @escaping (Bool) -> Void) {
@@ -127,22 +127,28 @@ final class WebsiteSettingsPopoverViewController: NSViewController {
             self?.onAdaptiveDarkModeChanged?(on)
         }
 
-        y += 6.0
+        y += 8.0
         addDivider(to: root, y: y, width: width)
-        y += 14.0
+        y += 12.0
 
-        // Helper for right-aligned label + clean borderless popup button
+        // Helper for right-aligned label + native macOS 27 Tahoe capsule popup button
         func addPopupRow(label: String, options: [String], category: String, defaultIndex: Int, onChange: ((Int) -> Void)? = nil) {
             let lbl = NSTextField(labelWithString: label)
             lbl.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
             lbl.textColor = .secondaryLabelColor
             lbl.alignment = .right
-            lbl.frame = NSRect(x: 14, y: y + 2, width: labelColRight - 14, height: 18)
+            lbl.frame = NSRect(x: 14, y: y + 3, width: labelColRight - 14, height: 18)
             root.addSubview(lbl)
 
-            let pop = NSPopUpButton(frame: NSRect(x: controlX - 4, y: y - 1, width: controlW + 6, height: 24), pullsDown: false)
-            pop.isBordered = false
+            let pop = NSPopUpButton(frame: NSRect(x: controlX, y: y, width: controlW, height: 24), pullsDown: false)
+            pop.isBordered = true
+            pop.controlSize = .regular
             pop.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+            #if compiler(>=6.4)
+            if #available(macOS 26.0, *) {
+                pop.borderShape = .capsule
+            }
+            #endif
             pop.addItems(withTitles: options)
             let curIdx = max(0, min(options.count - 1, settings.websitePolicyIndex(category: category, host: host, defaultIndex: defaultIndex)))
             pop.selectItem(at: curIdx)
@@ -167,7 +173,7 @@ final class WebsiteSettingsPopoverViewController: NSViewController {
 
         y += 6.0
         addDivider(to: root, y: y, width: width)
-        y += 14.0
+        y += 12.0
 
         // Section 3: Camera, Microphone, Screen Sharing, Location
         addPopupRow(label: "Camera:", options: Self.permissionOptions, category: "Camera", defaultIndex: 0)
@@ -182,9 +188,9 @@ final class WebsiteSettingsPopoverViewController: NSViewController {
     }
 
     private func addDivider(to parent: NSView, y: CGFloat, width: CGFloat) {
-        let div = NSView(frame: NSRect(x: 0, y: y, width: width, height: 1))
+        let div = NSView(frame: NSRect(x: 16, y: y, width: width - 32, height: 0.5))
         div.wantsLayer = true
-        div.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        div.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.28).cgColor
         parent.addSubview(div)
     }
 

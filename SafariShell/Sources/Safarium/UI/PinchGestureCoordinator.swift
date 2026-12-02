@@ -442,6 +442,7 @@ final class PinchGestureCoordinator {
             let v0 = Self.unitVelocity(widthVelocity: widthVel, from: from, to: target, cap: 12)
             let chosenTabID = pinchTabID
             overviewOpenTarget = !commit
+            context.onUpdateToolbarForOverview(!commit)
             if !commit {
                 overview.onCancelPinchSelectTab?()
             }

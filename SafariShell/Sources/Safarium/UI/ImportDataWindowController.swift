@@ -126,6 +126,11 @@ final class ImportDataWindowController: NSWindowController {
         profLbl.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         profLbl.textColor = .secondaryLabelColor
         profilePopup.controlSize = .small
+        #if compiler(>=6.4)
+        if #available(macOS 26.0, *) {
+            profilePopup.borderShape = .capsule
+        }
+        #endif
         profilePopup.target = self
         profilePopup.action = #selector(profileChanged)
         profileRow.addArrangedSubview(profLbl)

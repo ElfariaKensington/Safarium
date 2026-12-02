@@ -171,7 +171,7 @@ final class FaviconCache {
             return
         }
 
-        if let cached = bestCachedIcon(forURLString: urlString) {
+        if let cached = memoryCachedIcon(forURLString: urlString) {
             DispatchQueue.main.async { completion(cached) }
             return
         }
@@ -190,6 +190,11 @@ final class FaviconCache {
         let rootURL = URL(string: "https://\(requestHost)/")
         fetchQueue.async { [weak self] in
             guard let self else { return }
+
+            if let diskCached = self.bestCachedIcon(forURLString: urlString) {
+                self.finishFavicon(host: host, image: diskCached)
+                return
+            }
 
             // 1. Discover `<link rel="icon">` / `<link rel="shortcut icon">` from HTML `<head>`
             //    (preferring crisp transparent PNG/ICO over opaque touch icons, matching Safari).
@@ -708,7 +713,22 @@ final class FaviconCache {
         return ratio >= 0.78 && ratio <= 1.28
     }
 
+    private static let opaqueCornerCache: NSCache<NSImage, NSNumber> = {
+        let c = NSCache<NSImage, NSNumber>()
+        c.countLimit = 512
+        return c
+    }()
+
     static func hasOpaqueCorners(_ image: NSImage) -> Bool {
+        if let cached = opaqueCornerCache.object(forKey: image) {
+            return cached.boolValue
+        }
+        let result = computeHasOpaqueCorners(image)
+        opaqueCornerCache.setObject(NSNumber(value: result), forKey: image)
+        return result
+    }
+
+    private static func computeHasOpaqueCorners(_ image: NSImage) -> Bool {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
               cg.width >= 8, cg.height >= 8 else { return false }
         let alphaInfo = cg.alphaInfo

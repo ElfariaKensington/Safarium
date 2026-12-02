@@ -1617,9 +1617,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             vc.onExtensionsChanged = { [weak self] in
                 guard let self else { return }
-                let exts = self.engine.installedExtensions()
                 for wc in self.windowControllers {
-                    wc.refreshExtensionsUI(exts)
+                    wc.refreshExtensionsForActiveTab()
                 }
             }
             vc.activePageURLProvider = { [weak self] in
@@ -1836,6 +1835,29 @@ extension AppDelegate {
             if let data = try? JSONSerialization.data(withJSONObject: state, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: URL(fileURLWithPath: "/tmp/safarium-debug-state.json"))
             }
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugShowPopover"), object: nil, queue: .main) { [weak self] note in
+            let spec = (note.object as? String) ?? "light:git"
+            self?.activeWindowController?.debugShowPopover(spec: spec)
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugHoverActiveTab"), object: nil, queue: .main) { [weak self] note in
+            let on = (note.object as? String) != "0"
+            self?.activeWindowController?.debugSetActivePillHovered(on)
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugRunJS"), object: nil, queue: .main) { [weak self] note in
+            guard let js = note.object as? String else { return }
+            self?.activeWindowController?.debugRunJS(js)
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugRefreshFrame"), object: nil, queue: .main) { [weak self] _ in
+            self?.activeWindowController?.debugRefreshCurrentFrame()
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugNewPrivateWindow"), object: nil, queue: .main) { [weak self] _ in
+            self?.openNewWindow(url: nil, isPrivate: true)
+        }
+        center.addObserver(forName: Notification.Name("SafariumDebugOpenExtensionPopup"), object: nil, queue: .main) { [weak self] note in
+            guard let extID = note.object as? String else { return }
+            let target = self?.windowControllers.last(where: { $0.isPrivate }) ?? self?.activeWindowController
+            target?.debugOpenExtensionPopup(extensionID: extID)
         }
     }
 }

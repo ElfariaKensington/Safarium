@@ -16,6 +16,10 @@ final class GlassActionCapsule: NSView {
         let width: CGFloat
         let pointSize: CGFloat
         let weight: NSFont.Weight
+        let imageOffsetX: CGFloat
+        let fullContrastInk: Bool
+        let hoverPillSize: NSSize?
+        let hoverPillOffsetX: CGFloat
         let onClick: () -> Void
 
         init(
@@ -26,6 +30,10 @@ final class GlassActionCapsule: NSView {
             width: CGFloat,
             pointSize: CGFloat = 16.5,
             weight: NSFont.Weight = .regular,
+            imageOffsetX: CGFloat = 0.0,
+            fullContrastInk: Bool = false,
+            hoverPillSize: NSSize? = nil,
+            hoverPillOffsetX: CGFloat = 0.0,
             onClick: @escaping () -> Void
         ) {
             self.id = id
@@ -35,6 +43,10 @@ final class GlassActionCapsule: NSView {
             self.width = width
             self.pointSize = pointSize
             self.weight = weight
+            self.imageOffsetX = imageOffsetX
+            self.fullContrastInk = fullContrastInk
+            self.hoverPillSize = hoverPillSize
+            self.hoverPillOffsetX = hoverPillOffsetX
             self.onClick = onClick
         }
     }
@@ -175,6 +187,9 @@ final class GlassActionCapsule: NSView {
         for spec in specs {
             let btn = HoverableToolbarGlyphButton()
             btn.fullSlotHover = fullSlotHover
+            btn.imageOffsetX = spec.imageOffsetX
+            btn.hoverPillSize = spec.hoverPillSize
+            btn.hoverPillOffsetX = spec.hoverPillOffsetX
             btn.translatesAutoresizingMaskIntoConstraints = false
             btn.isBordered = false
             btn.bezelStyle = .regularSquare
@@ -193,7 +208,7 @@ final class GlassActionCapsule: NSView {
             btn.action = #selector(handleButtonClick(_:))
 
             let bwc = btn.widthAnchor.constraint(equalToConstant: spec.width)
-            let buttonHeight: CGFloat = fullSlotHover ? SafariMetrics.glassButtonSize : (SafariMetrics.glassButtonSize - 4)
+            let buttonHeight: CGFloat = (fullSlotHover || spec.hoverPillSize != nil) ? SafariMetrics.glassButtonSize : (SafariMetrics.glassButtonSize - 4)
             NSLayoutConstraint.activate([
                 bwc,
                 btn.heightAnchor.constraint(equalToConstant: buttonHeight)
@@ -734,8 +749,11 @@ final class GlassActionCapsule: NSView {
                 if let overrideColor = tintColorOverrides[spec.id] {
                     btn.contentTintColor = overrideColor
                 } else {
+                    let normalInk: NSColor = spec.fullContrastInk
+                        ? (effectiveTheme.prefersLightInk ? NSColor.white : NSColor.black)
+                        : effectiveTheme.primaryInkColor
                     btn.contentTintColor = enabled
-                        ? (active ? HDRColorFactory.accentColor(for: window?.screen) : effectiveTheme.primaryInkColor)
+                        ? (active ? HDRColorFactory.accentColor(for: window?.screen) : normalInk)
                         : effectiveTheme.disabledInkColor
                 }
             }
@@ -963,7 +981,34 @@ final class GlassActionCapsule: NSView {
     }
 }
 
+private final class OffsetGlyphButtonCell: NSButtonCell {
+    var imageOffsetX: CGFloat = 0.0
+
+    override func drawImage(_ image: NSImage, withFrame frame: NSRect, in controlView: NSView) {
+        var adjusted = frame
+        adjusted.origin.x += imageOffsetX
+        super.drawImage(image, withFrame: adjusted, in: controlView)
+    }
+}
+
 private final class HoverableToolbarGlyphButton: NSButton {
+    override class var cellClass: AnyClass? {
+        get { OffsetGlyphButtonCell.self }
+        set { }
+    }
+
+    var imageOffsetX: CGFloat = 0.0 {
+        didSet {
+            (cell as? OffsetGlyphButtonCell)?.imageOffsetX = imageOffsetX
+            needsDisplay = true
+        }
+    }
+    var hoverPillSize: NSSize? {
+        didSet { needsLayout = true }
+    }
+    var hoverPillOffsetX: CGFloat = 0.0 {
+        didSet { needsLayout = true }
+    }
     var fullSlotHover: Bool = false {
         didSet { needsLayout = true }
     }
@@ -1012,6 +1057,17 @@ private final class HoverableToolbarGlyphButton: NSButton {
             hoverCircleLayer.frame = bounds
             hoverCircleLayer.cornerRadius = bounds.height / 2.0
             hoverCircleLayer.maskedCorners = fullSlotMaskedCorners
+        } else if let pillSize = hoverPillSize {
+            let w = pillSize.width
+            let h = pillSize.height
+            hoverCircleLayer.frame = CGRect(
+                x: (bounds.midX + hoverPillOffsetX - w / 2.0),
+                y: (bounds.midY - h / 2.0),
+                width: w,
+                height: h
+            )
+            hoverCircleLayer.cornerRadius = min(w, h) / 2.0
+            hoverCircleLayer.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner]
         } else {
             let d: CGFloat = min(28.0, min(bounds.width, bounds.height) - 4.0)
             hoverCircleLayer.frame = CGRect(

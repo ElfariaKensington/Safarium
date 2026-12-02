@@ -1267,4 +1267,38 @@ final class AddressBarPopoverTests: HermeticTestCase {
             XCTAssertEqual(hdrRow.layer?.contentsFormat, .RGBA8Uint)
         }
     }
+
+    func testTypingPerformanceWithLargeHistoryAndUsageStore() {
+        let now = Date()
+        for i in 0..<1500 {
+            let url = URL(string: "https://site\(i % 250).example.com/articles/item-\(i)?utm_source=test")!
+            AssetLoader.shared.recordHistoryVisit(
+                url: url,
+                title: "Article \(i) on Site \(i % 250)",
+                visitedAt: now.addingTimeInterval(Double(-i * 60))
+            )
+            if i < 600 {
+                SuggestionUsageStore.shared.recordURLSelection(
+                    query: "prefix\(i)",
+                    url: url,
+                    title: "Article \(i)",
+                    isPrivate: false,
+                    now: now
+                )
+            }
+        }
+
+        // Warm the history snapshot once (simulates opening the popover).
+        controller.buildQuerySuggestions(query: "i")
+
+        // Measure 10 rapid keystrokes matching the user's exact scenario ("io" .. "iofjiorejfo").
+        let queries = ["io", "iof", "iofj", "iofji", "iofjio", "iofjior", "iofjiore", "iofjiorej", "iofjiorejf", "iofjiorejfo"]
+        let t0 = CFAbsoluteTimeGetCurrent()
+        for q in queries {
+            controller.buildQuerySuggestions(query: q)
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let avgMs = elapsedMs / Double(queries.count)
+        XCTAssertLessThan(avgMs, 15.0, "Per-keystroke suggestion build must stay under 15ms even with large history and usage store (was \(avgMs)ms)")
+    }
 }
