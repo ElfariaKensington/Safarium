@@ -336,6 +336,7 @@ final class PageMenuContentViewController: NSViewController {
     }
 
     private func presentZoomMenu() {
+        guard zoomRow.window != nil else { return }
         let levels: [Double] = [0.50, 0.75, 0.85, 1.00, 1.15, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00]
         let menu = NSMenu(title: "Zoom")
         for level in levels {

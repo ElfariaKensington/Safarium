@@ -80,7 +80,7 @@ final class PopoverControllersTests: HermeticTestCase {
     func testRowTitlesAreZoomFindReloadSettingsInOrder() {
         let vc = makeContent()
         let titles = vc.allRows.compactMap { uiPrivate($0, "titleLabel", as: NSTextField.self)?.stringValue }
-        XCTAssertEqual(titles, ["Zoom", "Find on Page…", "Reload Page", "Website Settings…"])
+        XCTAssertEqual(titles, ["Hide Distracting Items…", "Zoom", "Find on Page…", "Reload Page", "Website Settings…"])
     }
 
     func testZoomRowShowsRoundedPercentage() {
@@ -117,13 +117,14 @@ final class PopoverControllersTests: HermeticTestCase {
         down.moveSelection(by: 1)
         down.moveSelection(by: 1)
         down.moveSelection(by: 1)
+        down.moveSelection(by: 1)
         XCTAssertEqual(down.selectedRowIndex, 0, "Down past the last row wraps to the first")
 
         let up = makeContent()
         up.moveSelection(by: -1)
-        XCTAssertEqual(up.selectedRowIndex, 3, "first Up selects the last row")
+        XCTAssertEqual(up.selectedRowIndex, 4, "first Up selects the last row")
         up.moveSelection(by: -1)
-        XCTAssertEqual(up.selectedRowIndex, 2)
+        XCTAssertEqual(up.selectedRowIndex, 3)
     }
 
     func testOnlyTheSelectedRowIsHighlighted() {
@@ -131,7 +132,7 @@ final class PopoverControllersTests: HermeticTestCase {
         vc.moveSelection(by: 1)
         vc.moveSelection(by: 1)
         let flags = vc.allRows.map { uiPrivate($0, "isKeyboardSelected", as: Bool.self) ?? false }
-        XCTAssertEqual(flags, [false, true, false, false])
+        XCTAssertEqual(flags, [false, true, false, false, false])
     }
 
     func testActivatingWithoutSelectionDoesNothing() {
@@ -147,21 +148,26 @@ final class PopoverControllersTests: HermeticTestCase {
     func testActivatingSelectedRowsTriggersTheirActions() {
         let vc = makeContent()
         let counter = Counter()
+        vc.onHideDistractingItems = { counter.count += 1000 }
         vc.onFindOnPage = { counter.count += 1 }
         vc.onReloadPage = { counter.count += 10 }
         vc.onWebsiteSettings = { counter.count += 100 }
 
-        vc.moveSelection(by: 1); vc.moveSelection(by: 1)     // Find on Page
+        vc.moveSelection(by: 1)                              // Hide Distracting Items
         vc.activateSelectedRow()
-        XCTAssertEqual(counter.count, 1)
+        XCTAssertEqual(counter.count, 1000)
+
+        vc.moveSelection(by: 1); vc.moveSelection(by: 1)     // Skip Zoom -> Find on Page
+        vc.activateSelectedRow()
+        XCTAssertEqual(counter.count, 1001)
 
         vc.moveSelection(by: 1)                              // Reload Page
         vc.activateSelectedRow()
-        XCTAssertEqual(counter.count, 11)
+        XCTAssertEqual(counter.count, 1011)
 
         vc.moveSelection(by: 1)                              // Website Settings
         vc.activateSelectedRow()
-        XCTAssertEqual(counter.count, 111)
+        XCTAssertEqual(counter.count, 1111)
     }
 
     func testTriggeringRowClickRunsItsHandlerOnce() {
@@ -185,11 +191,11 @@ final class PopoverControllersTests: HermeticTestCase {
         root.keyDown(with: uiKeyEvent(125))           // Down
         XCTAssertEqual(vc.selectedRowIndex, 0)
         root.keyDown(with: uiKeyEvent(126))           // Up wraps back to the bottom
-        XCTAssertEqual(vc.selectedRowIndex, 3)
+        XCTAssertEqual(vc.selectedRowIndex, 4)
         root.keyDown(with: uiKeyEvent(126))
-        XCTAssertEqual(vc.selectedRowIndex, 2)
+        XCTAssertEqual(vc.selectedRowIndex, 3)
         root.keyDown(with: uiKeyEvent(126))          // now on Find on Page
-        XCTAssertEqual(vc.selectedRowIndex, 1)
+        XCTAssertEqual(vc.selectedRowIndex, 2)
 
         for keyCode: UInt16 in [36, 76, 49] {         // Return, Enter, Space
             root.keyDown(with: uiKeyEvent(keyCode))
@@ -393,10 +399,10 @@ final class PopoverControllersTests: HermeticTestCase {
 
     func testPopupRowsStackBelowTheHeaderWithinTheDeclaredWidth() {
         let vc = makeWebsiteContent()
-        XCTAssertEqual(vc.preferredContentSize.width, 336)
+        XCTAssertEqual(vc.preferredContentSize.width, 360)
         XCTAssertGreaterThan(vc.preferredContentSize.height, 300)
         for control in uiDescendants(of: vc.view, as: NSControl.self) {
-            XCTAssertLessThanOrEqual(control.frame.maxX, 336 + 0.5, "\(control.frame)")
+            XCTAssertLessThanOrEqual(control.frame.maxX, 360 + 0.5, "\(control.frame)")
         }
     }
 }

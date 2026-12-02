@@ -772,6 +772,7 @@ final class ElasticScrollEngine: NSObject {
             }
             // Opposing momentum breaks the edge lock immediately so scrolling away from overshoot is never blocked.
             ignoredMomentumSign = 0
+            velocitySamples.removeAll(keepingCapacity: true)
             if (metrics.isVerticallyScrollable || !canStretchInScrollDirection(scrollDY)) && !momentumForwardedToChromium {
                 momentumForwardedToChromium = true
                 needsSynthesizedMomentumBeganBeforeForward = true

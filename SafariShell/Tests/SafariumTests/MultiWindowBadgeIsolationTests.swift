@@ -136,7 +136,14 @@ final class MultiWindowBadgeIsolationTests: HermeticTestCase {
         wc.renderedToolbarExtensions.first(where: { $0.id == extID })?.badgeText
     }
 
-    private func drainCoalescedRefresh() {
+    private func drainCoalescedRefresh(until condition: (() -> Bool)? = nil, timeout: TimeInterval = 1.5) {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        if let condition {
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            }
+        }
+        // Always give any other window's coalesced 150ms refresh a full settle window to catch leaks.
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.22))
     }
 
@@ -160,7 +167,7 @@ final class MultiWindowBadgeIsolationTests: HermeticTestCase {
         engine.setForegroundTab(tabA)
         engine.setTabBadge(extID: ublockID, tabID: tabA.tabID, text: "5", color: .systemRed)
         engine.setTabBadge(extID: bitwardenID, tabID: tabA.tabID, text: "1", color: .systemBlue)
-        drainCoalescedRefresh()
+        drainCoalescedRefresh { self.badgeText(for: ublockID, in: winA) == "5" && self.badgeText(for: bitwardenID, in: winA) == "1" }
 
         XCTAssertEqual(badgeText(for: ublockID, in: winA), "5", "Window A should show its active tab's uBlock badge")
         XCTAssertEqual(badgeText(for: bitwardenID, in: winA), "1", "Window A should show its active tab's Bitwarden badge")
@@ -169,7 +176,7 @@ final class MultiWindowBadgeIsolationTests: HermeticTestCase {
 
         // Now Window B sets its own distinct badge on tabB; Window A must keep its own badges unchanged.
         engine.setTabBadge(extID: ublockID, tabID: tabB.tabID, text: "2", color: .systemRed)
-        drainCoalescedRefresh()
+        drainCoalescedRefresh { self.badgeText(for: ublockID, in: winB) == "2" }
 
         XCTAssertEqual(badgeText(for: ublockID, in: winA), "5")
         XCTAssertEqual(badgeText(for: bitwardenID, in: winA), "1")
@@ -178,7 +185,7 @@ final class MultiWindowBadgeIsolationTests: HermeticTestCase {
 
         // Rapid increment on Window A's tab still updates Window A without leaking to Window B.
         engine.setTabBadge(extID: ublockID, tabID: tabA.tabID, text: "12", color: .systemRed)
-        drainCoalescedRefresh()
+        drainCoalescedRefresh { self.badgeText(for: ublockID, in: winA) == "12" }
 
         XCTAssertEqual(badgeText(for: ublockID, in: winA), "12")
         XCTAssertEqual(badgeText(for: ublockID, in: winB), "2")
@@ -198,21 +205,21 @@ final class MultiWindowBadgeIsolationTests: HermeticTestCase {
 
         // Global badge (no tabId) appears in both windows.
         engine.setGlobalBadge(extID: extID, text: "!", color: .systemOrange)
-        drainCoalescedRefresh()
+        drainCoalescedRefresh { self.badgeText(for: extID, in: winA) == "!" && self.badgeText(for: extID, in: winB) == "!" }
 
         XCTAssertEqual(badgeText(for: extID, in: winA), "!")
         XCTAssertEqual(badgeText(for: extID, in: winB), "!")
 
         // Per-tab override on Window A's tab replaces the badge ONLY in Window A; Window B keeps "!".
         engine.setTabBadge(extID: extID, tabID: tabA.tabID, text: "9", color: .systemRed)
-        drainCoalescedRefresh()
+        drainCoalescedRefresh { self.badgeText(for: extID, in: winA) == "9" }
 
         XCTAssertEqual(badgeText(for: extID, in: winA), "9")
         XCTAssertEqual(badgeText(for: extID, in: winB), "!")
 
         // Clearing Window A's per-tab override restores the global badge in Window A.
         engine.setTabBadge(extID: extID, tabID: tabA.tabID, text: nil)
-        drainCoalescedRefresh()
+        drainCoalescedRefresh { self.badgeText(for: extID, in: winA) == "!" }
 
         XCTAssertEqual(badgeText(for: extID, in: winA), "!")
         XCTAssertEqual(badgeText(for: extID, in: winB), "!")

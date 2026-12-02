@@ -543,14 +543,12 @@ final class ProductionRegressionTests: T8WindowTestCase {
 
         let (normalWC, _) = makeWindow(isPrivate: false)
         normalWC.refreshExtensionsUI([normalExt, privateAllowedExt])
-        let normalCoord = try XCTUnwrap(t8Mirror(normalWC, "extensionsCoordinator") as? ExtensionsToolbarCoordinator)
-        let normalVisibleIDs = Set(normalCoord.allCapsules.flatMap { $0.extensions.map(\.id) })
+        let normalVisibleIDs = Set(normalWC.renderedToolbarExtensions.map(\.id))
         XCTAssertEqual(normalVisibleIDs, Set(["ext-normal-only", "ext-private-ok"]))
 
         let (privateWC, _) = makeWindow(isPrivate: true)
         privateWC.refreshExtensionsUI([normalExt, privateAllowedExt])
-        let privateCoord = try XCTUnwrap(t8Mirror(privateWC, "extensionsCoordinator") as? ExtensionsToolbarCoordinator)
-        let privateVisibleIDs = Set(privateCoord.allCapsules.flatMap { $0.extensions.map(\.id) })
+        let privateVisibleIDs = Set(privateWC.renderedToolbarExtensions.map(\.id))
         XCTAssertEqual(privateVisibleIDs, Set(["ext-private-ok"]))
     }
 
