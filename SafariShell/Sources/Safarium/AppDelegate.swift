@@ -508,7 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let opensMode = BrowserSettings.shared.opensWithIndex
         let startPrivate = !hasInitialURLOverride && (opensMode == 3)
         let savedSessionWindows = (!hasInitialURLOverride && !startPrivate && engine.isRealChromium && (opensMode == 0 || opensMode == 1))
-            ? BrowserSettings.shared.savedWindowSession()
+            ? BrowserSettings.shared.savedWindowSessionWithHistory()
             : []
 
         if savedSessionWindows.count > 1 {
@@ -530,7 +530,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     controller.showWindow(nil)
                 }
                 for (idx, u) in saved.urls.enumerated() {
-                    controller.createNewTab(url: u, activate: idx == saved.activeIndex)
+                    let tab = controller.createNewTab(url: u, activate: idx == saved.activeIndex)
+                    if idx < saved.tabHistories.count {
+                        let h = saved.tabHistories[idx]
+                        tab.restoreBackForwardHistory(backURLs: h.backURLs, forwardURLs: h.forwardURLs)
+                    }
                 }
             }
         } else {

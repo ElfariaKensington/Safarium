@@ -84,6 +84,7 @@ final class BrowserSettings {
         static let inspectNetworkTargets = "Safarium.Pref.InspectNetworkTargets"
 
         static let savedSessionTabs = "Safarium.Session.SavedTabs.v1"
+        static let savedSessionTabHistories = "Safarium.Session.SavedTabHistories.v1"
         static let savedSessionActiveIndex = "Safarium.Session.ActiveIndex.v1"
         static let savedSessionWindows = "Safarium.Session.Windows.v1"
         static let savedWindowFrame = "Safarium.Session.WindowFrame.v1"
@@ -92,11 +93,17 @@ final class BrowserSettings {
         static let savedPrivacyReportWindowFrame = "Safarium.Session.PrivacyReportWindowFrame.v1"
     }
 
+    struct SavedTabHistory: Codable, Equatable {
+        var backURLs: [String]
+        var forwardURLs: [String]
+    }
+
     struct SavedWindowState: Codable, Equatable {
         var frame: String?
         var urls: [String]
         var activeIndex: Int
         var isSidebarOpen: Bool
+        var tabHistories: [SavedTabHistory]? = nil
     }
 
     // MARK: - Search Engines
@@ -366,12 +373,32 @@ final class BrowserSettings {
         }
     }
 
-    func saveSession(urls: [String], activeIndex: Int) {
-        let filtered = urls.filter { !$0.isEmpty }
+    func saveSession(urls: [String], activeIndex: Int, tabHistories: [SavedTabHistory]? = nil) {
+        var filtered: [String] = []
+        var filteredHistories: [SavedTabHistory] = []
+        for (i, u) in urls.enumerated() where !u.isEmpty {
+            filtered.append(u)
+            if let histories = tabHistories, i < histories.count {
+                filteredHistories.append(histories[i])
+            } else {
+                filteredHistories.append(SavedTabHistory(backURLs: [], forwardURLs: []))
+            }
+        }
         // Remap the active index through the empty-URL filter so it still points at the same tab.
         let preceding = urls.prefix(max(0, min(activeIndex, urls.count))).filter { !$0.isEmpty }.count
         defaults.set(filtered, forKey: Key.savedSessionTabs)
         defaults.set(max(0, min(max(0, filtered.count - 1), preceding)), forKey: Key.savedSessionActiveIndex)
+        if let data = try? JSONEncoder().encode(filteredHistories) {
+            defaults.set(data, forKey: Key.savedSessionTabHistories)
+        }
+    }
+
+    func savedSessionTabHistories() -> [SavedTabHistory] {
+        guard let data = defaults.data(forKey: Key.savedSessionTabHistories),
+              let decoded = try? JSONDecoder().decode([SavedTabHistory].self, from: data) else {
+            return []
+        }
+        return decoded
     }
 
     func savedSession() -> (urls: [URL], activeIndex: Int) {
@@ -416,7 +443,16 @@ final class BrowserSettings {
 
     func saveWindowSession(_ windows: [SavedWindowState], updatePrimaryFrame: Bool = true) {
         let sanitized: [SavedWindowState] = windows.compactMap { win in
-            let filtered = win.urls.filter { !$0.isEmpty }
+            var filtered: [String] = []
+            var filteredHistories: [SavedTabHistory] = []
+            for (i, u) in win.urls.enumerated() where !u.isEmpty {
+                filtered.append(u)
+                if let histories = win.tabHistories, i < histories.count {
+                    filteredHistories.append(histories[i])
+                } else {
+                    filteredHistories.append(SavedTabHistory(backURLs: [], forwardURLs: []))
+                }
+            }
             guard !filtered.isEmpty else { return nil }
             let preceding = win.urls.prefix(max(0, min(win.activeIndex, win.urls.count))).filter { !$0.isEmpty }.count
             let clampedIdx = max(0, min(max(0, filtered.count - 1), preceding))
@@ -424,7 +460,8 @@ final class BrowserSettings {
                 frame: win.frame,
                 urls: filtered,
                 activeIndex: clampedIdx,
-                isSidebarOpen: win.isSidebarOpen
+                isSidebarOpen: win.isSidebarOpen,
+                tabHistories: filteredHistories
             )
         }
         guard !sanitized.isEmpty else { return }
@@ -433,7 +470,7 @@ final class BrowserSettings {
         }
         // Keep single-window legacy keys synced with the frontmost (last) saved window.
         if let primary = sanitized.last {
-            saveSession(urls: primary.urls, activeIndex: primary.activeIndex)
+            saveSession(urls: primary.urls, activeIndex: primary.activeIndex, tabHistories: primary.tabHistories)
             if updatePrimaryFrame, let frameStr = primary.frame {
                 saveWindowFrame(NSRectFromString(frameStr))
             }
@@ -461,6 +498,43 @@ final class BrowserSettings {
         let legacy = savedSession()
         guard !legacy.urls.isEmpty else { return [] }
         return [(frame: savedWindowFrame(screens: screens), urls: legacy.urls, activeIndex: legacy.activeIndex, isSidebarOpen: false)]
+    }
+
+    func savedWindowSessionWithHistory(
+        screens: [NSScreen] = NSScreen.screens
+    ) -> [(frame: NSRect?, urls: [URL], activeIndex: Int, isSidebarOpen: Bool, tabHistories: [SavedTabHistory])] {
+        if let data = defaults.data(forKey: Key.savedSessionWindows),
+           let decoded = try? JSONDecoder().decode([SavedWindowState].self, from: data) {
+            let restored: [(frame: NSRect?, urls: [URL], activeIndex: Int, isSidebarOpen: Bool, tabHistories: [SavedTabHistory])] = decoded.compactMap { win in
+                var urls: [URL] = []
+                var histories: [SavedTabHistory] = []
+                for (i, raw) in win.urls.enumerated() {
+                    guard let u = URL(string: raw) else { continue }
+                    urls.append(u)
+                    if let h = win.tabHistories, i < h.count {
+                        histories.append(h[i])
+                    } else {
+                        histories.append(SavedTabHistory(backURLs: [], forwardURLs: []))
+                    }
+                }
+                guard !urls.isEmpty else { return nil }
+                let storedIdx = max(0, win.activeIndex)
+                let idx = win.urls.prefix(min(storedIdx, win.urls.count)).filter { URL(string: $0) != nil }.count
+                let clampedIdx = max(0, min(max(0, urls.count - 1), idx))
+                let frame = win.frame.flatMap { clampWindowFrame(NSRectFromString($0), screens: screens) }
+                return (frame: frame, urls: urls, activeIndex: clampedIdx, isSidebarOpen: win.isSidebarOpen, tabHistories: histories)
+            }
+            if !restored.isEmpty {
+                return restored
+            }
+        }
+        let legacy = savedSession()
+        guard !legacy.urls.isEmpty else { return [] }
+        let legacyHistories = savedSessionTabHistories()
+        let padded = legacy.urls.indices.map { i in
+            i < legacyHistories.count ? legacyHistories[i] : SavedTabHistory(backURLs: [], forwardURLs: [])
+        }
+        return [(frame: savedWindowFrame(screens: screens), urls: legacy.urls, activeIndex: legacy.activeIndex, isSidebarOpen: false, tabHistories: padded)]
     }
 
     func saveWindowFrame(_ frame: NSRect) {
@@ -504,6 +578,7 @@ final class BrowserSettings {
 
     func clearSavedWindowSession() {
         defaults.removeObject(forKey: Key.savedSessionWindows)
+        defaults.removeObject(forKey: Key.savedSessionTabHistories)
     }
 
     func flushToDisk() {

@@ -91,7 +91,7 @@ final class HDRAndBackdropTests: HermeticTestCase {
         XCTAssertEqual(ToolbarGlassView.totalHeight, SafariMetrics.toolbarHeight)
         XCTAssertEqual(ToolbarGlassView.refractiveEdgeHeight, 26)
         XCTAssertEqual(ToolbarGlassView.refractiveTotalHeight, SafariMetrics.toolbarHeight + 26)
-        XCTAssertGreaterThan(ToolbarGlassView.refractiveContentClearance, 0)
+        XCTAssertEqual(ToolbarGlassView.refractiveContentClearance, 0)
     }
 
     func testDisableToolbarGlassHDRAppliesOnlyInGlassMode() {

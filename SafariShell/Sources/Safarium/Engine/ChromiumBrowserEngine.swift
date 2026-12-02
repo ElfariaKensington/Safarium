@@ -347,6 +347,12 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     private var showingStartPage: Bool { nativePageMode != .none }
     private var hasStartPageBackEntry: Bool = false
     private var hasForwardFromStartPage: Bool = false
+    private var backHistoryURLs: [String] = []
+    private var forwardHistoryURLs: [String] = []
+    private var restoredBackStack: [String] = []
+    private var restoredForwardStack: [String] = []
+    private var lastTrackedURLString: String?
+    private var pendingHistoryStep: Int = 0
     private var backNativePageMode: NativePageMode = .start
     private var historyReturnToWeb: Bool = false
     /// True when the Start Page was opened on top of a loaded web page, so Back can return to that page.
@@ -405,16 +411,77 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     var isLoading: Bool { showingStartPage ? false : (sxTab?.isLoading ?? false) }
     var estimatedProgress: Double { showingStartPage ? 1.0 : (sxTab?.estimatedProgress ?? 0.0) }
     var canGoBack: Bool {
-        if nativePageMode == .history { return hasStartPageBackEntry || (sxTab?.currentURL != nil && sxTab?.currentURL?.absoluteString != "about:blank") }
-        if case .inspect = nativePageMode { return inspectReturnToWeb || hasStartPageBackEntry }
-        if nativePageMode == .start { return startReturnToWeb }
-        return (sxTab?.canGoBack ?? false) || hasStartPageBackEntry
+        if nativePageMode == .history { return hasStartPageBackEntry || !restoredBackStack.isEmpty || (sxTab?.currentURL != nil && sxTab?.currentURL?.absoluteString != "about:blank") }
+        if case .inspect = nativePageMode { return inspectReturnToWeb || hasStartPageBackEntry || !restoredBackStack.isEmpty }
+        if nativePageMode == .start { return startReturnToWeb || !restoredBackStack.isEmpty }
+        return (sxTab?.canGoBack ?? false) || hasStartPageBackEntry || !restoredBackStack.isEmpty
     }
     var canGoForward: Bool {
         if showingStartPage {
-            return (sxTab?.canGoForward ?? false) || hasForwardFromStartPage
+            return (sxTab?.canGoForward ?? false) || hasForwardFromStartPage || !restoredForwardStack.isEmpty
         }
-        return sxTab?.canGoForward ?? false
+        return (sxTab?.canGoForward ?? false) || !restoredForwardStack.isEmpty
+    }
+
+    var persistedBackForwardHistory: (backURLs: [String], forwardURLs: [String]) {
+        let back = Array((restoredBackStack + backHistoryURLs).suffix(50))
+        let fwd = Array((forwardHistoryURLs + restoredForwardStack).suffix(50))
+        return (back, fwd)
+    }
+
+    func restoreBackForwardHistory(backURLs: [String], forwardURLs: [String]) {
+        restoredBackStack = backURLs.filter { !$0.isEmpty }
+        restoredForwardStack = forwardURLs.filter { !$0.isEmpty }
+        backHistoryURLs.removeAll()
+        forwardHistoryURLs.removeAll()
+        if let cur = currentURL?.absoluteString, cur != "about:blank" {
+            lastTrackedURLString = cur
+        }
+        delegate?.tabEngine(self, didChangeLoading: isLoading, canGoBack: canGoBack, canGoForward: canGoForward)
+    }
+
+    private func recordCommittedURLForSessionHistory(_ url: URL) {
+        let str = url.absoluteString
+        guard !str.isEmpty, str != "about:blank" else { return }
+        guard str != lastTrackedURLString else {
+            pendingHistoryStep = 0
+            return
+        }
+        defer {
+            lastTrackedURLString = str
+            pendingHistoryStep = 0
+        }
+        guard let prev = lastTrackedURLString, !prev.isEmpty, prev != "about:blank" else { return }
+        if pendingHistoryStep == -1 {
+            // Back navigation completed
+            if backHistoryURLs.last == str {
+                backHistoryURLs.removeLast()
+            }
+            if forwardHistoryURLs.last != prev {
+                forwardHistoryURLs.append(prev)
+                if forwardHistoryURLs.count > 50 { forwardHistoryURLs.removeFirst() }
+            }
+        } else if pendingHistoryStep == 1 {
+            // Forward navigation completed
+            if forwardHistoryURLs.last == str {
+                forwardHistoryURLs.removeLast()
+            }
+            if backHistoryURLs.last != prev {
+                backHistoryURLs.append(prev)
+                if backHistoryURLs.count > 50 { backHistoryURLs.removeFirst() }
+            }
+        } else if pendingHistoryStep == 2 {
+            // Restored stack traversal — stacks already adjusted in goBack/goForward
+            return
+        } else {
+            // New forward navigation clears forward history
+            if backHistoryURLs.last != prev {
+                backHistoryURLs.append(prev)
+                if backHistoryURLs.count > 50 { backHistoryURLs.removeFirst() }
+            }
+            forwardHistoryURLs.removeAll()
+            restoredForwardStack.removeAll()
+        }
     }
     var favicon: NSImage? { showingStartPage ? nil : (sxTab?.favicon ?? fallbackFavicon) }
     var scrollY: CGFloat { showingStartPage ? 0 : (sxTab?.scrollY ?? 0) }
@@ -804,7 +871,16 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         }
         guard !showingStartPage else { return }
         if sxTab?.canGoBack == true {
+            pendingHistoryStep = -1
             sxTab?.goBack(skippingFreezeOverlay: fromSwipe)
+            return
+        }
+        if let prevStr = restoredBackStack.popLast(), let prevURL = URL(string: prevStr) {
+            if let curStr = currentURL?.absoluteString, !curStr.isEmpty, curStr != "about:blank" {
+                restoredForwardStack.append(curStr)
+            }
+            pendingHistoryStep = 2
+            loadURL(prevURL)
             return
         }
         if hasStartPageBackEntry {
@@ -821,6 +897,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
             if sxTab?.canGoForward == true {
                 nativePageMode = .none
                 hasForwardFromStartPage = false
+                pendingHistoryStep = 1
                 sxTab?.setTabActive(true)
                 sxTab?.goForward(skippingFreezeOverlay: fromSwipe)
                 delegate?.tabEngine(self, didChangeURL: sxTab?.currentURL)
@@ -835,10 +912,25 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
                 if let sample = lastTopEdgeColorSample {
                     delegate?.tabEngine(self, didSampleTopEdgeColor: sample)
                 }
+            } else if let nextStr = restoredForwardStack.popLast(), let nextURL = URL(string: nextStr) {
+                restoredBackStack.append("safarium://start")
+                pendingHistoryStep = 2
+                loadURL(nextURL)
             }
             return
         }
-        sxTab?.goForward(skippingFreezeOverlay: fromSwipe)
+        if sxTab?.canGoForward == true {
+            pendingHistoryStep = 1
+            sxTab?.goForward(skippingFreezeOverlay: fromSwipe)
+            return
+        }
+        if let nextStr = restoredForwardStack.popLast(), let nextURL = URL(string: nextStr) {
+            if let curStr = currentURL?.absoluteString, !curStr.isEmpty, curStr != "about:blank" {
+                restoredBackStack.append(curStr)
+            }
+            pendingHistoryStep = 2
+            loadURL(nextURL)
+        }
     }
 
     private func transitionBackToStartPage() {
@@ -1043,6 +1135,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
             }
         }
 
+        recordCommittedURLForSessionHistory(url)
         delegate?.tabEngine(self, didChangeURL: url)
     }
 

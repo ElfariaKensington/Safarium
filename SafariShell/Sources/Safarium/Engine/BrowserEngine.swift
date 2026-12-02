@@ -277,6 +277,8 @@ protocol BrowserTabEngine: AnyObject {
     func goBack(fromSwipe: Bool)
     func goForward()
     func goForward(fromSwipe: Bool)
+    var persistedBackForwardHistory: (backURLs: [String], forwardURLs: [String]) { get }
+    func restoreBackForwardHistory(backURLs: [String], forwardURLs: [String])
     func reload()
     func reloadIgnoringCache()
     /// Loads the page again after its renderer died (see `renderProcessDidTerminate`).
@@ -399,6 +401,8 @@ extension BrowserTabEngine {
 
     func goBack(fromSwipe: Bool) { goBack() }
     func goForward(fromSwipe: Bool) { goForward() }
+    var persistedBackForwardHistory: (backURLs: [String], forwardURLs: [String]) { ([], []) }
+    func restoreBackForwardHistory(backURLs: [String], forwardURLs: [String]) {}
     func resetPageScale() {}
     func setPageOvershootScale(_ scale: CGFloat) {}
     func setPageOvershootScale(_ scale: CGFloat, anchorPoint: NSPoint) { setPageOvershootScale(scale) }

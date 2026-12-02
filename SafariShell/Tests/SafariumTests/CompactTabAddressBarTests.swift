@@ -1018,8 +1018,10 @@ final class CompactTabAddressBarTests: HermeticTestCase {
 
         XCTAssertFalse(progressHost.isHidden, "Explicit reload must show progress bar immediately with zero grace delay")
         XCTAssertEqual(progressHost.alphaValue, 1.0, accuracy: 0.01)
-        XCTAssertEqual(pageMenuButton.toolTip, "Stop Loading")
-        XCTAssertTrue(hoverReloadButton.isHidden)
+        XCTAssertFalse(pageMenuButton.isHidden)
+        XCTAssertEqual(pageMenuButton.toolTip, "Page Menu")
+        XCTAssertFalse(hoverReloadButton.isHidden)
+        XCTAssertEqual(hoverReloadButton.toolTip, "Stop Loading")
     }
 
     func testWindowControllerReloadActiveTabShowsTabLoadingStatusImmediately() throws {
@@ -1043,12 +1045,16 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         let bar: CompactTabAddressBar = try XCTUnwrap(uiPrivate(wc, "tabAddressBar"))
         let progressHost: NSView = try XCTUnwrap(uiPrivate(bar, "progressBarHostView"))
         let pageMenuButton: NSButton = try XCTUnwrap(uiPrivate(bar, "pageMenuButton"))
+        let hoverReloadButton: NSButton = try XCTUnwrap(uiPrivate(bar, "hoverReloadButton"))
 
         wc.reloadActiveTab()
 
         XCTAssertTrue(tab.isLoading)
         XCTAssertFalse(progressHost.isHidden, "reloadActiveTab() must immediately show the loading bar on the active tab")
-        XCTAssertEqual(pageMenuButton.toolTip, "Stop Loading")
+        XCTAssertFalse(pageMenuButton.isHidden)
+        XCTAssertEqual(pageMenuButton.toolTip, "Page Menu")
+        XCTAssertFalse(hoverReloadButton.isHidden)
+        XCTAssertEqual(hoverReloadButton.toolTip, "Stop Loading")
     }
 
     func testUnfocusedWindowUsesTranslucentLiftedPillWithoutOpaqueFill() throws {

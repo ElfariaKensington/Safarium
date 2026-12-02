@@ -21,8 +21,8 @@ final class ToolbarGlassView: NSView {
     static var totalHeight: CGFloat { SafariMetrics.toolbarHeight + edgeHeight }
     /// Soft fade for Refractive Liquid Glass mode so glass disappears seamlessly without intruding into the page.
     static let refractiveEdgeHeight: CGFloat = 26.0
-    /// Extra top page clearance in Liquid Glass mode so initial page content & fixed headers sit cleanly below the toolbar.
-    static let refractiveContentClearance: CGFloat = 10.0
+    /// Extra top page clearance in Liquid Glass mode (0pt so sticky/fixed headers dock flush under the toolbar with no peeking gap).
+    static let refractiveContentClearance: CGFloat = 0.0
     static var refractiveTotalHeight: CGFloat { SafariMetrics.toolbarHeight + refractiveEdgeHeight }
     /// Soft Edge mode: the band runs this much below the toolbar, feathered smoothly beneath the unified toolbar.
     /// The page inset grows by the same amount, so the fade never covers page content.
@@ -185,11 +185,10 @@ final class ToolbarGlassView: NSView {
 
     /// Opacity profile from the top of the view (y = 0) to its bottom: solid through the toolbar, then a soft fade
     /// when `edgeHeight > 0` (Liquid Glass mode). Default mode (`edgeHeight == 0`) stays solid across the toolbar.
-    /// Soft Edge mode: blur and tint stay full under every toolbar control (controls end at y = 44, the band at
-    /// 48 + `softEdgeExtraHeight`) and ease out to zero over the band's last `softEdgeFadeHeight` points, so the bar
-    /// has no hard line, controls never float over clear page, and nothing is drawn below the page inset.
-    /// `y` from the top of the band.
-    static let softEdgeFadeHeight: Double = 11.0
+    /// Soft Edge mode: blur and tint stay 100% solid across the entire toolbar (`0 ..< toolbarStackHeight`, matching
+    /// `webPageTopInset` so sticky headers never expose a transparent peeking gap above them) and feather smoothly to
+    /// zero over the `softEdgeExtraHeight` (8 pt) band immediately below the toolbar line.
+    static let softEdgeFadeHeight: Double = Double(softEdgeExtraHeight)
     static func softEdgeProfile(atY y: Double, bandHeight h: Double) -> Double {
         let fade = min(softEdgeFadeHeight, max(1.0, h))
         let solidEnd = max(0.0, h - fade)
@@ -276,9 +275,10 @@ final class ToolbarGlassView: NSView {
         //   i.e. `58pt` compact, `92pt` separate) so the clear-glass -> opaque-bar gradient joins the fixed bar
         //   with zero gap and zero spillover onto the bar.
         let activeEdge = refractive ? Double(Self.refractiveEdgeHeight) : Double(Self.edgeHeight)
+        let nonFixedTail = refractive ? Double(Self.refractiveEdgeHeight) : (isSoftEdgeEnabled ? Double(Self.softEdgeExtraHeight) : Double(Self.edgeHeight))
         let baseBarHeight = (verticalRailWidth > 0.5)
             ? Double(topBarHeight)
-            : max(1.0, h - activeEdge)
+            : max(1.0, h - nonFixedTail)
         let toolbarEnd: Double = (refractive && hasFixed)
             ? min(h, baseBarHeight + Double(Self.refractiveContentClearance))
             : baseBarHeight
@@ -449,7 +449,8 @@ final class ToolbarGlassView: NSView {
         ToolbarGlassHDRGuard.shared.syncWithSettings()
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0)
+        let tintDuration: TimeInterval = animated ? (fixedHeaderChanged ? 0.09 : SafariMetrics.topEdgeTintAnimationDuration) : 0
+        CATransaction.setAnimationDuration(tintDuration)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
         if !animated { CATransaction.setDisableActions(true) }
         backdropLayer?.opacity = 1
@@ -734,10 +735,12 @@ final class ToolbarGlassView: NSView {
         tintLayer.mask = nil
         CATransaction.commit()
         if isSoftEdgeEnabled && !isRefractiveGlassEnabled && !isLeft, let backdrop = backdropLayer {
-            // Soft Edge: full blur over the top of the band easing to none at the toolbar line. With a fixed bar
-            // under the toolbar the blur stays uniform so the toolbar joins the bar without a seam.
-            let solidEnd = hasFixedHeader ? extent : max(0.0, extent - Self.softEdgeFadeHeight)
-            if let blurMask = Self.makeMaskImage(viewHeight: extent, solidEndOverride: solidEnd, fadeEndOverride: extent) {
+            // Soft Edge: full blur across 0..toolbarStackHeight (`extent - softEdgeFadeHeight`), then feather
+            // smoothly across the 8pt tail below the toolbar line. When a full-width fixed header docks at
+            // `toolbarStackHeight`, cut blur cleanly right at that seam so it never bleeds onto the fixed bar.
+            let seam = max(0.0, extent - Self.softEdgeFadeHeight)
+            let fadeEnd = hasFixedHeader ? min(extent, seam + 0.5) : extent
+            if let blurMask = Self.makeMaskImage(viewHeight: extent, solidEndOverride: seam, fadeEndOverride: fadeEnd) {
                 backdrop.setValue(blurMask, forKeyPath: "filters.variableBlur.inputMaskImage")
             }
         }

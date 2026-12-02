@@ -43,9 +43,11 @@ final class StabilityRegressionTests: HermeticTestCase {
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: 0, bandHeight: h), 1.0)
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: h - ToolbarGlassView.softEdgeFadeHeight, bandHeight: h), 1.0)
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: 44, bandHeight: h), 1.0)
-        // Soft Edge feather: band ends 8 pt under the toolbar, 11 pt fade (solidEnd = 49 pt, well below controls at y = 44).
+        // Soft Edge feather: 100% solid across 0..52pt (matching webPageTopInset so sticky headers dock flush
+        // with zero peeking gap), then feathers smoothly over the 8pt band below the toolbar line.
         XCTAssertEqual(ToolbarGlassView.softEdgeExtraHeight, 8)
-        XCTAssertEqual(ToolbarGlassView.softEdgeFadeHeight, 11.0)
+        XCTAssertEqual(ToolbarGlassView.softEdgeFadeHeight, 8.0)
+        XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: Double(SafariMetrics.toolbarHeight), bandHeight: h), 1.0)
         XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: h, bandHeight: h), 0.0, accuracy: 1e-9)
         var last = 1.0
         for i in 0...96 {
@@ -54,7 +56,6 @@ final class StabilityRegressionTests: HermeticTestCase {
             XCTAssertGreaterThanOrEqual(v, 0)
             last = v
         }
-        // Soft Edge's deeper band is matched by the page inset (webPageTopInset), never drawn over the page.
         XCTAssertEqual(ToolbarGlassView.edgeHeight, 0)
     }
 

@@ -1487,27 +1487,26 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 addressTextFieldLeadingConstraint?.constant = showPageMenu ? 54.0 : 32.0
                 addressTextFieldTrailingConstraint?.constant = hoverReloadButton.isHidden ? -14 : -38
             } else {
-                let showBadge = hiddenDistractingItemsCount > 0 && !hidePageControls && !showStopUI && !isTabOverviewActive && !isEditingAddress
+                let showBadge = hiddenDistractingItemsCount > 0 && !hidePageControls && !isTabOverviewActive && !isEditingAddress
                 distractionBadgeButton.isHidden = !showBadge
                 compactReloadTrailingConstraint?.constant = showBadge ? -30 : -8
-                hoverReloadButton.isHidden = !(isActivePillHovered && !showStopUI && !hidePageControls)
-                hoverReloadButton.image = AssetLoader.shared.symbol(named: "arrow.clockwise", pointSize: 13.5, weight: .regular)
-                hoverReloadButton.toolTip = "Reload This Page (⌘R)"
-                pageMenuButton.isHidden = (hidePageControls && !showStopUI) || isTabOverviewActive
+                hoverReloadButton.isHidden = !((isActivePillHovered || showStopUI) && !hidePageControls)
+                hoverReloadButton.image = showStopUI
+                    ? AssetLoader.shared.symbol(named: "xmark", pointSize: 13.0, weight: .regular)
+                    : AssetLoader.shared.symbol(named: "arrow.clockwise", pointSize: 13.5, weight: .regular)
+                hoverReloadButton.toolTip = showStopUI ? "Stop Loading" : "Reload This Page (⌘R)"
+                pageMenuButton.isHidden = hidePageControls || isTabOverviewActive
+                pageMenuButton.image = Self.makePageMenuIcon()
+                pageMenuButton.toolTip = "Page Menu"
                 editingIconLeadingConstraint?.constant = 10.5
                 addressTextFieldLeadingConstraint?.constant = 32.0
                 if !hidePageControls {
-                    // Reserve generous breathing room before the refresh icon so URL text never crowds or jumps on hover
-                    addressTextFieldTrailingConstraint?.constant = -72
+                    addressTextFieldTrailingConstraint?.constant = -59
                 } else if !pageMenuButton.isHidden {
-                    addressTextFieldTrailingConstraint?.constant = -46
+                    addressTextFieldTrailingConstraint?.constant = -36
                 } else {
                     addressTextFieldTrailingConstraint?.constant = -14
                 }
-                pageMenuButton.image = showStopUI
-                    ? AssetLoader.shared.symbol(named: "xmark", pointSize: 13.0, weight: .regular)
-                    : Self.makePageMenuIcon()
-                pageMenuButton.toolTip = showStopUI ? "Stop Loading" : "Page Menu"
             }
         }
 
@@ -3481,7 +3480,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     // MARK: - Actions & NSTextFieldDelegate
 
     @objc private func reloadClicked() {
-        if !activeTabID.isEmpty && !activeIsStartPage {
+        if !activeIsLoading && !activeTabID.isEmpty && !activeIsStartPage {
             beginImmediateReloadFeedback(forTabID: activeTabID)
         }
         onReloadOrStop?()
@@ -3495,11 +3494,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         onCloseTab?(activeTabID)
     }
     @objc private func pageMenuClicked() {
-        if activeIsLoading && isShowingLoadingUI {
-            onReloadOrStop?()
-        } else {
-            onShowPageMenu?(pageMenuButton)
-        }
+        onShowPageMenu?(pageMenuButton)
     }
 
     @objc private func distractionCancelClicked() {

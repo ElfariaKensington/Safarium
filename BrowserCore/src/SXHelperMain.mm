@@ -3009,13 +3009,13 @@ class SXHelperApp : public CefApp,
               probeFixedHeader(sxTopInset.isScrolling());
             });
           }
-          // Run a fast light-DOM check throttled at >=300ms near top of scroll so docking sticky bars
-          // (like Apple's localnav) update promptly, while skipping expensive hit-tests during deep feed flings.
+          // Run a fast light-DOM check throttled at >=40ms during scroll so docking/undocking sticky bars
+          // (e.g. Google Images, Apple localnav) update the toolbar gradient immediately without waiting for
+          // scroll momentum to finish, then run a full shadow-DOM settle check 45ms after scroll stops.
           function scheduleScrollProbe() {
             sxTopInset.noteScroll();
             const now = performance.now();
-            const sy = window.scrollY || 0;
-            if (sy < 400 && (now - lastScrollProbeAt >= 300)) {
+            if (now - lastScrollProbeAt >= 40) {
               lastScrollProbeAt = now;
               requestAnimationFrame(function() { probeFixedHeader(true); });
             }
@@ -3023,7 +3023,7 @@ class SXHelperApp : public CefApp,
             scrollSettleTimer = setTimeout(function() {
               scrollSettleTimer = 0;
               requestAnimationFrame(function() { probeFixedHeader(false); });
-            }, 140);
+            }, 45);
           }
           function scheduleMutationProbe() {
             if (sxTopInset.isScrolling()) return;

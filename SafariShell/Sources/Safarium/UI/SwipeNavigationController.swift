@@ -204,6 +204,9 @@ final class SwipeNavigationController: NSObject {
         let topInset = topContentInsetProvider?() ?? SafariMetrics.toolbarHeight
         SwipeDebugLog.write("begin dir=\(direction) dx=\(initialDeltaX) hasPayload=\(payload != nil) payloadSize=\(payload?.logicalSize ?? .zero) fullBleed=\(payload?.isFullBleedBehindToolbar ?? false) bounds=\(bounds.size)")
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
         if direction == .back {
             // Underlay showing previous page snapshot sits directly below `target`
             let under = SwipeSnapshotLayerView(frame: bounds, payload: payload, topContentInset: topInset)
@@ -211,12 +214,15 @@ final class SwipeNavigationController: NSObject {
             stage.addSubview(under, positioned: .below, relativeTo: target)
             self.underlayView = under
 
-            // Subtle dimming veil over the revealed previous page (driven purely by GPU layer opacity)
+            // Subtle dimming veil over the revealed previous page. Bake the 0.14 max dim into the backgroundColor
+            // and keep `alphaValue` in sync with `layer.opacity` so AppKit's first display pass can never reset
+            // `layer.opacity` to 1.0 and flash solid black across the viewport.
             let veil = NSView(frame: bounds)
             veil.autoresizingMask = [.width, .height]
             veil.wantsLayer = true
-            veil.layer?.backgroundColor = NSColor.black.cgColor
-            veil.layer?.opacity = 0.14
+            veil.alphaValue = 1.0
+            veil.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.14).cgColor
+            veil.layer?.opacity = 1.0
             stage.addSubview(veil, positioned: .above, relativeTo: under)
             self.dimVeilView = veil
 
@@ -224,14 +230,17 @@ final class SwipeNavigationController: NSObject {
             let shadowW: CGFloat = 24
             let shadow = SwipeEdgeShadowView(frame: NSRect(x: -shadowW, y: 0, width: shadowW, height: bounds.height))
             shadow.autoresizingMask = [.height]
+            shadow.alphaValue = 0.0
+            shadow.layer?.opacity = 0.0
             stage.addSubview(shadow, positioned: .above, relativeTo: veil)
             self.edgeShadowView = shadow
         } else {
-            // Subtle dimming veil over current page as next page slides in from right
+            // Subtle dimming veil over current page as next page slides in from right.
             let veil = NSView(frame: bounds)
             veil.autoresizingMask = [.width, .height]
             veil.wantsLayer = true
-            veil.layer?.backgroundColor = NSColor.black.cgColor
+            veil.alphaValue = 0.0
+            veil.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.14).cgColor
             veil.layer?.opacity = 0.0
             stage.addSubview(veil, positioned: .above, relativeTo: target)
             self.dimVeilView = veil
@@ -247,12 +256,15 @@ final class SwipeNavigationController: NSObject {
             let shadowW: CGFloat = 24
             let shadow = SwipeEdgeShadowView(frame: NSRect(x: -shadowW, y: 0, width: shadowW, height: bounds.height))
             shadow.autoresizingMask = [.height]
+            shadow.alphaValue = 0.0
+            shadow.layer?.opacity = 0.0
             shadow.layer?.transform = CATransform3DMakeTranslation(bounds.width, 0, 0)
             stage.addSubview(shadow, positioned: .above, relativeTo: veil)
             self.edgeShadowView = shadow
         }
 
         updateVisuals(direction: direction)
+        CATransaction.commit()
     }
 
     private func updateVisuals(direction: Direction) {
@@ -270,9 +282,13 @@ final class SwipeNavigationController: NSObject {
 
             let underX = -parallaxDepth * (1.0 - progress)
             underlayView?.layer?.transform = CATransform3DMakeTranslation(underX, 0, 0)
-            dimVeilView?.layer?.opacity = Float(0.14 * (1.0 - progress))
+            let veilAlpha = 1.0 - progress
+            dimVeilView?.alphaValue = veilAlpha
+            dimVeilView?.layer?.opacity = Float(veilAlpha)
             edgeShadowView?.layer?.transform = CATransform3DMakeTranslation(clamped, 0, 0)
-            edgeShadowView?.layer?.opacity = progress > 0.005 ? 1.0 : 0.0
+            let shadowAlpha: CGFloat = progress > 0.005 ? 1.0 : 0.0
+            edgeShadowView?.alphaValue = shadowAlpha
+            edgeShadowView?.layer?.opacity = Float(shadowAlpha)
         } else {
             let clamped = max(0.0, min(width, -rawOffsetX))
             let progress = clamped / width
@@ -281,9 +297,12 @@ final class SwipeNavigationController: NSObject {
 
             let currentX = -parallaxDepth * progress
             target.layer?.transform = CATransform3DMakeTranslation(currentX, 0, 0)
-            dimVeilView?.layer?.opacity = Float(0.14 * progress)
+            dimVeilView?.alphaValue = progress
+            dimVeilView?.layer?.opacity = Float(progress)
             edgeShadowView?.layer?.transform = CATransform3DMakeTranslation(incomingX, 0, 0)
-            edgeShadowView?.layer?.opacity = progress > 0.005 ? 1.0 : 0.0
+            let shadowAlpha: CGFloat = progress > 0.005 ? 1.0 : 0.0
+            edgeShadowView?.alphaValue = shadowAlpha
+            edgeShadowView?.layer?.opacity = Float(shadowAlpha)
         }
 
         CATransaction.commit()
@@ -383,9 +402,9 @@ final class SwipeNavigationController: NSObject {
             animateTranslationX(on: underlayView?.layer, to: finalUnderX, duration: duration, timing: timing)
             animateTranslationX(on: edgeShadowView?.layer, to: finalTargetX, duration: duration, timing: timing)
             if !shouldCommit {
-                animateOpacity(on: edgeShadowView?.layer, to: 0.0, duration: duration, timing: timing)
+                animateOpacity(on: edgeShadowView, to: 0.0, duration: duration, timing: timing)
             }
-            animateOpacity(on: dimVeilView?.layer, to: shouldCommit ? 0.0 : 0.14, duration: duration, timing: timing)
+            animateOpacity(on: dimVeilView, to: shouldCommit ? 0.0 : 1.0, duration: duration, timing: timing)
         } else {
             let finalIncomingX = shouldCommit ? 0.0 : width
             let finalCurrentX = shouldCommit ? -parallaxDepth : 0.0
@@ -393,9 +412,9 @@ final class SwipeNavigationController: NSObject {
             animateTranslationX(on: target.layer, to: finalCurrentX, duration: duration, timing: timing)
             animateTranslationX(on: edgeShadowView?.layer, to: finalIncomingX, duration: duration, timing: timing)
             if !shouldCommit {
-                animateOpacity(on: edgeShadowView?.layer, to: 0.0, duration: duration, timing: timing)
+                animateOpacity(on: edgeShadowView, to: 0.0, duration: duration, timing: timing)
             }
-            animateOpacity(on: dimVeilView?.layer, to: shouldCommit ? 0.14 : 0.0, duration: duration, timing: timing)
+            animateOpacity(on: dimVeilView, to: shouldCommit ? 1.0 : 0.0, duration: duration, timing: timing)
         }
 
         CATransaction.commit()
@@ -415,8 +434,8 @@ final class SwipeNavigationController: NSObject {
         layer.add(anim, forKey: "swipeSettle")
     }
 
-    private func animateOpacity(on layer: CALayer?, to targetOpacity: Float, duration: CFTimeInterval, timing: CAMediaTimingFunction) {
-        guard let layer else { return }
+    private func animateOpacity(on view: NSView?, to targetOpacity: Float, duration: CFTimeInterval, timing: CAMediaTimingFunction) {
+        guard let view, let layer = view.layer else { return }
         let currentOpacity = layer.presentation()?.opacity ?? layer.opacity
         let anim = CABasicAnimation(keyPath: "opacity")
         anim.preferFullRefreshRate()
@@ -424,7 +443,11 @@ final class SwipeNavigationController: NSObject {
         anim.toValue = targetOpacity
         anim.duration = duration
         anim.timingFunction = timing
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.alphaValue = CGFloat(targetOpacity)
         layer.opacity = targetOpacity
+        CATransaction.commit()
         layer.add(anim, forKey: "swipeOpacity")
     }
 

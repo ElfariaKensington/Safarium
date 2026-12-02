@@ -197,6 +197,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let addressBarPopover = AddressBarPopoverController()
     private let pageMenuPopover = PageMenuPopoverController()
     private var isDistractionControlActive: Bool = false
+    private var visuallyReadyTabIDs: Set<String> = []
     private var distractionSessionTabID: String?
     private var distractionSessionHost: String = ""
     private var distractionSessionSelectors: [String] = []
@@ -2267,7 +2268,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
 
             if event.keyCode == 53, primaryMods.isEmpty { // Escape
-                let hasOverlay = self.customizeToolbarSheet.isPresented
+                let hasOverlay = self.isDistractionControlActive
+                    || self.customizeToolbarSheet.isPresented
                     || !self.findBarView.isHidden
                     || self.pageMenuPopover.isShown
                     || self.addressBarPopover.isShown
@@ -2909,10 +2911,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let opensMode = BrowserSettings.shared.opensWithIndex
             if !isPrivate && (opensMode == 0 || opensMode == 1) {
                 let saved = BrowserSettings.shared.savedSession()
+                let savedHistories = BrowserSettings.shared.savedSessionTabHistories()
                 if !saved.urls.isEmpty {
                     for (idx, u) in saved.urls.enumerated() {
-                        createNewTab(url: u, activate: idx == saved.activeIndex)
+                        let tab = createNewTab(url: u, activate: idx == saved.activeIndex)
+                        if idx < savedHistories.count {
+                            let h = savedHistories[idx]
+                            tab.restoreBackForwardHistory(backURLs: h.backURLs, forwardURLs: h.forwardURLs)
+                        }
                     }
+                    refreshToolbarUI()
                     return
                 }
             }
@@ -2962,12 +2970,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     func sessionSnapshot(allowHidden: Bool = true) -> BrowserSettings.SavedWindowState? {
         guard !isPrivate else { return nil }
         var urls: [String] = []
+        var tabHistories: [BrowserSettings.SavedTabHistory] = []
         var savedActive = 0  // index of the active tab *within the saved list* (local/unsaveable tabs are skipped)
         for (i, tab) in tabs.enumerated() {
             if i == activeTabIndex { savedActive = urls.count }
-            if tab.isStartPage { urls.append("safarium://start"); continue }
+            let h = tab.persistedBackForwardHistory
+            if tab.isStartPage {
+                urls.append("safarium://start")
+                tabHistories.append(BrowserSettings.SavedTabHistory(backURLs: h.backURLs, forwardURLs: h.forwardURLs))
+                continue
+            }
             guard let u = tab.currentURL, u.isWebURL else { continue }
             urls.append(u.absoluteString)
+            tabHistories.append(BrowserSettings.SavedTabHistory(backURLs: h.backURLs, forwardURLs: h.forwardURLs))
         }
         guard !urls.isEmpty else { return nil }
         let frameToSave: NSRect?
@@ -2987,7 +3002,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             frame: frameToSave.map { NSStringFromRect($0) },
             urls: urls,
             activeIndex: savedActive,
-            isSidebarOpen: isSidebarOpen
+            isSidebarOpen: isSidebarOpen,
+            tabHistories: tabHistories
         )
     }
 
@@ -2997,14 +3013,21 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             return
         }
         var urls: [String] = []
+        var tabHistories: [BrowserSettings.SavedTabHistory] = []
         var savedActive = 0  // index of the active tab *within the saved list* (local/unsaveable tabs are skipped)
         for (i, tab) in tabs.enumerated() {
             if i == activeTabIndex { savedActive = urls.count }
-            if tab.isStartPage { urls.append("safarium://start"); continue }
+            let h = tab.persistedBackForwardHistory
+            if tab.isStartPage {
+                urls.append("safarium://start")
+                tabHistories.append(BrowserSettings.SavedTabHistory(backURLs: h.backURLs, forwardURLs: h.forwardURLs))
+                continue
+            }
             guard let u = tab.currentURL, u.isWebURL else { continue }
             urls.append(u.absoluteString)
+            tabHistories.append(BrowserSettings.SavedTabHistory(backURLs: h.backURLs, forwardURLs: h.forwardURLs))
         }
-        BrowserSettings.shared.saveSession(urls: urls, activeIndex: savedActive)
+        BrowserSettings.shared.saveSession(urls: urls, activeIndex: savedActive, tabHistories: tabHistories)
         persistWindowFrameIfEligible(allowHidden: true)
     }
 
@@ -4279,6 +4302,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     func reloadActiveTab() {
         extensionPopoverController.close()
         if let tab = activeTab {
+            visuallyReadyTabIDs.remove(tab.tabID)
             performReload(for: tab, ignoringCache: false)
         }
     }
@@ -4286,6 +4310,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     func reloadActiveTabIgnoringCache() {
         extensionPopoverController.close()
         if let tab = activeTab {
+            visuallyReadyTabIDs.remove(tab.tabID)
             performReload(for: tab, ignoringCache: true)
         }
     }
@@ -4979,7 +5004,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func handleEscapeOrStop() {
-        if extensionsCoordinator.isDragSessionActive {
+        if isDistractionControlActive {
+            finishDistractionControl(commit: false)
+        } else if extensionsCoordinator.isDragSessionActive {
             extensionsCoordinator.cancelDrag()
         } else if customizeToolbarSheet.isPresented {
             customizeToolbarSheet.dismiss(animated: true)
@@ -5910,7 +5937,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let tab = activeTab
         let domain = activeTabDomain()
         let host = DistractionControlStore.normalizedHost(for: tab?.currentURL)
-        let isDistractionAvailable = (tab != nil && tab?.isStartPage != true && tab?.isNativeInternalPage != true && !host.isEmpty)
+        let isPageReady: Bool = {
+            guard let tab else { return false }
+            guard !tab.isStartPage, !tab.isNativeInternalPage, tabLoadErrors[tab.tabID] == nil else { return false }
+            guard !tab.isLoading, tab.estimatedProgress >= 0.99 else { return false }
+            if engine.isRealChromium {
+                return visuallyReadyTabIDs.contains(tab.tabID)
+            }
+            return true
+        }()
+        let isDistractionAvailable = isPageReady && !host.isEmpty
         let hiddenCount = isDistractionAvailable ? DistractionControlStore.shared.hiddenCount(forHost: host) : 0
         let zoom = tab?.pageZoomFactor ?? 1.0
         let isDarkAppearance = chromeController.currentTheme.prefersLightInk
@@ -6950,11 +6986,22 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     private func applyAdaptiveTheme(_ theme: AdaptiveChromeTheme, animated: Bool) {
         // Never stall active trackpad scroll, momentum glide, pinch zoom, or 120Hz rubber-band spring with a
-        // synchronous NSWindow.appearance / AppKit re-theme pass; defer until motion settles.
-        // Native pages have no Chromium scroll in flight, so their palette always applies at once.
+        // synchronous NSWindow.appearance / AppKit re-theme pass; defer AppKit chrome until motion settles,
+        // while still updating the GPU-only fixed-header gradient on `toolbarFrostView` immediately so docking
+        // sticky headers never leave a lagging gap.
         let isWebpage = (activeTab?.isNativeInternalPage == false) && tabLoadErrors[activeTab?.tabID ?? ""] == nil
         if isWebpage && (isTrackpadScrollActive || elasticScrollEngine.isElasticInteractionActive || pinchCoordinator.isActive) {
             pendingAdaptiveTheme = (theme, animated)
+            if let tab = activeTab {
+                let activeFixed = resolvedFixedHeaderColor(for: tab)
+                toolbarFrostView.apply(
+                    prefersLightInk: theme.prefersLightInk,
+                    sampledColor: activeFixed ?? theme.sampledColor,
+                    customVeilColor: nil,
+                    fixedHeaderColor: activeFixed,
+                    animated: animated
+                )
+            }
             return
         }
         pendingAdaptiveTheme = nil
@@ -7775,7 +7822,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         // Favorites Bar toggles crisply (~1 frame, exact Safari `22_favbar_show.png`); Separate Tab Strip animates smoothly!
         let shouldAnimateSep = animated && sepChanged && !MotionPreference.reduced && (window?.isVisible == true)
-        toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + stripH + ToolbarGlassView.activeSoftEdgeExtraHeight
+        toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + stripH
         tabOverviewView.toolbarTopInsetPoints = SafariMetrics.toolbarHeight + totalExtra
         startPageView.setExtraTopInset(totalExtra, animated: shouldAnimateSep)
 
@@ -7890,7 +7937,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         toolbarFrostBottomConstraint?.isActive = showRail
         let topStripH = (separateTabStripHeightConstraint?.constant ?? 0) + (favoritesBarHeightConstraint?.constant ?? 0)
         toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + topStripH
-            + ToolbarGlassView.activeSoftEdgeExtraHeight
         toolbarFrostView.verticalRailWidth = railW
 
         if abs((verticalTabRailWidthConstraint?.constant ?? 0) - railW) > 0.5 {
@@ -8114,6 +8160,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didBecomeVisuallyReadyForNavigation fromBFCache: Bool) {
+        visuallyReadyTabIDs.insert(tab.tabID)
         guard tab === activeTab else { return }
         if !deferredHiddenTabIDs.isEmpty { scheduleDeferredTabHides(fallbackDelay: 0.05) }
         swipeNavigationController.finishTransitionRevealIfNeeded(fromBFCache: fromBFCache)
@@ -8223,6 +8270,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
+        if isLoading {
+            visuallyReadyTabIDs.remove(tab.tabID)
+        }
         if !isLoading {
             syncPageTopInset(for: tab)
             applySavedDistractionRules(for: tab)
@@ -8280,6 +8330,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didFailLoad error: BrowserPageLoadError) {
+        visuallyReadyTabIDs.remove(tab.tabID)
         reloadingErrorTabIDs.remove(tab.tabID)
         tabLoadErrors[tab.tabID] = error
         if tab === activeTab {
@@ -8469,7 +8520,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// and fixed headers sit cleanly below the refractive glass lip instead of getting eaten by it.
     private var webPageTopInset: CGFloat {
         toolbarStackHeight + (BrowserSettings.shared.refractiveGlassToolbar ? ToolbarGlassView.refractiveContentClearance : 0.0)
-            + ToolbarGlassView.activeSoftEdgeExtraHeight
     }
 
     private func syncPageTopInset(for tab: BrowserTabEngine, zoomOverride: Double? = nil) {
@@ -8606,8 +8656,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let prevTheme = chromeController.currentTheme
             let sample = TopEdgeColorSample(color: effectiveFixed)
             chromeController.apply(sample: sample, animated: true)
-            if prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
-               prevTheme.sampledColor == chromeController.currentTheme.sampledColor {
+            if isTrackpadScrollActive ||
+               (prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
+                prevTheme.sampledColor == chromeController.currentTheme.sampledColor) {
                 syncWebToolbarFrost(fixedColor: effectiveFixed, animated: true)
             }
         } else {
@@ -8615,8 +8666,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if let cachedSample = tab.lastTopEdgeColorSample {
                 chromeController.apply(sample: cachedSample, animated: true)
             }
-            if prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
-               prevTheme.sampledColor == chromeController.currentTheme.sampledColor {
+            if isTrackpadScrollActive ||
+               (prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
+                prevTheme.sampledColor == chromeController.currentTheme.sampledColor) {
                 syncWebToolbarFrost(fixedColor: nil, animated: true)
             }
         }
