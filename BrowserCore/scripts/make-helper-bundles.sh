@@ -43,6 +43,8 @@ make_helper() {
   <string>1.0</string>
   <key>CFBundleVersion</key>
   <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>26.0</string>
   <key>LSBackgroundOnly</key>
   <true/>
   <key>LSUIElement</key>

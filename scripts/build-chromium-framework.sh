@@ -8,21 +8,21 @@
 #   SafariShell (Swift + AppKit) links ONLY against `BrowserCore/include/SafariumEngineBridge.h`
 #   and `libSafariumBrowserCore.dylib`. `BrowserCore` dynamically loads the active
 #   Chromium `.framework` at runtime. Therefore you can swap between:
-#     1. Fast bootstrap: Prebuilt Spotify CEF macOS arm64 (Chrome Runtime)
-#     2. Custom-compiled Chromium `.framework` (with proprietary codecs / Widevine / custom patches)
+#     1. Fast bootstrap: Prebuilt Safarium CEF macOS arm64 release (from ElfariaKensington/cef)
+#     2. Custom-compiled Chromium `.framework` (built from ElfariaKensington/cef branch 8127)
 #   WITHOUT changing a single line of `SafariShell/`.
 #
 # Usage:
 #   ./scripts/build-chromium-framework.sh --mode=cef
-#       (Default) Ensures CEF macOS arm64 is present and builds BrowserCore (Release, arm64).
+#       (Default) Ensures the prebuilt Safarium CEF macOS arm64 release is present and builds BrowserCore (Release, arm64, macOS 26+).
 #
 #   ./scripts/build-chromium-framework.sh --swap-framework /path/to/Chromium\ Embedded\ Framework.framework
 #       Drops a custom-compiled Chromium/CEF `.framework` into
 #       `BrowserCore/third_party/custom-chromium/` (takes automatic precedence over prebuilt CEF)
 #       and re-verifies arm64 compatibility.
 #
-#   ./scripts/build-chromium-framework.sh --mode=custom-chromium [--chromium-src ~/chromium] [--cef-branch 8078]
-#       Full source build automation using depot_tools + GN + autoninja for Apple Silicon (arm64)
+#   ./scripts/build-chromium-framework.sh --mode=custom-chromium [--chromium-src ~/chromium] [--cef-branch 8127]
+#       Full source build automation using ElfariaKensington/cef + depot_tools + GN + autoninja for Apple Silicon (arm64)
 #       with proprietary codecs (`ffmpeg_branding="Chrome"`, `proprietary_codecs=true`, `enable_widevine=true`),
 #       then installs the resulting `.framework` into `BrowserCore/third_party/custom-chromium/`.
 # ==============================================================================
@@ -34,14 +34,15 @@ CEF_DIR="${BROWSERCORE_DIR}/third_party/cef"
 CUSTOM_DIR="${BROWSERCORE_DIR}/third_party/custom-chromium"
 BUILD_DIR="${BROWSERCORE_DIR}/build"
 
-CEF_VERSION="158.0.6+g23f1736+chromium-158.0.8127.89"
-CEF_TARBALL="cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_macosarm64_minimal.tar.bz2"
-CEF_URL="https://cef-builds.spotifycdn.com/${CEF_TARBALL}"
+CEF_REPO="${SAFARIUM_CEF_REPO:-https://github.com/ElfariaKensington/cef.git}"
+CEF_BRANCH="8127"
+CEF_VERSION="158.0.6-g227f182-chromium-158.0.8127.89"
+CEF_TARBALL="cef_binary_${CEF_VERSION}_macosarm64_minimal.tar.xz"
+CEF_URL="${SAFARIUM_CEF_URL:-https://github.com/ElfariaKensington/cef/releases/download/${CEF_VERSION}/${CEF_TARBALL}}"
 
 MODE="cef"
 SWAP_PATH=""
 CHROMIUM_SRC="${HOME}/chromium"
-CEF_BRANCH="8127"
 
 while [[ $# -gt 0 ]]; do
   arg="$1"
@@ -91,13 +92,14 @@ verify_arm64_framework() {
 build_browsercore() {
   local sdk_path
   sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
-  echo "Configuring BrowserCore (Release, arm64, SDK=${sdk_path})..."
+  echo "Configuring BrowserCore (Release, arm64, macOS 26.0+, SDK=${sdk_path})..."
   cmake -G Ninja \
     -S "${BROWSERCORE_DIR}" \
     -B "${BUILD_DIR}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DPROJECT_ARCH=arm64 \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
     -DCMAKE_OSX_SYSROOT="${sdk_path}" \
     -DCEF_ROOT="${CEF_DIR}"
 
@@ -112,11 +114,11 @@ build_browsercore() {
 case "${MODE}" in
   cef)
     if [[ ! -d "${CEF_DIR}/Release/Chromium Embedded Framework.framework" ]]; then
-      echo "Downloading Spotify CEF ${CEF_VERSION} (macosarm64 minimal)..."
+      echo "Downloading Safarium prebuilt CEF ${CEF_VERSION} (macosarm64 minimal)..."
       mkdir -p "${CEF_DIR}"
-      curl -fL --progress-bar "${CEF_URL}" -o "${CEF_DIR}/cef_minimal.tar.bz2"
-      tar -xjf "${CEF_DIR}/cef_minimal.tar.bz2" -C "${CEF_DIR}" --strip-components=1
-      rm -f "${CEF_DIR}/cef_minimal.tar.bz2"
+      curl -fL --progress-bar "${CEF_URL}" -o "${CEF_DIR}/cef_minimal.tar.xz"
+      tar -xJf "${CEF_DIR}/cef_minimal.tar.xz" -C "${CEF_DIR}" --strip-components=1
+      rm -f "${CEF_DIR}/cef_minimal.tar.xz"
       xattr -cr "${CEF_DIR}" 2>/dev/null || true
     fi
     verify_arm64_framework "${CEF_DIR}/Release/Chromium Embedded Framework.framework"
@@ -154,18 +156,19 @@ case "${MODE}" in
     mkdir -p "${CHROMIUM_SRC}"
     cd "${CHROMIUM_SRC}"
 
-    # Standard CEF/Chromium automated build script for arm64 with proprietary codecs & Chrome runtime
+    # Safarium modified CEF/Chromium automated build script for arm64 with proprietary codecs & Chrome runtime
     if [[ ! -f "${CHROMIUM_SRC}/automate-git.py" ]]; then
-      curl -fL "https://bitbucket.org/chromiumembedded/cef/raw/master/tools/automate/automate-git.py" \
+      curl -fL "https://raw.githubusercontent.com/ElfariaKensington/cef/${CEF_BRANCH}/tools/automate/automate-git.py" \
         -o "${CHROMIUM_SRC}/automate-git.py"
     fi
 
     export GN_DEFINES="is_official_build=true proprietary_codecs=true ffmpeg_branding=Chrome enable_widevine=true symbol_level=0 use_thin_lto=true chrome_pgo_phase=2"
     export CEF_ARCHIVE_FORMAT="tar.bz2"
 
-    echo "Running automate-git.py for arm64 branch ${CEF_BRANCH} (ThinLTO + PGO enabled)..."
+    echo "Running automate-git.py from ${CEF_REPO} for arm64 branch ${CEF_BRANCH} (ThinLTO + PGO enabled)..."
     python3 "${CHROMIUM_SRC}/automate-git.py" \
       --download-dir="${CHROMIUM_SRC}" \
+      --url="${CEF_REPO}" \
       --branch="${CEF_BRANCH}" \
       --arm64-build \
       --with-pgo-profiles \

@@ -4,6 +4,9 @@ project(SafariumBrowserCore LANGUAGES C CXX OBJCXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_OSX_ARCHITECTURES "arm64")
+if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET OR CMAKE_OSX_DEPLOYMENT_TARGET STREQUAL "")
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0" CACHE STRING "Minimum macOS deployment version")
+endif()
 
 if(NOT DEFINED CEF_ROOT)
   set(CEF_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cef")
@@ -11,6 +14,12 @@ endif()
 
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CEF_ROOT}/cmake")
 find_package(CEF REQUIRED)
+
+# Override CEF's default 13.0 deployment target so BrowserCore and libcef_dll_wrapper target macOS 26.0+.
+set(CEF_TARGET_SDK "26.0")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "26.0")
+list(FILTER CEF_COMPILER_FLAGS EXCLUDE REGEX "^-mmacosx-version-min=")
+list(APPEND CEF_COMPILER_FLAGS "-mmacosx-version-min=26.0")
 
 # Build CEF's C++ DLL wrapper library.
 add_subdirectory("${CEF_LIBCEF_DLL_WRAPPER_PATH}" libcef_dll_wrapper)

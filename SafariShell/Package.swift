@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import Foundation
 import PackageDescription
 
@@ -63,7 +63,7 @@ if hasBrowserCore {
 let package = Package(
     name: "Safarium",
     platforms: [
-        .macOS(.v15)
+        .macOS(.v26)
     ],
     products: [
         .executable(name: "Safarium", targets: ["Safarium"])
