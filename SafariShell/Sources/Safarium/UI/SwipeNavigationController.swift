@@ -22,6 +22,8 @@ final class SwipeNavigationController: NSObject {
     var snapshotForDirection: ((Direction) -> NavigationSnapshotPayload?)?
     /// Supplies the active top toolbar + tab-strip inset so web snapshots register 1:1 with `webContentHost`.
     var topContentInsetProvider: (() -> CGFloat)?
+    /// Fill for a destination with no snapshot yet: the live page's background, so a dark site never slides in light.
+    var fallbackBackgroundProvider: (() -> NSColor?)?
     /// Invoked once the commit animation reaches 100%.
     var onCommitNavigation: ((Direction) -> Void)?
 
@@ -202,6 +204,7 @@ final class SwipeNavigationController: NSObject {
         let bounds = stage.bounds
         let payload = snapshotForDirection?(direction)
         let topInset = topContentInsetProvider?() ?? SafariMetrics.toolbarHeight
+        let fallbackColor = payload == nil ? fallbackBackgroundProvider?() : nil
         SwipeDebugLog.write("begin dir=\(direction) dx=\(initialDeltaX) hasPayload=\(payload != nil) payloadSize=\(payload?.logicalSize ?? .zero) fullBleed=\(payload?.isFullBleedBehindToolbar ?? false) bounds=\(bounds.size)")
 
         CATransaction.begin()
@@ -209,7 +212,7 @@ final class SwipeNavigationController: NSObject {
 
         if direction == .back {
             // Underlay showing previous page snapshot sits directly below `target`
-            let under = SwipeSnapshotLayerView(frame: bounds, payload: payload, topContentInset: topInset)
+            let under = SwipeSnapshotLayerView(frame: bounds, payload: payload, topContentInset: topInset, fallbackColor: fallbackColor)
             under.autoresizingMask = [.width, .height]
             stage.addSubview(under, positioned: .below, relativeTo: target)
             self.underlayView = under
@@ -246,9 +249,10 @@ final class SwipeNavigationController: NSObject {
             self.dimVeilView = veil
 
             // Next page snapshot sliding in from the right edge
-            let slide = SwipeSnapshotLayerView(frame: bounds, payload: payload, topContentInset: topInset)
+            let slide = SwipeSnapshotLayerView(frame: bounds, payload: payload, topContentInset: topInset, fallbackColor: fallbackColor)
             slide.autoresizingMask = [.width, .height]
-            slide.layer?.transform = CATransform3DMakeTranslation(bounds.width, 0, 0)
+            let offscreen = CATransform3DMakeTranslation(bounds.width, 0, 0)
+            slide.translationLayer.transform = offscreen
             stage.addSubview(slide, positioned: .above, relativeTo: veil)
             self.forwardSlideView = slide
 
@@ -258,13 +262,14 @@ final class SwipeNavigationController: NSObject {
             shadow.autoresizingMask = [.height]
             shadow.alphaValue = 0.0
             shadow.layer?.opacity = 0.0
-            shadow.layer?.transform = CATransform3DMakeTranslation(bounds.width, 0, 0)
+            shadow.translationLayer.transform = offscreen
             stage.addSubview(shadow, positioned: .above, relativeTo: veil)
             self.edgeShadowView = shadow
         }
 
         updateVisuals(direction: direction)
         CATransaction.commit()
+        CATransaction.flush()
     }
 
     private func updateVisuals(direction: Direction) {
@@ -281,11 +286,11 @@ final class SwipeNavigationController: NSObject {
             target.layer?.transform = CATransform3DMakeTranslation(clamped, 0, 0)
 
             let underX = -parallaxDepth * (1.0 - progress)
-            underlayView?.layer?.transform = CATransform3DMakeTranslation(underX, 0, 0)
+            underlayView?.translationLayer.transform = CATransform3DMakeTranslation(underX, 0, 0)
             let veilAlpha = 1.0 - progress
             dimVeilView?.alphaValue = veilAlpha
             dimVeilView?.layer?.opacity = Float(veilAlpha)
-            edgeShadowView?.layer?.transform = CATransform3DMakeTranslation(clamped, 0, 0)
+            edgeShadowView?.translationLayer.transform = CATransform3DMakeTranslation(clamped, 0, 0)
             let shadowAlpha: CGFloat = progress > 0.005 ? 1.0 : 0.0
             edgeShadowView?.alphaValue = shadowAlpha
             edgeShadowView?.layer?.opacity = Float(shadowAlpha)
@@ -293,13 +298,13 @@ final class SwipeNavigationController: NSObject {
             let clamped = max(0.0, min(width, -rawOffsetX))
             let progress = clamped / width
             let incomingX = width - clamped
-            forwardSlideView?.layer?.transform = CATransform3DMakeTranslation(incomingX, 0, 0)
+            forwardSlideView?.translationLayer.transform = CATransform3DMakeTranslation(incomingX, 0, 0)
 
             let currentX = -parallaxDepth * progress
             target.layer?.transform = CATransform3DMakeTranslation(currentX, 0, 0)
             dimVeilView?.alphaValue = progress
             dimVeilView?.layer?.opacity = Float(progress)
-            edgeShadowView?.layer?.transform = CATransform3DMakeTranslation(incomingX, 0, 0)
+            edgeShadowView?.translationLayer.transform = CATransform3DMakeTranslation(incomingX, 0, 0)
             let shadowAlpha: CGFloat = progress > 0.005 ? 1.0 : 0.0
             edgeShadowView?.alphaValue = shadowAlpha
             edgeShadowView?.layer?.opacity = Float(shadowAlpha)
@@ -327,13 +332,13 @@ final class SwipeNavigationController: NSObject {
 
         if direction == .back, let under = underlayView, let stage = stageView, let target = targetPageView {
             under.removeFromSuperview()
-            under.layer?.removeAnimation(forKey: "swipeSettle")
-            under.layer?.transform = CATransform3DIdentity
+            under.translationLayer.removeAnimation(forKey: "swipeSettle")
+            under.translationLayer.transform = CATransform3DIdentity
             under.layer?.zPosition = 100
             stage.addSubview(under, positioned: .above, relativeTo: target)
         } else if direction == .forward, let slide = forwardSlideView {
-            slide.layer?.removeAnimation(forKey: "swipeSettle")
-            slide.layer?.transform = CATransform3DIdentity
+            slide.translationLayer.removeAnimation(forKey: "swipeSettle")
+            slide.translationLayer.transform = CATransform3DIdentity
             slide.layer?.zPosition = 100
         }
 
@@ -346,9 +351,9 @@ final class SwipeNavigationController: NSObject {
         CATransaction.flush()
 
         settleTimer?.invalidate()
-        settleTimer = Timer.scheduledTimer(withTimeInterval: 1.80, repeats: false) { [weak self] _ in
+        settleTimer = Timer.scheduledTimer(withTimeInterval: 0.90, repeats: false) { [weak self] _ in
             SwipeDebugLog.write("settleTimer-timeout dir=\(direction)")
-            self?.fadeOutAndCleanup(duration: 0.12)
+            self?.fadeOutAndCleanup(duration: 0.08)
         }
 
         state = .idle
@@ -374,8 +379,8 @@ final class SwipeNavigationController: NSObject {
         self.activeAnimationID = animGen
 
         let duration: CFTimeInterval = shouldCommit
-            ? max(0.14, min(0.25, Double(1.0 - progress) * 0.27))
-            : max(0.14, min(0.24, Double(progress) * 0.27))
+            ? max(0.09, min(0.16, Double(1.0 - progress) * 0.18))
+            : max(0.10, min(0.18, Double(progress) * 0.20))
         let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
         let parallaxDepth = width * 0.22
 
@@ -399,8 +404,8 @@ final class SwipeNavigationController: NSObject {
             let finalTargetX = shouldCommit ? width : 0.0
             let finalUnderX = shouldCommit ? 0.0 : -parallaxDepth
             animateTranslationX(on: target.layer, to: finalTargetX, duration: duration, timing: timing)
-            animateTranslationX(on: underlayView?.layer, to: finalUnderX, duration: duration, timing: timing)
-            animateTranslationX(on: edgeShadowView?.layer, to: finalTargetX, duration: duration, timing: timing)
+            animateTranslationX(on: underlayView?.translationLayer, to: finalUnderX, duration: duration, timing: timing)
+            animateTranslationX(on: edgeShadowView?.translationLayer, to: finalTargetX, duration: duration, timing: timing)
             if !shouldCommit {
                 animateOpacity(on: edgeShadowView, to: 0.0, duration: duration, timing: timing)
             }
@@ -408,9 +413,9 @@ final class SwipeNavigationController: NSObject {
         } else {
             let finalIncomingX = shouldCommit ? 0.0 : width
             let finalCurrentX = shouldCommit ? -parallaxDepth : 0.0
-            animateTranslationX(on: forwardSlideView?.layer, to: finalIncomingX, duration: duration, timing: timing)
+            animateTranslationX(on: forwardSlideView?.translationLayer, to: finalIncomingX, duration: duration, timing: timing)
             animateTranslationX(on: target.layer, to: finalCurrentX, duration: duration, timing: timing)
-            animateTranslationX(on: edgeShadowView?.layer, to: finalIncomingX, duration: duration, timing: timing)
+            animateTranslationX(on: edgeShadowView?.translationLayer, to: finalIncomingX, duration: duration, timing: timing)
             if !shouldCommit {
                 animateOpacity(on: edgeShadowView, to: 0.0, duration: duration, timing: timing)
             }
@@ -508,26 +513,44 @@ final class SwipeNavigationController: NSObject {
 /// anchors the snapshot top-left at its original logical dimensions over the page's background color
 /// so text and UI never stretch or distort.
 final class SwipeSnapshotLayerView: NSView {
+    /// Carries the fill and the snapshot; swipes translate this layer, never the view's own backing layer. AppKit
+    /// owns a layer-backed view's layer geometry and resets its `transform` on the first display pass after the
+    /// view is added: an incoming page parked offscreen that way covered the whole page until the next scroll event
+    /// (the white flash on a short forward swipe).
+    let translationLayer = CALayer()
     private let imageLayer = CALayer()
     private let capturedLogicalSize: CGSize
     private let isFullBleedBehindToolbar: Bool
     private let topContentInset: CGFloat
 
-    init(frame: NSRect, payload: NavigationSnapshotPayload?, topContentInset: CGFloat = SafariMetrics.toolbarHeight) {
+    init(frame: NSRect, payload: NavigationSnapshotPayload?, topContentInset: CGFloat = SafariMetrics.toolbarHeight,
+         fallbackColor: NSColor? = nil) {
         self.capturedLogicalSize = payload?.logicalSize ?? .zero
         self.isFullBleedBehindToolbar = payload?.isFullBleedBehindToolbar ?? true
         self.topContentInset = max(0.0, topContentInset)
         super.init(frame: frame)
         wantsLayer = true
-        layer?.masksToBounds = true
-        let bg = payload?.backgroundColor ?? NSColor(srgbRed: 0.94, green: 0.94, blue: 0.95, alpha: 1.0)
-        layer?.backgroundColor = bg.cgColor
+        layer?.masksToBounds = false
+        let bg = payload?.backgroundColor ?? fallbackColor ?? NSColor(srgbRed: 0.94, green: 0.94, blue: 0.95, alpha: 1.0)
+        translationLayer.backgroundColor = bg.cgColor
+        translationLayer.masksToBounds = true
+        translationLayer.frame = bounds
+        layer?.addSublayer(translationLayer)
 
         imageLayer.contentsGravity = .resize
         imageLayer.masksToBounds = true
         if let img = payload?.image, let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
             imageLayer.contents = cg
-            layer?.addSublayer(imageLayer)
+            translationLayer.addSublayer(imageLayer)
+            if SwipeDebugLog.isEnabled {
+                var px = [UInt8](repeating: 0, count: 4)
+                let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                ctx?.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                SwipeDebugLog.write("snapshot img=\(cg.width)x\(cg.height) avg=\(px) bg=\(bg)")
+            }
+        } else {
+            SwipeDebugLog.write("snapshot MISSING image payload=\(payload != nil) bg=\(bg)")
         }
         layoutImageLayer()
     }
@@ -545,6 +568,8 @@ final class SwipeSnapshotLayerView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let b = bounds
+        translationLayer.bounds = CGRect(origin: .zero, size: b.size)
+        translationLayer.position = CGPoint(x: b.midX, y: b.midY)
         // Non-flipped AppKit coordinates (`y = 0` at bottom): full-bleed native pages span `0..b.height`,
         // whereas web snapshots captured from `webContentHost` span `0..(b.height - topContentInset)`.
         let targetHeight = isFullBleedBehindToolbar ? b.height : max(1.0, b.height - topContentInset)
@@ -572,6 +597,8 @@ final class SwipeSnapshotLayerView: NSView {
 
 /// Soft vertical gradient drop shadow hugging the leading edge of a sliding page (exact Safari swipe depth).
 private final class SwipeEdgeShadowView: NSView {
+    /// Translated by swipes instead of the view's backing layer (see `SwipeSnapshotLayerView.translationLayer`).
+    var translationLayer: CALayer { grad }
     private let grad = CAGradientLayer()
 
     override init(frame frameRect: NSRect) {

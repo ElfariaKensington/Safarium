@@ -1057,6 +1057,37 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(hoverReloadButton.toolTip, "Stop Loading")
     }
 
+    func testSwitchingBackToMidLoadTabResumesProgressImmediatelyWithoutResettingToZero() throws {
+        let urlA = URL(string: "https://example.com")!
+        let urlB = URL(string: "https://apple.com")!
+        bar.update(items: [
+            TabPresentationItem(id: "t1", title: "Example", url: urlA, favicon: nil, isLoading: true, progress: 0.55, isActive: true),
+            TabPresentationItem(id: "t2", title: "Apple", url: urlB, favicon: nil, isLoading: false, progress: 1.0, isActive: false)
+        ], animated: false)
+        container.layoutSubtreeIfNeeded()
+
+        // Switch away to idle tab t2.
+        bar.update(items: [
+            TabPresentationItem(id: "t1", title: "Example", url: urlA, favicon: nil, isLoading: true, progress: 0.55, isActive: false),
+            TabPresentationItem(id: "t2", title: "Apple", url: urlB, favicon: nil, isLoading: false, progress: 1.0, isActive: true)
+        ], animated: false)
+        let progressHost: NSView = try XCTUnwrap(uiPrivate(bar!, "progressBarHostView"))
+        XCTAssertTrue(progressHost.isHidden)
+
+        // Switch back to t1 while it has advanced to 0.72 in the background.
+        bar.update(items: [
+            TabPresentationItem(id: "t1", title: "Example", url: urlA, favicon: nil, isLoading: true, progress: 0.72, isActive: true),
+            TabPresentationItem(id: "t2", title: "Apple", url: urlB, favicon: nil, isLoading: false, progress: 1.0, isActive: false)
+        ], animated: false)
+
+        let displayedProgress: Double = try XCTUnwrap(uiPrivate(bar!, "displayedProgress"))
+        let hoverReloadButton: NSButton = try XCTUnwrap(uiPrivate(bar!, "hoverReloadButton"))
+        XCTAssertFalse(progressHost.isHidden, "Switching back to a mid-load tab must keep the progress bar visible immediately")
+        XCTAssertEqual(progressHost.alphaValue, 1.0, accuracy: 0.01)
+        XCTAssertEqual(displayedProgress, 0.72, accuracy: 0.01, "Progress bar must resume at the tab's live background progress instead of restarting from 0")
+        XCTAssertEqual(hoverReloadButton.toolTip, "Stop Loading")
+    }
+
     func testUnfocusedWindowUsesTranslucentLiftedPillWithoutOpaqueFill() throws {
         load([item("a", active: true), item("b")])
         let unwrappedBar = try XCTUnwrap(bar)

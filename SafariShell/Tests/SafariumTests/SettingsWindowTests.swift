@@ -43,6 +43,29 @@ final class SettingsWindowTests: HermeticTestCase {
 
     // MARK: - Pane metadata
 
+    func testSafariAppIconKeepsLargeRepresentationsForAppSwitcher() throws {
+        let icon = try XCTUnwrap(AppIconManager.stockSafariIcon())
+        XCTAssertGreaterThanOrEqual(icon.size.width, 128)
+        XCTAssertGreaterThanOrEqual(icon.representations.map(\.pixelsWide).max() ?? 0, 512)
+    }
+
+    func testAIProviderUsesCompactIntrinsicHeight() throws {
+        controller.selectPane(.ai, animated: false)
+        controller.window?.setContentSize(NSSize(width: 820, height: 560))
+        contentRoot.layoutSubtreeIfNeeded()
+        spinRunLoop(0.15)
+        contentRoot.layoutSubtreeIfNeeded()
+        let hosting = try XCTUnwrap(uiDescendants(of: contentRoot, as: NSView.self)
+            .first { $0 is DescribedExtensionProviderSettings })
+        XCTAssertGreaterThan(hosting.frame.height, 48)
+        XCTAssertLessThan(hosting.frame.height, 170, "Provider controls must not reserve a large empty block")
+        if let rep = contentRoot.bitmapImageRepForCachingDisplay(in: contentRoot.bounds) {
+            contentRoot.cacheDisplay(in: contentRoot.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(to:
+                URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("safarium-ai-settings-after.png"))
+        }
+    }
+
     func testEveryPaneHasUniqueStableToolbarIdentifier() {
         let ids = Pane.allCases.map { $0.toolbarID.rawValue }
         XCTAssertEqual(Set(ids).count, Pane.allCases.count)
@@ -62,7 +85,7 @@ final class SettingsWindowTests: HermeticTestCase {
 
     func testPanePreferredHeightsMatchTable() {
         let expected: [Pane: CGFloat] = [
-            .general: 468, .tabs: 446, .autoFill: 206, .search: 318, .security: 256, .privacy: 384, .ai: 320,
+            .general: 542, .tabs: 446, .autoFill: 206, .search: 318, .security: 256, .privacy: 384, .ai: 320,
             .websites: 456, .extensions: 520, .advanced: 436, .developer: 238
         ]
         for pane in Pane.allCases {

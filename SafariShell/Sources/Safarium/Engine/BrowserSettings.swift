@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import Foundation
 
 extension Notification.Name {
@@ -26,6 +27,8 @@ final class BrowserSettings {
         static let customDownloadDir = "Safarium.Pref.CustomDownloadDir"
         static let removeDownloads = "Safarium.Pref.RemoveDownloads"
         static let openSafeFiles = "Safarium.Pref.OpenSafeFiles"
+        static let useStockSafariAppIcon = "Safarium.Pref.UseStockSafariAppIcon"
+        static let useSafariAppName = "Safarium.Pref.UseSafariAppName"
 
         static let openPagesInTabs = "Safarium.Pref.OpenPagesInTabs"
         static let autoCloseTabs = "Safarium.Pref.AutoCloseTabs"
@@ -363,11 +366,27 @@ final class BrowserSettings {
             completion(false, nil)
             return
         }
-        NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "http") { err1 in
-            NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "https") { err2 in
+        // Ensure LaunchServices has indexed this bundle's http/https CFBundleURLTypes before requesting default status.
+        LSRegisterURL(appURL as CFURL, true)
+        NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "http") { [weak self] err1 in
+            if let err1 {
                 DispatchQueue.main.async {
-                    let err = err2 ?? err1
-                    completion(err == nil, err)
+                    completion(false, err1)
+                }
+                return
+            }
+            // On macOS, accepting the "http" default web browser prompt normally switches both http and https.
+            // Only invoke the https handler update if https is not yet routed to this app.
+            if self?.isDefaultBrowser() == true {
+                DispatchQueue.main.async {
+                    completion(true, nil)
+                }
+                return
+            }
+            NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "https") { [weak self] err2 in
+                DispatchQueue.main.async {
+                    let isNowDefault = (err2 == nil) && (self?.isDefaultBrowser() ?? true)
+                    completion(isNowDefault, err2)
                 }
             }
         }
@@ -662,6 +681,19 @@ final class BrowserSettings {
     var disableToolbarGlassHDR: Bool {
         get { bool(Key.disableToolbarGlassHDR, default: false) }
         set { set(newValue, forKey: Key.disableToolbarGlassHDR) }
+    }
+    /// Use macOS's built-in Safari app icon from `/Applications/Safari.app` instead of Safarium's custom icon.
+    var useStockSafariAppIcon: Bool {
+        get { bool(Key.useStockSafariAppIcon, default: false) }
+        set { set(newValue, forKey: Key.useStockSafariAppIcon) }
+    }
+    /// Display "Safari" instead of "Safarium" in the application menu and process display name.
+    var useSafariAppName: Bool {
+        get { bool(Key.useSafariAppName, default: false) }
+        set { set(newValue, forKey: Key.useSafariAppName) }
+    }
+    var effectiveAppDisplayName: String {
+        useSafariAppName ? "Safari" : "Safarium"
     }
     /// True when Liquid Glass toolbar mode is active and HDR/EDR is disabled for toolbar glass surfaces.
     var isToolbarGlassHDRDisabled: Bool {

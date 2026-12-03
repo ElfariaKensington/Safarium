@@ -1,6 +1,6 @@
 import AppKit
 
-/// Safari's page-problem notice, shown under the toolbar over the web content:
+/// Full-width macOS 27 Safari page-problem bar shown flush under the toolbar:
 /// "This webpage was reloaded because a problem occurred." after a renderer crash, and
 /// "This webpage is not responding." (with Reload) while the hang monitor reports the page stuck.
 final class PageProblemBannerView: NSView {
@@ -9,91 +9,97 @@ final class PageProblemBannerView: NSView {
         case unresponsive
     }
 
+    static let barHeight: CGFloat = 36
+
     private(set) var kind: Kind?
     private(set) var tabID: String?
     var onAction: ((Kind, String) -> Void)?
 
-    private let background: NSView
-    private let iconView = NSImageView()
+    private let bottomHairline = NSView()
+    private let closeButton = NSButton()
     private let label = NSTextField(labelWithString: "")
     private let actionButton = NSButton(title: "Reload", target: nil, action: nil)
-    private let closeButton = NSButton()
     private var hideWorkItem: DispatchWorkItem?
 
     override init(frame frameRect: NSRect) {
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.cornerRadius = 17
-            background = glass
-        } else {
-            let fx = NSVisualEffectView()
-            fx.material = .popover
-            fx.state = .active
-            fx.blendingMode = .withinWindow
-            fx.wantsLayer = true
-            fx.layer?.cornerRadius = 17
-            fx.layer?.cornerCurve = .continuous
-            fx.layer?.masksToBounds = true
-            background = fx
-        }
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         isHidden = true
         alphaValue = 0
 
-        background.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(background)
+        bottomHairline.translatesAutoresizingMaskIntoConstraints = false
+        bottomHairline.wantsLayer = true
+        addSubview(bottomHairline)
 
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
-        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-        iconView.contentTintColor = .systemOrange
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.isBordered = false
+        closeButton.bezelStyle = .regularSquare
+        closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Dismiss")
+        closeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        closeButton.contentTintColor = .tertiaryLabelColor
+        closeButton.target = self
+        closeButton.action = #selector(closePressed)
 
         label.translatesAutoresizingMaskIntoConstraints = false
-        label.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         label.textColor = .labelColor
         label.lineBreakMode = .byTruncatingTail
-        // Full sentence unless the window is too narrow (the banner's max width is required, 1000).
-        label.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         actionButton.translatesAutoresizingMaskIntoConstraints = false
         actionButton.bezelStyle = .push
         actionButton.controlSize = .small
         actionButton.target = self
         actionButton.action = #selector(actionPressed)
+        actionButton.isHidden = true
 
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.isBordered = false
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")
-        closeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-        closeButton.contentTintColor = .secondaryLabelColor
-        closeButton.target = self
-        closeButton.action = #selector(closePressed)
-
-        let stack = NSStackView(views: [iconView, label, actionButton, closeButton])
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 8
-        stack.setCustomSpacing(12, after: label)
-        addSubview(stack)
+        addSubview(closeButton)
+        addSubview(label)
+        addSubview(actionButton)
 
         NSLayoutConstraint.activate([
-            background.leadingAnchor.constraint(equalTo: leadingAnchor),
-            background.trailingAnchor.constraint(equalTo: trailingAnchor),
-            background.topAnchor.constraint(equalTo: topAnchor),
-            background.bottomAnchor.constraint(equalTo: bottomAnchor),
-            heightAnchor.constraint(equalToConstant: 34),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            heightAnchor.constraint(equalToConstant: Self.barHeight),
+
+            closeButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 16),
+            closeButton.heightAnchor.constraint(equalToConstant: 16),
+
+            label.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: actionButton.leadingAnchor, constant: -10),
+
+            actionButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            actionButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            bottomHairline.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bottomHairline.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bottomHairline.bottomAnchor.constraint(equalTo: bottomAnchor),
+            bottomHairline.heightAnchor.constraint(equalToConstant: 0.5),
         ])
+
+        applyAppearanceColors()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearanceColors()
+    }
+
+    private func applyAppearanceColors() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        layer?.backgroundColor = (isDark ? NSColor.windowBackgroundColor : NSColor.white).cgColor
+        bottomHairline.layer?.backgroundColor = (isDark
+            ? NSColor.white.withAlphaComponent(0.10)
+            : NSColor.black.withAlphaComponent(0.08)).cgColor
+        closeButton.contentTintColor = isDark
+            ? NSColor.white.withAlphaComponent(0.38)
+            : NSColor(calibratedWhite: 0.62, alpha: 1.0)
+    }
 
     func show(_ kind: Kind, tabID: String) {
         hideWorkItem?.cancel()
@@ -107,9 +113,10 @@ final class PageProblemBannerView: NSView {
             label.stringValue = "This webpage is not responding."
             actionButton.isHidden = false
         }
+        applyAppearanceColors()
         isHidden = false
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.18
+            ctx.duration = 0.16
             animator().alphaValue = 1
         }
         if kind == .reloadedAfterCrash {
@@ -128,7 +135,7 @@ final class PageProblemBannerView: NSView {
         self.kind = nil
         self.tabID = nil
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.18
+            ctx.duration = 0.16
             animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             guard let self, self.kind == nil else { return }

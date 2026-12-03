@@ -1,0 +1,375 @@
+import AppKit
+import UserNotifications
+
+@MainActor
+final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotifyMeService()
+    static let tasksDidChange = Notification.Name("Safarium.NotifyMe.TasksDidChange")
+
+    private let storageURL: URL
+    private var tasks: [NotifyMeTask] = []
+    private var storageError: Error?
+    private weak var engine: BrowserEngine?
+    private var timer: Timer?
+    private var checkTask: Task<Void, Never>?
+    private var checkingTaskID: UUID?
+    private var checkingTab: BrowserTabEngine?
+    private var permissionTask: Task<Void, Never>?
+    private(set) var permissionError: String?
+    private static let permissionDenied = "Allow Safarium notifications in System Settings → Notifications."
+
+    override init() {
+        storageURL = URL.applicationSupportDirectory.appending(path: "Safarium/NotifyMe.json")
+        super.init()
+        do {
+            let data = try Data(contentsOf: storageURL)
+            let saved = try JSONDecoder().decode([NotifyMeTask].self, from: data)
+            guard saved.allSatisfy(\.isValid), Set(saved.map(\.id)).count == saved.count else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            tasks = saved
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // A new profile has no scheduled notifications.
+        } catch {
+            storageError = error
+            NSLog("[Notify Me] Could not load saved notifications: %@", error.localizedDescription)
+        }
+    }
+
+    func start(with engine: BrowserEngine) {
+        guard engine.isRealChromium else { return }
+        self.engine = engine
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            UNUserNotificationCenter.current().delegate = self
+        }
+        refreshNotificationPermission()
+        armTimer()
+    }
+
+    func stop() {
+        engine = nil
+        timer?.invalidate()
+        timer = nil
+        checkTask?.cancel()
+        permissionTask?.cancel()
+        permissionTask = nil
+        checkingTab?.closeTab()
+        checkingTab = nil
+    }
+
+    func tasks(for url: URL?) -> [NotifyMeTask] {
+        guard let url = NotifyMeTask.pageURL(url) else { return [] }
+        return tasks.filter { $0.url == url }
+    }
+
+    func save(prompt: String, schedule: NotifyMeSchedule, on tab: BrowserTabEngine, url: URL,
+              editing existing: NotifyMeTask?,
+              authorizeAI: (NotifyMeAIDestination) async -> Bool) async throws -> NotifyMeTask {
+        guard schedule.isValid else {
+            throw DescribedExtensionError.message("Choose a valid interval and time, then try again.")
+        }
+        if let onceAt = schedule.onceAt, onceAt <= .now.addingTimeInterval(30),
+           !(existing?.schedule == schedule && existing.map { tasks.contains($0) } == true) {
+            throw DescribedExtensionError.message("Choose a time in the future for a one-time check.")
+        }
+        let editID = existing?.id
+        let summary: String
+        var target: NotifyMeTarget?
+        var condition: NotifyMeCondition?
+        var baseline = ""
+        var initiallyMatching = false
+        var destination: NotifyMeAIDestination?
+        var evidence: [String]?
+        let sameRequest = existing?.prompt == prompt
+        if let existing, sameRequest {
+            summary = existing.summary
+            target = existing.target
+            condition = existing.condition
+            baseline = existing.previousDigest
+            if existing.aiDestination != nil {
+                destination = NotifyMeAIDestination.configured.destination
+                evidence = existing.priorEvidence
+            }
+        } else {
+            switch try await NotifyMePage.analyze(prompt, on: tab, url: url) {
+            case let .automatic(text, element, rule, digest, matching):
+                (summary, target, condition, baseline, initiallyMatching) = (text, element, rule, digest, matching)
+            case let .review(text, provider, snapshot):
+                (summary, destination, evidence) = (text, provider, snapshot)
+            }
+        }
+        if let destination, !sameRequest || destination != existing?.aiDestination {
+            try Task.checkCancellation()
+            guard await authorizeAI(destination) else { throw CancellationError() }
+            guard destination == NotifyMeAIDestination.configured.destination else { throw NotifyMePage.providerChanged }
+        }
+        try Task.checkCancellation()
+        guard tab.currentURL == url else {
+            throw DescribedExtensionError.message("This page changed during setup. Return to the page and try again.")
+        }
+
+        let current = tasks.first { $0.id == editID }
+        if editID != nil && current == nil {
+            throw DescribedExtensionError.message("This notification was deleted in another window.")
+        }
+        let samePrompt = current?.prompt == prompt
+        let sameSchedule = current?.schedule == schedule
+        let now = Date.now
+        let start = sameSchedule ? current?.scheduleStart ?? now : now
+        let task = NotifyMeTask(
+            id: editID ?? UUID(), url: url, prompt: prompt, summary: summary, target: target, condition: condition,
+            schedule: schedule, scheduleStart: start,
+            nextCheck: sameSchedule ? current?.nextCheck ?? schedule.nextCheck(after: now, startingAt: start)
+                : schedule.nextCheck(after: now, startingAt: start),
+            previousDigest: samePrompt ? current?.previousDigest ?? baseline : baseline,
+            // A condition that already holds at setup alerts only once it stops holding and returns.
+            wasMatching: samePrompt ? current?.wasMatching == true : initiallyMatching, aiDestination: destination,
+            priorEvidence: samePrompt ? current?.priorEvidence ?? evidence : evidence
+        )
+        var updated = tasks
+        if let index = updated.firstIndex(where: { $0.id == task.id }) {
+            updated[index] = task
+        } else {
+            updated.append(task)
+        }
+        try store(updated)
+        if checkingTaskID == task.id, current != task { checkTask?.cancel() }
+        NotificationCenter.default.post(name: Self.tasksDidChange, object: self)
+        armTimer()
+        refreshNotificationPermission(requestIfNeeded: true)
+        return task
+    }
+
+    func delete(_ task: NotifyMeTask) throws {
+        try store(tasks.filter { $0.id != task.id })
+        if checkingTaskID == task.id { checkTask?.cancel() }
+        NotificationCenter.default.post(name: Self.tasksDidChange, object: self)
+        armTimer()
+    }
+
+    private func store(_ updated: [NotifyMeTask]) throws {
+        do {
+            if let storageError { throw storageError }
+            try FileManager.default.createDirectory(at: storageURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(updated).write(to: storageURL, options: .atomic)
+            tasks = updated
+        } catch {
+            NSLog("[Notify Me] Could not save notifications: %@", error.localizedDescription)
+            throw DescribedExtensionError.message("Safari couldn’t save your notifications. Check that Safari can write to its profile and try again.")
+        }
+    }
+
+    private func armTimer(retryDelay: TimeInterval = 0) {
+        timer?.invalidate()
+        timer = nil
+        guard engine != nil, checkTask == nil, let next = tasks.map(\.nextCheck).min() else { return }
+        let delay = max(0.1, retryDelay, min(60, next.timeIntervalSinceNow))
+        let timed = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.runDueCheck() }
+        }
+        timed.tolerance = min(5, delay * 0.05)
+        RunLoop.main.add(timed, forMode: .common)
+        timer = timed
+    }
+
+    private func runDueCheck() {
+        guard checkTask == nil, let engine else { return }
+        guard let task = tasks.min(by: { $0.nextCheck < $1.nextCheck }), task.nextCheck <= .now else {
+            armTimer()
+            return
+        }
+        checkingTaskID = task.id
+        checkTask = Task {
+            var retryDelay: TimeInterval = 0
+            defer {
+                checkingTaskID = nil
+                checkTask = nil
+                armTimer(retryDelay: retryDelay)
+            }
+            let result = await check(task, using: engine)
+            guard !Task.isCancelled, tasks.contains(task) else { return }
+            var updated = task
+            if let result {
+                let delivered = result.notify ? await deliver(task) : true
+                if delivered {
+                    updated.wasMatching = result.matching
+                    if let digest = result.digest { updated.previousDigest = digest }
+                    if let evidence = result.evidence { updated.priorEvidence = evidence }
+                }
+            }
+            guard !Task.isCancelled, let index = tasks.firstIndex(of: task) else { return }
+            var all = tasks
+            if let onceAt = task.schedule.onceAt {
+                // A one-off check is done once it ran; a failed read retries every 5 minutes for up to 6 hours.
+                if result != nil || Date.now > onceAt.addingTimeInterval(6 * 3600) {
+                    all.remove(at: index)
+                } else {
+                    updated.nextCheck = Date.now.addingTimeInterval(300)
+                    all[index] = updated
+                }
+            } else {
+                updated.nextCheck = task.schedule.nextCheck(after: .now, startingAt: task.scheduleStart)
+                all[index] = updated
+            }
+            let finishedOneOff = all.count != tasks.count
+            do {
+                try store(all)
+                if finishedOneOff { NotificationCenter.default.post(name: Self.tasksDidChange, object: self) }
+            } catch {
+                // Keep the in-memory run state so a disk failure cannot repeat the same alert every retry.
+                tasks = all
+                retryDelay = 60
+            }
+        }
+    }
+
+    private struct CheckResult {
+        let notify: Bool
+        let matching: Bool
+        var digest: String?
+        var evidence: [String]?
+    }
+
+    private func check(_ task: NotifyMeTask, using engine: BrowserEngine) async -> CheckResult? {
+        if let destination = task.aiDestination {
+            guard destination == NotifyMeAIDestination.configured.destination, let previous = task.priorEvidence else { return nil }
+            var pageWasReady = false
+            let candidates: [NotifyMePage.Candidate]? = await pollPage(for: task, using: engine) { tab in
+                let snapshot = try await NotifyMePage.snapshot(on: tab, url: task.url)
+                guard !snapshot.isEmpty else { return nil }
+                defer { pageWasReady = true }
+                // Give dynamic pages one more cycle to fill in content after the document loads.
+                return pageWasReady ? snapshot : nil
+            }
+            guard let candidates, !Task.isCancelled, tasks.contains(task) else { return nil }
+            guard let matches = try? await NotifyMePage.verify(
+                task.prompt, url: task.url, candidates: candidates, destination: destination, previousEvidence: previous
+            ) else { return nil }
+            return CheckResult(notify: matches && (task.schedule.isOneOff || !task.wasMatching), matching: matches,
+                               evidence: candidates.map(\.digest))
+        }
+
+        guard let target = task.target else { return nil }
+        var previous: String?
+        let sample: NotifyMeSample? = await pollPage(for: task, using: engine) { tab in
+            do {
+                let sample = try await NotifyMePage.read(target, on: tab, url: task.url)
+                defer { previous = sample?.digest }
+                // Whole-page text can keep ticking (clocks, counters); take its second read instead of waiting to settle.
+                let settled = target == NotifyMeLocalPlan.pageTarget ? previous != nil : sample?.digest == previous
+                guard let sample, settled else { return nil }
+                return sample
+            } catch {
+                previous = nil
+                throw error
+            }
+        }
+        guard let sample, let result = task.evaluation(of: sample) else { return nil }
+        return CheckResult(notify: result.notify, matching: result.matching, digest: sample.digest)
+    }
+
+    private func pollPage<Value>(for task: NotifyMeTask, using engine: BrowserEngine,
+                                 read: (BrowserTabEngine) async throws -> Value?) async -> Value? {
+        guard NotifyMeTask.pageURL(task.url) != nil else { return nil }
+        let tab = engine.createTab(initialURL: task.url, parentView: nil, isPrivate: false, active: false)
+        tab.setAudioMuted(true)
+        tab.setAutomaticTopEdgeSamplingEnabled(false)
+        tab.setPreviewSnapshotPaused(true)
+        checkingTab = tab
+        defer {
+            if checkingTab === tab {
+                tab.closeTab()
+                checkingTab = nil
+            }
+        }
+        let deadline = ContinuousClock.now + .seconds(22)
+        while ContinuousClock.now < deadline {
+            do {
+                try await Task.sleep(for: .seconds(1))
+                if let value = try await read(tab) { return value }
+            } catch is CancellationError {
+                return nil
+            } catch {
+                // A new render frame or page load can make the snapshot temporarily unavailable.
+            }
+        }
+        return nil
+    }
+
+    func refreshNotificationPermission(requestIfNeeded: Bool = false) {
+        guard Bundle.main.bundleURL.pathExtension == "app", !tasks.isEmpty else { return }
+        if requestIfNeeded { permissionTask?.cancel() }
+        guard requestIfNeeded || permissionTask == nil else { return }
+        permissionTask = Task {
+            defer {
+                if !Task.isCancelled { permissionTask = nil }
+            }
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            guard !Task.isCancelled else { return }
+            var message: String?
+            switch settings.authorizationStatus {
+            case .denied:
+                message = Self.permissionDenied
+            case .notDetermined where requestIfNeeded:
+                do {
+                    if try await !center.requestAuthorization(options: [.alert, .sound]) {
+                        message = Self.permissionDenied
+                    }
+                } catch {
+                    NSLog("[Notify Me] macOS refused the permission request: %@", error.localizedDescription)
+                    message = "Safari couldn’t request macOS notification permission. Reopen Notify Me to try again."
+                }
+            default:
+                break
+            }
+            guard !Task.isCancelled else { return }
+            setPermissionError(message)
+        }
+    }
+
+    private func setPermissionError(_ message: String?) {
+        guard message != permissionError else { return }
+        permissionError = message
+        NotificationCenter.default.post(name: Self.tasksDidChange, object: self)
+    }
+
+    private func deliver(_ task: NotifyMeTask) async -> Bool {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return false }
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        guard !Task.isCancelled, tasks.contains(task) else { return false }
+        switch settings.authorizationStatus {
+        case .denied:
+            setPermissionError(Self.permissionDenied)
+            return false
+        case .notDetermined:
+            return false
+        default:
+            setPermissionError(nil)
+        }
+        let content = UNMutableNotificationContent()
+        content.title = task.url.host ?? "Notify Me"
+        content.body = task.summary
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        do {
+            try await center.add(request)
+            guard !Task.isCancelled, tasks.contains(task) else {
+                center.removePendingNotificationRequests(withIdentifiers: [request.identifier])
+                center.removeDeliveredNotifications(withIdentifiers: [request.identifier])
+                return false
+            }
+            return true
+        } catch {
+            NSLog("[Notify Me] macOS could not deliver a notification: %@", error.localizedDescription)
+            return false
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+}

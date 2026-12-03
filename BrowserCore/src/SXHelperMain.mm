@@ -3121,6 +3121,18 @@ class SXHelperApp : public CefApp,
           const proto = (window.location && window.location.protocol) || '';
           if (proto === 'devtools:' || proto === 'chrome:' || proto === 'chrome-extension:') return;
 
+          // Safari opens the calendar from the segmented field itself, without a separate calendar glyph.
+          // Keep Blink's native picker, value validation and keyboard editing; respect site click cancellation.
+          document.addEventListener('click', function(event) {
+            const field = event.target;
+            if (!event.isTrusted || !field || field.tagName !== 'INPUT' || field.type !== 'date' ||
+                field.disabled || field.readOnly || typeof field.showPicker !== 'function') return;
+            setTimeout(function() {
+              if (event.defaultPrevented || !field.isConnected || field.disabled || field.readOnly) return;
+              try { field.showPicker(); } catch (_) {}
+            }, 0);
+          });
+
           const STYLE_ID = '__sx_native_mac_controls_style__';
           function injectNativeControlStyles() {
             try {
@@ -3181,6 +3193,72 @@ class SXHelperApp : public CefApp,
                     background-color: rgba(0, 122, 255, 0.35);
                     color: rgba(255, 255, 255, 0.72);
                   }
+
+                  /* Safari's compact upload button; the real file input still owns selection, labels and drops. */
+                  :where(input[type="file"]) {
+                    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+                    font-size: 11px;
+                    color: FieldText;
+                  }
+                  :where(input[type="file"])::file-selector-button {
+                    font: inherit;
+                    line-height: 1.25;
+                    color: rgba(0, 0, 0, 0.85);
+                    background-color: rgba(0, 0, 0, 0.08);
+                    border: 0;
+                    border-radius: 5.5px;
+                    padding: 1px 7px;
+                    margin-inline-end: 5px;
+                    box-shadow: none;
+                    cursor: default;
+                  }
+                  :where(input[type="file"]:active:not(:disabled))::file-selector-button {
+                    background-color: rgba(0, 0, 0, 0.14);
+                  }
+                  :where(input[type="file"]:disabled)::file-selector-button {
+                    background-color: rgba(0, 0, 0, 0.045);
+                    color: rgba(0, 0, 0, 0.30);
+                  }
+
+                  /* Safari's segmented date field and capsule color well. Keep the native input/shadow controls. */
+                  :where(input[type="date"]) {
+                    -webkit-appearance: none;
+                    appearance: none;
+                    font: 12px/1.25 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+                    color: FieldText;
+                    background-color: Field;
+                    border: 0.5px solid rgba(0, 0, 0, 0.24);
+                    border-radius: 5px;
+                    padding: 4px 8px;
+                    min-height: 25px;
+                    box-sizing: border-box;
+                  }
+                  :where(input[type="date"])::-webkit-datetime-edit { padding: 0; }
+                  :where(input[type="date"])::-webkit-calendar-picker-indicator {
+                    opacity: 0;
+                    width: 0;
+                    padding: 0;
+                    margin: 0;
+                  }
+                  :where(input[type="date"]:disabled) { opacity: 0.45; }
+                  :where(input[type="color"]) {
+                    -webkit-appearance: none;
+                    appearance: none;
+                    width: 44px;
+                    height: 23px;
+                    padding: 3px;
+                    border: 0;
+                    border-radius: 999px;
+                    background-color: rgba(0, 0, 0, 0.05);
+                    box-sizing: border-box;
+                    cursor: default;
+                  }
+                  :where(input[type="color"])::-webkit-color-swatch-wrapper { padding: 0; }
+                  :where(input[type="color"])::-webkit-color-swatch {
+                    border: 0.5px solid rgba(0, 0, 0, 0.10);
+                    border-radius: 999px;
+                  }
+                  :where(input[type="color"]:disabled) { opacity: 0.45; }
 
                   /* Native macOS Checkboxes */
                   :where(input[type="checkbox"]) {
@@ -3337,6 +3415,20 @@ class SXHelperApp : public CefApp,
                   }
 
                   @media (prefers-color-scheme: dark) {
+                    :where(input[type="file"])::file-selector-button {
+                      color: rgba(255, 255, 255, 0.90);
+                      background-color: rgba(255, 255, 255, 0.14);
+                    }
+                    :where(input[type="file"]:active:not(:disabled))::file-selector-button {
+                      background-color: rgba(255, 255, 255, 0.22);
+                    }
+                    :where(input[type="file"]:disabled)::file-selector-button {
+                      background-color: rgba(255, 255, 255, 0.07);
+                      color: rgba(255, 255, 255, 0.32);
+                    }
+                    :where(input[type="date"]) { border-color: rgba(255, 255, 255, 0.20); }
+                    :where(input[type="color"]) { background-color: rgba(255, 255, 255, 0.10); }
+                    :where(input[type="color"])::-webkit-color-swatch { border-color: rgba(255, 255, 255, 0.15); }
                     :where(button, input[type="button"], input[type="reset"]) {
                       color: rgba(255, 255, 255, 0.90);
                       background-color: rgba(255, 255, 255, 0.14);
@@ -5562,17 +5654,35 @@ class SXHelperApp : public CefApp,
           startFreshReadyPipeline();
 
           // A tab brought back to the front repaints from scratch (Chromium dropped its surface while hidden);
-          // Safarium covers it until this reports that a fresh frame is on screen.
-          document.addEventListener('visibilitychange', function() {
-            if (document.visibilityState !== 'visible' || document.prerendering) return;
-            // BFCache pageshow fires right alongside visibilitychange and already schedules a double-rAF ready.
-            if (performance.now() - lastBFCachePageshowAt < 250) return;
+          // Safarium covers it until this reports that a fresh frame is on screen. Coalesce concurrent calls
+          // (visibilitychange + __sxNotifyTabShown) so only one sx.nav_ready IPC fires per paint cycle.
+          let tabShownPending = false;
+          const reportTabShownPainted = function() {
+            if (document.prerendering || tabShownPending) return;
+            tabShownPending = true;
             requestAnimationFrame(function() {
               requestAnimationFrame(function() {
+                tabShownPending = false;
                 reportedReady = false;
                 emitNavReadyOnce(true);
               });
             });
+          };
+          try {
+            Object.defineProperty(window, '__sxNotifyTabShown', {
+              value: reportTabShownPainted,
+              configurable: true,
+              enumerable: false,
+              writable: true
+            });
+          } catch (_) {
+            window.__sxNotifyTabShown = reportTabShownPainted;
+          }
+          document.addEventListener('visibilitychange', function() {
+            if (document.visibilityState !== 'visible' || document.prerendering) return;
+            // BFCache pageshow fires right alongside visibilitychange and already schedules a double-rAF ready.
+            if (performance.now() - lastBFCachePageshowAt < 250) return;
+            reportTabShownPainted();
           }, { passive: true });
         }
 

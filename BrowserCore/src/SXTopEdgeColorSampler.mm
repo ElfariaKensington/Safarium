@@ -376,6 +376,12 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
   [self scheduleSettledSampleWithDelay:0.06];
 }
 
+- (void)notifyTabDeactivated {
+  if (_invalidated) return;
+  _coalescedPending = NO;
+  [self cancelDebounceTimer];
+}
+
 - (void)notifyScrollGestureActive:(BOOL)active {
   if (_invalidated) return;
   BOOL wasActive = _scrollGestureActive;

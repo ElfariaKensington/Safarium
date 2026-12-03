@@ -83,6 +83,17 @@ final class PopoverControllersTests: HermeticTestCase {
         XCTAssertEqual(titles, ["Hide Distracting Items…", "Zoom", "Find on Page…", "Reload Page", "Website Settings…"])
     }
 
+    func testNotifyMeRowIsAvailableOnlyForEligiblePages() {
+        let vc = makeContent()
+        XCTAssertFalse(vc.allRows.contains(vc.notifyMeRow))
+        vc.apply(state: PageState(domain: "example.com", zoomFactor: 1, isDarkAppearance: false, canNotifyMe: true))
+        XCTAssertTrue(vc.allRows.contains(vc.notifyMeRow))
+        var invoked = false
+        vc.onNotifyMe = { invoked = true }
+        XCTAssertTrue(vc.notifyMeRow.accessibilityPerformPress())
+        XCTAssertTrue(invoked)
+    }
+
     func testZoomRowShowsRoundedPercentage() {
         XCTAssertEqual(trailingText(makeContent(zoom: 1.0)), "100%")
         XCTAssertEqual(trailingText(makeContent(zoom: 0.85)), "85%")

@@ -391,13 +391,14 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
         headerCapsule.apply(theme: theme, animated: animated)
 
         let tintColor: NSColor
+        let srgb = theme.sampledColor.usingColorSpace(.sRGB) ?? theme.sampledColor
         if dark {
-            let srgb = theme.sampledColor.usingColorSpace(.sRGB) ?? theme.sampledColor
-            let base = srgb.blended(withFraction: 0.55, of: NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0))
+            let base = srgb.blended(withFraction: 0.35, of: NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0))
                 ?? NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0)
-            tintColor = base.withAlphaComponent(0.36)
+            tintColor = base.withAlphaComponent(0.50)
         } else {
-            tintColor = .clear
+            let base = srgb.blended(withFraction: 0.25, of: .white) ?? srgb
+            tintColor = base.withAlphaComponent(0.42)
         }
 
         CATransaction.begin()
@@ -411,6 +412,24 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
         if wasDark != dark {
             rebuildContent()
         }
+    }
+
+    /// Lightweight GPU-only tint update for active scroll or fixed-header color sync (avoids AppKit rebuilds).
+    func applyTintColor(_ color: NSColor, prefersLightInk: Bool, animated: Bool) {
+        let srgb = color.usingColorSpace(.sRGB) ?? color
+        let tintColor: NSColor
+        if prefersLightInk {
+            let base = srgb.blended(withFraction: 0.35, of: NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0))
+                ?? NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0)
+            tintColor = base.withAlphaComponent(0.50)
+        } else {
+            let base = srgb.blended(withFraction: 0.25, of: .white) ?? srgb
+            tintColor = base.withAlphaComponent(0.42)
+        }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(animated ? 0.10 : 0.0)
+        darkTintOverlay.layer?.backgroundColor = tintColor.cgColor
+        CATransaction.commit()
     }
 
     // MARK: - Content Builders

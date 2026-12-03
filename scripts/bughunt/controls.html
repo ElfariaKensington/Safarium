@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Native form control comparison</title>
+<style>
+  body { font: 13px system-ui; margin: 32px; }
+  label { display: grid; grid-template-columns: 150px 320px; align-items: center; gap: 12px; margin: 20px 0; }
+  input { justify-self: start; }
+  .authored { color: #8428c2; background: #eee0fa; border: 3px solid #8428c2; border-radius: 0; padding: 8px; }
+  .authored::file-selector-button { color: #fff; background: #8428c2; border: 2px solid #501b73; border-radius: 0; padding: 8px; }
+</style>
+<h1>Default controls</h1>
+<label>File <input id="file" type="file"></label>
+<label>Multiple files <input id="multiple" type="file" multiple></label>
+<label>Disabled file <input type="file" disabled></label>
+<label>Date <input id="date" type="date"></label>
+<label>Populated date <input type="date" value="2026-12-03" min="2026-01-01" max="2026-12-31"></label>
+<label>Disabled date <input type="date" value="2026-12-03" disabled></label>
+<label>Read-only date <input type="date" value="2026-12-03" readonly></label>
+<label>Color <input id="color" type="color" value="#3478f6"></label>
+<label>Disabled color <input type="color" value="#3478f6" disabled></label>
+<h2>Author styles must win</h2>
+<label>Custom file <input class="authored" type="file"></label>
+<label>Custom date <input class="authored" type="date" value="2026-12-03"></label>
+<label>Custom color <input class="authored" type="color" value="#8428c2"></label>
+<output id="events"></output>
+<script>
+  window.controlEvents = [];
+  for (const name of ['input', 'change', 'cancel']) addEventListener(name, event => {
+    controlEvents.push({type: name, id: event.target.id, value: event.target.value});
+    document.querySelector('#events').textContent = JSON.stringify(controlEvents);
+  });
+</script>

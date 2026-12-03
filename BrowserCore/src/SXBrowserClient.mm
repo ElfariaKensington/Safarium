@@ -224,7 +224,7 @@ static void SXPresentPermissionSheetWhenVisible(NSAlert* alert, __weak SXBrowser
   if (!tab) return;
   NSView* view = tab.contentView;
   NSWindow* window = view.window;
-  if (window && window.isVisible && !view.isHiddenOrHasHiddenAncestor) {
+  if (window && window.isVisible && tab.isTabActive && !view.isHiddenOrHasHiddenAncestor) {
     [alert beginSheetModalForWindow:window completionHandler:finish];
     return;
   }
@@ -1234,6 +1234,19 @@ void SXBrowserClient::CaptureFreezeFrameFast(
   CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
   params->SetString("format", "jpeg");
   params->SetInt("quality", 94);
+  params->SetBool("fromSurface", true);
+  params->SetBool("captureBeyondViewport", false);
+  ExecuteCaptureRequest(params, std::move(callback), priority);
+}
+
+void SXBrowserClient::CaptureVizBarrierFast(
+    std::function<void(const std::string& imageBytes)> callback,
+    bool priority) {
+  // Lightweight JPEG (q=20) executes the exact same CopyFromSurface Viz compositor barrier without
+  // spending ~650 KB full-Retina JPEG encode/IPC/decode overhead when _standbyImage is already current.
+  CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+  params->SetString("format", "jpeg");
+  params->SetInt("quality", 20);
   params->SetBool("fromSurface", true);
   params->SetBool("captureBeyondViewport", false);
   ExecuteCaptureRequest(params, std::move(callback), priority);
@@ -2744,7 +2757,9 @@ static void SXShowSharePickerForItems(NSArray* shareItems, SXBrowserTab* tab, in
   dispatch_async(dispatch_get_main_queue(), ^{
     NSView* view = tab ? tab.contentView : (NSApp.keyWindow.contentView);
     if (!view) return;
-    CGFloat vy = view.isFlipped ? (CGFloat)y : (view.bounds.size.height - (CGFloat)y);
+    // Menu coordinates start at the page viewport, which sits below Chromium's native top inset.
+    CGFloat topDownY = (CGFloat)y + ((tab && tab.usesNativeTopContentInset) ? round(tab.topContentInset) : 0.0);
+    CGFloat vy = view.isFlipped ? topDownY : (view.bounds.size.height - topDownY);
     NSRect rect = NSMakeRect((CGFloat)x, vy, 1, 1);
     NSSharingServicePicker* picker = [[NSSharingServicePicker alloc] initWithItems:shareItems];
     [picker showRelativeToRect:rect ofView:view preferredEdge:NSRectEdgeMinY];
@@ -3096,11 +3111,15 @@ bool SXBrowserClient::OnContextMenuCommand(
         int x = params->GetXCoord();
         int y = params->GetYCoord();
         dispatch_async(dispatch_get_main_queue(), ^{
-          NSView* view = strongTab ? strongTab.contentView : NSApp.keyWindow.contentView;
+          if (strongTab) {
+            [strongTab showLookUpForSelectedText:selStr atViewPoint:NSMakePoint((CGFloat)x, (CGFloat)y)];
+            return;
+          }
+          NSView* view = NSApp.keyWindow.contentView;
           if (!view) return;
           CGFloat vy = view.isFlipped ? (CGFloat)y : (view.bounds.size.height - (CGFloat)y);
-          NSAttributedString* attr = [[NSAttributedString alloc] initWithString:selStr];
-          [view showDefinitionForAttributedString:attr atPoint:NSMakePoint((CGFloat)x, vy)];
+          [view showDefinitionForAttributedString:[[NSAttributedString alloc] initWithString:selStr]
+                                          atPoint:NSMakePoint((CGFloat)x, vy)];
         });
       }
       return true;

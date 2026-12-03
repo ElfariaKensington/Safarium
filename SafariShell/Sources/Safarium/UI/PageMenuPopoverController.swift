@@ -10,8 +10,13 @@ final class PageMenuPopoverController: NSObject, NSPopoverDelegate {
         var isDarkAppearance: Bool
         var hiddenItemCount: Int = 0
         var isDistractionControlAvailable: Bool = true
+        var canDescribeExtension: Bool = false
+        var canNotifyMe: Bool = false
+        var isNotifyMeBannerDismissed: Bool = false
     }
 
+    var onDescribeExtension: (() -> Void)?
+    var onNotifyMe: (() -> Void)?
     var onHideDistractingItems: (() -> Void)?
     var onShowHiddenItems: (() -> Void)?
     var onSelectZoom: ((Double) -> Void)?
@@ -26,6 +31,9 @@ final class PageMenuPopoverController: NSObject, NSPopoverDelegate {
 
     static func popoverSize(for state: State) -> NSSize {
         var h: CGFloat = 126
+        if state.canDescribeExtension { h += 26 }
+        if state.canNotifyMe { h += 26 }
+        if (state.canDescribeExtension || state.canNotifyMe) && !state.isDistractionControlAvailable { h += 8 }
         if state.isDistractionControlAvailable {
             h += 34 // Hide Distracting Items row (26) + divider (8)
             if state.hiddenItemCount > 0 {
@@ -41,6 +49,14 @@ final class PageMenuPopoverController: NSObject, NSPopoverDelegate {
         popover.delegate = self
         popover.contentViewController = contentVC
 
+        contentVC.onDescribeExtension = { [weak self] in
+            self?.close()
+            self?.onDescribeExtension?()
+        }
+        contentVC.onNotifyMe = { [weak self] in
+            self?.close()
+            self?.onNotifyMe?()
+        }
         contentVC.onHideDistractingItems = { [weak self] in
             self?.close()
             self?.onHideDistractingItems?()
@@ -169,6 +185,8 @@ final class PageMenuKeyRootView: NSView {
 }
 
 final class PageMenuContentViewController: NSViewController {
+    var onDescribeExtension: (() -> Void)?
+    var onNotifyMe: (() -> Void)?
     var onHideDistractingItems: (() -> Void)?
     var onShowHiddenItems: (() -> Void)?
     var onSelectZoom: ((Double) -> Void)?
@@ -188,6 +206,12 @@ final class PageMenuContentViewController: NSViewController {
     lazy var showHiddenRow = PageMenuRowView(symbolName: "arrow.uturn.backward", title: "Show Hidden Items") { [weak self] in
         self?.onShowHiddenItems?()
     }
+    lazy var describeRow = PageMenuRowView(symbolName: "puzzlepiece.extension", title: "Describe Extension…") { [weak self] in
+        self?.onDescribeExtension?()
+    }
+    lazy var notifyMeRow = PageMenuRowView(symbolName: "bell", title: "Notify Me…") { [weak self] in
+        self?.onNotifyMe?()
+    }
     lazy var zoomRow = PageMenuRowView(symbolName: "plus.magnifyingglass", title: "Zoom", showsChevronPair: true) { [weak self] in
         self?.presentZoomMenu()
     }
@@ -205,6 +229,8 @@ final class PageMenuContentViewController: NSViewController {
         var rows: [PageMenuRowView] = []
         if !hideDistractingRow.isHidden { rows.append(hideDistractingRow) }
         if !showHiddenRow.isHidden { rows.append(showHiddenRow) }
+        if !describeRow.isHidden { rows.append(describeRow) }
+        if !notifyMeRow.isHidden { rows.append(notifyMeRow) }
         rows.append(contentsOf: [zoomRow, findRow, reloadRow, settingsRow])
         return rows
     }
@@ -235,11 +261,13 @@ final class PageMenuContentViewController: NSViewController {
             stackView.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
 
-        for row in [hideDistractingRow, showHiddenRow] {
+        for row in [hideDistractingRow, showHiddenRow, describeRow, notifyMeRow] {
             stackView.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stackView.widthAnchor).isActive = true
         }
         showHiddenRow.isHidden = true
+        describeRow.isHidden = true
+        notifyMeRow.isHidden = true
 
         distractionSeparatorWrap.translatesAutoresizingMaskIntoConstraints = false
         distractionSeparatorWrap.heightAnchor.constraint(equalToConstant: 8).isActive = true
@@ -310,7 +338,10 @@ final class PageMenuContentViewController: NSViewController {
 
         hideDistractingRow.isHidden = !state.isDistractionControlAvailable
         showHiddenRow.isHidden = !(state.isDistractionControlAvailable && state.hiddenItemCount > 0)
-        distractionSeparatorWrap.isHidden = !state.isDistractionControlAvailable
+        describeRow.isHidden = !state.canDescribeExtension
+        notifyMeRow.isHidden = !state.canNotifyMe
+        notifyMeRow.setTitle(state.isNotifyMeBannerDismissed ? "Show Notify Me Banner" : "Notify Me…")
+        distractionSeparatorWrap.isHidden = !state.isDistractionControlAvailable && !state.canDescribeExtension && !state.canNotifyMe
         hideDistractingRow.setTrailingValue(
             state.hiddenItemCount > 0 ? "\(state.hiddenItemCount)" : "",
             emphasized: false,
@@ -330,7 +361,7 @@ final class PageMenuContentViewController: NSViewController {
         separatorLine.layer?.backgroundColor = sepColor
         CATransaction.commit()
 
-        for row in [hideDistractingRow, showHiddenRow, zoomRow, findRow, reloadRow, settingsRow] {
+        for row in [hideDistractingRow, showHiddenRow, describeRow, notifyMeRow, zoomRow, findRow, reloadRow, settingsRow] {
             row.applyTheme(isDark: isDark)
         }
     }
@@ -377,6 +408,9 @@ final class PageMenuRowView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
 
         hoverPill.translatesAutoresizingMaskIntoConstraints = false
         hoverPill.wantsLayer = true
@@ -442,9 +476,15 @@ final class PageMenuRowView: NSView {
         fatalError("init(coder:) not supported")
     }
 
+    func setTitle(_ title: String) {
+        titleLabel.stringValue = title
+        setAccessibilityLabel(title)
+    }
+
     func setTrailingValue(_ text: String, emphasized: Bool, isAccent: Bool, isDark: Bool) {
         trailingLabel.stringValue = text
         trailingLabel.isHidden = text.isEmpty
+        setAccessibilityValue(text.isEmpty ? nil : text)
         trailingEmphasized = emphasized
         trailingAccent = isAccent
         applyTheme(isDark: isDark)
@@ -457,6 +497,15 @@ final class PageMenuRowView: NSView {
 
     func triggerClick() {
         onClick()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        triggerClick()
+        return true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
     }
 
     func applyTheme(isDark: Bool) {

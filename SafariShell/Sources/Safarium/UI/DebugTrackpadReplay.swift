@@ -1,4 +1,5 @@
 import AppKit
+import BrowserCore
 
 /// SAFARIUM_SCROLL_DEBUG=1: scroll/overshoot diagnostics appended to /tmp/safarium-scroll.log
 /// (the app's os_log output is not visible in `log show`).
@@ -51,6 +52,8 @@ enum DebugTrackpadReplay {
         let decay = p.count > 3 ? p[3] : 0.955
         let xf = p.count > 4 ? p[4] : 0.5
         let yf = p.count > 5 ? p[5] : 0.5
+        // Optional 7th value: milliseconds between events (default 120 Hz), to mimic a slow finger.
+        let interval = p.count > 6 ? max(1, p[6]) / 1000.0 : 1.0 / 120.0
 
         // (delta, scrollPhase, momentumPhase) in CGEvent field values.
         var steps: [(Double, Int64, Int64)] = [(0, 128, 0), (fingerD, 1, 0)]
@@ -67,7 +70,7 @@ enum DebugTrackpadReplay {
         let screenH = NSScreen.screens.first?.frame.height ?? frame.maxY
         let pt = CGPoint(x: frame.minX + frame.width * xf, y: screenH - (frame.minY + frame.height * (1 - yf)))
         var i = 0
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { t in
+        let timer = Timer(timeInterval: interval, repeats: true) { t in
             guard i < steps.count else {
                 t.invalidate()
                 if activeTimer === t { activeTimer = nil }
@@ -100,6 +103,45 @@ enum DebugTrackpadReplay {
         SwipeDebugLog.write("replay \(spec) steps=\(steps.count) win=\(window.windowNumber)")
         activeTimer = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// Debug-only Look Up driver (see SafariumDebugLookUp in AppDelegate).
+    static func lookUp(spec: String, in window: NSWindow, webTab: (() -> SXBrowserTab?)? = nil) {
+        guard let content = window.contentView, let cls = NSClassFromString("RenderWidgetHostViewCocoa") else { return }
+        func widgets(_ view: NSView) -> [NSView] {
+            (view.isKind(of: cls) && !view.isHiddenOrHasHiddenAncestor ? [view] : []) + view.subviews.flatMap(widgets)
+        }
+        guard let widget = widgets(content).first else { return }
+        // The dictionary panel only appears for the active app's key window.
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(widget)
+        let parts = spec.split(separator: " ")
+        if parts.first == "point", parts.count == 3, let x = Double(parts[1]), let y = Double(parts[2]),
+           let event = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: x, y: content.bounds.height - y),
+                                          modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                          windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                          clickCount: 1, pressure: 1) {
+            widget.quickLook(with: event)
+            return
+        }
+        // "force x y": a force click at x y with a simulated pressure ramp, through the real controller setup.
+        if parts.first == "force", parts.count == 3, let x = Double(parts[1]), let y = Double(parts[2]),
+           let tab = webTab?() {
+            tab.debugForceClick(atViewPoint: widget.convert(NSPoint(x: x, y: content.bounds.height - y), from: nil), inWidget: widget)
+            return
+        }
+        // "link x y url": the system Look Up panel for a link, as a force click on it shows it.
+        if parts.first == "link", parts.count == 4, let x = Double(parts[1]), let y = Double(parts[2]),
+           let url = URL(string: String(parts[3])) {
+            let v = widget.convert(NSPoint(x: x, y: content.bounds.height - y), from: nil)
+            SXBrowserTab.debugShowLinkLookUp(for: url, rect: NSRect(x: v.x - 30, y: v.y - 8, width: 60, height: 16), in: widget)
+            return
+        }
+        if parts.first == "plain", parts.count == 3, let x = Double(parts[1]), let y = Double(parts[2]) {
+            content.showDefinition(for: NSAttributedString(string: "browser"), at: NSPoint(x: x, y: content.bounds.height - y))
+            return
+        }
     }
 
     /// Replays a trackpad pinch ("<totalMagnification> <seconds> [holdSec] [xf] [yf]") through the app's event queue at

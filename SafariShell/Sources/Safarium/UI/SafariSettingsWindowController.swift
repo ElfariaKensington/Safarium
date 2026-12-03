@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import QuartzCore
 
 /// Native macOS 27 Tahoe Safari Settings window (`⌘,` and `Manage Extensions…`).
@@ -45,7 +46,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
 
         var preferredContentHeight: CGFloat {
             switch self {
-            case .general: return 468
+            case .general: return 542
             case .tabs: return 446
             case .autoFill: return 206
             case .search: return 318
@@ -145,6 +146,8 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
     var onLoadUnpackedExtension: (() -> Void)?
     var onInstallCRXExtension: (() -> Void)?
     var onExtensionsChanged: (() -> Void)?
+    var onDescribeExtension: (() -> Void)?
+    var onEditDescribedExtension: ((BrowserExtensionItem) -> Void)?
     var activePageURLProvider: (() -> String?)?
     var openWebsitesProvider: (() -> [(host: String, favicon: NSImage?)])?
     var onOpenURL: ((URL) -> Void)?
@@ -158,6 +161,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
 
     private let engine: BrowserEngine
     private var selectedPane: Pane = .general
+    private var lastShownDefaultBrowserState: Bool?
     private var extensions: [BrowserExtensionItem] = []
     private var selectedExtensionID: String?
     var selectedWebsiteCategory: WebsiteCategory = .autoPlay
@@ -180,6 +184,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
     private weak var minFontSizePopup: NSPopUpButton?
     private weak var trackingScopePopup: NSPopUpButton?
     private var tabLayoutCards: [String: TabLayoutPreviewCard] = [:]
+    private var aiProviderSettings: [AIProviderFeature: DescribedExtensionProviderSettings] = [:]
 
     private enum PrefKey {
         static let opensWith = "Safarium.Pref.OpensWith"
@@ -535,6 +540,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         let defaultRow = NSView()
         defaultRow.translatesAutoresizingMaskIntoConstraints = false
         let isDefault = BrowserSettings.shared.isDefaultBrowser()
+        lastShownDefaultBrowserState = isDefault
         let defLabel = NSTextField(labelWithString: isDefault ? "Safarium is your default web browser." : "Safarium is not your default web browser.")
         defLabel.translatesAutoresizingMaskIntoConstraints = false
         defLabel.font = NSFont.systemFont(ofSize: 13.0)
@@ -583,19 +589,10 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         ), to: stack, spacingAfter: 10)
 
         // Homepage text field
-        let hpField = NSTextField()
-        hpField.translatesAutoresizingMaskIntoConstraints = false
-        hpField.placeholderString = "https://example.com"
+        let hpField = makeFormTextField(placeholder: "https://example.com")
         hpField.stringValue = UserDefaults.standard.string(forKey: PrefKey.homepage) ?? ""
-        hpField.font = NSFont.systemFont(ofSize: 13.0)
         hpField.target = self
         hpField.action = #selector(homepageFieldCommitted(_:))
-        #if compiler(>=6.4)
-        if #available(macOS 26.0, *) {
-            hpField.borderShape = .roundedRectangle
-        }
-        #endif
-        hpField.widthAnchor.constraint(equalToConstant: 296).isActive = true
         self.homepageField = hpField
         addFormRow(makeTwoColumnRow(label: "Homepage:", control: hpField), to: stack, spacingAfter: 8)
 
@@ -644,7 +641,39 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             caption: "“Safe” files include movies, pictures, sounds, text documents, and archives.",
             key: PrefKey.openSafeFiles,
             defaultValue: false
-        ), to: stack, spacingAfter: 0)
+        ), to: stack, spacingAfter: 16)
+
+        // App Icon
+        let iconPop = NSPopUpButton(frame: .zero, pullsDown: false)
+        iconPop.translatesAutoresizingMaskIntoConstraints = false
+        iconPop.font = NSFont.systemFont(ofSize: 13)
+        iconPop.controlSize = .regular
+        iconPop.addItems(withTitles: ["Safarium", "Safari (Stock)"])
+        if let safariumIcon = AppIconManager.bundledSafariumIcon()?.copy() as? NSImage {
+            safariumIcon.size = NSSize(width: 16, height: 16)
+            iconPop.item(at: 0)?.image = safariumIcon
+        }
+        if let safariIcon = AppIconManager.stockSafariIcon() {
+            safariIcon.size = NSSize(width: 16, height: 16)
+            iconPop.item(at: 1)?.image = safariIcon
+        } else {
+            iconPop.item(at: 1)?.isEnabled = false
+        }
+        iconPop.selectItem(at: BrowserSettings.shared.useStockSafariAppIcon ? 1 : 0)
+        iconPop.target = self
+        iconPop.action = #selector(appIconSelectionChanged(_:))
+        addFormRow(makeTwoColumnRow(label: "App icon:", control: iconPop), to: stack, spacingAfter: 10)
+
+        // App Name
+        let namePop = NSPopUpButton(frame: .zero, pullsDown: false)
+        namePop.translatesAutoresizingMaskIntoConstraints = false
+        namePop.font = NSFont.systemFont(ofSize: 13)
+        namePop.controlSize = .regular
+        namePop.addItems(withTitles: ["Safarium", "Safari"])
+        namePop.selectItem(at: BrowserSettings.shared.useSafariAppName ? 1 : 0)
+        namePop.target = self
+        namePop.action = #selector(appNameSelectionChanged(_:))
+        addFormRow(makeTwoColumnRow(label: "App name:", control: namePop), to: stack, spacingAfter: 0)
 
         return pane
     }
@@ -652,11 +681,33 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
     @objc private func setDefaultBrowserClicked() {
         BrowserSettings.shared.setAsDefaultBrowser { [weak self] ok, err in
             guard let self else { return }
-            if ok {
+            let cancelled = (err as NSError?)?.code == NSUserCancelledError
+            if ok || cancelled {
                 self.selectPane(.general, animated: false)
             } else {
                 let msg = err?.localizedDescription ?? "Choose Safarium under System Settings → Desktop & Dock → Default web browser."
-                self.presentInfoSheet(title: "Set Safarium as Default Browser", message: msg)
+                guard let win = self.window else { return }
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = "Set Safarium as Default Browser"
+                alert.informativeText = msg
+                alert.addButton(withTitle: "Open System Settings…")
+                alert.addButton(withTitle: "Cancel")
+                alert.beginSheetModal(for: win) { response in
+                    if response == .alertFirstButtonReturn,
+                       let prefsURL = URL(string: "x-apple.systempreferences:com.apple.Desktop-Settings.extension") {
+                        NSWorkspace.shared.open(prefsURL)
+                    }
+                }
+            }
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if selectedPane == .general {
+            let nowDefault = BrowserSettings.shared.isDefaultBrowser()
+            if lastShownDefaultBrowserState != nowDefault {
+                selectPane(.general, animated: false)
             }
         }
     }
@@ -691,6 +742,14 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         } else {
             presentInfoSheet(title: "No Webpage Open", message: "Open a webpage in the active tab to set it as your homepage.")
         }
+    }
+
+    @objc private func appIconSelectionChanged(_ sender: NSPopUpButton) {
+        BrowserSettings.shared.useStockSafariAppIcon = (sender.indexOfSelectedItem == 1)
+    }
+
+    @objc private func appNameSelectionChanged(_ sender: NSPopUpButton) {
+        BrowserSettings.shared.useSafariAppName = (sender.indexOfSelectedItem == 1)
     }
 
     // MARK: - 2. Tabs Pane (Exact Safari Tabs Layout + Modern Glass Thumbnails)
@@ -1125,10 +1184,46 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
 
     // MARK: - AI Pane (AI gate access & privacy)
 
+    private func buildAIProviderSettings(for feature: AIProviderFeature) -> DescribedExtensionProviderSettings {
+        let providerPopup = makeCapsulePopup(
+            options: DescribedExtensionProviderSettings.providerOptions(for: feature),
+            selectedIndex: DescribedExtensionProviderSettings.providerIndex(for: feature)
+        ) { [weak self] index in self?.aiProviderSettings[feature]?.selectProvider(at: index) }
+        providerPopup.widthAnchor.constraint(equalToConstant: 296).isActive = true
+        let cliModelPopup = makeCapsulePopup(
+            options: ["Automatic (default)"],
+            selectedIndex: 0
+        ) { [weak self] index in self?.aiProviderSettings[feature]?.selectCLIModel(at: index) }
+        cliModelPopup.widthAnchor.constraint(equalToConstant: 296).isActive = true
+        let settings = DescribedExtensionProviderSettings(
+            feature: feature,
+            popup: providerPopup,
+            cliModelPopup: cliModelPopup,
+            model: makeFormTextField(placeholder: "Model ID"),
+            endpoint: makeFormTextField(placeholder: "Full chat completions URL"),
+            key: makeFormTextField(placeholder: "API key", secure: true),
+            saveButton: makeGlassButton(title: "Save Provider", target: nil, action: nil),
+            makeRow: { [unowned self] label, control in self.makeTwoColumnRow(label: label, control: control) }
+        )
+        aiProviderSettings[feature] = settings
+        settings.onLayoutChanged = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.selectedPane == .ai, let view = self.activePaneView else { return }
+                view.layoutSubtreeIfNeeded()
+                self.resizeWindowContent(height: self.measuredContentHeight(for: .ai, view: view), animated: false)
+            }
+        }
+        return settings
+    }
+
     private func buildAIPane() -> NSView {
         let pane = makeFormPaneBase(helpTopic: "AI Settings", showHelp: false)
         let stack = makeFormStack(in: pane, topInset: 20)
         let notify: (Any) -> Void = { _ in NotificationCenter.default.post(name: AIGateStore.didChange, object: nil) }
+
+        for feature: AIProviderFeature in [.describedExtension, .notifyMe] {
+            addFormRow(buildAIProviderSettings(for: feature), to: stack, spacingAfter: 20)
+        }
 
         addFormRow(makeFormCheckboxRow(
             label: "AI access:",
@@ -1175,12 +1270,12 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         buttons.spacing = 8
         addFormRow(makeTwoColumnRow(label: nil, control: buttons), to: stack, spacingAfter: 10)
 
-        let where_ = NSTextField(wrappingLabelWithString: "AIs find the gate at \(AIGate.shared.directory.path) (README.md, safarium-ai, safarium-ai-mcp). New AIs ask for permission in a popup.")
+        let where_ = NSTextField(wrappingLabelWithString: "Use Copy AI Instructions to connect an assistant. You can revoke access at any time.")
         where_.font = NSFont.systemFont(ofSize: 11.5)
         where_.textColor = .secondaryLabelColor
-        where_.preferredMaxLayoutWidth = 420
+        where_.preferredMaxLayoutWidth = 365
         where_.translatesAutoresizingMaskIntoConstraints = false
-        where_.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        where_.widthAnchor.constraint(equalToConstant: 365).isActive = true
         addFormRow(makeTwoColumnRow(label: nil, control: where_), to: stack, spacingAfter: 0)
 
         if aiStoreObserver == nil {
@@ -1880,6 +1975,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         privCheck.translatesAutoresizingMaskIntoConstraints = false
         privCheck.font = NSFont.systemFont(ofSize: 12.5)
         privCheck.state = ext.allowInPrivate ? .on : .off
+        privCheck.isEnabled = DescribedExtensionDraft.read(at: ext.installPath) == nil
         privWrap.addSubview(privCheck)
         NSLayoutConstraint.activate([
             privCheck.leadingAnchor.constraint(equalTo: privWrap.leadingAnchor, constant: 16),
@@ -1895,6 +1991,12 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         permHdr.font = NSFont.systemFont(ofSize: 12.5)
         permHdr.textColor = .labelColor
         bodyStack.addArrangedSubview(permHdr)
+        if !privCheck.isEnabled {
+            bodyStack.addArrangedSubview(makeGlassButton(
+                title: "Edit Extension…", target: self, action: #selector(handleEditDescribedExtension)
+            ))
+        }
+
 
         let warningCard = PermissionWarningCardView(
             headline: meta.permissionHeadline,
@@ -1976,6 +2078,11 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         let store = NSMenuItem(title: "Chrome Web Store…", action: #selector(handleAddFromWebStore), keyEquivalent: "")
         store.target = self
         menu.addItem(store)
+        if engine.isRealChromium {
+            let describe = NSMenuItem(title: "Describe Extension…", action: #selector(handleDescribeExtension), keyEquivalent: "")
+            describe.target = self
+            menu.addItem(describe)
+        }
         menu.addItem(.separator())
 
         let unpacked = NSMenuItem(title: "Load Unpacked Extension…", action: #selector(handleAddUnpacked), keyEquivalent: "")
@@ -1987,6 +2094,13 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         menu.addItem(crx)
 
         menu.popUp(positioning: nil, at: NSPoint(x: 8, y: anchor.bounds.height + 4), in: anchor)
+    }
+
+    @objc private func handleDescribeExtension() { onDescribeExtension?() }
+
+    @objc private func handleEditDescribedExtension() {
+        guard let item = extensions.first(where: { $0.id == selectedExtensionID }) else { return }
+        onEditDescribedExtension?(item)
     }
 
     @objc private func handleAddFromWebStore() { onOpenChromeWebStore?() }
@@ -2455,6 +2569,18 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         hStack.spacing = 10
         hStack.translatesAutoresizingMaskIntoConstraints = false
         return (makeTwoColumnRow(label: label, control: hStack, minHeight: 24), pop)
+    }
+
+    private func makeFormTextField(placeholder: String, secure: Bool = false) -> NSTextField {
+        let field: NSTextField = secure ? NSSecureTextField() : NSTextField()
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.placeholderString = placeholder
+        field.font = NSFont.systemFont(ofSize: 13)
+        #if compiler(>=6.4)
+        if #available(macOS 26.0, *) { field.borderShape = .roundedRectangle }
+        #endif
+        field.widthAnchor.constraint(equalToConstant: 296).isActive = true
+        return field
     }
 
     private func makeGlassButton(title: String, target: AnyObject?, action: Selector?) -> NSButton {

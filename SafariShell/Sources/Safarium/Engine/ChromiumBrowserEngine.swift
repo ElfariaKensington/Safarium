@@ -198,6 +198,28 @@ final class ChromiumBrowserEngine: NSObject, BrowserEngine, SXEngineExtensionDel
         }
     }
 
+    func installDescribedExtensionPackage(atPath path: String, completion: @escaping (Result<String, Error>) -> Void) {
+        runtime.loadUnpackedExtension(atPath: path) { [weak self] item, error in
+            if let item, error == nil {
+                self?.notifyExtensionsDidUpdate()
+                completion(.success(item.extensionID))
+            } else {
+                completion(.failure(error ?? DescribedExtensionError.message("Chromium could not install this extension.")))
+            }
+        }
+    }
+
+    func deleteDescribedExtension(withID extensionID: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        runtime.uninstallExtension(withID: extensionID) { [weak self] success, error in
+            if success && error == nil {
+                self?.notifyExtensionsDidUpdate()
+                completion(.success(()))
+            } else {
+                completion(.failure(error ?? DescribedExtensionError.message("Chromium could not delete this extension. Try again.")))
+            }
+        }
+    }
+
     @discardableResult
     func installExtensionFromCRX(atPath path: String) -> Bool {
         var isDir: ObjCBool = false
@@ -622,9 +644,22 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     }
 
     func setTabActive(_ active: Bool) {
+        setTabActive(active, keepSurfaceWarm: false)
+    }
+
+    func setTabActive(_ active: Bool, keepSurfaceWarm: Bool) {
         isShellActive = active
-        sxTab?.setTabActive(active && !showingStartPage)
-        contentView.isHidden = !(active && !showingStartPage)
+        let effectiveActive = active && !showingStartPage
+        let effectiveWarm = !effectiveActive && keepSurfaceWarm && !showingStartPage
+        sxTab?.setTabActive(effectiveActive, keepSurfaceWarm: effectiveWarm)
+        if !effectiveWarm {
+            contentView.isHidden = !effectiveActive
+        }
+    }
+
+    var isSurfaceWarm: Bool {
+        guard !showingStartPage else { return false }
+        return sxTab?.isSurfaceWarm ?? !contentView.isHidden
     }
 
     func focusWebContent() {
@@ -998,6 +1033,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     func executeJavaScriptInAllFrames(_ script: String) {
         guard !showingStartPage else { return }
         sxTab?.executeJavaScript(inAllFrames: script)
+    }
+
+    func showLookUp(forSelectedText text: String, at point: NSPoint) {
+        sxTab?.showLookUp(forSelectedText: text, atViewPoint: point)
     }
 
     func sendDevToolsMethod(_ method: String, params: [String: Any]?, timeout: TimeInterval,

@@ -1,6 +1,61 @@
 import AppKit
 import UniformTypeIdentifiers
 
+enum AppIconManager {
+    private static let stockSafariPaths: [String] = [
+        "/System/Cryptexes/App/System/Applications/Safari.app",
+        "/Applications/Safari.app"
+    ]
+
+    static func stockSafariIcon() -> NSImage? {
+        let fm = FileManager.default
+        for rawPath in stockSafariPaths where fm.fileExists(atPath: rawPath) {
+            // Resolve symlinks first (/Applications/Safari.app is a symlink to the Cryptex bundle);
+            // otherwise NSWorkspace.icon(forFile:) returns an alias-badged icon with a shortcut arrow.
+            let resolvedPath = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path
+            // Icon Services images have a 32pt logical size even when they contain larger renditions.
+            // App-switcher consumers can flatten that dynamic image at 32px. Load Safari's original
+            // multi-resolution ICNS instead so Dock and Alt-Tab receive the full 512/1024px artwork.
+            if let bundle = Bundle(path: resolvedPath) {
+                let names = [bundle.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+                             bundle.object(forInfoDictionaryKey: "CFBundleIconName") as? String,
+                             "AppIconUpdated", "AppIcon"].compactMap { $0 }
+                for name in names {
+                    let stem = (name as NSString).deletingPathExtension
+                    if let url = bundle.url(forResource: stem, withExtension: "icns"),
+                       let image = NSImage(contentsOf: url), image.isValid,
+                       (image.representations.map(\.pixelsWide).max() ?? 0) >= 512 {
+                        return image
+                    }
+                }
+            }
+            let icon = NSWorkspace.shared.icon(forFile: resolvedPath)
+            if icon.isValid, let copy = icon.copy() as? NSImage {
+                copy.size = NSSize(width: 512, height: 512)
+                return copy
+            }
+        }
+        return nil
+    }
+
+    static func bundledSafariumIcon() -> NSImage? {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return NSImage(named: NSImage.applicationIconName)
+    }
+
+    static func applyCurrentPreference() {
+        let useStock = BrowserSettings.shared.useStockSafariAppIcon
+        if useStock, let safariIcon = stockSafariIcon() {
+            NSApp.applicationIconImage = safariIcon
+        } else {
+            NSApp.applicationIconImage = bundledSafariumIcon()
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var engine: BrowserEngine!
     private var windowControllers: [SafariWindowController] = []
@@ -8,7 +63,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsWindowController: SafariSettingsWindowController?
     private var privacyReportWindowController: PrivacyReportWindowController?
 
+    private var appMenuTopItem: NSMenuItem?
     private var appMenuRef: NSMenu?
+    private var aboutAppMenuItem: NSMenuItem?
+    private var appExtensionsMenuItem: NSMenuItem?
+    private var hideAppMenuItem: NSMenuItem?
+    private var quitAppMenuItem: NSMenuItem?
     private var fileMenuRef: NSMenu?
     private var saveAsMenuItem: NSMenuItem?
     private var settingsForDomainMenuItem: NSMenuItem?
@@ -31,6 +91,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isTerminatingApp = false
     private var isHandlingExternalTermination = false
     private var isRestoringInitialSession = false
+    private var didFinishInitialLaunch = false
+    private var pendingExternalOpenURLs: [URL] = []
     private var terminationSignalSources: [DispatchSourceSignal] = []
     private var workspacePowerOffObserver: NSObjectProtocol?
     private var workspaceSessionResignObserver: NSObjectProtocol?
@@ -408,7 +470,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Disable macOS/Chromium built-in HistorySwiper circular Back/Forward arrow overlay;
         // Safarium's native SwipeNavigationController owns 120Hz Safari page-slide gestures exclusively.
         UserDefaults.standard.set(false, forKey: "AppleEnableSwipeNavigateWithScrolls")
+        AppIconManager.applyCurrentPreference()
+        ProcessInfo.processInfo.processName = BrowserSettings.shared.effectiveAppDisplayName
         setupMainMenu()
+        applyAppDisplayName()
         DispatchQueue.main.async { [weak self] in if let self { AIGate.shared.start(app: self) } }
         if ProcessInfo.processInfo.environment["SAFARIUM_FREEZE_DEBUG"] != nil {
             // Debug-only hook for automated animation measurements (scripts/flicker): toggles Tab Overview through the
@@ -445,6 +510,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let window = self?.activeWindowController?.window else { return }
                 DebugTrackpadReplay.pinch(spec: (note.object as? String) ?? "-1.2 0.45", in: window)
             }
+            // "point x y" runs a trackpad Look Up (force click / three-finger tap) at a window point (top-left origin);
+            // "menu x y word" runs the context menu's Look Up for the page's selection as if right-clicked at x y.
+            DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("SafariumDebugLookUp"), object: nil, queue: .main
+            ) { [weak self] note in
+                guard let controller = self?.activeWindowController, let window = controller.window else { return }
+                let spec = (note.object as? String) ?? "selection"
+                let parts = spec.split(separator: " ")
+                if parts.first == "menu", parts.count == 4, let x = Double(parts[1]), let y = Double(parts[2]) {
+                    controller.debugLookUp(text: String(parts[3]), at: NSPoint(x: x, y: y))
+                } else {
+                    DebugTrackpadReplay.lookUp(spec: spec, in: window) { [weak controller] in controller?.debugForegroundWebTab }
+                }
+            }
+            DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("SafariumDebugNotifyMe"), object: nil, queue: .main
+            ) { [weak self] note in
+                self?.activeWindowController?.debugNotifyMe(open: (note.object as? String) != "close")
+            }
             DistributedNotificationCenter.default().addObserver(
                 forName: Notification.Name("SafariumDebugNewTab"), object: nil, queue: .main
             ) { [weak self] _ in
@@ -480,6 +564,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         engine.applySettings(BrowserSettings.shared.enginePreferencesDictionary())
         engine.syncPrivacyPolicy(BrowserSettings.shared.privacyPolicyDictionary())
 
+        NotifyMeService.shared.start(with: engine)
+
         settingsObserver = NotificationCenter.default.addObserver(
             forName: .safariumSettingsDidChange,
             object: nil,
@@ -491,6 +577,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let key = note.userInfo?["key"] as? String ?? ""
             if key == BrowserSettings.Key.removeHistory {
                 AssetLoader.shared.pruneHistoryIfNeeded()
+            } else if key == BrowserSettings.Key.useStockSafariAppIcon {
+                AppIconManager.applyCurrentPreference()
+            } else if key == BrowserSettings.Key.useSafariAppName {
+                self.applyAppDisplayName()
             } else if key == BrowserSettings.Key.showDeveloperFeatures {
                 self.developMenuItem?.isHidden = !BrowserSettings.shared.showDeveloperFeatures
             }
@@ -561,6 +651,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if ProcessInfo.processInfo.environment["SAFARIUM_DESKTOP"] == nil {
             NSApp.activate(ignoringOtherApps: true)
         }
+        didFinishInitialLaunch = true
+        if !pendingExternalOpenURLs.isEmpty {
+            let queued = pendingExternalOpenURLs
+            pendingExternalOpenURLs.removeAll()
+            openExternalURLs(queued)
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let supported = urls.filter { url in
+            let scheme = url.scheme?.lowercased() ?? ""
+            return scheme == "http" || scheme == "https" || scheme == "file"
+        }
+        guard !supported.isEmpty else { return }
+        if !didFinishInitialLaunch {
+            pendingExternalOpenURLs.append(contentsOf: supported)
+            return
+        }
+        openExternalURLs(supported)
+    }
+
+    private func openExternalURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let targetController: SafariWindowController
+        if let existing = activeWindowController ?? windowControllers.first(where: { !$0.isPrivate }) ?? windowControllers.first {
+            targetController = existing
+        } else {
+            openNewWindow(url: urls.first, isPrivate: false)
+            if urls.count > 1, let created = activeWindowController ?? windowControllers.last {
+                for url in urls.dropFirst() {
+                    created.createNewTab(url: url, activate: true)
+                }
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        for url in urls {
+            targetController.createNewTab(url: url, activate: true)
+        }
+        targetController.showWindow(nil)
+        targetController.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -568,6 +700,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             persistAllStateImmediately(flushDisk: true)
         }
         return .terminateNow
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        NotifyMeService.shared.refreshNotificationPermission()
     }
 
     func applicationWillResignActive(_ notification: Notification) {
@@ -581,6 +717,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         isTerminatingApp = true
         AIGate.shared.stop()
+        NotifyMeService.shared.stop()
         if ProcessInfo.processInfo.environment["SAFARIUM_QUIT_DEBUG"] != nil {
             FileHandle.standardError.write(String(format: "[Quit] %.3f applicationWillTerminate\n", CFAbsoluteTimeGetCurrent()).data(using: .utf8)!)
         }
@@ -653,17 +790,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    private func applyAppDisplayName() {
+        let name = BrowserSettings.shared.effectiveAppDisplayName
+        ProcessInfo.processInfo.processName = name
+        appMenuTopItem?.title = name
+        appMenuRef?.title = name
+        aboutAppMenuItem?.title = "About \(name)"
+        appExtensionsMenuItem?.title = "\(name) Extensions…"
+        hideAppMenuItem?.title = "Hide \(name)"
+        quitAppMenuItem?.title = "Quit \(name)"
+    }
+
     private func setupMainMenu() {
         let mainMenu = NSMenu()
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
 
-        // 1. Safarium (App Menu)
-        let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu(title: "Safarium")
+        // 1. App Menu (Safarium / Safari)
+        let appMenuItem = NSMenuItem(title: appName, action: nil, keyEquivalent: "")
+        self.appMenuTopItem = appMenuItem
+        let appMenu = NSMenu(title: appName)
         appMenu.delegate = self
         self.appMenuRef = appMenu
 
-        appMenu.addItem(makeMenuItem("About Safarium", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
-        appMenu.addItem(makeMenuItem("Safarium Extensions…", action: #selector(manageExtensionsAction)))
+        let aboutItem = makeMenuItem("About \(appName)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        self.aboutAppMenuItem = aboutItem
+        appMenu.addItem(aboutItem)
+        let extItem = makeMenuItem("\(appName) Extensions…", action: #selector(manageExtensionsAction))
+        self.appExtensionsMenuItem = extItem
+        appMenu.addItem(extItem)
         appMenu.addItem(.separator())
         appMenu.addItem(makeMenuItem("Settings…", action: #selector(openSettingsAction), keyEquivalent: ",", symbol: "gearshape"))
         appMenu.addItem(makeMenuItem("Privacy Report…", action: #selector(openPrivacyReportAction), symbol: "shield.lefthalf.filled"))
@@ -684,11 +838,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.servicesMenu = servicesMenu
         appMenu.addItem(.separator())
 
-        appMenu.addItem(makeMenuItem("Hide Safarium", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        let hideItem = makeMenuItem("Hide \(appName)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        self.hideAppMenuItem = hideItem
+        appMenu.addItem(hideItem)
         appMenu.addItem(makeMenuItem("Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h", modifiers: [.command, .option]))
         appMenu.addItem(makeMenuItem("Show All", action: #selector(NSApplication.unhideAllApplications(_:))))
         appMenu.addItem(.separator())
-        appMenu.addItem(makeMenuItem("Quit Safarium", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        let quitItem = makeMenuItem("Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        self.quitAppMenuItem = quitItem
+        appMenu.addItem(quitItem)
 
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
@@ -882,6 +1040,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let extMenu = NSMenu(title: "Extensions")
         extMenu.addItem(makeMenuItem("Chrome Web Store…", action: #selector(openChromeWebStoreAction), symbol: "bag"))
         extMenu.addItem(makeMenuItem("Manage Extensions…", action: #selector(manageExtensionsAction), symbol: "puzzlepiece.extension"))
+        extMenu.addItem(makeMenuItem("Describe Extension…", action: #selector(describeExtensionAction), symbol: "wand.and.stars"))
         extMenu.addItem(.separator())
         extMenu.addItem(makeMenuItem("Load Unpacked Extension…", action: #selector(loadUnpackedExtensionAction)))
         extMenu.addItem(makeMenuItem("Install .crx Extension…", action: #selector(installCRXExtensionAction)))
@@ -1413,10 +1572,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func clearAllDataAction() {
+    @MainActor @objc private func clearAllDataAction() {
         presentClearAllDataConfirmation(over: activeWindowController?.window)
     }
 
+    @MainActor
     func presentClearAllDataConfirmation(over hostWindow: NSWindow?) {
         let alert = NSAlert()
         alert.alertStyle = .critical
@@ -1440,6 +1600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @MainActor
     private func wipeEntireProfileAndRelaunch() {
         isWipingAllData = true
 
@@ -1454,6 +1615,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             wc.window?.orderOut(nil)
             wc.close()
         }
+        NotifyMeService.shared.stop()
         engine?.shutdown()
         engine = nil
 
@@ -1619,6 +1781,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let target = self.activeWindowController ?? self.openNewWindow()
                 target?.promptInstallCRXExtension()
             }
+            vc.onDescribeExtension = { [weak self] in self?.describeExtensionAction() }
+            vc.onEditDescribedExtension = { [weak self] item in
+                guard let self else { return }
+                let target = self.aiWindowControllers.first(where: { !$0.isPrivate }) ?? self.openNewWindow()
+                target?.window?.makeKeyAndOrderFront(nil)
+                target?.showDescribedExtensionEditor(for: item)
+            }
             vc.onExtensionsChanged = { [weak self] in
                 guard let self else { return }
                 for wc in self.windowControllers {
@@ -1694,6 +1863,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func manageExtensionsAction() {
         showSettingsWindow(pane: .extensions)
+    }
+
+    @objc private func describeExtensionAction() {
+        let target = aiWindowControllers.first(where: { !$0.isPrivate }) ?? openNewWindow()
+        target?.window?.makeKeyAndOrderFront(nil)
+        target?.showDescribeExtension()
     }
 
     @objc private func loadUnpackedExtensionAction() {

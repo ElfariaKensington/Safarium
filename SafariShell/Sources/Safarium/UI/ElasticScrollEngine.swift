@@ -249,6 +249,8 @@ final class ElasticScrollEngine: NSObject {
     private weak var targetView: NSView?
     private weak var spinnerView: PullToRefreshView?
     private var displayLink: CADisplayLink?
+    /// Keeps the display link ticking while momentum nears an edge (see `warmDisplayLinkIfNearingEdge`).
+    private var displayLinkWarmUntil: CFTimeInterval = 0
 
     /// WebKit scroll-space overhang (`< 0` = top overhang, `> 0` = bottom overhang).
     private var stretchY: CGFloat = 0
@@ -807,6 +809,7 @@ final class ElasticScrollEngine: NSObject {
         let scrollDY = -deltaY
         recordVelocitySample(scrollDeltaY: scrollDY, timestamp: ts)
         let scrollVelY = currentScrollVelocityY(fallbackScrollDeltaY: scrollDY)
+        warmDisplayLinkIfNearingEdge(scrollDY: scrollDY, velocity: scrollVelY)
 
         guard scrollDY != 0 else {
             // Sideways momentum (carousel flick) always reaches the page, even mid-bounce.
@@ -1766,6 +1769,11 @@ final class ElasticScrollEngine: NSObject {
             targetStretchY: targetStretchY,
             easeFromRest: easeFromRest && clampedVel == 0
         )
+        // A paused display link resumes a frame or two late, which held the page still for those frames
+        // right as it hit the edge. Put the first bounce frame into this transaction instead.
+        if keyboardGlide == nil, displayLink?.isPaused ?? true {
+            stepAnimation(at: now + expectedFrameInterval)
+        }
 
         if ScrollDebugLog.isEnabled && abs(clampedVel) > 0 {
             let peakStretch = AppKitElasticity.elasticDelta(
@@ -1885,6 +1893,7 @@ final class ElasticScrollEngine: NSObject {
 
     private func updateDisplayLinkRunningState() {
         let needsTick = (rubberBandAnimation != nil) || (keyboardGlide != nil) || isRefreshingSpinnerActive
+            || CACurrentMediaTime() < displayLinkWarmUntil
         guard needsTick else {
             displayLink?.isPaused = true
             return
@@ -1900,6 +1909,12 @@ final class ElasticScrollEngine: NSObject {
         displayLink?.isPaused = false
     }
 
+    private var expectedFrameInterval: CFTimeInterval {
+        if let link = displayLink, link.duration > 0 { return link.duration }
+        let fps = targetView?.window?.screen?.maximumFramesPerSecond ?? 0
+        return 1.0 / Double(fps > 0 ? fps : 120)
+    }
+
     private func tearDownDisplayLink() {
         displayLink?.invalidate()
         displayLink = nil
@@ -1908,6 +1923,17 @@ final class ElasticScrollEngine: NSObject {
     @objc private func handleDisplayLinkTick(_ link: CADisplayLink) {
         let presentationTime = link.targetTimestamp > link.timestamp ? link.targetTimestamp : link.timestamp
         stepAnimation(at: presentationTime)
+        if rubberBandAnimation == nil, keyboardGlide == nil { updateDisplayLinkRunningState() }
+    }
+
+    /// A paused display link resumes a frame or two after it is asked to, so a bounce launched from a paused link
+    /// lost its first frames. Momentum that can reach an edge within ~120 ms keeps the link ticking instead.
+    private func warmDisplayLinkIfNearingEdge(scrollDY: CGFloat, velocity: CGFloat) {
+        guard scrollDY != 0, metrics.isVerticallyScrollable else { return }
+        let distance = scrollDY < 0 ? estimatedScrollY : metrics.maxScrollY - estimatedScrollY
+        guard distance < max(abs(velocity), abs(scrollDY) * 120) * 0.12 else { return }
+        displayLinkWarmUntil = CACurrentMediaTime() + 0.15
+        if displayLink?.isPaused ?? true { updateDisplayLinkRunningState() }
     }
 
     private func logWheelStepIfEnabled(phase: UInt, momentumPhase: UInt, wheelDY: CGFloat) {

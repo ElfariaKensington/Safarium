@@ -1,0 +1,53 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Interaction performance fixture</title>
+<style>
+  * { box-sizing: border-box }
+  html { background: #101724; color: #d1dbec; font: 16px system-ui }
+  body { margin: 0 }
+  header { position: sticky; top: 0; background: #172135; padding: 16px; z-index: 1 }
+  .row { height: 72px; padding: 20px; border-bottom: 1px solid #314057 }
+  #inner { height: 280px; overflow: auto; border: 2px solid #697e9e }
+  #horizontal { width: 100%; overflow: auto }
+  #horizontal div { width: 5000px; height: 100px; background: repeating-linear-gradient(90deg,#233954 0 80px,#344053 80px 160px) }
+  #animation { position: fixed; right: 30px; bottom: 30px; width: 48px; height: 48px; background: #4c718e;
+    animation: pulse 1s ease-in-out infinite alternate; pointer-events: none }
+  @keyframes pulse { to { transform: translateX(-80px) rotate(180deg); opacity: .5 } }
+</style>
+<header>Scrolling, nested scrolling, sticky header and compositor animation</header>
+<div id="inner"></div>
+<div id="horizontal"><div></div></div>
+<main></main><div id="animation"></div>
+<script>
+  for (const [selector, count] of [['main', 600], ['#inner', 60]]) {
+    const parent = document.querySelector(selector);
+    for (let i = 0; i < count; i++) {
+      const row = document.createElement('div'); row.className = 'row';
+      row.textContent = `${selector} row ${i}`;
+      row.style.background = `hsl(${210 + i % 30} 25% ${10 + i % 8}%)`;
+      parent.append(row);
+    }
+  }
+  window.startFrameMeasurement = function () {
+    window.frameMeasurement = { gaps: [], positions: [], active: true };
+    const result = window.frameMeasurement;
+    let last;
+    function frame(time) {
+      if (!result.active) return;
+      if (last !== undefined) { result.gaps.push(time - last); result.positions.push(scrollY); }
+      last = time; requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  };
+  window.stopFrameMeasurement = function () {
+    const result = window.frameMeasurement; result.active = false;
+    const gaps = result.gaps.slice().sort((a,b) => a-b);
+    return { frames: gaps.length, median: gaps[Math.floor(gaps.length/2)],
+      p95: gaps[Math.floor(gaps.length*.95)], max: gaps.at(-1),
+      over25ms: gaps.filter(x => x > 25).length,
+      startY: result.positions[0], endY: scrollY,
+      innerY: document.querySelector('#inner').scrollTop,
+      horizontalX: document.querySelector('#horizontal').scrollLeft,
+      pageScale: visualViewport.scale };
+  };
+</script>

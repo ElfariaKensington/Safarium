@@ -75,6 +75,7 @@ for helper_src in "${BUILD_DIR}/helpers/"*.app; do
 done
 
 # 4. Ad-hoc sign frameworks, helpers, and dylib with Safarium entitlements
+codesign --force --sign - "${FRAMEWORKS_DIR}/Chromium Embedded Framework.framework" >/dev/null
 codesign --force --sign - "${FRAMEWORKS_DIR}/libSafariumBrowserCore.dylib" >/dev/null 2>&1 || true
 for helper_app in "${FRAMEWORKS_DIR}/"*Helper*.app; do
   codesign --force --sign - --entitlements "${ENTITLEMENTS}" "${helper_app}" >/dev/null 2>&1 || true

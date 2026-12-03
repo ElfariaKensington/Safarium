@@ -756,7 +756,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         progressBarHostView.layer?.addSublayer(progressBarLayer)
 
         let centerX = centeredTitleStack.centerXAnchor.constraint(equalTo: activePillSurfaceView.centerXAnchor)
-        centerX.priority = .init(740)
+        // Keep below `activeDisplayLabel`'s horizontal compression resistance (`.defaultLow` = 250) so long URLs
+        // expand left to `leading = 10` before truncating, while short URLs remain centered in the pill.
+        centerX.priority = .init(240)
 
         let titleLeading = centeredTitleStack.leadingAnchor.constraint(greaterThanOrEqualTo: activePillSurfaceView.leadingAnchor, constant: 10)
         let titleTrailing = centeredTitleStack.trailingAnchor.constraint(lessThanOrEqualTo: activePillSurfaceView.trailingAnchor, constant: -34)
@@ -2119,7 +2121,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let targetCenterX = computeTrackCenterOffset(slotCount: totalSlots, trackWidth: targetW)
 
         // Animate when tab structure (open/close/reorder/drop-placeholder), pinned-active state, sidebar,
-        // or toolbar-chain width changes — NEVER slide the active pill sideways on a plain tab switch!
+        // or toolbar-chain width changes — NEVER slide or animate on a plain tab switch!
         let phSig = externalDropPlaceholder.map { "\($0.tabID)@\($0.index)" } ?? ""
         let pinnedSig = visible.map { $0.isPinned ? ($0.isActive ? "PA" : "P") : "N" }.joined()
         let structureSig = visible.map(\.id).joined(separator: ",") + "|p=\(pinnedSig)|h=\(hiddenDraggedTabID ?? "")|ph=\(phSig)|\(isSidebarOpen)|dc=\(isDistractionControlActive)"
@@ -2156,9 +2158,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
         currentTrackTargetWidth = targetTrackFrame.width
 
-        // Plain tab switch (A -> B, neither closed): never slide the active pill sideways across the bar.
-        // If the toolbar chain is animating simultaneously (e.g. back/forward popping in/out), snap the
-        // promoted pill onto its own old slot first, then animate the track + slots to the new bounds.
+        // Plain tab switch (A -> B, neither closed): snap immediately without tab-switch animation.
         let isPlainTabSwitch = activeChanged && !prevActiveWasClosed && !structureChanged
         let effectiveShouldAnimate = (isPlainTabSwitch && !syncAnimatingFrame) ? false : shouldAnimate
         let isOpeningNewActiveTab = effectiveShouldAnimate && activeChanged && !prevActiveWasClosed && structureChanged && totalSlots > prevSlotCount
@@ -2727,7 +2727,29 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             }
         }
 
+        // Distribute any `floor(...)` remainder from `slotMetrics` (+1pt across regular inactive slots,
+        // with any remaining fraction absorbed by the last slot) so the rightmost tab always lands flush
+        // at `trackWidth` (`innerInset` from the track's right edge) with zero extra trailing overhang.
+        var trailingRemainderPx: Int = 0
+        let distributeRemainder = (hoverLockedRegularSlotWidth == nil && slots.count >= 2)
+        if distributeRemainder {
+            let regularSlots = max(0, totalSlots - inactivePinnedCount)
+            let regularInactiveCount = max(0, regularSlots - (hasVisibleActive ? 1 : 0))
+            let pinnedGap: CGFloat = (inactivePinnedCount > 0 && regularSlots > 0) ? SafariMetrics.pinnedGroupGap : 0.0
+            let interGaps: CGFloat = CGFloat(max(0, regularSlots - 1)) * SafariMetrics.tabPillSpacing
+            let usedW = CGFloat(inactivePinnedCount) * pinnedSlotW
+                + pinnedGap
+                + interGaps
+                + (hasVisibleActive ? activeW : 0.0)
+                + CGFloat(regularInactiveCount) * eachOtherW
+            let rem = Int(floor(max(0.0, w - usedW) + 0.001))
+            if rem > 0 {
+                trailingRemainderPx = rem
+            }
+        }
+
         for (slotIdx, entry) in slots.enumerated() {
+            let isLastSlot = (slotIdx == slots.count - 1)
             let slotW: CGFloat
             let isAct: Bool
             let isPlaceholder: Bool
@@ -2738,7 +2760,15 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 isAct = false
                 isPlaceholder = true
                 isInactivePinned = false
-                slotW = eachOtherW
+                var phW = eachOtherW
+                if trailingRemainderPx > 0 {
+                    phW += 1.0
+                    trailingRemainderPx -= 1
+                }
+                if isLastSlot && distributeRemainder {
+                    phW = max(phW, w - curX)
+                }
+                slotW = phW
                 lastExternalPlaceholderSlotRectInTrack = NSRect(
                     x: curX + innerInset,
                     y: innerInset,
@@ -2751,7 +2781,11 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 isAct = tab.isActive
                 isInactivePinned = tab.isPinned && !tab.isActive
                 if isAct {
-                    slotW = activeW
+                    var actW = activeW
+                    if isLastSlot && distributeRemainder {
+                        actW = max(actW, w - curX)
+                    }
+                    slotW = actW
                     let f = NSRect(x: curX + innerInset, y: innerInset, width: max(40, slotW - innerInset * 2.0), height: h - innerInset * 2.0)
                     lastActiveTargetFrame = f
                     let cr = f.height * 0.5
@@ -2795,7 +2829,15 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         updateActiveFocusRing(forFrame: f, editing: isEditingAddress, animated: false)
                     }
                 } else {
-                    slotW = tab.isPinned ? pinnedSlotW : eachOtherW
+                    var inactW = tab.isPinned ? pinnedSlotW : eachOtherW
+                    if !tab.isPinned && trailingRemainderPx > 0 {
+                        inactW += 1.0
+                        trailingRemainderPx -= 1
+                    }
+                    if isLastSlot && distributeRemainder && !tab.isPinned {
+                        inactW = max(inactW, w - curX)
+                    }
+                    slotW = inactW
                     if inactiveIdx < inactiveTabViews.count {
                         let v = inactiveTabViews[inactiveIdx]
                         let f = NSRect(x: curX, y: 0, width: max(20, slotW), height: h)
@@ -2913,6 +2955,30 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 progressBarHostView.alphaValue = 0.0
                 updateProgressBarFrame(animated: false)
                 updateActiveHoverControls()
+                return
+            }
+
+            // Returning to a tab that is already visibly mid-load: resume its live progress immediately
+            // without resetting the bar to 0% or delaying 140ms as if loading restarted from scratch.
+            if clampedRaw > 0.05 && clampedRaw < 0.99 {
+                if pendingImmediateLoadingTabID == tabID {
+                    pendingImmediateLoadingTabID = nil
+                }
+                let resumedProgress = max(0.08, min(0.95, clampedRaw))
+                wasProgressLoading = true
+                lastRawProgress = clampedRaw
+                displayedProgress = resumedProgress
+                progressBarLayer.backgroundColor = HDRColorFactory.accentColor(for: window?.screen, alpha: 0.92).cgColor
+                isShowingLoadingUI = true
+                progressBarHostView.isHidden = false
+                progressBarHostView.alphaValue = 1.0
+                updateProgressBarFrame(animated: false)
+                updateActiveHoverControls()
+                if displayedProgress < 0.28 {
+                    startPreResponseTrickleTimer()
+                } else {
+                    stopProgressTrickleTimer()
+                }
                 return
             }
         }

@@ -225,7 +225,7 @@ final class NavigationContinuityTests: HermeticTestCase {
         )
         let webSnapView = SwipeSnapshotLayerView(frame: stageRect, payload: webPayload, topContentInset: 52.0)
         webSnapView.layoutSubtreeIfNeeded()
-        let webSublayer = webSnapView.layer?.sublayers?.first
+        let webSublayer = webSnapView.translationLayer.sublayers?.first
         XCTAssertEqual(webSublayer?.frame, CGRect(x: 0, y: 0, width: 1200, height: 696),
                        "Web snapshot must sit at y = 0..696 (matching webContentHost 1:1 with zero 52pt vertical jump)")
 
@@ -237,7 +237,7 @@ final class NavigationContinuityTests: HermeticTestCase {
         )
         let nativeSnapView = SwipeSnapshotLayerView(frame: stageRect, payload: nativePayload, topContentInset: 52.0)
         nativeSnapView.layoutSubtreeIfNeeded()
-        let nativeSublayer = nativeSnapView.layer?.sublayers?.first
+        let nativeSublayer = nativeSnapView.translationLayer.sublayers?.first
         XCTAssertEqual(nativeSublayer?.frame, CGRect(x: 0, y: 0, width: 1200, height: 748),
                        "Full-bleed Start/History/Inspect snapshot must span full 0..748 stage height")
     }
@@ -267,12 +267,19 @@ final class NavigationContinuityTests: HermeticTestCase {
         XCTAssertFalse(wc.navigationTransitionCoordinator.isTransitionActive,
                        "Recently active warm tab (< 2.5s) switches immediately without veil overhead")
 
-        // The tab switched away from stays visible underneath (the new one is ordered in front) until the new tab is
-        // on screen: hiding a Chromium view drops its picture at once, which showed as a blank frame between tabs.
-        XCTAssertFalse(tab1.contentView.isHidden, "Outgoing tab is hidden only after the incoming tab is on screen")
+        // Visited background tabs stay warm (unhidden) in memory behind the opaque divider view so switching back
+        // is an instant 0 ms z-order swap without re-rendering, with the incoming tab ordered frontmost above the divider.
+        XCTAssertFalse(tab1.contentView.isHidden, "Outgoing visited tab stays warm in memory")
         XCTAssertTrue(wc.webContentHostSubviewsForTesting.last === tab0.contentView, "Incoming tab is frontmost")
         spinRunLoop(0.65)
-        XCTAssertTrue(tab1.contentView.isHidden, "Outgoing tab is hidden once the switch has reached the screen")
+        XCTAssertFalse(tab1.contentView.isHidden, "Outgoing visited tab remains warm in the LRU pool instead of tearing down its GPU surface")
+        let subviews = wc.webContentHostSubviewsForTesting
+        if let idx0 = subviews.firstIndex(where: { $0 === tab0.contentView }),
+           let idx1 = subviews.firstIndex(where: { $0 === tab1.contentView }) {
+            XCTAssertGreaterThan(idx0, idx1 + 1, "Opaque divider view sits between warm background tab and active frontmost tab")
+        } else {
+            XCTFail("Expected both tabs attached to webContentHost")
+        }
 
         // Exercise cold shield directly on coordinator to verify ~68ms Viz sync hold + clean teardown:
         let payload = NavigationSnapshotPayload(

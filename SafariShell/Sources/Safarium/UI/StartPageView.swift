@@ -1062,6 +1062,7 @@ final class StartPageView: NSView {
         }
         savePreferences()
         applyCurrentWallpaper(notify: true)
+        syncPopoverBackgroundUI()
     }
 
     @objc private func chooseCustomWallpaperClicked() {
@@ -1095,17 +1096,30 @@ final class StartPageView: NSView {
         isBackgroundEnabled = true
         savePreferences()
         applyCurrentWallpaper(notify: true)
-        // Refresh selection rings in open popover
-        if let content = activeEditPopover?.contentViewController?.view {
-            for sv in content.subviews {
-                if let scroll = sv as? NSScrollView, let doc = scroll.documentView {
-                    for child in doc.subviews {
-                        if let tile = child as? WallpaperThumbnailButton {
-                            tile.setSelected(tile.tag == sender.tag)
-                        } else if let btn = child as? NSButton {
-                            btn.layer?.borderWidth = 1.0
-                            btn.layer?.borderColor = NSColor.black.withAlphaComponent(0.10).cgColor
-                        }
+        syncPopoverBackgroundUI()
+    }
+
+    private func syncPopoverBackgroundUI() {
+        guard let content = activeEditPopover?.contentViewController?.view else { return }
+        if let check = content.viewWithTag(200) as? NSButton {
+            check.state = isBackgroundEnabled ? .on : .off
+        }
+        let wallIDs = AssetLoader.shared.availableWallpaperIDs()
+        let isCustomActive = isBackgroundEnabled && customWallpaperPath != nil && selectedWallpaperID == nil
+        for sv in content.subviews {
+            if let scroll = sv as? NSScrollView, let doc = scroll.documentView {
+                for child in doc.subviews {
+                    if let tile = child as? WallpaperThumbnailButton {
+                        let isSelected = isBackgroundEnabled
+                            && tile.tag >= 0
+                            && tile.tag < wallIDs.count
+                            && selectedWallpaperID == wallIDs[tile.tag]
+                        tile.setSelected(isSelected)
+                    } else if let btn = child as? NSButton {
+                        btn.layer?.borderWidth = isCustomActive ? 2.5 : 1.0
+                        btn.layer?.borderColor = isCustomActive
+                            ? NSColor.controlAccentColor.cgColor
+                            : NSColor.black.withAlphaComponent(0.10).cgColor
                     }
                 }
             }

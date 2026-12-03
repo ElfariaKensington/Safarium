@@ -62,6 +62,9 @@ typedef void (^SXTopEdgeStripReadbackProvider)(
 /// Triggers a clean sample when a tab becomes visible/active (if not actively interacting).
 - (void)notifyTabActivated;
 
+/// Cancels any pending automatic sample debounce when a tab moves to the background.
+- (void)notifyTabDeactivated;
+
 /// Marks active trackpad scroll / momentum gesture state.
 /// While active, pending timers are cancelled and ZERO readbacks are issued.
 - (void)notifyScrollGestureActive:(BOOL)active;

@@ -398,9 +398,21 @@ SX_EXPORT
 /// Detaches `contentView` from its current superview without destroying the Chromium WebContents.
 - (void)detachFromParentView;
 
+/// Whether this tab is currently the active foreground tab.
+@property (nonatomic, readonly) BOOL isTabActive;
+
+/// Whether this tab's Chromium GPU surface is currently kept live/warm in memory.
+@property (nonatomic, readonly) BOOL isSurfaceWarm;
+
 /// Marks this tab active/visible or background/hidden, synchronizing RenderWidgetHostViewCocoa
 /// frame, visibility, screen info, and AppKit firstResponder focus so multi-tab input never stalls.
 - (void)setTabActive:(BOOL)active;
+
+/// Marks this tab active or backgrounded. When `active == NO` and `keepSurfaceWarm == YES` on a
+/// previously visited tab, the tab's hostView and Chromium compositor surface stay unhidden in
+/// GPU memory behind the window's opaque divider view so switching back is an instant 0 ms z-order
+/// swap with zero re-rendering or screenshot cover.
+- (void)setTabActive:(BOOL)active keepSurfaceWarm:(BOOL)keepSurfaceWarm;
 
 /// Explicitly focuses Chromium's RenderWidgetHostViewCocoa and sets keyboard focus to web content.
 - (void)focusWebContent;
@@ -470,6 +482,15 @@ SX_EXPORT
                 paramsJSON:(nullable NSString *)paramsJSON
                    timeout:(NSTimeInterval)timeout
                 completion:(void (^)(BOOL ok, NSString *resultJSON))completion;
+/// Shows the system dictionary overlay (Look Up) for `text`, the page's selection. The highlight is drawn on the
+/// selection's first line in the page's own font and zoom; `point` (top-left origin, web content coordinates, the
+/// context-menu click) is only used when the selection cannot be measured (e.g. inside a cross-site frame).
+- (void)showLookUpForSelectedText:(NSString *)text atViewPoint:(NSPoint)point;
+/// Debug: the Look Up panel a force click on a link to `url` shows, anchored at `rect` in `view`.
++ (void)debugShowLinkLookUpForURL:(NSURL *)url rect:(NSRect)rect inView:(NSView *)view;
+/// Debug: runs a force click at `point` (`widget` coordinates) through the real Look Up / link preview controller setup
+/// with a simulated pressure ramp.
+- (void)debugForceClickAtViewPoint:(NSPoint)point inWidget:(NSView *)widget;
 /// Evaluates a JavaScript snippet across the main frame and all subframes (and any active auth popup).
 - (void)executeJavaScriptInAllFrames:(NSString *)script;
 /// Evaluates a JavaScript snippet across all frames of the active Sign in with Apple / OAuth popup.

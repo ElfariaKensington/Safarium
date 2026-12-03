@@ -45,13 +45,11 @@ if command -v vtool >/dev/null 2>&1; then
     vtool -set-build-version macos 26.0 27.2 -replace -output "$MACOS_DIR/Safarium" "$MACOS_DIR/Safarium"
 fi
 
-# Expose SafariShell/Resources/Assets inside the app bundle (copy when SAFARIUM_BUNDLE_COPY_ASSETS=1, else symlink for fast dev)
-rm -rf "$RESOURCES_DIR/Reference"
-if [[ "${SAFARIUM_BUNDLE_COPY_ASSETS:-0}" == "1" ]]; then
-    rm -rf "$RESOURCES_DIR/Assets"
+# Keep assets inside the signed bundle so macOS can validate it for notifications.
+rm -rf "$RESOURCES_DIR/Reference" "$RESOURCES_DIR/Assets"
+if [[ "${SAFARIUM_BUNDLE_COPY_ASSETS:-0}" == "1" ]] ||
+   ! cp -cR "$SHELL_DIR/Resources/Assets" "$RESOURCES_DIR/Assets" 2>/dev/null; then
     ditto "$SHELL_DIR/Resources/Assets" "$RESOURCES_DIR/Assets"
-else
-    ln -sfn "$SHELL_DIR/Resources/Assets" "$RESOURCES_DIR/Assets"
 fi
 
 # If BrowserCore is built and its bundler helper exists, embed Chromium/CEF frameworks cleanly
@@ -66,14 +64,22 @@ if [[ -f "$ROOT_DIR/BrowserCore/Safarium.entitlements" ]]; then
     ENTITLEMENTS="$ROOT_DIR/BrowserCore/Safarium.entitlements"
 fi
 
-# Sign bundle with valid Apple Development cert if available (stable TeamID for Keychain/Touch ID/Passkeys), else ad-hoc
-SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep -v 'REVOKED' | grep 'Apple Development' | head -n 1 | awk '{print $2}' || true)"
-if [[ -n "$SIGN_ID" ]]; then
-    echo "[Safarium] Signing with Apple Development identity $SIGN_ID..."
-    codesign --force --sign "$SIGN_ID" --entitlements "$ENTITLEMENTS" "$APP_BUNDLE" 2>&1 ||         codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP_BUNDLE" >/dev/null 2>&1 || true
-else
-    codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP_BUNDLE" >/dev/null 2>&1 || true
+# Verify the signed bundle before registering it for macOS services.
+SIGNED=0
+while IFS= read -r SIGN_ID; do
+    if codesign --force --sign "$SIGN_ID" --entitlements "$ENTITLEMENTS" "$APP_BUNDLE" >/dev/null 2>&1 &&
+       codesign --verify --strict --deep "$APP_BUNDLE" >/dev/null 2>&1; then
+        SIGNED=1
+        break
+    fi
+done < <(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ && !/REVOKED/ {print $2}')
+if [[ "$SIGNED" == "0" ]]; then
+    codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP_BUNDLE"
+    codesign --verify --strict --deep "$APP_BUNDLE"
 fi
+
+# Register the updated app bundle with LaunchServices so macOS recognizes http/https default-browser support immediately
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 
 if [[ "${SAFARIUM_NO_LAUNCH:-0}" == "1" ]]; then
     echo "[Safarium] Build & bundle complete (SAFARIUM_NO_LAUNCH=1)."

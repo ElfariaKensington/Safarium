@@ -37,6 +37,7 @@ final class NavigationSnapshotStore {
     }
 
     private struct WarmEntry {
+        let revision: UUID
         let jpegData: Data
         let logicalSize: CGSize
         let backingScale: CGFloat
@@ -57,18 +58,23 @@ final class NavigationSnapshotStore {
     private var warmEntries: [Key: WarmEntry] = [:]
     private var hotEntries: [Key: HotEntry] = [:]
     private var totalWarmBytes: Int = 0
-    private let decodeQueue = DispatchQueue(label: "com.safarium.nav-snapshot.decode", qos: .userInitiated)
+    private let decodeQueue: DispatchQueue
+    private var pendingDecodes: [Key: UUID] = [:]
     private var memoryPressureSource: DispatchSourceMemoryPressure?
 
-    private init() {
+    init(decodeQueue: DispatchQueue = DispatchQueue(label: "com.safarium.nav-snapshot.decode", qos: .userInitiated)) {
+        self.decodeQueue = decodeQueue
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         source.setEventHandler { [weak self] in
-            guard let self else { return }
-            let event = source.data
+            guard let self, let event = self.memoryPressureSource?.data else { return }
             self.handleMemoryPressure(critical: event.contains(.critical))
         }
         source.resume()
         self.memoryPressureSource = source
+    }
+
+    deinit {
+        memoryPressureSource?.cancel()
     }
 
     // MARK: - Storage
@@ -92,6 +98,7 @@ final class NavigationSnapshotStore {
             totalWarmBytes = max(0, totalWarmBytes - prev.jpegData.count)
         }
         warmEntries[key] = WarmEntry(
+            revision: UUID(),
             jpegData: data,
             logicalSize: logicalSize,
             backingScale: max(1.0, backingScale),
@@ -101,6 +108,7 @@ final class NavigationSnapshotStore {
         )
         totalWarmBytes += data.count
         hotEntries.removeValue(forKey: key)
+        pendingDecodes.removeValue(forKey: key)
         evictWarmIfNeededLocked(limitBytes: Self.maxWarmBytes)
         lock.unlock()
     }
@@ -126,6 +134,10 @@ final class NavigationSnapshotStore {
         )
 
         lock.lock()
+        if let old = warmEntries.removeValue(forKey: key) {
+            totalWarmBytes = max(0, totalWarmBytes - old.jpegData.count)
+        }
+        pendingDecodes.removeValue(forKey: key)
         hotEntries[key] = HotEntry(payload: payload, lastAccess: now)
         evictHotIfNeededLocked()
         lock.unlock()
@@ -143,7 +155,8 @@ final class NavigationSnapshotStore {
         lock.lock()
         for eid in candidates {
             let key = Key(tabID: tabID, entryID: eid)
-            if hotEntries[key] == nil, let warm = warmEntries[key] {
+            if hotEntries[key] == nil, pendingDecodes[key] == nil, let warm = warmEntries[key] {
+                pendingDecodes[key] = warm.revision
                 toDecode.append((key, warm))
             }
         }
@@ -152,23 +165,28 @@ final class NavigationSnapshotStore {
         guard !toDecode.isEmpty else { return }
         for (key, warm) in toDecode {
             decodeQueue.async { [weak self] in
-                guard let self,
-                      let img = Self.decodeImage(from: warm.jpegData, logicalSize: warm.logicalSize) else {
-                    return
-                }
+                guard let self else { return }
+                self.lock.lock()
+                let isCurrent = self.pendingDecodes[key] == warm.revision
+                self.lock.unlock()
+                guard isCurrent else { return }
+                let img = Self.decodeImage(from: warm.jpegData, logicalSize: warm.logicalSize)
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                guard self.pendingDecodes[key] == warm.revision else { return }
+                self.pendingDecodes.removeValue(forKey: key)
+                // Byte counts are not identities: two different frames can have exactly the same JPEG length.
+                guard self.warmEntries[key]?.revision == warm.revision, let img else { return }
                 let payload = NavigationSnapshotPayload(
                     image: img,
                     logicalSize: warm.logicalSize,
                     backgroundColor: warm.backgroundColor,
                     isFullBleedBehindToolbar: warm.isFullBleedBehindToolbar
                 )
-                self.lock.lock()
-                // Only cache if warm entry still exists and matches this data length.
-                if let currentWarm = self.warmEntries[key], currentWarm.jpegData.count == warm.jpegData.count {
+                if self.hotEntries[key] == nil {
                     self.hotEntries[key] = HotEntry(payload: payload, lastAccess: CACurrentMediaTime())
                     self.evictHotIfNeededLocked()
                 }
-                self.lock.unlock()
             }
         }
     }
@@ -203,8 +221,10 @@ final class NavigationSnapshotStore {
             isFullBleedBehindToolbar: warm.isFullBleedBehindToolbar
         )
         lock.lock()
-        hotEntries[key] = HotEntry(payload: payload, lastAccess: now)
-        evictHotIfNeededLocked()
+        if warmEntries[key]?.revision == warm.revision {
+            hotEntries[key] = HotEntry(payload: payload, lastAccess: now)
+            evictHotIfNeededLocked()
+        }
         lock.unlock()
         return payload
     }
@@ -217,6 +237,7 @@ final class NavigationSnapshotStore {
         lock.lock()
         let warmKeys = warmEntries.keys.filter { $0.tabID == tabID && $0.entryID > 0 && !validIDs.contains($0.entryID) }
         for k in warmKeys {
+            pendingDecodes.removeValue(forKey: k)
             if let removed = warmEntries.removeValue(forKey: k) {
                 totalWarmBytes = max(0, totalWarmBytes - removed.jpegData.count)
             }
@@ -231,6 +252,7 @@ final class NavigationSnapshotStore {
     func removeTab(_ tabID: String) {
         lock.lock()
         for k in warmEntries.keys where k.tabID == tabID {
+            pendingDecodes.removeValue(forKey: k)
             if let removed = warmEntries.removeValue(forKey: k) {
                 totalWarmBytes = max(0, totalWarmBytes - removed.jpegData.count)
             }
@@ -246,6 +268,7 @@ final class NavigationSnapshotStore {
     private func handleMemoryPressure(critical: Bool) {
         lock.lock()
         hotEntries.removeAll(keepingCapacity: false)
+        pendingDecodes.removeAll(keepingCapacity: false)
         if critical {
             evictWarmIfNeededLocked(limitBytes: Self.maxWarmBytes / 4)
         }
@@ -259,6 +282,7 @@ final class NavigationSnapshotStore {
             guard totalWarmBytes > limitBytes else { break }
             warmEntries.removeValue(forKey: key)
             hotEntries.removeValue(forKey: key)
+            pendingDecodes.removeValue(forKey: key)
             totalWarmBytes = max(0, totalWarmBytes - entry.jpegData.count)
         }
     }
@@ -274,7 +298,8 @@ final class NavigationSnapshotStore {
 
     private static func decodeImage(from data: Data, logicalSize: CGSize) -> NSImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0,
+                  [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
             return nil
         }
         return NSImage(cgImage: cgImage, size: logicalSize)

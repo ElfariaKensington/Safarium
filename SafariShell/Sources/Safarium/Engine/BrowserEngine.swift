@@ -310,6 +310,8 @@ protocol BrowserTabEngine: AnyObject {
     func attach(to parentView: NSView)
     func detachFromParentView()
     func setTabActive(_ active: Bool)
+    func setTabActive(_ active: Bool, keepSurfaceWarm: Bool)
+    var isSurfaceWarm: Bool { get }
     func focusWebContent()
     func exitHTMLFullscreen()
     func setPageZoomFactor(_ factor: Double)
@@ -386,6 +388,16 @@ extension BrowserTabEngine {
     func setTabActive(_ active: Bool) {
         contentView.isHidden = !active
     }
+
+    func setTabActive(_ active: Bool, keepSurfaceWarm: Bool) {
+        if active {
+            contentView.isHidden = false
+        } else if !keepSurfaceWarm {
+            contentView.isHidden = true
+        }
+    }
+
+    var isSurfaceWarm: Bool { !contentView.isHidden }
 
     func focusWebContent() {}
     func exitHTMLFullscreen() {}
@@ -587,6 +599,8 @@ protocol BrowserEngine: AnyObject {
     func installedExtensions(for tab: BrowserTabEngine?) -> [BrowserExtensionItem]
     @discardableResult func loadUnpackedExtension(atPath path: String) -> Bool
     func loadUnpackedExtension(atPath path: String, completion: @escaping (Bool) -> Void)
+    func installDescribedExtensionPackage(atPath path: String, completion: @escaping (Result<String, Error>) -> Void)
+    func deleteDescribedExtension(withID extensionID: String, completion: @escaping (Result<Void, Error>) -> Void)
     @discardableResult func installExtensionFromCRX(atPath path: String) -> Bool
     func installExtensionFromCRX(atPath path: String, completion: @escaping (Bool, String?) -> Void)
     func installExtensionFromChromeWebStoreID(_ storeID: String, completion: @escaping (Bool) -> Void)
@@ -656,6 +670,12 @@ extension BrowserEngine {
     func installedExtensions() -> [BrowserExtensionItem] { [] }
     @discardableResult func loadUnpackedExtension(atPath path: String) -> Bool { false }
     func loadUnpackedExtension(atPath path: String, completion: @escaping (Bool) -> Void) { completion(false) }
+    func installDescribedExtensionPackage(atPath path: String, completion: @escaping (Result<String, Error>) -> Void) {
+        completion(.failure(DescribedExtensionError.message("The Chromium extension runtime is unavailable.")))
+    }
+    func deleteDescribedExtension(withID extensionID: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        completion(.failure(DescribedExtensionError.message("The Chromium extension runtime is unavailable.")))
+    }
     @discardableResult func installExtensionFromCRX(atPath path: String) -> Bool { false }
     func installExtensionFromCRX(atPath path: String, completion: @escaping (Bool, String?) -> Void) { completion(false, "Extensions are unavailable.") }
     func installExtensionFromChromeWebStoreID(_ storeID: String, completion: @escaping (Bool) -> Void) { completion(false) }

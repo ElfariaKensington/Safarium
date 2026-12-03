@@ -75,6 +75,11 @@ class SXBrowserClient : public CefClient,
   void CaptureFreezeFrameFast(std::function<void(const std::string& imageBytes)> callback,
                               bool priority = true);
 
+  // Ultra-lightweight Viz compositor presentation barrier (CopyFromSurface with low-overhead JPEG q=20)
+  // for tab-show covers that already hold a valid standby IOSurface and only need Viz frame-latch proof.
+  void CaptureVizBarrierFast(std::function<void(const std::string& imageBytes)> callback,
+                             bool priority = true);
+
   // Fast, low-overhead JPEG surface capture for periodic RAM-cached Tab Overview previews.
   // Never passes `clip` or `scale != 1.0` so Chromium's viewport scale is never mutated.
   void CapturePreviewSnapshotJPEG(

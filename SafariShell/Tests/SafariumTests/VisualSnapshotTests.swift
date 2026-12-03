@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import SwiftUI
 @testable import Safarium
 
 /// Renders real Safarium views offscreen (never shown on screen) into PNGs for visual/layout review and
@@ -197,6 +198,22 @@ final class VisualSnapshotTests: HermeticTestCase {
             XCTAssertTrue(allFramesValid(overlay).isEmpty, "invalid frames in password \(suffix)")
             save(image(of: overlay), "private_lock_password_\(suffix)")
             w.close()
+        }
+    }
+
+    func testNotifyMeSheetFitsItsContent() {
+        for editing in [false, true] {
+            let view = NSHostingView(rootView: NotifyMeView(
+                task: nil, editingSchedule: editing,
+                onCancel: {}, onDone: {}, onSave: { _, _ in }
+            ))
+            view.appearance = NSAppearance(named: .aqua)
+            view.frame = NSRect(origin: .zero, size: view.fittingSize)
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            view.layoutSubtreeIfNeeded()
+            save(image(of: view), "notify-me-\(editing ? "schedule" : "collapsed")")
+            XCTAssertGreaterThan(view.fittingSize.height, 300)
         }
     }
 }

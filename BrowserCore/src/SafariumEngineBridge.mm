@@ -28,6 +28,7 @@
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <IOSurface/IOSurface.h>
 
 #include <atomic>
@@ -569,6 +570,218 @@ static BOOL SXSupportsNativeTopContentInset(void) {
   return NO;
 }
 
+// Chromium's own Look Up (force click / three-finger tap) calls -showDefinitionForAttributedString:atPoint: on the
+// RWHV with a baseline in widget coordinates that ignore Safarium's native top inset, so the overlay lands one
+// toolbar height above the word. Shift those calls down by the inset; Safarium's own context-menu Look Up
+// already includes the inset and sets gSXOwnLookUpCall around its call.
+static BOOL gSXOwnLookUpCall = NO;
+static IMP gSXOriginalShowDefinitionIMP = NULL;
+
+static CGFloat SXNativeTopInsetForView(NSView *view) {
+  for (NSView *v = view; v; v = v.superview) {
+    if ([v respondsToSelector:@selector(safariumTopContentInset)]) {
+      CGFloat inset = [(id)v safariumTopContentInset];
+      if (inset > 0.0) return inset;
+    }
+  }
+  return 0.0;
+}
+
+static void SXRWHVShowDefinition(NSView *self, SEL _cmd, NSAttributedString *string, NSPoint point) {
+  if (!gSXOwnLookUpCall) {
+    CGFloat inset = SXNativeTopInsetForView(self);
+    point.y += self.isFlipped ? inset : -inset;
+  }
+  ((void (*)(id, SEL, NSAttributedString *, NSPoint))gSXOriginalShowDefinitionIMP)(self, _cmd, string, point);
+}
+
+// Set when a force click hands the recognizer a pressure-tracking controller (Look Up or link preview); Chromium's own
+// deep-press Look Up for that same press is then skipped so only one popover appears. Cleared at the next press.
+static BOOL gSXForceLookUpOwnsPress = NO;
+static IMP gSXOriginalQuickLookIMP = NULL;
+
+static void SXRWHVQuickLook(NSView *self, SEL _cmd, NSEvent *event) {
+  if (gSXForceLookUpOwnsPress) {
+    gSXForceLookUpOwnsPress = NO;
+    return;
+  }
+  ((void (*)(id, SEL, NSEvent *))gSXOriginalQuickLookIMP)(self, _cmd, event);
+}
+
+static void SXInstallLookUpInsetFixIfNeeded(void) {
+  if (gSXOriginalShowDefinitionIMP) return;
+  Class cls = NSClassFromString(@"RenderWidgetHostViewCocoa");
+  SEL sel = @selector(showDefinitionForAttributedString:atPoint:);
+  Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+  if (!m) return;
+  gSXOriginalShowDefinitionIMP = method_getImplementation(m);
+  class_replaceMethod(cls, sel, (IMP)SXRWHVShowDefinition, method_getTypeEncoding(m));
+  Method q = class_getInstanceMethod(cls, @selector(quickLookWithEvent:));
+  if (q) {
+    gSXOriginalQuickLookIMP = method_getImplementation(q);
+    class_replaceMethod(cls, @selector(quickLookWithEvent:), (IMP)SXRWHVQuickLook, method_getTypeEncoding(q));
+  }
+}
+
+// AppKit SPI (as declared by WebKit's AppKitSPI.h): the force-click recognizer whose animation controller tracks
+// pressure. Instances come from NSClassFromString, so nothing links against the private class symbol.
+@protocol NSImmediateActionAnimationController;
+@class NSImmediateActionGestureRecognizer;
+@protocol NSImmediateActionGestureRecognizerDelegate <NSGestureRecognizerDelegate>
+@optional
+- (void)immediateActionRecognizerWillPrepare:(NSImmediateActionGestureRecognizer *)immediateActionRecognizer;
+- (void)immediateActionRecognizerWillBeginAnimation:(NSImmediateActionGestureRecognizer *)immediateActionRecognizer;
+- (void)immediateActionRecognizerDidCancelAnimation:(NSImmediateActionGestureRecognizer *)immediateActionRecognizer;
+@end
+@interface NSImmediateActionGestureRecognizer : NSGestureRecognizer
+@property(nullable, weak) id<NSImmediateActionGestureRecognizerDelegate> delegate;
+@property(nullable, strong) NSViewController *animationController;
+@end
+
+static Class SXLookUpDefinitionModuleClass(void) {
+  static Class cls = Nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    dlopen("/System/Library/PrivateFrameworks/Lookup.framework/Lookup", RTLD_LAZY);
+    cls = NSClassFromString(@"LULookupDefinitionModule");
+  });
+  return cls;
+}
+
+// Links go through Reveal (the framework AppKit's own Look Up uses for URLs): an RVItem made from the URL gets the
+// system web preview; Lookup given the link's text runs a dictionary search instead. The highlight delegate places the
+// popover at the link and draws nothing over it (Reveal's default highlight paints the URL text).
+static Class SXRevealClass(NSString *name) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ dlopen("/System/Library/PrivateFrameworks/Reveal.framework/Reveal", RTLD_LAZY); });
+  return NSClassFromString(name);
+}
+
+@interface SXRevealLinkHighlight : NSObject
+@property(nonatomic) NSRect linkRect;  // in the presenting view's coordinates
+@property(nonatomic, strong) id presenter;
+@property(nonatomic, strong) id presentingContext;
+@end
+
+@implementation SXRevealLinkHighlight
++ (void)initialize {
+  if (self != SXRevealLinkHighlight.class) return;
+  SXRevealClass(@"RVPresenter");
+  Protocol *proto = objc_getProtocol("RVPresenterHighlightDelegate");
+  if (proto) class_addProtocol(self, proto);
+}
+- (NSArray<NSValue *> *)revealContext:(id)context rectsForItem:(id)item {
+  return @[ [NSValue valueWithRect:self.linkRect] ];
+}
+- (BOOL)revealContext:(id)context shouldUseDefaultHighlightForItem:(id)item { return NO; }
+- (void)revealContext:(id)context drawRectsForItem:(id)item {}
+- (void)revealContext:(id)context startHighlightingItem:(id)item {}
+- (void)revealContext:(id)context highlightItem:(id)item withProgress:(CGFloat)progress {}
+- (void)revealContext:(id)context completeHighlightingItem:(id)item {}
+- (void)revealContext:(id)context stopHighlightingItem:(id)item {}
+@end
+
+// Builds the Reveal presenter, item and context for a link at `rect` (view coordinates); nil if Reveal is missing.
+static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rect, NSView *view, id _Nullable *outItem) {
+  Class presenterClass = SXRevealClass(@"RVPresenter"), itemClass = SXRevealClass(@"RVItem"),
+        contextClass = SXRevealClass(@"RVPresentingContext");
+  SEL initItem = NSSelectorFromString(@"initWithURL:rangeInContext:");
+  SEL initContext = NSSelectorFromString(@"initWithPointerLocationInView:inView:highlightDelegate:");
+  if (!presenterClass || ![itemClass instancesRespondToSelector:initItem] ||
+      ![contextClass instancesRespondToSelector:initContext]) {
+    return nil;
+  }
+  SXRevealLinkHighlight *highlight = [[SXRevealLinkHighlight alloc] init];
+  highlight.linkRect = rect;
+  NSString *string = url.absoluteString;
+  id item = ((id (*)(id, SEL, NSURL *, NSRange))objc_msgSend)([itemClass alloc], initItem, url,
+                                                               NSMakeRange(0, string.length));
+  NSPoint pointer = NSMakePoint(NSMidX(rect), NSMidY(rect));
+  highlight.presentingContext = ((id (*)(id, SEL, NSPoint, NSView *, id))objc_msgSend)([contextClass alloc], initContext,
+                                                                                       pointer, view, highlight);
+  highlight.presenter = [[presenterClass alloc] init];
+  if (!item || !highlight.presentingContext || !highlight.presenter) return nil;
+  *outItem = item;
+  return highlight;
+}
+
+// Debug: a stand-in for the force-click recognizer that runs a press at `point` (view coordinates of the page's
+// widget) through the same controller setup, then ramps pressure to the deep press. Logs every message it gets.
+@interface SXDebugImmediateRecognizer : NSObject
+@property(nonatomic, weak) NSView *view;
+@property(nonatomic) NSPoint location;
+@property(nonatomic) NSGestureRecognizerState state;
+@property(nonatomic, strong) id animationController;
+@property(nonatomic) CGFloat animationProgress;
+@end
+
+@implementation SXDebugImmediateRecognizer
+- (NSPoint)locationInView:(NSView *)view {
+  return view == self.view ? self.location : [view convertPoint:self.location fromView:self.view];
+}
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+  NSMethodSignature *sig = [super methodSignatureForSelector:sel];
+  if (!sig) {
+    NSLog(@"[SXForceDebug] recognizer got unknown %@", NSStringFromSelector(sel));
+    sig = [NSMethodSignature signatureWithObjCTypes:"@@:"];
+  }
+  return sig;
+}
+- (void)forwardInvocation:(NSInvocation *)invocation {
+  id nilResult = nil;
+  if (invocation.methodSignature.methodReturnLength == sizeof(id)) [invocation setReturnValue:&nilResult];
+}
+@end
+
+@interface SXBrowserTab (SXForceTouchLookUp)
+- (void)sx_prepareForceTouchLookUpForRecognizer:(NSImmediateActionGestureRecognizer *)recognizer;
+- (void)sx_suppressNextPageClick;
+- (void)sx_allowPageClick;
+@end
+
+// Delegate for the force-click recognizer installed on each RenderWidgetHostViewCocoa.
+@interface SXForceTouchLookUpDelegate : NSObject <NSImmediateActionGestureRecognizerDelegate>
+@property(nonatomic, weak) SXBrowserTab *tab;
+@end
+
+@implementation SXForceTouchLookUpDelegate
+- (void)immediateActionRecognizerWillPrepare:(NSImmediateActionGestureRecognizer *)recognizer {
+  gSXForceLookUpOwnsPress = NO;
+  [self.tab sx_prepareForceTouchLookUpForRecognizer:recognizer];
+}
+
+- (void)immediateActionRecognizerWillBeginAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
+  // The press becomes a preview or Look Up, not a click: the finger lifting must not follow the link.
+  if (recognizer.animationController) [self.tab sx_suppressNextPageClick];
+}
+
+- (void)immediateActionRecognizerDidCancelAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
+  // A press let go before the preview committed is an ordinary click again.
+  [self.tab sx_allowPageClick];
+}
+
+@end
+
+static const void *kSXForceTouchRecognizerKey = &kSXForceTouchRecognizerKey;
+
+static void SXInstallForceTouchLookUp(NSView * _Nullable root, SXForceTouchLookUpDelegate *delegate) {
+  if (!root || !delegate) return;
+  static Class rwhvCls = NSClassFromString(@"RenderWidgetHostViewCocoa");
+  if (rwhvCls && [root isKindOfClass:rwhvCls]) {
+    if (!objc_getAssociatedObject(root, kSXForceTouchRecognizerKey)) {
+      Class recognizerCls = NSClassFromString(@"NSImmediateActionGestureRecognizer");
+      if (!recognizerCls) return;
+      NSImmediateActionGestureRecognizer *recognizer = [[recognizerCls alloc] init];
+      recognizer.delegate = delegate;
+      recognizer.delaysPrimaryMouseButtonEvents = NO;  // plain clicks and drags reach Chromium unchanged
+      [root addGestureRecognizer:recognizer];
+      objc_setAssociatedObject(root, kSXForceTouchRecognizerKey, recognizer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return;
+  }
+  for (NSView *sub in root.subviews) SXInstallForceTouchLookUp(sub, delegate);
+}
+
 static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
                                            NSView * _Nullable excludeSubtree,
                                            CGFloat inset) {
@@ -607,6 +820,13 @@ static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
 
 - (BOOL)isFlipped {
   return NO;
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+  if (self.isHidden || (self.ownerTab && !self.ownerTab.isTabActive)) {
+    return nil;
+  }
+  return [super hitTest:point];
 }
 
 - (NSRect)webContentRectForBounds:(NSRect)bounds {
@@ -792,8 +1012,22 @@ static id _Nullable SXCopyImageToIOSurface(CGImageRef image) {
   return CFBridgingRelease(surface);
 }
 
-static size_t SXFreezeImageWidth(id image) { return image ? IOSurfaceGetWidth((__bridge IOSurfaceRef)image) : 0; }
-static size_t SXFreezeImageHeight(id image) { return image ? IOSurfaceGetHeight((__bridge IOSurfaceRef)image) : 0; }
+static size_t SXFreezeImageWidth(id image) {
+  if (!image) return 0;
+  CFTypeRef ref = (__bridge CFTypeRef)image;
+  CFTypeID tid = CFGetTypeID(ref);
+  if (tid == IOSurfaceGetTypeID()) return IOSurfaceGetWidth((IOSurfaceRef)ref);
+  if (tid == CGImageGetTypeID()) return CGImageGetWidth((CGImageRef)ref);
+  return 0;
+}
+static size_t SXFreezeImageHeight(id image) {
+  if (!image) return 0;
+  CFTypeRef ref = (__bridge CFTypeRef)image;
+  CFTypeID tid = CFGetTypeID(ref);
+  if (tid == IOSurfaceGetTypeID()) return IOSurfaceGetHeight((IOSurfaceRef)ref);
+  if (tid == CGImageGetTypeID()) return CGImageGetHeight((CGImageRef)ref);
+  return 0;
+}
 
 // SAFARIUM_FREEZE_DEBUG=1: append every freeze-frame step to /tmp/safarium-freeze.log (the app's os_log output
 // is not visible in `log show`).
@@ -887,6 +1121,43 @@ static void SXStripRenderWidgetTransitionsInView(NSView *root) {
 // AppKit transaction, so no blank frame is ever presented.
 static void (*gSXOrigRWHVSetHidden)(id, SEL, BOOL) = NULL;
 static void (*gSXOrigRWHVRemoveFromSuperview)(id, SEL) = NULL;
+static void (*gSXOrigRWHVMouseMoved)(id, SEL, NSEvent *) = NULL;
+static void (*gSXOrigRWHVMouseEntered)(id, SEL, NSEvent *) = NULL;
+static void (*gSXOrigRWHVMouseExited)(id, SEL, NSEvent *) = NULL;
+static void (*gSXOrigRWHVCursorUpdate)(id, SEL, NSEvent *) = NULL;
+
+static BOOL SXRWHVIsInInactiveTab(NSView *view) {
+  for (NSView *v = view.superview; v; v = v.superview) {
+    if ([v isKindOfClass:[SXBrowserHostView class]]) {
+      SXBrowserHostView *host = (SXBrowserHostView *)v;
+      if (host.devToolsContainer && [view isDescendantOf:host.devToolsContainer]) {
+        return NO;
+      }
+      return host.ownerTab != nil && !host.ownerTab.isTabActive;
+    }
+  }
+  return NO;
+}
+
+static void SXRWHVMouseMoved(id self, SEL _cmd, NSEvent *event) {
+  if (SXRWHVIsInInactiveTab((NSView *)self)) return;
+  if (gSXOrigRWHVMouseMoved) gSXOrigRWHVMouseMoved(self, _cmd, event);
+}
+
+static void SXRWHVMouseEntered(id self, SEL _cmd, NSEvent *event) {
+  if (SXRWHVIsInInactiveTab((NSView *)self)) return;
+  if (gSXOrigRWHVMouseEntered) gSXOrigRWHVMouseEntered(self, _cmd, event);
+}
+
+static void SXRWHVMouseExited(id self, SEL _cmd, NSEvent *event) {
+  if (SXRWHVIsInInactiveTab((NSView *)self)) return;
+  if (gSXOrigRWHVMouseExited) gSXOrigRWHVMouseExited(self, _cmd, event);
+}
+
+static void SXRWHVCursorUpdate(id self, SEL _cmd, NSEvent *event) {
+  if (SXRWHVIsInInactiveTab((NSView *)self)) return;
+  if (gSXOrigRWHVCursorUpdate) gSXOrigRWHVCursorUpdate(self, _cmd, event);
+}
 
 static void SXNotifyHostTabRenderWidgetSwap(NSView *view) {
   for (NSView *v = view.superview; v; v = v.superview) {
@@ -1217,6 +1488,24 @@ static void SXInstallRenderWidgetVisibilityHook(void) {
         }
       }
     }
+    {
+      struct { SEL sel; IMP hook; void (**orig)(id, SEL, NSEvent *); } mouseHooks[] = {
+        { @selector(mouseMoved:), (IMP)SXRWHVMouseMoved, &gSXOrigRWHVMouseMoved },
+        { @selector(mouseEntered:), (IMP)SXRWHVMouseEntered, &gSXOrigRWHVMouseEntered },
+        { @selector(mouseExited:), (IMP)SXRWHVMouseExited, &gSXOrigRWHVMouseExited },
+        { @selector(cursorUpdate:), (IMP)SXRWHVCursorUpdate, &gSXOrigRWHVCursorUpdate },
+      };
+      for (size_t i = 0; i < sizeof(mouseHooks) / sizeof(mouseHooks[0]); i++) {
+        Method m = class_getInstanceMethod(cls, mouseHooks[i].sel);
+        if (!m) continue;
+        IMP inherited = method_getImplementation(m);
+        if (class_addMethod(cls, mouseHooks[i].sel, mouseHooks[i].hook, method_getTypeEncoding(m))) {
+          *(mouseHooks[i].orig) = (void (*)(id, SEL, NSEvent *))inherited;
+        } else {
+          *(mouseHooks[i].orig) = (void (*)(id, SEL, NSEvent *))method_setImplementation(m, mouseHooks[i].hook);
+        }
+      }
+    }
   });
 }
 
@@ -1489,6 +1778,9 @@ static void SXApplyPreferencesDictionaryToContext(
 @end
 
 @interface SXBrowserTab () {
+  NSInteger _forceLookUpToken;
+  SXForceTouchLookUpDelegate *_forceLookUpDelegate;
+  id _forceLookUpReveal;
   CefRefPtr<SXBrowserClient> _client;
   CefRefPtr<CefBrowser> _browser;
   CefRefPtr<CefBrowser> _authPopupBrowser;
@@ -1502,6 +1794,7 @@ static void SXApplyPreferencesDictionaryToContext(
   BOOL _incognito;
   BOOL _tabActiveState;
   BOOL _liveOverviewMirrorActive;
+  BOOL _liveOverviewMirrorUnhidHost;
   BOOL _hasEverBeenActivated;
   BOOL _autoMutedForBackgroundLoad;
   BOOL _mainFrameLoading;
@@ -1529,6 +1822,12 @@ static void SXApplyPreferencesDictionaryToContext(
   CFTimeInterval _freezeCapturedAt;
   NSUInteger _freezeCommittedGeneration;
   NSUInteger _freezeIncomingGeneration;  // generation whose new document is known to be arriving
+  BOOL _freezeIsTabShow;                 // YES when _freezeOverlay is covering a tab re-show
+  NSUInteger _bfcacheBarrierGeneration;  // generation currently awaiting a CopyFromSurface Viz barrier
+  BOOL _suppressColorSampleDuringTabShow;
+  BOOL _deferredColorSampleAfterFreeze;  // defer top-edge screenshot capture while tab-show overlay awaits Viz
+  BOOL _standbyDirtyFromScroll;          // scroll input arrived since _standbyImage was captured (async scrollY may still be in flight)
+  NSString *_browserCreatedURLString;    // initial URL already passed to CefBrowserHost::CreateBrowser
   // Standing full-resolution copy of the active page, refreshed by the periodic preview captures. Used when the
   // view swap comes before a fresh copy exists (back/forward-cache restores swap within ~1 ms of the request).
   id _standbyImage;
@@ -2220,7 +2519,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
         }
         readbackProvider:^(void (^resultHandler)(NSData * _Nullable imageData)) {
           SXBrowserTab *s = weakSelf;
-          if (!s || !s->_client || !s->_browser || s->_isClosed || s.hostView.isHidden) {
+          if (!s || !s->_client || !s->_browser || s->_isClosed || !s->_tabActiveState || s.hostView.isHidden) {
             resultHandler(nil);
             return;
           }
@@ -2370,123 +2669,236 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   }
 }
 
+- (BOOL)isTabActive {
+  return _tabActiveState;
+}
+
+- (BOOL)isSurfaceWarm {
+  return !_isClosed && _hasEverBeenActivated && !self.hostView.isHidden;
+}
+
 - (void)setTabActive:(BOOL)active {
+  [self setTabActive:active keepSurfaceWarm:NO];
+}
+
+- (void)setTabActive:(BOOL)active keepSurfaceWarm:(BOOL)keepSurfaceWarm {
   if (_isClosed) {
     return;
   }
   _liveOverviewMirrorActive = NO;
-  if (active) {
-    _hasEverBeenActivated = YES;
-    [self clearAutoMuteIfNeeded];
-  }
+  _liveOverviewMirrorUnhidHost = NO;
+  BOOL keepWarm = (!active && keepSurfaceWarm && _hasEverBeenActivated);
   BOOL currentlyVisible = !self.hostView.isHidden &&
                           self.hostView.alphaValue > 0.99 &&
                           !self.hostView.layer.hidden;
-  if (active && currentlyVisible && _tabActiveState) {
-    // Already active & visible: ensure host audio/visibility gate is released without triggering
-    // redundant needsDisplay / NotifyScreenInfoChanged / colorSampler thrash on link clicks.
+  if (active) {
+    if (currentlyVisible && _tabActiveState) {
+      // Already active & visible: ensure host audio/visibility gate is released without triggering
+      // redundant needsDisplay / NotifyScreenInfoChanged / colorSampler thrash on link clicks.
+      _hasEverBeenActivated = YES;
+      [self clearAutoMuteIfNeeded];
+      if (_browser && _browser->GetHost()) {
+        _browser->GetHost()->WasHidden(false);
+      }
+      [self pushBackgroundMediaGateToMainFrame];
+      if (_currentOvershootScale < 0.9995) {
+        [self stopOvershootAnimation];
+        [self applyHostOvershootTransform:1.0];
+      }
+      if (self.hostView.superview) {
+        if (!NSEqualRects(self.hostView.frame, self.hostView.superview.bounds)) {
+          self.hostView.frame = self.hostView.superview.bounds;
+        }
+        SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
+        if (_browser && _browser->GetHost()) {
+          _browser->GetHost()->WasResized();
+        }
+      }
+      return;
+    }
+    BOOL wasAlreadyWarm = currentlyVisible && _hasEverBeenActivated;
+    BOOL hostWasHidden = self.hostView.isHidden;
+    _hasEverBeenActivated = YES;
+    _tabActiveState = YES;
+    [self clearAutoMuteIfNeeded];
+    _suppressFreezeForActiveNavigation = NO;
+    SXFreezeLog(@"tabActive=1 warm=%d url=%@", wasAlreadyWarm ? 1 : 0, self.currentURL.host);
+
+    if (wasAlreadyWarm) {
+      // Fast path: Chromium's RenderWidgetHostViewCocoa and CALayerHost stayed live in GPU memory
+      // while behind the opaque divider view. Zero re-render, zero standby screenshot cover, zero blink.
+      BOOL didResize = NO;
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      if (self.hostView.superview && !NSEqualRects(self.hostView.frame, self.hostView.superview.bounds)) {
+        self.hostView.frame = self.hostView.superview.bounds;
+        didResize = YES;
+      }
+      if (didResize) {
+        SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
+      }
+      [CATransaction commit];
+
+      if (_browser && _browser->GetHost()) {
+        if (didResize) {
+          _browser->GetHost()->WasResized();
+          _browser->GetHost()->NotifyScreenInfoChanged();
+        }
+        _browser->GetHost()->SetFocus(true);
+      }
+      if (_currentOvershootScale < 0.9995) {
+        [self stopOvershootAnimation];
+        [self applyHostOvershootTransform:1.0];
+      }
+      NSWindow *window = self.hostView.window;
+      if (window) {
+        NSResponder *currentFR = window.firstResponder;
+        BOOL isEditingText = [currentFR isKindOfClass:[NSText class]] ||
+                             [currentFR isKindOfClass:[NSTextField class]];
+        if (!isEditingText) {
+          NSView *rwhv = SXFindFocusableWebView(self.hostView, self.hostView.devToolsContainer);
+          if (rwhv) {
+            [window makeFirstResponder:rwhv];
+          }
+        }
+      }
+      if (self.hostView.devToolsDocked) {
+        [self syncDockedDevToolsWindowFrame];
+      }
+      [self.colorSampler notifyTabActivated];
+      [self.runtime scheduleMessagePumpWorkWithDelayMs:0];
+      [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+      return;
+    }
+
+    // Cold path: unvisited tab or tab previously evicted from the warm pool.
+    _suppressColorSampleDuringTabShow = YES;
+    BOOL didResize = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (self.hostView.superview && !NSEqualRects(self.hostView.frame, self.hostView.superview.bounds)) {
+      self.hostView.frame = self.hostView.superview.bounds;
+      didResize = YES;
+    }
+    self.hostView.hidden = NO;
+    self.hostView.alphaValue = 1.0;
+    self.hostView.layer.hidden = NO;
+    SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
+    [self presentStandbyForTabShow];
+    [CATransaction commit];
+    _suppressColorSampleDuringTabShow = NO;
+
     if (_browser && _browser->GetHost()) {
       _browser->GetHost()->WasHidden(false);
+      if (didResize) {
+        _browser->GetHost()->WasResized();
+      }
     }
     [self pushBackgroundMediaGateToMainFrame];
     if (_currentOvershootScale < 0.9995) {
       [self stopOvershootAnimation];
       [self applyHostOvershootTransform:1.0];
     }
-    if (self.hostView.superview) {
-      if (!NSEqualRects(self.hostView.frame, self.hostView.superview.bounds)) {
-        self.hostView.frame = self.hostView.superview.bounds;
-      }
-      SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
-      if (_browser && _browser->GetHost()) {
-        _browser->GetHost()->WasResized();
-      }
+    if (!hostWasHidden) {
+      [self handleHostViewVisibilityChanged:NO];
     }
+    if (_freezeOverlay) {
+      _deferredColorSampleAfterFreeze = YES;
+    } else {
+      [self.colorSampler notifyTabActivated];
+    }
+    [self.runtime scheduleMessagePumpWorkWithDelayMs:0];
+    [[SXExtensionManager sharedManager] notifyActiveTabChanged];
     return;
   }
-  if (!active && !currentlyVisible && !_tabActiveState) {
+
+  // Deactivating (`active == NO`):
+  if (!keepWarm && !currentlyVisible && !_tabActiveState) {
     if (!_hasEverBeenActivated) {
       [self pushBackgroundMediaGateToMainFrame];
     }
     return;
   }
-  _tabActiveState = active;
-  SXFreezeLog(@"tabActive=%d url=%@", active, self.currentURL.host);
-  if (!active) {
-    // Keep the standing copy only when it still matches the tab's current document, scroll offset,
-    // and zoom level; never preserve a stale surface that would flash on return.
-    id standby = _standbyImage;
-    BOOL standbyValid = standby != nil &&
-                        self.pageScale <= 1.01 &&
-                        fabs(_standbyScrollY - self.scrollY) <= 1.0 &&
-                        (_standbyEntryID <= 0 || self.currentNavigationEntryID <= 0 ||
-                         _standbyEntryID == self.currentNavigationEntryID);
-    [self discardFreezeFrame];
-    if (standbyValid) {
-      _standbyImage = standby;
-    } else {
-      _standbyEntryID = 0;
-    }
-    CFTimeInterval hiddenAt = CACurrentMediaTime();
-    _tabHiddenAt = hiddenAt;
-    __weak SXBrowserTab *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      SXBrowserTab *strongSelf = weakSelf;
-      if (strongSelf && !strongSelf->_tabActiveState && strongSelf->_tabHiddenAt == hiddenAt) {
-        strongSelf->_standbyImage = nil;  // long in the background: free the memory
-        strongSelf->_standbyEntryID = 0;
-      }
-    });
+  if (keepWarm && currentlyVisible && !_tabActiveState) {
+    return;
   }
+  _tabActiveState = NO;
+  SXFreezeLog(@"tabActive=0 warm=%d url=%@", keepWarm ? 1 : 0, self.currentURL.host);
 
-  // (No capture on the way out: it would complete after the hide below, and Chromium returns an empty surface for
-  // a hidden view. The periodic / scroll-settle / load-end captures keep the preview and standing copy current.)
-  self.hostView.hidden = !active;
-  self.hostView.alphaValue = active ? 1.0 : 0.0;
-  self.hostView.layer.hidden = !active;
-  SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, !active);
-
-  if (active) {
-    if (_browser && _browser->GetHost()) {
-      _browser->GetHost()->WasHidden(false);
-      if (_autoMutedForBackgroundLoad) {
-        _autoMutedForBackgroundLoad = NO;
-        _browser->GetHost()->SetAudioMuted(false);
-      }
-    }
-    [self pushBackgroundMediaGateToMainFrame];
-    if (_currentOvershootScale < 0.9995) {
-      [self stopOvershootAnimation];
-      [self applyHostOvershootTransform:1.0];
-    }
-    if (self.hostView.superview) {
-      self.hostView.frame = self.hostView.superview.bounds;
-      SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, NO);
-      if (_browser && _browser->GetHost()) {
-        _browser->GetHost()->WasResized();
-      }
-    }
-    [self handleHostViewVisibilityChanged:NO];
-    [self presentStandbyForTabShow];
-    [self.runtime scheduleMessagePumpWorkWithDelayMs:0];
-    [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+  // Keep the standing copy only when it still matches the tab's current document, scroll offset,
+  // and zoom level; never preserve a stale surface that would flash if later evicted to cold.
+  id standby = _standbyImage;
+  BOOL standbyValid = standby != nil &&
+                      self.pageScale <= 1.01 &&
+                      fabs(_standbyScrollY - self.scrollY) <= 4.0 &&
+                      (_standbyEntryID <= 0 || self.currentNavigationEntryID <= 0 ||
+                       _standbyEntryID == self.currentNavigationEntryID);
+  [self discardFreezeFrame];
+  if (standbyValid) {
+    _standbyImage = standby;
   } else {
-    if (!_hasEverBeenActivated && _browser && _browser->GetHost()) {
-      _browser->GetHost()->WasHidden(true);
-      if (!_browser->GetHost()->IsAudioMuted()) {
-        _browser->GetHost()->SetAudioMuted(true);
-        _autoMutedForBackgroundLoad = YES;
+    _standbyEntryID = 0;
+  }
+  [self.colorSampler notifyTabDeactivated];
+
+  if (keepWarm) {
+    // Keep hostView & Chromium RenderWidgetHostViewCocoa unhidden in GPU memory behind the opaque
+    // divider view. Release focus & docked DevTools child window without tearing down the compositor.
+    if (_browser && _browser->GetHost()) {
+      _browser->GetHost()->SetFocus(false);
+    }
+    NSWindow *window = self.hostView.window;
+    if (window && [window.firstResponder isKindOfClass:[NSView class]]) {
+      NSView *frView = (NSView *)window.firstResponder;
+      if ([frView isDescendantOf:self.hostView]) {
+        [window makeFirstResponder:nil];
       }
     }
-    [self pushBackgroundMediaGateToMainFrame];
-    [self handleHostViewVisibilityChanged:YES];
-    // Switching to a native page (Start Page) activates no web tab, so refresh badges on the way out too.
+    if (self.hostView.devToolsDocked) {
+      [self syncDockedDevToolsWindowFrame];
+    }
     [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+    return;
   }
+
+  CFTimeInterval hiddenAt = CACurrentMediaTime();
+  _tabHiddenAt = hiddenAt;
+  __weak SXBrowserTab *weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    SXBrowserTab *strongSelf = weakSelf;
+    if (strongSelf && !strongSelf->_tabActiveState && strongSelf->_tabHiddenAt == hiddenAt) {
+      strongSelf->_standbyImage = nil;  // long in the background: free the memory
+      strongSelf->_standbyEntryID = 0;
+    }
+  });
+
+  BOOL hostWasHidden = self.hostView.isHidden;
+  self.hostView.hidden = YES;
+  self.hostView.alphaValue = 0.0;
+  self.hostView.layer.hidden = YES;
+  SXSyncSubviewHierarchy(self.hostView, self.hostView.bounds, YES);
+  if (!_hasEverBeenActivated && _browser && _browser->GetHost()) {
+    _browser->GetHost()->WasHidden(true);
+    if (!_browser->GetHost()->IsAudioMuted()) {
+      _browser->GetHost()->SetAudioMuted(true);
+      _autoMutedForBackgroundLoad = YES;
+    }
+  }
+  [self pushBackgroundMediaGateToMainFrame];
+  if (!hostWasHidden) {
+    // SXBrowserHostView.setHidden:YES already called handleHostViewVisibilityChanged:YES.
+  } else {
+    [self handleHostViewVisibilityChanged:YES];
+  }
+  if (self.hostView.devToolsDocked) {
+    [self syncDockedDevToolsWindowFrame];
+  }
+  // Switching to a native page (Start Page) activates no web tab, so refresh badges on the way out too.
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
 }
 
 - (void)focusWebContent {
-  if (_isClosed || self.hostView.isHidden) {
+  if (_isClosed || !_tabActiveState || self.hostView.isHidden) {
     return;
   }
   NSWindow *window = self.hostView.window;
@@ -2543,7 +2955,13 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
         }
       }
     }
-    [self.colorSampler notifyTabActivated];
+    if (_suppressColorSampleDuringTabShow || _freezeOverlay) {
+      // Defer the top-edge screenshot sample until the tab-show/navigation Viz barrier finishes so
+      // it never contends ahead of CopyFromSurface on the per-tab serial capture queue.
+      _deferredColorSampleAfterFreeze = YES;
+    } else {
+      [self.colorSampler notifyTabActivated];
+    }
   }
 }
 
@@ -2672,6 +3090,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   }
 
   NSString *urlStr = self.pendingURL.absoluteString ?: @"about:blank";
+  _browserCreatedURLString = [urlStr copy];
   BOOL created = CefBrowserHost::CreateBrowser(
       windowInfo, _client, CefString(urlStr.UTF8String), browserSettings,
       extraInfo, requestContext);
@@ -2730,11 +3149,16 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   [self pushTopContentInsetToMainFrame];
   [self pushBackgroundMediaGateToMainFrame];
   if (self.pendingURL && _browser && _browser->GetMainFrame()) {
+    NSString *pendingStr = self.pendingURL.absoluteString;
     NSString *current = [NSString
         stringWithUTF8String:_browser->GetMainFrame()->GetURL().ToString().c_str()];
-    if (![current isEqualToString:self.pendingURL.absoluteString]) {
+    // CreateBrowser already initiated loading _browserCreatedURLString; calling LoadURL again before
+    // commit (while GetURL() is still empty) would abort that in-flight load and restart from scratch.
+    BOOL alreadyStartedAtCreate = (_browserCreatedURLString != nil &&
+                                   [pendingStr isEqualToString:_browserCreatedURLString]);
+    if (!alreadyStartedAtCreate && ![current isEqualToString:pendingStr]) {
       _browser->GetMainFrame()->LoadURL(
-          CefString(self.pendingURL.absoluteString.UTF8String));
+          CefString(pendingStr.UTF8String));
     }
   }
 }
@@ -2935,6 +3359,14 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 }
 
 - (void)syncNativeTopContentInsetIfNeeded {
+  SXInstallLookUpInsetFixIfNeeded();
+  if (self.hostView) {
+    if (!_forceLookUpDelegate) {
+      _forceLookUpDelegate = [[SXForceTouchLookUpDelegate alloc] init];
+      _forceLookUpDelegate.tab = self;
+    }
+    SXInstallForceTouchLookUp(self.hostView, _forceLookUpDelegate);
+  }
   if (_isClosed || !SXSupportsNativeTopContentInset() || !self.hostView) {
     return;
   }
@@ -2957,6 +3389,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   if (_isClosed || !_browser || !_browser->GetMainFrame() || !_browser->GetMainFrame()->IsValid()) {
     return;
   }
+  _standbyDirtyFromScroll = YES;
   CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.probe_point");
   msg->GetArgumentList()->SetInt(0, (int)lround(point.x));
   msg->GetArgumentList()->SetInt(1, (int)lround(point.y));
@@ -2967,6 +3400,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   if (_isClosed || !_browser || !_browser->GetMainFrame() || !_browser->GetMainFrame()->IsValid()) {
     return;
   }
+  _standbyDirtyFromScroll = YES;
   CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.scroll_to");
   msg->GetArgumentList()->SetDouble(0, (double)MAX(0.0, scrollY));
   _browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, msg);
@@ -3516,7 +3950,7 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
     return;
   }
   NSWindow *mainWin = self.hostView.window;
-  if (!mainWin || self.hostView.isHidden || !mainWin.isVisible || mainWin.isMiniaturized) {
+  if (!mainWin || !_tabActiveState || self.hostView.isHidden || !mainWin.isVisible || mainWin.isMiniaturized) {
     if (self.devToolsWindow.parentWindow) {
       [self.devToolsWindow.parentWindow removeChildWindow:self.devToolsWindow];
     }
@@ -4134,6 +4568,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   }
   [self.colorSampler notifyScrollGestureActive:active];
   if (active) {
+    _standbyDirtyFromScroll = YES;
     if (_scrollSnapshotTimer) {
       dispatch_source_cancel(_scrollSnapshotTimer);
       _scrollSnapshotTimer = nil;
@@ -4429,6 +4864,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
           strongSelf->_standbyCapturedAt = CACurrentMediaTime();
           strongSelf->_standbyScrollY = capturedScrollY;
           strongSelf->_standbyEntryID = capturedEntryID;
+          strongSelf->_standbyDirtyFromScroll = NO;
         }
         if (decoded && data) {
           // Atomically replace previous cached preview so ARC frees old image immediately.
@@ -4478,6 +4914,284 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
         dispatch_async(dispatch_get_main_queue(), ^{ done(ok ? YES : NO, s); });
       },
       (int)llround(MAX(0.5, timeout) * 1000.0));
+}
+
+// Maps a CSS font-family list to the font Chromium is most likely drawing with on macOS.
+static NSFont *SXLookUpFontForCSS(NSString *family, CGFloat size, NSInteger weight, BOOL italic) {
+  NSFontWeight nsWeight = weight >= 800 ? NSFontWeightHeavy : weight >= 700 ? NSFontWeightBold :
+                          weight >= 600 ? NSFontWeightSemibold : weight >= 500 ? NSFontWeightMedium :
+                          weight <= 300 ? NSFontWeightLight : NSFontWeightRegular;
+  NSFontManager *manager = NSFontManager.sharedFontManager;
+  NSFont *font = nil;
+  NSCharacterSet *trim = [NSCharacterSet characterSetWithCharactersInString:@" \"'\t\n"];
+  for (NSString *raw in [family componentsSeparatedByString:@","]) {
+    NSString *name = [raw stringByTrimmingCharactersInSet:trim];
+    NSString *key = name.lowercaseString;
+    if ([key isEqualToString:@"system-ui"] || [key isEqualToString:@"-apple-system"] ||
+        [key isEqualToString:@"blinkmacsystemfont"] || [key isEqualToString:@"ui-sans-serif"] ||
+        [key isEqualToString:@"ui-rounded"]) {
+      font = [NSFont systemFontOfSize:size weight:nsWeight];
+    } else if ([key isEqualToString:@"monospace"] || [key isEqualToString:@"ui-monospace"]) {
+      font = [NSFont monospacedSystemFontOfSize:size weight:nsWeight];
+    } else if ([key isEqualToString:@"serif"] || [key isEqualToString:@"ui-serif"]) {
+      font = [NSFont fontWithName:@"Times" size:size];
+    } else if ([key isEqualToString:@"sans-serif"]) {
+      font = [NSFont fontWithName:@"Helvetica" size:size];
+    } else if (name.length > 0) {
+      font = [manager fontWithFamily:name traits:0 weight:5 size:size] ?: [NSFont fontWithName:name size:size];
+    }
+    if (font) break;
+  }
+  if (!font) font = [NSFont fontWithName:@"Times" size:size] ?: [NSFont systemFontOfSize:size];  // Chromium's default
+  if (weight >= 600 && !(font.fontDescriptor.symbolicTraits & NSFontDescriptorTraitBold)) {
+    font = [manager convertFont:font toHaveTrait:NSBoldFontMask];
+  }
+  if (italic) font = [manager convertFont:font toHaveTrait:NSItalicFontMask];
+  return font;
+}
+
+// Line box and font of a DOM range, in CSS px relative to the layout viewport. The family is the first one in the CSS
+// list the page can actually draw with (canvas width probe), so the overlay uses the font on screen rather than one
+// Chromium skipped.
+static NSString *const kSXLookUpMeasureFn =
+    @"const sxMeasure = (r, text) => { const b = Array.from(r.getClientRects()).find(x => x.width > 0 && x.height > 0);"
+     " let el = r.startContainer; if (el && el.nodeType !== 1) el = el.parentElement;"
+     " if (!b || !el) return null; const cs = getComputedStyle(el); const v = window.visualViewport;"
+     " const generic = ['serif','sans-serif','monospace','cursive','fantasy','system-ui','ui-serif','ui-sans-serif',"
+     " 'ui-monospace','ui-rounded','-apple-system','blinkmacsystemfont']; const ctx = document.createElement('canvas').getContext('2d');"
+     " const width = f => { ctx.font = cs.fontStyle + ' ' + cs.fontWeight + ' 32px ' + f; return ctx.measureText('mmmmmlli1WQ@#').width; };"
+     " let family = 'serif';"
+     " for (const raw of cs.fontFamily.split(',')) { const f = raw.trim().replace(/^[\"']|[\"']$/g, '');"
+     " if (!f) continue; if (generic.includes(f.toLowerCase())) { family = f; break; }"
+     " const q = /^-?[A-Za-z_][-\\w]*$/.test(f) ? f : JSON.stringify(f);"
+     " if (width(q + ', monospace') !== width('monospace') || width(q + ', serif') !== width('serif')) { family = f; break; } }"
+     " return {text, left: b.left, top: b.top, width: b.width, height: b.height, family, size: parseFloat(cs.fontSize),"
+     " weight: parseInt(cs.fontWeight, 10) || 400, italic: cs.fontStyle !== 'normal', dpr: devicePixelRatio,"
+     " scale: v ? v.scale : 1, offsetLeft: v ? v.offsetLeft : 0, offsetTop: v ? v.offsetTop : 0}; };";
+
+struct SXLookUpGeometry {
+  NSAttributedString *term;  // word in the on-screen font at on-screen size
+  NSPoint baseline;          // top-down widget points, below the native top inset
+  NSRect wordRect;           // top-down widget points, below the native top inset
+};
+
+static BOOL SXLookUpGeometryFromMeasure(NSDictionary *value, NSString *text, NSView *widget, CGFloat viewportTop,
+                                        SXLookUpGeometry *out) {
+  if (![value isKindOfClass:NSDictionary.class] || !widget.window) return NO;
+  NSString *term = text.length ? text : [value[@"text"] description];
+  if (term.length == 0) return NO;
+  CGFloat backing = widget.window.backingScaleFactor > 0.5 ? widget.window.backingScaleFactor : 2.0;
+  CGFloat zoom = MAX(0.25, [value[@"dpr"] doubleValue] / backing);
+  CGFloat scale = MAX(0.1, [value[@"scale"] doubleValue] ?: 1.0);
+  CGFloat cssSize = MAX(1.0, [value[@"size"] doubleValue]);
+  NSFont *cssFont = SXLookUpFontForCSS([value[@"family"] description] ?: @"", cssSize,
+                                       [value[@"weight"] integerValue], [value[@"italic"] boolValue]);
+  // Text range rects span the font's content area (ascent + descent), centred in the line box.
+  CGFloat ascent = cssFont.ascender, descent = -cssFont.descender;
+  CGFloat top = [value[@"top"] doubleValue], height = [value[@"height"] doubleValue];
+  CGFloat baseline = top + (height - (ascent + descent)) / 2.0 + ascent;
+  CGFloat toPoints = zoom * scale;
+  CGFloat left = ([value[@"left"] doubleValue] - [value[@"offsetLeft"] doubleValue]) * toPoints;
+  CGFloat offsetTop = [value[@"offsetTop"] doubleValue];
+  out->baseline = NSMakePoint(left, (baseline - offsetTop) * toPoints + viewportTop);
+  out->wordRect = NSMakeRect(left, (top - offsetTop) * toPoints + viewportTop,
+                             [value[@"width"] doubleValue] * toPoints, height * toPoints);
+  NSFont *shown = [NSFont fontWithDescriptor:cssFont.fontDescriptor size:cssSize * toPoints] ?: cssFont;
+  out->term = [[NSAttributedString alloc] initWithString:term attributes:@{ NSFontAttributeName: shown }];
+  return YES;
+}
+
+static NSDictionary *SXDevToolsEvalValue(BOOL ok, NSString *json) {
+  if (!ok) return nil;
+  NSDictionary *response = [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+  id candidate = [response isKindOfClass:NSDictionary.class] ? response[@"result"][@"value"] : nil;
+  return [candidate isKindOfClass:NSDictionary.class] ? candidate : nil;
+}
+
+static NSString *SXEvalParamsJSON(NSString *expression) {
+  NSData *data = [NSJSONSerialization dataWithJSONObject:@{ @"expression": expression, @"returnByValue": @YES } options:0 error:nil];
+  return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+- (CGFloat)sx_lookUpViewportTop {
+  // CSS and context-menu coordinates start at the page viewport, below Chromium's native top inset.
+  return self.usesNativeTopContentInset ? round(_topContentInset) : 0.0;
+}
+
+- (void)showLookUpForSelectedText:(NSString *)text atViewPoint:(NSPoint)point {
+  if (text.length == 0) return;
+  NSString *expression = [NSString stringWithFormat:
+      @"(() => { %@ const s = getSelection(); if (!s || !s.rangeCount || s.isCollapsed) return null;"
+       " return sxMeasure(s.getRangeAt(0), ''); })()", kSXLookUpMeasureFn];
+  __weak SXBrowserTab *weakSelf = self;
+  [self sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:SXEvalParamsJSON(expression) timeout:0.6
+                completion:^(BOOL ok, NSString *json) {
+    SXBrowserTab *strongSelf = weakSelf;
+    if (!strongSelf || strongSelf->_isClosed) return;
+    NSView *widget = SXFindFocusableWebView(strongSelf.hostView) ?: strongSelf.hostView;
+    if (!widget.window) return;
+    CGFloat viewportTop = [strongSelf sx_lookUpViewportTop];
+    SXLookUpGeometry geometry;
+    NSPoint topDown;
+    NSAttributedString *string;
+    if (SXLookUpGeometryFromMeasure(SXDevToolsEvalValue(ok, json), text, widget, viewportTop, &geometry)) {
+      topDown = geometry.baseline;
+      string = geometry.term;
+    } else {
+      topDown = NSMakePoint(point.x, point.y + viewportTop);
+      string = [[NSAttributedString alloc] initWithString:text];
+    }
+    NSPoint at = NSMakePoint(topDown.x, widget.isFlipped ? topDown.y : NSHeight(widget.bounds) - topDown.y);
+    SXInstallLookUpInsetFixIfNeeded();
+    gSXOwnLookUpCall = YES;
+    [widget showDefinitionForAttributedString:string atPoint:at];
+    gSXOwnLookUpCall = NO;
+  }];
+}
+
+// Force click: the word under the pointer, measured in the page, drives Lookup's pressure-tracking animation
+// controller (the popover grows with force and commits at the deep press, as in Safari).
+- (void)sx_prepareForceTouchLookUpForRecognizer:(NSImmediateActionGestureRecognizer *)recognizer {
+  NSView *widget = recognizer.view;
+  if (!widget.window || _isClosed) return;
+  NSInteger token = ++_forceLookUpToken;
+  recognizer.animationController = nil;
+  NSPoint p = [recognizer locationInView:widget];
+  CGFloat viewportTop = [self sx_lookUpViewportTop];
+  CGFloat topDownY = (widget.isFlipped ? p.y : NSHeight(widget.bounds) - p.y) - viewportTop;
+  if (topDownY < 0) return;
+  CGFloat backing = widget.window.backingScaleFactor > 0.5 ? widget.window.backingScaleFactor : 2.0;
+  NSString *expression = [NSString stringWithFormat:
+      @"((px, py, backing) => { %@ const v = window.visualViewport; const k = devicePixelRatio / backing * (v ? v.scale : 1);"
+       " const x = px / k + (v ? v.offsetLeft : 0), y = py / k + (v ? v.offsetTop : 0);"
+       " let el = document.elementFromPoint(x, y);"
+       " while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y); if (!inner || inner === el) break; el = inner; }"
+       " for (let n = el; n; n = n.parentElement || (n.getRootNode && n.getRootNode() instanceof ShadowRoot ? n.getRootNode().host : null)) {"
+       " if (n.localName !== 'a') continue; const href = typeof n.href === 'string' ? n.href : (n.href && n.href.baseVal);"
+       " if (!href || !/^https?:/i.test(href)) break;"
+       " const rects = Array.from(n.getClientRects()).filter(b => b.width > 0 && b.height > 0);"
+       " const b = rects.find(b => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) || n.getBoundingClientRect();"
+       " return {link: new URL(href, location.href).href, left: b.left, top: b.top, width: b.width, height: b.height,"
+       " dpr: devicePixelRatio, scale: v ? v.scale : 1, offsetLeft: v ? v.offsetLeft : 0, offsetTop: v ? v.offsetTop : 0}; }"
+       " let node = null, off = 0; const cp = document.caretPositionFromPoint && document.caretPositionFromPoint(x, y);"
+       " if (cp) { node = cp.offsetNode; off = cp.offset; } else { const cr = document.caretRangeFromPoint && document.caretRangeFromPoint(x, y);"
+       " if (cr) { node = cr.startContainer; off = cr.startOffset; } }"
+       " if (!node || node.nodeType !== 3) return null; const data = node.data;"
+       " const seg = Array.from(new Intl.Segmenter(undefined, {granularity: 'word'}).segment(data))"
+       " .find(s => s.isWordLike && off >= s.index && off <= s.index + s.segment.length); if (!seg) return null;"
+       " const r = document.createRange(); r.setStart(node, seg.index); r.setEnd(node, seg.index + seg.segment.length);"
+       " const hit = Array.from(r.getClientRects()).some(b => x >= b.left - 1 && x <= b.right + 1 && y >= b.top - 1 && y <= b.bottom + 1);"
+       " return hit ? sxMeasure(r, seg.segment) : null; })(%.2f, %.2f, %.2f)",
+      kSXLookUpMeasureFn, p.x, topDownY, backing];
+  __weak SXBrowserTab *weakSelf = self;
+  __weak NSImmediateActionGestureRecognizer *weakRecognizer = recognizer;
+  [self sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:SXEvalParamsJSON(expression) timeout:0.5
+                completion:^(BOOL ok, NSString *json) {
+    SXBrowserTab *strongSelf = weakSelf;
+    NSImmediateActionGestureRecognizer *r = weakRecognizer;
+    if (getenv("SAFARIUM_SCROLL_DEBUG")) {
+      NSLog(@"[SXForceDebug] eval ok=%d token=%ld/%ld state=%ld json=%@", ok, (long)token,
+            strongSelf ? (long)strongSelf->_forceLookUpToken : -1L, r ? (long)r.state : -1L, json);
+    }
+    if (!strongSelf || strongSelf->_isClosed || !r || token != strongSelf->_forceLookUpToken) return;
+    if (r.state != NSGestureRecognizerStatePossible && r.state != NSGestureRecognizerStateBegan) return;
+    NSView *view = r.view;
+    NSDictionary *value = SXDevToolsEvalValue(ok, json);
+    NSString *link = [value[@"link"] isKindOfClass:NSString.class] ? value[@"link"] : nil;
+    if (link) {
+      // The system Look Up panel previews the link itself (as for a link force-clicked in Notes or Mail).
+      NSURL *url = [NSURL URLWithString:link];
+      if (!url) return;
+      CGFloat backingScale = view.window.backingScaleFactor > 0.5 ? view.window.backingScaleFactor : 2.0;
+      CGFloat toPoints = MAX(0.25, [value[@"dpr"] doubleValue] / backingScale) * MAX(0.1, [value[@"scale"] doubleValue] ?: 1.0);
+      NSRect rect = NSMakeRect(([value[@"left"] doubleValue] - [value[@"offsetLeft"] doubleValue]) * toPoints,
+                               ([value[@"top"] doubleValue] - [value[@"offsetTop"] doubleValue]) * toPoints + viewportTop,
+                               [value[@"width"] doubleValue] * toPoints, [value[@"height"] doubleValue] * toPoints);
+      if (!view.isFlipped) rect.origin.y = NSHeight(view.bounds) - NSMaxY(rect);
+      id item = nil;
+      SXRevealLinkHighlight *reveal = SXMakeRevealLink(url, rect, view, &item);
+      SEL make = NSSelectorFromString(@"animationControllerForItem:documentContext:presentingContext:options:");
+      if (!reveal || ![reveal.presenter respondsToSelector:make]) return;
+      id controller = ((id (*)(id, SEL, id, id, id, NSDictionary *))objc_msgSend)(reveal.presenter, make, item, nil,
+                                                                                 reveal.presentingContext, @{});
+      if (controller) strongSelf->_forceLookUpReveal = reveal;  // the context holds its delegate weakly
+      if (!controller) return;
+      gSXForceLookUpOwnsPress = YES;
+      r.animationController = controller;
+      return;
+    }
+    SXLookUpGeometry geometry;
+    if (!SXLookUpGeometryFromMeasure(value, nil, view, viewportTop, &geometry)) return;
+    NSRect rect = geometry.wordRect;
+    if (!view.isFlipped) rect.origin.y = NSHeight(view.bounds) - NSMaxY(rect);
+    Class lookup = SXLookUpDefinitionModuleClass();
+    SEL sel = NSSelectorFromString(@"lookupAnimationControllerForTerm:relativeToRect:ofView:options:");
+    if (![lookup respondsToSelector:sel]) return;
+    id controller = ((id (*)(id, SEL, NSAttributedString *, NSRect, NSView *, NSDictionary *))objc_msgSend)(
+        lookup, sel, geometry.term, rect, view, @{});
+    if (!controller) return;
+    gSXForceLookUpOwnsPress = YES;
+    r.animationController = controller;
+  }];
+}
+
++ (void)debugShowLinkLookUpForURL:(NSURL *)url rect:(NSRect)rect inView:(NSView *)view {
+  static SXRevealLinkHighlight *debugReveal;
+  id item = nil;
+  debugReveal = SXMakeRevealLink(url, rect, view, &item);
+  SEL reveal = NSSelectorFromString(@"revealItem:documentContext:presentingContext:options:");
+  if (!debugReveal || ![debugReveal.presenter respondsToSelector:reveal]) return;
+  ((void (*)(id, SEL, id, id, id, NSDictionary *))objc_msgSend)(debugReveal.presenter, reveal, item, nil,
+                                                               debugReveal.presentingContext, @{});
+}
+
+- (void)debugForceClickAtViewPoint:(NSPoint)point inWidget:(NSView *)widget {
+  SXDebugImmediateRecognizer *r = [[SXDebugImmediateRecognizer alloc] init];
+  r.view = widget;
+  r.location = point;
+  r.state = NSGestureRecognizerStatePossible;
+  static SXDebugImmediateRecognizer *keep;
+  keep = r;
+  [self sx_prepareForceTouchLookUpForRecognizer:(NSImmediateActionGestureRecognizer *)r];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    id c = r.animationController;
+    NSLog(@"[SXForceDebug] controller %@ (%@)", c, NSStringFromClass([c class]));
+    if (!c) return;
+    r.state = NSGestureRecognizerStateBegan;
+    SEL begin = NSSelectorFromString(@"recognizerWillBeginAnimation:");
+    SEL update = NSSelectorFromString(@"recognizerDidUpdateAnimation:");
+    SEL complete = NSSelectorFromString(@"recognizerDidCompleteAnimation:");
+    NSLog(@"[SXForceDebug] responds begin=%d update=%d complete=%d", [c respondsToSelector:begin],
+          [c respondsToSelector:update], [c respondsToSelector:complete]);
+    if ([c respondsToSelector:begin]) ((void (*)(id, SEL, id))objc_msgSend)(c, begin, r);
+    for (int i = 1; i <= 30; i++) {
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.02 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        r.animationProgress = i / 30.0;
+        if ([c respondsToSelector:update]) ((void (*)(id, SEL, id))objc_msgSend)(c, update, r);
+        if (i == 30) {
+          r.state = NSGestureRecognizerStateEnded;
+          if ([c respondsToSelector:complete]) ((void (*)(id, SEL, id))objc_msgSend)(c, complete, r);
+          NSLog(@"[SXForceDebug] completed");
+        }
+      });
+    }
+  });
+}
+
+- (void)sx_suppressNextPageClick {
+  static NSString *const kSuppress =
+      @"(() => { const old = window.__sxForceClickStop; if (old) removeEventListener('click', old, true);"
+       " const stop = e => { e.preventDefault(); e.stopImmediatePropagation(); removeEventListener('click', stop, true);"
+       " window.__sxForceClickStop = null; }; window.__sxForceClickStop = stop; addEventListener('click', stop, true);"
+       " setTimeout(() => { removeEventListener('click', stop, true); if (window.__sxForceClickStop === stop) window.__sxForceClickStop = null; }, 3000); })()";
+  [self sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:SXEvalParamsJSON(kSuppress) timeout:0.5 completion:^(BOOL, NSString *) {}];
+}
+
+- (void)sx_allowPageClick {
+  static NSString *const kAllow =
+      @"(() => { const stop = window.__sxForceClickStop; if (stop) removeEventListener('click', stop, true);"
+       " window.__sxForceClickStop = null; })()";
+  [self sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:SXEvalParamsJSON(kAllow) timeout:0.5 completion:^(BOOL, NSString *) {}];
 }
 
 static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
@@ -4532,6 +5246,11 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
       return;
     }
     _liveOverviewMirrorActive = YES;
+    _liveOverviewMirrorUnhidHost = self.hostView.isHidden;
+    if (!_liveOverviewMirrorUnhidHost) {
+      // Already warm in memory behind the opaque divider: keep its existing z-order & live CALayerHost.
+      return;
+    }
     // Order behind the active tab inside webContentHost so even under translucent chrome the active tab stays frontmost.
     if (superview.subviews.count > 1 && superview.subviews.firstObject != self.hostView) {
       [superview sortSubviewsUsingFunction:SXOrderViewToBack context:(__bridge void *)self.hostView];
@@ -4552,8 +5271,10 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
     if (!_liveOverviewMirrorActive) {
       return;
     }
+    BOOL shouldRehide = _liveOverviewMirrorUnhidHost;
     _liveOverviewMirrorActive = NO;
-    if (_tabActiveState) {
+    _liveOverviewMirrorUnhidHost = NO;
+    if (_tabActiveState || !shouldRehide) {
       return;
     }
     self.hostView.hidden = YES;
@@ -4884,6 +5605,12 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   } else if (!isLoading) {
     self.estimatedProgress = 1.0;
     if (wasLoading && wasMainLoading) {
+      if (!_tabActiveState || self.hostView.isHidden) {
+        // Tab finished loading in the background: drop any stale mid-load skeleton standby so
+        // switching back shows the completed page rather than an earlier half-loaded frame.
+        _standbyImage = nil;
+        _standbyEntryID = 0;
+      }
       __weak SXBrowserTab *weakSelf = self;
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                      dispatch_get_main_queue(), ^{
@@ -4919,7 +5646,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
 /// blue boxes at the top-left. Hand focus to the new view when keyboard focus was on the page or nowhere (never
 /// while an AppKit text field such as the address bar is being edited).
 - (void)restoreWebContentFocusAfterCommit {
-  if (_isClosed || self.hostView.isHidden) return;
+  if (_isClosed || !_tabActiveState || self.hostView.isHidden) return;
   NSWindow *window = self.hostView.window;
   if (!window || !window.isKeyWindow) return;
   NSResponder *fr = window.firstResponder;
@@ -5259,20 +5986,33 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   BOOL needsBFCacheBarrier = fromBFCache && (_freezeOverlay || _suppressFreezeForActiveNavigation) &&
                              _client && [self freezeFrameEligibleForCapture];
   if (needsBFCacheBarrier) {
-    // On a BFCache restore (or tab re-show), Blink's rAF fires BEFORE Viz finishes re-rasterizing
-    // the evicted tiles and submitting the new IOSurface/CAContext to WindowServer (~70-100ms).
-    // Queueing a priority CopyFromSurface on the restored RenderWidgetHostView acts as an exact
-    // Viz compositor frame-presentation barrier AND refreshes _standbyImage in the same round-trip.
-    // Crucially, defer `didBecomeVisuallyReadyForNavigation:` until this barrier completes so
-    // `SwipeNavigationController` never drops its destination snapshot onto an un-rasterized surface.
     NSUInteger readyGen = _freezeGeneration;
+    // Deduplicate concurrent sx.nav_ready signals (visibilitychange + __sxNotifyTabShown) for the same
+    // generation so we never queue back-to-back full-Retina captures or race multiple barriers.
+    if (_bfcacheBarrierGeneration == readyGen) {
+      SXFreezeLog(@"bfcache-barrier-dedup gen=%lu", (unsigned long)readyGen);
+      return;
+    }
+    _bfcacheBarrierGeneration = readyGen;
+    // Cancel the pre-ready tab-show safety timer now that Blink reported ready; the barrier below
+    // owns the remaining ceiling so the timer can never rip off _freezeOverlay mid-rasterization.
+    [_freezeTimer invalidate];
+    _freezeTimer = nil;
+
+    // On a BFCache restore (or tab re-show), Blink's rAF fires BEFORE Viz finishes re-rasterizing
+    // the evicted tiles and submitting the new IOSurface/CAContext to WindowServer (~70-400ms on heavy DOMs).
+    // Queueing a priority CopyFromSurface on the restored RenderWidgetHostView acts as an exact
+    // Viz compositor frame-presentation barrier. Crucially, defer `didBecomeVisuallyReadyForNavigation:`
+    // until this barrier completes so `SwipeNavigationController` never drops its cover onto an un-rasterized surface.
     CGFloat scale = self.hostView.window.backingScaleFactor;
     if (scale < 1.0) scale = 2.0;
     CGFloat capturedScrollY = self.scrollY;
     NSInteger capturedEntryID = self.currentNavigationEntryID;
     CFTimeInterval capturedHiddenGen = _tabHiddenAt;
+    BOOL lightBarrier = _freezeIsTabShow && (_standbyImage != nil);
+    CFTimeInterval barrierStart = CACurrentMediaTime();
     __weak SXBrowserTab *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       SXBrowserTab *strongSelf = weakSelf;
       if (strongSelf && strongSelf->_freezeGeneration == readyGen &&
           (strongSelf->_freezeOverlay || strongSelf->_suppressFreezeForActiveNavigation)) {
@@ -5285,60 +6025,14 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
         [strongSelf.colorSampler notifyMainFrameLoadEnded];
       }
     });
-    _client->CaptureFreezeFrameFast([weakSelf, readyGen, scale, capturedScrollY, capturedEntryID, capturedHiddenGen](const std::string& pngBytes) {
-      NSData *data = pngBytes.empty() ? nil : [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        SXBrowserTab *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf->_isClosed) return;
-        if (strongSelf->_freezeGeneration == readyGen &&
-            (strongSelf->_freezeOverlay || strongSelf->_suppressFreezeForActiveNavigation)) {
-          SXFreezeLog(@"bfcache-barrier-done gen=%lu bytes=%zu", (unsigned long)readyGen, pngBytes.size());
-          // Wait one CA commit turn (16ms) after Viz fulfills CopyFromSurface so WindowServer
-          // has latched the restored CALayerHost IOSurface before dropping the cover.
-          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            SXBrowserTab *s2 = weakSelf;
-            if (s2 && s2->_freezeGeneration == readyGen &&
-                (s2->_freezeOverlay || s2->_suppressFreezeForActiveNavigation)) {
-              s2->_suppressFreezeForActiveNavigation = NO;
-              [s2 removeFreezeFrame];
-              if ([s2.delegate respondsToSelector:@selector(browserTab:didBecomeVisuallyReadyForNavigation:)]) {
-                [s2.delegate browserTab:s2 didBecomeVisuallyReadyForNavigation:YES];
-              }
-              [s2.colorSampler notifyMainFrameLoadEnded];
-            }
-          });
-        }
-      });
-      if (!data) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-          [weakSelf capturePeriodicPreviewIfEligibleForce:YES];
-        });
-        return;
-      }
-      dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
-        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-        if (!src) return;
-        NSDictionary *opts = @{ (__bridge NSString *)kCGImageSourceShouldCacheImmediately : @YES };
-        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
-        CFRelease(src);
-        if (!img) return;
-        id surface = SXCopyImageToIOSurface(img);
-        CGImageRelease(img);
-        if (!surface) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-          SXBrowserTab *strongSelf = weakSelf;
-          if (!strongSelf || strongSelf->_isClosed || !strongSelf->_tabActiveState) return;
-          if (strongSelf->_tabHiddenAt != capturedHiddenGen) return;
-          if (strongSelf->_freezeGeneration == readyGen && capturedEntryID == strongSelf.currentNavigationEntryID) {
-            strongSelf->_standbyImage = surface;
-            strongSelf->_standbyScale = scale;
-            strongSelf->_standbyCapturedAt = CACurrentMediaTime();
-            strongSelf->_standbyScrollY = capturedScrollY;
-            strongSelf->_standbyEntryID = capturedEntryID;
-          }
-        });
-      });
-    }, /*priority=*/true);
+    [self runBFCacheBarrierAttempt:0
+                          readyGen:readyGen
+                             scale:scale
+                   capturedScrollY:capturedScrollY
+                   capturedEntryID:capturedEntryID
+                 capturedHiddenGen:capturedHiddenGen
+                      lightBarrier:lightBarrier
+                      barrierStart:barrierStart];
     return;
   }
   _suppressFreezeForActiveNavigation = NO;
@@ -5362,6 +6056,100 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     [weakSelf capturePeriodicPreviewIfEligibleForce:YES];
   });
+}
+
+- (void)runBFCacheBarrierAttempt:(int)attempt
+                        readyGen:(NSUInteger)readyGen
+                           scale:(CGFloat)scale
+                 capturedScrollY:(CGFloat)capturedScrollY
+                 capturedEntryID:(NSInteger)capturedEntryID
+               capturedHiddenGen:(CFTimeInterval)capturedHiddenGen
+                    lightBarrier:(BOOL)lightBarrier
+                    barrierStart:(CFTimeInterval)barrierStart {
+  if (_isClosed || !_client || _freezeGeneration != readyGen ||
+      (!_freezeOverlay && !_suppressFreezeForActiveNavigation)) {
+    return;
+  }
+  __weak SXBrowserTab *weakSelf = self;
+  auto handleBytes = [weakSelf, readyGen, scale, capturedScrollY, capturedEntryID, capturedHiddenGen, lightBarrier, barrierStart, attempt](const std::string& pngBytes) {
+    NSData *data = pngBytes.empty() ? nil : [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
+    NSUInteger byteCount = data.length;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SXBrowserTab *strongSelf = weakSelf;
+      if (!strongSelf || strongSelf->_isClosed) return;
+      if (strongSelf->_freezeGeneration != readyGen ||
+          (!strongSelf->_freezeOverlay && !strongSelf->_suppressFreezeForActiveNavigation)) {
+        return;
+      }
+      if (!data && attempt < 2 && strongSelf->_tabActiveState &&
+          (CACurrentMediaTime() - barrierStart) < 1.5) {
+        SXFreezeLog(@"bfcache-barrier-retry gen=%lu attempt=%d", (unsigned long)readyGen, attempt + 1);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+          [weakSelf runBFCacheBarrierAttempt:(attempt + 1)
+                                    readyGen:readyGen
+                                       scale:scale
+                             capturedScrollY:capturedScrollY
+                             capturedEntryID:capturedEntryID
+                           capturedHiddenGen:capturedHiddenGen
+                                lightBarrier:lightBarrier
+                                barrierStart:barrierStart];
+        });
+        return;
+      }
+      SXFreezeLog(@"bfcache-barrier-done gen=%lu bytes=%lu light=%d", (unsigned long)readyGen, (unsigned long)byteCount, lightBarrier);
+      // Wait two CA commit turns (32ms) after Viz fulfills CopyFromSurface so WindowServer
+      // has reliably latched the restored CALayerHost IOSurface before dropping the cover.
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(32 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        SXBrowserTab *s2 = weakSelf;
+        if (s2 && s2->_freezeGeneration == readyGen &&
+            (s2->_freezeOverlay || s2->_suppressFreezeForActiveNavigation)) {
+          s2->_suppressFreezeForActiveNavigation = NO;
+          [s2 removeFreezeFrame];
+          if ([s2.delegate respondsToSelector:@selector(browserTab:didBecomeVisuallyReadyForNavigation:)]) {
+            [s2.delegate browserTab:s2 didBecomeVisuallyReadyForNavigation:YES];
+          }
+          [s2.colorSampler notifyMainFrameLoadEnded];
+        }
+      });
+    });
+    if (!data || lightBarrier) {
+      if (!data) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+          [weakSelf capturePeriodicPreviewIfEligibleForce:YES];
+        });
+      }
+      return;
+    }
+    dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
+      CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+      if (!src) return;
+      NSDictionary *opts = @{ (__bridge NSString *)kCGImageSourceShouldCacheImmediately : @YES };
+      CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+      CFRelease(src);
+      if (!img) return;
+      id surface = SXCopyImageToIOSurface(img);
+      CGImageRelease(img);
+      if (!surface) return;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        SXBrowserTab *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_isClosed || !strongSelf->_tabActiveState) return;
+        if (strongSelf->_tabHiddenAt != capturedHiddenGen) return;
+        if (strongSelf->_freezeGeneration == readyGen && capturedEntryID == strongSelf.currentNavigationEntryID) {
+          strongSelf->_standbyImage = surface;
+          strongSelf->_standbyScale = scale;
+          strongSelf->_standbyCapturedAt = CACurrentMediaTime();
+          strongSelf->_standbyScrollY = capturedScrollY;
+          strongSelf->_standbyEntryID = capturedEntryID;
+          strongSelf->_standbyDirtyFromScroll = NO;
+        }
+      });
+    });
+  };
+  if (lightBarrier) {
+    _client->CaptureVizBarrierFast(handleBytes, /*priority=*/true);
+  } else {
+    _client->CaptureFreezeFrameFast(handleBytes, /*priority=*/true);
+  }
 }
 
 - (void)handleScriptTraverseNavigation {
@@ -5427,6 +6215,12 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
 - (void)handleMainFrameNavigationWillStartSuppressingFreeze:(BOOL)suppressFreeze {
   if (_isClosed) return;
   _pendingMainFrameNavigation = YES;
+  if (!_tabActiveState) {
+    // Background warm tabs do not need navigation freeze-frame captures or overlays.
+    _freezeGeneration += 1;
+    _freezeImage = nil;
+    return;
+  }
   CFTimeInterval now = CACurrentMediaTime();
   if (!suppressFreeze && _freezeCommittedGeneration != _freezeGeneration && (now - _freezeRequestedAt) < 0.25) return;
   _freezeGeneration += 1;
@@ -5571,11 +6365,16 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
 }
 
 - (void)presentFreezeFrameIfReady {
-  [self presentFreezeFrameIfReadyAllowSizeMismatch:NO];
+  [self presentFreezeFrameIfReadyAllowSizeMismatch:NO flushTransaction:YES];
 }
 
 - (void)presentFreezeFrameIfReadyAllowSizeMismatch:(BOOL)allowSizeMismatch {
-  if (_freezeOverlay || _suppressFreezeForActiveNavigation) return;
+  [self presentFreezeFrameIfReadyAllowSizeMismatch:allowSizeMismatch flushTransaction:YES];
+}
+
+- (void)presentFreezeFrameIfReadyAllowSizeMismatch:(BOOL)allowSizeMismatch
+                                  flushTransaction:(BOOL)flushTransaction {
+  if (_freezeOverlay || _suppressFreezeForActiveNavigation || !_tabActiveState) return;
   id image = _freezeImage;
   if (!image || (CACurrentMediaTime() - _freezeCapturedAt) > kSXFreezeFrameMaxImageAge) return;
   NSView *host = self.hostView;
@@ -5602,7 +6401,9 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   overlay.layer.contents = image;
   [host addSubview:overlay positioned:NSWindowAbove relativeTo:nil];
   [CATransaction commit];
-  [CATransaction flush];
+  if (flushTransaction) {
+    [CATransaction flush];
+  }
   _freezeOverlay = overlay;
   _freezeImage = nil;
   SXFreezeLog(@"present gen=%lu", (unsigned long)_freezeGeneration);
@@ -5635,34 +6436,87 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
 // with the copy taken when it was last on screen until the page reports a fresh frame (sx.nav_ready after
 // `visibilitychange`), like Safari's instant tab switch.
 - (void)presentStandbyForTabShow {
-  if (_isClosed || _freezeOverlay || !_standbyImage) return;
-  if (_standbyEntryID > 0 && self.currentNavigationEntryID > 0 &&
-      _standbyEntryID != self.currentNavigationEntryID) {
-    _standbyImage = nil;
-    _standbyEntryID = 0;
+  if (_isClosed || _freezeOverlay) {
+    SXFreezeLog(@"tabshow skip closed=%d overlay=%d standby=%d", _isClosed, _freezeOverlay != nil, _standbyImage != nil);
     return;
   }
-  if (self.pageScale > 1.01 || fabs(_standbyScrollY - self.scrollY) > 1.0) {
-    _standbyImage = nil;
-    _standbyEntryID = 0;
+  id coverImage = _standbyImage;
+  CGFloat coverScale = _standbyScale;
+  if (coverImage) {
+    if (_standbyEntryID > 0 && self.currentNavigationEntryID > 0 &&
+        _standbyEntryID != self.currentNavigationEntryID) {
+      SXFreezeLog(@"tabshow skip entryMismatch standby=%ld cur=%ld", (long)_standbyEntryID, (long)self.currentNavigationEntryID);
+      _standbyImage = nil;
+      _standbyEntryID = 0;
+      coverImage = nil;
+    } else if (self.pageScale > 1.01 || fabs(_standbyScrollY - self.scrollY) > 4.0) {
+      SXFreezeLog(@"tabshow skip scrollOrScale scale=%.2f sY=%.1f curY=%.1f", self.pageScale, _standbyScrollY, self.scrollY);
+      _standbyImage = nil;
+      _standbyEntryID = 0;
+      coverImage = nil;
+    }
+  }
+  // Fall back to cachedSnapshot when _standbyImage is absent (e.g. fast tab switch before
+  // captureStandbyBeforeHide finished, or background tab returning with a saved preview).
+  if (!coverImage && self.cachedSnapshot && self.pageScale <= 1.01 &&
+      fabs(self.lastSnapshotScrollY - self.scrollY) <= 4.0 &&
+      (self.lastSnapshotEntryID <= 0 || self.currentNavigationEntryID <= 0 ||
+       self.lastSnapshotEntryID == self.currentNavigationEntryID)) {
+    CGImageRef cg = [self.cachedSnapshot CGImageForProposedRect:NULL context:nil hints:nil];
+    if (cg) {
+      id surface = SXCopyImageToIOSurface(cg);
+      if (surface) {
+        coverImage = surface;
+        NSSize imgPt = self.cachedSnapshot.size;
+        coverScale = (imgPt.width > 1.0) ? ((CGFloat)CGImageGetWidth(cg) / imgPt.width) : 2.0;
+        if (coverScale < 1.0) coverScale = 1.0;
+      }
+    }
+  }
+  if (!coverImage) {
+    SXFreezeLog(@"tabshow skip noCover cached=%d", self.cachedSnapshot != nil);
     return;
   }
   _freezeGeneration += 1;
-  _freezeCommittedGeneration = _freezeGeneration;
-  _freezeIncomingGeneration = _freezeGeneration;
-  _freezeImage = _standbyImage;
-  _freezeImageScale = _standbyScale;
+  NSUInteger showGen = _freezeGeneration;
+  _freezeCommittedGeneration = showGen;
+  _freezeIncomingGeneration = showGen;
+  _freezeIsTabShow = YES;
+  _bfcacheBarrierGeneration = 0;
+  _freezeImage = coverImage;
+  _freezeImageScale = coverScale;
   _freezeCapturedAt = CACurrentMediaTime();
-  [self presentFreezeFrameIfReadyAllowSizeMismatch:YES];
+  // Defer CA flush to AppKit's end-of-turn commit so selectTab flips z-order, overlay, and toolbar atomically.
+  [self presentFreezeFrameIfReadyAllowSizeMismatch:YES flushTransaction:NO];
   _freezeImage = nil;
-  if (!_freezeOverlay) return;
-  SXFreezeLog(@"tabshow present gen=%lu", (unsigned long)_freezeGeneration);
+  if (!_freezeOverlay) {
+    _freezeIsTabShow = NO;
+    SXFreezeLog(@"tabshow skip presentFailed win=%d hidden=%d", self.hostView.window != nil, self.hostView.isHiddenOrHasHiddenAncestor);
+    return;
+  }
+  SXFreezeLog(@"tabshow present gen=%lu fallback=%d", (unsigned long)showGen, _standbyImage == nil);
   [_freezeTimer invalidate];
   __weak SXBrowserTab *weakSelf = self;
-  _freezeTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 repeats:NO block:^(NSTimer *t) {
+  // Generous 3.0s safety ceiling: heavy DOM pages (e.g. Reddit under rapid tab switching) can take
+  // 700-1300ms for Blink UpdateAllLifecyclePhases + Viz raster. SXFreezeFrameView is click/scroll-transparent,
+  // so holding the exact standby frame until sx.nav_ready + Viz barrier finishes avoids exposing pure white.
+  _freezeTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(NSTimer *t) {
     (void)t;
-    [weakSelf removeFreezeFrame];
+    SXBrowserTab *strongSelf = weakSelf;
+    if (strongSelf && strongSelf->_freezeGeneration == showGen) {
+      SXFreezeLog(@"tabshow-timeout gen=%lu", (unsigned long)showGen);
+      [strongSelf removeFreezeFrame];
+    }
   }];
+  // Request a double-rAF paint signal on the newly shown tab so visited tabs (whose document.visibilityState
+  // never transitioned through 'hidden') still dismiss the standby cover cleanly via the Viz barrier as soon
+  // as Blink + Viz finish painting a fresh frame.
+  if (_browser) {
+    CefRefPtr<CefFrame> mainFrame = _browser->GetMainFrame();
+    if (mainFrame && mainFrame->IsValid()) {
+      mainFrame->ExecuteJavaScript("window.__sxNotifyTabShown&&window.__sxNotifyTabShown();", "", 0);
+    }
+  }
 }
 
 - (nullable id)currentFrameSurface {
@@ -5719,7 +6573,8 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
 }
 
 - (nullable CALayer *)makeLiveContentMirrorLayer {
-  if (_isClosed || (!_tabActiveState && !_liveOverviewMirrorActive) || _freezeOverlay || self.hostView.isHiddenOrHasHiddenAncestor) return nil;
+  if (_isClosed || self.hostView.isHiddenOrHasHiddenAncestor || _freezeOverlay) return nil;
+  if (!_tabActiveState && !_liveOverviewMirrorActive && !_hasEverBeenActivated) return nil;
   NSView *rwhv = SXFindVisibleRenderWidgetView(self.hostView);
   CALayer *source = SXFindRemoteLayerHost(rwhv.layer, 0);
   id contextId = [source valueForKey:@"contextId"];
@@ -5796,13 +6651,13 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
     if (completion) completion();
   };
   if (_isClosed || !_client || !_browser || ![self freezeFrameEligibleForCapture] ||
-      _freezeOverlay || self.pageScale > 1.01) {
+      _freezeOverlay || _mainFrameLoading || _pendingMainFrameNavigation || self.pageScale > 1.01) {
     done();
     return;
   }
   NSRect webRect = [self.hostView webContentRectForBounds:self.hostView.bounds];
   CGFloat backingScale = self.hostView.window.backingScaleFactor > 0.5 ? self.hostView.window.backingScaleFactor : 2.0;
-  if (_standbyImage &&
+  if (!_standbyDirtyFromScroll && _standbyImage &&
       fabs(_standbyScrollY - self.scrollY) <= 1.0 &&
       (_standbyEntryID <= 0 || self.currentNavigationEntryID <= 0 ||
        _standbyEntryID == self.currentNavigationEntryID) &&
@@ -5825,14 +6680,29 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
     completed = YES;
     done();
   };
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+  // Allow up to 0.65s for Chromium's CopyFromSurface GPU readback under fast-switch load (the tab
+  // sits invisibly behind the active tab while capturing), and release the hide gate as soon as
+  // bytes arrive rather than waiting for off-thread JPEG decode/IOSurface upload.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.65 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (!completed) {
+      SXFreezeLog(@"standby-hide-timeout url=%@", self.currentURL.host);
+    }
     finishOnce();
   });
+  SXFreezeLog(@"standby-hide-start url=%@ sY=%.1f curY=%.1f", self.currentURL.host, _standbyScrollY, capturedScrollY);
   __weak SXBrowserTab *weakSelf = self;
   _client->CaptureFreezeFrameFast([weakSelf, backingScale, capturedScrollY, capturedEntryID, captureGen, logicalSize, finishOnce](const std::string& pngBytes) {
     NSData *data = pngBytes.empty() ? nil : [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
+    NSUInteger byteCount = data.length;
+    // CopyFromSurface has already read the live GPU surface; let the window controller hide hostView now.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SXBrowserTab *strongSelf = weakSelf;
+      if (strongSelf) {
+        SXFreezeLog(@"standby-hide-bytes url=%@ bytes=%lu", strongSelf.currentURL.host, (unsigned long)byteCount);
+      }
+      finishOnce();
+    });
     if (!data) {
-      dispatch_async(dispatch_get_main_queue(), ^{ finishOnce(); });
       return;
     }
     dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
@@ -5855,24 +6725,30 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
       }
       dispatch_async(dispatch_get_main_queue(), ^{
         SXBrowserTab *strongSelf = weakSelf;
-        if (surface && strongSelf && !strongSelf->_isClosed &&
+        if (!strongSelf || strongSelf->_isClosed) return;
+        // Accept the captured surface even if async scroll telemetry landed right after switching away
+        // (CopyFromSurface literally captured the tab's final resting scrolled frame before hiding).
+        BOOL scrollMatches = !strongSelf->_tabActiveState || fabs(capturedScrollY - strongSelf.scrollY) <= 4.0;
+        if (surface &&
             strongSelf->_previewCaptureGeneration == captureGen &&
             !strongSelf->_pendingMainFrameNavigation &&
             !(capturedEntryID > 0 && strongSelf.currentNavigationEntryID > 0 &&
               capturedEntryID != strongSelf.currentNavigationEntryID) &&
-            !(strongSelf.pageScale > 1.01 || fabs(capturedScrollY - strongSelf.scrollY) > 1.0)) {
+            strongSelf.pageScale <= 1.01 && scrollMatches) {
+          CGFloat recordedScrollY = strongSelf.scrollY;
           strongSelf->_standbyImage = surface;
           strongSelf->_standbyScale = backingScale;
           strongSelf->_standbyCapturedAt = CACurrentMediaTime();
-          strongSelf->_standbyScrollY = capturedScrollY;
+          strongSelf->_standbyScrollY = recordedScrollY;
           strongSelf->_standbyEntryID = capturedEntryID;
+          strongSelf->_standbyDirtyFromScroll = NO;
           if (decoded) {
             strongSelf.cachedSnapshot = decoded;
             strongSelf.lastSnapshotEntryID = capturedEntryID;
-            strongSelf.lastSnapshotScrollY = capturedScrollY;
+            strongSelf.lastSnapshotScrollY = recordedScrollY;
           }
+          SXFreezeLog(@"standby-hide-stored url=%@ sY=%.1f", strongSelf.currentURL.host, recordedScrollY);
         }
-        finishOnce();
       });
     });
   }, /*priority=*/true);
@@ -5942,7 +6818,16 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
 - (void)removeFreezeFrame {
   [_freezeTimer invalidate];
   _freezeTimer = nil;
-  if (!_freezeOverlay) return;
+  _freezeIsTabShow = NO;
+  _bfcacheBarrierGeneration = 0;
+  BOOL shouldRefreshColor = _deferredColorSampleAfterFreeze;
+  _deferredColorSampleAfterFreeze = NO;
+  if (!_freezeOverlay) {
+    if (shouldRefreshColor && _tabActiveState && !_isClosed) {
+      [self.colorSampler notifyTabActivated];
+    }
+    return;
+  }
   SXFreezeLog(@"remove gen=%lu", (unsigned long)_freezeGeneration);
   SXFreezeFrameView *overlay = _freezeOverlay;
   _freezeOverlay = nil;
@@ -5954,6 +6839,9 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   [overlay removeFromSuperview];
   [CATransaction commit];
   _freezeOverlay = nil;
+  if (shouldRefreshColor && _tabActiveState && !_isClosed) {
+    [self.colorSampler notifyTabActivated];
+  }
 }
 
 - (void)discardFreezeFrame {
@@ -5963,6 +6851,9 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   _freezeImage = nil;
   _pendingFreezeStartAction = nil;
   _suppressFreezeForActiveNavigation = NO;
+  _freezeIsTabShow = NO;
+  _bfcacheBarrierGeneration = 0;
+  _deferredColorSampleAfterFreeze = NO;
   [self removeFreezeFrame];
 }
 
@@ -6051,7 +6942,7 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
     self.domFixedHeaderChangedAt = CACurrentMediaTime();
   }
   [self reconcileFixedHeaderColorWithPixelSample];
-  if (domChanged && color && !self.hostView.isHidden) {
+  if (domChanged && color && _tabActiveState && !self.hostView.isHidden) {
     [self.colorSampler notifyScrollOffsetChanged];
   }
 }

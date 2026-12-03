@@ -1,4 +1,6 @@
 import AppKit
+import BrowserCore
+import SwiftUI
 import ImageIO
 import Darwin
 import LocalAuthentication
@@ -181,7 +183,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let swipeNavigationController = SwipeNavigationController()
     let navigationTransitionCoordinator = NavigationTransitionCoordinator()
     private var tabLastBackgroundedAt: [String: CFTimeInterval] = [:]
-    /// Tabs switched away from whose Chromium view is hidden only once the new tab is on screen (see `selectTab`).
+    /// Recently visited background web tabs whose Chromium GPU surfaces stay resident in memory behind
+    /// `webContentHost`'s opaque divider view (oldest at index 0, most recently used at the end).
+    private var warmBackgroundTabIDs: [String] = []
+    private let maxWarmBackgroundTabs: Int = {
+        if let raw = ProcessInfo.processInfo.environment["SAFARIUM_MAX_WARM_TABS"],
+           let parsed = Int(raw), parsed >= 0 {
+            return parsed
+        }
+        return 12
+    }()
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    /// Tabs evicted from the warm pool whose Chromium view is hidden once standby capture completes.
     private var deferredHiddenTabIDs: Set<String> = []
     private var standbyCaptureInFlightTabIDs: Set<String> = []
     private var deferredHideReadyToFlush: Bool = false
@@ -227,11 +240,31 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var findBarAnimToken: Int = 0
     private let favoritesBarView = FavoritesBarView()
     private var favoritesBarHeightConstraint: NSLayoutConstraint?
-    /// Rows stacked under the toolbar (separate tab strip, Favorites Bar, Find Banner), all below the 52pt toolbar.
-    private var extraChromeRowsHeight: CGFloat {
+    private let describedExtensionBanner = NSView()
+    private var describedExtensionBannerHeight: NSLayoutConstraint?
+    private var pendingDescribedExtension: (draft: DescribedExtensionDraft, installedID: String?)?
+    private var describedExtensionInstallInProgress = false
+    private var describedExtensionInstallError: String?
+    private var describedExtensionSheet: NSWindow?
+    private let notifyMeBanner = NSView()
+    private var notifyMeBannerHeight: NSLayoutConstraint?
+    private var notifyMeBannerURL: URL?
+    private var isNotifyMeBannerDismissed = false
+    private var displayedNotifyMeTasks: [NotifyMeTask] = []
+    private var selectedNotifyMeTaskID: UUID?
+    private var notifyMeModal: NSWindow?
+    private var notifyMePage: (tabID: String, url: URL)?
+
+    private var chromeRowsAboveFindBar: CGFloat {
         (separateTabStripHeightConstraint?.constant ?? 0)
             + (favoritesBarHeightConstraint?.constant ?? 0)
-            + (findBarHeightConstraint?.constant ?? 0)
+            + (describedExtensionBannerHeight?.constant ?? 0)
+            + (notifyMeBannerHeight?.constant ?? 0)
+    }
+
+    /// Height of the rows below the toolbar.
+    private var extraChromeRowsHeight: CGFloat {
+        chromeRowsAboveFindBar + (findBarHeightConstraint?.constant ?? 0)
     }
     private let verticalTabRailView = VerticalTabRailView()
     private var verticalTabRailWidthConstraint: NSLayoutConstraint?
@@ -379,6 +412,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var lastAnimatedBackForwardState: (canBack: Bool, canForward: Bool)?
     /// End time of the running toolbar chain animation (back/forward pop in/out); refreshes before it leave it alone.
     private var toolbarChainAnimatingUntil: CFTimeInterval = 0
+    private var backForwardAnimToken: Int = 0
+    private var pendingBackForwardCollapseWidth: CGFloat?
     private var lastPublishedForegroundTabKey: String?
     private lazy var backForwardCapsule: GlassActionCapsule = GlassActionCapsule(specs: [
         .init(id: "back", symbolName: "chevron.backward", tooltip: "Back (⌘[)", width: 36, pointSize: 15.5, weight: .regular, onClick: { [weak self] in self?.navigateBackInActiveTab() }),
@@ -599,6 +634,22 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         wireCallbacks()
         installEventMonitors()
+        installMemoryPressureMonitor()
+    }
+
+    private func installMemoryPressureMonitor() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, let source else { return }
+            let event = source.data
+            if event.contains(.critical) {
+                self.trimWarmBackgroundTabsIfNeeded(limit: 0)
+            } else if event.contains(.warning) {
+                self.trimWarmBackgroundTabsIfNeeded(limit: min(3, self.maxWarmBackgroundTabs))
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
     }
 
     func markInitialTabsHandled() {
@@ -606,6 +657,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     deinit {
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         htmlVideoFullscreenController?.cancelImmediately()
         htmlVideoFullscreenController = nil
         autoCloseTimer?.invalidate()
@@ -825,14 +878,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             pageLoadErrorView.bottomAnchor.constraint(equalTo: contentStageView.bottomAnchor)
         ])
 
-        // 4c-3. Page problem notice (renderer crash / hung page) just under the toolbar.
+        // 4c-3. Page problem notice (renderer crash / hung page) flush under the toolbar.
         contentStageView.addSubview(pageProblemBanner)
-        let bannerTop = pageProblemBanner.topAnchor.constraint(equalTo: contentStageView.topAnchor, constant: SafariMetrics.toolbarHeight + 10)
+        let bannerTop = pageProblemBanner.topAnchor.constraint(equalTo: contentStageView.topAnchor, constant: SafariMetrics.toolbarHeight)
         pageProblemBannerTop = bannerTop
         NSLayoutConstraint.activate([
             bannerTop,
-            pageProblemBanner.centerXAnchor.constraint(equalTo: contentStageView.centerXAnchor),
-            pageProblemBanner.widthAnchor.constraint(lessThanOrEqualTo: contentStageView.widthAnchor, constant: -32),
+            pageProblemBanner.leadingAnchor.constraint(equalTo: contentStageView.leadingAnchor),
+            pageProblemBanner.trailingAnchor.constraint(equalTo: contentStageView.trailingAnchor),
         ])
         pageProblemBanner.onAction = { [weak self] kind, tabID in
             guard let self, kind == .unresponsive,
@@ -842,6 +895,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
 
         swipeNavigationController.attach(stageView: contentStageView, targetPageView: webContentHost)
+        swipeNavigationController.fallbackBackgroundProvider = { [weak self] in
+            self?.activeTab?.pageBackgroundColor
+        }
         swipeNavigationController.topContentInsetProvider = { [weak self] in
             self?.toolbarStackHeight ?? SafariMetrics.toolbarHeight
         }
@@ -937,8 +993,37 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self.navigateActiveTab(to: startURL)
         }
 
+        describedExtensionBanner.translatesAutoresizingMaskIntoConstraints = false
+        describedExtensionBanner.isHidden = true
+        mainPaneView.addSubview(describedExtensionBanner, positioned: .below, relativeTo: toolbarBarView)
+        let describedHeight = describedExtensionBanner.heightAnchor.constraint(equalToConstant: 0)
+        describedExtensionBannerHeight = describedHeight
+        NSLayoutConstraint.activate([
+            describedExtensionBanner.leadingAnchor.constraint(equalTo: verticalTabRailView.trailingAnchor),
+            describedExtensionBanner.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
+            describedExtensionBanner.topAnchor.constraint(equalTo: favoritesBarView.bottomAnchor),
+            describedHeight
+        ])
+
+        notifyMeBanner.translatesAutoresizingMaskIntoConstraints = false
+        notifyMeBanner.isHidden = true
+        mainPaneView.addSubview(notifyMeBanner, positioned: .below, relativeTo: toolbarBarView)
+        let notifyHeight = notifyMeBanner.heightAnchor.constraint(equalToConstant: 0)
+        notifyMeBannerHeight = notifyHeight
+        NSLayoutConstraint.activate([
+            notifyMeBanner.leadingAnchor.constraint(equalTo: verticalTabRailView.trailingAnchor),
+            notifyMeBanner.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
+            notifyMeBanner.topAnchor.constraint(equalTo: describedExtensionBanner.bottomAnchor),
+            notifyHeight
+        ])
+        if !isPrivate && engine.isRealChromium {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(notifyMeTasksDidChange), name: NotifyMeService.tasksDidChange, object: nil
+            )
+        }
+
         // 6c. Exact macOS 27.3 Safari Full-Width `43 pt` Find Banner (`⌘F` / `⌘G` / `⌘⇧G`)
-        // Positioned directly below `favoritesBarView` and BELOW `toolbarBarView` in z-order so it slides
+        // Positioned below the extension preview and BELOW `toolbarBarView` in z-order so it slides
         // cleanly out from behind the toolbar / favorites bar without ever clipping over toolbar controls.
         findBarView.translatesAutoresizingMaskIntoConstraints = false
         findBarView.isHidden = true
@@ -950,7 +1035,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         NSLayoutConstraint.activate([
             findBarView.leadingAnchor.constraint(equalTo: verticalTabRailView.trailingAnchor),
             findTrailing,
-            findBarView.topAnchor.constraint(equalTo: favoritesBarView.bottomAnchor),
+            findBarView.topAnchor.constraint(equalTo: notifyMeBanner.bottomAnchor),
             findH
         ])
 
@@ -1658,14 +1743,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let hideInactiveWebTabs: () -> Void = { [weak self] in
             guard let self else { return }
             let activeID = self.activeTab?.tabID
+            let warmSet = Set(self.warmBackgroundTabIDs)
             for tab in self.tabs where tab.tabID != activeID && !tab.isNativeInternalPage {
-                if !tab.contentView.isHidden {
-                    self.setTabViewVisible(tab, visible: false)
+                if !warmSet.contains(tab.tabID) && !tab.contentView.isHidden {
+                    self.setTabViewVisible(tab, visible: false, keepWarm: false)
                 }
             }
-            if let active = self.activeTab, !active.isNativeInternalPage {
+            if let active = self.activeTab, !active.isNativeInternalPage, self.tabLoadErrors[active.tabID] == nil {
                 active.endPageOvershoot()
                 active.contentView.frame = self.webContentHost.contentFrame
+                self.webContentHost.orderActiveTabFrontmost(active.contentView)
+            } else {
+                self.webContentHost.orderActiveTabFrontmost(nil)
             }
         }
         tabOverviewView.onPrewarmTabForPinch = { id in
@@ -1727,18 +1816,22 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 self.overviewRefreshToken += 1
                 self.overviewResizeRecapture?.cancel()
                 self.pendingActiveCardFrameRefresh = false
-                // Immediately hide any prewarmed/mirrored non-active web tabs so an inactive tab can never
-                // show behind the active tab if overshoot/resize occurs after Tab Overview closes.
+                // Immediately hide any cold prewarmed/mirrored non-active web tabs while keeping tabs in
+                // the warm LRU pool live behind `webContentHost`'s opaque divider.
                 let activeID = self.activeTab?.tabID
+                let warmSet = Set(self.warmBackgroundTabIDs)
                 for tab in self.tabs where tab.tabID != activeID && !tab.isNativeInternalPage {
-                    if !tab.contentView.isHidden {
-                        self.setTabViewVisible(tab, visible: false)
+                    if !warmSet.contains(tab.tabID) && !tab.contentView.isHidden {
+                        self.setTabViewVisible(tab, visible: false, keepWarm: false)
                     }
                 }
-                if let activeTab = self.activeTab, !activeTab.isNativeInternalPage {
+                if let activeTab = self.activeTab, !activeTab.isNativeInternalPage, self.tabLoadErrors[activeTab.tabID] == nil {
                     activeTab.endPageOvershoot()
                     activeTab.contentView.frame = self.webContentHost.contentFrame
                     activeTab.contentView.needsLayout = true
+                    self.webContentHost.orderActiveTabFrontmost(activeTab.contentView)
+                } else {
+                    self.webContentHost.orderActiveTabFrontmost(nil)
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.tabOverviewView.isPresented, !self.tabOverviewView.isTransitioning else { return }
@@ -1783,6 +1876,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     isPrivate: self.isPrivate
                 )
             }
+        }
+        extensionsCoordinator.onEditExtension = { [weak self] item in
+            self?.showDescribedExtensionEditor(for: item)
         }
         extensionsCoordinator.onManageExtension = { [weak self] item, anchor in
             self?.showManageExtensionsPopover(relativeTo: anchor, selectingExtensionID: item.id)
@@ -2516,6 +2612,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if !self.elasticScrollEngine.isOverscrolling {
                 if self.swipeNavigationController.handleScrollWheel(event) {
                     self.webViewportScrollerView.hideImmediately()
+                    // The swipe owns the rest of this gesture, so its ended phase never reaches the scroll bookkeeping
+                    // below. Release the hold the touch's mayBegin set: left on, it pauses the page snapshots the next
+                    // swipe needs (it then slid in a blank light fill: the "white flash").
+                    if self.isTrackpadScrollActive { self.endTrackpadScrollInteraction() }
                     return nil
                 }
             }
@@ -2557,6 +2657,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 momPhase.contains(.began) || momPhase.contains(.changed)
             let momentumEnded = momPhase.contains(.ended) || momPhase.contains(.cancelled)
             let fingersEnded = phase.contains(.ended) || phase.contains(.cancelled)
+            let discreteWheel = phase.isEmpty && momPhase.isEmpty && (abs(event.scrollingDeltaY) > 0.05 || abs(event.scrollingDeltaX) > 0.05)
             if trackpadActive {
                 self.scrollIdleWorkItem?.cancel()
                 self.scrollIdleWorkItem = nil
@@ -2564,21 +2665,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     self.isTrackpadScrollActive = true
                     tab.setScrollInteractionActive(true)
                 }
-            } else if momentumEnded || fingersEnded {
+            } else if momentumEnded || fingersEnded || discreteWheel {
+                if discreteWheel {
+                    tab.setScrollInteractionActive(true)
+                }
         // Keep a settle window across back-to-back scroll flicks so top-edge GPU readbacks don't stall Viz mid-scroll.
         self.scrollIdleWorkItem?.cancel()
         let settleDelay: TimeInterval = 0.18
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.scrollIdleWorkItem = nil
-            self.isTrackpadScrollActive = false
-            if !self.elasticScrollEngine.isElasticInteractionActive && !self.pinchCoordinator.isActive {
-                self.activeTab?.setScrollInteractionActive(false)
-                if let pending = self.pendingAdaptiveTheme {
-                    self.pendingAdaptiveTheme = nil
-                    self.applyAdaptiveTheme(pending.theme, animated: pending.animated)
-                }
-            }
+            self?.endTrackpadScrollInteraction()
         }
         self.scrollIdleWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
@@ -2882,7 +2977,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let outgoingPayload = (tab.isNativeInternalPage && !targetIsNative)
                 ? captureOutgoingTransitionPayload(for: tab)
                 : nil
-            snapshotBeforeLeavingCurrentPage(for: tab)
+            snapshotBeforeLeavingCurrentPage(for: tab, reusing: outgoingPayload)
             if let outgoingPayload {
                 navigationTransitionCoordinator.beginNativeToWebTransition(
                     tabID: tab.tabID,
@@ -2892,6 +2987,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 navigationTransitionCoordinator.cancelImmediately()
                 deferredRevealWebToolbarSyncTabID = nil
             }
+            visuallyReadyTabIDs.remove(tab.tabID)
             tabLoadErrors.removeValue(forKey: tab.tabID)
             reloadingErrorTabIDs.remove(tab.tabID)
             tabLastActiveAt[tab.tabID] = Date()
@@ -3220,19 +3316,30 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
     }
 
-    private func setTabViewVisible(_ tab: BrowserTabEngine, visible: Bool) {
+    private func setTabViewVisible(_ tab: BrowserTabEngine, visible: Bool, keepWarm: Bool = false) {
         let shouldShowChromium = visible && !tab.isNativeInternalPage
+        let shouldKeepWarm = !shouldShowChromium && keepWarm && !tab.isNativeInternalPage && tab.isSurfaceWarm
         let view = tab.contentView
+        if shouldKeepWarm {
+            // Keep the hostView and Chromium RenderWidgetHostViewCocoa unhidden in GPU memory behind
+            // `webContentHost`'s opaque divider so switching back is an instant 0 ms z-order swap.
+            tab.setTabActive(false, keepSurfaceWarm: true)
+            return
+        }
         let targetHidden = !shouldShowChromium
         let targetAlpha: CGFloat = shouldShowChromium ? 1.0 : 0.0
         let subviewsMatch = view.subviews.allSatisfy {
             $0.isHidden == targetHidden && abs($0.alphaValue - targetAlpha) < 0.01 && ($0.layer?.isHidden ?? targetHidden) == targetHidden
         }
         if view.isHidden == targetHidden && abs(view.alphaValue - targetAlpha) < 0.01 && (view.layer?.isHidden ?? targetHidden) == targetHidden && subviewsMatch {
-            // Already in the desired visibility state — avoid redundant setTabActive/layer thrash on link clicks.
+            // Already visible on screen (e.g. returning to a warm background tab): still notify BrowserCore
+            // so focus, active state, and color sampling activate immediately without toggling `isHidden`.
+            if shouldShowChromium {
+                tab.setTabActive(true, keepSurfaceWarm: false)
+            }
             return
         }
-        tab.setTabActive(shouldShowChromium)
+        tab.setTabActive(shouldShowChromium, keepSurfaceWarm: false)
         view.isHidden = targetHidden
         view.alphaValue = targetAlpha
         view.layer?.isHidden = targetHidden
@@ -3241,6 +3348,51 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             sub.alphaValue = targetAlpha
             sub.layer?.isHidden = targetHidden
         }
+    }
+
+    private func touchWarmBackgroundTab(_ tabID: String) {
+        warmBackgroundTabIDs.removeAll(where: { $0 == tabID })
+        warmBackgroundTabIDs.append(tabID)
+    }
+
+    private func trimWarmBackgroundTabsIfNeeded(limit: Int) {
+        let cap = max(0, limit)
+        let activeID = activeTab?.tabID
+        // Drop stale IDs for closed/native tabs first.
+        let validWebIDs = Set(tabs.filter { !$0.isNativeInternalPage && $0.tabID != activeID }.map(\.tabID))
+        warmBackgroundTabIDs.removeAll(where: { !validWebIDs.contains($0) })
+        while warmBackgroundTabIDs.count > cap {
+            // Prefer evicting non-pinned oldest tabs first.
+            let evictIdx = warmBackgroundTabIDs.firstIndex { id in
+                !pinnedTabIDs.contains(id)
+            } ?? 0
+            let evictedID = warmBackgroundTabIDs.remove(at: evictIdx)
+            guard let evictedTab = tabs.first(where: { $0.tabID == evictedID }),
+                  evictedTab.tabID != activeID,
+                  !evictedTab.contentView.isHidden else {
+                continue
+            }
+            evictWarmTabToCold(evictedTab)
+        }
+    }
+
+    private func evictWarmTabToCold(_ tab: BrowserTabEngine) {
+        let evictedID = tab.tabID
+        deferredHiddenTabIDs.insert(evictedID)
+        standbyCaptureInFlightTabIDs.insert(evictedID)
+        tab.captureStandbyBeforeHide { [weak self] in
+            guard let self else { return }
+            self.standbyCaptureInFlightTabIDs.remove(evictedID)
+            if self.deferredHiddenTabIDs.contains(evictedID) &&
+                self.activeTab?.tabID != evictedID &&
+                !self.warmBackgroundTabIDs.contains(evictedID) {
+                self.deferredHiddenTabIDs.remove(evictedID)
+                if let targetTab = self.tabs.first(where: { $0.tabID == evictedID }) {
+                    self.setTabViewVisible(targetTab, visible: false, keepWarm: false)
+                }
+            }
+        }
+        scheduleDeferredTabHides(fallbackDelay: 0.7)
     }
 
     private func performActionOnLocalTab(
@@ -3296,7 +3448,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if let loadError {
             pageLoadErrorView.configure(error: loadError)
             pageLoadErrorView.isHidden = false
-            setTabViewVisible(tab, visible: false)
+            warmBackgroundTabIDs.removeAll(where: { $0 == tab.tabID })
+            setTabViewVisible(tab, visible: false, keepWarm: false)
+            webContentHost.orderActiveTabFrontmost(nil)
             swipeNavigationController.setActiveTargetView(pageLoadErrorView)
             let errColor = PageLoadErrorView.backdropColor
             chromeController.apply(sample: TopEdgeColorSample(color: errColor), animated: true)
@@ -3304,6 +3458,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         } else {
             pageLoadErrorView.isHidden = true
             setTabViewVisible(tab, visible: true)
+            if isNative {
+                webContentHost.orderActiveTabFrontmost(nil)
+            } else {
+                warmBackgroundTabIDs.removeAll(where: { $0 == tab.tabID })
+                webContentHost.orderActiveTabFrontmost(tab.contentView)
+            }
             let targetView: NSView = isStart ? startPageView : (isHistory ? historyPageView : (isInspect ? inspectPageView : webContentHost))
             swipeNavigationController.setActiveTargetView(targetView)
             if isStart {
@@ -3345,13 +3505,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     private func syncWebToolbarFrost(fixedColor: NSColor?, animated: Bool) {
         let effective = chromeController.currentTheme
+        let activeColor = fixedColor ?? effective.sampledColor
         toolbarFrostView.apply(
             prefersLightInk: effective.prefersLightInk,
-            sampledColor: fixedColor ?? effective.sampledColor,
+            sampledColor: activeColor,
             customVeilColor: nil,
             fixedHeaderColor: fixedColor,
             animated: animated
         )
+        if !sidebarView.isHidden {
+            sidebarView.applyTintColor(activeColor, prefersLightInk: effective.prefersLightInk, animated: animated)
+        }
         let backdrop = activeTab?.pageBackgroundColor ?? defaultWebPrepaintCanvasColor
         extensionBackdropFill.layer?.backgroundColor = backdrop.cgColor
         webViewportScrollerView.setSurfaceDark(chromeController.currentTheme.prefersLightInk)
@@ -3418,13 +3582,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         return tab.cachedSnapshot ?? NavigationSnapshotStore.shared.snapshot(tabID: tab.tabID, entryID: tab.currentNavigationEntryID)?.image
     }
 
-    private func snapshotBeforeLeavingCurrentPage(for tab: BrowserTabEngine) {
+    private func snapshotBeforeLeavingCurrentPage(for tab: BrowserTabEngine, reusing payload: NavigationSnapshotPayload? = nil) {
         // Web pages are already captured in settled JPEG form by BrowserCore keyed by exact CefNavigationEntry ID.
         // Only native AppKit surfaces (Start Page / History / Inspect / Error) need a synchronous bitmap capture on leave.
         let entryID = tab.currentNavigationEntryID
         guard entryID != 0 else { return }
         if tab.isStartPage {
-            if let img = captureViewBitmap(startPageView) {
+            if let img = payload?.image ?? captureViewBitmap(startPageView) {
                 NavigationSnapshotStore.shared.storeImage(
                     img,
                     tabID: tab.tabID,
@@ -3434,7 +3598,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 )
             }
         } else if tab.isHistoryPage {
-            if let img = captureViewBitmap(historyPageView) {
+            if let img = payload?.image ?? captureViewBitmap(historyPageView) {
                 NavigationSnapshotStore.shared.storeImage(
                     img,
                     tabID: tab.tabID,
@@ -3444,7 +3608,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 )
             }
         } else if tab.isInspectPage {
-            if let img = captureViewBitmap(inspectPageView) {
+            if let img = payload?.image ?? captureViewBitmap(inspectPageView) {
                 NavigationSnapshotStore.shared.storeImage(
                     img,
                     tabID: tab.tabID,
@@ -3454,7 +3618,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 )
             }
         } else if tabLoadErrors[tab.tabID] != nil {
-            if let img = captureViewBitmap(pageLoadErrorView) {
+            if let img = payload?.image ?? captureViewBitmap(pageLoadErrorView) {
                 NavigationSnapshotStore.shared.storeImage(
                     img,
                     tabID: tab.tabID,
@@ -3514,6 +3678,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             )
         }
         return nil
+    }
+
+    /// Ends the trackpad scroll interaction now (normally run 0.18 s after the last scroll event).
+    private func endTrackpadScrollInteraction() {
+        scrollIdleWorkItem?.cancel()
+        scrollIdleWorkItem = nil
+        isTrackpadScrollActive = false
+        guard !elasticScrollEngine.isElasticInteractionActive && !pinchCoordinator.isActive else { return }
+        activeTab?.setScrollInteractionActive(false)
+        if let pending = pendingAdaptiveTheme {
+            pendingAdaptiveTheme = nil
+            applyAdaptiveTheme(pending.theme, animated: pending.animated)
+        }
     }
 
     private func resolveSwipeSnapshot(for direction: SwipeNavigationController.Direction) -> NavigationSnapshotPayload? {
@@ -3618,8 +3795,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         extensionPopoverController.close()
         guard let tab = activeTab, tab.canGoBack else { return }
         let fromSwipeCommit = swipeNavigationController.isHoldingCommittedSnapshot
-        let outgoing = fromSwipeCommit ? nil : captureOutgoingTransitionPayload(for: tab)
-        snapshotBeforeLeavingCurrentPage(for: tab)
+        let outgoing = (!fromSwipeCommit && tab.isNativeInternalPage) ? captureOutgoingTransitionPayload(for: tab) : nil
+        snapshotBeforeLeavingCurrentPage(for: tab, reusing: outgoing)
         // Web -> web: BrowserCore keeps the current page frozen until the destination has painted (like Safari's
         // instant back/forward). Only a native page (Start Page, History...) needs holding here, because its web
         // view is hidden and BrowserCore has nothing on screen to copy. No crossfade with an old stored snapshot:
@@ -3640,8 +3817,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         extensionPopoverController.close()
         guard let tab = activeTab, tab.canGoForward else { return }
         let fromSwipeCommit = swipeNavigationController.isHoldingCommittedSnapshot
-        let outgoing = fromSwipeCommit ? nil : captureOutgoingTransitionPayload(for: tab)
-        snapshotBeforeLeavingCurrentPage(for: tab)
+        let outgoing = (!fromSwipeCommit && tab.isNativeInternalPage) ? captureOutgoingTransitionPayload(for: tab) : nil
+        snapshotBeforeLeavingCurrentPage(for: tab, reusing: outgoing)
         // Web -> web: BrowserCore keeps the current page frozen until the destination has painted (like Safari's
         // instant back/forward). Only a native page (Start Page, History...) needs holding here, because its web
         // view is hidden and BrowserCore has nothing on screen to copy. No crossfade with an old stored snapshot:
@@ -3716,63 +3893,44 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if didChangeActiveTab && !isPrivate { onSessionStateDidChange?() }
         syncElasticMetrics(for: tabs[index])
 
-        deferredHideReadyToFlush = false
-        deferredHiddenTabIDs.remove(tabs[index].tabID)
-        standbyCaptureInFlightTabIDs.remove(tabs[index].tabID)
-        // Only the tab that is on screen right now needs to stay under the incoming one; tabs deferred by an earlier,
-        // already-superseded switch are hidden now (rapid switching would otherwise keep many views visible).
-        let previouslyDeferred = deferredHiddenTabIDs
-        deferredHiddenTabIDs.removeAll()
-        for tab in tabs where previouslyDeferred.contains(tab.tabID) && tab.tabID != onScreenTabID && tab.tabID != tabs[index].tabID {
-            standbyCaptureInFlightTabIDs.remove(tab.tabID)
-            setTabViewVisible(tab, visible: false)
-        }
+        let incomingTab = tabs[index]
+        deferredHiddenTabIDs.remove(incomingTab.tabID)
+        standbyCaptureInFlightTabIDs.remove(incomingTab.tabID)
+        warmBackgroundTabIDs.removeAll(where: { $0 == incomingTab.tabID })
+
+        let warmSetBefore = Set(warmBackgroundTabIDs)
         for (idx, tab) in tabs.enumerated() {
             if tab.contentView.superview !== webContentHost {
                 tab.attach(to: webContentHost)
             }
             let isActive = (idx == index)
-            if !isActive && !tab.contentView.isHidden && !tab.isNativeInternalPage {
-                // Hiding a Chromium view makes the GPU process drop its picture at once, while this switch reaches
-                // the screen only when the main thread finishes the frame (~100+ ms on a busy switch): the gap showed
-                // as a blank page. Keep it visible underneath until the new tab is on screen AND its standby surface
-                // has been captured at the current scroll position so returning never flashes a stale frame.
-                deferredHiddenTabIDs.insert(tab.tabID)
-                standbyCaptureInFlightTabIDs.insert(tab.tabID)
-                let capturedTabID = tab.tabID
-                tab.captureStandbyBeforeHide { [weak self] in
-                    guard let self else { return }
-                    self.standbyCaptureInFlightTabIDs.remove(capturedTabID)
-                    if self.deferredHideReadyToFlush &&
-                        self.deferredHiddenTabIDs.contains(capturedTabID) &&
-                        self.activeTab?.tabID != capturedTabID {
-                        self.deferredHiddenTabIDs.remove(capturedTabID)
-                        if let targetTab = self.tabs.first(where: { $0.tabID == capturedTabID }) {
-                            self.setTabViewVisible(targetTab, visible: false)
-                        }
+            if isActive {
+                if !tab.isNativeInternalPage && tabLoadErrors[tab.tabID] == nil {
+                    let targetFrame = webContentHost.contentFrame
+                    if tab.contentView.frame != targetFrame {
+                        tab.contentView.frame = targetFrame
                     }
+                    tab.contentView.needsLayout = true
                 }
+                setTabViewVisible(tab, visible: true)
                 continue
             }
-            if isActive {
-                let targetFrame = webContentHost.contentFrame
-                if tab.contentView.frame != targetFrame {
-                    tab.contentView.frame = targetFrame
-                }
-                tab.contentView.needsLayout = true
+            // Background tab: keep visited, healthy web tabs warm in GPU memory behind the opaque divider
+            // so switching back is an instant 0 ms z-order swap with zero re-rendering.
+            let canStayWarm = !tab.isNativeInternalPage &&
+                tabLoadErrors[tab.tabID] == nil &&
+                maxWarmBackgroundTabs > 0 &&
+                (tab.tabID == onScreenTabID || warmSetBefore.contains(tab.tabID)) &&
+                tab.isSurfaceWarm
+            if canStayWarm {
+                touchWarmBackgroundTab(tab.tabID)
+                setTabViewVisible(tab, visible: false, keepWarm: true)
+            } else if !deferredHiddenTabIDs.contains(tab.tabID) {
+                warmBackgroundTabIDs.removeAll(where: { $0 == tab.tabID })
+                setTabViewVisible(tab, visible: false, keepWarm: false)
             }
-            setTabViewVisible(tab, visible: isActive)
         }
-        // Ensure active tab's hostView is ordered frontmost inside webContentHost
-        let activeView = tabs[index].contentView
-        webContentHost.sortSubviews({ v1, v2, ctx in
-            let target = Unmanaged<NSView>.fromOpaque(ctx!).takeUnretainedValue()
-            if v1 === target { return .orderedDescending }
-            if v2 === target { return .orderedAscending }
-            return .orderedSame
-        }, context: Unmanaged.passUnretained(activeView).toOpaque())
-        webContentHost.needsLayout = true
-        scheduleDeferredTabHides(fallbackDelay: 0.5)
+        trimWarmBackgroundTabsIfNeeded(limit: maxWarmBackgroundTabs)
 
         let tab = tabs[index]
         nativeVideoOverlay.setActiveTab(id: tab.tabID)
@@ -3858,6 +4016,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             pageProblemBanner.dismiss()
         }
         refreshToolbarUI(animatedTabBar: animatedTabBar)
+        // Order the active web tab frontmost AFTER `refreshToolbarUI` (whose tab bar update may perform
+        // a pre-layout `CATransaction.flush()`), so the live page swap and the updated active tab pill
+        // land on screen in the exact same single vsync frame.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let showActiveWebTab = !incomingTab.isNativeInternalPage && tabLoadErrors[incomingTab.tabID] == nil
+        webContentHost.orderActiveTabFrontmost(showActiveWebTab ? incomingTab.contentView : nil)
+        webContentHost.needsLayout = true
+        CATransaction.commit()
         refreshPrivacyShieldUI()
     }
 
@@ -3906,6 +4073,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         pageProblemBanner.dismiss(tabID: removed.tabID)
         tabLastActiveAt.removeValue(forKey: removed.tabID)
         tabLastBackgroundedAt.removeValue(forKey: removed.tabID)
+        warmBackgroundTabIDs.removeAll(where: { $0 == removed.tabID })
         deferredHiddenTabIDs.remove(removed.tabID)
         standbyCaptureInFlightTabIDs.remove(removed.tabID)
         reloadingErrorTabIDs.remove(removed.tabID)
@@ -4193,6 +4361,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let currentActiveID = activeTab?.tabID
         preTearOffActiveTabID = nil
         let tab = tabs.remove(at: idx)
+        warmBackgroundTabIDs.removeAll(where: { $0 == tabID })
+        deferredHiddenTabIDs.remove(tabID)
+        standbyCaptureInFlightTabIDs.remove(tabID)
         linkOpenedTabIDs.remove(tabID)
         _ = detachOpenerLinks(forRemovedTabID: tabID)
         tab.delegate = nil
@@ -4284,6 +4455,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabAddressBar.focusAddressBar()
     }
     private func performReload(for tab: BrowserTabEngine, ignoringCache: Bool = false) {
+        visuallyReadyTabIDs.remove(tab.tabID)
         resetTabPrivacyStatsBeforeReload(for: tab)
         refreshPrivacyShieldUI()
         if tab === activeTab {
@@ -4339,7 +4511,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if wasHidden {
             let targetH = SafariMetrics.findBannerHeight
             let animate = !MotionPreference.reduced && (window?.isVisible == true)
-            let stripBefore = (separateTabStripHeightConstraint?.constant ?? 0) + (favoritesBarHeightConstraint?.constant ?? 0)
+            let stripBefore = chromeRowsAboveFindBar
             let totalExtra = stripBefore + targetH
             findBarAnimToken += 1
             let tok = findBarAnimToken
@@ -4426,7 +4598,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         activeTab?.stopFinding(clearSelection: true)
         activeTab?.focusWebContent()
-        let stripAfter = (separateTabStripHeightConstraint?.constant ?? 0) + (favoritesBarHeightConstraint?.constant ?? 0)
+        let stripAfter = chromeRowsAboveFindBar
         let animate = !MotionPreference.reduced && (window?.isVisible == true)
         findBarAnimToken += 1
         let tok = findBarAnimToken
@@ -5004,6 +5176,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func handleEscapeOrStop() {
+        if notifyMeModal != nil {
+            closeNotifyMe()
+            return
+        }
         if isDistractionControlActive {
             finishDistractionControl(commit: false)
         } else if extensionsCoordinator.isDragSessionActive {
@@ -5951,6 +6127,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let zoom = tab?.pageZoomFactor ?? 1.0
         let isDarkAppearance = chromeController.currentTheme.prefersLightInk
 
+        pageMenuPopover.onDescribeExtension = { [weak self] in
+            self?.showDescribeExtension()
+        }
+        pageMenuPopover.onNotifyMe = { [weak self] in
+            guard let self else { return }
+            if self.isNotifyMeBannerDismissed {
+                self.isNotifyMeBannerDismissed = false
+                self.renderNotifyMeBanner()
+            } else {
+                self.showNotifyMe()
+            }
+        }
         pageMenuPopover.onHideDistractingItems = { [weak self] in
             self?.startDistractionControl()
         }
@@ -5977,7 +6165,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 zoomFactor: zoom,
                 isDarkAppearance: isDarkAppearance,
                 hiddenItemCount: hiddenCount,
-                isDistractionControlAvailable: isDistractionAvailable
+                isDistractionControlAvailable: isDistractionAvailable,
+                canDescribeExtension: !isPrivate && engine.isRealChromium,
+                canNotifyMe: !isPrivate && engine.isRealChromium && NotifyMeTask.pageURL(tab?.currentURL) != nil,
+                isNotifyMeBannerDismissed: isNotifyMeBannerDismissed
             )
         )
     }
@@ -6474,6 +6665,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     // MARK: - Adaptive Theme & Toolbar Refresh
 
     private func refreshToolbarUI(animatedTabBar: Bool? = nil) {
+        refreshNotifyMeForActiveTab()
         let items = tabs.enumerated().map { idx, tab -> TabPresentationItem in
             let isAct = (idx == activeTabIndex)
             return TabPresentationItem(
@@ -6490,8 +6682,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let layout = BrowserSettings.shared.tabLayout
         syncDistractionControlBadge()
 
-        // Back/forward first: when its capsule appears or collapses the address bar's width changes, and the tab strip
-        // must lay out against that final width in the same frame (otherwise it settles ~0.4 s later in one jump).
+        // Back/forward first: animate back/forward button show/hide on its own, while snapping surrounding
+        // toolbar chain positions immediately (`animateToolbarChain: false`) so extensions and address bar
+        // never slide sideways with animation when `< >` shows or hides.
         var animateBackForwardPop = false
         if isOverviewToolbarActive {
             backForwardCapsule.setEnabled(false, for: "back")
@@ -6511,10 +6704,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let canShare = !(activeTab?.isNativeInternalPage ?? true)
             rightActionCapsule.setEnabled(canShare, for: "share")
         }
-        // Apply toolbar chain width changes FIRST so `tabAddressBar.frame` already holds its exact final
-        // origin & width when `tabAddressBar.update` runs in the same animation group — preventing the track
-        // from animating to stale bounds and overflowing into the right capsule when `< >` pops in/out.
-        updateToolbarExtensionConstraints(animated: animateBackForwardPop) { [self] syncDuration, syncTiming in
+        updateToolbarExtensionConstraints(animated: animateBackForwardPop, animateToolbarChain: false) { [self] syncDuration, syncTiming in
             self.tabAddressBar.update(
                 items: items,
                 animated: animatedTabBar,
@@ -6564,6 +6754,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     private func updateToolbarExtensionConstraints(
         animated rawAnimated: Bool,
+        animateToolbarChain: Bool = true,
         afterLayout: ((TimeInterval?, CAMediaTimingFunction?) -> Void)? = nil
     ) {
         let animated = rawAnimated && !MotionPreference.reduced && (window?.isVisible == true) && toolbarBarView.bounds.width > 1.0
@@ -6576,40 +6767,68 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let hasHistory = backFwdEnabled && (canBack || canFwd || forceShowDisabledArrows)
         let hasBackForwardContent = hasHistory || backForwardCapsule.hasMergedExtensions || backForwardCapsule.hasPlaceholder
         let wasBackForwardClusterHidden = backForwardCluster.isHidden
+        let isHidingCluster = !hasBackForwardContent && !wasBackForwardClusterHidden
+
+        // Tab events (load state, favicon, title of any tab) refresh the toolbar many times while the back/forward
+        // capsule animates; those calls must not snap its visibility, width, or alpha mid-animation.
+        let chainAnimationInFlight = !animated && CACurrentMediaTime() < toolbarChainAnimatingUntil
+        let keepClusterVisibleForPopOut = (isHidingCluster && animated && !animateToolbarChain)
+            || (!hasBackForwardContent && chainAnimationInFlight && pendingBackForwardCollapseWidth != nil)
 
         let animateButtonsInsideCluster = animated && !wasBackForwardClusterHidden && hasBackForwardContent
-        if backFwdEnabled && forceShowDisabledArrows {
-            // Exact macOS 27.3 Safari (`sep3_unfoc`, `vert3`): Separate & Vertical layouts ALWAYS display both `< | >`.
-            backForwardCapsule.setHidden(false, for: "back", animated: animateButtonsInsideCluster)
-            backForwardCapsule.setHidden(false, for: "forward", animated: animateButtonsInsideCluster)
-        } else if !backFwdEnabled {
-            backForwardCapsule.setHidden(true, for: "back", animated: animateButtonsInsideCluster)
-            backForwardCapsule.setHidden(true, for: "forward", animated: animateButtonsInsideCluster)
-        } else {
-            // Exact macOS 27.3 Safari Compact mode (`14_back_appear`, `15_fwd_appear`):
-            // - No history -> BOTH hidden
-            // - canBack && !canFwd -> ONLY Back `<` shown (circular 36pt glass pill)
-            // - canFwd -> BOTH `< | >` shown in merged 72pt capsule with center hairline divider!
-            let showBack = canBack || canFwd
-            let showForward = canFwd
-            backForwardCapsule.setHidden(!showBack, for: "back", animated: animateButtonsInsideCluster)
-            backForwardCapsule.setHidden(!showForward, for: "forward", animated: animateButtonsInsideCluster)
+        if !keepClusterVisibleForPopOut {
+            if backFwdEnabled && forceShowDisabledArrows {
+                // Exact macOS 27.3 Safari (`sep3_unfoc`, `vert3`): Separate & Vertical layouts ALWAYS display both `< | >`.
+                backForwardCapsule.setHidden(false, for: "back", animated: animateButtonsInsideCluster)
+                backForwardCapsule.setHidden(false, for: "forward", animated: animateButtonsInsideCluster)
+            } else if !backFwdEnabled {
+                backForwardCapsule.setHidden(true, for: "back", animated: animateButtonsInsideCluster)
+                backForwardCapsule.setHidden(true, for: "forward", animated: animateButtonsInsideCluster)
+            } else {
+                // Exact macOS 27.3 Safari Compact mode (`14_back_appear`, `15_fwd_appear`):
+                // - No history -> BOTH hidden
+                // - canBack && !canFwd -> ONLY Back `<` shown (circular 36pt glass pill)
+                // - canFwd -> BOTH `< | >` shown in merged 72pt capsule with center hairline divider!
+                let showBack = canBack || canFwd
+                let showForward = canFwd
+                backForwardCapsule.setHidden(!showBack, for: "back", animated: animateButtonsInsideCluster)
+                backForwardCapsule.setHidden(!showForward, for: "forward", animated: animateButtonsInsideCluster)
+            }
         }
         let targetBackW: CGFloat = hasBackForwardContent ? backForwardCapsule.currentRequiredWidth : 0.0
-        // Tab events (load state, favicon, title of any tab) refresh the toolbar many times while the back/forward
-        // capsule animates; those calls must not snap its visibility or alpha mid-animation.
-        let chainAnimationInFlight = !animated && CACurrentMediaTime() < toolbarChainAnimatingUntil
+        let currentBackW: CGFloat = backForwardWidthConstraint?.constant ?? 0.0
+        let isShrinkingInsideCluster = animated && !animateToolbarChain && !wasBackForwardClusterHidden && hasBackForwardContent && (targetBackW < currentBackW - 0.5)
+
         if hasBackForwardContent {
+            if animated || !chainAnimationInFlight {
+                backForwardCluster.layer?.removeAnimation(forKey: "backForwardClusterPopOut")
+            }
             backForwardCluster.isHidden = false
             if animated && wasBackForwardClusterHidden {
                 backForwardCluster.wantsLayer = true
                 backForwardCluster.alphaValue = 0.0
-            } else if !chainAnimationInFlight {
+            } else if !chainAnimationInFlight || animated {
                 backForwardCluster.alphaValue = 1.0
             }
         } else if !animated && !chainAnimationInFlight {
+            pendingBackForwardCollapseWidth = nil
+            backForwardCluster.layer?.removeAnimation(forKey: "backForwardClusterPopOut")
             backForwardCluster.isHidden = true
             backForwardCluster.alphaValue = 1.0
+        }
+
+        let effectiveBackW: CGFloat
+        if keepClusterVisibleForPopOut {
+            effectiveBackW = max(currentBackW, pendingBackForwardCollapseWidth ?? backForwardCapsule.currentRequiredWidth)
+        } else if isShrinkingInsideCluster {
+            effectiveBackW = currentBackW
+        } else if chainAnimationInFlight, let held = pendingBackForwardCollapseWidth, targetBackW < held {
+            effectiveBackW = held
+        } else {
+            if animated || !chainAnimationInFlight {
+                pendingBackForwardCollapseWidth = nil
+            }
+            effectiveBackW = targetBackW
         }
 
         let w0 = extensionsCoordinator.requiredWidth(for: .afterSidebar)
@@ -6626,7 +6845,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         var widths: [ObjectIdentifier: CGFloat] = [:]
         widths[ObjectIdentifier(extensionsCoordinator.capsule(for: .afterSidebar))] = w0
-        widths[ObjectIdentifier(backForwardCluster)] = targetBackW
+        widths[ObjectIdentifier(backForwardCluster)] = effectiveBackW
         widths[ObjectIdentifier(privacyShieldCluster)] = shieldW
         widths[ObjectIdentifier(leftCustomActionCluster)] = leftCustomW
         widths[ObjectIdentifier(extensionsCoordinator.capsule(for: .leftOfAddressBar))] = w1
@@ -6643,7 +6862,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 if animator { c?.animator().constant = v } else { c?.constant = v }
             }
             set(afterSidebarExtWidthConstraint, w0)
-            set(backForwardWidthConstraint, targetBackW)
+            set(backForwardWidthConstraint, effectiveBackW)
             set(privacyShieldWidthConstraint, shieldW)
             set(leftCustomActionWidthConstraint, leftCustomW)
             set(leftExtWidthConstraint, w1)
@@ -6653,8 +6872,145 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             set(trailingExtWidthConstraint, w3)
             applyToolbarChainConstants(animated: animator)
         }
-        if animated {
-            let isHidingCluster = !hasBackForwardContent && !wasBackForwardClusterHidden
+
+        let snapToolbarChain = { [self] in
+            NSAnimationContext.beginGrouping()
+            NSAnimationContext.current.duration = 0
+            NSAnimationContext.current.allowsImplicitAnimation = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if afterLayout != nil {
+                tabAddressBar.suppressNextBoundsLayout = true
+            }
+            apply(false)
+            if self.toolbarBarView.bounds.width > 1.0 {
+                self.toolbarBarView.layoutSubtreeIfNeeded()
+            }
+            if afterLayout != nil {
+                tabAddressBar.suppressNextBoundsLayout = false
+            }
+            CATransaction.commit()
+            NSAnimationContext.endGrouping()
+            afterLayout?(nil, nil)
+        }
+
+        if animated && !animateToolbarChain {
+            // Keep back/forward button show/hide animations, while snapping surrounding toolbar elements
+            // without sliding animation (and preserving tabAddressBar's own tab-switch animations).
+            backForwardAnimToken &+= 1
+            let token = backForwardAnimToken
+            if keepClusterVisibleForPopOut {
+                pendingBackForwardCollapseWidth = effectiveBackW
+                let duration: TimeInterval = 0.14
+                toolbarChainAnimatingUntil = CACurrentMediaTime() + duration
+                snapToolbarChain()
+                backForwardCluster.wantsLayer = true
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = duration
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                    ctx.allowsImplicitAnimation = false
+                    self.backForwardCluster.animator().alphaValue = 0.0
+                }, completionHandler: { [weak self] in
+                    guard let self, self.backForwardAnimToken == token else { return }
+                    self.pendingBackForwardCollapseWidth = nil
+                    self.toolbarChainAnimatingUntil = 0
+                    self.backForwardCluster.layer?.removeAnimation(forKey: "backForwardClusterPopOut")
+                    self.backForwardCluster.isHidden = true
+                    self.backForwardCluster.alphaValue = 1.0
+                    self.backForwardCapsule.setHidden(true, for: "back", animated: false)
+                    self.backForwardCapsule.setHidden(true, for: "forward", animated: false)
+                    NSAnimationContext.beginGrouping()
+                    NSAnimationContext.current.duration = 0
+                    NSAnimationContext.current.allowsImplicitAnimation = false
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.backForwardWidthConstraint?.constant = 0.0
+                    self.chainWidths[ObjectIdentifier(self.backForwardCluster)] = 0.0
+                    self.applyToolbarChainConstants(animated: false)
+                    if self.toolbarBarView.bounds.width > 1.0 {
+                        self.toolbarBarView.layoutSubtreeIfNeeded()
+                    }
+                    CATransaction.commit()
+                    NSAnimationContext.endGrouping()
+                })
+                if let layer = backForwardCluster.layer {
+                    let cx = max(18.0, backForwardCluster.bounds.midX)
+                    let cy = max(18.0, backForwardCluster.bounds.midY)
+                    var toT = CATransform3DIdentity
+                    toT = CATransform3DTranslate(toT, cx, cy, 0)
+                    toT = CATransform3DScale(toT, 0.65, 0.65, 1.0)
+                    toT = CATransform3DTranslate(toT, -cx, -cy, 0)
+                    let shrink = CABasicAnimation(keyPath: "transform")
+                    shrink.preferFullRefreshRate()
+                    shrink.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+                    shrink.toValue = NSValue(caTransform3D: toT)
+                    shrink.duration = duration
+                    shrink.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                    layer.add(shrink, forKey: "backForwardClusterPopOut")
+                }
+            } else if hasBackForwardContent && wasBackForwardClusterHidden {
+                pendingBackForwardCollapseWidth = nil
+                let duration: TimeInterval = 0.22
+                let timing = SafariMetrics.tabReflowTimingFunction()
+                toolbarChainAnimatingUntil = CACurrentMediaTime() + duration
+                snapToolbarChain()
+                backForwardCluster.wantsLayer = true
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = duration
+                    ctx.timingFunction = timing
+                    ctx.allowsImplicitAnimation = false
+                    self.backForwardCluster.animator().alphaValue = 1.0
+                })
+                if let layer = backForwardCluster.layer {
+                    let cx = max(18.0, backForwardCluster.bounds.midX)
+                    let cy = max(18.0, backForwardCluster.bounds.midY)
+                    var fromT = CATransform3DIdentity
+                    fromT = CATransform3DTranslate(fromT, cx, cy, 0)
+                    fromT = CATransform3DScale(fromT, 0.55, 0.55, 1.0)
+                    fromT = CATransform3DTranslate(fromT, -cx, -cy, 0)
+                    let spring = CASpringAnimation(keyPath: "transform")
+                    spring.preferFullRefreshRate()
+                    spring.mass = 1.0
+                    spring.stiffness = 460.0
+                    spring.damping = 28.0
+                    spring.initialVelocity = 0.0
+                    spring.fromValue = NSValue(caTransform3D: fromT)
+                    spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+                    spring.duration = spring.settlingDuration
+                    layer.add(spring, forKey: "backForwardClusterPopIn")
+                }
+            } else if isShrinkingInsideCluster {
+                pendingBackForwardCollapseWidth = effectiveBackW
+                let duration: TimeInterval = 0.16
+                toolbarChainAnimatingUntil = CACurrentMediaTime() + duration
+                snapToolbarChain()
+                DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+                    guard let self, self.backForwardAnimToken == token else { return }
+                    self.pendingBackForwardCollapseWidth = nil
+                    self.toolbarChainAnimatingUntil = 0
+                    let finalW = self.backForwardCapsule.currentRequiredWidth
+                    NSAnimationContext.beginGrouping()
+                    NSAnimationContext.current.duration = 0
+                    NSAnimationContext.current.allowsImplicitAnimation = false
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.backForwardWidthConstraint?.constant = finalW
+                    self.chainWidths[ObjectIdentifier(self.backForwardCluster)] = finalW
+                    self.applyToolbarChainConstants(animated: false)
+                    if self.toolbarBarView.bounds.width > 1.0 {
+                        self.toolbarBarView.layoutSubtreeIfNeeded()
+                    }
+                    CATransaction.commit()
+                    NSAnimationContext.endGrouping()
+                }
+            } else {
+                pendingBackForwardCollapseWidth = nil
+                if targetBackW > currentBackW + 0.5 {
+                    toolbarChainAnimatingUntil = CACurrentMediaTime() + 0.22
+                }
+                snapToolbarChain()
+            }
+        } else if animated {
             let duration: TimeInterval = isHidingCluster ? 0.16 : 0.22
             let timing = SafariMetrics.tabReflowTimingFunction()
             toolbarChainAnimatingUntil = CACurrentMediaTime() + duration
@@ -6855,7 +7211,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private func extensionsDigest(_ extensions: [BrowserExtensionItem]) -> String {
         extensions.map {
             let colorDesc = $0.badgeColor?.description ?? ""
-            return "\($0.id)|\($0.name)|\($0.badgeText ?? "")|\(colorDesc)|\($0.enabled)|\($0.allowInPrivate)"
+            return "\($0.id)|\($0.name)|\($0.version)|\($0.badgeText ?? "")|\(colorDesc)|\($0.enabled)|\($0.allowInPrivate)"
         }.joined(separator: ";")
     }
 
@@ -6938,6 +7294,320 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         )
     }
 
+    func showDescribeExtension() {
+        guard !isPrivate, engine.isRealChromium else { return }
+        if let preview = pendingDescribedExtension {
+            editDescribedExtension(preview.draft, installedID: preview.installedID, editingPreview: true)
+            return
+        }
+        let content = DescribeExtensionView(
+            currentHost: DescribedExtension.host(for: activeTab?.currentURL),
+            onCancel: { [weak self] in self?.closeDescribedExtensionSheet() },
+            onSettings: {
+                (NSApp.delegate as? AppDelegate)?.showSettingsWindow(pane: .ai)
+            },
+            onReady: { [weak self] draft in
+                self?.closeDescribedExtensionSheet()
+                self?.previewDescribedExtension(draft, installedID: nil)
+            }
+        )
+        showDescribedExtensionSheet(content, size: NSSize(width: 382, height: 590))
+    }
+
+    func showDescribedExtensionEditor(for item: BrowserExtensionItem) {
+        guard let draft = DescribedExtensionDraft.read(at: item.installPath) else { return }
+        editDescribedExtension(draft, installedID: item.id, editingPreview: false)
+    }
+
+    private func editDescribedExtension(
+        _ draft: DescribedExtensionDraft, installedID: String?, editingPreview: Bool
+    ) {
+        guard !isPrivate, !describedExtensionInstallInProgress else { return }
+        let editor = DescribedExtensionEditor(
+            draft: draft, installed: installedID != nil && !editingPreview,
+            onCancel: { [weak self] in self?.closeDescribedExtensionSheet() },
+            onSave: { [weak self] edited, change in
+                guard let self else { return }
+                try edited.plan.validate()
+                if !change.isEmpty {
+                    let plan = try await DescribedExtensionProvider.selected.generate(
+                        description: change,
+                        currentHost: edited.plan.sites.first,
+                        prior: edited.plan
+                    )
+                    try Task.checkCancellation()
+                    self.previewDescribedExtension(DescribedExtensionDraft(plan: plan, prior: edited), installedID: installedID)
+                } else if editingPreview {
+                    self.previewDescribedExtension(edited, installedID: installedID)
+                } else if edited != draft, let installedID {
+                    _ = try await DescribedExtensionInstallation.install(edited, replacing: installedID, in: self.engine)
+                    self.refreshExtensionsForActiveTab()
+                }
+                self.closeDescribedExtensionSheet()
+            },
+            onDelete: { [weak self] in
+                guard let self else { return }
+                if let installedID, !editingPreview {
+                    try await DescribedExtensionInstallation.delete(draft, extensionID: installedID, in: self.engine)
+                    if self.pendingDescribedExtension?.installedID == installedID {
+                        self.pendingDescribedExtension = nil
+                        self.renderDescribedExtensionBanner()
+                    }
+                    self.refreshExtensionsForActiveTab()
+                } else {
+                    self.pendingDescribedExtension = nil
+                    self.renderDescribedExtensionBanner()
+                }
+                self.closeDescribedExtensionSheet()
+            }
+        )
+        showDescribedExtensionSheet(editor, size: NSSize(width: 410, height: 475))
+    }
+
+    private func showDescribedExtensionSheet<Content: View>(_ content: Content, size: NSSize) {
+        guard let parent = window, parent.attachedSheet == nil else { return }
+        dismissAddressBarPopover()
+        extensionPopoverController.close()
+        let sheet = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                             styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        sheet.titleVisibility = .hidden
+        sheet.titlebarAppearsTransparent = true
+        sheet.isReleasedWhenClosed = false
+        let host = NSHostingController(rootView: content)
+        host.sizingOptions = []
+        sheet.contentViewController = host
+        sheet.setContentSize(size)
+        describedExtensionSheet = sheet
+        parent.beginSheet(sheet) { [weak self] _ in
+            if self?.describedExtensionSheet === sheet { self?.describedExtensionSheet = nil }
+        }
+    }
+
+    private func closeDescribedExtensionSheet() {
+        guard let sheet = describedExtensionSheet else { return }
+        window?.endSheet(sheet)
+        sheet.orderOut(nil)
+    }
+
+    private func previewDescribedExtension(_ draft: DescribedExtensionDraft, installedID: String?) {
+        pendingDescribedExtension = (draft, installedID)
+        describedExtensionInstallError = nil
+        renderDescribedExtensionBanner()
+    }
+
+    private func renderDescribedExtensionBanner() {
+        describedExtensionBanner.subviews.forEach { $0.removeFromSuperview() }
+        if let preview = pendingDescribedExtension {
+            let host = NSHostingView(rootView: DescribedExtensionBanner(
+                draft: preview.draft, installing: describedExtensionInstallInProgress,
+                error: describedExtensionInstallError,
+                onEdit: { [weak self] in
+                    self?.editDescribedExtension(preview.draft, installedID: preview.installedID, editingPreview: true)
+                },
+                onTry: { [weak self] in self?.tryDescribedExtension() },
+                onDismiss: { [weak self] in
+                    self?.pendingDescribedExtension = nil
+                    self?.renderDescribedExtensionBanner()
+                }
+            ))
+            host.sizingOptions = []
+            host.translatesAutoresizingMaskIntoConstraints = false
+            describedExtensionBanner.addSubview(host)
+            NSLayoutConstraint.activate([
+                host.leadingAnchor.constraint(equalTo: describedExtensionBanner.leadingAnchor),
+                host.trailingAnchor.constraint(equalTo: describedExtensionBanner.trailingAnchor),
+                host.topAnchor.constraint(equalTo: describedExtensionBanner.topAnchor),
+                host.bottomAnchor.constraint(equalTo: describedExtensionBanner.bottomAnchor)
+            ])
+        }
+        updateSetupBannerLayout()
+    }
+
+    private func updateSetupBannerLayout() {
+        let describedVisible = pendingDescribedExtension != nil && !isHTMLFullscreenActive
+        let notifyVisible = !isNotifyMeBannerDismissed && !displayedNotifyMeTasks.isEmpty && !isHTMLFullscreenActive
+        let describedHeight: CGFloat = describedVisible ? 58 : 0
+        let notifyHeight: CGFloat = notifyVisible ? NotifyMeBanner.height : 0
+        describedExtensionBanner.isHidden = !describedVisible
+        notifyMeBanner.isHidden = !notifyVisible
+        guard describedExtensionBannerHeight?.constant != describedHeight ||
+                notifyMeBannerHeight?.constant != notifyHeight else { return }
+        describedExtensionBannerHeight?.constant = describedHeight
+        notifyMeBannerHeight?.constant = notifyHeight
+        toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + chromeRowsAboveFindBar
+        toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + extraChromeRowsHeight
+        tabOverviewView.toolbarTopInsetPoints = toolbarStackHeight
+        tabOverviewTopConstraint?.constant = toolbarStackHeight
+        webViewportScrollerTopConstraint?.constant = webPageTopInset
+        startPageView.setExtraTopInset(extraChromeRowsHeight, animated: false)
+        mainPaneView.layoutSubtreeIfNeeded()
+        syncAndRedrawTabsAfterLayoutChange()
+    }
+
+    private func showNotifyMe(editing task: NotifyMeTask? = nil) {
+        guard !isPrivate, engine.isRealChromium, let window, window.attachedSheet == nil,
+              notifyMeModal == nil, let tab = activeTab, let url = NotifyMeTask.pageURL(tab.currentURL),
+              task == nil || task?.url == url else { return }
+        pageMenuPopover.close()
+        dismissAddressBarPopover(animated: false)
+        extensionPopoverController.close()
+        let content = NotifyMeView(
+            task: task,
+            onCancel: { [weak self] in self?.closeNotifyMe() },
+            onDone: { [weak self] in self?.closeNotifyMe() },
+            onSave: { [weak self, weak tab] prompt, schedule in
+                guard let tab, self?.activeTab === tab, tab.currentURL == url else {
+                    throw NotifyMePage.targetNotFound
+                }
+                let saved = try await NotifyMeService.shared.save(
+                    prompt: prompt, schedule: schedule, on: tab, url: url, editing: task,
+                    authorizeAI: { [weak self] destination in
+                        await self?.requestNotifyMeAIConsent(for: url, destination: destination) ?? false
+                    }
+                )
+                self?.selectedNotifyMeTaskID = saved.id
+                self?.renderNotifyMeBanner()
+            }
+        )
+        // Same window sheet as Describe an Extension (slides out of the toolbar and back). The sheet follows the
+        // view's fitted height, so expanding the schedule grows it.
+        let host = NSHostingController(rootView: content)
+        host.sizingOptions = [.preferredContentSize]
+        let sheet = NSWindow(contentRect: NSRect(origin: .zero, size: host.view.fittingSize),
+                             styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        sheet.titleVisibility = .hidden
+        sheet.titlebarAppearsTransparent = true
+        sheet.isReleasedWhenClosed = false
+        sheet.appearance = NSAppearance(named: .aqua)
+        sheet.contentViewController = host
+        notifyMePage = (tab.tabID, url)
+        notifyMeModal = sheet
+        window.beginSheet(sheet) { [weak self] _ in
+            guard let self, self.notifyMeModal === sheet else { return }
+            self.notifyMeModal = nil
+            self.notifyMePage = nil
+        }
+    }
+
+    /// Debug hook (SAFARIUM_SCROLL_DEBUG): the context menu's Look Up on the active page's selection.
+    var debugForegroundWebTab: SXBrowserTab? { (activeTab as? ChromiumTabAdapter)?.foregroundWebTab }
+
+    func debugLookUp(text: String, at point: NSPoint) {
+        (activeTab as? ChromiumTabAdapter)?.showLookUp(forSelectedText: text, at: point)
+    }
+
+    /// Debug hook (SAFARIUM_SCROLL_DEBUG): opens or closes Notify Me for the active page.
+    func debugNotifyMe(open: Bool) {
+        if open { showNotifyMe() } else { closeNotifyMe() }
+    }
+
+    private func requestNotifyMeAIConsent(for url: URL, destination: NotifyMeAIDestination) async -> Bool {
+        guard let sheet = notifyMeModal, sheet.attachedSheet == nil, notifyMePage?.url == url else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Allow AI to check this alert?"
+        alert.informativeText = "This alert requires AI to interpret the page. Each scheduled check will send your alert description and relevant page text from \(url.host ?? "this website") to \(destination.displayName)."
+        alert.addButton(withTitle: "Allow")
+        alert.addButton(withTitle: "Don’t Allow").keyEquivalent = "\u{1b}"
+        return await withCheckedContinuation { continuation in
+            alert.beginSheetModal(for: sheet) { response in
+                continuation.resume(returning: response == .alertFirstButtonReturn)
+            }
+        }
+    }
+
+    private func closeNotifyMe(restoreFocus: Bool = true) {
+        guard let sheet = notifyMeModal else { return }
+        notifyMePage = nil
+        notifyMeModal = nil
+        if let consent = sheet.attachedSheet { sheet.endSheet(consent, returnCode: .cancel) }
+        window?.endSheet(sheet)
+        sheet.orderOut(nil)
+        if restoreFocus { activeTab?.focusWebContent() }
+    }
+
+    @objc private func notifyMeTasksDidChange(_ notification: Notification) {
+        refreshNotifyMeForActiveTab(forceRender: true)
+    }
+
+    private func refreshNotifyMeForActiveTab(forceRender: Bool = false) {
+        guard !isPrivate, engine.isRealChromium else { return }
+        let url = activeTab?.currentURL
+        if let notifyMePage, notifyMePage.tabID != activeTab?.tabID || notifyMePage.url != url {
+            closeNotifyMe(restoreFocus: false)
+        }
+        guard forceRender || notifyMeBannerURL != url else { return }
+        if notifyMeBannerURL != url { isNotifyMeBannerDismissed = false }
+        notifyMeBannerURL = url
+        displayedNotifyMeTasks = NotifyMeService.shared.tasks(for: url)
+        if displayedNotifyMeTasks.isEmpty { isNotifyMeBannerDismissed = false }
+        renderNotifyMeBanner()
+    }
+
+    private func renderNotifyMeBanner(error: String? = nil) {
+        notifyMeBanner.subviews.forEach { $0.removeFromSuperview() }
+        if let task = displayedNotifyMeTasks.first(where: { $0.id == selectedNotifyMeTaskID }) ?? displayedNotifyMeTasks.last {
+            selectedNotifyMeTaskID = task.id
+            let needsApproval = task.aiDestination.map { $0 != NotifyMeAIDestination.configured.destination } ?? false
+            let alertError = needsApproval ? NotifyMePage.providerChanged.localizedDescription : NotifyMeService.shared.permissionError
+            let host = NSHostingView(rootView: NotifyMeBanner(
+                task: task, tasks: displayedNotifyMeTasks, error: error ?? alertError,
+                onDismiss: { [weak self] in
+                    self?.isNotifyMeBannerDismissed = true
+                    self?.updateSetupBannerLayout()
+                },
+                onSelect: { [weak self] selection in
+                    self?.selectedNotifyMeTaskID = selection.id
+                    self?.renderNotifyMeBanner()
+                },
+                onEdit: { [weak self] in self?.showNotifyMe(editing: task) },
+                onDelete: { [weak self] in
+                    do {
+                        try NotifyMeService.shared.delete(task)
+                    } catch {
+                        self?.renderNotifyMeBanner(error: error.localizedDescription)
+                    }
+                }
+            ))
+            host.sizingOptions = []
+            host.translatesAutoresizingMaskIntoConstraints = false
+            notifyMeBanner.addSubview(host)
+            NSLayoutConstraint.activate([
+                host.leadingAnchor.constraint(equalTo: notifyMeBanner.leadingAnchor),
+                host.trailingAnchor.constraint(equalTo: notifyMeBanner.trailingAnchor),
+                host.topAnchor.constraint(equalTo: notifyMeBanner.topAnchor),
+                host.bottomAnchor.constraint(equalTo: notifyMeBanner.bottomAnchor)
+            ])
+        }
+        updateSetupBannerLayout()
+    }
+
+    private func tryDescribedExtension() {
+        guard let preview = pendingDescribedExtension, !describedExtensionInstallInProgress else { return }
+        describedExtensionInstallInProgress = true
+        describedExtensionInstallError = nil
+        renderDescribedExtensionBanner()
+
+        Task { @MainActor in
+            defer {
+                describedExtensionInstallInProgress = false
+                renderDescribedExtensionBanner()
+            }
+            do {
+                let extensionID = try await DescribedExtensionInstallation.install(
+                    preview.draft, replacing: preview.installedID, in: engine
+                )
+                pendingDescribedExtension = nil
+                refreshExtensionsForActiveTab()
+                if let anchor = extensionsCoordinator.anchorButton(forExtensionID: extensionID),
+                   let item = engine.installedExtensions(for: activeTab).first(where: { $0.id == extensionID && $0.enabled }) {
+                    extensionsCoordinator.onClickExtension?(item, anchor)
+                }
+            } catch {
+                describedExtensionInstallError = error.localizedDescription
+            }
+        }
+    }
+
     func promptLoadUnpackedExtension() {
         let panel = NSOpenPanel()
         panel.title = "Load Unpacked MV3 Extension"
@@ -6994,13 +7664,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             pendingAdaptiveTheme = (theme, animated)
             if let tab = activeTab {
                 let activeFixed = resolvedFixedHeaderColor(for: tab)
+                let activeColor = activeFixed ?? theme.sampledColor
                 toolbarFrostView.apply(
                     prefersLightInk: theme.prefersLightInk,
-                    sampledColor: activeFixed ?? theme.sampledColor,
+                    sampledColor: activeColor,
                     customVeilColor: nil,
                     fixedHeaderColor: activeFixed,
                     animated: animated
                 )
+                if !sidebarView.isHidden {
+                    sidebarView.applyTintColor(activeColor, prefersLightInk: theme.prefersLightInk, animated: animated)
+                }
             }
             return
         }
@@ -7146,6 +7820,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func windowDidEndLiveResize(_ notification: Notification) {
         persistWindowFrameIfEligible()
+        webContentHost.syncAllWarmChildFrames()
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -7686,6 +8361,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             openInitialTabsIfNeeded()
         }
         engine.setForegroundTab(activeTab)
+        if !isNotifyMeBannerDismissed && displayedNotifyMeTasks.contains(where: { $0.aiDestination != nil }) {
+            renderNotifyMeBanner()
+        }
         if isPrivate && BrowserSettings.shared.requireTouchIDForPrivate {
             if let resignedAt = privateResignTime, Date().timeIntervalSince(resignedAt) >= 60.0 {
                 lockPrivateWindow()
@@ -7792,12 +8470,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func updateSeparateTabStripVisibility(animated: Bool) {
+        updateSetupBannerLayout()
         let showSeparate = !isHTMLFullscreenActive && (BrowserSettings.shared.tabLayout == "separate") && (tabs.count > 1 || !pinnedTabIDs.isEmpty)
         let sepH: CGFloat = showSeparate ? SeparateTabStripView.barHeight : 0.0
         let showFavorites = !isHTMLFullscreenActive && BrowserSettings.shared.showFavoritesBar
         let favH: CGFloat = showFavorites ? FavoritesBarView.barHeight : 0.0
         let findH: CGFloat = isFindBarVisible ? SafariMetrics.findBannerHeight : 0.0
-        let stripH = sepH + favH
+        let stripH = sepH + favH + (describedExtensionBannerHeight?.constant ?? 0) + (notifyMeBannerHeight?.constant ?? 0)
         let totalExtra = stripH + findH
 
         let oldSepH = separateTabStripHeightConstraint?.constant ?? 0.0
@@ -7935,7 +8614,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // Switch toolbarFrostView between top-only and unified L-shape (top toolbar + vertical rail as ONE glass surface).
         toolbarFrostHeightConstraint?.isActive = !showRail
         toolbarFrostBottomConstraint?.isActive = showRail
-        let topStripH = (separateTabStripHeightConstraint?.constant ?? 0) + (favoritesBarHeightConstraint?.constant ?? 0)
+        let topStripH = chromeRowsAboveFindBar
         toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + topStripH
         toolbarFrostView.verticalRailWidth = railW
 
@@ -8106,6 +8785,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func windowWillClose(_ notification: Notification) {
+        closeNotifyMe(restoreFocus: false)
+        NotificationCenter.default.removeObserver(self, name: NotifyMeService.tasksDidChange, object: nil)
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        warmBackgroundTabIDs.removeAll()
         // CADisplayLink retains its target: invalidate so a close during the sidebar slide cannot leak the controller.
         sidebarDisplayLink?.invalidate()
         sidebarDisplayLink = nil
@@ -8270,9 +8954,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
-        if isLoading {
-            visuallyReadyTabIDs.remove(tab.tabID)
-        }
+        // Do NOT clear `visuallyReadyTabIDs` on subframe/analytics `isLoading == true` bursts;
+        // only clear on real main-frame navigation starts / reloads / failures so Hide Distracting Items
+        // never disappears permanently on loaded pages with dynamic iframes.
         if !isLoading {
             syncPageTopInset(for: tab)
             applySavedDistractionRules(for: tab)
@@ -8403,7 +9087,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func showPageProblemBanner(_ kind: PageProblemBannerView.Kind, for tab: BrowserTabEngine) {
-        pageProblemBannerTop?.constant = webPageTopInset + 10
+        pageProblemBannerTop?.constant = webPageTopInset
         pageProblemBanner.show(kind, tabID: tab.tabID)
     }
 
@@ -9110,6 +9794,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private func setHTMLFullscreenActive(_ active: Bool, for tab: BrowserTabEngine?, toggleWindowIfNeeded: Bool) {
         guard active != isHTMLFullscreenActive else { return }
         isHTMLFullscreenActive = active
+        updateSetupBannerLayout()
         htmlFullscreenTabID = active ? tab?.tabID : nil
         htmlFullscreenAnimationToken &+= 1
         let token = htmlFullscreenAnimationToken
@@ -12293,7 +12978,55 @@ private final class ToolbarWindowDragView: NSView {
     }
 }
 
+private final class OpaqueTabOccluderView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        syncBackgroundColor()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    override var isOpaque: Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncBackgroundColor()
+    }
+
+    private func syncBackgroundColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        dirtyRect.fill()
+    }
+}
+
 private final class WebContentHostView: NSView {
+    /// Opaque barrier sitting directly below the active tab (and above all warm background tabs)
+    /// so inactive live tabs never bleed through during overscroll, transparency, or native pages.
+    private let occluderView = OpaqueTabOccluderView()
+    private weak var activeTabView: NSView?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        clipsToBounds = true
+        occluderView.autoresizingMask = [.width, .height]
+        addSubview(occluderView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
     /// HTML fullscreen exit: tabs sit at their final windowed rect inside the still full-screen window, so Chromium
     /// lays out at the windowed size before the zoom and the final window resize changes nothing in Chromium.
     var pinnedContentRect: NSRect? {
@@ -12315,13 +13048,78 @@ private final class WebContentHostView: NSView {
 
     override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
-        subview.frame = contentFrame
+        if subview !== occluderView {
+            subview.frame = contentFrame
+            // Keep newly attached background tabs below the occluder and active tab.
+            if subview !== activeTabView {
+                orderActiveTabFrontmost(activeTabView)
+            }
+        }
+    }
+
+    /// Orders all inactive tabs at the bottom, `occluderView` directly above them, and `activeView`
+    /// (when non-nil) frontmost on top.
+    func orderActiveTabFrontmost(_ activeView: NSView?) {
+        activeTabView = activeView
+        if occluderView.superview !== self {
+            addSubview(occluderView)
+        }
+        let target = contentFrame
+        if target.width > 1, target.height > 1, !NSEqualRects(occluderView.frame, target) {
+            occluderView.frame = target
+        }
+        final class ZOrderContext {
+            let active: NSView?
+            let occluder: NSView
+            init(active: NSView?, occluder: NSView) {
+                self.active = active
+                self.occluder = occluder
+            }
+            func rank(_ v: NSView) -> Int {
+                if let active, v === active { return 2 }
+                if v === occluder { return 1 }
+                return 0
+            }
+        }
+        let ctx = ZOrderContext(active: activeView, occluder: occluderView)
+        let unmanaged = Unmanaged.passRetained(ctx)
+        defer { unmanaged.release() }
+        sortSubviews({ v1, v2, raw in
+            let c = Unmanaged<ZOrderContext>.fromOpaque(raw!).takeUnretainedValue()
+            let r1 = c.rank(v1)
+            let r2 = c.rank(v2)
+            if r1 == r2 { return .orderedSame }
+            return r1 < r2 ? .orderedAscending : .orderedDescending
+        }, context: unmanaged.toOpaque())
+    }
+
+    /// Resizes warm background tabs once after a live window drag-resize finishes so switching back
+    /// to them after a resize requires zero layout catch-up.
+    func syncAllWarmChildFrames() {
+        let target = contentFrame
+        guard target.width > 1, target.height > 1 else { return }
+        for subview in subviews {
+            if !NSEqualRects(subview.frame, target) {
+                subview.frame = target
+            }
+        }
     }
 
     private func syncChildFrames() {
         let target = contentFrame
         guard target.width > 1, target.height > 1 else { return }
-        for subview in subviews {
+        if !NSEqualRects(occluderView.frame, target) {
+            occluderView.frame = target
+        }
+        if inLiveResize {
+            // During live window drag-resize, resize only the active tab at 120 Hz and defer
+            // warm background tabs until `windowDidEndLiveResize`.
+            if let active = activeTabView, !NSEqualRects(active.frame, target) {
+                active.frame = target
+            }
+            return
+        }
+        for subview in subviews where subview !== occluderView {
             if !NSEqualRects(subview.frame, target) {
                 subview.frame = target
             }
@@ -12350,7 +13148,14 @@ extension SafariWindowController {
 
     func debugTabSummary() -> [[String: Any]] {
         tabs.enumerated().map { idx, t in
-            ["index": idx, "title": t.title, "url": t.currentURL?.absoluteString ?? "", "active": idx == activeTabIndex]
+            [
+                "index": idx,
+                "title": t.title,
+                "url": t.currentURL?.absoluteString ?? "",
+                "active": idx == activeTabIndex,
+                "warm": t.isSurfaceWarm,
+                "warmPool": warmBackgroundTabIDs.contains(t.tabID)
+            ]
         }
     }
 

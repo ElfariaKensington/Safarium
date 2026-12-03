@@ -45,6 +45,7 @@ struct ToolbarExtensionLandmarks {
 final class ExtensionsToolbarCoordinator {
     var onClickExtension: ((BrowserExtensionItem, NSView) -> Void)?
     var onManageExtension: ((BrowserExtensionItem, NSView) -> Void)?
+    var onEditExtension: ((BrowserExtensionItem) -> Void)?
     var onRemoveExtension: ((String) -> Void)?
     var onOpenChromeWebStore: (() -> Void)?
     var onCustomizeToolbar: (() -> Void)?
@@ -114,6 +115,7 @@ final class ExtensionsToolbarCoordinator {
             cap.onClickExtension = { [weak self] item, anchor in
                 self?.onClickExtension?(item, anchor)
             }
+            cap.onEditExtension = { [weak self] item in self?.onEditExtension?(item) }
             cap.onManageExtension = { [weak self] item, anchor in
                 self?.onManageExtension?(item, anchor)
             }
@@ -240,6 +242,9 @@ final class ExtensionsToolbarCoordinator {
         }
         btn.onCustomizeToolbar = { [weak self] in
             self?.onCustomizeToolbar?()
+        }
+        btn.onEdit = { [weak self, weak btn] in
+            if let btn { self?.onEditExtension?(btn.item) }
         }
         btn.contextMenuProvider = { [weak self] in
             self?.contextMenuProvider?(item.id) ?? []
@@ -890,6 +895,7 @@ final class ExtensionsToolbarCapsuleView: NSView {
     let zone: ExtensionToolbarZone
     var onClickExtension: ((BrowserExtensionItem, NSView) -> Void)?
     var onManageExtension: ((BrowserExtensionItem, NSView) -> Void)?
+    var onEditExtension: ((BrowserExtensionItem) -> Void)?
     var onRemoveExtension: ((String) -> Void)?
     var onOpenChromeWebStore: (() -> Void)?
     var onCustomizeToolbar: (() -> Void)?
@@ -1007,6 +1013,9 @@ final class ExtensionsToolbarCapsuleView: NSView {
         }
         btn.onCustomizeToolbar = { [weak self] in
             self?.onCustomizeToolbar?()
+        }
+        btn.onEdit = { [weak self, weak btn] in
+            if let btn { self?.onEditExtension?(btn.item) }
         }
         btn.contextMenuProvider = { [weak self] in
             self?.contextMenuProvider?(extID) ?? []
@@ -1371,6 +1380,7 @@ final class ExtensionToolbarIconButton: NSView {
     private(set) var item: BrowserExtensionItem
     var onLeftClick: (() -> Void)?
     var onManage: (() -> Void)?
+    var onEdit: (() -> Void)?
     var onRemove: (() -> Void)?
     var onOpenStore: (() -> Void)?
     var onCustomizeToolbar: (() -> Void)?
@@ -1626,6 +1636,12 @@ final class ExtensionToolbarIconButton: NSView {
 
         menu.addItem(.separator())
 
+        if onEdit != nil, DescribedExtensionDraft.read(at: item.installPath) != nil {
+            let edit = NSMenuItem(title: "Edit Extension…", action: #selector(ctxEdit), keyEquivalent: "")
+            edit.target = self
+            menu.addItem(edit)
+        }
+
         let manageItem = NSMenuItem(title: "Manage Extension…", action: #selector(ctxManage), keyEquivalent: "")
         manageItem.target = self
         menu.addItem(manageItem)
@@ -1691,6 +1707,7 @@ final class ExtensionToolbarIconButton: NSView {
 
     @objc private func ctxOpenPopup() { onLeftClick?() }
     @objc private func ctxManage() { onManage?() }
+    @objc private func ctxEdit() { onEdit?() }
     @objc private func ctxRemove() { onRemove?() }
     @objc private func ctxOpenStore() { onOpenStore?() }
     @objc private func ctxCustomizeToolbar() { onCustomizeToolbar?() }

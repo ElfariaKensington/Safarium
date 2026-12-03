@@ -115,6 +115,18 @@ static NSString *SXChromiumIDFromBytes(const void *bytes, size_t len) {
   return [NSString stringWithUTF8String:out];
 }
 
+/// Chromium stores realpaths (/private/var/...), the registry may not.
+static NSString *SXComparableExtensionPath(NSString *path) {
+  if (![path isKindOfClass:[NSString class]] || !path.length) return @"";
+  NSString *p = [path stringByStandardizingPath];
+  char resolved[PATH_MAX];
+  if (realpath(p.fileSystemRepresentation, resolved)) p = [NSString stringWithUTF8String:resolved] ?: p;
+  for (NSString *prefix in @[ @"/private/var/", @"/private/tmp/", @"/private/etc/" ]) {
+    if ([p hasPrefix:prefix]) return [p substringFromIndex:8];
+  }
+  return p;
+}
+
 static NSString *SXChromiumIDFromPath(NSString *path) {
   char resolved[PATH_MAX];
   const char *cpath = realpath(path.UTF8String, resolved) ? resolved : path.UTF8String;
@@ -675,6 +687,55 @@ static SXBrowserTab * _Nullable SXFindFrontmostShownTab(void) {
   return nil;
 }
 
+// Described popups use the exact Safarium tab that opened them. A CEF browser's
+// identifier is not necessarily a chrome.tabs ID, even when it is visibly selected.
+static NSDictionary *SXDescribedJSON(NSString *json) {
+  NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+  id value = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+  return [value isKindOfClass:[NSDictionary class]] ? value : nil;
+}
+
+static NSString *SXDescribedJSONString(id value) {
+  NSData *data = [NSJSONSerialization dataWithJSONObject:value options:NSJSONWritingFragmentsAllowed error:nil];
+  return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+}
+
+static void SXReadDescribedPage(SXBrowserTab *tab, NSString *request, void (^completion)(id)) {
+  if (!tab || [tab isPrivateBrowsing]) {
+    completion(NSNull.null);
+    return;
+  }
+  [tab sendDevToolsMethod:@"Page.getFrameTree" paramsJSON:nil timeout:2 completion:^(BOOL ok, NSString *json) {
+    NSString *frameID = ok ? SXDescribedJSON(json)[@"frameTree"][@"frame"][@"id"] : nil;
+    if (!frameID.length) { completion(NSNull.null); return; }
+    NSString *params = SXDescribedJSONString(@{@"frameId": frameID, @"worldName": @"safarium-described-extension"});
+    [tab sendDevToolsMethod:@"Page.createIsolatedWorld" paramsJSON:params timeout:2 completion:^(BOOL worldOK, NSString *worldJSON) {
+      NSNumber *context = worldOK ? SXDescribedJSON(worldJSON)[@"executionContextId"] : nil;
+      if (!context) { completion(NSNull.null); return; }
+      // Only the fixed operations below read page data. The validated plan supplies hostnames and effect names.
+      NSString *expression = [@"(({hosts,effects}) => {"
+          "if (!['http:', 'https:'].includes(location.protocol) || !hosts.includes(location.hostname)) return null;"
+          "const data = {};"
+          "if (effects.includes('openGraph')) {"
+          "data.openGraph = Array.from(document.querySelectorAll('meta[property^=\"og:\"]')).slice(0,24)"
+          ".map(tag => [tag.getAttribute('property').slice(0,80),tag.content.slice(0,450)]); }"
+          "if (effects.includes('readingTime')) {"
+          "const text = (document.querySelector('article, main') || document.body)?.innerText || '';"
+          "data.minutes = Math.ceil((text.trim().match(/\\S+/g)?.length || 0)/225); }"
+          "if (effects.includes('pageCitation')) {"
+          "data.title = document.title.slice(0,300); data.url = location.origin + location.pathname; }"
+          "return data; })(" stringByAppendingFormat:@"%@)", request];
+      NSString *arguments = SXDescribedJSONString(@{
+          @"contextId": context, @"expression": expression, @"returnByValue": @YES
+      });
+      [tab sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:arguments timeout:2 completion:^(BOOL readOK, NSString *result) {
+        id value = readOK ? SXDescribedJSON(result)[@"result"][@"value"] : nil;
+        completion([value isKindOfClass:[NSDictionary class]] ? value : NSNull.null);
+      }];
+    }];
+  }];
+}
+
 class SXExtensionPopupClient : public CefClient,
                                public CefLifeSpanHandler,
                                public CefDisplayHandler,
@@ -693,6 +754,11 @@ class SXExtensionPopupClient : public CefClient,
         initial_height_(std::max(120.0, initialHeight)),
         is_popout_(isPopout ? true : false),
         is_private_(isPrivate ? true : false) {}
+
+  void SetDescribedPageRequest(SXBrowserTab *tab, NSString *request) {
+    described_tab_ = tab;
+    described_request_ = [request copy];
+  }
 
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
@@ -1011,6 +1077,23 @@ class SXExtensionPopupClient : public CefClient,
     }
     if (frame->IsMain()) {
       ApplyTransparentCanvasIfNeeded(browser);
+      std::string describedURL = "chrome-extension://" + std::string(extension_id_.UTF8String) + "/popup.html";
+      if (described_request_.length && u == describedURL) {
+        NSString *request = described_request_;
+        SXBrowserTab *tab = described_tab_;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          SXReadDescribedPage(tab, request, ^(id result) {
+            NSString *json = SXDescribedJSONString(result) ?: @"null";
+            CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(
+                [](CefRefPtr<CefFrame> popup, std::string expectedURL, NSString *data) {
+                  if (!popup->IsValid() || popup->GetURL().ToString() != expectedURL) return;
+                  std::string event = "window.dispatchEvent(new CustomEvent('safarium-described-page',{detail:";
+                  event.append(data.UTF8String).append("}));");
+                  popup->ExecuteJavaScript(CefString(event), popup->GetURL(), 0);
+                }, frame, describedURL, json)));
+          });
+        });
+      }
     }
   }
 
@@ -1154,6 +1237,8 @@ class SXExtensionPopupClient : public CefClient,
   double prev_height_ = 0.0;
   CFAbsoluteTime last_resize_time_ = 0.0;
   int resize_count_ = 0;
+  __weak SXBrowserTab *described_tab_ = nil;
+  NSString *described_request_ = nil;
   CefRefPtr<CefBrowser> browser_;
   IMPLEMENT_REFCOUNTING(SXExtensionPopupClient);
 };
@@ -1501,7 +1586,7 @@ class SXLiveExtensionLoader : public CefClient,
  public:
   using ResultCallback = std::function<void(bool success, const std::string& loadedId)>;
 
-  enum class Op { kLoadUnpacked, kUninstall, kSetEnabled, kSetIncognitoAccess, kSyncIncognito, kReload };
+  enum class Op { kLoadUnpacked, kUninstall, kSetEnabled, kSetIncognitoAccess, kSyncIncognito, kReload, kRemoveDescribed };
 
   struct Task {
     int reqId = 0;
@@ -1524,6 +1609,10 @@ class SXLiveExtensionLoader : public CefClient,
 
   void Uninstall(const std::string& extId, ResultCallback cb) {
     Enqueue(Op::kUninstall, extId, false, std::move(cb));
+  }
+
+  void RemoveDescribed(const std::string& extId, ResultCallback cb) {
+    Enqueue(Op::kRemoveDescribed, extId, false, std::move(cb));
   }
 
   void SetEnabled(const std::string& extId, bool enabled, ResultCallback cb) {
@@ -1856,6 +1945,19 @@ class SXLiveExtensionLoader : public CefClient,
            "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'uninstall', ok: false, err: String(e) }));"
            "  }"
            "})();";
+    } else if (active_task_->op == Op::kRemoveDescribed) {
+      std::string id = active_task_->arg;
+      js = "(async () => {"
+           "  const reqId = " + std::to_string(reqId) + ";"
+           "  try {"
+           "    const list = await chrome.developerPrivate.getExtensionsInfo({includeDisabled: true});"
+           "    const item = list.find(item => item.id === '" + id + "');"
+           "    if (item && item.state !== 'DISABLED') await chrome.management.setEnabled(item.id, false);"
+           "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({reqId, ok: true}));"
+           "  } catch (e) {"
+           "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({reqId, ok: false, err: String(e)}));"
+           "  }"
+           "})();";
     } else if (active_task_->op == Op::kSetEnabled) {
       std::string extId = active_task_->arg;
       std::string flag = active_task_->boolVal ? "true" : "false";
@@ -1955,14 +2057,13 @@ class SXLiveExtensionLoader : public CefClient,
     bool ok = [obj[@"ok"] boolValue];
     std::string matchedId;
     if (active_task_->op == Op::kLoadUnpacked && ok) {
-      NSString *targetDir = [[NSString stringWithUTF8String:active_task_->arg.c_str()]
-          stringByStandardizingPath];
+      NSString *targetDir = SXComparableExtensionPath([NSString stringWithUTF8String:active_task_->arg.c_str()]);
       NSArray *items = obj[@"items"];
       if ([items isKindOfClass:[NSArray class]]) {
         for (NSDictionary *it in items) {
           if (![it isKindOfClass:[NSDictionary class]]) continue;
           NSString *p = [it[@"path"] isKindOfClass:[NSString class]]
-                            ? [(NSString *)it[@"path"] stringByStandardizingPath]
+                            ? SXComparableExtensionPath(it[@"path"])
                             : @"";
           NSString *eid = [it[@"id"] isKindOfClass:[NSString class]] ? it[@"id"] : @"";
           if (eid.length == 32 && [p isEqualToString:targetDir]) {
@@ -1976,6 +2077,12 @@ class SXLiveExtensionLoader : public CefClient,
       ok = true;  // partial failures are reported inside the JSON; the caller decides
     } else if (ok) {
       matchedId = active_task_->arg;
+    }
+
+    if (active_task_->op == Op::kLoadUnpacked && !ok) {
+      id detail = obj[@"err"];
+      if ([detail isKindOfClass:[NSDictionary class]]) detail = detail[@"error"];
+      if ([detail isKindOfClass:[NSString class]]) matchedId = [(NSString *)detail UTF8String] ?: "";
     }
 
     pending_dialog_dir_.clear();
@@ -2986,8 +3093,15 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       for (id obj in (NSArray *)parsed) {
         if (![obj isKindOfClass:[NSMutableDictionary class]]) continue;
         NSString *path = obj[@"path"];
-        if (path.length > 0 &&
-            [fm fileExistsAtPath:[path stringByAppendingPathComponent:@"manifest.json"]]) {
+        if (path.length == 0) continue;
+        NSString *manifest = [path stringByAppendingPathComponent:@"manifest.json"];
+        NSString *backup = [path stringByAppendingString:@".described-backup"];
+        if ([path hasPrefix:self.extensionsRootDir] && ![fm fileExistsAtPath:manifest] &&
+            [fm fileExistsAtPath:[backup stringByAppendingPathComponent:@"safarium-described-extension.json"]]) {
+          [fm removeItemAtPath:path error:nil];
+          [fm moveItemAtPath:backup toPath:path error:nil];
+        }
+        if ([fm fileExistsAtPath:manifest]) {
           [self.registryEntries addObject:obj];
         }
       }
@@ -3334,8 +3448,13 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
   return YES;
 }
 
+static BOOL SXIsDescribedExtension(NSString *directory) {
+  return [[NSFileManager defaultManager] fileExistsAtPath:
+      [directory stringByAppendingPathComponent:@"safarium-described-extension.json"]];
+}
+
 - (void)injectManifestContentScriptsForExtensionID:(NSString *)extID directory:(NSString *)dir {
-  if (!extID.length || !dir.length) return;
+  if (!extID.length || !dir.length || SXIsDescribedExtension(dir)) return;
   NSString *manifestPath = [dir stringByAppendingPathComponent:@"manifest.json"];
   NSData *mdata = [NSData dataWithContentsOfFile:manifestPath];
   if (!mdata) return;
@@ -3480,15 +3599,25 @@ static BOOL SXURLMatchesContentScriptEntry(NSString *urlString, NSDictionary *en
                              storeID:(nullable NSString *)storeID
                           completion:(nullable void (^)(SXExtensionItem * _Nullable, NSError * _Nullable))completion {
   NSString *canonicalDir = [dir stringByStandardizingPath];
+  BOOL described = SXIsDescribedExtension(canonicalDir);
   [self ensureServiceWorkerBridgeInDirectory:canonicalDir];
   _liveLoader->LoadUnpacked(
       canonicalDir.UTF8String,
-      [self, canonicalDir, storeID, completion](bool success, const std::string& loadedId) {
+      [self, canonicalDir, storeID, completion, described](bool success, const std::string& loadedId) {
+        NSString *result = [NSString stringWithUTF8String:loadedId.c_str()];
         dispatch_async(dispatch_get_main_queue(), ^{
-          NSString *finalID = (success && loadedId.size() == 32)
-                                  ? [NSString stringWithUTF8String:loadedId.c_str()]
-                                  : nil;
+          NSString *finalID = success && result.length == 32 ? result : nil;
           BOOL loadedNativelyNow = (finalID.length == 32);
+          if (described && !loadedNativelyNow) {
+            NSString *detail = success ? nil : result;
+            NSString *message = detail.length > 0
+                ? [NSString stringWithFormat:@"Chromium could not load the described extension. %@", detail]
+                : @"Chromium could not load the described extension. Try again with a browser tab open.";
+            if (completion) completion(nil, [NSError errorWithDomain:@"com.safarium.Extensions"
+                code:2011 userInfo:@{NSLocalizedDescriptionKey : message}]);
+            return;
+          }
+
           if (finalID.length != 32) {
             NSData *mdata = [NSData dataWithContentsOfFile:
                 [canonicalDir stringByAppendingPathComponent:@"manifest.json"]];
@@ -4584,10 +4713,11 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
   if (!incoming) return nil;
   NSString *incomingKeyID = [(keyIDOverride ?: SXKeyDerivedIDForManifest(incoming)) lowercaseString];
   NSString *incomingName = SXResolvedManifestName(packageDir, incoming);
+  BOOL incomingDescribed = SXIsDescribedExtension(packageDir);
   NSMutableDictionary *nameMatch = nil;
   for (NSMutableDictionary *e in self.registryEntries) {
     NSString *path = [e[@"path"] isKindOfClass:[NSString class]] ? e[@"path"] : nil;
-    if (path.length == 0) continue;
+    if (path.length == 0 || incomingDescribed != SXIsDescribedExtension(path)) continue;
     NSString *eid = [e[@"extensionID"] isKindOfClass:[NSString class]] ? [e[@"extensionID"] lowercaseString] : nil;
     NSString *sid = [e[@"storeID"] isKindOfClass:[NSString class]] ? [e[@"storeID"] lowercaseString] : nil;
     NSDictionary *existing = SXReadManifestInDirectory(path);
@@ -4599,7 +4729,7 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
     }
     BOOL keysConflict = incomingKeyID.length > 0 && existingKeyID.length > 0 &&
                         ![incomingKeyID isEqualToString:existingKeyID];
-    if (!nameMatch && !keysConflict && existing && incomingName.length > 0 &&
+    if (!incomingDescribed && !nameMatch && !keysConflict && existing && incomingName.length > 0 &&
         [incomingName isEqualToString:SXResolvedManifestName(path, existing)]) {
       nameMatch = e;
     }
@@ -4627,6 +4757,44 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
   NSString *slug = SXChromiumIDFromPath(norm);
   NSString *destDir = [self.extensionsRootDir
       stringByAppendingPathComponent:[NSString stringWithFormat:@"unpacked-%@", slug]];
+  if (SXIsDescribedExtension(norm) && ![norm isEqualToString:destDir]) {
+    NSString *backup = [destDir stringByAppendingString:@".described-backup"];
+    NSError *fileError = nil;
+    // Recover the previous on-disk package if a prior update was interrupted during the swap.
+    if ([fm fileExistsAtPath:backup] && ![fm fileExistsAtPath:destDir]) {
+      [fm moveItemAtPath:backup toPath:destDir error:&fileError];
+    }
+    BOOL replacing = [fm fileExistsAtPath:destDir];
+    if (!fileError && replacing) {
+      if ([fm fileExistsAtPath:backup]) [fm removeItemAtPath:backup error:&fileError];
+      if (!fileError) [fm moveItemAtPath:destDir toPath:backup error:&fileError];
+    }
+    BOOL backedUp = replacing && !fileError;
+    if (!fileError && ![fm copyItemAtPath:norm toPath:destDir error:&fileError]) {
+      [fm removeItemAtPath:destDir error:nil];
+      if (backedUp) [fm moveItemAtPath:backup toPath:destDir error:nil];
+    }
+    if (fileError) {
+      if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, fileError); });
+      return;
+    }
+    [self hotLoadDirectoryIntoChromium:destDir storeID:nil completion:^(SXExtensionItem *item, NSError *error) {
+      if (item) {
+        if (backedUp) [fm removeItemAtPath:backup error:nil];
+      } else {
+        [fm removeItemAtPath:destDir error:nil];
+        if (backedUp) {
+          [fm moveItemAtPath:backup toPath:destDir error:nil];
+          NSDictionary *existing = [self registryEntryForID:SXChromiumIDFromPath(destDir)];
+          if ([existing[@"enabled"] boolValue]) {
+            self->_liveLoader->Reload([existing[@"extensionID"] UTF8String], [](bool, const std::string&) {});
+          }
+        }
+      }
+      if (completion) completion(item, error);
+    }];
+    return;
+  }
   NSString *matchedPath = [self installedEntryMatchingPackageAtDirectory:norm keyID:nil][@"path"];
   if ([matchedPath isKindOfClass:[NSString class]] && [matchedPath hasPrefix:self.extensionsRootDir]) {
     destDir = matchedPath;
@@ -4829,21 +4997,39 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
   NSString *runtimeID = target[@"extensionID"];
   NSString *storeID = target[@"storeID"];
   NSString *installPath = target[@"path"];
-  [self closePopupForExtensionID:runtimeID];
-  [self.nativelyLoadedIDs removeObject:[runtimeID lowercaseString]];
-  [self.registryEntries removeObject:target];
-  [self saveRegistryToDisk];
+  void (^removeInstalledFiles)(void) = ^{
+    [self closePopupForExtensionID:runtimeID];
+    [self.nativelyLoadedIDs removeObject:[runtimeID lowercaseString]];
+    [self.registryEntries removeObject:target];
+    [self saveRegistryToDisk];
 
-  if (installPath.length > 0 && [installPath hasPrefix:self.extensionsRootDir]) {
-    [[NSFileManager defaultManager] removeItemAtPath:installPath error:nil];
+    if (installPath.length > 0 && [installPath hasPrefix:self.extensionsRootDir]) {
+      [[NSFileManager defaultManager] removeItemAtPath:installPath error:nil];
+    }
+
+    // Notify SafariShell toolbar & CWS tabs immediately so the removed extension icon
+    // disappears without waiting for the hidden chrome://extensions admin browser to boot.
+    [self removeInjectedCSSForExtensionID:runtimeID];
+    [[SXEngineRuntime sharedRuntime] notifyExtensionsUpdated];
+    [self broadcastCWSStateForStoreID:(storeID ?: runtimeID) installed:NO];
+  };
+  if (SXIsDescribedExtension(installPath)) {
+    [self closePopupForExtensionID:runtimeID];
+    _liveLoader->RemoveDescribed(runtimeID.UTF8String, [removeInstalledFiles, completion, installPath](bool success, const std::string&) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (success) {
+          NSString *backup = [installPath stringByAppendingString:@".described-backup"];
+          if (SXIsDescribedExtension(backup)) [[NSFileManager defaultManager] removeItemAtPath:backup error:nil];
+          removeInstalledFiles();
+        }
+        if (completion) completion(success, success ? nil : [NSError errorWithDomain:@"com.safarium.Extensions"
+            code:2012 userInfo:@{NSLocalizedDescriptionKey : @"Chromium could not delete the extension. Try again."}]);
+      });
+    });
+    return;
   }
 
-  // Notify SafariShell toolbar & CWS tabs immediately so the removed extension icon
-  // disappears without waiting for the hidden chrome://extensions admin browser to boot.
-  [self removeInjectedCSSForExtensionID:runtimeID];
-  [[SXEngineRuntime sharedRuntime] notifyExtensionsUpdated];
-  [self broadcastCWSStateForStoreID:(storeID ?: runtimeID) installed:NO];
-
+  removeInstalledFiles();
   _liveLoader->Uninstall(
       runtimeID.UTF8String,
       [self, runtimeID, storeID, completion](bool success, const std::string& removedId) {
@@ -4942,6 +5128,12 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
     return;
   }
 
+  if (allowInPrivate && SXIsDescribedExtension(target[@"path"])) {
+    if (completion) completion(NO, [NSError errorWithDomain:@"com.safarium.Extensions"
+        code:2013 userInfo:@{NSLocalizedDescriptionKey : @"Described extensions are unavailable in Private Browsing."}]);
+    return;
+  }
+
   NSString *runtimeID = target[@"extensionID"];
   target[@"allowInPrivate"] = @(allowInPrivate);
   [self saveRegistryToDisk];
@@ -4970,17 +5162,6 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
 /// allowed were silently dead in private windows: no DNR blocking, no content scripts (uBO Lite blocked
 /// nothing). This makes Chromium match the registry. It reads Chromium's prefs file first and only spins
 /// up the hidden admin page when something actually differs.
-/// Comparable form of an extension directory: Chromium stores realpaths (/private/var/...), the registry may not.
-static NSString *SXComparableExtensionPath(NSString *path) {
-  if (![path isKindOfClass:[NSString class]] || !path.length) return @"";
-  NSString *p = [path stringByStandardizingPath];
-  char resolved[PATH_MAX];
-  if (realpath(p.fileSystemRepresentation, resolved)) p = [NSString stringWithUTF8String:resolved] ?: p;
-  for (NSString *prefix in @[ @"/private/var/", @"/private/tmp/", @"/private/etc/" ]) {
-    if ([p hasPrefix:prefix]) return [p substringFromIndex:8];
-  }
-  return p;
-}
 
 static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
   NSMutableDictionary *merged = [NSMutableDictionary dictionary];
@@ -5230,6 +5411,29 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
   extraInfo->SetInt("sx_host_win_top", chromeTop);
   extraInfo->SetInt("sx_host_win_width", chromeW);
   extraInfo->SetInt("sx_host_win_height", chromeH);
+
+  if (!isPrivate && SXIsDescribedExtension(item.installPath)) {
+    NSString *path = [item.installPath stringByAppendingPathComponent:@"safarium-described-extension.json"];
+    NSDictionary *draft = SXDescribedJSON([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil]);
+    NSDictionary *plan = [draft[@"plan"] isKindOfClass:[NSDictionary class]] ? draft[@"plan"] : nil;
+    NSArray *allowed = [draft[@"allowedSites"] isKindOfClass:[NSArray class]] ? draft[@"allowedSites"] : @[];
+    NSArray *rules = [plan[@"rules"] isKindOfClass:[NSArray class]] ? plan[@"rules"] : @[];
+    NSString *hostname = activeTab.currentURL.host.lowercaseString;
+    NSMutableArray *effects = [NSMutableArray array];
+    for (id rule in rules) {
+      if (![rule isKindOfClass:[NSDictionary class]]) continue;
+      id effect = rule[@"effect"];
+      if ([@[@"openGraph", @"readingTime", @"pageCitation", @"focusTimer"] containsObject:effect ?: NSNull.null]) {
+        [effects addObject:effect];
+      }
+    }
+    if (effects.count) {
+      // A second check in the isolated world covers navigation between popup creation and evaluation.
+      NSString *authorizedHost = hostname.length && [allowed containsObject:hostname] ? hostname : nil;
+      NSString *request = SXDescribedJSONString(@{@"hosts": authorizedHost ? @[authorizedHost] : @[], @"effects": effects});
+      client->SetDescribedPageRequest(authorizedHost ? activeTab : nil, request);
+    }
+  }
 
   // Always load the genuine `chrome-extension://<id>/...` origin inside Chromium's real
   // ExtensionSystem so MV3 background service workers, chrome.runtime, and chrome.storage work!

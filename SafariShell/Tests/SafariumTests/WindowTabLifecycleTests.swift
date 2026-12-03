@@ -120,6 +120,48 @@ final class WindowTabLifecycleTests: T8WindowTestCase {
         XCTAssertNil(wc.activeWebPageURLString)
     }
 
+    func testVisitedBackgroundTabsStayWarmBehindOpaqueOccluder() {
+        let (wc, _) = makeWindow()
+        let tabs = openTabs(wc, count: 3, activateLast: true)
+        wc.selectTab(at: 0)
+        wc.selectTab(at: 1)
+        wc.selectTab(at: 2)
+        // Tabs 0 and 1 were visited, so their content views remain unhidden (warm in memory) behind
+        // the opaque occluder, with tab 2 ordered frontmost.
+        XCTAssertFalse(tabs[0].contentView.isHidden)
+        XCTAssertFalse(tabs[1].contentView.isHidden)
+        XCTAssertFalse(tabs[2].contentView.isHidden)
+        let host = tabs[2].contentView.superview
+        XCTAssertNotNil(host)
+        XCTAssertTrue(host?.subviews.last === tabs[2].contentView, "active tab must be frontmost above occluder")
+        let warmPool = (t8Mirror(wc, "warmBackgroundTabIDs") as? [String]) ?? []
+        XCTAssertEqual(warmPool, [tabs[0].tabID, tabs[1].tabID])
+    }
+
+    func testUnvisitedBackgroundTabStaysColdUntilVisited() {
+        let (wc, _) = makeWindow()
+        let first = wc.createNewTab(url: url("https://first.example.com/"), activate: true)
+        let bg = wc.createNewTab(url: url("https://bg.example.com/"), activate: false)
+        XCTAssertFalse(first.contentView.isHidden)
+        XCTAssertTrue(bg.contentView.isHidden, "unvisited background tab must stay cold/hidden until selected")
+        let warmPoolBefore = (t8Mirror(wc, "warmBackgroundTabIDs") as? [String]) ?? []
+        XCTAssertFalse(warmPoolBefore.contains(bg.tabID))
+
+        wc.selectTab(at: 1)
+        XCTAssertFalse(bg.contentView.isHidden)
+        XCTAssertFalse(first.contentView.isHidden, "outgoing visited tab stays warm in memory")
+    }
+
+    func testClosingWarmTabRemovesItFromWarmPool() {
+        let (wc, _) = makeWindow()
+        let tabs = openTabs(wc, count: 3, activateLast: true)
+        wc.selectTab(at: 0)
+        wc.selectTab(at: 2)
+        wc.closeTab(at: 0)
+        let warmPool = (t8Mirror(wc, "warmBackgroundTabIDs") as? [String]) ?? []
+        XCTAssertFalse(warmPool.contains(tabs[0].tabID))
+    }
+
     func testSelectingSameTabTwiceIsIdempotent() {
         let (wc, _) = makeWindow()
         _ = openTabs(wc, count: 2)
