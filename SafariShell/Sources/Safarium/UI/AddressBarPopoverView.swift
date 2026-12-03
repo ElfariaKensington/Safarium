@@ -313,11 +313,7 @@ final class AddressBarPopoverController: NSObject {
         lastAppliedBackdropHDRDisabled = hdrDisabled
         lastAppliedBackdropGlass = expectedGlass
         let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.0
-            ctx.allowsImplicitAnimation = false
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
+        let apply = { [self] in
             panel.appearance = appearance
             if #available(macOS 26.0, *),
                let lightGV = lightGlassBackground as? NSGlassEffectView,
@@ -364,6 +360,20 @@ final class AddressBarPopoverController: NSObject {
                 container.wantsLayer = true
                 container.layer?.backgroundColor = NSColor.clear.cgColor
             }
+        }
+        // Hidden (every tab switch / page theme change): no explicit transaction. Committing one here ran
+        // AppKit's whole display cycle synchronously (~125 ms of main-window layout), in the middle of a tab
+        // switch, and put a half-switched toolbar on screen. Off screen there is nothing to animate anyway.
+        guard isShown else {
+            apply()
+            return
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.0
+            ctx.allowsImplicitAnimation = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            apply()
             CATransaction.commit()
         }
     }

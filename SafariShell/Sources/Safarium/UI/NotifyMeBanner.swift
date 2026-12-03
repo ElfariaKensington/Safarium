@@ -1,8 +1,12 @@
+import AppKit
 import SwiftUI
 
 struct NotifyMeBanner: View {
     static let height: CGFloat = 36
 
+    /// Toolbar color the bar is derived from (`AdaptiveChromeTheme.sampledColor`).
+    var toolbarColor: NSColor = .black
+    var toolbarIsDark = true
     let task: NotifyMeTask
     let tasks: [NotifyMeTask]
     let error: String?
@@ -11,12 +15,19 @@ struct NotifyMeBanner: View {
     let onEdit: () -> Void
     let onDelete: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     private var subtitle: String {
         if let error { return error }
         if task.aiDestination != nil { return "AI checks · \(task.schedule.summary)" }
         return task.schedule.summary
+    }
+
+    /// The toolbar's hue at a fixed brightness: 0.28 under dark toolbars, 0.94 under light ones (a neutral toolbar
+    /// gives exactly that gray; a tinted one gives a muted shade of its tint).
+    static func surfaceColor(toolbar: NSColor, isDark: Bool) -> NSColor {
+        let c = toolbar.usingColorSpace(.sRGB) ?? .black
+        var h: CGFloat = 0, sat: CGFloat = 0, bri: CGFloat = 0, a: CGFloat = 0
+        c.getHue(&h, saturation: &sat, brightness: &bri, alpha: &a)
+        return NSColor(colorSpace: .sRGB, hue: h, saturation: sat * 0.6, brightness: isDark ? 0.28 : 0.94, alpha: 1)
     }
 
     var body: some View {
@@ -42,9 +53,15 @@ struct NotifyMeBanner: View {
                     .help(task.summary)
                     .layoutPriority(1)
 
+                if error != nil {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                }
                 Text(subtitle)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(error == nil ? Color.secondary : Color.red)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .help(subtitle)
 
@@ -74,10 +91,10 @@ struct NotifyMeBanner: View {
             .padding(.leading, 5)
             .padding(.trailing, 9)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(colorScheme == .dark ? Color(nsColor: .windowBackgroundColor) : Color.white)
+            .background(Color(nsColor: Self.surfaceColor(toolbar: toolbarColor, isDark: toolbarIsDark)))
 
             Rectangle()
-                .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
+                .fill(toolbarIsDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
                 .frame(height: 0.5)
         }
     }

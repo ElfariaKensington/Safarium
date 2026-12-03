@@ -507,7 +507,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DistributedNotificationCenter.default().addObserver(
                 forName: Notification.Name("SafariumDebugPinch"), object: nil, queue: .main
             ) { [weak self] note in
-                guard let window = self?.activeWindowController?.window else { return }
+                // An open video fullscreen window takes the pinch (its own zoom), else the browser window.
+                let fullscreen = NSApp.windows.first { $0 is HTMLVideoFullscreenWindow && $0.isVisible }
+                guard let window = fullscreen ?? self?.activeWindowController?.window else { return }
                 DebugTrackpadReplay.pinch(spec: (note.object as? String) ?? "-1.2 0.45", in: window)
             }
             // "point x y" runs a trackpad Look Up (force click / three-finger tap) at a window point (top-left origin);

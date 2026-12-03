@@ -210,6 +210,8 @@ struct NotifyMeTask: Codable, Equatable, Identifiable {
     // A stored destination records explicit permission for recurring checks.
     var aiDestination: NotifyMeAIDestination?
     var priorEvidence: [String]?
+    /// A one-off check's outcome that macOS refused to show (notifications off); resent instead of checking again.
+    var pendingNotice: String?
 
     var isValid: Bool {
         guard schedule.isValid, Self.pageURL(url) != nil else { return false }

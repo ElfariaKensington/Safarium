@@ -134,6 +134,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private(set) var lastTabClosedAt: CFAbsoluteTime = 0
     private var didOpenInitialTabs = false
     private var pendingMockColorSampleWorkItem: DispatchWorkItem?
+    /// Tabs whose cached top-edge sample was taken while they were on screen. A sample taken while hidden (a tab
+    /// restored or loaded in the background) is the pre-paint canvas, usually white, and a switch to that tab
+    /// painted the toolbar with it for 0.5 s or more; such tabs get a fresh sample once they are shown.
+    private var onScreenSampledTabIDs: Set<String> = []
 
     private let chromeController = AdaptiveChromeController()
 
@@ -196,6 +200,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     /// Tabs evicted from the warm pool whose Chromium view is hidden once standby capture completes.
     private var deferredHiddenTabIDs: Set<String> = []
+    /// The tab being switched away from while `selectTab` runs. It stays on screen until the incoming tab presents,
+    /// so chrome-row layout changes (Notify Me bar) must not re-inset it: that moved the old page for 2 frames.
+    private var tabSwitchOutgoingTabID: String?
     private var standbyCaptureInFlightTabIDs: Set<String> = []
     private var deferredHideReadyToFlush: Bool = false
     private var deferredTabHideGeneration: Int = 0
@@ -247,6 +254,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var describedExtensionInstallError: String?
     private var describedExtensionSheet: NSWindow?
     private let notifyMeBanner = NSView()
+    private var notifyMeBannerHost: NSHostingView<NotifyMeBanner>?
     private var notifyMeBannerHeight: NSLayoutConstraint?
     private var notifyMeBannerURL: URL?
     private var isNotifyMeBannerDismissed = false
@@ -259,12 +267,20 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         (separateTabStripHeightConstraint?.constant ?? 0)
             + (favoritesBarHeightConstraint?.constant ?? 0)
             + (describedExtensionBannerHeight?.constant ?? 0)
-            + (notifyMeBannerHeight?.constant ?? 0)
     }
+
+    /// Height of the chrome rows the toolbar glass covers (everything below the toolbar except the Notify Me bar).
+    private var glassChromeRowsHeight: CGFloat {
+        chromeRowsAboveFindBar + (findBarHeightConstraint?.constant ?? 0)
+    }
+
+    /// The Notify Me bar: the last row, under the toolbar glass rather than inside it (the glass and its soft edge
+    /// end above it), still pushing the page down.
+    private var notifyMeRowHeight: CGFloat { notifyMeBannerHeight?.constant ?? 0 }
 
     /// Height of the rows below the toolbar.
     private var extraChromeRowsHeight: CGFloat {
-        chromeRowsAboveFindBar + (findBarHeightConstraint?.constant ?? 0)
+        glassChromeRowsHeight + notifyMeRowHeight
     }
     private let verticalTabRailView = VerticalTabRailView()
     private var verticalTabRailWidthConstraint: NSLayoutConstraint?
@@ -1013,7 +1029,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         NSLayoutConstraint.activate([
             notifyMeBanner.leadingAnchor.constraint(equalTo: verticalTabRailView.trailingAnchor),
             notifyMeBanner.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
-            notifyMeBanner.topAnchor.constraint(equalTo: describedExtensionBanner.bottomAnchor),
             notifyHeight
         ])
         if !isPrivate && engine.isRealChromium {
@@ -1035,9 +1050,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         NSLayoutConstraint.activate([
             findBarView.leadingAnchor.constraint(equalTo: verticalTabRailView.trailingAnchor),
             findTrailing,
-            findBarView.topAnchor.constraint(equalTo: notifyMeBanner.bottomAnchor),
+            findBarView.topAnchor.constraint(equalTo: describedExtensionBanner.bottomAnchor),
             findH
         ])
+        notifyMeBanner.topAnchor.constraint(equalTo: findBarView.bottomAnchor).isActive = true
 
         toolbarBottomHairline.translatesAutoresizingMaskIntoConstraints = false
         toolbarBottomHairline.wantsLayer = true
@@ -2035,7 +2051,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             } else if key == BrowserSettings.Key.showFullAddress || key == BrowserSettings.Key.alwaysShowTabTitles {
                 self.refreshToolbarUI()
             } else if key == BrowserSettings.Key.refractiveGlassToolbar || key == BrowserSettings.Key.refractiveGlassFrost || key == BrowserSettings.Key.disableToolbarGlassHDR || key == BrowserSettings.Key.softEdgeToolbar {
-                let stripH = self.extraChromeRowsHeight
+                let stripH = self.glassChromeRowsHeight
                 self.toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
                 self.webViewportScrollerTopConstraint?.constant = self.webPageTopInset
                 self.updateVerticalTabRailVisibility(animated: false)
@@ -4003,6 +4019,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             } else if !engine.isRealChromium {
                 scheduleMockTabColorSample(delay: 0.05)
             }
+            if fixedColor == nil && engine.isRealChromium && !onScreenSampledTabIDs.contains(tab.tabID) {
+                scheduleOnScreenColorResample(for: tab)
+            }
             syncWebToolbarFrost(fixedColor: fixedColor, animated: false)
             // A tab coming back is covered by BrowserCore with the exact copy taken when it was last on screen
             // until it has repainted (no dissolve: blending a stale snapshot with the live page reads as ghosting).
@@ -4015,7 +4034,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if let bannerTab = pageProblemBanner.tabID, bannerTab != tab.tabID {
             pageProblemBanner.dismiss()
         }
+        tabSwitchOutgoingTabID = (onScreenTabID != tab.tabID) ? onScreenTabID : nil
         refreshToolbarUI(animatedTabBar: animatedTabBar)
+        tabSwitchOutgoingTabID = nil
         // Order the active web tab frontmost AFTER `refreshToolbarUI` (whose tab bar update may perform
         // a pre-layout `CATransaction.flush()`), so the live page swap and the updated active tab pill
         // land on screen in the exact same single vsync frame.
@@ -7435,7 +7456,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         describedExtensionBannerHeight?.constant = describedHeight
         notifyMeBannerHeight?.constant = notifyHeight
         toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + chromeRowsAboveFindBar
-        toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + extraChromeRowsHeight
+        toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + glassChromeRowsHeight
         tabOverviewView.toolbarTopInsetPoints = toolbarStackHeight
         tabOverviewTopConstraint?.constant = toolbarStackHeight
         webViewportScrollerTopConstraint?.constant = webPageTopInset
@@ -7545,6 +7566,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     private func renderNotifyMeBanner(error: String? = nil) {
         notifyMeBanner.subviews.forEach { $0.removeFromSuperview() }
+        notifyMeBannerHost = nil
         if let task = displayedNotifyMeTasks.first(where: { $0.id == selectedNotifyMeTaskID }) ?? displayedNotifyMeTasks.last {
             selectedNotifyMeTaskID = task.id
             let needsApproval = task.aiDestination.map { $0 != NotifyMeAIDestination.configured.destination } ?? false
@@ -7568,6 +7590,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     }
                 }
             ))
+            applyNotifyMeBannerTheme(chromeController.currentTheme, to: host)
+            notifyMeBannerHost = host
             host.sizingOptions = []
             host.translatesAutoresizingMaskIntoConstraints = false
             notifyMeBanner.addSubview(host)
@@ -7579,6 +7603,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             ])
         }
         updateSetupBannerLayout()
+    }
+
+    private func applyNotifyMeBannerTheme(_ theme: AdaptiveChromeTheme, to host: NSHostingView<NotifyMeBanner>) {
+        var view = host.rootView
+        guard view.toolbarColor != theme.sampledColor || view.toolbarIsDark != theme.prefersLightInk else { return }
+        view.toolbarColor = theme.sampledColor
+        view.toolbarIsDark = theme.prefersLightInk
+        host.rootView = view
     }
 
     private func tryDescribedExtension() {
@@ -7687,6 +7719,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             win.appearance = effectiveTheme.preferredAppearance
         }
 
+        if let host = notifyMeBannerHost {
+            applyNotifyMeBannerTheme(effectiveTheme, to: host)
+        }
         sidebarCapsule.apply(theme: effectiveTheme, animated: animated)
         backForwardCapsule.apply(theme: effectiveTheme, animated: animated)
         privacyShieldCapsule.apply(theme: effectiveTheme, animated: animated)
@@ -8443,6 +8478,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let activeID = activeTab?.tabID
         for tab in tabs {
             tab.contentView.frame = frame
+            // Re-synced by selectTab when it is shown again.
+            if tab.tabID == tabSwitchOutgoingTabID { continue }
             syncPageTopInset(for: tab)
             if !tab.isNativeInternalPage && (tab.tabID == activeID || liveOverviewMirrorTabIDs.contains(tab.tabID)) {
                 tab.requestRedrawForLayoutChange()
@@ -8476,8 +8513,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let showFavorites = !isHTMLFullscreenActive && BrowserSettings.shared.showFavoritesBar
         let favH: CGFloat = showFavorites ? FavoritesBarView.barHeight : 0.0
         let findH: CGFloat = isFindBarVisible ? SafariMetrics.findBannerHeight : 0.0
-        let stripH = sepH + favH + (describedExtensionBannerHeight?.constant ?? 0) + (notifyMeBannerHeight?.constant ?? 0)
-        let totalExtra = stripH + findH
+        let stripH = sepH + favH + (describedExtensionBannerHeight?.constant ?? 0)
+        let totalExtra = stripH + findH + notifyMeRowHeight
 
         let oldSepH = separateTabStripHeightConstraint?.constant ?? 0.0
         let oldFavH = favoritesBarHeightConstraint?.constant ?? 0.0
@@ -9143,6 +9180,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
     }
 
+    private func scheduleOnScreenColorResample(for tab: BrowserTabEngine) {
+        // Two frames: the incoming tab has to be on screen for the sampler to read its pixels.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak tab] in
+            guard let self, let tab, self.activeTab === tab else { return }
+            tab.sampleTopEdgeColor(stripHeight: SafariMetrics.topEdgeStripHeight) { [weak self, weak tab] sample in
+                guard let self, let tab, let sample, self.activeTab === tab else { return }
+                self.tabEngine(tab, didSampleTopEdgeColor: sample)
+            }
+        }
+    }
+
     private func scheduleMockTabColorSample(delay: TimeInterval) {
         guard !engine.isRealChromium else { return }
         pendingMockColorSampleWorkItem?.cancel()
@@ -9301,9 +9349,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didSampleTopEdgeColor sample: TopEdgeColorSample) {
+        guard tab === activeTab else {
+            onScreenSampledTabIDs.remove(tab.tabID)
+            return
+        }
+        onScreenSampledTabIDs.insert(tab.tabID)
         // A start/history/inspect page or an error page owns the toolbar palette; the Chromium view under it
         // (about:blank, or the page Back left behind) must not repaint the chrome with its colours.
-        guard tab === activeTab, !tab.isNativeInternalPage, tabLoadErrors[tab.tabID] == nil else { return }
+        guard !tab.isNativeInternalPage, tabLoadErrors[tab.tabID] == nil else { return }
         if deferredRevealWebToolbarSyncTabID == tab.tabID {
             deferredRevealWebToolbarSyncTabID = nil
         }

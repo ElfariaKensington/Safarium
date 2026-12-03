@@ -7,6 +7,13 @@ import QuartzCore
 /// runs live at 120 Hz during the Space slide rather than using a static borderless snapshot.
 final class HTMLVideoFullscreenWindow: NSWindow {
     var onEscapeKeyPressed: (() -> Void)?
+    /// Sees every event first; returning true swallows it (pinch zoom / pan of the fullscreen video).
+    var eventInterceptor: ((NSEvent) -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if let eventInterceptor, eventInterceptor(event) { return }
+        super.sendEvent(event)
+    }
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -50,6 +57,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private let contentHostView = FullscreenContentHostView()
 
     private weak var hostedTab: BrowserTabEngine?
+    private let videoZoom = FullscreenVideoZoom()
     private var sourceScreenRectProvider: (() -> NSRect)?
     private var fullScreenTargetFrame: NSRect = .zero
     private static var observedFullScreenFrames: [String: NSRect] = [:]
@@ -164,6 +172,15 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
         super.init(window: win)
         win.delegate = self
+        win.eventInterceptor = { [weak self, weak win] event in
+            guard let self, let win, [.magnify, .smartMagnify, .scrollWheel].contains(event.type) else { return false }
+            if event.type != .scrollWheel {
+                self.dbg("zoom event type=\(event.type.rawValue) video=\(self.fillsSourceRect) entered=\(self.didFinalizeEnter) exiting=\(self.isExiting) transition=\(self.isTransitionInFlight) fs=\(win.styleMask.contains(.fullScreen))")
+            }
+            guard self.fillsSourceRect, self.didFinalizeEnter, !self.isExiting, !self.isTransitionInFlight,
+                  win.styleMask.contains(.fullScreen) else { return false }
+            return self.videoZoom.handle(event, in: win)
+        }
         win.onEscapeKeyPressed = { [weak self] in
             guard let self else { return }
             self.onUserInitiatedExit?()
@@ -230,6 +247,8 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     ) {
         guard let win = window else { return }
         self.hostedTab = tab
+        videoZoom.attach(to: tab)
+        videoZoom.reset()
         self.sourceScreenRectProvider = sourceScreenRectProvider
         self.isExiting = false
         self.pendingExitAfterEnter = false
@@ -336,6 +355,8 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             return
         }
         isExiting = true
+        // The exit shrinks a still of the whole frame: drop the zoom first so the picture doesn't jump.
+        videoZoom.reset()
         didStartCustomExitAnimation = false
         exitAnimationFinished = false
         didExitFullScreenReceived = false

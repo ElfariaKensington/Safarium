@@ -16,6 +16,27 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
     private var checkingTab: BrowserTabEngine?
     private var permissionTask: Task<Void, Never>?
     private(set) var permissionError: String?
+    /// One line per check and delivery in ~/Library/Logs/Safarium/NotifyMe.log (kept under 256 KB), so an alert that
+    /// stayed silent can be explained afterwards. `SAFARIUM_NOTIFY_DEBUG=1` also echoes it to stderr.
+    private static let logURL = URL.libraryDirectory.appending(path: "Logs/Safarium/NotifyMe.log")
+    private static func log(_ message: @autoclosure () -> String) {
+        let line = "\(Date.now.formatted(.iso8601)) \(message())\n"
+        if ProcessInfo.processInfo.environment["SAFARIUM_NOTIFY_DEBUG"] == "1" {
+            FileHandle.standardError.write(Data("[Notify Me] \(line)".utf8))
+        }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let size = try? fm.attributesOfItem(atPath: logURL.path)[.size] as? Int, size > 256 * 1024 {
+            try? fm.removeItem(at: logURL)
+        }
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            handle.seekToEndOfFile()
+            handle.write(Data(line.utf8))
+            try? handle.close()
+        } else {
+            try? Data(line.utf8).write(to: logURL)
+        }
+    }
     private static let permissionDenied = "Allow Safarium notifications in System Settings → Notifications."
 
     override init() {
@@ -186,11 +207,37 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
                 checkTask = nil
                 armTimer(retryDelay: retryDelay)
             }
+            if let notice = task.pendingNotice {
+                let delivered = await deliver(task, body: notice)
+                guard !Task.isCancelled, let index = tasks.firstIndex(of: task) else { return }
+                var all = tasks
+                if delivered || task.schedule.onceAt.map({ Date.now > $0.addingTimeInterval(6 * 3600) }) ?? true {
+                    all.remove(at: index)
+                } else {
+                    all[index].nextCheck = Date.now.addingTimeInterval(60)
+                }
+                do {
+                    try store(all)
+                    NotificationCenter.default.post(name: Self.tasksDidChange, object: self)
+                } catch {
+                    tasks = all
+                    retryDelay = 60
+                }
+                return
+            }
             let result = await check(task, using: engine)
+            Self.log("checked \(task.url.host ?? "") \(task.summary) [\(task.schedule.isOneOff ? "once" : "repeating")]: \(result.map { "notify=\($0.notify) matching=\($0.matching) read=\($0.detail.map { "\"\($0)\"" } ?? "ai")" } ?? "page unreadable")")
             guard !Task.isCancelled, tasks.contains(task) else { return }
             var updated = task
+            var delivered = false
             if let result {
-                let delivered = result.notify ? await deliver(task) : true
+                // A one-off ("At") check always reports its outcome: a silent "not met" read as a lost alert.
+                if let body = result.notify ? task.summary : task.schedule.isOneOff ? Self.notMetMessage(for: task) : nil {
+                    delivered = await deliver(task, body: body)
+                    if !delivered && task.schedule.isOneOff { updated.pendingNotice = body }
+                } else {
+                    delivered = true
+                }
                 if delivered {
                     updated.wasMatching = result.matching
                     if let digest = result.digest { updated.previousDigest = digest }
@@ -200,11 +247,12 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
             guard !Task.isCancelled, let index = tasks.firstIndex(of: task) else { return }
             var all = tasks
             if let onceAt = task.schedule.onceAt {
-                // A one-off check is done once it ran; a failed read retries every 5 minutes for up to 6 hours.
-                if result != nil || Date.now > onceAt.addingTimeInterval(6 * 3600) {
+                // A one-off check is done once its outcome was delivered. A failed read retries every 5 minutes; a refused
+                // delivery (notifications off) keeps its outcome in `pendingNotice` and resends it every minute, up to 6 hours.
+                if (result != nil && delivered) || Date.now > onceAt.addingTimeInterval(6 * 3600) {
                     all.remove(at: index)
                 } else {
-                    updated.nextCheck = Date.now.addingTimeInterval(300)
+                    updated.nextCheck = Date.now.addingTimeInterval(result == nil ? 300 : 60)
                     all[index] = updated
                 }
             } else {
@@ -228,6 +276,7 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
         let matching: Bool
         var digest: String?
         var evidence: [String]?
+        var detail: String?
     }
 
     private func check(_ task: NotifyMeTask, using engine: BrowserEngine) async -> CheckResult? {
@@ -265,7 +314,8 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
             }
         }
         guard let sample, let result = task.evaluation(of: sample) else { return nil }
-        return CheckResult(notify: result.notify, matching: result.matching, digest: sample.digest)
+        return CheckResult(notify: result.notify, matching: result.matching, digest: sample.digest,
+                           detail: String(sample.text.prefix(80)))
     }
 
     private func pollPage<Value>(for task: NotifyMeTask, using engine: BrowserEngine,
@@ -334,27 +384,39 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
         NotificationCenter.default.post(name: Self.tasksDidChange, object: self)
     }
 
-    private func deliver(_ task: NotifyMeTask) async -> Bool {
+    private static func notMetMessage(for task: NotifyMeTask, at date: Date = .now) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = .current
+        formatter.dateFormat = "HH:mm"
+        return "Checked at \(formatter.string(from: date)) — not met: \(task.summary)"
+    }
+
+    private func deliver(_ task: NotifyMeTask, body: String) async -> Bool {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return false }
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
+        Self.log("deliver: authorization=\(settings.authorizationStatus.rawValue) alertStyle=\(settings.alertStyle.rawValue)")
         guard !Task.isCancelled, tasks.contains(task) else { return false }
         switch settings.authorizationStatus {
         case .denied:
+            Self.log("deliver: notifications are off for Safarium in System Settings")
             setPermissionError(Self.permissionDenied)
             return false
         case .notDetermined:
+            // Never asked (or the request at setup was dismissed): ask now, and keep the outcome until it can be shown.
+            refreshNotificationPermission(requestIfNeeded: true)
             return false
         default:
             setPermissionError(nil)
         }
         let content = UNMutableNotificationContent()
         content.title = task.url.host ?? "Notify Me"
-        content.body = task.summary
+        content.body = body
         content.sound = .default
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         do {
             try await center.add(request)
+            Self.log("deliver: notification posted")
             guard !Task.isCancelled, tasks.contains(task) else {
                 center.removePendingNotificationRequests(withIdentifiers: [request.identifier])
                 center.removeDeliveredNotifications(withIdentifiers: [request.identifier])
@@ -362,6 +424,7 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
             }
             return true
         } catch {
+            Self.log("deliver failed: \(error.localizedDescription)")
             NSLog("[Notify Me] macOS could not deliver a notification: %@", error.localizedDescription)
             return false
         }

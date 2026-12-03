@@ -139,6 +139,8 @@ final class InspectPageView: NSView, NSTextFieldDelegate {
         wantsLayer = true
         setupLayout()
         applyColors()
+        // Hidden: the next reloadIfVisible() rebuilds it (rebuilding on every page theme change cost ~15 ms per tab switch).
+        guard !isHidden else { return }
         rebuildSectionContent()
     }
 
