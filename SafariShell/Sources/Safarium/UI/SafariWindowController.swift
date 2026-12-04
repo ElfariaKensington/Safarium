@@ -9829,7 +9829,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         placeholder.frame = hostLayer.bounds
         placeholder.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         placeholder.contentsGravity = .resizeAspectFill
-        placeholder.backgroundColor = NSColor(srgbRed: 0.08, green: 0.08, blue: 0.08, alpha: 1.0).cgColor
+        let fallbackBg = (tab.pageBackgroundColor ?? window?.backgroundColor ?? NSColor(srgbRed: 0.08, green: 0.08, blue: 0.08, alpha: 1.0))
+        placeholder.backgroundColor = fallbackBg.cgColor
         placeholder.zPosition = 50
         if let surface = freshSurface ?? tab.currentFrameSurface {
             placeholder.contents = surface
@@ -10107,9 +10108,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 enteredMacFullScreenForHTMLVideo = true
                 htmlFullscreenSavedSourceLocalRect = nil
                 _ = htmlFullscreenSourceScreenRect(for: tab)
-                // The page reports the video rect and a still right before requesting fullscreen, but those
-                // messages can lose the race to the mode change; reparenting without them showed the minutes-old
-                // standby copy (other scene) for ~10 frames. Wait for both, at most 80 ms (usually 0).
+                // Cover the browser web view immediately so Blink's `:fullscreen` layout never flashes full-window
+                // inside the browser window while we wait briefly for the captured frame + source rect.
+                installHTMLFullscreenBrowserPlaceholder(for: tab, freshSurface: nil)
                 htmlFullscreenLaunchPending = true
                 let deadline = CACurrentMediaTime() + 0.12
                 let waitForHDR = CGPreflightScreenCaptureAccess()

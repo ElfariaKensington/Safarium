@@ -6664,7 +6664,7 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   if (!_tabActiveState || self.hostView.isHiddenOrHasHiddenAncestor) return _standbyImage;  // as it last appeared
   if (_freezeOverlay || _freezeCommittedGeneration != _freezeGeneration) return nil;      // mid-navigation
   // Same document and scroll position as now (age doesn't matter here: an older exact copy still beats the preview).
-  if (self.pageScale > 1.01 || fabs(_standbyScrollY - self.scrollY) > 1.0) return nil;
+  if (_standbyDirtyFromScroll || self.pageScale > 1.01 || fabs(_standbyScrollY - self.scrollY) > 1.0) return nil;
   return _standbyImage;
 }
 

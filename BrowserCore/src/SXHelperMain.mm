@@ -2362,28 +2362,31 @@ class SXHelperApp : public CefApp,
           // (YouTube came back at scrollY 0 and showed a transient wide-sidebar layout for ~150 ms after the first
           // windowed paint: the placeholder left too early and the page jumped twice, 2026-12-04.)
           let sxPreFs = null;
+          let sxPreFsVideo = null;
           const sxInFs = function() { return !!(document.fullscreenElement || document.webkitFullscreenElement); };
-          const sxSnapPreFs = function() {
+          const sxSnapPreFs = function(targetVideo) {
             if (sxInFs()) return;
-            const v = sxLargestVideo(document.documentElement);
+            const v = (targetVideo && targetVideo.tagName === 'VIDEO' && targetVideo.isConnected)
+              ? targetVideo : sxLargestVideo(document.documentElement);
             const r = v ? v.getBoundingClientRect() : null;
+            sxPreFsVideo = v || null;
             sxPreFs = { x: window.scrollX, y: window.scrollY, w: window.innerWidth,
                         r: r ? [r.left, r.top, r.width, r.height] : null };
           };
-          window.addEventListener('pointerdown', sxSnapPreFs, true);
-          window.addEventListener('keydown', sxSnapPreFs, true);
+          window.addEventListener('pointerdown', function() { sxSnapPreFs(null); }, true);
+          window.addEventListener('keydown', function() { sxSnapPreFs(null); }, true);
           Object.defineProperty(window, '__sxFsNotifyPainted', { value: function(expectW, fs) {
             const t0 = performance.now();
             const report = function() {
               reportNativeVideo('fullscreen-painted', fs ? 'fs' : '', 0, 0, window.innerWidth, window.innerHeight, true, false);
             };
-            const settle = function(pre) {
+            const settle = function(pre, preVid) {
               // Back in the pre-fullscreen layout (2 frames) or unchanged for 80 ms; cap 450 ms so exit reveal is snappy.
               const t1 = performance.now();
               let last = '', since = t1, frames = 0;
               const tick = function() {
                 const now = performance.now();
-                const v = sxLargestVideo(document.documentElement);
+                const v = (preVid && preVid.isConnected) ? preVid : sxLargestVideo(document.documentElement);
                 const r = v ? v.getBoundingClientRect() : null;
                 const rr = r ? [r.left, r.top, r.width, r.height] : null;
                 const sig = Math.round(window.scrollY) + ':' + (rr ? rr.map(Math.round).join(',') : '-');
@@ -2404,11 +2407,13 @@ class SXHelperApp : public CefApp,
                 return;
               }
               const pre = sxPreFs;
+              const preVid = sxPreFsVideo;
               sxPreFs = null;
+              sxPreFsVideo = null;
               if (pre && pre.w === window.innerWidth && (Math.abs(window.scrollY - pre.y) > 1 || Math.abs(window.scrollX - pre.x) > 1)) {
                 window.scrollTo({ left: pre.x, top: pre.y, behavior: 'instant' });
               }
-              settle(pre);
+              settle(pre, preVid);
             };
             check();
           }, configurable: true });
@@ -2469,9 +2474,9 @@ class SXHelperApp : public CefApp,
           const sxReportFsSource = function(el) {
             try {
               if (!el || document.fullscreenElement || document.webkitFullscreenElement) return;
-              sxSnapPreFs();
               const vw = window.innerWidth, vh = window.innerHeight;
               const best = sxLargestVideo(el);
+              sxSnapPreFs(best);
               let kind = 'element', r = el.getBoundingClientRect();
               let x = r.left, y = r.top, w = r.width, h = r.height;
               if (best) {

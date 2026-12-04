@@ -914,8 +914,14 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
                 return
             }
             // Keep zero Chromium reparenting / GPU relayout during the macOS Space exit slide so WindowServer
-            // slides Desktop 1 back in smoothly at 120 Hz. The tab was already pre-sized to its windowed dimensions
-            // at the start of `preShrinkExit`, so returning it at `windowDidExitFullScreen` paints almost instantly.
+            // slides Desktop 1 back in smoothly at 120 Hz. Mark the window non-opaque BEFORE `toggleFullScreen`
+            // so AppKit composites transparency during `startCustomExit` instead of holding an opaque black sheet.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            win.isOpaque = false
+            win.backgroundColor = .clear
+            CATransaction.commit()
+            CATransaction.flush()
             self.isCustomAnimationActive = true
             win.toggleFullScreen(nil)
         }
