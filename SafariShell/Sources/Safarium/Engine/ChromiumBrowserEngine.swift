@@ -1105,6 +1105,9 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     var isAudioMuted: Bool {
         sxTab?.isAudioMuted() ?? false
     }
+    var isPlayingAudio: Bool {
+        sxTab?.isPlayingAudio ?? false
+    }
     func closeTab() {
         shellRequestedClose = true
         sxTab?.close()
@@ -1284,6 +1287,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
 
     func browserTab(_ tab: SXBrowserTab, didChangeFullscreenMode fullscreen: Bool) {
         delegate?.tabEngine(self, didChangeFullscreenMode: fullscreen)
+    }
+
+    func browserTabDidChangeAudioState(_ tab: SXBrowserTab) {
+        delegate?.tabEngineDidChangeAudioState(self)
     }
 
     func exitHTMLFullscreen() {

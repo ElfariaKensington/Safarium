@@ -139,6 +139,14 @@ final class TabHoverPreviewController {
         }
     }
 
+    /// A snapshot that arrived after the card opened (a tab that has never been on screen gets captured on demand).
+    func updateSnapshot(tabID: String, image: NSImage) {
+        guard currentTabID == tabID, let thumbnailView else { return }
+        thumbnailView.image = image
+        thumbnailView.isHidden = false
+        placeholderView?.isHidden = true
+    }
+
     func hoverExited(tabID: String) {
         if pendingTabID == tabID {
             pendingTabID = nil
@@ -437,6 +445,7 @@ final class TabHoverPreviewController {
         // Full-bleed top-anchored webpage snapshot spanning the entire card
         let thumb = TopAnchoredSnapshotView()
         thumb.translatesAutoresizingMaskIntoConstraints = false
+        thumb.bottomInset = Self.footerHeight
         card.addSubview(thumb)
 
         // Fallback placeholder when snapshot is not yet captured
@@ -633,13 +642,20 @@ private final class TopAnchoredSnapshotView: NSView {
     var image: NSImage? {
         didSet { needsDisplay = true }
     }
+    /// Height covered by the title footer at the bottom of the card.
+    var bottomInset: CGFloat = 0 {
+        didSet { if oldValue != bottomInset { needsDisplay = true } }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let image else { return }
         let imgSize = image.size
         guard imgSize.width > 1, imgSize.height > 1 else { return }
 
-        let scale = max(bounds.width / imgSize.width, bounds.height / imgSize.height)
+        // Fit the page's full width (top anchored); only crop sideways when the page would not even reach the
+        // footer. Whatever is left under the frosted footer continues the page's bottom row.
+        let visibleHeight = max(1, bounds.height - bottomInset)
+        let scale = max(bounds.width / imgSize.width, visibleHeight / imgSize.height)
         let drawW = imgSize.width * scale
         let drawH = imgSize.height * scale
         let drawX = (bounds.width - drawW) * 0.5
@@ -653,6 +669,14 @@ private final class TopAnchoredSnapshotView: NSView {
             operation: .sourceOver,
             fraction: 1.0
         )
+        if drawY > 0 {
+            image.draw(
+                in: NSRect(x: drawX, y: 0, width: drawW, height: drawY),
+                from: NSRect(x: 0, y: 0, width: imgSize.width, height: min(1, imgSize.height)),
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+        }
     }
 }
 

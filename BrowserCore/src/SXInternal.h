@@ -120,6 +120,7 @@ class SXBrowserClient;
 - (void)handlePullToRefreshTriggered;
 - (void)handleFixedHeaderColor:(nullable NSColor *)color;
 - (void)handlePageBackgroundColor:(NSColor *)color;
+- (void)handleFrame:(NSString *)frameID audible:(BOOL)audible;
 - (void)handleNavigationEntriesCurrentID:(NSInteger)currentID
                               previousID:(NSInteger)previousID
                                   nextID:(NSInteger)nextID

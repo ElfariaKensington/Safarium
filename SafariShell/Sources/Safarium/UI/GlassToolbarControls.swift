@@ -90,11 +90,16 @@ final class GlassActionCapsule: NSView {
     }
 
     var currentRequiredWidth: CGFloat {
+        requiredWidth(hiddenOverrides: [:])
+    }
+
+    func requiredWidth(hiddenOverrides: [String: Bool]) -> CGFloat {
         let visibleNativeW = specs.reduce(CGFloat(0.0)) { acc, item in
-            hiddenIDs.contains(item.id) ? acc : (acc + item.width)
+            let isHidden = hiddenOverrides[item.id] ?? hiddenIDs.contains(item.id)
+            return isHidden ? acc : (acc + item.width)
         }
         let extW = CGFloat(mergedButtons.count) * extensionSlotWidth
-        let phW: CGFloat = hasPlaceholder ? extensionSlotWidth : 0.0
+        let phW: CGFloat = hasPlaceholder ? (placeholderWidthConstraint?.constant ?? extensionSlotWidth) : 0.0
         let contentW = visibleNativeW + extW + phW
         guard contentW > 0 else { return 0.0 }
         return max(SafariMetrics.glassButtonSize, contentW + horizontalPadding * 2.0)
@@ -269,7 +274,9 @@ final class GlassActionCapsule: NSView {
         updateAppearance()
     }
 
-    func setHidden(_ hidden: Bool, for id: String, animated: Bool = true) {
+    private var buttonHideTokens: [String: Int] = [:]
+
+    func setHidden(_ hidden: Bool, for id: String, animated: Bool = true, insideEnclosingAnimation: Bool = false) {
         let wasHidden = hiddenIDs.contains(id)
         guard wasHidden != hidden else { return }
         if hidden {
@@ -285,6 +292,9 @@ final class GlassActionCapsule: NSView {
         let targetWidth = reqW > 0.5 ? max(SafariMetrics.glassButtonSize, reqW) : 0.0
         syncStackEdgeInsets()
 
+        let nextToken = (buttonHideTokens[id] ?? 0) &+ 1
+        buttonHideTokens[id] = nextToken
+
         let apply = {
             btn.isHidden = hidden
             self.buttonWidthConstraints[id]?.constant = hidden ? 0 : spec.width
@@ -293,25 +303,37 @@ final class GlassActionCapsule: NSView {
 
         let useAnim = animated && !MotionPreference.reduced && window?.isVisible == true && bounds.width > 1.0
         if useAnim {
-            layoutSubtreeIfNeeded()
+            if !insideEnclosingAnimation {
+                layoutSubtreeIfNeeded()
+            }
             btn.wantsLayer = true
+            btn.layer?.removeAnimation(forKey: "navPopIn")
+            btn.layer?.removeAnimation(forKey: "navPopOut")
+            btn.layer?.removeAnimation(forKey: "navOpacityFade")
             if !hidden {
                 btn.isHidden = false
                 btn.alphaValue = 0.0
             }
+            let morphDuration = SafariMetrics.tabSwitchTransitionDuration
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = hidden ? 0.16 : 0.22
+                ctx.duration = morphDuration
                 ctx.timingFunction = SafariMetrics.tabReflowTimingFunction()
                 ctx.allowsImplicitAnimation = true
-                btn.animator().alphaValue = hidden ? 0.0 : 1.0
+                if !hidden {
+                    btn.animator().alphaValue = 1.0
+                }
                 self.buttonWidthConstraints[id]?.animator().constant = hidden ? 0 : spec.width
                 self.totalWidthConstraint?.animator().constant = targetWidth
-                self.layoutSubtreeIfNeeded()
+                if !insideEnclosingAnimation {
+                    self.layoutSubtreeIfNeeded()
+                }
             }, completionHandler: { [weak self, weak btn] in
-                guard let self, let btn else { return }
+                guard let self, let btn, self.buttonHideTokens[id] == nextToken else { return }
                 if self.hiddenIDs.contains(id) {
                     btn.isHidden = true
                     btn.alphaValue = 1.0
+                    btn.layer?.opacity = 1.0
+                    btn.layer?.removeAnimation(forKey: "navOpacityFade")
                 }
                 self.updateSegmentDivider(animated: false)
             })
@@ -320,31 +342,47 @@ final class GlassActionCapsule: NSView {
                 let cy = max(16.0, btn.bounds.midY)
                 var scaledT = CATransform3DIdentity
                 scaledT = CATransform3DTranslate(scaledT, cx, cy, 0)
-                // Match live macOS 27.3 Safari (`14_back_appear.png`): incoming chevron scales up from ~0.35 -> 1.0 cleanly.
-                scaledT = CATransform3DScale(scaledT, hidden ? 0.55 : 0.35, hidden ? 0.55 : 0.35, 1.0)
+                // Critically damped gentle bloom/collapse (0.84 <-> 1.0, zero cartoon bounce)
+                scaledT = CATransform3DScale(scaledT, 0.84, 0.84, 1.0)
                 scaledT = CATransform3DTranslate(scaledT, -cx, -cy, 0)
                 if !hidden {
                     let spring = CASpringAnimation(keyPath: "transform")
                     spring.preferFullRefreshRate()
                     spring.mass = 1.0
                     spring.stiffness = 620.0
-                    spring.damping = 44.0
+                    spring.damping = 49.8
                     spring.initialVelocity = 0.0
                     spring.fromValue = NSValue(caTransform3D: scaledT)
                     spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
                     spring.duration = spring.settlingDuration
                     layer.add(spring, forKey: "navPopIn")
                 } else {
+                    // Dissolve quickly before the contracting capsule edge reaches the hiding glyph
+                    let fadeOut = CABasicAnimation(keyPath: "opacity")
+                    fadeOut.preferFullRefreshRate()
+                    fadeOut.fromValue = layer.presentation()?.opacity ?? layer.opacity
+                    fadeOut.toValue = 0.0
+                    fadeOut.duration = 0.095
+                    fadeOut.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    fadeOut.fillMode = .forwards
+                    fadeOut.isRemovedOnCompletion = false
+                    layer.opacity = 0.0
+                    layer.add(fadeOut, forKey: "navOpacityFade")
+
                     let shrink = CABasicAnimation(keyPath: "transform")
                     shrink.preferFullRefreshRate()
                     shrink.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
                     shrink.toValue = NSValue(caTransform3D: scaledT)
-                    shrink.duration = 0.14
-                    shrink.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                    shrink.duration = 0.11
+                    shrink.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     layer.add(shrink, forKey: "navPopOut")
                 }
             }
         } else {
+            btn.layer?.removeAnimation(forKey: "navPopIn")
+            btn.layer?.removeAnimation(forKey: "navPopOut")
+            btn.layer?.removeAnimation(forKey: "navOpacityFade")
+            btn.layer?.opacity = 1.0
             btn.alphaValue = 1.0
             apply()
         }
@@ -355,6 +393,7 @@ final class GlassActionCapsule: NSView {
     override func layout() {
         super.layout()
         updateSegmentDivider(animated: false)
+        updateFullSlotHoverCorners()
     }
 
     private func updateSegmentDivider(animated: Bool) {
@@ -510,9 +549,20 @@ final class GlassActionCapsule: NSView {
         return true
     }
 
-    func setMergedExtensions(_ buttonsInGroup: [ExtensionToolbarIconButton], tokenOrder: [String]) {
+    func setMergedExtensions(_ buttonsInGroup: [ExtensionToolbarIconButton], tokenOrder: [String], animated: Bool = false) {
+        let previous = mergedButtons
+        animateArrangedShift(animated: animated) {
+            rebuildMergedExtensions(buttonsInGroup, tokenOrder: tokenOrder)
+        }
+        if animated, window?.isVisible == true {
+            for btn in buttonsInGroup where previous[btn.item.id] !== btn { ToolbarItemMotion.popIn(btn) }
+        }
+        recalculateTotalWidth(animated: animated)
+    }
+
+    private func rebuildMergedExtensions(_ buttonsInGroup: [ExtensionToolbarIconButton], tokenOrder: [String]) {
         // Remove existing placeholder & old merged extension buttons
-        setPlaceholderVisibleIndex(nil, animated: false)
+        placePlaceholder(nil)
         for (_, oldBtn) in mergedButtons {
             stackView.removeArrangedSubview(oldBtn)
             oldBtn.removeFromSuperview()
@@ -571,8 +621,6 @@ final class GlassActionCapsule: NSView {
                 stackView.addArrangedSubview(view)
             }
         }
-
-        recalculateTotalWidth(animated: false)
     }
 
     private func attachMergedExtensionButton(_ extBtn: ExtensionToolbarIconButton, atRawIndex rawIdx: Int, isDark: Bool) {
@@ -602,24 +650,55 @@ final class GlassActionCapsule: NSView {
     }
 
     func insertMergedExtensionButton(_ extBtn: ExtensionToolbarIconButton, atVisibleIndex visibleIndex: Int) {
-        setPlaceholderVisibleIndex(nil, animated: false)
-        let rawIdx = rawInsertionIndex(forVisibleIndex: visibleIndex)
-        let isDark = (forceSystemLightAppearance ? AdaptiveChromeTheme.defaultLight : theme).prefersLightInk
-        attachMergedExtensionButton(extBtn, atRawIndex: rawIdx, isDark: isDark)
+        animateArrangedShift(animated: true) {
+            placePlaceholder(nil)
+            let rawIdx = rawInsertionIndex(forVisibleIndex: visibleIndex)
+            let isDark = (forceSystemLightAppearance ? AdaptiveChromeTheme.defaultLight : theme).prefersLightInk
+            attachMergedExtensionButton(extBtn, atRawIndex: rawIdx, isDark: isDark)
+        }
         recalculateTotalWidth(animated: true)
     }
 
-    func setPlaceholderVisibleIndex(_ visibleIndex: Int?, animated: Bool) {
+    /// `width` sizes the gap for what will land in it (a native button is wider than an extension slot).
+    func setPlaceholderVisibleIndex(_ visibleIndex: Int?, animated: Bool, width: CGFloat? = nil) {
+        animateArrangedShift(animated: animated) { placePlaceholder(visibleIndex, width: width) }
+        recalculateTotalWidth(animated: animated)
+    }
+
+    /// The open gap's position among the visible items, if any.
+    var placeholderVisibleIndex: Int? {
+        guard let ph = placeholderView, ph.superview != nil,
+              let raw = stackView.arrangedSubviews.firstIndex(where: { $0 === ph }) else { return nil }
+        let visible = visibleNonPlaceholderSubviews()
+        return stackView.arrangedSubviews[..<raw].filter { v in visible.contains(where: { $0 === v }) }.count
+    }
+
+    /// How many visible native buttons sit before the open gap: the slot a native item dropped into it takes.
+    var nativeIndexAtPlaceholder: Int? {
+        guard let ph = placeholderView, ph.superview != nil,
+              let raw = stackView.arrangedSubviews.firstIndex(where: { $0 === ph }) else { return nil }
+        let visible = visibleNonPlaceholderSubviews()
+        return stackView.arrangedSubviews[..<raw].filter { v in
+            v is NSButton && visible.contains(where: { $0 === v })
+        }.count
+    }
+
+    func specWidth(for id: String) -> CGFloat? {
+        specs.first(where: { $0.id == id })?.width
+    }
+
+    private func placePlaceholder(_ visibleIndex: Int?, width: CGFloat? = nil) {
         if let idx = visibleIndex {
             let ph: NSView
             if let existing = placeholderView {
                 ph = existing
                 stackView.removeArrangedSubview(existing)
                 existing.removeFromSuperview()
+                placeholderWidthConstraint?.constant = width ?? extensionSlotWidth
             } else {
                 let spacer = NSView()
                 spacer.translatesAutoresizingMaskIntoConstraints = false
-                let wc = spacer.widthAnchor.constraint(equalToConstant: extensionSlotWidth)
+                let wc = spacer.widthAnchor.constraint(equalToConstant: width ?? extensionSlotWidth)
                 let hc = spacer.heightAnchor.constraint(equalToConstant: SafariMetrics.glassButtonSize)
                 NSLayoutConstraint.activate([wc, hc])
                 placeholderView = spacer
@@ -628,7 +707,6 @@ final class GlassActionCapsule: NSView {
             }
             let rawIdx = rawInsertionIndex(forVisibleIndex: idx)
             stackView.insertArrangedSubview(ph, at: max(0, min(stackView.arrangedSubviews.count, rawIdx)))
-            recalculateTotalWidth(animated: animated)
         } else {
             guard let existing = placeholderView else { return }
             stackView.removeArrangedSubview(existing)
@@ -638,7 +716,6 @@ final class GlassActionCapsule: NSView {
             }
             placeholderView = nil
             placeholderWidthConstraint = nil
-            recalculateTotalWidth(animated: animated)
         }
     }
 
@@ -685,11 +762,22 @@ final class GlassActionCapsule: NSView {
     }
 
     private func updateFullSlotHoverCorners() {
-        guard fullSlotHover else { return }
-        let allCorners: CACornerMask = [.layerMinXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner]
-        for id in specs.map(\.id) {
-            if let btn = buttons[id] as? HoverableToolbarGlyphButton {
-                btn.fullSlotMaskedCorners = allCorners
+        // Every button's hover fills its whole slot: rounded only where the slot meets the capsule's rounded ends
+        // (flat against a neighbour, so a half of back/forward lights up as a D, not a circle), reaching through the
+        // side padding to those ends, and spanning the capsule's full height.
+        let visible = stackView.arrangedSubviews.filter { !$0.isHidden && $0.frame.width > 0.5 }
+        let pad = stackView.edgeInsets.left
+        for (i, v) in visible.enumerated() {
+            guard let btn = v as? HoverableToolbarGlyphButton else { continue }
+            let first = i == 0, last = i == visible.count - 1
+            var corners: CACornerMask = []
+            if first { corners.formUnion([.layerMinXMinYCorner, .layerMinXMaxYCorner]) }
+            if last { corners.formUnion([.layerMaxXMinYCorner, .layerMaxXMaxYCorner]) }
+            btn.fullSlotMaskedCorners = corners
+            if fullSlotHover { continue }  // already full height, no side padding
+            let e = NSEdgeInsets(top: 0, left: first ? pad : 0, bottom: 0, right: last ? pad : 0)
+            if btn.slotHoverExpansion.map({ $0.left != e.left || $0.right != e.right }) ?? true {
+                btn.slotHoverExpansion = e
             }
         }
     }
@@ -800,7 +888,7 @@ final class GlassActionCapsule: NSView {
         buttons[id]?.alphaValue = dragging ? 0.22 : 1.0
     }
 
-    func applyNativeButtonOrder(_ orderedIDs: [String]) {
+    func applyNativeButtonOrder(_ orderedIDs: [String], animated: Bool = false) {
         // Reorder native buttons in stackView while preserving positions of any merged extension buttons.
         var nativeSlots: [Int] = []
         for (idx, v) in stackView.arrangedSubviews.enumerated() {
@@ -849,14 +937,48 @@ final class GlassActionCapsule: NSView {
             return
         }
 
-        for v in currentViews {
-            stackView.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-        for v in rebuilt {
-            stackView.addArrangedSubview(v)
+        animateArrangedShift(animated: animated) {
+            for v in currentViews {
+                stackView.removeArrangedSubview(v)
+                v.removeFromSuperview()
+            }
+            for v in rebuilt {
+                stackView.addArrangedSubview(v)
+            }
         }
         updateFullSlotHoverCorners()
+    }
+
+    /// Runs a change to the arranged views and slides every view that moved from where it was on screen to its
+    /// new slot (FLIP). An NSStackView re-arranges in one step, so without this a reorder, a drag placeholder
+    /// opening or moving, or a dropped icon would make its neighbours jump. Additive, so a slide that is cut short
+    /// by the next change continues from where it is.
+    private func animateArrangedShift(animated: Bool, _ change: () -> Void) {
+        guard animated, !MotionPreference.reduced, window?.isVisible == true else {
+            change()
+            return
+        }
+        var before: [ObjectIdentifier: CGPoint] = [:]
+        for v in stackView.arrangedSubviews {
+            guard let l = v.layer else { continue }
+            before[ObjectIdentifier(v)] = l.presentation()?.position ?? l.position
+        }
+        change()
+        stackView.layoutSubtreeIfNeeded()
+        for v in stackView.arrangedSubviews {
+            guard let l = v.layer, let old = before[ObjectIdentifier(v)] else { continue }
+            let dx = old.x - l.position.x, dy = old.y - l.position.y
+            l.removeAnimation(forKey: "sxReorderShift")
+            guard abs(dx) > 0.5 || abs(dy) > 0.5 else { continue }
+            let a = CABasicAnimation(keyPath: "position")
+            a.preferFullRefreshRate()
+            a.isAdditive = true
+            a.fromValue = NSValue(point: NSPoint(x: dx, y: dy))
+            a.toValue = NSValue(point: .zero)
+            a.duration = 0.2
+            a.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1.0)
+            l.add(a, forKey: "sxReorderShift")
+        }
     }
 
     func nativeInsertionIndex(forWindowPoint ptInWindow: NSPoint, excludingID: String? = nil) -> Int {
@@ -993,7 +1115,7 @@ private final class OffsetGlyphButtonCell: NSButtonCell {
     }
 }
 
-private final class HoverableToolbarGlyphButton: NSButton {
+final class HoverableToolbarGlyphButton: NSButton {
     override class var cellClass: AnyClass? {
         get { OffsetGlyphButtonCell.self }
         set { }
@@ -1012,6 +1134,11 @@ private final class HoverableToolbarGlyphButton: NSButton {
         didSet { needsLayout = true }
     }
     var fullSlotHover: Bool = false {
+        didSet { needsLayout = true }
+    }
+    /// How far the hover reaches past this button to fill its whole slot in the capsule: the capsule's side padding
+    /// for the first / last button, and the vertical gap to the capsule's edges. Nil keeps the inset circle.
+    var slotHoverExpansion: NSEdgeInsets? {
         didSet { needsLayout = true }
     }
     var fullSlotMaskedCorners: CACornerMask = [.layerMinXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner] {
@@ -1058,6 +1185,13 @@ private final class HoverableToolbarGlyphButton: NSButton {
         if fullSlotHover {
             hoverCircleLayer.frame = bounds
             hoverCircleLayer.cornerRadius = bounds.height / 2.0
+            hoverCircleLayer.maskedCorners = fullSlotMaskedCorners
+        } else if let e = slotHoverExpansion {
+            // Vertical reach is measured live: the button is shorter than the capsule it sits centred in.
+            let v = max(0, (SafariMetrics.glassButtonSize - bounds.height) / 2.0)
+            let r = CGRect(x: -e.left, y: -v, width: bounds.width + e.left + e.right, height: bounds.height + v * 2.0)
+            hoverCircleLayer.frame = r
+            hoverCircleLayer.cornerRadius = min(SafariMetrics.glassButtonCornerRadius, r.height / 2.0, r.width / 2.0)
             hoverCircleLayer.maskedCorners = fullSlotMaskedCorners
         } else if let pillSize = hoverPillSize {
             let w = pillSize.width
@@ -1180,5 +1314,49 @@ final class GlassToolbarClusterView: NSView {
 
     func addArrangedView(_ view: NSView) {
         stackView.addArrangedSubview(view)
+    }
+}
+
+/// Small enter/leave motions for toolbar items that appear or go away (Safari's gentle bloom, no bounce).
+enum ToolbarItemMotion {
+    static func popIn(_ view: NSView) {
+        guard !MotionPreference.reduced else { return }
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        let b = view.bounds
+        var t = CATransform3DMakeTranslation(b.midX, b.midY, 0)
+        t = CATransform3DScale(t, 0.84, 0.84, 1)
+        t = CATransform3DTranslate(t, -b.midX, -b.midY, 0)
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.preferFullRefreshRate()
+        spring.mass = 1.0
+        spring.stiffness = 620.0
+        spring.damping = 49.8
+        spring.fromValue = NSValue(caTransform3D: t)
+        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        spring.duration = spring.settlingDuration
+        layer.add(spring, forKey: "sxItemPopIn")
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.preferFullRefreshRate()
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.16
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(fade, forKey: "sxItemFadeIn")
+    }
+
+    static func fadeOutAndRemove(_ view: NSView) {
+        guard !MotionPreference.reduced, view.window != nil else {
+            view.removeFromSuperview()
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.12
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            view.animator().alphaValue = 0
+        }, completionHandler: {
+            view.removeFromSuperview()
+            view.alphaValue = 1
+        })
     }
 }

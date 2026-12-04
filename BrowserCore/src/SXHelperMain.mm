@@ -598,6 +598,12 @@ class SXTelemetryV8Handler : public CefV8Handler {
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
+    if (name == "reportAudible" && arguments.size() >= 1) {
+      CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.audible");
+      msg->GetArgumentList()->SetBool(0, arguments[0]->GetBoolValue());
+      frame_->SendProcessMessage(PID_BROWSER, msg);
+      return true;
+    }
     if (name == "reportPageBg" && arguments.size() >= 3) {
       CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.page_bg");
       CefRefPtr<CefListValue> args = msg->GetArgumentList();
@@ -1177,6 +1183,77 @@ class SXHelperApp : public CefApp,
     context->Exit();
   }
 
+  // Per-tab "playing audio" indicator. CEF exposes no audible-state callback, so each frame reports whether one
+  // of its <video>/<audio> elements is playing sound (unmuted, volume > 0, audio actually decoded). The browser
+  // side ORs the frames. Turning off is debounced so a track change or a short buffering stall doesn't blink.
+  void InstallAudibleTrackerIfNeeded(CefRefPtr<CefBrowser> browser,
+                                     CefRefPtr<CefFrame> frame,
+                                     CefRefPtr<CefV8Context> context) {
+    if (!browser || !frame || !context) return;
+    std::string url = frame->GetURL().ToString();
+    if (url.rfind("chrome-extension://", 0) == 0 || url.rfind("devtools://", 0) == 0) return;
+    if (!context->Enter()) return;
+    CefRefPtr<CefV8Value> installer;
+    CefRefPtr<CefV8Exception> ex;
+    const char* kAudibleJS = R"JS(
+      (function(report) {
+        if (window.__sxAudibleInstalled) return;
+        window.__sxAudibleInstalled = true;
+        const els = new Set();
+        let shown = false, offTimer = 0, poll = 0;
+        function sounds(el) {
+          try {
+            if (!el.isConnected || el.paused || el.ended || el.muted || !(el.volume > 0)) return false;
+            if (typeof el.webkitAudioDecodedByteCount === 'number' && el.webkitAudioDecodedByteCount === 0) return false;
+            return true;
+          } catch (_) { return false; }
+        }
+        function anySound() {
+          let a = false;
+          els.forEach(function(el) {
+            if (sounds(el)) a = true;
+            else if (!el.isConnected || el.paused || el.ended) els.delete(el);
+          });
+          return a;
+        }
+        function sync() {
+          const a = anySound();
+          if (a) {
+            if (offTimer) { clearTimeout(offTimer); offTimer = 0; }
+            if (!shown) { shown = true; report(true); }
+          } else if (shown && !offTimer) {
+            offTimer = setTimeout(function() {
+              offTimer = 0;
+              if (shown && !anySound()) { shown = false; report(false); }
+            }, 1500);
+          }
+          // Poll while candidates exist: the decoded byte count only grows after 'playing', and there's no event for it.
+          if (els.size && !poll) {
+            poll = setInterval(function() { sync(); if (!els.size) { clearInterval(poll); poll = 0; } }, 1000);
+          }
+        }
+        function onMedia(e) {
+          const el = e.target;
+          if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+          els.add(el);
+          sync();
+        }
+        ['play', 'playing', 'pause', 'ended', 'emptied', 'volumechange', 'abort'].forEach(function(n) {
+          window.addEventListener(n, onMedia, true);
+        });
+        window.addEventListener('pagehide', function() {
+          if (shown) { shown = false; report(false); }
+        }, true);
+      })
+    )JS";
+    if (context->Eval(kAudibleJS, CefString(), 0, installer, ex) && installer && installer->IsFunction()) {
+      CefV8ValueList args;
+      args.push_back(CefV8Value::CreateFunction("reportAudible", new SXTelemetryV8Handler(browser, frame)));
+      installer->ExecuteFunction(nullptr, args);
+    }
+    context->Exit();
+  }
+
   void OnContextCreated(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefV8Context> context) override {
@@ -1193,6 +1270,7 @@ class SXHelperApp : public CefApp,
     if (!frameMainCtx || frameMainCtx->IsSame(context)) {
       InstallPrivacyProtectionsIfNeeded(browser, frame, context);
       InstallBackgroundTabMediaGateIfNeeded(browser, frame, context);
+      InstallAudibleTrackerIfNeeded(browser, frame, context);
     }
 
     if (!frame->IsMain()) {
@@ -2238,9 +2316,8 @@ class SXHelperApp : public CefApp,
         if (typeof reportNativeVideo === 'function' && window.top === window && typeof Element !== 'undefined' &&
             !window.__sxFsSourceHooked) {
           window.__sxFsSourceHooked = true;
-          // Still of the video's current picture (JPEG data URL, <=960 px wide) so the shell's browser-window
-          // placeholder shows the frame the user just saw, not a minutes-old page copy. Tainted/DRM video throws
-          // or draws black: skipped / harmless.
+          // Single-shot SDR fallback still of the video's current picture (JPEG data URL, <=960 px wide) used only
+          // when native HDR window capture is unavailable. Tainted/DRM video throws or draws black: skipped/harmless.
           let sxStillCanvas = null, sxStillLastTime = -1;
           const sxGrabVideoFrame = function(video, tag) {
             try {
@@ -2248,30 +2325,18 @@ class SXHelperApp : public CefApp,
               if (!iw || !ih || video.readyState < 2) return;
               if (tag === 'stream' && video.currentTime === sxStillLastTime) return;  // no new picture
               sxStillLastTime = video.currentTime;
-              const s = Math.min(1, 960 / iw);  // toDataURL is a sync GPU readback + encode: ~25-70 ms at 4K HDR
+              const s = Math.min(1, 1440 / iw);
               const c = sxStillCanvas || (sxStillCanvas = document.createElement('canvas'));
               const cw = Math.max(1, Math.round(iw * s)), ch = Math.max(1, Math.round(ih * s));
               if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
-              c.getContext('2d').drawImage(video, 0, 0, cw, ch);
-              reportNativeVideo('fullscreen-frame', c.toDataURL('image/jpeg', 0.8), 0, 0, cw, ch, true, false);
+              (c.getContext('2d', { colorSpace: 'display-p3' }) || c.getContext('2d')).drawImage(video, 0, 0, cw, ch);
+              reportNativeVideo('fullscreen-frame', c.toDataURL('image/jpeg', 0.88), 0, 0, cw, ch, true, false);
             } catch (_) {}
           };
-          // Streams stills (~8/s, only new pictures) during the exit, while the shell shows them in place of the live
-          // view. Each one blocks this page's main thread ~25-70 ms (4K HDR), so never faster: at ~30/s it starved
-          // YouTube's own exit relayout and the stills themselves arrived >1 s late.
           let sxStillVideo = null, sxStillUntil = 0, sxStillTimer = 0;
-          const sxStillTick = function() {
-            sxStillTimer = 0;
-            if (!sxStillVideo || !sxStillVideo.isConnected || performance.now() > sxStillUntil) { sxStillVideo = null; return; }
-            sxGrabVideoFrame(sxStillVideo, 'stream');
-            sxStillTimer = setTimeout(sxStillTick, 125);
-          };
-          const sxStartStillStream = function(video, ms) {
-            sxStillVideo = video;
-            sxStillUntil = performance.now() + ms;
+          const sxStartStillStream = function(video) {
             sxStillLastTime = -1;
-            if (sxStillTimer) clearTimeout(sxStillTimer);
-            sxStillTick();
+            sxGrabVideoFrame(video, 'single');
           };
           const sxLargestVideo = function(root) {
             const vw = window.innerWidth, vh = window.innerHeight;
@@ -2290,41 +2355,121 @@ class SXHelperApp : public CefApp,
           }, configurable: true });
           // Exit hand-back paint signal: two rAFs after the page is back at its windowed size (rAF only runs while
           // the view is visible and compositing), so the shell can drop its placeholder without a slow surface copy.
-          Object.defineProperty(window, '__sxFsNotifyPainted', { value: function(expectW) {
+          // fs=true: the same signal for the enter, at the fullscreen size with the fullscreen element up (the shell
+          // zooms the live view only once it has painted there; before that it is Chromium's blank white surface).
+          // Windowed state right before fullscreen (scroll + video rect), snapshotted on the click / key that starts
+          // it: the exit restores the scroll, and its paint signal waits for the page to be back in that layout.
+          // (YouTube came back at scrollY 0 and showed a transient wide-sidebar layout for ~150 ms after the first
+          // windowed paint: the placeholder left too early and the page jumped twice, 2026-12-04.)
+          let sxPreFs = null;
+          const sxInFs = function() { return !!(document.fullscreenElement || document.webkitFullscreenElement); };
+          const sxSnapPreFs = function() {
+            if (sxInFs()) return;
+            const v = sxLargestVideo(document.documentElement);
+            const r = v ? v.getBoundingClientRect() : null;
+            sxPreFs = { x: window.scrollX, y: window.scrollY, w: window.innerWidth,
+                        r: r ? [r.left, r.top, r.width, r.height] : null };
+          };
+          window.addEventListener('pointerdown', sxSnapPreFs, true);
+          window.addEventListener('keydown', sxSnapPreFs, true);
+          Object.defineProperty(window, '__sxFsNotifyPainted', { value: function(expectW, fs) {
             const t0 = performance.now();
+            const report = function() {
+              reportNativeVideo('fullscreen-painted', fs ? 'fs' : '', 0, 0, window.innerWidth, window.innerHeight, true, false);
+            };
+            const settle = function(pre) {
+              // Back in the pre-fullscreen layout (2 frames) or unchanged for 80 ms; cap 450 ms so exit reveal is snappy.
+              const t1 = performance.now();
+              let last = '', since = t1, frames = 0;
+              const tick = function() {
+                const now = performance.now();
+                const v = sxLargestVideo(document.documentElement);
+                const r = v ? v.getBoundingClientRect() : null;
+                const rr = r ? [r.left, r.top, r.width, r.height] : null;
+                const sig = Math.round(window.scrollY) + ':' + (rr ? rr.map(Math.round).join(',') : '-');
+                if (sig !== last) { last = sig; since = now; frames = 0; } else { frames++; }
+                const matches = !!(pre && pre.r && rr && pre.w === window.innerWidth &&
+                                   rr.every(function(x, i) { return Math.abs(x - pre.r[i]) <= 2.5; }));
+                if ((matches && frames >= 2) || (frames >= 4 && now - since >= 80) || now - t1 > 450) { report(); return; }
+                requestAnimationFrame(tick);
+              };
+              requestAnimationFrame(tick);
+            };
             const check = function() {
               if (performance.now() - t0 > 3000) return;
-              if (Math.abs(window.innerWidth - expectW) > 2 || document.fullscreenElement) { setTimeout(check, 16); return; }
-              requestAnimationFrame(function() { requestAnimationFrame(function() {
-                reportNativeVideo('fullscreen-painted', '', 0, 0, window.innerWidth, window.innerHeight, true, false);
-              }); });
+              const inFs = sxInFs();
+              if (Math.abs(window.innerWidth - expectW) > 2 || inFs !== !!fs) { setTimeout(check, 16); return; }
+              if (fs) {
+                requestAnimationFrame(function() { requestAnimationFrame(report); });
+                return;
+              }
+              const pre = sxPreFs;
+              sxPreFs = null;
+              if (pre && pre.w === window.innerWidth && (Math.abs(window.scrollY - pre.y) > 1 || Math.abs(window.scrollX - pre.x) > 1)) {
+                window.scrollTo({ left: pre.x, top: pre.y, behavior: 'instant' });
+              }
+              settle(pre);
             };
             check();
           }, configurable: true });
-          // While in the shell's video fullscreen: keep a recent still (~4/s, new pictures only) so the exit can cover
-          // the live view at once. YouTube re-lays out its watch page ~1 frame after an exit starts, long before an
-          // on-demand still can come back (the page's main thread is busy with that relayout for ~0.3-0.4 s).
-          let sxPeriodicTimer = 0;
-          Object.defineProperty(window, '__sxFsStillPeriodic', { value: function(on) {
-            if (sxPeriodicTimer) { clearInterval(sxPeriodicTimer); sxPeriodicTimer = 0; }
-            if (!on) return;
-            sxPeriodicTimer = setInterval(function() {
-              const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-              if (!fsEl) { clearInterval(sxPeriodicTimer); sxPeriodicTimer = 0; return; }
-              if (sxStillVideo) return;  // the exit stream is running
-              const v = sxLargestVideo(fsEl);
-              if (v) sxGrabVideoFrame(v, 'stream');
-            }, 250);
-          }, configurable: true });
+          // Periodic canvas readback disabled: shell freezes a single native HDR capture for enter/exit transitions.
+          Object.defineProperty(window, '__sxFsStillPeriodic', { value: function() {}, configurable: true });
           Object.defineProperty(window, '__sxFsStillStop', { value: function() {
             sxStillVideo = null;
             if (sxStillTimer) { clearTimeout(sxStillTimer); sxStillTimer = 0; }
           }, configurable: true });
+          // Intercept page-initiated exitFullscreen() (e.g. clicking YouTube's fullscreen button) long enough
+          // (<=120 ms, typically ~15-25 ms) for the shell to capture the live HDR frame and freeze it BEFORE Blink
+          // leaves fullscreen and relays out the watch page. Audio keeps playing uninterrupted throughout.
+          let sxPendingExitProceed = null;
+          let sxPendingExitTimer = 0;
+          Object.defineProperty(window, '__sxProceedExitFullscreen', { value: function() {
+            if (sxPendingExitTimer) { clearTimeout(sxPendingExitTimer); sxPendingExitTimer = 0; }
+            const fn = sxPendingExitProceed;
+            sxPendingExitProceed = null;
+            if (fn) fn();
+          }, configurable: true });
+          ['exitFullscreen', 'webkitExitFullscreen', 'webkitCancelFullScreen'].forEach(function(name) {
+            const orig = Document.prototype[name];
+            if (typeof orig !== 'function') return;
+            const wrapped = ({ [name](...args) {
+              const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+              if (!fsEl) return orig.apply(this, args);
+              const doc = this;
+              const v = sxLargestVideo(fsEl);
+              const vw = v && v.videoWidth ? v.videoWidth : 0;
+              const vh = v && v.videoHeight ? v.videoHeight : 0;
+              if (sxPendingExitProceed) {
+                return orig.apply(doc, args);
+              }
+              return new Promise(function(resolve, reject) {
+                let done = false;
+                const finish = function() {
+                  if (done) return;
+                  done = true;
+                  if (sxPendingExitTimer) { clearTimeout(sxPendingExitTimer); sxPendingExitTimer = 0; }
+                  if (sxPendingExitProceed === finish) sxPendingExitProceed = null;
+                  try {
+                    const res = orig.apply(doc, args);
+                    if (res && typeof res.then === 'function') res.then(resolve, reject);
+                    else resolve(res);
+                  } catch (e) { reject(e); }
+                };
+                sxPendingExitProceed = finish;
+                sxPendingExitTimer = setTimeout(finish, 140);
+                try { reportNativeVideo('fullscreen-will-exit', '', 0, 0, vw, vh, true, false); } catch (_) { finish(); }
+              });
+            } })[name];
+            try {
+              Object.defineProperty(Document.prototype, name, { value: wrapped, writable: true, configurable: true, enumerable: true });
+            } catch (_) {}
+          });
           // Reports the largest visible <video>'s displayed picture rect (object-fit applied) inside the element
           // ('video'), else the element's own rect ('element'); YouTube asks for fullscreen on <html>.
           const sxReportFsSource = function(el) {
             try {
               if (!el || document.fullscreenElement || document.webkitFullscreenElement) return;
+              sxSnapPreFs();
               const vw = window.innerWidth, vh = window.innerHeight;
               const best = sxLargestVideo(el);
               let kind = 'element', r = el.getBoundingClientRect();
@@ -3919,6 +4064,31 @@ class SXHelperApp : public CefApp,
 
           const embeddedVideos = new WeakSet();
           const bareFallbackVideos = new WeakSet();
+          // Videos embedded because the page shipped `<video controls>`, and videos whose page later took the controls
+          // over (a custom player such as Plyr or video.js removes `controls` once its own UI is built).
+          const controlsHostedVideos = new WeakSet();
+          const siteControlledVideos = new WeakSet();
+
+          // The page replaced the native controls with its own player: take the Liquid Glass HUD out again so the two
+          // never stack, and leave fullscreen to the page's player.
+          function releaseVideoPlayer(video, host) {
+            if (document.fullscreenElement === host || document.webkitFullscreenElement === host) {
+              document.addEventListener("fullscreenchange", function() { embedVideoPlayer(video); }, { once: true });
+              return;
+            }
+            siteControlledVideos.add(video);
+            embeddedVideos.delete(video);
+            controlsHostedVideos.delete(video);
+            try {
+              video.removeAttribute("data-sx-vp");
+              const parent = host.parentNode;
+              if (parent) {
+                while (host.firstChild) parent.insertBefore(host.firstChild, host);
+                parent.removeChild(host);
+              }
+            } catch (_) {}
+            installBareTranscodeFallback(video);
+          }
 
           // Videos WITHOUT the `controls` attribute (autoplay/background video, custom-control players) get no HUD, but
           // they must still fall back to the same-origin transcode when the engine cannot decode their H.264/AAC.
@@ -3961,11 +4131,18 @@ class SXHelperApp : public CefApp,
 
           function embedVideoPlayer(video, forceForFullscreen) {
             if (!video || !video.isConnected) return null;
+            if (siteControlledVideos.has(video)) { installBareTranscodeFallback(video); return null; }
             if (embeddedVideos.has(video)) {
-              const existingHost = (video.parentElement && video.parentElement.classList && video.parentElement.classList.contains("sx-vp-host"))
-                ? video.parentElement : null;
+              // A custom player may have wrapped the video in its own container inside our host.
+              const near = video.closest ? video.closest("[data-sx-vp-host]") : null;
+              const existingHost = (near && near.classList && near.classList.contains("sx-vp-host")) ? near : null;
+              if (existingHost && controlsHostedVideos.has(video) && !video.hasAttribute("controls")) {
+                releaseVideoPlayer(video, existingHost);
+                return null;
+              }
               if (existingHost && video.hasAttribute("controls")) {
                 existingHost.classList.remove("sx-vp-fs-only");
+                controlsHostedVideos.add(video);
               }
               return existingHost;
             }
@@ -3973,6 +4150,7 @@ class SXHelperApp : public CefApp,
             if (!video.parentNode) return null;
             injectNativeControlStyles();
             embeddedVideos.add(video);
+            if (video.hasAttribute("controls")) controlsHostedVideos.add(video);
 
             const cs = window.getComputedStyle ? window.getComputedStyle(video) : null;
             const standalone = isStandaloneMediaDoc(video);

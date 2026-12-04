@@ -22,6 +22,7 @@ var targetLinkerSettings: [LinkerSetting] = [
     .linkedFramework("QuartzCore"),
     .linkedFramework("Metal"),
     .linkedFramework("CoreGraphics"),
+    .linkedFramework("ScreenCaptureKit"),
     .linkedFramework("LocalAuthentication"),
     .linkedFramework("LocalAuthenticationEmbeddedUI"),
     .linkedFramework("OpenDirectory"),

@@ -1172,4 +1172,61 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(activeLabel.font?.fontName, expectedFont.fontName, "Active tab label must use SF Pro Regular 13pt")
         XCTAssertEqual(addressField.font?.fontName, expectedFont.fontName, "Address field must use SF Pro Regular 13pt")
     }
+
+    func testPlainTabSwitchAnimatesOverlaysAndCleansUpOnCompletionAndInterruption() throws {
+        let prevReduce = MotionPreference.overrideForTesting
+        MotionPreference.overrideForTesting = false
+        defer { MotionPreference.overrideForTesting = prevReduce }
+
+        // Ensure window is visible offscreen so real animated transition path executes.
+        window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        window.orderBack(nil)
+
+        let t1 = item("t1", active: true, url: "https://www.reddit.com/", title: "Reddit")
+        let t2 = item("t2", active: false, url: "https://github.com/ElfariaKensington/Safarium", title: "ElfariaKensington/Safarium")
+        let t3 = item("t3", active: false, url: "https://www.youtube.com/watch?v=1", title: "YouTube")
+        bar.update(items: [t1, t2, t3], animated: false)
+        container.layoutSubtreeIfNeeded()
+
+        let unwrappedBar = try XCTUnwrap(bar)
+        let clipView: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "centeredTitleClipView"))
+        let pageMenu: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "pageMenuButton"))
+
+        // Switch t1 -> t3 animated: cross-dissolve overlays spawn and active pill real content hides during glide.
+        bar.update(items: [
+            item("t1", active: false, url: "https://www.reddit.com/", title: "Reddit"),
+            item("t2", active: false, url: "https://github.com/ElfariaKensington/Safarium", title: "ElfariaKensington/Safarium"),
+            item("t3", active: true, url: "https://www.youtube.com/watch?v=1", title: "YouTube")
+        ], animated: nil)
+        let midOverlays: [NSView] = uiPrivate(unwrappedBar, "transientTabSwitchViews") ?? []
+        XCTAssertGreaterThanOrEqual(midOverlays.count, 2, "Tab switch must animate in-place content overlays")
+        XCTAssertEqual(clipView.alphaValue, 0.0, accuracy: 0.01, "Real active title must stay hidden while gliding glass pill travels")
+
+        // Wait for the 250ms transition to finish and verify clean atomic handoff.
+        let deadline = Date().addingTimeInterval(0.45)
+        while Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        let postOverlays: [NSView] = uiPrivate(unwrappedBar, "transientTabSwitchViews") ?? []
+        XCTAssertTrue(postOverlays.isEmpty, "Transient tab-switch overlays must be removed on completion")
+        XCTAssertEqual(clipView.alphaValue, 1.0, accuracy: 0.01, "Active title must be restored to full opacity after handoff")
+        XCTAssertEqual(pageMenu.alphaValue, 1.0, accuracy: 0.01, "Page menu button must be restored to full opacity after handoff")
+
+        // Rapid mid-flight interruption followed by focusAddressBar must leave zero leaked overlays or stuck alpha=0.
+        bar.update(items: [
+            item("t1", active: true, url: "https://www.reddit.com/", title: "Reddit"),
+            item("t2", active: false, url: "https://github.com/ElfariaKensington/Safarium", title: "ElfariaKensington/Safarium"),
+            item("t3", active: false, url: "https://www.youtube.com/watch?v=1", title: "YouTube")
+        ], animated: nil)
+        bar.update(items: [
+            item("t1", active: false, url: "https://www.reddit.com/", title: "Reddit"),
+            item("t2", active: true, url: "https://github.com/ElfariaKensington/Safarium", title: "ElfariaKensington/Safarium"),
+            item("t3", active: false, url: "https://www.youtube.com/watch?v=1", title: "YouTube")
+        ], animated: nil)
+        bar.focusAddressBar()
+        let interruptedOverlays: [NSView] = uiPrivate(unwrappedBar, "transientTabSwitchViews") ?? []
+        XCTAssertTrue(interruptedOverlays.isEmpty, "Focusing address bar mid-switch must cancel transient overlays immediately")
+        XCTAssertEqual(clipView.alphaValue, 1.0, accuracy: 0.01)
+        XCTAssertEqual(pageMenu.alphaValue, 1.0, accuracy: 0.01)
+    }
 }

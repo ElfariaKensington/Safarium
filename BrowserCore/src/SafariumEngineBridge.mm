@@ -453,6 +453,8 @@ static void SXSyncSubviewHierarchy(NSView *view, NSRect bounds, BOOL hidden) {
 @property (nonatomic, assign) CGFloat devToolsWidth;
 @property (nonatomic, assign) SXDevToolsDockMode devToolsDockMode;
 @property (nonatomic, assign) BOOL devToolsDocked;
+/// When the view last left or joined a window (fullscreen video moves it into its own window and back).
+@property (nonatomic, assign) CFTimeInterval lastWindowMoveAt;
 - (void)syncLayoutAndVisibility;
 - (NSRect)webContentRectForBounds:(NSRect)bounds;
 @end
@@ -956,8 +958,14 @@ static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
   }
 }
 
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+  if (self.window && newWindow != self.window) self.lastWindowMoveAt = CACurrentMediaTime();
+  [super viewWillMoveToWindow:newWindow];
+}
+
 - (void)viewDidMoveToWindow {
   [super viewDidMoveToWindow];
+  self.lastWindowMoveAt = CACurrentMediaTime();
   if (self.window) {
     [self syncLayoutAndVisibility];
     [self.ownerTab handleHostViewFrameChanged];
@@ -1797,6 +1805,7 @@ static void SXApplyPreferencesDictionaryToContext(
   BOOL _liveOverviewMirrorUnhidHost;
   BOOL _hasEverBeenActivated;
   BOOL _autoMutedForBackgroundLoad;
+  NSMutableSet<NSString *> *_audibleFrameIDs;  // frames reporting a media element playing sound
   BOOL _mainFrameLoading;
   BOOL _pendingMainFrameNavigation;
   BOOL _scrollInteractionActive;
@@ -1813,6 +1822,7 @@ static void SXApplyPreferencesDictionaryToContext(
   // Navigation freeze frame (see "Navigation freeze frame" below).
   NSUInteger _freezeGeneration;
   id _freezeImage;                // CGImageRef of the page as it was on screen when the navigation started
+  NSColor *_freezeCoverColor;     // departing page's background: covers a commit that beat the capture
   CGFloat _freezeImageScale;
   SXFreezeFrameView *_freezeOverlay;
   NSMutableArray<dispatch_block_t> *_heldChromeUpdates;
@@ -2969,7 +2979,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   if (_isClosed) {
     return;
   }
-  if (_freezeOverlay || _freezeImage) {
+  // A colour cover has no image and fits any size (it autoresizes with the host).
+  BOOL colorCoverOnly = _freezeOverlay && !_freezeOverlay.layer.contents;
+  if ((_freezeOverlay || _freezeImage) && !colorCoverOnly) {
     NSRect webRect = [self.hostView webContentRectForBounds:self.hostView.bounds];
     CGFloat scale = self.hostView.window.backingScaleFactor ?: 2.0;
     id img = _freezeOverlay ? _freezeOverlay.layer.contents : _freezeImage;
@@ -4378,18 +4390,48 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 }
 
 - (void)setAudioMuted:(BOOL)muted {
+  BOOL was = self.isAudioMuted;
   _autoMutedForBackgroundLoad = NO;
   if (!_browser || !_browser->GetHost()) {
     return;
   }
   _browser->GetHost()->SetAudioMuted(muted ? true : false);
+  if (was != self.isAudioMuted) [self notifyAudioStateChanged];
 }
 
 - (BOOL)isAudioMuted {
-  if (!_browser || !_browser->GetHost()) {
+  if (!_browser || !_browser->GetHost() || _autoMutedForBackgroundLoad) {
     return NO;
   }
   return _browser->GetHost()->IsAudioMuted() ? YES : NO;
+}
+
+- (BOOL)isPlayingAudio {
+  return _audibleFrameIDs.count > 0;
+}
+
+- (void)handleFrame:(NSString *)frameID audible:(BOOL)audible {
+  if (_isClosed || frameID.length == 0) return;
+  BOOL was = _audibleFrameIDs.count > 0;
+  if (audible) {
+    if (!_audibleFrameIDs) _audibleFrameIDs = [NSMutableSet set];
+    [_audibleFrameIDs addObject:frameID];
+  } else {
+    [_audibleFrameIDs removeObject:frameID];
+  }
+  if (was != (_audibleFrameIDs.count > 0)) [self notifyAudioStateChanged];
+}
+
+- (void)clearAudibleFrames {
+  if (_audibleFrameIDs.count == 0) return;
+  [_audibleFrameIDs removeAllObjects];
+  [self notifyAudioStateChanged];
+}
+
+- (void)notifyAudioStateChanged {
+  if ([self.delegate respondsToSelector:@selector(browserTabDidChangeAudioState:)]) {
+    [self.delegate browserTabDidChangeAudioState:self];
+  }
 }
 
 #pragma mark Top-Edge Surface Sampling
@@ -5370,6 +5412,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
             inner->_standbyScrollY = capturedScrollY;
             inner->_standbyEntryID = capturedEntryID;
           } else if (sizeMismatched) {
+            SXFreezeLog(@"standby-clear snapshot-size");
             inner->_standbyImage = nil;
             inner->_standbyEntryID = 0;
           }
@@ -5494,10 +5537,23 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   // Invalidate stale standby/cached previews on same-origin SPA route changes (e.g. YouTube /watch -> /)
   // so Tab Overview and transitions never flash an earlier page's frame.
   if (routeChanged) {
+    SXFreezeLog(@"standby-clear route");
     _standbyImage = nil;
     _standbyEntryID = 0;
     self.cachedSnapshot = nil;
     _previewCaptureGeneration += 1;
+    // Take a fresh copy once the new route has painted: a full navigation started from it (YouTube's logo
+    // click) can commit before its own capture lands, and the copy is then the only cover.
+    __weak SXBrowserTab *weakRouteSelf = self;
+    NSURL *routeURL = url;
+    for (NSNumber *delay in @[ @0.7, @2.0 ]) {
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        SXBrowserTab *strongSelf = weakRouteSelf;
+        if (!strongSelf || strongSelf->_isClosed || !strongSelf->_tabActiveState) return;
+        if (![strongSelf.currentURL isEqual:routeURL] || strongSelf->_pendingMainFrameNavigation) return;
+        [strongSelf capturePeriodicPreviewIfEligibleForce:YES];
+      });
+    }
   }
   // Re-sync top inset and scroll metrics on every URL commit (including BFCache Back/Forward restores,
   // where the cached renderer closure may otherwise hold stale pre-navigation scroll heights or insets).
@@ -5608,6 +5664,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
       if (!_tabActiveState || self.hostView.isHidden) {
         // Tab finished loading in the background: drop any stale mid-load skeleton standby so
         // switching back shows the completed page rather than an earlier half-loaded frame.
+        SXFreezeLog(@"standby-clear bg-load-end");
         _standbyImage = nil;
         _standbyEntryID = 0;
       }
@@ -5816,6 +5873,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
 
 - (void)handleRenderProcessTerminatedWithStatus:(NSInteger)status errorCode:(NSInteger)errorCode {
   if (_isClosed) return;
+  [self clearAudibleFrames];  // a dead renderer can't report its pagehide
   _pendingMainFrameNavigation = NO;
   _mainFrameLoading = NO;
   [self discardFreezeFrame];
@@ -5964,6 +6022,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   }
   if (_standbyEntryID > 0 && currentID > 0 && _standbyEntryID != currentID &&
       _freezeCommittedGeneration == _freezeGeneration && !_freezeOverlay && !_pendingMainFrameNavigation) {
+    SXFreezeLog(@"standby-clear entry %ld->%ld", (long)_standbyEntryID, (long)currentID);
     _standbyImage = nil;
     _standbyEntryID = 0;
   }
@@ -6232,6 +6291,7 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   SXFreezeLog(@"start gen=%lu overlay=%d eligible=%d suppress=%d", (unsigned long)_freezeGeneration,
               _freezeOverlay != nil, [self freezeFrameEligibleForCapture], suppressFreeze ? 1 : 0);
   _freezeImage = nil;
+  _freezeCoverColor = self.pageBackgroundColor ?: self.lastSampledTopEdgeColor;
   if (_freezeOverlay) {
     // Navigating again while the previous navigation is still frozen: keep showing the last real page.
     [self armFreezeFrameTimeout];
@@ -6312,7 +6372,10 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
       if (!image) return;
       // `data` is already JPEG from `CaptureFreezeFrameFast`; reuse directly without blocking freeze-frame handoff on a second full-Retina encode.
       NSData *departingJpeg = saveDepartingEntrySnapshot ? data : nil;
-      dispatch_async(dispatch_get_main_queue(), ^{
+      // Test hook: SAFARIUM_FREEZE_CAPTURE_DELAY_MS simulates a capture slower than the commit.
+      static int64_t testDelayMs = -1;
+      if (testDelayMs < 0) { const char *d = getenv("SAFARIUM_FREEZE_CAPTURE_DELAY_MS"); testDelayMs = d ? atoll(d) : 0; }
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, testDelayMs * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         SXBrowserTab *strongSelf = weakSelf;
         if (!strongSelf || strongSelf->_isClosed) return;
         if (departingJpeg && departingEntryID > 0 &&
@@ -6351,8 +6414,10 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   SXFreezeLog(@"loadstart gen=%lu committed=%lu", (unsigned long)_freezeGeneration, (unsigned long)_freezeCommittedGeneration);
   if (_freezeCommittedGeneration == _freezeGeneration) return;  // already finished (ready arrived first)
   [self presentFreezeFrameIfReady];
+  [self presentColorCoverIfUncovered];
   _freezeCommittedGeneration = _freezeGeneration;
   _freezeImage = nil;
+  if (_standbyImage) SXFreezeLog(@"standby-clear commit");
   _standbyImage = nil;  // belongs to the previous document
   if (_freezeOverlay) [self armFreezeFrameTimeout];
 }
@@ -6419,6 +6484,14 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   if (_freezeCommittedGeneration == _freezeGeneration) {
     // A swap with no navigation announced: a back/forward-cache restore started by the page (history.back()),
     // which reaches us only after the swap. Cover it with the standing copy if that still matches the screen.
+    // Not when the web view just changed windows (video fullscreen moves it into its own window and back):
+    // Chromium toggles the same view's visibility there, and a cover (the page background, white on YouTube)
+    // sat over the fullscreen zoom for ~0.6 s.
+    SXBrowserHostView *hostView = (SXBrowserHostView *)self.hostView;
+    if ([hostView isKindOfClass:[SXBrowserHostView class]] && CACurrentMediaTime() - hostView.lastWindowMoveAt < 1.0) {
+      SXFreezeLog(@"swap skip window-move");
+      return;
+    }
     if (![self standbyImageMatchesScreen]) return;
     _freezeGeneration += 1;
     _freezeRequestedAt = CACurrentMediaTime();
@@ -6430,6 +6503,37 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
     _freezeCapturedAt = CACurrentMediaTime();
   }
   [self presentFreezeFrameIfReady];
+  [self presentColorCoverIfUncovered];
+}
+
+// A fast commit (service worker, cached response) can swap the views before the ~400 ms capture of the departing
+// page lands. Chromium's new view paints white until the document's first paint, so cover it with the departing
+// page's background until `ready`: old page -> its background -> new page, never white.
+- (void)presentColorCoverIfUncovered {
+  if (_isClosed || _freezeOverlay || _suppressFreezeForActiveNavigation || !_tabActiveState) return;
+  if (_freezeCommittedGeneration == _freezeGeneration) return;
+  NSView *host = self.hostView;
+  if (!host.window || host.isHiddenOrHasHiddenAncestor) return;
+  [self installColorCover:_freezeCoverColor flushTransaction:YES];
+  SXFreezeLog(@"present-color gen=%lu", (unsigned long)_freezeGeneration);
+  [self armFreezeFrameTimeout];
+}
+
+- (void)installColorCover:(NSColor *)color flushTransaction:(BOOL)flush {
+  NSView *host = self.hostView;
+  NSColor *bg = color ?: [self defaultPrepaintCanvasColor];
+  NSColor *srgb = [bg colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: bg;
+  if (srgb.alphaComponent < 0.99) srgb = [srgb colorWithAlphaComponent:1.0];
+  NSRect webRect = [self.hostView webContentRectForBounds:host.bounds];
+  SXFreezeFrameView *overlay = [[SXFreezeFrameView alloc] initWithFrame:webRect];
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  overlay.layer.backgroundColor = srgb.CGColor;
+  [host addSubview:overlay positioned:NSWindowAbove relativeTo:nil];
+  [CATransaction commit];
+  if (flush) [CATransaction flush];
+  _freezeOverlay = overlay;
+  _freezeImage = nil;
 }
 
 // Chromium drops a background tab's rendered surface, so a tab coming back paints nothing for ~150 ms. Cover it
@@ -6473,9 +6577,26 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
       }
     }
   }
-  if (!coverImage) {
-    SXFreezeLog(@"tabshow skip noCover cached=%d", self.cachedSnapshot != nil);
+  // No copy yet (a link opened in a new background tab and switched to at once): Chromium has nothing painted for
+  // it, so cover with the page's background until it reports a fresh frame instead of showing white.
+  BOOL colorCover = NO;
+  if (!coverImage && _pendingMainFrameNavigation && _freezeCommittedGeneration != _freezeGeneration) {
+    // Still loading its first document (opened in the background, switched to at once): cover it as a navigation,
+    // so the new document's first paint removes it.
+    _freezeCoverColor = _freezeCoverColor ?: (self.pageBackgroundColor ?: self.lastSampledTopEdgeColor);
+    if (self.hostView.window && !self.hostView.isHiddenOrHasHiddenAncestor) {
+      [self installColorCover:_freezeCoverColor flushTransaction:NO];
+      SXFreezeLog(@"tabshow present-color pending gen=%lu", (unsigned long)_freezeGeneration);
+      [self armFreezeFrameTimeout];
+    }
     return;
+  }
+  if (!coverImage) {
+    if (![self freezeFrameEligibleForCapture]) {
+      SXFreezeLog(@"tabshow skip noCover cached=%d", self.cachedSnapshot != nil);
+      return;
+    }
+    colorCover = YES;
   }
   _freezeGeneration += 1;
   NSUInteger showGen = _freezeGeneration;
@@ -6487,14 +6608,20 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   _freezeImageScale = coverScale;
   _freezeCapturedAt = CACurrentMediaTime();
   // Defer CA flush to AppKit's end-of-turn commit so selectTab flips z-order, overlay, and toolbar atomically.
-  [self presentFreezeFrameIfReadyAllowSizeMismatch:YES flushTransaction:NO];
+  if (colorCover) {
+    if (self.hostView.window && !self.hostView.isHiddenOrHasHiddenAncestor) {
+      [self installColorCover:(self.pageBackgroundColor ?: self.lastSampledTopEdgeColor) flushTransaction:NO];
+    }
+  } else {
+    [self presentFreezeFrameIfReadyAllowSizeMismatch:YES flushTransaction:NO];
+  }
   _freezeImage = nil;
   if (!_freezeOverlay) {
     _freezeIsTabShow = NO;
     SXFreezeLog(@"tabshow skip presentFailed win=%d hidden=%d", self.hostView.window != nil, self.hostView.isHiddenOrHasHiddenAncestor);
     return;
   }
-  SXFreezeLog(@"tabshow present gen=%lu fallback=%d", (unsigned long)showGen, _standbyImage == nil);
+  SXFreezeLog(@"tabshow present gen=%lu fallback=%d color=%d", (unsigned long)showGen, _standbyImage == nil, colorCover);
   [_freezeTimer invalidate];
   __weak SXBrowserTab *weakSelf = self;
   // Generous 3.0s safety ceiling: heavy DOM pages (e.g. Reddit under rapid tab switching) can take
@@ -6652,6 +6779,8 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   };
   if (_isClosed || !_client || !_browser || ![self freezeFrameEligibleForCapture] ||
       _freezeOverlay || _mainFrameLoading || _pendingMainFrameNavigation || self.pageScale > 1.01) {
+    SXFreezeLog(@"standby-hide-skip eligible=%d overlay=%d loading=%d pending=%d",
+                [self freezeFrameEligibleForCapture], _freezeOverlay != nil, _mainFrameLoading, _pendingMainFrameNavigation);
     done();
     return;
   }
@@ -6663,6 +6792,7 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
        _standbyEntryID == self.currentNavigationEntryID) &&
       fabs((CGFloat)SXFreezeImageWidth(_standbyImage) - webRect.size.width * backingScale) <= 2.0 &&
       fabs((CGFloat)SXFreezeImageHeight(_standbyImage) - webRect.size.height * backingScale) <= 2.0) {
+    SXFreezeLog(@"standby-hide-valid");
     done();
     return;
   }

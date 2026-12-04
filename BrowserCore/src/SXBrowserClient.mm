@@ -1405,6 +1405,17 @@ bool SXBrowserClient::OnProcessMessageReceived(
     return true;
   }
 
+  if (name == "sx.audible") {
+    CefRefPtr<CefListValue> args = message->GetArgumentList();
+    if (!args || args->GetSize() < 1 || !frame) return true;
+    BOOL audible = args->GetBool(0) ? YES : NO;
+    NSString* frameID = [NSString stringWithUTF8String:frame->GetIdentifier().ToString().c_str()] ?: @"";
+    SXDispatchMain(^{
+      [strongTab handleFrame:frameID audible:audible];
+    });
+    return true;
+  }
+
   if (name == "sx.nav_ready") {
     CefRefPtr<CefListValue> args = message->GetArgumentList();
     BOOL fromBFCache = (args && args->GetSize() >= 1 && args->GetBool(0)) ? YES : NO;
@@ -3399,6 +3410,14 @@ bool SXBrowserClient::OnPreKeyEvent(CefRefPtr<CefBrowser> browser,
   const uint32_t primaryMask = EVENTFLAG_COMMAND_DOWN | EVENTFLAG_SHIFT_DOWN |
                                EVENTFLAG_ALT_DOWN | EVENTFLAG_CONTROL_DOWN;
   const uint32_t activeMods = (event.modifiers & primaryMask);
+
+  // Esc leaves element (video) fullscreen. Alloy-style CEF leaves this to the embedder (see
+  // CefBrowserHost::ExitFullscreen); without it Esc only reached the page and fullscreen stayed.
+  if (activeMods == 0 && (event.native_key_code == 53 || event.windows_key_code == 0x1B) && browser &&
+      browser->GetHost() && browser->GetHost()->IsFullscreen()) {
+    browser->GetHost()->ExitFullscreen(true);
+    return true;
+  }
 
   // Cmd+Left (kVK_LeftArrow=123 / VK_LEFT=0x25) & Cmd+Right (kVK_RightArrow=124 / VK_RIGHT=0x27):
   // Navigate Back / Forward when NOT editing a webpage input/textarea/contenteditable field.

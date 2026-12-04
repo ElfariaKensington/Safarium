@@ -11,8 +11,10 @@ struct TabPresentationItem {
     let progress: Double
     let isActive: Bool
     let isPinned: Bool
+    let audio: TabAudioState
 
-    init(id: String, title: String, url: URL?, favicon: NSImage?, isLoading: Bool, progress: Double, isActive: Bool, isPinned: Bool = false) {
+    init(id: String, title: String, url: URL?, favicon: NSImage?, isLoading: Bool, progress: Double, isActive: Bool, isPinned: Bool = false,
+         audio: TabAudioState = .none) {
         self.id = id
         self.title = title
         self.url = url
@@ -21,7 +23,16 @@ struct TabPresentationItem {
         self.progress = progress
         self.isActive = isActive
         self.isPinned = isPinned
+        self.audio = audio
     }
+}
+
+/// A tab's sound indicator, like Safari's: shown while the page plays sound, and while the tab is muted.
+enum TabAudioState: Equatable {
+    case none, playing, muted
+
+    var symbolName: String { self == .muted ? "speaker.slash.fill" : "speaker.wave.2.fill" }
+    var toolTip: String { self == .muted ? "Unmute This Tab" : "Mute This Tab" }
 }
 
 /// 1:1 port of Safarium's `SafariumCompactTrackHostView` + `SafariumTabItemView` + `SafariumFocusRingOverlayView`
@@ -53,6 +64,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     var onSubmitURLString: ((String) -> Void)?
     var onReloadOrStop: (() -> Void)?
     var onShowPageMenu: ((NSButton) -> Void)?
+    /// The speaker in the active pill or on an inactive tab was clicked: toggle that tab's mute.
+    var onToggleTabMute: ((String) -> Void)?
     var onDistractionControlCancel: (() -> Void)?
     var onDistractionControlDone: (() -> Void)?
     var onAddressFocusChanged: ((Bool) -> Void)?
@@ -163,6 +176,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private let hoverReloadButton = HoverablePillIconButton()
     private let pageMenuButton = HoverablePillIconButton()
     private let distractionBadgeButton = HoverablePillIconButton()
+    private let audioButton = HoverablePillIconButton()
+    private var activeAudioState: TabAudioState = .none {
+        didSet { if oldValue != activeAudioState { updateActiveHoverControls() } }
+    }
+    private var compactAudioTrailingConstraint: NSLayoutConstraint?
+    private var standaloneAudioLeadingConstraint: NSLayoutConstraint?
     private let distractionOverlayView = NSView()
     private let distractionIconView = NSImageView()
     private let distractionStatusLabel = NSTextField(labelWithString: "Click an item to hide")
@@ -190,8 +209,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
     private var inactiveTabViews: [CompactInactiveTabView] = []
     private weak var activeClosingGhostView: CompactInactiveTabView?
-    private var separatorViews: [NSView] = []
-    private var separatorsInUse = 0
+    private var separatorViewsByKey: [String: NSView] = [:]
+    private var transientSeparatorViews: [NSView] = []
+    private var tabSwitchTransitionToken: Int = 0
+    private var transientTabSwitchViews: [NSView] = []
+    private var isTabSwitchContentCrossfading: Bool = false
+    private var pendingTabSwitchPlan: TabSwitchAnimationPlan?
     private var activePillTrackingArea: NSTrackingArea?
     private var isActivePillHovered = false
 
@@ -332,6 +355,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     }
 
     private func applyOverviewPresentationState() {
+        cancelTabSwitchOverlays(restoreActiveContent: true)
         if isTabOverviewActive {
             activeDisplayLabel.stringValue = "Search or enter website name"
             activeDisplayLabel.lineBreakMode = .byTruncatingTail
@@ -628,7 +652,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             if self.isDistractionControlActive {
                 return [self.distractionOverlayView]
             }
-            var controls: [NSView] = [self.activeCloseButton, self.hoverReloadButton, self.distractionBadgeButton, self.pageMenuButton]
+            var controls: [NSView] = [self.activeCloseButton, self.hoverReloadButton, self.distractionBadgeButton, self.audioButton, self.pageMenuButton]
             if self.isEditingAddress {
                 controls.append(self.addressTextField)
             }
@@ -805,6 +829,28 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         self.compactBadgeTrailingConstraint = compactBadgeTrailing
         self.standaloneBadgeLeadingConstraint = standaloneBadgeLeading
 
+        // Sound indicator: next to the Page Menu (left of it in compact, right of it in Separate/Vertical layouts).
+        audioButton.translatesAutoresizingMaskIntoConstraints = false
+        audioButton.wantsLayer = true
+        audioButton.isBordered = false
+        audioButton.imagePosition = .imageOnly
+        audioButton.normalTintColor = NSColor.controlAccentColor
+        audioButton.hoverTintColor = NSColor.controlAccentColor
+        audioButton.target = self
+        audioButton.action = #selector(audioButtonClicked)
+        audioButton.isHidden = true
+        activePillSurfaceView.addSubview(audioButton)
+        let compactAudioTrailing = audioButton.trailingAnchor.constraint(equalTo: pageMenuButton.leadingAnchor, constant: -6)
+        let standaloneAudioLeading = audioButton.leadingAnchor.constraint(equalTo: pageMenuButton.trailingAnchor, constant: 6)
+        self.compactAudioTrailingConstraint = compactAudioTrailing
+        self.standaloneAudioLeadingConstraint = standaloneAudioLeading
+        NSLayoutConstraint.activate([
+            compactAudioTrailing,
+            audioButton.centerYAnchor.constraint(equalTo: activePillSurfaceView.centerYAnchor),
+            audioButton.widthAnchor.constraint(equalToConstant: 18),
+            audioButton.heightAnchor.constraint(equalToConstant: 18),
+        ])
+
         distractionOverlayView.translatesAutoresizingMaskIntoConstraints = false
         distractionOverlayView.isHidden = true
         activePillSurfaceView.addSubview(distractionOverlayView)
@@ -933,11 +979,13 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     // MARK: - Active & Inactive Tab Click, In-Track Reorder & Cross-Window Tear-Off (1:1 Safari macOS 27)
 
     private func handleActivePillMouseDown(_ event: NSEvent) {
+        cancelTabSwitchOverlays(restoreActiveContent: true)
         if isDistractionControlActive { return }
         let pt = activePillSurfaceView.convert(event.locationInWindow, from: nil)
         if !activeCloseButton.isHidden && activeCloseButton.frame.insetBy(dx: -4, dy: -4).contains(pt) { return }
         if !pageMenuButton.isHidden && pageMenuButton.frame.insetBy(dx: -3, dy: -3).contains(pt) { return }
         if !distractionBadgeButton.isHidden && distractionBadgeButton.frame.insetBy(dx: -3, dy: -3).contains(pt) { return }
+        if !audioButton.isHidden && audioButton.frame.insetBy(dx: -3, dy: -3).contains(pt) { return }
         if !hoverReloadButton.isHidden && hoverReloadButton.frame.insetBy(dx: -3, dy: -3).contains(pt) { return }
 
         if isEditingAddress {
@@ -1460,6 +1508,18 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         standaloneReloadTrailingConstraint?.isActive = isStandalone
         compactBadgeTrailingConstraint?.isActive = !isStandalone
         standaloneBadgeLeadingConstraint?.isActive = isStandalone
+        compactAudioTrailingConstraint?.isActive = !isStandalone
+        standaloneAudioLeadingConstraint?.isActive = isStandalone
+        let showAudio = activeAudioState != .none && !hidePageControls && !isEditingAddress && !isDistractionControlActive
+        audioButton.isHidden = !showAudio
+        if showAudio {
+            audioButton.image = AssetLoader.shared.symbol(named: activeAudioState.symbolName, pointSize: 13.0, weight: .medium)
+            audioButton.toolTip = activeAudioState.toolTip
+        }
+        // Each indicator left of the Page Menu (badge, speaker) takes 24 pt of the pill.
+        let audioShift: CGFloat = showAudio ? 24 : 0
+        compactBadgeTrailingConstraint?.constant = -6 - audioShift
+        standaloneBadgeLeadingConstraint?.constant = 6 + audioShift
 
         if isDistractionControlActive {
             distractionOverlayView.isHidden = false
@@ -1491,7 +1551,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             } else {
                 let showBadge = hiddenDistractingItemsCount > 0 && !hidePageControls && !isTabOverviewActive && !isEditingAddress
                 distractionBadgeButton.isHidden = !showBadge
-                compactReloadTrailingConstraint?.constant = showBadge ? -30 : -8
+                let icons = CGFloat((showBadge ? 1 : 0) + (showAudio ? 1 : 0))
+                compactReloadTrailingConstraint?.constant = icons > 0 ? -6 - 24 * icons : -8
                 hoverReloadButton.isHidden = !((isActivePillHovered || showStopUI) && !hidePageControls)
                 hoverReloadButton.image = showStopUI
                     ? AssetLoader.shared.symbol(named: "xmark", pointSize: 13.0, weight: .regular)
@@ -1536,21 +1597,22 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         // Keep the label position static on hover; adjust only the clip bounds so hover controls
         // (close button / reload icon) clip overlapping label edges instead of shifting the text.
         if isStandalone {
-            let leadPad: CGFloat = pageMenuButton.isHidden ? 10 : 34
+            let leadPad: CGFloat = pageMenuButton.isHidden ? 10 : 34 + (audioButton.isHidden ? 0 : 24)
             let trailPad: CGFloat = hoverReloadButton.isHidden ? -12 : -34
             centeredTitleLeadingConstraint?.constant = leadPad
             centeredTitleTrailingConstraint?.constant = trailPad
             centeredTitleClipLeadingConstraint?.constant = leadPad
             centeredTitleClipTrailingConstraint?.constant = trailPad
         } else {
-            let hasBadge = !distractionBadgeButton.isHidden
+            let extra = CGFloat((distractionBadgeButton.isHidden ? 0 : 1) + (audioButton.isHidden ? 0 : 1)) * 22
+            let hasBadge = extra > 0
             centeredTitleLeadingConstraint?.constant = 10
-            centeredTitleTrailingConstraint?.constant = pageMenuButton.isHidden ? -12 : (hasBadge ? -56 : -34)
+            centeredTitleTrailingConstraint?.constant = pageMenuButton.isHidden ? -12 : -34 - extra
             centeredTitleClipLeadingConstraint?.constant = activeCloseButton.isHidden ? 10 : 28
             if !hoverReloadButton.isHidden {
-                centeredTitleClipTrailingConstraint?.constant = hasBadge ? -82 : -60
+                centeredTitleClipTrailingConstraint?.constant = -60 - extra
             } else if hasBadge {
-                centeredTitleClipTrailingConstraint?.constant = -56
+                centeredTitleClipTrailingConstraint?.constant = -34 - extra
             } else if !pageMenuButton.isHidden {
                 centeredTitleClipTrailingConstraint?.constant = -34
             } else {
@@ -1772,6 +1834,40 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
     // MARK: - Public Updates
 
+    private func cancelTabSwitchOverlays(restoreActiveContent: Bool = true) {
+        tabSwitchTransitionToken &+= 1
+        pendingTabSwitchPlan = nil
+        if !transientTabSwitchViews.isEmpty {
+            for v in transientTabSwitchViews {
+                v.layer?.removeAllAnimations()
+                v.removeFromSuperview()
+            }
+            transientTabSwitchViews.removeAll()
+        }
+        if !transientSeparatorViews.isEmpty {
+            for s in transientSeparatorViews {
+                s.layer?.removeAllAnimations()
+                s.removeFromSuperview()
+            }
+            transientSeparatorViews.removeAll()
+        }
+        for v in inactiveTabViews {
+            v.layer?.zPosition = 5
+        }
+        activePillGlassHost.layer?.removeAnimation(forKey: "activePillGlideSoftness")
+        activePillGlassHost.layer?.opacity = 1.0
+        if restoreActiveContent && isTabSwitchContentCrossfading {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            centeredTitleClipView.layer?.removeAllAnimations()
+            pageMenuButton.layer?.removeAllAnimations()
+            centeredTitleClipView.alphaValue = 1.0
+            pageMenuButton.alphaValue = 1.0
+            CATransaction.commit()
+            isTabSwitchContentCrossfading = false
+        }
+    }
+
     func update(
         items newItems: [TabPresentationItem],
         animated: Bool? = nil,
@@ -1779,13 +1875,25 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         synchronizedTimingFunction: CAMediaTimingFunction? = nil
     ) {
         guard compactDraggingTabId == nil else { return }
-        // Capture lightweight metadata of the closing active tab BEFORE overwriting `items` so we can
-        // animate a 100% transparent label view directly over the live glass track (never an opaque
-        // bitmap snapshot of NSGlassEffectView or a solid painted pill fill).
+        // Capture lightweight metadata of the closing/departing active tab BEFORE overwriting `items` so we can
+        // animate transparent content overlays directly over the live glass track with zero text dragging.
         let prevActiveIDForClose = activeTabID
-        let closingActiveTab = !prevActiveIDForClose.isEmpty
+        let nextActiveIDForSwitch = newItems.first(where: { $0.isActive })?.id
+        let isSwitchingAway = !prevActiveIDForClose.isEmpty && nextActiveIDForSwitch != prevActiveIDForClose
+        let departingActiveSnapshot: TabSwitchContentSnapshot? = isSwitchingAway
+            ? TabSwitchContentSnapshot(
+                tabID: prevActiveIDForClose,
+                domainText: activeDisplayLabel.stringValue,
+                lineBreakMode: activeDisplayLabel.lineBreakMode,
+                textColor: activeDisplayLabel.textColor ?? theme.primaryInkColor,
+                iconImage: centeredFaviconView.image,
+                iconTint: centeredFaviconView.contentTintColor,
+                showsPageMenu: !pageMenuButton.isHidden && !activeIsStartPage && !isTabOverviewActive,
+                pageMenuTint: pageMenuButton.contentTintColor ?? theme.secondaryInkColor
+            )
+            : nil
+        let closingActiveTab = isSwitchingAway
             && !newItems.contains(where: { $0.id == prevActiveIDForClose })
-            && (newItems.first(where: { $0.isActive })?.id != prevActiveIDForClose)
         let closingActiveItem: TabPresentationItem? = closingActiveTab
             ? items.first(where: { $0.id == prevActiveIDForClose })
             : nil
@@ -1796,6 +1904,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             activeIsStartPage = (active.url == nil || active.url?.scheme == "safarium")
             activeURLString = activeIsStartPage ? "" : editableURLString(for: active.url)
             activeIsLoading = active.isLoading
+            activeAudioState = active.audio
 
             if isTabOverviewActive {
                 activeDisplayLabel.stringValue = "Search or enter website name"
@@ -1862,7 +1971,13 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             activeIsLoading = false
         }
 
-        rebuildAndLayout(forceAnimated: animated, closingActiveItem: closingActiveItem, synchronizedDuration: synchronizedDuration, synchronizedTimingFunction: synchronizedTimingFunction)
+        rebuildAndLayout(
+            forceAnimated: animated,
+            closingActiveItem: closingActiveItem,
+            departingActiveSnapshot: departingActiveSnapshot,
+            synchronizedDuration: synchronizedDuration,
+            synchronizedTimingFunction: synchronizedTimingFunction
+        )
         applyAppearanceToSubviews(animated: hasLaidOutOnce)
         syncProgressBarWidthIfNeeded()
     }
@@ -1888,6 +2003,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     }
 
     func focusAddressBar() {
+        cancelTabSwitchOverlays(restoreActiveContent: true)
         if isEditingAddress {
             if let editor = addressTextField.currentEditor() {
                 editor.selectedRange = NSRange(location: 0, length: (addressTextField.stringValue as NSString).length)
@@ -2081,13 +2197,19 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private func rebuildAndLayout(
         forceAnimated: Bool? = nil,
         closingActiveItem: TabPresentationItem? = nil,
+        departingActiveSnapshot: TabSwitchContentSnapshot? = nil,
         synchronizedDuration: TimeInterval? = nil,
         synchronizedTimingFunction: CAMediaTimingFunction? = nil
     ) {
+        // Capture live on-screen presentation frames BEFORE tearing down any in-flight switch overlays so
+        // rapid Cmd+1..9 or repeated clicks retarget smoothly from mid-flight geometry without jumping.
+        let liveActivePillFrame = activePillSurfaceView.layer?.presentation()?.frame ?? activePillSurfaceView.frame
+
         // Reuse inactive tab views by ID so slots smoothly slide & resize (SafariumTabBarView.swift:919–998)
         var reusable: [String: CompactInactiveTabView] = [:]
         for v in inactiveTabViews { reusable[v.tabID] = v }
         inactiveTabViews.removeAll()
+        let livePromotedSlotFrame: NSRect? = reusable[activeTabID].map { $0.layer?.presentation()?.frame ?? $0.frame }
 
         let frameChangedSinceLastLayout = hasLaidOutOnce
             && (abs(frame.origin.x - lastLayoutFrame.origin.x) > 0.5
@@ -2111,17 +2233,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
         let reduceMotion = MotionPreference.reduced
         let baseDuration: TimeInterval = reduceMotion ? 0.0 : SafariMetrics.tabReflowDuration
-        let layoutDuration: TimeInterval = reduceMotion
-            ? 0.0
-            : (syncAnimatingFrame ? (synchronizedDuration ?? baseDuration) : baseDuration)
-        let layoutCurve = (syncAnimatingFrame ? synchronizedTimingFunction : nil)
-            ?? SafariMetrics.tabReflowTimingFunction()
-
         let targetW = computeFillWidth(forSlotCount: totalSlots)
         let targetCenterX = computeTrackCenterOffset(slotCount: totalSlots, trackWidth: targetW)
 
-        // Animate when tab structure (open/close/reorder/drop-placeholder), pinned-active state, sidebar,
-        // or toolbar-chain width changes — NEVER slide or animate on a plain tab switch!
         let phSig = externalDropPlaceholder.map { "\($0.tabID)@\($0.index)" } ?? ""
         let pinnedSig = visible.map { $0.isPinned ? ($0.isActive ? "PA" : "P") : "N" }.joined()
         let structureSig = visible.map(\.id).joined(separator: ",") + "|p=\(pinnedSig)|h=\(hiddenDraggedTabID ?? "")|ph=\(phSig)|\(isSidebarOpen)|dc=\(isDistractionControlActive)"
@@ -2134,13 +2248,15 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let activeChanged = (activeTabID != prevActiveID)
         let prevActiveWasClosed = !visible.contains(where: { $0.id == prevActiveID }) && !prevActiveID.isEmpty && prevActiveID != activeTabID
 
-        // Never kill an in-flight tab open/close/reorder animation when a metadata refresh
-        // (title/favicon/progress) arrives with the exact same tab structure, same active tab, and same frame.
-        // If activeTabID or frame changed, we MUST rebuild/re-target immediately.
-        if !structureChanged && !activeChanged && !frameChangedSinceLastLayout && forceAnimated != true && activeLayoutAnimationCount > 0 {
+        // Never kill an in-flight tab open/close/reorder/switch animation when a metadata refresh
+        // (title/favicon/progress) arrives with the exact same tab structure and same active tab.
+        // During an active tab-switch crossfade, tolerate minor concurrent toolbar settle frames too so
+        // the 250ms glide finishes smoothly instead of snapping content early at ~70ms.
+        let ignoreFrameJitterDuringSwitch = isTabSwitchContentCrossfading && !syncAnimatingFrame
+        if !structureChanged && !activeChanged && (!frameChangedSinceLastLayout || ignoreFrameJitterDuringSwitch) && forceAnimated != true && activeLayoutAnimationCount > 0 {
             for tab in visible where !tab.isActive {
                 if let existing = reusable.removeValue(forKey: tab.id) {
-                    existing.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, theme: theme)
+                    existing.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, audio: tab.audio, theme: theme)
                     inactiveTabViews.append(existing)
                 }
             }
@@ -2149,8 +2265,10 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             return
         }
 
-        let prevActiveFrame = activePillSurfaceView.frame
-        let prevTrackFrame = trackHostView.frame
+        // Now safe to clear any previous tab-switch overlays before starting the new transition/layout.
+        cancelTabSwitchOverlays(restoreActiveContent: true)
+
+        let prevActiveFrame = liveActivePillFrame
         var targetTrackFrame = computeTrackFrame(width: targetW, centerOffset: targetCenterX)
         if let lockedMinX = hoverLockedTrackMinX, hoverLockedRegularSlotWidth != nil {
             let clampedX = round(max(0.0, min(max(0.0, bounds.width - targetTrackFrame.width), lockedMinX)))
@@ -2158,19 +2276,46 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
         currentTrackTargetWidth = targetTrackFrame.width
 
-        // Plain tab switch (A -> B, neither closed): snap immediately without tab-switch animation.
+        // Unified Glide on tab switch (plain A -> B or pinned <-> normal switch):
+        // glides the elevated glass pill smoothly behind anchored per-tab content with in-place cross-dissolve.
         let isPlainTabSwitch = activeChanged && !prevActiveWasClosed && !structureChanged
-        let effectiveShouldAnimate = (isPlainTabSwitch && !syncAnimatingFrame) ? false : shouldAnimate
+        let sameTabSet = (totalSlots == prevSlotCount) && !prevActiveID.isEmpty
+            && visible.allSatisfy { $0.id == prevActiveID || reusable[$0.id] != nil }
+        let isPinnedActiveSwitch = activeChanged && !prevActiveWasClosed && structureChanged && sameTabSet
+        let canAnimateTabSwitch = !reduceMotion
+            && (window?.isVisible == true)
+            && bounds.width > 1.0
+            && !(window?.inLiveResize ?? true)
+            && hasLaidOutOnce
+            && !isTabOverviewActive
+            && !singleAddressOnlyMode
+            && compactDraggingTabId == nil
+            && !isEditingAddress
+            && visible.count >= 2
+        let shouldAnimateActiveSwitch = (isPlainTabSwitch || isPinnedActiveSwitch) && canAnimateTabSwitch && (forceAnimated != false)
+        let effectiveShouldAnimate = shouldAnimateActiveSwitch ? true : shouldAnimate
         let isOpeningNewActiveTab = effectiveShouldAnimate && activeChanged && !prevActiveWasClosed && structureChanged && totalSlots > prevSlotCount
+
+        let layoutDuration: TimeInterval = reduceMotion
+            ? 0.0
+            : (syncAnimatingFrame
+                ? (synchronizedDuration ?? SafariMetrics.tabSwitchTransitionDuration)
+                : (shouldAnimateActiveSwitch ? SafariMetrics.tabSwitchTransitionDuration : baseDuration))
+        let layoutCurve = (syncAnimatingFrame ? synchronizedTimingFunction : nil)
+            ?? SafariMetrics.tabReflowTimingFunction()
 
         for tab in visible where !tab.isActive {
             if let existing = reusable.removeValue(forKey: tab.id) {
-                existing.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, theme: theme)
+                existing.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, audio: tab.audio, theme: theme)
+                if shouldAnimateActiveSwitch {
+                    // Elevate surviving inactive tab labels above the gliding glass pill so they stay crisp.
+                    existing.layer?.zPosition = 12
+                }
                 inactiveTabViews.append(existing)
                 continue
             }
             let v = CompactInactiveTabView(tabID: tab.id)
-            v.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, theme: theme)
+            v.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, audio: tab.audio, theme: theme)
             let tid = tab.id
             v.onSelect = { [weak self, weak v] in
                 if let v { self?.onTabHoverChanged?(tid, v, false) }
@@ -2184,6 +2329,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 self.captureHoverCloseLockIfApplicable()
                 self.onCloseTab?(tid)
             }
+            v.onToggleMute = { [weak self] in self?.onToggleTabMute?(tid) }
             v.onHoverChanged = { [weak self, weak v] hovered in
                 guard let self, let v, self.compactDraggingTabId == nil else { return }
                 self.onTabHoverChanged?(tid, v, hovered)
@@ -2197,32 +2343,50 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             if effectiveShouldAnimate && tab.id == prevActiveID && prevActiveFrame.width > 20 {
                 // Demoted active tab was already visible on screen: start at its actual slot geometry so it
                 // narrows smoothly in place instead of vanishing to width 0 and regrowing.
+                let inset = SafariMetrics.tabInnerInset
                 let startSlot = NSRect(
-                    x: max(0, prevActiveFrame.minX - 2.5),
+                    x: max(0, prevActiveFrame.minX - inset),
                     y: 0,
-                    width: prevActiveFrame.width + 5.0,
+                    width: prevActiveFrame.width + inset * 2.0,
                     height: SafariMetrics.tabPillHeight
                 )
                 setFrameNow(v, startSlot)
-                v.alphaValue = 0.65
+                if shouldAnimateActiveSwitch {
+                    v.layer?.zPosition = 12
+                    v.alphaValue = 0.0
+                } else {
+                    v.alphaValue = 0.65
+                }
             } else {
                 v.alphaValue = effectiveShouldAnimate ? 0.0 : 1.0
             }
             inactiveTabViews.append(v)
         }
 
-        // If a previously-inactive tab just became the active tab because the prior active tab was CLOSED:
-        // 1. Flush `activePillSurfaceView` to the promoted tab's exact former slot BEFORE animating so
-        //    Core Animation glides it out of the surviving tab's slot rather than from the closed tab's slot.
-        // 2. Spawn a closing pill ghost INSIDE `trackHostView` (same coordinate space as the shrinking bar!)
-        //    so it collapses seamlessly into the track's shrinking edge with ZERO gap, ZERO teleport, and
-        //    a fast clean text fade before any clipping occurs.
-        let canAnimatePromotedSnap = effectiveShouldAnimate && (prevActiveWasClosed || (isPlainTabSwitch && syncAnimatingFrame)) && (window?.isVisible == true) && bounds.width > 1.0
+        // Handle promoted previously-inactive tab:
+        // - On active-tab CLOSE (`prevActiveWasClosed`): snap active pill onto the surviving tab's former slot
+        //   and collapse a transparent ghost of the closed tab into the shrinking edge.
+        // - On active-tab SWITCH (`shouldAnimateActiveSwitch`): glide the pure glass active pill smoothly from
+        //   the departing tab's live presentation frame while cross-dissolving content cleanly in place!
+        let canAnimatePromotedSnap = effectiveShouldAnimate && prevActiveWasClosed && (window?.isVisible == true) && bounds.width > 1.0
         var pendingGhostCollapse: (ghost: NSView, targetFrame: NSRect)?
         if let promoted = reusable.removeValue(forKey: activeTabID) {
-            let promotedFrameInTrack = promoted.frame
+            let promotedFrameInTrack = livePromotedSlotFrame ?? promoted.frame
 
-            if canAnimatePromotedSnap && promotedFrameInTrack.width > 10 && compactDraggingTabId != activeTabID {
+            if shouldAnimateActiveSwitch && prevActiveFrame.width > 10 && promotedFrameInTrack.width > 10 && compactDraggingTabId != activeTabID {
+                // Keep the promoted tab's old inactive view alive above the gliding glass pill while it fades out in place.
+                setFrameNow(promoted, promotedFrameInTrack)
+                promoted.layer?.zPosition = 12
+                pendingActiveStartFrame = prevActiveFrame
+                pendingActiveFadeInSlide = false
+                pendingTabSwitchPlan = TabSwitchAnimationPlan(
+                    promotedInactiveView: promoted,
+                    promotedStartSlotFrame: promotedFrameInTrack,
+                    departingTabID: prevActiveID,
+                    departingSnapshot: departingActiveSnapshot,
+                    departingStartPillFrame: prevActiveFrame
+                )
+            } else if canAnimatePromotedSnap && promotedFrameInTrack.width > 10 && compactDraggingTabId != activeTabID {
                 let inset = SafariMetrics.tabInnerInset
                 let startFrame = NSRect(
                     x: max(inset, promotedFrameInTrack.minX + inset),
@@ -2547,9 +2711,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
         focusRingOverlay.frame = trackRect
 
-        // Reuse the hairline views across layouts (allocating one NSView per slot per update was O(n) per tab operation).
-        separatorsInUse = 0
-        for sep in separatorViews { sep.isHidden = true }
+        var usedSeparatorKeys = Set<String>()
         lastExternalPlaceholderSlotRectInTrack = .zero
 
         let visible = displayedItems
@@ -2626,9 +2788,125 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         }
         let activeStartOverride = pendingActiveStartFrame
         let activeFadeInSlide = pendingActiveFadeInSlide
+        let switchPlan = pendingTabSwitchPlan
         pendingActiveStartFrame = nil
         pendingActiveFadeInSlide = false
+        pendingTabSwitchPlan = nil
+        var activeSlotTargetFrame: NSRect?
+        var departingSlotTargetFrame: NSRect?
+        var newlyAddedSeparators: [NSView] = []
         defer {
+            // Prepare in-place tab-switch content cross-dissolve overlays (zero text dragged across middle tabs!)
+            var switchTokenForCompletion: Int?
+            if canAnimate, let plan = switchPlan, let targetPillF = animatedFrames.first(where: { $0.0 === activePillSurfaceView })?.1 {
+                tabSwitchTransitionToken &+= 1
+                let token = tabSwitchTransitionToken
+                switchTokenForCompletion = token
+                isTabSwitchContentCrossfading = true
+
+                // Hide the gliding pill's real content while the pure glass pill travels underneath anchored slots.
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                centeredTitleClipView.alphaValue = 0.0
+                pageMenuButton.alphaValue = 0.0
+                CATransaction.commit()
+
+                // 1. Promoted tab's old inactive view fades out in place while its slot expands.
+                let promotedView = plan.promotedInactiveView
+                transientTabSwitchViews.append(promotedView)
+                let promotedTargetSlot = activeSlotTargetFrame ?? NSRect(
+                    x: max(0, targetPillF.minX - innerInset),
+                    y: 0,
+                    width: targetPillF.width + innerInset * 2.0,
+                    height: h
+                )
+                animatedFrames.append((promotedView, promotedTargetSlot))
+                if let pLayer = promotedView.layer {
+                    let fadeOut = CABasicAnimation(keyPath: "opacity")
+                    fadeOut.preferFullRefreshRate()
+                    fadeOut.fromValue = pLayer.presentation()?.opacity ?? pLayer.opacity
+                    fadeOut.toValue = 0.0
+                    fadeOut.duration = min(0.095, duration * 0.42)
+                    fadeOut.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    fadeOut.fillMode = .forwards
+                    fadeOut.isRemovedOnCompletion = false
+                    pLayer.opacity = 0.0
+                    pLayer.add(fadeOut, forKey: "tabSwitchPromotedFadeOut")
+                }
+
+                // 2. Arriving active tab content overlay (centered favicon + domain + page menu) blooms in place at target slot.
+                let arrivingStartPill = NSRect(
+                    x: plan.promotedStartSlotFrame.minX + innerInset,
+                    y: innerInset,
+                    width: max(36.0, plan.promotedStartSlotFrame.width - innerInset * 2.0),
+                    height: h - innerInset * 2.0
+                )
+                let pillLightInk = isPrivateMode || theme.prefersLightInk
+                let arrivingTextColor: NSColor = isTabOverviewActive || activeIsStartPage
+                    ? placeholderSecondaryInk()
+                    : (pillLightInk ? NSColor(white: 0.96, alpha: 1.0) : NSColor(white: 0.10, alpha: 1.0))
+                let arrivingMenuTint: NSColor = pillLightInk
+                    ? NSColor(white: 1.0, alpha: 0.64)
+                    : NSColor(white: 0.0, alpha: 0.45)
+                let arrivingOverlay = TabSwitchActiveContentOverlay(
+                    frame: arrivingStartPill,
+                    domainText: activeDisplayLabel.stringValue,
+                    lineBreakMode: activeDisplayLabel.lineBreakMode,
+                    textColor: arrivingTextColor,
+                    iconImage: centeredFaviconView.image,
+                    iconTint: centeredFaviconView.contentTintColor,
+                    showsPageMenu: !pageMenuButton.isHidden && !activeIsStartPage && !isTabOverviewActive,
+                    pageMenuIcon: Self.makePageMenuIcon(),
+                    pageMenuTint: arrivingMenuTint
+                )
+                arrivingOverlay.layer?.zPosition = 12
+                trackHostView.addSubview(arrivingOverlay)
+                transientTabSwitchViews.append(arrivingOverlay)
+                // Rasterize overlay contents synchronously before the CA transaction commits so frame 0 is never blank.
+                arrivingOverlay.displayIfNeeded()
+                animatedFrames.append((arrivingOverlay, targetPillF))
+                arrivingOverlay.animateFadeIn(totalDuration: duration)
+
+                // 3. Departing active tab domain/menu overlay dissolves smoothly into its new inactive view in place.
+                if let depSnap = plan.departingSnapshot {
+                    let depTargetSlot = departingSlotTargetFrame ?? plan.departingStartPillFrame
+                    let depTargetPill = NSRect(
+                        x: depTargetSlot.minX + innerInset,
+                        y: innerInset,
+                        width: max(30.0, depTargetSlot.width - innerInset * 2.0),
+                        height: h - innerInset * 2.0
+                    )
+                    let depOverlay = TabSwitchActiveContentOverlay(
+                        frame: plan.departingStartPillFrame,
+                        domainText: depSnap.domainText,
+                        lineBreakMode: depSnap.lineBreakMode,
+                        textColor: depSnap.textColor,
+                        iconImage: depSnap.iconImage,
+                        iconTint: depSnap.iconTint,
+                        showsPageMenu: depSnap.showsPageMenu,
+                        pageMenuIcon: Self.makePageMenuIcon(),
+                        pageMenuTint: depSnap.pageMenuTint
+                    )
+                    depOverlay.layer?.zPosition = 12
+                    trackHostView.addSubview(depOverlay)
+                    transientTabSwitchViews.append(depOverlay)
+                    depOverlay.displayIfNeeded()
+                    animatedFrames.append((depOverlay, depTargetPill))
+                    depOverlay.animateFadeOut(duration: min(0.11, duration * 0.45))
+                }
+
+                // 4. Whisper-subtle optical translucency softening on multi-tab hops so crossing middle tabs looks like light glass.
+                if abs(targetPillF.minX - plan.departingStartPillFrame.minX) > 110.0, let glassLayer = activePillGlassHost.layer {
+                    let soft = CAKeyframeAnimation(keyPath: "opacity")
+                    soft.preferFullRefreshRate()
+                    soft.values = [1.0, 0.90, 1.0]
+                    soft.keyTimes = [0.0, 0.45, 1.0]
+                    soft.duration = duration
+                    soft.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    glassLayer.add(soft, forKey: "activePillGlideSoftness")
+                }
+            }
+
             if !animatedFrames.isEmpty {
                 beginFocusRingDeferral()
                 // If opening a brand-new active tab, position and lay it out at its crisp full target width
@@ -2661,8 +2939,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                             continue
                         }
                         v.animator().frame = f
-                        if v !== trackBgView {
+                        let isFadeOutTransient = (v === switchPlan?.promotedInactiveView) || (v is TabSwitchActiveContentOverlay)
+                        if v !== trackBgView && !isFadeOutTransient && !newlyAddedSeparators.contains(where: { $0 === v }) {
                             v.animator().alphaValue = 1.0
+                        }
+                        if v is TabSwitchActiveContentOverlay {
+                            v.layoutSubtreeIfNeeded()
                         }
                     }
                     // Drive Auto Layout inside the implicit GPU animation context so NSGlassEffectView's
@@ -2671,8 +2953,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                     if newActiveTargetFrame == nil {
                         activePillSurfaceView.layoutSubtreeIfNeeded()
                     }
-                    // Override activePillSurfaceView's GPU fromValue so a promoted tab glides cleanly from its own
-                    // former slot (never from the closed tab's stale committed WindowServer position) without flush().
+                    // Override activePillSurfaceView's GPU fromValue so a promoted/switched tab glides cleanly
+                    // from its exact live on-screen presentation geometry with zero flush().
                     if let startF = activeStartOverride,
                        let targetF = animatedFrames.first(where: { $0.0 === activePillSurfaceView })?.1,
                        let layer = activePillSurfaceView.layer {
@@ -2714,15 +2996,39 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         op.timingFunction = CAMediaTimingFunction(name: .easeOut)
                         layer.add(op, forKey: "opacity")
                     }
+                    // Newly appearing dividers fade in smoothly after departing pill clears their seam.
+                    let nowMedia = CACurrentMediaTime()
+                    for sep in newlyAddedSeparators {
+                        if let sLayer = sep.layer {
+                            let fadeIn = CABasicAnimation(keyPath: "opacity")
+                            fadeIn.preferFullRefreshRate()
+                            fadeIn.fromValue = 0.0
+                            fadeIn.toValue = 1.0
+                            fadeIn.beginTime = nowMedia + 0.05
+                            fadeIn.duration = min(0.18, duration)
+                            fadeIn.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                            fadeIn.fillMode = .backwards
+                            sLayer.opacity = 1.0
+                            sLayer.add(fadeIn, forKey: "sepFadeIn")
+                        } else {
+                            sep.animator().alphaValue = 1.0
+                        }
+                    }
                 }, completionHandler: { [weak self] in
                     guard let self else { return }
                     if self.singleAddressOnlyMode {
                         self.trackBgView.isHidden = true
                         self.trackBgView.alphaValue = 0.0
                     }
+                    if let token = switchTokenForCompletion, self.tabSwitchTransitionToken == token {
+                        self.cancelTabSwitchOverlays(restoreActiveContent: true)
+                    }
                     self.endFocusRingDeferral()
                 })
             } else {
+                if let token = switchTokenForCompletion, tabSwitchTransitionToken == token {
+                    cancelTabSwitchOverlays(restoreActiveContent: true)
+                }
                 flushDeferredFocusRingIfReady()
             }
         }
@@ -2786,6 +3092,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                         actW = max(actW, w - curX)
                     }
                     slotW = actW
+                    activeSlotTargetFrame = NSRect(x: curX, y: 0, width: max(40, slotW), height: h)
                     let f = NSRect(x: curX + innerInset, y: innerInset, width: max(40, slotW - innerInset * 2.0), height: h - innerInset * 2.0)
                     lastActiveTargetFrame = f
                     let cr = f.height * 0.5
@@ -2841,6 +3148,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                     if inactiveIdx < inactiveTabViews.count {
                         let v = inactiveTabViews[inactiveIdx]
                         let f = NSRect(x: curX, y: 0, width: max(20, slotW), height: h)
+                        if tab.id == switchPlan?.departingTabID {
+                            departingSlotTargetFrame = f
+                        }
                         if compactDraggingTabId != tab.id {
                             if canAnimate {
                                 if v.frame.width < 1 { v.frame = NSRect(x: f.minX, y: 0, width: 0, height: h) }
@@ -2868,40 +3178,69 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 return 0.0
             }()
 
-            // 1pt × 16pt vertical hairline between adjacent inactive tabs (never adjacent to active pill or open drop gap)
-            if !isAct && !isPlaceholder && slotIdx < slots.count - 1 {
-                if case .tab(let nextTab) = slots[slotIdx + 1], !nextTab.isActive {
+            // 1pt × 16pt vertical hairline between adjacent inactive regular tabs, stably keyed by tab-pair
+            // so surviving dividers glide smoothly and touching dividers anticipate & dissolve cleanly.
+            if !isAct && !isPlaceholder && !isInactivePinned && slotIdx < slots.count - 1 {
+                if case .tab(let leftTab) = entry,
+                   case .tab(let nextTab) = slots[slotIdx + 1],
+                   !nextTab.isActive && !nextTab.isPinned {
+                    let pairKey = "\(leftTab.id)|\(nextTab.id)"
                     let sepFrame = NSRect(x: round(curX + slotW + stepGap * 0.5) - 0.5, y: 10, width: 1, height: 16)
                     let sep: NSView
-                    if separatorsInUse < separatorViews.count {
-                        sep = separatorViews[separatorsInUse]
-                        if canAnimate && !sep.isHidden && abs(sep.frame.minX - sepFrame.minX) > 0.5 {
+                    if let existing = separatorViewsByKey[pairKey] {
+                        sep = existing
+                        if canAnimate && abs(sep.frame.minX - sepFrame.minX) > 0.5 {
                             animatedFrames.append((sep, sepFrame))
                         } else {
                             setFrameNow(sep, sepFrame)
                         }
+                        sep.alphaValue = 1.0
                     } else {
                         sep = NSView(frame: sepFrame)
                         sep.wantsLayer = true
-                        trackHostView.addSubview(sep)
-                        separatorViews.append(sep)
+                        sep.layer?.zPosition = 8
+                        trackHostView.addSubview(sep, positioned: .below, relativeTo: activePillSurfaceView)
+                        separatorViewsByKey[pairKey] = sep
                         if canAnimate {
                             sep.alphaValue = 0.0
-                            animatedFrames.append((sep, sepFrame))
+                            newlyAddedSeparators.append(sep)
                         }
                     }
                     sep.layer?.backgroundColor = theme.tabDividerColor.cgColor
                     sep.isHidden = false
-                    separatorsInUse += 1
+                    usedSeparatorKeys.insert(pairKey)
                 }
             }
             curX += slotW + stepGap
         }
-        trimUnusedSeparators()
+        trimUnusedSeparators(keeping: usedSeparatorKeys, animated: canAnimate)
     }
 
-    private func trimUnusedSeparators() {
-        while separatorViews.count > separatorsInUse { separatorViews.removeLast().removeFromSuperview() }
+    private func trimUnusedSeparators(keeping usedKeys: Set<String> = [], animated: Bool = false) {
+        let staleKeys = separatorViewsByKey.keys.filter { !usedKeys.contains($0) }
+        for key in staleKeys {
+            guard let sep = separatorViewsByKey.removeValue(forKey: key) else { continue }
+            if animated, let sLayer = sep.layer {
+                transientSeparatorViews.append(sep)
+                let fadeOut = CABasicAnimation(keyPath: "opacity")
+                fadeOut.preferFullRefreshRate()
+                fadeOut.fromValue = sLayer.presentation()?.opacity ?? sLayer.opacity
+                fadeOut.toValue = 0.0
+                fadeOut.duration = 0.08
+                fadeOut.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                fadeOut.fillMode = .forwards
+                fadeOut.isRemovedOnCompletion = false
+                sLayer.opacity = 0.0
+                sLayer.add(fadeOut, forKey: "sepFadeOut")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self, weak sep] in
+                    guard let sep else { return }
+                    sep.removeFromSuperview()
+                    self?.transientSeparatorViews.removeAll { $0 === sep }
+                }
+            } else {
+                sep.removeFromSuperview()
+            }
+        }
     }
 
     // MARK: - Progress & Adaptive Appearance
@@ -3538,7 +3877,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             v.applyTheme(theme)
         }
         activeClosingGhostView?.applyTheme(theme)
-        for sep in separatorViews {
+        for sep in separatorViewsByKey.values {
             sep.layer?.backgroundColor = theme.tabDividerColor.cgColor
         }
     }
@@ -3559,6 +3898,11 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         captureHoverCloseLockIfApplicable()
         onCloseTab?(activeTabID)
     }
+    @objc private func audioButtonClicked() {
+        guard !activeTabID.isEmpty else { return }
+        onToggleTabMute?(activeTabID)
+    }
+
     @objc private func pageMenuClicked() {
         onShowPageMenu?(pageMenuButton)
     }
@@ -3745,6 +4089,7 @@ private final class CompactInactiveTabView: NSView {
     let tabID: String
     var onSelect: (() -> Void)?
     var onClose: (() -> Void)?
+    var onToggleMute: (() -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
     var onMouseDownTrack: ((NSEvent) -> Void)?
     var isDraggingElevated: Bool = false {
@@ -3762,7 +4107,10 @@ private final class CompactInactiveTabView: NSView {
     private var progress: Double = 1.0
     private var totalTabCount: Int = 2
     private var isPinned: Bool = false
+    private var audio: TabAudioState = .none
     private var theme: AdaptiveChromeTheme = .defaultLight
+    private var isAudioHovered = false { didSet { if oldValue != isAudioHovered { needsDisplay = true } } }
+    private var audioMouseDown = false
 
     private var isTabHovered = false { didSet { if oldValue != isTabHovered { needsDisplay = true } } }
     private var isCloseHovered = false { didSet { if oldValue != isCloseHovered { needsDisplay = true } } }
@@ -3784,7 +4132,10 @@ private final class CompactInactiveTabView: NSView {
         self.tabID = tabID
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.masksToBounds = false
+        // Clip cleanly to the slot capsule during animated width contraction so long titles never bleed into neighbors.
+        layer?.masksToBounds = true
+        layer?.cornerRadius = SafariMetrics.tabPillCornerRadius
+        layer?.cornerCurve = .continuous
         // Required so AppKit creates real Core Animation `bounds` + `position` animations during
         // `animator().frame` updates instead of snapping custom-drawn inactive tabs at t=0.
         layerContentsRedrawPolicy = .onSetNeedsDisplay
@@ -3799,8 +4150,10 @@ private final class CompactInactiveTabView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func configure(title: String, url: URL?, favicon: NSImage?, isLoading: Bool, progress: Double, totalCount: Int, isPinned: Bool = false, theme: AdaptiveChromeTheme) {
+    func configure(title: String, url: URL?, favicon: NSImage?, isLoading: Bool, progress: Double, totalCount: Int, isPinned: Bool = false,
+                   audio: TabAudioState = .none, theme: AdaptiveChromeTheme) {
         let changed = (self.title != title)
+            || (self.audio != audio)
             || (self.url != url)
             || (self.favicon !== favicon)
             || (self.isLoading != isLoading)
@@ -3815,6 +4168,8 @@ private final class CompactInactiveTabView: NSView {
         self.progress = progress
         self.totalTabCount = totalCount
         self.isPinned = isPinned
+        self.audio = audio
+        toolTip = audio == .none ? nil : audio.toolTip
         self.theme = theme
         if changed {
             needsDisplay = true
@@ -3829,6 +4184,35 @@ private final class CompactInactiveTabView: NSView {
     private var closeRect: NSRect {
         let sz: CGFloat = 15.0
         return NSRect(x: 8.0, y: (bounds.height - sz) * 0.5, width: sz, height: sz)
+    }
+
+    private var isFaviconOnly: Bool {
+        isPinned || bounds.width < SafariMetrics.inactiveTabFaviconOnlyThreshold
+    }
+
+    /// The speaker's hit and draw rect: at the trailing edge, or in place of the favicon on a narrow/pinned tab.
+    private var audioRect: NSRect? {
+        guard audio != .none else { return nil }
+        let sz: CGFloat = 16.0
+        if isFaviconOnly {
+            if showsCloseButton && bounds.width < 52.0 { return nil }
+            let x = max(showsCloseButton ? 26.0 : 0.0, (bounds.width - sz) * 0.5)
+            return NSRect(x: x, y: (bounds.height - sz) * 0.5, width: sz, height: sz)
+        }
+        return NSRect(x: bounds.width - 10.0 - sz, y: (bounds.height - sz) * 0.5, width: sz, height: sz)
+    }
+
+    private func drawAudioGlyph(in rect: NSRect) {
+        let sym = AssetLoader.shared.symbol(named: audio.symbolName, pointSize: 12.0, weight: .medium)
+        let ink = isAudioHovered ? theme.primaryInkColor : theme.secondaryInkColor
+        let tinted = NSImage(size: sym.size, flipped: false) { r in
+            sym.draw(in: r)
+            ink.set()
+            r.fill(using: .sourceAtop)
+            return true
+        }
+        let sz = tinted.size
+        tinted.draw(in: NSRect(x: rect.midX - sz.width * 0.5, y: rect.midY - sz.height * 0.5, width: sz.width, height: sz.height))
     }
 
     private var showsCloseButton: Bool {
@@ -3861,6 +4245,7 @@ private final class CompactInactiveTabView: NSView {
     override func mouseExited(with event: NSEvent) {
         isTabHovered = false
         isCloseHovered = false
+        isAudioHovered = false
         onHoverChanged?(false)
     }
 
@@ -3890,6 +4275,7 @@ private final class CompactInactiveTabView: NSView {
     private func updateSubHover(_ event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         isCloseHovered = showsCloseButton && closeRect.contains(pt)
+        isAudioHovered = audioRect.map { $0.insetBy(dx: -3, dy: -3).contains(pt) } ?? false
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -3899,6 +4285,11 @@ private final class CompactInactiveTabView: NSView {
             return
         }
         closeMouseDown = false
+        if let r = audioRect, r.insetBy(dx: -3, dy: -3).contains(pt) {
+            audioMouseDown = true
+            return
+        }
+        audioMouseDown = false
         onMouseDownTrack?(event)
     }
 
@@ -3908,6 +4299,12 @@ private final class CompactInactiveTabView: NSView {
             closeMouseDown = false
             if showsCloseButton && closeRect.contains(pt) {
                 onClose?()
+            }
+        }
+        if audioMouseDown {
+            audioMouseDown = false
+            if let r = audioRect, r.insetBy(dx: -3, dy: -3).contains(pt) {
+                onToggleMute?()
             }
         }
     }
@@ -3939,7 +4336,13 @@ private final class CompactInactiveTabView: NSView {
                 ? NSColor(white: 1.0, alpha: 0.08)
                 : NSColor(white: 0.0, alpha: 0.06)
             hoverFill.setFill()
-            pillPath.fill()
+            if isTabHovered && springLoadHighlight != .standard {
+                // The tab hover matches the active tab's inner pill (inset like it inside the slot).
+                let r = bounds.insetBy(dx: SafariMetrics.tabInnerInset, dy: SafariMetrics.tabInnerInset)
+                NSBezierPath(roundedRect: r, xRadius: r.height * 0.5, yRadius: r.height * 0.5).fill()
+            } else {
+                pillPath.fill()
+            }
         }
 
         // 1. Exact Safarium compact close glyph (`12.5 pt` filled circle + `6 pt` heavy `xmark`, ZERO hover square)
@@ -3962,8 +4365,12 @@ private final class CompactInactiveTabView: NSView {
 
         // 1b. Pinned inactive tab OR narrow crowded tab (<84 pt, matching Safari `c10_1200`):
         // show ONLY the centered `16 pt` favicon (no garbled truncated title text!).
-        if isPinned || bounds.width < SafariMetrics.inactiveTabFaviconOnlyThreshold {
+        if isFaviconOnly {
             if showsCloseButton && bounds.width < 52.0 { return }
+            if let r = audioRect {
+                drawAudioGlyph(in: r)
+                return
+            }
             let favSize: CGFloat = 16.0
             let minLeftX: CGFloat = showsCloseButton ? 26.0 : 0.0
             let iconX = max(minLeftX, (bounds.width - favSize) * 0.5)
@@ -3988,7 +4395,8 @@ private final class CompactInactiveTabView: NSView {
 
         // 2. Centered Favicon + Title at static position (never shifts on hover; clipped cleanly for the hover close button)
         let leftPad: CGFloat = 10
-        let rightPad: CGFloat = 10
+        let rightPad: CGFloat = audio == .none ? 10 : 30
+        if let r = audioRect { drawAudioGlyph(in: r) }
         let availW = max(24, bounds.width - leftPad - rightPad)
 
         let titleColor = isDark ? NSColor(white: 1.0, alpha: 0.88) : NSColor(white: 54.0 / 255.0, alpha: 1.0)
@@ -4082,6 +4490,189 @@ private final class HoverablePillIconButton: NSButton {
 
     private func syncTint() {
         contentTintColor = isHovered ? hoverTintColor : normalTintColor
+    }
+}
+
+/// Lightweight snapshot of the departing active tab's rendered content for smooth in-place cross-dissolve.
+private struct TabSwitchContentSnapshot {
+    let tabID: String
+    let domainText: String
+    let lineBreakMode: NSLineBreakMode
+    let textColor: NSColor
+    let iconImage: NSImage?
+    let iconTint: NSColor?
+    let showsPageMenu: Bool
+    let pageMenuTint: NSColor
+}
+
+/// Coordination payload for a single smooth tab-switch transition inside `CompactTabAddressBar`.
+private struct TabSwitchAnimationPlan {
+    let promotedInactiveView: CompactInactiveTabView
+    let promotedStartSlotFrame: NSRect
+    let departingTabID: String
+    let departingSnapshot: TabSwitchContentSnapshot?
+    let departingStartPillFrame: NSRect
+}
+
+/// 100%-transparent, synchronously drawn (`draw(_:)`) content overlay mirroring `activePillSurfaceView`'s exact
+/// centered favicon + domain + trailing page menu geometry so the layer backing store is ready on frame 0
+/// (zero AppKit `NSTextField` lazy rasterization delay and zero blank pill frames during tab-switch glide).
+private final class TabSwitchActiveContentOverlay: NSView {
+    private let domainText: String
+    private let lineBreakMode: NSLineBreakMode
+    private let textColor: NSColor
+    private let iconImage: NSImage?
+    private let iconTint: NSColor?
+    private let showsPageMenu: Bool
+    private let pageMenuIcon: NSImage
+    private let pageMenuTint: NSColor
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(
+        frame frameRect: NSRect,
+        domainText: String,
+        lineBreakMode: NSLineBreakMode,
+        textColor: NSColor,
+        iconImage: NSImage?,
+        iconTint: NSColor?,
+        showsPageMenu: Bool,
+        pageMenuIcon: NSImage,
+        pageMenuTint: NSColor
+    ) {
+        self.domainText = domainText
+        self.lineBreakMode = lineBreakMode
+        self.textColor = textColor
+        self.iconImage = iconImage
+        self.iconTint = iconTint
+        self.showsPageMenu = showsPageMenu
+        self.pageMenuIcon = pageMenuIcon
+        self.pageMenuTint = pageMenuTint
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.cornerRadius = frameRect.height * 0.5
+        layer?.cornerCurve = .continuous
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layerContentsPlacement = .center
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = abs(newSize.width - frame.width) > 0.5 || abs(newSize.height - frame.height) > 0.5
+        super.setFrameSize(newSize)
+        layer?.cornerRadius = newSize.height * 0.5
+        if changed { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 24, h > 8 else { return }
+
+        let leadingPad: CGFloat = 10.0
+        let trailingPad: CGFloat = showsPageMenu ? 34.0 : 12.0
+        let clipW = max(0.0, w - leadingPad - trailingPad)
+
+        let font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+        let pStyle = NSMutableParagraphStyle()
+        pStyle.lineBreakMode = lineBreakMode
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: pStyle
+        ]
+
+        let nsText = NSString(string: domainText)
+        let textSz = nsText.size(withAttributes: attrs)
+        let iconSize = SafariMetrics.fieldIconSize
+        let hasIcon = (iconImage != nil)
+        let gap: CGFloat = hasIcon ? 6.0 : 0.0
+        let contentW = min(clipW, (hasIcon ? iconSize + gap : 0.0) + textSz.width)
+
+        let idealStart = (w - contentW) * 0.5
+        let startX = max(leadingPad, min(w - trailingPad - contentW, idealStart))
+
+        NSGraphicsContext.current?.saveGraphicsState()
+        NSBezierPath.clip(NSRect(x: leadingPad, y: 0, width: clipW, height: h))
+
+        var textX = startX
+        if let img = iconImage {
+            let iconRect = NSRect(x: startX, y: (h - iconSize) * 0.5, width: iconSize, height: iconSize)
+            if let tint = iconTint {
+                let tinted = NSImage(size: img.size, flipped: false) { r in
+                    img.draw(in: r)
+                    tint.set()
+                    r.fill(using: .sourceAtop)
+                    return true
+                }
+                tinted.draw(in: iconRect)
+            } else {
+                img.draw(in: iconRect)
+            }
+            textX += iconSize + gap
+        }
+
+        let availTextW = max(0.0, (leadingPad + clipW) - textX)
+        if availTextW > 4.0 && !domainText.isEmpty {
+            let textRect = NSRect(
+                x: textX,
+                y: round((h - textSz.height) * 0.5) - 0.5,
+                width: availTextW,
+                height: textSz.height + 1.0
+            )
+            nsText.draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs)
+        }
+        NSGraphicsContext.current?.restoreGraphicsState()
+
+        if showsPageMenu {
+            let sz = pageMenuIcon.size
+            let menuCenterX = w - 11.0 - 9.0
+            let menuRect = NSRect(
+                x: round(menuCenterX - sz.width * 0.5),
+                y: round((h - sz.height) * 0.5),
+                width: sz.width,
+                height: sz.height
+            )
+            let tintedMenu = NSImage(size: sz, flipped: false) { r in
+                self.pageMenuIcon.draw(in: r)
+                self.pageMenuTint.set()
+                r.fill(using: .sourceAtop)
+                return true
+            }
+            tintedMenu.draw(in: menuRect)
+        }
+    }
+
+    func animateFadeIn(totalDuration: TimeInterval) {
+        if let rootLayer = layer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.preferFullRefreshRate()
+            fade.fromValue = 0.0
+            fade.toValue = 1.0
+            fade.duration = min(0.14, totalDuration * 0.56)
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            rootLayer.opacity = 1.0
+            rootLayer.add(fade, forKey: "arrivingContentFadeIn")
+        }
+    }
+
+    func animateFadeOut(duration: TimeInterval) {
+        if let rootLayer = layer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.preferFullRefreshRate()
+            fade.fromValue = 1.0
+            fade.toValue = 0.0
+            fade.duration = duration
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            fade.fillMode = .forwards
+            fade.isRemovedOnCompletion = false
+            rootLayer.opacity = 0.0
+            rootLayer.add(fade, forKey: "departingContentFadeOut")
+        }
     }
 }
 

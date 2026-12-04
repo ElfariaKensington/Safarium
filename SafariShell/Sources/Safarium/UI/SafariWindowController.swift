@@ -361,10 +361,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var htmlFullscreenPlaceholderTimer: Timer?
     /// Tabs whose cached fullscreen source rect is a video picture rect (see `fillsSourceRect`).
     private var htmlFullscreenSourceFillTabIDs = Set<String>()
-    /// Latest video still the page grabbed at the fullscreen request / exit start (see `__sxFsFrameGrab`).
-    private var htmlFullscreenVideoStill: (tabID: String, image: CGImage, at: CFTimeInterval)?
+    /// Latest video still captured for enter/exit fullscreen (native HDR capture preferred; SDR canvas fallback).
+    private var htmlFullscreenVideoStill: (tabID: String, image: CGImage, isHDR: Bool, at: CFTimeInterval)?
     private var htmlFullscreenVideoStillLayer: CALayer?
     private var htmlFullscreenPlaceholderTabID: String?
+    /// The fullscreen window's anchored exit still covers the video rect: the placeholder shows a black player.
+    private var htmlFullscreenPlaceholderStillBlanked = false
     private var htmlFullscreenPaintedSignalAt: CFTimeInterval?
     /// Dedicated video fullscreen was requested and waits (<=80 ms) for the page's rect + still.
     private var htmlFullscreenLaunchPending = false
@@ -1446,6 +1448,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 self.navigateForwardInActiveTab()
             }
         }
+        tabAddressBar.onToggleTabMute = { [weak self] tabID in
+            guard let tab = self?.tabs.first(where: { $0.tabID == tabID }) else { return }
+            tab.setAudioMuted(!tab.isAudioMuted)
+        }
         tabAddressBar.onShowPageMenu = { [weak self] anchor in
             self?.showPageMenu(relativeTo: anchor)
         }
@@ -1936,6 +1942,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         customizeToolbarSheet.onDropNativeItem = { [weak self] id, ptInWindow in
             self?.handleDropNativeToolbarItem(id, atWindowPoint: ptInWindow)
         }
+        customizeToolbarSheet.onPreviewNativeDrop = { [weak self] id, ptInWindow in
+            self?.previewNativeSheetDrop(id, atWindowPoint: ptInWindow)
+        }
+        customizeToolbarSheet.onPreviewExtensionDrop = { [weak self] _, ptInWindow in
+            self?.extensionsCoordinator.previewSheetDrop(atWindowPoint: ptInWindow)
+        }
         customizeToolbarSheet.onToggleExtension = { [weak self] ext, visible in
             guard let self else { return }
             self.extensionsCoordinator.setHiddenFromToolbar(!visible, forExtensionID: ext.id)
@@ -2263,7 +2275,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
             if event.type == .leftMouseDown {
                 self.lastMouseDownInWindow = event.locationInWindow
-                if self.extensionsCoordinator.beginDragIfHit(event) {
+                // Toolbar items move only with ⌘ held (as in Safari) or while Customize Toolbar is open; a plain
+                // click on an extension goes to the icon itself.
+                let canRearrange = event.modifierFlags.contains(.command) || self.customizeToolbarSheet.isPresented
+                if canRearrange && self.extensionsCoordinator.beginDragIfHit(event) {
                     win.isMovable = false
                     return nil
                 }
@@ -4147,7 +4162,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // never a 1-frame blank/white flash between removing the old WebView and revealing the next tab.
         let nextIndex = nextTabIndexAfterClosing(removedAt: index, openerID: openerID)
         selectTab(at: nextIndex)
-        removed.closeTab()
+        // Tearing the closed tab's Chromium view down stalls the main thread for ~50 ms and can commit a
+        // half-updated frame (a blank page) before the revealed tab is on screen. Let the switch reach the
+        // screen first; the closed tab sits behind the occluder until then.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            removed.closeTab()
+        }
         if !isPrivate { onSessionStateDidChange?() }
     }
 
@@ -6353,6 +6373,31 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         store.splitClusters(movingToRight: toRight)
     }
 
+    /// The action capsule holding the gap opened for a Customize Toolbar tile dragged over the toolbar.
+    private var nativeSheetDropPreviewCapsule: GlassActionCapsule?
+
+    /// Opens (or moves, or closes when `ptInWindow` is nil) a gap where a dragged movable action would land.
+    private func previewNativeSheetDrop(_ id: CustomizableToolbarItemID, atWindowPoint ptInWindow: NSPoint?) {
+        var target: GlassActionCapsule?
+        var idx = 0
+        if let pt = ptInWindow, id.isMovableAction, !toolbarCustomizationStore.isVisibleInToolbar(id) {
+            let cap = resolvedToolbarSide(forWindowPoint: pt) == .left ? leftCustomActionCapsule : rightActionCapsule
+            target = cap
+            idx = cap.insertionVisibleIndex(forWindowPoint: pt,
+                                            currentVisibleIndex: cap === nativeSheetDropPreviewCapsule ? cap.placeholderVisibleIndex : nil)
+        }
+        let prev = nativeSheetDropPreviewCapsule
+        if target === prev, target?.placeholderVisibleIndex == idx { return }
+        if let prev, prev !== target { prev.setPlaceholderVisibleIndex(nil, animated: true) }
+        if let target {
+            target.setPlaceholderVisibleIndex(idx, animated: true, width: target.specWidth(for: id.rawValue))
+        }
+        nativeSheetDropPreviewCapsule = target
+        leftCustomActionCluster.isHidden = leftCustomActionCapsule.currentRequiredWidth <= 0.5
+        rightGlassContainer.isHidden = rightActionCapsule.currentRequiredWidth <= 0.5
+        updateToolbarExtensionConstraints(animated: true)
+    }
+
     private func handleDropNativeToolbarItem(_ id: CustomizableToolbarItemID, atWindowPoint ptInWindow: NSPoint) {
         let store = toolbarCustomizationStore
         if id == .addressBar {
@@ -6364,6 +6409,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             store.setVisible(true, for: id)
             let target = clusterDropPlacement(forWindowPoint: ptInWindow, moving: cluster)
             store.placeCluster(cluster, on: target.side, at: target.index)
+            applyToolbarCustomization(animated: true)
+            return
+        }
+        if id.isMovableAction, let cap = nativeSheetDropPreviewCapsule, let idx = cap.nativeIndexAtPlaceholder {
+            // Land in the gap opened while dragging: it already has the button's width, so the button takes its
+            // place in one step and nothing beside it moves.
+            nativeSheetDropPreviewCapsule = nil
+            let side: ToolbarActionSide = (cap === leftCustomActionCapsule) ? .left : .right
+            store.placeAction(id, on: side, at: idx)
+            cap.setPlaceholderVisibleIndex(nil, animated: false)
+            cap.applyNativeButtonOrder((side == .left ? store.leftActionOrder : store.rightActionOrder).map(\.rawValue))
+            cap.setHidden(false, for: id.rawValue, animated: false)
+            if let btn = cap.button(for: id.rawValue) { ToolbarItemMotion.popIn(btn) }
             applyToolbarCustomization(animated: true)
             return
         }
@@ -6566,16 +6624,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let store = toolbarCustomizationStore
 
         if !insideToolbar {
-            // Dragged off the toolbar -> remove item cleanly (poof/haptic) and un-dim it in the sheet!
+            // Dragged off the toolbar -> remove item cleanly (poof) and un-dim it in the sheet!
             store.setVisible(false, for: session.itemID)
-            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
             applyToolbarCustomization(animated: true)
             return
         }
 
         if session.itemID == .addressBar {
             repositionAddressBar(atWindowPoint: ptWin)
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             applyToolbarCustomization(animated: true)
             return
         }
@@ -6583,7 +6639,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
            !(session.itemID == .privacyReport && isPointOverActionCapsule(ptWin)) {
             let target = clusterDropPlacement(forWindowPoint: ptWin, moving: cluster)
             store.placeCluster(cluster, on: target.side, at: target.index)
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             applyToolbarCustomization(animated: true)
             return
         }
@@ -6594,7 +6649,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let targetCapsule = (targetSide == .left) ? leftCustomActionCapsule : rightActionCapsule
             let targetIndex = targetCapsule.nativeInsertionIndex(forWindowPoint: ptWin, excludingID: session.itemID.rawValue)
             store.placeAction(session.itemID, on: targetSide, at: targetIndex)
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             applyToolbarCustomization(animated: true)
         }
     }
@@ -6639,8 +6693,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // 3. Left & Right movable action capsules (exact user-defined side + slot ordering!)
         let leftOrder = store.leftActionOrder
         let rightOrder = store.rightActionOrder
-        leftCustomActionCapsule.applyNativeButtonOrder(leftOrder.map(\.rawValue))
-        rightActionCapsule.applyNativeButtonOrder(rightOrder.map(\.rawValue))
+        leftCustomActionCapsule.applyNativeButtonOrder(leftOrder.map(\.rawValue), animated: animated)
+        rightActionCapsule.applyNativeButtonOrder(rightOrder.map(\.rawValue), animated: animated)
 
         for actionID in CustomizableToolbarItemID.allMovableActions {
             let onLeft = leftOrder.contains(actionID)
@@ -6697,15 +6751,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 isLoading: tab.isLoading,
                 progress: tab.estimatedProgress,
                 isActive: isAct,
-                isPinned: pinnedTabIDs.contains(tab.tabID)
+                isPinned: pinnedTabIDs.contains(tab.tabID),
+                audio: tab.isAudioMuted ? .muted : (tab.isPlayingAudio ? .playing : .none)
             )
         }
         let layout = BrowserSettings.shared.tabLayout
         syncDistractionControlBadge()
 
-        // Back/forward first: animate back/forward button show/hide on its own, while snapping surrounding
-        // toolbar chain positions immediately (`animateToolbarChain: false`) so extensions and address bar
-        // never slide sideways with animation when `< >` shows or hides.
+        // Unified toolbar & tab transition: back/forward `< >` morphing (0 <-> 36 <-> 72pt), extensions,
+        // and the compact tab bar glide together on one critically damped 120Hz curve with zero delayed snap.
         var animateBackForwardPop = false
         if isOverviewToolbarActive {
             backForwardCapsule.setEnabled(false, for: "back")
@@ -6725,7 +6779,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let canShare = !(activeTab?.isNativeInternalPage ?? true)
             rightActionCapsule.setEnabled(canShare, for: "share")
         }
-        updateToolbarExtensionConstraints(animated: animateBackForwardPop, animateToolbarChain: false) { [self] syncDuration, syncTiming in
+        updateToolbarExtensionConstraints(animated: animateBackForwardPop, animateToolbarChain: true) { [self] syncDuration, syncTiming in
             self.tabAddressBar.update(
                 items: items,
                 animated: animatedTabBar,
@@ -6795,34 +6849,44 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let chainAnimationInFlight = !animated && CACurrentMediaTime() < toolbarChainAnimatingUntil
         let keepClusterVisibleForPopOut = (isHidingCluster && animated && !animateToolbarChain)
             || (!hasBackForwardContent && chainAnimationInFlight && pendingBackForwardCollapseWidth != nil)
+        let keepButtonsVisibleWhileDissolvingOut = isHidingCluster && animated && animateToolbarChain
 
         let animateButtonsInsideCluster = animated && !wasBackForwardClusterHidden && hasBackForwardContent
-        if !keepClusterVisibleForPopOut {
-            if backFwdEnabled && forceShowDisabledArrows {
-                // Exact macOS 27.3 Safari (`sep3_unfoc`, `vert3`): Separate & Vertical layouts ALWAYS display both `< | >`.
-                backForwardCapsule.setHidden(false, for: "back", animated: animateButtonsInsideCluster)
-                backForwardCapsule.setHidden(false, for: "forward", animated: animateButtonsInsideCluster)
-            } else if !backFwdEnabled {
-                backForwardCapsule.setHidden(true, for: "back", animated: animateButtonsInsideCluster)
-                backForwardCapsule.setHidden(true, for: "forward", animated: animateButtonsInsideCluster)
-            } else {
-                // Exact macOS 27.3 Safari Compact mode (`14_back_appear`, `15_fwd_appear`):
-                // - No history -> BOTH hidden
-                // - canBack && !canFwd -> ONLY Back `<` shown (circular 36pt glass pill)
-                // - canFwd -> BOTH `< | >` shown in merged 72pt capsule with center hairline divider!
-                let showBack = canBack || canFwd
-                let showForward = canFwd
-                backForwardCapsule.setHidden(!showBack, for: "back", animated: animateButtonsInsideCluster)
-                backForwardCapsule.setHidden(!showForward, for: "forward", animated: animateButtonsInsideCluster)
-            }
+        let desiredHideBack: Bool
+        let desiredHideForward: Bool
+        if backFwdEnabled && forceShowDisabledArrows {
+            desiredHideBack = false
+            desiredHideForward = false
+        } else if !backFwdEnabled {
+            desiredHideBack = true
+            desiredHideForward = true
+        } else {
+            let showBack = canBack || canFwd
+            let showForward = canFwd
+            desiredHideBack = !showBack
+            desiredHideForward = !showForward
         }
-        let targetBackW: CGFloat = hasBackForwardContent ? backForwardCapsule.currentRequiredWidth : 0.0
+        // When animating the full toolbar chain (`<` <-> `< | >`), defer `backForwardCapsule.setHidden` into the
+        // unified `NSAnimationContext` AFTER `backForwardWidthConstraint` updates so `GlassActionCapsule` never
+        // lays out at 72pt inside a 36pt cluster for 1-2 frames.
+        let deferButtonMorphToUnifiedContext = animateButtonsInsideCluster && animateToolbarChain
+        if !keepClusterVisibleForPopOut && !keepButtonsVisibleWhileDissolvingOut && !deferButtonMorphToUnifiedContext {
+            backForwardCapsule.setHidden(desiredHideBack, for: "back", animated: animateButtonsInsideCluster)
+            backForwardCapsule.setHidden(desiredHideForward, for: "forward", animated: animateButtonsInsideCluster)
+        }
+        let targetBackW: CGFloat = hasBackForwardContent
+            ? (deferButtonMorphToUnifiedContext
+                ? backForwardCapsule.requiredWidth(hiddenOverrides: ["back": desiredHideBack, "forward": desiredHideForward])
+                : backForwardCapsule.currentRequiredWidth)
+            : 0.0
         let currentBackW: CGFloat = backForwardWidthConstraint?.constant ?? 0.0
         let isShrinkingInsideCluster = animated && !animateToolbarChain && !wasBackForwardClusterHidden && hasBackForwardContent && (targetBackW < currentBackW - 0.5)
 
         if hasBackForwardContent {
             if animated || !chainAnimationInFlight {
                 backForwardCluster.layer?.removeAnimation(forKey: "backForwardClusterPopOut")
+                backForwardCluster.layer?.removeAnimation(forKey: "backForwardClusterFadeOut")
+                backForwardCluster.layer?.opacity = 1.0
             }
             backForwardCluster.isHidden = false
             if animated && wasBackForwardClusterHidden {
@@ -6834,6 +6898,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         } else if !animated && !chainAnimationInFlight {
             pendingBackForwardCollapseWidth = nil
             backForwardCluster.layer?.removeAnimation(forKey: "backForwardClusterPopOut")
+            backForwardCluster.layer?.removeAnimation(forKey: "backForwardClusterFadeOut")
+            backForwardCluster.layer?.opacity = 1.0
             backForwardCluster.isHidden = true
             backForwardCluster.alphaValue = 1.0
         }
@@ -7032,21 +7098,28 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 snapToolbarChain()
             }
         } else if animated {
-            let duration: TimeInterval = isHidingCluster ? 0.16 : 0.22
+            backForwardAnimToken &+= 1
+            let token = backForwardAnimToken
+            pendingBackForwardCollapseWidth = nil
+            let duration: TimeInterval = SafariMetrics.tabSwitchTransitionDuration
             let timing = SafariMetrics.tabReflowTimingFunction()
             toolbarChainAnimatingUntil = CACurrentMediaTime() + duration
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = duration
                 ctx.timingFunction = timing
                 ctx.allowsImplicitAnimation = true
-                // Final constants + ONE layout pass inside the implicit context: every view (and the address bar)
-                // gets its final frame now and animates to it on the GPU.
+                // Final constants + ONE layout pass inside the implicit context: every toolbar cluster and the
+                // compact tab bar glide smoothly together on the GPU in 120Hz lockstep (zero delayed snap).
                 if afterLayout != nil {
                     tabAddressBar.suppressNextBoundsLayout = true
                 } else {
                     tabAddressBar.animateNextWidthChange(duration: duration, timingFunction: timing)
                 }
                 apply(false)
+                if deferButtonMorphToUnifiedContext {
+                    self.backForwardCapsule.setHidden(desiredHideBack, for: "back", animated: true, insideEnclosingAnimation: true)
+                    self.backForwardCapsule.setHidden(desiredHideForward, for: "forward", animated: true, insideEnclosingAnimation: true)
+                }
                 self.toolbarBarView.layoutSubtreeIfNeeded()
                 if let afterLayout {
                     tabAddressBar.suppressNextBoundsLayout = false
@@ -7054,46 +7127,66 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 }
                 if hasBackForwardContent && wasBackForwardClusterHidden {
                     self.backForwardCluster.animator().alphaValue = 1.0
-                } else if isHidingCluster {
-                    self.backForwardCluster.animator().alphaValue = 0.0
                 }
             }, completionHandler: { [weak self] in
-                guard let self else { return }
+                guard let self, self.backForwardAnimToken == token else { return }
+                self.toolbarChainAnimatingUntil = 0
                 if (self.backForwardWidthConstraint?.constant ?? 0) <= 0.5 {
+                    self.backForwardCluster.layer?.removeAnimation(forKey: "backForwardClusterPopOut")
+                    self.backForwardCluster.layer?.removeAnimation(forKey: "backForwardClusterFadeOut")
+                    self.backForwardCluster.layer?.opacity = 1.0
                     self.backForwardCluster.isHidden = true
                     self.backForwardCluster.alphaValue = 1.0
+                    self.backForwardCapsule.setHidden(true, for: "back", animated: false)
+                    self.backForwardCapsule.setHidden(true, for: "forward", animated: false)
                 }
             })
             if hasBackForwardContent && wasBackForwardClusterHidden, let layer = backForwardCluster.layer {
-                let cx = max(18.0, backForwardCluster.bounds.midX)
+                layer.removeAnimation(forKey: "backForwardClusterPopOut")
+                layer.removeAnimation(forKey: "backForwardClusterFadeOut")
+                layer.opacity = 1.0
+                // Anchor slightly toward left edge so `< >` blooms cleanly beside Sidebar without poking Extensions
+                let cx = max(10.0, backForwardCluster.bounds.width * 0.25)
                 let cy = max(18.0, backForwardCluster.bounds.midY)
                 var fromT = CATransform3DIdentity
                 fromT = CATransform3DTranslate(fromT, cx, cy, 0)
-                fromT = CATransform3DScale(fromT, 0.55, 0.55, 1.0)
+                fromT = CATransform3DScale(fromT, 0.84, 0.84, 1.0)
                 fromT = CATransform3DTranslate(fromT, -cx, -cy, 0)
                 let spring = CASpringAnimation(keyPath: "transform")
                 spring.preferFullRefreshRate()
                 spring.mass = 1.0
-                spring.stiffness = 460.0
-                spring.damping = 28.0
+                spring.stiffness = 620.0
+                spring.damping = 49.8
                 spring.initialVelocity = 0.0
                 spring.fromValue = NSValue(caTransform3D: fromT)
                 spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
                 spring.duration = spring.settlingDuration
                 layer.add(spring, forKey: "backForwardClusterPopIn")
             } else if isHidingCluster, let layer = backForwardCluster.layer {
-                let cx = max(18.0, backForwardCluster.bounds.midX)
+                // Swift 100ms dissolve-out ahead of gliding Extensions so they never collide visually
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.preferFullRefreshRate()
+                fade.fromValue = layer.presentation()?.opacity ?? layer.opacity
+                fade.toValue = 0.0
+                fade.duration = 0.10
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                fade.fillMode = .forwards
+                fade.isRemovedOnCompletion = false
+                layer.opacity = 0.0
+                layer.add(fade, forKey: "backForwardClusterFadeOut")
+
+                let cx = max(10.0, backForwardCluster.bounds.width * 0.25)
                 let cy = max(18.0, backForwardCluster.bounds.midY)
                 var toT = CATransform3DIdentity
                 toT = CATransform3DTranslate(toT, cx, cy, 0)
-                toT = CATransform3DScale(toT, 0.65, 0.65, 1.0)
+                toT = CATransform3DScale(toT, 0.84, 0.84, 1.0)
                 toT = CATransform3DTranslate(toT, -cx, -cy, 0)
                 let shrink = CABasicAnimation(keyPath: "transform")
                 shrink.preferFullRefreshRate()
                 shrink.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
                 shrink.toValue = NSValue(caTransform3D: toT)
-                shrink.duration = 0.16
-                shrink.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                shrink.duration = 0.12
+                shrink.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 layer.add(shrink, forKey: "backForwardClusterPopOut")
             }
         } else {
@@ -8442,6 +8535,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         } else {
             snap = tab.cachedSnapshot ?? NavigationSnapshotStore.shared.snapshot(tabID: tab.tabID, entryID: tab.currentNavigationEntryID)?.image
         }
+        if snap == nil, !tab.isNativeInternalPage, tab.currentURL?.isWebURL == true {
+            // Never on screen (opened in the background): capture it now and fill the card in when it lands.
+            tab.captureSnapshot(forceRefresh: true) { [weak self, weak tab] image in
+                guard let self, let tab, let image else { return }
+                self.tabHoverPreviewController.updateSnapshot(tabID: tab.tabID, image: image)
+            }
+        }
 
         let item = TabHoverPreviewController.PreviewItem(
             tabID: tab.tabID,
@@ -9013,6 +9113,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 }
             }
         }
+        if !isLoading && tab !== activeTab && !tab.isNativeInternalPage && tab.cachedSnapshot == nil &&
+            tab.currentURL?.isWebURL == true && tabLoadErrors[tab.tabID] == nil {
+            // A tab opened in the background has never been on screen, so it has no preview for tab hover or
+            // Tab Overview (and nothing to cover its first reveal). Render one off screen once it settles.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak tab] in
+                guard let self, let tab, tab !== self.activeTab, tab.cachedSnapshot == nil, !tab.isLoading,
+                      self.tabs.contains(where: { $0 === tab }) else { return }
+                tab.captureSnapshot(forceRefresh: true) { _ in }
+            }
+        }
         refreshToolbarUI()
         if tab === activeTab {
             elasticScrollEngine.notifyPageLoadingStateChanged(isLoading: isLoading)
@@ -9413,8 +9523,23 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNativeVideo id: String, srcURL: String, rect: NSRect, visible: Bool, autoplay: Bool) {
         if id == "fullscreen-painted" {
+            if srcURL == "fs" {
+                fsLog("page painted signal (double rAF) at fullscreen size")
+                htmlVideoFullscreenController?.notePagePaintedAtFullscreenSize()
+                return
+            }
             htmlFullscreenPaintedSignalAt = CACurrentMediaTime()
             fsLog("page painted signal (double rAF) at windowed size")
+            return
+        }
+        if id == "fullscreen-will-exit" {
+            if let fsController = htmlVideoFullscreenController {
+                fsController.beginDeferredPageExit(videoSize: rect.size) { [weak tab] in
+                    tab?.executeJavaScript("window.__sxProceedExitFullscreen && window.__sxProceedExitFullscreen();")
+                }
+            } else {
+                tab.executeJavaScript("window.__sxProceedExitFullscreen && window.__sxProceedExitFullscreen();")
+            }
             return
         }
         if id == "fullscreen-frame" {
@@ -9427,6 +9552,33 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             guard rect.width > 40 && rect.height > 40 else { return }
             lastKnownNativeVideoRectByTabID[tab.tabID] = (rect, CACurrentMediaTime())
             if srcURL == "video" { htmlFullscreenSourceFillTabIDs.insert(tab.tabID) } else { htmlFullscreenSourceFillTabIDs.remove(tab.tabID) }
+            if !isHTMLFullscreenActive, srcURL == "video", let win = window, win.isVisible {
+                let topInset = min(max(0, webPageTopInset), max(0, webContentHost.bounds.height - 60))
+                let topOffset = tab.usesNativeTopContentInset ? topInset : 0
+                let zoom = max(0.25, CGFloat(tab.pageZoomFactor))
+                let w = rect.width * zoom, h = rect.height * zoom
+                let x = rect.minX * zoom, yTopDown = rect.minY * zoom + topOffset
+                let localRect = NSRect(x: x, y: webContentHost.bounds.height - yTopDown - h, width: w, height: h)
+                let visiblePageLocal = NSRect(x: webContentHost.bounds.minX, y: webContentHost.bounds.minY,
+                                              width: webContentHost.bounds.width, height: max(1.0, webContentHost.bounds.height - topInset))
+                let clipped = localRect.intersection(visiblePageLocal)
+                if clipped.width > 40 && clipped.height > 40 {
+                    let screenRect = win.convertToScreen(webContentHost.convert(clipped, to: nil))
+                    let tabID = tab.tabID
+                    let started = CACurrentMediaTime()
+                    HDRWindowFrameCapture.capture(
+                        windowNumber: win.windowNumber,
+                        windowFrame: win.frame,
+                        screenRect: screenRect,
+                        scale: win.backingScaleFactor,
+                        timeout: 0.10
+                    ) { [weak self] hdrImage in
+                        guard let self, let hdrImage else { return }
+                        self.fsLog("enter HDR capture \(hdrImage.width)x\(hdrImage.height) in \(Int((CACurrentMediaTime() - started) * 1000))ms")
+                        self.receiveHTMLFullscreenCapturedStill(hdrImage, isHDR: true, forTabID: tabID)
+                    }
+                }
+            }
             if htmlFullscreenTabID == tab.tabID, htmlFullscreenSavedSourceLocalRect == nil {
                 htmlVideoFullscreenController?.fillsSourceRect = htmlFullscreenSourceFillTabIDs.contains(tab.tabID)
             }
@@ -9448,6 +9600,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         } else {
             lastKnownNativeVideoRectByTabID.removeValue(forKey: tab.tabID)
         }
+    }
+
+    func tabEngineDidChangeAudioState(_ tab: BrowserTabEngine) {
+        guard tabs.contains(where: { $0 === tab }) else { return }
+        refreshToolbarUI(animatedTabBar: false)
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didChangeFullscreenMode fullscreen: Bool) {
@@ -9569,7 +9726,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let w = cached.rect.width * zoom
             let h = cached.rect.height * zoom
             let x = cached.rect.minX * zoom
-            let yTopDown = cached.rect.minY * zoom
+            // CSS getBoundingClientRect().top starts at the page viewport, below Chromium's native top inset.
+            let yTopDown = cached.rect.minY * zoom + (tab.usesNativeTopContentInset ? topInset : 0)
             let yAppKit = hostBounds.height - yTopDown - h
             let localVideo = NSRect(x: x, y: yAppKit, width: w, height: h).intersection(visiblePageLocal)
             if localVideo.width > 40 && localVideo.height > 40 {
@@ -9585,6 +9743,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         fputs(String(format: "[vfs %.3f] %@\n", CACurrentMediaTime(), msg()), stderr)
     }
 
+    private func receiveHTMLFullscreenCapturedStill(_ image: CGImage, isHDR: Bool, forTabID tabID: String) {
+        let now = CACurrentMediaTime()
+        if let existing = htmlFullscreenVideoStill,
+           existing.tabID == tabID, existing.isHDR && !isHDR && (now - existing.at) < 2.0 {
+            return
+        }
+        htmlFullscreenVideoStill = (tabID, image, isHDR, now)
+        if tabID == htmlFullscreenPlaceholderTabID || tabID == htmlFullscreenTabID {
+            htmlVideoFullscreenController?.receiveVideoStill(image, isHDR: isHDR)
+        }
+        applyHTMLFullscreenVideoStill()
+    }
+
     private func receiveHTMLFullscreenVideoStill(dataURL: String, for tab: BrowserTabEngine) {
         guard let comma = dataURL.firstIndex(of: ","), dataURL.hasPrefix("data:image/") else { return }
         let b64 = String(dataURL[dataURL.index(after: comma)...])
@@ -9595,28 +9766,35 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
               let src = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
         else { return }
-        htmlFullscreenVideoStill = (tab.tabID, image, started)
-        if tab.tabID == htmlFullscreenPlaceholderTabID { htmlVideoFullscreenController?.receiveVideoStill(image) }
         fsLog("video still \(image.width)x\(image.height) decoded in \(Int((CACurrentMediaTime() - started) * 1000))ms")
-        applyHTMLFullscreenVideoStill()
+        receiveHTMLFullscreenCapturedStill(image, isHDR: false, forTabID: tab.tabID)
     }
 
     /// Paints the latest video still over the placeholder's video rect, so the browser window shows the frame
     /// the user just saw (the standby page copy can be ~40 s old: a different scene, or the page-load spinner).
     private func applyHTMLFullscreenVideoStill() {
+        let freshEntry = htmlFullscreenVideoStill.flatMap {
+            $0.tabID == htmlFullscreenPlaceholderTabID && CACurrentMediaTime() - $0.at < 5.0 ? $0 : nil
+        }
+        let fresh = freshEntry?.image
+        // Blanked: a black player even without a still (the standby page copy has an old frame there).
         guard let placeholder = htmlFullscreenBrowserPlaceholderLayer,
-              let still = htmlFullscreenVideoStill, still.tabID == htmlFullscreenPlaceholderTabID,
-              CACurrentMediaTime() - still.at < 5.0,
+              fresh != nil || htmlFullscreenPlaceholderStillBlanked,
               let rect = htmlFullscreenSavedSourceLocalRect else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let layer = htmlFullscreenVideoStillLayer ?? CALayer()
         layer.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "opacity": NSNull()]
         layer.contentsGravity = .resizeAspectFill
+        let isHDR = freshEntry?.isHDR == true
+        layer.contentsFormat = isHDR ? .RGBA16Float : .RGBA8Uint
+        if #available(macOS 14.0, *) {
+            layer.preferredDynamicRange = isHDR ? .high : .standard
+        }
         layer.masksToBounds = true
         layer.backgroundColor = NSColor.black.cgColor
         layer.frame = rect
-        layer.contents = still.image
+        layer.contents = htmlFullscreenPlaceholderStillBlanked ? nil : fresh
         if layer.superlayer !== placeholder { placeholder.addSublayer(layer) }
         htmlFullscreenVideoStillLayer = layer
         CATransaction.commit()
@@ -9654,6 +9832,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         htmlFullscreenBrowserPlaceholderLayer = placeholder
         htmlFullscreenPlaceholderTabID = tab.tabID
         htmlFullscreenVideoStillLayer = nil
+        htmlFullscreenPlaceholderStillBlanked = false
         applyHTMLFullscreenVideoStill()
         CATransaction.commit()
         CATransaction.flush()
@@ -9667,13 +9846,24 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         htmlFullscreenVideoStillLayer = nil
         htmlFullscreenVideoStill = nil
         htmlFullscreenPlaceholderTabID = nil
+        htmlFullscreenPlaceholderStillBlanked = false
         if animated {
             CATransaction.begin()
-            CATransaction.setAnimationDuration(0.10)
+            CATransaction.setAnimationDuration(0.14)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
             CATransaction.setCompletionBlock {
                 placeholder.removeFromSuperlayer()
             }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.preferFullRefreshRate()
+            fade.fromValue = 1.0
+            fade.toValue = 0.0
+            fade.duration = 0.14
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            fade.fillMode = .forwards
+            fade.isRemovedOnCompletion = false
             placeholder.opacity = 0.0
+            placeholder.add(fade, forKey: "sxPlaceholderFade")
             CATransaction.commit()
         } else {
             CATransaction.begin()
@@ -9741,7 +9931,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     self.fsLog("returned tab size matched after \(Int((now - started) * 1000))ms")
                 }
                 if matchedAt != nil, paintedAt == nil, !copyInFlight, now - lastCopyAt >= 0.05,
-                   self.htmlFullscreenPaintedSignalAt == nil, now - started >= 0.6 {
+                   self.htmlFullscreenPaintedSignalAt == nil, now - started >= 1.4 {  // after the page's settle window (<=1.2 s)
                     copyInFlight = true
                     lastCopyAt = now
                     tab.refreshCurrentFrame { surface, _ in
@@ -9757,12 +9947,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     }
                 }
             }
-            // Two frames of margin after the rAF signal (it lands ~1 frame before the paint is on screen).
-            let signalled = self.htmlFullscreenPaintedSignalAt.map { now - $0 >= 0.034 } ?? false
+            // One frame of margin after the rAF signal, and never remove before the fullscreen window has finished
+            // exiting its Space (since the tab may be returned early in parallel with the Space exit slide).
+            let fsWindowGone = self.htmlVideoFullscreenController == nil || !(self.htmlVideoFullscreenController?.window?.isVisible ?? false)
+            let signalled = self.htmlFullscreenPaintedSignalAt.map { now - $0 >= 0.017 } ?? false
             let copied = paintedAt.map { now - $0 >= 0.017 } ?? false
-            let settled = matchedAt != nil && (signalled || copied)
-            let debugNoHold = ProcessInfo.processInfo.environment["SAFARIUM_FS_DEBUG_NO_HOLD"] == "1" && matchedAt != nil
-            guard settled || debugNoHold || (now - started) >= 1.5 else { return }
+            let settled = fsWindowGone && matchedAt != nil && (signalled || copied)
+            let debugNoHold = fsWindowGone && ProcessInfo.processInfo.environment["SAFARIUM_FS_DEBUG_NO_HOLD"] == "1" && matchedAt != nil
+            guard settled || debugNoHold || (fsWindowGone && (now - started) >= 1.5) || (now - started) >= 2.5 else { return }
             t.invalidate()
             self.htmlFullscreenPlaceholderTimer = nil
             self.fsLog("placeholder removal after \(Int((now - started) * 1000))ms matched=\(matchedAt != nil) signal=\(self.htmlFullscreenPaintedSignalAt.map { Int(($0 - started) * 1000) } ?? -1) copy=\(paintedAt.map { Int(($0 - started) * 1000) } ?? -1)")
@@ -9787,6 +9979,31 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 let fsController = HTMLVideoFullscreenWindowController(screen: screen)
                 fsController.fillsSourceRect = htmlFullscreenSavedSourceLocalRect != nil && htmlFullscreenSourceFillTabIDs.contains(tab.tabID)
                 htmlVideoFullscreenController = fsController
+                fsController.browserWindow = win
+                fsController.onExitStillAnchored = { [weak self] in
+                    guard let self else { return }
+                    self.htmlFullscreenPlaceholderStillBlanked = true
+                    self.applyHTMLFullscreenVideoStill()
+                }
+                fsController.onWillStartLiveExit = { [weak self, weak tab] in
+                    self?.requestHTMLFullscreenExitVideoStill(for: tab)
+                }
+                fsController.onExitStillLanded = { [weak self] in
+                    guard let self, self.htmlFullscreenPlaceholderStillBlanked else { return }
+                    self.htmlFullscreenPlaceholderStillBlanked = false
+                    self.applyHTMLFullscreenVideoStill()
+                }
+                fsController.onExitHDRStillCaptured = { [weak self, weak tab] image, isHDR in
+                    guard let self, let tab else { return }
+                    self.receiveHTMLFullscreenCapturedStill(image, isHDR: isHDR, forTabID: tab.tabID)
+                }
+                fsController.onRequestFallbackExitStill = { [weak self, weak tab] in
+                    self?.requestHTMLFullscreenExitVideoStill(for: tab)
+                }
+                // The enter still usually lands before the controller exists: it is the frozen frame for enter zoom.
+                if let still = htmlFullscreenVideoStill, still.tabID == tab.tabID, CACurrentMediaTime() - still.at < 2.0 {
+                    fsController.receiveVideoStill(still.image, isHDR: still.isHDR)
+                }
 
                 // The page's still stream only feeds the placeholder during the prep; stop its canvas readbacks of
                 // the HDR video before the zoom shows the live video (a black first zoom frame was seen with it on).
@@ -9803,6 +10020,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     self.htmlFullscreenTabID = nil
                     self.enteredMacFullScreenForHTMLVideo = false
                     tab?.exitHTMLFullscreen()
+                }
+                fsController.onPrepareTabForWindowedReturn = { [weak self] tab in
+                    guard let self, self.tabs.contains(where: { $0.tabID == tab.tabID }) else { return }
+                    // Pre-size the hidden tab to its windowed dimensions during `preShrinkExit` (before the Space
+                    // slide starts) so Blink completes windowed YouTube relayout before WindowServer slides Spaces.
+                    self.syncPageTopInset(for: tab)
+                    let targetSize = self.webContentHost.contentFrame.size
+                    if targetSize.width > 40, targetSize.height > 40 {
+                        tab.contentView.frame = NSRect(origin: .zero, size: targetSize)
+                    }
                 }
                 fsController.onReturnTabToBrowser = { [weak self] returnedTab in
                     guard let self, self.tabs.contains(where: { $0.tabID == returnedTab.tabID }) else { return }
@@ -9830,11 +10057,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     self.htmlVideoFullscreenController = nil
                     self.htmlFullscreenSavedSourceLocalRect = nil
                     self.enteredMacFullScreenForHTMLVideo = false
-                    tab?.setPreviewSnapshotPaused(false)
-                    tab?.setAutomaticTopEdgeSamplingEnabled(true)
                     self.window?.makeKeyAndOrderFront(nil)
                     if let tab, tab === self.activeTab {
                         tab.focusWebContent()
+                    }
+                    // Defer preview snapshot & top-edge GPU readbacks slightly until the placeholder fade finishes
+                    // so CopyFromSurface never stalls the exit reveal.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak tab] in
+                        tab?.setPreviewSnapshotPaused(false)
+                        tab?.setAutomaticTopEdgeSamplingEnabled(true)
                     }
                 }
 
@@ -9873,12 +10104,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 // messages can lose the race to the mode change; reparenting without them showed the minutes-old
                 // standby copy (other scene) for ~10 frames. Wait for both, at most 80 ms (usually 0).
                 htmlFullscreenLaunchPending = true
-                let deadline = CACurrentMediaTime() + 0.08
+                let deadline = CACurrentMediaTime() + 0.12
+                let waitForHDR = CGPreflightScreenCaptureAccess()
                 func attempt() {
                     guard htmlFullscreenLaunchPending, htmlFullscreenAnimationToken == token, isHTMLFullscreenActive,
                           tabs.contains(where: { $0 === tab }) else { return }
                     let now = CACurrentMediaTime()
-                    let haveStill = htmlFullscreenVideoStill.map { $0.tabID == tab.tabID && now - $0.at < 1.0 } ?? false
+                    let stillEntry = htmlFullscreenVideoStill.flatMap { ($0.tabID == tab.tabID && now - $0.at < 1.0) ? $0 : nil }
+                    let haveStill = stillEntry != nil && (!waitForHDR || stillEntry!.isHDR)
                     let haveRect = lastKnownNativeVideoRectByTabID[tab.tabID].map { now - $0.updatedAt < 1.0 } ?? false
                     guard (haveStill && haveRect) || now >= deadline else {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.005) { attempt() }
@@ -9886,7 +10119,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     }
                     htmlFullscreenLaunchPending = false
                     if htmlFullscreenSavedSourceLocalRect == nil { _ = htmlFullscreenSourceScreenRect(for: tab) }
-                    fsLog("launch after waiting \(Int((now - deadline + 0.08) * 1000))ms still=\(haveStill) rect=\(haveRect)")
+                    fsLog("launch after waiting \(Int((now - deadline + 0.12) * 1000))ms still=\(stillEntry != nil) hdr=\(stillEntry?.isHDR == true) rect=\(haveRect)")
                     launchDedicatedHTMLVideoFullscreen(tab: tab, win: win, screen: screen, freshSurface: nil)
                 }
                 attempt()
@@ -9991,7 +10224,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
             if let fsController = htmlVideoFullscreenController {
                 enteredMacFullScreenForHTMLVideo = false
-                requestHTMLFullscreenExitVideoStill(for: tab)
+                if let s = htmlFullscreenVideoStill, s.tabID == (tab?.tabID ?? htmlFullscreenPlaceholderTabID),
+                   CACurrentMediaTime() - s.at < 0.6 {
+                    // Already captured a fresh exit still in `beginDeferredPageExit` / `userRequestedExit`.
+                } else {
+                    requestHTMLFullscreenExitVideoStill(for: tab)
+                }
                 fsController.beginExit()
                 return
             }

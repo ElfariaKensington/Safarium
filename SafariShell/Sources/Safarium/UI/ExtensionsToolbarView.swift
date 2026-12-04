@@ -145,7 +145,7 @@ final class ExtensionsToolbarCoordinator {
             if let sender = note.object as AnyObject?, sender === self { return }
             guard (note.userInfo?["isPrivate"] as? Bool) == self.isPrivate else { return }
             let items = Array(self.allExtensionsByID.values)
-            self.update(extensions: items)
+            self.update(extensions: items, animated: true)
             self.onLayoutNeedsUpdate?(true)
             self.onToolbarItemsDidChange?()
         }
@@ -254,7 +254,7 @@ final class ExtensionsToolbarCoordinator {
         }
     }
 
-    func update(extensions newExtensions: [BrowserExtensionItem]) {
+    func update(extensions newExtensions: [BrowserExtensionItem], animated: Bool = false) {
         guard dragSession == nil else { return }
         flushPendingDropCleanup()
 
@@ -265,7 +265,7 @@ final class ExtensionsToolbarCoordinator {
         for zone in ExtensionToolbarZone.standaloneZones {
             let ids = resolved.standalone[zone.rawValue] ?? []
             let items = ids.compactMap { allExtensionsByID[$0] }
-            capsules[zone]?.update(extensions: items)
+            capsules[zone]?.update(extensions: items, animated: animated)
             capsules[zone]?.apply(theme: currentTheme, animated: false)
         }
 
@@ -278,11 +278,16 @@ final class ExtensionsToolbarCoordinator {
             var extButtons: [ExtensionToolbarIconButton] = []
             for token in tokens where token.hasPrefix("ext:") {
                 let id = String(token.dropFirst("ext:".count))
-                if let item = allExtensionsByID[id] {
+                guard let item = allExtensionsByID[id] else { continue }
+                // Keep the icon that is already there so an add/remove elsewhere slides it instead of rebuilding it.
+                if let kept = grp.anchorExtensionButton(forExtensionID: id) as? ExtensionToolbarIconButton {
+                    kept.update(item: item)
+                    extButtons.append(kept)
+                } else {
                     extButtons.append(makeWiredExtensionButton(for: item))
                 }
             }
-            grp.setMergedExtensions(extButtons, tokenOrder: tokens)
+            grp.setMergedExtensions(extButtons, tokenOrder: tokens, animated: animated)
         }
     }
 
@@ -306,7 +311,7 @@ final class ExtensionsToolbarCoordinator {
         }
         persistLayout()
         let items = Array(allExtensionsByID.values)
-        update(extensions: items)
+        update(extensions: items, animated: true)
         onLayoutNeedsUpdate?(true)
     }
 
@@ -318,7 +323,7 @@ final class ExtensionsToolbarCoordinator {
             UserDefaults.standard.removeObject(forKey: Self.legacyOrderDefaultsKey)
         }
         let items = Array(allExtensionsByID.values).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        update(extensions: items)
+        update(extensions: items, animated: true)
         persistLayout()
         onLayoutNeedsUpdate?(true)
     }
@@ -331,14 +336,40 @@ final class ExtensionsToolbarCoordinator {
         }
     }
 
+    /// Gap opened while a Customize Toolbar tile is dragged over the toolbar; a drop lands in it.
+    private var sheetDropPreview: (zone: ExtensionToolbarZone, index: Int)?
+
+    func previewSheetDrop(atWindowPoint ptInWindow: NSPoint?) {
+        guard dragSession == nil, let landmarks = landmarkProvider?() else { return }
+        var next: (zone: ExtensionToolbarZone, index: Int)?
+        if let pt = ptInWindow {
+            let cursor = landmarks.toolbarView.convert(pt, from: nil)
+            if !isPointOutsideToolbar(cursor, toolbarBounds: landmarks.toolbarView.bounds) {
+                let zone = resolveTargetZone(cursorX: cursor.x, currentZone: sheetDropPreview?.zone ?? .leftOfAddressBar,
+                                             landmarks: landmarks)
+                let current = sheetDropPreview?.zone == zone ? sheetDropPreview?.index : nil
+                next = (zone, insertionIndex(in: zone, atWindowPoint: pt, currentIndex: current))
+            }
+        }
+        if next?.zone == sheetDropPreview?.zone && next?.index == sheetDropPreview?.index { return }
+        if let prev = sheetDropPreview, prev.zone != next?.zone {
+            setPlaceholder(nil, in: prev.zone, animated: true)
+        }
+        if let next { setPlaceholder(next.index, in: next.zone, animated: true) }
+        sheetDropPreview = next
+        onLayoutNeedsUpdate?(true)
+    }
+
     func placeExtensionFromSheet(_ item: BrowserExtensionItem, atWindowPoint ptInWindow: NSPoint) {
         allExtensionsByID[item.id] = item
         hiddenFromToolbarIDs.remove(item.id)
+        let preview = sheetDropPreview
+        sheetDropPreview = nil
 
         // Remove from any previous standalone or merged slot first
         for zone in ExtensionToolbarZone.standaloneZones {
             if let cap = capsules[zone], cap.extensions.contains(where: { $0.id == item.id }) {
-                cap.update(extensions: cap.extensions.filter { $0.id != item.id })
+                cap.update(extensions: cap.extensions.filter { $0.id != item.id }, animated: true)
             }
         }
         for zone in ExtensionToolbarZone.mergedGroupZones {
@@ -350,7 +381,11 @@ final class ExtensionsToolbarCoordinator {
 
         let targetZone: ExtensionToolbarZone
         let targetIndex: Int
-        if let landmarks = landmarkProvider?() {
+        if let preview {
+            // Land in the gap already open, which has the icon's width, so nothing around it moves.
+            targetZone = preview.zone
+            targetIndex = preview.index
+        } else if let landmarks = landmarkProvider?() {
             let cursorInToolbar = landmarks.toolbarView.convert(ptInWindow, from: nil)
             targetZone = resolveTargetZone(cursorX: cursorInToolbar.x, currentZone: .leftOfAddressBar, landmarks: landmarks)
             targetIndex = insertionIndex(in: targetZone, atWindowPoint: ptInWindow, currentIndex: nil)
@@ -364,9 +399,10 @@ final class ExtensionsToolbarCoordinator {
             grp.insertMergedExtensionButton(btn, atVisibleIndex: targetIndex)
         } else {
             let destCap = capsule(for: targetZone)
-            destCap.insertDetachedButton(btn, at: targetIndex)
+            destCap.insertDetachedButton(btn, at: targetIndex, animated: preview == nil)
             destCap.apply(theme: currentTheme, animated: false)
         }
+        ToolbarItemMotion.popIn(btn)
 
         persistLayout()
         onLayoutNeedsUpdate?(true)
@@ -556,7 +592,6 @@ final class ExtensionsToolbarCoordinator {
             self.dragSession = active
             NSCursor.disappearingItem.set()
             active.floatingView?.setMarkedForRemoval(true)
-            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
         }
 
         session.armRemovalWork = armWork
@@ -579,7 +614,6 @@ final class ExtensionsToolbarCoordinator {
         persistLayout()
         onLayoutNeedsUpdate?(true)
         onToolbarItemsDidChange?()
-        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
 
         if let floating = session.floatingView {
             floating.animateRemovePoof { [weak floating] in
@@ -648,7 +682,6 @@ final class ExtensionsToolbarCoordinator {
             session.landmarks = landmarks
             dragSession = session
 
-            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
             onLayoutNeedsUpdate?(false)
         }
 
@@ -700,7 +733,6 @@ final class ExtensionsToolbarCoordinator {
             dragSession = active
             setPlaceholder(targetIndex, in: targetZone, animated: true)
             onLayoutNeedsUpdate?(true)
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             return
         }
 
@@ -722,7 +754,6 @@ final class ExtensionsToolbarCoordinator {
             }
             setPlaceholder(targetIndex, in: targetZone, animated: true)
             onLayoutNeedsUpdate?(true)
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         }
     }
 
@@ -1031,7 +1062,7 @@ final class ExtensionsToolbarCapsuleView: NSView {
         }
     }
 
-    func update(extensions newExtensions: [BrowserExtensionItem]) {
+    func update(extensions newExtensions: [BrowserExtensionItem], animated: Bool = false) {
         if placeholderIndex == nil,
            iconButtons.count == newExtensions.count,
            zip(iconButtons, newExtensions).allSatisfy({ $0.0.item.id == $0.1.id }) {
@@ -1040,6 +1071,34 @@ final class ExtensionsToolbarCapsuleView: NSView {
                 btn.update(item: item)
             }
             syncHiddenState()
+            return
+        }
+
+        if animated, placeholderIndex == nil, window?.isVisible == true, !MotionPreference.reduced {
+            // Add/remove: icons that stay slide to their new slots, new ones pop in, removed ones fade out.
+            var kept = Dictionary(iconButtons.map { ($0.item.id, $0) }, uniquingKeysWith: { a, _ in a })
+            var next: [ExtensionToolbarIconButton] = []
+            var added: [ExtensionToolbarIconButton] = []
+            for item in newExtensions {
+                if let btn = kept.removeValue(forKey: item.id) {
+                    btn.update(item: item)
+                    next.append(btn)
+                } else {
+                    let btn = makeButton(for: item)
+                    iconsHostView.addSubview(btn)
+                    next.append(btn)
+                    added.append(btn)
+                }
+            }
+            for gone in kept.values { ToolbarItemMotion.fadeOutAndRemove(gone) }
+            self.extensions = newExtensions
+            iconButtons = next
+            syncHiddenState()
+            for (idx, btn) in iconButtons.enumerated() where added.contains(where: { $0 === btn }) {
+                btn.frame = slotFrame(forIndex: idx)
+            }
+            layoutButtons(animated: true)
+            added.forEach { ToolbarItemMotion.popIn($0) }
             return
         }
 
@@ -1089,7 +1148,10 @@ final class ExtensionsToolbarCapsuleView: NSView {
         } else {
             for (idx, btn) in iconButtons.enumerated() {
                 let visualSlot = (pIdx != nil && idx >= pIdx!) ? (idx + 1) : idx
-                btn.frame = slotFrame(forIndex: visualSlot)
+                let target = slotFrame(forIndex: visualSlot)
+                // Only real moves: `layout()` runs this on every pass (the capsule's width animating as a placeholder
+                // opens), and re-assigning an unchanged frame cut the icons' running slide short.
+                if btn.frame != target { btn.frame = target }
             }
         }
     }
@@ -1111,7 +1173,7 @@ final class ExtensionsToolbarCapsuleView: NSView {
         return btn
     }
 
-    func insertDetachedButton(_ button: ExtensionToolbarIconButton, at rawIndex: Int) {
+    func insertDetachedButton(_ button: ExtensionToolbarIconButton, at rawIndex: Int, animated: Bool = false) {
         let clamped = max(0, min(iconButtons.count, rawIndex))
         placeholderIndex = nil
         button.translatesAutoresizingMaskIntoConstraints = true
@@ -1120,7 +1182,12 @@ final class ExtensionsToolbarCapsuleView: NSView {
         iconButtons.insert(button, at: clamped)
         extensions.insert(button.item, at: clamped)
         syncHiddenState()
-        layoutButtons(animated: false)
+        if animated, window?.isVisible == true, !MotionPreference.reduced {
+            button.frame = slotFrame(forIndex: clamped)
+            layoutButtons(animated: true)
+        } else {
+            layoutButtons(animated: false)
+        }
     }
 
     func setPlaceholderIndex(_ index: Int?, animated: Bool) {

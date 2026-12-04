@@ -66,6 +66,8 @@ protocol BrowserTabEngineDelegate: AnyObject {
     func tabEngine(_ tab: BrowserTabEngine, didChangeURL url: URL?)
     func tabEngine(_ tab: BrowserTabEngine, didChangeTitle title: String)
     func tabEngine(_ tab: BrowserTabEngine, didChangeFullscreenMode fullscreen: Bool)
+    /// The tab started or stopped playing sound, or was muted or unmuted.
+    func tabEngineDidChangeAudioState(_ tab: BrowserTabEngine)
     func tabEngine(_ tab: BrowserTabEngine, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool)
     func tabEngine(_ tab: BrowserTabEngine, didUpdateProgress progress: Double)
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFavicon favicon: NSImage?)
@@ -113,6 +115,7 @@ enum RenderProcessTerminationReason: Equatable {
 
 extension BrowserTabEngineDelegate {
     func tabEngine(_ tab: BrowserTabEngine, didChangeFullscreenMode fullscreen: Bool) {}
+    func tabEngineDidChangeAudioState(_ tab: BrowserTabEngine) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFavicon favicon: NSImage?) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateFixedHeaderColor color: NSColor?) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNativeVideo id: String, srcURL: String, rect: NSRect, visible: Bool, autoplay: Bool) {}
@@ -306,6 +309,7 @@ protocol BrowserTabEngine: AnyObject {
     func savePageWithPanel(for window: NSWindow?, completion: ((Bool, URL?) -> Void)?)
     func setAudioMuted(_ muted: Bool)
     var isAudioMuted: Bool { get }
+    var isPlayingAudio: Bool { get }
     func closeTab()
     func attach(to parentView: NSView)
     func detachFromParentView()
@@ -493,6 +497,7 @@ extension BrowserTabEngine {
     func savePageWithPanel(for window: NSWindow?, completion: ((Bool, URL?) -> Void)?) { completion?(false, nil) }
     func setAudioMuted(_ muted: Bool) {}
     var isAudioMuted: Bool { false }
+    var isPlayingAudio: Bool { false }
 }
 
 /// A live `chrome.contextMenus` item registered by an installed MV3 extension.

@@ -460,6 +460,10 @@ final class CustomizeToolbarSheetView: NSView {
     var onDropNativeItem: ((CustomizableToolbarItemID, NSPoint) -> Void)?
     var onToggleExtension: ((BrowserExtensionItem, Bool) -> Void)?
     var onDropExtension: ((BrowserExtensionItem, NSPoint) -> Void)?
+    /// A tile is being dragged: the window point while it is over the toolbar (nil once it leaves or the drag ends),
+    /// so the toolbar can open a gap where the item would land.
+    var onPreviewNativeDrop: ((CustomizableToolbarItemID, NSPoint?) -> Void)?
+    var onPreviewExtensionDrop: ((BrowserExtensionItem, NSPoint?) -> Void)?
     var onResetDefaultSet: (() -> Void)?
     var onDismiss: (() -> Void)?
 
@@ -856,7 +860,6 @@ final class CustomizeToolbarSheetView: NSView {
                 guard let self else { return }
                 let nextVisible = !self.toolbarStore.isVisibleInToolbar(nativeID)
                 self.onToggleNativeItem?(nativeID, nextVisible)
-                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
                 self.rebuildPalette()
             }
             tile.onDragBegan = { [weak self, weak tile] event in
@@ -898,7 +901,6 @@ final class CustomizeToolbarSheetView: NSView {
                     self.hiddenExtensionIDs.insert(ext.id)
                 }
                 self.onToggleExtension?(ext, nextVisible)
-                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
                 self.rebuildPalette()
             }
             tile.onDragBegan = { [weak self, weak tile] event in
@@ -1010,23 +1012,42 @@ final class CustomizeToolbarSheetView: NSView {
             y: round(pt.y - ghost.bounds.height * 0.5)
         )
         CATransaction.commit()
+        let ptWin = event.locationInWindow
+        let over = isOverToolbar(ptWin) ? ptWin : nil
+        switch draggedPayload {
+        case .native(let id): onPreviewNativeDrop?(id, over)
+        case .ext(let ext): onPreviewExtensionDrop?(ext, over)
+        default: break
+        }
     }
 
-    private func endDrag(_ event: NSEvent) {
-        defer {
-            clearDragGhost()
-            draggedPayload = nil
-        }
-        guard let payload = draggedPayload else { return }
-        let ptWin = event.locationInWindow
+    private func isOverToolbar(_ ptWin: NSPoint) -> Bool {
         let toolbarRect = toolbarRectInWindowProvider?() ?? NSRect(
             x: 0,
             y: (window?.frame.height ?? 800) - 72,
             width: window?.frame.width ?? 1200,
             height: 72
         )
-        let droppedOnToolbar = toolbarRect.insetBy(dx: -16, dy: -24).contains(ptWin)
-        guard droppedOnToolbar else { return }
+        return toolbarRect.insetBy(dx: -16, dy: -24).contains(ptWin)
+    }
+
+    private func endPreview() {
+        switch draggedPayload {
+        case .native(let id): onPreviewNativeDrop?(id, nil)
+        case .ext(let ext): onPreviewExtensionDrop?(ext, nil)
+        default: break
+        }
+    }
+
+    private func endDrag(_ event: NSEvent) {
+        defer {
+            endPreview()  // after a drop the gap was consumed; otherwise it closes
+            clearDragGhost()
+            draggedPayload = nil
+        }
+        guard let payload = draggedPayload else { return }
+        let ptWin = event.locationInWindow
+        guard isOverToolbar(ptWin) else { return }
 
         switch payload {
         case .native(let id):
@@ -1035,7 +1056,6 @@ final class CustomizeToolbarSheetView: NSView {
             } else {
                 onToggleNativeItem?(id, true)
             }
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             rebuildPalette()
         case .ext(let ext):
             hiddenExtensionIDs.remove(ext.id)
@@ -1044,7 +1064,6 @@ final class CustomizeToolbarSheetView: NSView {
             } else {
                 onToggleExtension?(ext, true)
             }
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             rebuildPalette()
         case .defaultSet:
             performResetDefaultSet()
@@ -1062,7 +1081,6 @@ final class CustomizeToolbarSheetView: NSView {
     private func performResetDefaultSet() {
         hiddenExtensionIDs.removeAll()
         onResetDefaultSet?()
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         rebuildPalette()
     }
 

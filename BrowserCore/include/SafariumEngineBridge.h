@@ -318,6 +318,9 @@ typedef NS_ENUM(NSInteger, SXWindowOpenDisposition) {
     didUpdateConnectionSecurity:(SXConnectionSecurityState)state
                            host:(NSString *)host;
 
+/// Fired on the main thread when the tab starts or stops playing sound, or is muted or unmuted.
+- (void)browserTabDidChangeAudioState:(SXBrowserTab *)tab;
+
 - (void)browserTabDidClose:(SXBrowserTab *)tab;
 
 @end
@@ -512,7 +515,10 @@ SX_EXPORT
                         completion:(nullable void (^)(BOOL saved, NSURL * _Nullable savedURL))completion;
 /// Mutes or unmutes audio playback for this tab.
 - (void)setAudioMuted:(BOOL)muted;
+/// The user's mute choice (a background-load auto-mute doesn't count).
 - (BOOL)isAudioMuted;
+/// Whether a media element in any frame of the page is playing sound (reported even while the tab is muted).
+@property(nonatomic, readonly) BOOL isPlayingAudio;
 
 #pragma mark Top-Edge Surface Color Sampling
 

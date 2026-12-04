@@ -76,6 +76,8 @@ enum SafariMetrics {
 
     // MARK: - Measured macOS 27.3 Safari Animation Curves & Durations (120fps ScreenCaptureKit Verified)
     static let tabReflowDuration: TimeInterval = 0.27
+    /// Unified critically damped duration for tab switching and synchronized back/forward toolbar morphing.
+    static let tabSwitchTransitionDuration: TimeInterval = 0.25
     static func tabReflowTimingFunction() -> CAMediaTimingFunction {
         // Matches Safari's critically damped spring (ζ=1.0, ω≈28.5 rad/s: 49% @ 58ms, 79% @ 100ms, 96% @ 167ms, 99.8% @ 250ms).
         CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
