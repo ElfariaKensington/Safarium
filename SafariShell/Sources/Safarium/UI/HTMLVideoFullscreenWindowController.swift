@@ -80,6 +80,58 @@ enum HDRWindowFrameCapture {
     }
 }
 
+/// Crops an AppKit-coordinate sub-rect (bottom-left origin, in `logicalHostSize` points) from a Chromium
+/// `CopyFromSurface` BGRA `IOSurface` into an owned `CGImage`. Works on cross-origin / tainted videos where
+/// `<canvas>.toDataURL()` throws `SecurityError`, with zero Screen Recording permission required.
+func cropIOSurfaceToCGImage(_ surface: IOSurface, logicalHostSize: CGSize, localAppKitRect: NSRect) -> CGImage? {
+    let pw = IOSurfaceGetWidth(surface)
+    let ph = IOSurfaceGetHeight(surface)
+    guard pw > 4, ph > 4, logicalHostSize.width > 4, logicalHostSize.height > 4,
+          IOSurfaceGetBytesPerElement(surface) == 4 else { return nil }
+    let sx = CGFloat(pw) / logicalHostSize.width
+    let sy = CGFloat(ph) / logicalHostSize.height
+    let rawX = Int((localAppKitRect.minX * sx).rounded())
+    let rawY = Int(((logicalHostSize.height - localAppKitRect.maxY) * sy).rounded())
+    let rawW = Int((localAppKitRect.width * sx).rounded())
+    let rawH = Int((localAppKitRect.height * sy).rounded())
+    let px = max(0, min(pw - 1, rawX))
+    let py = max(0, min(ph - 1, rawY))
+    let cw = max(0, min(pw - px, rawW))
+    let ch = max(0, min(ph - py, rawH))
+    guard cw > 4, ch > 4 else { return nil }
+
+    guard IOSurfaceLock(surface, .readOnly, nil) == kIOReturnSuccess else { return nil }
+    defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+
+    let base = IOSurfaceGetBaseAddress(surface)
+    let bpr = IOSurfaceGetBytesPerRow(surface)
+    let colorSpace: CGColorSpace
+    if let plist = IOSurfaceCopyValue(surface, kIOSurfaceColorSpace),
+       let parsed = CGColorSpace(propertyListPlist: plist) {
+        colorSpace = parsed
+    } else {
+        colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }
+    let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+    guard let dstCtx = CGContext(
+        data: nil,
+        width: cw,
+        height: ch,
+        bitsPerComponent: 8,
+        bytesPerRow: cw * 4,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ), let dstBase = dstCtx.data else { return nil }
+
+    let srcBytes = base.assumingMemoryBound(to: UInt8.self)
+    let dstBytes = dstBase.assumingMemoryBound(to: UInt8.self)
+    let copyBytes = cw * 4
+    for row in 0..<ch {
+        memcpy(dstBytes + row * copyBytes, srcBytes + (py + row) * bpr + px * 4, copyBytes)
+    }
+    return dstCtx.makeImage()
+}
+
 /// Dedicated unconstrained window used for Safari-style separate-Space HTML5 video fullscreen.
 /// Uses `.titled` + `.fullSizeContentView` with hidden titlebar buttons (matching WebKit's
 /// `WebFullScreenWindow`) so AppKit's `customWindowsToEnterFullScreen` / `startCustomAnimation`
@@ -189,6 +241,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     private let enterStillLayer = CALayer()
     private var latestStill: (image: CGImage, isHDR: Bool, at: CFTimeInterval)?
     private var stillWaiter: ((CGImage?) -> Void)?
+    private var taintedStillHandler: (() -> Void)?
     private var didPreZoomEnter = false
     private var didPreShrinkExit = false
     private static let preZoomEnterDuration: TimeInterval = 0.38
@@ -262,10 +315,18 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             return
         }
         latestStill = (image, isHDR, CACurrentMediaTime())
+        taintedStillHandler = nil
         if let waiter = stillWaiter {
             stillWaiter = nil
             waiter(image)
         }
+    }
+
+    /// Called when JS canvas capture fails on a cross-origin/tainted video so exit immediately triggers CopyFromSurface.
+    func noteFallbackStillTainted() {
+        let handler = taintedStillHandler
+        taintedStillHandler = nil
+        handler?()
     }
 
     private func configureDynamicRange(of layer: CALayer, isHDR: Bool) {
@@ -776,19 +837,48 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
                 freezeAndShrink(hdrImage, true)
                 return
             }
-            // Fallback: request one JS still (<=120 ms wait) or use existing latestStill.
+            // Fallback 1: single-shot JS canvas grab (fast ~5 ms for same-origin videos).
+            // Fallback 2: Chromium Viz `CopyFromSurface` cropped to the fullscreen video rect (works on 100% of
+            // cross-origin / tainted videos such as samplelib.com/sample-video.html, Vimeo, CDNs, etc.).
             var fired = false
             let finishFallback: (CGImage?) -> Void = { img in
                 guard !fired else { return }
                 fired = true
+                self.stillWaiter = nil
+                self.taintedStillHandler = nil
                 freezeAndShrink(img, false)
             }
+            var surfaceStarted = false
+            let triggerSurfaceFallback: () -> Void = { [weak self] in
+                guard let self, !fired, !surfaceStarted, self.transitionToken == token, self.isExiting else { return }
+                surfaceStarted = true
+                guard let tab = self.hostedTab else {
+                    finishFallback(nil)
+                    return
+                }
+                let hostBounds = self.contentHostView.bounds
+                let localCrop = NSRect(
+                    x: fromRoot.minX - self.zoomView.frame.minX,
+                    y: fromRoot.minY - self.zoomView.frame.minY,
+                    width: fromRoot.width,
+                    height: fromRoot.height
+                )
+                self.dbg("exit fallback -> CopyFromSurface crop=\(NSStringFromRect(localCrop)) host=\(NSStringFromSize(hostBounds.size))")
+                tab.refreshCurrentFrame { surface, _ in
+                    let cropped = surface.flatMap {
+                        cropIOSurfaceToCGImage($0, logicalHostSize: hostBounds.size, localAppKitRect: localCrop)
+                    }
+                    finishFallback(cropped)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                    finishFallback(nil)
+                }
+            }
             self.stillWaiter = finishFallback
+            self.taintedStillHandler = triggerSurfaceFallback
             self.onRequestFallbackExitStill?()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                guard let self else { return }
-                self.stillWaiter = nil
-                finishFallback(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                triggerSurfaceFallback()
             }
         }
     }

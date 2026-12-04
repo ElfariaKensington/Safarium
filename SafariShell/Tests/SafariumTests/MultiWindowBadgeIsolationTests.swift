@@ -240,7 +240,9 @@ final class MultiWindowBadgeIsolationTests: HermeticTestCase {
 
         engine.setTabBadge(extID: ublockID, tabID: tabA1.tabID, text: "7")
         engine.setTabBadge(extID: ublockID, tabID: tabB1.tabID, text: "3")
-        drainCoalescedRefresh()
+        drainCoalescedRefresh {
+            self.badgeText(for: ublockID, in: winA) == "7" && self.badgeText(for: ublockID, in: winB) == "3"
+        }
 
         XCTAssertEqual(badgeText(for: ublockID, in: winA), "7")
         XCTAssertEqual(badgeText(for: ublockID, in: winB), "3")
@@ -248,14 +250,18 @@ final class MultiWindowBadgeIsolationTests: HermeticTestCase {
         // Switch Window A to tabA2 (which has no badge): Window A clears to nil, Window B keeps "3".
         winA.selectTab(at: 1)
         _ = tabA2
-        drainCoalescedRefresh()
+        drainCoalescedRefresh {
+            self.badgeText(for: ublockID, in: winA) == nil && self.badgeText(for: ublockID, in: winB) == "3"
+        }
 
         XCTAssertNil(badgeText(for: ublockID, in: winA))
         XCTAssertEqual(badgeText(for: ublockID, in: winB), "3")
 
         // Switch Window A back to tabA1: Window A restores "7", Window B still has "3".
         winA.selectTab(at: 0)
-        drainCoalescedRefresh()
+        drainCoalescedRefresh {
+            self.badgeText(for: ublockID, in: winA) == "7" && self.badgeText(for: ublockID, in: winB) == "3"
+        }
 
         XCTAssertEqual(badgeText(for: ublockID, in: winA), "7")
         XCTAssertEqual(badgeText(for: ublockID, in: winB), "3")

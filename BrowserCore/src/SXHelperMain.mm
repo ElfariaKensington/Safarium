@@ -2319,19 +2319,43 @@ class SXHelperApp : public CefApp,
           // Single-shot SDR fallback still of the video's current picture (JPEG data URL, <=960 px wide) used only
           // when native HDR window capture is unavailable. Tainted/DRM video throws or draws black: skipped/harmless.
           let sxStillCanvas = null, sxStillLastTime = -1;
+          const sxPosterImage = function(video) {
+            try {
+              const url = video && video.poster;
+              if (!url) return null;
+              const img = new Image();
+              img.src = url;
+              if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) return img;
+            } catch (_) {}
+            return null;
+          };
           const sxGrabVideoFrame = function(video, tag) {
             try {
-              const iw = video && video.videoWidth, ih = video && video.videoHeight;
-              if (!iw || !ih || video.readyState < 2) return;
-              if (tag === 'stream' && video.currentTime === sxStillLastTime) return;  // no new picture
-              sxStillLastTime = video.currentTime;
+              let src = null, iw = 0, ih = 0;
+              if (video && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+                if (tag === 'stream' && video.currentTime === sxStillLastTime) return true;  // no new picture
+                sxStillLastTime = video.currentTime;
+                src = video; iw = video.videoWidth; ih = video.videoHeight;
+              } else {
+                const poster = sxPosterImage(video);
+                if (poster) { src = poster; iw = poster.naturalWidth; ih = poster.naturalHeight; }
+              }
+              if (!src || !iw || !ih) {
+                reportNativeVideo('fullscreen-frame', 'tainted', 0, 0, 0, 0, true, false);
+                return false;
+              }
               const s = Math.min(1, 1440 / iw);
               const c = sxStillCanvas || (sxStillCanvas = document.createElement('canvas'));
               const cw = Math.max(1, Math.round(iw * s)), ch = Math.max(1, Math.round(ih * s));
               if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
-              (c.getContext('2d', { colorSpace: 'display-p3' }) || c.getContext('2d')).drawImage(video, 0, 0, cw, ch);
+              (c.getContext('2d', { colorSpace: 'display-p3' }) || c.getContext('2d')).drawImage(src, 0, 0, cw, ch);
               reportNativeVideo('fullscreen-frame', c.toDataURL('image/jpeg', 0.88), 0, 0, cw, ch, true, false);
-            } catch (_) {}
+              return true;
+            } catch (_) {
+              // Cross-origin / tainted video or poster: notify shell immediately so it uses Chromium Viz CopyFromSurface.
+              try { reportNativeVideo('fullscreen-frame', 'tainted', 0, 0, 0, 0, true, false); } catch (__) {}
+              return false;
+            }
           };
           let sxStillVideo = null, sxStillUntil = 0, sxStillTimer = 0;
           const sxStartStillStream = function(video) {
@@ -2442,8 +2466,9 @@ class SXHelperApp : public CefApp,
               if (!fsEl) return orig.apply(this, args);
               const doc = this;
               const v = sxLargestVideo(fsEl);
-              const vw = v && v.videoWidth ? v.videoWidth : 0;
-              const vh = v && v.videoHeight ? v.videoHeight : 0;
+              const poster = (v && (!v.videoWidth || !v.videoHeight)) ? sxPosterImage(v) : null;
+              const vw = (v && v.videoWidth) ? v.videoWidth : (poster ? poster.naturalWidth : 0);
+              const vh = (v && v.videoHeight) ? v.videoHeight : (poster ? poster.naturalHeight : 0);
               if (sxPendingExitProceed) {
                 return orig.apply(doc, args);
               }
@@ -2461,7 +2486,7 @@ class SXHelperApp : public CefApp,
                   } catch (e) { reject(e); }
                 };
                 sxPendingExitProceed = finish;
-                sxPendingExitTimer = setTimeout(finish, 140);
+                sxPendingExitTimer = setTimeout(finish, 420);
                 try { reportNativeVideo('fullscreen-will-exit', '', 0, 0, vw, vh, true, false); } catch (_) { finish(); }
               });
             } })[name];
@@ -2471,9 +2496,17 @@ class SXHelperApp : public CefApp,
           });
           // Reports the largest visible <video>'s displayed picture rect (object-fit applied) inside the element
           // ('video'), else the element's own rect ('element'); YouTube asks for fullscreen on <html>.
+          let sxPendingEnterProceed = null;
+          let sxPendingEnterTimer = 0;
+          Object.defineProperty(window, '__sxProceedEnterFullscreen', { value: function() {
+            if (sxPendingEnterTimer) { clearTimeout(sxPendingEnterTimer); sxPendingEnterTimer = 0; }
+            const fn = sxPendingEnterProceed;
+            sxPendingEnterProceed = null;
+            if (fn) fn();
+          }, configurable: true });
           const sxReportFsSource = function(el) {
             try {
-              if (!el || document.fullscreenElement || document.webkitFullscreenElement) return;
+              if (!el || document.fullscreenElement || document.webkitFullscreenElement) return true;
               const vw = window.innerWidth, vh = window.innerHeight;
               const best = sxLargestVideo(el);
               sxSnapPreFs(best);
@@ -2483,21 +2516,52 @@ class SXHelperApp : public CefApp,
                 kind = 'video';
                 const b = best.getBoundingClientRect();
                 x = b.left; y = b.top; w = b.width; h = b.height;
-                const iw = best.videoWidth, ih = best.videoHeight, fit = getComputedStyle(best).objectFit;
+                const poster = (!best.videoWidth || !best.videoHeight) ? sxPosterImage(best) : null;
+                const iw = best.videoWidth || (poster ? poster.naturalWidth : 0);
+                const ih = best.videoHeight || (poster ? poster.naturalHeight : 0);
+                const fit = getComputedStyle(best).objectFit;
                 if (iw > 0 && ih > 0 && w > 0 && h > 0 && fit !== 'fill') {
                   const s = (fit === 'cover') ? Math.max(w / iw, h / ih) : Math.min(w / iw, h / ih);
                   const cw = iw * s, ch = ih * s;
                   if (fit !== 'cover') { x += (w - cw) / 2; y += (h - ch) / 2; w = cw; h = ch; }
                 }
               } else if (el === document.documentElement || el === document.body) {
-                return;
+                return true;
               }
               const cx = Math.max(0, x), cy = Math.max(0, y);
               const cw2 = Math.min(vw, x + w) - cx, ch2 = Math.min(vh, y + h) - cy;
               // Small rect message first, then the still: the shell waits (<=80 ms) for both before reparenting.
               if (cw2 > 40 && ch2 > 40) reportNativeVideo('fullscreen-source', kind, cx, cy, cw2, ch2, true, false);
-              if (best) { sxStillLastTime = -1; sxGrabVideoFrame(best, 'enter'); }  // one still for the enter prep
+              if (best) {
+                sxStillLastTime = -1;
+                return sxGrabVideoFrame(best, 'enter');  // true if still sent synchronously; false if shell CopyFromSurface needed
+              }
             } catch (_) {}
+            return true;
+          };
+          const sxInvokeEnterFullscreen = function(origFn, target, args) {
+            const gotSyncStill = sxReportFsSource(target);
+            if (gotSyncStill || sxPendingEnterProceed) {
+              return origFn.apply(target, args);
+            }
+            // Cross-origin / uncached-poster / unloaded video: pause requestFullscreen briefly (<=220 ms) while the
+            // shell grabs a clean pre-fullscreen CopyFromSurface crop before Blink switches to :fullscreen.
+            return new Promise(function(resolve, reject) {
+              let done = false;
+              const finish = function() {
+                if (done) return;
+                done = true;
+                if (sxPendingEnterTimer) { clearTimeout(sxPendingEnterTimer); sxPendingEnterTimer = 0; }
+                if (sxPendingEnterProceed === finish) sxPendingEnterProceed = null;
+                try {
+                  const res = origFn.apply(target, args);
+                  if (res && typeof res.then === 'function') res.then(resolve, reject);
+                  else resolve(res);
+                } catch (e) { reject(e); }
+              };
+              sxPendingEnterProceed = finish;
+              sxPendingEnterTimer = setTimeout(finish, 220);
+            });
           };
           let origRequestFullscreen = null;
           ['requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen'].forEach(function(name) {
@@ -2512,8 +2576,7 @@ class SXHelperApp : public CefApp,
                   if (host && host.isConnected) target = host;
                 }
               } catch (_) {}
-              sxReportFsSource(target);
-              return orig.apply(target, args);
+              return sxInvokeEnterFullscreen(orig, target, args);
             } })[name];
             try {
               Object.defineProperty(Element.prototype, name, { value: wrapped, writable: true, configurable: true, enumerable: true });
@@ -2528,13 +2591,11 @@ class SXHelperApp : public CefApp,
                   if (this && this.tagName === 'VIDEO' && typeof sxEnsureVideoFullscreenHost === 'function') {
                     const host = sxEnsureVideoFullscreenHost(this);
                     if (host && host.isConnected) {
-                      sxReportFsSource(host);
-                      return origRequestFullscreen.apply(host, []);
+                      return sxInvokeEnterFullscreen(origRequestFullscreen, host, []);
                     }
                   }
                 } catch (_) {}
-                sxReportFsSource(this);
-                return orig.apply(this, args);
+                return sxInvokeEnterFullscreen(orig, this, args);
               } })[name];
               try {
                 Object.defineProperty(HTMLVideoElement.prototype, name, { value: wrapped, writable: true, configurable: true, enumerable: true });

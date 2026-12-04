@@ -368,8 +368,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// The fullscreen window's anchored exit still covers the video rect: the placeholder shows a black player.
     private var htmlFullscreenPlaceholderStillBlanked = false
     private var htmlFullscreenPaintedSignalAt: CFTimeInterval?
-    /// Dedicated video fullscreen was requested and waits (<=80 ms) for the page's rect + still.
+    /// Dedicated video fullscreen was requested and waits briefly for the page's rect + still.
     private var htmlFullscreenLaunchPending = false
+    private var htmlFullscreenSurfaceFallbackInFlight = false
     private var htmlFullscreenSavedSourceLocalRect: NSRect?
     private var lastKnownNativeVideoRectByTabID: [String: (rect: NSRect, updatedAt: CFTimeInterval)] = [:]
 
@@ -9550,13 +9551,20 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             return
         }
         if id == "fullscreen-frame" {
-            receiveHTMLFullscreenVideoStill(dataURL: srcURL, for: tab)
+            if srcURL == "tainted" {
+                handleHTMLFullscreenTaintedStill(for: tab)
+            } else {
+                receiveHTMLFullscreenVideoStill(dataURL: srcURL, for: tab)
+            }
             return
         }
         // Sent by the page script right before `requestFullscreen()`: the element's pre-fullscreen rect.
         if id == "fullscreen-source" {
             fsLog("fullscreen-source rect=\(NSStringFromRect(rect)) active=\(isHTMLFullscreenActive)")
             guard rect.width > 40 && rect.height > 40 else { return }
+            if !isHTMLFullscreenActive {
+                htmlFullscreenSavedSourceLocalRect = nil
+            }
             lastKnownNativeVideoRectByTabID[tab.tabID] = (rect, CACurrentMediaTime())
             if srcURL == "video" { htmlFullscreenSourceFillTabIDs.insert(tab.tabID) } else { htmlFullscreenSourceFillTabIDs.remove(tab.tabID) }
             if !isHTMLFullscreenActive, srcURL == "video", let win = window, win.isVisible {
@@ -9748,6 +9756,58 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private func fsLog(_ msg: @autoclosure () -> String) {
         guard Self.fsDebugEnabled else { return }
         fputs(String(format: "[vfs %.3f] %@\n", CACurrentMediaTime(), msg()), stderr)
+    }
+
+    private func handleHTMLFullscreenTaintedStill(for tab: BrowserTabEngine) {
+        if let fsController = htmlVideoFullscreenController {
+            fsController.noteFallbackStillTainted()
+            return
+        }
+        let releaseEnter: () -> Void = { [weak tab] in
+            tab?.executeJavaScript("window.__sxProceedEnterFullscreen && window.__sxProceedEnterFullscreen();")
+        }
+        // Enter path for cross-origin/tainted or unloaded video: capture the live windowed page via Chromium Viz
+        // CopyFromSurface BEFORE Blink enters :fullscreen, crop directly to the video rect, then release enter.
+        guard !htmlFullscreenSurfaceFallbackInFlight else {
+            releaseEnter()
+            return
+        }
+        let now = CACurrentMediaTime()
+        if let existing = htmlFullscreenVideoStill, existing.tabID == tab.tabID, now - existing.at < 1.0 {
+            releaseEnter()
+            return
+        }
+        let hostSize = webContentHost.bounds.size
+        guard hostSize.width > 40, hostSize.height > 40 else {
+            releaseEnter()
+            return
+        }
+        _ = htmlFullscreenSourceScreenRect(for: tab)
+        guard let localVideo = htmlFullscreenSavedSourceLocalRect else {
+            releaseEnter()
+            return
+        }
+        htmlFullscreenSurfaceFallbackInFlight = true
+        let tabID = tab.tabID
+        let started = CACurrentMediaTime()
+        fsLog("enter tainted video -> CopyFromSurface crop=\(NSStringFromRect(localVideo)) host=\(NSStringFromSize(hostSize))")
+        tab.refreshCurrentFrame { [weak self] surface, _ in
+            defer { releaseEnter() }
+            guard let self else { return }
+            self.htmlFullscreenSurfaceFallbackInFlight = false
+            guard let surface else { return }
+            if let cropped = cropIOSurfaceToCGImage(surface, logicalHostSize: hostSize, localAppKitRect: localVideo) {
+                self.fsLog("enter CopyFromSurface still \(cropped.width)x\(cropped.height) in \(Int((CACurrentMediaTime() - started) * 1000))ms")
+                self.receiveHTMLFullscreenCapturedStill(cropped, isHDR: false, forTabID: tabID)
+            }
+            if !self.isHTMLFullscreenActive, self.htmlFullscreenPlaceholderTabID == tabID,
+               let placeholder = self.htmlFullscreenBrowserPlaceholderLayer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                placeholder.contents = surface
+                CATransaction.commit()
+            }
+        }
     }
 
     private func receiveHTMLFullscreenCapturedStill(_ image: CGImage, isHDR: Bool, forTabID tabID: String) {
@@ -10112,22 +10172,23 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 // inside the browser window while we wait briefly for the captured frame + source rect.
                 installHTMLFullscreenBrowserPlaceholder(for: tab, freshSurface: nil)
                 htmlFullscreenLaunchPending = true
-                let deadline = CACurrentMediaTime() + 0.12
+                let waitStart = CACurrentMediaTime()
                 let waitForHDR = CGPreflightScreenCaptureAccess()
                 func attempt() {
                     guard htmlFullscreenLaunchPending, htmlFullscreenAnimationToken == token, isHTMLFullscreenActive,
                           tabs.contains(where: { $0 === tab }) else { return }
                     let now = CACurrentMediaTime()
+                    let maxWait: TimeInterval = htmlFullscreenSurfaceFallbackInFlight ? 0.36 : 0.12
                     let stillEntry = htmlFullscreenVideoStill.flatMap { ($0.tabID == tab.tabID && now - $0.at < 1.0) ? $0 : nil }
                     let haveStill = stillEntry != nil && (!waitForHDR || stillEntry!.isHDR)
                     let haveRect = lastKnownNativeVideoRectByTabID[tab.tabID].map { now - $0.updatedAt < 1.0 } ?? false
-                    guard (haveStill && haveRect) || now >= deadline else {
+                    guard (haveStill && haveRect) || (now - waitStart) >= maxWait else {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.005) { attempt() }
                         return
                     }
                     htmlFullscreenLaunchPending = false
                     if htmlFullscreenSavedSourceLocalRect == nil { _ = htmlFullscreenSourceScreenRect(for: tab) }
-                    fsLog("launch after waiting \(Int((now - deadline + 0.12) * 1000))ms still=\(stillEntry != nil) hdr=\(stillEntry?.isHDR == true) rect=\(haveRect)")
+                    fsLog("launch after waiting \(Int((now - waitStart) * 1000))ms still=\(stillEntry != nil) hdr=\(stillEntry?.isHDR == true) rect=\(haveRect)")
                     launchDedicatedHTMLVideoFullscreen(tab: tab, win: win, screen: screen, freshSurface: nil)
                 }
                 attempt()
