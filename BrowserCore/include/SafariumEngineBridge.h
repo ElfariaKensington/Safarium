@@ -454,6 +454,9 @@ SX_EXPORT
 /// is on screen now (nil while it has changed since the last copy), or a background tab's page as it last appeared.
 /// Same copy that covers navigations and tab switches; use it for thumbnails so they match the screen exactly.
 @property (nonatomic, readonly, nullable) id currentFrameSurface;
+/// True when the standby copy behind `currentFrameSurface` was taken at this page scroll offset (CSS px). The page's
+/// own scrollY can be ahead of the last scroll report the browser has seen.
+- (BOOL)standbyFrameMatchesScrollY:(CGFloat)scrollY;
 /// Size in points the surface covers (the web view's bounds when it was taken).
 @property (nonatomic, readonly) NSSize currentFrameSize;
 /// A layer that shows this tab's web content LIVE (videos and animations keep playing), mirroring Chromium's

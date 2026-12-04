@@ -15,7 +15,14 @@ class HermeticTestCase: XCTestCase {
             .appendingPathComponent("SafariumTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
         let fm = FileManager.default
         try? fm.removeItem(at: root)
-        for sub in ["Library/Application Support", "Library/Caches", "Downloads", "Desktop", "Documents"] {
+        // Sweep sandboxes left by earlier runs whose process is gone (each run otherwise leaves one behind).
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        for name in (try? fm.contentsOfDirectory(atPath: tmp.path)) ?? [] where name.hasPrefix("SafariumTests-") {
+            guard let pid = Int32(name.dropFirst("SafariumTests-".count)), pid != getpid(),
+                  kill(pid, 0) != 0, errno == ESRCH else { continue }
+            try? fm.removeItem(at: tmp.appendingPathComponent(name))
+        }
+        for sub in ["Library/Application Support", "Library/Caches", "Downloads", "Desktop", "Documents", "Prefs"] {
             try? fm.createDirectory(at: root.appendingPathComponent(sub), withIntermediateDirectories: true)
         }
         setenv("CFFIXED_USER_HOME", root.path, 1)

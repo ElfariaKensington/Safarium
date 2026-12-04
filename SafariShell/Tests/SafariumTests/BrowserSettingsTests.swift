@@ -10,7 +10,9 @@ final class BrowserSettingsTests: HermeticTestCase {
 
     override func setUp() {
         super.setUp()
-        suiteName = "SafariumTests.BrowserSettings.\(UUID().uuidString)"
+        // An absolute-path suite keeps the plist inside the sandbox; a bare name would leave an (empty) plist in
+        // the real ~/Library/Preferences for every test, since cfprefsd ignores CFFIXED_USER_HOME.
+        suiteName = Self.sandboxRoot.appendingPathComponent("Prefs/BrowserSettings.\(UUID().uuidString)").path
         suite = UserDefaults(suiteName: suiteName)!
         s = BrowserSettings(defaults: suite)
     }
@@ -53,7 +55,7 @@ final class BrowserSettingsTests: HermeticTestCase {
 
     func testIsolatedInstancesDoNotShareStorage() {
         s.set(3, forKey: BrowserSettings.Key.opensWith)
-        let other = BrowserSettings(defaults: UserDefaults(suiteName: "SafariumTests.Other.\(UUID().uuidString)")!)
+        let other = BrowserSettings(defaults: UserDefaults(suiteName: Self.sandboxRoot.appendingPathComponent("Prefs/Other.\(UUID().uuidString)").path)!)
         XCTAssertEqual(other.opensWithIndex, 0)
         XCTAssertEqual(s.opensWithIndex, 3)
     }

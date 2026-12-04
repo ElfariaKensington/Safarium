@@ -526,6 +526,9 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         return (surface as AnyObject) as? IOSurface
     }
     var currentFrameSize: CGSize { sxTab?.currentFrameSize ?? .zero }
+    func standbyFrameMatches(scrollY: CGFloat) -> Bool {
+        !showingStartPage && (sxTab?.standbyFrameMatchesScrollY(scrollY) ?? false)
+    }
     var displayedContentFrameSize: CGSize {
         showingStartPage ? .zero : (sxTab?.displayedContentFrameSize() ?? .zero)
     }

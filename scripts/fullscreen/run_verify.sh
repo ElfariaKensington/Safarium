@@ -3,7 +3,8 @@
 # Usage: bash scripts/fullscreen/run_verify.sh <out_prefix> [youtube_url]
 # Env: EXTRA_ENV ("K=V K2=V2" passed to the app, e.g. SAFARIUM_FS_DEBUG_NO_HOLD=1), APP (default build/Safarium.app; package a scratch copy with SAFARIUM_BUILD_DIR=<dir> SAFARIUM_NO_LAUNCH=1
 #      scripts/run.sh so a running Safarium is untouched), PORT (CDP, default 9233), PROFILE (default: APFS clone
-#      of the real profile next to OUT).
+#      of the real profile next to OUT), TARGET (CDP page URL substring, default youtube), SETUP_JS / ENTER_JS (override
+#      the pre-roll and the fullscreen-enter expressions for non-YouTube pages).
 # Only instances launched from $APP are quit (never `pkill Safarium`: that kills the user's own browser).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -31,8 +32,13 @@ fi
 # Fullscreen is only granted to the frontmost window.
 osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $PID) to true" >/dev/null
 # Blur: CDP clicks leave focus where it was; YouTube keeps its masthead over fullscreen while it has :focus-within.
-node scripts/flicker/cdpx.mjs youtube '[["Runtime.evaluate", {"expression":"(async()=>{const v=document.querySelector(\"video\"); if(v){v.muted=true; v.currentTime=15; await v.play().catch(()=>{});} document.activeElement?.blur(); return JSON.stringify({playing:!v?.paused,ready:v?.readyState});})()","userGesture":true,"awaitPromise":true,"returnByValue":true}, 4000]]'
-CL='["Runtime.evaluate", {"expression":"document.querySelector(\".ytp-fullscreen-button\")?.click()","userGesture":true,"returnByValue":true}, 2500]'
+TARGET="${TARGET:-youtube}"
+DEFAULT_SETUP_JS="(async()=>{const v=document.querySelector('video'); if(v){v.muted=true; v.currentTime=15; await v.play().catch(()=>{});} document.activeElement?.blur(); return JSON.stringify({playing:!v?.paused,ready:v?.readyState});})()"
+SETUP_JS="${SETUP_JS:-$DEFAULT_SETUP_JS}"
+ENTER_JS="${ENTER_JS:-document.querySelector('.ytp-fullscreen-button')?.click()}"
+jq_str() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+node scripts/flicker/cdpx.mjs "$TARGET" "[[\"Runtime.evaluate\", {\"expression\":$(jq_str "$SETUP_JS"),\"userGesture\":true,\"awaitPromise\":true,\"returnByValue\":true}, 4000]]"
+CL="[\"Runtime.evaluate\", {\"expression\":$(jq_str "$ENTER_JS"),\"userGesture\":true,\"returnByValue\":true}, 2500]"
 ST='["Runtime.evaluate", {"expression":"JSON.stringify({fs:!!document.fullscreenElement,w:innerWidth,h:innerHeight})","returnByValue":true}, 100]'
 (screencapture -x -v -V 12 "${OUT}.mov") &
 CAP_PID=$!
@@ -42,13 +48,13 @@ if [[ -n ${EXIT_KEY:-} ]]; then
   KC=53; [[ $EXIT_KEY == f ]] && KC=3
   [[ -x scripts/fullscreen/.hidkey ]] || swiftc -O scripts/fullscreen/hidkey.swift -o scripts/fullscreen/.hidkey
   for c in 1 2; do
-    node scripts/flicker/cdpx.mjs youtube "[$CL,$ST]"
+    node scripts/flicker/cdpx.mjs "$TARGET" "[$CL,$ST]"
     osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $PID) to true" >/dev/null
     scripts/fullscreen/.hidkey $KC; sleep 2.5
-    node scripts/flicker/cdpx.mjs youtube "[$ST]"
+    node scripts/flicker/cdpx.mjs "$TARGET" "[$ST]"
   done
 else
-  node scripts/flicker/cdpx.mjs youtube "[$CL,$ST,$CL,$ST,$CL,$ST,$CL,$ST]"
+  node scripts/flicker/cdpx.mjs "$TARGET" "[$CL,$ST,$CL,$ST,$CL,$ST,$CL,$ST]"
 fi
 wait $CAP_PID
 python3 scripts/fullscreen/analyze_fs.py "${OUT}.mov" "${OUT}_out"

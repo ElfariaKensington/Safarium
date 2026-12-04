@@ -126,7 +126,7 @@ final class DescribedExtensionTests: HermeticTestCase {
     }
 
     func testCLIProvidersRequireNoAPIKeyOrEndpointAndBuildCleanArguments() throws {
-        let cliProviders: [DescribedExtensionProvider] = [.antigravity, .claudeCode, .codex, .geminiCLI]
+        let cliProviders: [DescribedExtensionProvider] = [.antigravity, .claudeCode, .codex]
         for provider in cliProviders {
             XCTAssertTrue(provider.isCLI)
             XCTAssertFalse(provider.requiresKey)
@@ -140,7 +140,6 @@ final class DescribedExtensionTests: HermeticTestCase {
         }
         XCTAssertTrue(DescribedExtensionProvider.claudeCode.cliArguments(for: "{}").arguments.contains("--no-session-persistence"))
         XCTAssertTrue(DescribedExtensionProvider.antigravity.cliArguments(for: "{}").arguments.contains("--print"))
-        XCTAssertTrue(DescribedExtensionProvider.geminiCLI.cliArguments(for: "{}").arguments.contains("--skip-trust"))
         let codexSpec = DescribedExtensionProvider.codex.cliArguments(for: "{}", modelOverride: "gpt-6.2-sol", codexOutputURL: URL(fileURLWithPath: "/tmp/out.txt"))
         XCTAssertEqual(codexSpec.arguments.first, "exec")
         XCTAssertTrue(codexSpec.arguments.contains("--skip-git-repo-check"))
@@ -151,6 +150,36 @@ final class DescribedExtensionTests: HermeticTestCase {
         let agyParsed = DescribedExtensionProvider.parseAntigravityModelsOutput("Fetching...\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\nclaude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n")
         XCTAssertEqual(agyParsed.map(\.id), ["", "gemini-4-hydrogen-high", "claude-sonnet-5-5-high"])
         XCTAssertEqual(agyParsed.map(\.title), ["Automatic (default)", "Gemini 4 Hydrogen (High)", "Claude Sonnet 5.5 (High)"])
+    }
+
+    func testThinkingLevelsPerCLI() {
+        let raw = DescribedExtensionProvider.parseAntigravityModelsOutput("""
+        Fetching available models...
+        gemini-4-neon-high	Gemini 4 Neon (High)
+        gemini-4-neon-xhigh	Gemini 4 Neon (XHigh)
+        gemini-4-neon-low	Gemini 4 Neon (Low)
+        gemini-pro-orchestrator	Orchestrator (Carbon)
+        claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+        claude-opus-5-5-high	Claude Opus 5.5 (High)
+        """)
+        let grouped = DescribedExtensionProvider.groupThinkingVariants(raw)
+        XCTAssertEqual(grouped.map(\.id), ["", "gemini-4-neon", "gemini-pro-orchestrator", "claude-opus-5-5"])
+        XCTAssertEqual(grouped.map(\.title), ["Automatic (default)", "Gemini 4 Neon", "Orchestrator (Carbon)", "Claude Opus 5.5"])
+        XCTAssertEqual(grouped[1].thinkingLevels, ["low", "high", "xhigh"])
+        XCTAssertEqual(grouped[1].defaultThinking, "high")
+        XCTAssertTrue(grouped[2].thinkingLevels.isEmpty)
+        XCTAssertEqual(grouped[3].thinkingLevels, ["medium", "high"])
+        XCTAssertNil(DescribedExtensionProvider.splitThinkingSuffix("gemini-pro-orchestrator"))
+        XCTAssertEqual(DescribedExtensionProvider.splitThinkingSuffix("claude-opus-5-5-xhigh")?.base, "claude-opus-5-5")
+
+        XCTAssertTrue(DescribedExtensionProvider.fallbackCLIModels(for: .claudeCode).allSatisfy { !$0.thinkingLevels.isEmpty })
+        let claude = DescribedExtensionProvider.claudeCode.cliArguments(for: "{}", modelOverride: "opus", thinkingOverride: "xhigh").arguments
+        XCTAssertEqual(Array(claude.suffix(2)), ["--effort", "xhigh"])
+        XCTAssertFalse(DescribedExtensionProvider.claudeCode.cliArguments(for: "{}", thinkingOverride: "").arguments.contains("--effort"))
+        let codex = DescribedExtensionProvider.codex.cliArguments(for: "{}", modelOverride: "gpt-6-luna", thinkingOverride: "max").arguments
+        XCTAssertTrue(codex.contains("model_reasoning_effort=\"max\""))
+        XCTAssertFalse(DescribedExtensionProvider.allCases.map(\.rawValue).contains("geminiCLI"))
+        XCTAssertNil(DescribedExtensionProvider(rawValue: "geminiCLI"))
     }
 
     func testExtractsJSONObjectFromCLIResponseWithBriefPreamble() throws {

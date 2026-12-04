@@ -1006,14 +1006,25 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             // Keep zero Chromium reparenting / GPU relayout during the macOS Space exit slide so WindowServer
             // slides Desktop 1 back in smoothly at 120 Hz. Mark the window non-opaque BEFORE `toggleFullScreen`
             // so AppKit composites transparency during `startCustomExit` instead of holding an opaque black sheet.
+            // Clear the black backdrop here, inside the fullscreen Space (nothing but black behind it there, so
+            // this is invisible): WindowServer slides a snapshot of this window taken as the Space exit starts and
+            // ignores our layer changes until the window leaves. Fading the backdrop in `startCustomExit` left the
+            // desktop ~88% dark through the whole slide, then it popped to full brightness when the window was
+            // ordered out (2026-12-04, presentation opacity logged at 0 while the screen still showed it).
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             win.isOpaque = false
             win.backgroundColor = .clear
+            self.backdropView.layer?.removeAnimation(forKey: Self.backdropAnimKey)
+            self.backdropView.layer?.opacity = 0.0
             CATransaction.commit()
             CATransaction.flush()
-            self.isCustomAnimationActive = true
-            win.toggleFullScreen(nil)
+            // Two frames for the cleared window to reach the screen before the Space exit takes its snapshot.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.034) { [weak self, weak win] in
+                guard let self, let win, self.transitionToken == token, self.isExiting else { return }
+                self.isCustomAnimationActive = true
+                win.toggleFullScreen(nil)
+            }
         }
         // Model values stay at the START until the completion: one frame of the end state (still already on the
         // source rect, black gone: the bare browser window) showed before the animations applied in ~half the
@@ -1520,8 +1531,9 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self, weak window] t in
                 guard let self, let window, CACurrentMediaTime() - t0 < 1.2 else { t.invalidate(); return }
                 let p = self.zoomView.layer?.presentation()?.sublayerTransform ?? CATransform3DIdentity
-                self.dbg(String(format: "exit probe t=%.0f scale=%.3f tx=%.0f ty=%.0f vis=%d active=%d alpha=%.2f occl=%d key=%d frame=%@",
-                                (CACurrentMediaTime() - t0) * 1000, p.m11, p.m41, p.m42, window.isVisible ? 1 : 0,
+                self.dbg(String(format: "exit probe t=%.0f scale=%.3f tx=%.0f ty=%.0f bd=%.2f opaque=%d vis=%d active=%d alpha=%.2f occl=%d key=%d frame=%@",
+                                (CACurrentMediaTime() - t0) * 1000, p.m11, p.m41, p.m42,
+                                self.backdropView.layer?.presentation()?.opacity ?? -1, window.isOpaque ? 1 : 0, window.isVisible ? 1 : 0,
                                 window.isOnActiveSpace ? 1 : 0, window.alphaValue,
                                 window.occlusionState.contains(.visible) ? 1 : 0, window.isKeyWindow ? 1 : 0,
                                 NSStringFromRect(window.frame)))

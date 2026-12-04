@@ -53,7 +53,8 @@ def main():
     raw_path = out_dir / "frames.rgb"
     run([
         "ffmpeg", "-y", "-i", mov, "-fps_mode", "passthrough",
-        "-vf", f"scale={w}:{h}", "-pix_fmt", "rgb24", "-f", "rawvideo", str(raw_path)
+        # setpts: screencapture movies repeat timestamps; newer ffmpeg refuses those in the raw muxer.
+        "-vf", f"scale={w}:{h},setpts=N/TB", "-pix_fmt", "rgb24", "-f", "rawvideo", str(raw_path)
     ])
     data = raw_path.read_bytes()
     frame_bytes = w * h * 3

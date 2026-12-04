@@ -371,6 +371,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// Dedicated video fullscreen was requested and waits briefly for the page's rect + still.
     private var htmlFullscreenLaunchPending = false
     private var htmlFullscreenSurfaceFallbackInFlight = false
+    /// Page copy taken at the enter gate when the tab's standby copy was stale (scrolled since): the placeholder's
+    /// picture of the page for the whole fullscreen session.
+    private var htmlFullscreenPreEnterSurface: (tabID: String, surface: IOSurface, at: CFTimeInterval)?
     private var htmlFullscreenSavedSourceLocalRect: NSRect?
     private var lastKnownNativeVideoRectByTabID: [String: (rect: NSRect, updatedAt: CFTimeInterval)] = [:]
 
@@ -9550,6 +9553,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
             return
         }
+        if id == "fullscreen-gate" {
+            handleHTMLFullscreenEnterGate(for: tab, stillPending: srcURL == "tainted", pageScrollY: rect.minX)
+            return
+        }
         if id == "fullscreen-frame" {
             if srcURL == "tainted" {
                 handleHTMLFullscreenTaintedStill(for: tab)
@@ -9758,6 +9765,58 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         fputs(String(format: "[vfs %.3f] %@\n", CACurrentMediaTime(), msg()), stderr)
     }
 
+    /// Sent by the page right before `requestFullscreen()` (held until `__sxProceedEnterFullscreen`, <=700 ms). The
+    /// placeholder that covers the browser web view through the whole session needs a picture of the page as it is
+    /// now; the standby copy is dropped on scroll, and without it the placeholder showed the bare page background
+    /// (white) from the click until the hand-back after exit (2026-12-04, busy multi-video page). Copy it here,
+    /// before Blink switches to `:fullscreen`. 'tainted': the still handler releases the page after its own crop.
+    private func handleHTMLFullscreenEnterGate(for tab: BrowserTabEngine, stillPending: Bool, pageScrollY: CGFloat) {
+        let release: () -> Void = { [weak tab] in
+            tab?.executeJavaScript("window.__sxProceedEnterFullscreen && window.__sxProceedEnterFullscreen();")
+        }
+        let tabID = tab.tabID
+        let now = CACurrentMediaTime()
+        // Cover the web view before Blink switches: its `:fullscreen` layout (the video window-sized inside the
+        // browser window) reached the screen for a frame before the mode change reached us (2026-12-04 recording).
+        let coverNow: () -> Void = { [weak self, weak tab] in
+            guard let self, let tab, !self.isHTMLFullscreenActive, tab === self.activeTab,
+                  self.window?.isVisible == true else { return }
+            self.installHTMLFullscreenBrowserPlaceholder(for: tab)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self, !self.isHTMLFullscreenActive, self.htmlVideoFullscreenController == nil,
+                      self.htmlFullscreenPlaceholderTabID == tabID else { return }
+                self.fsLog("enter gate: no fullscreen followed, removing placeholder")
+                self.removeHTMLFullscreenBrowserPlaceholder(animated: false)
+            }
+        }
+        let haveFresh = htmlFullscreenPreEnterSurface.map { $0.tabID == tabID && now - $0.at < 0.5 } ?? false
+        // The page scrolled in the same task as the click more often than not; the browser hears of it later.
+        let standbyValid = tab.currentFrameSurface != nil && tab.standbyFrameMatches(scrollY: pageScrollY)
+        guard !isHTMLFullscreenActive, window?.isVisible == true, !standbyValid, !haveFresh else {
+            fsLog("enter gate: standby=\(standbyValid) active=\(isHTMLFullscreenActive) -> proceed")
+            if standbyValid || haveFresh { coverNow() }
+            if !stillPending { release() }
+            return
+        }
+        htmlFullscreenPreEnterSurface = nil
+        tab.refreshCurrentFrame { [weak self] surface, _ in
+            defer { if !stillPending { release() } }
+            guard let self else { return }
+            self.fsLog("enter gate: page copy \(surface != nil ? "ok" : "failed") in \(Int((CACurrentMediaTime() - now) * 1000))ms")
+            guard let surface else { return }
+            self.htmlFullscreenPreEnterSurface = (tabID, surface, CACurrentMediaTime())
+            coverNow()
+            // Gate timed out (busy page) and the placeholder is already up without a picture: fill it now.
+            if self.htmlFullscreenPlaceholderTabID == tabID, let placeholder = self.htmlFullscreenBrowserPlaceholderLayer,
+               placeholder.contents == nil {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                placeholder.contents = surface
+                CATransaction.commit()
+            }
+        }
+    }
+
     private func handleHTMLFullscreenTaintedStill(for tab: BrowserTabEngine) {
         if let fsController = htmlVideoFullscreenController {
             fsController.noteFallbackStillTainted()
@@ -9796,6 +9855,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             guard let self else { return }
             self.htmlFullscreenSurfaceFallbackInFlight = false
             guard let surface else { return }
+            self.htmlFullscreenPreEnterSurface = (tabID, surface, CACurrentMediaTime())
             if let cropped = cropIOSurfaceToCGImage(surface, logicalHostSize: hostSize, localAppKitRect: localVideo) {
                 self.fsLog("enter CopyFromSurface still \(cropped.width)x\(cropped.height) in \(Int((CACurrentMediaTime() - started) * 1000))ms")
                 self.receiveHTMLFullscreenCapturedStill(cropped, isHDR: false, forTabID: tabID)
@@ -9892,10 +9952,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let fallbackBg = (tab.pageBackgroundColor ?? window?.backgroundColor ?? NSColor(srgbRed: 0.08, green: 0.08, blue: 0.08, alpha: 1.0))
         placeholder.backgroundColor = fallbackBg.cgColor
         placeholder.zPosition = 50
-        if let surface = freshSurface ?? tab.currentFrameSurface {
+        let gateCopy = htmlFullscreenPreEnterSurface.flatMap {
+            ($0.tabID == tab.tabID && CACurrentMediaTime() - $0.at < 3.0) ? $0.surface : nil
+        }
+        if let surface = freshSurface ?? gateCopy ?? tab.currentFrameSurface {
             placeholder.contents = surface
         }
-        fsLog("placeholder installed fresh=\(freshSurface != nil) standby=\(freshSurface == nil && tab.currentFrameSurface != nil)")
+        fsLog("placeholder installed fresh=\(freshSurface != nil) standby=\(freshSurface == nil && tab.currentFrameSurface != nil) gateCopy=\(gateCopy != nil)")
         hostLayer.addSublayer(placeholder)
         htmlFullscreenBrowserPlaceholderLayer = placeholder
         htmlFullscreenPlaceholderTabID = tab.tabID
@@ -9998,7 +10061,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     matchedAt = now
                     self.fsLog("returned tab size matched after \(Int((now - started) * 1000))ms")
                 }
-                if matchedAt != nil, paintedAt == nil, !copyInFlight, now - lastCopyAt >= 0.05,
+                if paintedAt == nil, !copyInFlight, now - lastCopyAt >= 0.05,
                    self.htmlFullscreenPaintedSignalAt == nil, now - started >= 1.4 {  // after the page's settle window (<=1.2 s)
                     copyInFlight = true
                     lastCopyAt = now
@@ -10020,9 +10083,15 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let fsWindowGone = self.htmlVideoFullscreenController == nil || !(self.htmlVideoFullscreenController?.window?.isVisible ?? false)
             let signalled = self.htmlFullscreenPaintedSignalAt.map { now - $0 >= 0.017 } ?? false
             let copied = paintedAt.map { now - $0 >= 0.017 } ?? false
-            let settled = fsWindowGone && matchedAt != nil && (signalled || copied)
+            // A non-blank copy is a paint proof on its own (the size match may never be reported on a busy page).
+            let settled = fsWindowGone && ((matchedAt != nil && signalled) || copied)
             let debugNoHold = fsWindowGone && ProcessInfo.processInfo.environment["SAFARIUM_FS_DEBUG_NO_HOLD"] == "1" && matchedAt != nil
-            guard settled || debugNoHold || (fsWindowGone && (now - started) >= 1.5) || (now - started) >= 2.5 else { return }
+            // No paint proof yet: a busy page (laggy YouTube) can take well over 1.5 s to produce its first windowed
+            // frame, and lifting the placeholder on a timer showed Chromium's blank surface (~200 ms white/grey
+            // flash ~1.3 s after the exit slide). Keep the frozen picture until the rAF signal or a non-blank copy
+            // proves a frame; give up only when nothing can be proven (no tab / copies keep failing).
+            let unprovable = returnedTab == nil || (fsWindowGone && (now - started) >= 4.0)
+            guard settled || debugNoHold || unprovable || (now - started) >= 6.0 else { return }
             t.invalidate()
             self.htmlFullscreenPlaceholderTimer = nil
             self.fsLog("placeholder removal after \(Int((now - started) * 1000))ms matched=\(matchedAt != nil) signal=\(self.htmlFullscreenPaintedSignalAt.map { Int(($0 - started) * 1000) } ?? -1) copy=\(paintedAt.map { Int(($0 - started) * 1000) } ?? -1)")
@@ -10124,6 +10193,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     guard let self else { return }
                     self.htmlVideoFullscreenController = nil
                     self.htmlFullscreenSavedSourceLocalRect = nil
+                    self.htmlFullscreenPreEnterSurface = nil
                     self.enteredMacFullScreenForHTMLVideo = false
                     self.window?.makeKeyAndOrderFront(nil)
                     if let tab, tab === self.activeTab {

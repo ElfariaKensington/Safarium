@@ -254,6 +254,8 @@ protocol BrowserTabEngine: AnyObject {
     var cachedSnapshot: NSImage? { get }
     /// Pixel-exact, full-resolution copy of what the web view shows (nil when it no longer matches the screen).
     var currentFrameSurface: IOSurface? { get }
+    /// True when the standby copy was taken at this page scroll offset (CSS px, e.g. reported by the page itself).
+    func standbyFrameMatches(scrollY: CGFloat) -> Bool
     /// Size in points `currentFrameSurface` covers.
     var currentFrameSize: CGSize { get }
     /// Takes a fresh exact frame copy now and reports it on the main thread (nil when not possible).
@@ -372,6 +374,7 @@ extension BrowserTabEngine {
     var pageZoomFactor: Double { 1.0 }
     var cachedSnapshot: NSImage? { nil }
     var currentFrameSurface: IOSurface? { nil }
+    func standbyFrameMatches(scrollY: CGFloat) -> Bool { false }
     var currentFrameSize: CGSize { .zero }
     func refreshCurrentFrame(_ completion: @escaping (IOSurface?, CGSize) -> Void) { completion(nil, .zero) }
     func clearStandbyFrame() {}

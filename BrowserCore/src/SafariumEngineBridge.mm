@@ -589,10 +589,15 @@ static CGFloat SXNativeTopInsetForView(NSView *view) {
   return 0.0;
 }
 
+static BOOL SXPresentChromiumLookUp(NSView *view, NSAttributedString *string, NSPoint baseline);
+
 static void SXRWHVShowDefinition(NSView *self, SEL _cmd, NSAttributedString *string, NSPoint point) {
   if (!gSXOwnLookUpCall) {
     CGFloat inset = SXNativeTopInsetForView(self);
     point.y += self.isFlipped ? inset : -inset;
+    // Chromium found a word where Safarium's hit test didn't (between words, beside a link): show it Safarium's
+    // way too, rather than Lookup's redrawn indicator and full-size pop-in.
+    if (SXPresentChromiumLookUp(self, string, point)) return;
   }
   ((void (*)(id, SEL, NSAttributedString *, NSPoint))gSXOriginalShowDefinitionIMP)(self, _cmd, string, point);
 }
@@ -600,14 +605,26 @@ static void SXRWHVShowDefinition(NSView *self, SEL _cmd, NSAttributedString *str
 // Set when a force click hands the recognizer a pressure-tracking controller (Look Up or link preview); Chromium's own
 // deep-press Look Up for that same press is then skipped so only one popover appears. Cleared at the next press.
 static BOOL gSXForceLookUpOwnsPress = NO;
+static CFTimeInterval gSXForceLookUpOwnsPressAt = 0;
 static IMP gSXOriginalQuickLookIMP = NULL;
+static BOOL SXRouteQuickLookToSafarium(NSView *view, NSEvent *event, void (^fallback)(void));
 
+// Chromium's deep-press / three-finger-tap Look Up: Lookup's own indicator redraws the word in a guessed font and the
+// panel pops in at full size. A force press our recognizer didn't take (hit test late or missed, recognizer not
+// prepared) landed here and showed exactly that. Run the press through Safarium's Look Up instead (same word hit
+// test, own highlight, indicator off); Chromium's only when no word or link is found there.
 static void SXRWHVQuickLook(NSView *self, SEL _cmd, NSEvent *event) {
   if (gSXForceLookUpOwnsPress) {
     gSXForceLookUpOwnsPress = NO;
-    return;
+    // Stale ownership (a press that never reached the deep click) must not swallow a later three-finger tap.
+    if (CACurrentMediaTime() - gSXForceLookUpOwnsPressAt < 3.0) return;
   }
-  ((void (*)(id, SEL, NSEvent *))gSXOriginalQuickLookIMP)(self, _cmd, event);
+  __weak NSView *weakView = self;
+  BOOL routed = SXRouteQuickLookToSafarium(self, event, ^{
+    NSView *view = weakView;
+    if (view) ((void (*)(id, SEL, NSEvent *))gSXOriginalQuickLookIMP)(view, _cmd, event);
+  });
+  if (!routed) ((void (*)(id, SEL, NSEvent *))gSXOriginalQuickLookIMP)(self, _cmd, event);
 }
 
 static void SXInstallLookUpInsetFixIfNeeded(void) {
@@ -633,12 +650,141 @@ static void SXInstallLookUpInsetFixIfNeeded(void) {
 @optional
 - (void)immediateActionRecognizerWillPrepare:(NSImmediateActionGestureRecognizer *)immediateActionRecognizer;
 - (void)immediateActionRecognizerWillBeginAnimation:(NSImmediateActionGestureRecognizer *)immediateActionRecognizer;
+- (void)immediateActionRecognizerDidUpdateAnimation:(NSImmediateActionGestureRecognizer *)immediateActionRecognizer;
+- (void)immediateActionRecognizerDidCompleteAnimation:(NSImmediateActionGestureRecognizer *)immediateActionRecognizer;
 - (void)immediateActionRecognizerDidCancelAnimation:(NSImmediateActionGestureRecognizer *)immediateActionRecognizer;
 @end
 @interface NSImmediateActionGestureRecognizer : NSGestureRecognizer
 @property(nullable, weak) id<NSImmediateActionGestureRecognizerDelegate> delegate;
 @property(nullable, strong) NSViewController *animationController;
+@property(readonly) CGFloat animationProgress;
 @end
+
+// Safari's force-click word highlight (WebKit's text indicator, measured from a Safari recording): a pale yellow
+// rounded box behind the word whose tint follows the press (up to ~29% yellow), steps to ~40% when the popover
+// commits, and fades out when it closes. Multiply-blended over Chromium's layer so the page's own glyphs stay crisp
+// on top, with a faint rim shadow outside the box. Never takes events.
+@interface SXLookUpHighlightView : NSView
+- (void)setPressProgress:(CGFloat)progress;  // 0...1 while the press builds
+- (void)commit;                              // the popover opened
+- (void)fadeOutAndRemove;
+@end
+
+@implementation SXLookUpHighlightView {
+  CALayer *_fill;
+  CALayer *_rim;
+  BOOL _committed;
+  BOOL _removing;
+}
+
+// Multiply-yellow opacity at full press / after commit. Matched to a system force-click recording after decoding its
+// PQ (HDR) values to linear: page blue under the highlight ~0.56 of white at the end of the press, ~0.37 committed.
+// sRGB yellow lands with ~0.15 blue in the window's compositing space, so opacity = (1 - ratio) / 0.85.
+static const CGFloat kSXLookUpPressTint = 0.52;
+static const CGFloat kSXLookUpCommitTint = 0.75;
+static const CGFloat kSXLookUpRimOpacity = 0.30;
+
+- (instancetype)initWithWordRect:(NSRect)word {
+  // Box: the word's line rect plus Safari's margins (3 pt each side, 1.5 pt above and below).
+  NSRect box = NSInsetRect(word, -3.0, -1.5);
+  NSRect frame = NSInsetRect(box, -4.0, -4.0);  // room for the rim shadow
+  self = [super initWithFrame:frame];
+  if (!self) return nil;
+  self.wantsLayer = YES;
+  self.layer.masksToBounds = NO;
+  NSRect local = NSInsetRect(self.bounds, 4.0, 4.0);
+  CGFloat radius = MIN(3.0, NSHeight(local) / 2.0);
+
+  _rim = [CALayer layer];
+  _rim.frame = self.bounds;
+  CGPathRef boxPath = CGPathCreateWithRoundedRect(NSRectToCGRect(local), radius, radius, NULL);
+  _rim.shadowPath = boxPath;
+  _rim.shadowColor = NSColor.blackColor.CGColor;
+  _rim.shadowRadius = 1.5;
+  _rim.shadowOffset = CGSizeZero;
+  _rim.shadowOpacity = 0.0;
+  // Only the part of the shadow outside the box shows (inside it would grey the yellow).
+  CAShapeLayer *outside = [CAShapeLayer layer];
+  CGMutablePathRef cut = CGPathCreateMutable();
+  CGPathAddRect(cut, NULL, NSRectToCGRect(self.bounds));
+  CGPathAddPath(cut, NULL, boxPath);
+  outside.path = cut;
+  outside.fillRule = kCAFillRuleEvenOdd;
+  _rim.mask = outside;
+  CGPathRelease(cut);
+  CGPathRelease(boxPath);
+
+  _fill = [CALayer layer];
+  _fill.frame = NSRectToCGRect(local);
+  _fill.cornerRadius = radius;
+  _fill.backgroundColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:0.0 alpha:1.0].CGColor;
+  _fill.compositingFilter = @"multiplyBlendMode";
+  _fill.opacity = 0.0;
+
+  [self.layer addSublayer:_rim];
+  [self.layer addSublayer:_fill];
+  return self;
+}
+
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (BOOL)isFlipped { return NO; }
+
+- (void)sx_applyTint:(CGFloat)tint duration:(CFTimeInterval)duration {
+  [CATransaction begin];
+  if (duration <= 0) {
+    [CATransaction setDisableActions:YES];
+  } else {
+    [CATransaction setAnimationDuration:duration];
+    [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
+  }
+  _fill.opacity = (float)tint;
+  _rim.shadowOpacity = (float)(kSXLookUpRimOpacity * tint / kSXLookUpCommitTint);
+  [CATransaction commit];
+}
+
+- (void)setPressProgress:(CGFloat)progress {
+  if (_committed || _removing) return;
+  [self sx_applyTint:kSXLookUpPressTint * MAX(0.0, MIN(1.0, progress)) duration:0];
+}
+
+- (void)commit {
+  if (_committed || _removing) return;
+  _committed = YES;
+  [self sx_applyTint:kSXLookUpCommitTint duration:0.12];
+}
+
+- (void)fadeOutAndRemove {
+  if (_removing) return;
+  _removing = YES;
+  [CATransaction begin];
+  __weak SXLookUpHighlightView *weakSelf = self;
+  [CATransaction setCompletionBlock:^{ [weakSelf removeFromSuperview]; }];
+  [self sx_applyTint:0 duration:0.3];
+  [CATransaction commit];
+}
+@end
+
+// The highlight of the press whose Look Up popover is up (at most one app-wide); it fades when Lookup closes it.
+static __weak SXLookUpHighlightView *gSXActiveLookUpHighlight;
+
+static NSDictionary *SXLookUpOptionsWithoutTermIndicator(void) {
+  static NSDictionary *options;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    void *handle = dlopen("/System/Library/PrivateFrameworks/Lookup.framework/Lookup", RTLD_LAZY);
+    NSString *__strong *key = handle ? (NSString *__strong *)dlsym(handle, "LUTermOptionDisableSearchTermIndicator") : NULL;
+    options = key && *key ? @{ *key: @YES } : @{};
+    void *close = handle ? dlsym(handle, "LUNotificationPopoverWillClose") : NULL;
+    NSString *closeName = close ? *(NSString *__strong *)close : nil;
+    if (closeName.length) {
+      [NSNotificationCenter.defaultCenter addObserverForName:closeName object:nil queue:NSOperationQueue.mainQueue
+                                                  usingBlock:^(NSNotification *) {
+        [gSXActiveLookUpHighlight fadeOutAndRemove];
+      }];
+    }
+  });
+  return options;
+}
 
 static Class SXLookUpDefinitionModuleClass(void) {
   static Class cls = Nil;
@@ -663,6 +809,7 @@ static Class SXRevealClass(NSString *name) {
 @property(nonatomic) NSRect linkRect;  // in the presenting view's coordinates
 @property(nonatomic, strong) id presenter;
 @property(nonatomic, strong) id presentingContext;
+@property(nonatomic, copy) void (^onStop)(void);  // the preview closed
 @end
 
 @implementation SXRevealLinkHighlight
@@ -680,7 +827,9 @@ static Class SXRevealClass(NSString *name) {
 - (void)revealContext:(id)context startHighlightingItem:(id)item {}
 - (void)revealContext:(id)context highlightItem:(id)item withProgress:(CGFloat)progress {}
 - (void)revealContext:(id)context completeHighlightingItem:(id)item {}
-- (void)revealContext:(id)context stopHighlightingItem:(id)item {}
+- (void)revealContext:(id)context stopHighlightingItem:(id)item {
+  if (self.onStop) self.onStop();
+}
 @end
 
 // Builds the Reveal presenter, item and context for a link at `rect` (view coordinates); nil if Reveal is missing.
@@ -737,6 +886,12 @@ static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rec
 
 @interface SXBrowserTab (SXForceTouchLookUp)
 - (void)sx_prepareForceTouchLookUpForRecognizer:(NSImmediateActionGestureRecognizer *)recognizer;
+- (BOOL)sx_quickLookWithEvent:(NSEvent *)event inWidget:(NSView *)widget fallback:(void (^)(void))fallback;
+- (BOOL)sx_presentChromiumLookUpTerm:(NSAttributedString *)term baseline:(NSPoint)baseline inWidget:(NSView *)widget;
+- (void)sx_waitForForceTouchLookUpHitTest;
+- (void)sx_forceTouchLookUpProgress:(CGFloat)progress;
+- (void)sx_forceTouchLookUpCommitted;
+- (void)sx_forceTouchLookUpEnded;
 - (void)sx_suppressNextPageClick;
 - (void)sx_allowPageClick;
 @end
@@ -753,18 +908,49 @@ static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rec
 }
 
 - (void)immediateActionRecognizerWillBeginAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
+  // AppKit reads animationController right after this returns; with no controller the press falls through to
+  // Chromium's own deep-press Look Up, which pops in at full size. A fast press can get here before the page has
+  // answered the word hit test, so wait for it briefly (WebKit blocks on its hit-test reply here the same way).
+  [self.tab sx_waitForForceTouchLookUpHitTest];
   // The press becomes a preview or Look Up, not a click: the finger lifting must not follow the link.
   if (recognizer.animationController) [self.tab sx_suppressNextPageClick];
 }
 
+- (void)immediateActionRecognizerDidUpdateAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
+  [self.tab sx_forceTouchLookUpProgress:recognizer.animationProgress];
+}
+
+- (void)immediateActionRecognizerDidCompleteAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
+  [self.tab sx_forceTouchLookUpCommitted];
+}
+
 - (void)immediateActionRecognizerDidCancelAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
   // A press let go before the preview committed is an ordinary click again.
+  [self.tab sx_forceTouchLookUpEnded];
   [self.tab sx_allowPageClick];
 }
 
 @end
 
 static const void *kSXForceTouchRecognizerKey = &kSXForceTouchRecognizerKey;
+
+static SXBrowserTab * _Nullable SXTabForLookUpWidget(NSView *view) {
+  for (NSGestureRecognizer *g in view.gestureRecognizers) {
+    id delegate = g.delegate;
+    if ([delegate isKindOfClass:SXForceTouchLookUpDelegate.class]) return ((SXForceTouchLookUpDelegate *)delegate).tab;
+  }
+  return nil;
+}
+
+static BOOL SXRouteQuickLookToSafarium(NSView *view, NSEvent *event, void (^fallback)(void)) {
+  SXBrowserTab *tab = SXTabForLookUpWidget(view);
+  return tab ? [tab sx_quickLookWithEvent:event inWidget:view fallback:fallback] : NO;
+}
+
+static BOOL SXPresentChromiumLookUp(NSView *view, NSAttributedString *string, NSPoint baseline) {
+  SXBrowserTab *tab = SXTabForLookUpWidget(view);
+  return tab ? [tab sx_presentChromiumLookUpTerm:string baseline:baseline inWidget:view] : NO;
+}
 
 static void SXInstallForceTouchLookUp(NSView * _Nullable root, SXForceTouchLookUpDelegate *delegate) {
   if (!root || !delegate) return;
@@ -1787,8 +1973,10 @@ static void SXApplyPreferencesDictionaryToContext(
 
 @interface SXBrowserTab () {
   NSInteger _forceLookUpToken;
+  BOOL _forceLookUpHitTestPending;  // the word/link hit test for the current press has not answered yet
   SXForceTouchLookUpDelegate *_forceLookUpDelegate;
   id _forceLookUpReveal;
+  SXLookUpHighlightView *_forceLookUpHighlight;
   CefRefPtr<SXBrowserClient> _client;
   CefRefPtr<CefBrowser> _browser;
   CefRefPtr<CefBrowser> _authPopupBrowser;
@@ -2581,6 +2769,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   }
   return self;
 }
+
 
 - (void)dealloc {
   if (_previewSnapshotTimer) {
@@ -5093,15 +5282,12 @@ static NSString *SXEvalParamsJSON(NSString *expression) {
 
 // Force click: the word under the pointer, measured in the page, drives Lookup's pressure-tracking animation
 // controller (the popover grows with force and commits at the deep press, as in Safari).
-- (void)sx_prepareForceTouchLookUpForRecognizer:(NSImmediateActionGestureRecognizer *)recognizer {
-  NSView *widget = recognizer.view;
-  if (!widget.window || _isClosed) return;
-  NSInteger token = ++_forceLookUpToken;
-  recognizer.animationController = nil;
-  NSPoint p = [recognizer locationInView:widget];
+// Page hit test at a widget point: the http(s) link under it (rect + viewport metrics) or the word under it
+// (sxMeasure geometry); null otherwise. nil when the point is above the page viewport.
+- (nullable NSString *)sx_lookUpHitTestExpressionAtPoint:(NSPoint)p inWidget:(NSView *)widget {
   CGFloat viewportTop = [self sx_lookUpViewportTop];
   CGFloat topDownY = (widget.isFlipped ? p.y : NSHeight(widget.bounds) - p.y) - viewportTop;
-  if (topDownY < 0) return;
+  if (topDownY < 0) return nil;
   CGFloat backing = widget.window.backingScaleFactor > 0.5 ? widget.window.backingScaleFactor : 2.0;
   NSString *expression = [NSString stringWithFormat:
       @"((px, py, backing) => { %@ const v = window.visualViewport; const k = devicePixelRatio / backing * (v ? v.scale : 1);"
@@ -5125,6 +5311,145 @@ static NSString *SXEvalParamsJSON(NSString *expression) {
        " const hit = Array.from(r.getClientRects()).some(b => x >= b.left - 1 && x <= b.right + 1 && y >= b.top - 1 && y <= b.bottom + 1);"
        " return hit ? sxMeasure(r, seg.segment) : null; })(%.2f, %.2f, %.2f)",
       kSXLookUpMeasureFn, p.x, topDownY, backing];
+  return expression;
+}
+
+// Link rect from the hit test's value, in `view`'s own coordinates.
+static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewportTop) {
+  CGFloat backingScale = view.window.backingScaleFactor > 0.5 ? view.window.backingScaleFactor : 2.0;
+  CGFloat toPoints = MAX(0.25, [value[@"dpr"] doubleValue] / backingScale) * MAX(0.1, [value[@"scale"] doubleValue] ?: 1.0);
+  NSRect rect = NSMakeRect(([value[@"left"] doubleValue] - [value[@"offsetLeft"] doubleValue]) * toPoints,
+                           ([value[@"top"] doubleValue] - [value[@"offsetTop"] doubleValue]) * toPoints + viewportTop,
+                           [value[@"width"] doubleValue] * toPoints, [value[@"height"] doubleValue] * toPoints);
+  if (!view.isFlipped) rect.origin.y = NSHeight(view.bounds) - NSMaxY(rect);
+  return rect;
+}
+
+// Deep press / three-finger tap that Chromium would have handled: same lookup as the force click, shown at once.
+- (BOOL)sx_quickLookWithEvent:(NSEvent *)event inWidget:(NSView *)widget fallback:(void (^)(void))fallback {
+  if (_isClosed || !widget.window) return NO;
+  NSPoint p = [widget convertPoint:event.locationInWindow fromView:nil];
+  NSString *expression = [self sx_lookUpHitTestExpressionAtPoint:p inWidget:widget];
+  if (!expression) return NO;
+  // A force-press hit test still in flight would hand the recognizer a second controller later: retire it.
+  NSInteger token = ++_forceLookUpToken;
+  _forceLookUpHitTestPending = NO;
+  CGFloat viewportTop = [self sx_lookUpViewportTop];
+  __weak SXBrowserTab *weakSelf = self;
+  __weak NSView *weakWidget = widget;
+  [self sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:SXEvalParamsJSON(expression) timeout:0.6
+                completion:^(BOOL ok, NSString *json) {
+    SXBrowserTab *strongSelf = weakSelf;
+    NSView *view = weakWidget;
+    if (!strongSelf || strongSelf->_isClosed || !view.window || token != strongSelf->_forceLookUpToken) return;
+    NSDictionary *value = SXDevToolsEvalValue(ok, json);
+    if (getenv("SAFARIUM_SCROLL_DEBUG")) NSLog(@"[SXForceDebug] quickLook routed value=%@", value ? @"yes" : @"none");
+    NSString *link = [value[@"link"] isKindOfClass:NSString.class] ? value[@"link"] : nil;
+    if (link) {
+      NSURL *url = [NSURL URLWithString:link];
+      NSRect rect = SXLookUpLinkRect(value, view, viewportTop);
+      id item = nil;
+      SXRevealLinkHighlight *reveal = url ? SXMakeRevealLink(url, rect, view, &item) : nil;
+      SEL show = NSSelectorFromString(@"revealItem:documentContext:presentingContext:options:");
+      if (getenv("SAFARIUM_SCROLL_DEBUG")) {
+        NSLog(@"[SXForceDebug] quickLook link=%@ rect=%@ reveal=%d responds=%d", link, NSStringFromRect(rect), reveal != nil,
+              [reveal.presenter respondsToSelector:show]);
+      }
+      if (!reveal || ![reveal.presenter respondsToSelector:show]) { if (fallback) fallback(); return; }
+      strongSelf->_forceLookUpReveal = reveal;
+      SXLookUpHighlightView *highlight = [strongSelf sx_showForceTouchHighlightForRect:rect inView:view];
+      [highlight commit];
+      __weak SXLookUpHighlightView *weakHighlight = highlight;
+      reveal.onStop = ^{ [weakHighlight fadeOutAndRemove]; };
+      ((void (*)(id, SEL, id, id, id, NSDictionary *))objc_msgSend)(reveal.presenter, show, item, nil,
+                                                                   reveal.presentingContext, @{});
+      return;
+    }
+    SXLookUpGeometry geometry;
+    Class lookup = SXLookUpDefinitionModuleClass();
+    SEL show = NSSelectorFromString(@"showDefinitionForTerm:relativeToRect:ofView:options:");
+    if (!SXLookUpGeometryFromMeasure(value, nil, view, viewportTop, &geometry) || ![lookup respondsToSelector:show]) {
+      if (fallback) fallback();
+      return;
+    }
+    NSRect rect = geometry.wordRect;
+    if (!view.isFlipped) rect.origin.y = NSHeight(view.bounds) - NSMaxY(rect);
+    [[strongSelf sx_showForceTouchHighlightForRect:rect inView:view] commit];
+    ((void (*)(id, SEL, NSAttributedString *, NSRect, NSView *, NSDictionary *))objc_msgSend)(
+        lookup, show, geometry.term, rect, view, SXLookUpOptionsWithoutTermIndicator());
+  }];
+  return YES;
+}
+
+// Chromium's own word at `baseline` (widget coordinates, inset applied): re-measured in the page for the exact rect,
+// else sized from Chromium's string; shown with Safarium's highlight and Lookup's indicator off.
+- (BOOL)sx_presentChromiumLookUpTerm:(NSAttributedString *)term baseline:(NSPoint)baseline inWidget:(NSView *)widget {
+  Class lookup = SXLookUpDefinitionModuleClass();
+  SEL show = NSSelectorFromString(@"showDefinitionForTerm:relativeToRect:ofView:options:");
+  if (_isClosed || !widget.window || term.length == 0 || ![lookup respondsToSelector:show]) return NO;
+  // Chromium's term can carry the space before the word (" offer"); drop it and move the baseline past it.
+  NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+  NSString *raw = term.string;
+  NSUInteger lead = 0, trail = raw.length;
+  while (lead < trail && [space characterIsMember:[raw characterAtIndex:lead]]) lead++;
+  while (trail > lead && [space characterIsMember:[raw characterAtIndex:trail - 1]]) trail--;
+  if (lead == trail) return NO;
+  if (lead > 0) baseline.x += [term attributedSubstringFromRange:NSMakeRange(0, lead)].size.width;
+  if (lead > 0 || trail < raw.length) term = [term attributedSubstringFromRange:NSMakeRange(lead, trail - lead)];
+  NSFont *font = [term attribute:NSFontAttributeName atIndex:0 effectiveRange:NULL] ?: [NSFont systemFontOfSize:NSFont.systemFontSize];
+  CGFloat ascent = font.ascender, descent = -font.descender, width = MAX(4.0, term.size.width);
+  NSRect estimate = widget.isFlipped ? NSMakeRect(baseline.x, baseline.y - ascent, width, ascent + descent)
+                                     : NSMakeRect(baseline.x, baseline.y - descent, width, ascent + descent);
+  NSPoint inWord = NSMakePoint(baseline.x + MIN(4.0, width / 2.0), widget.isFlipped ? baseline.y - ascent / 2.0 : baseline.y + ascent / 2.0);
+  NSString *expression = [self sx_lookUpHitTestExpressionAtPoint:inWord inWidget:widget];
+  CGFloat viewportTop = [self sx_lookUpViewportTop];
+  NSInteger token = ++_forceLookUpToken;
+  _forceLookUpHitTestPending = NO;
+  __weak SXBrowserTab *weakSelf = self;
+  __weak NSView *weakWidget = widget;
+  void (^present)(NSDictionary *) = ^(NSDictionary *value) {
+    SXBrowserTab *strongSelf = weakSelf;
+    NSView *view = weakWidget;
+    if (!strongSelf || strongSelf->_isClosed || !view.window || token != strongSelf->_forceLookUpToken) return;
+    SXLookUpGeometry geometry;
+    NSRect rect = estimate;
+    NSAttributedString *shown = term;
+    if (![value[@"link"] isKindOfClass:NSString.class] &&
+        SXLookUpGeometryFromMeasure(value, term.string, view, viewportTop, &geometry)) {
+      rect = geometry.wordRect;
+      if (!view.isFlipped) rect.origin.y = NSHeight(view.bounds) - NSMaxY(rect);
+      shown = geometry.term;
+    }
+    if (getenv("SAFARIUM_SCROLL_DEBUG")) {
+      NSLog(@"[SXForceDebug] chromium look up '%@' measured=%d rect=%@", term.string, shown != term, NSStringFromRect(rect));
+    }
+    [[strongSelf sx_showForceTouchHighlightForRect:rect inView:view] commit];
+    ((void (*)(id, SEL, NSAttributedString *, NSRect, NSView *, NSDictionary *))objc_msgSend)(
+        lookup, show, shown, rect, view, SXLookUpOptionsWithoutTermIndicator());
+  };
+  if (!expression) {
+    present(nil);
+    return YES;
+  }
+  [self sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:SXEvalParamsJSON(expression) timeout:0.4
+                completion:^(BOOL ok, NSString *json) { present(SXDevToolsEvalValue(ok, json)); }];
+  return YES;
+}
+
+- (void)sx_prepareForceTouchLookUpForRecognizer:(NSImmediateActionGestureRecognizer *)recognizer {
+  NSView *widget = recognizer.view;
+  if (!widget.window || _isClosed) return;
+  NSInteger token = ++_forceLookUpToken;
+  recognizer.animationController = nil;
+  _forceLookUpHitTestPending = YES;
+  if (getenv("SAFARIUM_SCROLL_DEBUG")) NSLog(@"[SXForceDebug] prepare token=%ld t=%.3f", (long)token, CACurrentMediaTime());
+  NSPoint p = [recognizer locationInView:widget];
+  CGFloat viewportTop = [self sx_lookUpViewportTop];
+  NSString *expression = [self sx_lookUpHitTestExpressionAtPoint:p inWidget:widget];
+  if (!expression) {
+    _forceLookUpHitTestPending = NO;  // nothing to wait for in willBeginAnimation
+    return;
+  }
   __weak SXBrowserTab *weakSelf = self;
   __weak NSImmediateActionGestureRecognizer *weakRecognizer = recognizer;
   [self sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:SXEvalParamsJSON(expression) timeout:0.5
@@ -5135,7 +5460,9 @@ static NSString *SXEvalParamsJSON(NSString *expression) {
       NSLog(@"[SXForceDebug] eval ok=%d token=%ld/%ld state=%ld json=%@", ok, (long)token,
             strongSelf ? (long)strongSelf->_forceLookUpToken : -1L, r ? (long)r.state : -1L, json);
     }
-    if (!strongSelf || strongSelf->_isClosed || !r || token != strongSelf->_forceLookUpToken) return;
+    if (!strongSelf || token != strongSelf->_forceLookUpToken) return;
+    strongSelf->_forceLookUpHitTestPending = NO;
+    if (strongSelf->_isClosed || !r) return;
     if (r.state != NSGestureRecognizerStatePossible && r.state != NSGestureRecognizerStateBegan) return;
     NSView *view = r.view;
     NSDictionary *value = SXDevToolsEvalValue(ok, json);
@@ -5144,12 +5471,7 @@ static NSString *SXEvalParamsJSON(NSString *expression) {
       // The system Look Up panel previews the link itself (as for a link force-clicked in Notes or Mail).
       NSURL *url = [NSURL URLWithString:link];
       if (!url) return;
-      CGFloat backingScale = view.window.backingScaleFactor > 0.5 ? view.window.backingScaleFactor : 2.0;
-      CGFloat toPoints = MAX(0.25, [value[@"dpr"] doubleValue] / backingScale) * MAX(0.1, [value[@"scale"] doubleValue] ?: 1.0);
-      NSRect rect = NSMakeRect(([value[@"left"] doubleValue] - [value[@"offsetLeft"] doubleValue]) * toPoints,
-                               ([value[@"top"] doubleValue] - [value[@"offsetTop"] doubleValue]) * toPoints + viewportTop,
-                               [value[@"width"] doubleValue] * toPoints, [value[@"height"] doubleValue] * toPoints);
-      if (!view.isFlipped) rect.origin.y = NSHeight(view.bounds) - NSMaxY(rect);
+      NSRect rect = SXLookUpLinkRect(value, view, viewportTop);
       id item = nil;
       SXRevealLinkHighlight *reveal = SXMakeRevealLink(url, rect, view, &item);
       SEL make = NSSelectorFromString(@"animationControllerForItem:documentContext:presentingContext:options:");
@@ -5159,6 +5481,10 @@ static NSString *SXEvalParamsJSON(NSString *expression) {
       if (controller) strongSelf->_forceLookUpReveal = reveal;  // the context holds its delegate weakly
       if (!controller) return;
       gSXForceLookUpOwnsPress = YES;
+      gSXForceLookUpOwnsPressAt = CACurrentMediaTime();
+      SXLookUpHighlightView *highlight = [strongSelf sx_showForceTouchHighlightForRect:rect inView:view];
+      __weak SXLookUpHighlightView *weakHighlight = highlight;
+      reveal.onStop = ^{ [weakHighlight fadeOutAndRemove]; };
       r.animationController = controller;
       return;
     }
@@ -5169,10 +5495,14 @@ static NSString *SXEvalParamsJSON(NSString *expression) {
     Class lookup = SXLookUpDefinitionModuleClass();
     SEL sel = NSSelectorFromString(@"lookupAnimationControllerForTerm:relativeToRect:ofView:options:");
     if (![lookup respondsToSelector:sel]) return;
+    // Lookup's own term indicator only appears once the popover has committed, and redraws the word in a guessed
+    // font (truncated "offer…"); Safari turns it off and draws its own pressure-driven highlight, as done here.
     id controller = ((id (*)(id, SEL, NSAttributedString *, NSRect, NSView *, NSDictionary *))objc_msgSend)(
-        lookup, sel, geometry.term, rect, view, @{});
+        lookup, sel, geometry.term, rect, view, SXLookUpOptionsWithoutTermIndicator());
     if (!controller) return;
     gSXForceLookUpOwnsPress = YES;
+      gSXForceLookUpOwnsPressAt = CACurrentMediaTime();
+    [strongSelf sx_showForceTouchHighlightForRect:rect inView:view];
     r.animationController = controller;
   }];
 }
@@ -5206,18 +5536,65 @@ static NSString *SXEvalParamsJSON(NSString *expression) {
     NSLog(@"[SXForceDebug] responds begin=%d update=%d complete=%d", [c respondsToSelector:begin],
           [c respondsToSelector:update], [c respondsToSelector:complete]);
     if ([c respondsToSelector:begin]) ((void (*)(id, SEL, id))objc_msgSend)(c, begin, r);
+    // SAFARIUM_DEBUG_FORCE_RAMP_MS: how long the simulated press takes to reach the deep click (default 600 ms).
+    const char *rampEnv = getenv("SAFARIUM_DEBUG_FORCE_RAMP_MS");
+    double step = (rampEnv ? MAX(30.0, atof(rampEnv)) : 600.0) / 30.0 / 1000.0;
+    __weak SXBrowserTab *weakTab = self;
     for (int i = 1; i <= 30; i++) {
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.02 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * step * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         r.animationProgress = i / 30.0;
         if ([c respondsToSelector:update]) ((void (*)(id, SEL, id))objc_msgSend)(c, update, r);
+        [weakTab sx_forceTouchLookUpProgress:r.animationProgress];
         if (i == 30) {
           r.state = NSGestureRecognizerStateEnded;
           if ([c respondsToSelector:complete]) ((void (*)(id, SEL, id))objc_msgSend)(c, complete, r);
+          [weakTab sx_forceTouchLookUpCommitted];
           NSLog(@"[SXForceDebug] completed");
         }
       });
     }
   });
+}
+
+// `rect` is the word (or link) in `view`'s own coordinates. Replaces the previous press's highlight.
+- (SXLookUpHighlightView *)sx_showForceTouchHighlightForRect:(NSRect)rect inView:(NSView *)view {
+  [_forceLookUpHighlight fadeOutAndRemove];
+  _forceLookUpHighlight = nil;
+  NSView *parent = view.superview;
+  if (!parent || NSIsEmptyRect(rect)) return nil;
+  // A sibling above Chromium's view: subviews of the RWHV itself can end up under the CALayerHost it re-adds.
+  SXLookUpHighlightView *highlight = [[SXLookUpHighlightView alloc] initWithWordRect:[view convertRect:rect toView:parent]];
+  [parent addSubview:highlight positioned:NSWindowAbove relativeTo:view];
+  _forceLookUpHighlight = highlight;
+  gSXActiveLookUpHighlight = highlight;
+  return highlight;
+}
+
+- (void)sx_waitForForceTouchLookUpHitTest {
+  if (!_forceLookUpHitTestPending) return;
+  // Nested default-mode run loop: the CEF pump (common modes) and the main-queue completion both run in it. Events
+  // are only queued, not dispatched. 0.25 s bounds a page whose main thread is busy.
+  CFTimeInterval start = CACurrentMediaTime(), deadline = start + 0.25;
+  while (_forceLookUpHitTestPending && !_isClosed && CACurrentMediaTime() < deadline) {
+    [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.004]];
+  }
+  if (getenv("SAFARIUM_SCROLL_DEBUG")) {
+    NSLog(@"[SXForceDebug] waited %.1f ms for hit test (answered=%d)", (CACurrentMediaTime() - start) * 1000.0,
+          !_forceLookUpHitTestPending);
+  }
+}
+
+- (void)sx_forceTouchLookUpProgress:(CGFloat)progress {
+  [_forceLookUpHighlight setPressProgress:progress];
+}
+
+- (void)sx_forceTouchLookUpCommitted {
+  [_forceLookUpHighlight commit];
+}
+
+- (void)sx_forceTouchLookUpEnded {
+  [_forceLookUpHighlight fadeOutAndRemove];
+  _forceLookUpHighlight = nil;
 }
 
 - (void)sx_suppressNextPageClick {
@@ -6666,6 +7043,10 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   // Same document and scroll position as now (age doesn't matter here: an older exact copy still beats the preview).
   if (_standbyDirtyFromScroll || self.pageScale > 1.01 || fabs(_standbyScrollY - self.scrollY) > 1.0) return nil;
   return _standbyImage;
+}
+
+- (BOOL)standbyFrameMatchesScrollY:(CGFloat)scrollY {
+  return _standbyImage != nil && fabs(_standbyScrollY - scrollY) <= 1.0;
 }
 
 static CALayer * _Nullable SXFindRemoteLayerHost(CALayer *root, int depth) {

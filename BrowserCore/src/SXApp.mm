@@ -1595,8 +1595,13 @@ void SXBrowserApp::OnBeforeCommandLineProcessing(
 
   // Ensure smooth scrolling & hardware acceleration are active on Apple Silicon.
   command_line->AppendSwitch("enable-smooth-scrolling");
+  // Chromium hides a page as soon as its window is occluded and drops its surface, so every return from a Space
+  // switch (video fullscreen, another app's fullscreen, Mission Control) showed white until the page repainted.
+  // Trade-off: a page in a covered window keeps running like a visible one (as warm background tabs already do).
+  // CEF's WasHidden doesn't hide a windowed page (visibilityState stays "visible"), and real hiding drops the
+  // surface again, so there is no cheaper delayed variant.
+  command_line->AppendSwitch("disable-backgrounding-occluded-windows");
   if (getenv("SAFARIUM_SCROLL_DEBUG")) {
-    command_line->AppendSwitch("disable-backgrounding-occluded-windows");
     command_line->AppendSwitch("disable-renderer-backgrounding");
   }
   // Allow native AppKit NSGlassEffectView video HUD buttons to call HTMLMediaElement.play() reliably.

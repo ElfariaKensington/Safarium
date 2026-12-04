@@ -4,6 +4,19 @@ import Security
 struct CLIModelOption: Equatable, Sendable {
     let id: String
     let title: String
+    /// Thinking (reasoning effort) levels the model accepts, lowest first. Empty: the CLI has no such setting for it.
+    var thinkingLevels: [String] = []
+    /// Level the CLI uses when none is chosen; nil when unknown.
+    var defaultThinking: String? = nil
+
+    static let thinkingOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+    static func thinkingTitle(_ level: String) -> String {
+        switch level {
+        case "xhigh": return "XHigh"
+        default: return level.prefix(1).uppercased() + level.dropFirst()
+        }
+    }
 }
 
 enum AIProviderFeature: String {
@@ -12,14 +25,14 @@ enum AIProviderFeature: String {
 }
 
 enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
-    case antigravity, claudeCode, codex, geminiCLI
+    case antigravity, claudeCode, codex
     case openAI, claude, gemini, compatible, local
 
     var id: String { rawValue }
 
     var isCLI: Bool {
         switch self {
-        case .antigravity, .claudeCode, .codex, .geminiCLI: return true
+        case .antigravity, .claudeCode, .codex: return true
         default: return false
         }
     }
@@ -29,7 +42,6 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
         case .antigravity: return "agy"
         case .claudeCode: return "claude"
         case .codex: return "codex"
-        case .geminiCLI: return "gemini"
         default: return nil
         }
     }
@@ -39,7 +51,6 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
         case .antigravity: return "Antigravity"
         case .claudeCode: return "Claude Code"
         case .codex: return "Codex"
-        case .geminiCLI: return "Gemini CLI"
         case .openAI: return "ChatGPT (OpenAI API)"
         case .claude: return "Claude (API)"
         case .gemini: return "Gemini (API)"
@@ -50,7 +61,7 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
 
     var defaultEndpoint: String {
         switch self {
-        case .antigravity, .claudeCode, .codex, .geminiCLI: return ""
+        case .antigravity, .claudeCode, .codex: return ""
         case .openAI: return "https://api.openai.com/v1/chat/completions"
         case .claude: return "https://api.anthropic.com/v1/messages"
         case .gemini: return "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
@@ -97,7 +108,7 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
             "/opt/homebrew/opt/node/bin",
             "/Applications/Antigravity.app/Contents/Resources/app/bin",
         ]
-        // Support nvm-managed Node CLIs (e.g., codex/gemini installed via npm under nvm).
+        // Support nvm-managed Node CLIs (e.g., codex installed via npm under nvm).
         let nvmRoot = "\(home)/.nvm/versions/node"
         if let versions = try? FileManager.default.contentsOfDirectory(atPath: nvmRoot) {
             for version in versions.sorted(by: >) {
@@ -133,6 +144,20 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
     func model(for feature: AIProviderFeature = .describedExtension) -> String {
         Self.defaults.string(forKey: preference("Model", feature)) ?? ""
     }
+
+    /// Chosen thinking level for Codex / Claude Code ("" = the CLI's default). Antigravity keeps the level in its
+    /// model ID (`gemini-4-neon-high`), so it never uses this.
+    func thinkingLevel(for feature: AIProviderFeature = .describedExtension) -> String {
+        Self.defaults.string(forKey: preference("Thinking", feature)) ?? ""
+    }
+
+    func saveThinkingLevel(_ level: String, for feature: AIProviderFeature = .describedExtension) {
+        guard isCLI else { return }
+        Self.defaults.set(level.trimmingCharacters(in: .whitespacesAndNewlines), forKey: preference("Thinking", feature))
+    }
+
+    /// Whether the thinking level travels as its own CLI flag (Codex, Claude Code) rather than in the model ID.
+    var usesThinkingFlag: Bool { self == .codex || self == .claudeCode }
 
     func endpoint(for feature: AIProviderFeature = .describedExtension) -> String {
         editableEndpoint ? Self.defaults.string(forKey: preference("Endpoint", feature)) ?? defaultEndpoint : defaultEndpoint
@@ -188,8 +213,6 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
             discovered = Self.loadCodexCachedModels()
         case .claudeCode:
             discovered = Self.fallbackCLIModels(for: .claudeCode)
-        case .geminiCLI:
-            discovered = await fetchGeminiCLIModels()
         default:
             discovered = []
         }
@@ -201,21 +224,21 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
     static func fallbackCLIModels(for provider: Self) -> [CLIModelOption] {
         switch provider {
         case .antigravity:
-            return [
+            return groupThinkingVariants([
                 CLIModelOption(id: "", title: "Automatic (default)"),
                 CLIModelOption(id: "gemini-4-hydrogen-high", title: "Gemini 4 Hydrogen (High)"),
                 CLIModelOption(id: "gemini-4-neon-high", title: "Gemini 4 Neon (High)"),
                 CLIModelOption(id: "gemini-4-carbon-high", title: "Gemini 4 Carbon (High)"),
                 CLIModelOption(id: "claude-sonnet-5-5-high", title: "Claude Sonnet 5.5 (High)"),
                 CLIModelOption(id: "claude-opus-5-5-high", title: "Claude Opus 5.5 (High)"),
-            ]
+            ])
         case .claudeCode:
             return [
-                CLIModelOption(id: "", title: "Automatic (default)"),
-                CLIModelOption(id: "sonnet", title: "Claude Sonnet (latest)"),
-                CLIModelOption(id: "opus", title: "Claude Opus (latest)"),
-                CLIModelOption(id: "haiku", title: "Claude Haiku (latest)"),
-                CLIModelOption(id: "fable", title: "Claude Fable (latest)"),
+                CLIModelOption(id: "", title: "Automatic (default)", thinkingLevels: claudeEffortLevels),
+                CLIModelOption(id: "sonnet", title: "Claude Sonnet (latest)", thinkingLevels: claudeEffortLevels),
+                CLIModelOption(id: "opus", title: "Claude Opus (latest)", thinkingLevels: claudeEffortLevels),
+                CLIModelOption(id: "haiku", title: "Claude Haiku (latest)", thinkingLevels: claudeEffortLevels),
+                CLIModelOption(id: "fable", title: "Claude Fable (latest)", thinkingLevels: claudeEffortLevels),
             ]
         case .codex:
             let cached = loadCodexCachedModels()
@@ -223,16 +246,52 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
             return [
                 CLIModelOption(id: "", title: "Automatic (default)"),
             ]
-        case .geminiCLI:
-            return [
-                CLIModelOption(id: "", title: "Automatic (default)"),
-                CLIModelOption(id: "gemini-3.5-flash", title: "Gemini 3.5 Flash"),
-                CLIModelOption(id: "gemini-2.5-pro", title: "Gemini 2.5 Pro"),
-                CLIModelOption(id: "gemini-3.1-flash-lite", title: "Gemini 3.1 Flash Lite"),
-            ]
         default:
             return []
         }
+    }
+
+    /// `claude --effort` values.
+    static let claudeEffortLevels = ["low", "medium", "high", "xhigh", "max"]
+
+    /// Folds Antigravity's per-level model IDs (`gemini-4-neon-low`, `…-high`; titles "Gemini 4 Neon (Low)") into one
+    /// option per model whose id is the base and whose `thinkingLevels` lists the levels on offer. Models without
+    /// level variants (Automatic, Orchestrator) pass through unchanged.
+    static func groupThinkingVariants(_ options: [CLIModelOption]) -> [CLIModelOption] {
+        var result: [CLIModelOption] = []
+        var indexByBase: [String: Int] = [:]
+        for option in options {
+            guard let (base, level) = splitThinkingSuffix(option.id) else {
+                result.append(option)
+                continue
+            }
+            if let i = indexByBase[base] {
+                if !result[i].thinkingLevels.contains(level) { result[i].thinkingLevels.append(level) }
+            } else {
+                var title = option.title
+                if let open = title.range(of: " (", options: .backwards), title.hasSuffix(")") {
+                    title = String(title[..<open.lowerBound])
+                }
+                indexByBase[base] = result.count
+                result.append(CLIModelOption(id: base, title: title, thinkingLevels: [level]))
+            }
+        }
+        for i in result.indices where !result[i].thinkingLevels.isEmpty {
+            result[i].thinkingLevels.sort {
+                (CLIModelOption.thinkingOrder.firstIndex(of: $0) ?? 99) < (CLIModelOption.thinkingOrder.firstIndex(of: $1) ?? 99)
+            }
+            result[i].defaultThinking = result[i].thinkingLevels.contains("high") ? "high" : result[i].thinkingLevels.last
+        }
+        return result
+    }
+
+    /// `gemini-4-neon-xhigh` → ("gemini-4-neon", "xhigh"); nil when the ID carries no level.
+    static func splitThinkingSuffix(_ id: String) -> (base: String, level: String)? {
+        guard let dash = id.lastIndex(of: "-") else { return nil }
+        let level = String(id[id.index(after: dash)...])
+        let base = String(id[..<dash])
+        guard !base.isEmpty, CLIModelOption.thinkingOrder.contains(level) else { return nil }
+        return (base, level)
     }
 
     static func parseAntigravityModelsOutput(_ text: String) -> [CLIModelOption] {
@@ -242,22 +301,6 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
             let parts = line.split(separator: "\t", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty, seen.insert(parts[0]).inserted else { continue }
             options.append(CLIModelOption(id: parts[0], title: parts[1]))
-        }
-        return options.count > 1 ? options : []
-    }
-
-    static func parseGeminiCLIModelsOutput(_ text: String) -> [CLIModelOption] {
-        var options = [CLIModelOption(id: "", title: "Automatic (default)")]
-        var seen = Set<String>(["", "auto"])
-        for raw in text.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty,
-                  let open = line.firstIndex(of: "("),
-                  line.hasSuffix(")") else { continue }
-            let id = line[..<open].trimmingCharacters(in: .whitespaces)
-            guard !id.isEmpty, !id.contains(" "), seen.insert(id).inserted else { continue }
-            let label = String(line[line.index(after: open)..<line.index(before: line.endIndex)])
-            options.append(CLIModelOption(id: id, title: label.isEmpty ? id : label))
         }
         return options.count > 1 ? options : []
     }
@@ -278,14 +321,27 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
                       let slug = entry["slug"] as? String, !slug.isEmpty,
                       seen.insert(slug).inserted else { continue }
                 let display = (entry["display_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? slug
-                options.append(CLIModelOption(id: slug, title: display))
+                let levels = (entry["supported_reasoning_levels"] as? [[String: Any]] ?? []).compactMap { $0["effort"] as? String }
+                options.append(CLIModelOption(id: slug, title: display, thinkingLevels: levels,
+                                              defaultThinking: entry["default_reasoning_level"] as? String))
             }
         }
         if let configModel, !configModel.isEmpty, seen.insert(configModel).inserted {
-            options.append(CLIModelOption(id: configModel, title: configModel))
+            options.append(CLIModelOption(id: configModel, title: configModel, thinkingLevels: codexCommonLevels))
+        }
+        // Automatic runs the config's model: offer its levels, or the ones every listed model accepts.
+        if let configModel, let match = options.first(where: { $0.id == configModel }), !match.thinkingLevels.isEmpty {
+            options[0].thinkingLevels = match.thinkingLevels
+            options[0].defaultThinking = match.defaultThinking
+        } else {
+            let listed = options.dropFirst().map(\.thinkingLevels).filter { !$0.isEmpty }
+            let common = listed.first.map { first in first.filter { level in listed.allSatisfy { $0.contains(level) } } }
+            options[0].thinkingLevels = common ?? codexCommonLevels
         }
         return options
     }
+
+    static let codexCommonLevels = ["low", "medium", "high", "xhigh"]
 
     private static func readCodexDefaultModel(at path: String) -> String? {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
@@ -306,16 +362,7 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
             executablePath: path, arguments: ["models"], stdinText: nil, timeoutSeconds: 8, providerTitle: title
         ), result.exitCode == 0 else { return [] }
         let out = String(decoding: result.stdout, as: UTF8.self)
-        return Self.parseAntigravityModelsOutput(out)
-    }
-
-    private func fetchGeminiCLIModels() async -> [CLIModelOption] {
-        guard let path = resolvedCLIPath else { return [] }
-        guard let result = try? await Self.executeProcess(
-            executablePath: path, arguments: ["--skip-trust", "--list-models"], stdinText: nil, timeoutSeconds: 8, providerTitle: title
-        ), result.exitCode == 0 else { return [] }
-        let out = String(decoding: result.stdout, as: UTF8.self)
-        return Self.parseGeminiCLIModelsOutput(out)
+        return Self.groupThinkingVariants(Self.parseAntigravityModelsOutput(out))
     }
 
     func save(model: String, endpoint: String, key: String, for feature: AIProviderFeature = .describedExtension) throws {
@@ -482,11 +529,12 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
         return output
     }
 
-    func cliArguments(for input: String, modelOverride: String? = nil, codexOutputURL: URL? = nil,
-                      instructions: String? = nil, notificationSetup: Bool = false, geminiPolicy: URL? = nil) -> (arguments: [String], stdinText: String?) {
+    func cliArguments(for input: String, modelOverride: String? = nil, thinkingOverride: String? = nil, codexOutputURL: URL? = nil,
+                      instructions: String? = nil, notificationSetup: Bool = false) -> (arguments: [String], stdinText: String?) {
         let instructions = instructions ?? Self.instructions
         let combined = "\(instructions)\n\nTask data JSON:\n\(input)\n\nReturn only the single JSON object with no extra text."
         let chosenModel = (modelOverride ?? model()).trimmingCharacters(in: .whitespacesAndNewlines)
+        let thinking = (thinkingOverride ?? thinkingLevel()).trimmingCharacters(in: .whitespacesAndNewlines)
         switch self {
         case .antigravity:
             var args: [String] = []
@@ -507,10 +555,12 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
                 "--system-prompt", instructions,
             ]
             if !chosenModel.isEmpty { args.append(contentsOf: ["--model", chosenModel]) }
+            if !thinking.isEmpty { args.append(contentsOf: ["--effort", thinking]) }
             return (args, nil)
         case .codex:
             var args = ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never"]
             if !chosenModel.isEmpty { args.append(contentsOf: ["--model", chosenModel]) }
+            if !thinking.isEmpty { args.append(contentsOf: ["-c", "model_reasoning_effort=\"\(thinking)\""]) }
             if notificationSetup {
                 args.append(contentsOf: [
                     "--ignore-user-config", "-c", "approval_policy=\"never\"", "-c", "web_search=\"disabled\"",
@@ -522,14 +572,6 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
             }
             args.append("-")
             return (args, combined)
-        case .geminiCLI:
-            var args = ["--skip-trust", "--output-format", "text"]
-            if !chosenModel.isEmpty { args.append(contentsOf: ["-m", chosenModel]) }
-            if let geminiPolicy {
-                args.append(contentsOf: ["--approval-mode", "plan", "--admin-policy", geminiPolicy.path])
-            }
-            args.append(contentsOf: ["-p", combined])
-            return (args, nil)
         default:
             return ([], nil)
         }
@@ -543,24 +585,12 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
         let codexOutputURL: URL? = self == .codex
             ? FileManager.default.temporaryDirectory.appendingPathComponent("safarium-codex-\(UUID().uuidString).txt")
             : nil
-        let geminiPolicy = self == .geminiCLI && feature == .notifyMe
-            ? FileManager.default.temporaryDirectory.appendingPathComponent("safarium-gemini-\(UUID().uuidString).toml")
-            : nil
         defer {
-            for file in [codexOutputURL, geminiPolicy].compactMap({ $0 }) {
-                try? FileManager.default.removeItem(at: file)
-            }
+            if let codexOutputURL { try? FileManager.default.removeItem(at: codexOutputURL) }
         }
-        if let geminiPolicy {
-            try """
-            [[rule]]
-            toolName = "*"
-            decision = "deny"
-            priority = 999
-            """.write(to: geminiPolicy, atomically: true, encoding: .utf8)
-        }
-        let spec = cliArguments(for: input, modelOverride: model, codexOutputURL: codexOutputURL,
-                                instructions: instructions, notificationSetup: feature == .notifyMe, geminiPolicy: geminiPolicy)
+        let spec = cliArguments(for: input, modelOverride: model, thinkingOverride: usesThinkingFlag ? thinkingLevel(for: feature) : "",
+                                codexOutputURL: codexOutputURL,
+                                instructions: instructions, notificationSetup: feature == .notifyMe)
         let result = try await Self.executeProcess(
             executablePath: executablePath,
             arguments: spec.arguments,
@@ -586,9 +616,6 @@ enum DescribedExtensionProvider: String, CaseIterable, Identifiable, Codable {
 
     private func friendlyCLIError(stderr: String, stdout: String, exitCode: Int32) -> String {
         let combined = (stderr + "\n" + stdout).lowercased()
-        if combined.contains("migrate to the antigravity") || combined.contains("no longer supported for gemini code assist") {
-            return "Gemini CLI requires Antigravity for personal accounts. Switch to Antigravity in Settings → AI."
-        }
         if combined.contains("not logged in") || combined.contains("login") || combined.contains("sign in")
             || combined.contains("authenticate") || combined.contains("unauthorized") {
             return "Sign in to \(title) first, then try again."

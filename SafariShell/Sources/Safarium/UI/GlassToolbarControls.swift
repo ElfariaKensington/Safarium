@@ -762,23 +762,28 @@ final class GlassActionCapsule: NSView {
     }
 
     private func updateFullSlotHoverCorners() {
-        // Every button's hover fills its whole slot: rounded only where the slot meets the capsule's rounded ends
-        // (flat against a neighbour, so a half of back/forward lights up as a D, not a circle), reaching through the
-        // side padding to those ends, and spanning the capsule's full height.
+        // Hover is a full circle as tall as the capsule, centred on the glyph and kept inside the capsule, so an end
+        // button's circle sits flush against the capsule's rounded end (back/forward halves, the tab-groups chevron).
+        // Title buttons ("Private") keep a capsule-tall pill across their slot.
         let visible = stackView.arrangedSubviews.filter { !$0.isHidden && $0.frame.width > 0.5 }
-        let pad = stackView.edgeInsets.left
         for (i, v) in visible.enumerated() {
             guard let btn = v as? HoverableToolbarGlyphButton else { continue }
             let first = i == 0, last = i == visible.count - 1
-            var corners: CACornerMask = []
-            if first { corners.formUnion([.layerMinXMinYCorner, .layerMinXMaxYCorner]) }
-            if last { corners.formUnion([.layerMaxXMinYCorner, .layerMaxXMaxYCorner]) }
-            btn.fullSlotMaskedCorners = corners
-            if fullSlotHover { continue }  // already full height, no side padding
-            let e = NSEdgeInsets(top: 0, left: first ? pad : 0, bottom: 0, right: last ? pad : 0)
-            if btn.slotHoverExpansion.map({ $0.left != e.left || $0.right != e.right }) ?? true {
-                btn.slotHoverExpansion = e
+            let cap = btn.convert(bounds, from: self)
+            guard cap.width > 0.5, cap.height > 0.5 else { continue }
+            let d = min(cap.height, cap.width)
+            var r: CGRect
+            if btn.imagePosition == .noImage {
+                let minX = first ? cap.minX : btn.bounds.minX
+                let maxX = last ? cap.maxX : btn.bounds.maxX
+                r = CGRect(x: minX, y: cap.midY - d / 2.0, width: max(d, maxX - minX), height: d)
+            } else {
+                let cx = btn.bounds.midX + btn.imageOffsetX
+                var x = cx - d / 2.0
+                x = min(max(x, cap.minX), cap.maxX - d)
+                r = CGRect(x: x, y: cap.midY - d / 2.0, width: d, height: d)
             }
+            if btn.hoverCircleFrame != r { btn.hoverCircleFrame = r }
         }
     }
 
@@ -1141,6 +1146,11 @@ final class HoverableToolbarGlyphButton: NSButton {
     var slotHoverExpansion: NSEdgeInsets? {
         didSet { needsLayout = true }
     }
+    /// Hover shape in this button's coordinates, set by the owning capsule (a capsule-tall circle). Wins over the
+    /// older per-button shapes below.
+    var hoverCircleFrame: CGRect? {
+        didSet { needsLayout = true }
+    }
     var fullSlotMaskedCorners: CACornerMask = [.layerMinXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner] {
         didSet {
             CATransaction.begin()
@@ -1182,7 +1192,11 @@ final class HoverableToolbarGlyphButton: NSButton {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if fullSlotHover {
+        if let r = hoverCircleFrame {
+            hoverCircleLayer.frame = r
+            hoverCircleLayer.cornerRadius = min(r.width, r.height) / 2.0
+            hoverCircleLayer.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+        } else if fullSlotHover {
             hoverCircleLayer.frame = bounds
             hoverCircleLayer.cornerRadius = bounds.height / 2.0
             hoverCircleLayer.maskedCorners = fullSlotMaskedCorners

@@ -331,28 +331,28 @@ final class GlassToolbarControlsTests: HermeticTestCase {
         XCTAssertTrue(uiDescendants(of: cluster, as: NSView.self).contains { $0 === child })
     }
 
-    /// A segment's hover fills its whole slot: flat against its neighbour, rounded only at the capsule's ends.
-    func testSegmentHoverIsRoundedOnlyAtCapsuleEnds() {
-        let left: CACornerMask = [.layerMinXMinYCorner, .layerMinXMaxYCorner]
-        let right: CACornerMask = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+    /// Hover is a capsule-tall circle centred on the glyph, kept inside the capsule (flush at its ends).
+    func testSegmentHoverIsCapsuleTallCircle() {
         let bf = GlassActionCapsule(specs: [spec("back", width: 36), spec("forward", width: 36)],
                                     horizontalPadding: 0, fullSlotHover: true, showsSegmentDivider: true)
         host(bf, width: 72)
         bf.layout()
-        XCTAssertEqual((bf.button(for: "back") as? HoverableToolbarGlyphButton)?.fullSlotMaskedCorners, left)
-        XCTAssertEqual((bf.button(for: "forward") as? HoverableToolbarGlyphButton)?.fullSlotMaskedCorners, right)
+        for id in ["back", "forward"] {
+            let btn = bf.button(for: id) as? HoverableToolbarGlyphButton
+            let r = btn?.hoverCircleFrame ?? .zero
+            XCTAssertEqual(r.width, bf.bounds.height, accuracy: 0.01, id)
+            XCTAssertEqual(r.width, r.height, accuracy: 0.01, id)
+            let inCapsule = btn.map { bf.convert(r, from: $0) } ?? .zero
+            XCTAssertGreaterThanOrEqual(inCapsule.minX, -0.01, id)
+            XCTAssertLessThanOrEqual(inCapsule.maxX, bf.bounds.width + 0.01, id)
+        }
 
         let trio = GlassActionCapsule(specs: [spec("a", width: 36), spec("b", width: 36), spec("c", width: 36)])
         host(trio, width: 140)
         trio.layout()
-        let a = trio.button(for: "a") as? HoverableToolbarGlyphButton
-        let b = trio.button(for: "b") as? HoverableToolbarGlyphButton
         let c = trio.button(for: "c") as? HoverableToolbarGlyphButton
-        XCTAssertEqual(a?.fullSlotMaskedCorners, left)
-        XCTAssertEqual(b?.fullSlotMaskedCorners, [])
-        XCTAssertEqual(c?.fullSlotMaskedCorners, right)
-        XCTAssertGreaterThan(a?.slotHoverExpansion?.left ?? -1, -0.01)
-        XCTAssertEqual(b?.slotHoverExpansion?.left, 0)
-        XCTAssertEqual(b?.slotHoverExpansion?.right, 0)
+        let rc = c.map { trio.convert($0.hoverCircleFrame ?? .zero, from: $0) } ?? .zero
+        XCTAssertEqual(rc.width, rc.height, accuracy: 0.01)
+        XCTAssertLessThanOrEqual(rc.maxX, trio.bounds.width + 0.01)
     }
 }

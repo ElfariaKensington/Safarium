@@ -1195,10 +1195,16 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             selectedIndex: 0
         ) { [weak self] index in self?.aiProviderSettings[feature]?.selectCLIModel(at: index) }
         cliModelPopup.widthAnchor.constraint(equalToConstant: 296).isActive = true
+        let thinkingPopup = makeCapsulePopup(
+            options: ["Default"],
+            selectedIndex: 0
+        ) { [weak self] index in self?.aiProviderSettings[feature]?.selectThinking(at: index) }
+        thinkingPopup.widthAnchor.constraint(equalToConstant: 296).isActive = true
         let settings = DescribedExtensionProviderSettings(
             feature: feature,
             popup: providerPopup,
             cliModelPopup: cliModelPopup,
+            thinkingPopup: thinkingPopup,
             model: makeFormTextField(placeholder: "Model ID"),
             endpoint: makeFormTextField(placeholder: "Full chat completions URL"),
             key: makeFormTextField(placeholder: "API key", secure: true),

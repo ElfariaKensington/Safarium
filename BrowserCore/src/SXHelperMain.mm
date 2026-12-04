@@ -2531,21 +2531,24 @@ class SXHelperApp : public CefApp,
               const cx = Math.max(0, x), cy = Math.max(0, y);
               const cw2 = Math.min(vw, x + w) - cx, ch2 = Math.min(vh, y + h) - cy;
               // Small rect message first, then the still: the shell waits (<=80 ms) for both before reparenting.
-              if (cw2 > 40 && ch2 > 40) reportNativeVideo('fullscreen-source', kind, cx, cy, cw2, ch2, true, false);
-              if (best) {
-                sxStillLastTime = -1;
-                return sxGrabVideoFrame(best, 'enter');  // true if still sent synchronously; false if shell CopyFromSurface needed
-              }
+              if (!(cw2 > 40 && ch2 > 40)) return best ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter')) : true;
+              reportNativeVideo('fullscreen-source', kind, cx, cy, cw2, ch2, true, false);
+              const stillSent = best ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter')) : true;
+              // Gate: the shell answers with __sxProceedEnterFullscreen once it holds a picture of the page as it is
+              // now (its standby copy is stale after a scroll; a white page showed through the enter and the whole
+              // fullscreen session on a busy page, 2026-12-04) and, for 'tainted', the video crop.
+              reportNativeVideo('fullscreen-gate', stillSent ? 'ready' : 'tainted', window.scrollY || 0, 0, 0, 0, true, false);
+              return false;
             } catch (_) {}
             return true;
           };
           const sxInvokeEnterFullscreen = function(origFn, target, args) {
-            const gotSyncStill = sxReportFsSource(target);
-            if (gotSyncStill || sxPendingEnterProceed) {
+            const proceedNow = sxReportFsSource(target);
+            if (proceedNow || sxPendingEnterProceed) {
               return origFn.apply(target, args);
             }
-            // Cross-origin / uncached-poster / unloaded video: pause requestFullscreen briefly (<=220 ms) while the
-            // shell grabs a clean pre-fullscreen CopyFromSurface crop before Blink switches to :fullscreen.
+            // Pause requestFullscreen briefly (<=700 ms; a busy page delivers the gate late) until the shell answers the gate: it copies the page (and,
+            // for cross-origin / uncached-poster / unloaded video, crops the still) before Blink switches to :fullscreen.
             return new Promise(function(resolve, reject) {
               let done = false;
               const finish = function() {
@@ -2560,7 +2563,7 @@ class SXHelperApp : public CefApp,
                 } catch (e) { reject(e); }
               };
               sxPendingEnterProceed = finish;
-              sxPendingEnterTimer = setTimeout(finish, 220);
+              sxPendingEnterTimer = setTimeout(finish, 700);
             });
           };
           let origRequestFullscreen = null;
