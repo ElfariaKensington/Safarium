@@ -3325,6 +3325,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     var webContentHostSubviewsForTesting: [NSView] { webContentHost.subviews }
+    var webContentHostVisibleTabViewsForTesting: [NSView] {
+        webContentHost.visibleTabViewsExcludingOccluder()
+    }
+    var webContentHostVisibleTabsAboveOccluderForTesting: [NSView] {
+        webContentHost.visibleTabViewsAboveOccluder()
+    }
+    var maxWarmBackgroundTabsForTesting: Int { maxWarmBackgroundTabs }
 
     /// Hides the Chromium views of tabs switched away from, once the active tab has had time to reach the screen.
     private func scheduleDeferredTabHides(fallbackDelay: TimeInterval) {
@@ -13382,6 +13389,17 @@ private final class WebContentHostView: NSView {
             if r1 == r2 { return .orderedSame }
             return r1 < r2 ? .orderedAscending : .orderedDescending
         }, context: unmanaged.toOpaque())
+    }
+
+    func visibleTabViewsExcludingOccluder() -> [NSView] {
+        subviews.filter { $0 !== occluderView && !$0.isHidden }
+    }
+
+    func visibleTabViewsAboveOccluder() -> [NSView] {
+        guard let idx = subviews.firstIndex(where: { $0 === occluderView }) else {
+            return subviews.filter { !$0.isHidden }
+        }
+        return subviews.dropFirst(idx + 1).filter { !$0.isHidden }
     }
 
     /// Resizes warm background tabs once after a live window drag-resize finishes so switching back

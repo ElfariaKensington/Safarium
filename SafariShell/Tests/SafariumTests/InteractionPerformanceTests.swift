@@ -32,8 +32,11 @@ final class InteractionPerformanceTests: HermeticTestCase {
         let budget = ProcessInfo.processInfo.environment["CI"] == nil ? 1.0 / 60.0 : 1.0 / 30.0
         XCTAssertLessThan(samples.sorted()[114], budget, "95% of tab switches should fit within a frame")
         spinRunLoop(0.7)
-        let visible = wc.webContentHostSubviewsForTesting.filter { !$0.isHidden }
-        XCTAssertEqual(visible.count, 1, "Rapid switching must leave only the selected web tab rendering")
+        let visibleAboveOccluder = wc.webContentHostVisibleTabsAboveOccluderForTesting
+        XCTAssertEqual(visibleAboveOccluder.count, 1, "Rapid switching must leave only the selected web tab visible above the occluder")
+        let visibleTabViews = wc.webContentHostVisibleTabViewsForTesting
+        XCTAssertLessThanOrEqual(visibleTabViews.count, 1 + wc.maxWarmBackgroundTabsForTesting,
+                                 "Rapid switching must evict cold tabs beyond the warm background pool")
         XCTAssertEqual(wc.openTabCount, 40)
         XCTAssertFalse(wc.navigationTransitionCoordinator.isTransitionActive)
     }
