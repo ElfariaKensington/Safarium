@@ -36,7 +36,7 @@ BUILD_DIR="${BROWSERCORE_DIR}/build"
 
 CEF_REPO="${SAFARIUM_CEF_REPO:-https://github.com/ElfariaKensington/cef.git}"
 CEF_BRANCH="8127"
-CEF_VERSION="158.0.6-g7ff59ed-chromium-158.0.8127.89"
+CEF_VERSION="158.0.6-g498e4ff-chromium-158.0.8127.89"
 CEF_TARBALL="cef_binary_${CEF_VERSION}_macosarm64_minimal.tar.xz"
 CEF_URL="${SAFARIUM_CEF_URL:-https://github.com/ElfariaKensington/cef/releases/download/${CEF_VERSION}/${CEF_TARBALL}}"
 
