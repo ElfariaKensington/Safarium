@@ -1893,10 +1893,6 @@ final class AddressBarPopoverController: NSObject {
 
         // 1. Direct Top Hit card (no section header — matches macOS 27 Tahoe Safari)
         var topHitURLKey: String? = nil
-        let quickSiteSearch: (site: BrowserSettings.QuickSearchSite, query: String, url: URL)? = (tokens.count >= 2 && !currentIsPrivate)
-            ? BrowserSettings.shared.matchQuickWebsiteSearch(for: query)
-            : nil
-
         let candidateTopHit = scoredMatches.first(where: { $0.eval.isPrefixOrStrongTopHit || $0.learnedTopHit })
         let allowCandidateTopHit: Bool = {
             guard let best = candidateTopHit else { return false }
@@ -1907,19 +1903,7 @@ final class AddressBarPopoverController: NSObject {
             return true
         }()
 
-        if let quick = quickSiteSearch, !(candidateTopHit?.learnedTopHit == true) {
-            list.append(SuggestionItem(
-                title: "Search \(quick.site.domain)",
-                subtitle: "for “\(quick.query)”",
-                iconURLString: "https://\(quick.site.domain)/",
-                prefetchedIcon: resolvedFavicon(for: quick.url, explicit: nil),
-                symbolName: "magnifyingglass",
-                style: .topHit,
-                kind: .url(quick.url),
-                pageTitle: quick.site.domain
-            ))
-            topHitURLKey = normalizedURLKey(quick.url)
-        } else if allowCandidateTopHit, let bestTop = candidateTopHit {
+        if allowCandidateTopHit, let bestTop = candidateTopHit {
             let c = bestTop.candidate
             topHitURLKey = c.urlKey
             let topSubtitle: String

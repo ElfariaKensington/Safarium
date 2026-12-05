@@ -46,7 +46,6 @@ final class BrowserSettings {
         static let samePrivateSearch = "Safarium.Pref.SamePrivateSearch"
         static let privateSearchEngine = "Safarium.Pref.PrivateSearchEngine"
         static let searchSuggestions = "Safarium.Pref.SearchSuggestions"
-        static let quickWebsiteSearch = "Safarium.Pref.QuickWebsiteSearch"
         static let showFavoritesInSearch = "Safarium.Pref.ShowFavoritesInSearch"
 
         static let autofillPasswords = "Safarium.Pref.AutoFillPasswords"
@@ -703,60 +702,6 @@ final class BrowserSettings {
     var activateNewTabsOnOpen: Bool { bool(Key.activateNewTabs, default: false) }
     var cmdNumberSwitchesTabs: Bool { bool(Key.cmdNumberSwitch, default: true) }
 
-    // MARK: - Quick Website Search
-
-    struct QuickSearchSite: Codable, Equatable {
-        var keyword: String
-        var domain: String
-        var templateURL: String // contains "%@" placeholder
-    }
-
-    static let defaultQuickSearchSites: [QuickSearchSite] = [
-        .init(keyword: "youtube", domain: "youtube.com", templateURL: "https://www.youtube.com/results?search_query=%@"),
-        .init(keyword: "github", domain: "github.com", templateURL: "https://github.com/search?q=%@"),
-        .init(keyword: "wikipedia", domain: "wikipedia.org", templateURL: "https://en.wikipedia.org/w/index.php?search=%@"),
-        .init(keyword: "reddit", domain: "reddit.com", templateURL: "https://www.reddit.com/search/?q=%@"),
-        .init(keyword: "amazon", domain: "amazon.com", templateURL: "https://www.amazon.com/s?k=%@")
-    ]
-
-    private static let quickSearchDefaultsKey = "Safarium.QuickSearchSites.v1"
-
-    func quickSearchSites() -> [QuickSearchSite] {
-        if let data = defaults.data(forKey: Self.quickSearchDefaultsKey),
-           let decoded = try? JSONDecoder().decode([QuickSearchSite].self, from: data) {
-            return decoded
-        }
-        return Self.defaultQuickSearchSites
-    }
-
-    func saveQuickSearchSites(_ sites: [QuickSearchSite]) {
-        if let data = try? JSONEncoder().encode(sites) {
-            defaults.set(data, forKey: Self.quickSearchDefaultsKey)
-            notifyChanged(key: Key.quickWebsiteSearch)
-        }
-    }
-
-    func matchQuickWebsiteSearch(for rawInput: String) -> (site: QuickSearchSite, query: String, url: URL)? {
-        guard enableQuickWebsiteSearch else { return nil }
-        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let spaceIdx = trimmed.firstIndex(where: { $0.isWhitespace }) else { return nil }
-        let prefix = String(trimmed[..<spaceIdx]).lowercased()
-        let rest = String(trimmed[trimmed.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prefix.isEmpty, !rest.isEmpty else { return nil }
-
-        let sites = quickSearchSites()
-        guard let matched = sites.first(where: {
-            $0.keyword.lowercased() == prefix || $0.domain.lowercased() == prefix
-        }) else { return nil }
-
-        var queryValueAllowed = CharacterSet.urlQueryAllowed
-        queryValueAllowed.remove(charactersIn: "&=+#;")
-        let encoded = rest.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? rest
-        let urlStr = matched.templateURL.replacingOccurrences(of: "%@", with: encoded)
-        guard let url = URL(string: urlStr) else { return nil }
-        return (matched, rest, url)
-    }
-
     // MARK: - Search
 
     var primarySearchEngine: SearchEngine {
@@ -774,7 +719,6 @@ final class BrowserSettings {
     }
 
     var includeSearchSuggestions: Bool { bool(Key.searchSuggestions, default: true) }
-    var enableQuickWebsiteSearch: Bool { bool(Key.quickWebsiteSearch, default: true) }
     var showFavoritesInSearch: Bool { bool(Key.showFavoritesInSearch, default: true) }
 
     // MARK: - Security & Privacy

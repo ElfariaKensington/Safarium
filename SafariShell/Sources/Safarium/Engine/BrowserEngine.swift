@@ -730,10 +730,6 @@ enum URLInputNormalizer {
                 return url
             }
         }
-        // Quick Website Search (e.g. "youtube rust tutorial", "github cef")
-        if let quick = BrowserSettings.shared.matchQuickWebsiteSearch(for: trimmed) {
-            return quick.url
-        }
         return BrowserSettings.shared.effectiveSearchEngine(isPrivate: isPrivate).searchURL(for: trimmed)
     }
 

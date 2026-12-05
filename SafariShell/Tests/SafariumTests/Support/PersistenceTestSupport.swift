@@ -11,7 +11,6 @@ enum PersistenceTestSupport {
         AssetLoader.readingListDefaultsKey,
         BrowserSettings.Key.removeHistory,
         BrowserSettings.Key.showFullAddress,
-        BrowserSettings.Key.quickWebsiteSearch,
     ]
 
     static func resetPersistence() {

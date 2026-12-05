@@ -8,10 +8,8 @@ final class URLInputNormalizerTests: HermeticTestCase {
         BrowserSettings.Key.searchEngine,
         BrowserSettings.Key.samePrivateSearch,
         BrowserSettings.Key.privateSearchEngine,
-        BrowserSettings.Key.quickWebsiteSearch,
         BrowserSettings.Key.showFullAddress,
         BrowserSettings.Key.homepage,
-        "Safarium.QuickSearchSites.v1"
     ]
 
     override func setUp() {
@@ -270,50 +268,14 @@ final class URLInputNormalizerTests: HermeticTestCase {
         XCTAssertEqual(norm("cats", isPrivate: true), "https://search.yahoo.com/search?p=cats")
     }
 
-    // MARK: - Quick website search
+    // MARK: - Site names are ordinary search words
 
-    func testQuickSearchUsesKeywordSiteTemplate() {
-        XCTAssertEqual(norm("youtube rust tutorial"), "https://www.youtube.com/results?search_query=rust%20tutorial")
-    }
-
-    func testQuickSearchKeywordIsCaseInsensitive() {
-        XCTAssertEqual(norm("GitHub cef"), "https://github.com/search?q=cef")
-    }
-
-    func testQuickSearchDomainKeywordWorks() {
-        XCTAssertEqual(norm("github.com swift"), "https://github.com/search?q=swift")
-    }
-
-    func testQuickSearchWinsOverBareDomainOnlyWhenSpacePresent() {
-        // "github.com" with no query is a bare domain, so it goes to HTTPS, not quick search.
+    func testQueryStartingWithSiteNameGoesToSearchEngine() {
+        // "reddit downvote bot" is a web search about Reddit, never a search inside Reddit.
+        XCTAssertEqual(norm("reddit downvote bot"), googleSearch("reddit downvote bot"))
+        XCTAssertEqual(norm("youtube rust tutorial"), googleSearch("youtube rust tutorial"))
+        XCTAssertEqual(norm("github.com swift"), googleSearch("github.com swift"))
         XCTAssertEqual(norm("github.com"), "https://github.com")
-    }
-
-    func testQuickSearchKeywordWithoutQueryIsSearched() {
-        XCTAssertEqual(norm("youtube"), googleSearch("youtube"))
-    }
-
-    func testQuickSearchDisabledFallsBackToSearchEngine() {
-        BrowserSettings.shared.set(false, forKey: BrowserSettings.Key.quickWebsiteSearch)
-        XCTAssertEqual(norm("github cef"), googleSearch("github cef"))
-    }
-
-    func testQuickSearchAppliesInPrivateMode() {
-        BrowserSettings.shared.set(false, forKey: BrowserSettings.Key.samePrivateSearch)
-        XCTAssertEqual(norm("github cef", isPrivate: true), "https://github.com/search?q=cef")
-    }
-
-    func testQuickSearchSpecialCharactersAreEncoded() {
-        XCTAssertEqual(norm("github a&b"), "https://github.com/search?q=a%26b")
-        XCTAssertEqual(norm("amazon usb-c=3 #1"), "https://www.amazon.com/s?k=usb-c%3D3%20%231")
-    }
-
-    func testQuickSearchWithCustomSitesFromSettings() {
-        BrowserSettings.shared.saveQuickSearchSites([
-            .init(keyword: "ddg", domain: "duckduckgo.com", templateURL: "https://duckduckgo.com/?q=%@")
-        ])
-        XCTAssertEqual(norm("ddg apple pie"), "https://duckduckgo.com/?q=apple%20pie")
-        XCTAssertEqual(norm("youtube rust"), googleSearch("youtube rust"), "default sites are replaced once custom sites are saved")
     }
 
     // MARK: - Homepage does not affect normalization

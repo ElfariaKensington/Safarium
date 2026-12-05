@@ -36,7 +36,6 @@ final class BrowserSettingsTests: HermeticTestCase {
         XCTAssertEqual(BrowserSettings.Key.searchEngine, "Safarium.Pref.SearchEngine")
         XCTAssertEqual(BrowserSettings.Key.privateSearchEngine, "Safarium.Pref.PrivateSearchEngine")
         XCTAssertEqual(BrowserSettings.Key.samePrivateSearch, "Safarium.Pref.SamePrivateSearch")
-        XCTAssertEqual(BrowserSettings.Key.quickWebsiteSearch, "Safarium.Pref.QuickWebsiteSearch")
         XCTAssertEqual(BrowserSettings.Key.showFullAddress, "Safarium.Pref.ShowFullAddress")
         XCTAssertEqual(BrowserSettings.Key.minFontSize, "Safarium.Pref.MinFontSize")
         XCTAssertEqual(BrowserSettings.Key.customStyleSheetPath, "Safarium.Pref.CustomStyleSheetPath")
@@ -498,154 +497,6 @@ final class BrowserSettingsTests: HermeticTestCase {
         XCTAssertEqual(s.openPagesInTabsMode, 2)
     }
 
-    // MARK: - Quick website search and sites store
-
-    func testDefaultQuickSearchSites() {
-        let sites = BrowserSettings.defaultQuickSearchSites
-        XCTAssertEqual(sites.map(\.keyword), ["youtube", "github", "wikipedia", "reddit", "amazon"])
-        XCTAssertEqual(sites.map(\.domain), ["youtube.com", "github.com", "wikipedia.org", "reddit.com", "amazon.com"])
-        XCTAssertTrue(sites.allSatisfy { $0.templateURL.contains("%@") })
-    }
-
-    func testQuickSearchSitesDefaultWhenNothingSaved() {
-        XCTAssertEqual(s.quickSearchSites(), BrowserSettings.defaultQuickSearchSites)
-    }
-
-    func testQuickSearchSitesRoundTrip() {
-        let custom = [BrowserSettings.QuickSearchSite(keyword: "docs", domain: "docs.example", templateURL: "https://docs.example/?q=%@")]
-        s.saveQuickSearchSites(custom)
-        XCTAssertEqual(s.quickSearchSites(), custom)
-    }
-
-    func testSavingEmptyQuickSearchListIsHonored() {
-        s.saveQuickSearchSites([])
-        XCTAssertTrue(s.quickSearchSites().isEmpty)
-    }
-
-    func testCorruptQuickSearchDataFallsBackToDefaults() {
-        suite.set(Data([0x00, 0xFF, 0x12]), forKey: "Safarium.QuickSearchSites.v1")
-        XCTAssertEqual(s.quickSearchSites(), BrowserSettings.defaultQuickSearchSites)
-    }
-
-    func testQuickSearchSiteCodableRoundTripPreservesFields() throws {
-        let site = BrowserSettings.QuickSearchSite(keyword: "ñ", domain: "例え.jp", templateURL: "https://例え.jp/?q=%@")
-        let data = try JSONEncoder().encode(site)
-        let decoded = try JSONDecoder().decode(BrowserSettings.QuickSearchSite.self, from: data)
-        XCTAssertEqual(decoded, site)
-        XCTAssertEqual(decoded.templateURL, "https://例え.jp/?q=%@")
-    }
-
-    func testQuickSearchSiteDecodingRejectsMissingField() {
-        let json = Data(#"{"keyword":"x","domain":"y.com"}"#.utf8)
-        XCTAssertThrowsError(try JSONDecoder().decode(BrowserSettings.QuickSearchSite.self, from: json))
-    }
-
-    func testQuickSearchSiteEqualityComparesAllFields() {
-        let a = BrowserSettings.QuickSearchSite(keyword: "k", domain: "d.com", templateURL: "https://d.com/%@")
-        XCTAssertEqual(a, BrowserSettings.QuickSearchSite(keyword: "k", domain: "d.com", templateURL: "https://d.com/%@"))
-        XCTAssertNotEqual(a, BrowserSettings.QuickSearchSite(keyword: "K", domain: "d.com", templateURL: "https://d.com/%@"))
-        XCTAssertNotEqual(a, BrowserSettings.QuickSearchSite(keyword: "k", domain: "e.com", templateURL: "https://d.com/%@"))
-        XCTAssertNotEqual(a, BrowserSettings.QuickSearchSite(keyword: "k", domain: "d.com", templateURL: "https://d.com/x%@"))
-    }
-
-    func testQuickSearchMatchesKeywordWithQuery() {
-        let match = s.matchQuickWebsiteSearch(for: "github cef")
-        XCTAssertEqual(match?.site.keyword, "github")
-        XCTAssertEqual(match?.query, "cef")
-        XCTAssertEqual(match?.url.absoluteString, "https://github.com/search?q=cef")
-    }
-
-    func testQuickSearchKeywordIsCaseInsensitive() {
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "GITHUB cef")?.url.absoluteString, "https://github.com/search?q=cef")
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "GitHub cef")?.site.keyword, "github")
-    }
-
-    func testQuickSearchMatchesDomainAsPrefix() {
-        let match = s.matchQuickWebsiteSearch(for: "github.com swift")
-        XCTAssertEqual(match?.site.domain, "github.com")
-        XCTAssertEqual(match?.url.absoluteString, "https://github.com/search?q=swift")
-    }
-
-    func testQuickSearchEncodesSpacesInQuery() {
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "youtube rust tutorial")?.url.absoluteString,
-                       "https://www.youtube.com/results?search_query=rust%20tutorial")
-    }
-
-    func testQuickSearchTakesEverythingAfterFirstWhitespaceAsQuery() {
-        let match = s.matchQuickWebsiteSearch(for: "github cef extra words")
-        XCTAssertEqual(match?.query, "cef extra words")
-        XCTAssertEqual(match?.url.absoluteString, "https://github.com/search?q=cef%20extra%20words")
-    }
-
-    func testQuickSearchAcceptsAnyWhitespaceSeparator() {
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "github\tswift")?.query, "swift")
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "github\nswift")?.query, "swift")
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "github\u{00A0}swift")?.query, "swift")
-    }
-
-    func testQuickSearchTrimsLeadingWhitespaceOfQuery() {
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "amazon    mug  ")?.url.absoluteString, "https://www.amazon.com/s?k=mug")
-    }
-
-    func testQuickSearchReturnsNilWithoutWhitespaceSeparator() {
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: "github"))
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: "github/cef"))
-    }
-
-    func testQuickSearchReturnsNilForWhitespaceOnlyOrMissingQuery() {
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: "github   "))
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: "github \t\n"))
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: "   "))
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: ""))
-    }
-
-    func testQuickSearchReturnsNilForUnknownKeyword() {
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: "unknownsite cef"))
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: "git cef"), "keyword must match exactly")
-    }
-
-    func testQuickSearchPercentEncodesReservedQueryDelimiters() {
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "github a&b")?.url.absoluteString, "https://github.com/search?q=a%26b")
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "github a=b")?.url.absoluteString, "https://github.com/search?q=a%3Db")
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "github x#y")?.url.absoluteString, "https://github.com/search?q=x%23y")
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "github c++")?.url.absoluteString, "https://github.com/search?q=c%2B%2B")
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "github a;b")?.url.absoluteString, "https://github.com/search?q=a%3Bb")
-    }
-
-    func testQuickSearchEncodesPercentAndUnicode() {
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "github 100%")?.url.absoluteString, "https://github.com/search?q=100%25")
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "wikipedia 東京")?.url.absoluteString,
-                       "https://en.wikipedia.org/w/index.php?search=%E6%9D%B1%E4%BA%AC")
-    }
-
-    func testQuickSearchDisabledReturnsNil() {
-        s.set(false, forKey: BrowserSettings.Key.quickWebsiteSearch)
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: "github cef"))
-    }
-
-    func testQuickSearchFirstMatchingSiteWins() {
-        s.saveQuickSearchSites([
-            .init(keyword: "dup", domain: "first.example", templateURL: "https://first.example/?q=%@"),
-            .init(keyword: "dup", domain: "second.example", templateURL: "https://second.example/?q=%@")
-        ])
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "dup x")?.url.absoluteString, "https://first.example/?q=x")
-    }
-
-    func testQuickSearchMatchesCustomSiteByDomain() {
-        s.saveQuickSearchSites([.init(keyword: "k", domain: "Docs.Example", templateURL: "https://docs.example/s?q=%@")])
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "docs.example term")?.url.absoluteString, "https://docs.example/s?q=term")
-    }
-
-    func testQuickSearchTemplateWithoutPlaceholderIsReturnedUnchanged() {
-        s.saveQuickSearchSites([.init(keyword: "k", domain: "d.example", templateURL: "https://static.example/")])
-        XCTAssertEqual(s.matchQuickWebsiteSearch(for: "k anything")?.url.absoluteString, "https://static.example/")
-    }
-
-    func testQuickSearchEmptyTemplateYieldsNoURL() {
-        s.saveQuickSearchSites([.init(keyword: "k", domain: "d.example", templateURL: "")])
-        XCTAssertNil(s.matchQuickWebsiteSearch(for: "k anything"))
-    }
-
     // MARK: - Search selection
 
     func testSearchDefaults() {
@@ -653,7 +504,6 @@ final class BrowserSettingsTests: HermeticTestCase {
         XCTAssertTrue(s.samePrivateSearchEngine)
         XCTAssertEqual(s.privateSearchEngine, .duckDuckGo)
         XCTAssertTrue(s.includeSearchSuggestions)
-        XCTAssertTrue(s.enableQuickWebsiteSearch)
         XCTAssertTrue(s.showFavoritesInSearch)
     }
 

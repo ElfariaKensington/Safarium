@@ -24,8 +24,7 @@ final class MockBrowserEngineTests: HermeticTestCase {
     private nonisolated static let touchedKeys = [
         BrowserSettings.Key.searchEngine,
         BrowserSettings.Key.samePrivateSearch,
-        BrowserSettings.Key.privateSearchEngine,
-        BrowserSettings.Key.quickWebsiteSearch
+        BrowserSettings.Key.privateSearchEngine
     ]
 
     override func setUp() {

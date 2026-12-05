@@ -211,7 +211,6 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         static let samePrivateSearch = "Safarium.Pref.SamePrivateSearch"
         static let privateSearchEngine = "Safarium.Pref.PrivateSearchEngine"
         static let searchSuggestions = "Safarium.Pref.SearchSuggestions"
-        static let quickWebsiteSearch = "Safarium.Pref.QuickWebsiteSearch"
         static let showFavoritesInSearch = "Safarium.Pref.ShowFavoritesInSearch"
 
         static let autofillPasswords = "Safarium.Pref.AutoFillPasswords"
@@ -1010,17 +1009,6 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             defaultValue: true
         ), to: stack, spacingAfter: 8)
 
-        addFormRow(makeCheckboxWithTrailingGlassButtonRow(
-            label: nil,
-            title: "Enable Quick Website Search",
-            key: PrefKey.quickWebsiteSearch,
-            defaultValue: true,
-            buttonTitle: "Manage Websites…",
-            buttonLeadingOffset: 212
-        ) { [weak self] in
-            self?.presentQuickWebsiteSearchSheet()
-        }, to: stack, spacingAfter: 8)
-
         addFormRow(makeFormCheckboxRow(
             label: nil,
             title: "Show Start Page Favorites",
@@ -1030,42 +1018,6 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         ), to: stack, spacingAfter: 0)
 
         return pane
-    }
-
-    private func presentQuickWebsiteSearchSheet() {
-        guard let win = window else { return }
-        let sites = BrowserSettings.shared.quickSearchSites()
-        let alert = NSAlert()
-        alert.messageText = "Quick Website Search"
-        alert.informativeText = "Type a keyword followed by a space in the address bar (e.g. “youtube shader”). Format: keyword | domain | templateURL (with %@)."
-
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 150))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 424, height: 150))
-        tv.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        tv.isRichText = false
-        tv.string = sites.map { "\($0.keyword) | \($0.domain) | \($0.templateURL)" }.joined(separator: "\n")
-        scroll.documentView = tv
-        alert.accessoryView = scroll
-
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Restore Defaults")
-        alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: win) { resp in
-            if resp == .alertFirstButtonReturn {
-                let parsed: [BrowserSettings.QuickSearchSite] = tv.string
-                    .components(separatedBy: .newlines)
-                    .compactMap { line in
-                        let parts = line.split(separator: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        guard parts.count >= 3, !parts[0].isEmpty, !parts[2].isEmpty else { return nil }
-                        return BrowserSettings.QuickSearchSite(keyword: parts[0], domain: parts[1], templateURL: parts[2])
-                    }
-                BrowserSettings.shared.saveQuickSearchSites(parsed)
-            } else if resp == .alertSecondButtonReturn {
-                BrowserSettings.shared.saveQuickSearchSites(BrowserSettings.defaultQuickSearchSites)
-            }
-        }
     }
 
     // MARK: - 5. Security Pane (Exact Safari Security Layout)
