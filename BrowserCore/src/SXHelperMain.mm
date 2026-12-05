@@ -2651,20 +2651,35 @@ class SXHelperApp : public CefApp,
         // while over the main document (so Safarium's AppKit engine owns root rubber-band & Pull-to-Refresh), and
         // switch documentElement to auto whenever the pointer is over an inner scroller so non-root scrollers get
         // full 120Hz native elastic rubber-banding.
+        //
+        // The wanted value is re-checked against the live inline style on every call instead of being trusted from a
+        // cache: pages rewrite `<html style>` wholesale (YouTube writes font-size and its --ytd-vtm-* variables there),
+        // which silently dropped `none` while the cache still said it was set. Root then stayed `auto`, and on a fast
+        // fling the edge flush handed Chromium its own root rubber-band on top of the native bounce: the content slid
+        // down past the fixed masthead and the overscroll gutter painted over it. The observer puts it back as soon as
+        // the page rewrites the attribute.
         let rootAllowInnerElasticity = null;
-        let sxSuppressRootAttr = 0;
+        let rootObObserved = null;
+        function applyRootBlinkOverscroll(root, want) {
+          const v = want ? 'auto' : 'none';
+          const st = root.style;
+          if (st.getPropertyValue('overscroll-behavior-y') === v &&
+              st.getPropertyPriority('overscroll-behavior-y') === 'important') return;
+          st.setProperty('overscroll-behavior-y', v, 'important');
+        }
         function syncRootBlinkOverscroll(allowInner) {
           const want = !!allowInner;
-          if (rootAllowInnerElasticity === want) return;
           try {
             const root = document.documentElement;
             if (!root) return;
             rootAllowInnerElasticity = want;
-            sxSuppressRootAttr++;
-            try {
-              root.style.setProperty('overscroll-behavior-y', want ? 'auto' : 'none', 'important');
-            } finally {
-              sxSuppressRootAttr--;
+            applyRootBlinkOverscroll(root, want);
+            if (rootObObserved !== root && typeof MutationObserver !== 'undefined') {
+              rootObObserved = root;
+              new MutationObserver(function() {
+                if (rootAllowInnerElasticity === null || document.documentElement !== root) return;
+                try { applyRootBlinkOverscroll(root, rootAllowInnerElasticity); } catch (_) {}
+              }).observe(root, { attributes: true, attributeFilter: ['style'] });
             }
           } catch (_) {}
         }
@@ -5321,14 +5336,16 @@ class SXHelperApp : public CefApp,
           return false;
         }
 
-        function refreshCachedInnerScrollState() {
+        // Returns whether a non-opaque vertical inner scroller is active. `skipRootSync`: the caller writes the root
+        // overscroll-behavior itself (the wheel handler, so a tick that chains to the root writes `none` only once).
+        function refreshCachedInnerScrollState(skipRootSync) {
           if (activeInnerScrollers.length === 0) {
             lastCanUp = false;
             lastCanDown = false;
             lastCanInnerLeft = false;
             lastCanInnerRight = false;
-            syncRootBlinkOverscroll(false);
-            return;
+            if (!skipRootSync) syncRootBlinkOverscroll(false);
+            return false;
           }
           let canUp = false, canDown = false, canLeft = false, canRight = false;
           let hasNonOpaqueVertical = false;
@@ -5369,7 +5386,8 @@ class SXHelperApp : public CefApp,
           lastCanDown = canDown;
           lastCanInnerLeft = canLeft;
           lastCanInnerRight = canRight;
-          syncRootBlinkOverscroll(hasNonOpaqueVertical);
+          if (!skipRootSync) syncRootBlinkOverscroll(hasNonOpaqueVertical);
+          return hasNonOpaqueVertical;
         }
 
         function computeInnerScrollState(targetEl, allowHitTest) {
@@ -5720,13 +5738,12 @@ class SXHelperApp : public CefApp,
           sxTopInset.noteScroll();
           // Fast O(1) check against the cached inner scroller chain probed at gesture start (`sx.probe_point`),
           // avoiding 120 Hz Shadow-DOM elementFromPoint / getComputedStyle walks during flings.
-          refreshCachedInnerScrollState();
+          const innerVertical = refreshCachedInnerScrollState(true);
           // If this vertical wheel tick chains into the root document (no inner scroller can absorb it in this
           // direction), force root overscroll-behavior-y: none immediately so Chromium's compositor root overscroll
           // can never fire over AppKit's ElasticScrollEngine and clip position:fixed headers/sidebars.
-          if ((e.deltaY < 0 && !lastCanUp) || (e.deltaY > 0 && !lastCanDown)) {
-            syncRootBlinkOverscroll(false);
-          }
+          const chainsToRoot = (e.deltaY < 0 && !lastCanUp) || (e.deltaY > 0 && !lastCanDown);
+          syncRootBlinkOverscroll(innerVertical && !chainsToRoot);
           if (activeInnerScrollers.length > 0 || managedObElements.size > 0) {
             scheduleInnerOverscrollSettle();
           }
@@ -5775,8 +5792,14 @@ class SXHelperApp : public CefApp,
               computeInnerScrollState(e.target, false);
               scheduleInnerOverscrollSettle();
             }
-          } else if (managedObElements.size > 0 || activeInnerScrollers.length > 0) {
-            scheduleInnerOverscrollSettle();
+          } else {
+            // The document moved under a still pointer: the cached hover target (e.g. an inner box the gesture began
+            // over) is no longer what the pointer is on. Let the settle hit-test the pointer again, or it re-enables
+            // root `auto` for a scroller that has scrolled away.
+            lastOverscrollTarget = null;
+            if (managedObElements.size > 0 || activeInnerScrollers.length > 0) {
+              scheduleInnerOverscrollSettle();
+            }
           }
           scheduleMetrics();
         }, { passive: true, capture: true });
@@ -5936,20 +5959,63 @@ class SXHelperApp : public CefApp,
             lastTraverseSentAt = now;
             try { reportNavTraverse(); } catch (_) {}
           }
+          // An SPA re-renders the route it goes back to after the traversal commits (YouTube: ~0.3 s), so the old
+          // route was still on screen when this reported ready, and a Back swipe uncovered it. Note what is under
+          // three viewport points when the traversal starts; ready waits until at least two show new, content-sized
+          // elements (or 700 ms pass). Hash-only traversals and pages that re-rendered synchronously go at once.
+          let traverseProbe = null;
+          function traverseProbePoints() {
+            const w = innerWidth, h = innerHeight;
+            return [[w * 0.5, h * 0.55], [w * 0.3, h * 0.4], [w * 0.7, h * 0.75]];
+          }
+          function takeTraverseProbe() {
+            try {
+              return traverseProbePoints().map(function(p) { return document.elementFromPoint(p[0], p[1]); });
+            } catch (_) {
+              return null;
+            }
+          }
+          function traverseContentChanged(before) {
+            const pts = traverseProbePoints();
+            const area = innerWidth * innerHeight;
+            let changed = 0;
+            for (let i = 0; i < pts.length; i++) {
+              const el = document.elementFromPoint(pts[i][0], pts[i][1]);
+              if (!el || el === before[i] || el === document.body || el === document.documentElement) continue;
+              const r = el.getBoundingClientRect();
+              // A blank page container in between routes covers the viewport; content does not.
+              if (r.width * r.height > area * 0.6) continue;
+              changed++;
+            }
+            return changed >= 2;
+          }
           function finishSameDocTraverseReady() {
             const wasTraverse = pendingSameDocTraverse;
             pendingSameDocTraverse = false;
             if (!wasTraverse) return;
+            const before = traverseProbe;
+            traverseProbe = null;
             // Shift newly attached/restored fixed headers on the very first frame (even when scroll
             // restoration fired a scroll event), then signal readiness on the following frame after
             // Blink paints the shifted layout.
-            requestAnimationFrame(function() {
+            const report = function() {
               requestAnimationFrame(function() {
-                try { if (typeof sxTopInset.forgetReported === 'function') sxTopInset.forgetReported(); } catch (_) {}
-                reportedReady = false;
-                emitNavReadyOnce(true);
+                requestAnimationFrame(function() {
+                  try { if (typeof sxTopInset.forgetReported === 'function') sxTopInset.forgetReported(); } catch (_) {}
+                  reportedReady = false;
+                  emitNavReadyOnce(true);
+                });
               });
-            });
+            };
+            if (!before) { report(); return; }
+            const startedAt = performance.now();
+            const poll = function() {
+              let done = performance.now() - startedAt > 700;
+              try { done = done || traverseContentChanged(before); } catch (_) { done = true; }
+              if (done) { report(); return; }
+              requestAnimationFrame(poll);
+            };
+            poll();
           }
           try {
             if (window.navigation && typeof window.navigation.addEventListener === 'function') {
@@ -5957,8 +6023,10 @@ class SXHelperApp : public CefApp,
                 if (!ev || ev.defaultPrevented) return;
                 if (ev.navigationType === 'traverse') {
                   pendingSameDocTraverse = true;
+                  traverseProbe = null;
                   if (!ev.hashChange) {
                     notifyTraverseOnce();
+                    if (ev.canIntercept) traverseProbe = takeTraverseProbe();
                   }
                 }
               }, { passive: true });

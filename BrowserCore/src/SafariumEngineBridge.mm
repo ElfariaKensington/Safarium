@@ -2103,6 +2103,9 @@ static void SXApplyPreferencesDictionaryToContext(
   dispatch_source_t _previewSnapshotTimer;
   BOOL _previewCaptureInFlight;
   CFTimeInterval _lastPreviewCaptureTime;
+  NSMutableArray *_previewPiggybacks; // top-edge colour readbacks waiting for the next copy
+  BOOL _pointerDownCaptureArmed;      // the capture being started is refreshSnapshotForPointerDown's
+  CFTimeInterval _lastRouteChangeAt;  // last URL commit that changed the route (SPA or full load)
   NSUInteger _previewCaptureGeneration;
   // Navigation freeze frame (see "Navigation freeze frame" below).
   NSUInteger _freezeGeneration;
@@ -2324,7 +2327,18 @@ class SXAuthPopupClient : public CefClient,
                           public CefDisplayHandler,
                           public CefLoadHandler {
  public:
-  explicit SXAuthPopupClient(SXBrowserTab *tab) : tab_(tab) {}
+  explicit SXAuthPopupClient(SXBrowserTab *tab)
+      : tab_(tab), pending_parent_view_(tab ? tab.authPopupContainerView : nil) {}
+
+  ~SXAuthPopupClient() override {
+    if (pending_parent_view_) {
+      NSView *v = pending_parent_view_;
+      pending_parent_view_ = nil;
+      if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ (void)v; });
+      }
+    }
+  }
 
   void DetachTab() { tab_ = nil; }
 
@@ -2357,11 +2371,19 @@ class SXAuthPopupClient : public CefClient,
   }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    NSView *retainedParent = pending_parent_view_;
+    pending_parent_view_ = nil;
+    (void)retainedParent;
     [[SXEngineRuntime sharedRuntime] noteBrowserCreated];
     SXBrowserTab *strongTab = tab_;
     if (strongTab) {
       [strongTab handleAuthPopupBrowserCreated:browser];
     } else if (browser && browser->GetHost()) {
+      NSView *cefView = CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(browser->GetHost()->GetWindowHandle());
+      if (cefView && cefView.superview) {
+        [cefView removeFromSuperview];
+      }
+      browser->GetHost()->SetFocus(false);
       browser->GetHost()->CloseBrowser(true);
     }
   }
@@ -2491,6 +2513,7 @@ class SXAuthPopupClient : public CefClient,
 
  private:
   __weak SXBrowserTab *tab_;
+  NSView *pending_parent_view_ = nil;
   bool suppress_next_load_start_clear_ = false;
   IMPLEMENT_REFCOUNTING(SXAuthPopupClient);
 };
@@ -2866,6 +2889,23 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
           SXBrowserTab *s = weakSelf;
           if (!s || !s->_client || !s->_browser || s->_isClosed || !s->_tabActiveState || s.hostView.isHidden) {
             resultHandler(nil);
+            return;
+          }
+          if (s->_scrollSnapshotTimer || s->_previewCaptureInFlight) {
+            // A copy is due or under way: read the strip from it (see deliverPreviewPiggybacks:).
+            __block BOOL answered = NO;
+            void (^once)(NSData *) = [^(NSData *data) {
+              if (answered) return;
+              answered = YES;
+              resultHandler(data);
+            } copy];
+            if (!s->_previewPiggybacks) s->_previewPiggybacks = [NSMutableArray array];
+            [s->_previewPiggybacks addObject:once];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+              SXBrowserTab *t = weakSelf;
+              if (t) [t->_previewPiggybacks removeObjectIdenticalTo:once];
+              once(nil);
+            });
             return;
           }
           s->_client->CaptureSurfaceForTopEdgeSample(
@@ -3455,9 +3495,13 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 
   NSString *urlStr = self.pendingURL.absoluteString ?: @"about:blank";
   _browserCreatedURLString = [urlStr copy];
+  _client->HoldPendingParentView(self.hostView);
   BOOL created = CefBrowserHost::CreateBrowser(
       windowInfo, _client, CefString(urlStr.UTF8String), browserSettings,
       extraInfo, requestContext);
+  if (!created) {
+    _client->HoldPendingParentView(nil);
+  }
   if (getenv("SAFARIUM_CEF_DEBUG")) {
     fprintf(stderr, "[BrowserCore] CreateBrowser(%s) -> %d (bounds %.0fx%.0f)\n",
             urlStr.UTF8String, created ? 1 : 0, bounds.size.width,
@@ -5051,10 +5095,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   [self.colorSampler notifyScrollGestureActive:active];
   if (active) {
     _standbyDirtyFromScroll = YES;
-    if (_scrollSnapshotTimer) {
-      dispatch_source_cancel(_scrollSnapshotTimer);
-      _scrollSnapshotTimer = nil;
-    }
+    [self cancelSettledScrollSnapshotTimer];
   } else if (!_mainFrameLoading && self.currentNavigationEntryID > 0 &&
              fabs(self.scrollY - self.lastSnapshotScrollY) > 1.0) {
     [self scheduleSettledScrollSnapshotCapture];
@@ -5068,10 +5109,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     [self.runtime notePinchInteractionActiveChanged:active];
   }
   [self.colorSampler notifyPinchActive:active];
-  if (active && _scrollSnapshotTimer) {
-    dispatch_source_cancel(_scrollSnapshotTimer);
-    _scrollSnapshotTimer = nil;
-  }
+  if (active) [self cancelSettledScrollSnapshotTimer];
   if (!_hasRendererScaleTelemetry) {
     [self refreshPageScaleFromEngine];
     if (!active) {
@@ -5183,10 +5221,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     dispatch_source_cancel(_previewSnapshotTimer);
     _previewSnapshotTimer = nil;
   }
-  if (_scrollSnapshotTimer) {
-    dispatch_source_cancel(_scrollSnapshotTimer);
-    _scrollSnapshotTimer = nil;
-  }
+  [self cancelSettledScrollSnapshotTimer];
   self.cachedSnapshot = nil;
 }
 
@@ -5275,6 +5310,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   _previewCaptureInFlight = YES;
   _lastPreviewCaptureTime = now;
   NSUInteger captureGen = _previewCaptureGeneration;
+  BOOL pointerDown = _pointerDownCaptureArmed;
   NSInteger capturedEntryID = self.currentNavigationEntryID;
   CGFloat capturedScrollY = self.scrollY;
   CGFloat backingScale = win.backingScaleFactor > 0.5 ? win.backingScaleFactor : 2.0;
@@ -5283,17 +5319,21 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   __weak SXBrowserTab *weakSelf = self;
   // Lossless capture: it doubles as the standing freeze frame (must match the live page pixel for pixel). The
   // navigation snapshot store keeps getting compact JPEG, re-encoded here off the main thread.
-  _client->CaptureFreezeFramePNG([weakSelf, logicalSize, captureGen, capturedEntryID, capturedScrollY, backingScale, capturedBg, capturedHiddenGen](const std::string& pngBytes) {
+  _client->CaptureFreezeFramePNG([weakSelf, logicalSize, captureGen, capturedEntryID, capturedScrollY, backingScale, capturedBg, capturedHiddenGen, pointerDown, now](const std::string& pngBytes) {
     if (pngBytes.empty()) {
       dispatch_async(dispatch_get_main_queue(), ^{
         SXBrowserTab *strongSelf = weakSelf;
         if (strongSelf) {
           strongSelf->_previewCaptureInFlight = NO;
+          [strongSelf deliverPreviewPiggybacks:nil];
         }
       });
       return;
     }
     NSData *pngData = [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf deliverPreviewPiggybacks:pngData];
+    });
     dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
       NSImage *decoded = nil;
       id fullImage = nil;
@@ -5331,7 +5371,24 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
         if (strongSelf->_isClosed) {
           return;
         }
-        if (strongSelf->_previewCaptureGeneration != captureGen) {
+        if (strongSelf->_previewCaptureGeneration != captureGen ||
+            capturedEntryID != strongSelf.currentNavigationEntryID) {
+          // The click navigated before this copy landed. The pixels were copied at the click (the capture jumps
+          // the queue), well ahead of a route change that came this much later, so they are still the departed
+          // entry's Back/Forward snapshot. The standing copy is the new page's business.
+          BOOL keep = pointerDown && data && capturedEntryID > 0 && strongSelf->_lastRouteChangeAt - now > 0.25 &&
+                      capturedHiddenGen == strongSelf->_tabHiddenAt &&
+                      [strongSelf.delegate respondsToSelector:@selector(browserTab:didUpdateNavigationSnapshotData:entryID:logicalSize:backingScale:backgroundColor:)];
+          SXFreezeLog(@"preview stale entry=%ld pointerDown=%d routeAfter=%.2f kept=%d", (long)capturedEntryID, pointerDown,
+                      strongSelf->_lastRouteChangeAt - now, keep);
+          if (keep) {
+            [strongSelf.delegate browserTab:strongSelf
+            didUpdateNavigationSnapshotData:data
+                                    entryID:capturedEntryID
+                                logicalSize:logicalSize
+                               backingScale:backingScale
+                            backgroundColor:capturedBg];
+          }
           return;
         }
         if (!strongSelf->_tabActiveState || strongSelf.hostView.isHiddenOrHasHiddenAncestor ||
@@ -6171,6 +6228,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   // so Tab Overview and transitions never flash an earlier page's frame.
   if (routeChanged) {
     SXFreezeLog(@"standby-clear route");
+    _lastRouteChangeAt = CACurrentMediaTime();
     _standbyImage = nil;
     _standbyEntryID = 0;
     self.cachedSnapshot = nil;
@@ -6375,10 +6433,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   if (self.fixedHeaderColor != nil) {
     _pendingOriginThemeReset = YES;
   }
-  if (_scrollSnapshotTimer) {
-    dispatch_source_cancel(_scrollSnapshotTimer);
-    _scrollSnapshotTimer = nil;
-  }
+  [self cancelSettledScrollSnapshotTimer];
   self.estimatedProgress = 0.0;
   self.loading = YES;
   if ([self.delegate respondsToSelector:@selector(browserTab:didUpdateProgress:)]) {
@@ -6614,12 +6669,15 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
       fabs(self.scrollY - _standbyScrollY) < 1.0) {
     return;
   }
-  if (_scrollSnapshotTimer) {
+  if (_scrollSnapshotTimer) {  // rescheduled: readbacks waiting on it wait on the new one
     dispatch_source_cancel(_scrollSnapshotTimer);
     _scrollSnapshotTimer = nil;
   }
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+  // The copy's PNG encode holds the main thread ~45 ms (see deliverPreviewPiggybacks:), so wait until the reader has
+  // clearly stopped: a fling that starts while it runs loses its first frames. Clicks refresh the copy themselves
+  // (refreshSnapshotForPointerDown), and a new scroll or swipe cancels this timer anyway.
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
                             DISPATCH_TIME_FOREVER, 30 * NSEC_PER_MSEC);
   __weak SXBrowserTab *weakSelf = self;
   dispatch_source_set_event_handler(timer, ^{
@@ -6632,6 +6690,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
     if (!strongSelf->_isClosed && !strongSelf->_mainFrameLoading) {
       [strongSelf capturePeriodicPreviewIfEligibleForce:YES];
     }
+    if (!strongSelf->_previewCaptureInFlight) [strongSelf takeOwnCaptureForPreviewPiggybacks];
   });
   _scrollSnapshotTimer = timer;
   dispatch_resume(timer);
@@ -7436,10 +7495,7 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
     done();
     return;
   }
-  if (_scrollSnapshotTimer) {
-    dispatch_source_cancel(_scrollSnapshotTimer);
-    _scrollSnapshotTimer = nil;
-  }
+  [self cancelSettledScrollSnapshotTimer];
   CGFloat capturedScrollY = self.scrollY;
   NSInteger capturedEntryID = self.currentNavigationEntryID;
   NSUInteger captureGen = _previewCaptureGeneration;
@@ -7524,9 +7580,57 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   }, /*priority=*/true);
 }
 
+// Every Page.captureScreenshot is encoded on the main thread (PNG ~45 ms, JPEG ~18 ms). After a scroll stop the
+// top-edge colour sampler and the settled-scroll copy each took one, so two stalls sat right where the next
+// fling tends to begin. The sampler now reads its strip from the copy that is about to be taken.
+- (void)deliverPreviewPiggybacks:(NSData *)data {
+  if (_previewPiggybacks.count == 0) return;
+  NSArray *handlers = [_previewPiggybacks copy];
+  [_previewPiggybacks removeAllObjects];
+  for (void (^handler)(NSData *) in handlers) handler(data);
+}
+
+- (void)cancelSettledScrollSnapshotTimer {
+  if (_scrollSnapshotTimer) {
+    dispatch_source_cancel(_scrollSnapshotTimer);
+    _scrollSnapshotTimer = nil;
+  }
+  if (!_previewCaptureInFlight) [self deliverPreviewPiggybacks:nil];
+}
+
+- (void)takeOwnCaptureForPreviewPiggybacks {
+  if (_previewPiggybacks.count == 0) return;
+  if (_isClosed || !_client || !_browser) {
+    [self deliverPreviewPiggybacks:nil];
+    return;
+  }
+  __weak SXBrowserTab *weakSelf = self;
+  _client->CaptureSurfaceForTopEdgeSample([weakSelf](const std::string& imageBytes) {
+    NSData *data = imageBytes.empty() ? nil : [NSData dataWithBytes:imageBytes.data() length:imageBytes.size()];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf deliverPreviewPiggybacks:data];
+    });
+  });
+}
+
 - (void)clearStandbyFrame {
   _standbyImage = nil;
   _standbyEntryID = 0;
+}
+
+- (void)refreshSnapshotForPointerDown {
+  // A click can start a same-document route change (YouTube, Reddit) or a link load a few hundred ms later, and
+  // neither warns earlier. Copies taken at load or scroll stop can predate lazily painted content (YouTube results:
+  // text without thumbnails), and a Back swipe then slid in that near-blank page. Re-take it while it still shows.
+  if (_isClosed || _previewCaptureInFlight || _pendingMainFrameNavigation) return;
+  if (_standbyImage && _standbyEntryID == self.currentNavigationEntryID &&
+      CACurrentMediaTime() - _standbyCapturedAt < 1.0) {
+    return;
+  }
+  SXFreezeLog(@"pointerdown-refresh entry=%ld", (long)self.currentNavigationEntryID);
+  _pointerDownCaptureArmed = YES;
+  [self capturePeriodicPreviewIfEligibleForce:YES];
+  _pointerDownCaptureArmed = NO;
 }
 
 - (NSSize)currentFrameSize {
@@ -7557,11 +7661,13 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
 - (void)releaseFreezeFrameAfterLoadIfStillHeld {
   if (!_freezeOverlay && !_suppressFreezeForActiveNavigation) return;
   // The document finished loading without reporting a contentful paint (e.g. an empty page): give it a few more
-  // frames, then show whatever it has.
+  // frames, then show whatever it has. A swipe's same-document Back/Forward also "finishes loading" at once, while
+  // the SPA is still re-rendering the route; the renderer reports ready when it has (700 ms at most), so wait past that.
   NSUInteger gen = _freezeGeneration;
   SXFreezeFrameView *overlay = _freezeOverlay;
+  const double holdSec = _suppressFreezeForActiveNavigation ? 0.75 : 0.3;
   __weak SXBrowserTab *weakSelf = self;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(holdSec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     SXBrowserTab *strongSelf = weakSelf;
     if (!strongSelf || strongSelf->_isClosed) return;
     if (overlay && strongSelf->_freezeOverlay == overlay) [strongSelf removeFreezeFrame];

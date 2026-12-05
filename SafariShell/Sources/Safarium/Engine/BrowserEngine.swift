@@ -262,6 +262,8 @@ protocol BrowserTabEngine: AnyObject {
     func refreshCurrentFrame(_ completion: @escaping (IOSurface?, CGSize) -> Void)
     /// Clears any cached standby frame surface so a stale or half-painted capture cannot resurface.
     func clearStandbyFrame()
+    /// Mouse down on the page: refresh this entry's snapshot before a click can navigate away from it.
+    func refreshSnapshotForPointerDown()
     /// A layer mirroring the web content live (GPU-composited, no copy); nil when the tab isn't rendering.
     func makeLiveContentMirrorLayer() -> CALayer?
     var displayedContentFrameSize: CGSize { get }
@@ -379,6 +381,7 @@ extension BrowserTabEngine {
     var currentFrameSize: CGSize { .zero }
     func refreshCurrentFrame(_ completion: @escaping (IOSurface?, CGSize) -> Void) { completion(nil, .zero) }
     func clearStandbyFrame() {}
+    func refreshSnapshotForPointerDown() {}
     func makeLiveContentMirrorLayer() -> CALayer? { nil }
     var displayedContentFrameSize: CGSize { .zero }
     var currentNavigationEntryID: Int { 0 }

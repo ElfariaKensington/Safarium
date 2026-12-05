@@ -14,6 +14,22 @@ final class StabilityRegressionTests: HermeticTestCase {
         XCTAssertTrue(SafariWindowController.activatesPageOpenedTab(modifiers: [.option], activatePref: false))
     }
 
+    func testOneLinkOpenNeverYieldsTwoTabs() {
+        var history: [SafariWindowController.OpenRequestRecord] = []
+        let url = URL(string: "https://example.com/a")!
+        let other = URL(string: "https://example.com/b")!
+        func admits(_ u: URL, _ source: String, _ t: CFTimeInterval) -> Bool {
+            SafariWindowController.admitsOpenRequest(for: u, source: source, history: &history, now: t)
+        }
+        XCTAssertTrue(admits(url, "tab", 100.0))
+        // Same URL again from another path right after: one user action, so no second tab.
+        XCTAssertFalse(admits(url, "runtime", 100.2))
+        // A different link opened right away is its own tab.
+        XCTAssertTrue(admits(other, "tab", 100.25))
+        // Opening the same link deliberately later still works.
+        XCTAssertTrue(admits(url, "tab", 100.0 + SafariWindowController.duplicateOpenRequestWindow + 0.05))
+    }
+
     func testCommandShiftClickFollowsPreference() {
         // Chromium reports ⌘⇧-click on a target=_blank link as a foreground tab: ⇧ inverts the preference.
         XCTAssertTrue(SafariWindowController.activatesPageOpenedTab(modifiers: [.command, .shift], activatePref: false))
@@ -79,6 +95,12 @@ final class StabilityRegressionTests: HermeticTestCase {
                              isReloadableWebPage: true, isPageLoading: false, resyncEstimate: true)
         // Fling up across the top edge -> bouncing.
         XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 80, timestamp: 100.000))
+        // The renderer reports the top; the bounce starts once that frame is on screen.
+        engine.updateMetrics(scrollY: 0, contentHeight: 4000, viewportHeight: 800,
+                             canInnerScrollUp: false, canInnerScrollDown: false,
+                             isReloadableWebPage: true, isPageLoading: false, resyncEstimate: true)
+        engine.stepAnimation(at: 100.008)
+        engine.stepAnimation(at: 100.016)
         engine.stepAnimation(at: 100.060)
         XCTAssertGreaterThan(engine.currentOverscrollY, 10)
 
@@ -104,6 +126,11 @@ final class StabilityRegressionTests: HermeticTestCase {
                                  canInnerScrollUp: false, canInnerScrollDown: false,
                                  isReloadableWebPage: true, isPageLoading: false, resyncEstimate: true)
             XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: flingDY, timestamp: 200.000))
+            engine.updateMetrics(scrollY: flingDY > 0 ? 0 : 3200, contentHeight: 4000, viewportHeight: 800,
+                                 canInnerScrollUp: false, canInnerScrollDown: false,
+                                 isReloadableWebPage: true, isPageLoading: false, resyncEstimate: true)
+            engine.stepAnimation(at: 200.008)
+            engine.stepAnimation(at: 200.016)
             engine.stepAnimation(at: 200.050)
             XCTAssertGreaterThan(abs(engine.currentOverscrollY), 10)
             let before = engine.estimatedScrollY

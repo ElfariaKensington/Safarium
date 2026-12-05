@@ -50,6 +50,9 @@ class SXBrowserClient : public CefClient,
   ~SXBrowserClient() override;
 
   void DetachTab();
+  // Retains the NSView passed via CefWindowInfo::SetAsChild until OnAfterCreated finishes so
+  // CefBrowserPlatformDelegateNativeMac::CreateHostWindow never objc_retains a freed parent view.
+  void HoldPendingParentView(NSView* view);
 
   // Kills a renderer the hang monitor reported unresponsive (Safari's "not responding" reload);
   // OnRenderProcessTerminated then drives the shell's crash recovery. UI thread only.
@@ -325,6 +328,7 @@ class SXBrowserClient : public CefClient,
   NSUInteger last_favicon_request_gen_ = 0;
 
   __weak SXBrowserTab* tab_ = nil;
+  NSView* pending_parent_view_ = nil;
   mutable std::mutex tab_mutex_;
   CefRefPtr<CefBrowser> browser_;
   CefRefPtr<CefRegistration> devtools_registration_;

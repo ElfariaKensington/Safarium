@@ -26,6 +26,19 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         return engine
     }
 
+    /// The renderer's scroll telemetry reporting the page at the top, as it does a few frames after the edge flush.
+    private func reportRendererAtTop(_ engine: ElasticScrollEngine, contentHeight: CGFloat, viewportHeight: CGFloat) {
+        engine.updateMetrics(
+            scrollY: 0,
+            contentHeight: contentHeight,
+            viewportHeight: viewportHeight,
+            canInnerScrollUp: false,
+            canInnerScrollDown: false,
+            isReloadableWebPage: true,
+            isPageLoading: false
+        )
+    }
+
     // MARK: - AppKit Elasticity SPI & Hyperbolic Curve
 
     func testAppKitHyperbolicCoefficientAndRoundTrip() {
@@ -218,7 +231,10 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertTrue(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 55, timestamp: 20.008))
         XCTAssertNil(engine.takeResidualForwardDeltaY())
 
-        // Peaks around t + 80 ms.
+        // Bounce waits for the renderer to reach the top, then peaks around 80 ms later.
+        reportRendererAtTop(engine, contentHeight: 2400, viewportHeight: 800)
+        engine.stepAnimation(at: 20.010)
+        engine.stepAnimation(at: 20.018)
         engine.stepAnimation(at: 20.080)
         let peak = engine.currentOverscrollY
         XCTAssertGreaterThan(peak, 40)
@@ -557,6 +573,46 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertFalse(toolbarBar.isHidden, "switching tabs must exit HTML fullscreen and restore chrome")
     }
 
+    func testMomentumEdgeBounceWaitsForRendererToReachTheTop() {
+        // YouTube: momentum reached the top on the shell's estimate while the renderer still painted the page
+        // scrolled; a bounce launched at once slid the content over the fixed masthead.
+        let engine = makeEngine(scrollY: 300, contentHeight: 6000, viewportHeight: 800)
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 200, timestamp: 50.000))
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 200, timestamp: 50.008))
+        XCTAssertTrue(engine.isAnimatingRubberBand)
+        engine.stepAnimation(at: 50.016)
+        engine.stepAnimation(at: 50.025)
+        XCTAssertEqual(engine.currentOverscrollY, 0, accuracy: 0.01, "no bounce while the renderer still reports a scrolled page")
+
+        reportRendererAtTop(engine, contentHeight: 6000, viewportHeight: 800)
+        engine.stepAnimation(at: 50.033)
+        XCTAssertEqual(engine.currentOverscrollY, 0, accuracy: 0.01, "the reported frame is not on screen yet")
+        engine.stepAnimation(at: 50.041)
+        XCTAssertGreaterThan(engine.currentOverscrollY, 5, "bounce starts one frame after the renderer reports the top")
+        engine.stepAnimation(at: 50.110)
+        XCTAssertGreaterThan(engine.currentOverscrollY, 40)
+
+        // A renderer that never reports (busy main thread) still bounces after the hold limit.
+        let late = makeEngine(scrollY: 300, contentHeight: 6000, viewportHeight: 800)
+        _ = late.handleMomentumEvent(momentumPhase: .began, deltaY: 200, timestamp: 60.000)
+        _ = late.handleMomentumEvent(momentumPhase: .changed, deltaY: 200, timestamp: 60.008)
+        late.stepAnimation(at: 60.300)
+        XCTAssertEqual(late.currentOverscrollY, 0, accuracy: 0.01)
+        late.stepAnimation(at: 60.360)
+        XCTAssertGreaterThan(late.currentOverscrollY, 5)
+
+        // Scrolling away from the edge while the bounce waits reaches the page at once.
+        let away = makeEngine(scrollY: 300, contentHeight: 6000, viewportHeight: 800)
+        _ = away.handleMomentumEvent(momentumPhase: .began, deltaY: 200, timestamp: 70.000)
+        _ = away.handleMomentumEvent(momentumPhase: .changed, deltaY: 200, timestamp: 70.008)
+        away.stepAnimation(at: 70.016)
+        XCTAssertFalse(away.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 70.020))
+        XCTAssertFalse(away.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -18, timestamp: 70.028))
+        XCTAssertFalse(away.handleDirectTouchEvent(phase: .changed, deltaX: -20, deltaY: 0, timestamp: 70.036))
+        away.stepAnimation(at: 70.400)
+        XCTAssertEqual(away.currentOverscrollY, 0, accuracy: 0.01, "a caught bounce must not fire later")
+    }
+
     func testStrongTopFlingBounceIsNotClobberedByWeakTrailingMomentumEvent() {
         let engine = makeEngine(scrollY: 120, contentHeight: 5000, viewportHeight: 800)
         var t: TimeInterval = 100.0
@@ -566,6 +622,10 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         t += 1.0 / 120.0
         _ = engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 90, timestamp: t)
         XCTAssertTrue(engine.isAnimatingRubberBand)
+        reportRendererAtTop(engine, contentHeight: 5000, viewportHeight: 800)
+        engine.stepAnimation(at: t)
+        t += 1.0 / 120.0
+        engine.stepAnimation(at: t)
 
         // End first stream and advance 1 frame so stretchY > 0.01, then deliver a weak trailing momentum event.
         t += 1.0 / 120.0
@@ -706,6 +766,9 @@ final class ElasticScrollEngineTests: HermeticTestCase {
 
         // 1. Fling upward across y = 0 -> enters top rubber-band overshoot.
         XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 80, timestamp: 300.000))
+        reportRendererAtTop(engine, contentHeight: 4000, viewportHeight: 800)
+        engine.stepAnimation(at: 300.002)
+        engine.stepAnimation(at: 300.010)
         engine.stepAnimation(at: 300.060)
         let peakOvershoot = engine.currentOverscrollY
         XCTAssertGreaterThan(peakOvershoot, 30.0)
@@ -808,6 +871,9 @@ final class ElasticScrollEngineTests: HermeticTestCase {
     func testLandingTremorDuringRecoilNeverHijacksOpposingScroll() {
         let engine = makeEngine(scrollY: 20, contentHeight: 4000, viewportHeight: 800)
         XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 90, timestamp: 700.000))
+        reportRendererAtTop(engine, contentHeight: 4000, viewportHeight: 800)
+        engine.stepAnimation(at: 700.008)
+        engine.stepAnimation(at: 700.016)
         engine.stepAnimation(at: 700.050)
         let peak = engine.currentOverscrollY
         XCTAssertGreaterThan(peak, 25.0)

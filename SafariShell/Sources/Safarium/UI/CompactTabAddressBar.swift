@@ -1601,9 +1601,14 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         } else {
             let extra = CGFloat((distractionBadgeButton.isHidden ? 0 : 1) + (audioButton.isHidden ? 0 : 1)) * 22
             let hasBadge = extra > 0
-            centeredTitleLeadingConstraint?.constant = 10
-            centeredTitleTrailingConstraint?.constant = pageMenuButton.isHidden ? -12 : -34 - extra
-            centeredTitleClipLeadingConstraint?.constant = activeCloseButton.isHidden ? 10 : 28
+            // Lay the title out inside the same bounds the hover controls leave free: a title that still fits stays
+            // put (centred), a longer one truncates with an ellipsis instead of being sliced mid-glyph under the
+            // close / reload buttons.
+            let hoverLead: CGFloat = activeCloseButton.isHidden ? 10 : 28
+            let restTrail: CGFloat = pageMenuButton.isHidden ? -12 : -34 - extra
+            centeredTitleLeadingConstraint?.constant = hoverLead
+            centeredTitleTrailingConstraint?.constant = hoverReloadButton.isHidden ? restTrail : -60 - extra
+            centeredTitleClipLeadingConstraint?.constant = hoverLead
             if !hoverReloadButton.isHidden {
                 centeredTitleClipTrailingConstraint?.constant = -60 - extra
             } else if hasBadge {
@@ -2858,6 +2863,18 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 let arrivingMenuTint: NSColor = pillLightInk
                     ? NSColor(white: 1.0, alpha: 0.64)
                     : NSColor(white: 0.0, alpha: 0.45)
+                let arrivingMenuShown = !pageMenuButton.isHidden && !activeIsStartPage && !isTabOverviewActive
+                let arrivingBadgeExtra = CGFloat((distractionBadgeButton.isHidden ? 0 : 1) + (audioButton.isHidden ? 0 : 1)) * 22
+                // The pointer still over the pill (the click that switched tabs) brings up the hover close / reload
+                // controls as soon as the switch settles: lay the overlay out in those bounds too, so the text
+                // and favicon never jump or sit under the close button.
+                let pointerInWindow = window?.mouseLocationOutsideOfEventStream ?? NSPoint(x: -1, y: -1)
+                let arrivingHovered = !activeIsStartPage && !isTabOverviewActive
+                    && targetPillF.contains(trackHostView.convert(pointerInWindow, from: nil))
+                let arrivingTitleLeadingInset: CGFloat = arrivingHovered ? 28 : 10
+                let arrivingTitleTrailingInset: CGFloat = arrivingHovered
+                    ? 60 + arrivingBadgeExtra
+                    : (arrivingMenuShown ? 34 + arrivingBadgeExtra : 12)
                 let arrivingOverlay = TabSwitchActiveContentOverlay(
                     frame: targetPillF,
                     domainText: activeDisplayLabel.stringValue,
@@ -2867,7 +2884,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                     iconTint: centeredFaviconView.contentTintColor,
                     showsPageMenu: false,
                     pageMenuIcon: Self.makePageMenuIcon(),
-                    pageMenuTint: arrivingMenuTint
+                    pageMenuTint: arrivingMenuTint,
+                    // The real page menu button fades in over the pill's trailing slot, so lay the text out
+                    // in the same width the settled label gets (`centeredTitleTrailingConstraint`); otherwise
+                    // the domain runs under the menu icon mid-switch and then snaps to a truncated label.
+                    leadingInset: arrivingTitleLeadingInset,
+                    trailingInset: arrivingTitleTrailingInset
                 )
                 arrivingOverlay.layer?.zPosition = 12
                 trackHostView.addSubview(arrivingOverlay)
@@ -3947,6 +3969,15 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         onDistractionControlDone?()
     }
 
+    private func restoreSharedFieldEditor(_ editor: NSTextView) {
+        editor.appearance = nil
+        editor.insertionPointColor = .textInsertionPointColor
+        editor.selectedTextAttributes = [
+            .backgroundColor: NSColor.selectedTextBackgroundColor,
+            .foregroundColor: NSColor.selectedTextColor
+        ]
+    }
+
     private func syncAddressFieldSelectionAppearance() {
         let pillLightInk = activePillPrefersLightInk
         let targetAppearance = NSAppearance(named: pillLightInk ? .darkAqua : .aqua)
@@ -4018,6 +4049,11 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
+        // The window's field editor is shared by every text field: hand it back without the pill's dark appearance
+        // and colours, or the next field (Find on Page) drew white text on its light background.
+        if let editor = obj.userInfo?["NSFieldEditor"] as? NSTextView {
+            restoreSharedFieldEditor(editor)
+        }
         guard !isFocusingAddressBar else { return }
         endAddressEditing(restoreURL: true)
     }
@@ -4564,6 +4600,8 @@ private final class TabSwitchActiveContentOverlay: NSView {
     private let showsPageMenu: Bool
     private let pageMenuIcon: NSImage
     private let pageMenuTint: NSColor
+    private let leadingInset: CGFloat?
+    private let trailingInset: CGFloat?
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -4577,8 +4615,12 @@ private final class TabSwitchActiveContentOverlay: NSView {
         iconTint: NSColor?,
         showsPageMenu: Bool,
         pageMenuIcon: NSImage,
-        pageMenuTint: NSColor
+        pageMenuTint: NSColor,
+        leadingInset: CGFloat? = nil,
+        trailingInset: CGFloat? = nil
     ) {
+        self.leadingInset = leadingInset
+        self.trailingInset = trailingInset
         self.domainText = domainText
         self.lineBreakMode = lineBreakMode
         self.textColor = textColor
@@ -4611,8 +4653,8 @@ private final class TabSwitchActiveContentOverlay: NSView {
         let h = bounds.height
         guard w > 24, h > 8 else { return }
 
-        let leadingPad: CGFloat = 10.0
-        let trailingPad: CGFloat = showsPageMenu ? 34.0 : 12.0
+        let leadingPad: CGFloat = leadingInset ?? 10.0
+        let trailingPad: CGFloat = trailingInset ?? (showsPageMenu ? 34.0 : 12.0)
         let clipW = max(0.0, w - leadingPad - trailingPad)
 
         let font = NSFont.systemFont(ofSize: 13.0, weight: .regular)

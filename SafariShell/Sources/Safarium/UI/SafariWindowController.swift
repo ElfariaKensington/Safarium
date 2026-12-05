@@ -2285,6 +2285,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
             if event.type == .leftMouseDown {
                 self.lastMouseDownInWindow = event.locationInWindow
+                // A click on the page may navigate: refresh its Back/Forward snapshot while it still shows.
+                if let frameView = win.contentView?.superview,
+                   let hit = frameView.hitTest(event.locationInWindow),
+                   NSStringFromClass(type(of: hit)).contains("RenderWidgetHostView") {
+                    self.activeTab?.refreshSnapshotForPointerDown()
+                }
                 // Toolbar items move only with ⌘ held (as in Safari) or while Customize Toolbar is open; a plain
                 // click on an extension goes to the icon itself.
                 let canRearrange = event.modifierFlags.contains(.command) || self.customizeToolbarSheet.isPresented
@@ -2782,7 +2788,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
             let url: URL? = (note.userInfo?["url"] as? URL)
                 ?? (note.userInfo?["url"] as? String).flatMap { URL(string: $0) }
-            guard let url else { return }
+            guard let url, self.admitsOpenRequest(for: url, source: "runtime") else { return }
             self.extensionPopoverController.close()
             self.dismissAddressBarPopover()
             self.createNewTab(url: url, activate: true)
@@ -10679,7 +10685,37 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         return modifiers.contains(.shift) != activatePref
     }
 
+    /// Every page/engine request to open a URL in a new tab or window lands in `tabEngine(_:didRequestOpenURL:)` or
+    /// the runtime new-tab notification. One user action (Open Link in New Tab, ⌘-click, target=_blank) must never
+    /// yield two tabs, whichever Chromium callbacks fire for it, so a repeat of the same URL this soon is dropped.
+    /// Each drop is logged with both sources so the path that fired twice can be read from Console ("[TabOpen]").
+    static let duplicateOpenRequestWindow: CFTimeInterval = 0.6
+    typealias OpenRequestRecord = (url: String, source: String, time: CFTimeInterval)
+    private var recentOpenRequests: [OpenRequestRecord] = []
+
+    static func admitsOpenRequest(
+        for url: URL,
+        source: String,
+        history: inout [OpenRequestRecord],
+        now: CFTimeInterval = CACurrentMediaTime()
+    ) -> Bool {
+        history.removeAll { now - $0.time > duplicateOpenRequestWindow || now < $0.time }
+        let key = url.absoluteString
+        if let prior = history.first(where: { $0.url == key }) {
+            NSLog("[TabOpen] dropped duplicate open request host=%@ source=%@ %.0f ms after source=%@",
+                  url.host ?? "-", source, (now - prior.time) * 1000.0, prior.source)
+            return false
+        }
+        history.append((key, source, now))
+        return true
+    }
+
+    private func admitsOpenRequest(for url: URL, source: String) -> Bool {
+        Self.admitsOpenRequest(for: url, source: source, history: &recentOpenRequests)
+    }
+
     func tabEngine(_ tab: BrowserTabEngine, didRequestOpenURL url: URL, disposition: TabOpenDisposition) {
+        guard admitsOpenRequest(for: url, source: "tab.\(disposition)") else { return }
         extensionPopoverController.close()
         let activatePref = BrowserSettings.shared.activateNewTabsOnOpen
         switch disposition {
@@ -13665,6 +13701,7 @@ private final class PageFindBarView: NSView, NSSearchFieldDelegate {
 
     func focusSearchField() {
         window?.makeFirstResponder(searchField)
+        resetSharedEditorAppearance()
         if let editor = searchField.currentEditor() {
             editor.selectedRange = NSRange(location: 0, length: (searchField.stringValue as NSString).length)
         }
@@ -13687,6 +13724,22 @@ private final class PageFindBarView: NSView, NSSearchFieldDelegate {
 
     func controlTextDidChange(_ obj: Notification) {
         onSearchChanged?(searchField.stringValue)
+    }
+
+    /// The window's shared field editor may still carry another field's appearance (the address pill sets dark
+    /// aqua on it); text drawn with it was white on this light field.
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        resetSharedEditorAppearance()
+    }
+
+    private func resetSharedEditorAppearance() {
+        guard let editor = searchField.currentEditor() as? NSTextView else { return }
+        editor.appearance = nil
+        editor.insertionPointColor = .textInsertionPointColor
+        editor.selectedTextAttributes = [
+            .backgroundColor: NSColor.selectedTextBackgroundColor,
+            .foregroundColor: NSColor.selectedTextColor
+        ]
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

@@ -474,6 +474,9 @@ SX_EXPORT
 - (void)refreshCurrentFrameWithCompletion:(void (^)(id _Nullable surface, NSSize size))completion;
 /// Drops any cached standby surface so a blank or superseded capture can never resurface.
 - (void)clearStandbyFrame;
+/// The user pressed the mouse on the page: re-takes this entry's copy (standby frame and Back/Forward snapshot) now,
+/// before a click can start a navigation or route change. Throttled; no-op while a capture or navigation is pending.
+- (void)refreshSnapshotForPointerDown;
 
 /// How far the page is inset below Safarium's toolbar (the web view runs behind the toolbar). Default 48.
 /// Applied before the first paint of every document; changing it updates the current page too.

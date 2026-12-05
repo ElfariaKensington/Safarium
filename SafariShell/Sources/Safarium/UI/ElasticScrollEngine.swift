@@ -140,6 +140,13 @@ final class ElasticScrollEngine: NSObject {
         static let minVelocitySampleDuration: TimeInterval = 1.0 / 120.0
         static let maxMomentumVelocity: CGFloat = 12_000.0
         static let minBounceImpactVelocity: CGFloat = 80.0
+        /// Momentum reaches the edge on the shell's estimate, but the renderer paints the page there later: 2-3 frames
+        /// normally, up to ~260 ms on a busy page (logged-in YouTube home applies queued wheel deltas that late). A
+        /// bounce launched at once moved the whole page while the content was still scrolling, so on YouTube the
+        /// content slid under the fixed masthead. The bounce waits for the renderer to report the edge, at most this long.
+        static let edgeArrivalMaxHold: CFTimeInterval = 0.350
+        /// Display ticks between the renderer reporting the edge and that frame reaching the screen.
+        static let edgeArrivalPresentTicks = 1
         static let axisLockDecayTimeConstant: TimeInterval = 0.120
         static let minViewportLength: CGFloat = 320.0
         static let maxStretchFraction: CGFloat = 0.44
@@ -187,6 +194,9 @@ final class ElasticScrollEngine: NSObject {
         /// Pull-to-Refresh dismissal starts from a resting hold: a critically damped curve with zero initial slope.
         /// AppKit's elastic decay has its peak speed at t = 0, which read as a ~23 pt jump the frame the reload ended.
         var easeFromRest: Bool = false
+        /// Set while a momentum edge arrival waits for the renderer to reach the edge (`edgeArrivalMaxHold`).
+        var edgeHoldDeadline: CFTimeInterval? = nil
+        var edgeReportedTicks = 0
     }
 
     private enum RefreshControlState {
@@ -571,6 +581,13 @@ final class ElasticScrollEngine: NSObject {
         if phase == .mayBegin || phase == .began || phase == .changed {
             cancelKeyboardGlide(emitEnded: true)
         }
+        // A bounce still waiting for the renderer to reach the edge has not shown yet: fingers on the trackpad take
+        // over, and it must not fire later under a scroll away from the edge.
+        if phase == .mayBegin || phase == .began, rubberBandAnimation?.edgeHoldDeadline != nil {
+            rubberBandAnimation = nil
+            updateDisplayLinkRunningState()
+            updateInteractionState()
+        }
 
         if phase == .mayBegin {
             if !isOverscrolling && !isAnimatingRubberBand && !momentumScrollInProgress {
@@ -934,7 +951,8 @@ final class ElasticScrollEngine: NSObject {
                             initialScrollVelocityY: scrollVelY,
                             initialStretchY: 0,
                             targetStretchY: activeRefreshTargetStretchY,
-                            now: ts
+                            now: ts,
+                            awaitRendererEdge: true
                         )
                     }
                 }
@@ -962,7 +980,8 @@ final class ElasticScrollEngine: NSObject {
                             initialScrollVelocityY: scrollVelY,
                             initialStretchY: 0,
                             targetStretchY: activeRefreshTargetStretchY,
-                            now: ts
+                            now: ts,
+                            awaitRendererEdge: true
                         )
                     }
                 }
@@ -990,7 +1009,8 @@ final class ElasticScrollEngine: NSObject {
                             initialScrollVelocityY: scrollVelY,
                             initialStretchY: 0,
                             targetStretchY: 0,
-                            now: ts
+                            now: ts,
+                            awaitRendererEdge: true
                         )
                     }
                 }
@@ -1014,7 +1034,8 @@ final class ElasticScrollEngine: NSObject {
                             initialScrollVelocityY: scrollVelY,
                             initialStretchY: 0,
                             targetStretchY: 0,
-                            now: ts
+                            now: ts,
+                            awaitRendererEdge: true
                         )
                     }
                 }
@@ -1229,7 +1250,26 @@ final class ElasticScrollEngine: NSObject {
             }
         }
 
-        if let rb = rubberBandAnimation {
+        if var held = rubberBandAnimation, let deadline = held.edgeHoldDeadline {
+            let sign: CGFloat = held.initialScrollVelocityY < 0 ? -1 : 1
+            if rendererReportsEdge(scrollSign: sign) { held.edgeReportedTicks += 1 }
+            let reached = held.edgeReportedTicks > Parameters.edgeArrivalPresentTicks
+            rubberBandAnimation = held
+            if reached || timestamp >= deadline {
+                // First visible bounce frame is one frame into the curve, as with an immediate launch.
+                held.edgeHoldDeadline = nil
+                held.startTime = timestamp - expectedFrameInterval
+                rubberBandAnimation = held
+                if ScrollDebugLog.isEnabled {
+                    ScrollDebugLog.write(String(
+                        format: "edgeHold release reached=%d sy=%.1f held=%.3f",
+                        reached ? 1 : 0, metrics.scrollY, timestamp - (deadline - Parameters.edgeArrivalMaxHold)
+                    ))
+                }
+            }
+        }
+
+        if let rb = rubberBandAnimation, rb.edgeHoldDeadline == nil {
             let elapsed = max(0.0, timestamp - rb.startTime)
             // WebKit `ScrollAnimationRubberBand.mm`:
             // `relativeInitial = initialOverscroll - targetOverscroll`
@@ -1448,6 +1488,13 @@ final class ElasticScrollEngine: NSObject {
     /// the visual viewport ~1–2 screen points shy of the true top or bottom edge.
     private var edgeTolerance: CGFloat {
         max(0.5, metrics.pageScale * 0.75)
+    }
+
+    /// The renderer's last reported root scroll position is at the edge the momentum ran into.
+    private func rendererReportsEdge(scrollSign: CGFloat) -> Bool {
+        scrollSign < 0
+            ? metrics.scrollY <= edgeTolerance
+            : metrics.scrollY >= metrics.maxScrollY - edgeTolerance
     }
 
     private var attachedEdgeTolerance: CGFloat {
@@ -1765,7 +1812,8 @@ final class ElasticScrollEngine: NSObject {
         initialStretchY: CGFloat,
         targetStretchY: CGFloat,
         now: CFTimeInterval = CACurrentMediaTime(),
-        easeFromRest: Bool = false
+        easeFromRest: Bool = false,
+        awaitRendererEdge: Bool = false
     ) {
         let clampedVel = min(
             max(initialScrollVelocityY, -Parameters.maxMomentumVelocity),
@@ -1791,9 +1839,12 @@ final class ElasticScrollEngine: NSObject {
             targetStretchY: targetStretchY,
             easeFromRest: easeFromRest && clampedVel == 0
         )
+        if awaitRendererEdge, abs(initialStretchY) < 0.01, !rendererReportsEdge(scrollSign: clampedVel < 0 ? -1 : 1) {
+            rubberBandAnimation?.edgeHoldDeadline = now + Parameters.edgeArrivalMaxHold
+        }
         // A paused display link resumes a frame or two late, which held the page still for those frames
         // right as it hit the edge. Put the first bounce frame into this transaction instead.
-        if keyboardGlide == nil, displayLink?.isPaused ?? true {
+        if keyboardGlide == nil, rubberBandAnimation?.edgeHoldDeadline == nil, displayLink?.isPaused ?? true {
             stepAnimation(at: now + expectedFrameInterval)
         }
 

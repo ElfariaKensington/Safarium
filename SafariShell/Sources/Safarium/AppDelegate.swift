@@ -500,7 +500,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DistributedNotificationCenter.default().addObserver(
                 forName: Notification.Name("SafariumDebugFling"), object: nil, queue: .main
             ) { [weak self] note in
-                guard let window = self?.activeWindowController?.window else { return }
+                // An open video fullscreen window takes the gesture (as for the pinch below), else the browser window.
+                let fullscreen = NSApp.windows.first { $0 is HTMLVideoFullscreenWindow && $0.isVisible }
+                guard let window = fullscreen ?? self?.activeWindowController?.window else { return }
                 let spec = (note.object as? String) ?? "40 8 60 0.955"
                 DebugTrackpadReplay.run(spec: spec, in: window)
             }

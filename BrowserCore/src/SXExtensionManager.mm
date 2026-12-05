@@ -796,6 +796,18 @@ class SXExtensionPopupClient : public CefClient,
         is_popout_(isPopout ? true : false),
         is_private_(isPrivate ? true : false) {}
 
+  ~SXExtensionPopupClient() override {
+    HoldPendingParentView(nil);
+  }
+
+  void HoldPendingParentView(NSView *view) {
+    NSView *previous = pending_parent_view_;
+    pending_parent_view_ = view;
+    if (previous && !NSThread.isMainThread) {
+      dispatch_async(dispatch_get_main_queue(), ^{ (void)previous; });
+    }
+  }
+
   void SetDescribedPageRequest(SXBrowserTab *tab, NSString *request) {
     described_tab_ = tab;
     described_request_ = [request copy];
@@ -1064,10 +1076,25 @@ class SXExtensionPopupClient : public CefClient,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    NSView *retainedParent = pending_parent_view_;
+    pending_parent_view_ = nil;
+    (void)retainedParent;
     [[SXEngineRuntime sharedRuntime] noteBrowserCreated];
     browser_ = browser;
     NSView *strongHost = host_view_;
-    if (strongHost && browser && browser->GetHost()) {
+    if (close_requested_.load(std::memory_order_acquire) || !strongHost) {
+      if (browser && browser->GetHost()) {
+        NSView *cefView =
+            CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(browser->GetHost()->GetWindowHandle());
+        if (cefView && cefView.superview) {
+          [cefView removeFromSuperview];
+        }
+        browser->GetHost()->SetFocus(false);
+        browser->GetHost()->CloseBrowser(true);
+      }
+      return;
+    }
+    if (browser && browser->GetHost()) {
       NSView *cefView =
           CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(browser->GetHost()->GetWindowHandle());
       if (cefView) {
@@ -1218,12 +1245,14 @@ class SXExtensionPopupClient : public CefClient,
   }
 
   void ClosePopupBrowser() {
+    close_requested_.store(true, std::memory_order_release);
     if (!CefCurrentlyOn(TID_UI)) {
       CefRefPtr<SXExtensionPopupClient> selfRef(this);
       CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(
                               &SXExtensionPopupClient::ClosePopupBrowser, selfRef)));
       return;
     }
+    host_view_ = nil;
     if (browser_ && browser_->GetHost()) {
       NSView *cefView =
           CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(browser_->GetHost()->GetWindowHandle());
@@ -1263,6 +1292,8 @@ class SXExtensionPopupClient : public CefClient,
 
  private:
   __weak NSView *host_view_ = nil;
+  NSView *pending_parent_view_ = nil;
+  std::atomic<bool> close_requested_{false};
   NSString *extension_id_ = @"";
   double initial_width_ = 380.0;
   double initial_height_ = 520.0;
@@ -1372,6 +1403,16 @@ class SXExtensionPageOverlayClient : public CefClient,
                                const std::string &extOrigin,
                                NSString *extensionID)
       : view_(view), ext_origin_(extOrigin), extension_id_([extensionID copy] ?: @"") {}
+  ~SXExtensionPageOverlayClient() override {
+    HoldPendingParentView(nil);
+  }
+  void HoldPendingParentView(NSView *view) {
+    NSView *previous = pending_parent_view_;
+    pending_parent_view_ = view;
+    if (previous && !NSThread.isMainThread) {
+      dispatch_async(dispatch_get_main_queue(), ^{ (void)previous; });
+    }
+  }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
@@ -1499,8 +1540,15 @@ class SXExtensionPageOverlayClient : public CefClient,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    NSView *retainedParent = pending_parent_view_;
+    pending_parent_view_ = nil;
+    (void)retainedParent;
     browser_ = browser;
-    if (close_requested_ && browser->GetHost()) browser->GetHost()->CloseBrowser(true);
+    if ((close_requested_.load(std::memory_order_acquire) || !view_) && browser && browser->GetHost()) {
+      NSView *cefView = CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(browser->GetHost()->GetWindowHandle());
+      if (cefView && cefView.superview) [cefView removeFromSuperview];
+      browser->GetHost()->CloseBrowser(true);
+    }
   }
   bool DoClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
@@ -1543,12 +1591,12 @@ class SXExtensionPageOverlayClient : public CefClient,
     return true;  // never load a web page in the regular profile
   }
   void Close() {
+    close_requested_.store(true, std::memory_order_release);
     if (!CefCurrentlyOn(TID_UI)) {
       CefRefPtr<SXExtensionPageOverlayClient> selfRef(this);
       CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(&SXExtensionPageOverlayClient::Close, selfRef)));
       return;
     }
-    close_requested_ = true;
     view_ = nil;
     if (browser_ && browser_->GetHost()) browser_->GetHost()->CloseBrowser(true);
   }
@@ -1564,10 +1612,11 @@ class SXExtensionPageOverlayClient : public CefClient,
     });
   }
   __weak SXExtensionPageOverlayView *view_;
+  NSView *pending_parent_view_ = nil;
   std::string ext_origin_;
   NSString *extension_id_;
   CefRefPtr<CefBrowser> browser_;
-  bool close_requested_ = false;
+  std::atomic<bool> close_requested_{false};
   bool has_load_error_overlay_ = false;
   bool suppress_next_load_start_clear_ = false;
   IMPLEMENT_REFCOUNTING(SXExtensionPageOverlayClient);
@@ -5586,9 +5635,12 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
 
   // Always load the genuine `chrome-extension://<id>/...` origin inside Chromium's real
   // ExtensionSystem so MV3 background service workers, chrome.runtime, and chrome.storage work!
-  CefBrowserHost::CreateBrowser(windowInfo, client,
-                                CefString(item.popupURL.absoluteString.UTF8String),
-                                browserSettings, extraInfo, nullptr);
+  client->HoldPendingParentView(popupView);
+  if (!CefBrowserHost::CreateBrowser(windowInfo, client,
+                                     CefString(item.popupURL.absoluteString.UTF8String),
+                                     browserSettings, extraInfo, nullptr)) {
+    client->HoldPendingParentView(nil);
+  }
   return popupView;
 }
 
@@ -5751,9 +5803,12 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
   extraInfo->SetInt("sx_host_win_width", (int)std::round(w));
   extraInfo->SetInt("sx_host_win_height", (int)std::round(h));
 
-  CefBrowserHost::CreateBrowser(windowInfo, client,
-                                CefString(url.absoluteString.UTF8String),
-                                browserSettings, extraInfo, nullptr);
+  client->HoldPendingParentView(popupView);
+  if (!CefBrowserHost::CreateBrowser(windowInfo, client,
+                                     CefString(url.absoluteString.UTF8String),
+                                     browserSettings, extraInfo, nullptr)) {
+    client->HoldPendingParentView(nil);
+  }
 
   [popoutWin makeKeyAndOrderFront:nil];
   return popoutWin;
@@ -5940,7 +5995,10 @@ static BOOL SXExtensionResourceExists(NSString *extDir, NSString *resourcePath) 
     extraInfo->SetInt("sx_host_win_height", (int)std::round(wf.size.height));
   }
   // nullptr request context = the regular profile: the only place Chromium renders spanning extension pages.
-  CefBrowserHost::CreateBrowser(windowInfo, client, CefString(url.absoluteString.UTF8String), settings, extraInfo, nullptr);
+  client->HoldPendingParentView(overlay);
+  if (!CefBrowserHost::CreateBrowser(windowInfo, client, CefString(url.absoluteString.UTF8String), settings, extraInfo, nullptr)) {
+    client->HoldPendingParentView(nil);
+  }
   [tab handleLoadingStateChanged:NO canGoBack:tab.canGoBack canGoForward:tab.canGoForward];
   fprintf(stderr, "[ExtPrivatePage] showing %s for private tab (trusted=%d)\n",
           url.absoluteString.UTF8String, trustedExplicit ? 1 : 0);

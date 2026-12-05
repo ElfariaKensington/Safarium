@@ -914,6 +914,22 @@ final class CompactTabAddressBarTests: HermeticTestCase {
                           "clip rect must inset on the right for the hover reload button")
     }
 
+    func testHoverCloseButtonNeverCoversFaviconOfLongTitle() {
+        load([
+            item("a", active: true, url: "https://averyveryverylongsubdomainname.some-long-example-domain.com/", title: "Long"),
+            item("b", active: false, url: "https://github.com", title: "GitHub"),
+            item("c", active: false, url: "https://apple.com", title: "Apple"),
+            item("d", active: false, url: "https://webkit.org", title: "WebKit")
+        ])
+
+        let hovered = bar.setActiveHoverForTesting(true)
+        // Favicon + title must be laid out inside the area the hover close / reload buttons leave free (and truncate
+        // there), never start under the close button and get sliced by the clip.
+        XCTAssertGreaterThanOrEqual(hovered.labelFrameInPill.minX, hovered.clipFrameInPill.minX - 0.5)
+        XCTAssertLessThanOrEqual(hovered.labelFrameInPill.maxX, hovered.clipFrameInPill.maxX + 0.5)
+        _ = bar.setActiveHoverForTesting(false)
+    }
+
     func testCrowdedRegularTabsReserveActiveMinimumAndSplitInactiveEqually() {
         load([
             item("a", active: true, url: "https://youtube.com", title: "YouTube"),

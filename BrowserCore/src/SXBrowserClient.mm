@@ -992,6 +992,21 @@ SXBrowserClient::SXBrowserClient(SXBrowserTab* tab)
 
 SXBrowserClient::~SXBrowserClient() {
   DetachTab();
+  HoldPendingParentView(nil);
+}
+
+void SXBrowserClient::HoldPendingParentView(NSView* view) {
+  NSView* previous = nil;
+  {
+    std::lock_guard<std::mutex> lock(tab_mutex_);
+    previous = pending_parent_view_;
+    pending_parent_view_ = view;
+  }
+  if (previous && !NSThread.isMainThread) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      (void)previous;
+    });
+  }
 }
 
 SXBrowserTab* SXBrowserClient::RetainTab() const {
@@ -2115,6 +2130,13 @@ bool SXBrowserClient::OnBeforePopup(CefRefPtr<CefBrowser> browser,
 
 void SXBrowserClient::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
   CEF_REQUIRE_UI_THREAD();
+  NSView* retainedParent = nil;
+  {
+    std::lock_guard<std::mutex> lock(tab_mutex_);
+    retainedParent = pending_parent_view_;
+    pending_parent_view_ = nil;
+  }
+  (void)retainedParent;
   [[SXEngineRuntime sharedRuntime] noteBrowserCreated];
   browser_ = browser;
   if (browser && browser->GetHost()) {
@@ -2132,6 +2154,13 @@ void SXBrowserClient::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
   }
   if (strongTab) {
     [strongTab handleBrowserCreated:browser];
+  } else if (browser && browser->GetHost()) {
+    NSView* cefView = CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(browser->GetHost()->GetWindowHandle());
+    if (cefView && cefView.superview) {
+      [cefView removeFromSuperview];
+    }
+    browser->GetHost()->SetFocus(false);
+    browser->GetHost()->CloseBrowser(true);
   }
 }
 

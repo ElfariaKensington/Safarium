@@ -548,6 +548,11 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     func clearStandbyFrame() {
         sxTab?.clearStandbyFrame()
     }
+
+    func refreshSnapshotForPointerDown() {
+        guard !showingStartPage, !isNativeInternalPage else { return }
+        sxTab?.refreshSnapshotForPointerDown()
+    }
     private func nativeEntryID(for mode: NativePageMode) -> Int {
         switch mode {
         case .start: return NavigationSnapshotStore.startPageEntryID

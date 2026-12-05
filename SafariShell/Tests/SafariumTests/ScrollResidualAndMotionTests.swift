@@ -70,7 +70,7 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
         XCTAssertFalse(source.contains("syncRootBlinkOverscroll(nextScrollers.length > 0 || managedObElements.size > 0)"))
 
         guard let startRange = source.range(of: "function isOpaqueInnerScrollSurface(el, isLeaf) {"),
-              let endRange = source.range(of: "\n        function refreshCachedInnerScrollState()", range: startRange.upperBound..<source.endIndex) else {
+              let endRange = source.range(of: "\n        function refreshCachedInnerScrollState(", range: startRange.upperBound..<source.endIndex) else {
             XCTFail("Could not locate isOpaqueInnerScrollSurface in SXHelperMain.mm")
             return
         }
@@ -136,5 +136,60 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
             }, true);
         """)?.toBool()
         XCTAssertEqual(crossOriginIframe, true)
+    }
+
+    /// YouTube rewrites `<html style>` (font-size, --ytd-vtm-* variables). That used to drop the root
+    /// `overscroll-behavior-y: none` while a cached flag claimed it was still set, so Chromium's own root rubber-band
+    /// ran on top of the native bounce on fast flings and the overscroll gutter painted over the fixed masthead.
+    func testRootOverscrollBehaviorSurvivesPageRewritingHtmlStyle() throws {
+        let helperURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("BrowserCore/src/SXHelperMain.mm")
+        let source = try String(contentsOf: helperURL, encoding: .utf8)
+        guard let start = source.range(of: "        let rootAllowInnerElasticity = null;"),
+              let end = source.range(of: "\n        function disableRootBlinkOverscroll()", range: start.upperBound..<source.endIndex) else {
+            XCTFail("Could not locate syncRootBlinkOverscroll in SXHelperMain.mm")
+            return
+        }
+        let fnSource = String(source[start.lowerBound..<end.lowerBound])
+        let ctx = try XCTUnwrap(JSContext())
+        ctx.evaluateScript("""
+            var writes = 0, observers = [];
+            function Style() { this.props = {}; }
+            Style.prototype.getPropertyValue = function(p) { return this.props[p] ? this.props[p].v : ''; };
+            Style.prototype.getPropertyPriority = function(p) { return this.props[p] ? this.props[p].pr : ''; };
+            Style.prototype.setProperty = function(p, v, pr) { writes++; this.props[p] = { v: v, pr: pr || '' }; };
+            var root = { style: new Style() };
+            var document = { documentElement: root };
+            function MutationObserver(cb) { this.cb = cb; }
+            MutationObserver.prototype.observe = function(el, opts) { observers.push(this); };
+            function pageRewritesStyle() { root.style = new Style(); observers.forEach(function(o) { o.cb([]); }); }
+            \(fnSource)
+        """)
+        XCTAssertNil(ctx.exception, "JS syntax error: \(String(describing: ctx.exception))")
+        func value() -> String? { ctx.evaluateScript("root.style.getPropertyValue('overscroll-behavior-y')")?.toString() }
+        func writes() -> Int32 { ctx.evaluateScript("writes")?.toInt32() ?? -1 }
+
+        ctx.evaluateScript("syncRootBlinkOverscroll(false)")
+        XCTAssertEqual(value(), "none")
+        XCTAssertEqual(writes(), 1)
+        ctx.evaluateScript("syncRootBlinkOverscroll(false)")
+        XCTAssertEqual(writes(), 1, "an unchanged value must not be rewritten (root style invalidation per wheel tick)")
+
+        // The page wipes the inline style: the observer restores `none` right away...
+        ctx.evaluateScript("pageRewritesStyle()")
+        XCTAssertEqual(value(), "none")
+        XCTAssertEqual(ctx.evaluateScript("root.style.getPropertyPriority('overscroll-behavior-y')")?.toString(), "important")
+        // ...and a direct sync re-applies it too, even though the wanted value did not change.
+        ctx.evaluateScript("root.style = new Style(); syncRootBlinkOverscroll(false)")
+        XCTAssertEqual(value(), "none")
+        XCTAssertEqual(ctx.evaluateScript("observers.length")?.toInt32(), 1, "observe the root element once")
+
+        // Inner-scroller elasticity still switches the root to auto, and a rewrite keeps that choice.
+        ctx.evaluateScript("syncRootBlinkOverscroll(true)")
+        XCTAssertEqual(value(), "auto")
+        ctx.evaluateScript("pageRewritesStyle()")
+        XCTAssertEqual(value(), "auto")
     }
 }
