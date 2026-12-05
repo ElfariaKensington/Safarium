@@ -25,3 +25,6 @@ scripts/exttest/.visited
 scripts/exttest/app-stderr.log
 /*.mp4
 /*.mov
+scripts/flicker/.dtdrag
+scripts/flicker/.dtdrag.swift
+scripts/flicker/.pinch

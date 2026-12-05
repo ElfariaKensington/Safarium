@@ -150,6 +150,7 @@ final class InspectPageView: NSView, NSTextFieldDelegate {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        guard !isHidden else { return }
         applyColors()
         rebuildSectionContent()
     }

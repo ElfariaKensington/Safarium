@@ -11,7 +11,9 @@ enum ScrollDebugLog {
     static var isEnabled: Bool { file != nil }
     static func write(_ line: String) {
         guard let f = file else { return }
-        fputs(line.hasSuffix("\n") ? line : line + "\n", f)
+        // Trailing host time (CACurrentMediaTime clock, same as wrec's t0.txt) so log lines line up with recorded frames.
+        let body = line.hasSuffix("\n") ? String(line.dropLast()) : line
+        fputs(String(format: "%@ t=%.4f\n", body, CACurrentMediaTime()), f)
         fflush(f)
     }
 }

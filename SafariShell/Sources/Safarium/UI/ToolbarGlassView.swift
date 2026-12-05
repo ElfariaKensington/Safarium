@@ -417,35 +417,30 @@ final class ToolbarGlassView: NSView {
                     gv.cornerRadius = Self.refractiveEdgeHeight
                 }
                 if gv.tintColor != nil { gv.tintColor = nil }
+                if gv.isHidden { gv.isHidden = false }
             }
-            let targetLightAlpha: CGFloat = prefersLightInk ? 0.0 : 1.0
-            let targetDarkAlpha: CGFloat = prefersLightInk ? 1.0 : 0.0
-            let needsSwap = abs(lightGV.alphaValue - targetLightAlpha) > 0.01 || abs(darkGV.alphaValue - targetDarkAlpha) > 0.01
-            glassCrossfadeGen &+= 1
-            let gen = glassCrossfadeGen
-            if refractive && animated && needsSwap && window?.isVisible == true {
-                lightGV.isHidden = false
-                darkGV.isHidden = false
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = SafariMetrics.topEdgeTintAnimationDuration
-                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
-                    ctx.allowsImplicitAnimation = true
-                    lightGV.animator().alphaValue = targetLightAlpha
-                    darkGV.animator().alphaValue = targetDarkAlpha
-                }, completionHandler: { [weak self] in
-                    guard let self, self.glassCrossfadeGen == gen else { return }
-                    lightGV.isHidden = (targetLightAlpha < 0.01)
-                    darkGV.isHidden = (targetDarkAlpha < 0.01)
-                })
-            } else {
-                lightGV.alphaValue = targetLightAlpha
-                darkGV.alphaValue = targetDarkAlpha
-                lightGV.isHidden = !refractive || (targetLightAlpha < 0.01)
-                darkGV.isHidden = !refractive || (targetDarkAlpha < 0.01)
+            let targetLightOpacity: Float = prefersLightInk ? 0.0 : 1.0
+            let targetDarkOpacity: Float = prefersLightInk ? 1.0 : 0.0
+            let curLight = lightGV.layer?.opacity ?? Float(lightGV.alphaValue)
+            let curDark = darkGV.layer?.opacity ?? Float(darkGV.alphaValue)
+            let needsSwap = abs(curLight - targetLightOpacity) > 0.01 || abs(curDark - targetDarkOpacity) > 0.01
+            if needsSwap {
+                CATransaction.begin()
+                if refractive && animated && window?.isVisible == true && !MotionPreference.reduced {
+                    CATransaction.setAnimationDuration(SafariMetrics.topEdgeTintAnimationDuration)
+                    CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
+                } else {
+                    CATransaction.setDisableActions(true)
+                }
+                lightGV.layer?.opacity = targetLightOpacity
+                darkGV.layer?.opacity = targetDarkOpacity
+                CATransaction.commit()
             }
         }
 
-        HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableHDR, recursivelyTo: layer)
+        if disableHDR {
+            HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: true, recursivelyTo: layer)
+        }
         ToolbarGlassHDRGuard.shared.syncWithSettings()
 
         CATransaction.begin()
@@ -551,7 +546,7 @@ final class ToolbarGlassView: NSView {
             lightGV.cornerRadius = Self.refractiveEdgeHeight
             lightGV.appearance = NSAppearance(named: .aqua)
             lightGV.wantsLayer = true
-            lightGV.alphaValue = 1.0
+            lightGV.layer?.opacity = 1.0
             lightGV.isHidden = false
             host.addSubview(lightGV)
 
@@ -560,8 +555,8 @@ final class ToolbarGlassView: NSView {
             darkGV.cornerRadius = Self.refractiveEdgeHeight
             darkGV.appearance = NSAppearance(named: .darkAqua)
             darkGV.wantsLayer = true
-            darkGV.alphaValue = 0.0
-            darkGV.isHidden = true
+            darkGV.layer?.opacity = 0.0
+            darkGV.isHidden = false
             host.addSubview(darkGV)
 
             addSubview(host)

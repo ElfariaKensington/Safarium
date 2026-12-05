@@ -1,4 +1,5 @@
 import AppKit
+import LocalAuthentication
 import SwiftUI
 import QuartzCore
 
@@ -1163,13 +1164,33 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         let reportBtn = makeGlassButton(title: "View Privacy Report…", target: self, action: #selector(openPrivacyReportClicked))
         addFormRow(makeTwoColumnRow(label: "Privacy Report:", control: reportBtn), to: stack, spacingAfter: 14)
 
-        addFormRow(makeFormCheckboxRow(
-            label: "Private Browsing:",
+        // Turning the lock off unlocks every locked Private window, so it needs the owner's authentication.
+        weak var lockCheckRef: NSButton?
+        let lockCheck = TahoeBoundCheckbox(
             title: "Require Touch ID to view locked tabs",
-            caption: nil,
-            key: PrefKey.touchIDLockedPrivate,
-            defaultValue: true
-        ), to: stack, spacingAfter: 0)
+            initialValue: prefBool(PrefKey.touchIDLockedPrivate, default: true)
+        ) { checked in
+            if checked {
+                BrowserSettings.shared.set(true, forKey: PrefKey.touchIDLockedPrivate)
+                return
+            }
+            lockCheckRef?.state = .on
+            let context = LAContext()
+            var error: NSError?
+            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+                NSSound.beep()
+                return
+            }
+            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "turn off locked Private Browsing") { success, _ in
+                DispatchQueue.main.async {
+                    guard success else { return }
+                    BrowserSettings.shared.set(false, forKey: PrefKey.touchIDLockedPrivate)
+                    lockCheckRef?.state = .off
+                }
+            }
+        }
+        lockCheckRef = lockCheck
+        addFormRow(makeTwoColumnRow(label: "Private Browsing:", control: lockCheck, minHeight: 20), to: stack, spacingAfter: 0)
 
         // Bottom-left Advanced Settings glass button (exact Safari Privacy placement)
         let advBtn = makeGlassButton(title: "Advanced Settings", target: self, action: #selector(openAdvancedFromPrivacy))

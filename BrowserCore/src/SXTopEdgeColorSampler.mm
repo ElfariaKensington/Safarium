@@ -352,6 +352,10 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
   [self cancelDebounceTimer];
 }
 
+- (void)forgetLastEmittedColor {
+  _hasLastEmittedRGB = NO;
+}
+
 - (void)notifyMainFrameLoadEnded {
   if (_invalidated || !self.automaticSamplingEnabled) return;
   if ([self isUserInteracting]) {
@@ -492,6 +496,10 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
 
   if (!isExplicit && [self isUserInteracting]) {
     self.suppressedDuringInteractionCount++;
+    return;
+  }
+  if (!isExplicit && !_inFlight && self.automaticSampleSkipProvider && self.automaticSampleSkipProvider()) {
+    _coalescedPending = NO;
     return;
   }
 

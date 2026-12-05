@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import JavaScriptCore
 @testable import Safarium
 
 @MainActor
@@ -53,5 +54,87 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
         XCTAssertEqual(sheet.subviews.first?.alphaValue ?? 1, 1, accuracy: 0.01)
         sheet.dismiss(animated: true)
         XCTAssertTrue(sheet.isHidden, "dismiss must be immediate under Reduce Motion")
+    }
+
+    func testOpaqueInnerScrollSurfaceIgnoresLightDomCustomElementsLikeYouTube() throws {
+        let helperURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // SafariumTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // SafariShell
+            .deletingLastPathComponent() // SafariX
+            .appendingPathComponent("BrowserCore/src/SXHelperMain.mm")
+        let source = try String(contentsOf: helperURL, encoding: .utf8)
+
+        // Ensure horizontal-only or stale managedObElements never leave root Blink overscroll enabled.
+        XCTAssertFalse(source.contains("syncRootBlinkOverscroll(managedObElements.size > 0)"))
+        XCTAssertFalse(source.contains("syncRootBlinkOverscroll(nextScrollers.length > 0 || managedObElements.size > 0)"))
+
+        guard let startRange = source.range(of: "function isOpaqueInnerScrollSurface(el, isLeaf) {"),
+              let endRange = source.range(of: "\n        function refreshCachedInnerScrollState()", range: startRange.upperBound..<source.endIndex) else {
+            XCTFail("Could not locate isOpaqueInnerScrollSurface in SXHelperMain.mm")
+            return
+        }
+        let fnSource = String(source[startRange.lowerBound..<endRange.lowerBound])
+
+        let ctx = try XCTUnwrap(JSContext())
+        ctx.evaluateScript("""
+            var window = {
+                getComputedStyle: function(el) { return el._cs || { position: 'static', zIndex: 'auto' }; }
+            };
+            \(fnSource)
+        """)
+        XCTAssertNil(ctx.exception, "JS syntax error: \(String(describing: ctx.exception))")
+
+        // 1. YouTube Polymer <ytd-mini-guide-renderer> (fixed, light-DOM children) must NEVER be opaque.
+        let ytRailAncestor = ctx.evaluateScript("""
+            isOpaqueInnerScrollSurface({
+                nodeType: 1, tagName: 'YTD-MINI-GUIDE-RENDERER', shadowRoot: null,
+                childElementCount: 4, childNodes: [{}], textContent: 'Home Shorts',
+                hasAttribute: () => false,
+                getBoundingClientRect: () => ({ width: 72, height: 800 }),
+                _cs: { position: 'fixed', zIndex: '2028' }
+            }, false);
+        """)?.toBool()
+        XCTAssertEqual(ytRailAncestor, false)
+
+        let ytRailLeaf = ctx.evaluateScript("""
+            isOpaqueInnerScrollSurface({
+                nodeType: 1, tagName: 'YTD-MINI-GUIDE-RENDERER', shadowRoot: null,
+                childElementCount: 4, childNodes: [{}], textContent: 'Home Shorts',
+                hasAttribute: () => false,
+                getBoundingClientRect: () => ({ width: 72, height: 800 }),
+                _cs: { position: 'fixed', zIndex: '2028' }
+            }, true);
+        """)?.toBool()
+        XCTAssertEqual(ytRailLeaf, false)
+
+        // 2. Real closed shadow-DOM overlay host (Bitwarden menu: empty light DOM, leaf hit, fixed) stays opaque.
+        let bwHost = ctx.evaluateScript("""
+            isOpaqueInnerScrollSurface({
+                nodeType: 1, tagName: 'BITWARDEN-AUTOFILL-MENU', shadowRoot: null,
+                childElementCount: 0, childNodes: [], textContent: '',
+                hasAttribute: () => false,
+                getBoundingClientRect: () => ({ width: 240, height: 220 }),
+                _cs: { position: 'fixed', zIndex: '2147483647' }
+            }, true);
+        """)?.toBool()
+        XCTAssertEqual(bwHost, true)
+
+        // 3. Same-origin non-scrollable iframe must NOT be opaque; cross-origin iframe stays opaque.
+        let nonScrollableIframe = ctx.evaluateScript("""
+            isOpaqueInnerScrollSurface({
+                nodeType: 1, tagName: 'IFRAME',
+                contentDocument: { scrollingElement: { scrollHeight: 100, clientHeight: 100, scrollWidth: 300, clientWidth: 300 } }
+            }, true);
+        """)?.toBool()
+        XCTAssertEqual(nonScrollableIframe, false)
+
+        let crossOriginIframe = ctx.evaluateScript("""
+            isOpaqueInnerScrollSurface({
+                nodeType: 1, tagName: 'IFRAME',
+                get contentDocument() { throw new Error('cross-origin'); }
+            }, true);
+        """)?.toBool()
+        XCTAssertEqual(crossOriginIframe, true)
     }
 }

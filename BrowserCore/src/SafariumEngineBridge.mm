@@ -8,6 +8,7 @@
 #import "SXInternal.h"
 #import "SXPrivacyEngine.h"
 #import "SXTopEdgeColorSampler.h"
+#import "SXDevToolsTheme.h"
 
 #include "include/base/cef_callback.h"
 #include "include/cef_app.h"
@@ -423,13 +424,10 @@ static void SXSyncSubviewHierarchy(NSView *view, NSRect bounds, BOOL hidden) {
   NSRect b = self.bounds;
   BOOL isDark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]]
                  isEqualToString:NSAppearanceNameDarkAqua];
-  [(isDark ? [NSColor colorWithSRGBRed:0.15 green:0.15 blue:0.16 alpha:1.0]
-           : [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.96 alpha:1.0]) setFill];
+  // Same grey as the themed DevTools tab bar right below (SXDevToolsTheme.h), so the two read as one toolbar.
+  [(isDark ? [NSColor colorWithSRGBRed:0x2b / 255.0 green:0x2b / 255.0 blue:0x2b / 255.0 alpha:1.0]
+           : [NSColor colorWithSRGBRed:0xf2 / 255.0 green:0xf2 / 255.0 blue:0xf2 / 255.0 alpha:1.0]) setFill];
   NSRectFill(b);
-
-  // Subtle bottom hairline separating control bar from DevTools webview
-  [[NSColor separatorColor] setFill];
-  NSRectFill(NSMakeRect(0, 0, b.size.width, 1.0));
 }
 
 - (void)closeClicked:(id)sender { (void)sender; [self.ownerTab closeDevTools]; }
@@ -440,8 +438,13 @@ static void SXSyncSubviewHierarchy(NSView *view, NSRect bounds, BOOL hidden) {
 
 @end
 
+// Docked inspector divider: 1pt line, plus a resizer strip that overlaps the page (Safari's #docked-resizer is 3px).
+static const CGFloat kSXDevToolsDividerThickness = 1.0;
+static const CGFloat kSXDevToolsResizerOverlap = 3.0;
+
 @interface SXDevToolsSplitterView : NSView
 @property (nonatomic, weak, nullable) SXBrowserHostView *hostView;
+- (void)debugDragStep;
 @end
 
 @interface SXBrowserHostView : NSView
@@ -457,6 +460,7 @@ static void SXSyncSubviewHierarchy(NSView *view, NSRect bounds, BOOL hidden) {
 @property (nonatomic, assign) CFTimeInterval lastWindowMoveAt;
 - (void)syncLayoutAndVisibility;
 - (NSRect)webContentRectForBounds:(NSRect)bounds;
+- (void)debugApplyDevToolsDragDelta:(CGFloat)delta;
 @end
 
 @implementation SXDevToolsSplitterView {
@@ -482,29 +486,21 @@ static void SXSyncSubviewHierarchy(NSView *view, NSRect bounds, BOOL hidden) {
 
 - (void)drawRect:(NSRect)dirtyRect {
   (void)dirtyRect;
+  // Safari's docked inspector meets the page at a 1pt border (its tab bar's top border when docked to the bottom,
+  // the body border when docked to a side); the resizer is an invisible strip on the page side of it.
   NSRect b = self.bounds;
   BOOL isDark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]]
                  isEqualToString:NSAppearanceNameDarkAqua];
-  [(isDark ? [NSColor colorWithSRGBRed:0.14 green:0.14 blue:0.15 alpha:1.0]
-           : [NSColor colorWithSRGBRed:0.92 green:0.92 blue:0.93 alpha:1.0]) setFill];
-  NSRectFill(b);
-
-  [[NSColor separatorColor] setFill];
-  if (self.isVerticalSplitter) {
-    NSRectFill(NSMakeRect(0, 0, 1.0, b.size.height));
-    NSRectFill(NSMakeRect(b.size.width - 1.0, 0, 1.0, b.size.height));
-    CGFloat pillW = 2.5, pillH = 36.0;
-    NSRect pillRect = NSMakeRect((b.size.width - pillW) * 0.5, (b.size.height - pillH) * 0.5, pillW, pillH);
-    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:1.25 yRadius:1.25];
-    [(isDark ? [NSColor colorWithWhite:1.0 alpha:0.28] : [NSColor colorWithWhite:0.0 alpha:0.22]) setFill];
-    [pill fill];
+  SXBrowserHostView *host = self.hostView;
+  SXDevToolsDockMode mode = host ? host.devToolsDockMode : SXDevToolsDockBottom;
+  CGFloat line = kSXDevToolsDividerThickness;
+  if (mode == SXDevToolsDockBottom) {
+    [[NSColor colorWithWhite:(isDark ? 0.36 : 0.85) alpha:1.0] setFill];  // --tab-item-medium-border-color
+    NSRectFill(NSMakeRect(0, 0, b.size.width, line));
   } else {
-    NSRectFill(NSMakeRect(0, b.size.height - 1.0, b.size.width, 1.0));
-    CGFloat pillW = 36.0, pillH = 2.5;
-    NSRect pillRect = NSMakeRect((b.size.width - pillW) * 0.5, (b.size.height - pillH) * 0.5, pillW, pillH);
-    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:1.25 yRadius:1.25];
-    [(isDark ? [NSColor colorWithWhite:1.0 alpha:0.28] : [NSColor colorWithWhite:0.0 alpha:0.22]) setFill];
-    [pill fill];
+    [[NSColor colorWithWhite:(isDark ? 0.33 : 0.70) alpha:1.0] setFill];  // --border-color
+    CGFloat x = (mode == SXDevToolsDockLeft) ? 0.0 : b.size.width - line;
+    NSRectFill(NSMakeRect(x, 0, line, b.size.height));
   }
 }
 
@@ -528,16 +524,28 @@ static void SXSyncSubviewHierarchy(NSView *view, NSRect bounds, BOOL hidden) {
   if (_dragMode == SXDevToolsDockLeft) {
     CGFloat dx = curScreen.x - _dragStartScreen.x;
     CGFloat maxW = fmax(280.0, host.bounds.size.width - 240.0);
-    host.devToolsWidth = fmax(280.0, fmin(maxW, _dragStartW + dx));
+    host.devToolsWidth = round(fmax(280.0, fmin(maxW, _dragStartW + dx)));
   } else if (_dragMode == SXDevToolsDockRight) {
     CGFloat dx = curScreen.x - _dragStartScreen.x;
     CGFloat maxW = fmax(280.0, host.bounds.size.width - 240.0);
-    host.devToolsWidth = fmax(280.0, fmin(maxW, _dragStartW - dx));
+    host.devToolsWidth = round(fmax(280.0, fmin(maxW, _dragStartW - dx)));
   } else {
     CGFloat dy = curScreen.y - _dragStartScreen.y;
     CGFloat maxH = fmax(180.0, host.bounds.size.height - 140.0);
-    host.devToolsHeight = fmax(180.0, fmin(maxH, _dragStartH + dy));
+    // Whole points only: every fractional resize of the page view left the rendered page a fraction of a point
+    // higher (Chromium keeps the remainder), so a long drag visibly walked the page up under the toolbar.
+    host.devToolsHeight = round(fmax(180.0, fmin(maxH, _dragStartH + dy)));
   }
+  [self applyDragLayout];
+}
+
+- (void)debugDragStep {
+  [self applyDragLayout];
+}
+
+- (void)applyDragLayout {
+  SXBrowserHostView *host = self.hostView;
+  if (!host) return;
   [host syncLayoutAndVisibility];
   [host.ownerTab handleHostViewFrameChanged];
 }
@@ -899,11 +907,13 @@ static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rec
 // Delegate for the force-click recognizer installed on each RenderWidgetHostViewCocoa.
 @interface SXForceTouchLookUpDelegate : NSObject <NSImmediateActionGestureRecognizerDelegate>
 @property(nonatomic, weak) SXBrowserTab *tab;
+@property(nonatomic) BOOL committed;  // this press's preview / Look Up reached the deep click
 @end
 
 @implementation SXForceTouchLookUpDelegate
 - (void)immediateActionRecognizerWillPrepare:(NSImmediateActionGestureRecognizer *)recognizer {
   gSXForceLookUpOwnsPress = NO;
+  self.committed = NO;
   [self.tab sx_prepareForceTouchLookUpForRecognizer:recognizer];
 }
 
@@ -921,13 +931,15 @@ static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rec
 }
 
 - (void)immediateActionRecognizerDidCompleteAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
+  self.committed = YES;
   [self.tab sx_forceTouchLookUpCommitted];
 }
 
 - (void)immediateActionRecognizerDidCancelAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
-  // A press let go before the preview committed is an ordinary click again.
+  // A press let go before the preview committed is an ordinary click again. A cancel after the deep click (the
+  // finger lifting off an open preview) is not: that release must still not follow the link.
   [self.tab sx_forceTouchLookUpEnded];
-  [self.tab sx_allowPageClick];
+  if (!self.committed) [self.tab sx_allowPageClick];
 }
 
 @end
@@ -989,6 +1001,34 @@ static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
 - (void)handleHostEffectiveAppearanceChanged;
 @end
 
+/// SAFARIUM_SCROLL_DEBUG=1 only: `SafariumDebugDevToolsDrag` distributed notification ("<delta> <frames>") replays a
+/// docked Web Inspector splitter drag at 120 Hz on the active tab, through the same path as a real drag (a real drag
+/// reads the physical cursor, so synthetic mouse events cannot drive it). See scripts/flicker/dtdrag.sh.
+static void SXRunDevToolsDragDebug(NSString *spec);
+static void SXRegisterDevToolsDragDebugTab(SXBrowserTab *tab) {
+  static NSHashTable<SXBrowserTab *> *tabs;
+  static dispatch_once_t once;
+  if (!getenv("SAFARIUM_SCROLL_DEBUG")) return;
+  dispatch_once(&once, ^{
+    tabs = [NSHashTable weakObjectsHashTable];
+    [[NSDistributedNotificationCenter defaultCenter] addObserverForName:@"SafariumDebugDevToolsDrag"
+                                                                 object:nil
+                                                                  queue:[NSOperationQueue mainQueue]
+                                                             usingBlock:^(NSNotification *note) {
+      NSString *spec = [note.object isKindOfClass:[NSString class]] ? note.object : @"-120 30";
+      for (SXBrowserTab *t in tabs) {
+        SXBrowserHostView *hv = [t valueForKey:@"hostView"];
+        if (t.isTabActive && hv.devToolsDocked && hv.window.isVisible) {
+          objc_setAssociatedObject(NSApp, "SXDevToolsDragDebugTab", t, OBJC_ASSOCIATION_ASSIGN);
+          SXRunDevToolsDragDebug(spec);
+          return;
+        }
+      }
+    }];
+  });
+  [tabs addObject:tab];
+}
+
 @implementation SXBrowserHostView
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
@@ -1021,19 +1061,19 @@ static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
   if (!self.devToolsDocked || !self.devToolsContainer || !self.devToolsSplitter) {
     return bounds;
   }
-  CGFloat splitThick = 6.0;
+  CGFloat splitThick = kSXDevToolsDividerThickness;
   if (self.devToolsDockMode == SXDevToolsDockLeft) {
     CGFloat maxW = fmax(280.0, bounds.size.width - 240.0);
-    CGFloat devW = fmax(280.0, fmin(maxW, self.devToolsWidth));
+    CGFloat devW = round(fmax(280.0, fmin(maxW, self.devToolsWidth)));
     CGFloat webX = devW + splitThick;
     return NSMakeRect(webX, 0, fmax(1.0, bounds.size.width - webX), bounds.size.height);
   } else if (self.devToolsDockMode == SXDevToolsDockRight) {
     CGFloat maxW = fmax(280.0, bounds.size.width - 240.0);
-    CGFloat devW = fmax(280.0, fmin(maxW, self.devToolsWidth));
+    CGFloat devW = round(fmax(280.0, fmin(maxW, self.devToolsWidth)));
     return NSMakeRect(0, 0, fmax(1.0, bounds.size.width - devW - splitThick), bounds.size.height);
   } else {
     CGFloat maxH = fmax(180.0, bounds.size.height - 140.0);
-    CGFloat devH = fmax(180.0, fmin(maxH, self.devToolsHeight));
+    CGFloat devH = round(fmax(180.0, fmin(maxH, self.devToolsHeight)));
     CGFloat webY = devH + splitThick;
     return NSMakeRect(0, webY, bounds.size.width, fmax(1.0, bounds.size.height - webY));
   }
@@ -1043,8 +1083,10 @@ static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
   NSRect bounds = self.bounds;
   BOOL hidden = self.isHidden;
   BOOL docked = self.devToolsDocked && self.devToolsContainer && self.devToolsSplitter && self.devToolsControlBar;
-  CGFloat splitThick = 6.0;
-  CGFloat barH = 28.0;
+  CGFloat splitThick = kSXDevToolsDividerThickness;
+  // Safari's docked inspector has no title row: close and dock buttons sit in the DevTools tab bar
+  // (SXDevToolsTheme.h), so the native bar stays hidden and takes no space.
+  CGFloat barH = 0.0;
   NSRect webRect = bounds;
 
   if (docked) {
@@ -1053,30 +1095,38 @@ static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
 
     if (self.devToolsDockMode == SXDevToolsDockLeft) {
       CGFloat maxW = fmax(280.0, bounds.size.width - 240.0);
-      CGFloat devW = fmax(280.0, fmin(maxW, self.devToolsWidth));
+      CGFloat devW = round(fmax(280.0, fmin(maxW, self.devToolsWidth)));
       paneRect = NSMakeRect(0, 0, devW, bounds.size.height);
-      splitRect = NSMakeRect(devW, 0, splitThick, bounds.size.height);
+      splitRect = NSMakeRect(devW, 0, splitThick + kSXDevToolsResizerOverlap, bounds.size.height);
       webRect = NSMakeRect(devW + splitThick, 0, fmax(1.0, bounds.size.width - devW - splitThick), bounds.size.height);
     } else if (self.devToolsDockMode == SXDevToolsDockRight) {
       CGFloat maxW = fmax(280.0, bounds.size.width - 240.0);
-      CGFloat devW = fmax(280.0, fmin(maxW, self.devToolsWidth));
+      CGFloat devW = round(fmax(280.0, fmin(maxW, self.devToolsWidth)));
       CGFloat webW = fmax(1.0, bounds.size.width - devW - splitThick);
       webRect = NSMakeRect(0, 0, webW, bounds.size.height);
-      splitRect = NSMakeRect(webW, 0, splitThick, bounds.size.height);
+      splitRect = NSMakeRect(webW - kSXDevToolsResizerOverlap, 0, splitThick + kSXDevToolsResizerOverlap, bounds.size.height);
       paneRect = NSMakeRect(webW + splitThick, 0, devW, bounds.size.height);
     } else {
       CGFloat maxH = fmax(180.0, bounds.size.height - 140.0);
-      CGFloat devH = fmax(180.0, fmin(maxH, self.devToolsHeight));
+      CGFloat devH = round(fmax(180.0, fmin(maxH, self.devToolsHeight)));
       paneRect = NSMakeRect(0, 0, bounds.size.width, devH);
-      splitRect = NSMakeRect(0, devH, bounds.size.width, splitThick);
+      splitRect = NSMakeRect(0, devH, bounds.size.width, splitThick + kSXDevToolsResizerOverlap);
       webRect = NSMakeRect(0, devH + splitThick, bounds.size.width, fmax(1.0, bounds.size.height - devH - splitThick));
     }
 
     NSRect barRect = NSMakeRect(paneRect.origin.x, NSMaxY(paneRect) - barH, paneRect.size.width, barH);
     NSRect devRect = NSMakeRect(paneRect.origin.x, paneRect.origin.y, paneRect.size.width, fmax(1.0, paneRect.size.height - barH));
 
-    self.devToolsControlBar.hidden = hidden;
-    self.devToolsControlBar.alphaValue = hidden ? 0.0 : 1.0;
+    // The inspector follows the system appearance; the host window's appearance follows the page tint, which made
+    // the bar dark above a light inspector on dark pages.
+    NSAppearance *sysAppearance = NSApp.effectiveAppearance;
+    if (![self.devToolsControlBar.appearance.name isEqualToString:sysAppearance.name]) {
+      self.devToolsControlBar.appearance = sysAppearance;
+      self.devToolsSplitter.appearance = sysAppearance;
+      [self.devToolsControlBar setNeedsDisplay:YES];
+      [self.devToolsSplitter setNeedsDisplay:YES];
+    }
+    self.devToolsControlBar.hidden = YES;
     if (!NSEqualRects(self.devToolsControlBar.frame, barRect)) {
       self.devToolsControlBar.frame = barRect;
     }
@@ -1144,6 +1194,13 @@ static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
   }
 }
 
+- (void)setFrameOrigin:(NSPoint)newOrigin {
+  BOOL moved = !NSEqualPoints(newOrigin, self.frame.origin);
+  [super setFrameOrigin:newOrigin];
+  // A move without a size change runs no -layout, but it moves the docked inspector's slot.
+  if (moved && self.devToolsDocked) [self.ownerTab syncDockedDevToolsWindowFrame];
+}
+
 - (void)viewWillMoveToWindow:(NSWindow *)newWindow {
   if (self.window && newWindow != self.window) self.lastWindowMoveAt = CACurrentMediaTime();
   [super viewWillMoveToWindow:newWindow];
@@ -1158,11 +1215,47 @@ static void SXApplyNativeTopInsetInSubtree(NSView * _Nullable root,
   }
 }
 
+- (void)debugApplyDevToolsDragDelta:(CGFloat)delta {
+  if (!self.devToolsDocked) return;
+  if (self.devToolsDockMode == SXDevToolsDockLeft || self.devToolsDockMode == SXDevToolsDockRight) {
+    CGFloat maxW = fmax(280.0, self.bounds.size.width - 240.0);
+    CGFloat sign = self.devToolsDockMode == SXDevToolsDockLeft ? 1.0 : -1.0;
+    self.devToolsWidth = round(fmax(280.0, fmin(maxW, self.devToolsWidth + sign * delta)));
+  } else {
+    CGFloat maxH = fmax(180.0, self.bounds.size.height - 140.0);
+    self.devToolsHeight = round(fmax(180.0, fmin(maxH, self.devToolsHeight + delta)));
+  }
+  [self.devToolsSplitter debugDragStep];
+}
+
 // Trackpad pinch-to-zoom is handled directly by Chromium's native 120fps GPU compositor
 // (RenderWidgetHostViewCocoa) with zero CDP interception. Do NOT override magnifyWithEvent:
 // here so native pinch gestures retain full 120fps smoothness and cursor anchor fidelity.
 
 @end
+
+static void SXRunDevToolsDragDebug(NSString *spec) {
+  NSArray<NSString *> *parts = [spec componentsSeparatedByString:@" "];
+  CGFloat total = parts.count > 0 ? parts[0].doubleValue : -120.0;
+  int frames = parts.count > 1 ? MAX(1, parts[1].intValue) : 30;
+  __block int i = 0;
+  NSTimer *timer = [NSTimer timerWithTimeInterval:1.0 / 120.0 repeats:YES block:^(NSTimer *t) {
+    SXBrowserTab *tab = objc_getAssociatedObject(NSApp, "SXDevToolsDragDebugTab");
+    if (i == 0) {
+      FILE *f = fopen("/tmp/safarium-scroll.log", "a");
+      if (f) { fprintf(f, "dtdrag start t=%.4f\n", CACurrentMediaTime()); fclose(f); }
+    }
+    if (!tab || i >= frames) {
+      [t invalidate];
+      FILE *f = fopen("/tmp/safarium-scroll.log", "a");
+      if (f) { fprintf(f, "dtdrag done steps=%d t=%.4f\n", i, CACurrentMediaTime()); fclose(f); }
+      return;
+    }
+    i++;
+    [(SXBrowserHostView *)[tab valueForKey:@"hostView"] debugApplyDevToolsDragDelta:total / frames];
+  }];
+  [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+}
 
 #pragma mark - Navigation freeze frame view
 
@@ -1979,6 +2072,10 @@ static void SXApplyPreferencesDictionaryToContext(
   SXLookUpHighlightView *_forceLookUpHighlight;
   CefRefPtr<SXBrowserClient> _client;
   CefRefPtr<CefBrowser> _browser;
+  CefRefPtr<CefBrowser> _devToolsFrontendBrowser;  // the DevTools page, for pushing dock state into its tab bar
+  BOOL _applyingDockedDevToolsFrame;                 // our own setFrame: on the docked DevTools window is in progress
+  CFTimeInterval _devToolsCorrectionWindowStart;     // rate limit for snapping a moved DevTools window back
+  NSInteger _devToolsCorrectionCount;
   CefRefPtr<CefBrowser> _authPopupBrowser;
   CefRefPtr<CefClient> _authPopupClient;
   NSWindow *_authPopupWindow;
@@ -2084,6 +2181,13 @@ static void SXApplyPreferencesDictionaryToContext(
 @property (nonatomic, readwrite, strong, nullable) NSColor *fixedHeaderColor;
 @property (nonatomic, assign) CFTimeInterval domFixedHeaderChangedAt;
 @property (nonatomic, strong, nullable) NSColor *domFixedHeaderColor;
+/// Solid colour of the content under the toolbar seam per the renderer's DOM probe (nil = not a flat colour).
+@property (nonatomic, strong, nullable) NSColor *domEdgeColor;
+@property (nonatomic, assign) CFTimeInterval domEdgeChangedAt;
+/// Set when a pixel sample contradicted the DOM edge colour on this document: only pixels count until it navigates.
+@property (nonatomic, assign) BOOL domEdgeUntrusted;
+/// DOM edge colours (packed 8-bit RGB) a pixel sample has confirmed on this document; reset on navigation.
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *domEdgeConfirmedKeys;
 @property (nonatomic, strong, nullable) dispatch_source_t scrollSnapshotTimer;
 @property (nonatomic, assign) CGFloat lastSnapshotScrollY;
 @property (nonatomic, assign) NSInteger lastSnapshotEntryID;
@@ -2104,17 +2208,59 @@ static void SXApplyPreferencesDictionaryToContext(
 @property (nonatomic, assign) BOOL suppressFreezeForActiveNavigation;
 - (void)handleDevToolsCreatedWithWindow:(NSWindow *)devWindow;
 - (void)syncDockedDevToolsWindowFrame;
+- (void)noteDevToolsFrontendBrowser:(CefRefPtr<CefBrowser>)browser;
+- (void)observeDevToolsHostWindow:(nullable NSWindow *)win;
+- (void)pushDevToolsDockStateToFrontend;
+- (void)handleDevToolsFrontendAction:(NSString *)action;
 
 @end
 
 namespace {
 
 class SXDevToolsClient : public CefClient,
-                         public CefLifeSpanHandler {
+                         public CefLifeSpanHandler,
+                         public CefLoadHandler,
+                         public CefDisplayHandler {
  public:
   explicit SXDevToolsClient(SXBrowserTab *tab) : tab_(tab) {}
 
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+
+  // The close and dock buttons the theme puts in the DevTools tab bar report clicks as "__sxdt:<action>".
+  bool OnConsoleMessage(CefRefPtr<CefBrowser> browser,
+                        cef_log_severity_t level,
+                        const CefString& message,
+                        const CefString& source,
+                        int line) override {
+    (void)browser;
+    (void)level;
+    (void)line;
+    static const std::string kPrefix = "__sxdt:";
+    const std::string text = message.ToString();
+    if (text.rfind(kPrefix, 0) != 0 || source.ToString().rfind("devtools://", 0) != 0) return false;
+    NSString *action = [NSString stringWithUTF8String:text.substr(kPrefix.size()).c_str()];
+    SXBrowserTab *strongTab = tab_;
+    if (strongTab && action.length > 0) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [strongTab handleDevToolsFrontendAction:action];
+      });
+    }
+    return true;
+  }
+
+  void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) override {
+    (void)browser;
+    (void)httpStatusCode;
+    // Safari Web Inspector look (SXDevToolsTheme.h). The script is idempotent; the frontend can reload itself.
+    if (frame && frame->IsMain() && frame->GetURL().ToString().rfind("devtools://", 0) == 0) {
+      frame->ExecuteJavaScript(kSXDevToolsThemeJS, frame->GetURL(), 0);
+      SXBrowserTab *strongTab = tab_;
+      [strongTab noteDevToolsFrontendBrowser:browser];
+      [strongTab pushDevToolsDockStateToFrontend];
+    }
+  }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     [[SXEngineRuntime sharedRuntime] noteBrowserCreated];
@@ -2710,6 +2856,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     _client = new SXBrowserClient(self);
 
     __weak SXBrowserTab *weakSelf = self;
+    SXRegisterDevToolsDragDebugTab(self);
     _colorSampler = [[SXTopEdgeColorSampler alloc]
         initWithWidthProvider:^CGFloat {
           SXBrowserTab *s = weakSelf;
@@ -2748,9 +2895,17 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
       double z = s.pageZoomFactor > 0.1 ? s.pageZoomFactor : 1.0;
       return MAX(0.0, round(s->_topContentInset * z));
     };
+    _colorSampler.automaticSampleSkipProvider = ^BOOL {
+      SXBrowserTab *s = weakSelf;
+      return s && !s->_isClosed && [s domEdgeColorIsConfirmed];
+    };
     _colorSampler.onColorSampled = ^(NSColor *color, double luminance) {
       SXBrowserTab *s = weakSelf;
       if (!s || s->_isClosed) return;
+      if ([s pixelSampleConfirmsDOMEdgeColor:color]) {
+        // The exact DOM colour is already on the toolbar; the JPEG estimate of it would only nudge it.
+        return;
+      }
       s.lastSampledTopEdgeColor = color;
       [s reconcileFixedHeaderColorWithPixelSample];
       __weak SXBrowserTab *weakTab = s;
@@ -2809,6 +2964,10 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 
 - (int)chromiumBrowserIdentifier {
   return _browser ? _browser->GetIdentifier() : 1;
+}
+
+- (int)authPopupBrowserIdentifier {
+  return _authPopupBrowser ? _authPopupBrowser->GetIdentifier() : -1;
 }
 
 - (void)attachToParentView:(NSView *)parentView {
@@ -3182,6 +3341,10 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   [self.colorSampler notifyResizeActivity];
   if (_browser && _browser->GetHost()) {
     _browser->GetHost()->NotifyScreenInfoChanged();
+    // Resize the renderer explicitly: in a run of quick size changes (Web Inspector splitter drag) the view's own
+    // bounds notification could leave the renderer one step behind the final size, and the page then drew
+    // permanently offset (viewport a few points short, content shifted under the toolbar).
+    _browser->GetHost()->WasResized();
   }
 }
 
@@ -3479,6 +3642,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 
   [self.runtime notifyNavigationBurst];
   [self.colorSampler notifyNavigationStarted];
+  self.domEdgeUntrusted = NO;
+  [self.domEdgeConfirmedKeys removeAllObjects];
+  self.domEdgeColor = nil;
   self.pendingURL = url;
   self.currentURL = url;
   self.explicitExtensionPageURL = [newScheme isEqualToString:@"chrome-extension"] ? url.absoluteString : nil;
@@ -3655,6 +3821,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   if (_browser && _browser->CanGoBack()) {
     [self.runtime notifyNavigationBurst];
     [self.colorSampler notifyNavigationStarted];
+    self.domEdgeUntrusted = NO;
+    [self.domEdgeConfirmedKeys removeAllObjects];
+    self.domEdgeColor = nil;
     self.domFixedHeaderColor = nil;
     if (self.fixedHeaderColor != nil) {
       _pendingOriginThemeReset = YES;
@@ -3684,6 +3853,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   if (_browser && _browser->CanGoForward()) {
     [self.runtime notifyNavigationBurst];
     [self.colorSampler notifyNavigationStarted];
+    self.domEdgeUntrusted = NO;
+    [self.domEdgeConfirmedKeys removeAllObjects];
+    self.domEdgeColor = nil;
     self.domFixedHeaderColor = nil;
     if (self.fixedHeaderColor != nil) {
       _pendingOriginThemeReset = YES;
@@ -4012,11 +4184,7 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
       [NSEvent removeMonitor:self.devToolsMouseMonitor];
       self.devToolsMouseMonitor = nil;
     }
-    if (self.observedHostWindow) {
-      [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidMoveNotification object:self.observedHostWindow];
-      [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidResizeNotification object:self.observedHostWindow];
-      self.observedHostWindow = nil;
-    }
+    [self observeDevToolsHostWindow:nil];
     if (devWindow.parentWindow) {
       [devWindow.parentWindow removeChildWindow:devWindow];
     }
@@ -4041,7 +4209,8 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
     devWindow.ignoresMouseEvents = NO;
     devWindow.alphaValue = 1.0;
     devWindow.title = [NSString stringWithFormat:@"Web Inspector — %@", hostTitle];
-    [self installSeparateTitlebarAccessoryOnWindow:devWindow];
+    // The dock buttons live at the start of the DevTools tab bar (SXDevToolsTheme.h), as in Safari's detached inspector.
+    [self removeSeparateTitlebarAccessoryFromWindow:devWindow];
 
     NSWindow *mainWin = self.hostView.window ?: NSApp.keyWindow;
     if (mainWin) {
@@ -4074,15 +4243,7 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
 
     NSWindow *mainWin = self.hostView.window ?: NSApp.keyWindow;
     if (mainWin) {
-      if (self.observedHostWindow != mainWin) {
-        if (self.observedHostWindow) {
-          [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidMoveNotification object:self.observedHostWindow];
-          [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidResizeNotification object:self.observedHostWindow];
-        }
-        self.observedHostWindow = mainWin;
-        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncDockedDevToolsWindowFrame) name:NSWindowDidMoveNotification object:mainWin];
-        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncDockedDevToolsWindowFrame) name:NSWindowDidResizeNotification object:mainWin];
-      }
+      [self observeDevToolsHostWindow:mainWin];
       if (devWindow.parentWindow != mainWin) {
         [mainWin addChildWindow:devWindow ordered:NSWindowAbove];
       }
@@ -4110,6 +4271,41 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       [weakSelf syncDockedDevToolsWindowFrame];
     });
+  }
+  [self pushDevToolsDockStateToFrontend];
+}
+
+- (void)noteDevToolsFrontendBrowser:(CefRefPtr<CefBrowser>)browser {
+  _devToolsFrontendBrowser = browser;
+}
+
+- (void)pushDevToolsDockStateToFrontend {
+  if (!_devToolsFrontendBrowser) return;
+  CefRefPtr<CefFrame> frame = _devToolsFrontendBrowser->GetMainFrame();
+  if (!frame) return;
+  const char *mode = "bottom";
+  switch (self.devToolsDockMode) {
+    case SXDevToolsDockLeft: mode = "left"; break;
+    case SXDevToolsDockRight: mode = "right"; break;
+    case SXDevToolsDockSeparate: mode = "separate"; break;
+    default: break;
+  }
+  std::string js = std::string("window.__sxDevToolsDock && window.__sxDevToolsDock('") + mode + "');";
+  frame->ExecuteJavaScript(js, frame->GetURL(), 0);
+}
+
+- (void)handleDevToolsFrontendAction:(NSString *)action {
+  if (_isClosed || !self.devToolsWindow) return;
+  if ([action isEqualToString:@"close"]) {
+    [self closeDevTools];
+  } else if ([action isEqualToString:@"left"]) {
+    [self setDevToolsDockMode:SXDevToolsDockLeft];
+  } else if ([action isEqualToString:@"bottom"]) {
+    [self setDevToolsDockMode:SXDevToolsDockBottom];
+  } else if ([action isEqualToString:@"right"]) {
+    [self setDevToolsDockMode:SXDevToolsDockRight];
+  } else if ([action isEqualToString:@"separate"]) {
+    [self setDevToolsDockMode:SXDevToolsDockSeparate];
   }
 }
 
@@ -4143,7 +4339,56 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
                                            selector:@selector(devToolsNativeWindowWillClose:)
                                                name:NSWindowWillCloseNotification
                                              object:devWindow];
+  // Anything else that moves the docked inspector (Chromium restoring its own window placement, AppKit dragging a
+  // child window along with a resizing parent) leaves it floating over the page; put it back on its slot.
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(dockedDevToolsWindowFrameDidChange:)
+                                               name:NSWindowDidMoveNotification
+                                             object:devWindow];
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(dockedDevToolsWindowFrameDidChange:)
+                                               name:NSWindowDidResizeNotification
+                                             object:devWindow];
   [self applyDockModeToCurrentDevToolsWindow];
+}
+
+- (void)observeDevToolsHostWindow:(NSWindow *)win {
+  if (self.observedHostWindow == win) return;
+  NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+  NSArray<NSNotificationName> *names = @[ NSWindowDidMoveNotification, NSWindowDidResizeNotification,
+                                          NSWindowDidEndLiveResizeNotification, NSWindowDidChangeScreenNotification ];
+  if (self.observedHostWindow) {
+    for (NSNotificationName n in names) [nc removeObserver:self name:n object:self.observedHostWindow];
+  }
+  self.observedHostWindow = win;
+  if (win) {
+    for (NSNotificationName n in names) [nc addObserver:self selector:@selector(syncDockedDevToolsWindowFrame) name:n object:win];
+  }
+}
+
+- (void)dockedDevToolsWindowFrameDidChange:(NSNotification *)note {
+  if (_applyingDockedDevToolsFrame || note.object != self.devToolsWindow) return;
+  if (self.devToolsDockMode == SXDevToolsDockSeparate || !self.hostView.devToolsDocked) return;
+  // Rate-limited, in case something keeps fighting the frame: at most 10 corrections a second.
+  CFTimeInterval now = CACurrentMediaTime();
+  if (now - _devToolsCorrectionWindowStart > 1.0) {
+    _devToolsCorrectionWindowStart = now;
+    _devToolsCorrectionCount = 0;
+  }
+  if (++_devToolsCorrectionCount > 10) return;
+  NSLog(@"[Safarium] docked DevTools window moved to %@ outside our sync; snapping it back",
+        NSStringFromRect(self.devToolsWindow.frame));
+  if (getenv("SAFARIUM_SCROLL_DEBUG")) {
+    FILE *f = fopen("/tmp/safarium-scroll.log", "a");
+    if (f) {
+      fprintf(f, "dtsnap frame=%s t=%.4f\n", NSStringFromRect(self.devToolsWindow.frame).UTF8String, CACurrentMediaTime());
+      fclose(f);
+    }
+  }
+  __weak SXBrowserTab *weakSelf = self;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [weakSelf syncDockedDevToolsWindowFrame];
+  });
 }
 
 - (void)syncDockedDevToolsWindowFrame {
@@ -4175,6 +4420,8 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
     [self.devToolsWindow.parentWindow removeChildWindow:self.devToolsWindow];
     [mainWin addChildWindow:self.devToolsWindow ordered:NSWindowAbove];
   }
+  // The tab can change windows (tab moved to another window, fullscreen video and back): follow the one it is in.
+  [self observeDevToolsHostWindow:mainWin];
   NSRect rectInWin = [self.hostView.devToolsContainer convertRect:self.hostView.devToolsContainer.bounds toView:nil];
   NSRect rectScreen = [mainWin convertRectToScreen:rectInWin];
   // Snap to integer points so Chromium's compositor surface & rounded corner mask stay razor-sharp
@@ -4184,15 +4431,20 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
                           round(rectScreen.size.height));
   if (rectScreen.size.width >= 20 && rectScreen.size.height >= 20) {
     if (!NSEqualRects(self.devToolsWindow.frame, rectScreen)) {
-      [self.devToolsWindow setFrame:rectScreen display:YES animate:NO];
+      // Not -setFrame:display:animate: — even with NO it asks WindowServer which Spaces the window is on
+      // (~1 ms of IPC), once per splitter drag step.
+      _applyingDockedDevToolsFrame = YES;
+      [self.devToolsWindow setFrame:rectScreen display:YES];
+      _applyingDockedDevToolsFrame = NO;
     }
     SXApplyDockedDevToolsCornerMask(self.devToolsWindow, self.devToolsDockMode, rectScreen.size);
-    [self.devToolsWindow setAlphaValue:1.0];
-    [self.devToolsWindow setIgnoresMouseEvents:NO];
+    if (self.devToolsWindow.alphaValue != 1.0) [self.devToolsWindow setAlphaValue:1.0];
+    if (self.devToolsWindow.ignoresMouseEvents) [self.devToolsWindow setIgnoresMouseEvents:NO];
   }
 }
 
 - (void)handleDevToolsClosed {
+  _devToolsFrontendBrowser = nullptr;
   [self.devToolsCaptureTimer invalidate];
   self.devToolsCaptureTimer = nil;
   if (self.devToolsMouseMonitor) {
@@ -4202,11 +4454,7 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
   if (_client) {
     _client->SetDevToolsOpen(false);
   }
-  if (self.observedHostWindow) {
-    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidMoveNotification object:self.observedHostWindow];
-    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidResizeNotification object:self.observedHostWindow];
-    self.observedHostWindow = nil;
-  }
+  [self observeDevToolsHostWindow:nil];
   [self removeDockedViewsFromHost];
   if (self.devToolsWindow) {
     NSWindow *w = self.devToolsWindow;
@@ -4215,6 +4463,8 @@ static void SXApplyDockedDevToolsCornerMask(NSWindow *devWindow, SXDevToolsDockM
     [self removeSeparateTitlebarAccessoryFromWindow:w];
     objc_setAssociatedObject(w, kSXDockedDevToolsKeyWindowFlag, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowWillCloseNotification object:w];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidMoveNotification object:w];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidResizeNotification object:w];
     if (w.parentWindow) {
       [w.parentWindow removeChildWindow:w];
     }
@@ -4429,6 +4679,7 @@ class SXPageSourceVisitor : public CefStringVisitor {
     }
     popup->GetHost()->CloseBrowser(true);
   }
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
 }
 
 - (void)printPage {
@@ -5331,6 +5582,9 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
   NSPoint p = [widget convertPoint:event.locationInWindow fromView:nil];
   NSString *expression = [self sx_lookUpHitTestExpressionAtPoint:p inWidget:widget];
   if (!expression) return NO;
+  // The deep press arrives with the button still down: the lift that follows is part of the Look Up, not a click
+  // (WebKit swallows it the same way). Sent before the hit test so it lands ahead of the mouse-up.
+  if (NSEvent.pressedMouseButtons & 1) [self sx_suppressNextPageClick];
   // A force-press hit test still in flight would hand the recognizer a second controller later: retire it.
   NSInteger token = ++_forceLookUpToken;
   _forceLookUpHitTestPending = NO;
@@ -5602,7 +5856,9 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
       @"(() => { const old = window.__sxForceClickStop; if (old) removeEventListener('click', old, true);"
        " const stop = e => { e.preventDefault(); e.stopImmediatePropagation(); removeEventListener('click', stop, true);"
        " window.__sxForceClickStop = null; }; window.__sxForceClickStop = stop; addEventListener('click', stop, true);"
-       " setTimeout(() => { removeEventListener('click', stop, true); if (window.__sxForceClickStop === stop) window.__sxForceClickStop = null; }, 3000); })()";
+       " const clear = () => { removeEventListener('click', stop, true); removeEventListener('pointerdown', clear, true);"
+       " if (window.__sxForceClickStop === stop) window.__sxForceClickStop = null; };"
+       " addEventListener('pointerdown', clear, true); setTimeout(clear, 60000); })()";
   [self sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:SXEvalParamsJSON(kSuppress) timeout:0.5 completion:^(BOOL, NSString *) {}];
 }
 
@@ -6112,6 +6368,9 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   _mainFrameLoading = YES;
   [self.runtime notifyNavigationBurst];
   [self.colorSampler notifyNavigationStarted];
+  self.domEdgeUntrusted = NO;
+  [self.domEdgeConfirmedKeys removeAllObjects];
+  self.domEdgeColor = nil;
   self.domFixedHeaderColor = nil;
   if (self.fixedHeaderColor != nil) {
     _pendingOriginThemeReset = YES;
@@ -7458,6 +7717,71 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   }
 }
 
+static uint32_t SXPackedRGBKey(NSColor *c) {
+  NSColor *x = [c colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: c;
+  auto q = [](CGFloat v) { return (uint32_t)lround(fmin(1.0, fmax(0.0, v)) * 255.0); };
+  return (q(x.redComponent) << 16) | (q(x.greenComponent) << 8) | q(x.blueComponent);
+}
+
+static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
+  NSColor *x = [a colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: a;
+  NSColor *y = [b colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: b;
+  return fmax(fabs(x.redComponent - y.redComponent),
+              fmax(fabs(x.greenComponent - y.greenComponent), fabs(x.blueComponent - y.blueComponent)));
+}
+
+/// YES when the pixel sample agrees with the DOM edge colour now on the toolbar. A clear disagreement (the DOM
+/// missed something painted over the content: a pointer-events:none overlay, a pseudo-element, a mask) makes
+/// this document pixel-only until it navigates. Only judged once the DOM colour has been stable long enough
+/// that the readback cannot predate it.
+/// YES while the toolbar shows a DOM edge colour this document's pixels already confirmed, so another automatic
+/// readback would only re-measure it.
+- (BOOL)domEdgeColorIsConfirmed {
+  NSColor *dom = self.domEdgeColor;
+  if (!dom || self.domEdgeUntrusted || self.fixedHeaderColor != nil) return NO;
+  if (CACurrentMediaTime() - self.domEdgeChangedAt < 0.15) return NO;
+  return [self.domEdgeConfirmedKeys containsObject:@(SXPackedRGBKey(dom))];
+}
+
+- (BOOL)pixelSampleConfirmsDOMEdgeColor:(NSColor *)pixel {
+  NSColor *dom = self.domEdgeColor;
+  if (!dom || self.domEdgeUntrusted || self.fixedHeaderColor != nil || !pixel) return NO;
+  if (CACurrentMediaTime() - self.domEdgeChangedAt < 0.15) return NO;
+  double delta = SXMaxChannelDelta(dom, pixel);
+  if (delta <= 0.06) {
+    if (!self.domEdgeConfirmedKeys) self.domEdgeConfirmedKeys = [NSMutableSet set];
+    [self.domEdgeConfirmedKeys addObject:@(SXPackedRGBKey(dom))];
+    return YES;
+  }
+  if (delta > 0.10) {
+    self.domEdgeUntrusted = YES;
+  }
+  return NO;
+}
+
+- (void)handleEdgeContentColor:(nullable NSColor *)color {
+  if (_isClosed) return;
+  if ((color == nil) == (self.domEdgeColor == nil) && (!color || SXMaxChannelDelta(color, self.domEdgeColor) < 0.004)) {
+    return;
+  }
+  self.domEdgeColor = color;
+  self.domEdgeChangedAt = CACurrentMediaTime();
+  if (!color || self.domEdgeUntrusted || self.fixedHeaderColor != nil) return;
+  // Pixel samples are blocked while the user scrolls and debounced after; the DOM colour arrives within a frame or
+  // two of the content reaching the toolbar, so the tint follows colour bands while scrolling.
+  NSColor *srgb = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: color;
+  self.lastSampledTopEdgeColor = srgb;
+  [self.colorSampler forgetLastEmittedColor];
+  double lum = SXRelativeLuminanceSRGB(srgb.redComponent, srgb.greenComponent, srgb.blueComponent);
+  __weak SXBrowserTab *weakSelf = self;
+  [self deliverChromeUpdate:^{
+    SXBrowserTab *t = weakSelf;
+    if (t && [t.delegate respondsToSelector:@selector(browserTab:didSampleTopEdgeColor:relativeLuminance:)]) {
+      [t.delegate browserTab:t didSampleTopEdgeColor:srgb relativeLuminance:lum];
+    }
+  }];
+}
+
 - (void)handlePageBackgroundColor:(NSColor *)color {
   if (_isClosed || !color) return;
   _pendingPageBackgroundReset = NO;
@@ -7559,6 +7883,10 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
 /// Sign in with Apple (and other window.open sign-in popups routed here) is shown as a real popup window holding
 /// the provider's own page. The popup stays a true child of the page (window.opener works, so the result reaches
 /// the site); it used to be hidden in a container and driven behind a look-alike Apple sheet.
+- (NSWindow *)authPopupWindow {
+  return _authPopupWindow;
+}
+
 - (void)setRequestedAuthPopupSize:(NSSize)size {
   _requestedAuthPopupSize = size;
 }
@@ -7566,6 +7894,7 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
 - (void)presentAuthPopupWindow {
   if (_authPopupWindow) {
     [_authPopupWindow makeKeyAndOrderFront:nil];
+    [[SXExtensionManager sharedManager] notifyActiveTabChanged];
     return;
   }
   NSWindow *parent = self.hostView.window;
@@ -7597,6 +7926,27 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   win.delegate = (id<NSWindowDelegate>)self;
   _authPopupWindow = win;
   [win makeKeyAndOrderFront:nil];
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)note {
+  if (note.object != _authPopupWindow) return;
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+}
+
+- (void)windowDidResignKey:(NSNotification *)note {
+  if (note.object != _authPopupWindow) return;
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+}
+
+- (void)windowDidBecomeMain:(NSNotification *)note {
+  if (note.object != _authPopupWindow) return;
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+}
+
+- (void)windowDidResignMain:(NSNotification *)note {
+  if (note.object != _authPopupWindow) return;
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
 }
 
 /// Closing the sign-in window by hand closes the popup page (the opener sees window.closed).
@@ -7605,7 +7955,11 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   _authPopupWindow.delegate = nil;
   _authPopupWindow = nil;
   [self.authPopupContainerView removeFromSuperview];
-  if (_authPopupBrowser) [self closeAuthPopup];
+  if (_authPopupBrowser) {
+    [self closeAuthPopup];
+  } else {
+    [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+  }
 }
 
 - (void)dismissAuthPopupWindow {
@@ -7616,11 +7970,16 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   [self.authPopupContainerView removeFromSuperview];
   [win orderOut:nil];
   [win close];
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
 }
 
 - (void)handleAuthPopupURLChanged:(NSURL *)url {
   if (_isClosed || !url) return;
   self.activeAuthPopupURL = url;
+  if (_authPopupWindow && url.host.length > 0) {
+    _authPopupWindow.title = url.host;
+  }
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
   if ([self.delegate respondsToSelector:@selector(browserTab:didUpdateAuthPopupURL:)]) {
     [self.delegate browserTab:self didUpdateAuthPopupURL:url];
   }
@@ -7646,6 +8005,7 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   _authPopupClient = nullptr;
   self.activeAuthPopupURL = nil;
   [self dismissAuthPopupWindow];
+  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
   if (!_isClosed && [self.delegate respondsToSelector:@selector(browserTabDidCloseAuthPopup:)]) {
     [self.delegate browserTabDidCloseAuthPopup:self];
   }
@@ -8082,6 +8442,9 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
         },
         globalCtx)));
   }
+  CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(^{
+    [[SXExtensionManager sharedManager] captureSessionIDBase];
+  })));
   for (SXBrowserTab *tab in [self.mutableTabs copy]) {
     [tab createChromiumBrowserIfNeeded];
   }
@@ -8307,10 +8670,19 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
 }
 
 - (void)setForegroundTab:(nullable SXBrowserTab *)tab {
-  if (_hasForegroundTabHint && _foregroundTab == tab) return;
+  BOOL sameTab = (_hasForegroundTabHint && _foregroundTab == tab);
   _hasForegroundTabHint = YES;
   _foregroundTab = tab;
-  [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+  if (!sameTab) {
+    [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+    return;
+  }
+  for (SXBrowserTab *t in self.mutableTabs) {
+    if (t.hasActiveAuthPopup) {
+      [[SXExtensionManager sharedManager] notifyActiveTabChanged];
+      return;
+    }
+  }
 }
 
 - (BOOL)isRemoteDebuggingActive {

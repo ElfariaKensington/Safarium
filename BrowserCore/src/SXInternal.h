@@ -120,6 +120,7 @@ class SXBrowserClient;
 - (void)handlePullToRefreshTriggered;
 - (void)handleFixedHeaderColor:(nullable NSColor *)color;
 - (void)handlePageBackgroundColor:(NSColor *)color;
+- (void)handleEdgeContentColor:(nullable NSColor *)color;
 - (void)handleFrame:(NSString *)frameID audible:(BOOL)audible;
 - (void)handleNavigationEntriesCurrentID:(NSInteger)currentID
                               previousID:(NSInteger)previousID
@@ -154,6 +155,7 @@ class SXBrowserClient;
 - (void)handleHostViewFrameChanged;
 - (void)syncNativeTopContentInsetIfNeeded;
 - (int)chromiumBrowserIdentifier;
+- (int)authPopupBrowserIdentifier;
 - (void)showDevToolsAtPoint:(NSPoint)point;
 - (void)closeDevTools;
 - (void)handleDevToolsClosed;

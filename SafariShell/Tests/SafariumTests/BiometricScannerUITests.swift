@@ -130,4 +130,56 @@ final class BiometricScannerUITests: HermeticTestCase {
         XCTAssertTrue(overlay.usePasswordButton.isHidden)
         XCTAssertFalse(overlay.passwordField.isHidden)
     }
+    /// With no biometrics and no device-owner auth, the overlay must stay locked and ask for the password.
+    func testPrivateLockFailsClosedWhenNoAuthenticationAvailable() {
+        let overlay = PrivateWindowLockOverlayView(frame: NSRect(x: 0, y: 0, width: 900, height: 640))
+        let stub = StubEvaluator()
+        stub.canEvaluateBiometricsOrWatch = false
+        stub.canEvaluateDeviceOwnerAuth = false
+        overlay.authenticatorFactory = { stub }
+        overlay.passwordVerifier = { $0 == "valid-secret" }
+
+        var unlocked = 0
+        overlay.beginBiometricUnlock(reason: "unlock Private Browsing") { unlocked += 1 }
+        XCTAssertEqual(unlocked, 0)
+        XCTAssertEqual(overlay.mode, .password)
+        XCTAssertTrue(stub.calls.isEmpty)
+
+        overlay.passwordField.stringValue = "valid-secret"
+        overlay.submitInlinePassword()
+        XCTAssertEqual(unlocked, 1)
+    }
+
+    /// The inline password unlocks even when no biometric attempt was made first.
+    func testPrivateLockPasswordWorksWithoutPriorBiometricAttempt() {
+        let overlay = PrivateWindowLockOverlayView(frame: NSRect(x: 0, y: 0, width: 900, height: 640))
+        overlay.passwordVerifier = { $0 == "valid-secret" }
+        var unlocked = 0
+        overlay.armUnlock { unlocked += 1 }
+        overlay.switchToPasswordMode(focusField: false)
+        overlay.passwordField.stringValue = "valid-secret"
+        overlay.submitInlinePassword()
+        XCTAssertEqual(unlocked, 1)
+    }
+
+    /// A biometric result that arrives after the evaluation was cancelled must not unlock.
+    func testPrivateLockIgnoresStaleBiometricResult() {
+        final class DeferredEvaluator: BiometricAuthEvaluating {
+            var canEvaluateBiometricsOrWatch: Bool { true }
+            var canEvaluateDeviceOwnerAuth: Bool { true }
+            var pending: ((BiometricEvaluationOutcome) -> Void)?
+            func makeEmbeddedAuthView(controlSize: NSControl.ControlSize) -> NSView? { nil }
+            func evaluate(reason: String, allowPasswordFallback: Bool,
+                          completion: @escaping (BiometricEvaluationOutcome) -> Void) { pending = completion }
+            func invalidate() {}
+        }
+        let overlay = PrivateWindowLockOverlayView(frame: NSRect(x: 0, y: 0, width: 900, height: 640))
+        let stub = DeferredEvaluator()
+        overlay.authenticatorFactory = { stub }
+        var unlocked = 0
+        overlay.beginBiometricUnlock(reason: "unlock Private Browsing") { unlocked += 1 }
+        overlay.cancelPendingAuthentication()
+        stub.pending?(.matched)
+        XCTAssertEqual(unlocked, 0)
+    }
 }

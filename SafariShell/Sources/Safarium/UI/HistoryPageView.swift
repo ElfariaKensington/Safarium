@@ -105,6 +105,7 @@ final class HistoryPageView: NSView, NSOutlineViewDataSource, NSOutlineViewDeleg
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        guard !isHidden else { return }
         applyColors()
         outlineView.reloadData()
     }
@@ -115,6 +116,7 @@ final class HistoryPageView: NSView, NSOutlineViewDataSource, NSOutlineViewDeleg
     }
 
     func reloadIfVisible() {
+        applyColors()
         reloadHistoryData()
     }
 

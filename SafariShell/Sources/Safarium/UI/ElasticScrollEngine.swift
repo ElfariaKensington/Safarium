@@ -113,6 +113,7 @@ final class ElasticScrollEngine: NSObject {
         var canInnerScrollDown: Bool = false
         var isReloadableWebPage: Bool = false
         var isPageLoading: Bool = false
+        var pageScale: CGFloat = 1.0
 
         var maxScrollY: CGFloat {
             max(0, contentHeight - viewportHeight)
@@ -380,12 +381,20 @@ final class ElasticScrollEngine: NSObject {
         canInnerScrollDown: Bool,
         isReloadableWebPage: Bool,
         isPageLoading: Bool,
+        pageScale: CGFloat = 1.0,
         resyncEstimate: Bool = true
     ) {
+        // Trackpad scroll deltas arrive in screen points while Blink reports scrollY and contentHeight in CSS
+        // pixels (with scrollY = window.scrollY + visualViewport.offsetTop). Scaling scrollY and contentHeight
+        // by visualViewport.scale maps the entire document into screen points:
+        //   maxScrollY = contentHeight * pageScale - viewportHeight == (contentHeight - vv.height) * pageScale
+        // so mid-page panning tracks Chromium 1:1 and top/bottom edges match the true visual viewport bounds.
+        let scale = max(1.0, pageScale)
         let clampedViewport = max(0, viewportHeight)
-        let clampedContent = max(clampedViewport, contentHeight)
+        let clampedContent = max(clampedViewport, contentHeight * scale)
         let maxScroll = max(0, clampedContent - clampedViewport)
-        let clampedScrollY = min(max(0, scrollY), maxScroll)
+        let clampedScrollY = min(max(0, scrollY * scale), maxScroll)
+        let scaleChanged = abs(scale - metrics.pageScale) > 0.001
 
         metrics = PageScrollMetrics(
             scrollY: clampedScrollY,
@@ -394,10 +403,12 @@ final class ElasticScrollEngine: NSObject {
             canInnerScrollUp: canInnerScrollUp,
             canInnerScrollDown: canInnerScrollDown,
             isReloadableWebPage: isReloadableWebPage,
-            isPageLoading: isPageLoading
+            isPageLoading: isPageLoading,
+            pageScale: scale
         )
 
-        if resyncEstimate {
+        let shouldResync = resyncEstimate || (scaleChanged && !isOverscrolling && !isAnimatingRubberBand)
+        if shouldResync {
             if var glide = keyboardGlide, !glide.isStartPage {
                 glide.hasLiveTelemetry = true
                 let hitRealTop = glide.scrollSign < 0 && !canInnerScrollUp && clampedScrollY <= 0.5
@@ -908,7 +919,7 @@ final class ElasticScrollEngine: NSObject {
         }
 
         if scrollDY < 0 {
-            if estimatedScrollY <= 0.5 {
+            if estimatedScrollY <= edgeTolerance {
                 estimatedScrollY = 0
                 ignoredMomentumSign = -1
                 momentumScrollInProgress = false
@@ -967,7 +978,7 @@ final class ElasticScrollEngine: NSObject {
             return false
         } else {
             let maxY = metrics.maxScrollY
-            if estimatedScrollY >= maxY - 0.5 {
+            if estimatedScrollY >= maxY - edgeTolerance {
                 estimatedScrollY = maxY
                 ignoredMomentumSign = 1
                 momentumScrollInProgress = false
@@ -1433,15 +1444,26 @@ final class ElasticScrollEngine: NSObject {
         return min(max(stretch, -limit), limit)
     }
 
+    /// Boundary snap tolerance scaled with pinch-zoom so subpixel visualViewport.height rounding never leaves
+    /// the visual viewport ~1–2 screen points shy of the true top or bottom edge.
+    private var edgeTolerance: CGFloat {
+        max(0.5, metrics.pageScale * 0.75)
+    }
+
+    private var attachedEdgeTolerance: CGFloat {
+        max(1.0, metrics.pageScale * 1.25)
+    }
+
     /// True only while an active stretch still belongs to the boundary edge (`y == 0` for top,
     /// `y == maxScrollY` for bottom). Once the user scrolls away from the edge while the overhang
     /// is finishing its recoil to 0, the detached visual recoil must never capture mid-page scrolls.
     private var isStretchAttachedToEdge: Bool {
+        let tol = attachedEdgeTolerance
         if stretchY < -0.0001 {
-            return estimatedScrollY <= 1.0
+            return estimatedScrollY <= tol
         }
         if stretchY > 0.0001 {
-            return estimatedScrollY >= metrics.maxScrollY - 1.0
+            return estimatedScrollY >= metrics.maxScrollY - tol
         }
         return false
     }
@@ -1570,7 +1592,7 @@ final class ElasticScrollEngine: NSObject {
         }
 
         if scrollDY < 0 {
-            if estimatedScrollY <= 0.5 {
+            if estimatedScrollY <= edgeTolerance {
                 estimatedScrollY = 0
                 directDragInitiatedStretch = true
                 stretchScrollForceY = scrollDY
@@ -1603,7 +1625,7 @@ final class ElasticScrollEngine: NSObject {
             return false
         } else {
             let maxY = metrics.maxScrollY
-            if estimatedScrollY >= maxY - 0.5 {
+            if estimatedScrollY >= maxY - edgeTolerance {
                 estimatedScrollY = maxY
                 directDragInitiatedStretch = true
                 stretchScrollForceY = scrollDY

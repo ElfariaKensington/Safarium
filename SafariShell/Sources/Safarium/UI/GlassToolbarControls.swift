@@ -7,6 +7,205 @@ import AppKit
 /// - Left Group 2: `[chevron.backward]` (`38 × 38 pt`) or `[chevron.backward  chevron.forward]` (`75 × 38 pt`)
 /// - Right Group: `[arrow.down.circle  square.and.arrow.up  plus  square.on.square]` (`155 × 38 pt`)
 /// - Sidebar Header: `[plus.square.on.square  sidebar.left]` (`76 × 38 pt`)
+/// Immutable light/dark `NSGlassEffectView` pair plus a pure-GPU `CALayer` tint overlay.
+/// Never mutates `NSGlassEffectView.appearance` or `tintColor` after init: on macOS 26/27 those mutations
+/// force `NSGlassEffectView`'s internal SwiftUI `ViewGraph` / `SDFLayer` to rebuild on the main thread
+/// (~4–5 ms per glass view) and cause content inside `contentView` to fade through vibrancy filters for ~0.45 s.
+/// Swapping light <-> dark is pure GPU opacity crossfade (0 ms layout/SwiftUI cost).
+final class AdaptiveGlassSurfaceView: NSView {
+    private let lightGlass: NSView
+    private let darkGlass: NSView?
+    private let tintOverlay = NSView()
+    private var currentCornerRadius: CGFloat
+    private var currentInteractive: Bool
+    private var currentPrefersLightInk: Bool?
+    private var currentTintCGColor: CGColor?
+    private var currentHDRDisabled: Bool?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(cornerRadius: CGFloat, interactive: Bool = false) {
+        self.currentCornerRadius = cornerRadius
+        self.currentInteractive = interactive
+
+        if #available(macOS 26.0, *) {
+            func makeGlass(appearance: NSAppearance.Name) -> NSGlassEffectView {
+                let gv = NSGlassEffectView()
+                gv.style = .regular
+                gv.cornerRadius = cornerRadius
+                gv.appearance = NSAppearance(named: appearance)
+                gv.tintColor = nil
+                #if compiler(>=6.4)
+                if #available(macOS 27.0, *) {
+                    gv.effectIsInteractive = interactive
+                }
+                #endif
+                gv.translatesAutoresizingMaskIntoConstraints = false
+                gv.wantsLayer = true
+                ToolbarGlassHDRGuard.shared.register(gv)
+                return gv
+            }
+            let light = makeGlass(appearance: .aqua)
+            let dark = makeGlass(appearance: .darkAqua)
+            light.layer?.opacity = 1.0
+            dark.layer?.opacity = 0.0
+            self.lightGlass = light
+            self.darkGlass = dark
+        } else {
+            let vev = NSVisualEffectView()
+            vev.material = .hudWindow
+            vev.blendingMode = .withinWindow
+            vev.state = .active
+            vev.translatesAutoresizingMaskIntoConstraints = false
+            vev.wantsLayer = true
+            vev.layer?.cornerRadius = cornerRadius
+            vev.layer?.cornerCurve = .continuous
+            vev.layer?.masksToBounds = true
+            self.lightGlass = vev
+            self.darkGlass = nil
+        }
+
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.masksToBounds = false
+
+        addSubview(lightGlass)
+        NSLayoutConstraint.activate([
+            lightGlass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            lightGlass.trailingAnchor.constraint(equalTo: trailingAnchor),
+            lightGlass.topAnchor.constraint(equalTo: topAnchor),
+            lightGlass.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+        if let darkGlass {
+            addSubview(darkGlass)
+            NSLayoutConstraint.activate([
+                darkGlass.leadingAnchor.constraint(equalTo: leadingAnchor),
+                darkGlass.trailingAnchor.constraint(equalTo: trailingAnchor),
+                darkGlass.topAnchor.constraint(equalTo: topAnchor),
+                darkGlass.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+        }
+
+        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
+        tintOverlay.wantsLayer = true
+        tintOverlay.layer?.cornerRadius = cornerRadius
+        tintOverlay.layer?.cornerCurve = .continuous
+        tintOverlay.layer?.masksToBounds = true
+        tintOverlay.layer?.backgroundColor = NSColor.clear.cgColor
+        addSubview(tintOverlay)
+        NSLayoutConstraint.activate([
+            tintOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
+            tintOverlay.trailingAnchor.constraint(equalTo: trailingAnchor),
+            tintOverlay.topAnchor.constraint(equalTo: topAnchor),
+            tintOverlay.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    var cornerRadius: CGFloat {
+        get { currentCornerRadius }
+        set {
+            guard abs(currentCornerRadius - newValue) > 0.01 else { return }
+            currentCornerRadius = newValue
+            if #available(macOS 26.0, *) {
+                if let lg = lightGlass as? NSGlassEffectView { lg.cornerRadius = newValue }
+                if let dg = darkGlass as? NSGlassEffectView { dg.cornerRadius = newValue }
+            } else {
+                lightGlass.layer?.cornerRadius = newValue
+            }
+            tintOverlay.layer?.cornerRadius = newValue
+        }
+    }
+
+    var effectIsInteractive: Bool {
+        get { currentInteractive }
+        set {
+            guard currentInteractive != newValue else { return }
+            currentInteractive = newValue
+            #if compiler(>=6.4)
+            if #available(macOS 27.0, *) {
+                if let lg = lightGlass as? NSGlassEffectView { lg.effectIsInteractive = newValue }
+                if let dg = darkGlass as? NSGlassEffectView { dg.effectIsInteractive = newValue }
+            }
+            #endif
+        }
+    }
+
+    @available(macOS 26.0, *)
+    func setDynamicRange(_ range: CALayer.DynamicRange) {
+        if layer?.preferredDynamicRange != range { layer?.preferredDynamicRange = range }
+        if lightGlass.layer?.preferredDynamicRange != range { lightGlass.layer?.preferredDynamicRange = range }
+        if darkGlass?.layer?.preferredDynamicRange != range { darkGlass?.layer?.preferredDynamicRange = range }
+        if tintOverlay.layer?.preferredDynamicRange != range { tintOverlay.layer?.preferredDynamicRange = range }
+    }
+
+    func removeAllAnimations() {
+        layer?.removeAllAnimations()
+        lightGlass.layer?.removeAllAnimations()
+        darkGlass?.layer?.removeAllAnimations()
+        tintOverlay.layer?.removeAllAnimations()
+    }
+
+    func apply(
+        prefersLightInk: Bool,
+        tintColor: NSColor?,
+        hdrDisabled: Bool,
+        animated: Bool,
+        duration: TimeInterval = SafariMetrics.topEdgeTintAnimationDuration
+    ) {
+        let inkChanged = (currentPrefersLightInk != prefersLightInk)
+        currentPrefersLightInk = prefersLightInk
+
+        if inkChanged {
+            if let darkGlass {
+                let targetLight: Float = prefersLightInk ? 0.0 : 1.0
+                let targetDark: Float = prefersLightInk ? 1.0 : 0.0
+                CATransaction.begin()
+                if animated && window?.isVisible == true && !MotionPreference.reduced {
+                    CATransaction.setAnimationDuration(duration)
+                    CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
+                } else {
+                    CATransaction.setDisableActions(true)
+                }
+                lightGlass.layer?.opacity = targetLight
+                darkGlass.layer?.opacity = targetDark
+                CATransaction.commit()
+            } else {
+                let target = NSAppearance(named: prefersLightInk ? .darkAqua : .aqua)
+                if lightGlass.appearance?.name != target?.name {
+                    lightGlass.appearance = target
+                }
+            }
+        }
+
+        let targetCG = (tintColor ?? NSColor.clear).cgColor
+        if currentTintCGColor != targetCG {
+            currentTintCGColor = targetCG
+            CATransaction.begin()
+            if animated && window?.isVisible == true && !MotionPreference.reduced {
+                CATransaction.setAnimationDuration(duration)
+                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
+            } else {
+                CATransaction.setDisableActions(true)
+            }
+            tintOverlay.layer?.backgroundColor = targetCG
+            CATransaction.commit()
+        }
+
+        if hdrDisabled || currentHDRDisabled != hdrDisabled {
+            currentHDRDisabled = hdrDisabled
+            HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: lightGlass.layer)
+            if let darkGlass {
+                HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: darkGlass.layer)
+            }
+        }
+    }
+}
+
 final class GlassActionCapsule: NSView {
     struct ActionSpec {
         let id: String
@@ -51,7 +250,7 @@ final class GlassActionCapsule: NSView {
         }
     }
 
-    private let glassView: NSView
+    private let glassView: AdaptiveGlassSurfaceView
     private let sdrOutlineView = PassthroughSDROutlineView(cornerRadius: SafariMetrics.glassButtonCornerRadius)
     private let stackView = NSStackView()
     private var buttons: [String: NSButton] = [:]
@@ -64,6 +263,7 @@ final class GlassActionCapsule: NSView {
     private var specs: [ActionSpec] = []
     private var hiddenIDs: Set<String> = []
     private var theme: AdaptiveChromeTheme = .defaultLight
+    private var lastAppliedButtonInk: Bool?
     private let forceSystemLightAppearance: Bool
     private let fullSlotHover: Bool
     private let showsSegmentDivider: Bool
@@ -118,25 +318,10 @@ final class GlassActionCapsule: NSView {
         self.fullSlotHover = fullSlotHover
         self.showsSegmentDivider = showsSegmentDivider
 
-        if #available(macOS 26.0, *) {
-            let gv = NSGlassEffectView()
-            gv.style = .regular
-            gv.cornerRadius = SafariMetrics.glassButtonCornerRadius
-            #if compiler(>=6.4)
-            if #available(macOS 27.0, *) {
-                gv.effectIsInteractive = true
-            }
-            #endif
-            self.glassView = gv
-            ToolbarGlassHDRGuard.shared.register(gv)
-        } else {
-            let vev = NSVisualEffectView()
-            vev.material = .hudWindow
-            vev.blendingMode = .withinWindow
-            vev.wantsLayer = true
-            vev.layer?.cornerRadius = SafariMetrics.glassButtonCornerRadius
-            self.glassView = vev
-        }
+        self.glassView = AdaptiveGlassSurfaceView(
+            cornerRadius: SafariMetrics.glassButtonCornerRadius,
+            interactive: true
+        )
 
         let initialWidth = specs.reduce(horizontalPadding * 2) { $0 + $1.width }
         super.init(frame: NSRect(x: 0, y: 0, width: initialWidth, height: SafariMetrics.glassButtonSize))
@@ -228,22 +413,19 @@ final class GlassActionCapsule: NSView {
         }
         updateFullSlotHoverCorners()
 
-        if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
-            stackView.translatesAutoresizingMaskIntoConstraints = true
-            stackView.autoresizingMask = [.width, .height]
-            gv.contentView = stackView
-        } else {
-            stackView.translatesAutoresizingMaskIntoConstraints = false
-            glassView.addSubview(stackView)
-            NSLayoutConstraint.activate([
-                stackView.leadingAnchor.constraint(equalTo: glassView.leadingAnchor),
-                stackView.trailingAnchor.constraint(equalTo: glassView.trailingAnchor),
-                stackView.topAnchor.constraint(equalTo: glassView.topAnchor),
-                stackView.bottomAnchor.constraint(equalTo: glassView.bottomAnchor)
-            ])
-        }
+        // Place glyphs above the immutable light/dark glass pair so they never pass through
+        // NSGlassEffectView's ~0.45 s vibrancy transition when light <-> dark ink flips.
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stackView, positioned: .above, relativeTo: sdrOutlineView)
+        NSLayoutConstraint.activate([
+            stackView.leadingAnchor.constraint(equalTo: glassView.leadingAnchor),
+            stackView.trailingAnchor.constraint(equalTo: glassView.trailingAnchor),
+            stackView.topAnchor.constraint(equalTo: glassView.topAnchor),
+            stackView.bottomAnchor.constraint(equalTo: glassView.bottomAnchor)
+        ])
+        stackView.appearance = NSAppearance(named: .aqua)
 
-        updateAppearance()
+        updateAppearance(animated: false, forceButtons: true)
     }
 
     func button(for id: String) -> NSButton? {
@@ -789,75 +971,71 @@ final class GlassActionCapsule: NSView {
 
     func apply(theme: AdaptiveChromeTheme, animated: Bool) {
         self.theme = forceSystemLightAppearance ? .defaultLight : theme
-        let applyBlock = { [weak self] in
-            self?.updateAppearance()
-        }
-        if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = SafariMetrics.topEdgeTintAnimationDuration
-                ctx.allowsImplicitAnimation = true
-                applyBlock()
-            }
-        } else {
-            applyBlock()
-        }
+        updateAppearance(animated: animated, forceButtons: false)
     }
 
     private func updateAppearance() {
+        updateAppearance(animated: false, forceButtons: true)
+    }
+
+    private func updateAppearance(animated: Bool, forceButtons: Bool) {
         let effectiveTheme = forceSystemLightAppearance ? AdaptiveChromeTheme.defaultLight : theme
         let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
-        glassView.appearance = effectiveTheme.preferredAppearance
-        if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
-            let baseTint = forceSystemLightAppearance ? nil : effectiveTheme.glassTintColor
+        let baseTint = forceSystemLightAppearance ? nil : effectiveTheme.glassTintColor
+        let resolvedTint: NSColor? = {
             if hdrDisabled {
-                if let baseTint {
-                    gv.tintColor = baseTint
-                } else {
-                    gv.tintColor = effectiveTheme.prefersLightInk
-                        ? NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.42)
-                        : NSColor.black.withAlphaComponent(0.065)
-                }
-            } else {
-                gv.tintColor = baseTint
+                return baseTint ?? (effectiveTheme.prefersLightInk
+                    ? NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.42)
+                    : NSColor.black.withAlphaComponent(0.065))
             }
-            HDRColorFactory.applyToolbarGlassHDRPolicy(
-                disabled: hdrDisabled,
-                recursivelyTo: gv.layer
-            )
-        }
-        updateSegmentDivider(animated: false)
-        sdrOutlineView.apply(enabled: hdrDisabled, isDark: effectiveTheme.prefersLightInk)
+            return baseTint
+        }()
+        glassView.apply(
+            prefersLightInk: effectiveTheme.prefersLightInk,
+            tintColor: resolvedTint,
+            hdrDisabled: hdrDisabled,
+            animated: animated
+        )
 
-        for spec in specs {
-            guard let btn = buttons[spec.id] as? HoverableToolbarGlyphButton else { continue }
-            let enabled = enabledState[spec.id] ?? true
-            let active = activeState[spec.id] ?? false
-            if let title = spec.title {
-                let textCol = effectiveTheme.prefersLightInk
-                    ? NSColor.white.withAlphaComponent(0.68)
-                    : NSColor(srgbRed: 0.49, green: 0.49, blue: 0.51, alpha: 1.0)
-                btn.attributedTitle = NSAttributedString(string: title, attributes: [
-                    .font: NSFont.systemFont(ofSize: spec.pointSize, weight: spec.weight),
-                    .foregroundColor: textCol
-                ])
-            } else {
-                if let overrideColor = tintColorOverrides[spec.id] {
-                    btn.contentTintColor = overrideColor
+        let inkChanged = (lastAppliedButtonInk != effectiveTheme.prefersLightInk)
+        if inkChanged || forceButtons {
+            lastAppliedButtonInk = effectiveTheme.prefersLightInk
+            updateSegmentDivider(animated: false)
+            sdrOutlineView.apply(enabled: hdrDisabled, isDark: effectiveTheme.prefersLightInk)
+
+            for spec in specs {
+                guard let btn = buttons[spec.id] as? HoverableToolbarGlyphButton else { continue }
+                let enabled = enabledState[spec.id] ?? true
+                let active = activeState[spec.id] ?? false
+                if let title = spec.title {
+                    let textCol = effectiveTheme.prefersLightInk
+                        ? NSColor.white.withAlphaComponent(0.68)
+                        : NSColor(srgbRed: 0.49, green: 0.49, blue: 0.51, alpha: 1.0)
+                    btn.attributedTitle = NSAttributedString(string: title, attributes: [
+                        .font: NSFont.systemFont(ofSize: spec.pointSize, weight: spec.weight),
+                        .foregroundColor: textCol
+                    ])
                 } else {
-                    let normalInk: NSColor = spec.fullContrastInk
-                        ? (effectiveTheme.prefersLightInk ? NSColor.white : NSColor.black)
-                        : effectiveTheme.primaryInkColor
-                    btn.contentTintColor = enabled
-                        ? (active ? HDRColorFactory.accentColor(for: window?.screen) : normalInk)
-                        : effectiveTheme.disabledInkColor
+                    if let overrideColor = tintColorOverrides[spec.id] {
+                        btn.contentTintColor = overrideColor
+                    } else {
+                        let normalInk: NSColor = spec.fullContrastInk
+                            ? (effectiveTheme.prefersLightInk ? NSColor.white : NSColor.black)
+                            : effectiveTheme.primaryInkColor
+                        btn.contentTintColor = enabled
+                            ? (active ? HDRColorFactory.accentColor(for: window?.screen) : normalInk)
+                            : effectiveTheme.disabledInkColor
+                    }
                 }
+                btn.hoverBackgroundColor = effectiveTheme.prefersLightInk
+                    ? NSColor.white.withAlphaComponent(0.12)
+                    : NSColor.black.withAlphaComponent(0.06)
             }
-            btn.hoverBackgroundColor = effectiveTheme.prefersLightInk
-                ? NSColor.white.withAlphaComponent(0.12)
-                : NSColor.black.withAlphaComponent(0.06)
-        }
-        for extBtn in mergedButtons.values {
-            extBtn.applyDarkMode(effectiveTheme.prefersLightInk)
+            for extBtn in mergedButtons.values {
+                extBtn.applyDarkMode(effectiveTheme.prefersLightInk)
+            }
+        } else {
+            sdrOutlineView.apply(enabled: hdrDisabled, isDark: effectiveTheme.prefersLightInk)
         }
     }
 
@@ -1126,6 +1304,14 @@ final class HoverableToolbarGlyphButton: NSButton {
         set { }
     }
 
+    override var intrinsicContentSize: NSSize {
+        // Capsule glyph buttons carry explicit width/height constraints; skipping NSButton's intrinsic size
+        // measurement prevents macOS 27's SwiftUI ResolvedTextFilter from firing on every contentTintColor update.
+        imagePosition == .imageOnly
+            ? NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+            : super.intrinsicContentSize
+    }
+
     var imageOffsetX: CGFloat = 0.0 {
         didSet {
             (cell as? OffsetGlyphButtonCell)?.imageOffsetX = imageOffsetX
@@ -1278,7 +1464,7 @@ final class GlassToolbarClusterView: NSView {
     private let containerView: NSView
 
     init(spacing: CGFloat = 0, mergeSpacing: CGFloat = 0) {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), mergeSpacing > 0 {
             let gcv = NSGlassEffectContainerView()
             gcv.spacing = mergeSpacing
             self.containerView = gcv

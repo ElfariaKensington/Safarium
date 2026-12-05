@@ -630,6 +630,47 @@ static NSColor * _Nullable SXColorFromBadgeSpec(id spec) {
 
 static SXBrowserTab * _Nullable SXFindFrontmostShownTab(void);
 
+// Returns the tab owning the currently active standalone auth popup window (e.g. Sign in with Google/Apple),
+// or nil when a normal browser window is focused ahead of any auth popup.
+static SXBrowserTab * _Nullable SXFindActiveAuthPopupTab(void) {
+  NSArray<SXBrowserTab *> *tabs = [[SXEngineRuntime sharedRuntime] activeTabs];
+  NSMutableArray<SXBrowserTab *> *popupTabs = nil;
+  for (SXBrowserTab *t in tabs) {
+    NSWindow *popupWin = t.authPopupWindow;
+    if (t.hasActiveAuthPopup && popupWin && popupWin.isVisible) {
+      if (!popupTabs) popupTabs = [NSMutableArray array];
+      [popupTabs addObject:t];
+    }
+  }
+  if (popupTabs.count == 0) {
+    return nil;
+  }
+  NSMutableSet<NSWindow *> *browserWindows = [NSMutableSet set];
+  for (SXBrowserTab *t in tabs) {
+    if (t.contentView.window) [browserWindows addObject:t.contentView.window];
+  }
+  auto popupTabForWindow = ^SXBrowserTab *(NSWindow *w) {
+    if (!w) return (SXBrowserTab *)nil;
+    for (SXBrowserTab *t in popupTabs) {
+      if (t.authPopupWindow == w) return t;
+    }
+    return (SXBrowserTab *)nil;
+  };
+  NSWindow *keyWin = NSApp.keyWindow;
+  if (SXBrowserTab *match = popupTabForWindow(keyWin)) return match;
+  if (keyWin && [browserWindows containsObject:keyWin]) return nil;
+
+  NSWindow *mainWin = NSApp.mainWindow;
+  if (SXBrowserTab *match = popupTabForWindow(mainWin)) return match;
+  if (mainWin && [browserWindows containsObject:mainWin]) return nil;
+
+  for (NSWindow *w in NSApp.orderedWindows) {
+    if (SXBrowserTab *match = popupTabForWindow(w)) return match;
+    if ([browserWindows containsObject:w]) return nil;
+  }
+  return nil;
+}
+
 static SXBrowserTab * _Nullable SXFindActiveVisibleTab(void) {
   SXBrowserTab *frontmost = SXFindFrontmostShownTab();
   if (frontmost) {
@@ -2186,6 +2227,7 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
   std::unordered_map<std::string, std::string> _bridgeDirByKey;   // per-extension key -> canonical dir
   std::unordered_map<std::string, bool> _bridgeTabAccessByKey;     // per-extension key -> manifest grants tab access
   std::atomic<bool> _bridgeRunning;
+  std::atomic<long long> _sessionIDBase;
   std::thread _bridgeAcceptThread;
   std::mutex _bridgeMutex;
   std::condition_variable _bridgeCV;
@@ -2515,6 +2557,13 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
   }
 
   std::string body = req.substr(headerEnd + 4, contentLength);
+
+  // Chromium's tab IDs come from its session-ID counter; the SW catch-up probes around this base with
+  // chrome.tabs.get because chrome.tabs.query does not list Safarium's tabs (see SXDynamicScriptCatchUpJS).
+  if (method == "GET" && path == "/tab-id-base") {
+    SXSendHTTPResponse(cfd, 200, "OK", "{\"base\":" + std::to_string(_sessionIDBase.load()) + "}");
+    return;
+  }
 
   if (method == "POST" && path == "/badge") {
     NSData *jsonData = [NSData dataWithBytes:body.data() length:body.size()];
@@ -2987,12 +3036,25 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
 }
 
 - (void)notifyActiveTabChanged {
-  SXBrowserTab *activeTab = SXFindActiveVisibleTab();
-  int nextTabId = activeTab ? [activeTab chromiumBrowserIdentifier] : 1;
+  SXBrowserTab *authPopupTab = SXFindActiveAuthPopupTab();
+  int nextTabId = 1;
+  bool nextIncognito = false;
+  NSString *urlStr = @"";
+  NSString *titleStr = @"";
+  if (authPopupTab) {
+    nextTabId = [authPopupTab authPopupBrowserIdentifier];
+    if (nextTabId <= 0) nextTabId = [authPopupTab chromiumBrowserIdentifier];
+    nextIncognito = [authPopupTab isPrivateBrowsing] ? true : false;
+    urlStr = authPopupTab.activeAuthPopupURL.absoluteString ?: @"";
+    titleStr = authPopupTab.authPopupWindow.title ?: authPopupTab.activeAuthPopupURL.host ?: @"";
+  } else {
+    SXBrowserTab *activeTab = SXFindActiveVisibleTab();
+    nextTabId = activeTab ? [activeTab chromiumBrowserIdentifier] : 1;
+    nextIncognito = activeTab ? ([activeTab isPrivateBrowsing] ? true : false) : false;
+    urlStr = activeTab.currentURL.absoluteString ?: @"";
+    titleStr = activeTab.title ?: @"";
+  }
   if (nextTabId <= 0) nextTabId = 1;
-  bool nextIncognito = activeTab ? ([activeTab isPrivateBrowsing] ? true : false) : false;
-  NSString *urlStr = activeTab.currentURL.absoluteString ?: @"";
-  NSString *titleStr = activeTab.title ?: @"";
   std::string nextURL = urlStr.UTF8String;
   std::string nextTitle = titleStr.UTF8String;
   bool changed = false;
@@ -3025,9 +3087,18 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
                       forExtensionID:(NSString *)extensionID
                              pageURL:(nullable NSURL *)pageURL {
   if (!menuItemID.length || !extensionID.length) return;
-  SXBrowserTab *activeTab = SXFindActiveVisibleTab();
-  NSString *urlStr = pageURL.absoluteString ?: activeTab.currentURL.absoluteString ?: @"";
-  int tabId = activeTab ? [activeTab chromiumBrowserIdentifier] : -1;
+  SXBrowserTab *authPopupTab = SXFindActiveAuthPopupTab();
+  NSString *urlStr = @"";
+  int tabId = -1;
+  if (authPopupTab) {
+    urlStr = pageURL.absoluteString ?: authPopupTab.activeAuthPopupURL.absoluteString ?: @"";
+    tabId = [authPopupTab authPopupBrowserIdentifier];
+    if (tabId <= 0) tabId = [authPopupTab chromiumBrowserIdentifier];
+  } else {
+    SXBrowserTab *activeTab = SXFindActiveVisibleTab();
+    urlStr = pageURL.absoluteString ?: activeTab.currentURL.absoluteString ?: @"";
+    tabId = activeTab ? [activeTab chromiumBrowserIdentifier] : -1;
+  }
   NSDictionary *evt = @{
     @"menuItemId" : menuItemID,
     @"pageUrl" : urlStr,
@@ -3138,7 +3209,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       }
     }
   }
-  NSString *currentSig = [NSString stringWithFormat:@"V14:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
+  NSString *currentSig = [NSString stringWithFormat:@"V16:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
   NSString *sigPath = self.extensionsRootDir.length
                           ? [self.extensionsRootDir stringByAppendingPathComponent:@".bridge_sig"]
                           : nil;
@@ -3875,6 +3946,66 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
 /// Injects an idempotent MV3 Service Worker active-tab, badge & contextMenus bridge directly at the top
 /// of the extension's existing `service_worker` JS file (keeping `manifest.json` 100% untouched).
 /// Returns YES if the service worker file on disk was modified.
+/// Chromium re-installs every `--load-extension` extension at launch, and `UserScriptManager::OnExtensionWillBeInstalled`
+/// then clears the persisted `chrome.scripting.registerContentScripts()` patterns, so those scripts are not loaded at
+/// startup: documents that load before the extension's service worker re-registers them (restored tabs, the first page)
+/// run without them until a reload. On the first service-worker run of a browser session this injects each re-registered
+/// persistent script into the documents that passed its run point before the registration existed — exactly the set
+/// Chromium skipped, so nothing runs twice. Manifest content scripts and DNR rulesets are not affected.
+static NSString *SXDynamicScriptCatchUpJS(void) {
+  return @(R"SXJS((function(BASE,TOK,KEY){try{
+if(globalThis.__sxDynCatchup)return;globalThis.__sxDynCatchup=true;
+if(typeof chrome==='undefined'||!chrome||!chrome.scripting||!chrome.tabs||!chrome.storage||!chrome.storage.session)return;
+const SCAN=300;
+const sc=chrome.scripting,swStart=Date.now(),WINDOW_MS=30000,MARGIN_MS=100,FLAG='__sxDynCatchupSession';
+const tabsQuery=chrome.tabs.query.bind(chrome.tabs),tabsGet=chrome.tabs.get.bind(chrome.tabs),exec=sc.executeScript.bind(sc),css=sc.insertCSS.bind(sc);
+const getReg=sc.getRegisteredContentScripts.bind(sc);
+const log=globalThis.__sxDynCatchupLog=[];const note=(o)=>{if(log.length<200)log.push(o);};
+const firstRun=chrome.storage.session.get(FLAG).then((r)=>{if(r&&r[FLAG])return false;return chrome.storage.session.set({[FLAG]:1}).then(()=>true,()=>true);},()=>false);
+const glob=(g,s)=>{let gi=0,si=0,star=-1,mark=0;while(si<s.length){if(gi<g.length&&g[gi]===s[si]){gi++;si++;}else if(gi<g.length&&g[gi]==='*'){star=gi++;mark=si;}else if(star>=0){gi=star+1;si=++mark;}else return false;}while(gi<g.length&&g[gi]==='*')gi++;return gi===g.length;};
+const matchOne=(pat,href)=>{let u;try{u=new URL(href);}catch(_){return false;}const sch=u.protocol.slice(0,-1);
+if(pat==='<all_urls>')return['http','https','file','ws','wss','ftp'].includes(sch);
+const i=pat.indexOf('://');if(i<0)return false;const ps=pat.slice(0,i),rest=pat.slice(i+3),j=rest.indexOf('/');
+const ph=(j<0?rest:rest.slice(0,j)).toLowerCase().split(':')[0],pp=j<0?'/*':rest.slice(j);
+if(ps==='*'){if(sch!=='http'&&sch!=='https')return false;}else if(ps!==sch)return false;
+if(sch!=='file'&&ph!=='*'){const h=u.hostname.toLowerCase();if(ph.startsWith('*.')){const b=ph.slice(2);if(h!==b&&!h.endsWith('.'+b))return false;}else if(h!==ph)return false;}
+return glob(pp,u.pathname+u.search);};
+const matches=(d,href)=>(d.matches||[]).some((p)=>matchOne(p,href))&&!(d.excludeMatches||[]).some((p)=>matchOne(p,href));
+const probe=()=>{const n=performance.getEntriesByType('navigation')[0]||{},o=performance.timeOrigin;
+const dcl=n.domContentLoadedEventStart>0?o+n.domContentLoadedEventStart:0,dclEnd=n.domContentLoadedEventEnd>0?o+n.domContentLoadedEventEnd:0,load=n.loadEventStart>0?o+n.loadEventStart:0;
+const idle=[load,dclEnd?dclEnd+200:0].filter((x)=>x>0);
+return{u:location.href,start:o+(n.responseStart>0?n.responseStart:0),end:dcl,idle:idle.length?Math.min(...idle):0};};
+// Before the register call no renderer can hold these scripts; the margin covers commit lag after responseStart.
+const passed=(d,p,callAt)=>{const run=d.runAt||'document_idle';const t=run==='document_start'?p.start:(run==='document_end'?p.end:p.idle);return t>0&&t<callAt-MARGIN_MS;};
+const catchUp=async(ids,callAt,regAt)=>{
+const fr=await firstRun;note({ids,callAt,regAt,first:fr});
+if(regAt-swStart>WINDOW_MS||!ids.length||!fr)return;
+let defs=[];try{defs=await getReg({ids});}catch(_){return;}
+defs=defs.filter((d)=>d&&d.persistAcrossSessions!==false&&((d.js&&d.js.length)||(d.css&&d.css.length)));
+if(!defs.length)return;
+const tabs=new Map();try{for(const t of await tabsQuery({}))if(t&&typeof t.id==='number')tabs.set(t.id,t);}catch(_){}
+// chrome.tabs.query does not enumerate Safarium's tabs; tab IDs are sequential session IDs, so probe around the base.
+try{const r=await fetch(BASE+'/tab-id-base?token='+TOK+'&key='+KEY);const b=Number((await r.json()).base)||0;
+if(b>0){const ps=[];for(let id=Math.max(1,b-SCAN);id<=b+SCAN;id++){if(!tabs.has(id))ps.push(tabsGet(id).then((t)=>{if(t&&typeof t.id==='number')tabs.set(t.id,t);},()=>{}));}await Promise.all(ps);}}catch(_){}
+note({tabs:Array.from(tabs.keys())});
+let injected=0;
+for(const tab of tabs.values()){if(!tab||typeof tab.id!=='number'||tab.id<0||tab.discarded)continue;
+let frames=[];try{frames=await exec({target:{tabId:tab.id,allFrames:true},func:probe,injectImmediately:true});}catch(e){note({tab:tab.id,probeErr:String(e)});continue;}
+for(const d of defs){for(const f of frames){const p=f&&f.result;if(!p||(!d.allFrames&&f.frameId!==0)||!matches(d,p.u))continue;const ok=passed(d,p,callAt);note({id:d.id,tab:tab.id,frame:f.frameId,run:d.runAt,start:p.start,end:p.end,idle:p.idle,regAt,inject:ok});if(!ok)continue;
+const target=f.documentId?{tabId:tab.id,documentIds:[f.documentId]}:{tabId:tab.id,frameIds:[f.frameId]};
+try{if(d.css&&d.css.length)await css({target,files:d.css});if(d.js&&d.js.length)await exec({target,files:d.js,world:d.world||'ISOLATED',injectImmediately:true});injected++;}catch(_){}}}}
+if(injected)console.info('[sx-dyn-catchup] injected '+injected+' script(s) skipped by Chromium at launch');};
+const idsOf=(arg)=>(Array.isArray(arg)?arg:[]).map((x)=>x&&x.id).filter((x)=>typeof x==='string');
+const wrap=(name)=>{const orig=sc[name];if(typeof orig!=='function')return;
+const fn=function(scripts,cb){const ids=idsOf(scripts),callAt=Date.now();
+if(typeof cb==='function')return orig.call(sc,scripts,function(){if(!chrome.runtime.lastError)catchUp(ids,callAt,Date.now()).catch(()=>{});return cb.apply(this,arguments);});
+return orig.call(sc,scripts).then((r)=>{catchUp(ids,callAt,Date.now()).catch(()=>{});return r;});};
+try{Object.defineProperty(sc,name,{value:fn,configurable:true,writable:true});}catch(_){try{sc[name]=fn;}catch(__){}}};
+wrap('registerContentScripts');wrap('updateContentScripts');
+}catch(_){}})
+)SXJS");
+}
+
 - (BOOL)ensureServiceWorkerBridgeInDirectory:(NSString *)dir {
   if (!dir.length) return NO;
   NSFileManager *fm = [NSFileManager defaultManager];
@@ -3992,7 +4123,9 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
          @[ @"/*SX_SW_BRIDGE_START_V11*/", @"/*SX_SW_BRIDGE_END_V11*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V12*/", @"/*SX_SW_BRIDGE_END_V12*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V13*/", @"/*SX_SW_BRIDGE_END_V13*/" ],
-         @[ @"/*SX_SW_BRIDGE_START_V14*/", @"/*SX_SW_BRIDGE_END_V14*/" ]
+         @[ @"/*SX_SW_BRIDGE_START_V14*/", @"/*SX_SW_BRIDGE_END_V14*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V15*/", @"/*SX_SW_BRIDGE_END_V15*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V16*/", @"/*SX_SW_BRIDGE_END_V16*/" ]
        ]) {
     NSRange sRange = [cleanBody rangeOfString:pair[0]];
     NSRange eRange = [cleanBody rangeOfString:pair[1]];
@@ -4011,8 +4144,8 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
     cleanBody = [cleanBody substringFromIndex:modImportLine.length];
   }
 
-  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V14*/";
-  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V14*/";
+  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V16*/";
+  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V16*/";
   NSString *loopbackHost = [NSString stringWithFormat:@"%d.%d.%d.%d", 127, 0, 0, 1];
   NSString *baseURL = [NSString stringWithFormat:@"http://%@:%u", loopbackHost, (unsigned)_bridgePort];
   NSString *canonDir = [[dir stringByStandardizingPath] stringByResolvingSymlinksInPath];
@@ -4025,7 +4158,7 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
   NSString *tokStr = [NSString stringWithUTF8String:SXBridgeTokenForKey(_bridgeToken, extKey).c_str()];
   NSString *keyStr = [NSString stringWithUTF8String:extKey.c_str()];
 
-  NSString *bridgeBlock = [NSString stringWithFormat:@"%@\n"
+  NSString *bridgeBlock = [NSString stringWithFormat:@"%@\n%@('%@','%@','%@');\n"
       "(function(){try{\n"
       "if(globalThis.__sxSwBridgeInstalled)return;globalThis.__sxSwBridgeInstalled=true;\n"
       "if(typeof chrome==='undefined'||!chrome)return;\n"
@@ -4671,7 +4804,7 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
       "setTimeout(syncAllBadges,800);\n"
       "setInterval(syncAllBadges,3000);\n"
       "}catch(_){}})();\n"
-      "%@\n", startMarker, baseURL, tokStr, keyStr, endMarker];
+      "%@\n", startMarker, SXDynamicScriptCatchUpJS(), baseURL, tokStr, keyStr, baseURL, tokStr, keyStr, endMarker];
 
   BOOL isModuleSW = [bg[@"type"] isKindOfClass:[NSString class]] &&
                     [(NSString *)bg[@"type"] caseInsensitiveCompare:@"module"] == NSOrderedSame;
@@ -5184,6 +5317,22 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
     }
   }
   return readAny ? merged : nil;
+}
+
+- (void)captureSessionIDBase {
+  CefRefPtr<CefPreferenceManager> pm = CefPreferenceManager::GetGlobalPreferenceManager();
+  CefRefPtr<CefValue> v = pm ? pm->GetPreference("session_id_generator_last_value") : nullptr;
+  long long base = 0;
+  if (v) {
+    switch (v->GetType()) {
+      case VTYPE_STRING: base = atoll(v->GetString().ToString().c_str()); break;  // int64 prefs serialize as strings
+      case VTYPE_INT: base = v->GetInt(); break;
+      case VTYPE_DOUBLE: base = (long long)v->GetDouble(); break;
+      default: break;
+    }
+  }
+  if (base > 0) _sessionIDBase.store(base);
+  fprintf(stderr, "[ExtDynCatchup] session id base=%lld\n", base);
 }
 
 - (void)reconcilePrivateBrowsingAccessWithRetries:(int)retries {

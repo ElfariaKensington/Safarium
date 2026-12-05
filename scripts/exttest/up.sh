@@ -3,7 +3,7 @@
 #   scripts/exttest/up.sh            # APFS clone of the real profile (real extensions, real uBOL state)
 #   scripts/exttest/up.sh --fresh    # empty profile
 # Writes state to scripts/exttest/.state (pid, port, profile, defaults backup). Tear down with down.sh.
-# Env: EXT_APP (app bundle, default build/Safarium.app), EXT_PORT (default 9333).
+# Env: EXT_APP (app bundle, default build/Safarium.app), EXT_PORT (default 9333), EXT_INITIAL_URL (first tab, default about:blank).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 SWEEP=$REPO/scripts/sweep; BID=com.safarium.browser
@@ -38,7 +38,7 @@ fi
 
 before=" $(pids) "
 open -g -n --stderr "$HERE/app-stderr.log" --env SAFARIUM_REMOTE_DEBUGGING_PORT="$PORT" --env SAFARIUM_USER_DATA_DIR="$PROFILE" \
-     --env SAFARIUM_INITIAL_URL=about:blank --env SAFARIUM_AI_DIR="$PROFILE/AI" "$APP"
+     --env SAFARIUM_INITIAL_URL="${EXT_INITIAL_URL:-about:blank}" --env SAFARIUM_AI_DIR="$PROFILE/AI" "$APP"
 PID=""
 for _ in $(seq 60); do for p in $(pids); do [[ $before != *" $p "* ]] && PID=$p; done; [[ -n $PID ]] && break; sleep 0.25; done
 printf 'PID=%s\nPORT=%s\nPROFILE=%s\nDBK=%s\nOTHER="%s"\nSTART=%s\n' "$PID" "$PORT" "$PROFILE" "$DBK" "$before" "$(date +%s)" > "$STATE"

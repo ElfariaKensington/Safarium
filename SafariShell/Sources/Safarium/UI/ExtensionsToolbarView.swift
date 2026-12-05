@@ -933,13 +933,14 @@ final class ExtensionsToolbarCapsuleView: NSView {
     var contextMenuProvider: ((String) -> [BrowserExtensionContextMenuItem])?
     var onTriggerContextMenuItem: ((String, String) -> Void)?
 
-    private let glassView: NSView
+    private let glassView: AdaptiveGlassSurfaceView
     private let sdrOutlineView = PassthroughSDROutlineView(cornerRadius: SafariMetrics.glassButtonCornerRadius)
     private let iconsHostView = FlippedExtensionsHostView()
     private var iconButtons: [ExtensionToolbarIconButton] = []
     private(set) var extensions: [BrowserExtensionItem] = []
     private(set) var placeholderIndex: Int?
     private var isDarkMode: Bool = false
+    private var pendingTheme: AdaptiveChromeTheme?
 
     private let slotWidth: CGFloat = 32.0
     private let horizontalPadding: CGFloat = 4.0
@@ -954,23 +955,10 @@ final class ExtensionsToolbarCapsuleView: NSView {
 
     init(zone: ExtensionToolbarZone = .leftOfAddressBar) {
         self.zone = zone
-        if #available(macOS 26.0, *) {
-            let gv = NSGlassEffectView()
-            gv.style = .regular
-            gv.cornerRadius = SafariMetrics.glassButtonCornerRadius
-            self.glassView = gv
-            ToolbarGlassHDRGuard.shared.register(gv)
-        } else {
-            let vev = NSVisualEffectView()
-            vev.material = .hudWindow
-            vev.blendingMode = .withinWindow
-            vev.state = .active
-            vev.wantsLayer = true
-            vev.layer?.cornerRadius = SafariMetrics.glassButtonCornerRadius
-            vev.layer?.cornerCurve = .continuous
-            vev.layer?.masksToBounds = true
-            self.glassView = vev
-        }
+        self.glassView = AdaptiveGlassSurfaceView(
+            cornerRadius: SafariMetrics.glassButtonCornerRadius,
+            interactive: false
+        )
         super.init(frame: .zero)
         setupHierarchy()
     }
@@ -1122,7 +1110,12 @@ final class ExtensionsToolbarCapsuleView: NSView {
 
     private func syncHiddenState() {
         let totalSlots = iconButtons.count + (placeholderIndex != nil ? 1 : 0)
-        isHidden = (totalSlots == 0)
+        let shouldHide = (totalSlots == 0)
+        isHidden = shouldHide
+        if !shouldHide, let pending = pendingTheme {
+            pendingTheme = nil
+            apply(theme: pending, animated: false)
+        }
     }
 
     func slotFrame(forIndex index: Int) -> NSRect {
@@ -1228,22 +1221,26 @@ final class ExtensionsToolbarCapsuleView: NSView {
 
     func apply(theme: AdaptiveChromeTheme, animated: Bool) {
         self.isDarkMode = theme.prefersLightInk
+        if isHidden {
+            pendingTheme = theme
+            return
+        }
+        pendingTheme = nil
         let hdrDisabled = BrowserSettings.shared.isToolbarGlassHDRDisabled
-        let appearanceName: NSAppearance.Name = theme.prefersLightInk ? .darkAqua : .aqua
-        glassView.appearance = NSAppearance(named: appearanceName)
-        if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
+        let resolvedTint: NSColor? = {
             if hdrDisabled {
-                gv.tintColor = theme.glassTintColor ?? (theme.prefersLightInk
+                return theme.glassTintColor ?? (theme.prefersLightInk
                     ? NSColor(srgbRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.42)
                     : NSColor.black.withAlphaComponent(0.065))
-            } else {
-                gv.tintColor = theme.glassTintColor
             }
-            HDRColorFactory.applyToolbarGlassHDRPolicy(
-                disabled: hdrDisabled,
-                recursivelyTo: gv.layer
-            )
-        }
+            return theme.glassTintColor
+        }()
+        glassView.apply(
+            prefersLightInk: theme.prefersLightInk,
+            tintColor: resolvedTint,
+            hdrDisabled: hdrDisabled,
+            animated: animated
+        )
         sdrOutlineView.apply(enabled: hdrDisabled, isDark: theme.prefersLightInk)
         for btn in iconButtons {
             btn.applyDarkMode(isDarkMode)

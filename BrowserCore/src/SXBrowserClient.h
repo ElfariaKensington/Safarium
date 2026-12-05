@@ -319,6 +319,10 @@ class SXBrowserClient : public CefClient,
   void TimeoutDevToolsCall(int reqId);
   // Pending generic DevTools calls by message id (guarded by pending_mutex_).
   std::unordered_map<int, std::function<void(bool, const std::string&)>> devtools_calls_;
+  // Chromium re-fires OnFaviconURLChange on every resize (a Web Inspector splitter drag sent one per step); only
+  // download again when the icon list or the page's favicon generation changes.
+  std::string last_favicon_request_key_;
+  NSUInteger last_favicon_request_gen_ = 0;
 
   __weak SXBrowserTab* tab_ = nil;
   mutable std::mutex tab_mutex_;

@@ -397,6 +397,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
 
     var contentView: NSView { sxTab?.contentView ?? fallbackView }
     var authPopupContainerView: NSView? { sxTab?.authPopupContainerView }
+    var authPopupWindow: NSWindow? { sxTab?.authPopupWindow }
     var hasActiveAuthPopup: Bool { sxTab?.hasActiveAuthPopup ?? false }
     var activeAuthPopupURL: URL? { sxTab?.activeAuthPopupURL }
     var isStartPage: Bool { nativePageMode == .start }

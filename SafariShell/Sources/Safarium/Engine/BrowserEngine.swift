@@ -301,6 +301,7 @@ protocol BrowserTabEngine: AnyObject {
     func sendDevToolsMethod(_ method: String, params: [String: Any]?, timeout: TimeInterval,
                             completion: @escaping (Bool, [String: Any]) -> Void)
     var authPopupContainerView: NSView? { get }
+    var authPopupWindow: NSWindow? { get }
     var hasActiveAuthPopup: Bool { get }
     var activeAuthPopupURL: URL? { get }
     func executeJavaScriptInAuthPopup(_ script: String)
@@ -389,6 +390,7 @@ extension BrowserTabEngine {
     var connectionSecurityState: ConnectionSecurityState { .internalPage }
     var connectionSecurityHost: String? { nil }
     var authPopupContainerView: NSView? { nil }
+    var authPopupWindow: NSWindow? { nil }
     var hasActiveAuthPopup: Bool { false }
     var activeAuthPopupURL: URL? { nil }
 

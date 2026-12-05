@@ -160,9 +160,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let webViewportScrollerView = WebViewportScrollerView()
     private var webViewportScrollerTopConstraint: NSLayoutConstraint?
     private let elasticScrollEngine = ElasticScrollEngine()
-    private var pendingAdaptiveTheme: (theme: AdaptiveChromeTheme, animated: Bool)?
     private var isTrackpadScrollActive: Bool = false
     private var scrollIdleWorkItem: DispatchWorkItem?
+    private var lastAppliedToolbarHDRDisabled: Bool?
     private let webContentHost = WebContentHostView()
     private let nativeVideoOverlay = NativeVideoOverlayContainerView()
     private var webContentTopConstraint: NSLayoutConstraint?
@@ -290,6 +290,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let privateLockOverlay = PrivateWindowLockOverlayView()
     private var isPrivateWindowLocked: Bool = false
     private var privateResignTime: Date?
+    private var privateAutoLockTimer: Timer?
+    private var privateLockObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
+    /// Auxiliary windows (popovers, sheets, devtools, sign-in popups) made invisible while locked, with their prior state.
+    private var privateLockHiddenWindows: [(window: NSWindow, alpha: CGFloat, ignoresMouse: Bool)] = []
+    private weak var privateLockSavedResponder: NSResponder?
+    private var privateLockTransitionToken: Int = 0
+    /// True while this Private window's content is hidden behind the lock overlay.
+    var isPrivacyLocked: Bool { isPrivateWindowLocked }
     private var allowedHTTPHosts: Set<String> = []
     private var tabLastActiveAt: [String: Date] = [:]
     private var pinnedTabIDs: Set<String> = []
@@ -1643,13 +1651,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         elasticScrollEngine.onElasticInteractionChanged = { [weak self] active in
             guard let self else { return }
             self.activeTab?.setScrollInteractionActive(active || self.isTrackpadScrollActive)
-            if !active && !self.isTrackpadScrollActive, let pending = self.pendingAdaptiveTheme {
-                self.pendingAdaptiveTheme = nil
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.elasticScrollEngine.isElasticInteractionActive, !self.isTrackpadScrollActive else { return }
-                    self.applyAdaptiveTheme(pending.theme, animated: pending.animated)
-                }
-            }
         }
 
         historyPageView.onOpenURL = { [weak self] url, openInNewTab in
@@ -2079,7 +2080,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             } else if key == BrowserSettings.Key.autoCloseTabs {
                 self.pruneExpiredInactiveTabs()
             } else if key == BrowserSettings.Key.touchIDLockedPrivate && !BrowserSettings.shared.requireTouchIDForPrivate {
-                self.unlockPrivateWindowImmediately()
+                self.privateAutoLockTimer?.invalidate()
+                self.privateAutoLockTimer = nil
+                self.privateResignTime = nil
+                self.unlockPrivateWindow(animated: true)
             } else if key == BrowserSettings.Key.preventTracking {
                 for tab in self.tabs {
                     let rawHost = tab.currentURL?.isWebURL == true ? (tab.currentURL?.host ?? "") : ""
@@ -2172,6 +2176,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         privateLockOverlay.onUnlockRequested = { [weak self] in
             self?.authenticateAndUnlockPrivateWindow()
         }
+        installPrivateLockObservers()
 
         findBarView.onSearchChanged = { [weak self] query in
             guard let self, let tab = self.activeTab, !tab.isStartPage else { return }
@@ -2222,6 +2227,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         //    + click outside ANYWHERE unfocuses address bar immediately (including live Chromium webview, Start Page, sidebar, toolbar)
         mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .flagsChanged, .mouseMoved]) { [weak self] event in
             guard let self, let win = self.window else { return event }
+            if self.isPrivateWindowLocked, event.window === win { return event }
 
             // Dynamically suppress WindowServer's native titlebar drag hijack while hovering over
             // any extensions capsule, the tab track, or while Command is held in the active Safarium window.
@@ -2311,7 +2317,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         // 2. Middle-click (`buttonNumber == 2`) on ANY tab slot closes that tab (disabled when only 1 tab is open).
         middleClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseUp]) { [weak self] event in
-            guard let self, event.window === self.window, event.buttonNumber == 2 else { return event }
+            guard let self, event.window === self.window, event.buttonNumber == 2, !self.isPrivateWindowLocked else { return event }
             if event.type == .otherMouseDown {
                 let hitID = self.tabIDAtWindowPoint(event.locationInWindow)
                 guard let hitID else {
@@ -2341,7 +2347,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
         // 2b. Native macOS right-click on toolbar background / native toolbar buttons -> "Customize Toolbar…"
         rightClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] event in
-            guard let self, event.window === self.window else { return event }
+            guard let self, event.window === self.window, !self.isPrivateWindowLocked else { return event }
             let ptInToolbar = self.toolbarBarView.convert(event.locationInWindow, from: nil)
             guard self.toolbarBarView.bounds.contains(ptInToolbar) else { return event }
 
@@ -2386,6 +2392,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 || (event.window == nil && win.isKeyWindow)
                 || (win.childWindows?.contains(where: { $0 === event.window }) == true)
             guard isSameOrChildWindow else { return event }
+            if self.isPrivateWindowLocked {
+                return self.filterKeyDownWhilePrivateLocked(event)
+            }
             // Strip `.numericPad` & `.function` (always set on macOS arrow/page/home/end keys!)
             let primaryMods = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let isEditingAppKitText = (win.firstResponder is NSTextView)
@@ -2606,7 +2615,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if PinchGestureCoordinator.debugPinch {
                 fputs("[pinch] monitor ownWindow=\(event.window === self?.window) loc=\(event.locationInWindow)\n", stderr)
             }
-            guard let self, event.window === self.window else { return event }
+            guard let self, event.window === self.window, !self.isPrivateWindowLocked else { return event }
             if self.elasticScrollEngine.isOverscrolling {
                 self.elasticScrollEngine.resetImmediately()
             }
@@ -2620,6 +2629,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .swipe]) { [weak self] event in
             guard let self,
                   event.window === self.window,
+                  !self.isPrivateWindowLocked,
                   let tab = self.activeTab,
                   !self.tabOverviewView.isPresented,
                   !self.addressBarPopover.isShown,
@@ -2952,17 +2962,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 self.selectTab(at: idx)
             }
         )
-        let wasPinchActive = pinchCoordinator.isActive
         let t0 = PinchGestureCoordinator.debugPinch ? CACurrentMediaTime() : 0
         let consumed = pinchCoordinator.handleMagnify(e, context: ctx)
         if PinchGestureCoordinator.debugPinch {
             fputs(String(format: "[pinch] work=%.2fms phase=%d\n", (CACurrentMediaTime() - t0) * 1000, Int(e.phase.rawValue)), stderr)
-        }
-        if wasPinchActive && !pinchCoordinator.isActive && !isTrackpadScrollActive && !elasticScrollEngine.isElasticInteractionActive {
-            if let pending = pendingAdaptiveTheme {
-                pendingAdaptiveTheme = nil
-                applyAdaptiveTheme(pending.theme, animated: pending.animated)
-            }
         }
         return consumed
     }
@@ -3729,10 +3732,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         isTrackpadScrollActive = false
         guard !elasticScrollEngine.isElasticInteractionActive && !pinchCoordinator.isActive else { return }
         activeTab?.setScrollInteractionActive(false)
-        if let pending = pendingAdaptiveTheme {
-            pendingAdaptiveTheme = nil
-            applyAdaptiveTheme(pending.theme, animated: pending.animated)
-        }
     }
 
     private func resolveSwipeSnapshot(for direction: SwipeNavigationController.Direction) -> NavigationSnapshotPayload? {
@@ -3918,12 +3917,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         scrollIdleWorkItem?.cancel()
         scrollIdleWorkItem = nil
         isTrackpadScrollActive = false
-        // chromeController.currentTheme already holds a deferred theme; apply it now, or the incoming tab's
-        // identical theme would be skipped as redundant and the bar would keep the older palette.
-        if let pending = pendingAdaptiveTheme {
-            pendingAdaptiveTheme = nil
-            applyAdaptiveTheme(pending.theme, animated: false)
-        }
         dismissAddressBarPopover()
         if tabAddressBar.isAddressBarEditing {
             tabAddressBar.endAddressEditing(restoreURL: true)
@@ -6813,13 +6806,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         if let active = activeTab {
             tabLastActiveAt[active.tabID] = Date()
-            let cleanTitle = active.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let baseTitle = cleanTitle.isEmpty ? (isPrivate ? "Safarium — Private" : "Safarium") : cleanTitle
-            let winTitle = isPrivate && !baseTitle.contains("Private") ? "\(baseTitle) — Private" : baseTitle
-            if window?.title != winTitle {
-                window?.title = winTitle
-            }
         }
+        syncWindowTitle()
         publishForegroundTabForExtensions()
     }
 
@@ -7790,37 +7778,74 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         refreshExtensionsForActiveTab(animated: false)
     }
 
-    private func applyAdaptiveTheme(_ theme: AdaptiveChromeTheme, animated: Bool) {
-        // Never stall active trackpad scroll, momentum glide, pinch zoom, or 120Hz rubber-band spring with a
-        // synchronous NSWindow.appearance / AppKit re-theme pass; defer AppKit chrome until motion settles,
-        // while still updating the GPU-only fixed-header gradient on `toolbarFrostView` immediately so docking
-        // sticky headers never leave a lagging gap.
-        let isWebpage = (activeTab?.isNativeInternalPage == false) && tabLoadErrors[activeTab?.tabID ?? ""] == nil
-        if isWebpage && (isTrackpadScrollActive || elasticScrollEngine.isElasticInteractionActive || pinchCoordinator.isActive) {
-            pendingAdaptiveTheme = (theme, animated)
-            if let tab = activeTab {
-                let activeFixed = resolvedFixedHeaderColor(for: tab)
-                let activeColor = activeFixed ?? theme.sampledColor
-                toolbarFrostView.apply(
-                    prefersLightInk: theme.prefersLightInk,
-                    sampledColor: activeColor,
-                    customVeilColor: nil,
-                    fixedHeaderColor: activeFixed,
-                    animated: animated
-                )
-                if !sidebarView.isHidden {
-                    sidebarView.applyTintColor(activeColor, prefersLightInk: theme.prefersLightInk, animated: animated)
-                }
-            }
+    private var pendingWindowAppearance: NSAppearance?
+    private var windowAppearanceSyncWork: DispatchWorkItem?
+
+    private func cancelWindowAppearanceSync() {
+        windowAppearanceSyncWork?.cancel()
+        windowAppearanceSyncWork = nil
+        pendingWindowAppearance = nil
+    }
+
+    /// Applies the window appearance once colour changes have stopped for a moment and nothing is scrolling, pinching
+    /// or rubber-banding, so its window-wide relayout never lands inside a gesture or a run of band crossings.
+    private func scheduleWindowAppearanceSync(_ appearance: NSAppearance?, delay: TimeInterval = 0.35) {
+        guard let win = window else { return }
+        if win.appearance?.name == appearance?.name {
+            cancelWindowAppearanceSync()
             return
         }
-        pendingAdaptiveTheme = nil
+        pendingWindowAppearance = appearance
+        windowAppearanceSyncWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let win = self.window else { return }
+            self.windowAppearanceSyncWork = nil
+            if self.isTrackpadScrollActive || self.elasticScrollEngine.isElasticInteractionActive || self.pinchCoordinator.isActive {
+                self.scheduleWindowAppearanceSync(self.pendingWindowAppearance, delay: 0.25)
+                return
+            }
+            let target = self.pendingWindowAppearance
+            self.pendingWindowAppearance = nil
+            if win.appearance?.name != target?.name {
+                win.appearance = target
+            }
+            win.backgroundColor = self.chromeController.currentTheme.sampledColor
+        }
+        windowAppearanceSyncWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func applyAdaptiveTheme(_ theme: AdaptiveChromeTheme, animated: Bool) {
+        let debugStart = ScrollDebugLog.isEnabled ? CACurrentMediaTime() : 0
+        if ScrollDebugLog.isEnabled {
+            DispatchQueue.main.async {
+                ScrollDebugLog.write(String(format: "color %.4f theme main thread free again", CACurrentMediaTime()))
+            }
+        }
+        defer {
+            if ScrollDebugLog.isEnabled {
+                ScrollDebugLog.write(String(format: "color %.4f theme lightInk=%d scrolling=%d took=%.1fms", debugStart,
+                    theme.prefersLightInk ? 1 : 0, (self.isTrackpadScrollActive || self.elasticScrollEngine.isElasticInteractionActive) ? 1 : 0, (CACurrentMediaTime() - debugStart) * 1000))
+            }
+        }
+        // The theme applies at once, during scroll, momentum, pinch and rubber-band too: the page under the toolbar
+        // changes colour mid-gesture and the controls must follow it on the same frame. The flip is kept cheap enough
+        // for that (control stacks keep a fixed appearance, so nothing re-measures); only the window-wide appearance
+        // waits for an idle moment (scheduleWindowAppearanceSync).
+        let isWebpage = (activeTab?.isNativeInternalPage == false) && tabLoadErrors[activeTab?.tabID ?? ""] == nil
         let effectiveTheme = theme
 
         // Sync NSWindow appearance so macOS 27 Tahoe renders authentic dark/light Liquid Glass
-        // traffic lights (including unfocused glass rims) matching the live toolbar theme.
-        if let win = window, win.appearance?.name != effectiveTheme.preferredAppearance?.name {
-            win.appearance = effectiveTheme.preferredAppearance
+        // traffic lights (including unfocused glass rims) matching the live toolbar theme. On a web page's animated
+        // colour change it waits for an idle moment: the window-wide appearance change walks every view in the
+        // window, while the toolbar controls swap immutable light/dark glass surfaces on the GPU immediately.
+        if isWebpage && animated {
+            scheduleWindowAppearanceSync(effectiveTheme.preferredAppearance)
+        } else {
+            cancelWindowAppearanceSync()
+            if let win = window, win.appearance?.name != effectiveTheme.preferredAppearance?.name {
+                win.appearance = effectiveTheme.preferredAppearance
+            }
         }
 
         if let host = notifyMeBannerHost {
@@ -7837,11 +7862,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if !separateTabStripView.isHidden {
             separateTabStripView.apply(theme: effectiveTheme)
         }
-        favoritesBarView.apply(
-            theme: effectiveTheme,
-            isStartPage: activeTab?.isStartPage == true,
-            hasFindBarBelow: isFindBarVisible
-        )
+        if !favoritesBarView.isHidden {
+            favoritesBarView.apply(
+                theme: effectiveTheme,
+                isStartPage: activeTab?.isStartPage == true,
+                hasFindBarBelow: isFindBarVisible
+            )
+        }
         if !verticalTabRailView.isHidden {
             verticalTabRailView.apply(theme: effectiveTheme)
         }
@@ -7852,7 +7879,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if tabOverviewView.isPresented {
             tabOverviewView.apply(theme: effectiveTheme)
         }
-        addressBarPopover.applyTheme(isDark: effectiveTheme.prefersLightInk)
+        if addressBarPopover.isShown {
+            addressBarPopover.applyTheme(isDark: effectiveTheme.prefersLightInk)
+        }
         if pageMenuPopover.isShown {
             pageMenuPopover.applyTheme(isDark: effectiveTheme.prefersLightInk)
         }
@@ -7887,8 +7916,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let disableToolbarHDR = BrowserSettings.shared.isToolbarGlassHDRDisabled
         toolbarSDRClampOverlay.isClampActive = disableToolbarHDR
         verticalRailSDRClampOverlay.isClampActive = disableToolbarHDR && !verticalTabRailView.isHidden
-        HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableToolbarHDR, recursivelyTo: toolbarBarView.layer)
-        HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableToolbarHDR, recursivelyTo: verticalTabRailView.layer)
+        if disableToolbarHDR || lastAppliedToolbarHDRDisabled != disableToolbarHDR {
+            lastAppliedToolbarHDRDisabled = disableToolbarHDR
+            HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableToolbarHDR, recursivelyTo: toolbarBarView.layer)
+            if !verticalTabRailView.isHidden {
+                HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: disableToolbarHDR, recursivelyTo: verticalTabRailView.layer)
+            }
+        }
         webViewportScrollerView.setSurfaceDark(isWebpage ? theme.prefersLightInk : effectiveTheme.prefersLightInk)
 
         let pageBackdropColor = isWebpage
@@ -7902,7 +7936,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         toolbarBottomHairline.layer?.backgroundColor = effectiveTheme.toolbarBottomHairlineColor.cgColor
         CATransaction.commit()
 
-        window?.backgroundColor = effectiveTheme.sampledColor
+        if !(isWebpage && animated) {
+            window?.backgroundColor = effectiveTheme.sampledColor
+        }
     }
 
     // MARK: - NSWindowDelegate
@@ -8503,14 +8539,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if !isNotifyMeBannerDismissed && displayedNotifyMeTasks.contains(where: { $0.aiDestination != nil }) {
             renderNotifyMeBanner()
         }
-        if isPrivate && BrowserSettings.shared.requireTouchIDForPrivate {
-            if let resignedAt = privateResignTime, Date().timeIntervalSince(resignedAt) >= 60.0 {
-                lockPrivateWindow()
-            }
-            privateResignTime = nil
-            if isPrivateWindowLocked {
-                authenticateAndUnlockPrivateWindow()
-            }
+        privateAutoLockTimer?.invalidate()
+        privateAutoLockTimer = nil
+        // Fallback for a timer that App Nap delayed: the elapsed wall-clock time still decides.
+        if privateLockEnabled, let resignedAt = privateResignTime,
+           Date().timeIntervalSince(resignedAt) >= Self.privateAutoLockDelay {
+            lockPrivateWindow(animated: true)
+        }
+        privateResignTime = nil
+        if isPrivateWindowLocked {
+            authenticateAndUnlockPrivateWindow()
         }
     }
 
@@ -8519,9 +8557,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         window?.isMovable = true
         verticalTabRailView.dismissHoverPill()
         tabHoverPreviewController.dismiss(animated: false)
-        if isPrivate && BrowserSettings.shared.requireTouchIDForPrivate && !tabs.isEmpty {
-            privateResignTime = Date()
-        }
+        schedulePrivateAutoLock()
     }
 
     private func handleTabHoverPreview(tabID: String, anchorView: NSView, hovered: Bool, isVertical: Bool) {
@@ -8910,29 +8946,254 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
     }
 
-    private func lockPrivateWindow() {
-        isPrivateWindowLocked = true
-        privateLockOverlay.resetScannerState()
-        privateLockOverlay.isHidden = false
-        privateLockOverlay.alphaValue = 1.0
+    // MARK: - Private Browsing lock
+
+    private var privateLockEnabled: Bool { isPrivate && BrowserSettings.shared.requireTouchIDForPrivate }
+
+    /// How long a Private window may sit unused (not key) before it locks. `SAFARIUM_PRIVATE_LOCK_DELAY` overrides for tests.
+    static var privateAutoLockDelay: TimeInterval {
+        if let raw = ProcessInfo.processInfo.environment["SAFARIUM_PRIVATE_LOCK_DELAY"],
+           let value = TimeInterval(raw), value >= 1 {
+            return value
+        }
+        return 60.0
     }
 
-    private func unlockPrivateWindowImmediately() {
+    /// Arms the away timer when the window stops being key, so the lock lands while the user is gone
+    /// instead of the moment they come back.
+    private func schedulePrivateAutoLock() {
+        privateAutoLockTimer?.invalidate()
+        privateAutoLockTimer = nil
+        guard privateLockEnabled, !tabs.isEmpty, !isPrivateWindowLocked else { return }
+        privateResignTime = Date()
+        let timer = Timer(timeInterval: Self.privateAutoLockDelay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.privateAutoLockTimer = nil
+            if self.privateLockFocusIsWithinWindow {
+                // Still in use through one of its own sheets, popovers or sign-in popups: restart the clock.
+                self.schedulePrivateAutoLock()
+                return
+            }
+            self.lockPrivateWindow(animated: true)
+        }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        privateAutoLockTimer = timer
+    }
+
+    /// Key focus is on this window or on a window that belongs to it (sheet, child, sign-in popup).
+    private var privateLockFocusIsWithinWindow: Bool {
+        guard NSApp.isActive, let window, let key = NSApp.keyWindow else { return false }
+        if key === window { return true }
+        if key.sheetParent === window || key.parent === window { return true }
+        return tabs.contains { $0.authPopupWindow === key }
+    }
+
+    private func installPrivateLockObservers() {
+        guard isPrivate, privateLockObservers.isEmpty else { return }
+        let workspace = NSWorkspace.shared.notificationCenter
+        let distributed = DistributedNotificationCenter.default()
+        let lockNow: (Notification) -> Void = { [weak self] _ in
+            // Lock synchronously (no fade) so the overlay is committed before the display sleeps or the lock screen shows.
+            self?.lockPrivateWindow(animated: false)
+        }
+        let userReturned: (Notification) -> Void = { [weak self] _ in
+            self?.privateLockUserReturned()
+        }
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            privateLockObservers.append((workspace, workspace.addObserver(forName: name, object: nil, queue: .main, using: lockNow)))
+        }
+        privateLockObservers.append((workspace, workspace.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main, using: userReturned)))
+        for name in ["com.apple.screenIsLocked", "com.apple.screensaver.didstart"] {
+            privateLockObservers.append((distributed, distributed.addObserver(
+                forName: Notification.Name(name), object: nil, queue: .main, using: lockNow)))
+        }
+        for name in ["com.apple.screenIsUnlocked", "com.apple.screensaver.didstop"] {
+            privateLockObservers.append((distributed, distributed.addObserver(
+                forName: Notification.Name(name), object: nil, queue: .main, using: userReturned)))
+        }
+        // A sheet of this window becoming key means the user came back to it.
+        privateLockObservers.append((NotificationCenter.default, NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, let key = note.object as? NSWindow, key !== self.window,
+                  key.sheetParent === self.window else { return }
+            self.privateLockUserReturned()
+        }))
+    }
+
+    private func removePrivateLockObservers() {
+        for entry in privateLockObservers {
+            entry.center.removeObserver(entry.token)
+        }
+        privateLockObservers.removeAll()
+        privateAutoLockTimer?.invalidate()
+        privateAutoLockTimer = nil
+    }
+
+    private func privateLockUserReturned() {
+        guard isPrivateWindowLocked, privateLockFocusIsWithinWindow else { return }
+        authenticateAndUnlockPrivateWindow()
+    }
+
+    private func lockPrivateWindow(animated: Bool) {
+        privateAutoLockTimer?.invalidate()
+        privateAutoLockTimer = nil
+        guard privateLockEnabled, !tabs.isEmpty, !isPrivateWindowLocked else { return }
+        isPrivateWindowLocked = true
+        privateLockTransitionToken &+= 1
+        guard let window else { return }
+
+        tabHoverPreviewController.dismiss(animated: false)
+        // Keyboard focus must leave the page: keystrokes would otherwise still reach it under the overlay.
+        let responder = window.firstResponder
+        if let editor = responder as? NSTextView, editor.isFieldEditor, let owner = editor.delegate as? NSView {
+            privateLockSavedResponder = owner
+        } else if let view = responder as? NSView, view !== privateLockOverlay, !view.isDescendant(of: privateLockOverlay) {
+            privateLockSavedResponder = view
+        } else {
+            privateLockSavedResponder = nil
+        }
+        privateLockOverlay.resetScannerState()
+        privateLockOverlay.armUnlock { [weak self] in
+            self?.unlockPrivateWindow(animated: true)
+        }
+        privateLockOverlay.isHidden = false
+        window.makeFirstResponder(privateLockOverlay)
+        window.isMovable = true
+        hideAuxiliaryWindowsForPrivateLock()
+        // VoiceOver must not walk into the page, tab titles or toolbar behind the overlay.
+        rootView.setAccessibilityChildren([privateLockOverlay])
+        syncWindowTitle()
+
+        let visible = window.isVisible && window.occlusionState.contains(.visible)
+        privateLockOverlay.layer?.removeAllAnimations()
+        privateLockOverlay.alphaValue = 1.0
+        if animated && visible && !MotionPreference.reduced, let layer = privateLockOverlay.layer {
+            // Explicit from-value: an alpha set to 0 and animated to 1 in the same transaction animates from the
+            // uncommitted presentation value (1) and snaps in.
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.0
+            fade.toValue = 1.0
+            fade.duration = 0.42
+            fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.61, 0.36, 1.0)
+            layer.add(fade, forKey: "sxPrivateLockFade")
+            privateLockOverlay.playLockedEntrance()
+        } else {
+            CATransaction.flush()
+        }
+    }
+
+    private func unlockPrivateWindow(animated: Bool) {
         privateLockOverlay.cancelPendingAuthentication()
+        guard isPrivateWindowLocked else { return }
         isPrivateWindowLocked = false
-        privateLockOverlay.isHidden = true
+        privateResignTime = nil
+        privateLockTransitionToken &+= 1
+        let token = privateLockTransitionToken
+
+        restoreAuxiliaryWindowsAfterPrivateLock()
+        rootView.setAccessibilityChildren(nil)
+        syncWindowTitle()
+        if let window, let saved = privateLockSavedResponder as? NSView, saved.window === window {
+            window.makeFirstResponder(saved)
+        }
+        privateLockSavedResponder = nil
+
+        let visible = (window?.isVisible ?? false) && (window?.occlusionState.contains(.visible) ?? false)
+        guard animated && visible && !MotionPreference.reduced else {
+            privateLockOverlay.isHidden = true
+            privateLockOverlay.alphaValue = 1.0
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.28
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0)
+            ctx.allowsImplicitAnimation = true
+            privateLockOverlay.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self, self.privateLockTransitionToken == token, !self.isPrivateWindowLocked else { return }
+            self.privateLockOverlay.isHidden = true
+            self.privateLockOverlay.alphaValue = 1.0
+        })
+    }
+
+    /// The window title shows in the Window menu, Mission Control and the Dock; a locked window must not leak the page title.
+    private func syncWindowTitle() {
+        guard let active = activeTab else { return }
+        let winTitle: String
+        if isPrivateWindowLocked {
+            winTitle = "Private Browsing"
+        } else {
+            let cleanTitle = active.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseTitle = cleanTitle.isEmpty ? (isPrivate ? "Safarium — Private" : "Safarium") : cleanTitle
+            winTitle = isPrivate && !baseTitle.contains("Private") ? "\(baseTitle) — Private" : baseTitle
+        }
+        if window?.title != winTitle {
+            window?.title = winTitle
+        }
     }
 
     private func authenticateAndUnlockPrivateWindow() {
+        guard isPrivateWindowLocked else { return }
         privateLockOverlay.beginBiometricUnlock(
-            reason: "Unlock Private Browsing in Safarium",
+            reason: "unlock Private Browsing",
             onUnlocked: { [weak self] in
-                self?.unlockPrivateWindowImmediately()
+                self?.unlockPrivateWindow(animated: true)
             }
         )
     }
 
+    /// Popovers, sheets, devtools and sign-in popups draw above the overlay; make them invisible and inert while locked.
+    private func hideAuxiliaryWindowsForPrivateLock() {
+        guard let window else { return }
+        var targets: [NSWindow] = window.childWindows ?? []
+        if let sheet = window.attachedSheet { targets.append(sheet) }
+        for tab in tabs {
+            if let popup = tab.authPopupWindow, popup.isVisible { targets.append(popup) }
+        }
+        for target in targets where !privateLockHiddenWindows.contains(where: { $0.window === target }) {
+            privateLockHiddenWindows.append((target, target.alphaValue, target.ignoresMouseEvents))
+            target.alphaValue = 0
+            target.ignoresMouseEvents = true
+        }
+    }
+
+    private func restoreAuxiliaryWindowsAfterPrivateLock() {
+        for entry in privateLockHiddenWindows {
+            entry.window.alphaValue = entry.alpha
+            entry.window.ignoresMouseEvents = entry.ignoresMouse
+        }
+        privateLockHiddenWindows.removeAll()
+    }
+
+    /// Locked: only app/window-level shortcuts that never reveal or act on this window's tabs get through.
+    private func filterKeyDownWhilePrivateLocked(_ event: NSEvent) -> NSEvent? {
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        let editingPassword = privateLockOverlay.isEditingPassword
+        if mods.contains(.command) {
+            if ["q", "h", "m", "n", "`", ","].contains(key) { return event }
+            if key == "w" && mods.contains(.shift) { return event }         // Close Window
+            if key == "f" && mods.contains(.control) { return event }       // Enter/Exit Full Screen
+            if editingPassword && ["a", "c", "v", "x", "z"].contains(key)
+                && !mods.contains(.control) && !mods.contains(.option) {
+                return event
+            }
+            return nil
+        }
+        if editingPassword { return event }
+        if event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49 { // Return, Enter, Space
+            authenticateAndUnlockPrivateWindow()
+        }
+        return nil
+    }
+
     func windowWillClose(_ notification: Notification) {
+        removePrivateLockObservers()
+        restoreAuxiliaryWindowsAfterPrivateLock()
         closeNotifyMe(restoreFocus: false)
         NotificationCenter.default.removeObserver(self, name: NotifyMeService.tasksDidChange, object: nil)
         memoryPressureSource?.cancel()
@@ -9341,8 +9602,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             viewportHeight: vh,
             canInnerScrollUp: tab.canInnerScrollUp,
             canInnerScrollDown: tab.canInnerScrollDown,
-            isReloadableWebPage: !tab.isNativeInternalPage,
+            isReloadableWebPage: !tab.isNativeInternalPage && tab.pageScale <= 1.01,
             isPageLoading: tab.isLoading,
+            pageScale: tab.pageScale,
             resyncEstimate: isFreshTelemetry
         )
         if tab === activeTab {
@@ -9399,9 +9661,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdatePageScale pageScale: CGFloat, isPinching: Bool) {
         _ = pageScale
-        _ = isPinching
         if tab === activeTab {
-            syncElasticMetrics(for: tab, isFreshTelemetry: false)
+            syncElasticMetrics(for: tab, isFreshTelemetry: !isPinching)
         }
     }
 
@@ -9470,6 +9731,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didSampleTopEdgeColor sample: TopEdgeColorSample) {
+        if ScrollDebugLog.isEnabled {
+            let c = sample.color.usingColorSpace(.sRGB) ?? sample.color
+            ScrollDebugLog.write(String(format: "color %.4f edge rgb=%d,%d,%d active=%d scroll=%d", CACurrentMediaTime(),
+                Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255),
+                tab === activeTab ? 1 : 0, isTrackpadScrollActive ? 1 : 0))
+        }
         guard tab === activeTab else {
             onScreenSampledTabIDs.remove(tab.tabID)
             return
@@ -13065,6 +13332,43 @@ final class PrivateWindowLockOverlayView: NSView, NSTextFieldDelegate {
         scannerView.setState(.idle, animated: false)
     }
 
+    /// Sets the unlock action before any biometric attempt, so the inline password works on its own too.
+    func armUnlock(_ onUnlocked: @escaping () -> Void) {
+        pendingUnlockHandler = onUnlocked
+    }
+
+    /// The inline password field is being edited (its field editor has keyboard focus).
+    var isEditingPassword: Bool {
+        guard mode == .password, !passwordField.isHidden,
+              let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor else { return false }
+        return editor.delegate === passwordField
+    }
+
+    /// Lock content settles in (slight scale-up + fade) while the overlay itself fades over the page.
+    func playLockedEntrance() {
+        guard !MotionPreference.reduced else { return }
+        for view in [iconContainer, titleLabel, subtitleLabel, actionSlot] {
+            view.wantsLayer = true
+            guard let layer = view.layer else { continue }
+            let bounds = layer.bounds
+            let scale = CABasicAnimation(keyPath: "transform")
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, bounds.midX, bounds.midY, 0)
+            t = CATransform3DScale(t, 0.96, 0.96, 1)
+            t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+            scale.fromValue = NSValue(caTransform3D: t)
+            scale.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.0
+            fade.toValue = 1.0
+            let group = CAAnimationGroup()
+            group.animations = [scale, fade]
+            group.duration = 0.5
+            group.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.61, 0.36, 1.0)
+            layer.add(group, forKey: "sxLockEntrance")
+        }
+    }
+
     func cancelPendingAuthentication() {
         evaluationInFlight = false
         activeAuthenticator?.invalidate()
@@ -13076,10 +13380,7 @@ final class PrivateWindowLockOverlayView: NSView, NSTextFieldDelegate {
         pendingUnlockHandler = onUnlocked
         guard !evaluationInFlight else { return }
         let auth = authenticatorFactory()
-        guard auth.canEvaluateDeviceOwnerAuth || auth.canEvaluateBiometricsOrWatch else {
-            onUnlocked()
-            return
-        }
+        // No biometrics (or no auth at all): never fail open, the login password is always required instead.
         if !auth.canEvaluateBiometricsOrWatch {
             switchToPasswordMode(focusField: true)
             scannerView.setState(.fallbackPassword, animated: false)
@@ -13097,8 +13398,10 @@ final class PrivateWindowLockOverlayView: NSView, NSTextFieldDelegate {
         }
         scannerView.setState(.scanning)
         auth.evaluate(reason: reason, allowPasswordFallback: false) { [weak self] outcome in
-            guard let self else { return }
+            // Ignore results from an evaluation that was cancelled or replaced (e.g. the window re-locked meanwhile).
+            guard let self, self.activeAuthenticator === auth else { return }
             self.evaluationInFlight = false
+            self.activeAuthenticator = nil
             switch outcome {
             case .matched:
                 self.scannerView.setState(.matched)
@@ -13157,9 +13460,16 @@ final class PrivateWindowLockOverlayView: NSView, NSTextFieldDelegate {
         return false
     }
 
+    // Takes keyboard focus from the page while locked and swallows input that would otherwise reach it.
+    override var acceptsFirstResponder: Bool { !isHidden }
+    override func keyDown(with event: NSEvent) {}
+    override func keyUp(with event: NSEvent) {}
     override func mouseDown(with event: NSEvent) {}
     override func rightMouseDown(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
     override func scrollWheel(with event: NSEvent) {}
+    override func magnify(with event: NSEvent) {}
+    override func menu(for event: NSEvent) -> NSMenu? { nil }
 }
 
 // MARK: - Exact macOS 27.3 Safari Full-Width `43 pt` Sliding Find Banner (`⌘F` / `⌘G` / `⌘⇧G`)

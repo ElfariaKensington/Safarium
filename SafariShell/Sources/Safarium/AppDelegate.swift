@@ -111,7 +111,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var websitePolicyObserver: NSObjectProtocol?
     private var isWipingAllData: Bool = false
 
+    /// The window controller menu commands act on. A locked Private window is excluded, so no menu
+    /// command can read, reveal or change its tabs until it is unlocked.
     var activeWindowController: SafariWindowController? {
+        guard let resolved = resolvedActiveWindowController, !resolved.isPrivacyLocked else { return nil }
+        return resolved
+    }
+
+    /// The frontmost Safarium window controller, locked or not (for window-level actions such as Close Window).
+    private var resolvedActiveWindowController: SafariWindowController? {
         if let key = NSApp.keyWindow?.windowController as? SafariWindowController {
             return key
         }
@@ -1373,7 +1381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func closeWindowAction() {
         dismissAllExtensionPopovers(restoreParentKey: false)
-        activeWindowController?.window?.performClose(nil)
+        resolvedActiveWindowController?.window?.performClose(nil)
     }
 
     @objc private func closeAllWindowsAction() {
@@ -1385,6 +1393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func newTabAction() {
         dismissAllExtensionPopovers()
+        if resolvedActiveWindowController?.isPrivacyLocked == true { return }
         if let ctrl = activeWindowController {
             let target = BrowserSettings.shared.resolvedNewTabURL(activeTabURL: ctrl.activeWebPageURLString.flatMap { URL(string: $0) })
             ctrl.createNewTab(url: target, activate: true)
@@ -1396,6 +1405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func reopenClosedTabAction() {
         dismissAllExtensionPopovers()
+        if resolvedActiveWindowController?.isPrivacyLocked == true { return }
         if lastClosedWasWindow || activeWindowController == nil {
             reopenClosedWindow(at: recentlyClosedWindows.count - 1)
         } else {

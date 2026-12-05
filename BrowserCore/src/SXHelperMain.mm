@@ -605,7 +605,9 @@ class SXTelemetryV8Handler : public CefV8Handler {
       return true;
     }
     if (name == "reportPageBg" && arguments.size() >= 3) {
-      CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.page_bg");
+      // 4th argument 1: the colour of the content under the toolbar seam (r < 0: unknown) instead of the canvas.
+      const bool edge = arguments.size() >= 4 && arguments[3]->IsInt() && arguments[3]->GetIntValue() == 1;
+      CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create(edge ? "sx.edge_bg" : "sx.page_bg");
       CefRefPtr<CefListValue> args = msg->GetArgumentList();
       args->SetDouble(0, arguments[0]->GetDoubleValue());
       args->SetDouble(1, arguments[1]->GetDoubleValue());
@@ -2753,6 +2755,7 @@ class SXHelperApp : public CefApp,
         (function installReadOnlyFixedHeaderDetector() {
           let lastKey = '';
           let lastPageBgKey = '';
+          let lastEdgeKey = '';
           function notify(hasFixed, rgb) {
             const a = (rgb && rgb.length > 3) ? rgb[3] : 1;
             const key = hasFixed && rgb ? ('1:' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + a.toFixed(2)) : '0';
@@ -3008,6 +3011,53 @@ class SXHelperApp : public CefApp,
             return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
           }
 
+          // Solid colour of the ordinary (non-fixed) content directly under the toolbar seam, or null when it is not
+          // a single flat colour the DOM can vouch for (media, gradients, translucency, filters, shadow DOM, or the
+          // sample points disagree). Lets the toolbar follow colour bands while scrolling without a pixel readback;
+          // the browser still verifies it against a real pixel sample once the page settles.
+          const EDGE_MEDIA_TAGS = { IMG: 1, VIDEO: 1, CANVAS: 1, IFRAME: 1, SVG: 1, svg: 1, PICTURE: 1, EMBED: 1, OBJECT: 1 };
+          function solidColorBehindPoint(x, y, canvasRGB) {
+            let el;
+            try { el = document.elementFromPoint(x, y); } catch (_) { return null; }
+            if (!el) return null;
+            for (let node = el, hop = 0; node && hop < 32; hop++) {
+              if (node === document.documentElement || node === document.body) {
+                let cs;
+                try { cs = window.getComputedStyle(node); } catch (_) { return null; }
+                if (!cs || (cs.backgroundImage && cs.backgroundImage !== 'none')) return null;
+                const bg = parseBgRGBA(cs.backgroundColor);
+                if (bg) return bg[3] >= 0.99 ? bg : null;
+                if (node === document.documentElement) return canvasRGB;
+                node = node.parentElement;
+                continue;
+              }
+              if (EDGE_MEDIA_TAGS[node.tagName] || node.shadowRoot) return null;
+              let cs;
+              try { cs = window.getComputedStyle(node); } catch (_) { return null; }
+              if (!cs) return null;
+              if (cs.backgroundImage && cs.backgroundImage !== 'none') return null;
+              if ((cs.opacity && parseFloat(cs.opacity) < 0.99) || (cs.filter && cs.filter !== 'none') ||
+                  (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+                  (cs.mixBlendMode && cs.mixBlendMode !== 'normal')) return null;
+              const bg = parseBgRGBA(cs.backgroundColor);
+              if (bg) return bg[3] >= 0.99 ? bg : null;
+              node = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+            }
+            return null;
+          }
+          function probeEdgeContentColor(vw, barTop, canvasRGB) {
+            const y = barTop + 3;
+            let ref = null;
+            const xs = [vw * 0.5, vw * 0.1, vw * 0.9];
+            for (let i = 0; i < xs.length; i++) {
+              const c = solidColorBehindPoint(xs[i], y, canvasRGB);
+              if (!c) return null;
+              if (!ref) ref = c;
+              else if (colorDiffMax(c, ref) > 6) return null;
+            }
+            return ref;
+          }
+
           function hasConflictingTopChildPaint(topEl, barNode, barRGB, vw, barTop) {
             let cur = topEl;
             let hops = 0;
@@ -3205,6 +3255,14 @@ class SXHelperApp : public CefApp,
                     reportPageBg(bgRGB[0] / 255, bgRGB[1] / 255, bgRGB[2] / 255);
                   }
                 }
+                // Content colour under the toolbar (4th argument = 1). -1 = unknown: the pixel sampler decides.
+                const edgeRGB = matchedRGB ? null : probeEdgeContentColor(vw, barTop, bgRGB);
+                const edgeKey = edgeRGB ? (edgeRGB[0] + ',' + edgeRGB[1] + ',' + edgeRGB[2]) : 'none';
+                if (edgeKey !== lastEdgeKey) {
+                  lastEdgeKey = edgeKey;
+                  if (edgeRGB) reportPageBg(edgeRGB[0] / 255, edgeRGB[1] / 255, edgeRGB[2] / 255, 1);
+                  else reportPageBg(-1, -1, -1, 1);
+                }
               }
             } catch (_) {}
           }
@@ -3250,11 +3308,12 @@ class SXHelperApp : public CefApp,
           sxTopInset.probeNow = function() { probeFixedHeader(false); };
           // A page restored from the back/forward cache keeps this closure's dedupe state, but the toolbar has
           // shown other pages since: report its colours again.
-          sxTopInset.forgetReported = function() { lastKey = ''; lastPageBgKey = ''; };
+          sxTopInset.forgetReported = function() { lastKey = ''; lastPageBgKey = ''; lastEdgeKey = ''; };
           window.addEventListener('load', scheduleProbe, { passive: true });
           window.addEventListener('pageshow', function() {
             // Always re-sync with browser on BFCache restore so stale fixedHeaderColor never persists.
             lastKey = '';
+            lastEdgeKey = '';
             scheduleProbe();
           }, { passive: true });
           window.addEventListener('scroll', scheduleScrollProbe, { passive: true });
@@ -5219,13 +5278,38 @@ class SXHelperApp : public CefApp,
 
         let activeInnerScrollers = [];
 
-        function isOpaqueInnerScrollSurface(el) {
+        function isOpaqueInnerScrollSurface(el, isLeaf) {
           if (!el || el.nodeType !== 1) return false;
           const tag = el.tagName || '';
-          if (tag === 'IFRAME') return true;
+          if (tag === 'IFRAME') {
+            try {
+              const idoc = el.contentDocument;
+              if (idoc) {
+                const ise = idoc.scrollingElement || idoc.documentElement || idoc.body;
+                if (ise) {
+                  return ((ise.scrollHeight || 0) > (ise.clientHeight || 0) + 2) ||
+                         ((ise.scrollWidth || 0) > (ise.clientWidth || 0) + 2);
+                }
+                return false;
+              }
+            } catch (_) {
+              return true;
+            }
+            return true;
+          }
           // Closed shadow-DOM overlay hosts (e.g. Bitwarden inline autofill menu host) hide an internal
           // scrollable chrome-extension:// iframe that elementFromPoint cannot pierce.
-          if (tag.indexOf('-') > 0 && !el.shadowRoot) {
+          // Only match the exact leaf hit target with empty light DOM so normal light-DOM custom elements
+          // (e.g. YouTube Polymer `<ytd-mini-guide-renderer>` / `<ytd-masthead>`) never hijack root overscroll.
+          if (isLeaf && tag.indexOf('-') > 0 && !el.shadowRoot) {
+            if (el.childElementCount > 0) return false;
+            if (el.childNodes && el.childNodes.length > 0 && (el.textContent || '').trim().length > 0) return false;
+            try {
+              const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+              if (!r || r.width < 32 || r.height < 32) return false;
+            } catch (_) {
+              return false;
+            }
             if (el.hasAttribute && el.hasAttribute('popover')) return true;
             try {
               const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
@@ -5243,10 +5327,11 @@ class SXHelperApp : public CefApp,
             lastCanDown = false;
             lastCanInnerLeft = false;
             lastCanInnerRight = false;
-            syncRootBlinkOverscroll(managedObElements.size > 0);
+            syncRootBlinkOverscroll(false);
             return;
           }
           let canUp = false, canDown = false, canLeft = false, canRight = false;
+          let hasNonOpaqueVertical = false;
           for (let i = 0; i < activeInnerScrollers.length; i++) {
             const rec = activeInnerScrollers[i];
             const el = rec.el;
@@ -5261,9 +5346,10 @@ class SXHelperApp : public CefApp,
               if (rec.containY || (sh > ch + 2 && el.hasAttribute('data-sx-oby'))) {
                 canUp = true;
                 canDown = true;
+                hasNonOpaqueVertical = true;
               } else if (sh > ch + 2) {
-                if (el.scrollTop > 0.5) canUp = true;
-                if (el.scrollTop + ch < sh - 0.5) canDown = true;
+                if (el.scrollTop > 0.5) { canUp = true; hasNonOpaqueVertical = true; }
+                if (el.scrollTop + ch < sh - 0.5) { canDown = true; hasNonOpaqueVertical = true; }
               }
             }
             if (rec.scrollX) {
@@ -5283,7 +5369,7 @@ class SXHelperApp : public CefApp,
           lastCanDown = canDown;
           lastCanInnerLeft = canLeft;
           lastCanInnerRight = canRight;
-          syncRootBlinkOverscroll(true);
+          syncRootBlinkOverscroll(hasNonOpaqueVertical);
         }
 
         function computeInnerScrollState(targetEl, allowHitTest) {
@@ -5302,11 +5388,14 @@ class SXHelperApp : public CefApp,
           let canDown = false;
           let canLeft = false;
           let canRight = false;
+          let hasNonOpaqueVertical = false;
           const root = document.scrollingElement || document.documentElement;
           let hops = 0;
-          while (el && el !== root && el !== document.body && el !== document.documentElement && hops++ < 48) {
+          while (el && el !== root && el !== document.body && el !== document.documentElement && hops < 48) {
+            const isLeaf = (hops === 0);
+            hops++;
             if (el.nodeType === 1) {
-              if (isOpaqueInnerScrollSurface(el)) {
+              if (isOpaqueInnerScrollSurface(el, isLeaf)) {
                 canUp = true;
                 canDown = true;
                 canLeft = true;
@@ -5336,14 +5425,16 @@ class SXHelperApp : public CefApp,
                       containY = true;
                       canUp = true;
                       canDown = true;
+                      hasNonOpaqueVertical = true;
                     } else if (sh > ch + 2) {
                       hasY = true;
                       if (managedY) {
                         canUp = true;
                         canDown = true;
+                        hasNonOpaqueVertical = true;
                       } else {
-                        if (el.scrollTop > 0.5) canUp = true;
-                        if (el.scrollTop + ch < sh - 0.5) canDown = true;
+                        if (el.scrollTop > 0.5) { canUp = true; hasNonOpaqueVertical = true; }
+                        if (el.scrollTop + ch < sh - 0.5) { canDown = true; hasNonOpaqueVertical = true; }
                       }
                     }
                   }
@@ -5382,7 +5473,7 @@ class SXHelperApp : public CefApp,
           lastCanDown = canDown;
           lastCanInnerLeft = canLeft;
           lastCanInnerRight = canRight;
-          syncRootBlinkOverscroll(nextScrollers.length > 0 || managedObElements.size > 0);
+          syncRootBlinkOverscroll(hasNonOpaqueVertical);
         }
 
         let lastY = -1, lastH = -1, lastVH = -1, lastS = -1, lastPinch = false;
@@ -5630,6 +5721,12 @@ class SXHelperApp : public CefApp,
           // Fast O(1) check against the cached inner scroller chain probed at gesture start (`sx.probe_point`),
           // avoiding 120 Hz Shadow-DOM elementFromPoint / getComputedStyle walks during flings.
           refreshCachedInnerScrollState();
+          // If this vertical wheel tick chains into the root document (no inner scroller can absorb it in this
+          // direction), force root overscroll-behavior-y: none immediately so Chromium's compositor root overscroll
+          // can never fire over AppKit's ElasticScrollEngine and clip position:fixed headers/sidebars.
+          if ((e.deltaY < 0 && !lastCanUp) || (e.deltaY > 0 && !lastCanDown)) {
+            syncRootBlinkOverscroll(false);
+          }
           if (activeInnerScrollers.length > 0 || managedObElements.size > 0) {
             scheduleInnerOverscrollSettle();
           }

@@ -1390,6 +1390,22 @@ bool SXBrowserClient::OnProcessMessageReceived(
     return true;
   }
 
+  if (name == "sx.edge_bg") {
+    CefRefPtr<CefListValue> args = message->GetArgumentList();
+    if (!args || args->GetSize() < 3) {
+      return true;
+    }
+    double r = args->GetDouble(0);
+    NSColor* edgeColor = r < 0.0 ? nil
+        : [NSColor colorWithSRGBRed:std::min(1.0, r)
+                              green:std::max(0.0, std::min(1.0, args->GetDouble(1)))
+                               blue:std::max(0.0, std::min(1.0, args->GetDouble(2)))
+                              alpha:1.0];
+    SXDispatchMain(^{
+      [strongTab handleEdgeContentColor:edgeColor];
+    });
+    return true;
+  }
   if (name == "sx.page_bg") {
     CefRefPtr<CefListValue> args = message->GetArgumentList();
     if (!args || args->GetSize() < 3) {
@@ -2327,6 +2343,16 @@ void SXBrowserClient::OnFaviconURLChange(
                    });
 
   NSUInteger gen = [strongTab currentFaviconGeneration];
+  std::string key;
+  for (const auto& u : ranked) {
+    key += u.ToString();
+    key += '\n';
+  }
+  if (gen == last_favicon_request_gen_ && key == last_favicon_request_key_) {
+    return;
+  }
+  last_favicon_request_gen_ = gen;
+  last_favicon_request_key_ = key;
   browser->GetHost()->DownloadImage(
       ranked.front(), true, 64, false,
       new SXFaviconDownloadCallback(strongTab, browser, std::move(ranked), 0, gen));

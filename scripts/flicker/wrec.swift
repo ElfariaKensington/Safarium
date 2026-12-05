@@ -64,5 +64,7 @@ for (i, (t, img)) in out.frames.enumerated() {
     log += String(format: "%d %.4f\n", i, t)
 }
 try? log.write(toFile: outDir + "/times.txt", atomically: true, encoding: .utf8)
+// Host-clock (CACurrentMediaTime) time of frame 0, to line app debug logs up with frames.
+try? String(format: "%.4f\n", out.t0).write(toFile: outDir + "/t0.txt", atomically: true, encoding: .utf8)
 try? String(format: "%.4f", out.t0).write(toFile: outDir + "/t0.txt", atomically: true, encoding: .utf8)
 print("frames:", out.frames.count)

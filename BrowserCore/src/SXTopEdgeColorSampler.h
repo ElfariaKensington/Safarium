@@ -42,6 +42,11 @@ typedef void (^SXTopEdgeStripReadbackProvider)(
 @property (nonatomic, readonly) NSUInteger completedSampleCount;
 @property (nonatomic, readonly) NSUInteger suppressedDuringInteractionCount;
 
+/// Optional: return YES to skip an automatic (non-explicit) readback because the caller already knows the colour
+/// exactly (a DOM edge colour this document's pixels have confirmed). Saves a full-viewport JPEG encode on the
+/// browser main thread after every scroll settle.
+@property (nonatomic, copy, nullable) BOOL (^automaticSampleSkipProvider)(void);
+
 /// Invoked on the main thread when a new distinct top-edge color is sampled.
 @property (nonatomic, copy, nullable) void (^onColorSampled)(NSColor *color, double relativeLuminance);
 
@@ -55,6 +60,9 @@ typedef void (^SXTopEdgeStripReadbackProvider)(
 
 /// Bumps navigation generation and cancels pending/stale samples when navigating to a new URL.
 - (void)notifyNavigationStarted;
+/// The toolbar was just given a colour from another source (the renderer's DOM probe): the next pixel sample is
+/// emitted even when it equals the last one this sampler emitted, so it can confirm or correct that colour.
+- (void)forgetLastEmittedColor;
 
 /// Triggers a clean sample upon main-frame load completion (plus one post-paint settle check).
 - (void)notifyMainFrameLoadEnded;

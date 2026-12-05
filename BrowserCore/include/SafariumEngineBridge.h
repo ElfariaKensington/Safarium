@@ -340,7 +340,10 @@ SX_EXPORT
 /// Pre-allocated AppKit container view hosting opener-preserving Sign in with Apple / OAuth popup WebContents.
 @property (nonatomic, readonly, strong) NSView *authPopupContainerView;
 @property (nonatomic, readonly) BOOL hasActiveAuthPopup;
+/// The standalone window currently showing the auth popup, if presented (hidden while a Private window is locked).
+@property (nonatomic, readonly, nullable) NSWindow *authPopupWindow;
 @property (nonatomic, readonly, strong, nullable) NSURL *activeAuthPopupURL;
+@property (nonatomic, readonly) int authPopupBrowserIdentifier;
 
 @property (nonatomic, readonly, strong, nullable) NSURL *currentURL;
 @property (nonatomic, readonly, copy) NSString *title;

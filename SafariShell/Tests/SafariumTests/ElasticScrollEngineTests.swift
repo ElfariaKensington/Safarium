@@ -958,4 +958,79 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertFalse(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -25, timestamp: 1200.056))
         XCTAssertTrue(engine.isAnimatingRubberBand)
     }
+
+    func testPinchZoomedRubberBandsAtTrueTopAndBottomWithoutMidPageTrigger() {
+        // Page height 4556 CSS px, layout viewport 1153 pt, pinch-zoom 2.5x ->
+        // visual viewport height = 461.2 CSS px, max CSS scrollY = 4094.8, screen maxScrollY = 10237 pt.
+        let engine = makeEngine(scrollY: 0, contentHeight: 4556, viewportHeight: 1153)
+        engine.updateMetrics(
+            scrollY: 0,
+            contentHeight: 4556,
+            viewportHeight: 1153,
+            canInnerScrollUp: false,
+            canInnerScrollDown: false,
+            isReloadableWebPage: false,
+            isPageLoading: false,
+            pageScale: 2.5,
+            resyncEstimate: true
+        )
+        XCTAssertEqual(engine.metrics.maxScrollY, 4556 * 2.5 - 1153, accuracy: 0.1)
+
+        // 1. Pulling down at zoomed top (0) rubber-bands immediately.
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 1300.000))
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: 60, timestamp: 1300.008))
+        XCTAssertGreaterThan(engine.currentOverscrollY, 20.0)
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .ended, deltaX: 0, deltaY: 0, timestamp: 1300.016))
+        engine.resetImmediately()
+
+        // 2. Mid-page upward scroll from CSS y=100 (screen y=250) by 100 screen pt must NOT trigger premature top rubber-band.
+        engine.updateMetrics(
+            scrollY: 100,
+            contentHeight: 4556,
+            viewportHeight: 1153,
+            canInnerScrollUp: false,
+            canInnerScrollDown: false,
+            isReloadableWebPage: false,
+            isPageLoading: false,
+            pageScale: 2.5,
+            resyncEstimate: true
+        )
+        XCTAssertEqual(engine.estimatedScrollY, 250, accuracy: 0.1)
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 1301.000))
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: 100, timestamp: 1301.008))
+        XCTAssertEqual(engine.currentOverscrollY, 0, accuracy: 0.01)
+        XCTAssertEqual(engine.estimatedScrollY, 150, accuracy: 0.1)
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .ended, deltaX: 0, deltaY: 0, timestamp: 1301.016))
+
+        // 3. At true zoomed bottom (even 0.5 CSS px = 1.25 pt shy due to visualViewport.height rounding),
+        //    pulling up rubber-bands smoothly and stays attached across telemetry resyncs.
+        engine.updateMetrics(
+            scrollY: 4094.3,
+            contentHeight: 4556,
+            viewportHeight: 1153,
+            canInnerScrollUp: false,
+            canInnerScrollDown: false,
+            isReloadableWebPage: false,
+            isPageLoading: false,
+            pageScale: 2.5,
+            resyncEstimate: true
+        )
+        XCTAssertFalse(engine.handleDirectTouchEvent(phase: .began, deltaX: 0, deltaY: 0, timestamp: 1302.000))
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -60, timestamp: 1302.008))
+        XCTAssertLessThan(engine.currentOverscrollY, -20.0)
+        // Fresh telemetry 0.5 CSS px shy of exact max must not detach the active bottom stretch.
+        engine.updateMetrics(
+            scrollY: 4094.3,
+            contentHeight: 4556,
+            viewportHeight: 1153,
+            canInnerScrollUp: false,
+            canInnerScrollDown: false,
+            isReloadableWebPage: false,
+            isPageLoading: false,
+            pageScale: 2.5,
+            resyncEstimate: true
+        )
+        XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -40, timestamp: 1302.016))
+        XCTAssertLessThan(engine.currentOverscrollY, -40.0)
+    }
 }
