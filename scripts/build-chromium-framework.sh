@@ -36,7 +36,7 @@ BUILD_DIR="${BROWSERCORE_DIR}/build"
 
 CEF_REPO="${SAFARIUM_CEF_REPO:-https://github.com/ElfariaKensington/cef.git}"
 CEF_BRANCH="8127"
-CEF_VERSION="158.0.6-g227f182-chromium-158.0.8127.89"
+CEF_VERSION="158.0.6-g7ff59ed-chromium-158.0.8127.89"
 CEF_TARBALL="cef_binary_${CEF_VERSION}_macosarm64_minimal.tar.xz"
 CEF_URL="${SAFARIUM_CEF_URL:-https://github.com/ElfariaKensington/cef/releases/download/${CEF_VERSION}/${CEF_TARBALL}}"
 
@@ -113,13 +113,19 @@ build_browsercore() {
 
 case "${MODE}" in
   cef)
-    if [[ ! -d "${CEF_DIR}/Release/Chromium Embedded Framework.framework" ]]; then
+    # The stamp records which prebuilt is unpacked, so bumping CEF_VERSION replaces an older one instead of
+    # silently building against it.
+    CEF_STAMP="${CEF_DIR}/.safarium-cef-version"
+    if [[ ! -d "${CEF_DIR}/Release/Chromium Embedded Framework.framework" ]] \
+        || [[ "$(cat "${CEF_STAMP}" 2>/dev/null)" != "${CEF_VERSION}" ]]; then
       echo "Downloading Safarium prebuilt CEF ${CEF_VERSION} (macosarm64 minimal)..."
+      rm -rf "${CEF_DIR}"
       mkdir -p "${CEF_DIR}"
       curl -fL --progress-bar "${CEF_URL}" -o "${CEF_DIR}/cef_minimal.tar.xz"
       tar -xJf "${CEF_DIR}/cef_minimal.tar.xz" -C "${CEF_DIR}" --strip-components=1
       rm -f "${CEF_DIR}/cef_minimal.tar.xz"
       xattr -cr "${CEF_DIR}" 2>/dev/null || true
+      echo "${CEF_VERSION}" > "${CEF_STAMP}"
     fi
     verify_arm64_framework "${CEF_DIR}/Release/Chromium Embedded Framework.framework"
     build_browsercore
