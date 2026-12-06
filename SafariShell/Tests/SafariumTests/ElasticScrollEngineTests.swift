@@ -1099,4 +1099,67 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertTrue(engine.handleDirectTouchEvent(phase: .changed, deltaX: 0, deltaY: -40, timestamp: 1302.016))
         XCTAssertLessThan(engine.currentOverscrollY, -40.0)
     }
+
+    func testDelayedTelemetryMidFlingNeverSnapsEstimateBackwards() {
+        let engine = makeEngine(scrollY: 1000, contentHeight: 4000, viewportHeight: 800)
+        // Fast upward momentum fling toward y = 0.
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 140, timestamp: 1400.000))
+        XCTAssertEqual(engine.estimatedScrollY, 860, accuracy: 0.1)
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 130, timestamp: 1400.008))
+        XCTAssertEqual(engine.estimatedScrollY, 730, accuracy: 0.1)
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 120, timestamp: 1400.016))
+        XCTAssertEqual(engine.estimatedScrollY, 610, accuracy: 0.1)
+
+        // Delayed renderer telemetry from earlier frames arrives (`sy = 860`, progressing from 1000 -> 860):
+        // must NOT snap `estimatedScrollY` backwards from 610 to 860!
+        engine.updateMetrics(
+            scrollY: 860, contentHeight: 4000, viewportHeight: 800,
+            canInnerScrollUp: false, canInnerScrollDown: false,
+            isReloadableWebPage: true, isPageLoading: false,
+            resyncEstimate: true, now: 1400.020
+        )
+        XCTAssertEqual(engine.estimatedScrollY, 610, accuracy: 0.1)
+
+        // If the renderer catches up ahead of estimate (e.g. jumps to 200), accept immediately.
+        engine.updateMetrics(
+            scrollY: 200, contentHeight: 4000, viewportHeight: 800,
+            canInnerScrollUp: false, canInnerScrollDown: false,
+            isReloadableWebPage: true, isPageLoading: false,
+            resyncEstimate: true, now: 1400.024
+        )
+        XCTAssertEqual(engine.estimatedScrollY, 200, accuracy: 0.1)
+
+        // If telemetry remains completely stationary for >180 ms (e.g. wheel `preventDefault()`), reconcile.
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 80, timestamp: 1400.032))
+        XCTAssertEqual(engine.estimatedScrollY, 120, accuracy: 0.1)
+        engine.updateMetrics(
+            scrollY: 200, contentHeight: 4000, viewportHeight: 800,
+            canInnerScrollUp: false, canInnerScrollDown: false,
+            isReloadableWebPage: true, isPageLoading: false,
+            resyncEstimate: true, now: 1400.250
+        )
+        XCTAssertEqual(engine.estimatedScrollY, 200, accuracy: 0.1)
+    }
+
+    func testPageZoomFactorMapsCSSScrollOneToOneWithScreenDeltas() {
+        let engine = ElasticScrollEngine()
+        // 80% browser zoom (`pageZoomFactor = 0.8`), viewport = 1000 CSS px (= 800 pt), content = 4000 CSS px (= 3200 pt).
+        // Starting at CSS scrollY = 250 (= 200 pt): a 200 pt upward scroll reaches exact top (0) without leaking excess deltas.
+        engine.updateMetrics(
+            scrollY: 250, contentHeight: 4000, viewportHeight: 1000,
+            canInnerScrollUp: false, canInnerScrollDown: false,
+            isReloadableWebPage: true, isPageLoading: false,
+            pageScale: 1.0, pageZoomFactor: 0.8, resyncEstimate: true
+        )
+        XCTAssertEqual(engine.metrics.viewportHeight, 800, accuracy: 0.1)
+        XCTAssertEqual(engine.metrics.maxScrollY, 2400, accuracy: 0.1)
+        XCTAssertEqual(engine.estimatedScrollY, 200, accuracy: 0.1)
+
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 120, timestamp: 1500.000))
+        XCTAssertEqual(engine.estimatedScrollY, 80, accuracy: 0.1)
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 120, timestamp: 1500.008))
+        XCTAssertEqual(engine.takeResidualForwardDeltaY() ?? 0, 80, accuracy: 0.1)
+        XCTAssertEqual(engine.estimatedScrollY, 0, accuracy: 0.1)
+        XCTAssertTrue(engine.isAnimatingRubberBand)
+    }
 }

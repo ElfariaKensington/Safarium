@@ -191,5 +191,9 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
         XCTAssertEqual(value(), "auto")
         ctx.evaluateScript("pageRewritesStyle()")
         XCTAssertEqual(value(), "auto")
+
+        // Verify the stylesheet backup rule keeps root `overscroll-behavior-y: none !important` synchronously
+        // whenever `data-sx-inner-ob` is absent, even during inline `<html style>` attribute rewrites.
+        XCTAssertTrue(source.contains("html:not([data-sx-inner-ob]){overscroll-behavior-y:none !important;}"))
     }
 }

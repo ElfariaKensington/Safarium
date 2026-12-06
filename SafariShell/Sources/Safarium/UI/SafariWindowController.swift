@@ -858,7 +858,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         elasticScrollEngine.onOverscrollChanged = { [weak self] overscrollY in
             guard let self else { return }
             self.webViewportScrollerView.updateOverscrollY(overscrollY)
-            self.pullToRefreshView.contentTopInset = self.toolbarStackHeight
+            self.pullToRefreshView.contentTopInset = self.isHTMLFullscreenActive ? 0 : self.toolbarStackHeight
             let pageBg = self.activeTab?.pageBackgroundColor
             self.pullToRefreshView.setReveal(
                 overscrollY,
@@ -5399,8 +5399,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if isLiveCandidate, let live = tab.makeLiveContentMirrorLayer() {
                 tabOverviewView.updateLiveLayer(live, forTabID: tab.tabID)
             } else if fallbackAfterSync && !tabOverviewView.hasLiveLayer(forTabID: tab.tabID) {
-                let hasCrispPreview = (tab.currentFrameSurface != nil && tab.currentFrameSize.width > 1) || (tab.cachedSnapshot != nil)
-                if !hasCrispPreview {
+                if let surface = tab.currentFrameSurface, tab.currentFrameSize.width > 1 {
+                    tabOverviewView.updateFrameSurface(surface, size: tab.currentFrameSize, forTabID: tab.tabID)
+                } else if tab.cachedSnapshot == nil {
                     missingLiveTabs.append(tab)
                 }
             }
@@ -9378,7 +9379,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         if !isLoading && !tab.isNativeInternalPage && tabLoadErrors[tab.tabID] == nil &&
             tabOverviewView.isPresented && !tabOverviewView.isTransitioning {
-            if let live = tab.makeLiveContentMirrorLayer() {
+            let isLiveOverviewTab = (tab === activeTab) || liveOverviewMirrorTabIDs.contains(tab.tabID)
+            if isLiveOverviewTab, let live = tab.makeLiveContentMirrorLayer() {
                 tabOverviewView.updateLiveLayer(live, forTabID: tab.tabID)
             } else if !tabOverviewView.hasLiveLayer(forTabID: tab.tabID) {
                 let tabID = tab.tabID
@@ -9597,20 +9599,22 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// `isFreshTelemetry: false` for the pre-event sync of cached values (see `ElasticScrollEngine.updateMetrics`).
     private func syncElasticMetrics(for tab: BrowserTabEngine, isFreshTelemetry: Bool = true) {
         let hasReportedViewport = tab.viewportHeight > 1.0
-        let vh = hasReportedViewport ? tab.viewportHeight : webContentHost.bounds.height
+        let zoom = max(0.25, CGFloat(tab.pageZoomFactor))
+        let vhCSS = hasReportedViewport ? tab.viewportHeight : (webContentHost.bounds.height / zoom)
         // When native Chromium top content inset is active, Blink's `window.innerHeight` (`tab.viewportHeight`)
-        // is already the unobscured viewport height (`hostHeight - webPageTopInset`), so avoid subtracting twice.
+        // is already the unobscured viewport height (`(hostHeight - webPageTopInset) / zoom`), so avoid subtracting twice.
         let topH: CGFloat = (tab.usesNativeTopContentInset && hasReportedViewport) ? 0.0 : webPageTopInset
         elasticScrollEngine.obscuredTopInset = topH
         elasticScrollEngine.updateMetrics(
             scrollY: tab.scrollY,
             contentHeight: tab.contentHeight,
-            viewportHeight: vh,
+            viewportHeight: vhCSS,
             canInnerScrollUp: tab.canInnerScrollUp,
             canInnerScrollDown: tab.canInnerScrollDown,
             isReloadableWebPage: !tab.isNativeInternalPage && tab.pageScale <= 1.01,
             isPageLoading: tab.isLoading,
             pageScale: tab.pageScale,
+            pageZoomFactor: zoom,
             resyncEstimate: isFreshTelemetry
         )
         if tab === activeTab {
@@ -9619,7 +9623,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             webViewportScrollerView.updateMetrics(
                 scrollY: tab.scrollY,
                 contentHeight: tab.contentHeight,
-                viewportHeight: vh,
+                viewportHeight: vhCSS,
                 topObscuredInset: topH,
                 pageScale: tab.pageScale,
                 flashIfChanged: isFreshTelemetry

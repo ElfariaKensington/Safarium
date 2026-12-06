@@ -1245,4 +1245,41 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         XCTAssertEqual(clipView.alphaValue, 1.0, accuracy: 0.01)
         XCTAssertEqual(pageMenu.alphaValue, 1.0, accuracy: 0.01)
     }
+
+    func testFocusedDarkThemeActivePillStaysVisiblyElevatedOverDarkTrack() throws {
+        load([
+            item("a", active: false, url: "https://dark1.example.com", title: "Dark One"),
+            item("b", active: false, url: "https://dark2.example.com", title: "Dark Two"),
+            item("c", active: true, url: "https://dark3.example.com", title: "Dark Three")
+        ])
+        bar.setWindowFocused(true)
+        let darkOlive = AdaptiveChromeTheme(
+            sampledColor: NSColor(srgbRed: 0.14, green: 0.15, blue: 0.07, alpha: 1.0),
+            relativeLuminance: 0.02,
+            prefersLightInk: true
+        )
+        bar.apply(theme: darkOlive, animated: false)
+        let unwrappedBar = try XCTUnwrap(bar)
+        let activePill: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "activePillSurfaceView"))
+        let layer = try XCTUnwrap(activePill.layer)
+        XCTAssertGreaterThan(layer.borderWidth, 0.0, "Focused dark multi-tab active pill needs a visible rim")
+        XCTAssertGreaterThan(layer.shadowOpacity, 0.0, "Focused dark multi-tab active pill needs subtle elevation shadow")
+        if let bg = layer.backgroundColor, let nsBg = NSColor(cgColor: bg)?.usingColorSpace(.sRGB) {
+            XCTAssertGreaterThan(nsBg.alphaComponent, 0.05, "Focused dark multi-tab active pill needs a lifted translucent fill")
+        } else {
+            XCTFail("Expected non-clear lifted backgroundColor on focused dark active pill")
+        }
+
+        // Private Browsing on a dark website must also stay clearly brighter than the ~0.16 dark track.
+        bar.isPrivateMode = true
+        bar.apply(theme: darkOlive, animated: false)
+        XCTAssertGreaterThan(layer.borderWidth, 0.0, "Private dark active pill needs a crisp rim")
+        if let privBg = layer.backgroundColor, let nsPriv = NSColor(cgColor: privBg)?.usingColorSpace(.sRGB) {
+            XCTAssertGreaterThan(nsPriv.redComponent, 0.28, "Private dark active pill must be clearly lighter than the dark tab track")
+            XCTAssertGreaterThan(nsPriv.greenComponent, 0.28)
+            XCTAssertGreaterThan(nsPriv.blueComponent, 0.28)
+        } else {
+            XCTFail("Expected lifted charcoal backgroundColor on Private dark active pill")
+        }
+    }
 }

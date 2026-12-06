@@ -114,6 +114,7 @@ final class ElasticScrollEngine: NSObject {
         var isReloadableWebPage: Bool = false
         var isPageLoading: Bool = false
         var pageScale: CGFloat = 1.0
+        var pageZoomFactor: CGFloat = 1.0
 
         var maxScrollY: CGFloat {
             max(0, contentHeight - viewportHeight)
@@ -271,6 +272,12 @@ final class ElasticScrollEngine: NSObject {
     private var inScrollGesture: Bool = false
     private var gestureBeganAtTop: Bool = false
     private var momentumScrollInProgress: Bool = false
+    /// Signed direction of active in-bounds trackpad scroll or momentum (`-1` up toward 0,
+    /// `+1` down toward maxScrollY, `0` idle). Prevents delayed main-thread renderer telemetry
+    /// from snapping `estimatedScrollY` backwards mid-fling and leaking excess deltas past the edge.
+    private var activeTrackpadScrollSign: CGFloat = 0
+    private var lastTelemetryScrollY: CGFloat = 0
+    private var lastTelemetryProgressAt: CFTimeInterval = 0
     /// Signed direction of residual OS momentum currently ignored (`-1` = upward at top edge,
     /// `+1` = downward at bottom edge, `0` = none). Opposing momentum immediately clears it.
     private var ignoredMomentumSign: CGFloat = 0
@@ -341,6 +348,7 @@ final class ElasticScrollEngine: NSObject {
         inScrollGesture = false
         gestureBeganAtTop = false
         momentumScrollInProgress = false
+        activeTrackpadScrollSign = 0
         ignoredMomentumSign = 0
         directDragInitiatedStretch = false
         directDragSameDirectionPullAccum = 0
@@ -392,19 +400,32 @@ final class ElasticScrollEngine: NSObject {
         isReloadableWebPage: Bool,
         isPageLoading: Bool,
         pageScale: CGFloat = 1.0,
-        resyncEstimate: Bool = true
+        pageZoomFactor: CGFloat = 1.0,
+        resyncEstimate: Bool = true,
+        now: CFTimeInterval? = nil
     ) {
-        // Trackpad scroll deltas arrive in screen points while Blink reports scrollY and contentHeight in CSS
-        // pixels (with scrollY = window.scrollY + visualViewport.offsetTop). Scaling scrollY and contentHeight
-        // by visualViewport.scale maps the entire document into screen points:
-        //   maxScrollY = contentHeight * pageScale - viewportHeight == (contentHeight - vv.height) * pageScale
-        // so mid-page panning tracks Chromium 1:1 and top/bottom edges match the true visual viewport bounds.
+        // Trackpad scroll deltas arrive in AppKit screen points (DIPs), while Blink reports scrollY,
+        // contentHeight, and viewportHeight in CSS pixels (with scrollY = window.scrollY + visualViewport.offsetTop).
+        // 1 CSS pixel maps to `pageZoomFactor * visualViewport.scale` screen points, and the layout viewport
+        // height maps to `viewportHeight * pageZoomFactor` screen points:
+        //   maxScrollY = contentHeight * zoom * scale - viewportHeight * zoom == (contentHeight - vv.height) * zoom * scale
+        // so mid-page panning tracks Chromium 1:1 across both browser zoom (`Cmd +/-`) and trackpad pinch zoom.
+        let zoom = max(0.25, pageZoomFactor)
         let scale = max(1.0, pageScale)
-        let clampedViewport = max(0, viewportHeight)
-        let clampedContent = max(clampedViewport, contentHeight * scale)
+        let totalScale = zoom * scale
+        let clampedViewport = max(0, viewportHeight * zoom)
+        let clampedContent = max(clampedViewport, contentHeight * totalScale)
         let maxScroll = max(0, clampedContent - clampedViewport)
-        let clampedScrollY = min(max(0, scrollY * scale), maxScroll)
-        let scaleChanged = abs(scale - metrics.pageScale) > 0.001
+        let clampedScrollY = min(max(0, scrollY * totalScale), maxScroll)
+        let scaleChanged = abs(scale - metrics.pageScale) > 0.001 || abs(zoom - metrics.pageZoomFactor) > 0.001
+        let ts = now ?? CACurrentMediaTime()
+
+        if activeTrackpadScrollSign < 0 && clampedScrollY < lastTelemetryScrollY - 0.5 {
+            lastTelemetryProgressAt = ts
+        } else if activeTrackpadScrollSign > 0 && clampedScrollY > lastTelemetryScrollY + 0.5 {
+            lastTelemetryProgressAt = ts
+        }
+        lastTelemetryScrollY = clampedScrollY
 
         metrics = PageScrollMetrics(
             scrollY: clampedScrollY,
@@ -414,7 +435,8 @@ final class ElasticScrollEngine: NSObject {
             canInnerScrollDown: canInnerScrollDown,
             isReloadableWebPage: isReloadableWebPage,
             isPageLoading: isPageLoading,
-            pageScale: scale
+            pageScale: scale,
+            pageZoomFactor: zoom
         )
 
         let shouldResync = resyncEstimate || (scaleChanged && !isOverscrolling && !isAnimatingRubberBand)
@@ -459,7 +481,28 @@ final class ElasticScrollEngine: NSObject {
                     keyboardGlide = glide
                 }
             } else if keyboardGlide == nil {
-                estimatedScrollY = clampedScrollY
+                if (inScrollGesture || momentumScrollInProgress),
+                   activeTrackpadScrollSign != 0,
+                   !isOverscrolling,
+                   !isAnimatingRubberBand,
+                   !scaleChanged {
+                    // During an active scroll/fling, renderer JS telemetry lags Chromium's 120 Hz compositor by
+                    // 2-15 frames on busy pages. Accept telemetry immediately when the renderer is ahead of our
+                    // estimate (e.g. reached the edge early), and allow small sub-24pt direct-touch corrections,
+                    // but never snap `estimatedScrollY` backwards on stale delayed telemetry while the renderer
+                    // is still progressing in the gesture direction; only pull back if telemetry has been
+                    // completely stationary (>180 ms, e.g. wheel `preventDefault()`).
+                    let staleThreshold: CGFloat = momentumScrollInProgress ? 0.5 : 24.0
+                    let isStaleUp = activeTrackpadScrollSign < 0 && clampedScrollY > estimatedScrollY + staleThreshold
+                    let isStaleDown = activeTrackpadScrollSign > 0 && clampedScrollY < estimatedScrollY - staleThreshold
+                    if (isStaleUp || isStaleDown) && (ts - lastTelemetryProgressAt) < 0.180 {
+                        estimatedScrollY = min(max(0, estimatedScrollY), maxScroll)
+                    } else {
+                        estimatedScrollY = clampedScrollY
+                    }
+                } else {
+                    estimatedScrollY = clampedScrollY
+                }
             } else {
                 estimatedScrollY = min(max(0, estimatedScrollY), maxScroll)
             }
@@ -594,6 +637,7 @@ final class ElasticScrollEngine: NSObject {
                 estimatedScrollY = metrics.scrollY
             }
             momentumScrollInProgress = false
+            activeTrackpadScrollSign = 0
             ignoredMomentumSign = 0
             momentumForwardedToChromium = false
             directDragInitiatedStretch = false
@@ -627,6 +671,7 @@ final class ElasticScrollEngine: NSObject {
             }
             inScrollGesture = true
             momentumScrollInProgress = false
+            activeTrackpadScrollSign = 0
             ignoredMomentumSign = 0
             momentumForwardedToChromium = false
             directDragInitiatedStretch = false
@@ -660,6 +705,7 @@ final class ElasticScrollEngine: NSObject {
 
         if phase == .ended || phase == .cancelled {
             inScrollGesture = false
+            activeTrackpadScrollSign = 0
             directDragInitiatedStretch = false
             directDragSameDirectionPullAccum = 0
             let forwardEnd = gestureForwardedToChromium
@@ -788,6 +834,7 @@ final class ElasticScrollEngine: NSObject {
             if momentumPhase == .ended || momentumPhase == .cancelled {
                 ignoredMomentumSign = 0
                 momentumScrollInProgress = false
+                activeTrackpadScrollSign = 0
                 let forwardEnd = momentumForwardedToChromium
                 momentumForwardedToChromium = false
                 velocitySamples.removeAll(keepingCapacity: true)
@@ -811,6 +858,7 @@ final class ElasticScrollEngine: NSObject {
 
         if momentumPhase == .ended || momentumPhase == .cancelled {
             momentumScrollInProgress = false
+            activeTrackpadScrollSign = 0
             ignoredMomentumSign = 0
             let forwardEnd = momentumForwardedToChromium
             momentumForwardedToChromium = false
@@ -992,6 +1040,7 @@ final class ElasticScrollEngine: NSObject {
                 return false
             }
             estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+            noteTrackpadScrollDirection(-1, now: ts)
             momentumForwardedToChromium = true
             logWheelStepIfEnabled(phase: 0, momentumPhase: momentumPhase.rawValue, wheelDY: deltaY)
             return false
@@ -1045,6 +1094,7 @@ final class ElasticScrollEngine: NSObject {
                 return false
             }
             estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+            noteTrackpadScrollDirection(1, now: ts)
             momentumForwardedToChromium = true
             logWheelStepIfEnabled(phase: 0, momentumPhase: momentumPhase.rawValue, wheelDY: deltaY)
             return false
@@ -1484,10 +1534,17 @@ final class ElasticScrollEngine: NSObject {
         return min(max(stretch, -limit), limit)
     }
 
-    /// Boundary snap tolerance scaled with pinch-zoom so subpixel visualViewport.height rounding never leaves
-    /// the visual viewport ~1–2 screen points shy of the true top or bottom edge.
+    /// Boundary snap tolerance scaled with pinch-zoom and browser zoom so subpixel visualViewport.height
+    /// rounding never leaves the visual viewport ~1–2 screen points shy of the true top or bottom edge.
     private var edgeTolerance: CGFloat {
-        max(0.5, metrics.pageScale * 0.75)
+        max(0.5, metrics.pageScale * metrics.pageZoomFactor * 0.75)
+    }
+
+    private func noteTrackpadScrollDirection(_ sign: CGFloat, now: CFTimeInterval) {
+        if activeTrackpadScrollSign != sign {
+            activeTrackpadScrollSign = sign
+            lastTelemetryProgressAt = now
+        }
     }
 
     /// The renderer's last reported root scroll position is at the edge the momentum ran into.
@@ -1498,7 +1555,7 @@ final class ElasticScrollEngine: NSObject {
     }
 
     private var attachedEdgeTolerance: CGFloat {
-        max(1.0, metrics.pageScale * 1.25)
+        max(1.0, metrics.pageScale * metrics.pageZoomFactor * 1.25)
     }
 
     /// True only while an active stretch still belongs to the boundary edge (`y == 0` for top,
@@ -1669,6 +1726,7 @@ final class ElasticScrollEngine: NSObject {
                 return false
             }
             estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+            noteTrackpadScrollDirection(-1, now: now)
             return false
         } else {
             let maxY = metrics.maxScrollY
@@ -1700,6 +1758,7 @@ final class ElasticScrollEngine: NSObject {
                 return false
             }
             estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+            noteTrackpadScrollDirection(1, now: now)
             return false
         }
     }

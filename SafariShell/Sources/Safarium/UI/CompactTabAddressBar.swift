@@ -3661,14 +3661,30 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             }
             activePillGlassHost.isHidden = false
             let privColor = theme.prefersLightInk
-                ? NSColor(srgbRed: 0.145, green: 0.145, blue: 0.155, alpha: 0.94)
+                ? NSColor(srgbRed: 0.32, green: 0.32, blue: 0.345, alpha: 0.94)
                 : NSColor(srgbRed: 0.355, green: 0.355, blue: 0.370, alpha: 0.94)
             if #available(macOS 26.0, *), let gv = activePillGlassView {
                 gv.cornerRadius = activePillSurfaceView.layer?.cornerRadius ?? SafariMetrics.tabInnerCornerRadius
                 gv.apply(prefersLightInk: true, tintColor: privColor, hdrDisabled: hdrDisabled, animated: animated)
             }
             activePillSurfaceView.layer?.backgroundColor = privColor.cgColor
-            activePillSurfaceView.layer?.borderWidth = 0.0
+            if theme.prefersLightInk {
+                activePillSurfaceView.layer?.borderWidth = 0.5
+                activePillSurfaceView.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+                activePillSurfaceView.layer?.shadowColor = NSColor.black.cgColor
+                activePillSurfaceView.layer?.shadowOpacity = 0.28
+                activePillSurfaceView.layer?.shadowRadius = 3.0
+                activePillSurfaceView.layer?.shadowOffset = CGSize(width: 0, height: -1)
+                if activePillSurfaceView.bounds.width > 1, activePillSurfaceView.bounds.height > 1 {
+                    let radius = activePillSurfaceView.bounds.height * 0.5
+                    activePillSurfaceView.layer?.shadowPath = CGPath(roundedRect: activePillSurfaceView.bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                }
+            } else {
+                activePillSurfaceView.layer?.borderWidth = 0.0
+                activePillSurfaceView.layer?.borderColor = nil
+                activePillSurfaceView.layer?.shadowOpacity = 0.0
+                activePillSurfaceView.layer?.shadowPath = nil
+            }
         } else if #available(macOS 26.0, *), let gv = activePillGlassView {
             let isStandalone = singleAddressOnlyMode
             let pillRange: CALayer.DynamicRange = (theme.prefersLightInk || hdrDisabled || isStandalone) ? .standard : .constrainedHigh
@@ -3751,20 +3767,31 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                             activePillSurfaceView.layer?.shadowPath = CGPath(roundedRect: activePillSurfaceView.bounds, cornerWidth: r, cornerHeight: r, transform: nil)
                         }
                     }
-                } else {
-                    pillGlassTint = isStandalone
-                        ? theme.glassTintColor
-                        : NSColor(
-                            srgbRed: fill.redComponent,
-                            green: fill.greenComponent,
-                            blue: fill.blueComponent,
-                            alpha: 0.14
-                        )
+                } else if isStandalone {
+                    pillGlassTint = theme.glassTintColor
                     activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
                     activePillSurfaceView.layer?.borderWidth = 0.0
                     activePillSurfaceView.layer?.borderColor = nil
                     activePillSurfaceView.layer?.shadowOpacity = 0.0
                     activePillSurfaceView.layer?.shadowPath = nil
+                } else {
+                    // Lift the active tab pill clearly above the recessed dark tab track on near-black
+                    // and dark-colored websites while preserving subtle page-hue harmony.
+                    let r = min(1.0, fill.redComponent * 0.45 + 0.34)
+                    let g = min(1.0, fill.greenComponent * 0.45 + 0.34)
+                    let b = min(1.0, fill.blueComponent * 0.45 + 0.37)
+                    pillGlassTint = NSColor(srgbRed: r, green: g, blue: b, alpha: 0.44)
+                    activePillSurfaceView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+                    activePillSurfaceView.layer?.borderWidth = 0.5
+                    activePillSurfaceView.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+                    activePillSurfaceView.layer?.shadowColor = NSColor.black.cgColor
+                    activePillSurfaceView.layer?.shadowOpacity = 0.24
+                    activePillSurfaceView.layer?.shadowRadius = 3.0
+                    activePillSurfaceView.layer?.shadowOffset = CGSize(width: 0, height: -1)
+                    if activePillSurfaceView.bounds.width > 1, activePillSurfaceView.bounds.height > 1 {
+                        let radius = activePillSurfaceView.bounds.height * 0.5
+                        activePillSurfaceView.layer?.shadowPath = CGPath(roundedRect: activePillSurfaceView.bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                    }
                 }
             } else if hdrDisabled {
                 if isStandalone {

@@ -3231,11 +3231,19 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
                       fabs(_standbyScrollY - self.scrollY) <= 4.0 &&
                       (_standbyEntryID <= 0 || self.currentNavigationEntryID <= 0 ||
                        _standbyEntryID == self.currentNavigationEntryID);
+  BOOL cachedValid = self.cachedSnapshot != nil &&
+                     self.pageScale <= 1.01 &&
+                     fabs(self.lastSnapshotScrollY - self.scrollY) <= 4.0 &&
+                     (self.lastSnapshotEntryID <= 0 || self.currentNavigationEntryID <= 0 ||
+                      self.lastSnapshotEntryID == self.currentNavigationEntryID);
   [self discardFreezeFrame];
   if (standbyValid) {
     _standbyImage = standby;
   } else {
     _standbyEntryID = 0;
+  }
+  if (!cachedValid) {
+    self.cachedSnapshot = nil;
   }
   [self.colorSampler notifyTabDeactivated];
 
@@ -3254,6 +3262,12 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     }
     if (self.hostView.devToolsDocked) {
       [self syncDockedDevToolsWindowFrame];
+    }
+    // If the user scrolled or navigated since the last snapshot, capture the warm GPU surface now
+    // while it is still unhidden behind the divider so Tab Overview and hover previews match live scroll.
+    if (!standbyValid || !cachedValid) {
+      _lastPreviewCaptureTime = 0.0;
+      [self capturePeriodicPreviewIfEligibleForce:YES];
     }
     [[SXExtensionManager sharedManager] notifyActiveTabChanged];
     return;
@@ -5391,9 +5405,10 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
           }
           return;
         }
-        if (!strongSelf->_tabActiveState || strongSelf.hostView.isHiddenOrHasHiddenAncestor ||
+        if (strongSelf.hostView.isHiddenOrHasHiddenAncestor ||
             capturedHiddenGen != strongSelf->_tabHiddenAt) {
-          // Finished after the tab went to the background: Chromium hands back an empty surface then.
+          // Finished after the tab was hidden to cold background: Chromium hands back an empty surface then.
+          // Warm background tabs stay unhidden behind the divider, so their surface remains valid.
           return;
         }
         if (standbySurface && capturedEntryID == strongSelf.currentNavigationEntryID &&
@@ -6227,6 +6242,16 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   // Invalidate stale standby/cached previews on same-origin SPA route changes (e.g. YouTube /watch -> /)
   // so Tab Overview and transitions never flash an earlier page's frame.
   if (routeChanged) {
+    // A same-document route change (e.g. SPA pushState/popstate closing a modal/lightbox) commits
+    // without OnLoadStart or a RenderWidgetHostView swap. Mark any pre-commit freeze generation
+    // committed so a still-in-flight async CaptureFreezeFrameFast cannot land late and slam a
+    // mid-animation screenshot on top of the live page.
+    if (!_mainFrameLoading && !_freezeOverlay && _freezeCommittedGeneration != _freezeGeneration) {
+      SXFreezeLog(@"same-doc-route-commit gen=%lu", (unsigned long)_freezeGeneration);
+      _freezeCommittedGeneration = _freezeGeneration;
+      _freezeImage = nil;
+      _pendingMainFrameNavigation = NO;
+    }
     SXFreezeLog(@"standby-clear route");
     _lastRouteChangeAt = CACurrentMediaTime();
     _standbyImage = nil;
@@ -6929,9 +6954,15 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
     [self presentFreezeFrameIfReady];
     return;
   }
-  [self handleMainFrameNavigationWillStart];
+  // Do NOT launch an async CaptureFreezeFrameFast here: the renderer traversal is already in flight,
+  // so a ~100 ms capture would snapshot a mid-transition frame (e.g. a fading SPA lightbox) and slam it
+  // onto the screen after a same-document route already finished. Advance the generation and arm the
+  // cover color so a real cross-document view swap still gets covered without white flash.
+  _freezeGeneration += 1;
+  _freezeRequestedAt = CACurrentMediaTime();
   _freezeIncomingGeneration = _freezeGeneration;
-  [self presentFreezeFrameIfReady];
+  _freezeImage = nil;
+  _freezeCoverColor = self.pageBackgroundColor ?: self.lastSampledTopEdgeColor;
 }
 
 #pragma mark Navigation freeze frame

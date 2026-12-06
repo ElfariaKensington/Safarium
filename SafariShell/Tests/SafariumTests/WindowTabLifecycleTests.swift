@@ -1071,4 +1071,25 @@ final class WindowTabLifecycleTests: T8WindowTestCase {
         XCTAssertFalse(wc.canSwipeBackToClose(child))
         XCTAssertEqual(swipe.canGoBack?(), false)
     }
+
+    func testBackgroundTabLoadEndInOverviewDoesNotAttachRogueLiveMirrorLayer() throws {
+        let (wc, _) = makeWindow()
+        let tabA = wc.createNewTab(url: url("https://a.example.com/"), activate: true)
+        _ = wc.createNewTab(url: url("https://b.example.com/"), activate: true)
+
+        let overview = try XCTUnwrap(uiPrivate(wc, "tabOverviewView") as TabOverviewView?)
+        let tabB = t8Tabs(wc)[1]
+        overview.beginZoomTransition(cards: [
+            TabOverviewView.CardModel(id: tabA.tabID, title: "A", url: tabA.currentURL, favicon: nil, snapshot: nil, isActive: false),
+            TabOverviewView.CardModel(id: tabB.tabID, title: "B", url: tabB.currentURL, favicon: nil, snapshot: nil, isActive: true)
+        ], tabId: tabB.tabID, progress: 1)
+        overview.endZoomTransition(keepPresented: true)
+        XCTAssertTrue(overview.isPresented)
+        XCTAssertFalse(overview.hasLiveLayer(forTabID: tabA.tabID))
+
+        // Background tab A finishing a subresource/load while Tab Overview is open must not
+        // attach a live mirror layer that would later detach on close and flip back to a stale snapshot.
+        wc.tabEngine(tabA, didChangeLoading: false, canGoBack: false, canGoForward: false)
+        XCTAssertFalse(overview.hasLiveLayer(forTabID: tabA.tabID))
+    }
 }

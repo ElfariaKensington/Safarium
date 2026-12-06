@@ -2662,6 +2662,15 @@ class SXHelperApp : public CefApp,
         let rootObObserved = null;
         function applyRootBlinkOverscroll(root, want) {
           const v = want ? 'auto' : 'none';
+          if (want) {
+            if (typeof root.hasAttribute === 'function' && !root.hasAttribute('data-sx-inner-ob')) {
+              root.setAttribute('data-sx-inner-ob', '');
+            }
+          } else {
+            if (typeof root.hasAttribute === 'function' && root.hasAttribute('data-sx-inner-ob')) {
+              root.removeAttribute('data-sx-inner-ob');
+            }
+          }
           const st = root.style;
           if (st.getPropertyValue('overscroll-behavior-y') === v &&
               st.getPropertyPriority('overscroll-behavior-y') === 'important') return;
@@ -2679,7 +2688,7 @@ class SXHelperApp : public CefApp,
               new MutationObserver(function() {
                 if (rootAllowInnerElasticity === null || document.documentElement !== root) return;
                 try { applyRootBlinkOverscroll(root, rootAllowInnerElasticity); } catch (_) {}
-              }).observe(root, { attributes: true, attributeFilter: ['style'] });
+              }).observe(root, { attributes: true, attributeFilter: ['style', 'data-sx-inner-ob'] });
             }
           } catch (_) {}
         }
@@ -2715,7 +2724,8 @@ class SXHelperApp : public CefApp,
             return !!(document.fullscreenElement || document.webkitFullscreenElement);
           }
           function syncStyle() {
-            const obRule = '[data-sx-oby]{overscroll-behavior-y:contain !important;}' +
+            const obRule = 'html:not([data-sx-inner-ob]){overscroll-behavior-y:none !important;}' +
+                           '[data-sx-oby]{overscroll-behavior-y:contain !important;}' +
                            '[data-sx-obx]{overscroll-behavior-x:contain !important;}';
             const hideRootSb = (!isFullscreenActive() && window.top === window && !window.opener &&
                                 location.protocol !== 'devtools:' && location.protocol !== 'chrome-extension:')
@@ -5348,7 +5358,7 @@ class SXHelperApp : public CefApp,
             return false;
           }
           let canUp = false, canDown = false, canLeft = false, canRight = false;
-          let hasNonOpaqueVertical = false;
+          let hasElasticInnerVertical = false;
           for (let i = 0; i < activeInnerScrollers.length; i++) {
             const rec = activeInnerScrollers[i];
             const el = rec.el;
@@ -5360,13 +5370,15 @@ class SXHelperApp : public CefApp,
             if (rec.scrollY) {
               const ch = el.clientHeight || 0;
               const sh = el.scrollHeight || 0;
-              if (rec.containY || (sh > ch + 2 && el.hasAttribute('data-sx-oby'))) {
+              const scrollableY = sh > ch + 2;
+              const isContainedY = rec.containY || (scrollableY && el.hasAttribute('data-sx-oby'));
+              if (isContainedY) {
                 canUp = true;
                 canDown = true;
-                hasNonOpaqueVertical = true;
-              } else if (sh > ch + 2) {
-                if (el.scrollTop > 0.5) { canUp = true; hasNonOpaqueVertical = true; }
-                if (el.scrollTop + ch < sh - 0.5) { canDown = true; hasNonOpaqueVertical = true; }
+                if (scrollableY && rec.allowsElasticY !== false) hasElasticInnerVertical = true;
+              } else if (scrollableY) {
+                if (el.scrollTop > 0.5) canUp = true;
+                if (el.scrollTop + ch < sh - 0.5) canDown = true;
               }
             }
             if (rec.scrollX) {
@@ -5386,8 +5398,8 @@ class SXHelperApp : public CefApp,
           lastCanDown = canDown;
           lastCanInnerLeft = canLeft;
           lastCanInnerRight = canRight;
-          if (!skipRootSync) syncRootBlinkOverscroll(hasNonOpaqueVertical);
-          return hasNonOpaqueVertical;
+          if (!skipRootSync) syncRootBlinkOverscroll(hasElasticInnerVertical && !rootScrollLatched);
+          return hasElasticInnerVertical;
         }
 
         function computeInnerScrollState(targetEl, allowHitTest) {
@@ -5406,7 +5418,7 @@ class SXHelperApp : public CefApp,
           let canDown = false;
           let canLeft = false;
           let canRight = false;
-          let hasNonOpaqueVertical = false;
+          let hasElasticInnerVertical = false;
           const root = document.scrollingElement || document.documentElement;
           let hops = 0;
           while (el && el !== root && el !== document.body && el !== document.documentElement && hops < 48) {
@@ -5418,7 +5430,7 @@ class SXHelperApp : public CefApp,
                 canDown = true;
                 canLeft = true;
                 canRight = true;
-                nextScrollers.push({ el: el, opaqueInner: true, scrollY: true, scrollX: true, containY: true, containX: true, authorAutoY: false, authorAutoX: false });
+                nextScrollers.push({ el: el, opaqueInner: true, scrollY: true, scrollX: true, containY: true, containX: true, authorAutoY: false, authorAutoX: false, allowsElasticY: false });
                 break;
               }
               const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
@@ -5432,27 +5444,29 @@ class SXHelperApp : public CefApp,
                   const ch = el.clientHeight || 0;
                   const sw = el.scrollWidth || 0;
                   const cw = el.clientWidth || 0;
-                  let hasY = false, hasX = false, containY = false, containX = false, authorAutoY = false, authorAutoX = false;
+                  let hasY = false, hasX = false, containY = false, containX = false, authorAutoY = false, authorAutoX = false, allowsElasticY = false;
                   if (isScrollBoxY) {
                     const managedY = el.hasAttribute('data-sx-oby');
                     const obY = cs.overscrollBehaviorY || 'auto';
                     authorAutoY = managedY || obY === 'auto';
                     const authorContainY = !managedY && (obY === 'contain' || obY === 'none');
+                    const scrollableY = sh > ch + 2;
+                    allowsElasticY = scrollableY && (managedY || obY !== 'none');
                     if (authorContainY) {
                       hasY = true;
                       containY = true;
                       canUp = true;
                       canDown = true;
-                      hasNonOpaqueVertical = true;
-                    } else if (sh > ch + 2) {
+                      if (allowsElasticY) hasElasticInnerVertical = true;
+                    } else if (scrollableY) {
                       hasY = true;
                       if (managedY) {
                         canUp = true;
                         canDown = true;
-                        hasNonOpaqueVertical = true;
+                        hasElasticInnerVertical = true;
                       } else {
-                        if (el.scrollTop > 0.5) { canUp = true; hasNonOpaqueVertical = true; }
-                        if (el.scrollTop + ch < sh - 0.5) { canDown = true; hasNonOpaqueVertical = true; }
+                        if (el.scrollTop > 0.5) canUp = true;
+                        if (el.scrollTop + ch < sh - 0.5) canDown = true;
                       }
                     }
                   }
@@ -5478,7 +5492,7 @@ class SXHelperApp : public CefApp,
                     }
                   }
                   if (hasY || hasX) {
-                    nextScrollers.push({ el: el, scrollY: hasY, scrollX: hasX, containY: containY, containX: containX, authorAutoY: authorAutoY, authorAutoX: authorAutoX });
+                    nextScrollers.push({ el: el, scrollY: hasY, scrollX: hasX, containY: containY, containX: containX, authorAutoY: authorAutoY, authorAutoX: authorAutoX, allowsElasticY: allowsElasticY });
                   }
                   if (canUp && canDown && canLeft && canRight) break;
                 }
@@ -5491,7 +5505,7 @@ class SXHelperApp : public CefApp,
           lastCanDown = canDown;
           lastCanInnerLeft = canLeft;
           lastCanInnerRight = canRight;
-          syncRootBlinkOverscroll(hasNonOpaqueVertical);
+          syncRootBlinkOverscroll(hasElasticInnerVertical && !rootScrollLatched);
         }
 
         let lastY = -1, lastH = -1, lastVH = -1, lastS = -1, lastPinch = false;
@@ -5647,6 +5661,7 @@ class SXHelperApp : public CefApp,
 
         let lastOverscrollTarget = null;
         let innerOverscrollSettleTimer = 0;
+        let rootScrollLatched = false;
 
         function scheduleInnerOverscrollSettle() {
           if (innerOverscrollSettleTimer) clearTimeout(innerOverscrollSettleTimer);
@@ -5677,6 +5692,7 @@ class SXHelperApp : public CefApp,
         }
 
         function onProbePoint(x, y) {
+          rootScrollLatched = false;
           const nx = Number(x);
           const ny = Number(y);
           if (isFinite(nx) && isFinite(ny) && nx >= 0 && ny >= 0) {
@@ -5698,7 +5714,8 @@ class SXHelperApp : public CefApp,
         }
 
         window.addEventListener('pointerover', function(e) {
-          if (sxTopInset.isScrolling()) return;
+          if (sxTopInset.isScrolling() && !rootAllowInnerElasticity) return;
+          rootScrollLatched = false;
           lastPtrX = e.clientX;
           lastPtrY = e.clientY;
           const t = deepEventTarget(e);
@@ -5711,18 +5728,25 @@ class SXHelperApp : public CefApp,
         }, { passive: true, capture: true });
 
         window.addEventListener('pointermove', function(e) {
+          const moved = Math.abs(e.clientX - lastPtrX) > 4 || Math.abs(e.clientY - lastPtrY) > 4;
           lastPtrX = e.clientX;
           lastPtrY = e.clientY;
-          if (sxTopInset.isScrolling()) return;
+          if (moved) rootScrollLatched = false;
+          if (sxTopInset.isScrolling() && !rootAllowInnerElasticity) return;
           const now = performance.now();
-          if (now - lastInnerCheck > 150) {
+          // Never throttle when leaving an inner scroller (rootAllowInnerElasticity === true):
+          // root overscroll-behavior-y must return to `none` immediately so a quick fling cannot
+          // hit Chromium's compositor while root is still `auto`.
+          if (rootAllowInnerElasticity || now - lastInnerCheck > 150) {
             lastInnerCheck = now;
             const t = deepEventTarget(e);
-            lastOverscrollTarget = t;
-            syncInnerScrollerOverscroll(t);
-            computeInnerScrollState(t, true);
-            updatePinchSurface(t);
-            scheduleMetrics();
+            if (t !== lastOverscrollTarget || !rootAllowInnerElasticity) {
+              lastOverscrollTarget = t;
+              syncInnerScrollerOverscroll(t);
+              computeInnerScrollState(t, true);
+              updatePinchSurface(t);
+              scheduleMetrics();
+            }
           }
         }, { passive: true, capture: true });
 
@@ -5743,7 +5767,13 @@ class SXHelperApp : public CefApp,
           // direction), force root overscroll-behavior-y: none immediately so Chromium's compositor root overscroll
           // can never fire over AppKit's ElasticScrollEngine and clip position:fixed headers/sidebars.
           const chainsToRoot = (e.deltaY < 0 && !lastCanUp) || (e.deltaY > 0 && !lastCanDown);
-          syncRootBlinkOverscroll(innerVertical && !chainsToRoot);
+          if (chainsToRoot) {
+            rootScrollLatched = true;
+            syncRootBlinkOverscroll(false);
+          } else if (e.deltaY !== 0) {
+            rootScrollLatched = false;
+            syncRootBlinkOverscroll(innerVertical);
+          }
           if (activeInnerScrollers.length > 0 || managedObElements.size > 0) {
             scheduleInnerOverscrollSettle();
           }
@@ -5764,6 +5794,7 @@ class SXHelperApp : public CefApp,
         window.addEventListener('scroll', function(e) {
           sxTopInset.noteScroll();
           if (e.target && e.target !== document && e.target !== window && e.target.nodeType === 1) {
+            rootScrollLatched = false;
             maybeAdoptPageScroller(e.target);
             let matchedRec = null;
             for (let i = 0; i < activeInnerScrollers.length; i++) {
@@ -5968,9 +5999,24 @@ class SXHelperApp : public CefApp,
             const w = innerWidth, h = innerHeight;
             return [[w * 0.5, h * 0.55], [w * 0.3, h * 0.4], [w * 0.7, h * 0.75]];
           }
+          function deepElementFromPoint(x, y) {
+            let root = document;
+            let el = null;
+            for (let depth = 0; depth < 8 && root && typeof root.elementFromPoint === 'function'; depth++) {
+              const next = root.elementFromPoint(x, y);
+              if (!next || next === el) break;
+              el = next;
+              if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+                root = el.shadowRoot;
+              } else {
+                break;
+              }
+            }
+            return el;
+          }
           function takeTraverseProbe() {
             try {
-              return traverseProbePoints().map(function(p) { return document.elementFromPoint(p[0], p[1]); });
+              return traverseProbePoints().map(function(p) { return deepElementFromPoint(p[0], p[1]); });
             } catch (_) {
               return null;
             }
@@ -5980,11 +6026,11 @@ class SXHelperApp : public CefApp,
             const area = innerWidth * innerHeight;
             let changed = 0;
             for (let i = 0; i < pts.length; i++) {
-              const el = document.elementFromPoint(pts[i][0], pts[i][1]);
+              const el = deepElementFromPoint(pts[i][0], pts[i][1]);
               if (!el || el === before[i] || el === document.body || el === document.documentElement) continue;
               const r = el.getBoundingClientRect();
               // A blank page container in between routes covers the viewport; content does not.
-              if (r.width * r.height > area * 0.6) continue;
+              if (r.width * r.height > area * 0.6 && el.tagName !== 'IMG' && el.tagName !== 'VIDEO' && el.tagName !== 'CANVAS') continue;
               changed++;
             }
             return changed >= 2;
