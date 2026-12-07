@@ -157,6 +157,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let contentStageView = NSView()
     private let extensionBackdropFill = NSView()
     private let pullToRefreshView = PullToRefreshView()
+    private let nativePullToRefreshController = NativePullToRefreshController()
     private let webViewportScrollerView = WebViewportScrollerView()
     private var webViewportScrollerTopConstraint: NSLayoutConstraint?
     private let elasticScrollEngine = ElasticScrollEngine()
@@ -840,6 +841,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         ])
 
         elasticScrollEngine.attach(targetView: webContentHost, spinnerView: pullToRefreshView)
+        nativePullToRefreshController.attach(targetView: webContentHost, stageView: contentStageView, spinnerView: pullToRefreshView)
+        nativePullToRefreshController.onTriggerRefresh = { [weak self] in
+            self?.reloadActiveTab()
+        }
+        nativePullToRefreshController.onOverscrollChanged = { [weak self] overscrollY in
+            self?.webViewportScrollerView.updateOverscrollY(overscrollY)
+        }
+        nativePullToRefreshController.onInteractionChanged = { [weak self] active in
+            guard let self else { return }
+            if !active && !self.isTrackpadScrollActive && !self.elasticScrollEngine.isElasticInteractionActive && !self.pinchCoordinator.isActive {
+                self.activeTab?.setScrollInteractionActive(false)
+            }
+        }
 
         // 4b-2. Native macOS overlay scrollbar pinned strictly below the toolbar stack (`y = toolbarStackHeight..bottom`)
         //       so the root page scrollbar never extends behind the toolbar when at the top (`scrollY == 0`).
@@ -2553,10 +2567,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 if primaryMods.isEmpty {
                     switch event.keyCode {
                     case 126: // Up arrow
-                        self.startPageView.scrollByDeltaY(64)
+                        if event.isARepeat && !self.startPageView.canScrollVertically(direction: 1) {
+                            return nil
+                        }
+                        self.spaceGlideTargetFraction = nil
+                        self.elasticScrollEngine.triggerSpaceScroll(direction: 1, isRepeat: event.isARepeat, isStartPage: true, isLine: true)
                         return nil
                     case 125: // Down arrow
-                        self.startPageView.scrollByDeltaY(-64)
+                        if event.isARepeat && !self.startPageView.canScrollVertically(direction: -1) {
+                            return nil
+                        }
+                        self.spaceGlideTargetFraction = nil
+                        self.elasticScrollEngine.triggerSpaceScroll(direction: -1, isRepeat: event.isARepeat, isStartPage: true, isLine: true)
                         return nil
                     case 116: // Page Up
                         self.startPageView.scrollByDeltaY(max(240, self.startPageView.bounds.height * 0.85))
@@ -2584,8 +2606,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 }
             }
 
-            // Webpage Space / Shift+Space fallback when the window (not Chromium's RenderWidgetHostView or an AppKit text field)
-            // currently holds focus (e.g. right after switching tabs or pressing Escape out of the address bar).
+            // Webpage Space / Shift+Space and Up/Down Arrow fallback when the window (not Chromium's RenderWidgetHostView
+            // or an AppKit text field) currently holds focus (e.g. right after switching tabs or pressing Escape out of the address bar).
+            let isSpaceKey = event.keyCode == 49 && (primaryMods.isEmpty || primaryMods == .shift)
+            let isVerticalArrowKey = primaryMods.isEmpty && (event.keyCode == 126 || event.keyCode == 125)
             if let tab = self.activeTab, !tab.isNativeInternalPage,
                self.tabLoadErrors[tab.tabID] == nil,
                !isWebViewFocused,
@@ -2593,23 +2617,26 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                !self.tabOverviewView.isPresented,
                !self.addressBarPopover.isShown,
                !self.swipeNavigationController.isTrackingOrAnimating,
-               event.keyCode == 49 && (primaryMods.isEmpty || primaryMods == .shift) {
-                let dir = primaryMods == .shift ? 1 : -1
+               isSpaceKey || isVerticalArrowKey {
+                let isLine = isVerticalArrowKey
+                let dir: Int = isSpaceKey
+                    ? (primaryMods == .shift ? 1 : -1)
+                    : (event.keyCode == 126 ? 1 : -1)
                 let isRepeat = event.isARepeat
                 self.spaceGlideTargetFraction = nil
                 if isRepeat {
                     self.syncElasticMetrics(for: tab, isFreshTelemetry: false)
-                    self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: true, isStartPage: false)
+                    self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: true, isStartPage: false, isLine: isLine)
                     return nil
                 }
                 // The cached inner-scroll state belongs to whatever was last under the pointer; on pages whose real
-                // scroller is an inner element that made Space "stuck" until the user hovered or clicked it. Probe
+                // scroller is an inner element that made Space/Arrows "stuck" until the user hovered or clicked it. Probe
                 // the scroller under the centre (where the glide is delivered) and start once fresh metrics are in.
                 self.probeScrollStateAtPageCenter(of: tab)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self, weak tab] in
                     guard let self, let tab, tab === self.activeTab else { return }
                     self.syncElasticMetrics(for: tab, isFreshTelemetry: true)
-                    self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: false, isStartPage: false)
+                    self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: false, isStartPage: false, isLine: isLine)
                 }
                 return nil
             }
@@ -2656,11 +2683,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
             let ptInStage = self.contentStageView.convert(event.locationInWindow, from: nil)
             let pointerOverStage = self.contentStageView.bounds.contains(ptInStage)
-            guard pointerOverStage || self.elasticScrollEngine.isOverscrolling || self.swipeNavigationController.isTrackingOrAnimating else {
+            guard pointerOverStage || self.elasticScrollEngine.isOverscrolling || self.nativePullToRefreshController.isActive || self.swipeNavigationController.isTrackingOrAnimating else {
                 return event
             }
 
-            if !self.elasticScrollEngine.isOverscrolling {
+            if !self.elasticScrollEngine.isOverscrolling && !self.nativePullToRefreshController.isOwningGesture {
+                self.swipeNavigationController.useCompositorOverscrollStart = false
                 if self.swipeNavigationController.handleScrollWheel(event) {
                     self.webViewportScrollerView.hideImmediately()
                     // The swipe owns the rest of this gesture, so its ended phase never reaches the scroll bookkeeping
@@ -2729,33 +2757,60 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         self.scrollIdleWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
             }
-            let consumed = self.elasticScrollEngine.handleScrollWheel(event)
-            let residual = self.elasticScrollEngine.takeResidualForwardDeltaY()
-            let needsBegan = self.elasticScrollEngine.takeNeedsSynthesizedBeganBeforeForward()
-            let needsMomBegan = self.elasticScrollEngine.takeNeedsSynthesizedMomentumBeganBeforeForward()
-            let closeOrphanMayBegin = (phase.contains(.ended) || phase.contains(.cancelled))
-                && self.elasticScrollEngine.takeShouldCloseOrphanedMayBegin()
-            // CoreGraphics CGScrollPhase raw values: began=1, changed=2, ended=4, cancelled=8, mayBegin=128.
-            let cgScrollPhaseBegan: Int64 = 1
-            let cgScrollPhaseCancelled: Int64 = 8
-            if closeOrphanMayBegin {
-                return Self.scrollEvent(
-                    event,
-                    withVerticalPointDelta: 0,
-                    forceScrollPhase: cgScrollPhaseCancelled
-                )
-            }
-            if consumed {
+            let pageBg = tab.pageBackgroundColor
+            let effectiveBg = (pageBg?.alphaComponent ?? 0) > 0.5 ? pageBg! : self.defaultWebPrepaintCanvasColor
+            let topInset = self.isHTMLFullscreenActive ? 0.0 : self.toolbarStackHeight
+            let viewportH = max(320.0, self.contentStageView.bounds.height - topInset)
+            let ptrAction = self.nativePullToRefreshController.handleScrollWheel(
+                event,
+                atTop: tab.scrollY <= 1.0 && !tab.canInnerScrollUp,
+                scrollY: tab.scrollY,
+                canInnerScrollUp: tab.canInnerScrollUp,
+                isReloadableWebPage: !tab.isNativeInternalPage,
+                topInset: topInset,
+                viewportHeight: viewportH,
+                pageBackground: effectiveBg
+            )
+            // CoreGraphics CGScrollPhase raw values: began=1, cancelled=8; CGMomentumScrollPhase end=3.
+            switch ptrAction {
+            case .consume:
                 return nil
-            }
-            if residual != nil || needsBegan || needsMomBegan {
+            case .cancelChromiumGesture:
+                return Self.scrollEvent(event, withVerticalPointDelta: 0, forceScrollPhase: 8)
+            case .cancelChromiumGestureAtTop(let snapToTop):
+                if snapToTop {
+                    let prevY = tab.scrollY
+                    tab.scrollToY(0)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self, weak tab] in
+                        guard let self, let tab, tab === self.activeTab else { return }
+                        if tab.scrollY > 0.5 && tab.scrollY <= prevY + 1.0 && self.nativePullToRefreshController.isActive {
+                            tab.scrollToY(0)
+                        }
+                    }
+                }
+                return Self.scrollEvent(event, withVerticalPointDelta: 0, forceScrollPhase: 8)
+            case .endChromiumMomentumAtTop(let snapToTop):
+                if snapToTop {
+                    let prevY = tab.scrollY
+                    tab.scrollToY(0)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self, weak tab] in
+                        guard let self, let tab, tab === self.activeTab else { return }
+                        if tab.scrollY > 0.5 && tab.scrollY <= prevY + 1.0 && self.nativePullToRefreshController.isActive {
+                            tab.scrollToY(0)
+                        }
+                    }
+                }
+                return Self.scrollEvent(event, withVerticalPointDelta: 0, forceScrollPhase: 0, forceMomentumPhase: 3)
+            case .forwardResidual(let residualDY, let synthesizeBegan):
                 return Self.scrollEvent(
                     event,
-                    withVerticalPointDelta: residual,
-                    forceScrollPhase: needsBegan ? cgScrollPhaseBegan : nil,
-                    forceMomentumPhase: needsMomBegan ? cgScrollPhaseBegan : nil
+                    withVerticalPointDelta: residualDY,
+                    forceScrollPhase: synthesizeBegan ? 1 : nil
                 )
+            case .passThrough:
+                break
             }
+            // Inner-scroller, bottom, and horizontal 120Hz elastic overscroll continue natively in Chromium.
             return event
         }
 
@@ -2811,6 +2866,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                   !self.addressBarPopover.isShown else { return }
             let dir = (note.userInfo?["direction"] as? NSNumber)?.intValue ?? -1
             let isRepeat = (note.userInfo?["isRepeat"] as? NSNumber)?.boolValue ?? false
+            let isLine = (note.userInfo?["isLine"] as? NSNumber)?.boolValue ?? false
             let fx = (note.userInfo?["fractionX"] as? NSNumber)?.doubleValue ?? -1
             let fy = (note.userInfo?["fractionY"] as? NSNumber)?.doubleValue ?? -1
             self.spaceGlideTargetFraction = (0...1).contains(fx) && (0...1).contains(fy) ? CGPoint(x: fx, y: fy) : nil
@@ -2818,7 +2874,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 && !self.elasticScrollEngine.isAnimatingRubberBand
                 && !self.elasticScrollEngine.isOverscrolling
             self.syncElasticMetrics(for: tab, isFreshTelemetry: syncFresh)
-            self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: isRepeat, isStartPage: false)
+            self.elasticScrollEngine.triggerSpaceScroll(direction: dir, isRepeat: isRepeat, isStartPage: false, isLine: isLine)
         }
     }
 
@@ -3736,7 +3792,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         scrollIdleWorkItem?.cancel()
         scrollIdleWorkItem = nil
         isTrackpadScrollActive = false
-        guard !elasticScrollEngine.isElasticInteractionActive && !pinchCoordinator.isActive else { return }
+        guard !elasticScrollEngine.isElasticInteractionActive && !nativePullToRefreshController.isActive && !pinchCoordinator.isActive else { return }
         activeTab?.setScrollInteractionActive(false)
     }
 
@@ -3913,6 +3969,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
         }
         elasticScrollEngine.resetImmediately()
+        nativePullToRefreshController.resetImmediately()
         webViewportScrollerView.hideImmediately()
         swipeNavigationController.cancelImmediately()
         navigationTransitionCoordinator.cancelImmediately()
@@ -7807,7 +7864,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let work = DispatchWorkItem { [weak self] in
             guard let self, let win = self.window else { return }
             self.windowAppearanceSyncWork = nil
-            if self.isTrackpadScrollActive || self.elasticScrollEngine.isElasticInteractionActive || self.pinchCoordinator.isActive {
+            if self.isTrackpadScrollActive || self.elasticScrollEngine.isElasticInteractionActive || self.nativePullToRefreshController.isActive || self.pinchCoordinator.isActive {
                 self.scheduleWindowAppearanceSync(self.pendingWindowAppearance, delay: 0.25)
                 return
             }
@@ -9210,6 +9267,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         sidebarDisplayLink?.invalidate()
         sidebarDisplayLink = nil
         elasticScrollEngine.resetImmediately()
+        nativePullToRefreshController.resetImmediately()
         webViewportScrollerView.hideImmediately()
         swipeNavigationController.cancelImmediately()
         tabOverviewView.interruptSpringForInteractivePinch()
@@ -9406,6 +9464,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         refreshToolbarUI()
         if tab === activeTab {
             elasticScrollEngine.notifyPageLoadingStateChanged(isLoading: isLoading)
+            nativePullToRefreshController.notifyPageLoadingStateChanged(isLoading: isLoading)
             syncElasticMetrics(for: tab)
         }
         if !isLoading && reloadingErrorTabIDs.remove(tab.tabID) != nil {
@@ -9661,6 +9720,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateScrollY scrollY: CGFloat, contentHeight: CGFloat) {
         if tab === activeTab {
+            nativePullToRefreshController.notifyScrollY(scrollY)
             syncElasticMetrics(for: tab)
         }
         // Real Chromium's SXTopEdgeColorSampler handles scroll-settle sampling cleanly off the main thread
@@ -10761,7 +10821,24 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateOverscrollY overscrollY: CGFloat, armed: Bool) {
-        // No-op: handled natively at 120Hz by ElasticScrollEngine.
+        guard tab.tabID == activeTab?.tabID else { return }
+        guard !nativePullToRefreshController.isOwningGesture && nativePullToRefreshController.overscrollOffset <= 0.05 else {
+            return
+        }
+        webViewportScrollerView.updateOverscrollY(overscrollY)
+        let pageBg = tab.pageBackgroundColor
+        let effectiveBg = (pageBg?.alphaComponent ?? 0) > 0.5 ? pageBg! : defaultWebPrepaintCanvasColor
+        nativePullToRefreshController.updateOverscroll(
+            overscrollY,
+            isReloadableWebPage: !tab.isNativeInternalPage,
+            topInset: isHTMLFullscreenActive ? 0 : toolbarStackHeight,
+            pageBackground: effectiveBg
+        )
+    }
+
+    func tabEngine(_ tab: BrowserTabEngine, didUpdateOverscrollX overscrollX: CGFloat, deltaX: CGFloat) {
+        guard tab.tabID == activeTab?.tabID, !tab.isNativeInternalPage else { return }
+        swipeNavigationController.handleCompositorHorizontalOverscroll(accumulatedX: overscrollX, deltaX: deltaX)
     }
 
     func tabEngineDidTriggerPullToRefresh(_ tab: BrowserTabEngine) {

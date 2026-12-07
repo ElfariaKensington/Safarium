@@ -182,4 +182,23 @@ final class StabilityRegressionTests: HermeticTestCase {
         banner.dismiss(tabID: "a")
         XCTAssertNil(banner.kind)
     }
+
+    // MARK: runtime extension re-enable after loadUnpacked
+
+    func testLiveExtensionLoadReenablesPreviouslyDisabledExtension() throws {
+        let mgrURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("BrowserCore/src/SXExtensionManager.mm")
+        let source = try String(contentsOf: mgrURL, encoding: .utf8)
+        XCTAssertTrue(
+            source.contains("matched.state !== 'ENABLED'") &&
+            source.contains("chrome.management.setEnabled(matched.id, true)"),
+            "Op::kLoadUnpacked must re-enable extensions Chromium loaded in persisted DISABLED state"
+        )
+        XCTAssertTrue(
+            source.contains("if (enabled && !success && installPath.length > 0)"),
+            "setExtensionWithID:enabled: must fall back to LoadUnpacked when SetEnabled fails"
+        )
+    }
 }

@@ -218,21 +218,23 @@ final class ElasticScrollEngineTests: HermeticTestCase {
 
     // MARK: - Momentum Edge Bounce & Mid-Bounce Catch
 
-    func testMomentumCrossingTopEdgeFlushesExactResidualAndBouncesOnce() {
+    func testMomentumCrossingTopEdgeForwardsUntilRendererReachesTopAndBouncesOnce() {
         let engine = makeEngine(scrollY: 25, contentHeight: 2400, viewportHeight: 800)
-        // Crossing from scrollY = 25 with wheel deltaY = +60 -> flushes +25 residual to Chromium and starts bounce!
+        // Crossing from scrollY = 25 with wheel deltaY = +60 -> forwards the full event while waiting for the
+        // renderer to confirm y = 0 so virtualized shifts or drift never strand Chromium shy of the edge.
         let consumedFirst = engine.handleMomentumEvent(momentumPhase: .began, deltaY: 60, timestamp: 20.000)
-        XCTAssertFalse(consumedFirst, "crossing frame must forward the exact in-bounds remainder")
-        XCTAssertEqual(engine.takeResidualForwardDeltaY() ?? 0, 25, accuracy: 0.01)
+        XCTAssertFalse(consumedFirst, "crossing frame must forward to Chromium while renderer has not yet reached top")
+        XCTAssertNil(engine.takeResidualForwardDeltaY(), "do not truncate the crossing delta before renderer confirms edge")
         XCTAssertEqual(engine.estimatedScrollY, 0, accuracy: 0.01)
         XCTAssertTrue(engine.isAnimatingRubberBand)
 
-        // Subsequent OS momentum frames are swallowed while rubber-band owns the bounce.
-        XCTAssertTrue(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 55, timestamp: 20.008))
+        // While the renderer has not yet reported y = 0, momentum keeps forwarding so Chromium always reaches 0.
+        XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 55, timestamp: 20.008))
         XCTAssertNil(engine.takeResidualForwardDeltaY())
 
-        // Bounce waits for the renderer to reach the top, then peaks around 80 ms later.
+        // Once the renderer reports the top, subsequent OS momentum frames are swallowed and the bounce launches.
         reportRendererAtTop(engine, contentHeight: 2400, viewportHeight: 800)
+        XCTAssertTrue(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 50, timestamp: 20.012))
         engine.stepAnimation(at: 20.010)
         engine.stepAnimation(at: 20.018)
         engine.stepAnimation(at: 20.080)
@@ -592,14 +594,62 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         engine.stepAnimation(at: 50.110)
         XCTAssertGreaterThan(engine.currentOverscrollY, 40)
 
-        // A renderer that never reports (busy main thread) still bounces after the hold limit.
+        // A renderer that stalls silently without reaching the edge cancels cleanly after the short silent window
+        // instead of firing a delayed ghost bounce 350 ms after the page stopped moving.
         let late = makeEngine(scrollY: 300, contentHeight: 6000, viewportHeight: 800)
+        let spinner = PullToRefreshView(frame: NSRect(x: 0, y: 0, width: 60, height: 52))
+        let stage = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 800))
+        let view = NSView(frame: stage.bounds)
+        stage.addSubview(view)
+        late.attach(targetView: view, spinnerView: spinner)
         _ = late.handleMomentumEvent(momentumPhase: .began, deltaY: 200, timestamp: 60.000)
         _ = late.handleMomentumEvent(momentumPhase: .changed, deltaY: 200, timestamp: 60.008)
-        late.stepAnimation(at: 60.300)
+        late.stepAnimation(at: 60.070)
         XCTAssertEqual(late.currentOverscrollY, 0, accuracy: 0.01)
-        late.stepAnimation(at: 60.360)
-        XCTAssertGreaterThan(late.currentOverscrollY, 5)
+        late.stepAnimation(at: 60.120)
+        XCTAssertFalse(late.isAnimatingRubberBand, "stalled edge hold must cancel cleanly instead of launching a delayed bounce")
+        XCTAssertEqual(late.currentOverscrollY, 0, accuracy: 0.01)
+        // Trailing momentum events from the same stalled fling must NOT re-arm a fresh edge hold and bounce 300 ms late.
+        XCTAssertFalse(late.handleMomentumEvent(momentumPhase: .changed, deltaY: 120, timestamp: 60.130))
+        XCTAssertFalse(late.isAnimatingRubberBand)
+        reportRendererAtTop(late, contentHeight: 6000, viewportHeight: 800)
+        late.stepAnimation(at: 60.350)
+        late.stepAnimation(at: 60.400)
+        XCTAssertEqual(late.currentOverscrollY, 0, accuracy: 0.01)
+
+        // Virtualized feed expansion (e.g. Reddit): estimatedScrollY hits 0 while real scrollY is still 400.
+        // Momentum must keep forwarding to Chromium, telemetry progress slides the hold deadline forward, and the
+        // bounce launches cleanly right when the renderer actually reaches y = 0.
+        let shifted = makeEngine(scrollY: 300, contentHeight: 6000, viewportHeight: 800)
+        XCTAssertFalse(shifted.handleMomentumEvent(momentumPhase: .began, deltaY: 180, timestamp: 80.000))
+        XCTAssertFalse(shifted.handleMomentumEvent(momentumPhase: .changed, deltaY: 180, timestamp: 80.008))
+        // Virtualized content prepended above shifts real scrollY back to 420.
+        shifted.updateMetrics(
+            scrollY: 420, contentHeight: 6420, viewportHeight: 800,
+            canInnerScrollUp: false, canInnerScrollDown: false,
+            isReloadableWebPage: true, isPageLoading: false, now: 80.020
+        )
+        // Subsequent momentum events continue forwarding so Chromium scrolls 420 -> 260 -> 110 -> 0.
+        for (i, realY) in [CGFloat(260), 110, 0].enumerated() {
+            let t = 80.030 + Double(i) * 0.045
+            XCTAssertFalse(shifted.handleMomentumEvent(momentumPhase: .changed, deltaY: 90, timestamp: t))
+            shifted.updateMetrics(
+                scrollY: realY, contentHeight: 6420, viewportHeight: 800,
+                canInnerScrollUp: false, canInnerScrollDown: false,
+                isReloadableWebPage: true, isPageLoading: false, now: t + 0.010
+            )
+            shifted.stepAnimation(at: t + 0.015)
+            if realY > 0 {
+                XCTAssertEqual(shifted.currentOverscrollY, 0, accuracy: 0.01, "must not bounce while page is still at scrollY=\(realY)")
+            }
+        }
+        // One more tick presents the y = 0 frame and launches the bounce smoothly right on impact.
+        shifted.stepAnimation(at: 80.145)
+        XCTAssertGreaterThan(shifted.currentOverscrollY, 3.0, "bounce must launch immediately once renderer reaches y = 0")
+        shifted.stepAnimation(at: 80.215)
+        XCTAssertGreaterThan(shifted.currentOverscrollY, 15.0, "bounce peaks smoothly after impact")
+        XCTAssertTrue(shifted.handleMomentumEvent(momentumPhase: .changed, deltaY: 60, timestamp: 80.220),
+                      "once at top, trailing same-direction momentum is consumed")
 
         // Scrolling away from the edge while the bounce waits reaches the page at once.
         let away = makeEngine(scrollY: 300, contentHeight: 6000, viewportHeight: 800)
@@ -900,10 +950,12 @@ final class ElasticScrollEngineTests: HermeticTestCase {
     }
 
     func testEdgeCrossingMomentumForwardsEndedAndOpposingMomentumSynthesizesBegan() {
-        // 1. Edge-crossing fling: momentumPhase == .began crosses scrollY = 0 -> .ended must ALSO forward to Chromium!
+        // 1. Edge-crossing fling: momentumPhase == .began crosses scrollY = 0 -> forwards full delta until renderer
+        //    confirms top, then consumes trailing .changed and STILL forwards .ended to Chromium!
         let crossEngine = makeEngine(scrollY: 30, contentHeight: 4000, viewportHeight: 800)
         XCTAssertFalse(crossEngine.handleMomentumEvent(momentumPhase: .began, deltaY: 80, timestamp: 800.000))
-        XCTAssertEqual(crossEngine.takeResidualForwardDeltaY() ?? 0, 30, accuracy: 0.01)
+        XCTAssertNil(crossEngine.takeResidualForwardDeltaY())
+        reportRendererAtTop(crossEngine, contentHeight: 4000, viewportHeight: 800)
         XCTAssertTrue(crossEngine.handleMomentumEvent(momentumPhase: .changed, deltaY: 30, timestamp: 800.008))
         XCTAssertFalse(crossEngine.handleMomentumEvent(momentumPhase: .ended, deltaY: 0, timestamp: 800.016))
 
@@ -1158,8 +1210,69 @@ final class ElasticScrollEngineTests: HermeticTestCase {
         XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .began, deltaY: 120, timestamp: 1500.000))
         XCTAssertEqual(engine.estimatedScrollY, 80, accuracy: 0.1)
         XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaY: 120, timestamp: 1500.008))
-        XCTAssertEqual(engine.takeResidualForwardDeltaY() ?? 0, 80, accuracy: 0.1)
+        XCTAssertNil(engine.takeResidualForwardDeltaY())
         XCTAssertEqual(engine.estimatedScrollY, 0, accuracy: 0.1)
         XCTAssertTrue(engine.isAnimatingRubberBand)
+    }
+
+    func testDiagonalSameDirectionMomentumDoesNotRepumpRubberBand() {
+        let engine = makeEngine(scrollY: 0, contentHeight: 4000, viewportHeight: 800)
+        // Upward fling at top edge launches a single critically damped bounce and locks `ignoredMomentumSign = -1`.
+        XCTAssertTrue(engine.handleMomentumEvent(momentumPhase: .began, deltaX: 0, deltaY: 120, timestamp: 1600.000))
+        XCTAssertTrue(engine.isAnimatingRubberBand)
+        engine.stepAnimation(at: 1600.050)
+        let peakBeforeDiagonal = engine.currentOverscrollY
+        XCTAssertGreaterThan(peakBeforeDiagonal, 20.0)
+
+        // Subsequent diagonal upward momentum ticks (`|dx| > |dy|`) must forward sideways scroll without
+        // clearing the vertical edge lock or re-pumping the rubber band past its normal peak.
+        var maxOverscroll = peakBeforeDiagonal
+        for i in 1...15 {
+            let t = 1600.050 + Double(i) * 0.016
+            XCTAssertFalse(engine.handleMomentumEvent(momentumPhase: .changed, deltaX: 160, deltaY: 120, timestamp: t))
+            engine.stepAnimation(at: t + 0.008)
+            maxOverscroll = max(maxOverscroll, engine.currentOverscrollY)
+        }
+        XCTAssertLessThan(maxOverscroll, 130.0, "Diagonal momentum must not re-pump rubber band to 200+ pt")
+    }
+
+    func testArrowKeyLineScrollGlidesExactLineStepAndBouncesAtPinnedEdges() {
+        let engine = makeEngine(scrollY: 500, contentHeight: 4000, viewportHeight: 800)
+        var totalWheelDelta: CGFloat = 0
+        var phases: [ElasticScrollEngine.SyntheticScrollPhase] = []
+        engine.onSyntheticScroll = { deltaY, phase in
+            totalWheelDelta += deltaY
+            phases.append(phase)
+        }
+
+        let t0: CFTimeInterval = 1700.0
+        engine.triggerSpaceScroll(direction: -1, isRepeat: false, isLine: true, timestamp: t0)
+        XCTAssertTrue(engine.isAnimatingKeyboardScroll)
+
+        var t = t0
+        for _ in 0..<180 {
+            t += 1.0 / 120.0
+            engine.stepAnimation(at: t)
+            if !engine.isAnimatingKeyboardScroll { break }
+        }
+        XCTAssertFalse(engine.isAnimatingKeyboardScroll)
+        XCTAssertEqual(-totalWheelDelta, 56.0, accuracy: 0.5)
+        XCTAssertEqual(phases.first, .began)
+        XCTAssertEqual(phases.last, .ended)
+
+        // Up arrow while pinned at top triggers a single clean elastic bounce and latches repeat.
+        let topEngine = makeEngine(scrollY: 0, contentHeight: 4000, viewportHeight: 800)
+        topEngine.triggerSpaceScroll(direction: 1, isRepeat: false, isLine: true, timestamp: 1710.0)
+        XCTAssertTrue(topEngine.isAnimatingRubberBand)
+        topEngine.stepAnimation(at: 1710.050)
+        XCTAssertGreaterThan(topEngine.currentOverscrollY, 5.0)
+        XCTAssertLessThan(topEngine.currentOverscrollY, 45.0, "Arrow edge bounce should be gentler than a full page bounce")
+
+        // Down arrow while pinned at bottom triggers bottom elastic bounce.
+        let bottomEngine = makeEngine(scrollY: 3200, contentHeight: 4000, viewportHeight: 800)
+        bottomEngine.triggerSpaceScroll(direction: -1, isRepeat: false, isLine: true, timestamp: 1720.0)
+        XCTAssertTrue(bottomEngine.isAnimatingRubberBand)
+        bottomEngine.stepAnimation(at: 1720.050)
+        XCTAssertLessThan(bottomEngine.currentOverscrollY, -5.0)
     }
 }

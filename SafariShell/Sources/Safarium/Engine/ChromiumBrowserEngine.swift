@@ -1315,6 +1315,11 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         delegate?.tabEngine(self, didUpdateOverscrollY: overscrollY, armed: armed)
     }
 
+    func browserTab(_ tab: SXBrowserTab, didUpdateOverscrollX overscrollX: CGFloat, deltaX: CGFloat) {
+        guard !showingStartPage else { return }
+        delegate?.tabEngine(self, didUpdateOverscrollX: overscrollX, deltaX: deltaX)
+    }
+
     func browserTabDidTriggerPullToRefresh(_ tab: SXBrowserTab) {
         guard !showingStartPage else { return }
         delegate?.tabEngineDidTriggerPullToRefresh(self)

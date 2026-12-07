@@ -1602,8 +1602,9 @@ bool SXBrowserClient::OnProcessMessageReceived(
     BOOL isRepeat = (args && args->GetSize() >= 2 && args->GetBool(1)) ? YES : NO;
     double fx = (args && args->GetSize() >= 4) ? args->GetDouble(2) : -1.0;
     double fy = (args && args->GetSize() >= 4) ? args->GetDouble(3) : -1.0;
+    BOOL isLine = (args && args->GetSize() >= 5 && args->GetBool(4)) ? YES : NO;
     dispatch_async(dispatch_get_main_queue(), ^{
-      [strongTab handleSpaceScrollDirection:direction isRepeat:isRepeat fractionX:fx fractionY:fy];
+      [strongTab handleSpaceScrollDirection:direction isRepeat:isRepeat fractionX:fx fractionY:fy isLine:isLine];
     });
     return true;
   }

@@ -3,7 +3,7 @@ import AppKit
 @testable import Safarium
 
 /// Tests for the two-finger back/forward swipe state machine: gesture admission rules, commit thresholds
-/// (30 % progress or a 520 pt/s flick above 6 %) and the commit callback. Events are synthesised from CGEvents with
+/// (35 % progress or a 680 pt/s flick above 10 %) and the commit callback. Events are synthesised from CGEvents with
 /// explicit timestamps so velocity is deterministic.
 @MainActor
 final class SwipeNavigationTests: HermeticTestCase {
@@ -66,8 +66,42 @@ final class SwipeNavigationTests: HermeticTestCase {
     }
 
     func testSmallHorizontalJitterIsNotASwipe() throws {
-        let e = try scrollEvent(dx: 1.5, time: 1, phase: 1)
-        XCTAssertFalse(controller.handleScrollWheel(e), "|dx| must exceed 1.5 pt")
+        let e = try scrollEvent(dx: 6.0, time: 1, phase: 1)
+        XCTAssertFalse(controller.handleScrollWheel(e), "|dx| must reach horizontalStartThreshold (10 pt)")
+    }
+
+    func testDiagonalScrollDoesNotTriggerSwipe() throws {
+        let e = try scrollEvent(dx: 14, dy: 9, time: 1, phase: 1)
+        XCTAssertFalse(controller.handleScrollWheel(e))
+        XCTAssertFalse(controller.isTrackingOrAnimating)
+    }
+
+    func testSteadyVerticalScrollWithSmallPerFrameDeltasDoesNotTriggerCompositorSwipe() throws {
+        controller.useCompositorOverscrollStart = true
+        for i in 0..<8 {
+            let phase: Int64 = i == 0 ? 1 : 2
+            let e = try scrollEvent(dx: 0.6, dy: 1.5, time: 1.0 + Double(i) * 0.008, phase: phase)
+            XCTAssertFalse(controller.handleScrollWheel(e))
+        }
+        controller.handleCompositorHorizontalOverscroll(accumulatedX: 12.0, deltaX: 2.0)
+        XCTAssertFalse(controller.isTrackingOrAnimating, "Vertical 120 Hz scroll must lock out compositor horizontal swipe")
+    }
+
+    func testVerticalScrollThenHorizontalDriftStaysLockedForTouch() throws {
+        XCTAssertFalse(controller.handleScrollWheel(try scrollEvent(dx: 0, dy: 12, time: 1.0, phase: 1)))
+        XCTAssertFalse(controller.handleScrollWheel(try scrollEvent(dx: 40, dy: 0, time: 1.02, phase: 2)))
+        XCTAssertFalse(controller.isTrackingOrAnimating, "Once a touch commits to Y scroll, later horizontal drift must not start a swipe")
+    }
+
+    func testCompositorHorizontalOverscrollRequiresMinimumDistanceAndHorizontalDominance() throws {
+        controller.useCompositorOverscrollStart = true
+        XCTAssertFalse(controller.handleScrollWheel(try scrollEvent(dx: 5, dy: 0, time: 1.0, phase: 1)))
+        controller.handleCompositorHorizontalOverscroll(accumulatedX: 5, deltaX: 5)
+        XCTAssertFalse(controller.isTrackingOrAnimating, "Small horizontal overscroll below threshold must not trigger swipe")
+
+        XCTAssertFalse(controller.handleScrollWheel(try scrollEvent(dx: 7, dy: 1, time: 1.01, phase: 2)))
+        controller.handleCompositorHorizontalOverscroll(accumulatedX: 12, deltaX: 7)
+        XCTAssertTrue(controller.isTrackingOrAnimating, "Deliberate horizontal swipe past threshold must trigger compositor swipe")
     }
 
     func testBackSwipeBlockedWithoutHistory() throws {
@@ -130,23 +164,23 @@ final class SwipeNavigationTests: HermeticTestCase {
         XCTAssertFalse(controller.isTrackingOrAnimating)
     }
 
-    func testFastFlickCommitsAboveSixPercentProgress() throws {
+    func testFastFlickCommitsAboveTenPercentProgress() throws {
         var committed: [SwipeNavigationController.Direction] = []
         controller.onCommitNavigation = { committed.append($0) }
         _ = controller.handleScrollWheel(try scrollEvent(dx: 10, time: 1.0, phase: 1))
-        // 50 pt / 800 = 0.0625 progress; velocity = (40 / 0.01) * 0.45 = 1800 pt/s (>= 520)
-        _ = controller.handleScrollWheel(try scrollEvent(dx: 40, time: 1.01, phase: 2))
+        // 85 pt / 800 = 0.10625 progress; velocity = (75 / 0.01) * 0.45 = 3375 pt/s (>= 680)
+        _ = controller.handleScrollWheel(try scrollEvent(dx: 75, time: 1.01, phase: 2))
         _ = controller.handleScrollWheel(try scrollEvent(dx: 0, time: 1.02, phase: 4))
         spinRunLoop(0.6)
         XCTAssertEqual(committed, [.back])
     }
 
-    func testFlickBelowSixPercentDoesNotCommitEvenWhenFast() throws {
+    func testFlickBelowTenPercentDoesNotCommitEvenWhenFast() throws {
         var committed: [SwipeNavigationController.Direction] = []
         controller.onCommitNavigation = { committed.append($0) }
-        _ = controller.handleScrollWheel(try scrollEvent(dx: 2, time: 1.0, phase: 1))
-        // 0.04 * 800 = 32 pt total: below 6 % progress
-        _ = controller.handleScrollWheel(try scrollEvent(dx: 30, time: 1.01, phase: 2))
+        _ = controller.handleScrollWheel(try scrollEvent(dx: 10, time: 1.0, phase: 1))
+        // 60 pt / 800 = 0.075 progress: below 10 % minimum flick progress
+        _ = controller.handleScrollWheel(try scrollEvent(dx: 50, time: 1.01, phase: 2))
         _ = controller.handleScrollWheel(try scrollEvent(dx: 0, time: 1.02, phase: 4))
         spinRunLoop(0.6)
         XCTAssertTrue(committed.isEmpty)

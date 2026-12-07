@@ -93,7 +93,8 @@ class SXBrowserClient;
 - (void)handleSpaceScrollDirection:(int)direction
                           isRepeat:(BOOL)isRepeat
                          fractionX:(double)fx
-                         fractionY:(double)fy;
+                         fractionY:(double)fy
+                            isLine:(BOOL)isLine;
 - (void)handleDragImageInfoNaturalWidth:(double)naturalWidth
                           naturalHeight:(double)naturalHeight
                                boxWidth:(double)boxWidth

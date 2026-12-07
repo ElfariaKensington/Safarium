@@ -584,6 +584,8 @@ class SXTelemetryV8Handler : public CefV8Handler {
       // Optional glide delivery point as viewport fractions (-1 = centre of the view).
       args->SetDouble(2, arguments.size() >= 3 && arguments[2]->IsDouble() ? arguments[2]->GetDoubleValue() : -1.0);
       args->SetDouble(3, arguments.size() >= 4 && arguments[3]->IsDouble() ? arguments[3]->GetDoubleValue() : -1.0);
+      // Optional line-step flag (true for ArrowUp/ArrowDown, false for Space/Shift+Space).
+      args->SetBool(4, arguments.size() >= 5 ? arguments[4]->GetBoolValue() : false);
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
@@ -2646,60 +2648,11 @@ class SXHelperApp : public CefApp,
         const onScrollPhase = function() {};
         const settle = function() {};
 
-        // Chromium's PropagateOverscrollBehaviorFromRoot disables macOS compositor ElasticOverscrollController on ALL
-        // scrollers whenever documentElement has overscroll-behavior-y: none. Keep root overscroll-behavior-y: none
-        // while over the main document (so Safarium's AppKit engine owns root rubber-band & Pull-to-Refresh), and
-        // switch documentElement to auto whenever the pointer is over an inner scroller so non-root scrollers get
-        // full 120Hz native elastic rubber-banding.
-        //
-        // The wanted value is re-checked against the live inline style on every call instead of being trusted from a
-        // cache: pages rewrite `<html style>` wholesale (YouTube writes font-size and its --ytd-vtm-* variables there),
-        // which silently dropped `none` while the cache still said it was set. Root then stayed `auto`, and on a fast
-        // fling the edge flush handed Chromium its own root rubber-band on top of the native bounce: the content slid
-        // down past the fixed masthead and the overscroll gutter painted over it. The observer puts it back as soon as
-        // the page rewrites the attribute.
-        let rootAllowInnerElasticity = null;
-        let rootObObserved = null;
-        function applyRootBlinkOverscroll(root, want) {
-          const v = want ? 'auto' : 'none';
-          if (want) {
-            if (typeof root.hasAttribute === 'function' && !root.hasAttribute('data-sx-inner-ob')) {
-              root.setAttribute('data-sx-inner-ob', '');
-            }
-          } else {
-            if (typeof root.hasAttribute === 'function' && root.hasAttribute('data-sx-inner-ob')) {
-              root.removeAttribute('data-sx-inner-ob');
-            }
-          }
-          const st = root.style;
-          if (st.getPropertyValue('overscroll-behavior-y') === v &&
-              st.getPropertyPriority('overscroll-behavior-y') === 'important') return;
-          st.setProperty('overscroll-behavior-y', v, 'important');
-        }
-        function syncRootBlinkOverscroll(allowInner) {
-          const want = !!allowInner;
-          try {
-            const root = document.documentElement;
-            if (!root) return;
-            rootAllowInnerElasticity = want;
-            applyRootBlinkOverscroll(root, want);
-            if (rootObObserved !== root && typeof MutationObserver !== 'undefined') {
-              rootObObserved = root;
-              new MutationObserver(function() {
-                if (rootAllowInnerElasticity === null || document.documentElement !== root) return;
-                try { applyRootBlinkOverscroll(root, rootAllowInnerElasticity); } catch (_) {}
-              }).observe(root, { attributes: true, attributeFilter: ['style', 'data-sx-inner-ob'] });
-            }
-          } catch (_) {}
-        }
-        function disableRootBlinkOverscroll() {
-          rootAllowInnerElasticity = null;
-          syncRootBlinkOverscroll(false);
-        }
-        disableRootBlinkOverscroll();
-        if (document.readyState === 'loading') {
-          document.addEventListener('DOMContentLoaded', disableRootBlinkOverscroll, { once: true, passive: true });
-        }
+        // Root and inner-scroller elastic overscroll are owned natively at 120Hz by our patched Chromium
+        // compositor (`cc/trees/property_tree.cc` + `elastic_overscroll_controller_exponential.cc`).
+        // Never force `overscroll-behavior-y: none` on documentElement.
+        function syncRootBlinkOverscroll(_allowInner) {}
+        function disableRootBlinkOverscroll() {}
 
         // Obscured top content inset is handled natively in C++ by Chromium 156 (WebContentsViewCocoa /
         // RenderWidgetHostViewCocoa / Blink WebViewImpl), so ZERO CSS border-top, ZERO fixed/sticky inline
@@ -2724,8 +2677,7 @@ class SXHelperApp : public CefApp,
             return !!(document.fullscreenElement || document.webkitFullscreenElement);
           }
           function syncStyle() {
-            const obRule = 'html:not([data-sx-inner-ob]){overscroll-behavior-y:none !important;}' +
-                           '[data-sx-oby]{overscroll-behavior-y:contain !important;}' +
+            const obRule = '[data-sx-oby]{overscroll-behavior-y:contain !important;}' +
                            '[data-sx-obx]{overscroll-behavior-x:contain !important;}';
             const hideRootSb = (!isFullscreenActive() && window.top === window && !window.opener &&
                                 location.protocol !== 'devtools:' && location.protocol !== 'chrome-extension:')
@@ -6144,7 +6096,7 @@ class SXHelperApp : public CefApp,
           }, { passive: true });
         }
 
-        // 3b. Touchpad-grade Space / Shift+Space smooth scrolling:
+        // 3b. Touchpad-grade Space / Shift+Space and Up/Down Arrow smooth scrolling:
         //     Runs in bubble phase so page handlers (YouTube play/pause, games, modals) that call
         //     preventDefault() or focus editable/interactive controls always take precedence.
         (function installSpaceTouchpadScroll() {
@@ -6297,27 +6249,33 @@ class SXHelperApp : public CefApp,
           }
           window.addEventListener('keydown', function(e) {
             if (!e || e.defaultPrevented) return;
-            if (e.code !== 'Space' && e.key !== ' ') return;
+            const isSpace = (e.code === 'Space' || e.key === ' ');
+            const isArrowUp = (e.code === 'ArrowUp' || e.key === 'ArrowUp');
+            const isArrowDown = (e.code === 'ArrowDown' || e.key === 'ArrowDown');
+            const isArrowY = (isArrowUp || isArrowDown) && !e.shiftKey;
+            if (!isSpace && !isArrowY) return;
             if (e.metaKey || e.ctrlKey || e.altKey) return;
             if (isInteractiveOrEditable(deepActiveElement()) || isInteractiveOrEditable(e.target)) return;
             e.preventDefault();
             // The native glide lands at the centre of the view. Measure THAT scroller now: the cached inner-scroll
             // state belongs to whatever was last under the cursor, so on pages whose real scroller is an inner
-            // element (web apps) Space looked "pinned at the edge" and only bounced until the user hovered or
+            // element (web apps) Space/Arrows looked "pinned at the edge" and only bounced until the user hovered or
             // clicked the list.
-            const dir = e.shiftKey ? 1 : -1;
+            const isLine = !isSpace;
+            const dir = isSpace ? (e.shiftKey ? 1 : -1) : (isArrowUp ? 1 : -1);
             let target = null;
             try { target = pickSpaceTarget(dir); } catch (_) {}
             if (target && target.fx < 0) {
               // Nothing visible reaches the scroller (fully covered): scroll it directly.
-              try { target.el.scrollBy({ top: -dir * Math.max(40, target.el.clientHeight * 0.85), behavior: 'smooth' }); } catch (_) {}
+              const fallbackStep = isLine ? 56 : Math.max(40, target.el.clientHeight * 0.85);
+              try { target.el.scrollBy({ top: -dir * fallbackStep, behavior: 'smooth' }); } catch (_) {}
               return;
             }
             probeSpaceScrollTarget(target && target.el);
             emitMetrics(false, true);
             if (e.repeat && !canRepeatSpaceInDirection(dir)) return;
-            if (target) spaceScroll(dir, !!e.repeat, target.fx, target.fy);
-            else spaceScroll(dir, !!e.repeat);
+            if (target) spaceScroll(dir, !!e.repeat, target.fx, target.fy, isLine);
+            else spaceScroll(dir, !!e.repeat, -1, -1, isLine);
           }, false);
         })();
 

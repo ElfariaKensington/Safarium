@@ -266,6 +266,12 @@ typedef NS_ENUM(NSInteger, SXWindowOpenDisposition) {
     didUpdateOverscrollY:(CGFloat)overscrollY
                    armed:(BOOL)armed;
 
+/// Fired continuously when Chromium's compositor reports unconsumed horizontal root overscroll
+/// (`overscrollX > 0` = swiping right for Back, `< 0` = swiping left for Forward).
+- (void)browserTab:(SXBrowserTab *)tab
+    didUpdateOverscrollX:(CGFloat)overscrollX
+                  deltaX:(CGFloat)deltaX;
+
 /// Fired when the user releases an armed pull-to-refresh gesture (or high-momentum top overshoot).
 - (void)browserTabDidTriggerPullToRefresh:(SXBrowserTab *)tab
     NS_SWIFT_NAME(browserTabDidTriggerPullToRefresh(_:));

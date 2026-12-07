@@ -141,16 +141,18 @@ final class ElasticScrollEngine: NSObject {
         static let minVelocitySampleDuration: TimeInterval = 1.0 / 120.0
         static let maxMomentumVelocity: CGFloat = 12_000.0
         static let minBounceImpactVelocity: CGFloat = 80.0
-        /// Momentum reaches the edge on the shell's estimate, but the renderer paints the page there later: 2-3 frames
-        /// normally, up to ~260 ms on a busy page (logged-in YouTube home applies queued wheel deltas that late). A
-        /// bounce launched at once moved the whole page while the content was still scrolling, so on YouTube the
-        /// content slid under the fixed masthead. The bounce waits for the renderer to report the edge, at most this long.
-        static let edgeArrivalMaxHold: CFTimeInterval = 0.350
+        /// Momentum can reach the edge on the shell's estimate a few frames before Chromium paints it, or early when
+        /// virtualized content expands above the viewport. Keep forwarding momentum until the renderer actually
+        /// reports the edge, sliding this silent timeout forward while telemetry still progresses toward the edge;
+        /// if no edge arrives within this silent window, cancel cleanly instead of firing a delayed ghost bounce.
+        static let edgeArrivalSilentHold: CFTimeInterval = 0.085
+        /// Hard upper bound while actively scrolling through virtualized height shifts or queued wheel deltas.
+        static let edgeArrivalMaxTotalHold: CFTimeInterval = 0.450
         /// Display ticks between the renderer reporting the edge and that frame reaching the screen.
         static let edgeArrivalPresentTicks = 1
         static let axisLockDecayTimeConstant: TimeInterval = 0.120
         static let minViewportLength: CGFloat = 320.0
-        static let maxStretchFraction: CGFloat = 0.44
+        static let maxStretchFraction: CGFloat = 0.45
         static let rubberBandMinElapsedBeforeSettle: TimeInterval = 0.024
         static let rubberBandSettleEpsilon: CGFloat = 0.22
 
@@ -173,6 +175,8 @@ final class ElasticScrollEngine: NSObject {
         /// WebKit `Scrollbar::pageStep` (`max(visibleH * 0.875, visibleH - 40)`).
         static let pageStepFraction: CGFloat = 0.875
         static let pageStepOverlap: CGFloat = 40.0
+        /// Line step for Up/Down arrow elastic scrolling.
+        static let lineStepDistance: CGFloat = 56.0
         /// Critically damped spring-momentum Space scroll (`zeta = 1.0`, `omega = 15.0` -> smooth ease-out with zero bounce when stopping).
         static let keyboardSpringOmega: CGFloat = 15.0
         static let keyboardSpringZeta: CGFloat = 1.0
@@ -195,8 +199,10 @@ final class ElasticScrollEngine: NSObject {
         /// Pull-to-Refresh dismissal starts from a resting hold: a critically damped curve with zero initial slope.
         /// AppKit's elastic decay has its peak speed at t = 0, which read as a ~23 pt jump the frame the reload ended.
         var easeFromRest: Bool = false
-        /// Set while a momentum edge arrival waits for the renderer to reach the edge (`edgeArrivalMaxHold`).
+        /// Set while a momentum edge arrival waits for the renderer to reach the edge (`edgeArrivalSilentHold`).
         var edgeHoldDeadline: CFTimeInterval? = nil
+        var edgeHoldMaxDeadline: CFTimeInterval = 0
+        var edgeHoldStartedAt: CFTimeInterval = 0
         var edgeReportedTicks = 0
     }
 
@@ -281,6 +287,9 @@ final class ElasticScrollEngine: NSObject {
     /// Signed direction of residual OS momentum currently ignored (`-1` = upward at top edge,
     /// `+1` = downward at bottom edge, `0` = none). Opposing momentum immediately clears it.
     private var ignoredMomentumSign: CGFloat = 0
+    /// Edge sign (`-1` top, `+1` bottom) whose pending edge hold timed out on the current momentum stream.
+    /// Prevents trailing momentum events from the same fling from re-arming a new edge hold and firing a late bounce.
+    private var stalledEdgeHoldSign: CGFloat = 0
     /// True ONLY while the active unbroken direct-touch drag itself pulled into overscroll
     /// (so easing fingers slightly back without lifting still unwinds 1:1). False for any
     /// momentum/Space bounce or fresh gesture opposing an existing overshoot.
@@ -333,6 +342,7 @@ final class ElasticScrollEngine: NSObject {
         stretchScrollForceY = 0
         residualForwardDeltaY = nil
         ignoredMomentumSign = 0
+        stalledEdgeHoldSign = 0
         directDragInitiatedStretch = false
         gestureForwardedToChromium = false
         momentumForwardedToChromium = false
@@ -350,6 +360,7 @@ final class ElasticScrollEngine: NSObject {
         momentumScrollInProgress = false
         activeTrackpadScrollSign = 0
         ignoredMomentumSign = 0
+        stalledEdgeHoldSign = 0
         directDragInitiatedStretch = false
         directDragSameDirectionPullAccum = 0
         gestureForwardedToChromium = false
@@ -420,9 +431,10 @@ final class ElasticScrollEngine: NSObject {
         let scaleChanged = abs(scale - metrics.pageScale) > 0.001 || abs(zoom - metrics.pageZoomFactor) > 0.001
         let ts = now ?? CACurrentMediaTime()
 
-        if activeTrackpadScrollSign < 0 && clampedScrollY < lastTelemetryScrollY - 0.5 {
+        let prevTelemetryScrollY = lastTelemetryScrollY
+        if activeTrackpadScrollSign < 0 && clampedScrollY < prevTelemetryScrollY - 0.5 {
             lastTelemetryProgressAt = ts
-        } else if activeTrackpadScrollSign > 0 && clampedScrollY > lastTelemetryScrollY + 0.5 {
+        } else if activeTrackpadScrollSign > 0 && clampedScrollY > prevTelemetryScrollY + 0.5 {
             lastTelemetryProgressAt = ts
         }
         lastTelemetryScrollY = clampedScrollY
@@ -438,6 +450,19 @@ final class ElasticScrollEngine: NSObject {
             pageScale: scale,
             pageZoomFactor: zoom
         )
+
+        if resyncEstimate, var held = rubberBandAnimation, held.edgeHoldDeadline != nil {
+            let sign: CGFloat = held.initialScrollVelocityY < 0 ? -1 : 1
+            let movedTowardEdge = (sign < 0 && clampedScrollY < prevTelemetryScrollY - 0.5)
+                || (sign > 0 && clampedScrollY > prevTelemetryScrollY + 0.5)
+            if rendererReportsEdge(scrollSign: sign) {
+                ignoredMomentumSign = sign
+                momentumScrollInProgress = false
+            } else if movedTowardEdge {
+                held.edgeHoldDeadline = min(held.edgeHoldMaxDeadline, ts + Parameters.edgeArrivalSilentHold)
+                rubberBandAnimation = held
+            }
+        }
 
         let shouldResync = resyncEstimate || (scaleChanged && !isOverscrolling && !isAnimatingRubberBand)
         if shouldResync {
@@ -628,6 +653,10 @@ final class ElasticScrollEngine: NSObject {
         // over, and it must not fire later under a scroll away from the edge.
         if phase == .mayBegin || phase == .began, rubberBandAnimation?.edgeHoldDeadline != nil {
             rubberBandAnimation = nil
+            if case .pullingMomentum = refreshState {
+                refreshState = .hidden
+                spinnerView?.render(state: .hidden)
+            }
             updateDisplayLinkRunningState()
             updateInteractionState()
         }
@@ -639,6 +668,7 @@ final class ElasticScrollEngine: NSObject {
             momentumScrollInProgress = false
             activeTrackpadScrollSign = 0
             ignoredMomentumSign = 0
+            stalledEdgeHoldSign = 0
             momentumForwardedToChromium = false
             directDragInitiatedStretch = false
             gestureForwardedToChromium = true
@@ -673,6 +703,7 @@ final class ElasticScrollEngine: NSObject {
             momentumScrollInProgress = false
             activeTrackpadScrollSign = 0
             ignoredMomentumSign = 0
+            stalledEdgeHoldSign = 0
             momentumForwardedToChromium = false
             directDragInitiatedStretch = false
             directDragSameDirectionPullAccum = 0
@@ -833,6 +864,7 @@ final class ElasticScrollEngine: NSObject {
         if ignoredMomentumSign != 0 {
             if momentumPhase == .ended || momentumPhase == .cancelled {
                 ignoredMomentumSign = 0
+                stalledEdgeHoldSign = 0
                 momentumScrollInProgress = false
                 activeTrackpadScrollSign = 0
                 let forwardEnd = momentumForwardedToChromium
@@ -844,7 +876,16 @@ final class ElasticScrollEngine: NSObject {
             let sameDirectionOrZero = (ignoredMomentumSign < 0 && scrollDY <= 0.5)
                 || (ignoredMomentumSign > 0 && scrollDY >= -0.5)
             let sideways = abs(scrollDX) > abs(scrollDY) && abs(scrollDX) > 0.5
-            if sameDirectionOrZero && !sideways {
+            if sameDirectionOrZero {
+                if sideways {
+                    // Keep the vertical edge lock intact so diagonal momentum never clears it and
+                    // re-pumps the rubber band, while forwarding sideways delta to horizontal scrollers.
+                    if !momentumForwardedToChromium {
+                        momentumForwardedToChromium = true
+                        if momentumPhase == .changed { needsSynthesizedMomentumBeganBeforeForward = true }
+                    }
+                    return false
+                }
                 return true
             }
             // Opposing momentum breaks the edge lock immediately so scrolling away from overshoot is never blocked.
@@ -860,6 +901,7 @@ final class ElasticScrollEngine: NSObject {
             momentumScrollInProgress = false
             activeTrackpadScrollSign = 0
             ignoredMomentumSign = 0
+            stalledEdgeHoldSign = 0
             let forwardEnd = momentumForwardedToChromium
             momentumForwardedToChromium = false
             velocitySamples.removeAll(keepingCapacity: true)
@@ -880,6 +922,7 @@ final class ElasticScrollEngine: NSObject {
 
         if momentumPhase == .began {
             momentumForwardedToChromium = false
+            stalledEdgeHoldSign = 0
         }
         momentumScrollInProgress = true
         let scrollDY = -deltaY
@@ -977,17 +1020,70 @@ final class ElasticScrollEngine: NSObject {
             }
         }
 
+        // 1b. Pending momentum edge arrival: keep forwarding full momentum deltas to Chromium until the renderer
+        //     actually reports the edge, so virtualized height shifts or estimate drift never strand Chromium shy of
+        //     the edge; update impact velocity to the live arrival speed.
+        if var held = rubberBandAnimation, held.edgeHoldDeadline != nil {
+            let heldSign: CGFloat = held.initialScrollVelocityY < 0 ? -1 : 1
+            let eventSign: CGFloat = scrollDY < 0 ? -1 : 1
+            if eventSign != heldSign {
+                rubberBandAnimation = nil
+                if case .pullingMomentum = refreshState {
+                    refreshState = .hidden
+                    spinnerView?.render(state: .hidden)
+                }
+            } else if rendererReportsEdge(scrollSign: heldSign) {
+                ignoredMomentumSign = heldSign
+                momentumScrollInProgress = false
+                logWheelStepIfEnabled(phase: 0, momentumPhase: momentumPhase.rawValue, wheelDY: deltaY)
+                updateDisplayLinkRunningState()
+                updateInteractionState()
+                return true
+            } else {
+                held.initialScrollVelocityY = min(
+                    max(scrollVelY, -Parameters.maxMomentumVelocity),
+                    Parameters.maxMomentumVelocity
+                )
+                rubberBandAnimation = held
+                estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+                noteTrackpadScrollDirection(heldSign, now: ts)
+                momentumForwardedToChromium = true
+                logWheelStepIfEnabled(phase: 0, momentumPhase: momentumPhase.rawValue, wheelDY: deltaY)
+                updateDisplayLinkRunningState()
+                updateInteractionState()
+                return false
+            }
+        }
+
         // 2. In-bounds momentum scrolling toward top or bottom edge.
         if !canStretchInScrollDirection(scrollDY) {
             momentumForwardedToChromium = true
             return false
         }
 
+        let currentScrollSign: CGFloat = scrollDY < 0 ? -1 : 1
+        if stalledEdgeHoldSign != 0 {
+            if stalledEdgeHoldSign == currentScrollSign {
+                estimatedScrollY = clampScrollY(estimatedScrollY + scrollDY)
+                noteTrackpadScrollDirection(currentScrollSign, now: ts)
+                momentumForwardedToChromium = true
+                logWheelStepIfEnabled(phase: 0, momentumPhase: momentumPhase.rawValue, wheelDY: deltaY)
+                return false
+            }
+            stalledEdgeHoldSign = 0
+        }
+
         if scrollDY < 0 {
             if estimatedScrollY <= edgeTolerance {
+                let atRendererEdge = rendererReportsEdge(scrollSign: -1)
                 estimatedScrollY = 0
-                ignoredMomentumSign = -1
-                momentumScrollInProgress = false
+                if atRendererEdge {
+                    ignoredMomentumSign = -1
+                    momentumScrollInProgress = false
+                } else {
+                    noteTrackpadScrollDirection(-1, now: ts)
+                    momentumForwardedToChromium = true
+                }
                 if abs(scrollVelY) >= Parameters.minBounceImpactVelocity {
                     let keepExisting = (rubberBandAnimation?.initialScrollVelocityY ?? 0) < 0
                         && abs(rubberBandAnimation?.initialScrollVelocityY ?? 0) >= abs(scrollVelY)
@@ -1000,7 +1096,7 @@ final class ElasticScrollEngine: NSObject {
                             initialStretchY: 0,
                             targetStretchY: activeRefreshTargetStretchY,
                             now: ts,
-                            awaitRendererEdge: true
+                            awaitRendererEdge: !atRendererEdge
                         )
                     }
                 }
@@ -1008,15 +1104,20 @@ final class ElasticScrollEngine: NSObject {
                 updateSpinnerPresentation(now: ts)
                 updateDisplayLinkRunningState()
                 updateInteractionState()
-                return true
+                return atRendererEdge
             }
             if estimatedScrollY + scrollDY < 0 {
+                let atRendererEdge = rendererReportsEdge(scrollSign: -1)
                 let toEdgeScrollDY = -estimatedScrollY
                 estimatedScrollY = 0
-                residualForwardDeltaY = -toEdgeScrollDY
+                if atRendererEdge {
+                    residualForwardDeltaY = -toEdgeScrollDY
+                    ignoredMomentumSign = -1
+                    momentumScrollInProgress = false
+                } else {
+                    noteTrackpadScrollDirection(-1, now: ts)
+                }
                 momentumForwardedToChromium = true
-                ignoredMomentumSign = -1
-                momentumScrollInProgress = false
                 if abs(scrollVelY) >= Parameters.minBounceImpactVelocity {
                     let keepExisting = (rubberBandAnimation?.initialScrollVelocityY ?? 0) < 0
                         && abs(rubberBandAnimation?.initialScrollVelocityY ?? 0) >= abs(scrollVelY)
@@ -1029,7 +1130,7 @@ final class ElasticScrollEngine: NSObject {
                             initialStretchY: 0,
                             targetStretchY: activeRefreshTargetStretchY,
                             now: ts,
-                            awaitRendererEdge: true
+                            awaitRendererEdge: !atRendererEdge
                         )
                     }
                 }
@@ -1047,9 +1148,15 @@ final class ElasticScrollEngine: NSObject {
         } else {
             let maxY = metrics.maxScrollY
             if estimatedScrollY >= maxY - edgeTolerance {
+                let atRendererEdge = rendererReportsEdge(scrollSign: 1)
                 estimatedScrollY = maxY
-                ignoredMomentumSign = 1
-                momentumScrollInProgress = false
+                if atRendererEdge {
+                    ignoredMomentumSign = 1
+                    momentumScrollInProgress = false
+                } else {
+                    noteTrackpadScrollDirection(1, now: ts)
+                    momentumForwardedToChromium = true
+                }
                 if abs(scrollVelY) >= Parameters.minBounceImpactVelocity {
                     let keepExisting = (rubberBandAnimation?.initialScrollVelocityY ?? 0) > 0
                         && abs(rubberBandAnimation?.initialScrollVelocityY ?? 0) >= abs(scrollVelY)
@@ -1059,22 +1166,27 @@ final class ElasticScrollEngine: NSObject {
                             initialStretchY: 0,
                             targetStretchY: 0,
                             now: ts,
-                            awaitRendererEdge: true
+                            awaitRendererEdge: !atRendererEdge
                         )
                     }
                 }
                 logWheelStepIfEnabled(phase: 0, momentumPhase: momentumPhase.rawValue, wheelDY: deltaY)
                 updateDisplayLinkRunningState()
                 updateInteractionState()
-                return true
+                return atRendererEdge
             }
             if estimatedScrollY + scrollDY > maxY {
+                let atRendererEdge = rendererReportsEdge(scrollSign: 1)
                 let toEdgeScrollDY = maxY - estimatedScrollY
                 estimatedScrollY = maxY
-                residualForwardDeltaY = -toEdgeScrollDY
+                if atRendererEdge {
+                    residualForwardDeltaY = -toEdgeScrollDY
+                    ignoredMomentumSign = 1
+                    momentumScrollInProgress = false
+                } else {
+                    noteTrackpadScrollDirection(1, now: ts)
+                }
                 momentumForwardedToChromium = true
-                ignoredMomentumSign = 1
-                momentumScrollInProgress = false
                 if abs(scrollVelY) >= Parameters.minBounceImpactVelocity {
                     let keepExisting = (rubberBandAnimation?.initialScrollVelocityY ?? 0) > 0
                         && abs(rubberBandAnimation?.initialScrollVelocityY ?? 0) >= abs(scrollVelY)
@@ -1084,7 +1196,7 @@ final class ElasticScrollEngine: NSObject {
                             initialStretchY: 0,
                             targetStretchY: 0,
                             now: ts,
-                            awaitRendererEdge: true
+                            awaitRendererEdge: !atRendererEdge
                         )
                     }
                 }
@@ -1110,11 +1222,12 @@ final class ElasticScrollEngine: NSObject {
         direction: Int,
         isRepeat: Bool,
         isStartPage: Bool = false,
+        isLine: Bool = false,
         timestamp: CFTimeInterval? = nil
     ) {
         guard direction != 0 else { return }
         let scrollSign: CGFloat = direction < 0 ? 1.0 : -1.0 // +1 = down, -1 = up
-        let step = pageStepDistance(isStartPage: isStartPage)
+        let step = isLine ? Parameters.lineStepDistance : pageStepDistance(isStartPage: isStartPage)
         guard step > 0 else { return }
 
         if MotionPreference.reduced {
@@ -1175,10 +1288,9 @@ final class ElasticScrollEngine: NSObject {
             guard !alreadyBouncingSameWay else { return }
             refreshState = .hidden
             spinnerView?.render(state: .hidden)
-            let impactSpeed = min(
-                Parameters.maxMomentumVelocity,
-                max(1_650.0, step * 2.4)
-            )
+            let impactSpeed = isLine
+                ? min(Parameters.maxMomentumVelocity, max(750.0, step * 10.0))
+                : min(Parameters.maxMomentumVelocity, max(1_650.0, step * 2.4))
             startRubberBandAnimation(
                 initialScrollVelocityY: scrollSign * impactSpeed,
                 initialStretchY: stretchY,
@@ -1207,13 +1319,14 @@ final class ElasticScrollEngine: NSObject {
                     active.maxSpeedCap = nil
                     let dtRepeat = CGFloat(min(max(gap.isFinite ? gap : 0.033, 0.016), 0.120))
                     let accelGain = 1.0 + 0.70 * spaceMomentumChain + 0.16 * spaceMomentumChain * spaceMomentumChain
-                    let targetCruiseSpeed = min(
-                        Parameters.maxMomentumVelocity,
-                        step * (2.8 + 1.45 * spaceMomentumChain)
-                    )
-                    let holdImpulse = signedStep * dtRepeat * 2.5 * accelGain
+                    let targetCruiseSpeed = isLine
+                        ? min(Parameters.maxMomentumVelocity, step * (8.0 + 4.5 * spaceMomentumChain))
+                        : min(Parameters.maxMomentumVelocity, step * (2.8 + 1.45 * spaceMomentumChain))
+                    let holdImpulse = signedStep * dtRepeat * (isLine ? 7.5 : 2.5) * accelGain
                     let minCoastLead = targetCruiseSpeed / 3.8
-                    let maxHoldLead = max(minCoastLead, step * (1.35 + 0.85 * spaceMomentumChain))
+                    let maxHoldLead = isLine
+                        ? max(minCoastLead, step * (3.0 + 1.8 * spaceMomentumChain))
+                        : max(minCoastLead, step * (1.35 + 0.85 * spaceMomentumChain))
                     let advancedMag = max(abs(active.remainingScrollDeltaY + holdImpulse), minCoastLead)
                     active.remainingScrollDeltaY = scrollSign * min(advancedMag, maxHoldLead)
 
@@ -1224,7 +1337,7 @@ final class ElasticScrollEngine: NSObject {
                     active.currentScrollVelocityY = scrollSign * min(abs(active.currentScrollVelocityY), maxNoBounceSpeed)
                 } else {
                     active.maxSpeedCap = discretePeakCap
-                    let maxQueued = step * Parameters.keyboardMaxQueuedPages
+                    let maxQueued = step * (isLine ? 12.0 : Parameters.keyboardMaxQueuedPages)
                     let combined = active.remainingScrollDeltaY + signedStep
                     active.remainingScrollDeltaY = scrollSign * min(abs(combined), maxQueued)
 
@@ -1304,18 +1417,28 @@ final class ElasticScrollEngine: NSObject {
             let sign: CGFloat = held.initialScrollVelocityY < 0 ? -1 : 1
             if rendererReportsEdge(scrollSign: sign) { held.edgeReportedTicks += 1 }
             let reached = held.edgeReportedTicks > Parameters.edgeArrivalPresentTicks
-            rubberBandAnimation = held
-            if reached || timestamp >= deadline {
-                // First visible bounce frame is one frame into the curve, as with an immediate launch.
-                held.edgeHoldDeadline = nil
-                held.startTime = timestamp - expectedFrameInterval
-                rubberBandAnimation = held
-                if ScrollDebugLog.isEnabled {
-                    ScrollDebugLog.write(String(
-                        format: "edgeHold release reached=%d sy=%.1f held=%.3f",
-                        reached ? 1 : 0, metrics.scrollY, timestamp - (deadline - Parameters.edgeArrivalMaxHold)
-                    ))
+            if reached {
+                if abs(held.initialScrollVelocityY) >= Parameters.minBounceImpactVelocity {
+                    // First visible bounce frame is one frame into the curve, as with an immediate launch.
+                    held.edgeHoldDeadline = nil
+                    held.startTime = timestamp - expectedFrameInterval
+                    rubberBandAnimation = held
+                    ignoredMomentumSign = sign
+                    momentumScrollInProgress = false
+                    if ScrollDebugLog.isEnabled {
+                        ScrollDebugLog.write(String(
+                            format: "edgeHold release reached=1 sy=%.1f v0=%.0f held=%.3f",
+                            metrics.scrollY, -held.initialScrollVelocityY, timestamp - held.edgeHoldStartedAt
+                        ))
+                    }
+                } else {
+                    cancelPendingEdgeHold(reason: "lowVel", timestamp: timestamp, held: held)
                 }
+            } else if timestamp >= deadline {
+                // Never fire a delayed ghost bounce when the renderer never reached the edge or stalled silently.
+                cancelPendingEdgeHold(reason: "timeout", timestamp: timestamp, held: held)
+            } else {
+                rubberBandAnimation = held
             }
         }
 
@@ -1899,7 +2022,9 @@ final class ElasticScrollEngine: NSObject {
             easeFromRest: easeFromRest && clampedVel == 0
         )
         if awaitRendererEdge, abs(initialStretchY) < 0.01, !rendererReportsEdge(scrollSign: clampedVel < 0 ? -1 : 1) {
-            rubberBandAnimation?.edgeHoldDeadline = now + Parameters.edgeArrivalMaxHold
+            rubberBandAnimation?.edgeHoldStartedAt = now
+            rubberBandAnimation?.edgeHoldDeadline = now + Parameters.edgeArrivalSilentHold
+            rubberBandAnimation?.edgeHoldMaxDeadline = now + Parameters.edgeArrivalMaxTotalHold
         }
         // A paused display link resumes a frame or two late, which held the page still for those frames
         // right as it hit the edge. Put the first bounce frame into this transaction instead.
@@ -1921,6 +2046,23 @@ final class ElasticScrollEngine: NSObject {
         }
 
         updateDisplayLinkRunningState()
+    }
+
+    private func cancelPendingEdgeHold(reason: String, timestamp: CFTimeInterval, held: RubberBandAnimationState) {
+        if reason == "timeout" {
+            stalledEdgeHoldSign = held.initialScrollVelocityY < 0 ? -1 : 1
+        }
+        if ScrollDebugLog.isEnabled {
+            ScrollDebugLog.write(String(
+                format: "edgeHold cancel reason=%@ sy=%.1f est=%.1f held=%.3f",
+                reason, metrics.scrollY, estimatedScrollY, timestamp - held.edgeHoldStartedAt
+            ))
+        }
+        rubberBandAnimation = nil
+        if case .pullingMomentum = refreshState {
+            refreshState = .hidden
+            spinnerView?.render(state: .hidden)
+        }
     }
 
     private func cancelKeyboardGlide(emitEnded: Bool) {

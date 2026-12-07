@@ -2012,14 +2012,30 @@ class SXLiveExtensionLoader : public CefClient,
     std::string js;
     if (active_task_->op == Op::kLoadUnpacked) {
       pending_dialog_dir_ = active_task_->arg;
+      NSString *targetArg = [NSString stringWithUTF8String:active_task_->arg.c_str()] ?: @"";
+      NSData *targetJSON = [NSJSONSerialization dataWithJSONObject:@[targetArg] options:0 error:nil];
+      std::string targetLit = targetJSON
+          ? std::string(static_cast<const char *>(targetJSON.bytes), targetJSON.length)
+          : "[\"\"]";
       js = "(async () => {"
            "  const reqId = " + std::to_string(reqId) + ";"
+           "  const targetPath = (" + targetLit + ")[0] || '';"
+           "  const norm = (p) => String(p || '').replace(/\\/{2,}/g, '/').replace(/\\/+$/, '').replace(/^\\/private(?=\\/(var|tmp|etc)\\/)/, '');"
            "  try { await chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }); } catch (_) {}"
            "  try {"
            "    const err = await chrome.developerPrivate.loadUnpacked({ failQuietly: true, populateError: true });"
-           "    const list = await chrome.developerPrivate.getExtensionsInfo({ includeDisabled: true });"
-           "    const items = (list || []).map(x => ({ id: x.id || '', path: x.path || '' }));"
-           "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'load', ok: !err, err: err || null, items }));"
+           "    let list = await chrome.developerPrivate.getExtensionsInfo({ includeDisabled: true });"
+           "    let reenabled = false;"
+           "    if (!err && Array.isArray(list) && targetPath) {"
+           "      const nt = norm(targetPath);"
+           "      const matched = list.find(x => norm(x.path) === nt);"
+           "      if (matched && matched.id && matched.state !== 'ENABLED') {"
+           "        try { await chrome.management.setEnabled(matched.id, true); reenabled = true; } catch (_) {}"
+           "        list = await chrome.developerPrivate.getExtensionsInfo({ includeDisabled: true });"
+           "      }"
+           "    }"
+           "    const items = (list || []).map(x => ({ id: x.id || '', path: x.path || '', state: x.state || '' }));"
+           "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'load', ok: !err, err: err || null, reenabled, items }));"
            "  } catch (e) {"
            "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'load', ok: false, err: String(e), items: [] }));"
            "  }"
@@ -5264,32 +5280,45 @@ wrap('registerContentScripts');wrap('updateContentScripts');
   [[SXEngineRuntime sharedRuntime] notifyExtensionsUpdated];
 
   BOOL loadedNatively = [self.nativelyLoadedIDs containsObject:[runtimeID lowercaseString]];
-  if (enabled && !loadedNatively && installPath.length > 0) {
+  BOOL allowInPrivate = [target[@"allowInPrivate"] boolValue];
+  void (^finishEnableViaLoadUnpacked)(void) = ^{
     [self ensureServiceWorkerBridgeInDirectory:installPath];
-    _liveLoader->LoadUnpacked(
+    self->_liveLoader->LoadUnpacked(
         installPath.UTF8String,
-        [self, runtimeID, installPath, completion](bool success, const std::string& loadedId) {
+        [self, runtimeID, installPath, allowInPrivate, completion](bool success, const std::string& loadedId) {
           dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *effectiveID = runtimeID;
             if (success && loadedId.size() == 32) {
               NSString *lid = [NSString stringWithUTF8String:loadedId.c_str()];
+              effectiveID = lid;
               [self.nativelyLoadedIDs addObject:[lid lowercaseString]];
             } else {
               [self.nativelyLoadedIDs addObject:[runtimeID lowercaseString]];
             }
-            [self injectManifestContentScriptsForExtensionID:runtimeID directory:installPath];
+            if (allowInPrivate && !SXIsDescribedExtension(installPath)) {
+              self->_liveLoader->SetIncognitoAccess(effectiveID.UTF8String, true, [](bool, const std::string&) {});
+            }
+            [self injectManifestContentScriptsForExtensionID:effectiveID directory:installPath];
             [[SXEngineRuntime sharedRuntime] notifyExtensionsUpdated];
             if (completion) completion(YES, nil);
           });
         });
+  };
+
+  if (enabled && !loadedNatively && installPath.length > 0) {
+    finishEnableViaLoadUnpacked();
     return;
   }
 
   _liveLoader->SetEnabled(
       runtimeID.UTF8String, enabled ? true : false,
-      [self, runtimeID, installPath, enabled, completion](bool success, const std::string& updatedId) {
-        (void)success;
+      [self, runtimeID, installPath, enabled, finishEnableViaLoadUnpacked, completion](bool success, const std::string& updatedId) {
         (void)updatedId;
         dispatch_async(dispatch_get_main_queue(), ^{
+          if (enabled && !success && installPath.length > 0) {
+            finishEnableViaLoadUnpacked();
+            return;
+          }
           if (enabled && installPath.length > 0) {
             [self injectManifestContentScriptsForExtensionID:runtimeID directory:installPath];
           }

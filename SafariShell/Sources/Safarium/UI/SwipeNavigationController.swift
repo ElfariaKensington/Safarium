@@ -41,8 +41,29 @@ final class SwipeNavigationController: NSObject {
     private var velocityX: CGFloat = 0.0
     private var lastEventTime: CFTimeInterval = 0.0
     private var activeDirection: Direction?
-    /// Prevents mid-pan back/forward triggers when a horizontal pan started away from the X boundary.
+    /// When true (web pages), Chromium's compositor horizontal overscroll (`handleCompositorHorizontalOverscroll`)
+    /// initiates the swipe so horizontal carousels/inner scrollers never misfire history navigation.
+    var useCompositorOverscrollStart: Bool = false
+    /// Minimum accumulated horizontal travel (pt) before a back/forward swipe begins.
+    static let horizontalStartThreshold: CGFloat = 10.0
+    /// Horizontal-to-vertical ratio required to admit a swipe (~24 degrees from horizontal).
+    static let horizontalDominanceRatio: CGFloat = 2.2
+    /// Early vertical travel (pt) that locks out swipe when the gesture is not strongly horizontal.
+    static let verticalLockDistance: CGFloat = 4.0
+    /// Absolute vertical travel (pt) in a touch after which swipe is unconditionally locked out.
+    static let verticalHardLockDistance: CGFloat = 10.0
+    /// Slow-drag progress required to commit navigation.
+    static let commitProgressThreshold: CGFloat = 0.35
+    /// Flick velocity (pt/s) and minimum progress required to commit on a quick swipe.
+    static let flickCommitVelocity: CGFloat = 680.0
+    static let flickCommitMinProgress: CGFloat = 0.10
+
+    /// Prevents mid-pan back/forward triggers when a horizontal pan started away from the X boundary
+    /// or when the touch already committed to vertical scrolling.
     private var gestureBlockedForCurrentTouch: Bool = false
+    private var directTouchActive: Bool = false
+    private var accumulatedDeltaX: CGFloat = 0.0
+    private var accumulatedAbsY: CGFloat = 0.0
 
     // Overlay views placed inside `stageView` during an active swipe:
     // For `.back`:
@@ -101,6 +122,8 @@ final class SwipeNavigationController: NSObject {
         rawOffsetX = 0
         velocityX = 0
         gestureBlockedForCurrentTouch = false
+        accumulatedDeltaX = 0
+        accumulatedAbsY = 0
     }
 
     /// Processes a trackpad `.scrollWheel` event. Returns `true` when consumed by swipe navigation.
@@ -113,10 +136,16 @@ final class SwipeNavigationController: NSObject {
 
         if phase.contains(.began) || phase.contains(.mayBegin) {
             gestureBlockedForCurrentTouch = false
+            directTouchActive = true
+            accumulatedDeltaX = 0
+            accumulatedAbsY = 0
         }
         defer {
             if phase.contains(.ended) || phase.contains(.cancelled) {
                 gestureBlockedForCurrentTouch = false
+                directTouchActive = false
+                accumulatedDeltaX = 0
+                accumulatedAbsY = 0
             }
         }
 
@@ -137,18 +166,35 @@ final class SwipeNavigationController: NSObject {
 
         case .idle:
             if isMomentum || gestureBlockedForCurrentTouch { return false }
-            let dx = event.scrollingDeltaX
-            let dy = event.scrollingDeltaY
-            if abs(dy) > abs(dx) * 1.15 && abs(dy) > 2.5 {
-                gestureBlockedForCurrentTouch = true
-                return false
-            }
-            guard abs(dx) > 1.5, abs(dx) > abs(dy) * 1.35 else { return false }
-
             // Direct touch only (`.began` or `.changed` early in touch)
             guard phase.contains(.began) || phase.contains(.changed) else { return false }
 
-            let dir: Direction = dx > 0 ? .back : .forward
+            let dx = event.scrollingDeltaX
+            let dy = event.scrollingDeltaY
+            accumulatedDeltaX += dx
+            accumulatedAbsY += abs(dy)
+
+            // Lock out swipe for the rest of this touch once vertical intent is established:
+            // catches both steep single-frame vertical motion and steady 120 Hz Y scrolls whose
+            // per-frame deltaY is small (~1–2 pt) but accumulates quickly.
+            if accumulatedAbsY >= Self.verticalHardLockDistance
+                || (accumulatedAbsY >= Self.verticalLockDistance && abs(accumulatedDeltaX) <= accumulatedAbsY * 1.6)
+                || (abs(dy) > 2.5 && abs(dy) > abs(dx) * 0.9) {
+                gestureBlockedForCurrentTouch = true
+                return false
+            }
+
+            guard abs(accumulatedDeltaX) >= Self.horizontalStartThreshold,
+                  abs(accumulatedDeltaX) > accumulatedAbsY * Self.horizontalDominanceRatio,
+                  abs(dx) >= abs(dy) else {
+                return false
+            }
+
+            // When Chromium's compositor owns horizontal edge detection, let events reach Chromium
+            // until `handleCompositorHorizontalOverscroll` confirms unconsumed horizontal root overscroll.
+            if useCompositorOverscrollStart { return false }
+
+            let dir: Direction = accumulatedDeltaX > 0 ? .back : .forward
             if canScrollHorizontally?(dir) == true {
                 gestureBlockedForCurrentTouch = true
                 return false
@@ -162,7 +208,7 @@ final class SwipeNavigationController: NSObject {
                 return false
             }
 
-            beginSwipe(direction: dir, initialDeltaX: dx, timestamp: event.timestamp)
+            beginSwipe(direction: dir, initialDeltaX: accumulatedDeltaX, timestamp: event.timestamp)
             return true
 
         case .tracking(let dir):
@@ -186,6 +232,30 @@ final class SwipeNavigationController: NSObject {
             updateVisuals(direction: dir)
             return true
         }
+    }
+
+    /// Starts Back/Forward tracking when Chromium's compositor confirms unconsumed horizontal root overscroll.
+    func handleCompositorHorizontalOverscroll(accumulatedX: CGFloat, deltaX: CGFloat) {
+        guard useCompositorOverscrollStart, directTouchActive, !gestureBlockedForCurrentTouch else { return }
+        guard case .idle = state else { return }
+        let signal = abs(accumulatedX) >= abs(deltaX) ? accumulatedX : deltaX
+        guard abs(signal) >= Self.horizontalStartThreshold else { return }
+        guard accumulatedAbsY < Self.verticalHardLockDistance,
+              abs(accumulatedDeltaX) >= Self.horizontalStartThreshold,
+              abs(accumulatedDeltaX) > accumulatedAbsY * Self.horizontalDominanceRatio,
+              signal * accumulatedDeltaX > 0 else {
+            return
+        }
+        let dir: Direction = signal > 0 ? .back : .forward
+        if dir == .back && !(canGoBack?() ?? false) {
+            gestureBlockedForCurrentTouch = true
+            return
+        }
+        if dir == .forward && !(canGoForward?() ?? false) {
+            gestureBlockedForCurrentTouch = true
+            return
+        }
+        beginSwipe(direction: dir, initialDeltaX: signal, timestamp: CACurrentMediaTime())
     }
 
     private func beginSwipe(direction: Direction, initialDeltaX: CGFloat, timestamp: CFTimeInterval) {
@@ -371,7 +441,8 @@ final class SwipeNavigationController: NSObject {
         let progress = distance / width
         let directedVel = (direction == .back) ? velocityX : -velocityX
 
-        let shouldCommit = (progress >= 0.30) || (directedVel >= 520.0 && progress >= 0.06)
+        let shouldCommit = (progress >= Self.commitProgressThreshold)
+            || (directedVel >= Self.flickCommitVelocity && progress >= Self.flickCommitMinProgress)
         SwipeDebugLog.write("endSwipe dir=\(direction) progress=\(String(format: "%.3f", progress)) vel=\(String(format: "%.0f", directedVel)) commit=\(shouldCommit)")
         state = .animating(direction, committing: shouldCommit)
 

@@ -1412,6 +1412,7 @@ static void (*gSXOrigRWHVMouseMoved)(id, SEL, NSEvent *) = NULL;
 static void (*gSXOrigRWHVMouseEntered)(id, SEL, NSEvent *) = NULL;
 static void (*gSXOrigRWHVMouseExited)(id, SEL, NSEvent *) = NULL;
 static void (*gSXOrigRWHVCursorUpdate)(id, SEL, NSEvent *) = NULL;
+static void (*gSXOrigRWHVProcessedOverscroll)(id, SEL, const void *) = NULL;
 
 static BOOL SXRWHVIsInInactiveTab(NSView *view) {
   for (NSView *v = view.superview; v; v = v.superview) {
@@ -1452,6 +1453,65 @@ static void SXNotifyHostTabRenderWidgetSwap(NSView *view) {
       SXBrowserHostView *host = (SXBrowserHostView *)v;
       if (host.devToolsContainer && [view isDescendantOf:host.devToolsContainer]) break;  // docked DevTools
       [host.ownerTab handleRenderWidgetVisibilityChanged];
+      break;
+    }
+  }
+}
+
+static void SXRWHVProcessedOverscroll(id self, SEL _cmd, const void *paramsPtr) {
+  if (gSXOrigRWHVProcessedOverscroll) {
+    gSXOrigRWHVProcessedOverscroll(self, _cmd, paramsPtr);
+  }
+  if (!paramsPtr) return;
+  // ui::DidOverscrollParams starts with `gfx::Vector2dF accumulated_overscroll` (floats[0..1])
+  // followed by `gfx::Vector2dF latest_overscroll_delta` (floats[2..3]).
+  const float *floats = (const float *)paramsPtr;
+  float accumulatedX = floats[0];
+  float accumulatedY = floats[1];
+  float latestDeltaX = floats[2];
+  if (!isfinite(accumulatedY)) return;
+  NSView *view = (NSView *)self;
+  // Convert raw accumulated overscroll using the exact macOS hyperbolic curve
+  // patched into Blink's ElasticOverscrollControllerExponential (reading the same env vars).
+  static double rubberbandCoeff = 0.55;
+  static double rubberbandMaxFrac = 0.45;
+  static dispatch_once_t rbOnce;
+  dispatch_once(&rbOnce, ^{
+    auto readEnv = [](const char *name, double minV, double maxV, double fallback) -> double {
+      const char *s = getenv(name);
+      if (!s || !*s) return fallback;
+      char *end = nullptr;
+      double v = strtod(s, &end);
+      if (end == s || !isfinite(v)) return fallback;
+      return fmin(maxV, fmax(minV, v));
+    };
+    rubberbandCoeff = readEnv("SAFARIUM_RUBBERBAND_COEFF", 0.05, 1.0, 0.55);
+    rubberbandMaxFrac = readEnv("SAFARIUM_RUBBERBAND_MAX_FRAC", 0.10, 0.60, 0.45);
+  });
+  // ui::DidOverscrollParams::accumulated_overscroll is in physical viewport pixels on macOS
+  // Retina displays; divide by backingScaleFactor so overscrollY matches logical points 1:1.
+  double backingScale = view.window ? (double)view.window.backingScaleFactor : 2.0;
+  if (backingScale < 1.0) backingScale = 1.0;
+  double rawY = (double)(-accumulatedY) / backingScale;
+  double dim = (double)view.bounds.size.height;
+  double length = dim > 1.0 ? fmax(320.0, dim) : 800.0;
+  double mag = fabs(rawY);
+  double damped = mag > 0.0 ? (rubberbandCoeff * mag * length) / (length + rubberbandCoeff * mag) : 0.0;
+  double clamped = fmin(damped, length * rubberbandMaxFrac);
+  CGFloat overscrollY = (CGFloat)(rawY < 0.0 ? -clamped : clamped);
+  for (NSView *v = view.superview; v; v = v.superview) {
+    if ([v isKindOfClass:[SXBrowserHostView class]]) {
+      SXBrowserHostView *host = (SXBrowserHostView *)v;
+      if (host.devToolsContainer && [view isDescendantOf:host.devToolsContainer]) break;
+      SXBrowserTab *tab = host.ownerTab;
+      if (tab && [tab.delegate respondsToSelector:@selector(browserTab:didUpdateOverscrollY:armed:)]) {
+        [tab.delegate browserTab:tab didUpdateOverscrollY:overscrollY armed:(overscrollY >= 106.0)];
+      }
+      if (tab && isfinite(accumulatedX) && isfinite(latestDeltaX) &&
+          (fabsf(accumulatedX) > 0.5f || fabsf(latestDeltaX) > 0.5f) &&
+          [tab.delegate respondsToSelector:@selector(browserTab:didUpdateOverscrollX:deltaX:)]) {
+        [tab.delegate browserTab:tab didUpdateOverscrollX:(CGFloat)(-accumulatedX) deltaX:(CGFloat)(-latestDeltaX)];
+      }
       break;
     }
   }
@@ -1750,6 +1810,19 @@ static void SXInstallRenderWidgetVisibilityHook(void) {
     if (!cls) return;
     // Override on RenderWidgetHostViewCocoa only (never swap NSView's own implementation).
     {
+      SEL sel = @selector(processedOverscroll:);
+      Method m = class_getInstanceMethod(cls, sel);
+      if (m) {
+        IMP hook = (IMP)SXRWHVProcessedOverscroll;
+        IMP inherited = method_getImplementation(m);
+        if (class_addMethod(cls, sel, hook, method_getTypeEncoding(m))) {
+          gSXOrigRWHVProcessedOverscroll = (void (*)(id, SEL, const void *))inherited;
+        } else {
+          gSXOrigRWHVProcessedOverscroll = (void (*)(id, SEL, const void *))method_setImplementation(m, hook);
+        }
+      }
+    }
+    {
       SEL sel = @selector(setHidden:);
       Method m = class_getInstanceMethod(cls, sel);
       if (m) {
@@ -1773,6 +1846,19 @@ static void SXInstallRenderWidgetVisibilityHook(void) {
         } else {
           gSXOrigRWHVRemoveFromSuperview = (void (*)(id, SEL))method_setImplementation(m, hook);
         }
+      }
+    }
+    // Keep SafariShell's exact NativePullToRefreshController and SwipeNavigationController
+    // in control so no duplicate CEF overlay classes interfere.
+    setenv("SAFARIUM_SHELL_OWNS_SWIPE", "1", 1);
+    if (Class ptrCls = NSClassFromString(@"SXCEFPullToRefreshOverlay")) {
+      IMP noop3 = imp_implementationWithBlock(^(id _s, CGFloat _y, BOOL _d, void *_r) {});
+      IMP noop1 = imp_implementationWithBlock(^(id _s, void *_r) {});
+      if (Method m1 = class_getInstanceMethod(ptrCls, @selector(updateOverscrollY:directTouch:rwhv:))) {
+        method_setImplementation(m1, noop3);
+      }
+      if (Method m2 = class_getInstanceMethod(ptrCls, @selector(handleDirectTouchEndedForRwhv:))) {
+        method_setImplementation(m2, noop1);
       }
     }
     {
@@ -6491,7 +6577,8 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
 - (void)handleSpaceScrollDirection:(int)direction
                           isRepeat:(BOOL)isRepeat
                          fractionX:(double)fx
-                         fractionY:(double)fy {
+                         fractionY:(double)fy
+                            isLine:(BOOL)isLine {
   [[NSNotificationCenter defaultCenter]
       postNotificationName:@"SXBrowserTabRequestSpaceScrollNotification"
                     object:self
@@ -6500,7 +6587,8 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
                     @"direction" : @(direction),
                     @"isRepeat" : @(isRepeat),
                     @"fractionX" : @(fx),
-                    @"fractionY" : @(fy)
+                    @"fractionY" : @(fy),
+                    @"isLine" : @(isLine)
                   }];
 }
 
@@ -8533,6 +8621,15 @@ static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
 
   CefMainArgs mainArgs((int)argvPtrs.size(), argvPtrs.data());
   _app = new SXBrowserApp();
+
+  // Default Apple UIScrollView/WebKit rubber-band tension (`0.55` slope, `45%` viewport cap,
+  // `0.17` momentum amplitude matching Safari 27.3 120fps mid-scroll fling peaks, and `1.60`
+  // period -> `12.5/s` recoil) inherited by all CEF renderer/compositor subprocesses;
+  // caller env overrides still win.
+  setenv("SAFARIUM_RUBBERBAND_COEFF", "0.55", 0);
+  setenv("SAFARIUM_RUBBERBAND_MAX_FRAC", "0.45", 0);
+  setenv("SAFARIUM_RUBBERBAND_AMP", "0.17", 0);
+  setenv("SAFARIUM_RUBBERBAND_PERIOD", "1.60", 0);
 
   // Populate initial privacy snapshot on main thread before any network/renderer work runs.
   sx::privacy::SXPrivacyEngine::Shared().InitializeDefaultsFromUserDefaults();

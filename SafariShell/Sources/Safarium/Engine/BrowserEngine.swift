@@ -82,6 +82,7 @@ protocol BrowserTabEngineDelegate: AnyObject {
     func tabEngine(_ tab: BrowserTabEngine, didUpdateScrollY scrollY: CGFloat, contentHeight: CGFloat)
     func tabEngine(_ tab: BrowserTabEngine, didUpdatePageScale pageScale: CGFloat, isPinching: Bool)
     func tabEngine(_ tab: BrowserTabEngine, didUpdateOverscrollY overscrollY: CGFloat, armed: Bool)
+    func tabEngine(_ tab: BrowserTabEngine, didUpdateOverscrollX overscrollX: CGFloat, deltaX: CGFloat)
     func tabEngineDidTriggerPullToRefresh(_ tab: BrowserTabEngine)
     func tabEngine(_ tab: BrowserTabEngine, didRequestNewTabWithURL url: URL)
     func tabEngine(_ tab: BrowserTabEngine, didRequestOpenURL url: URL, disposition: TabOpenDisposition)
@@ -127,6 +128,7 @@ extension BrowserTabEngineDelegate {
     func tabEngine(_ tab: BrowserTabEngine, didUpdateScrollY scrollY: CGFloat, contentHeight: CGFloat) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdatePageScale pageScale: CGFloat, isPinching: Bool) {}
     func tabEngine(_ tab: BrowserTabEngine, didUpdateOverscrollY overscrollY: CGFloat, armed: Bool) {}
+    func tabEngine(_ tab: BrowserTabEngine, didUpdateOverscrollX overscrollX: CGFloat, deltaX: CGFloat) {}
     func tabEngineDidTriggerPullToRefresh(_ tab: BrowserTabEngine) {}
     func tabEngine(_ tab: BrowserTabEngine, didRequestNewTabWithURL url: URL) {
         tabEngine(tab, didRequestOpenURL: url, disposition: .newTabDefault)
