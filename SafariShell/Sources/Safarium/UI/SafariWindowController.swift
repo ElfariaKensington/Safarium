@@ -2892,8 +2892,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                   !self.swipeNavigationController.isTrackingOrAnimating,
                   !self.tabOverviewView.isPresented,
                   !self.addressBarPopover.isShown else { return }
-            let tabID = (note.userInfo?["tabIdentifier"] as? String) ?? ""
-            if !tabID.isEmpty && tabID != tab.tabID { return }
             let dir = (note.userInfo?["direction"] as? NSNumber)?.intValue ?? -1
             let isRepeat = (note.userInfo?["isRepeat"] as? NSNumber)?.boolValue ?? false
             let isLine = (note.userInfo?["isLine"] as? NSNumber)?.boolValue ?? false
