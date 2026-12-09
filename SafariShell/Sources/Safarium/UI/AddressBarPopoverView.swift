@@ -3947,7 +3947,7 @@ final class PopoverAutocompleteRowView: NSView {
 
     private static func topHitHDRWhite(alpha: CGFloat) -> NSColor {
         if #available(macOS 26.0, *), !BrowserSettings.shared.isToolbarGlassHDRDisabled {
-            return NSColor(red: 1.0, green: 1.0, blue: 1.0, alpha: alpha, linearExposure: 2.24)
+            return NSColor(red: 1.0, green: 1.0, blue: 1.0, alpha: alpha, linearExposure: 1.65)
         }
         return NSColor(white: 1.0, alpha: alpha)
     }

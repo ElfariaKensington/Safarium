@@ -151,6 +151,6 @@ enum SafariMetrics {
     static func popoverTextLinearExposure(headroom rawHeadroom: CGFloat) -> CGFloat {
         let headroom = max(1.0, rawHeadroom)
         guard headroom > 1.02 else { return 1.0 }
-        return min(1.40, 1.0 + 0.24 * min(headroom - 1.0, 1.67))
+        return min(1.45, 1.0 + 0.27 * min(headroom - 1.0, 1.67))
     }
 }
