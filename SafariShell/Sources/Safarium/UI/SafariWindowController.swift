@@ -216,6 +216,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var pendingOverviewOpenToken: Int = 0
     private let tabHoverPreviewController = TabHoverPreviewController()
     private let addressBarPopover = AddressBarPopoverController()
+    private var cachedPopoverHistoryDomainKey: (count: Int, firstURL: String, firstDate: TimeInterval, lastURL: String)?
+    private var cachedPopoverHistoryByDomain: [String: (visitCount: Int, lastVisited: Date, title: String, url: URL)] = [:]
+    private var cachedPopoverRecentHistoryOrder: [(domain: String, key: String, url: URL, title: String, visitedAt: Date, visitCount: Int)] = []
     private let pageMenuPopover = PageMenuPopoverController()
     private var isDistractionControlActive: Bool = false
     private var visuallyReadyTabIDs: Set<String> = []
@@ -302,6 +305,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var allowedHTTPHosts: Set<String> = []
     private var tabLastActiveAt: [String: Date] = [:]
     private var pinnedTabIDs: Set<String> = []
+    private(set) var selectedTabIDs: Set<String> = []
+    private var selectionAnchorTabID: String? = nil
     var contextMenuTabID: String? = nil
     private var autoCloseTimer: Timer?
 
@@ -1362,6 +1367,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 self?.selectTab(at: idx)
             }
         }
+        tabAddressBar.onModifyTabSelection = { [weak self] id, modifiers in
+            self?.tabHoverPreviewController.dismiss(animated: false)
+            self?.dismissAddressBarPopover()
+            self?.handleModifyTabSelection(tabID: id, modifiers: modifiers)
+        }
         tabAddressBar.onCloseTab = { [weak self] id in
             self?.tabHoverPreviewController.dismiss(animated: false)
             if let idx = self?.tabs.firstIndex(where: { $0.tabID == id }) {
@@ -2116,6 +2126,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self.tabHoverPreviewController.dismiss(animated: false)
             self.selectTab(at: idx)
         }
+        separateTabStripView.onModifyTabSelection = { [weak self] id, modifiers in
+            self?.tabHoverPreviewController.dismiss(animated: false)
+            self?.handleModifyTabSelection(tabID: id, modifiers: modifiers)
+        }
         separateTabStripView.onCloseTab = { [weak self] id in
             guard let self, self.tabs.count > 1, let idx = self.tabs.firstIndex(where: { $0.tabID == id }) else { return }
             self.tabHoverPreviewController.dismiss(animated: false)
@@ -2156,6 +2170,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             guard let self, let idx = self.tabs.firstIndex(where: { $0.tabID == id }) else { return }
             self.tabHoverPreviewController.dismiss(animated: false)
             self.selectTab(at: idx)
+        }
+        verticalTabRailView.onModifyTabSelection = { [weak self] id, modifiers in
+            self?.tabHoverPreviewController.dismiss(animated: false)
+            self?.handleModifyTabSelection(tabID: id, modifiers: modifiers)
         }
         verticalTabRailView.onCloseTab = { [weak self] id in
             guard let self, self.tabs.count > 1, let idx = self.tabs.firstIndex(where: { $0.tabID == id }) else { return }
@@ -2428,6 +2446,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
 
             if event.keyCode == 53, primaryMods.isEmpty { // Escape
+                if self.selectedTabIDs.count > 1 {
+                    self.clearMultiTabSelection()
+                    return nil
+                }
                 let hasOverlay = self.isDistractionControlActive
                     || self.customizeToolbarSheet.isPresented
                     || !self.findBarView.isHidden
@@ -3940,7 +3962,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func selectTab(at index: Int, animatedTabBar: Bool? = nil, skipOverviewClose: Bool = false) {
         guard index >= 0 && index < tabs.count else { return }
+        let clearedMultiSelection = !selectedTabIDs.isEmpty
+        selectedTabIDs.removeAll()
+        selectionAnchorTabID = tabs[index].tabID
         let didChangeActiveTab = (index != activeTabIndex)
+        if !didChangeActiveTab && clearedMultiSelection {
+            refreshToolbarUI(animatedTabBar: false)
+        }
         if didChangeActiveTab {
             unvisitedChildTabChainEndID = nil
             if isDistractionControlActive {
@@ -4156,6 +4184,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         verticalTabRailView.dismissHoverPill()
         let wasActive = (index == activeTabIndex)
         let removed = tabs.remove(at: index)
+        selectedTabIDs.remove(removed.tabID)
+        if selectedTabIDs.count <= 1 {
+            selectedTabIDs.removeAll()
+        }
+        if selectionAnchorTabID == removed.tabID {
+            selectionAnchorTabID = nil
+        }
         linkOpenedTabIDs.remove(removed.tabID)
         let openerID = detachOpenerLinks(forRemovedTabID: removed.tabID)
         if isHTMLFullscreenActive, htmlFullscreenTabID == removed.tabID {
@@ -4238,7 +4273,75 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if !isPrivate { onSessionStateDidChange?() }
     }
 
-    func closeActiveTab() { closeTab(at: activeTabIndex) }
+    func closeActiveTab() {
+        if selectedTabIDs.count > 1 {
+            closeSelectedTabs()
+            return
+        }
+        closeTab(at: activeTabIndex)
+    }
+
+    func handleModifyTabSelection(tabID: String, modifiers: NSEvent.ModifierFlags) {
+        guard let clickedIdx = tabs.firstIndex(where: { $0.tabID == tabID }), tabs.count >= 2 else { return }
+        if modifiers.contains(.shift) {
+            let anchorIdx = selectionAnchorTabID.flatMap { aid in tabs.firstIndex(where: { $0.tabID == aid }) } ?? activeTabIndex
+            let lo = min(anchorIdx, clickedIdx)
+            let hi = max(anchorIdx, clickedIdx)
+            let rangeIDs = Set(tabs[lo...hi].map(\.tabID))
+            selectedTabIDs = rangeIDs.count > 1 ? rangeIDs : []
+        } else if modifiers.contains(.command) {
+            if selectedTabIDs.isEmpty, let activeID = activeTab?.tabID {
+                selectedTabIDs.insert(activeID)
+            }
+            if selectedTabIDs.contains(tabID) {
+                if selectedTabIDs.count > 1 {
+                    selectedTabIDs.remove(tabID)
+                    if activeTab?.tabID == tabID,
+                       let nextIdx = tabs.firstIndex(where: { selectedTabIDs.contains($0.tabID) }) {
+                        let preserved = selectedTabIDs
+                        let anchor = selectionAnchorTabID
+                        selectTab(at: nextIdx, animatedTabBar: false)
+                        selectedTabIDs = preserved.count > 1 ? preserved : []
+                        selectionAnchorTabID = anchor
+                    }
+                }
+            } else {
+                selectedTabIDs.insert(tabID)
+                selectionAnchorTabID = tabID
+            }
+            if selectedTabIDs.count <= 1 {
+                selectedTabIDs.removeAll()
+                selectionAnchorTabID = activeTab?.tabID
+            }
+        }
+        refreshToolbarUI(animatedTabBar: false)
+    }
+
+    func clearMultiTabSelection() {
+        guard !selectedTabIDs.isEmpty else { return }
+        selectedTabIDs.removeAll()
+        selectionAnchorTabID = activeTab?.tabID
+        refreshToolbarUI(animatedTabBar: false)
+    }
+
+    private func orderedSelectedTabIndices() -> [Int] {
+        guard selectedTabIDs.count > 1 else {
+            return (activeTabIndex >= 0 && activeTabIndex < tabs.count) ? [activeTabIndex] : []
+        }
+        return tabs.enumerated().compactMap { idx, tab in
+            selectedTabIDs.contains(tab.tabID) ? idx : nil
+        }
+    }
+
+    private func closeSelectedTabs() {
+        let indices = orderedSelectedTabIndices()
+        guard !indices.isEmpty else { return }
+        selectedTabIDs.removeAll()
+        selectionAnchorTabID = nil
+        for idx in indices.reversed() where idx < tabs.count {
+            closeTab(at: idx)
+        }
+    }
 
     func reorderTabs(matchingOrder orderedIDs: [String]) {
         guard orderedIDs.count == tabs.count, Set(orderedIDs).count == orderedIDs.count else { return }
@@ -4581,6 +4684,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func reloadActiveTab() {
         extensionPopoverController.close()
+        if selectedTabIDs.count > 1 {
+            for idx in orderedSelectedTabIndices() where idx < tabs.count {
+                let tab = tabs[idx]
+                visuallyReadyTabIDs.remove(tab.tabID)
+                performReload(for: tab, ignoringCache: false)
+            }
+            return
+        }
         if let tab = activeTab {
             visuallyReadyTabIDs.remove(tab.tabID)
             performReload(for: tab, ignoringCache: false)
@@ -4953,6 +5064,35 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             menu.addItem(item)
         }
 
+        // Multi-tab selection context menu when right-clicking any selected tab
+        if selectedTabIDs.count > 1 && selectedTabIDs.contains(tab.tabID) {
+            let selIndices = orderedSelectedTabIndices()
+            let n = selIndices.count
+            let selTabs = selIndices.map { tabs[$0] }
+            let allPinned = selTabs.allSatisfy { pinnedTabIDs.contains($0.tabID) }
+            let anyWebOrPinned = selTabs.contains {
+                (pinnedTabIDs.contains($0.tabID)) || (($0.currentURL?.isWebURL ?? false) && !$0.isNativeInternalPage)
+            }
+            let anyAudio = selTabs.contains { $0.isPlayingAudio || $0.isAudioMuted }
+            let allMuted = selTabs.filter { $0.isPlayingAudio || $0.isAudioMuted }.allSatisfy { $0.isAudioMuted }
+
+            addItem("Reload \(n) Tabs", action: #selector(tabCtxReloadSelectedTabs), symbol: "arrow.clockwise")
+            addItem(allPinned ? "Unpin \(n) Tabs" : "Pin \(n) Tabs", action: #selector(tabCtxTogglePinSelectedTabs), symbol: allPinned ? "pin.slash" : "pin", enabled: anyWebOrPinned)
+            if anyAudio {
+                addItem(allMuted ? "Unmute \(n) Tabs" : "Mute \(n) Tabs", action: #selector(tabCtxToggleMuteSelectedTabs), symbol: allMuted ? "speaker.wave.2" : "speaker.slash")
+            }
+            addItem("Duplicate \(n) Tabs", action: #selector(tabCtxDuplicateSelectedTabs))
+            menu.addItem(.separator())
+            addItem("Close \(n) Tabs", action: #selector(tabCtxCloseSelectedTabs))
+            if tabs.count > n {
+                addItem("Close Other Tabs", action: #selector(tabCtxCloseOtherUnselectedTabs))
+                addItem("Move \(n) Tabs to New Window", action: #selector(tabCtxMoveSelectedTabsToNewWindow))
+            }
+            menu.addItem(.separator())
+            addItem("Deselect Tabs", action: #selector(tabCtxClearSelection))
+            return menu
+        }
+
         // Active tab shows Copy Link & Paste and Search / Go at top (matching Safari)
         if isActiveTab {
             addItem("Copy Link", action: #selector(tabCtxCopyLink), symbol: "link", enabled: isWebURL)
@@ -5109,6 +5249,96 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
               let transfer = detachTabForTransfer(tabID: tabs[idx].tabID) else { return }
         let nextFrame = win.frame.offsetBy(dx: 28, dy: -28)
         appDelegate.openWindow(withTransferredTab: transfer, frame: nextFrame, isPrivate: isPrivate)
+    }
+
+    @objc private func tabCtxReloadSelectedTabs() {
+        reloadActiveTab()
+    }
+
+    @objc private func tabCtxTogglePinSelectedTabs() {
+        let indices = orderedSelectedTabIndices()
+        guard !indices.isEmpty else { return }
+        let selTabs = indices.map { tabs[$0] }
+        let allPinned = selTabs.allSatisfy { pinnedTabIDs.contains($0.tabID) }
+        if allPinned {
+            for t in selTabs { pinnedTabIDs.remove(t.tabID) }
+        } else {
+            for t in selTabs where (t.currentURL?.isWebURL ?? false) && !t.isNativeInternalPage {
+                pinnedTabIDs.insert(t.tabID)
+            }
+        }
+        // Keep all pinned tabs grouped at the leading edge in their existing relative order.
+        let activeID = activeTab?.tabID
+        let pinned = tabs.filter { pinnedTabIDs.contains($0.tabID) }
+        let regular = tabs.filter { !pinnedTabIDs.contains($0.tabID) }
+        tabs = pinned + regular
+        if let activeID, let newIdx = tabs.firstIndex(where: { $0.tabID == activeID }) {
+            activeTabIndex = newIdx
+        }
+        refreshToolbarUI(animatedTabBar: true)
+        if !isPrivate { onSessionStateDidChange?() }
+    }
+
+    @objc private func tabCtxToggleMuteSelectedTabs() {
+        let indices = orderedSelectedTabIndices()
+        let selTabs = indices.map { tabs[$0] }
+        let audioTabs = selTabs.filter { $0.isPlayingAudio || $0.isAudioMuted }
+        let shouldMute = !audioTabs.allSatisfy { $0.isAudioMuted }
+        for t in selTabs {
+            t.setAudioMuted(shouldMute)
+        }
+        refreshToolbarUI(animatedTabBar: false)
+    }
+
+    @objc private func tabCtxDuplicateSelectedTabs() {
+        let indices = orderedSelectedTabIndices()
+        guard !indices.isEmpty else { return }
+        let urls = indices.map { tabs[$0].currentURL }
+        clearMultiTabSelection()
+        for url in urls {
+            createNewTab(url: url, activate: false)
+        }
+    }
+
+    @objc private func tabCtxCloseSelectedTabs() {
+        closeSelectedTabs()
+    }
+
+    @objc private func tabCtxCloseOtherUnselectedTabs() {
+        let keep = selectedTabIDs
+        guard keep.count > 1 else { return }
+        for i in stride(from: tabs.count - 1, through: 0, by: -1) {
+            if !keep.contains(tabs[i].tabID) {
+                closeTab(at: i)
+            }
+        }
+        clearMultiTabSelection()
+    }
+
+    @objc private func tabCtxMoveSelectedTabsToNewWindow() {
+        let indices = orderedSelectedTabIndices()
+        guard indices.count > 1,
+              tabs.count > indices.count,
+              let win = window,
+              let appDelegate = NSApp.delegate as? AppDelegate else { return }
+        let idsToMove = indices.map { tabs[$0].tabID }
+        clearMultiTabSelection()
+        var transfers: [DetachedTabTransfer] = []
+        for tid in idsToMove {
+            if let tr = detachTabForTransfer(tabID: tid) {
+                transfers.append(tr)
+            }
+        }
+        guard let first = transfers.first else { return }
+        let nextFrame = win.frame.offsetBy(dx: 28, dy: -28)
+        guard let newWC = appDelegate.openWindow(withTransferredTab: first, frame: nextFrame, isPrivate: isPrivate) else { return }
+        for (offset, tr) in transfers.dropFirst().enumerated() {
+            newWC.acceptTransferredTab(tr, atIndex: offset + 1, activate: false, animatedTabBar: false)
+        }
+    }
+
+    @objc private func tabCtxClearSelection() {
+        clearMultiTabSelection()
     }
 
     @objc private func tabCtxArrangeByTitle() {
@@ -6126,20 +6356,46 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     private func buildPopoverRecentGroups() -> [AddressBarPopoverController.RecentGroup] {
         let history = AssetLoader.shared.browsingHistory()
-        var historyByDomain: [String: (visitCount: Int, lastVisited: Date, title: String, url: URL)] = [:]
-        for hist in history {
-            guard let url = URL(string: hist.url) else { continue }
-            let domKey = URLInputNormalizer.displayDomain(for: url).lowercased()
-            let visits = max(1, hist.visitCount)
-            if let existing = historyByDomain[domKey] {
-                historyByDomain[domKey] = (
-                    visitCount: existing.visitCount + visits,
-                    lastVisited: max(existing.lastVisited, hist.lastVisited),
-                    title: existing.title,
-                    url: existing.url
-                )
-            } else {
-                historyByDomain[domKey] = (visits, hist.lastVisited, hist.title, url)
+        let historyKey = (
+            count: history.count,
+            firstURL: history.first?.url ?? "",
+            firstDate: history.first?.lastVisited.timeIntervalSince1970 ?? 0,
+            lastURL: history.last?.url ?? ""
+        )
+        if cachedPopoverHistoryDomainKey == nil || cachedPopoverHistoryDomainKey! != historyKey {
+            var historyByDomain: [String: (visitCount: Int, lastVisited: Date, title: String, url: URL)] = [:]
+            var orderedDomains: [(domain: String, key: String, url: URL, title: String, visitedAt: Date, visitCount: Int)] = []
+            orderedDomains.reserveCapacity(16)
+            for hist in history {
+                guard let url = URL(string: hist.url) else { continue }
+                let domain = URLInputNormalizer.displayDomain(for: url)
+                let domKey = domain.lowercased()
+                let visits = max(1, hist.visitCount)
+                if let existing = historyByDomain[domKey] {
+                    historyByDomain[domKey] = (
+                        visitCount: existing.visitCount + visits,
+                        lastVisited: max(existing.lastVisited, hist.lastVisited),
+                        title: existing.title,
+                        url: existing.url
+                    )
+                } else {
+                    historyByDomain[domKey] = (visits, hist.lastVisited, hist.title, url)
+                    if orderedDomains.count < 16 {
+                        orderedDomains.append((domain, domKey, url, hist.title, hist.lastVisited, visits))
+                    }
+                }
+            }
+            cachedPopoverHistoryDomainKey = historyKey
+            cachedPopoverHistoryByDomain = historyByDomain
+            cachedPopoverRecentHistoryOrder = orderedDomains
+        }
+
+        let historyByDomain = cachedPopoverHistoryByDomain
+        var openTabCountByDomain: [String: Int] = [:]
+        for tab in tabs where !tab.isStartPage {
+            let key = URLInputNormalizer.displayDomain(for: tab.currentURL).lowercased()
+            if !key.isEmpty {
+                openTabCountByDomain[key, default: 0] += 1
             }
         }
 
@@ -6148,9 +6404,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         for entry in recentSites {
             let key = entry.domain.lowercased()
             seenDomains.insert(key)
-            let openCount = tabs.filter {
-                !$0.isStartPage && URLInputNormalizer.displayDomain(for: $0.currentURL).lowercased() == key
-            }.count
+            let openCount = openTabCountByDomain[key] ?? 0
             let histInfo = historyByDomain[key]
             groups.append(.init(
                 domain: entry.domain,
@@ -6161,21 +6415,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 favicon: entry.favicon ?? FaviconCache.shared.memoryCachedIcon(forURLString: entry.url.absoluteString)
             ))
         }
-        for hist in history {
+        for item in cachedPopoverRecentHistoryOrder {
             if groups.count >= 8 { break }
-            guard let url = URL(string: hist.url) else { continue }
-            let domain = URLInputNormalizer.displayDomain(for: url)
-            let key = domain.lowercased()
-            guard !seenDomains.contains(key) else { continue }
-            seenDomains.insert(key)
-            let aggVisits = historyByDomain[key]?.visitCount ?? max(1, hist.visitCount)
+            guard !seenDomains.contains(item.key) else { continue }
+            seenDomains.insert(item.key)
+            let aggVisits = historyByDomain[item.key]?.visitCount ?? item.visitCount
             groups.append(.init(
-                domain: domain,
-                latestURL: url,
-                title: hist.title,
+                domain: item.domain,
+                latestURL: item.url,
+                title: item.title,
                 count: max(1, aggVisits),
-                visitedAt: hist.lastVisited,
-                favicon: FaviconCache.shared.memoryCachedIcon(forURLString: hist.url)
+                visitedAt: item.visitedAt,
+                favicon: FaviconCache.shared.memoryCachedIcon(forURLString: item.url.absoluteString)
             ))
         }
         return groups
@@ -6820,7 +7071,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 progress: tab.estimatedProgress,
                 isActive: isAct,
                 isPinned: pinnedTabIDs.contains(tab.tabID),
-                audio: tab.isAudioMuted ? .muted : (tab.isPlayingAudio ? .playing : .none)
+                audio: tab.isAudioMuted ? .muted : (tab.isPlayingAudio ? .playing : .none),
+                isSelected: selectedTabIDs.count > 1 && selectedTabIDs.contains(tab.tabID)
             )
         }
         let layout = BrowserSettings.shared.tabLayout
@@ -10854,6 +11106,7 @@ final class SeparateTabStripView: NSView, NSSpringLoadingDestination {
     private static let trackHorizontalInset: CGFloat = SafariMetrics.separateTabStripHorizontalInset
 
     var onSelectTab: ((String) -> Void)?
+    var onModifyTabSelection: ((String, NSEvent.ModifierFlags) -> Void)?
     var onCloseTab: ((String) -> Void)?
     var onReorderTabs: (([String]) -> Void)?
     var canTearOffSingleTab: (() -> Bool)?
@@ -11216,7 +11469,12 @@ final class SeparateTabStripView: NSView, NSSpringLoadingDestination {
             if next.type == .leftMouseUp {
                 let pt = slot.convert(next.locationInWindow, from: nil)
                 if slot.bounds.contains(pt) {
-                    onSelectTab?(tabID)
+                    let mods = event.modifierFlags.intersection([.command, .shift])
+                    if !mods.isEmpty && items.count >= 2 {
+                        onModifyTabSelection?(tabID, mods)
+                    } else {
+                        onSelectTab?(tabID)
+                    }
                 }
                 return
             }
@@ -11776,6 +12034,7 @@ private final class SeparateTabSlotView: NSView {
     private var tracking: NSTrackingArea?
     private var isHovered = false
     private var isCloseHovered = false
+    private var isSelected = false
     private var springLoadHighlight: NSSpringLoadingHighlight = .none
     private var isActive = false
     private var isDark = false
@@ -11869,6 +12128,7 @@ private final class SeparateTabSlotView: NSView {
 
     func configure(item: TabPresentationItem, isDark: Bool) {
         self.isActive = item.isActive
+        self.isSelected = item.isSelected
         self.isDark = isDark
         let isStart = (item.url == nil || item.url?.scheme == "safarium")
         let text = isStart ? "Start Page" : (item.title.isEmpty ? URLInputNormalizer.displayDomain(for: item.url) : item.title)
@@ -11995,18 +12255,25 @@ private final class SeparateTabSlotView: NSView {
             hoverFillView.layer?.backgroundColor = (isDark
                 ? NSColor.white.withAlphaComponent(0.16)
                 : NSColor.white.withAlphaComponent(0.88)).cgColor
+            hoverFillView.layer?.borderWidth = 0.0
         } else if springLoadHighlight == .emphasized {
             hoverFillView.layer?.backgroundColor = (isDark
                 ? NSColor.white.withAlphaComponent(0.16)
                 : NSColor.black.withAlphaComponent(0.12)).cgColor
+            hoverFillView.layer?.borderWidth = 0.0
+        } else if isSelected {
+            hoverFillView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.28 : 0.16).cgColor
+            hoverFillView.layer?.borderWidth = 1.0
+            hoverFillView.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.68 : 0.52).cgColor
         } else {
             hoverFillView.layer?.backgroundColor = (isDark
                 ? NSColor.white.withAlphaComponent(0.08)
                 : NSColor.black.withAlphaComponent(0.055)).cgColor
+            hoverFillView.layer?.borderWidth = 0.0
         }
 
         let applyState = {
-            self.hoverFillView.alphaValue = (self.isHovered || self.isDraggingElevated || self.springLoadHighlight != .none) ? 1.0 : 0.0
+            self.hoverFillView.alphaValue = (self.isSelected || self.isHovered || self.isDraggingElevated || self.springLoadHighlight != .none) ? 1.0 : 0.0
             self.closeGlyphView.alphaValue = (self.isHovered && !self.isDraggingElevated) ? 1.0 : 0.0
             self.closePlateView.alphaValue = (self.isCloseHovered && !self.isDraggingElevated) ? 1.0 : 0.0
         }
@@ -12028,6 +12295,7 @@ final class VerticalTabRailView: NSView, NSSpringLoadingDestination {
     static let railWidth: CGFloat = SafariMetrics.verticalTabRailWidth
 
     var onSelectTab: ((String) -> Void)?
+    var onModifyTabSelection: ((String, NSEvent.ModifierFlags) -> Void)?
     var onCloseTab: ((String) -> Void)?
     var onReorderTabs: (([String]) -> Void)?
     var canTearOffSingleTab: (() -> Bool)?
@@ -12364,7 +12632,12 @@ final class VerticalTabRailView: NSView, NSSpringLoadingDestination {
                 let pt = row.convert(next.locationInWindow, from: nil)
                 if row.bounds.contains(pt) {
                     dismissHoverPill()
-                    onSelectTab?(tabID)
+                    let mods = event.modifierFlags.intersection([.command, .shift])
+                    if !mods.isEmpty && items.count >= 2 {
+                        onModifyTabSelection?(tabID, mods)
+                    } else {
+                        onSelectTab?(tabID)
+                    }
                 }
                 return
             }
@@ -13005,14 +13278,23 @@ private final class VerticalTabIconRowView: NSView {
 
         if isDraggingElevated {
             circleFill.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.24) : NSColor.black.withAlphaComponent(0.14)).cgColor
+            circleFill.layer?.borderWidth = 0.0
         } else if springLoadHighlight == .emphasized {
             circleFill.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.22) : NSColor.black.withAlphaComponent(0.14)).cgColor
+            circleFill.layer?.borderWidth = 0.0
+        } else if item.isSelected {
+            circleFill.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.30 : 0.18).cgColor
+            circleFill.layer?.borderWidth = 1.25
+            circleFill.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.72 : 0.58).cgColor
         } else if item.isActive {
             circleFill.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.075)).cgColor
+            circleFill.layer?.borderWidth = 0.0
         } else if isHovered || springLoadHighlight == .standard {
             circleFill.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.045)).cgColor
+            circleFill.layer?.borderWidth = 0.0
         } else {
             circleFill.layer?.backgroundColor = NSColor.clear.cgColor
+            circleFill.layer?.borderWidth = 0.0
         }
     }
 

@@ -12,9 +12,10 @@ struct TabPresentationItem {
     let isActive: Bool
     let isPinned: Bool
     let audio: TabAudioState
+    let isSelected: Bool
 
     init(id: String, title: String, url: URL?, favicon: NSImage?, isLoading: Bool, progress: Double, isActive: Bool, isPinned: Bool = false,
-         audio: TabAudioState = .none) {
+         audio: TabAudioState = .none, isSelected: Bool = false) {
         self.id = id
         self.title = title
         self.url = url
@@ -24,6 +25,7 @@ struct TabPresentationItem {
         self.isActive = isActive
         self.isPinned = isPinned
         self.audio = audio
+        self.isSelected = isSelected
     }
 }
 
@@ -55,6 +57,8 @@ enum TabAudioState: Equatable {
 ///   - Live horizontal drag-to-reorder tabs inside the compact track with `0.28 s` sibling swaps
 final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecognizerDelegate, NSSpringLoadingDestination {
     var onSelectTab: ((String) -> Void)?
+    /// Fired on Cmd-click or Shift-click on a tab to toggle/extend multiple tab selection.
+    var onModifyTabSelection: ((String, NSEvent.ModifierFlags) -> Void)?
     var onCloseTab: ((String) -> Void)?
     var onTabHoverChanged: ((String, NSView, Bool) -> Void)?
     var onReorderTabs: (([String]) -> Void)?
@@ -992,6 +996,11 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         win.isMovable = false
         while let next = win.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
             if next.type == .leftMouseUp {
+                let mods = event.modifierFlags.intersection([.command, .shift])
+                if !mods.isEmpty && !singleAddressOnlyMode && items.count >= 2 && !activeTabID.isEmpty {
+                    onModifyTabSelection?(activeTabID, mods)
+                    return
+                }
                 focusAddressBar()
                 return
             }
@@ -1035,7 +1044,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 let pt = view.convert(next.locationInWindow, from: nil)
                 if view.bounds.contains(pt) {
                     endAddressEditing()
-                    onSelectTab?(tabID)
+                    let mods = event.modifierFlags.intersection([.command, .shift])
+                    if !mods.isEmpty && items.count >= 2 {
+                        onModifyTabSelection?(tabID, mods)
+                    } else {
+                        onSelectTab?(tabID)
+                    }
                 }
                 return
             }
@@ -1911,7 +1925,12 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         let closingActiveItem: TabPresentationItem? = closingActiveTab
             ? items.first(where: { $0.id == prevActiveIDForClose })
             : nil
+        let prevActiveWasSelected = items.first(where: { $0.isActive })?.isSelected ?? false
         self.items = newItems
+        let nextActiveIsSelected = newItems.first(where: { $0.isActive })?.isSelected ?? false
+        if prevActiveWasSelected != nextActiveIsSelected {
+            applyAppearanceToSubviews(animated: false)
+        }
 
         if let active = items.first(where: { $0.isActive }) {
             activeTabID = active.id
@@ -2270,7 +2289,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         if !structureChanged && !activeChanged && (!frameChangedSinceLastLayout || ignoreFrameJitterDuringSwitch) && forceAnimated != true && activeLayoutAnimationCount > 0 {
             for tab in visible where !tab.isActive {
                 if let existing = reusable.removeValue(forKey: tab.id) {
-                    existing.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, audio: tab.audio, theme: theme)
+                    existing.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, audio: tab.audio, isSelected: tab.isSelected, theme: theme)
                     inactiveTabViews.append(existing)
                 }
             }
@@ -2320,7 +2339,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
 
         for tab in visible where !tab.isActive {
             if let existing = reusable.removeValue(forKey: tab.id) {
-                existing.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, audio: tab.audio, theme: theme)
+                existing.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, audio: tab.audio, isSelected: tab.isSelected, theme: theme)
                 if shouldAnimateActiveSwitch {
                     // Elevate surviving inactive tab labels above the gliding glass pill so they stay crisp.
                     existing.layer?.zPosition = 12
@@ -2329,7 +2348,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 continue
             }
             let v = CompactInactiveTabView(tabID: tab.id)
-            v.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, audio: tab.audio, theme: theme)
+            v.configure(title: tab.title, url: tab.url, favicon: tab.favicon, isLoading: tab.isLoading, progress: tab.progress, totalCount: totalSlots, isPinned: tab.isPinned, audio: tab.audio, isSelected: tab.isSelected, theme: theme)
             let tid = tab.id
             v.onSelect = { [weak self, weak v] in
                 if let v { self?.onTabHoverChanged?(tid, v, false) }
@@ -3877,6 +3896,10 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             : NSColor.black.withAlphaComponent(0.042).cgColor
         let hoverRadius = max(0, (activePillSurfaceView.layer?.cornerRadius ?? SafariMetrics.tabInnerCornerRadius) - 1.0)
         activePillHoverTintView.layer?.cornerRadius = hoverRadius
+        if items.first(where: { $0.isActive })?.isSelected == true {
+            activePillSurfaceView.layer?.borderWidth = 1.5
+            activePillSurfaceView.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+        }
         CATransaction.commit()
 
         if activeFavicon != nil && !activeIsStartPage {
@@ -4203,6 +4226,7 @@ private final class CompactInactiveTabView: NSView {
     private var totalTabCount: Int = 2
     private var isPinned: Bool = false
     private var audio: TabAudioState = .none
+    private var isSelected: Bool = false
     private var theme: AdaptiveChromeTheme = .defaultLight
     private var isAudioHovered = false { didSet { if oldValue != isAudioHovered { needsDisplay = true } } }
     private var audioMouseDown = false
@@ -4246,9 +4270,10 @@ private final class CompactInactiveTabView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func configure(title: String, url: URL?, favicon: NSImage?, isLoading: Bool, progress: Double, totalCount: Int, isPinned: Bool = false,
-                   audio: TabAudioState = .none, theme: AdaptiveChromeTheme) {
+                   audio: TabAudioState = .none, isSelected: Bool = false, theme: AdaptiveChromeTheme) {
         let changed = (self.title != title)
             || (self.audio != audio)
+            || (self.isSelected != isSelected)
             || (self.url != url)
             || (self.favicon !== favicon)
             || (self.isLoading != isLoading)
@@ -4264,6 +4289,7 @@ private final class CompactInactiveTabView: NSView {
         self.totalTabCount = totalCount
         self.isPinned = isPinned
         self.audio = audio
+        self.isSelected = isSelected
         toolTip = audio == .none ? nil : audio.toolTip
         self.theme = theme
         if changed {
@@ -4426,6 +4452,14 @@ private final class CompactInactiveTabView: NSView {
                 : NSColor(white: 0.0, alpha: 0.12)
             flashFill.setFill()
             pillPath.fill()
+        } else if isSelected {
+            let r = bounds.insetBy(dx: SafariMetrics.tabInnerInset, dy: SafariMetrics.tabInnerInset)
+            let selPath = NSBezierPath(roundedRect: r, xRadius: r.height * 0.5, yRadius: r.height * 0.5)
+            NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.28 : 0.16).setFill()
+            selPath.fill()
+            NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.68 : 0.52).setStroke()
+            selPath.lineWidth = 1.0
+            selPath.stroke()
         } else if isTabHovered || springLoadHighlight == .standard {
             let hoverFill = isDark
                 ? NSColor(white: 1.0, alpha: 0.08)

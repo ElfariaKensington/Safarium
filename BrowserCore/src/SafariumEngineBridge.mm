@@ -23,6 +23,7 @@
 #include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_library_loader.h"
 
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
@@ -1785,6 +1786,142 @@ static void SXInstallMediaServicesEntitlementCrashGuard(void) {
   });
 }
 
+static void (*gSXOrigNowPlayingSetThumbnail)(id, SEL, NSImage *) = NULL;
+
+static BOOL SXIsChromiumDefaultLogoImage(NSImage *image) {
+  if (!image) return NO;
+  NSRect rect = NSMakeRect(0, 0, image.size.width, image.size.height);
+  CGImageRef cg = [image CGImageForProposedRect:&rect context:nil hints:nil];
+  if (!cg) return NO;
+  size_t w = CGImageGetWidth(cg);
+  size_t h = CGImageGetHeight(cg);
+  if (w != h || w < 64 || w > 512) return NO;
+
+  size_t bpr = w * 4;
+  std::vector<uint8_t> buf(bpr * h, 0);
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(
+      buf.data(), w, h, 8, bpr, cs,
+      (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+  CGColorSpaceRelease(cs);
+  if (!ctx) return NO;
+  CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+  CGContextRelease(ctx);
+
+  // Fast exact match for Chromium's 256x256 product logo bitmap.
+  if (w == 256) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(buf.data(), (CC_LONG)buf.size(), digest);
+    static const unsigned char kChromiumLogo256SHA256[CC_SHA256_DIGEST_LENGTH] = {
+        0x5e, 0xd9, 0x35, 0x73, 0xe8, 0x1f, 0x43, 0x00,
+        0x3f, 0x84, 0xf8, 0x6d, 0x43, 0x37, 0x7e, 0x16,
+        0xa0, 0x58, 0x51, 0xe4, 0x0f, 0x1d, 0x8f, 0x40,
+        0x73, 0x3f, 0x67, 0x26, 0x6e, 0xc0, 0x4a, 0x1d,
+    };
+    if (memcmp(digest, kChromiumLogo256SHA256, CC_SHA256_DIGEST_LENGTH) == 0) {
+      return YES;
+    }
+  }
+
+  // Structural fallback for other Chromium versions/scales (circular 3-tone blue logo with white inner ring).
+  auto px = [&](size_t x, size_t y, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &a) {
+    size_t idx = (y * w + x) * 4;
+    r = buf[idx]; g = buf[idx + 1]; b = buf[idx + 2]; a = buf[idx + 3];
+  };
+  auto isTransparent = [&](size_t x, size_t y) {
+    uint8_t r, g, b, a; px(x, y, r, g, b, a); return a == 0;
+  };
+  auto isWhite = [&](size_t x, size_t y) {
+    uint8_t r, g, b, a; px(x, y, r, g, b, a);
+    return a > 240 && r > 240 && g > 240 && b > 240;
+  };
+  auto isChromiumBlue = [&](size_t x, size_t y) {
+    uint8_t r, g, b, a; px(x, y, r, g, b, a);
+    return a > 240 && b > 180 && b > r + 40;
+  };
+
+  if (!isTransparent(0, 0) || !isTransparent(w - 1, 0) ||
+      !isTransparent(0, h - 1) || !isTransparent(w - 1, h - 1)) {
+    return NO;
+  }
+  size_t cx = w / 2, cy = h / 2;
+  if (!isChromiumBlue(cx, cy)) return NO;
+  size_t rWhite = (w * 23) / 100;
+  if (!isWhite(cx, cy - rWhite) || !isWhite(cx, cy + rWhite) ||
+      !isWhite(cx - rWhite, cy) || !isWhite(cx + rWhite, cy)) {
+    return NO;
+  }
+  size_t rOuter = (w * 38) / 100;
+  return isChromiumBlue(cx, cy - rOuter) &&
+         isChromiumBlue(cx - rOuter, cy) &&
+         isChromiumBlue(cx + rOuter, cy);
+}
+
+static NSImage *SXSafariumNowPlayingAppIcon(void) {
+  static NSImage *cachedIcon = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    NSImage *appIcon = [NSApp applicationIconImage];
+    if (!appIcon) return;
+    NSSize outSize = NSMakeSize(512, 512);
+    cachedIcon = [NSImage imageWithSize:outSize
+                                flipped:NO
+                         drawingHandler:^BOOL(NSRect dstRect) {
+                           [[NSColor whiteColor] setFill];
+                           NSRectFill(dstRect);
+                           // Strip .icns outer transparent padding & drop shadow (~10.5% per side)
+                           // so the compass icon fills Now Playing / Live Activities cleanly.
+                           NSSize srcSize = appIcon.size;
+                           CGFloat insetX = srcSize.width * 0.105;
+                           CGFloat insetY = srcSize.height * 0.105;
+                           NSRect srcRect = NSMakeRect(insetX, insetY,
+                                                       srcSize.width - insetX * 2.0,
+                                                       srcSize.height - insetY * 2.0);
+                           [appIcon drawInRect:dstRect
+                                      fromRect:srcRect
+                                     operation:NSCompositingOperationSourceOver
+                                      fraction:1.0];
+                           return YES;
+                         }];
+  });
+  return cachedIcon;
+}
+
+static void SXNowPlayingSetThumbnail(id self, SEL _cmd, NSImage *image) {
+  NSImage *effectiveImage = image;
+  BOOL replaced = NO;
+  if (SXIsChromiumDefaultLogoImage(image)) {
+    NSImage *appIcon = SXSafariumNowPlayingAppIcon();
+    if (appIcon) {
+      effectiveImage = appIcon;
+      replaced = YES;
+    }
+  }
+  if (getenv("SAFARIUM_NOWPLAYING_DEBUG")) {
+    fprintf(stderr,
+            "[NowPlaying] setThumbnail: input=%.0fx%.0f replaced=%d output=%.0fx%.0f\n",
+            image.size.width, image.size.height, replaced ? 1 : 0,
+            effectiveImage.size.width, effectiveImage.size.height);
+    fflush(stderr);
+  }
+  if (gSXOrigNowPlayingSetThumbnail) {
+    gSXOrigNowPlayingSetThumbnail(self, _cmd, effectiveImage);
+  }
+}
+
+static void SXInstallNowPlayingArtworkHook(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    Class cls = NSClassFromString(@"NowPlayingInfoCenterDelegateCocoa");
+    if (!cls) return;
+    SEL sel = @selector(setThumbnail:);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    gSXOrigNowPlayingSetThumbnail =
+        (void (*)(id, SEL, NSImage *))method_setImplementation(m, (IMP)SXNowPlayingSetThumbnail);
+  });
+}
+
 static void SXInstallWebContentsDragHook(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
@@ -2070,6 +2207,13 @@ static void SXApplyPrivacySnapshotToContext(
   setBoolPref("privacy_sandbox.m1.topics_enabled", false);
   setBoolPref("privacy_sandbox.m1.fledge_enabled", false);
   setBoolPref("privacy_sandbox.m1.ad_measurement_enabled", false);
+  setBoolPref("credentials_enable_service", false);
+  setBoolPref("credentials_enable_autosignin", false);
+  setBoolPref("profile.password_manager_enabled", false);
+  setBoolPref("profile.password_manager_leak_detection", false);
+  setBoolPref("autofill.credit_card_enabled", false);
+  setBoolPref("autofill.credit_card_fido_auth_enabled", false);
+  setBoolPref("payments.can_make_payment_enabled", false);
   // Strictly block network prediction in Private Browsing (2 = NETWORK_PREDICTION_NEVER);
   // allow Speculation Rules prefetch/prerender and preconnect in standard profiles (0 = ALWAYS).
   setIntPref("net.network_prediction_options", isIncognito ? 2 : 0);
@@ -2108,14 +2252,28 @@ static void SXApplyPreferencesDictionaryToContext(
     ctx->SetPreference(name, v, err);
   };
 
+  auto setLiteralBool = [&](const char *name, bool val) {
+    CefRefPtr<CefValue> v = CefValue::Create();
+    v->SetBool(val);
+    CefString err;
+    ctx->SetPreference(name, v, err);
+  };
+
   setBool("safebrowsing.enabled", @"warnFraudulent");
   setBool("enable_do_not_track", @"preventCrossSiteTracking");
   setBool("webkit.webprefs.javascript_enabled", @"enableJavaScript");
   setBool("download.prompt_for_download", @"askForEachDownload");
   setBool("extensions.ui.developer_mode", @"allowUnsignedExtensions");
-  setBool("credentials_enable_service", @"autofillPasswords");
+  // Keep Chromium's built-in password & payment card managers disabled so third-party
+  // password managers (e.g. Bitwarden) own credential and card autofill without interference.
+  setLiteralBool("credentials_enable_service", false);
+  setLiteralBool("credentials_enable_autosignin", false);
+  setLiteralBool("profile.password_manager_enabled", false);
+  setLiteralBool("profile.password_manager_leak_detection", false);
+  setLiteralBool("autofill.credit_card_enabled", false);
+  setLiteralBool("autofill.credit_card_fido_auth_enabled", false);
+  setLiteralBool("payments.can_make_payment_enabled", false);
   setBool("autofill.profile_enabled", @"autofillAddresses");
-  setBool("autofill.credit_card_enabled", @"autofillCards");
 
   if ([prefsCopy[@"enableJavaScript"] isKindOfClass:[NSNumber class]]) {
     BOOL jsOn = [prefsCopy[@"enableJavaScript"] boolValue];
@@ -3613,6 +3771,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 - (void)handleBrowserCreated:(CefRefPtr<CefBrowser>)browser {
   SXInstallRenderWidgetVisibilityHook();
   SXInstallWebContentsDragHook();
+  SXInstallNowPlayingArtworkHook();
   if (self.hostView) {
     [SXHostViewTabMap() setObject:self forKey:self.hostView];
   }
@@ -6202,6 +6361,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
             inner->_standbyCapturedAt = CACurrentMediaTime();
             inner->_standbyScrollY = capturedScrollY;
             inner->_standbyEntryID = capturedEntryID;
+            inner->_standbyDirtyFromScroll = NO;
           } else if (sizeMismatched) {
             SXFreezeLog(@"standby-clear snapshot-size");
             inner->_standbyImage = nil;
@@ -7475,10 +7635,11 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
       return nil;
     }
   }
+  // Never serve a pre-scroll stale standby surface (even for inactive/hidden tabs in Tab Overview).
+  if (_standbyDirtyFromScroll || fabs(_standbyScrollY - self.scrollY) > 1.0) return nil;
   if (!_tabActiveState || self.hostView.isHiddenOrHasHiddenAncestor) return _standbyImage;  // as it last appeared
   if (_freezeOverlay || _freezeCommittedGeneration != _freezeGeneration) return nil;      // mid-navigation
-  // Same document and scroll position as now (age doesn't matter here: an older exact copy still beats the preview).
-  if (_standbyDirtyFromScroll || self.pageScale > 1.01 || fabs(_standbyScrollY - self.scrollY) > 1.0) return nil;
+  if (self.pageScale > 1.01) return nil;
   return _standbyImage;
 }
 

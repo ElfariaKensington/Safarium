@@ -1228,6 +1228,152 @@ final class AddressBarPopoverTests: HermeticTestCase {
         XCTAssertEqual(shrunkH, singleH, accuracy: 1.0, "popover height must shrink back when query narrows")
     }
 
+    func testShowThenImmediateUpdateDoesNotRevertToStaleStartPopoverHeight() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 1000, height: 760),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let anchor = NSView(frame: NSRect(x: 200, y: 690, width: 420, height: 32))
+        win.contentView?.addSubview(anchor)
+
+        let popover = AddressBarPopoverController()
+        // 1. Open in Start Popover mode (tall ~560pt panel)
+        popover.show(
+            below: anchor,
+            in: win,
+            query: "",
+            isDark: false,
+            isPrivate: false,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        defer { popover.close(animated: false) }
+
+        let startH = try XCTUnwrap(popover.currentPanelFrame?.height)
+        XCTAssertGreaterThan(startH, 180, "start popover should be taller than a 1-item query popover")
+
+        // 2. Immediately type a query BEFORE show()'s async entrance animation fires
+        popover.update(
+            query: "zzzunmatched999",
+            isDark: false,
+            isPrivate: true,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        let expectedQueryH = try XCTUnwrap(popover.currentPanelFrame?.height)
+        XCTAssertLessThan(expectedQueryH, 100, "1-item query popover must be compact")
+
+        // Pump the RunLoop past the 0.18s entrance animation duration
+        RunLoop.main.run(until: Date().addingTimeInterval(0.32))
+
+        let settledH = try XCTUnwrap(popover.currentPanelFrame?.height)
+        XCTAssertEqual(settledH, expectedQueryH, accuracy: 1.0, "stale show() entrance animation must not revert panel back to start popover height")
+
+        // 3. Also test mid-flight: close, re-show in Start Mode, let entrance animation start (30ms), then update
+        popover.close(animated: false)
+        popover.show(
+            below: anchor,
+            in: win,
+            query: "",
+            isDark: false,
+            isPrivate: false,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        popover.update(
+            query: "zzzunmatched999",
+            isDark: false,
+            isPrivate: true,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        RunLoop.main.run(until: Date().addingTimeInterval(0.32))
+
+        let midFlightSettledH = try XCTUnwrap(popover.currentPanelFrame?.height)
+        XCTAssertEqual(midFlightSettledH, expectedQueryH, accuracy: 1.0, "mid-flight show() animation must not leave a gap after update()")
+    }
+
+    func testRepositionRebuildsRowWidthsWhenAnchorWidthChanges() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 1000, height: 760),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let anchor = NSView(frame: NSRect(x: 200, y: 690, width: 420, height: 32))
+        win.contentView?.addSubview(anchor)
+
+        let popover = AddressBarPopoverController()
+        popover.show(
+            below: anchor,
+            in: win,
+            query: "swift",
+            isDark: false,
+            isPrivate: true,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        defer { popover.close(animated: false) }
+
+        let initialPanelW = try XCTUnwrap(popover.currentPanelFrame?.width)
+        let initialRowW = try XCTUnwrap(popover.currentAutocompleteRowViews.first?.frame.width)
+        XCTAssertEqual(initialRowW, initialPanelW - 16.0, accuracy: 0.5)
+
+        // Expand anchor pill width so panelW increases from 580 -> 640
+        anchor.frame.size.width = 600
+        popover.repositionIfShown()
+
+        let updatedPanelW = try XCTUnwrap(popover.currentPanelFrame?.width)
+        let updatedRowW = try XCTUnwrap(popover.currentAutocompleteRowViews.first?.frame.width)
+        XCTAssertGreaterThan(updatedPanelW, initialPanelW + 20)
+        XCTAssertEqual(updatedRowW, updatedPanelW - 16.0, accuracy: 0.5, "row width must match resized panel without leaving a right-side gap")
+    }
+
+    func testQueryUpdateRecyclesAutocompleteRowViews() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 1000, height: 760),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let anchor = NSView(frame: NSRect(x: 200, y: 690, width: 420, height: 32))
+        win.contentView?.addSubview(anchor)
+
+        let popover = AddressBarPopoverController()
+        popover.show(
+            below: anchor,
+            in: win,
+            query: "sw",
+            isDark: false,
+            isPrivate: true,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        defer { popover.close(animated: false) }
+
+        let firstRow = try XCTUnwrap(popover.currentAutocompleteRowViews.first)
+        popover.update(
+            query: "swift",
+            isDark: false,
+            isPrivate: true,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+        let recycledRow = try XCTUnwrap(popover.currentAutocompleteRowViews.first)
+        XCTAssertTrue(firstRow === recycledRow, "query updates should recycle existing PopoverAutocompleteRowView instances")
+        XCTAssertEqual(recycledRow.item.title, "swift")
+    }
+
     func testAutocompleteRowConfiguresHDRDynamicRangeAccordingToSetting() {
         let prevRefractive = BrowserSettings.shared.refractiveGlassToolbar
         let prevDisabled = BrowserSettings.shared.disableToolbarGlassHDR

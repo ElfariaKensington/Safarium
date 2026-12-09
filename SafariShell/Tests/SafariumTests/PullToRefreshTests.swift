@@ -505,19 +505,29 @@ final class PullToRefreshTests: HermeticTestCase {
             ),
             .passThrough
         )
-        // Next frame crosses remaining 30 px -> terminates Chromium momentum and starts native bounce + spinner!
+        // While renderer is still at scrollY = 120, MUST pass through (never bounce before reaching top).
+        XCTAssertEqual(
+            ctrl.handleScrollDelta(
+                deltaX: 0, deltaY: 85, hasPreciseDeltas: true, phase: [], momentumPhase: .changed,
+                atTop: false, scrollY: 120, canInnerScrollUp: false, isReloadableWebPage: true,
+                topInset: 52, viewportHeight: 800, pageBackground: .white, now: 0.0332
+            ),
+            .passThrough
+        )
+        // Once renderer actually reports scrollY == 0, terminate Chromium momentum and start native bounce + spinner.
+        ctrl.notifyScrollY(0)
         let handoff = ctrl.handleScrollDelta(
             deltaX: 0, deltaY: 85, hasPreciseDeltas: true, phase: [], momentumPhase: .changed,
-            atTop: false, scrollY: 120, canInnerScrollUp: false, isReloadableWebPage: true,
-            topInset: 52, viewportHeight: 800, pageBackground: .white, now: 0.0332
+            atTop: true, scrollY: 0, canInnerScrollUp: false, isReloadableWebPage: true,
+            topInset: 52, viewportHeight: 800, pageBackground: .white, now: 0.0415
         )
-        XCTAssertEqual(handoff, .endChromiumMomentumAtTop(snapToTop: true))
+        XCTAssertEqual(handoff, .endChromiumMomentumAtTop(snapToTop: false))
         XCTAssertEqual(ctrl.phaseNameForTesting, "recoiling")
 
         var peak: CGFloat = 0
         var sawSpinner = false
         for i in 1...40 {
-            ctrl.stepForTesting(at: 0.0332 + Double(i) * 0.008)
+            ctrl.stepForTesting(at: 0.0415 + Double(i) * 0.008)
             peak = max(peak, ctrl.overscrollOffset)
             if case .pulling(let p, _) = spinner.lastState, p > 0.5 {
                 sawSpinner = true
@@ -554,12 +564,22 @@ final class PullToRefreshTests: HermeticTestCase {
             topInset: 52, viewportHeight: 800, pageBackground: .white, now: 0.0
         )
         ctrl.notifyScrollY(20)
-        let cross = ctrl.handleScrollDelta(
-            deltaX: 0, deltaY: 50, hasPreciseDeltas: true, phase: .changed, momentumPhase: [],
-            atTop: false, scrollY: 20, canInnerScrollUp: false, isReloadableWebPage: true,
-            topInset: 52, viewportHeight: 800, pageBackground: .white, now: 0.02
+        // Still 20 px from top -> must pass through so page scrolls all the way to y = 0 first.
+        XCTAssertEqual(
+            ctrl.handleScrollDelta(
+                deltaX: 0, deltaY: 50, hasPreciseDeltas: true, phase: .changed, momentumPhase: [],
+                atTop: false, scrollY: 20, canInnerScrollUp: false, isReloadableWebPage: true,
+                topInset: 52, viewportHeight: 800, pageBackground: .white, now: 0.02
+            ),
+            .passThrough
         )
-        XCTAssertEqual(cross, .cancelChromiumGestureAtTop(snapToTop: true))
+        ctrl.notifyScrollY(0)
+        let cross = ctrl.handleScrollDelta(
+            deltaX: 0, deltaY: 30, hasPreciseDeltas: true, phase: .changed, momentumPhase: [],
+            atTop: true, scrollY: 0, canInnerScrollUp: false, isReloadableWebPage: true,
+            topInset: 52, viewportHeight: 800, pageBackground: .white, now: 0.03
+        )
+        XCTAssertEqual(cross, .cancelChromiumGestureAtTop(snapToTop: false))
         XCTAssertEqual(ctrl.overscrollOffset, 30.0, accuracy: 1e-3)
         if case .pulling(let p, _) = spinner.lastState {
             XCTAssertEqual(p, 30.0 / 104.0, accuracy: 1e-3)

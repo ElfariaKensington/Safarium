@@ -94,6 +94,9 @@ final class AddressBarPopoverController: NSObject {
 
     private var panel: NSPanel?
     private var transitionToken: Int = 0
+    private var panelFrameRevision: UInt64 = 0
+    private var hasActivePanelFrameAnimation: Bool = false
+    private var lastBuiltContentWidth: CGFloat = 0
     private var isClosing: Bool = false
     private var lastAppliedBackdropIsDark: Bool?
     private var lastAppliedBackdropHDRDisabled: Bool?
@@ -151,6 +154,8 @@ final class AddressBarPopoverController: NSObject {
     private var activeDomain: String = ""
     var suggestions: [SuggestionItem] = []
     private var autocompleteRowViews: [PopoverAutocompleteRowView] = []
+    private var querySectionHeaders: [NSTextField] = []
+    private var isShowingQueryViews: Bool = false
     private(set) var selectedIndex: Int = -1
     /// Screen-space cursor location where hover highlighting is suppressed until the pointer actually moves.
     private var hoverSuppressedAtMouseLocation: NSPoint?
@@ -217,7 +222,7 @@ final class AddressBarPopoverController: NSObject {
             // Native macOS WindowServer popover glide + fade: animates the entire Liquid Glass panel
             // and its drop shadow together as one unified surface with zero resize or shadow detach.
             let startFrame = MotionPreference.reduced ? targetFrame : targetFrame.offsetBy(dx: 0, dy: 6.0)
-            panel.setFrame(startFrame, display: false)
+            setPanelFrameImmediately(startFrame, ensureOpaque: false)
             syncPanelLayout(
                 for: targetFrame,
                 contentHeight: contentContainer?.preferredHeight ?? targetFrame.height,
@@ -230,16 +235,26 @@ final class AddressBarPopoverController: NSObject {
                 panel.alphaValue = 1.0
                 panel.orderFront(nil)
             } else {
+                let showFrameRev = panelFrameRevision
                 panel.alphaValue = 0.0
                 panel.orderFront(nil)
                 DispatchQueue.main.async { [weak self, weak panel] in
-                    guard let self, let panel, self.transitionToken == token, !self.isClosing else { return }
-                    NSAnimationContext.runAnimationGroup { ctx in
-                        ctx.duration = 0.18
-                        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
-                        ctx.allowsImplicitAnimation = true
-                        panel.animator().alphaValue = 1.0
-                        panel.animator().setFrame(targetFrame, display: false)
+                    guard let self, let panel, !self.isClosing else { return }
+                    let shouldGlideFrame = (self.transitionToken == token && self.panelFrameRevision == showFrameRev)
+                    if shouldGlideFrame {
+                        self.hasActivePanelFrameAnimation = true
+                        NSAnimationContext.runAnimationGroup({ ctx in
+                            ctx.duration = 0.18
+                            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+                            ctx.allowsImplicitAnimation = true
+                            panel.animator().alphaValue = 1.0
+                            panel.animator().setFrame(targetFrame, display: false)
+                        }, completionHandler: { [weak self] in
+                            guard let self, self.panelFrameRevision == showFrameRev else { return }
+                            self.hasActivePanelFrameAnimation = false
+                        })
+                    } else if panel.alphaValue < 0.999 {
+                        panel.alphaValue = 1.0
                     }
                 }
             }
@@ -271,9 +286,11 @@ final class AddressBarPopoverController: NSObject {
             selectedIndex = 0
         }
         guard panel != nil else { return }
+        // Supersede any pending show() glide or in-flight animated resize so a stale frame can never overwrite us.
+        transitionToken += 1
         applyBackdropAppearanceImmediately()
         rebuildContent()
-        repositionPanel(applyFrame: true, resetScroll: queryChanged)
+        repositionPanel(applyFrame: true, resetScroll: queryChanged, ensureOpaque: true)
         if queryChanged {
             scheduleGoogleSuggestionsFetchIfNeeded()
         }
@@ -395,6 +412,8 @@ final class AddressBarPopoverController: NSObject {
         guard let panel else { return }
         if !animated || !panel.isVisible || MotionPreference.reduced {
             transitionToken += 1
+            panelFrameRevision &+= 1
+            hasActivePanelFrameAnimation = false
             isClosing = false
             glassBackground?.layer?.removeAnimation(forKey: "popoverScale")
             glassBackground?.layer?.transform = CATransform3DIdentity
@@ -407,8 +426,11 @@ final class AddressBarPopoverController: NSObject {
 
         guard !isClosing else { return }
         transitionToken += 1
+        panelFrameRevision &+= 1
         let token = transitionToken
+        let closeRev = panelFrameRevision
         isClosing = true
+        hasActivePanelFrameAnimation = true
         glassBackground?.layer?.removeAnimation(forKey: "popoverScale")
         glassBackground?.layer?.transform = CATransform3DIdentity
         let exitFrame = panel.frame.offsetBy(dx: 0, dy: 4.0)
@@ -420,6 +442,9 @@ final class AddressBarPopoverController: NSObject {
             panel.animator().setFrame(exitFrame, display: false)
         }, completionHandler: { [weak self, weak panel] in
             guard let self, let panel, self.transitionToken == token else { return }
+            if self.panelFrameRevision == closeRev {
+                self.hasActivePanelFrameAnimation = false
+            }
             self.isClosing = false
             panel.parent?.removeChildWindow(panel)
             panel.level = .floating
@@ -579,6 +604,7 @@ final class AddressBarPopoverController: NSObject {
 
         let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: 620, height: 540))
         sv.autoresizingMask = [.width, .height]
+        sv.automaticallyAdjustsContentInsets = false
         sv.drawsBackground = false
         sv.hasVerticalScroller = true
         sv.hasHorizontalScroller = false
@@ -713,8 +739,34 @@ final class AddressBarPopoverController: NSObject {
         return trimmed.isEmpty || lower.hasPrefix("http://") || lower.hasPrefix("https://")
     }
 
+    private func setPanelFrameImmediately(_ targetFrame: NSRect, ensureOpaque: Bool) {
+        guard let panel else { return }
+        panelFrameRevision &+= 1
+        let hadActiveAnim = hasActivePanelFrameAnimation
+        hasActivePanelFrameAnimation = false
+        if hadActiveAnim || (ensureOpaque && panel.alphaValue < 0.999) {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.0
+                ctx.allowsImplicitAnimation = false
+                if ensureOpaque {
+                    panel.animator().alphaValue = 1.0
+                }
+                panel.animator().setFrame(targetFrame, display: false)
+            }
+        }
+        if ensureOpaque && panel.alphaValue < 0.999 {
+            panel.alphaValue = 1.0
+        }
+        panel.setFrame(targetFrame, display: false)
+    }
+
     @discardableResult
-    private func repositionPanel(applyFrame: Bool = true, resetScroll: Bool = false, animated: Bool = false) -> NSRect? {
+    private func repositionPanel(
+        applyFrame: Bool = true,
+        resetScroll: Bool = false,
+        animated: Bool = false,
+        ensureOpaque: Bool = false
+    ) -> NSRect? {
         guard let panel, let field = anchorField, let win = hostWindow else { return nil }
         if field.bounds.width < 10 {
             win.contentView?.layoutSubtreeIfNeeded()
@@ -724,6 +776,9 @@ final class AddressBarPopoverController: NSObject {
 
         let isStartPopover = isStartPopoverMode()
         let panelW = isStartPopover ? startPopoverWidth() : max(540, min(640, max(580, fieldRectOnScreen.width + 44)))
+        if applyFrame && lastBuiltContentWidth > 0 && abs(panelW - lastBuiltContentWidth) > 0.5 {
+            rebuildContent(explicitWidth: panelW)
+        }
         let contentH = contentContainer?.preferredHeight ?? 280
         let isStandalone = BrowserSettings.shared.tabLayout != "compact"
         let verticalGap: CGFloat = isStandalone ? 8.0 : 5.0
@@ -755,29 +810,51 @@ final class AddressBarPopoverController: NSObject {
                 || abs(curFrame.origin.y - targetFrame.origin.y) > 0.5
                 || abs(curFrame.size.width - targetFrame.size.width) > 0.5
                 || abs(curFrame.size.height - targetFrame.size.height) > 0.5
-            if frameChanged {
-                if animated && !MotionPreference.reduced {
-                    NSAnimationContext.runAnimationGroup { ctx in
-                        ctx.duration = 0.24
-                        ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                        panel.animator().setFrame(targetFrame, display: false)
+            let shouldResetScroll = resetScroll || ceil(contentH) <= panelH
+            if animated && !MotionPreference.reduced && frameChanged {
+                panelFrameRevision &+= 1
+                let rev = panelFrameRevision
+                hasActivePanelFrameAnimation = true
+                if let container = contentContainer {
+                    container.frame = NSRect(
+                        x: 0,
+                        y: 0,
+                        width: max(curFrame.width, targetFrame.width),
+                        height: max(curFrame.height, max(targetFrame.height, ceil(contentH)))
+                    )
+                }
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.24
+                    ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                    if ensureOpaque {
+                        panel.animator().alphaValue = 1.0
                     }
-                } else {
-                    panel.setFrame(targetFrame, display: false)
+                    panel.animator().setFrame(targetFrame, display: false)
+                }, completionHandler: { [weak self, weak panel] in
+                    guard let self, let panel, self.panelFrameRevision == rev else { return }
+                    self.hasActivePanelFrameAnimation = false
+                    let liveContentH = self.contentContainer?.preferredHeight ?? panel.frame.height
+                    self.syncPanelLayout(for: panel.frame, contentHeight: liveContentH, resetScroll: ceil(liveContentH) <= panel.frame.height)
+                    panel.invalidateShadow()
+                })
+            } else {
+                if frameChanged || hasActivePanelFrameAnimation || (ensureOpaque && panel.alphaValue < 0.999) {
+                    setPanelFrameImmediately(targetFrame, ensureOpaque: ensureOpaque)
+                }
+                syncPanelLayout(for: targetFrame, contentHeight: contentH, resetScroll: shouldResetScroll)
+                if frameChanged {
+                    panel.invalidateShadow()
                 }
             }
-            syncPanelLayout(for: targetFrame, contentHeight: contentH, resetScroll: resetScroll || contentH <= panelH)
-            if frameChanged {
-                panel.invalidateShadow()
-            }
         } else if let container = contentContainer {
-            container.frame = NSRect(x: 0, y: 0, width: panelW, height: max(panelH, contentH))
+            container.frame = NSRect(x: 0, y: 0, width: panelW, height: max(panelH, ceil(contentH)))
         }
         return targetFrame
     }
 
     private func syncPanelLayout(for targetFrame: NSRect, contentHeight: CGFloat, resetScroll: Bool) {
         let localBounds = NSRect(origin: .zero, size: targetFrame.size)
+        let ceiledContentH = ceil(contentHeight)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         glassBackground?.frame = localBounds
@@ -785,12 +862,12 @@ final class AddressBarPopoverController: NSObject {
         tintOverlayView?.frame = localBounds
         scrollView?.frame = localBounds
         if let container = contentContainer {
-            container.frame = NSRect(x: 0, y: 0, width: targetFrame.width, height: max(targetFrame.height, contentHeight))
+            container.frame = NSRect(x: 0, y: 0, width: targetFrame.width, height: max(targetFrame.height, ceiledContentH))
         }
         CATransaction.commit()
         glassBackground?.layoutSubtreeIfNeeded()
         if let sv = scrollView {
-            if resetScroll || contentHeight <= targetFrame.height {
+            if resetScroll || ceiledContentH <= targetFrame.height {
                 sv.contentView.scroll(to: .zero)
             }
             sv.reflectScrolledClipView(sv.contentView)
@@ -811,18 +888,21 @@ final class AddressBarPopoverController: NSObject {
 
     // MARK: - Content Builder (Exact Safarium 1:1 Geometry & Typography)
 
-    private func rebuildContent() {
+    private func rebuildContent(explicitWidth: CGFloat? = nil) {
         guard let container = contentContainer else { return }
-        container.subviews.forEach { $0.removeFromSuperview() }
 
         let isDark = currentIsDark
         let trimmed = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let startMode = isStartPopoverMode()
-        let width = startMode ? startPopoverWidth() : max(540, min(640, max(580, (anchorField?.bounds.width ?? 520) + 44)))
-        autocompleteRowViews.removeAll()
+        let width = explicitWidth ?? (startMode ? startPopoverWidth() : max(540, min(640, max(580, (anchorField?.bounds.width ?? 520) + 44))))
+        lastBuiltContentWidth = width
         suppressHoverUntilCursorMoves()
 
         if startMode {
+            container.subviews.forEach { $0.removeFromSuperview() }
+            autocompleteRowViews.removeAll()
+            querySectionHeaders.removeAll()
+            isShowingQueryViews = false
             // Exact Safarium Start Page Popover: Interactive Reorderable Favorites 6x2 Squircle Grid
             // (with live drag reflow & auto-expand matching Start Page) + Recently Viewed + Reading List
             suggestions = []
@@ -834,68 +914,74 @@ final class AddressBarPopoverController: NSObject {
             let sidePad: CGFloat = 38
             let contentW = width - sidePad * 2
             var y: CGFloat = 30
-            container.addSubview(makeStartPopoverHeader("Favorites", isDark: isDark, x: sidePad, y: y, width: contentW - 96))
-
             let allFavs = AssetLoader.shared.favorites()
-            let showAllBtn = NSButton(frame: NSRect(x: sidePad + contentW - 88, y: y + 2, width: 88, height: 22))
-            showAllBtn.isBordered = false
-            showAllBtn.imagePosition = .imageTrailing
-            showAllBtn.alignment = .right
-            showAllBtn.target = self
-            showAllBtn.action = #selector(toggleShowAllFavoritesClicked)
-            showAllBtn.isHidden = allFavs.count <= PopoverFavoritesReorderGridView.collapsedMaxCount
-            container.addSubview(showAllBtn)
-            popoverShowAllButton = showAllBtn
-            updateShowAllButtonStyle(isDark: isDark)
-            y += 40
+            let belowStartY: CGFloat
+            if !allFavs.isEmpty {
+                container.addSubview(makeStartPopoverHeader("Favorites", isDark: isDark, x: sidePad, y: y, width: contentW - 96))
 
-            favoritesGridTopY = y
-            let btnExtraW: CGFloat = 10
-            let grid = PopoverFavoritesReorderGridView(
-                origin: NSPoint(x: sidePad - btnExtraW * 0.5, y: y),
-                contentWidth: contentW,
-                btnExtraW: btnExtraW,
-                isDark: isDark
-            )
-            grid.hostWindowProvider = { [weak self] in self?.hostWindow }
-            grid.configure(entries: allFavs, expanded: isFavoritesManuallyExpanded)
-            grid.onSelectURL = { [weak self] url in
-                guard let self else { return }
-                let favTitle = allFavs.first(where: { $0.url == url.absoluteString })?.title ?? ""
-                SuggestionUsageStore.shared.recordURLSelection(query: "", url: url, title: favTitle, isPrivate: self.currentIsPrivate)
-                self.close()
-                self.onSelectURL?(url)
-            }
-            grid.onOpenInNewTab = { [weak self] url in
-                self?.close()
-                self?.onOpenInNewTab?(url)
-            }
-            grid.onOpenInNewWindow = { [weak self] url in
-                self?.close()
-                self?.onOpenInNewWindow?(url)
-            }
-            grid.onOpenInNewTabGroup = { [weak self] url in
-                self?.close()
-                self?.onOpenInNewTabGroup?(url)
-            }
-            grid.onReorderCommit = { [weak self] updatedEntries in
-                AssetLoader.shared.saveFavoritesOrder(updatedEntries)
-                guard let self else { return }
-                self.popoverShowAllButton?.isHidden = updatedEntries.count <= PopoverFavoritesReorderGridView.collapsedMaxCount
-                self.updateShowAllButtonStyle(isDark: self.currentIsDark)
-            }
-            grid.onExpandStateChanged = { [weak self] in
-                guard let self else { return }
-                self.updateShowAllButtonStyle(isDark: self.currentIsDark)
-            }
-            grid.onHeightWillChange = { [weak self] newGridH, animated in
-                self?.updateBelowFavoritesLayout(gridHeight: newGridH, animated: animated)
-            }
-            container.addSubview(grid)
-            popoverFavoritesGrid = grid
+                let showAllBtn = NSButton(frame: NSRect(x: sidePad + contentW - 88, y: y + 2, width: 88, height: 22))
+                showAllBtn.isBordered = false
+                showAllBtn.imagePosition = .imageTrailing
+                showAllBtn.alignment = .right
+                showAllBtn.target = self
+                showAllBtn.action = #selector(toggleShowAllFavoritesClicked)
+                showAllBtn.isHidden = allFavs.count <= PopoverFavoritesReorderGridView.collapsedMaxCount
+                container.addSubview(showAllBtn)
+                popoverShowAllButton = showAllBtn
+                updateShowAllButtonStyle(isDark: isDark)
+                y += 40
 
-            let initialGridH = grid.frame.height
-            let belowStartY = y + initialGridH + 10
+                favoritesGridTopY = y
+                let btnExtraW: CGFloat = 10
+                let grid = PopoverFavoritesReorderGridView(
+                    origin: NSPoint(x: sidePad - btnExtraW * 0.5, y: y),
+                    contentWidth: contentW,
+                    btnExtraW: btnExtraW,
+                    isDark: isDark
+                )
+                grid.hostWindowProvider = { [weak self] in self?.hostWindow }
+                grid.configure(entries: allFavs, expanded: isFavoritesManuallyExpanded)
+                grid.onSelectURL = { [weak self] url in
+                    guard let self else { return }
+                    let favTitle = allFavs.first(where: { $0.url == url.absoluteString })?.title ?? ""
+                    SuggestionUsageStore.shared.recordURLSelection(query: "", url: url, title: favTitle, isPrivate: self.currentIsPrivate)
+                    self.close()
+                    self.onSelectURL?(url)
+                }
+                grid.onOpenInNewTab = { [weak self] url in
+                    self?.close()
+                    self?.onOpenInNewTab?(url)
+                }
+                grid.onOpenInNewWindow = { [weak self] url in
+                    self?.close()
+                    self?.onOpenInNewWindow?(url)
+                }
+                grid.onOpenInNewTabGroup = { [weak self] url in
+                    self?.close()
+                    self?.onOpenInNewTabGroup?(url)
+                }
+                grid.onReorderCommit = { [weak self] updatedEntries in
+                    AssetLoader.shared.saveFavoritesOrder(updatedEntries)
+                    guard let self else { return }
+                    self.popoverShowAllButton?.isHidden = updatedEntries.count <= PopoverFavoritesReorderGridView.collapsedMaxCount
+                    self.updateShowAllButtonStyle(isDark: self.currentIsDark)
+                }
+                grid.onExpandStateChanged = { [weak self] in
+                    guard let self else { return }
+                    self.updateShowAllButtonStyle(isDark: self.currentIsDark)
+                }
+                grid.onHeightWillChange = { [weak self] newGridH, animated in
+                    self?.updateBelowFavoritesLayout(gridHeight: newGridH, animated: animated)
+                }
+                container.addSubview(grid)
+                popoverFavoritesGrid = grid
+
+                let initialGridH = grid.frame.height
+                belowStartY = y + initialGridH + 10
+            } else {
+                favoritesGridTopY = y
+                belowStartY = y
+            }
 
             let belowBox = PopoverFlippedContainer(frame: NSRect(x: 0, y: belowStartY, width: width, height: 10))
             belowBox.wantsLayer = true
@@ -967,21 +1053,38 @@ final class AddressBarPopoverController: NSObject {
 
             belowBox.frame.size.height = by
             belowFavoritesHeight = by
-            container.addSubview(belowBox, positioned: .below, relativeTo: grid)
+            if let grid = popoverFavoritesGrid {
+                container.addSubview(belowBox, positioned: .below, relativeTo: grid)
+            } else {
+                container.addSubview(belowBox)
+            }
             belowFavoritesContainer = belowBox
 
             container.preferredHeight = belowStartY + by
         } else {
             // Native macOS 27 Tahoe Safari Query Popover:
             // Direct Top Hit card at top (no header), then Switch to Tab, Google Suggestions, Bookmarks and History
+            if !isShowingQueryViews {
+                container.subviews.forEach { $0.removeFromSuperview() }
+                autocompleteRowViews.removeAll()
+                querySectionHeaders.removeAll()
+                popoverFavoritesGrid = nil
+                popoverShowAllButton = nil
+                belowFavoritesContainer = nil
+                isShowingQueryViews = true
+            }
+
             buildQuerySuggestions(query: trimmed)
             if selectedIndex >= suggestions.count { selectedIndex = 0 }
             if selectedIndex < 0 && !suggestions.isEmpty { selectedIndex = 0 }
 
             let activeEngine = BrowserSettings.shared.effectiveSearchEngine(isPrivate: currentIsPrivate)
             let searchSectionTitle = "\(activeEngine.displayName) Suggestions"
+            let headerColor: NSColor = isDark ? NSColor(white: 1.0, alpha: 0.44) : NSColor(white: 0.0, alpha: 0.42)
             var y: CGFloat = 8
             var currentSection = ""
+            var usedHeaderCount = 0
+
             for (idx, item) in suggestions.enumerated() {
                 let sectionName: String
                 switch item.style {
@@ -995,7 +1098,18 @@ final class AddressBarPopoverController: NSObject {
                     if idx > 0 {
                         y += 9
                     }
-                    container.addSubview(makeQuerySectionHeader(sectionName, isDark: isDark, x: 20, y: y, width: width - 40))
+                    let headerFrame = NSRect(x: 20, y: y, width: width - 40, height: 16)
+                    if usedHeaderCount < querySectionHeaders.count {
+                        let header = querySectionHeaders[usedHeaderCount]
+                        if header.stringValue != sectionName { header.stringValue = sectionName }
+                        header.textColor = headerColor
+                        if header.frame != headerFrame { header.frame = headerFrame }
+                    } else {
+                        let header = makeQuerySectionHeader(sectionName, isDark: isDark, x: 20, y: y, width: width - 40)
+                        container.addSubview(header)
+                        querySectionHeaders.append(header)
+                    }
+                    usedHeaderCount += 1
                     y += 19
                     currentSection = sectionName
                 }
@@ -1008,19 +1122,45 @@ final class AddressBarPopoverController: NSObject {
                 case .bookmarkOrHistory: rowH = 40
                 }
 
-                let rowView = PopoverAutocompleteRowView(
-                    frame: NSRect(x: 8, y: y, width: width - 16, height: rowH),
-                    item: item,
-                    query: trimmed,
-                    isSelected: idx == selectedIndex,
-                    isDark: isDark
-                )
+                let rowFrame = NSRect(x: 8, y: y, width: width - 16, height: rowH)
+                let rowView: PopoverAutocompleteRowView
+                if idx < autocompleteRowViews.count {
+                    rowView = autocompleteRowViews[idx]
+                    rowView.reconfigure(
+                        frame: rowFrame,
+                        item: item,
+                        query: trimmed,
+                        isSelected: idx == selectedIndex,
+                        isDark: isDark
+                    )
+                } else {
+                    rowView = PopoverAutocompleteRowView(
+                        frame: rowFrame,
+                        item: item,
+                        query: trimmed,
+                        isSelected: idx == selectedIndex,
+                        isDark: isDark
+                    )
+                    container.addSubview(rowView)
+                    autocompleteRowViews.append(rowView)
+                }
                 rowView.onClick = { [weak self] in self?.trigger(item, openInNewTab: false) }
                 rowView.onCommandClick = { [weak self] in self?.trigger(item, openInNewTab: true) }
                 rowView.onHover = { [weak self] in self?.handleRowHover(at: idx) }
-                container.addSubview(rowView)
-                autocompleteRowViews.append(rowView)
                 y += rowH + (item.style == .googleSuggestion ? 0 : 1)
+            }
+
+            if autocompleteRowViews.count > suggestions.count {
+                for i in suggestions.count..<autocompleteRowViews.count {
+                    autocompleteRowViews[i].removeFromSuperview()
+                }
+                autocompleteRowViews.removeSubrange(suggestions.count..<autocompleteRowViews.count)
+            }
+            if querySectionHeaders.count > usedHeaderCount {
+                for i in usedHeaderCount..<querySectionHeaders.count {
+                    querySectionHeaders[i].removeFromSuperview()
+                }
+                querySectionHeaders.removeSubrange(usedHeaderCount..<querySectionHeaders.count)
             }
             container.preferredHeight = y + 8
         }
@@ -1082,7 +1222,7 @@ final class AddressBarPopoverController: NSObject {
                 let liveQuery = self.currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard self.isShown, liveQuery == expectedLower else { return }
                 self.rebuildContent()
-                self.repositionPanel()
+                self.repositionPanel(ensureOpaque: true)
             }
         }
         googleSuggestTask = task
@@ -1218,6 +1358,79 @@ final class AddressBarPopoverController: NSObject {
         return true
     }
 
+    @inline(__always)
+    private static func fastUTF8Contains(_ haystack: String, _ needle: String) -> Bool {
+        if needle.isEmpty { return true }
+        let matched: Bool? = haystack.utf8.withContiguousStorageIfAvailable { hBuf in
+            needle.utf8.withContiguousStorageIfAvailable { nBuf in
+                let nCount = nBuf.count
+                let hCount = hBuf.count
+                guard nCount <= hCount else { return false }
+                let first = nBuf[0]
+                let limit = hCount - nCount
+                var i = 0
+                while i <= limit {
+                    if hBuf[i] == first {
+                        var j = 1
+                        while j < nCount && hBuf[i + j] == nBuf[j] {
+                            j += 1
+                        }
+                        if j == nCount { return true }
+                    }
+                    i += 1
+                }
+                return false
+            }
+        } ?? nil
+        if let matched { return matched }
+        return haystack.range(of: needle, options: .literal) != nil
+    }
+
+    @inline(__always)
+    private static func hasDotPrefixedLabel(_ domainLower: String, prefix: String) -> Bool {
+        guard !prefix.isEmpty else { return false }
+        let matched: Bool? = domainLower.utf8.withContiguousStorageIfAvailable { hBuf in
+            prefix.utf8.withContiguousStorageIfAvailable { nBuf in
+                let nCount = nBuf.count
+                let hCount = hBuf.count
+                guard nCount + 1 <= hCount else { return false }
+                let dot: UInt8 = 46 // '.'
+                let first = nBuf[0]
+                let limit = hCount - nCount
+                var i = 1
+                while i <= limit {
+                    if hBuf[i - 1] == dot && hBuf[i] == first {
+                        var j = 1
+                        while j < nCount && hBuf[i + j] == nBuf[j] {
+                            j += 1
+                        }
+                        if j == nCount { return true }
+                    }
+                    i += 1
+                }
+                return false
+            }
+        } ?? nil
+        if let matched { return matched }
+        return domainLower.split(separator: ".").dropFirst().contains(where: { $0.hasPrefix(prefix) })
+    }
+
+    private static func hasWordBoundaryPrefix(_ textLower: String, prefix: String) -> Bool {
+        guard !prefix.isEmpty else { return false }
+        var searchStart = textLower.startIndex
+        while let range = textLower.range(of: prefix, options: .literal, range: searchStart..<textLower.endIndex) {
+            if range.lowerBound == textLower.startIndex {
+                return true
+            }
+            let prevChar = textLower[textLower.index(before: range.lowerBound)]
+            if !prevChar.isLetter && !prevChar.isNumber {
+                return true
+            }
+            searchStart = textLower.index(after: range.lowerBound)
+        }
+        return false
+    }
+
     private static func evaluateMatch(
         queryLower: String,
         tokens: [String],
@@ -1233,9 +1446,7 @@ final class AddressBarPopoverController: NSObject {
 
         if tokens.count == 1 {
             let q = queryLower
-            let domainHasQ = domainLower.range(of: q, options: .literal) != nil
-            let displayHasQ = domainHasQ || displayURLLower.range(of: q, options: .literal) != nil
-            let titleHasQ = titleLower.range(of: q, options: .literal) != nil
+            let domainHasQ = fastUTF8Contains(domainLower, q)
 
             if domainHasQ {
                 let firstDot = domainLower.firstIndex(of: ".")
@@ -1260,7 +1471,7 @@ final class AddressBarPopoverController: NSObject {
                 }
                 // Subdomain label prefix (e.g. typing `mail` matches `mail.google.com`, `docs` matches `docs.swift.org`,
                 // or `swift` matches `forums.swift.org`)
-                if domainLower.split(separator: ".").dropFirst().contains(where: { $0.hasPrefix(q) }) {
+                if hasDotPrefixedLabel(domainLower, prefix: q) {
                     return MatchEvaluation(
                         matchScore: 640,
                         isPrefixOrStrongTopHit: true,
@@ -1270,6 +1481,7 @@ final class AddressBarPopoverController: NSObject {
                     )
                 }
             }
+            let displayHasQ = domainHasQ || fastUTF8Contains(displayURLLower, q)
             if displayHasQ && displayURLLower.hasPrefix(q) {
                 return MatchEvaluation(
                     matchScore: 700,
@@ -1279,6 +1491,7 @@ final class AddressBarPopoverController: NSObject {
                     isPathOrTitleMatch: q.contains("/")
                 )
             }
+            let titleHasQ = fastUTF8Contains(titleLower, q)
             if titleHasQ {
                 if titleLower.hasPrefix(q) {
                     return MatchEvaluation(
@@ -1290,8 +1503,7 @@ final class AddressBarPopoverController: NSObject {
                     )
                 }
                 // Word-boundary match in title (e.g. `overflow` in `Stack Overflow`)
-                let titleWords = titleLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                if titleWords.contains(where: { $0.hasPrefix(q) }) {
+                if hasWordBoundaryPrefix(titleLower, prefix: q) {
                     return MatchEvaluation(
                         matchScore: 420,
                         isPrefixOrStrongTopHit: false,
@@ -1301,7 +1513,7 @@ final class AddressBarPopoverController: NSObject {
                     )
                 }
             }
-            if displayHasQ || fullURLLower.range(of: q, options: .literal) != nil {
+            if displayHasQ || fastUTF8Contains(fullURLLower, q) {
                 return MatchEvaluation(
                     matchScore: 320,
                     isPrefixOrStrongTopHit: false,
@@ -1353,18 +1565,17 @@ final class AddressBarPopoverController: NSObject {
         // Multi-token intuitive matching: every whitespace-separated token must match domain, URL, or title.
         var totalScore: Double = 0
         var hasDomainPrefix = false
-        let titleWords = titleLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
         for token in tokens {
             if domainLower.hasPrefix(token) {
                 totalScore += 220
                 hasDomainPrefix = true
-            } else if domainLower.contains(token) {
+            } else if fastUTF8Contains(domainLower, token) {
                 totalScore += 160
-            } else if displayURLLower.contains(token) || fullURLLower.contains(token) {
+            } else if fastUTF8Contains(displayURLLower, token) || fastUTF8Contains(fullURLLower, token) {
                 totalScore += 130
-            } else if titleLower.hasPrefix(token) || titleWords.contains(where: { $0.hasPrefix(token) }) {
+            } else if titleLower.hasPrefix(token) || (fastUTF8Contains(titleLower, token) && hasWordBoundaryPrefix(titleLower, prefix: token)) {
                 totalScore += 140
-            } else if titleLower.contains(token) {
+            } else if fastUTF8Contains(titleLower, token) {
                 totalScore += 95
             } else {
                 return nil
@@ -1504,11 +1715,14 @@ final class AddressBarPopoverController: NSObject {
         }
 
         // Aggregate domain visit stats & harvest past search queries from search-engine history URLs.
-        var domainVisitTotals: [String: Int] = [:]
         var harvestedSearches: [String: (display: String, score: Double)] = [:]
 
-        // Build unified, deduplicated URL candidate pool.
-        var candidatesByKey: [String: URLCandidate] = [:]
+        // Build unified, deduplicated URL candidate pool using a read-only history snapshot + small overlay
+        // so keystrokes never trigger Copy-on-Write duplication of thousands of history candidates.
+        var baseHistoryCandidates: [String: URLCandidate] = [:]
+        var baseDomainVisitTotals: [String: Int] = [:]
+        var overlayCandidates: [String: URLCandidate] = [:]
+        var domainVisitOverrides: [String: Int] = [:]
         var domainsWithRoot = Set<String>()
         var nextOrder = 0
 
@@ -1705,11 +1919,12 @@ final class AddressBarPopoverController: NSObject {
                 snapshot = built
             }
 
-            candidatesByKey = snapshot.baseCandidates
-            domainVisitTotals = snapshot.domainVisitTotals
+            baseHistoryCandidates = snapshot.baseCandidates
+            baseDomainVisitTotals = snapshot.domainVisitTotals
             nextOrder = snapshot.nextOrder
 
             for entry in snapshot.harvestedSearches where entry.normSearch != q {
+                guard tokens.allSatisfy({ Self.fastUTF8Contains(entry.normSearch, $0) }) else { continue }
                 let age = max(0, now.timeIntervalSince(entry.lastVisited))
                 let decay = pow(0.5, age / (14.0 * 86_400.0))
                 let score = Double(entry.visitCount) * decay
@@ -1722,8 +1937,13 @@ final class AddressBarPopoverController: NSObject {
 
             for low in snapshot.lowQualityEntries {
                 if userExplicitlyTypedLowQualityHint(for: low.url, domainLower: low.domainLower) {
+                    let canonical = SuggestionUsageStore.canonicalURL(low.url)
+                    let key = normalizedURLKey(canonical)
+                    if overlayCandidates[key] == nil, let base = baseHistoryCandidates[key] {
+                        overlayCandidates[key] = base
+                    }
                     upsertCandidate(
-                        into: &candidatesByKey,
+                        into: &overlayCandidates,
                         domainsWithRoot: &domainsWithRoot,
                         nextOrder: &nextOrder,
                         url: low.url,
@@ -1750,8 +1970,13 @@ final class AddressBarPopoverController: NSObject {
             mergeVisitCounts: Bool = false,
             favicon: NSImage?
         ) {
+            let effectiveURL = mergeVisitCounts ? SuggestionUsageStore.canonicalURL(rawURL) : rawURL
+            let key = normalizedURLKey(effectiveURL)
+            if overlayCandidates[key] == nil, let base = baseHistoryCandidates[key] {
+                overlayCandidates[key] = base
+            }
             upsertCandidate(
-                into: &candidatesByKey,
+                into: &overlayCandidates,
                 domainsWithRoot: &domainsWithRoot,
                 nextOrder: &nextOrder,
                 url: rawURL,
@@ -1772,11 +1997,15 @@ final class AddressBarPopoverController: NSObject {
             if SuggestionUsageStore.isLowQualitySuggestionURL(grp.latestURL) && !userExplicitlyTypedLowQualityHint(for: grp.latestURL, domainLower: domKey) {
                 continue
             }
-            domainVisitTotals[domKey] = max(domainVisitTotals[domKey] ?? 0, max(1, grp.count))
+            let currentDomVisits = domainVisitOverrides[domKey] ?? baseDomainVisitTotals[domKey] ?? 0
+            let grpVisits = max(1, grp.count)
+            if grpVisits > currentDomVisits {
+                domainVisitOverrides[domKey] = grpVisits
+            }
             upsertCandidate(
                 url: grp.latestURL,
                 title: grp.title,
-                visitCount: max(1, grp.count),
+                visitCount: grpVisits,
                 lastVisited: grp.visitedAt,
                 isBookmarked: false,
                 isOpenTab: false,
@@ -1837,8 +2066,9 @@ final class AddressBarPopoverController: NSObject {
         let usageSnapshot = currentIsPrivate ? nil : SuggestionUsageStore.shared.makeQuerySnapshot(forQuery: q, now: now)
         let queryPrefersSearch = !currentIsPrivate && SuggestionUsageStore.shared.prefersSearchIntent(forQuery: q, now: now)
         var scoredMatches: [(candidate: URLCandidate, eval: MatchEvaluation, score: Double, learnedTopHit: Bool)] = []
-        for candidate in candidatesByKey.values {
-            let domVisits = domainVisitTotals[candidate.domainLower] ?? 0
+        @inline(__always)
+        func scoreAndAppend(_ candidate: URLCandidate) {
+            let domVisits = domainVisitOverrides[candidate.domainLower] ?? baseDomainVisitTotals[candidate.domainLower] ?? 0
             let learned = usageSnapshot?.boost(
                 canonicalURLKey: candidate.canonicalUsageKey,
                 domainLower: candidate.domainLower
@@ -1867,7 +2097,7 @@ final class AddressBarPopoverController: NSObject {
                     isPathOrTitleMatch: false
                 )
             } else {
-                continue
+                return
             }
             let score = Self.scoreCandidate(
                 candidate,
@@ -1879,6 +2109,12 @@ final class AddressBarPopoverController: NSObject {
                 now: now
             )
             scoredMatches.append((candidate, eval, score, learned.hasStrongPrefixMatch))
+        }
+        for candidate in overlayCandidates.values {
+            scoreAndAppend(candidate)
+        }
+        for (key, candidate) in baseHistoryCandidates where overlayCandidates[key] == nil {
+            scoreAndAppend(candidate)
         }
 
         scoredMatches.sort { lhs, rhs in
@@ -2199,15 +2435,19 @@ final class AddressBarPopoverController: NSObject {
             below.frame.origin.y = newBelowY
             return
         }
+        let token = transitionToken
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.28
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
             ctx.allowsImplicitAnimation = true
             below.animator().frame.origin.y = newBelowY
         }, completionHandler: { [weak self] in
-            guard let self, let container = self.contentContainer else { return }
+            guard let self,
+                  self.transitionToken == token,
+                  self.isStartPopoverMode(),
+                  let container = self.contentContainer else { return }
             let minH = self.panel?.frame.height ?? container.preferredHeight
-            container.frame.size.height = max(minH, container.preferredHeight)
+            container.frame.size.height = max(minH, ceil(container.preferredHeight))
         })
     }
 }
@@ -3507,18 +3747,25 @@ final class PopoverAutocompleteRowView: NSView {
         return attr
     }
 
-    let item: AddressBarPopoverController.SuggestionItem
-    let query: String
+    private(set) var item: AddressBarPopoverController.SuggestionItem
+    private(set) var query: String
     private(set) var isSelected: Bool
-    let isDark: Bool
+    private(set) var isDark: Bool
     var onClick: (() -> Void)?
     var onCommandClick: (() -> Void)?
     var onHover: (() -> Void)?
     private var trackingRef: NSTrackingArea?
     private var fetchedFavicon: NSImage?
     private var faviconIsOpaque: Bool = false
+    private var faviconFetchToken: UInt64 = 0
     private var didPressInside: Bool = false
     private var isPressedInside: Bool = false
+
+    private static let selectionGradient = NSGradient(
+        starting: NSColor(srgbRed: 0.16, green: 0.51, blue: 1.0, alpha: 1.0),
+        ending: NSColor(srgbRed: 0.11, green: 0.45, blue: 0.99, alpha: 1.0)
+    )
+    private static var symbolImageCache: [String: NSImage] = [:]
 
     override var isFlipped: Bool { true }
 
@@ -3533,15 +3780,62 @@ final class PopoverAutocompleteRowView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         syncDynamicRange()
+        fetchFaviconIfNeeded()
+    }
 
+    func reconfigure(
+        frame newFrame: NSRect,
+        item newItem: AddressBarPopoverController.SuggestionItem,
+        query newQuery: String,
+        isSelected newSelected: Bool,
+        isDark newDark: Bool
+    ) {
+        let iconChanged = (item.iconURLString != newItem.iconURLString) || (item.prefetchedIcon !== newItem.prefetchedIcon)
+        let styleChanged = (item.style != newItem.style) || (isSelected != newSelected)
+        let contentChanged = iconChanged
+            || (item.title != newItem.title)
+            || (item.subtitle != newItem.subtitle)
+            || (item.symbolName != newItem.symbolName)
+            || (item.style != newItem.style)
+            || (item.isBookmarked != newItem.isBookmarked)
+            || (query != newQuery)
+            || (isSelected != newSelected)
+            || (isDark != newDark)
+
+        self.item = newItem
+        self.query = newQuery
+        self.isSelected = newSelected
+        self.isDark = newDark
+        self.didPressInside = false
+        self.isPressedInside = false
+
+        if self.frame != newFrame {
+            self.frame = newFrame
+        }
+        if iconChanged {
+            faviconFetchToken &+= 1
+            let initialIcon = newItem.prefetchedIcon ?? (newItem.iconURLString.isEmpty ? nil : FaviconCache.shared.memoryCachedIcon(forURLString: newItem.iconURLString))
+            self.fetchedFavicon = initialIcon
+            self.faviconIsOpaque = initialIcon.map { FaviconCache.hasOpaqueCorners($0) } ?? false
+            fetchFaviconIfNeeded()
+        }
+        if styleChanged {
+            syncDynamicRange()
+        }
+        if contentChanged {
+            needsDisplay = true
+        }
+    }
+
+    private func fetchFaviconIfNeeded() {
         // Always fetch the real site favicon for any URL item (even when `symbolName` is a fallback like `globe`).
-        if fetchedFavicon == nil && !item.iconURLString.isEmpty {
-            FaviconCache.shared.fetchFavicon(forURLString: item.iconURLString) { [weak self] img in
-                guard let self, let img else { return }
-                self.fetchedFavicon = img
-                self.faviconIsOpaque = FaviconCache.hasOpaqueCorners(img)
-                self.needsDisplay = true
-            }
+        guard fetchedFavicon == nil, !item.iconURLString.isEmpty else { return }
+        let token = faviconFetchToken
+        FaviconCache.shared.fetchFavicon(forURLString: item.iconURLString) { [weak self] img in
+            guard let self, self.faviconFetchToken == token, let img else { return }
+            self.fetchedFavicon = img
+            self.faviconIsOpaque = FaviconCache.hasOpaqueCorners(img)
+            self.needsDisplay = true
         }
     }
 
@@ -3634,12 +3928,21 @@ final class PopoverAutocompleteRowView: NSView {
     }
 
     private func hdrSymbolImage(_ name: String, pointSize: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSImage? {
+        let colorDesc = color.description
+        let cacheKey = "\(name)|\(pointSize)|\(weight.rawValue)|\(colorDesc)"
+        if let cached = Self.symbolImageCache[cacheKey] {
+            return cached
+        }
         let base = AssetLoader.shared.symbol(named: name, pointSize: pointSize, weight: weight)
         let cfg = NSImage.SymbolConfiguration(paletteColors: [color])
-        if let styled = base.withSymbolConfiguration(cfg) {
-            return styled
+        let result = base.withSymbolConfiguration(cfg) ?? tintedSymbol(name, pointSize: pointSize, weight: weight, color: color)
+        if let result {
+            if Self.symbolImageCache.count >= 128 {
+                Self.symbolImageCache.removeAll(keepingCapacity: true)
+            }
+            Self.symbolImageCache[cacheKey] = result
         }
-        return tintedSymbol(name, pointSize: pointSize, weight: weight, color: color)
+        return result
     }
 
     private static func topHitHDRWhite(alpha: CGFloat) -> NSColor {
@@ -3657,10 +3960,7 @@ final class PopoverAutocompleteRowView: NSView {
             let path = NSBezierPath(roundedRect: bounds, xRadius: cornerR, yRadius: cornerR)
             NSGraphicsContext.saveGraphicsState()
             path.addClip()
-            if let grad = NSGradient(
-                starting: NSColor(srgbRed: 0.16, green: 0.51, blue: 1.0, alpha: 1.0),
-                ending: NSColor(srgbRed: 0.11, green: 0.45, blue: 0.99, alpha: 1.0)
-            ) {
+            if let grad = Self.selectionGradient {
                 grad.draw(in: bounds, angle: 90.0)
             } else {
                 HDRColorFactory.controlAccentColor(for: screen, alpha: 1.0).setFill()

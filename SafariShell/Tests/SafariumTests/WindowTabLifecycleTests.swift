@@ -1092,4 +1092,38 @@ final class WindowTabLifecycleTests: T8WindowTestCase {
         wc.tabEngine(tabA, didChangeLoading: false, canGoBack: false, canGoForward: false)
         XCTAssertFalse(overview.hasLiveLayer(forTabID: tabA.tabID))
     }
+
+    func testMultipleTabSelectionCmdShiftCloseAndClear() {
+        let (wc, _) = makeWindow()
+        let t0 = wc.createNewTab(url: url("https://zero.example.com/"), activate: true)
+        let t1 = wc.createNewTab(url: url("https://one.example.com/"), activate: true)
+        let t2 = wc.createNewTab(url: url("https://two.example.com/"), activate: true)
+        let t3 = wc.createNewTab(url: url("https://three.example.com/"), activate: true)
+        wc.selectTab(at: 0)
+        XCTAssertTrue(wc.selectedTabIDs.isEmpty)
+
+        // Cmd-click adds t2 alongside active t0
+        wc.handleModifyTabSelection(tabID: t2.tabID, modifiers: .command)
+        XCTAssertEqual(wc.selectedTabIDs, Set([t0.tabID, t2.tabID]))
+
+        // Cmd-click t2 again deselects it and collapses single-tab selection back to empty
+        wc.handleModifyTabSelection(tabID: t2.tabID, modifiers: .command)
+        XCTAssertTrue(wc.selectedTabIDs.isEmpty)
+
+        // Shift-click from anchor t0 to t2 selects t0, t1, t2
+        wc.handleModifyTabSelection(tabID: t2.tabID, modifiers: .shift)
+        XCTAssertEqual(wc.selectedTabIDs, Set([t0.tabID, t1.tabID, t2.tabID]))
+
+        // Clear restores empty multi-selection
+        wc.clearMultiTabSelection()
+        XCTAssertTrue(wc.selectedTabIDs.isEmpty)
+
+        // Re-select t1 and t2 via Shift-click from t1, then Cmd+W closes both leaving t0 and t3
+        wc.selectTab(at: 1)
+        wc.handleModifyTabSelection(tabID: t2.tabID, modifiers: .shift)
+        XCTAssertEqual(wc.selectedTabIDs, Set([t1.tabID, t2.tabID]))
+        wc.closeActiveTab()
+        XCTAssertEqual(t8Tabs(wc).map(\.tabID), [t0.tabID, t3.tabID])
+        XCTAssertTrue(wc.selectedTabIDs.isEmpty)
+    }
 }

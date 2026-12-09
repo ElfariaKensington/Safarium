@@ -836,23 +836,15 @@ final class NativePullToRefreshController: NSObject {
                     return .passThrough
                 }
                 if !gestureInInnerScroller && deltaY > 0.01 && abs(deltaY) >= abs(deltaX) {
-                    let estY = max(0.0, lastReportedScrollY - inflightUpScrollDelta)
-                    let nearTop = liveScrollY <= 1.0
-                        || ((sawRootScrollTowardTop || liveScrollY <= 36.0)
-                            && lastReportedScrollY <= max(36.0, accelDY * 1.8)
-                            && estY <= accelDY)
-                    if nearTop {
-                        let excess = max(0.0, deltaY - min(deltaY, estY))
-                        let needSnap = liveScrollY > 0.5
+                    // Never trigger top overshoot while the renderer is still scrolled below y = 0;
+                    // speculative inflight-delta subtraction fired bounce ~80–120 px early on busy pages.
+                    if liveScrollY <= 1.0 {
                         chromiumSawGestureStart = false
                         inflightUpScrollDelta = 0.0
                         // Mid-scroll drag crossing top shows the exact synchronized pull spinner and
                         // 0.14 hyperbolic tension without triggering an accidental reload mid-scroll.
-                        beginOwnedPull(initialDeltaY: max(excess, 0.5), allowTrigger: false, now: now)
-                        return .cancelChromiumGestureAtTop(snapToTop: needSnap)
-                    }
-                    if accelDY > 0.01 {
-                        inflightUpScrollDelta = min(inflightUpScrollDelta + accelDY, max(64.0, accelDY * 2.0))
+                        beginOwnedPull(initialDeltaY: max(deltaY, 0.5), allowTrigger: false, now: now)
+                        return .cancelChromiumGestureAtTop(snapToTop: false)
                     }
                 } else if accelDY < -0.01 {
                     inflightUpScrollDelta = 0.0
@@ -1249,16 +1241,12 @@ final class NativePullToRefreshController: NSObject {
                 return .passThrough
             }
             if sawMomentumBegan && (momPhase.contains(.began) || momPhase.contains(.changed)) && accelDeltaY > 0.5 {
-                let estY = max(0.0, lastReportedScrollY - inflightUpScrollDelta)
-                let crossedTop = (atTop && scrollY <= 1.0)
-                    || ((sawRootScrollTowardTop || scrollY <= 60.0)
-                        && lastReportedScrollY <= max(120.0, accelDeltaY * 2.5)
-                        && estY <= accelDeltaY)
+                // Only launch top overshoot once the renderer actually reaches scrollY == 0.
+                let crossedTop = atTop && scrollY <= 1.0
                 if crossedTop {
                     let dt = max(Constants.minEventInterval, min(Constants.maxEventInterval, lastMomentumInterval))
                     let rawVel = accelDeltaY / CGFloat(dt)
                     let bounceVel = min(Constants.maxMidScrollMomentumVelocity, rawVel)
-                    let needSnap = scrollY > 0.5
                     inflightUpScrollDelta = 0.0
                     momentumBounceConsumed = true
                     sawMomentumBegan = false
@@ -1271,9 +1259,8 @@ final class NativePullToRefreshController: NSObject {
                     onOverscrollChanged?(firstStep)
                     ensureDisplayLink()
                     syncInteractionState()
-                    return .endChromiumMomentumAtTop(snapToTop: needSnap)
+                    return .endChromiumMomentumAtTop(snapToTop: false)
                 }
-                inflightUpScrollDelta = min(inflightUpScrollDelta + accelDeltaY, max(140.0, accelDeltaY * 2.5))
             } else if accelDeltaY < -0.5 {
                 inflightUpScrollDelta = 0.0
             }
