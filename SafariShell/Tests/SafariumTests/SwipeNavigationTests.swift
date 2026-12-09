@@ -254,4 +254,44 @@ final class SwipeNavigationTests: HermeticTestCase {
         XCTAssertFalse(controller.isHoldingCommittedSnapshot)
         XCTAssertEqual(stage.subviews.count, 1, "all swipe overlays must be removed on reveal")
     }
+
+    func testEdgeShadowStaysFlushWithTargetAfterLayoutPass() throws {
+        // Put the stage in a real offscreen NSWindow so Core Animation renders the full layer tree.
+        let win = NSWindow(
+            contentRect: NSRect(x: -2000, y: -2000, width: 400, height: 300),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        stage.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+        target.frame = stage.bounds
+        target.wantsLayer = true
+        target.layer?.backgroundColor = NSColor.white.cgColor
+        win.contentView = stage
+        win.orderBack(nil)
+        defer { win.orderOut(nil) }
+
+        // Trigger a back swipe with initialDeltaX = 12 pt, then run AppKit's layout pass.
+        // Setting `grad.frame = bounds` while `grad.transform` is non-identity shifts `grad.position.x`
+        // left by 12 pt, detaching the shadow from the sliding page's leading edge for the entire swipe.
+        XCTAssertTrue(controller.handleScrollWheel(try scrollEvent(dx: 12, time: 1.0, phase: 1)))
+        stage.needsLayout = true
+        for v in stage.subviews { v.needsLayout = true }
+        stage.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(controller.handleScrollWheel(try scrollEvent(dx: 68, time: 1.02, phase: 2)))
+        CATransaction.flush()
+
+        // Find the 24pt-wide edge shadow view whose sublayer is the CAGradientLayer.
+        guard let shadowView = stage.subviews.first(where: { abs($0.frame.width - 24.0) < 0.5 }),
+              let gradLayer = shadowView.layer?.sublayers?.first(where: { $0 is CAGradientLayer }) else {
+            XCTFail("Expected SwipeEdgeShadowView with CAGradientLayer")
+            return
+        }
+        let targetLeftX = target.layer?.frame.minX ?? -1
+        let shadowRightInStage = shadowView.frame.minX + gradLayer.frame.maxX
+        XCTAssertEqual(targetLeftX, 80.0, accuracy: 0.01)
+        XCTAssertEqual(shadowRightInStage, targetLeftX, accuracy: 0.01,
+                       "Edge shadow right edge must stay flush with target leading edge after layout()")
+    }
 }

@@ -693,7 +693,9 @@ private final class SwipeEdgeShadowView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        grad.frame = bounds
+        let b = bounds
+        grad.bounds = CGRect(origin: .zero, size: b.size)
+        grad.position = CGPoint(x: b.midX, y: b.midY)
         CATransaction.commit()
     }
 }
