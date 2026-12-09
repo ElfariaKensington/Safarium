@@ -2720,12 +2720,42 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     // below. Release the hold the touch's mayBegin set: left on, it pauses the page snapshots the next
                     // swipe needs (it then slid in a blank light fill: the "white flash").
                     if self.isTrackpadScrollActive { self.endTrackpadScrollInteraction() }
-                    // Cancel Chromium's in-flight horizontal elastic overscroll from the pre-threshold deltas
-                    // so the live page edge stays flush against SwipeEdgeShadowView with zero gap.
+                    // Cancel any in-flight Chromium scroll gesture cleanly on swipe takeover.
                     if !wasTrackingSwipe && !tab.isNativeInternalPage && self.tabLoadErrors[tab.tabID] == nil {
                         return Self.scrollEvent(event, withVerticalPointDelta: 0, forceScrollPhase: 8)
                     }
                     return nil
+                }
+                // Suppress pre-threshold horizontal deltas in a swipe-eligible direction so Chromium's
+                // ElasticOverscrollController never stretches the webpage ~10 pt to the right of
+                // SwipeEdgeShadowView before SwipeNavigationController crosses its 10 pt start threshold.
+                if event.hasPreciseScrollingDeltas,
+                   event.momentumPhase == [],
+                   (event.phase.contains(.began) || event.phase.contains(.changed)),
+                   !tab.isNativeInternalPage,
+                   self.tabLoadErrors[tab.tabID] == nil,
+                   tab.pageScale <= 1.01 {
+                    let dx = event.scrollingDeltaX
+                    let dy = event.scrollingDeltaY
+                    if abs(dx) > 0.01 && abs(dx) > abs(dy) {
+                        let wantsBack = dx > 0
+                        let canSwipe = wantsBack
+                            ? ((tab.canGoBack || self.canSwipeBackToClose(tab)) && !tab.canScrollLeft)
+                            : (tab.canGoForward && !tab.canScrollRight)
+                        if canSwipe {
+                            if !event.phase.contains(.began) && abs(dy) <= 0.01 {
+                                return nil
+                            }
+                            if let cg = event.cgEvent?.copy() {
+                                cg.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: 0)
+                                cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: 0)
+                                cg.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: 0)
+                                if let stripped = NSEvent(cgEvent: cg) {
+                                    return stripped
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
