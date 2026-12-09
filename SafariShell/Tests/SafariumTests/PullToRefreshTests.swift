@@ -91,19 +91,22 @@ final class PullToRefreshTests: HermeticTestCase {
         view.contentTopInset = 52
         XCTAssertTrue(gapLayer(view).isHidden)
 
+        let scale = max(1.0, view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        let snap: (CGFloat) -> CGFloat = { ($0 * scale).rounded() / scale }
+
         view.setReveal(64, fill: .white)
         let gap = gapLayer(view)
         XCTAssertFalse(gap.isHidden)
         XCTAssertEqual(gap.frame.minY, 400 - 116, accuracy: 1e-6)
         XCTAssertEqual(gap.frame.height, 116, accuracy: 1e-6)
-        XCTAssertEqual(hostLayer(view).position.x, 50, accuracy: 1e-6)
-        XCTAssertEqual(hostLayer(view).position.y, 116 - (52 + 31.5), accuracy: 1e-6)
+        XCTAssertEqual(hostLayer(view).position.x, snap(50), accuracy: 1e-6)
+        XCTAssertEqual(hostLayer(view).position.y, snap(116 - (52 + 31.5)), accuracy: 1e-6)
 
         // Pulling further to 180 pt keeps spinner fixed at 31.5 pt below toolbar.
         view.setReveal(180, fill: .white)
         let deepGap = gapLayer(view)
         XCTAssertEqual(deepGap.frame.height, 232, accuracy: 1e-6)
-        XCTAssertEqual(hostLayer(view).position.y, 232 - (52 + 31.5), accuracy: 1e-6)
+        XCTAssertEqual(hostLayer(view).position.y, snap(232 - (52 + 31.5)), accuracy: 1e-6)
 
         view.setReveal(-20, fill: .white)
         XCTAssertTrue(gapLayer(view).isHidden)
