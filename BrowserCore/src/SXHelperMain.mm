@@ -6180,6 +6180,22 @@ class SXHelperApp : public CefApp,
               for (let i = 0; i < stack.length && i < 24 && !scroller; i++) scroller = scrollerWithRoom(stack[i], dir);
             } catch (_) {}
             if (!scroller && pageScroller && pageScroller.isConnected && boxHasRoom(pageScroller, dir)) scroller = pageScroller;
+            if (!scroller) {
+              // Grid fallback for web apps with inner scrollers before any mouse hover/click has adopted `pageScroller`.
+              const probeXs = [0.35, 0.65, 0.25, 0.75, 0.5], probeYs = [0.5, 0.35, 0.65, 0.2, 0.8];
+              let bestArea = 0;
+              for (const py of probeYs) {
+                for (const px of probeXs) {
+                  const pHit = deepElementFromPoint(vw * px, vh * py);
+                  const cand = pHit ? scrollerWithRoom(pHit, dir) : null;
+                  if (cand) {
+                    const cr = cand.getBoundingClientRect();
+                    const area = Math.max(0, cr.width) * Math.max(0, cr.height);
+                    if (area > bestArea) { bestArea = area; scroller = cand; }
+                  }
+                }
+              }
+            }
             if (!scroller) return { el: hit, fx: 0.5, fy: 0.5 };
             const r = scroller.getBoundingClientRect();
             const top = Math.max(r.top, sxTopInset.px || 0), bottom = Math.min(r.bottom, vh);

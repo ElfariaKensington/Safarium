@@ -2437,7 +2437,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let primaryMods = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let isEditingAppKitText = (win.firstResponder is NSTextView)
             let frClassName = win.firstResponder.map { NSStringFromClass(type(of: $0)) } ?? ""
+            let frView = win.firstResponder as? NSView
             let isWebViewFocused = frClassName.contains("RenderWidgetHostView")
+                && (self.activeTab.map { frView?.isDescendant(of: $0.contentView) == true } ?? false)
 
             if self.tabOverviewView.isPresented && !self.tabAddressBar.isCurrentlyEditingAddress {
                 if self.tabOverviewView.handleKeyDown(event) {
@@ -2710,6 +2712,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
 
             if !self.elasticScrollEngine.isOverscrolling && !self.nativePullToRefreshController.isOwningGesture {
+                let wasTrackingSwipe = self.swipeNavigationController.isTrackingOrAnimating
                 self.swipeNavigationController.useCompositorOverscrollStart = false
                 if self.swipeNavigationController.handleScrollWheel(event) {
                     self.webViewportScrollerView.hideImmediately()
@@ -2717,6 +2720,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     // below. Release the hold the touch's mayBegin set: left on, it pauses the page snapshots the next
                     // swipe needs (it then slid in a blank light fill: the "white flash").
                     if self.isTrackpadScrollActive { self.endTrackpadScrollInteraction() }
+                    // Cancel Chromium's in-flight horizontal elastic overscroll from the pre-threshold deltas
+                    // so the live page edge stays flush against SwipeEdgeShadowView with zero gap.
+                    if !wasTrackingSwipe && !tab.isNativeInternalPage && self.tabLoadErrors[tab.tabID] == nil {
+                        return Self.scrollEvent(event, withVerticalPointDelta: 0, forceScrollPhase: 8)
+                    }
                     return nil
                 }
             }
@@ -2886,6 +2894,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                   !self.swipeNavigationController.isTrackingOrAnimating,
                   !self.tabOverviewView.isPresented,
                   !self.addressBarPopover.isShown else { return }
+            let tabID = (note.userInfo?["tabIdentifier"] as? String) ?? ""
+            if !tabID.isEmpty && tabID != tab.tabID { return }
             let dir = (note.userInfo?["direction"] as? NSNumber)?.intValue ?? -1
             let isRepeat = (note.userInfo?["isRepeat"] as? NSNumber)?.boolValue ?? false
             let isLine = (note.userInfo?["isLine"] as? NSNumber)?.boolValue ?? false
@@ -4121,6 +4131,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 win.makeFirstResponder(win)
             }
         } else {
+            if let win = window, let frView = win.firstResponder as? NSView,
+               frView.isDescendant(of: webContentHost),
+               !frView.isDescendant(of: tab.contentView) {
+                win.makeFirstResponder(findRenderWidgetHostView(in: tab.contentView) ?? win)
+            }
             let fixedColor = resolvedFixedHeaderColor(for: tab)
             if let fixedColor {
                 chromeController.apply(sample: TopEdgeColorSample(color: fixedColor), animated: false)
@@ -9552,7 +9567,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     // MARK: - BrowserTabEngineDelegate
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNavigationEntryIDs currentID: Int, previousID: Int, nextID: Int, validEntryIDs: [Int]) {
-        NavigationSnapshotStore.shared.prune(tabID: tab.tabID, keepingEntryIDs: Set(validEntryIDs))
+        if !validEntryIDs.isEmpty {
+            NavigationSnapshotStore.shared.prune(tabID: tab.tabID, keepingEntryIDs: Set(validEntryIDs))
+        }
         if tab === activeTab {
             NavigationSnapshotStore.shared.prewarm(tabID: tab.tabID, entryIDs: [previousID, nextID])
         }

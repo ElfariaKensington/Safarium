@@ -5635,7 +5635,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
           // The click navigated before this copy landed. The pixels were copied at the click (the capture jumps
           // the queue), well ahead of a route change that came this much later, so they are still the departed
           // entry's Back/Forward snapshot. The standing copy is the new page's business.
-          BOOL keep = pointerDown && data && capturedEntryID > 0 && strongSelf->_lastRouteChangeAt - now > 0.25 &&
+          BOOL keep = pointerDown && data && capturedEntryID > 0 && strongSelf->_lastRouteChangeAt - now > 0.03 &&
                       capturedHiddenGen == strongSelf->_tabHiddenAt &&
                       [strongSelf.delegate respondsToSelector:@selector(browserTab:didUpdateNavigationSnapshotData:entryID:logicalSize:backingScale:backgroundColor:)];
           SXFreezeLog(@"preview stale entry=%ld pointerDown=%d routeAfter=%.2f kept=%d", (long)capturedEntryID, pointerDown,
