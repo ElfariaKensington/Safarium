@@ -223,6 +223,28 @@ enum InspectPageURL {
     }
 }
 
+/// Represents an entry in a tab's Back/Forward navigation history list.
+struct NavigationHistoryEntry: Equatable {
+    enum Target: Equatable {
+        /// Jump relative to the current Chromium navigation entry (negative = back, positive = forward).
+        case chromiumOffset(Int)
+        /// Leave a native page overlay (.start / .history / .inspect) and land on Chromium entry at `chromiumOffset`.
+        case returnToWeb(chromiumOffset: Int)
+        /// Navigate back to the tab's native back page (Start Page / History / Inspect).
+        case nativeBackPage
+        /// Jump to an entry in the restored session back stack (`0` = oldest, `count - 1` = most recent).
+        case restoredBack(index: Int)
+        /// Jump to an entry in the restored session forward stack (`count - 1` = immediate next, `0` = furthest).
+        case restoredForward(index: Int)
+        /// Used by `MockBrowserTab` to jump directly to a history slot.
+        case mockIndex(Int)
+    }
+
+    let title: String
+    let url: URL?
+    let target: Target
+}
+
 /// Narrow Swift protocol abstracting a single browser tab (implemented by MockBrowserEngine and ChromiumBrowserEngine).
 protocol BrowserTabEngine: AnyObject {
     var tabID: String { get }
@@ -286,6 +308,9 @@ protocol BrowserTabEngine: AnyObject {
     func goBack(fromSwipe: Bool)
     func goForward()
     func goForward(fromSwipe: Bool)
+    func backHistoryEntries() -> [NavigationHistoryEntry]
+    func forwardHistoryEntries() -> [NavigationHistoryEntry]
+    func navigateToHistoryEntry(_ entry: NavigationHistoryEntry)
     var persistedBackForwardHistory: (backURLs: [String], forwardURLs: [String]) { get }
     func restoreBackForwardHistory(backURLs: [String], forwardURLs: [String])
     func reload()
@@ -427,6 +452,9 @@ extension BrowserTabEngine {
 
     func goBack(fromSwipe: Bool) { goBack() }
     func goForward(fromSwipe: Bool) { goForward() }
+    func backHistoryEntries() -> [NavigationHistoryEntry] { [] }
+    func forwardHistoryEntries() -> [NavigationHistoryEntry] { [] }
+    func navigateToHistoryEntry(_ entry: NavigationHistoryEntry) {}
     var persistedBackForwardHistory: (backURLs: [String], forwardURLs: [String]) { ([], []) }
     func restoreBackForwardHistory(backURLs: [String], forwardURLs: [String]) {}
     func resetPageScale() {}

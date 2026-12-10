@@ -1282,4 +1282,83 @@ final class CompactTabAddressBarTests: HermeticTestCase {
             XCTFail("Expected lifted charcoal backgroundColor on Private dark active pill")
         }
     }
+
+    func testResolveInlineCompletionSelectsPrefixSuffixAndHandlesNonPrefix() {
+        let prefix = CompactTabAddressBar.resolveInlineCompletion(
+            typedQuery: "goo",
+            suggestionText: "google ai studio",
+            allowReplaceNonPrefix: true
+        )
+        XCTAssertEqual(prefix?.displayText, "google ai studio")
+        XCTAssertEqual(prefix?.selectedRange, NSRange(location: 3, length: 13))
+
+        let casePreserving = CompactTabAddressBar.resolveInlineCompletion(
+            typedQuery: "goo",
+            suggestionText: "Google stitch",
+            allowReplaceNonPrefix: true
+        )
+        XCTAssertEqual(casePreserving?.displayText, "google stitch")
+        XCTAssertEqual(casePreserving?.selectedRange, NSRange(location: 3, length: 10))
+
+        // Auto-selection (typing) must not clobber typed text with a non-prefix URL.
+        let nonPrefixAuto = CompactTabAddressBar.resolveInlineCompletion(
+            typedQuery: "goo",
+            suggestionText: "gemini.google.com/app",
+            allowReplaceNonPrefix: false
+        )
+        XCTAssertNil(nonPrefixAuto)
+
+        // Explicit highlight (arrow key / hover) previews the full non-prefix URL.
+        let nonPrefixExplicit = CompactTabAddressBar.resolveInlineCompletion(
+            typedQuery: "goo",
+            suggestionText: "gemini.google.com/app",
+            allowReplaceNonPrefix: true
+        )
+        XCTAssertEqual(nonPrefixExplicit?.displayText, "gemini.google.com/app")
+        XCTAssertEqual(nonPrefixExplicit?.selectedRange, NSRange(location: 21, length: 0))
+    }
+
+    func testApplyHighlightedSuggestionAutofillsWithoutRequeryingAndRespectsBackspace() throws {
+        load([item("a", active: true, url: "https://example.com", title: "Example")])
+        bar.focusAddressBar()
+
+        let unwrappedBar = try XCTUnwrap(bar)
+        let field: NSTextField = try XCTUnwrap(uiPrivate(unwrappedBar, "addressTextField"))
+
+        var emittedQueries: [String] = []
+        bar.onAddressQueryChanged = { emittedQueries.append($0) }
+
+        // Simulate typing "goo"
+        field.stringValue = "goo"
+        if let editor = field.currentEditor() as? NSTextView {
+            editor.string = "goo"
+            editor.selectedRange = NSRange(location: 3, length: 0)
+        }
+        bar.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        XCTAssertEqual(emittedQueries, ["goo"])
+
+        // Highlighting "google ai studio" autofills "google ai studio" with "gle ai studio" selected,
+        // without triggering a new query event.
+        bar.applyHighlightedSuggestionCompletion("google ai studio", isExplicitSelection: true)
+        XCTAssertEqual(field.stringValue, "google ai studio")
+        XCTAssertEqual(emittedQueries, ["goo"], "Programmatic inline completion must not re-fire onAddressQueryChanged")
+        if let editor = field.currentEditor() as? NSTextView {
+            XCTAssertEqual(editor.selectedRange, NSRange(location: 3, length: 13))
+        }
+
+        // Pressing Backspace suppresses automatic Top Hit re-completion until user types forward again.
+        if let editor = field.currentEditor() as? NSTextView {
+            _ = bar.control(field, textView: editor, doCommandBy: #selector(NSResponder.deleteBackward(_:)))
+            field.stringValue = "goo"
+            editor.string = "goo"
+            editor.selectedRange = NSRange(location: 3, length: 0)
+            bar.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        }
+        bar.applyHighlightedSuggestionCompletion("google.com", isExplicitSelection: false)
+        XCTAssertEqual(field.stringValue, "goo", "Auto-completion must stay suppressed immediately after Backspace")
+
+        // Explicit arrow selection still autofills even after Backspace.
+        bar.applyHighlightedSuggestionCompletion("google.com", isExplicitSelection: true)
+        XCTAssertEqual(field.stringValue, "google.com")
+    }
 }

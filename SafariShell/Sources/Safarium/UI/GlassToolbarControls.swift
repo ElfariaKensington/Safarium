@@ -220,6 +220,7 @@ final class GlassActionCapsule: NSView {
         let hoverPillSize: NSSize?
         let hoverPillOffsetX: CGFloat
         let onClick: () -> Void
+        let longPressMenuProvider: (() -> NSMenu?)?
 
         init(
             id: String,
@@ -233,7 +234,8 @@ final class GlassActionCapsule: NSView {
             fullContrastInk: Bool = false,
             hoverPillSize: NSSize? = nil,
             hoverPillOffsetX: CGFloat = 0.0,
-            onClick: @escaping () -> Void
+            onClick: @escaping () -> Void,
+            longPressMenuProvider: (() -> NSMenu?)? = nil
         ) {
             self.id = id
             self.symbolName = symbolName
@@ -247,6 +249,7 @@ final class GlassActionCapsule: NSView {
             self.hoverPillSize = hoverPillSize
             self.hoverPillOffsetX = hoverPillOffsetX
             self.onClick = onClick
+            self.longPressMenuProvider = longPressMenuProvider
         }
     }
 
@@ -396,6 +399,7 @@ final class GlassActionCapsule: NSView {
             btn.identifier = NSUserInterfaceItemIdentifier(spec.id)
             btn.target = self
             btn.action = #selector(handleButtonClick(_:))
+            btn.longPressMenuProvider = spec.longPressMenuProvider
 
             let bwc = btn.widthAnchor.constraint(equalToConstant: spec.width)
             let buttonHeight: CGFloat = (fullSlotHover || spec.hoverPillSize != nil) ? SafariMetrics.glassButtonSize : (SafariMetrics.glassButtonSize - 4)
@@ -430,6 +434,15 @@ final class GlassActionCapsule: NSView {
 
     func button(for id: String) -> NSButton? {
         buttons[id]
+    }
+
+    func presentMenu(_ menu: NSMenu, anchoredToButton id: String) {
+        if let btn = buttons[id] as? HoverableToolbarGlyphButton {
+            btn.presentAttachedMenu(menu)
+        } else if let btn = buttons[id] {
+            let popupY: CGFloat = btn.isFlipped ? (btn.bounds.height + 2.0) : -2.0
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: popupY), in: btn)
+        }
     }
 
     func setEnabled(_ enabled: Bool, for id: String) {
@@ -1030,6 +1043,9 @@ final class GlassActionCapsule: NSView {
                 btn.hoverBackgroundColor = effectiveTheme.prefersLightInk
                     ? NSColor.white.withAlphaComponent(0.12)
                     : NSColor.black.withAlphaComponent(0.06)
+                btn.pressedBackgroundColor = effectiveTheme.prefersLightInk
+                    ? NSColor.white.withAlphaComponent(0.20)
+                    : NSColor.black.withAlphaComponent(0.11)
             }
             for extBtn in mergedButtons.values {
                 extBtn.applyDarkMode(effectiveTheme.prefersLightInk)
@@ -1347,17 +1363,20 @@ final class HoverableToolbarGlyphButton: NSButton {
     }
     var hoverBackgroundColor: NSColor = NSColor.black.withAlphaComponent(0.06) {
         didSet {
-            if isHovered {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                hoverCircleLayer.backgroundColor = hoverBackgroundColor.cgColor
-                CATransaction.commit()
-            }
+            updateHighlightLayerColor()
         }
     }
+    var pressedBackgroundColor: NSColor = NSColor.black.withAlphaComponent(0.11) {
+        didSet {
+            updateHighlightLayerColor()
+        }
+    }
+    var longPressMenuProvider: (() -> NSMenu?)?
+    var longPressDelay: TimeInterval = 0.35
     private let hoverCircleLayer = CALayer()
     private var trackingArea: NSTrackingArea?
     private var isHovered = false
+    private var isPressedHighlight = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1431,29 +1450,119 @@ final class HoverableToolbarGlyphButton: NSButton {
         trackingArea = area
     }
 
+    override var mouseDownCanMoveWindow: Bool {
+        !isEnabled
+    }
+
+    private func updateHighlightLayerColor() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if isPressedHighlight {
+            hoverCircleLayer.backgroundColor = pressedBackgroundColor.cgColor
+        } else if isHovered {
+            hoverCircleLayer.backgroundColor = hoverBackgroundColor.cgColor
+        } else {
+            hoverCircleLayer.backgroundColor = NSColor.clear.cgColor
+        }
+        CATransaction.commit()
+    }
+
+    private func syncHoverAfterTracking() {
+        guard let win = window else {
+            isHovered = false
+            updateHighlightLayerColor()
+            return
+        }
+        let ptInWin = win.mouseLocationOutsideOfEventStream
+        let pt = convert(ptInWin, from: nil)
+        isHovered = isEnabled && bounds.contains(pt)
+        updateHighlightLayerColor()
+    }
+
+    func setPressedHighlight(_ pressed: Bool) {
+        isPressedHighlight = pressed
+        updateHighlightLayerColor()
+    }
+
+    func presentAttachedMenu(_ menu: NSMenu) {
+        guard !menu.items.isEmpty else { return }
+        setPressedHighlight(true)
+        let popupY: CGFloat = isFlipped ? (bounds.height + 2.0) : -2.0
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: popupY), in: self)
+        setPressedHighlight(false)
+        syncHoverAfterTracking()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard longPressMenuProvider != nil else {
+            super.mouseDown(with: event)
+            return
+        }
+        guard isEnabled, let win = window else { return }
+
+        setPressedHighlight(true)
+        let deadline = Date(timeIntervalSinceNow: max(0.05, longPressDelay))
+        var isInside = true
+
+        while let next = win.nextEvent(
+            matching: [.leftMouseUp, .leftMouseDragged],
+            until: deadline,
+            inMode: .eventTracking,
+            dequeue: true
+        ) {
+            let pt = convert(next.locationInWindow, from: nil)
+            isInside = bounds.insetBy(dx: -4, dy: -4).contains(pt)
+            if next.type == .leftMouseUp {
+                setPressedHighlight(false)
+                let clicked = bounds.contains(pt)
+                syncHoverAfterTracking()
+                if clicked {
+                    sendAction(action, to: target)
+                }
+                return
+            }
+            setPressedHighlight(isInside)
+        }
+
+        if isInside, let menu = longPressMenuProvider?(), !menu.items.isEmpty {
+            presentAttachedMenu(menu)
+            return
+        }
+
+        while let next = win.nextEvent(
+            matching: [.leftMouseUp, .leftMouseDragged],
+            until: .distantFuture,
+            inMode: .eventTracking,
+            dequeue: true
+        ) {
+            let pt = convert(next.locationInWindow, from: nil)
+            let insideNow = bounds.contains(pt)
+            setPressedHighlight(insideNow)
+            if next.type == .leftMouseUp {
+                setPressedHighlight(false)
+                syncHoverAfterTracking()
+                if insideNow {
+                    sendAction(action, to: target)
+                }
+                return
+            }
+        }
+    }
+
     override func mouseEntered(with event: NSEvent) {
         guard isEnabled else { return }
         isHovered = true
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        hoverCircleLayer.backgroundColor = hoverBackgroundColor.cgColor
-        CATransaction.commit()
+        updateHighlightLayerColor()
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        hoverCircleLayer.backgroundColor = NSColor.clear.cgColor
-        CATransaction.commit()
+        updateHighlightLayerColor()
     }
 
     func setExternalHoverHighlight(_ highlighted: Bool) {
         isHovered = highlighted
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        hoverCircleLayer.backgroundColor = highlighted ? hoverBackgroundColor.cgColor : NSColor.clear.cgColor
-        CATransaction.commit()
+        updateHighlightLayerColor()
     }
 }
 

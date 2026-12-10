@@ -1894,6 +1894,95 @@ std::string SXBrowserClient::ResolveCurrentPageURL(CefRefPtr<CefBrowser> browser
 
 namespace {
 
+struct PendingNewTabReferrerEntry {
+  bool is_private;
+  std::string target_url;
+  std::string referrer_url;
+  std::chrono::steady_clock::time_point created_at;
+};
+
+std::mutex& PendingNewTabReferrerMutex() {
+  static std::mutex* m = new std::mutex();
+  return *m;
+}
+
+std::vector<PendingNewTabReferrerEntry>& PendingNewTabReferrerEntries() {
+  static std::vector<PendingNewTabReferrerEntry>* entries =
+      new std::vector<PendingNewTabReferrerEntry>();
+  return *entries;
+}
+
+std::string ResolveReferrerURLFromFrame(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame) {
+  std::string ref;
+  if (frame) {
+    ref = frame->GetURL().ToString();
+  }
+  if (ref.empty() && browser && browser->GetMainFrame()) {
+    ref = browser->GetMainFrame()->GetURL().ToString();
+  }
+  std::string scheme = sx::privacy::ExtractSchemeFromURL(ref);
+  if (scheme != "http" && scheme != "https") {
+    return "";
+  }
+  return ref;
+}
+
+void RecordPendingNewTabReferrer(bool is_private,
+                                 const std::string& raw_target_url,
+                                 NSURL* ns_target_url,
+                                 const std::string& referrer_url) {
+  if (referrer_url.empty()) return;
+  auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(PendingNewTabReferrerMutex());
+  auto& entries = PendingNewTabReferrerEntries();
+  entries.erase(
+      std::remove_if(entries.begin(), entries.end(),
+                     [&](const PendingNewTabReferrerEntry& e) {
+                       return (now - e.created_at) > std::chrono::seconds(5);
+                     }),
+      entries.end());
+  auto addTarget = [&](const std::string& t) {
+    if (t.empty()) return;
+    std::string targetScheme = sx::privacy::ExtractSchemeFromURL(t);
+    if (targetScheme != "http" && targetScheme != "https") return;
+    std::string refScheme = sx::privacy::ExtractSchemeFromURL(referrer_url);
+    // Never downgrade an HTTPS referrer onto an HTTP navigation.
+    if (refScheme == "https" && targetScheme == "http") return;
+    if (entries.size() >= 32) {
+      entries.erase(entries.begin());
+    }
+    entries.push_back({is_private, t, referrer_url, now});
+  };
+  addTarget(raw_target_url);
+  if (ns_target_url && ns_target_url.absoluteString.UTF8String) {
+    std::string nsStr(ns_target_url.absoluteString.UTF8String);
+    if (nsStr != raw_target_url) {
+      addTarget(nsStr);
+    }
+  }
+}
+
+std::string ConsumePendingNewTabReferrer(bool is_private, const std::string& target_url) {
+  if (target_url.empty()) return "";
+  auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(PendingNewTabReferrerMutex());
+  auto& entries = PendingNewTabReferrerEntries();
+  entries.erase(
+      std::remove_if(entries.begin(), entries.end(),
+                     [&](const PendingNewTabReferrerEntry& e) {
+                       return (now - e.created_at) > std::chrono::seconds(5);
+                     }),
+      entries.end());
+  for (auto it = entries.begin(); it != entries.end(); ++it) {
+    if (it->is_private == is_private && it->target_url == target_url) {
+      std::string ref = std::move(it->referrer_url);
+      entries.erase(it);
+      return ref;
+    }
+  }
+  return "";
+}
+
 NSURL* SXURLFromCefTargetString(const CefString& target_url) {
   NSString* urlStr = NSStringFromCefString(target_url);
   if (urlStr.length == 0) return nil;
@@ -1943,6 +2032,11 @@ bool SXBrowserClient::OnOpenURLFromTab(CefRefPtr<CefBrowser> browser,
   NSURL* url = SXURLFromCefTargetString(target_url);
   if (!strongTab || !url) {
     return true;
+  }
+  if (target_disposition != CEF_WOD_OFF_THE_RECORD) {
+    std::string refUrl = ResolveReferrerURLFromFrame(browser, frame);
+    RecordPendingNewTabReferrer(is_incognito_.load(std::memory_order_acquire),
+                                target_url.ToString(), url, refUrl);
   }
 
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -2115,6 +2209,11 @@ bool SXBrowserClient::OnBeforePopup(CefRefPtr<CefBrowser> browser,
       default:
         sxDisposition = SXWindowOpenDispositionNewTabDefault;
         break;
+    }
+    if (target_disposition != CEF_WOD_OFF_THE_RECORD) {
+      std::string refUrl = ResolveReferrerURLFromFrame(browser, frame);
+      RecordPendingNewTabReferrer(is_incognito_.load(std::memory_order_acquire),
+                                  target_url.ToString(), url, refUrl);
     }
     dispatch_async(dispatch_get_main_queue(), ^{
       BOOL handled = [strongTab handleOpenRequestURL:url
@@ -3033,6 +3132,9 @@ bool SXBrowserClient::OnContextMenuCommand(
       NSURL* url = linkStr.length > 0 ? [NSURL URLWithString:linkStr] : nil;
       SXBrowserTab* strongTab = RetainTab();
       if (url) {
+        std::string refUrl = ResolveReferrerURLFromFrame(browser, frame);
+        RecordPendingNewTabReferrer(is_incognito_.load(std::memory_order_acquire),
+                                    params->GetLinkUrl().ToString(), url, refUrl);
         dispatch_async(dispatch_get_main_queue(), ^{
           if (strongTab) {
             (void)[strongTab handleOpenRequestURL:url
@@ -3049,6 +3151,9 @@ bool SXBrowserClient::OnContextMenuCommand(
       NSString* linkStr = NSStringFromCefString(params->GetLinkUrl());
       NSURL* url = linkStr.length > 0 ? [NSURL URLWithString:linkStr] : nil;
       if (url) {
+        std::string refUrl = ResolveReferrerURLFromFrame(browser, frame);
+        RecordPendingNewTabReferrer(is_incognito_.load(std::memory_order_acquire),
+                                    params->GetLinkUrl().ToString(), url, refUrl);
         dispatch_async(dispatch_get_main_queue(), ^{
           [[SXEngineRuntime sharedRuntime] postNewWindowRequestForURL:url];
         });
@@ -4034,6 +4139,19 @@ CefResourceRequestHandler::ReturnValue SXBrowserClient::OnBeforeResourceLoad(
     const bool isPrivate = is_incognito_.load(std::memory_order_acquire);
 
     if (isMainFrame) {
+      // Preserve originating page referrer across SafariShell-owned new-tab / popup opens
+      // (target="_blank", Cmd-click, Open Link in New Tab) so sites like Reddit /media
+      // treat the navigation identically to Chromium/Safari rather than a direct hotlink.
+      if (request->GetReferrerURL().ToString().empty()) {
+        std::string pendingRef = ConsumePendingNewTabReferrer(isPrivate, reqUrl);
+        if (!pendingRef.empty()) {
+          std::string refScheme = sx::privacy::ExtractSchemeFromURL(pendingRef);
+          if (!(refScheme == "https" && reqScheme == "http")) {
+            request->SetReferrer(CefString(pendingRef), REFERRER_POLICY_DEFAULT);
+          }
+        }
+      }
+
       std::string method = sx::privacy::ToLowerASCII(request->GetMethod().ToString());
       const bool isSafeMethod = (method == "get" || method == "head") && !request->GetPostData();
 

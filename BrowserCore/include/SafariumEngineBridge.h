@@ -172,6 +172,18 @@ SX_EXPORT
 
 @end
 
+/// Snapshot of a single entry in a tab's Chromium back/forward navigation list.
+SX_EXPORT
+@interface SXNavigationHistoryEntry : NSObject
+
+@property (nonatomic, readonly) NSInteger index;
+@property (nonatomic, readonly, getter=isCurrent) BOOL current;
+@property (nonatomic, readonly, copy) NSString *title;
+@property (nonatomic, readonly, strong, nullable) NSURL *url;
+@property (nonatomic, readonly, copy) NSString *displayURL;
+
+@end
+
 #pragma mark - Tab Delegate
 
 /// Why a tab's renderer process went away (mirrors cef_termination_status_t).
@@ -448,6 +460,11 @@ SX_EXPORT
 - (void)goForward;
 - (void)goForwardSkippingFreezeOverlay:(BOOL)skipFreeze
     NS_SWIFT_NAME(goForward(skippingFreezeOverlay:));
+/// Returns a synchronous snapshot of all valid Chromium back/forward entries for this tab.
+- (NSArray<SXNavigationHistoryEntry *> *)navigationHistoryEntries;
+/// Jumps directly by `offset` entries relative to the current Chromium navigation entry
+/// (negative = back, positive = forward), preserving the back/forward stack.
+- (void)goToNavigationOffset:(NSInteger)offset;
 - (void)reload;
 - (void)reloadIgnoringCache;
 /// Reloads after the renderer died: no freeze-frame capture (the dead renderer can't answer), and a

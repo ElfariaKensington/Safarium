@@ -196,6 +196,79 @@ static void SXApplyPendingSiteStorageClear(NSString *profileDir) {
 
 @end
 
+@interface SXNavigationHistoryEntry ()
+- (instancetype)initWithIndex:(NSInteger)index
+                      current:(BOOL)current
+                        title:(NSString *)title
+                          url:(nullable NSURL *)url
+                   displayURL:(NSString *)displayURL;
+@end
+
+@implementation SXNavigationHistoryEntry
+
+- (instancetype)initWithIndex:(NSInteger)index
+                      current:(BOOL)current
+                        title:(NSString *)title
+                          url:(nullable NSURL *)url
+                   displayURL:(NSString *)displayURL {
+  self = [super init];
+  if (self) {
+    _index = index;
+    _current = current;
+    _title = [title copy] ?: @"";
+    _url = url;
+    _displayURL = [displayURL copy] ?: @"";
+  }
+  return self;
+}
+
+@end
+
+namespace {
+
+class SXHistorySnapshotVisitor : public CefNavigationEntryVisitor {
+ public:
+  SXHistorySnapshotVisitor() : entries_([NSMutableArray array]) {}
+
+  bool Visit(CefRefPtr<CefNavigationEntry> entry,
+             bool current,
+             int index,
+             int total) override {
+    (void)total;
+    if (!entry || !entry->IsValid()) {
+      return true;
+    }
+    std::string rawURL = entry->GetURL().ToString();
+    std::string dispURL = entry->GetDisplayURL().ToString();
+    std::string rawTitle = entry->GetTitle().ToString();
+    NSString *urlString = rawURL.empty() ? nil : [NSString stringWithUTF8String:rawURL.c_str()];
+    NSURL *url = urlString.length > 0 ? [NSURL URLWithString:urlString] : nil;
+    NSString *displayURL = dispURL.empty()
+        ? (urlString ?: @"")
+        : ([NSString stringWithUTF8String:dispURL.c_str()] ?: (urlString ?: @""));
+    NSString *title = rawTitle.empty()
+        ? @""
+        : ([NSString stringWithUTF8String:rawTitle.c_str()] ?: @"");
+    SXNavigationHistoryEntry *item = [[SXNavigationHistoryEntry alloc] initWithIndex:index
+                                                                             current:current ? YES : NO
+                                                                               title:title
+                                                                                 url:url
+                                                                          displayURL:displayURL];
+    [entries_ addObject:item];
+    return true;
+  }
+
+  NSArray<SXNavigationHistoryEntry *> *entries() const {
+    return [entries_ copy];
+  }
+
+ private:
+  NSMutableArray<SXNavigationHistoryEntry *> *entries_;
+  IMPLEMENT_REFCOUNTING(SXHistorySnapshotVisitor);
+};
+
+}  // namespace
+
 #pragma mark - SXBrowserHostView
 
 static NSView * _Nullable SXFindFocusableWebView(NSView *root, NSView * _Nullable excludeSubtree = nil) {
@@ -4178,6 +4251,108 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
       }
     }];
   }
+}
+
+- (NSArray<SXNavigationHistoryEntry *> *)navigationHistoryEntries {
+  if (_isClosed || !_browser || !_browser->GetHost()) {
+    return @[];
+  }
+  CefRefPtr<SXHistorySnapshotVisitor> visitor = new SXHistorySnapshotVisitor();
+  _browser->GetHost()->GetNavigationEntries(visitor, false);
+  return visitor->entries();
+}
+
+- (void)goToNavigationOffset:(NSInteger)offset {
+  if (offset == 0 || _isClosed || !_browser) {
+    return;
+  }
+  if (offset == -1) {
+    [self goBackSkippingFreezeOverlay:NO];
+    return;
+  }
+  if (offset == 1) {
+    [self goForwardSkippingFreezeOverlay:NO];
+    return;
+  }
+  if (offset < 0 && !_browser->CanGoBack()) {
+    return;
+  }
+  if (offset > 0 && !_browser->CanGoForward()) {
+    return;
+  }
+
+  [self.runtime notifyNavigationBurst];
+  [self.colorSampler notifyNavigationStarted];
+  self.domEdgeUntrusted = NO;
+  [self.domEdgeConfirmedKeys removeAllObjects];
+  self.domEdgeColor = nil;
+  self.domFixedHeaderColor = nil;
+  if (self.fixedHeaderColor != nil) {
+    _pendingOriginThemeReset = YES;
+  }
+  self.estimatedProgress = 0.0;
+  [self handleMainFrameNavigationWillStartSuppressingFreeze:NO];
+  [self presentFreezeFrameIfReady];
+
+  __weak SXBrowserTab *weakSelf = self;
+  [self runAfterFreezePinnedOrTimeout:^{
+    SXBrowserTab *strongSelf = weakSelf;
+    if (!strongSelf || strongSelf->_isClosed || !strongSelf->_browser) {
+      return;
+    }
+    auto fallbackJS = ^{
+      SXBrowserTab *inner = weakSelf;
+      if (!inner || inner->_isClosed || !inner->_browser) return;
+      CefRefPtr<CefFrame> frame = inner->_browser->GetMainFrame();
+      if (frame) {
+        std::string js = "window.history.go(" + std::to_string((long)offset) + ");";
+        frame->ExecuteJavaScript(js, "", 0);
+      }
+    };
+    [strongSelf sendDevToolsMethod:@"Page.getNavigationHistory"
+                        paramsJSON:nil
+                           timeout:1.5
+                        completion:^(BOOL ok, NSString *resultJSON) {
+      SXBrowserTab *inner = weakSelf;
+      if (!inner || inner->_isClosed || !inner->_browser) return;
+      if (!ok || resultJSON.length == 0) {
+        fallbackJS();
+        return;
+      }
+      NSData *data = [resultJSON dataUsingEncoding:NSUTF8StringEncoding];
+      NSDictionary *dict = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+      if (![dict isKindOfClass:[NSDictionary class]]) {
+        fallbackJS();
+        return;
+      }
+      NSNumber *currentIndexNum = dict[@"currentIndex"];
+      NSArray *entries = dict[@"entries"];
+      if (![currentIndexNum isKindOfClass:[NSNumber class]] || ![entries isKindOfClass:[NSArray class]]) {
+        fallbackJS();
+        return;
+      }
+      NSInteger targetIdx = currentIndexNum.integerValue + offset;
+      if (targetIdx < 0 || targetIdx >= (NSInteger)entries.count) {
+        return;
+      }
+      NSDictionary *entryDict = entries[targetIdx];
+      NSNumber *entryID = [entryDict isKindOfClass:[NSDictionary class]] ? entryDict[@"id"] : nil;
+      if (![entryID isKindOfClass:[NSNumber class]]) {
+        fallbackJS();
+        return;
+      }
+      NSString *params = [NSString stringWithFormat:@"{\"entryId\":%ld}", (long)entryID.integerValue];
+      [inner sendDevToolsMethod:@"Page.navigateToHistoryEntry"
+                     paramsJSON:params
+                        timeout:1.5
+                     completion:^(BOOL navOK, NSString *navJSON) {
+        (void)navJSON;
+        if (!navOK) {
+          fallbackJS();
+        }
+      }];
+    }];
+  }];
 }
 
 - (void)beginPendingMainFrameReloadSuppressingFreeze:(BOOL)suppressFreeze {

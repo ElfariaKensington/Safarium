@@ -381,6 +381,9 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     private var startReturnToWeb: Bool = false
     /// True when `chrome://inspect` was opened on top of a loaded web page, so Back can return to that page.
     private var inspectReturnToWeb: Bool = false
+    /// True when the user jumped straight from a deeper Chromium entry back to Start Page (without an `about:blank` at index 0),
+    /// so Forward from Start Page starts at Chromium index 0 instead of the deeper entry.
+    private var forwardStartsAtChromiumIndexZero: Bool = false
     private var fallbackFavicon: NSImage?
     private var lastFaviconHost: String = ""
     private var lastConnectionSecurityState: ConnectionSecurityState = .internalPage
@@ -836,6 +839,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
             startReturnToWeb = false
             inspectReturnToWeb = false
             hasForwardFromStartPage = false
+            forwardStartsAtChromiumIndexZero = false
             nativePageMode = .none
             sxTab?.setTabActive(isShellActive)
             sxTab?.load(url)
@@ -947,14 +951,29 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
                 delegate?.tabEngine(self, didChangeURL: sxTab?.currentURL)
                 delegate?.tabEngine(self, didChangeLoading: sxTab?.isLoading ?? false, canGoBack: canGoBack, canGoForward: canGoForward)
             } else if hasForwardFromStartPage {
+                let jumpOffset: Int
+                if forwardStartsAtChromiumIndexZero {
+                    let entries = sxTab?.navigationHistoryEntries() ?? []
+                    let curIdx = entries.first(where: { $0.isCurrent })?.index ?? 0
+                    let firstWebIdx = entries.first(where: { $0.url?.absoluteString != "about:blank" })?.index ?? 0
+                    jumpOffset = firstWebIdx - curIdx
+                } else {
+                    jumpOffset = 0
+                }
+                forwardStartsAtChromiumIndexZero = false
                 nativePageMode = .none
                 hasForwardFromStartPage = false
                 sxTab?.setTabActive(true)
-                delegate?.tabEngine(self, didChangeURL: sxTab?.currentURL)
-                delegate?.tabEngine(self, didChangeTitle: title)
-                delegate?.tabEngine(self, didChangeLoading: sxTab?.isLoading ?? false, canGoBack: canGoBack, canGoForward: canGoForward)
-                if let sample = lastTopEdgeColorSample {
-                    delegate?.tabEngine(self, didSampleTopEdgeColor: sample)
+                if jumpOffset != 0 {
+                    sxTab?.go(toNavigationOffset: jumpOffset)
+                    delegate?.tabEngine(self, didChangeLoading: true, canGoBack: canGoBack, canGoForward: canGoForward)
+                } else {
+                    delegate?.tabEngine(self, didChangeURL: sxTab?.currentURL)
+                    delegate?.tabEngine(self, didChangeTitle: title)
+                    delegate?.tabEngine(self, didChangeLoading: sxTab?.isLoading ?? false, canGoBack: canGoBack, canGoForward: canGoForward)
+                    if let sample = lastTopEdgeColorSample {
+                        delegate?.tabEngine(self, didSampleTopEdgeColor: sample)
+                    }
                 }
             } else if let nextStr = restoredForwardStack.popLast(), let nextURL = URL(string: nextStr) {
                 restoredBackStack.append("safarium://start")
@@ -1003,6 +1022,276 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
         delegate?.tabEngine(self, didChangeURL: targetURL)
         delegate?.tabEngine(self, didChangeTitle: targetTitle)
         delegate?.tabEngine(self, didChangeLoading: false, canGoBack: canGoBack, canGoForward: canGoForward)
+    }
+
+    private func nativePageTitle(for mode: NativePageMode) -> String {
+        switch mode {
+        case .history: return "History"
+        case .inspect(let sec): return sec.pageTitle
+        default: return "Start Page"
+        }
+    }
+
+    private func displayTitleForHistory(rawTitle: String, url: URL?, displayURL: String) -> String {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let url {
+            if let sec = InspectPageURL.parse(url) { return sec.pageTitle }
+            if url.scheme?.lowercased() == "safarium" {
+                return url.host?.lowercased() == "history" ? "History" : "Start Page"
+            }
+            let domain = URLInputNormalizer.displayDomain(for: url)
+            if !domain.isEmpty { return domain }
+        }
+        return displayURL.isEmpty ? "Untitled" : displayURL
+    }
+
+    private func historyEntryForRestored(urlString: String, target: NavigationHistoryEntry.Target) -> NavigationHistoryEntry {
+        let url = URL(string: urlString)
+        let label = displayTitleForHistory(rawTitle: "", url: url, displayURL: urlString)
+        let exposedURL: URL? = (url?.scheme?.lowercased() == "safarium") ? nil : url
+        return NavigationHistoryEntry(title: label, url: exposedURL, target: target)
+    }
+
+    func backHistoryEntries() -> [NavigationHistoryEntry] {
+        var result: [NavigationHistoryEntry] = []
+        let rawEntries = sxTab?.navigationHistoryEntries() ?? []
+        let currentPos = rawEntries.firstIndex(where: { $0.isCurrent })
+        let currentIndex = currentPos.map { rawEntries[$0].index } ?? -1
+        var emittedNativeBack = false
+
+        if nativePageMode != .none {
+            let returnsToWeb: Bool
+            switch nativePageMode {
+            case .inspect: returnsToWeb = inspectReturnToWeb
+            case .history: returnsToWeb = historyReturnToWeb
+            case .start: returnsToWeb = startReturnToWeb
+            case .none: returnsToWeb = false
+            }
+
+            if returnsToWeb {
+                if let pos = currentPos {
+                    for i in stride(from: pos, through: 0, by: -1) {
+                        let entry = rawEntries[i]
+                        let offset = entry.index - currentIndex
+                        if entry.url?.absoluteString == "about:blank" {
+                            if hasStartPageBackEntry && !emittedNativeBack && nativePageMode != .start {
+                                result.append(NavigationHistoryEntry(
+                                    title: nativePageTitle(for: backNativePageMode),
+                                    url: nil,
+                                    target: .nativeBackPage
+                                ))
+                                emittedNativeBack = true
+                            }
+                            continue
+                        }
+                        let label = displayTitleForHistory(rawTitle: entry.title, url: entry.url, displayURL: entry.displayURL)
+                        result.append(NavigationHistoryEntry(
+                            title: label,
+                            url: entry.url,
+                            target: .returnToWeb(chromiumOffset: offset)
+                        ))
+                    }
+                } else if let webURL = sxTab?.currentURL, webURL.absoluteString != "about:blank" {
+                    let label = displayTitleForHistory(rawTitle: sxTab?.title ?? "", url: webURL, displayURL: webURL.absoluteString)
+                    result.append(NavigationHistoryEntry(title: label, url: webURL, target: .returnToWeb(chromiumOffset: 0)))
+                }
+            }
+
+            for i in stride(from: restoredBackStack.count - 1, through: 0, by: -1) {
+                result.append(historyEntryForRestored(urlString: restoredBackStack[i], target: .restoredBack(index: i)))
+            }
+
+            if nativePageMode != .start && hasStartPageBackEntry && !emittedNativeBack {
+                result.append(NavigationHistoryEntry(title: "Start Page", url: nil, target: .nativeBackPage))
+            }
+            return result
+        }
+
+        if let pos = currentPos, pos > 0 {
+            for i in stride(from: pos - 1, through: 0, by: -1) {
+                let entry = rawEntries[i]
+                let offset = entry.index - currentIndex
+                if entry.url?.absoluteString == "about:blank" {
+                    if hasStartPageBackEntry && !emittedNativeBack {
+                        result.append(NavigationHistoryEntry(
+                            title: nativePageTitle(for: backNativePageMode),
+                            url: nil,
+                            target: .chromiumOffset(offset)
+                        ))
+                        emittedNativeBack = true
+                    }
+                    continue
+                }
+                let label = displayTitleForHistory(rawTitle: entry.title, url: entry.url, displayURL: entry.displayURL)
+                result.append(NavigationHistoryEntry(
+                    title: label,
+                    url: entry.url,
+                    target: .chromiumOffset(offset)
+                ))
+            }
+        }
+
+        for i in stride(from: restoredBackStack.count - 1, through: 0, by: -1) {
+            result.append(historyEntryForRestored(urlString: restoredBackStack[i], target: .restoredBack(index: i)))
+        }
+
+        if hasStartPageBackEntry && !emittedNativeBack {
+            result.append(NavigationHistoryEntry(
+                title: nativePageTitle(for: backNativePageMode),
+                url: nil,
+                target: .nativeBackPage
+            ))
+        }
+        return result
+    }
+
+    func forwardHistoryEntries() -> [NavigationHistoryEntry] {
+        var result: [NavigationHistoryEntry] = []
+        let rawEntries = sxTab?.navigationHistoryEntries() ?? []
+        let currentPos = rawEntries.firstIndex(where: { $0.isCurrent })
+        let currentIndex = currentPos.map { rawEntries[$0].index } ?? -1
+
+        if showingStartPage {
+            if hasForwardFromStartPage {
+                if forwardStartsAtChromiumIndexZero && !rawEntries.isEmpty {
+                    for entry in rawEntries {
+                        if entry.url?.absoluteString == "about:blank" { continue }
+                        let label = displayTitleForHistory(rawTitle: entry.title, url: entry.url, displayURL: entry.displayURL)
+                        result.append(NavigationHistoryEntry(
+                            title: label,
+                            url: entry.url,
+                            target: .returnToWeb(chromiumOffset: entry.index - currentIndex)
+                        ))
+                    }
+                } else if let pos = currentPos {
+                    for i in pos..<rawEntries.count {
+                        let entry = rawEntries[i]
+                        if entry.url?.absoluteString == "about:blank" { continue }
+                        let label = displayTitleForHistory(rawTitle: entry.title, url: entry.url, displayURL: entry.displayURL)
+                        result.append(NavigationHistoryEntry(
+                            title: label,
+                            url: entry.url,
+                            target: .returnToWeb(chromiumOffset: entry.index - currentIndex)
+                        ))
+                    }
+                } else if let webURL = sxTab?.currentURL, webURL.absoluteString != "about:blank" {
+                    let label = displayTitleForHistory(rawTitle: sxTab?.title ?? "", url: webURL, displayURL: webURL.absoluteString)
+                    result.append(NavigationHistoryEntry(title: label, url: webURL, target: .returnToWeb(chromiumOffset: 0)))
+                }
+            } else if let pos = currentPos, pos + 1 < rawEntries.count {
+                for i in (pos + 1)..<rawEntries.count {
+                    let entry = rawEntries[i]
+                    if entry.url?.absoluteString == "about:blank" { continue }
+                    let label = displayTitleForHistory(rawTitle: entry.title, url: entry.url, displayURL: entry.displayURL)
+                    result.append(NavigationHistoryEntry(
+                        title: label,
+                        url: entry.url,
+                        target: .returnToWeb(chromiumOffset: entry.index - currentIndex)
+                    ))
+                }
+            }
+        } else if let pos = currentPos, pos + 1 < rawEntries.count {
+            for i in (pos + 1)..<rawEntries.count {
+                let entry = rawEntries[i]
+                if entry.url?.absoluteString == "about:blank" { continue }
+                let label = displayTitleForHistory(rawTitle: entry.title, url: entry.url, displayURL: entry.displayURL)
+                result.append(NavigationHistoryEntry(
+                    title: label,
+                    url: entry.url,
+                    target: .chromiumOffset(entry.index - currentIndex)
+                ))
+            }
+        }
+
+        for i in stride(from: restoredForwardStack.count - 1, through: 0, by: -1) {
+            result.append(historyEntryForRestored(urlString: restoredForwardStack[i], target: .restoredForward(index: i)))
+        }
+        return result
+    }
+
+    func navigateToHistoryEntry(_ entry: NavigationHistoryEntry) {
+        switch entry.target {
+        case .chromiumOffset(let offset):
+            forwardStartsAtChromiumIndexZero = false
+            if offset == -1 {
+                goBack(fromSwipe: false)
+            } else if offset == 1 {
+                goForward(fromSwipe: false)
+            } else if offset != 0 {
+                pendingHistoryStep = offset < 0 ? -1 : 1
+                sxTab?.go(toNavigationOffset: offset)
+            }
+        case .returnToWeb(let offset):
+            historyReturnToWeb = false
+            startReturnToWeb = false
+            inspectReturnToWeb = false
+            hasForwardFromStartPage = false
+            forwardStartsAtChromiumIndexZero = false
+            nativePageMode = .none
+            sxTab?.setTabActive(true)
+            if offset == 0 {
+                delegate?.tabEngine(self, didChangeURL: sxTab?.currentURL)
+                delegate?.tabEngine(self, didChangeTitle: title)
+                delegate?.tabEngine(self, didChangeLoading: sxTab?.isLoading ?? false, canGoBack: canGoBack, canGoForward: canGoForward)
+                if let sample = lastTopEdgeColorSample {
+                    delegate?.tabEngine(self, didSampleTopEdgeColor: sample)
+                }
+            } else if offset == -1 {
+                pendingHistoryStep = -1
+                sxTab?.goBack(skippingFreezeOverlay: false)
+                delegate?.tabEngine(self, didChangeLoading: true, canGoBack: canGoBack, canGoForward: canGoForward)
+            } else if offset == 1 {
+                pendingHistoryStep = 1
+                sxTab?.goForward(skippingFreezeOverlay: false)
+                delegate?.tabEngine(self, didChangeLoading: true, canGoBack: canGoBack, canGoForward: canGoForward)
+            } else {
+                pendingHistoryStep = offset < 0 ? -1 : 1
+                sxTab?.go(toNavigationOffset: offset)
+                delegate?.tabEngine(self, didChangeLoading: true, canGoBack: canGoBack, canGoForward: canGoForward)
+            }
+        case .nativeBackPage:
+            if nativePageMode != .none {
+                historyReturnToWeb = false
+                inspectReturnToWeb = false
+                startReturnToWeb = false
+                hasForwardFromStartPage = false
+                forwardStartsAtChromiumIndexZero = false
+                nativePageMode = .start
+                delegate?.tabEngine(self, didChangeURL: URL(string: "safarium://start"))
+                delegate?.tabEngine(self, didChangeTitle: "Start Page")
+                delegate?.tabEngine(self, didChangeLoading: false, canGoBack: canGoBack, canGoForward: canGoForward)
+            } else {
+                forwardStartsAtChromiumIndexZero = (sxTab?.canGoBack == true)
+                transitionBackToStartPage()
+            }
+        case .restoredBack(let idx):
+            guard idx >= 0, idx < restoredBackStack.count else { return }
+            let targetStr = restoredBackStack[idx]
+            guard let targetURL = URL(string: targetStr) else { return }
+            let skipped = Array(restoredBackStack[(idx + 1)...].reversed())
+            restoredBackStack.removeSubrange(idx..<restoredBackStack.count)
+            if let curStr = currentURL?.absoluteString, !curStr.isEmpty, curStr != "about:blank" {
+                restoredForwardStack.append(curStr)
+            }
+            restoredForwardStack.append(contentsOf: skipped)
+            pendingHistoryStep = 2
+            loadURL(targetURL)
+        case .restoredForward(let idx):
+            guard idx >= 0, idx < restoredForwardStack.count else { return }
+            let targetStr = restoredForwardStack[idx]
+            guard let targetURL = URL(string: targetStr) else { return }
+            let skipped = Array(restoredForwardStack[(idx + 1)...].reversed())
+            restoredForwardStack.removeSubrange(idx..<restoredForwardStack.count)
+            if let curStr = currentURL?.absoluteString, !curStr.isEmpty, curStr != "about:blank" {
+                restoredBackStack.append(curStr)
+            }
+            restoredBackStack.append(contentsOf: skipped)
+            pendingHistoryStep = 2
+            loadURL(targetURL)
+        case .mockIndex:
+            break
+        }
     }
     /// Set when the renderer died; a plain Reload would first try to capture a freeze frame from it.
     private var renderProcessGone = false

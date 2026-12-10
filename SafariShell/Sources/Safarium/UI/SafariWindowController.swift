@@ -452,8 +452,26 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var pendingBackForwardCollapseWidth: CGFloat?
     private var lastPublishedForegroundTabKey: String?
     private lazy var backForwardCapsule: GlassActionCapsule = GlassActionCapsule(specs: [
-        .init(id: "back", symbolName: "chevron.backward", tooltip: "Back (⌘[)", width: 36, pointSize: 15.5, weight: .regular, onClick: { [weak self] in self?.navigateBackInActiveTab() }),
-        .init(id: "forward", symbolName: "chevron.forward", tooltip: "Forward (⌘])", width: 36, pointSize: 15.5, weight: .regular, onClick: { [weak self] in self?.navigateForwardInActiveTab() })
+        .init(
+            id: "back",
+            symbolName: "chevron.backward",
+            tooltip: "Back (⌘[)",
+            width: 36,
+            pointSize: 15.5,
+            weight: .regular,
+            onClick: { [weak self] in self?.navigateBackInActiveTab() },
+            longPressMenuProvider: { [weak self] in self?.buildBackForwardHistoryMenu(direction: .back) }
+        ),
+        .init(
+            id: "forward",
+            symbolName: "chevron.forward",
+            tooltip: "Forward (⌘])",
+            width: 36,
+            pointSize: 15.5,
+            weight: .regular,
+            onClick: { [weak self] in self?.navigateForwardInActiveTab() },
+            longPressMenuProvider: { [weak self] in self?.buildBackForwardHistoryMenu(direction: .forward) }
+        )
     ], horizontalPadding: 0, fullSlotHover: true, showsSegmentDivider: true)
 
     private lazy var extensionsCoordinator = ExtensionsToolbarCoordinator(isPrivate: isPrivate)
@@ -1665,6 +1683,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self?.dismissAddressBarPopover()
             self?.window?.makeFirstResponder(nil)
         }
+        addressBarPopover.onHighlightedSuggestionChanged = { [weak self] completionText, isExplicitSelection in
+            self?.tabAddressBar.applyHighlightedSuggestionCompletion(
+                completionText,
+                isExplicitSelection: isExplicitSelection
+            )
+        }
 
         elasticScrollEngine.onTriggerRefresh = { [weak self] in
             self?.reloadActiveTab()
@@ -2409,6 +2433,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 return nil
             }
 
+            // Native Safari Back/Forward history menu on right-click over `<` or `>`
+            if !self.backForwardCluster.isHidden,
+               let hit = self.backForwardCapsule.hitNativeButton(atWindowPoint: event.locationInWindow),
+               (hit.id == "back" || hit.id == "forward") {
+                let dir: SwipeNavigationController.Direction = (hit.id == "back") ? .back : .forward
+                if let historyMenu = self.buildBackForwardHistoryMenu(direction: dir) {
+                    self.backForwardCapsule.presentMenu(historyMenu, anchoredToButton: hit.id)
+                    return nil
+                }
+            }
+
             let menu = NSMenu(title: "Toolbar")
             let customizeItem = NSMenuItem(
                 title: "Customize Toolbar…",
@@ -2416,6 +2451,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 keyEquivalent: ""
             )
             customizeItem.target = self
+            customizeItem.image = AssetLoader.shared.symbol(named: "wrench.adjustable", pointSize: 13.0, weight: .regular)
             menu.addItem(customizeItem)
             NSMenu.popUpContextMenu(menu, with: event, for: self.toolbarBarView)
             return nil
@@ -3964,6 +4000,102 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         tabLoadErrors.removeValue(forKey: tab.tabID)
         tab.goForward(fromSwipe: fromSwipeCommit)
+    }
+
+    private final class BackForwardHistoryMenuBox: NSObject {
+        let entry: NavigationHistoryEntry
+        let direction: SwipeNavigationController.Direction
+
+        init(entry: NavigationHistoryEntry, direction: SwipeNavigationController.Direction) {
+            self.entry = entry
+            self.direction = direction
+        }
+    }
+
+    private static func truncatedHistoryMenuTitle(_ raw: String, maxLength: Int) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard collapsed.count > maxLength, maxLength > 1 else { return collapsed }
+        return String(collapsed.prefix(maxLength - 1)) + "…"
+    }
+
+    func buildBackForwardHistoryMenu(direction: SwipeNavigationController.Direction) -> NSMenu? {
+        extensionPopoverController.close()
+        guard let tab = activeTab else { return nil }
+        let entries = (direction == .back) ? tab.backHistoryEntries() : tab.forwardHistoryEntries()
+        guard !entries.isEmpty else { return nil }
+
+        let menu = NSMenu(title: direction == .back ? "Back" : "Forward")
+        menu.autoenablesItems = false
+
+        let capped = Array(entries.prefix(25))
+        for entry in capped {
+            let title = Self.truncatedHistoryMenuTitle(entry.title, maxLength: 60)
+            let box = BackForwardHistoryMenuBox(entry: entry, direction: direction)
+
+            let item = NSMenuItem(
+                title: title.isEmpty ? "Untitled" : title,
+                action: #selector(handleBackForwardHistoryMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = box
+            menu.addItem(item)
+
+            if let url = entry.url,
+               !url.absoluteString.isEmpty,
+               url.scheme?.lowercased() != "safarium" {
+                let altTitle = Self.truncatedHistoryMenuTitle(url.absoluteString, maxLength: 72)
+                let altItem = NSMenuItem(
+                    title: altTitle,
+                    action: #selector(handleBackForwardHistoryMenuItem(_:)),
+                    keyEquivalent: ""
+                )
+                altItem.target = self
+                altItem.representedObject = box
+                altItem.isAlternate = true
+                altItem.keyEquivalentModifierMask = [.option]
+                menu.addItem(altItem)
+            }
+        }
+
+        menu.addItem(.separator())
+        let customizeItem = NSMenuItem(
+            title: "Customize Toolbar…",
+            action: #selector(menuCustomizeToolbarAction),
+            keyEquivalent: ""
+        )
+        customizeItem.target = self
+        customizeItem.image = AssetLoader.shared.symbol(named: "wrench.adjustable", pointSize: 13.0, weight: .regular)
+        menu.addItem(customizeItem)
+        return menu
+    }
+
+    @objc private func handleBackForwardHistoryMenuItem(_ sender: NSMenuItem) {
+        guard let box = sender.representedObject as? BackForwardHistoryMenuBox else { return }
+        navigateInActiveTab(toHistoryEntry: box.entry, direction: box.direction)
+    }
+
+    func navigateInActiveTab(
+        toHistoryEntry entry: NavigationHistoryEntry,
+        direction: SwipeNavigationController.Direction
+    ) {
+        extensionPopoverController.close()
+        guard let tab = activeTab else { return }
+        let outgoing = tab.isNativeInternalPage ? captureOutgoingTransitionPayload(for: tab) : nil
+        snapshotBeforeLeavingCurrentPage(for: tab, reusing: outgoing)
+        if tab.isNativeInternalPage {
+            navigationTransitionCoordinator.beginProgrammaticHistoryTransition(
+                tabID: tab.tabID,
+                direction: direction,
+                outgoingPayload: outgoing,
+                destinationPayload: nil
+            )
+        }
+        tabLoadErrors.removeValue(forKey: tab.tabID)
+        tab.navigateToHistoryEntry(entry)
     }
 
     func selectTab(at index: Int, animatedTabBar: Bool? = nil, skipOverviewClose: Bool = false) {

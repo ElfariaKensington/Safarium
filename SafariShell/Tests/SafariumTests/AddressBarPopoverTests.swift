@@ -1449,4 +1449,117 @@ final class AddressBarPopoverTests: HermeticTestCase {
         // O(N^2) or synchronous disk-IO regressions (hundreds of ms) without flaking on CI VMs.
         XCTAssertLessThan(avgMs, 50.0, "Per-keystroke suggestion build must stay under 50ms even with large history and usage store (was \(avgMs)ms)")
     }
+
+    func testCompletionTextResolvesSearchURLAndSwitchToTabItems() {
+        let searchItem = AddressBarPopoverController.SuggestionItem(
+            title: "google ai studio",
+            subtitle: "",
+            iconURLString: "",
+            prefetchedIcon: nil,
+            symbolName: "clock.arrow.circlepath",
+            style: .googleSuggestion,
+            kind: .search("google ai studio")
+        )
+        XCTAssertEqual(
+            AddressBarPopoverController.completionText(for: searchItem, typedQuery: "goo"),
+            "google ai studio"
+        )
+
+        let urlItem = AddressBarPopoverController.SuggestionItem(
+            title: "Google",
+            subtitle: "google.com",
+            iconURLString: "https://www.google.com/",
+            prefetchedIcon: nil,
+            symbolName: nil,
+            style: .topHit,
+            kind: .url(URL(string: "https://www.google.com/")!)
+        )
+        XCTAssertEqual(
+            AddressBarPopoverController.completionText(for: urlItem, typedQuery: "goo"),
+            "google.com"
+        )
+        XCTAssertEqual(
+            AddressBarPopoverController.completionText(for: urlItem, typedQuery: "www.goo"),
+            "www.google.com"
+        )
+        XCTAssertEqual(
+            AddressBarPopoverController.completionText(for: urlItem, typedQuery: "https://www.goo"),
+            "https://www.google.com"
+        )
+
+        let tabItem = AddressBarPopoverController.SuggestionItem(
+            title: "Google Gemini",
+            subtitle: "gemini.google.com • Opened Tab",
+            iconURLString: "https://gemini.google.com/app",
+            prefetchedIcon: nil,
+            symbolName: nil,
+            style: .switchToTab,
+            kind: .switchToTab("tab-1")
+        )
+        XCTAssertEqual(
+            AddressBarPopoverController.completionText(for: tabItem, typedQuery: "gem"),
+            "gemini.google.com/app"
+        )
+    }
+
+    func testMoveSelectionAndHoverEmitHighlightedSuggestionCompletion() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 900, height: 600),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let anchor = NSView(frame: NSRect(x: 200, y: 540, width: 320, height: 32))
+        window.contentView?.addSubview(anchor)
+        defer {
+            controller.close(animated: false)
+            window.orderOut(nil)
+        }
+
+        AssetLoader.shared.recordHistoryVisit(
+            url: URL(string: "https://www.google.com/")!,
+            title: "Google",
+            visitedAt: Date()
+        )
+        SuggestionUsageStore.shared.recordSearchSelection(
+            query: "goo",
+            searchQuery: "google ai studio",
+            isPrivate: false,
+            now: Date()
+        )
+
+        var events: [(text: String?, explicit: Bool)] = []
+        controller.onHighlightedSuggestionChanged = { text, explicit in
+            events.append((text, explicit))
+        }
+
+        controller.show(
+            below: anchor,
+            in: window,
+            query: "goo",
+            isDark: false,
+            isPrivate: false,
+            recentGroups: [],
+            openTabs: [],
+            activeDomain: ""
+        )
+
+        // Initial show emits automatic Top Hit selection (isExplicitSelection == false).
+        XCTAssertEqual(events.last?.text, "google.com")
+        XCTAssertEqual(events.last?.explicit, false)
+
+        // Moving down to "goo" and then "google ai studio" emits explicit highlights.
+        controller.moveSelection(delta: 1)
+        XCTAssertEqual(events.last?.text, "goo")
+        XCTAssertEqual(events.last?.explicit, true)
+
+        controller.moveSelection(delta: 1)
+        XCTAssertEqual(events.last?.text, "google ai studio")
+        XCTAssertEqual(events.last?.explicit, true)
+
+        // Hovering back to index 0 after pointer moves emits explicit highlight for Top Hit.
+        controller.handleRowHover(at: 0, mouseLocation: NSPoint(x: 9999, y: 9999))
+        XCTAssertEqual(events.last?.text, "google.com")
+        XCTAssertEqual(events.last?.explicit, true)
+    }
 }

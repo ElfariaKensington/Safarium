@@ -87,6 +87,9 @@ final class AddressBarPopoverController: NSObject {
     var onSelectSearch: ((String) -> Void)?
     var onSwitchToTab: ((String) -> Void)?
     var onDismissRequested: (() -> Void)?
+    /// Fired when the highlighted suggestion changes (keyboard navigation, hover, or query refresh).
+    /// `isExplicitSelection` is true for keyboard Up/Down or row hover, and false for automatic Top Hit selection.
+    var onHighlightedSuggestionChanged: ((_ completionText: String?, _ isExplicitSelection: Bool) -> Void)?
 
     var isShown: Bool { panel?.isVisible == true && panel?.parent != nil && !isClosing }
     var currentPanelFrame: NSRect? { panel?.frame }
@@ -157,6 +160,7 @@ final class AddressBarPopoverController: NSObject {
     private var querySectionHeaders: [NSTextField] = []
     private var isShowingQueryViews: Bool = false
     private(set) var selectedIndex: Int = -1
+    private var hasExplicitSelection: Bool = false
     /// Screen-space cursor location where hover highlighting is suppressed until the pointer actually moves.
     private var hoverSuppressedAtMouseLocation: NSPoint?
 
@@ -196,6 +200,7 @@ final class AddressBarPopoverController: NSObject {
         self.anchorField = field
         self.hostWindow = parentWindow
         self.currentQuery = query
+        self.hasExplicitSelection = false
         self.currentIsDark = isDark
         self.currentIsPrivate = isPrivate
         self.recentGroups = recentGroups
@@ -284,6 +289,7 @@ final class AddressBarPopoverController: NSObject {
         if let activeDomain { self.activeDomain = activeDomain }
         if queryChanged {
             selectedIndex = 0
+            hasExplicitSelection = false
         }
         guard panel != nil else { return }
         // Supersede any pending show() glide or in-flight animated resize so a stale frame can never overwrite us.
@@ -407,6 +413,7 @@ final class AddressBarPopoverController: NSObject {
         googleSuggestTask = nil
         removeDismissMonitors()
         selectedIndex = -1
+        hasExplicitSelection = false
         hoverSuppressedAtMouseLocation = nil
         isFavoritesManuallyExpanded = false
         guard let panel else { return }
@@ -457,6 +464,7 @@ final class AddressBarPopoverController: NSObject {
         guard isShown, !suggestions.isEmpty else { return }
         guard let next = Self.nextSelectionIndex(current: selectedIndex, delta: delta, count: suggestions.count) else { return }
         suppressHoverUntilCursorMoves()
+        hasExplicitSelection = true
         updateSelectionHighlight(to: next)
     }
 
@@ -471,6 +479,7 @@ final class AddressBarPopoverController: NSObject {
             }
             hoverSuppressedAtMouseLocation = nil
         }
+        hasExplicitSelection = true
         updateSelectionHighlight(to: index, scrollIntoView: false)
     }
 
@@ -486,6 +495,51 @@ final class AddressBarPopoverController: NSObject {
         if scrollIntoView {
             contentContainer?.scrollToVisible(row.frame.insetBy(dx: 0, dy: -6))
         }
+        notifyHighlightedSuggestionChanged(isExplicitSelection: true)
+    }
+
+    static func completionText(for item: SuggestionItem, typedQuery: String) -> String {
+        switch item.kind {
+        case .search(let query):
+            return query
+        case .url(let url):
+            return preferredURLCompletionText(for: url, typedQuery: typedQuery)
+        case .switchToTab:
+            if let url = URL(string: item.iconURLString) {
+                return preferredURLCompletionText(for: url, typedQuery: typedQuery)
+            }
+            return item.title
+        }
+    }
+
+    private static func preferredURLCompletionText(for url: URL, typedQuery: String) -> String {
+        let clean = cleanDisplayURL(for: url)
+        var full = url.absoluteString
+        if url.path == "/" && url.query == nil && url.fragment == nil && full.hasSuffix("/") {
+            full.removeLast()
+        }
+        var hostAndPath = full
+        if let schemeRange = hostAndPath.range(of: "://") {
+            hostAndPath = String(hostAndPath[schemeRange.upperBound...])
+        }
+        let trimmed = typedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            for candidate in [clean, hostAndPath, full] where !candidate.isEmpty {
+                if candidate.range(of: trimmed, options: [.anchored, .caseInsensitive]) != nil {
+                    return candidate
+                }
+            }
+        }
+        return clean.isEmpty ? full : clean
+    }
+
+    private func notifyHighlightedSuggestionChanged(isExplicitSelection: Bool) {
+        guard selectedIndex >= 0, selectedIndex < suggestions.count else {
+            onHighlightedSuggestionChanged?(nil, isExplicitSelection)
+            return
+        }
+        let text = Self.completionText(for: suggestions[selectedIndex], typedQuery: currentQuery)
+        onHighlightedSuggestionChanged?(text, isExplicitSelection)
     }
 
     @discardableResult
@@ -907,6 +961,7 @@ final class AddressBarPopoverController: NSObject {
             // (with live drag reflow & auto-expand matching Start Page) + Recently Viewed + Reading List
             suggestions = []
             selectedIndex = -1
+            hasExplicitSelection = false
             popoverFavoritesGrid = nil
             popoverShowAllButton = nil
             belowFavoritesContainer = nil
@@ -1163,6 +1218,9 @@ final class AddressBarPopoverController: NSObject {
                 querySectionHeaders.removeSubrange(usedHeaderCount..<querySectionHeaders.count)
             }
             container.preferredHeight = y + 8
+            if !hasExplicitSelection {
+                notifyHighlightedSuggestionChanged(isExplicitSelection: false)
+            }
         }
     }
 

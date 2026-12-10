@@ -438,6 +438,40 @@ final class MockBrowserTab: NSObject, BrowserTabEngine {
         navigateToCurrent(url: history[historyIndex], fromHistory: true)
     }
 
+    private func mockHistoryEntry(at slot: Int) -> NavigationHistoryEntry {
+        let u = history[slot]
+        let label: String
+        let exposedURL: URL?
+        if let sec = InspectPageURL.parse(u) {
+            label = sec.pageTitle
+            exposedURL = sec.canonicalURL
+        } else if u.scheme?.lowercased() == "safarium" {
+            label = u.host?.lowercased() == "history" ? "History" : "Start Page"
+            exposedURL = nil
+        } else {
+            label = MockPagePreset.preset(for: u).title
+            exposedURL = u
+        }
+        return NavigationHistoryEntry(title: label, url: exposedURL, target: .mockIndex(slot))
+    }
+
+    func backHistoryEntries() -> [NavigationHistoryEntry] {
+        guard historyIndex > 0 else { return [] }
+        return stride(from: historyIndex - 1, through: 0, by: -1).map { mockHistoryEntry(at: $0) }
+    }
+
+    func forwardHistoryEntries() -> [NavigationHistoryEntry] {
+        guard historyIndex >= 0, historyIndex + 1 < history.count else { return [] }
+        return ((historyIndex + 1)..<history.count).map { mockHistoryEntry(at: $0) }
+    }
+
+    func navigateToHistoryEntry(_ entry: NavigationHistoryEntry) {
+        guard case .mockIndex(let slot) = entry.target,
+              slot >= 0, slot < history.count, slot != historyIndex else { return }
+        historyIndex = slot
+        navigateToCurrent(url: history[historyIndex], fromHistory: true)
+    }
+
     func reload() {
         guard let url = currentURL else { return }
         navigateToCurrent(url: url)

@@ -228,6 +228,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     private var items: [TabPresentationItem] = []
     private var theme: AdaptiveChromeTheme = .defaultLight
     private var isEditingAddress = false
+    private var lastUserTypedQuery: String = ""
+    private var isApplyingInlineCompletion: Bool = false
+    private var suppressAutoInlineCompletion: Bool = false
     private var isFocusingAddressBar = false
     private var activeTabID: String = ""
     private var activeURLString: String = ""
@@ -2059,6 +2062,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         editingIconView.isHidden = false
         addressTextField.isHidden = false
         let initialEditText = isTabOverviewActive ? "" : activeURLString
+        lastUserTypedQuery = initialEditText
+        isApplyingInlineCompletion = false
+        suppressAutoInlineCompletion = false
         addressTextField.stringValue = initialEditText
         updateEditingIcon(for: initialEditText)
         hdrHighlightView.isFocused = true
@@ -2131,6 +2137,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         guard isEditingAddress else { return }
         let startIconX = editingIconView.frame.minX
         isEditingAddress = false
+        lastUserTypedQuery = ""
+        isApplyingInlineCompletion = false
+        suppressAutoInlineCompletion = false
         if restoreURL {
             addressTextField.stringValue = activeURLString
         }
@@ -4058,13 +4067,95 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         syncAddressFieldSelectionAppearance()
     }
 
-    func controlTextDidChange(_ obj: Notification) {
+    struct InlineCompletionResult: Equatable {
+        let displayText: String
+        let selectedRange: NSRange
+    }
+
+    static func resolveInlineCompletion(
+        typedQuery: String,
+        suggestionText: String,
+        allowReplaceNonPrefix: Bool
+    ) -> InlineCompletionResult? {
+        guard !typedQuery.isEmpty, !suggestionText.isEmpty else { return nil }
+        if let matchRange = suggestionText.range(of: typedQuery, options: [.anchored, .caseInsensitive]) {
+            let suffix = String(suggestionText[matchRange.upperBound...])
+            let display = typedQuery + suffix
+            let typedLen = (typedQuery as NSString).length
+            let suffixLen = (suffix as NSString).length
+            return InlineCompletionResult(
+                displayText: display,
+                selectedRange: NSRange(location: typedLen, length: suffixLen)
+            )
+        }
+        guard allowReplaceNonPrefix else { return nil }
+        let fullLen = (suggestionText as NSString).length
+        return InlineCompletionResult(
+            displayText: suggestionText,
+            selectedRange: NSRange(location: fullLen, length: 0)
+        )
+    }
+
+    func applyHighlightedSuggestionCompletion(_ suggestionText: String?, isExplicitSelection: Bool) {
         guard isEditingAddress else { return }
-        updateEditingIcon(for: addressTextField.stringValue)
-        onAddressQueryChanged?(addressTextField.stringValue)
+        if !isExplicitSelection && suppressAutoInlineCompletion {
+            return
+        }
+        if let editor = addressTextField.currentEditor() as? NSTextView {
+            if editor.hasMarkedText() {
+                return
+            }
+            if !isExplicitSelection {
+                let typedLen = (lastUserTypedQuery as NSString).length
+                let sel = editor.selectedRange
+                if sel.location < typedLen {
+                    return
+                }
+            }
+        }
+        guard let suggestionText, !suggestionText.isEmpty else { return }
+        guard let resolved = Self.resolveInlineCompletion(
+            typedQuery: lastUserTypedQuery,
+            suggestionText: suggestionText,
+            allowReplaceNonPrefix: isExplicitSelection
+        ) else {
+            return
+        }
+
+        isApplyingInlineCompletion = true
+        defer { isApplyingInlineCompletion = false }
+
+        if addressTextField.stringValue != resolved.displayText {
+            addressTextField.stringValue = resolved.displayText
+        }
+        if let editor = addressTextField.currentEditor() as? NSTextView {
+            if editor.string != resolved.displayText {
+                editor.string = resolved.displayText
+            }
+            editor.selectedRange = resolved.selectedRange
+        }
+        updateEditingIcon(for: resolved.displayText)
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard isEditingAddress, !isApplyingInlineCompletion else { return }
+        let newText = addressTextField.stringValue
+        if newText.count > lastUserTypedQuery.count {
+            suppressAutoInlineCompletion = false
+        }
+        lastUserTypedQuery = newText
+        updateEditingIcon(for: newText)
+        onAddressQueryChanged?(newText)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.deleteBackward(_:))
+            || commandSelector == #selector(NSResponder.deleteForward(_:))
+            || commandSelector == #selector(NSResponder.deleteWordBackward(_:))
+            || commandSelector == #selector(NSResponder.deleteToBeginningOfLine(_:)) {
+            suppressAutoInlineCompletion = true
+            return false
+        }
         if commandSelector == #selector(NSResponder.moveDown(_:)) {
             onMoveSelection?(1)
             return true
