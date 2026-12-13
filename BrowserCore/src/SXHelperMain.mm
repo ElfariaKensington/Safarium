@@ -1311,15 +1311,25 @@ class SXHelperApp : public CefApp,
         };
         const sxFindIframeByWindow = function(root, win) {
           if (!root || !win) return null;
+          const seen = new WeakSet();
           const stack = [root];
+          seen.add(root);
+          const push = function(el) {
+            if (!el || seen.has(el)) return;
+            seen.add(el);
+            stack.push(el);
+          };
           while (stack.length) {
             const cur = stack.pop();
             if (!cur) continue;
             if (cur.tagName === 'IFRAME') {
               try { if (cur.contentWindow === win) return cur; } catch (_) {}
             }
+            if (cur.tagName === 'SLOT' && typeof cur.assignedElements === 'function') {
+              try { cur.assignedElements({ flatten: true }).forEach(push); } catch (_) {}
+            }
             const sr = sxShadowOf(cur);
-            if (sr) stack.push(sr);
+            if (sr) push(sr);
             try {
               const doc = cur.ownerDocument || (cur.nodeType === 9 ? cur : document);
               const tw = doc.createTreeWalker(cur, 1);
@@ -1328,8 +1338,11 @@ class SXHelperApp : public CefApp,
                 if (n.tagName === 'IFRAME') {
                   try { if (n.contentWindow === win) return n; } catch (_) {}
                 }
+                if (n.tagName === 'SLOT' && typeof n.assignedElements === 'function') {
+                  try { n.assignedElements({ flatten: true }).forEach(push); } catch (_) {}
+                }
                 const nsr = sxShadowOf(n);
-                if (nsr) stack.push(nsr);
+                if (nsr) push(nsr);
               }
             } catch (_) {}
           }
@@ -1384,6 +1397,23 @@ class SXHelperApp : public CefApp,
           if (!root) return null;
           const vw = window.innerWidth, vh = window.innerHeight;
           let best = null, bestArea = 0;
+          let rootClipL = 0, rootClipT = 0, rootClipR = vw, rootClipB = vh;
+          try {
+            if (root.nodeType === 1 && root !== document.documentElement && root !== document.body) {
+              const rcs = getComputedStyle(root);
+              const rr = root.getBoundingClientRect();
+              if (rr.width > 1 && rr.height > 1) {
+                if (rcs.overflowX === 'hidden' || rcs.overflowX === 'clip' || rcs.overflowX === 'scroll' || rcs.overflowX === 'auto') {
+                  rootClipL = Math.max(rootClipL, rr.left);
+                  rootClipR = Math.min(rootClipR, rr.right);
+                }
+                if (rcs.overflowY === 'hidden' || rcs.overflowY === 'clip' || rcs.overflowY === 'scroll' || rcs.overflowY === 'auto') {
+                  rootClipT = Math.max(rootClipT, rr.top);
+                  rootClipB = Math.min(rootClipB, rr.bottom);
+                }
+              }
+            }
+          } catch (_) {}
           const visitVideo = function(v, offX, offY, sx, sy, clipL, clipT, clipR, clipB) {
             try {
               const b = v.getBoundingClientRect();
@@ -1393,11 +1423,27 @@ class SXHelperApp : public CefApp,
                         Math.max(0, Math.min(clipB, y + h) - Math.max(clipT, y));
               if (a > bestArea) {
                 bestArea = a;
-                best = { video: v, x: x, y: y, w: w, h: h };
+                best = { video: v, x: x, y: y, w: w, h: h, clipL: clipL, clipT: clipT, clipR: clipR, clipB: clipB };
               }
             } catch (_) {}
           };
-          const stack = [{ node: root, offX: 0, offY: 0, sx: 1, sy: 1, clipL: 0, clipT: 0, clipR: vw, clipB: vh }];
+          const seen = new WeakSet();
+          const stack = [];
+          const pushItem = function(node, offX, offY, sx, sy, clipL, clipT, clipR, clipB) {
+            if (!node || seen.has(node)) return;
+            seen.add(node);
+            stack.push({ node: node, offX: offX, offY: offY, sx: sx, sy: sy, clipL: clipL, clipT: clipT, clipR: clipR, clipB: clipB });
+          };
+          const pushSlot = function(sl, cur) {
+            if (!sl || sl.tagName !== 'SLOT' || typeof sl.assignedElements !== 'function') return;
+            try {
+              const assigned = sl.assignedElements({ flatten: true });
+              for (let i = 0; i < assigned.length; i++) {
+                pushItem(assigned[i], cur.offX, cur.offY, cur.sx, cur.sy, cur.clipL, cur.clipT, cur.clipR, cur.clipB);
+              }
+            } catch (_) {}
+          };
+          pushItem(root, 0, 0, 1, 1, rootClipL, rootClipT, rootClipR, rootClipB);
           while (stack.length) {
             const cur = stack.pop();
             const node = cur.node;
@@ -1405,8 +1451,9 @@ class SXHelperApp : public CefApp,
             if (node.tagName === 'VIDEO') {
               visitVideo(node, cur.offX, cur.offY, cur.sx, cur.sy, cur.clipL, cur.clipT, cur.clipR, cur.clipB);
             }
+            pushSlot(node, cur);
             const sr0 = sxShadowOf(node);
-            if (sr0) stack.push({ node: sr0, offX: cur.offX, offY: cur.offY, sx: cur.sx, sy: cur.sy, clipL: cur.clipL, clipT: cur.clipT, clipR: cur.clipR, clipB: cur.clipB });
+            if (sr0) pushItem(sr0, cur.offX, cur.offY, cur.sx, cur.sy, cur.clipL, cur.clipT, cur.clipR, cur.clipB);
             const pushIframe = function(ifr) {
               try {
                 const cdoc = ifr.contentDocument;
@@ -1422,7 +1469,7 @@ class SXHelperApp : public CefApp,
                 const ncl = Math.max(cur.clipL, nx), nct = Math.max(cur.clipT, ny);
                 const ncr = Math.min(cur.clipR, nx + nw), ncb = Math.min(cur.clipB, ny + nh);
                 if (ncr > ncl && ncb > nct) {
-                  stack.push({ node: cdoc.documentElement, offX: nx, offY: ny, sx: cur.sx * isx, sy: cur.sy * isy, clipL: ncl, clipT: nct, clipR: ncr, clipB: ncb });
+                  pushItem(cdoc.documentElement, nx, ny, cur.sx * isx, cur.sy * isy, ncl, nct, ncr, ncb);
                 }
               } catch (_) {}
             };
@@ -1435,8 +1482,9 @@ class SXHelperApp : public CefApp,
                 if (n.tagName === 'VIDEO') {
                   visitVideo(n, cur.offX, cur.offY, cur.sx, cur.sy, cur.clipL, cur.clipT, cur.clipR, cur.clipB);
                 }
+                pushSlot(n, cur);
                 const nsr = sxShadowOf(n);
-                if (nsr) stack.push({ node: nsr, offX: cur.offX, offY: cur.offY, sx: cur.sx, sy: cur.sy, clipL: cur.clipL, clipT: cur.clipT, clipR: cur.clipR, clipB: cur.clipB });
+                if (nsr) pushItem(nsr, cur.offX, cur.offY, cur.sx, cur.sy, cur.clipL, cur.clipT, cur.clipR, cur.clipB);
                 if (n.tagName === 'IFRAME') pushIframe(n);
               }
             } catch (_) {}
@@ -1452,7 +1500,11 @@ class SXHelperApp : public CefApp,
           const target = fs || (isTopFrame ? document.documentElement : null);
           if (!target) return;
           const v = sxLargestVideo(target);
-          if (v) sxStartStillStream(v, ms || 2500);
+          if (v) {
+            sxStartStillStream(v, ms || 2500);
+          } else if (isTopFrame && fs && fs.tagName !== 'IFRAME') {
+            try { reportNativeVideo('fullscreen-frame', 'tainted', 0, 0, 0, 0, true, false); } catch (_) {}
+          }
         }, configurable: true });
         let sxPreFs = null;
         let sxPreFsVideo = null;
@@ -1582,9 +1634,19 @@ class SXHelperApp : public CefApp,
           sxGrabBlurFrame(true);
           sxBlurTimer = setInterval(function() { sxGrabBlurFrame(false); }, 80);
         }, configurable: true });
-        document.addEventListener('fullscreenchange', function() {
-          if (!document.fullscreenElement && !document.webkitFullscreenElement) sxStopBlurPreview();
-        }, true);
+        const sxOnFsChange = function() {
+          if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+            sxStopBlurPreview();
+            // Restore pre-fullscreen scroll immediately on exit so scrolled feed players (e.g. Reddit)
+            // never transiently observe isIntersecting=false and auto-pause before the Space exit finishes.
+            if (isTopFrame && sxPreFs &&
+                (Math.abs(window.scrollY - sxPreFs.y) > 1 || Math.abs(window.scrollX - sxPreFs.x) > 1)) {
+              try { window.scrollTo({ left: sxPreFs.x, top: sxPreFs.y, behavior: 'instant' }); } catch (_) {}
+            }
+          }
+        };
+        document.addEventListener('fullscreenchange', sxOnFsChange, true);
+        document.addEventListener('webkitfullscreenchange', sxOnFsChange, true);
         Object.defineProperty(window, '__sxFsStillStop', { value: function() {
           sxStillVideo = null;
           if (sxStillTimer) { clearTimeout(sxStillTimer); sxStillTimer = 0; }
@@ -1635,8 +1697,9 @@ class SXHelperApp : public CefApp,
               reportNativeVideo('fullscreen-source', d.kind || 'video', cx, cy, cw2, ch2, true, false);
             }
             const stillReady = !!d.stillSent;
-            reportNativeVideo('fullscreen-gate', stillReady ? 'ready' : 'tainted', window.scrollY || 0, 0, 0, 0, true, false);
-            if (!stillReady && cw2 > 40 && ch2 > 40) {
+            const willCaptureTainted = !stillReady && cw2 > 40 && ch2 > 40;
+            reportNativeVideo('fullscreen-gate', willCaptureTainted ? 'tainted' : 'ready', window.scrollY || 0, 0, 0, 0, true, false);
+            if (willCaptureTainted) {
               reportNativeVideo('fullscreen-frame', 'tainted', 0, 0, 0, 0, true, false);
             }
             return;
@@ -1757,8 +1820,12 @@ class SXHelperApp : public CefApp,
             } else if (isTopFrame && (el === document.documentElement || el === document.body)) {
               return true;
             }
-            const cx = Math.max(0, x), cy = Math.max(0, y);
-            const cw2 = Math.min(vw, x + w) - cx, ch2 = Math.min(vh, y + h) - cy;
+            const clipL = (best && info && isFinite(info.clipL)) ? info.clipL : 0;
+            const clipT = (best && info && isFinite(info.clipT)) ? info.clipT : 0;
+            const clipR = (best && info && isFinite(info.clipR)) ? info.clipR : vw;
+            const clipB = (best && info && isFinite(info.clipB)) ? info.clipB : vh;
+            const cx = Math.max(clipL, x), cy = Math.max(clipT, y);
+            const cw2 = Math.min(clipR, x + w) - cx, ch2 = Math.min(clipB, y + h) - cy;
             if (!(cw2 > 40 && ch2 > 40)) return best ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', false)) : true;
             if (!isTopFrame) {
               const stillSent = best ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', true)) : true;
@@ -4493,11 +4560,23 @@ class SXHelperApp : public CefApp,
             embeddedVideos.delete(video);
             controlsHostedVideos.delete(video);
             try {
+              const wasPlaying = !video.paused && !video.ended;
               video.removeAttribute("data-sx-vp");
               const parent = host.parentNode;
               if (parent) {
-                while (host.firstChild) parent.insertBefore(host.firstChild, host);
+                while (host.firstChild) {
+                  const ch = host.firstChild;
+                  if (typeof parent.moveBefore === "function") {
+                    try { parent.moveBefore(ch, host); } catch (_) { parent.insertBefore(ch, host); }
+                  } else {
+                    parent.insertBefore(ch, host);
+                  }
+                }
                 parent.removeChild(host);
+              }
+              if (wasPlaying && video.paused) {
+                const p = video.play();
+                if (p && p.catch) p.catch(function() {});
               }
             } catch (_) {}
             installBareTranscodeFallback(video);
@@ -4603,9 +4682,20 @@ class SXHelperApp : public CefApp,
               host.style.display = "inline-block";
             }
 
+            const wasPlayingBeforeWrap = !video.paused && !video.ended;
             video.setAttribute("data-sx-vp", "1");
             video.parentNode.insertBefore(host, video);
-            host.appendChild(video);
+            if (typeof host.moveBefore === "function") {
+              try { host.moveBefore(video, null); } catch (_) { host.appendChild(video); }
+            } else {
+              host.appendChild(video);
+            }
+            if (wasPlayingBeforeWrap && video.paused) {
+              try {
+                const p = video.play();
+                if (p && p.catch) p.catch(function() {});
+              } catch (_) {}
+            }
 
             const shadow = host.attachShadow({ mode: "closed" });
             shadow.innerHTML =

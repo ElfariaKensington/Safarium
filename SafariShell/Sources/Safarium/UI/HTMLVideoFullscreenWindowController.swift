@@ -651,6 +651,14 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         win.alphaValue = 0.01
         CATransaction.commit()
 
+        // Order `win` on screen at 0.01 alpha BEFORE reparenting `tab` so Chromium's view transfers
+        // atomically from one visible on-screen window to another without firing visibilitychange:hidden.
+        if browserWindowNumber > 0 {
+            win.order(.above, relativeTo: browserWindowNumber)
+        } else {
+            win.orderFrontRegardless()
+        }
+
         // Reparent directly without `detachFromParentView()` (which calls `SetFocus(false)` and causes
         // Chromium to drop `document.fullscreenElement`!).
         tab.attach(to: contentHostView)
@@ -659,12 +667,6 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         tab.contentView.alphaValue = 1.0
         tab.contentView.layer?.isHidden = false
         tab.setTabActive(true)
-
-        if browserWindowNumber > 0 {
-            win.order(.above, relativeTo: browserWindowNumber)
-        } else {
-            win.orderFrontRegardless()
-        }
 
         let targetSize = fullScreenTargetFrame.size
         tab.executeJavaScript("window.__sxFsNotifyPainted && window.__sxFsNotifyPainted(\(Int(targetSize.width)), true);")

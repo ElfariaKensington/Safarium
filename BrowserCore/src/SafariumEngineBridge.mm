@@ -3412,10 +3412,14 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     return;
   }
   if (self.hostView.superview != parentView) {
-    [self.hostView removeFromSuperview];
-    self.hostView.frame = parentView.bounds;
+    // Reparent directly via addSubview: without removeFromSuperview first. Detaching to window=nil
+    // triggers a spurious document.visibilityState="hidden"->"visible" flicker in Chromium, which
+    // pauses visibility-aware feed players (e.g. Reddit shreddit-player) on fullscreen enter/exit.
     self.hostView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [parentView addSubview:self.hostView];
+    if (!NSEqualRects(self.hostView.frame, parentView.bounds)) {
+      self.hostView.frame = parentView.bounds;
+    }
   } else if (!NSEqualRects(self.hostView.frame, parentView.bounds)) {
     self.hostView.frame = parentView.bounds;
   }
@@ -8281,8 +8285,10 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   CFTimeInterval hiddenGen = _tabHiddenAt;
   NSUInteger navGen = _freezeGeneration;
   __weak SXBrowserTab *weakSelf = self;
-  _client->CaptureFreezeFramePNG([weakSelf, scale, capturedScrollY, hiddenGen, navGen, completion](const std::string& pngBytes) {
-    NSData *data = pngBytes.empty() ? nil : [NSData dataWithBytes:pngBytes.data() length:pngBytes.size()];
+  // High-quality JPEG (q=94) with priority=true completes in ~25-50ms instead of ~290-350ms for lossless
+  // non-priority PNG, eliminating enter/exit fullscreen stalls and 300ms fallback timeouts on cross-origin videos.
+  _client->CaptureFreezeFrameFast([weakSelf, scale, capturedScrollY, hiddenGen, navGen, completion](const std::string& imgBytes) {
+    NSData *data = imgBytes.empty() ? nil : [NSData dataWithBytes:imgBytes.data() length:imgBytes.size()];
     dispatch_async(SXPreviewSnapshotDecodeQueue(), ^{
       id surface = nil;
       if (data) {
