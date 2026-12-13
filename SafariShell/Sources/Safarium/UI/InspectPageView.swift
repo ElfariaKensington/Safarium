@@ -440,7 +440,7 @@ final class InspectPageView: NSView, NSTextFieldDelegate {
         case .serviceWorkers:
             buildWorkerTargetsSection(
                 title: "Service workers",
-                subtitle: "Active service worker targets exposed by Safarium's DevTools protocol.",
+                subtitle: "Active service worker targets exposed by \(BrowserSettings.shared.effectiveAppDisplayName)'s DevTools protocol.",
                 targetTypes: ["service_worker"],
                 extraActionTitle: nil,
                 extraActionURL: nil
@@ -473,9 +473,10 @@ final class InspectPageView: NSView, NSTextFieldDelegate {
         let desiredPort = settings.remoteDebuggingPort
         let needsRelaunch = (wantsEnabled != status.isActive) || (wantsEnabled && status.activePort != desiredPort)
 
+        let appName = settings.effectiveAppDisplayName
         addSectionHeader(
             title: "Remote debugging",
-            subtitle: "Allow external developer tools (Chrome DevTools MCP, Playwright, Puppeteer, IDEs, or another browser) to inspect and control this Safarium instance over the Chrome DevTools Protocol (CDP).",
+            subtitle: "Allow external developer tools (Chrome DevTools MCP, Playwright, Puppeteer, IDEs, or another browser) to inspect and control this \(appName) instance over the Chrome DevTools Protocol (CDP).",
             showRefresh: true
         )
 
@@ -537,17 +538,17 @@ final class InspectPageView: NSView, NSTextFieldDelegate {
 
             let msg: String
             if wantsEnabled && !status.isActive {
-                msg = "Relaunch Safarium to start the Chromium remote debugging server on 127.0.0.1:\(desiredPort)."
+                msg = "Relaunch \(appName) to start the Chromium remote debugging server on 127.0.0.1:\(desiredPort)."
             } else if !wantsEnabled && status.isActive {
-                msg = "Relaunch Safarium to stop the active remote debugging server on port \(status.activePort)."
+                msg = "Relaunch \(appName) to stop the active remote debugging server on port \(status.activePort)."
             } else {
-                msg = "Relaunch Safarium to move remote debugging from port \(status.activePort) to port \(desiredPort)."
+                msg = "Relaunch \(appName) to move remote debugging from port \(status.activePort) to port \(desiredPort)."
             }
             let bannerText = NSTextField(wrappingLabelWithString: msg)
             bannerText.font = .systemFont(ofSize: 13, weight: .medium)
             bannerStack.addArrangedSubview(bannerText)
 
-            let relaunchBtn = NSButton(title: "Relaunch Safarium Now", target: self, action: #selector(relaunchClicked))
+            let relaunchBtn = NSButton(title: "Relaunch \(appName) Now", target: self, action: #selector(relaunchClicked))
             relaunchBtn.bezelStyle = .rounded
             relaunchBtn.keyEquivalent = ""
             bannerStack.addArrangedSubview(relaunchBtn)
@@ -608,9 +609,10 @@ final class InspectPageView: NSView, NSTextFieldDelegate {
     // MARK: - 2. Devices (`safarium://inspect` / `safarium://inspect/#devices`)
 
     private func buildDevicesSection() {
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
         addSectionHeader(
             title: "Devices",
-            subtitle: "Discover and inspect remote Chromium, Node.js, Electron, or Safarium targets listening on local network ports.",
+            subtitle: "Discover and inspect remote Chromium, Node.js, Electron, or \(appName) targets listening on local network ports.",
             showRefresh: true
         )
 
@@ -720,7 +722,7 @@ final class InspectPageView: NSView, NSTextFieldDelegate {
     private func buildPagesSection() {
         addSectionHeader(
             title: "Pages",
-            subtitle: "Open tabs in Safarium and any additional page targets exposed via CDP.",
+            subtitle: "Open tabs in \(BrowserSettings.shared.effectiveAppDisplayName) and any additional page targets exposed via CDP.",
             showRefresh: true
         )
 

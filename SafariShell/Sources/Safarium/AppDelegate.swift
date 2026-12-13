@@ -400,6 +400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appExtensionsMenuItem: NSMenuItem?
     private var hideAppMenuItem: NSMenuItem?
     private var quitAppMenuItem: NSMenuItem?
+    private var helpSettingsMenuItem: NSMenuItem?
     private var fileMenuRef: NSMenu?
     private var saveAsMenuItem: NSMenuItem?
     private var settingsForDomainMenuItem: NSMenuItem?
@@ -1224,7 +1225,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appExtensionsMenuItem?.title = "\(name) Extensions…"
         hideAppMenuItem?.title = "Hide \(name)"
         quitAppMenuItem?.title = "Quit \(name)"
+        helpSettingsMenuItem?.title = "\(name) Settings…"
         appMenuRef?.update()
+        for wc in windowControllers {
+            wc.refreshAppDisplayName()
+        }
     }
 
     @objc private func showAboutPanelAction() {
@@ -1552,7 +1557,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 10. Help Menu
         let helpMenuItem = NSMenuItem()
         let helpMenu = NSMenu(title: "Help")
-        helpMenu.addItem(makeMenuItem("Safarium Settings…", action: #selector(openSettingsAction)))
+        let helpSettingsItem = makeMenuItem("\(appName) Settings…", action: #selector(openSettingsAction))
+        self.helpSettingsMenuItem = helpSettingsItem
+        helpMenu.addItem(helpSettingsItem)
         helpMenuItem.submenu = helpMenu
         mainMenu.addItem(helpMenuItem)
 
@@ -2020,7 +2027,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.messageText = "Clear All Data and Reset Profile?"
-        alert.informativeText = "This permanently erases the entire Safarium profile—cookies, website data, browsing history, bookmarks, favorites, extensions, caches, and all settings—then relaunches Safarium cleanly. This cannot be undone."
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
+        alert.informativeText = "This permanently erases the entire \(appName) profile—cookies, website data, browsing history, bookmarks, favorites, extensions, caches, and all settings—then relaunches \(appName) cleanly. This cannot be undone."
         let clearBtn = alert.addButton(withTitle: "Clear All Data & Relaunch")
         if #available(macOS 11.0, *) {
             clearBtn.hasDestructiveAction = true
@@ -2347,11 +2355,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Serializes bookmarks as a Netscape bookmark file (the format Chrome/Safari/Firefox import).
     /// Titles escape `&`, `<`, `>`; HREF values escape `&` and `"`.
     static func netscapeBookmarksHTML(for entries: [AssetLoader.BookmarkEntry]) -> String {
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
         var lines: [String] = [
             "<!DOCTYPE NETSCAPE-Bookmark-file-1>",
             "<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">",
-            "<TITLE>Safarium Bookmarks</TITLE>",
-            "<H1>Safarium Bookmarks</H1>",
+            "<TITLE>\(appName) Bookmarks</TITLE>",
+            "<H1>\(appName) Bookmarks</H1>",
             "<DL><p>"
         ]
         for entry in entries {
@@ -2369,9 +2378,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func exportBookmarksHTMLAction() {
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
         let panel = NSSavePanel()
-        panel.title = "Export Safarium Bookmarks"
-        panel.nameFieldStringValue = "Safarium Bookmarks.html"
+        panel.title = "Export \(appName) Bookmarks"
+        panel.nameFieldStringValue = "\(appName) Bookmarks.html"
         panel.allowedContentTypes = [.html]
         let writeHTML: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }

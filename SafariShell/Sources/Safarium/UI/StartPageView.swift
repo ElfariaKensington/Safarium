@@ -41,6 +41,7 @@ final class StartPageView: NSView {
     private var privacyCardTintView: NSView?
     private var privacyShieldImageView: NSImageView?
     private var privacyStatusLabel: NSTextField?
+    private var privateBannerBodyLabel: NSTextField?
     private var privacyShowMoreButton: NSButton?
     private var privacyPeriodLabel: NSTextField?
     private var privacyStatBoxes: [NSView] = []
@@ -565,13 +566,15 @@ final class StartPageView: NSView {
         heading.textColor = NSColor.white.withAlphaComponent(0.95)
         privateBannerCard.addSubview(heading)
 
-        let body = NSTextField(wrappingLabelWithString: "Safarium is designed with privacy in mind by preventing tracking by default. Private Browsing adds additional privacy protections for all tabs in this window. After you close this window, Safarium won’t remember the pages you visited, your search history, or your AutoFill information.")
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
+        let body = NSTextField(wrappingLabelWithString: "\(appName) is designed with privacy in mind by preventing tracking by default. Private Browsing adds additional privacy protections for all tabs in this window. After you close this window, \(appName) won’t remember the pages you visited, your search history, or your AutoFill information.")
         body.translatesAutoresizingMaskIntoConstraints = false
         body.alignment = .center
         body.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         body.textColor = NSColor.white.withAlphaComponent(0.70)
         body.maximumNumberOfLines = 4
         privateBannerCard.addSubview(body)
+        self.privateBannerBodyLabel = body
 
         NSLayoutConstraint.activate([
             privateBannerCard.widthAnchor.constraint(equalToConstant: 738),
@@ -650,6 +653,12 @@ final class StartPageView: NSView {
         applyPrivacyCardAppearance()
     }
 
+    func refreshAppDisplayName() {
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
+        privateBannerBodyLabel?.stringValue = "\(appName) is designed with privacy in mind by preventing tracking by default. Private Browsing adds additional privacy protections for all tabs in this window. After you close this window, \(appName) won’t remember the pages you visited, your search history, or your AutoFill information."
+        refreshPrivacyReport()
+    }
+
     func refreshPrivacyReport(summary providedSummary: PrivacyReportSummary? = nil) {
         needsPrivacyRefresh = false
         let summary = providedSummary ?? (isPrivateMode ? .empty : PrivacyReportStore.shared.summary(days: 30))
@@ -658,8 +667,9 @@ final class StartPageView: NSView {
         privacyShieldImageView?.contentTintColor = trackingOn
             ? NSColor(srgbRed: 0.20, green: 0.78, blue: 0.35, alpha: 1.0)
             : .secondaryLabelColor
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
         privacyStatusLabel?.stringValue = trackingOn
-            ? "Safarium prevents trackers from profiling you."
+            ? "\(appName) prevents trackers from profiling you."
             : "Cross-site tracking prevention is turned off."
         privacyPeriodLabel?.stringValue = summary.windowDays == 1
             ? "Last 24 hours"
@@ -754,7 +764,7 @@ final class StartPageView: NSView {
         card.addSubview(shield)
         self.privacyShieldImageView = shield
 
-        let desc = NSTextField(wrappingLabelWithString: "Safarium prevents trackers from profiling you.")
+        let desc = NSTextField(wrappingLabelWithString: "\(BrowserSettings.shared.effectiveAppDisplayName) prevents trackers from profiling you.")
         desc.translatesAutoresizingMaskIntoConstraints = false
         desc.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
         desc.maximumNumberOfLines = 3

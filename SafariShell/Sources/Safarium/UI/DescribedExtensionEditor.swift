@@ -107,7 +107,7 @@ struct DescribedExtensionEditor: View {
         .confirmationDialog("Delete “\(draft.plan.name)”?", isPresented: $confirmsDeletion, titleVisibility: .visible) {
             Button("Delete Extension", role: .destructive) { perform(onDelete) }
         } message: {
-            Text(installed ? "The extension will be removed from Safarium." : "The draft will be discarded.")
+            Text(installed ? "The extension will be removed from \(BrowserSettings.shared.effectiveAppDisplayName)." : "The draft will be discarded.")
         }
     }
 

@@ -914,8 +914,32 @@ static Class SXRevealClass(NSString *name) {
 }
 @end
 
-// Builds the Reveal presenter, item and context for a link at `rect` (view coordinates); nil if Reveal is missing.
-static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rect, NSView *view, id _Nullable *outItem) {
+static id _Nullable SXMakeRevealDocumentContext(NSURL * _Nullable documentURL) {
+  if (!documentURL) return nil;
+  Class docClass = SXRevealClass(@"RVDocumentContext");
+  if (!docClass) return nil;
+  id doc = [[docClass alloc] init];
+  SEL setURL = NSSelectorFromString(@"setDocumentURL:");
+  if (doc && [doc respondsToSelector:setURL]) {
+    ((void (*)(id, SEL, NSURL *))objc_msgSend)(doc, setURL, documentURL);
+  }
+  return doc;
+}
+
+static NSPoint SXClampPointToRect(NSPoint pt, NSRect rect) {
+  if (NSIsEmptyRect(rect)) return pt;
+  return NSMakePoint(fmax(NSMinX(rect), fmin(NSMaxX(rect), pt.x)),
+                     fmax(NSMinY(rect), fmin(NSMaxY(rect), pt.y)));
+}
+
+// Builds the Reveal presenter, item, context and optional documentContext for a link at `rect` (view coordinates).
+static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url,
+                                                          NSRect rect,
+                                                          NSPoint pointer,
+                                                          NSURL * _Nullable documentURL,
+                                                          NSView *view,
+                                                          id _Nullable *outItem,
+                                                          id _Nullable *outDocumentContext) {
   Class presenterClass = SXRevealClass(@"RVPresenter"), itemClass = SXRevealClass(@"RVItem"),
         contextClass = SXRevealClass(@"RVPresentingContext");
   SEL initItem = NSSelectorFromString(@"initWithURL:rangeInContext:");
@@ -929,12 +953,15 @@ static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rec
   NSString *string = url.absoluteString;
   id item = ((id (*)(id, SEL, NSURL *, NSRange))objc_msgSend)([itemClass alloc], initItem, url,
                                                                NSMakeRange(0, string.length));
-  NSPoint pointer = NSMakePoint(NSMidX(rect), NSMidY(rect));
+  NSPoint clampedPointer = SXClampPointToRect(pointer, rect);
   highlight.presentingContext = ((id (*)(id, SEL, NSPoint, NSView *, id))objc_msgSend)([contextClass alloc], initContext,
-                                                                                       pointer, view, highlight);
+                                                                                       clampedPointer, view, highlight);
   highlight.presenter = [[presenterClass alloc] init];
   if (!item || !highlight.presentingContext || !highlight.presenter) return nil;
   *outItem = item;
+  if (outDocumentContext) {
+    *outDocumentContext = SXMakeRevealDocumentContext(documentURL);
+  }
   return highlight;
 }
 
@@ -971,9 +998,15 @@ static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rec
 - (BOOL)sx_quickLookWithEvent:(NSEvent *)event inWidget:(NSView *)widget fallback:(void (^)(void))fallback;
 - (BOOL)sx_presentChromiumLookUpTerm:(NSAttributedString *)term baseline:(NSPoint)baseline inWidget:(NSView *)widget;
 - (void)sx_waitForForceTouchLookUpHitTest;
+- (void)sx_forceTouchLookUpWillBeginForRecognizer:(NSImmediateActionGestureRecognizer *)recognizer;
 - (void)sx_forceTouchLookUpProgress:(CGFloat)progress;
-- (void)sx_forceTouchLookUpCommitted;
-- (void)sx_forceTouchLookUpEnded;
+- (void)sx_forceTouchLookUpCommittedForRecognizer:(NSImmediateActionGestureRecognizer *)recognizer;
+- (void)sx_forceTouchLookUpCancelledCommitted:(BOOL)committed;
+- (void)sx_dismissActiveLookUp;
+- (void)sx_clearForceLookUpMouseSuppression;
+- (BOOL)sx_shouldSwallowMouseDragged;
+- (BOOL)sx_shouldSwallowMouseUp;
+- (void)sx_cancelOpenMouseDownInWidget:(NSView * _Nullable)widget;
 - (void)sx_suppressNextPageClick;
 - (void)sx_allowPageClick;
 @end
@@ -996,8 +1029,10 @@ static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rec
   // Chromium's own deep-press Look Up, which pops in at full size. A fast press can get here before the page has
   // answered the word hit test, so wait for it briefly (WebKit blocks on its hit-test reply here the same way).
   [self.tab sx_waitForForceTouchLookUpHitTest];
-  // The press becomes a preview or Look Up, not a click: the finger lifting must not follow the link.
-  if (recognizer.animationController) [self.tab sx_suppressNextPageClick];
+  // The press becomes a preview or Look Up, not a click or drag: immediately suppress drags & clicks.
+  if (recognizer.animationController) {
+    [self.tab sx_forceTouchLookUpWillBeginForRecognizer:recognizer];
+  }
 }
 
 - (void)immediateActionRecognizerDidUpdateAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
@@ -1006,14 +1041,13 @@ static SXRevealLinkHighlight * _Nullable SXMakeRevealLink(NSURL *url, NSRect rec
 
 - (void)immediateActionRecognizerDidCompleteAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
   self.committed = YES;
-  [self.tab sx_forceTouchLookUpCommitted];
+  [self.tab sx_forceTouchLookUpCommittedForRecognizer:recognizer];
 }
 
 - (void)immediateActionRecognizerDidCancelAnimation:(NSImmediateActionGestureRecognizer *)recognizer {
   // A press let go before the preview committed is an ordinary click again. A cancel after the deep click (the
-  // finger lifting off an open preview) is not: that release must still not follow the link.
-  [self.tab sx_forceTouchLookUpEnded];
-  if (!self.committed) [self.tab sx_allowPageClick];
+  // finger lifting off an open preview) is not: keep the highlight until the popover closes and keep suppressing click.
+  [self.tab sx_forceTouchLookUpCancelledCommitted:self.committed];
 }
 
 @end
@@ -1482,6 +1516,9 @@ static void SXStripRenderWidgetTransitionsInView(NSView *root) {
 // AppKit transaction, so no blank frame is ever presented.
 static void (*gSXOrigRWHVSetHidden)(id, SEL, BOOL) = NULL;
 static void (*gSXOrigRWHVRemoveFromSuperview)(id, SEL) = NULL;
+static void (*gSXOrigRWHVMouseDown)(id, SEL, NSEvent *) = NULL;
+static void (*gSXOrigRWHVMouseDragged)(id, SEL, NSEvent *) = NULL;
+static void (*gSXOrigRWHVMouseUp)(id, SEL, NSEvent *) = NULL;
 static void (*gSXOrigRWHVMouseMoved)(id, SEL, NSEvent *) = NULL;
 static void (*gSXOrigRWHVMouseEntered)(id, SEL, NSEvent *) = NULL;
 static void (*gSXOrigRWHVMouseExited)(id, SEL, NSEvent *) = NULL;
@@ -1501,8 +1538,31 @@ static BOOL SXRWHVIsInInactiveTab(NSView *view) {
   return NO;
 }
 
+static void SXRWHVMouseDown(id self, SEL _cmd, NSEvent *event) {
+  SXBrowserTab *tab = SXTabForLookUpWidget((NSView *)self);
+  if (tab) [tab sx_clearForceLookUpMouseSuppression];
+  if (gSXOrigRWHVMouseDown) gSXOrigRWHVMouseDown(self, _cmd, event);
+}
+
+static void SXRWHVMouseDragged(id self, SEL _cmd, NSEvent *event) {
+  if (SXRWHVIsInInactiveTab((NSView *)self)) return;
+  SXBrowserTab *tab = SXTabForLookUpWidget((NSView *)self);
+  if (tab && [tab sx_shouldSwallowMouseDragged]) return;
+  if (gSXOrigRWHVMouseDragged) gSXOrigRWHVMouseDragged(self, _cmd, event);
+}
+
+static void SXRWHVMouseUp(id self, SEL _cmd, NSEvent *event) {
+  SXBrowserTab *tab = SXTabForLookUpWidget((NSView *)self);
+  if (tab && [tab sx_shouldSwallowMouseUp]) return;
+  if (gSXOrigRWHVMouseUp) gSXOrigRWHVMouseUp(self, _cmd, event);
+}
+
 static void SXRWHVMouseMoved(id self, SEL _cmd, NSEvent *event) {
   if (SXRWHVIsInInactiveTab((NSView *)self)) return;
+  if (!(NSEvent.pressedMouseButtons & 1)) {
+    SXBrowserTab *tab = SXTabForLookUpWidget((NSView *)self);
+    if (tab) [tab sx_clearForceLookUpMouseSuppression];
+  }
   if (gSXOrigRWHVMouseMoved) gSXOrigRWHVMouseMoved(self, _cmd, event);
 }
 
@@ -2073,6 +2133,9 @@ static void SXInstallRenderWidgetVisibilityHook(void) {
     }
     {
       struct { SEL sel; IMP hook; void (**orig)(id, SEL, NSEvent *); } mouseHooks[] = {
+        { @selector(mouseDown:), (IMP)SXRWHVMouseDown, &gSXOrigRWHVMouseDown },
+        { @selector(mouseDragged:), (IMP)SXRWHVMouseDragged, &gSXOrigRWHVMouseDragged },
+        { @selector(mouseUp:), (IMP)SXRWHVMouseUp, &gSXOrigRWHVMouseUp },
         { @selector(mouseMoved:), (IMP)SXRWHVMouseMoved, &gSXOrigRWHVMouseMoved },
         { @selector(mouseEntered:), (IMP)SXRWHVMouseEntered, &gSXOrigRWHVMouseEntered },
         { @selector(mouseExited:), (IMP)SXRWHVMouseExited, &gSXOrigRWHVMouseExited },
@@ -2387,6 +2450,11 @@ static void SXApplyPreferencesDictionaryToContext(
   BOOL _forceLookUpHitTestPending;  // the word/link hit test for the current press has not answered yet
   SXForceTouchLookUpDelegate *_forceLookUpDelegate;
   id _forceLookUpReveal;
+  id _pendingForceLookUpReveal;
+  NSRect _pendingForceLookUpRect;
+  BOOL _pendingForceLookUpHasRect;
+  BOOL _forceLookUpSuppressingMouse;
+  BOOL _forceLookUpSwallowNextMouseUp;
   SXLookUpHighlightView *_forceLookUpHighlight;
   CefRefPtr<SXBrowserClient> _client;
   CefRefPtr<CefBrowser> _browser;
@@ -2850,9 +2918,16 @@ class SXAuthPopupClient : public CefClient,
                      failedURL:(nullable NSURL *)failedURL;
 @end
 
+static NSString *SXAppDisplayName(void) {
+  return [[NSUserDefaults standardUserDefaults] boolForKey:@"Safarium.Pref.UseSafariAppName"]
+      ? @"Safari"
+      : @"Safarium";
+}
+
 static NSString *SXNativeLoadErrorDetailText(NSInteger errorCode,
                                              NSString * _Nullable errorText,
                                              NSURL * _Nullable failedURL) {
+  NSString *appName = SXAppDisplayName();
   NSString *rawURL = failedURL.absoluteString ?: @"";
   NSString *urlDisplay = [rawURL stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
   NSString *scheme = failedURL.scheme.lowercaseString ?: @"";
@@ -2863,55 +2938,55 @@ static NSString *SXNativeLoadErrorDetailText(NSInteger errorCode,
     case -27:   // ERR_BLOCKED_BY_RESPONSE
     case -30:   // ERR_BLOCKED_BY_CSP
       if ([scheme isEqualToString:@"chrome-extension"]) {
-        return @"Safarium can’t open this extension page because access to it was blocked.";
+        return [NSString stringWithFormat:@"%@ can’t open this extension page because access to it was blocked.", appName];
       }
       if (urlDisplay.length > 0) {
-        return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because access to this page was blocked.", urlDisplay];
+        return [NSString stringWithFormat:@"%@ can’t open the page “%@” because access to this page was blocked.", appName, urlDisplay];
       }
-      return @"Safarium can’t open this page because access to it was blocked.";
+      return [NSString stringWithFormat:@"%@ can’t open this page because access to it was blocked.", appName];
     case -105:
     case -137:
-      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because Safarium can’t find the server “%@”.", urlDisplay, host];
+      return [NSString stringWithFormat:@"%@ can’t open the page “%@” because %@ can’t find the server “%@”.", appName, urlDisplay, appName, host];
     case -106:
-      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because your Mac is not connected to the Internet.", urlDisplay];
+      return [NSString stringWithFormat:@"%@ can’t open the page “%@” because your Mac is not connected to the Internet.", appName, urlDisplay];
     case -102:
-      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because Safarium can’t connect to the server “%@”.", urlDisplay, host];
+      return [NSString stringWithFormat:@"%@ can’t open the page “%@” because %@ can’t connect to the server “%@”.", appName, urlDisplay, appName, host];
     case -118:
     case -7:
-      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because the server where this page is located isn’t responding.", urlDisplay];
+      return [NSString stringWithFormat:@"%@ can’t open the page “%@” because the server where this page is located isn’t responding.", appName, urlDisplay];
     case -100:
     case -101:
     case -103:
     case -104:
     case -324:
-      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because the server unexpectedly dropped the connection. This sometimes occurs when the server is busy. Wait for a few minutes, and then try again.", urlDisplay];
+      return [NSString stringWithFormat:@"%@ can’t open the page “%@” because the server unexpectedly dropped the connection. This sometimes occurs when the server is busy. Wait for a few minutes, and then try again.", appName, urlDisplay];
     case -310:
-      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because too many redirects occurred trying to open “%@”.", urlDisplay, urlDisplay];
+      return [NSString stringWithFormat:@"%@ can’t open the page “%@” because too many redirects occurred trying to open “%@”.", appName, urlDisplay, urlDisplay];
     case -300:
     case -301:
     case -302:
-      return [NSString stringWithFormat:@"Safarium can’t open “%@” because macOS doesn’t recognize Internet addresses starting with “%@”.", urlDisplay, scheme];
+      return [NSString stringWithFormat:@"%@ can’t open “%@” because macOS doesn’t recognize Internet addresses starting with “%@”.", appName, urlDisplay, scheme];
     default:
       if ((errorCode >= -217 && errorCode <= -200) || errorCode == -107 || errorCode == -113 || errorCode == -117) {
-        return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because Safarium can’t establish a secure connection to the server “%@”.", urlDisplay, host];
+        return [NSString stringWithFormat:@"%@ can’t open the page “%@” because %@ can’t establish a secure connection to the server “%@”.", appName, urlDisplay, appName, host];
       }
       break;
   }
 
   NSString *cleaned = [errorText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
   if ([scheme isEqualToString:@"chrome-extension"]) {
-    return @"Safarium can’t open this extension page because access to it was blocked.";
+    return [NSString stringWithFormat:@"%@ can’t open this extension page because access to it was blocked.", appName];
   }
   if (cleaned.length == 0 || [cleaned rangeOfString:@"BLOCKED" options:NSCaseInsensitiveSearch].location != NSNotFound) {
     if (urlDisplay.length > 0) {
-      return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because access to this page was blocked.", urlDisplay];
+      return [NSString stringWithFormat:@"%@ can’t open the page “%@” because access to this page was blocked.", appName, urlDisplay];
     }
-    return @"Safarium can’t open this page right now.";
+    return [NSString stringWithFormat:@"%@ can’t open this page right now.", appName];
   }
   if (urlDisplay.length > 0) {
-    return [NSString stringWithFormat:@"Safarium can’t open the page “%@” because an error occurred (%@).", urlDisplay, cleaned];
+    return [NSString stringWithFormat:@"%@ can’t open the page “%@” because an error occurred (%@).", appName, urlDisplay, cleaned];
   }
-  return [NSString stringWithFormat:@"Safarium can’t open this page because an error occurred (%@).", cleaned];
+  return [NSString stringWithFormat:@"%@ can’t open this page because an error occurred (%@).", appName, cleaned];
 }
 
 @implementation SXNativeLoadErrorOverlayView
@@ -2929,7 +3004,7 @@ static NSString *SXNativeLoadErrorDetailText(NSInteger errorCode,
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:stack];
 
-    _headingLabel = [NSTextField labelWithString:@"Safarium Can’t Open the Page"];
+    _headingLabel = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ Can’t Open the Page", SXAppDisplayName()]];
     _headingLabel.font = [NSFont systemFontOfSize:22.0 weight:NSFontWeightBold];
     _headingLabel.alignment = NSTextAlignmentCenter;
     _headingLabel.lineBreakMode = NSLineBreakByWordWrapping;
@@ -3005,7 +3080,7 @@ static NSString *SXNativeLoadErrorDetailText(NSInteger errorCode,
 - (void)configureWithErrorCode:(NSInteger)errorCode
                      errorText:(nullable NSString *)errorText
                      failedURL:(nullable NSURL *)failedURL {
-  _headingLabel.stringValue = @"Safarium Can’t Open the Page";
+  _headingLabel.stringValue = [NSString stringWithFormat:@"%@ Can’t Open the Page", SXAppDisplayName()];
   _detailLabel.stringValue = SXNativeLoadErrorDetailText(errorCode, errorText, failedURL);
   [self syncColors];
 }
@@ -3543,6 +3618,8 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     return;
   }
   _tabActiveState = NO;
+  [self sx_dismissActiveLookUp];
+  [self sx_clearForceLookUpMouseSuppression];
   SXFreezeLog(@"tabActive=0 warm=%d url=%@", keepWarm ? 1 : 0, self.currentURL.host);
 
   // Keep the standing copy only when it still matches the tab's current document, scroll offset,
@@ -3945,6 +4022,8 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     [self.runtime notePinchInteractionActiveChanged:NO];
   }
   [self discardFreezeFrame];
+  [self sx_dismissActiveLookUp];
+  [self sx_clearForceLookUpMouseSuppression];
   _isClosed = YES;
   [self closeAuthPopup];
   [self closeDevTools];
@@ -4027,6 +4106,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 
   [self.runtime notifyNavigationBurst];
   [self.colorSampler notifyNavigationStarted];
+  [self sx_dismissActiveLookUp];
   self.domEdgeUntrusted = NO;
   [self.domEdgeConfirmedKeys removeAllObjects];
   self.domEdgeColor = nil;
@@ -4292,6 +4372,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 
   [self.runtime notifyNavigationBurst];
   [self.colorSampler notifyNavigationStarted];
+  [self sx_dismissActiveLookUp];
   self.domEdgeUntrusted = NO;
   [self.domEdgeConfirmedKeys removeAllObjects];
   self.domEdgeColor = nil;
@@ -5652,6 +5733,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   }
   [self.colorSampler notifyScrollGestureActive:active];
   if (active) {
+    [self sx_dismissActiveLookUp];
     _standbyDirtyFromScroll = YES;
     [self cancelSettledScrollSnapshotTimer];
   } else if (!_mainFrameLoading && self.currentNavigationEntryID > 0 &&
@@ -6147,8 +6229,8 @@ static NSString *SXEvalParamsJSON(NSString *expression) {
   }];
 }
 
-// Force click: the word under the pointer, measured in the page, drives Lookup's pressure-tracking animation
-// controller (the popover grows with force and commits at the deep press, as in Safari).
+// Force click: the word or link under the pointer, measured in the page, drives Lookup's or Reveal's pressure-tracking
+// animation controller (the popover grows with force and commits at the deep press, as in Safari).
 // Page hit test at a widget point: the http(s) link under it (rect + viewport metrics) or the word under it
 // (sxMeasure geometry); null otherwise. nil when the point is above the page viewport.
 - (nullable NSString *)sx_lookUpHitTestExpressionAtPoint:(NSPoint)p inWidget:(NSView *)widget {
@@ -6158,52 +6240,86 @@ static NSString *SXEvalParamsJSON(NSString *expression) {
   CGFloat backing = widget.window.backingScaleFactor > 0.5 ? widget.window.backingScaleFactor : 2.0;
   NSString *expression = [NSString stringWithFormat:
       @"((px, py, backing) => { %@ const v = window.visualViewport; const k = devicePixelRatio / backing * (v ? v.scale : 1);"
-       " const x = px / k + (v ? v.offsetLeft : 0), y = py / k + (v ? v.offsetTop : 0);"
-       " let el = document.elementFromPoint(x, y);"
-       " while (el && el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y); if (!inner || inner === el) break; el = inner; }"
+       " let x = px / k + (v ? v.offsetLeft : 0), y = py / k + (v ? v.offsetTop : 0);"
+       " let doc = document, ox = 0, oy = 0, el = doc.elementFromPoint(x, y);"
+       " for (let depth = 0; el && depth < 12; depth++) {"
+       "   if (el.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y); if (inner && inner !== el) { el = inner; continue; } }"
+       "   if (el.localName === 'iframe') {"
+       "     try { const idoc = el.contentDocument; if (idoc) { const fr = el.getBoundingClientRect();"
+       "       const ix = x - fr.left, iy = y - fr.top; const inner = idoc.elementFromPoint(ix, iy);"
+       "       if (inner) { ox += fr.left; oy += fr.top; x = ix; y = iy; doc = idoc; el = inner; continue; } } } catch (e) {}"
+       "   }"
+       "   break;"
+       " }"
        " for (let n = el; n; n = n.parentElement || (n.getRootNode && n.getRootNode() instanceof ShadowRoot ? n.getRootNode().host : null)) {"
-       " if (n.localName !== 'a') continue; const href = typeof n.href === 'string' ? n.href : (n.href && n.href.baseVal);"
-       " if (!href || !/^https?:/i.test(href)) break;"
-       " const rects = Array.from(n.getClientRects()).filter(b => b.width > 0 && b.height > 0);"
-       " const b = rects.find(b => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) || n.getBoundingClientRect();"
-       " return {link: new URL(href, location.href).href, left: b.left, top: b.top, width: b.width, height: b.height,"
-       " dpr: devicePixelRatio, scale: v ? v.scale : 1, offsetLeft: v ? v.offsetLeft : 0, offsetTop: v ? v.offsetTop : 0}; }"
-       " let node = null, off = 0; const cp = document.caretPositionFromPoint && document.caretPositionFromPoint(x, y);"
-       " if (cp) { node = cp.offsetNode; off = cp.offset; } else { const cr = document.caretRangeFromPoint && document.caretRangeFromPoint(x, y);"
-       " if (cr) { node = cr.startContainer; off = cr.startOffset; } }"
+       "   if (n.localName !== 'a') continue;"
+       "   const rawHref = typeof n.href === 'string' ? n.href : (n.href && n.href.baseVal);"
+       "   if (!rawHref) continue;"
+       "   let resolved = null; try { resolved = new URL(rawHref, doc.baseURI || location.href).href; } catch (e) { continue; }"
+       "   if (!/^https?:/i.test(resolved)) break;"
+       "   const rects = Array.from(n.getClientRects()).filter(b => b.width > 0 && b.height > 0);"
+       "   let b = rects.find(b => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) || n.getBoundingClientRect();"
+       "   if ((b.height > 48 || b.width > 500) && el && el !== n && n.contains(el)) {"
+       "     const cRects = Array.from(el.getClientRects()).filter(r => r.width > 0 && r.height > 0);"
+       "     const cb = cRects.find(r => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) || el.getBoundingClientRect();"
+       "     if (cb.width > 4 && cb.height > 4 && cb.width * cb.height < b.width * b.height * 0.85) b = cb;"
+       "   }"
+       "   return {link: resolved, left: b.left + ox, top: b.top + oy, width: b.width, height: b.height,"
+       "     dpr: devicePixelRatio, scale: v ? v.scale : 1, offsetLeft: v ? v.offsetLeft : 0, offsetTop: v ? v.offsetTop : 0};"
+       " }"
+       " let node = null, off = 0; const cp = doc.caretPositionFromPoint && doc.caretPositionFromPoint(x, y);"
+       " if (cp) { node = cp.offsetNode; off = cp.offset; } else { const cr = doc.caretRangeFromPoint && doc.caretRangeFromPoint(x, y);"
+       "   if (cr) { node = cr.startContainer; off = cr.startOffset; } }"
        " if (!node || node.nodeType !== 3) return null; const data = node.data;"
        " const seg = Array.from(new Intl.Segmenter(undefined, {granularity: 'word'}).segment(data))"
-       " .find(s => s.isWordLike && off >= s.index && off <= s.index + s.segment.length); if (!seg) return null;"
-       " const r = document.createRange(); r.setStart(node, seg.index); r.setEnd(node, seg.index + seg.segment.length);"
+       "   .find(s => s.isWordLike && off >= s.index && off <= s.index + s.segment.length); if (!seg) return null;"
+       " const r = doc.createRange(); r.setStart(node, seg.index); r.setEnd(node, seg.index + seg.segment.length);"
        " const hit = Array.from(r.getClientRects()).some(b => x >= b.left - 1 && x <= b.right + 1 && y >= b.top - 1 && y <= b.bottom + 1);"
-       " return hit ? sxMeasure(r, seg.segment) : null; })(%.2f, %.2f, %.2f)",
+       " if (!hit) return null; const m = sxMeasure(r, seg.segment); if (m) { m.left += ox; m.top += oy; } return m; })(%.2f, %.2f, %.2f)",
       kSXLookUpMeasureFn, p.x, topDownY, backing];
   return expression;
 }
 
-// Link rect from the hit test's value, in `view`'s own coordinates.
+// Link rect from the hit test's value, clamped to the visible viewport below `viewportTop`, in `view`'s own coordinates.
 static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewportTop) {
   CGFloat backingScale = view.window.backingScaleFactor > 0.5 ? view.window.backingScaleFactor : 2.0;
   CGFloat toPoints = MAX(0.25, [value[@"dpr"] doubleValue] / backingScale) * MAX(0.1, [value[@"scale"] doubleValue] ?: 1.0);
-  NSRect rect = NSMakeRect(([value[@"left"] doubleValue] - [value[@"offsetLeft"] doubleValue]) * toPoints,
-                           ([value[@"top"] doubleValue] - [value[@"offsetTop"] doubleValue]) * toPoints + viewportTop,
-                           [value[@"width"] doubleValue] * toPoints, [value[@"height"] doubleValue] * toPoints);
+  NSRect topDown = NSMakeRect(([value[@"left"] doubleValue] - [value[@"offsetLeft"] doubleValue]) * toPoints,
+                              ([value[@"top"] doubleValue] - [value[@"offsetTop"] doubleValue]) * toPoints + viewportTop,
+                              [value[@"width"] doubleValue] * toPoints, [value[@"height"] doubleValue] * toPoints);
+  NSRect visiblePage = NSMakeRect(0.0, viewportTop, NSWidth(view.bounds), MAX(0.0, NSHeight(view.bounds) - viewportTop));
+  NSRect clamped = NSIntersectionRect(topDown, visiblePage);
+  NSRect rect = !NSIsEmptyRect(clamped) ? clamped : topDown;
   if (!view.isFlipped) rect.origin.y = NSHeight(view.bounds) - NSMaxY(rect);
   return rect;
+}
+
+static NSPoint SXQuickLookPointInWidget(NSEvent *event, NSView *widget) {
+  if (event && event.window == widget.window && !NSEqualPoints(event.locationInWindow, NSZeroPoint)) {
+    return [widget convertPoint:event.locationInWindow fromView:nil];
+  }
+  NSPoint winPt = [widget.window convertPointFromScreen:NSEvent.mouseLocation];
+  return [widget convertPoint:winPt fromView:nil];
 }
 
 // Deep press / three-finger tap that Chromium would have handled: same lookup as the force click, shown at once.
 - (BOOL)sx_quickLookWithEvent:(NSEvent *)event inWidget:(NSView *)widget fallback:(void (^)(void))fallback {
   if (_isClosed || !widget.window) return NO;
-  NSPoint p = [widget convertPoint:event.locationInWindow fromView:nil];
+  NSPoint p = SXQuickLookPointInWidget(event, widget);
   NSString *expression = [self sx_lookUpHitTestExpressionAtPoint:p inWidget:widget];
   if (!expression) return NO;
-  // The deep press arrives with the button still down: the lift that follows is part of the Look Up, not a click
-  // (WebKit swallows it the same way). Sent before the hit test so it lands ahead of the mouse-up.
-  if (NSEvent.pressedMouseButtons & 1) [self sx_suppressNextPageClick];
+  // The deep press arrives with the button still down: immediately block mouseDragged so finger drift cannot start an
+  // HTML5 link drag (which wedges Chromium's cursor updates) and suppress the DOM click ahead of mouse-up.
+  BOOL pressed = (NSEvent.pressedMouseButtons & 1) != 0;
+  if (pressed) {
+    _forceLookUpSuppressingMouse = YES;
+    [self sx_suppressNextPageClick];
+  }
   // A force-press hit test still in flight would hand the recognizer a second controller later: retire it.
   NSInteger token = ++_forceLookUpToken;
   _forceLookUpHitTestPending = NO;
+  _pendingForceLookUpReveal = nil;
+  _pendingForceLookUpHasRect = NO;
   CGFloat viewportTop = [self sx_lookUpViewportTop];
   __weak SXBrowserTab *weakSelf = self;
   __weak NSView *weakWidget = widget;
@@ -6219,19 +6335,36 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
       NSURL *url = [NSURL URLWithString:link];
       NSRect rect = SXLookUpLinkRect(value, view, viewportTop);
       id item = nil;
-      SXRevealLinkHighlight *reveal = url ? SXMakeRevealLink(url, rect, view, &item) : nil;
+      id docContext = nil;
+      SXRevealLinkHighlight *reveal = url ? SXMakeRevealLink(url, rect, p, strongSelf.currentURL, view, &item, &docContext) : nil;
       SEL show = NSSelectorFromString(@"revealItem:documentContext:presentingContext:options:");
       if (getenv("SAFARIUM_SCROLL_DEBUG")) {
         NSLog(@"[SXForceDebug] quickLook link=%@ rect=%@ reveal=%d responds=%d", link, NSStringFromRect(rect), reveal != nil,
               [reveal.presenter respondsToSelector:show]);
       }
-      if (!reveal || ![reveal.presenter respondsToSelector:show]) { if (fallback) fallback(); return; }
+      if (!reveal || ![reveal.presenter respondsToSelector:show]) {
+        if (pressed) {
+          [strongSelf sx_clearForceLookUpMouseSuppression];
+          [strongSelf sx_allowPageClick];
+        }
+        if (fallback) fallback();
+        return;
+      }
+      [strongSelf sx_dismissActiveLookUp];
+      if (pressed) [strongSelf sx_cancelOpenMouseDownInWidget:view];
       strongSelf->_forceLookUpReveal = reveal;
       SXLookUpHighlightView *highlight = [strongSelf sx_showForceTouchHighlightForRect:rect inView:view];
       [highlight commit];
       __weak SXLookUpHighlightView *weakHighlight = highlight;
-      reveal.onStop = ^{ [weakHighlight fadeOutAndRemove]; };
-      ((void (*)(id, SEL, id, id, id, NSDictionary *))objc_msgSend)(reveal.presenter, show, item, nil,
+      __weak SXRevealLinkHighlight *weakReveal = reveal;
+      reveal.onStop = ^{
+        [weakHighlight fadeOutAndRemove];
+        SXBrowserTab *tab = weakSelf;
+        if (tab && tab->_forceLookUpReveal == weakReveal) {
+          tab->_forceLookUpReveal = nil;
+        }
+      };
+      ((void (*)(id, SEL, id, id, id, NSDictionary *))objc_msgSend)(reveal.presenter, show, item, docContext,
                                                                    reveal.presentingContext, @{});
       return;
     }
@@ -6239,9 +6372,15 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
     Class lookup = SXLookUpDefinitionModuleClass();
     SEL show = NSSelectorFromString(@"showDefinitionForTerm:relativeToRect:ofView:options:");
     if (!SXLookUpGeometryFromMeasure(value, nil, view, viewportTop, &geometry) || ![lookup respondsToSelector:show]) {
+      if (pressed) {
+        [strongSelf sx_clearForceLookUpMouseSuppression];
+        [strongSelf sx_allowPageClick];
+      }
       if (fallback) fallback();
       return;
     }
+    [strongSelf sx_dismissActiveLookUp];
+    if (pressed) [strongSelf sx_cancelOpenMouseDownInWidget:view];
     NSRect rect = geometry.wordRect;
     if (!view.isFlipped) rect.origin.y = NSHeight(view.bounds) - NSMaxY(rect);
     [[strongSelf sx_showForceTouchHighlightForRect:rect inView:view] commit];
@@ -6293,6 +6432,7 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
     if (getenv("SAFARIUM_SCROLL_DEBUG")) {
       NSLog(@"[SXForceDebug] chromium look up '%@' measured=%d rect=%@", term.string, shown != term, NSStringFromRect(rect));
     }
+    [strongSelf sx_dismissActiveLookUp];
     [[strongSelf sx_showForceTouchHighlightForRect:rect inView:view] commit];
     ((void (*)(id, SEL, NSAttributedString *, NSRect, NSView *, NSDictionary *))objc_msgSend)(
         lookup, show, shown, rect, view, SXLookUpOptionsWithoutTermIndicator());
@@ -6311,6 +6451,8 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
   if (!widget.window || _isClosed) return;
   NSInteger token = ++_forceLookUpToken;
   recognizer.animationController = nil;
+  _pendingForceLookUpReveal = nil;
+  _pendingForceLookUpHasRect = NO;
   _forceLookUpHitTestPending = YES;
   if (getenv("SAFARIUM_SCROLL_DEBUG")) NSLog(@"[SXForceDebug] prepare token=%ld t=%.3f", (long)token, CACurrentMediaTime());
   NSPoint p = [recognizer locationInView:widget];
@@ -6343,18 +6485,18 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
       if (!url) return;
       NSRect rect = SXLookUpLinkRect(value, view, viewportTop);
       id item = nil;
-      SXRevealLinkHighlight *reveal = SXMakeRevealLink(url, rect, view, &item);
+      id docContext = nil;
+      SXRevealLinkHighlight *reveal = SXMakeRevealLink(url, rect, p, strongSelf.currentURL, view, &item, &docContext);
       SEL make = NSSelectorFromString(@"animationControllerForItem:documentContext:presentingContext:options:");
       if (!reveal || ![reveal.presenter respondsToSelector:make]) return;
-      id controller = ((id (*)(id, SEL, id, id, id, NSDictionary *))objc_msgSend)(reveal.presenter, make, item, nil,
+      id controller = ((id (*)(id, SEL, id, id, id, NSDictionary *))objc_msgSend)(reveal.presenter, make, item, docContext,
                                                                                  reveal.presentingContext, @{});
-      if (controller) strongSelf->_forceLookUpReveal = reveal;  // the context holds its delegate weakly
       if (!controller) return;
-      gSXForceLookUpOwnsPress = YES;
-      gSXForceLookUpOwnsPressAt = CACurrentMediaTime();
-      SXLookUpHighlightView *highlight = [strongSelf sx_showForceTouchHighlightForRect:rect inView:view];
-      __weak SXLookUpHighlightView *weakHighlight = highlight;
-      reveal.onStop = ^{ [weakHighlight fadeOutAndRemove]; };
+      // Keep reveal & rect pending until willBeginAnimation so plain clicks never arm gSXForceLookUpOwnsPress or add
+      // highlight views.
+      strongSelf->_pendingForceLookUpReveal = reveal;
+      strongSelf->_pendingForceLookUpRect = rect;
+      strongSelf->_pendingForceLookUpHasRect = YES;
       r.animationController = controller;
       return;
     }
@@ -6370,9 +6512,9 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
     id controller = ((id (*)(id, SEL, NSAttributedString *, NSRect, NSView *, NSDictionary *))objc_msgSend)(
         lookup, sel, geometry.term, rect, view, SXLookUpOptionsWithoutTermIndicator());
     if (!controller) return;
-    gSXForceLookUpOwnsPress = YES;
-      gSXForceLookUpOwnsPressAt = CACurrentMediaTime();
-    [strongSelf sx_showForceTouchHighlightForRect:rect inView:view];
+    strongSelf->_pendingForceLookUpReveal = nil;
+    strongSelf->_pendingForceLookUpRect = rect;
+    strongSelf->_pendingForceLookUpHasRect = YES;
     r.animationController = controller;
   }];
 }
@@ -6380,10 +6522,12 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
 + (void)debugShowLinkLookUpForURL:(NSURL *)url rect:(NSRect)rect inView:(NSView *)view {
   static SXRevealLinkHighlight *debugReveal;
   id item = nil;
-  debugReveal = SXMakeRevealLink(url, rect, view, &item);
+  id docContext = nil;
+  NSPoint center = NSMakePoint(NSMidX(rect), NSMidY(rect));
+  debugReveal = SXMakeRevealLink(url, rect, center, nil, view, &item, &docContext);
   SEL reveal = NSSelectorFromString(@"revealItem:documentContext:presentingContext:options:");
   if (!debugReveal || ![debugReveal.presenter respondsToSelector:reveal]) return;
-  ((void (*)(id, SEL, id, id, id, NSDictionary *))objc_msgSend)(debugReveal.presenter, reveal, item, nil,
+  ((void (*)(id, SEL, id, id, id, NSDictionary *))objc_msgSend)(debugReveal.presenter, reveal, item, docContext,
                                                                debugReveal.presentingContext, @{});
 }
 
@@ -6400,6 +6544,7 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
     NSLog(@"[SXForceDebug] controller %@ (%@)", c, NSStringFromClass([c class]));
     if (!c) return;
     r.state = NSGestureRecognizerStateBegan;
+    [self sx_forceTouchLookUpWillBeginForRecognizer:(NSImmediateActionGestureRecognizer *)r];
     SEL begin = NSSelectorFromString(@"recognizerWillBeginAnimation:");
     SEL update = NSSelectorFromString(@"recognizerDidUpdateAnimation:");
     SEL complete = NSSelectorFromString(@"recognizerDidCompleteAnimation:");
@@ -6418,7 +6563,7 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
         if (i == 30) {
           r.state = NSGestureRecognizerStateEnded;
           if ([c respondsToSelector:complete]) ((void (*)(id, SEL, id))objc_msgSend)(c, complete, r);
-          [weakTab sx_forceTouchLookUpCommitted];
+          [weakTab sx_forceTouchLookUpCommittedForRecognizer:(NSImmediateActionGestureRecognizer *)r];
           NSLog(@"[SXForceDebug] completed");
         }
       });
@@ -6454,17 +6599,128 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
   }
 }
 
+- (void)sx_forceTouchLookUpWillBeginForRecognizer:(NSImmediateActionGestureRecognizer *)recognizer {
+  SXRevealLinkHighlight *pendingReveal =
+      [_pendingForceLookUpReveal isKindOfClass:SXRevealLinkHighlight.class] ? _pendingForceLookUpReveal : nil;
+  NSRect rect = _pendingForceLookUpRect;
+  BOOL hasRect = _pendingForceLookUpHasRect;
+  _pendingForceLookUpReveal = nil;
+  _pendingForceLookUpHasRect = NO;
+
+  // Dismiss any older Look Up popover before promoting the new one.
+  [self sx_dismissActiveLookUp];
+
+  gSXForceLookUpOwnsPress = YES;
+  gSXForceLookUpOwnsPressAt = CACurrentMediaTime();
+  // Immediately swallow mouseDragged to Chromium so finger drift during the force press cannot start an HTML5 link
+  // drag (which collides with the Reveal popover and permanently wedges Chromium's cursor updates).
+  _forceLookUpSuppressingMouse = YES;
+  _forceLookUpSwallowNextMouseUp = NO;
+
+  NSView *view = recognizer.view;
+  SXLookUpHighlightView *highlight = (hasRect && view) ? [self sx_showForceTouchHighlightForRect:rect inView:view] : nil;
+  if (pendingReveal) {
+    _forceLookUpReveal = pendingReveal;
+    __weak SXBrowserTab *weakSelf = self;
+    __weak SXLookUpHighlightView *weakHighlight = highlight;
+    __weak SXRevealLinkHighlight *weakReveal = pendingReveal;
+    pendingReveal.onStop = ^{
+      [weakHighlight fadeOutAndRemove];
+      SXBrowserTab *tab = weakSelf;
+      if (tab && tab->_forceLookUpReveal == weakReveal) {
+        tab->_forceLookUpReveal = nil;
+      }
+    };
+  }
+  [self sx_suppressNextPageClick];
+}
+
 - (void)sx_forceTouchLookUpProgress:(CGFloat)progress {
   [_forceLookUpHighlight setPressProgress:progress];
 }
 
-- (void)sx_forceTouchLookUpCommitted {
+- (void)sx_forceTouchLookUpCommittedForRecognizer:(NSImmediateActionGestureRecognizer *)recognizer {
   [_forceLookUpHighlight commit];
+  [self sx_cancelOpenMouseDownInWidget:recognizer.view];
 }
 
-- (void)sx_forceTouchLookUpEnded {
+- (void)sx_forceTouchLookUpCancelledCommitted:(BOOL)committed {
+  _pendingForceLookUpReveal = nil;
+  _pendingForceLookUpHasRect = NO;
+  if (!committed) {
+    gSXForceLookUpOwnsPress = NO;
+    _forceLookUpSuppressingMouse = NO;
+    _forceLookUpSwallowNextMouseUp = NO;
+    [_forceLookUpHighlight fadeOutAndRemove];
+    _forceLookUpHighlight = nil;
+    if ([_forceLookUpReveal isKindOfClass:SXRevealLinkHighlight.class]) {
+      ((SXRevealLinkHighlight *)_forceLookUpReveal).onStop = nil;
+    }
+    _forceLookUpReveal = nil;
+    [self sx_allowPageClick];
+  } else if (!(NSEvent.pressedMouseButtons & 1)) {
+    _forceLookUpSuppressingMouse = NO;
+    _forceLookUpSwallowNextMouseUp = NO;
+  }
+}
+
+- (void)sx_dismissActiveLookUp {
+  SXRevealLinkHighlight *reveal =
+      [_forceLookUpReveal isKindOfClass:SXRevealLinkHighlight.class] ? _forceLookUpReveal : nil;
+  _forceLookUpReveal = nil;
+  _pendingForceLookUpReveal = nil;
+  _pendingForceLookUpHasRect = NO;
+  if (reveal) {
+    reveal.onStop = nil;
+    id presenter = reveal.presenter;
+    SEL contentChanged = NSSelectorFromString(@"contentChanged");
+    if (presenter && [presenter respondsToSelector:contentChanged]) {
+      ((void (*)(id, SEL))objc_msgSend)(presenter, contentChanged);
+    }
+  }
   [_forceLookUpHighlight fadeOutAndRemove];
   _forceLookUpHighlight = nil;
+}
+
+- (void)sx_clearForceLookUpMouseSuppression {
+  _forceLookUpSuppressingMouse = NO;
+  _forceLookUpSwallowNextMouseUp = NO;
+}
+
+- (BOOL)sx_shouldSwallowMouseDragged {
+  return _forceLookUpSuppressingMouse;
+}
+
+- (BOOL)sx_shouldSwallowMouseUp {
+  if (_forceLookUpSwallowNextMouseUp) {
+    _forceLookUpSuppressingMouse = NO;
+    _forceLookUpSwallowNextMouseUp = NO;
+    return YES;
+  }
+  _forceLookUpSuppressingMouse = NO;
+  return NO;
+}
+
+- (void)sx_cancelOpenMouseDownInWidget:(NSView * _Nullable)widget {
+  if (!widget || !widget.window || !gSXOrigRWHVMouseUp) return;
+  Ivar iv = class_getInstanceVariable(widget.class, "_hasOpenMouseDown");
+  BOOL openDown = iv ? *(BOOL *)((uint8_t *)(__bridge void *)widget + ivar_getOffset(iv)) : NO;
+  if (!openDown) return;
+  // End Chromium's open mouse-down at an off-bounds point so Blink immediately clears mouse_pressed_ without firing
+  // a click on the link or starting a drag, and without waiting for a real mouseUp (which may land in the popover).
+  NSEvent *cancelUp = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                         location:NSMakePoint(-10000.0, -10000.0)
+                                    modifierFlags:0
+                                        timestamp:NSProcessInfo.processInfo.systemUptime
+                                     windowNumber:widget.window.windowNumber
+                                          context:nil
+                                      eventNumber:0
+                                       clickCount:1
+                                         pressure:0.0];
+  if (cancelUp) {
+    gSXOrigRWHVMouseUp(widget, @selector(mouseUp:), cancelUp);
+    _forceLookUpSwallowNextMouseUp = YES;
+  }
 }
 
 - (void)sx_suppressNextPageClick {
@@ -6473,8 +6729,9 @@ static NSRect SXLookUpLinkRect(NSDictionary *value, NSView *view, CGFloat viewpo
        " const stop = e => { e.preventDefault(); e.stopImmediatePropagation(); removeEventListener('click', stop, true);"
        " window.__sxForceClickStop = null; }; window.__sxForceClickStop = stop; addEventListener('click', stop, true);"
        " const clear = () => { removeEventListener('click', stop, true); removeEventListener('pointerdown', clear, true);"
+       " removeEventListener('keydown', clear, true);"
        " if (window.__sxForceClickStop === stop) window.__sxForceClickStop = null; };"
-       " addEventListener('pointerdown', clear, true); setTimeout(clear, 60000); })()";
+       " addEventListener('pointerdown', clear, true); addEventListener('keydown', clear, true); setTimeout(clear, 2000); })()";
   [self sendDevToolsMethod:@"Runtime.evaluate" paramsJSON:SXEvalParamsJSON(kSuppress) timeout:0.5 completion:^(BOOL, NSString *) {}];
 }
 
@@ -6996,6 +7253,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   _mainFrameLoading = YES;
   [self.runtime notifyNavigationBurst];
   [self.colorSampler notifyNavigationStarted];
+  [self sx_dismissActiveLookUp];
   self.domEdgeUntrusted = NO;
   [self.domEdgeConfirmedKeys removeAllObjects];
   self.domEdgeColor = nil;
@@ -7480,6 +7738,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
 
 - (void)handleScriptTraverseNavigation {
   if (_isClosed || _freezeOverlay) return;
+  [self sx_dismissActiveLookUp];
   if (_suppressFreezeForActiveNavigation) {
     // A trackpad swipe commit already holds the destination snapshot in AppKit; just mark this generation
     // incoming so the renderer's `sx.nav_ready` (BFCache or same-document SPA `navigatesuccess`) is accepted.
@@ -7754,6 +8013,7 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   SXFreezeLog(@"swap gen=%lu image=%d standby=%d", (unsigned long)_freezeGeneration, _freezeImage != nil,
               _standbyImage != nil);
   if (_isClosed || _freezeOverlay) return;
+  [self sx_dismissActiveLookUp];
   if (_freezeCommittedGeneration == _freezeGeneration) {
     // A swap with no navigation announced: a back/forward-cache restore started by the page (history.back()),
     // which reaches us only after the swap. Cover it with the standing copy if that still matches the screen.

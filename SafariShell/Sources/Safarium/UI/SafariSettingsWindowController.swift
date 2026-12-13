@@ -539,9 +539,10 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         // Centered default-browser banner row
         let defaultRow = NSView()
         defaultRow.translatesAutoresizingMaskIntoConstraints = false
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
         let isDefault = BrowserSettings.shared.isDefaultBrowser()
         lastShownDefaultBrowserState = isDefault
-        let defLabel = NSTextField(labelWithString: isDefault ? "Safarium is your default web browser." : "Safarium is not your default web browser.")
+        let defLabel = NSTextField(labelWithString: isDefault ? "\(appName) is your default web browser." : "\(appName) is not your default web browser.")
         defLabel.translatesAutoresizingMaskIntoConstraints = false
         defLabel.font = NSFont.systemFont(ofSize: 13.0)
         defLabel.textColor = .labelColor
@@ -563,7 +564,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
 
         // Startup & Homepage
         addFormRow(makeFormPopupRow(
-            label: "Safarium opens with:",
+            label: "\(appName) opens with:",
             options: [
                 "All windows from last session",
                 "All non-private windows from last session",
@@ -630,7 +631,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
 
         addFormRow(makeFormPopupRow(
             label: "Remove download list items:",
-            options: ["After one day", "When Safarium quits", "Upon successful download", "Manually"],
+            options: ["After one day", "When \(appName) quits", "Upon successful download", "Manually"],
             key: PrefKey.removeDownloads,
             defaultIndex: 0
         ), to: stack, spacingAfter: 10)
@@ -685,11 +686,12 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             if ok || cancelled {
                 self.selectPane(.general, animated: false)
             } else {
-                let msg = err?.localizedDescription ?? "Choose Safarium under System Settings → Desktop & Dock → Default web browser."
+                let appName = BrowserSettings.shared.effectiveAppDisplayName
+                let msg = err?.localizedDescription ?? "Choose \(appName) under System Settings → Desktop & Dock → Default web browser."
                 guard let win = self.window else { return }
                 let alert = NSAlert()
                 alert.alertStyle = .informational
-                alert.messageText = "Set Safarium as Default Browser"
+                alert.messageText = "Set \(appName) as Default Browser"
                 alert.informativeText = msg
                 alert.addButton(withTitle: "Open System Settings…")
                 alert.addButton(withTitle: "Cancel")
@@ -750,6 +752,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
 
     @objc private func appNameSelectionChanged(_ sender: NSPopUpButton) {
         BrowserSettings.shared.useSafariAppName = (sender.indexOfSelectedItem == 1)
+        selectPane(selectedPane, animated: false)
     }
 
     // MARK: - 2. Tabs Pane (Exact Safari Tabs Layout + Modern Glass Thumbnails)
@@ -1026,10 +1029,11 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         let pane = makeFormPaneBase(helpTopic: "Security Settings")
         let stack = makeFormStack(in: pane, topInset: 24)
 
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
         addFormRow(makeFormCheckboxRow(
             label: "Fraudulent sites:",
             title: "Warn when visiting a fraudulent website",
-            caption: "Safarium uses Google Safe Browsing to identify fraudulent websites.",
+            caption: "\(appName) uses Google Safe Browsing to identify fraudulent websites.",
             key: PrefKey.warnFraudulent,
             defaultValue: true
         ), to: stack, spacingAfter: 16)
@@ -1045,7 +1049,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         addFormRow(makeFormCheckboxRow(
             label: "HTTPS connections:",
             title: "Automatically upgrade connections to HTTPS",
-            caption: "Safarium automatically switches HTTP links to secure HTTPS when available.",
+            caption: "\(appName) automatically switches HTTP links to secure HTTPS when available.",
             key: BrowserSettings.Key.httpsOnlyMode,
             defaultValue: true
         ), to: stack, spacingAfter: 14)
@@ -1204,10 +1208,11 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             addFormRow(buildAIProviderSettings(for: feature), to: stack, spacingAfter: 20)
         }
 
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
         addFormRow(makeFormCheckboxRow(
             label: "AI access:",
-            title: "Allow AI assistants to control Safarium",
-            caption: "Local AIs (Claude, Codex, Gemini, …) can open and use web pages through Safarium's AI gate.",
+            title: "Allow AI assistants to control \(appName)",
+            caption: "Local AIs (Claude, Codex, Gemini, …) can open and use web pages through \(appName)'s AI gate.",
             key: AIGateStore.Key.enabled, defaultValue: true, onChange: notify
         ), to: stack, spacingAfter: 12)
 
@@ -2092,7 +2097,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Uninstall “\(ext.name)”?"
-        alert.informativeText = "This will remove the extension and its local files from Safarium."
+        alert.informativeText = "This will remove the extension and its local files from \(BrowserSettings.shared.effectiveAppDisplayName)."
         alert.addButton(withTitle: "Uninstall")
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: win) { [weak self] response in
@@ -2186,7 +2191,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         addFormRow(makeFormCheckboxRow(
             label: nil,
             title: "Use Global Privacy Control",
-            caption: "Safarium can ask websites to not sell or share your data. This may cause some websites to not function properly or work at all.",
+            caption: "\(BrowserSettings.shared.effectiveAppDisplayName) can ask websites to not sell or share your data. This may cause some websites to not function properly or work at all.",
             key: PrefKey.globalPrivacyControl,
             defaultValue: false
         ), to: stack, spacingAfter: 8)
@@ -2338,7 +2343,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             let helpBtn = TahoeHelpButton(topic: helpTopic) { [weak self] topic in
                 self?.presentInfoSheet(
                     title: topic,
-                    message: "Configure \(topic.lowercased()) for Safarium. Changes are saved automatically to your local profile."
+                    message: "Configure \(topic.lowercased()) for \(BrowserSettings.shared.effectiveAppDisplayName). Changes are saved automatically to your local profile."
                 )
             }
             pane.addSubview(helpBtn)
@@ -3833,7 +3838,7 @@ struct ExtensionManifestMetadata {
         } else {
             broad = false
             headline = "This extension does not require broad access to your webpages."
-            detail = "It only runs when you explicitly activate it from the Safarium toolbar."
+            detail = "It only runs when you explicitly activate it from the \(BrowserSettings.shared.effectiveAppDisplayName) toolbar."
             scopeLabel = "When Clicked"
         }
 

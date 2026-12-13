@@ -734,7 +734,7 @@ final class PrivacyReportWindowController: NSWindowController, NSWindowDelegate 
         } else {
             emptyTitleLabel.stringValue = "No Trackers Prevented Yet"
             emptySubtitleLabel.stringValue = mode == .websites
-                ? "As you browse in non-private windows, Safarium will list websites and the trackers prevented from profiling you."
+                ? "As you browse in non-private windows, \(BrowserSettings.shared.effectiveAppDisplayName) will list websites and the trackers prevented from profiling you."
                 : "Prevented tracker entities and the websites contacting them over the last 30 days will appear here."
         }
     }

@@ -460,7 +460,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             defer: false,
             screen: screen
         )
-        win.title = "Safarium Fullscreen"
+        win.title = "\(BrowserSettings.shared.effectiveAppDisplayName) Fullscreen"
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.titlebarSeparatorStyle = .none

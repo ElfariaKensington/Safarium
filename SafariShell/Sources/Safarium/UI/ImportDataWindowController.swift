@@ -293,7 +293,7 @@ final class ImportDataWindowController: NSWindowController {
             extensionsCheck.isHidden = true
             detailLabel.isHidden = false
             detailLabel.textColor = .secondaryLabelColor
-            detailLabel.stringValue = "Allow Full Disk Access for Safarium in System Settings to import your \(browser.rawValue) bookmarks, history, and extensions."
+            detailLabel.stringValue = "Allow Full Disk Access for \(BrowserSettings.shared.effectiveAppDisplayName) in System Settings to import your \(browser.rawValue) bookmarks, history, and extensions."
             actionButton.title = "Open System Settings"
             actionButton.isEnabled = true
             resizeSheetToFit()
@@ -389,7 +389,7 @@ final class ImportDataWindowController: NSWindowController {
             // Safari extensions found even though Bookmarks/History/Reading List require Full Disk Access
             detailLabel.isHidden = false
             detailLabel.textColor = .secondaryLabelColor
-            detailLabel.stringValue = "Allow Full Disk Access for Safarium in System Settings to also import \(browser.rawValue) bookmarks, history, and reading list."
+            detailLabel.stringValue = "Allow Full Disk Access for \(BrowserSettings.shared.effectiveAppDisplayName) in System Settings to also import \(browser.rawValue) bookmarks, history, and reading list."
             grantAccessButton.isHidden = false
         } else if !hasAnyData {
             grantAccessButton.isHidden = true

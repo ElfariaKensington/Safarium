@@ -13,44 +13,45 @@ struct BrowserPageLoadError: Equatable {
         if errorCode == Self.repeatedRendererCrashCode {
             return "A problem repeatedly occurred"
         }
-        return "Safarium Can’t Open the Page"
+        return "\(BrowserSettings.shared.effectiveAppDisplayName) Can’t Open the Page"
     }
 
     var detailText: String {
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
         let urlDisplay = failedURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let host = failedURL.host ?? urlDisplay
         if errorCode == Self.repeatedRendererCrashCode {
-            return "A problem repeatedly occurred on “\(urlDisplay)”. Safarium reloaded the webpage, but it stopped working again. Reload the page to try again."
+            return "A problem repeatedly occurred on “\(urlDisplay)”. \(appName) reloaded the webpage, but it stopped working again. Reload the page to try again."
         }
 
         switch errorCode {
         case -20, -27, -30: // ERR_BLOCKED_BY_CLIENT / ERR_BLOCKED_BY_RESPONSE / ERR_BLOCKED_BY_CSP
             if failedURL.scheme?.lowercased() == "chrome-extension" {
-                return "Safarium can’t open this extension page because access to it was blocked."
+                return "\(appName) can’t open this extension page because access to it was blocked."
             }
-            return "Safarium can’t open the page “\(urlDisplay)” because access to this page was blocked."
+            return "\(appName) can’t open the page “\(urlDisplay)” because access to this page was blocked."
         case -105, -137: // ERR_NAME_NOT_RESOLVED / ERR_NAME_RESOLUTION_FAILED
-            return "Safarium can’t open the page “\(urlDisplay)” because Safarium can’t find the server “\(host)”."
+            return "\(appName) can’t open the page “\(urlDisplay)” because \(appName) can’t find the server “\(host)”."
         case -106: // ERR_INTERNET_DISCONNECTED
-            return "Safarium can’t open the page “\(urlDisplay)” because your Mac is not connected to the Internet."
+            return "\(appName) can’t open the page “\(urlDisplay)” because your Mac is not connected to the Internet."
         case -102: // ERR_CONNECTION_REFUSED
-            return "Safarium can’t open the page “\(urlDisplay)” because Safarium can’t connect to the server “\(host)”."
+            return "\(appName) can’t open the page “\(urlDisplay)” because \(appName) can’t connect to the server “\(host)”."
         case -118, -7: // ERR_CONNECTION_TIMED_OUT / ERR_TIMED_OUT
-            return "Safarium can’t open the page “\(urlDisplay)” because the server where this page is located isn’t responding."
+            return "\(appName) can’t open the page “\(urlDisplay)” because the server where this page is located isn’t responding."
         case -100, -101, -103, -104, -324: // CLOSED, RESET, ABORTED, FAILED, EMPTY_RESPONSE
-            return "Safarium can’t open the page “\(urlDisplay)” because the server unexpectedly dropped the connection. This sometimes occurs when the server is busy. Wait for a few minutes, and then try again."
+            return "\(appName) can’t open the page “\(urlDisplay)” because the server unexpectedly dropped the connection. This sometimes occurs when the server is busy. Wait for a few minutes, and then try again."
         case -310: // ERR_TOO_MANY_REDIRECTS
-            return "Safarium can’t open the page “\(urlDisplay)” because too many redirects occurred trying to open “\(urlDisplay)”."
+            return "\(appName) can’t open the page “\(urlDisplay)” because too many redirects occurred trying to open “\(urlDisplay)”."
         case -217 ... -200, -107, -113, -117: // SSL / Certificate / TLS errors
-            return "Safarium can’t open the page “\(urlDisplay)” because Safarium can’t establish a secure connection to the server “\(host)”."
+            return "\(appName) can’t open the page “\(urlDisplay)” because \(appName) can’t establish a secure connection to the server “\(host)”."
         case -300, -301, -302: // INVALID_URL / DISALLOWED_SCHEME / UNKNOWN_URL_SCHEME
-            return "Safarium can’t open “\(urlDisplay)” because macOS doesn’t recognize Internet addresses starting with “\(failedURL.scheme ?? "")”."
+            return "\(appName) can’t open “\(urlDisplay)” because macOS doesn’t recognize Internet addresses starting with “\(failedURL.scheme ?? "")”."
         default:
             let cleaned = errorText.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleaned.isEmpty {
-                return "Safarium can’t open the page “\(urlDisplay)” because the server unexpectedly dropped the connection. This sometimes occurs when the server is busy. Wait for a few minutes, and then try again."
+                return "\(appName) can’t open the page “\(urlDisplay)” because the server unexpectedly dropped the connection. This sometimes occurs when the server is busy. Wait for a few minutes, and then try again."
             }
-            return "Safarium can’t open the page “\(urlDisplay)” because an error occurred (\(cleaned))."
+            return "\(appName) can’t open the page “\(urlDisplay)” because an error occurred (\(cleaned))."
         }
     }
 }

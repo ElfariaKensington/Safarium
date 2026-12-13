@@ -316,15 +316,16 @@ final class AIGate {
 
     private func showNextPrompt() {
         guard promptOnScreen == nil, let p = prompts.first else { return }
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "“\(p.name)” wants to control Safarium"
+        alert.messageText = "“\(p.name)” wants to control \(appName)"
         var who = "An AI assistant"
         if let peer = p.peer {
             who = "\((peer.executable as NSString).lastPathComponent) (\(peer.executable))"
             if !peer.app.isEmpty { who += ", running in \(peer.app)," }
         }
-        let scope = AIGateStore.shared.allowPrivateWindows ? "your Safarium windows, including Private windows" : "your Safarium windows (not Private windows)"
+        let scope = AIGateStore.shared.allowPrivateWindows ? "your \(appName) windows, including Private windows" : "your \(appName) windows (not Private windows)"
         alert.informativeText = "\(who) is asking for AI access. If you allow it, it can open, read and use web pages in \(scope).\n\nIt never gets passwords, payment card fields, saved logins or extension data. You can revoke access in Settings › AI."
         alert.addButton(withTitle: "Allow")
         alert.addButton(withTitle: "Don't Allow")

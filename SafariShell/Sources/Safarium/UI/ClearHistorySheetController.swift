@@ -213,7 +213,7 @@ final class ClearHistorySheetController: NSObject {
         let info = NSAlert()
         info.alertStyle = .informational
         info.messageText = "Clear History"
-        info.informativeText = "Choose a time range to remove visited websites from your Safarium browsing history along with related cookies and cached website data."
+        info.informativeText = "Choose a time range to remove visited websites from your \(BrowserSettings.shared.effectiveAppDisplayName) browsing history along with related cookies and cached website data."
         info.addButton(withTitle: "OK")
         info.beginSheetModal(for: panel, completionHandler: nil)
     }

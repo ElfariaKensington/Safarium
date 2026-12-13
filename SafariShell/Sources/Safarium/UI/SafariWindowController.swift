@@ -651,7 +651,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             backing: .buffered,
             defer: false
         )
-        window.title = isPrivate ? "Safarium — Private" : "Safarium"
+        let appName = BrowserSettings.shared.effectiveAppDisplayName
+        window.title = isPrivate ? "\(appName) — Private" : appName
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
@@ -5177,7 +5178,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func openLocalFileDialog() {
         let panel = NSOpenPanel()
-        panel.title = "Open File in Safarium"
+        panel.title = "Open File in \(BrowserSettings.shared.effectiveAppDisplayName)"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -8274,7 +8275,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     func promptInstallCRXExtension() {
         let panel = NSOpenPanel()
         panel.title = "Install Chrome Extension (.crx / .zip)"
-        panel.message = "Select a Chrome extension .crx or .zip package to install into Safarium."
+        panel.message = "Select a Chrome extension .crx or .zip package to install into \(BrowserSettings.shared.effectiveAppDisplayName)."
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
@@ -9667,6 +9668,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         })
     }
 
+    func refreshAppDisplayName() {
+        syncWindowTitle()
+        startPageView.refreshAppDisplayName()
+    }
+
     /// The window title shows in the Window menu, Mission Control and the Dock; a locked window must not leak the page title.
     private func syncWindowTitle() {
         guard let active = activeTab else { return }
@@ -9674,8 +9680,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if isPrivateWindowLocked {
             winTitle = "Private Browsing"
         } else {
+            let appName = BrowserSettings.shared.effectiveAppDisplayName
             let cleanTitle = active.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let baseTitle = cleanTitle.isEmpty ? (isPrivate ? "Safarium — Private" : "Safarium") : cleanTitle
+            let baseTitle = cleanTitle.isEmpty ? (isPrivate ? "\(appName) — Private" : appName) : cleanTitle
             winTitle = isPrivate && !baseTitle.contains("Private") ? "\(baseTitle) — Private" : baseTitle
         }
         if window?.title != winTitle {

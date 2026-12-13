@@ -37,7 +37,9 @@ final class NotifyMeService: NSObject, UNUserNotificationCenterDelegate {
             try? Data(line.utf8).write(to: logURL)
         }
     }
-    private static let permissionDenied = "Allow Safarium notifications in System Settings → Notifications."
+    private static var permissionDenied: String {
+        "Allow \(BrowserSettings.shared.effectiveAppDisplayName) notifications in System Settings → Notifications."
+    }
 
     override init() {
         storageURL = URL.applicationSupportDirectory.appending(path: "Safarium/NotifyMe.json")

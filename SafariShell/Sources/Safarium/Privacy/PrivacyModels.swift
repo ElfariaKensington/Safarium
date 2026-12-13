@@ -19,7 +19,7 @@ enum ConnectionSecurityState: Int, Equatable, Codable {
     var displayTitle: String {
         switch self {
         case .internalPage:
-            return "Safarium Page"
+            return "\(BrowserSettings.shared.effectiveAppDisplayName) Page"
         case .secureHTTPS:
             return "Connection is Secure (HTTPS)"
         case .upgradedHTTPS:
