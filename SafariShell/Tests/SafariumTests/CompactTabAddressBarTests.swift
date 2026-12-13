@@ -1361,4 +1361,21 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         bar.applyHighlightedSuggestionCompletion("google.com", isExplicitSelection: true)
         XCTAssertEqual(field.stringValue, "google.com")
     }
+
+    func testAddressTextFieldDisablesSystemAutoFillPopover() throws {
+        load([item("start", active: true, url: "safarium://start", title: "Start Page")])
+        bar.focusAddressBar()
+
+        let unwrappedBar = try XCTUnwrap(bar)
+        let field: NSTextField = try XCTUnwrap(uiPrivate(unwrappedBar, "addressTextField"))
+        if #available(macOS 14.0, *) {
+            XCTAssertEqual(field.contentType, .URL, "URL contentType prevents macOS SafariPlatformSupport OTP AutoFill from flashing SPRoundedWindow on empty new-tab focus")
+        }
+        if let editor = field.currentEditor() as? NSTextView {
+            XCTAssertFalse(editor.isAutomaticTextCompletionEnabled)
+            if #available(macOS 14.0, *) {
+                XCTAssertEqual(editor.inlinePredictionType, .no)
+            }
+        }
+    }
 }

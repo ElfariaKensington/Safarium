@@ -737,6 +737,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         addressTextField.cell?.isScrollable = true
         addressTextField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         addressTextField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        if #available(macOS 14.0, *) {
+            addressTextField.contentType = .URL
+        }
         addressTextField.delegate = self
         addressTextField.isHidden = true
         activePillSurfaceView.addSubview(addressTextField)
@@ -4046,6 +4049,10 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         if let editor = addressTextField.currentEditor() as? NSTextView {
             if editor.appearance?.name != targetAppearance?.name {
                 editor.appearance = targetAppearance
+            }
+            editor.isAutomaticTextCompletionEnabled = false
+            if #available(macOS 14.0, *) {
+                editor.inlinePredictionType = .no
             }
             editor.insertionPointColor = pillLightInk ? NSColor.white : NSColor.black
             let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB)

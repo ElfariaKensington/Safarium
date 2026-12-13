@@ -523,6 +523,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
     var canScrollRight: Bool { showingStartPage ? false : (sxTab?.canScrollRight ?? false) }
     var pageConsumesPinchZoom: Bool { showingStartPage ? false : (sxTab?.pageConsumesPinchZoom ?? false) }
     var pageScale: CGFloat { showingStartPage ? 1.0 : (sxTab?.pageScale ?? 1.0) }
+    var currentOvershootScale: CGFloat { showingStartPage ? 1.0 : (sxTab?.currentOvershootScale ?? 1.0) }
     var pageZoomFactor: Double { sxTab?.pageZoomFactor() ?? 1.0 }
     var cachedSnapshot: NSImage? { sxTab?.cachedSnapshot }
     var currentFrameSurface: IOSurface? {
@@ -717,6 +718,10 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
 
     func endPageOvershoot() {
         sxTab?.endPageOvershoot()
+    }
+
+    func endPageOvershoot(velocity: CGFloat) {
+        sxTab?.endPageOvershoot(velocity: velocity)
     }
 
     func resetOverscroll() {

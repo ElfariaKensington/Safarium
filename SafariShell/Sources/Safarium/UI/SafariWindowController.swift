@@ -371,10 +371,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var htmlFullscreenAnimationToken: UInt64 = 0
     private var htmlFullscreenLayerAnimToken: UInt64 = 0
     private var htmlVideoFullscreenController: HTMLVideoFullscreenWindowController?
+    private let htmlFullscreenTabOverlay = HTMLVideoFullscreenTabOverlayView()
+    private let inWindowVideoZoom = FullscreenVideoZoom()
     private var htmlFullscreenBrowserPlaceholderLayer: CALayer?
     private var htmlFullscreenPlaceholderTimer: Timer?
     /// Tabs whose cached fullscreen source rect is a video picture rect (see `fillsSourceRect`).
     private var htmlFullscreenSourceFillTabIDs = Set<String>()
+    /// True intrinsic video aspect ratio (`videoWidth / videoHeight`) reported right before fullscreen enter.
+    private var htmlFullscreenVideoAspectByTabID: [String: (aspect: CGFloat, updatedAt: CFTimeInterval)] = [:]
     /// Latest video still captured for enter/exit fullscreen (native HDR capture preferred; SDR canvas fallback).
     private var htmlFullscreenVideoStill: (tabID: String, image: CGImage, isHDR: Bool, at: CFTimeInterval)?
     private var htmlFullscreenVideoStillLayer: CALayer?
@@ -840,6 +844,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         //     top and scrolled content slides under the glass.
         webContentHost.translatesAutoresizingMaskIntoConstraints = false
         webContentHost.wantsLayer = true
+        webContentHost.allowedTouchTypes = [.indirect]
         contentStageView.addSubview(webContentHost)
 
         let wtc = webContentHost.topAnchor.constraint(equalTo: contentStageView.topAnchor, constant: 0)
@@ -901,6 +906,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 overscrollY,
                 fill: (pageBg?.alphaComponent ?? 0) > 0.5 ? pageBg! : self.defaultWebPrepaintCanvasColor
             )
+        }
+
+        // 4b-3. Native Safari "Click to Exit Full Screen" frosted-glass overlay shown in the owning tab while
+        //       its video is playing in a separate Full Screen Space.
+        contentStageView.addSubview(htmlFullscreenTabOverlay)
+        NSLayoutConstraint.activate([
+            htmlFullscreenTabOverlay.leadingAnchor.constraint(equalTo: contentStageView.leadingAnchor),
+            htmlFullscreenTabOverlay.trailingAnchor.constraint(equalTo: contentStageView.trailingAnchor),
+            htmlFullscreenTabOverlay.topAnchor.constraint(equalTo: webViewportScrollerView.topAnchor),
+            htmlFullscreenTabOverlay.bottomAnchor.constraint(equalTo: contentStageView.bottomAnchor)
+        ])
+        htmlFullscreenTabOverlay.onExitRequested = { [weak self] in
+            self?.exitHTMLFullscreenFromTabOverlay()
         }
 
         // 4c. Native Start Page (`safarium://start`) full-bleed behind the 52pt frosted toolbar so its color & wallpaper match seamlessly
@@ -2704,11 +2722,34 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
 
         // 4. Native 120fps Pinch-to-Zoom + Page Overshoot + GPU-Camera Pinch-to-Tab-Overview:
-        magnifyMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self] event in
-            if PinchGestureCoordinator.debugPinch {
-                fputs("[pinch] monitor ownWindow=\(event.window === self?.window) loc=\(event.locationInWindow)\n", stderr)
+        //    Also observes indirect `.gesture` (`NSTouch`) events (without swallowing them) so a premature
+        //    `.magnify` `.ended`/`.cancelled` never snaps page or video rubber-band back while 2+ fingers stay down.
+        magnifyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.magnify, .smartMagnify, .gesture]) { [weak self] event in
+            guard let self, let win = self.window, event.window === win, !self.isPrivateWindowLocked else { return event }
+            let useInWindowVideoZoom = self.isHTMLFullscreenActive && self.htmlVideoFullscreenController == nil
+            if event.type == .gesture {
+                self.pinchCoordinator.handleTouchEvent(event, activeTab: self.activeTab)
+                if useInWindowVideoZoom || self.inWindowVideoZoom.isRubberBanding {
+                    if useInWindowVideoZoom {
+                        self.inWindowVideoZoom.attach(to: self.activeTab)
+                    }
+                    self.inWindowVideoZoom.handleTouchEvent(event)
+                }
+                return event
             }
-            guard let self, event.window === self.window, !self.isPrivateWindowLocked else { return event }
+            if useInWindowVideoZoom {
+                self.inWindowVideoZoom.attach(to: self.activeTab)
+                return self.inWindowVideoZoom.handle(event, in: win) ? nil : event
+            }
+            if event.type == .smartMagnify {
+                if self.pinchCoordinator.isWaitingForPhysicalRelease {
+                    self.pinchCoordinator.endPhysicalGestureIfNeeded(activeTab: self.activeTab)
+                }
+                return event
+            }
+            if PinchGestureCoordinator.debugPinch {
+                fputs("[pinch] monitor ownWindow=\(event.window === self.window) loc=\(event.locationInWindow)\n", stderr)
+            }
             if self.elasticScrollEngine.isOverscrolling {
                 self.elasticScrollEngine.resetImmediately()
             }
@@ -2721,13 +2762,27 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         //     Also consume `.swipe` (3-finger trackpad swipe) natively so Chromium never spawns a back/forward arrow overlay.
         scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .swipe]) { [weak self] event in
             guard let self,
-                  event.window === self.window,
+                  let win = self.window,
+                  event.window === win,
                   !self.isPrivateWindowLocked,
                   let tab = self.activeTab,
                   !self.tabOverviewView.isPresented,
-                  !self.addressBarPopover.isShown,
-                  !self.pinchCoordinator.isActive else {
+                  !self.addressBarPopover.isShown else {
                 return event
+            }
+            if self.pinchCoordinator.isWaitingForPhysicalRelease,
+               event.type == .scrollWheel,
+               (event.phase.contains(.began) || event.phase.contains(.changed)) {
+                self.pinchCoordinator.endPhysicalGestureIfNeeded(activeTab: tab)
+            }
+            guard !self.pinchCoordinator.isActive else {
+                return event
+            }
+            if event.type == .scrollWheel, self.isHTMLFullscreenActive, self.htmlVideoFullscreenController == nil {
+                self.inWindowVideoZoom.attach(to: tab)
+                if self.inWindowVideoZoom.handle(event, in: win) {
+                    return nil
+                }
             }
             if event.type == .swipe {
                 if event.deltaX > 0 {
@@ -4131,6 +4186,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     outgoingTab.exitHTMLFullscreen()
                     setHTMLFullscreenActive(false, for: outgoingTab, toggleWindowIfNeeded: true)
                 }
+                if htmlFullscreenBrowserPlaceholderLayer != nil,
+                   htmlFullscreenPlaceholderTabID == outgoingTab.tabID || !isHTMLFullscreenActive {
+                    removeHTMLFullscreenBrowserPlaceholder(animated: false)
+                }
+                if !isHTMLFullscreenActive, htmlFullscreenOverlayLayer != nil || htmlFullscreenTransitionBackdropLayer != nil {
+                    cleanupHTMLFullscreenTransitionLayers(window: window)
+                }
                 tabLastBackgroundedAt[outgoingTab.tabID] = now
             }
         }
@@ -4146,7 +4208,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         scrollIdleWorkItem?.cancel()
         scrollIdleWorkItem = nil
         isTrackpadScrollActive = false
-        dismissAddressBarPopover()
+        dismissAddressBarPopover(animated: false)
         if tabAddressBar.isAddressBarEditing {
             tabAddressBar.endAddressEditing(restoreURL: true)
             if let win = window, win.firstResponder is NSTextView {
@@ -4338,6 +4400,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let openerID = detachOpenerLinks(forRemovedTabID: removed.tabID)
         if isHTMLFullscreenActive, htmlFullscreenTabID == removed.tabID {
             setHTMLFullscreenActive(false, for: removed, toggleWindowIfNeeded: true)
+        }
+        if htmlFullscreenPlaceholderTabID == removed.tabID {
+            removeHTMLFullscreenBrowserPlaceholder(animated: false)
         }
         if navigationTransitionCoordinator.activeTabID == removed.tabID {
             navigationTransitionCoordinator.cancelImmediately()
@@ -8987,6 +9052,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func windowDidResignMain(_ notification: Notification) {
         syncWindowFocusAppearance()
+        pinchCoordinator.endPhysicalGestureIfNeeded(activeTab: activeTab)
+        inWindowVideoZoom.endPhysicalGestureIfNeeded()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -9000,8 +9067,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         privateAutoLockTimer?.invalidate()
         privateAutoLockTimer = nil
-        // Fallback for a timer that App Nap delayed: the elapsed wall-clock time still decides.
-        if privateLockEnabled, let resignedAt = privateResignTime,
+        // Fallback for a timer that App Nap delayed: the elapsed wall-clock time still decides,
+        // unless this window had a fullscreen video session active.
+        if privateLockEnabled, !hasActiveFullscreenVideoSession, let resignedAt = privateResignTime,
            Date().timeIntervalSince(resignedAt) >= Self.privateAutoLockDelay {
             lockPrivateWindow(animated: true)
         }
@@ -9013,10 +9081,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func windowDidResignKey(_ notification: Notification) {
         syncWindowFocusAppearance()
+        pinchCoordinator.endPhysicalGestureIfNeeded(activeTab: activeTab)
+        inWindowVideoZoom.endPhysicalGestureIfNeeded()
         window?.isMovable = true
         verticalTabRailView.dismissHoverPill()
         tabHoverPreviewController.dismiss(animated: false)
         schedulePrivateAutoLock()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        syncHTMLFullscreenTabOverlayStream()
     }
 
     private func handleTabHoverPreview(tabID: String, anchorView: NSView, hovered: Bool, isVertical: Bool) {
@@ -9409,27 +9483,40 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     private var privateLockEnabled: Bool { isPrivate && BrowserSettings.shared.requireTouchIDForPrivate }
 
+    /// True while a video/element from this window is in HTML fullscreen (in-window or dedicated Space).
+    var hasActiveFullscreenVideoSession: Bool {
+        isHTMLFullscreenActive || htmlFullscreenLaunchPending || (htmlVideoFullscreenController?.isCurrentlyFullScreenOrTransitioning ?? false)
+    }
+
     /// How long a Private window may sit unused (not key) before it locks. `SAFARIUM_PRIVATE_LOCK_DELAY` overrides for tests.
     static var privateAutoLockDelay: TimeInterval {
         if let raw = ProcessInfo.processInfo.environment["SAFARIUM_PRIVATE_LOCK_DELAY"],
            let value = TimeInterval(raw), value >= 1 {
             return value
         }
-        return 60.0
+        return 300.0
     }
 
     /// Arms the away timer when the window stops being key, so the lock lands while the user is gone
-    /// instead of the moment they come back.
+    /// instead of the moment they come back. Never locks while a video from this window is in fullscreen.
     private func schedulePrivateAutoLock() {
         privateAutoLockTimer?.invalidate()
         privateAutoLockTimer = nil
         guard privateLockEnabled, !tabs.isEmpty, !isPrivateWindowLocked else { return }
+        if hasActiveFullscreenVideoSession {
+            privateResignTime = nil
+            return
+        }
         privateResignTime = Date()
         let timer = Timer(timeInterval: Self.privateAutoLockDelay, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.privateAutoLockTimer = nil
+            if self.hasActiveFullscreenVideoSession {
+                self.privateResignTime = nil
+                return
+            }
             if self.privateLockFocusIsWithinWindow {
-                // Still in use through one of its own sheets, popovers or sign-in popups: restart the clock.
+                // Still in use through one of its own sheets, popovers, sign-in popups, or fullscreen video: restart the clock.
                 self.schedulePrivateAutoLock()
                 return
             }
@@ -9440,11 +9527,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         privateAutoLockTimer = timer
     }
 
-    /// Key focus is on this window or on a window that belongs to it (sheet, child, sign-in popup).
+    /// Key focus is on this window or on a window that belongs to it (sheet, child, sign-in popup, fullscreen video).
     private var privateLockFocusIsWithinWindow: Bool {
         guard NSApp.isActive, let window, let key = NSApp.keyWindow else { return false }
         if key === window { return true }
         if key.sheetParent === window || key.parent === window { return true }
+        if let fsWindow = htmlVideoFullscreenController?.window, key === fsWindow { return true }
         return tabs.contains { $0.authPopupWindow === key }
     }
 
@@ -10280,15 +10368,31 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if id == "fullscreen-will-exit" {
             if let fsController = htmlVideoFullscreenController {
                 fsController.beginDeferredPageExit(videoSize: rect.size) { [weak tab] in
-                    tab?.executeJavaScript("window.__sxProceedExitFullscreen && window.__sxProceedExitFullscreen();")
+                    tab?.executeJavaScriptInAllFrames("window.__sxProceedExitFullscreen && window.__sxProceedExitFullscreen();")
                 }
             } else {
-                tab.executeJavaScript("window.__sxProceedExitFullscreen && window.__sxProceedExitFullscreen();")
+                tab.executeJavaScriptInAllFrames("window.__sxProceedExitFullscreen && window.__sxProceedExitFullscreen();")
+            }
+            return
+        }
+        if id == "fullscreen-aspect" {
+            if rect.width > 1 && rect.height > 1 {
+                let ar = rect.width / rect.height
+                if ar > 0.2 && ar < 6.0 {
+                    htmlFullscreenVideoAspectByTabID[tab.tabID] = (ar, CACurrentMediaTime())
+                    if htmlFullscreenTabID == tab.tabID {
+                        htmlVideoFullscreenController?.videoAspectRatio = ar
+                    }
+                }
             }
             return
         }
         if id == "fullscreen-gate" {
             handleHTMLFullscreenEnterGate(for: tab, stillPending: srcURL == "tainted", pageScrollY: rect.minX)
+            return
+        }
+        if id == "fullscreen-blur-frame" {
+            receiveHTMLFullscreenBlurFrame(dataURL: srcURL, for: tab)
             return
         }
         if id == "fullscreen-frame" {
@@ -10318,7 +10422,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 let visiblePageLocal = NSRect(x: webContentHost.bounds.minX, y: webContentHost.bounds.minY,
                                               width: webContentHost.bounds.width, height: max(1.0, webContentHost.bounds.height - topInset))
                 let clipped = localRect.intersection(visiblePageLocal)
-                if clipped.width > 40 && clipped.height > 40 {
+                let knownAspect = htmlFullscreenVideoAspectByTabID[tab.tabID].flatMap {
+                    (CACurrentMediaTime() - $0.updatedAt < 5.0) ? $0.aspect : nil
+                }
+                let clippedAR = clipped.height > 1 ? (clipped.width / clipped.height) : 0
+                let significantlyCropped = knownAspect.map { abs(clippedAR - $0) / max(0.1, $0) > 0.08 } ?? false
+                if clipped.width > 40 && clipped.height > 40 && !significantlyCropped {
                     let screenRect = win.convertToScreen(webContentHost.convert(clipped, to: nil))
                     let tabID = tab.tabID
                     let started = CACurrentMediaTime()
@@ -10506,7 +10615,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// before Blink switches to `:fullscreen`. 'tainted': the still handler releases the page after its own crop.
     private func handleHTMLFullscreenEnterGate(for tab: BrowserTabEngine, stillPending: Bool, pageScrollY: CGFloat) {
         let release: () -> Void = { [weak tab] in
-            tab?.executeJavaScript("window.__sxProceedEnterFullscreen && window.__sxProceedEnterFullscreen();")
+            tab?.executeJavaScriptInAllFrames("window.__sxProceedEnterFullscreen && window.__sxProceedEnterFullscreen();")
         }
         let tabID = tab.tabID
         let now = CACurrentMediaTime()
@@ -10514,7 +10623,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // browser window) reached the screen for a frame before the mode change reached us (2026-12-04 recording).
         let coverNow: () -> Void = { [weak self, weak tab] in
             guard let self, let tab, !self.isHTMLFullscreenActive, tab === self.activeTab,
-                  self.window?.isVisible == true else { return }
+                  let win = self.window, win.isVisible, !win.styleMask.contains(.fullScreen) else { return }
             self.installHTMLFullscreenBrowserPlaceholder(for: tab)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self, !self.isHTMLFullscreenActive, self.htmlVideoFullscreenController == nil,
@@ -10557,7 +10666,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             return
         }
         let releaseEnter: () -> Void = { [weak tab] in
-            tab?.executeJavaScript("window.__sxProceedEnterFullscreen && window.__sxProceedEnterFullscreen();")
+            tab?.executeJavaScriptInAllFrames("window.__sxProceedEnterFullscreen && window.__sxProceedEnterFullscreen();")
         }
         // Enter path for cross-origin/tainted or unloaded video: capture the live windowed page via Chromium Viz
         // CopyFromSurface BEFORE Blink enters :fullscreen, crop directly to the video rect, then release enter.
@@ -10613,8 +10722,24 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         htmlFullscreenVideoStill = (tabID, image, isHDR, now)
         if tabID == htmlFullscreenPlaceholderTabID || tabID == htmlFullscreenTabID {
             htmlVideoFullscreenController?.receiveVideoStill(image, isHDR: isHDR)
+            if !htmlFullscreenTabOverlay.isHidden {
+                htmlFullscreenTabOverlay.updateVideoFrame(image)
+            }
         }
         applyHTMLFullscreenVideoStill()
+    }
+
+    private func receiveHTMLFullscreenBlurFrame(dataURL: String, for tab: BrowserTabEngine) {
+        guard isHTMLFullscreenActive,
+              !htmlFullscreenTabOverlay.isHidden,
+              tab.tabID == htmlFullscreenTabID,
+              let comma = dataURL.firstIndex(of: ","), dataURL.hasPrefix("data:image/") else { return }
+        let b64 = String(dataURL[dataURL.index(after: comma)...])
+        guard let data = Data(base64Encoded: b64),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        else { return }
+        htmlFullscreenTabOverlay.updateVideoFrame(image)
     }
 
     private func receiveHTMLFullscreenVideoStill(dataURL: String, for tab: BrowserTabEngine) {
@@ -10667,7 +10792,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     /// (Pausing the video until the hand-back was tried 2026-11-30 and rejected by the user: looked worse.)
     private func requestHTMLFullscreenExitVideoStill(for tab: BrowserTabEngine?) {
         let target = tab ?? tabs.first(where: { $0.tabID == htmlFullscreenPlaceholderTabID })
-        target?.executeJavaScript("window.__sxFsFrameGrab && window.__sxFsFrameGrab(2500);")
+        target?.executeJavaScriptInAllFrames("window.__sxFsFrameGrab && window.__sxFsFrameGrab(2500);")
     }
 
     private func installHTMLFullscreenBrowserPlaceholder(for tab: BrowserTabEngine, freshSurface: IOSurface? = nil) {
@@ -10703,7 +10828,50 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         CATransaction.flush()
     }
 
+    private func showHTMLFullscreenTabOverlayIfEligible() {
+        guard isHTMLFullscreenActive,
+              htmlVideoFullscreenController != nil,
+              let fsTabID = htmlFullscreenTabID,
+              activeTab?.tabID == fsTabID else { return }
+        if let still = htmlFullscreenVideoStill, still.tabID == fsTabID {
+            htmlFullscreenTabOverlay.updateVideoFrame(still.image)
+        }
+        htmlFullscreenTabOverlay.isHidden = false
+        htmlFullscreenTabOverlay.alphaValue = 1.0
+        syncHTMLFullscreenTabOverlayStream()
+    }
+
+    private func hideHTMLFullscreenTabOverlay() {
+        let wasVisible = !htmlFullscreenTabOverlay.isHidden
+        htmlFullscreenTabOverlay.isHidden = true
+        htmlFullscreenTabOverlay.alphaValue = 1.0
+        htmlFullscreenTabOverlay.clearVideoFrame()
+        if wasVisible {
+            syncHTMLFullscreenTabOverlayStream()
+        }
+    }
+
+    /// Streams low-res (~160 px) live frames from the fullscreen `<video>` ONLY while the owning browser
+    /// window is actually visible on screen (e.g. user switched back to Desktop 1 while video plays in Space 2).
+    private func syncHTMLFullscreenTabOverlayStream() {
+        let fsTab = tabs.first(where: { $0.tabID == htmlFullscreenTabID })
+        let shouldStream = isHTMLFullscreenActive
+            && htmlVideoFullscreenController != nil
+            && !htmlFullscreenTabOverlay.isHidden
+            && (window?.isVisible == true)
+            && (window?.occlusionState.contains(.visible) == true)
+        fsTab?.executeJavaScriptInAllFrames("window.__sxFsBlurPreview && window.__sxFsBlurPreview(\(shouldStream ? "true" : "false"));")
+    }
+
+    private func exitHTMLFullscreenFromTabOverlay() {
+        hideHTMLFullscreenTabOverlay()
+        guard let targetTab = tabs.first(where: { $0.tabID == htmlFullscreenTabID }) ?? activeTab else { return }
+        targetTab.exitHTMLFullscreen()
+        setHTMLFullscreenActive(false, for: targetTab, toggleWindowIfNeeded: true)
+    }
+
     private func removeHTMLFullscreenBrowserPlaceholder(animated: Bool = false) {
+        hideHTMLFullscreenTabOverlay()
         htmlFullscreenPlaceholderTimer?.invalidate()
         htmlFullscreenPlaceholderTimer = nil
         guard let placeholder = htmlFullscreenBrowserPlaceholderLayer else { return }
@@ -10730,9 +10898,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             placeholder.opacity = 0.0
             placeholder.add(fade, forKey: "sxPlaceholderFade")
             CATransaction.commit()
+            // Belt-and-suspenders: guarantee detachment even if a nested CATransaction drops completion.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                if placeholder.superlayer != nil {
+                    placeholder.removeFromSuperlayer()
+                }
+            }
         } else {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            placeholder.removeAllAnimations()
             placeholder.removeFromSuperlayer()
             CATransaction.commit()
         }
@@ -10831,7 +11006,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self.fsLog("placeholder removal after \(Int((now - started) * 1000))ms matched=\(matchedAt != nil) signal=\(self.htmlFullscreenPaintedSignalAt.map { Int(($0 - started) * 1000) } ?? -1) copy=\(paintedAt.map { Int(($0 - started) * 1000) } ?? -1)")
             self.removeHTMLFullscreenBrowserPlaceholder(animated: true)
             self.htmlVideoFullscreenController?.hideExitOverlay()
-            returnedTab?.executeJavaScript("window.__sxFsStillStop && window.__sxFsStillStop(); window.__sxFsStillPeriodic && window.__sxFsStillPeriodic(false);")
+            returnedTab?.executeJavaScriptInAllFrames("window.__sxFsStillStop && window.__sxFsStillStop(); window.__sxFsStillPeriodic && window.__sxFsStillPeriodic(false);")
         }
         RunLoop.main.add(timer, forMode: .common)
         htmlFullscreenPlaceholderTimer = timer
@@ -10849,6 +11024,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 htmlVideoFullscreenController?.cancelImmediately()
                 let fsController = HTMLVideoFullscreenWindowController(screen: screen)
                 fsController.fillsSourceRect = htmlFullscreenSavedSourceLocalRect != nil && htmlFullscreenSourceFillTabIDs.contains(tab.tabID)
+                if let aspectEntry = htmlFullscreenVideoAspectByTabID[tab.tabID],
+                   CACurrentMediaTime() - aspectEntry.updatedAt < 10.0 {
+                    fsController.videoAspectRatio = aspectEntry.aspect
+                }
                 htmlVideoFullscreenController = fsController
                 fsController.browserWindow = win
                 fsController.onExitStillAnchored = { [weak self] in
@@ -10857,6 +11036,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                     self.applyHTMLFullscreenVideoStill()
                 }
                 fsController.onWillStartLiveExit = { [weak self, weak tab] in
+                    self?.hideHTMLFullscreenTabOverlay()
                     self?.requestHTMLFullscreenExitVideoStill(for: tab)
                 }
                 fsController.onExitStillLanded = { [weak self] in
@@ -10879,13 +11059,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 // The page's still stream only feeds the placeholder during the prep; stop its canvas readbacks of
                 // the HDR video before the zoom shows the live video (a black first zoom frame was seen with it on).
                 fsController.onWillStartEnterZoom = { [weak tab] in
-                    tab?.executeJavaScript("window.__sxFsStillStop && window.__sxFsStillStop();")
+                    tab?.executeJavaScriptInAllFrames("window.__sxFsStillStop && window.__sxFsStillStop();")
                 }
-                fsController.onDidFinishEnter = { [weak tab] in
+                fsController.onDidFinishEnter = { [weak self, weak tab, weak fsController] in
                     tab?.executeJavaScript("window.__sxFsStillPeriodic && window.__sxFsStillPeriodic(true);")
+                    guard let self, let fsController, self.htmlVideoFullscreenController === fsController else { return }
+                    self.showHTMLFullscreenTabOverlayIfEligible()
                 }
                 fsController.onUserInitiatedExit = { [weak self, weak tab] in
                     guard let self else { return }
+                    self.hideHTMLFullscreenTabOverlay()
                     self.requestHTMLFullscreenExitVideoStill(for: tab)
                     self.isHTMLFullscreenActive = false
                     self.htmlFullscreenTabID = nil
@@ -10894,6 +11077,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 }
                 fsController.onPrepareTabForWindowedReturn = { [weak self] tab in
                     guard let self, self.tabs.contains(where: { $0.tabID == tab.tabID }) else { return }
+                    self.hideHTMLFullscreenTabOverlay()
                     // Pre-size the hidden tab to its windowed dimensions during `preShrinkExit` (before the Space
                     // slide starts) so Blink completes windowed YouTube relayout before WindowServer slides Spaces.
                     self.syncPageTopInset(for: tab)
@@ -10904,6 +11088,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 }
                 fsController.onReturnTabToBrowser = { [weak self] returnedTab in
                     guard let self, self.tabs.contains(where: { $0.tabID == returnedTab.tabID }) else { return }
+                    self.hideHTMLFullscreenTabOverlay()
                     self.syncPageTopInset(for: returnedTab)
                     if returnedTab.contentView.superview !== self.webContentHost {
                         returnedTab.attach(to: self.webContentHost)
@@ -10925,13 +11110,23 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 }
                 fsController.onDidFinishExit = { [weak self, weak tab] in
                     guard let self else { return }
+                    self.hideHTMLFullscreenTabOverlay()
                     self.htmlVideoFullscreenController = nil
                     self.htmlFullscreenSavedSourceLocalRect = nil
                     self.htmlFullscreenPreEnterSurface = nil
                     self.enteredMacFullScreenForHTMLVideo = false
+                    self.privateResignTime = nil
+                    // If `onReturnTabToBrowser` was skipped (e.g. failed/cancelled enter or exit), never leave
+                    // the browser placeholder layer stranded over `webContentHost`.
+                    if self.htmlFullscreenPlaceholderTimer == nil && self.htmlFullscreenBrowserPlaceholderLayer != nil {
+                        self.removeHTMLFullscreenBrowserPlaceholder(animated: false)
+                    }
                     self.window?.makeKeyAndOrderFront(nil)
                     if let tab, tab === self.activeTab {
                         tab.focusWebContent()
+                    }
+                    if !self.privateLockFocusIsWithinWindow {
+                        self.schedulePrivateAutoLock()
                     }
                     // Defer preview snapshot & top-edge GPU readbacks slightly until the placeholder fade finishes
                     // so CopyFromSurface never stalls the exit reveal.
@@ -10954,8 +11149,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         htmlFullscreenTabID = active ? tab?.tabID : nil
         htmlFullscreenAnimationToken &+= 1
         let token = htmlFullscreenAnimationToken
+        inWindowVideoZoom.attach(to: tab)
+        inWindowVideoZoom.reset()
 
         if active {
+            privateAutoLockTimer?.invalidate()
+            privateAutoLockTimer = nil
+            privateResignTime = nil
             htmlFullscreenChromeRestorePending = false
             pendingExitMacFullScreenAfterEnter = false
             dismissAddressBarPopover()
@@ -10998,6 +11198,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 attempt()
                 return
             }
+
+            // In-window HTML fullscreen does not lift the tab out of `webContentHost`: remove any
+            // pre-installed enter-gate placeholder immediately so it can never freeze the view.
+            removeHTMLFullscreenBrowserPlaceholder(animated: false)
 
             if savedWindowBackgroundColorBeforeHTMLFullscreen == nil {
                 savedWindowBackgroundColorBeforeHTMLFullscreen = window?.backgroundColor ?? .white
@@ -11087,12 +11291,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 enteredMacFullScreenForHTMLVideo = false
             }
         } else {
+            hideHTMLFullscreenTabOverlay()
             pendingEnterMacFullScreenAfterExit = false
             if htmlFullscreenLaunchPending {
                 // Exited while waiting for the page's rect/still: nothing was reparented or hidden yet.
                 htmlFullscreenLaunchPending = false
                 enteredMacFullScreenForHTMLVideo = false
                 htmlFullscreenSavedSourceLocalRect = nil
+                removeHTMLFullscreenBrowserPlaceholder(animated: false)
                 return
             }
             if let fsController = htmlVideoFullscreenController {
@@ -11106,6 +11312,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 fsController.beginExit()
                 return
             }
+            removeHTMLFullscreenBrowserPlaceholder(animated: false)
             let shouldExitMacFS = toggleWindowIfNeeded && enteredMacFullScreenForHTMLVideo
             enteredMacFullScreenForHTMLVideo = false
 
@@ -11130,6 +11337,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
 
             restoreHTMLFullscreenChrome(animated: window?.isVisible == true)
+            if !privateLockFocusIsWithinWindow {
+                schedulePrivateAutoLock()
+            }
         }
     }
 

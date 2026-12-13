@@ -37,6 +37,14 @@ cp -f "$SHELL_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
 if [[ -f "$SHELL_DIR/Resources/AppIcon.icns" ]]; then
     cp -f "$SHELL_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 fi
+rm -f "$RESOURCES_DIR/.safarium-stock-icon-active" "$RESOURCES_DIR/SafariumAppIcon.icns"
+if [[ "$(defaults read com.safarium.browser Safarium.Pref.UseSafariAppName 2>/dev/null || echo 0)" == "1" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName Safari" "$CONTENTS_DIR/Info.plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Safari" "$CONTENTS_DIR/Info.plist" >/dev/null 2>&1 || true
+fi
+if [[ "$(defaults read com.safarium.browser Safarium.Pref.UseStockSafariAppIcon 2>/dev/null || echo 0)" == "1" && -f "$RESOURCES_DIR/SafariAppIcon.icns" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile SafariAppIcon" "$CONTENTS_DIR/Info.plist" >/dev/null 2>&1 || true
+fi
 rm -rf "$BUILD_DIR/SafariX.app"
 
 # Stamp native macOS 26.0/27.2 LC_BUILD_VERSION so macOS 27 Tahoe activates native 3D glossy
@@ -51,6 +59,11 @@ if [[ "${SAFARIUM_BUNDLE_COPY_ASSETS:-0}" == "1" ]] ||
    ! cp -cR "$SHELL_DIR/Resources/Assets" "$RESOURCES_DIR/Assets" 2>/dev/null; then
     ditto "$SHELL_DIR/Resources/Assets" "$RESOURCES_DIR/Assets"
 fi
+
+# Clear any runtime Finder custom icon (Icon\r) before codesign --verify --strict; the app re-applies
+# the user's chosen icon at launch via AppIconManager.
+rm -f "$APP_BUNDLE/$'Icon\r'" "$APP_BUNDLE"/Icon$'\r'
+xattr -d com.apple.FinderInfo "$APP_BUNDLE" 2>/dev/null || true
 
 # If BrowserCore is built and its bundler helper exists, embed Chromium/CEF frameworks cleanly
 if [[ -x "$ROOT_DIR/BrowserCore/scripts/bundle-browsercore.sh" && -f "$ROOT_DIR/BrowserCore/build/libSafariumBrowserCore.dylib" ]]; then

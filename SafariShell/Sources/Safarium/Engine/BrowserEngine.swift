@@ -274,6 +274,7 @@ protocol BrowserTabEngine: AnyObject {
     var canScrollRight: Bool { get }
     var pageConsumesPinchZoom: Bool { get }
     var pageScale: CGFloat { get }
+    var currentOvershootScale: CGFloat { get }
     var pageZoomFactor: Double { get }
     var cachedSnapshot: NSImage? { get }
     /// Pixel-exact, full-resolution copy of what the web view shows (nil when it no longer matches the screen).
@@ -363,6 +364,7 @@ protocol BrowserTabEngine: AnyObject {
     func setPageOvershootScale(_ scale: CGFloat)
     func setPageOvershootScale(_ scale: CGFloat, anchorPoint: NSPoint)
     func endPageOvershoot()
+    func endPageOvershoot(velocity: CGFloat)
     func resetOverscroll()
     func setScrollInteractionActive(_ active: Bool)
     func setPinchInteractionActive(_ active: Bool)
@@ -457,10 +459,12 @@ extension BrowserTabEngine {
     func navigateToHistoryEntry(_ entry: NavigationHistoryEntry) {}
     var persistedBackForwardHistory: (backURLs: [String], forwardURLs: [String]) { ([], []) }
     func restoreBackForwardHistory(backURLs: [String], forwardURLs: [String]) {}
+    var currentOvershootScale: CGFloat { 1.0 }
     func resetPageScale() {}
     func setPageOvershootScale(_ scale: CGFloat) {}
     func setPageOvershootScale(_ scale: CGFloat, anchorPoint: NSPoint) { setPageOvershootScale(scale) }
     func endPageOvershoot() {}
+    func endPageOvershoot(velocity: CGFloat) { endPageOvershoot() }
     func resetOverscroll() {}
     func setScrollInteractionActive(_ active: Bool) {}
     func setPinchInteractionActive(_ active: Bool) {}

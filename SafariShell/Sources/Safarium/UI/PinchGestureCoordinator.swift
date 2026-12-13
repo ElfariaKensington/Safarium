@@ -3,8 +3,9 @@ import QuartzCore
 
 /// Coordinates native 120Hz macOS trackpad pinch gestures across:
 /// 1. Chromium GPU compositor visual-viewport zoom (`RenderWidgetHostViewCocoa`)
-/// 2. Cursor-anchored rubber-band overshoot at `1.0x` (Safari-style, never flying straight into Tab Overview
-///    on the same continuous pinch that started zoomed in)
+/// 2. Cursor-anchored 120Hz Core Animation rubber-band overshoot at `1.0x` (Safari-style,
+///    interruptible mid-spring, velocity-preserving release, never flying straight into
+///    Tab Overview on the same continuous pinch that started zoomed in)
 /// 3. Interactive GPU-camera Tab Overview open/close with release velocity handoff
 /// 4. Web-app custom pinch zoom (Google Maps, Figma, Excalidraw, PDF viewers via `pageConsumesPinchZoom`)
 final class PinchGestureCoordinator {
@@ -30,27 +31,179 @@ final class PinchGestureCoordinator {
         case closingOverview
     }
 
+    /// Tracks Chromium's live GPU compositor `pageScale` across its initial ~0.35–0.40 pinch slop
+    /// deadzone and Blink's ~16–50ms `visualViewport.resize` telemetry latency without long-gesture drift.
+    private struct CompositorScaleTracker {
+        private struct DeltaSample {
+            let time: TimeInterval
+            let factor: CGFloat
+        }
+
+        var startScale: CGFloat = 1.0
+        var lastReportedScale: CGFloat = 1.0
+        var estimatedScale: CGFloat = 1.0
+        var hasUnlocked: Bool = false
+        var cumulativePassThroughMag: CGFloat = 0.0
+        private var lastDirection: Int = 0
+        private var recentDeltas: [DeltaSample] = []
+
+        mutating func reset() {
+            startScale = 1.0
+            lastReportedScale = 1.0
+            estimatedScale = 1.0
+            hasUnlocked = false
+            cumulativePassThroughMag = 0.0
+            lastDirection = 0
+            recentDeltas.removeAll(keepingCapacity: true)
+        }
+
+        mutating func begin(currentScale: CGFloat) {
+            let s = max(1.0, currentScale)
+            startScale = s
+            lastReportedScale = s
+            estimatedScale = s
+            hasUnlocked = false
+            cumulativePassThroughMag = 0.0
+            lastDirection = 0
+            recentDeltas.removeAll(keepingCapacity: true)
+        }
+
+        mutating func resumeFromOvershoot(initialPositiveMag: CGFloat, time: TimeInterval) {
+            let posMag = max(0.0, initialPositiveMag)
+            let f = max(1.0, min(2.0, 1.0 + posMag))
+            startScale = 1.0
+            lastReportedScale = 1.0
+            hasUnlocked = true
+            cumulativePassThroughMag = posMag
+            lastDirection = posMag > 0 ? 1 : 0
+            recentDeltas.removeAll(keepingCapacity: true)
+            estimatedScale = min(5.0, f)
+            if posMag > 0 {
+                recentDeltas.append(DeltaSample(time: time, factor: f))
+            }
+        }
+
+        /// Evaluates a `.changed` magnify tick while in `.chromiumZoom`.
+        /// Returns `true` ONLY when Chromium's GPU compositor is already at `1.0x` and this inward
+        /// tick should be captured into `.pageOvershoot`.
+        mutating func evaluateInwardCrossing(
+            magnification mag: CGFloat,
+            reportedScale rawReported: CGFloat,
+            time: TimeInterval
+        ) -> Bool {
+            let reported = max(1.0, rawReported)
+            let factor = max(0.5, min(2.0, 1.0 + mag))
+            let prevEstimated = estimatedScale
+            cumulativePassThroughMag += mag
+
+            let dir = mag < -0.0001 ? -1 : (mag > 0.0001 ? 1 : 0)
+            if dir != 0 && dir != lastDirection {
+                recentDeltas.removeAll(keepingCapacity: true)
+                lastDirection = dir
+            }
+
+            let cutoff = time - PinchGestureCoordinator.telemetryLatencyWindow
+            recentDeltas.removeAll { $0.time < cutoff }
+
+            let reportedChanged = abs(reported - lastReportedScale) > 0.0005
+            if reportedChanged {
+                let firstUnlock = !hasUnlocked
+                lastReportedScale = reported
+                hasUnlocked = true
+                if firstUnlock {
+                    // Deadzone just unlocked: anchor directly to Blink's first changed scale.
+                    estimatedScale = reported
+                    recentDeltas.removeAll(keepingCapacity: true)
+                    recentDeltas.append(DeltaSample(time: time, factor: factor))
+                } else {
+                    recentDeltas.append(DeltaSample(time: time, factor: factor))
+                    let recentFactor = recentDeltas.reduce(CGFloat(1.0)) { $0 * $1.factor }
+                    let advanced = max(1.0, min(5.0, estimatedScale * factor))
+                    if mag < 0 {
+                        // Zooming out: true GPU scale lies in [max(1, reported * recentFactor), reported].
+                        let lowerBound = max(1.0, reported * min(1.0, recentFactor))
+                        estimatedScale = max(lowerBound, min(reported, advanced))
+                    } else if mag > 0 {
+                        // Zooming in: true GPU scale lies in [reported, min(5, reported * recentFactor)].
+                        let upperBound = min(5.0, reported * max(1.0, recentFactor))
+                        estimatedScale = min(upperBound, max(reported, advanced))
+                    } else {
+                        estimatedScale = reported
+                    }
+                }
+            } else if hasUnlocked {
+                recentDeltas.append(DeltaSample(time: time, factor: factor))
+                estimatedScale = max(1.0, min(5.0, estimatedScale * factor))
+            } else {
+                // Still inside Chromium's initial ~0.35–0.40 pinch slop deadzone.
+                estimatedScale = reported
+            }
+
+            guard mag < 0 else { return false }
+
+            // 1. Standard path: Blink telemetry confirms Chromium is at 1.0x and live GPU estimate agrees
+            //    (prevents thrashing back into overshoot on micro-jitter right after reversing outward past 1.0x
+            //    while Blink's visualViewport report is still 1 frame behind).
+            if reported <= 1.005 && estimatedScale <= 1.002 {
+                return true
+            }
+
+            // 2. Zero-lag GPU crossing: deadzone is unlocked, the PREVIOUS tick already drove Chromium's
+            //    GPU compositor to 1.000x (`prevEstimated <= 1.001`), and Blink's main-thread telemetry
+            //    is within the plausible 1–3 frame lag band (`reported <= 1.35`). Letting the exact
+            //    crossing tick pass to Chromium guarantees the GPU compositor lands at exact 1.000x
+            //    before overshoot starts on the very next 8ms tick.
+            if hasUnlocked && prevEstimated <= 1.001 && estimatedScale <= 1.001 && reported <= 1.35 {
+                return true
+            }
+
+            // 3. Residual micro-zoom recovery: started at 1.002...1.04 where Chromium's ~0.38 deadzone
+            //    may never unlock on a modest inward pinch; engage overshoot past -0.08 and reset cleanly on end.
+            if !hasUnlocked && startScale <= 1.04 && reported <= 1.04 && cumulativePassThroughMag <= -0.08 {
+                return true
+            }
+
+            return false
+        }
+    }
+
     static let debugPinch = ProcessInfo.processInfo.environment["SAFARIUM_DEBUG_PINCH"] == "1"
+
+    /// Maximum asymptotic sub-1.0x rubber-band shrinkage (`1.0 - 0.22 = 0.78x` asymptote).
+    static let overshootDimension: CGFloat = 0.22
+    /// Apple UIScrollView / WebKit rubber-band resistance constant (`c = 0.55`).
+    static let rubberBandConstant: CGFloat = 0.55
+    /// Hard safety floor for extreme synthetic magnification bursts.
+    static let minOvershootScale: CGFloat = 0.72
+    /// Small positive hysteresis band at `1.0x` when reversing outward from overshoot to prevent boundary jitter.
+    private static let overshootExitHysteresis: CGFloat = 0.008
+    /// Blink main-thread `visualViewport.resize` latency window used to bound GPU compositor scale estimates.
+    private static let telemetryLatencyWindow: TimeInterval = 0.050
 
     private var mode: Mode = .idle
     private var beganPassedToChromium: Bool = false
     /// Latched on `.began` so a continuous pinch-out that started zoomed in (> 1.0x) stops at 1.0x
     /// with rubber-band overshoot instead of accidentally launching Tab Overview.
     private var startedAtBaseScale: Bool = true
-    private var gestureStartScale: CGFloat = 1.0
-    private var predictedScale: CGFloat = 1.0
-    private var lastReportedScale: CGFloat = 1.0
-    private var hasObservedScaleChange: Bool = false
-    private var deltaSinceReport: CGFloat = 0.0
+    private var scaleTracker = CompositorScaleTracker()
+
     private var pinchAccum: CGFloat = 0.0
-    private var passThroughAccum: CGFloat = 0.0
     private var pinchProgress: CGFloat = 1.0
     private var pinchVelocity: CGFloat = 0.0
     private var pinchLastTime: TimeInterval = 0.0
     private var pinchTabID: String?
+
     private var overshootAccum: CGFloat = 0.0
+    private var overshootScaleCurrent: CGFloat = 1.0
+    private var overshootVelocity: CGFloat = 0.0
+    private var overshootLastTime: TimeInterval = 0.0
     private var overshootAnchorInWindow: NSPoint = .zero
     private var needsResetPageScaleOnEnd: Bool = false
+
+    private var hasLiveTouchEvents: Bool = false
+    private var touchingFingerCount: Int = 0
+    private var pendingOvershootEndOnPhysicalRelease: Bool = false
+
     private var pinchEndGeneration = 0
     private var lastEngineScaleRefreshTime: TimeInterval = 0
 
@@ -61,23 +214,96 @@ final class PinchGestureCoordinator {
         mode != .idle
     }
 
+    /// True while page overshoot is visually held after a mid-touch `.magnify` `.ended` waiting for fingers to lift.
+    var isWaitingForPhysicalRelease: Bool {
+        mode == .pageOvershoot && pendingOvershootEndOnPhysicalRelease
+    }
+
     func reset() {
         mode = .idle
         beganPassedToChromium = false
         startedAtBaseScale = true
-        gestureStartScale = 1.0
-        predictedScale = 1.0
-        lastReportedScale = 1.0
-        hasObservedScaleChange = false
-        deltaSinceReport = 0.0
+        scaleTracker.reset()
         pinchAccum = 0.0
-        passThroughAccum = 0.0
         pinchProgress = 1.0
         pinchVelocity = 0.0
         pinchLastTime = 0.0
         pinchTabID = nil
         overshootAccum = 0.0
+        overshootScaleCurrent = 1.0
+        overshootVelocity = 0.0
+        overshootLastTime = 0.0
         needsResetPageScaleOnEnd = false
+        touchingFingerCount = 0
+        pendingOvershootEndOnPhysicalRelease = false
+    }
+
+    /// Updates live indirect trackpad finger count (`NSTouch`) so a premature `.magnify` `.ended`/`.cancelled`
+    /// while 2+ fingers are still touching the trackpad never snaps page rubber-band back to 1.0x.
+    func handleTouchEvent(_ event: NSEvent, activeTab: BrowserTabEngine?) {
+        guard event.type == .gesture else { return }
+        handleIndirectTouchCount(event.touches(matching: .touching, in: nil).count, activeTab: activeTab)
+    }
+
+    func handleIndirectTouchCount(_ count: Int, activeTab: BrowserTabEngine?) {
+        hasLiveTouchEvents = true
+        touchingFingerCount = max(0, count)
+        if touchingFingerCount < 2 && mode == .pageOvershoot && pendingOvershootEndOnPhysicalRelease {
+            pendingOvershootEndOnPhysicalRelease = false
+            mode = .idle
+            if let tab = activeTab {
+                finishPageOvershoot(tab: tab, velocity: 0.0)
+                tab.setPinchInteractionActive(false)
+            } else {
+                needsResetPageScaleOnEnd = false
+            }
+        }
+    }
+
+    func endPhysicalGestureIfNeeded(activeTab: BrowserTabEngine?) {
+        touchingFingerCount = 0
+        guard mode == .pageOvershoot else {
+            pendingOvershootEndOnPhysicalRelease = false
+            return
+        }
+        pendingOvershootEndOnPhysicalRelease = false
+        mode = .idle
+        if let tab = activeTab {
+            finishPageOvershoot(tab: tab, velocity: 0.0)
+            tab.setPinchInteractionActive(false)
+        } else {
+            needsResetPageScaleOnEnd = false
+        }
+    }
+
+    private func finishPageOvershoot(tab: BrowserTabEngine, velocity: CGFloat) {
+        tab.endPageOvershoot(velocity: velocity)
+        overshootScaleCurrent = 1.0
+        overshootVelocity = 0.0
+        if needsResetPageScaleOnEnd {
+            needsResetPageScaleOnEnd = false
+            if tab.pageScale > 1.001 {
+                tab.resetPageScale()
+            }
+        }
+    }
+
+    private func applyOvershootTick(deltaMag: CGFloat, timestamp: TimeInterval, tab: BrowserTabEngine) {
+        overshootAccum += deltaMag
+        let nextScale = Self.overshootScale(forAccum: overshootAccum)
+        let rawDt = timestamp - overshootLastTime
+        if rawDt >= 0.002 {
+            let instVel = (nextScale - overshootScaleCurrent) / CGFloat(rawDt)
+            if (instVel > 0 && overshootVelocity < 0) || (instVel < 0 && overshootVelocity > 0) {
+                overshootVelocity = instVel
+            } else {
+                overshootVelocity = overshootVelocity * 0.45 + instVel * 0.55
+            }
+        }
+        overshootLastTime = timestamp
+        overshootScaleCurrent = nextScale
+        let anchorInTab = tab.contentView.convert(overshootAnchorInWindow, from: nil)
+        tab.setPageOvershootScale(nextScale, anchorPoint: anchorInTab)
     }
 
     /// Processes an AppKit `.magnify` event. Returns `true` when consumed (Chromium must not see it).
@@ -88,31 +314,89 @@ final class PinchGestureCoordinator {
         guard context.mainPaneView.bounds.contains(ptInMain) || mode != .idle else { return false }
 
         if Self.debugPinch {
-            fputs("[pinch] phase=\(e.phase.rawValue) mag=\(e.magnification) mode=\(mode) hidden=\(overview.isHidden) target=\(overviewOpenTarget) trans=\(overview.isTransitioning) scale=\(tab.pageScale) pred=\(predictedScale) appPinch=\(tab.pageConsumesPinchZoom)\n", stderr)
+            fputs("[pinch] phase=\(e.phase.rawValue) mag=\(e.magnification) mode=\(mode) hidden=\(overview.isHidden) target=\(overviewOpenTarget) trans=\(overview.isTransitioning) scale=\(tab.pageScale) est=\(scaleTracker.estimatedScale) ov=\(tab.currentOvershootScale) appPinch=\(tab.pageConsumesPinchZoom)\n", stderr)
         }
 
         let began = e.phase.contains(.began) || e.phase.contains(.mayBegin)
         let ended = e.phase.contains(.ended) || e.phase.contains(.cancelled)
+        let twoFingersHeld = hasLiveTouchEvents && touchingFingerCount >= 2
 
         if began {
+            // Case 1: macOS sent a spurious `.ended` and restarted `.magnify` while 2+ physical fingers
+            // remained on the trackpad (even after holding motionless for >1s). Continue seamlessly without
+            // resetting `overshootAccum` or snapping back to 1.0x.
+            if mode == .pageOvershoot && pendingOvershootEndOnPhysicalRelease && twoFingersHeld {
+                pendingOvershootEndOnPhysicalRelease = false
+                beganPassedToChromium = false
+                overshootLastTime = e.timestamp
+                overshootVelocity = 0.0
+                if e.phase.contains(.began) && abs(e.magnification) > 0.0001 {
+                    if overshootAccum + e.magnification > Self.overshootExitHysteresis {
+                        // Immediate outward reversal right on resumed `.began`: clear overshoot and pass `.began` to Chromium.
+                        let excess = (overshootAccum + e.magnification) - Self.overshootExitHysteresis
+                        tab.setPageOvershootScale(1.0)
+                        overshootAccum = 0.0
+                        overshootScaleCurrent = 1.0
+                        needsResetPageScaleOnEnd = false
+                        scaleTracker.resumeFromOvershoot(initialPositiveMag: excess, time: e.timestamp)
+                        mode = .chromiumZoom
+                        beganPassedToChromium = overview.isHidden
+                        return !beganPassedToChromium
+                    }
+                    applyOvershootTick(deltaMag: e.magnification, timestamp: e.timestamp, tab: tab)
+                }
+                return true
+            }
+
+            if mode == .pageOvershoot {
+                finishPageOvershoot(tab: tab, velocity: 0.0)
+            }
+
             pinchEndGeneration += 1
+            let activeOvershoot = tab.isNativeInternalPage ? 1.0 : tab.currentOvershootScale
+
+            // Case 2: User placed fingers back down while an overshoot spring-back is still in flight.
+            // Catch the spring at its exact live scale (zero jump!) and NEVER launch Tab Overview.
+            if activeOvershoot < 0.999 && overview.isHidden && !tab.isNativeInternalPage && !tab.pageConsumesPinchZoom {
+                tab.setPinchInteractionActive(true)
+                mode = .pageOvershoot
+                startedAtBaseScale = false
+                scaleTracker.begin(currentScale: 1.0)
+                overshootAccum = -Self.inverseRubberBand(1.0 - activeOvershoot, dimension: Self.overshootDimension)
+                overshootScaleCurrent = activeOvershoot
+                overshootVelocity = 0.0
+                overshootLastTime = e.timestamp
+                overshootAnchorInWindow = e.locationInWindow
+                needsResetPageScaleOnEnd = false
+                pendingOvershootEndOnPhysicalRelease = false
+
+                let anchorInTab = tab.contentView.convert(overshootAnchorInWindow, from: nil)
+                tab.setPageOvershootScale(activeOvershoot, anchorPoint: anchorInTab)
+                if e.phase.contains(.began) && abs(e.magnification) > 0.0001 {
+                    applyOvershootTick(deltaMag: e.magnification, timestamp: e.timestamp, tab: tab)
+                }
+                // Prime Chromium on zero/negative `.began` so reversing outward past 1.0x zooms seamlessly.
+                beganPassedToChromium = (e.magnification <= 0.0001)
+                return !beganPassedToChromium
+            }
+
+            // Case 3: Fresh pinch gesture from idle.
             let currentScale = tab.isNativeInternalPage ? 1.0 : max(1.0, tab.pageScale)
             tab.setPinchInteractionActive(true)
             mode = .undecided
             startedAtBaseScale = (currentScale <= 1.001)
-            gestureStartScale = currentScale
-            predictedScale = currentScale
-            lastReportedScale = currentScale
-            hasObservedScaleChange = false
-            deltaSinceReport = 0.0
+            scaleTracker.begin(currentScale: currentScale)
             pinchAccum = 0.0
-            passThroughAccum = 0.0
             pinchProgress = 1.0
             pinchVelocity = 0.0
             pinchLastTime = e.timestamp
             overshootAccum = 0.0
+            overshootScaleCurrent = 1.0
+            overshootVelocity = 0.0
+            overshootLastTime = e.timestamp
             overshootAnchorInWindow = e.locationInWindow
             needsResetPageScaleOnEnd = false
+            pendingOvershootEndOnPhysicalRelease = false
             if e.phase.contains(.began) && abs(e.magnification) > 0.0001 {
                 pinchAccum = e.magnification
             }
@@ -128,6 +412,7 @@ final class PinchGestureCoordinator {
             if ended { tab.setPinchInteractionActive(false) }
             return false
         }
+
         if ended {
             if mode == .openingOverview || mode == .closingOverview {
                 // Ending the pinch lets the page sample its top-edge color (a GPU readback) ~30 ms later, which
@@ -138,10 +423,11 @@ final class PinchGestureCoordinator {
                     guard let self, self.pinchEndGeneration == gen else { return }
                     tab.setPinchInteractionActive(false)
                 }
-            } else {
+            } else if !(mode == .pageOvershoot && twoFingersHeld) {
                 tab.setPinchInteractionActive(false)
             }
         }
+
         pinchAccum += e.magnification
 
         if mode == .undecided {
@@ -209,12 +495,9 @@ final class PinchGestureCoordinator {
             } else {
                 // Native 120Hz Chromium compositor zoom (or web-app custom pinch zoom on maps/canvas/PDF).
                 mode = .chromiumZoom
-                passThroughAccum = pinchAccum
                 let reportedScale = tab.isNativeInternalPage ? 1.0 : max(1.0, tab.pageScale)
-                lastReportedScale = reportedScale
-                hasObservedScaleChange = abs(reportedScale - gestureStartScale) > 0.001
-                deltaSinceReport = 0.0
-                predictedScale = reportedScale
+                scaleTracker.begin(currentScale: reportedScale)
+                scaleTracker.cumulativePassThroughMag = pinchAccum
                 return false
             }
         }
@@ -226,44 +509,26 @@ final class PinchGestureCoordinator {
                 tab.refreshPageScaleFromEngine()
                 return false
             }
-            passThroughAccum += e.magnification
             if (e.timestamp - lastEngineScaleRefreshTime) >= 0.032 {
                 lastEngineScaleRefreshTime = e.timestamp
                 tab.refreshPageScaleFromEngine()
             }
-            // Chromium's RenderWidgetHostViewCocoa absorbs a ~0.35–0.40 magnification deadzone before unlocking
-            // GesturePinchBegin, and once unlocked reports visualViewport.scale at 120Hz with ~1 frame of IPC latency.
-            // Anchor strictly to `reportedScale` plus at most 2 frames of post-unlock delta so zooming back out from
-            // > 1.0x NEVER prematurely triggers `.pageOvershoot` while the page is still zoomed in.
             let reportedScale = tab.isNativeInternalPage ? 1.0 : max(1.0, tab.pageScale)
-            if abs(reportedScale - lastReportedScale) > 0.0005 {
-                lastReportedScale = reportedScale
-                hasObservedScaleChange = true
-                deltaSinceReport = 0.0
-            } else if hasObservedScaleChange || gestureStartScale <= 1.03 {
-                deltaSinceReport = max(-0.06, min(0.06, deltaSinceReport + e.magnification))
-            }
-            if hasObservedScaleChange || gestureStartScale <= 1.03 {
-                predictedScale = max(1.0, min(4.0, lastReportedScale * max(0.85, 1.0 + deltaSinceReport)))
-            } else {
-                // Chromium has not unlocked its pinch slop threshold yet; only allow entering overshoot if
-                // starting near 1.0x or once cumulative pinch-out clearly exceeds Chromium's deadzone + start scale.
-                let conservativeUnreported = gestureStartScale * exp(min(0.0, passThroughAccum + 0.45))
-                predictedScale = max(1.0, min(reportedScale, max(reportedScale > 1.08 ? 1.02 : 1.0, conservativeUnreported)))
-            }
-            let effectiveScale = min(reportedScale, predictedScale)
-
-            // When zooming out on a regular webpage (not an interactive canvas/map), wait until Chromium's
-            // GPU compositor actually finishes returning to ~1.0x (`reportedScale <= 1.005`) before entering
-            // `.pageOvershoot`. Calling `Emulation.resetPageScaleFactor` while `reportedScale > 1.005` snaps
-            // the viewport abruptly and stalls the renderer via DevTools IPC.
-            if e.magnification < 0 && reportedScale <= 1.005 && effectiveScale <= 1.002 && !tab.isNativeInternalPage && !tab.pageConsumesPinchZoom {
-                // Defer Emulation.resetPageScaleFactor until gesture end so DevTools IPC never stalls mid-pinch.
+            let shouldOvershoot = scaleTracker.evaluateInwardCrossing(
+                magnification: e.magnification,
+                reportedScale: reportedScale,
+                time: e.timestamp
+            )
+            if shouldOvershoot && !tab.isNativeInternalPage && !tab.pageConsumesPinchZoom {
+                // Defer Emulation.resetPageScaleFactor until release so DevTools IPC never stalls mid-pinch.
                 if reportedScale > 1.001 {
                     needsResetPageScaleOnEnd = true
                 }
                 mode = .pageOvershoot
                 overshootAccum = 0.0
+                overshootScaleCurrent = 1.0
+                overshootVelocity = 0.0
+                overshootLastTime = e.timestamp
                 overshootAnchorInWindow = e.locationInWindow
                 fallthrough
             }
@@ -271,33 +536,51 @@ final class PinchGestureCoordinator {
 
         case .pageOvershoot:
             if ended {
-                mode = .idle
-                tab.endPageOvershoot()
-                if needsResetPageScaleOnEnd {
-                    needsResetPageScaleOnEnd = false
-                    if tab.pageScale > 1.001 {
-                        tab.resetPageScale()
-                    }
+                if twoFingersHeld {
+                    // 2+ physical fingers are still touching the trackpad: hold rubber-band until fingers lift.
+                    pendingOvershootEndOnPhysicalRelease = true
+                    overshootVelocity = 0.0
+                    let forwardEnd = beganPassedToChromium
+                    beganPassedToChromium = false
+                    return !forwardEnd
                 }
+                mode = .idle
+                pendingOvershootEndOnPhysicalRelease = false
+                let pauseDt = e.timestamp - overshootLastTime
+                let releaseVel: CGFloat = (pauseDt > 0.05 && abs(e.magnification) < 0.0001) ? 0.0 : overshootVelocity
+                finishPageOvershoot(tab: tab, velocity: releaseVel)
                 return !beganPassedToChromium
             }
-            overshootAccum += e.magnification
-            if overshootAccum > 0 {
-                // User reversed outward past 1.0x: snap overshoot cleanly to 1.0x without a competing spring.
+            pendingOvershootEndOnPhysicalRelease = false
+            let nextAccum = overshootAccum + e.magnification
+
+            if nextAccum > Self.overshootExitHysteresis {
+                // User genuinely reversed outward past 1.0x: hand back cleanly to Chromium zoom.
+                let excess = nextAccum - Self.overshootExitHysteresis
+                overshootAccum = 0.0
+                overshootScaleCurrent = 1.0
+                overshootVelocity = 0.0
                 tab.setPageOvershootScale(1.0)
                 needsResetPageScaleOnEnd = false
-                gestureStartScale = 1.0
-                lastReportedScale = 1.0
-                hasObservedScaleChange = true
-                deltaSinceReport = overshootAccum
-                passThroughAccum = overshootAccum
-                predictedScale = max(1.0, min(4.0, 1.0 + overshootAccum))
+                scaleTracker.resumeFromOvershoot(initialPositiveMag: excess, time: e.timestamp)
                 mode = .chromiumZoom
                 return false
             }
-            let scale = 1.0 - Self.rubberBand(-overshootAccum, dimension: 0.22)
-            let anchorInTab = tab.contentView.convert(overshootAnchorInWindow, from: nil)
-            tab.setPageOvershootScale(scale, anchorPoint: anchorInTab)
+
+            if nextAccum >= 0 {
+                // Inside 0...hysteresis band: visually sit cleanly at exact 1.0x (never frozen below 1.0x)
+                // while absorbing tiny trackpad micro-jitter before handing back to Chromium.
+                overshootAccum = nextAccum
+                if overshootScaleCurrent < 0.9999 {
+                    overshootScaleCurrent = 1.0
+                    overshootVelocity = 0.0
+                    overshootLastTime = e.timestamp
+                    tab.setPageOvershootScale(1.0)
+                }
+                return true
+            }
+
+            applyOvershootTick(deltaMag: e.magnification, timestamp: e.timestamp, tab: tab)
             return true
 
         case .swallow:
@@ -336,7 +619,18 @@ final class PinchGestureCoordinator {
 
     static func rubberBand(_ overflow: CGFloat, dimension: CGFloat) -> CGFloat {
         guard overflow > 0, dimension > 0 else { return 0 }
-        return (1.0 - 1.0 / (overflow * 0.55 / dimension + 1.0)) * dimension
+        return (1.0 - 1.0 / (overflow * rubberBandConstant / dimension + 1.0)) * dimension
+    }
+
+    static func inverseRubberBand(_ offset: CGFloat, dimension: CGFloat) -> CGFloat {
+        guard offset > 0, dimension > 0 else { return 0 }
+        let clamped = min(offset, dimension * 0.995)
+        return (dimension / rubberBandConstant) * (clamped / (dimension - clamped))
+    }
+
+    static func overshootScale(forAccum accum: CGFloat) -> CGFloat {
+        guard accum < 0 else { return 1.0 }
+        return max(minOvershootScale, 1.0 - rubberBand(-accum, dimension: overshootDimension))
     }
 
     static func unitVelocity(widthVelocity dw: CGFloat, from: NSRect, to: NSRect, cap: Double) -> Double {

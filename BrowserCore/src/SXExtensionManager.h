@@ -24,6 +24,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Makes Chromium's per-extension incognito access match the registry's `allowInPrivate`. Cheap when in sync
 /// (reads the prefs file only). Call after the global context is initialized.
 - (void)reconcilePrivateBrowsingAccessWithRetries:(int)retries;
+/// Waits briefly at startup for private-browsing reconciliation and dynamic content-script re-registration
+/// (cleared on launch by `--load-extension`) before initial/restored tabs start loading, bounded by a short timeout.
+/// Always invokes `completion` on the main queue.
+- (void)waitForStartupExtensionsReadyWithCompletion:(void (^)(void))completion;
 /// Records Chromium's session-ID counter (tab IDs are allocated from it) so service workers can find tabs that
 /// `chrome.tabs.query` does not enumerate. Call on the CEF UI thread once the context is initialized.
 - (void)captureSessionIDBase;

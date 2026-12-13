@@ -2376,6 +2376,7 @@ static void SXApplyPreferencesDictionaryToContext(
 @interface SXEngineRuntime (SXIncognitoInternal)
 - (CefRefPtr<CefRequestContext>)sharedIncognitoRequestContext;
 - (nullable NSDictionary<NSString *, id> *)cachedPreferencesCopy;
+- (BOOL)isReadyToCreateTabBrowsers;
 - (void)notifyNavigationBurst;
 - (void)noteScrollInteractionActiveChanged:(BOOL)active;
 - (void)notePinchInteractionActiveChanged:(BOOL)active;
@@ -2463,11 +2464,15 @@ static void SXApplyPreferencesDictionaryToContext(
 @property (nonatomic, strong) SXTopEdgeColorSampler *colorSampler;
 @property (nonatomic, strong, nullable) NSTimer *overshootSpringTimer;
 @property (nonatomic, strong, nullable) CADisplayLink *overshootDisplayLink API_AVAILABLE(macos(14.0));
-@property (nonatomic, assign) CGFloat currentOvershootScale;
+@property (nonatomic, readwrite) CGFloat currentOvershootScale;
 @property (nonatomic, assign) CFTimeInterval overshootSpringStart;
-@property (nonatomic, assign) CGFloat overshootSpringFrom;
+@property (nonatomic, assign) double overshootSpringX0;
+@property (nonatomic, assign) double overshootSpringV0;
 @property (nonatomic, assign) NSPoint overshootAnchor;
 @property (nonatomic, assign) BOOL hasOvershootAnchor;
+@property (nonatomic, weak, nullable) CALayer *overshootTargetLayer;
+@property (nonatomic, assign) BOOL overshootModifiedMasksToBounds;
+@property (nonatomic, assign) BOOL overshootSavedMasksToBounds;
 
 @property (nonatomic, readwrite, copy) NSString *tabIdentifier;
 @property (nonatomic, readwrite, strong, nullable) NSURL *currentURL;
@@ -3645,6 +3650,10 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     return;
   }
   if (hidden) {
+    if (_currentOvershootScale < 0.9995 || _overshootSpringTimer || _overshootDisplayLink) {
+      [self stopOvershootAnimation];
+      [self applyHostOvershootTransform:1.0];
+    }
     if (_browser && _browser->GetHost()) {
       _browser->GetHost()->SetFocus(false);
     }
@@ -3753,7 +3762,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   if (_browserCreationRequested || _isClosed) {
     return;
   }
-  if (![self.runtime isContextInitialized]) {
+  if (![self.runtime isReadyToCreateTabBrowsers]) {
     return;
   }
   _browserCreationRequested = YES;
@@ -3971,7 +3980,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
 - (void)syncHostCanvasBackgroundColor {
   if (!self.hostView) return;
   self.hostView.wantsLayer = YES;
-  NSColor *target = self.pageBackgroundColor ?: [self defaultPrepaintCanvasColor];
+  NSColor *target = self.pageBackgroundColor ?: self.lastSampledTopEdgeColor ?: [self defaultPrepaintCanvasColor];
   NSColor *srgb = [target colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: target;
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
@@ -5409,7 +5418,15 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 
 - (void)resetPageScale {
   _pageScale = 1.0;
-  [self applyHostOvershootTransform:1.0];
+  // Preserve an active overshoot spring-back (e.g. residual micro-zoom release);
+  // otherwise clear any static overshoot transform immediately (e.g. Cmd+0).
+  BOOL springActive = (_overshootSpringTimer != nil);
+  if (@available(macOS 14.0, *)) {
+    if (_overshootDisplayLink != nil) springActive = YES;
+  }
+  if (!springActive) {
+    [self applyHostOvershootTransform:1.0];
+  }
   if (_client && _browser && !_isClosed) {
     _client->ResetPageScaleFactor();
   }
@@ -5427,54 +5444,148 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   }
 }
 
+- (nullable NSView *)overshootTargetView {
+  SXBrowserHostView *host = self.hostView;
+  if (!host) return nil;
+  Class wcvCls = NSClassFromString(@"WebContentsViewCocoa");
+  for (NSView *sub in host.subviews) {
+    if (sub == host.devToolsContainer ||
+        sub == host.devToolsSplitter ||
+        sub == host.devToolsControlBar) {
+      continue;
+    }
+    if (wcvCls && [sub isKindOfClass:wcvCls] && sub.layer) {
+      return sub;
+    }
+  }
+  return host;
+}
+
+- (void)clearOvershootLayerTransform:(nullable CALayer *)layer restoreMasks:(BOOL)restoreMasks {
+  if (!layer) return;
+  layer.sublayerTransform = CATransform3DIdentity;
+  if (layer == self.hostView.layer) {
+    layer.transform = CATransform3DIdentity;
+  }
+  if (restoreMasks && _overshootModifiedMasksToBounds) {
+    layer.masksToBounds = _overshootSavedMasksToBounds;
+    _overshootModifiedMasksToBounds = NO;
+  }
+}
+
 - (void)applyHostOvershootTransform:(CGFloat)scale {
-  _currentOvershootScale = scale;
-  CALayer *layer = self.hostView.layer;
-  if (!layer) {
+  CGFloat clamped = MAX(0.70, MIN(1.0, scale));
+  _currentOvershootScale = (clamped >= 0.9995) ? 1.0 : clamped;
+
+  NSView *targetView = [self overshootTargetView];
+  CALayer *targetLayer = targetView.layer ?: self.hostView.layer;
+
+  if (_currentOvershootScale >= 0.9995) {
+    _hasOvershootAnchor = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CALayer *prevLayer = _overshootTargetLayer;
+    if (prevLayer) {
+      [self clearOvershootLayerTransform:prevLayer restoreMasks:YES];
+      _overshootTargetLayer = nil;
+    }
+    if (targetLayer && targetLayer != prevLayer) {
+      [self clearOvershootLayerTransform:targetLayer restoreMasks:NO];
+    }
+    if (self.hostView.layer && self.hostView.layer != prevLayer && self.hostView.layer != targetLayer) {
+      [self clearOvershootLayerTransform:self.hostView.layer restoreMasks:NO];
+    }
+    [CATransaction commit];
     return;
   }
+
+  if (!targetView || !targetLayer) {
+    return;
+  }
+
+  // Keep host canvas color synced to the page's background so surrounding gutters match seamlessly.
+  if (self.hostView.layer && self.hostView.layer.backgroundColor == NULL) {
+    [self syncHostCanvasBackgroundColor];
+  }
+
+  NSPoint localAnchor = NSZeroPoint;
+  if (_hasOvershootAnchor) {
+    localAnchor = (targetView == self.hostView)
+        ? _overshootAnchor
+        : [targetView convertPoint:_overshootAnchor fromView:self.hostView];
+  }
+
+  CGRect b = targetLayer.bounds;
+  CGFloat ax = _hasOvershootAnchor
+      ? MAX(CGRectGetMinX(b), MIN(CGRectGetMaxX(b), localAnchor.x))
+      : CGRectGetMidX(b);
+  CGFloat ay = _hasOvershootAnchor
+      ? MAX(CGRectGetMinY(b), MIN(CGRectGetMaxY(b), localAnchor.y))
+      : CGRectGetMidY(b);
+  CGFloat ox = b.origin.x + targetLayer.anchorPoint.x * b.size.width;
+  CGFloat oy = b.origin.y + targetLayer.anchorPoint.y * b.size.height;
+  CGFloat dx = ax - ox;
+  CGFloat dy = ay - oy;
+
+  CATransform3D t = CATransform3DMakeTranslation(dx, dy, 0.0);
+  t = CATransform3DScale(t, _currentOvershootScale, _currentOvershootScale, 1.0);
+  t = CATransform3DTranslate(t, -dx, -dy, 0.0);
+
+  // Pure browser-process 120Hz GPU compositor transform via `sublayerTransform`:
+  // - Never triggers Blink layout, style recalc, or fixed-element containing-block detachment.
+  // - AppKit never overwrites `sublayerTransform` during view layout passes.
+  // - Leaves docked DevTools completely untouched when targeting `WebContentsViewCocoa`.
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  if (scale >= 0.9995) {
-    layer.transform = CATransform3DIdentity;
-    _hasOvershootAnchor = NO;
-  } else {
-    CGSize sz = self.hostView.bounds.size;
-    CGFloat ax = _hasOvershootAnchor ? MAX(0.0, MIN(sz.width, _overshootAnchor.x)) : (sz.width * 0.5);
-    CGFloat ay = _hasOvershootAnchor ? MAX(0.0, MIN(sz.height, _overshootAnchor.y)) : (sz.height * 0.5);
-    CATransform3D t = CATransform3DMakeTranslation(ax, ay, 0);
-    t = CATransform3DScale(t, scale, scale, 1.0);
-    t = CATransform3DTranslate(t, -ax, -ay, 0);
-    layer.transform = t;
+  CALayer *prevLayer = _overshootTargetLayer;
+  if (prevLayer && prevLayer != targetLayer) {
+    [self clearOvershootLayerTransform:prevLayer restoreMasks:YES];
   }
+  if (_overshootTargetLayer != targetLayer) {
+    _overshootTargetLayer = targetLayer;
+    if (targetView != self.hostView && !targetLayer.masksToBounds) {
+      _overshootSavedMasksToBounds = targetLayer.masksToBounds;
+      _overshootModifiedMasksToBounds = YES;
+      targetLayer.masksToBounds = YES;
+    } else {
+      _overshootModifiedMasksToBounds = NO;
+    }
+  }
+  if (self.hostView.layer && !CATransform3DIsIdentity(self.hostView.layer.transform)) {
+    self.hostView.layer.transform = CATransform3DIdentity;
+  }
+  targetLayer.sublayerTransform = t;
   [CATransaction commit];
 }
 
 - (void)setPageOvershootScale:(CGFloat)scale {
   [self stopOvershootAnimation];
   _hasOvershootAnchor = NO;
-  CGFloat clamped = MAX(0.75, MIN(1.0, scale));
-  [self applyHostOvershootTransform:clamped];
+  [self applyHostOvershootTransform:scale];
 }
 
 - (void)setPageOvershootScale:(CGFloat)scale anchorPoint:(NSPoint)anchorPoint {
   [self stopOvershootAnimation];
   _overshootAnchor = anchorPoint;
   _hasOvershootAnchor = YES;
-  CGFloat clamped = MAX(0.75, MIN(1.0, scale));
-  [self applyHostOvershootTransform:clamped];
+  [self applyHostOvershootTransform:scale];
 }
 
 - (void)stepOvershootSpring {
   double t = MAX(0.0, CACurrentMediaTime() - _overshootSpringStart);
-  double w = 16.0;
-  double decay = (1.0 + w * t) * std::exp(-w * t);
-  if (decay < 0.002 || t > 0.6) {
+  static const double kOmega = 18.0;
+  double e = std::exp(-kOmega * t);
+  double x0 = _overshootSpringX0;
+  double v0 = _overshootSpringV0;
+  double c2 = v0 + kOmega * x0;
+  double x = (x0 + c2 * t) * e;
+  double v = (v0 - kOmega * c2 * t) * e;
+  if ((std::fabs(x) < 0.0004 && std::fabs(v) < 0.005) || t > 0.55) {
     [self stopOvershootAnimation];
     [self applyHostOvershootTransform:1.0];
     return;
   }
-  CGFloat nextScale = 1.0 - (1.0 - _overshootSpringFrom) * (CGFloat)decay;
+  CGFloat nextScale = MAX(0.70, MIN(1.0, (CGFloat)(1.0 + x)));
   [self applyHostOvershootTransform:nextScale];
 }
 
@@ -5484,15 +5595,28 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
 }
 
 - (void)endPageOvershoot {
+  [self endPageOvershootWithVelocity:0.0];
+}
+
+- (void)endPageOvershootWithVelocity:(CGFloat)velocity {
   [self stopOvershootAnimation];
   CGFloat from = _currentOvershootScale;
   if (from >= 0.9995) {
     [self applyHostOvershootTransform:1.0];
     return;
   }
-  _overshootSpringFrom = from;
+  static const double kOmega = 18.0;
+  double x0 = (double)(from - 1.0); // negative displacement from 1.0
+  // Clamp outward velocity strictly below `-kOmega * x0` so critically-damped return
+  // stays monotonic and never overshoots above 1.0x.
+  double maxOutwardV = -kOmega * x0 * 0.85;
+  double clampedV = std::isfinite((double)velocity)
+      ? fmax(-0.85, fmin(maxOutwardV, (double)velocity))
+      : 0.0;
+  _overshootSpringX0 = x0;
+  _overshootSpringV0 = clampedV;
   _overshootSpringStart = CACurrentMediaTime();
-  // Critically damped Safari spring back: x(t) = (1 + W*t) * e^(-W*t), W = 16 (~0.35s)
+
   if (@available(macOS 14.0, *)) {
     if (self.hostView.window) {
       CADisplayLink *link = [self.hostView displayLinkWithTarget:self selector:@selector(handleOvershootDisplayLink:)];
@@ -8669,6 +8793,7 @@ static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
   CefRefPtr<CefRequestContext> _incognitoRequestContext;
   BOOL _cefLoaded;
   BOOL _contextInitialized;
+  BOOL _startupExtensionsReady;
   BOOL _reentrancyDetected;
   BOOL _isPumping;
   std::atomic<bool> _immediatePumpPending;
@@ -8996,6 +9121,10 @@ static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
   return _contextInitialized;
 }
 
+- (BOOL)isReadyToCreateTabBrowsers {
+  return _contextInitialized && _startupExtensionsReady;
+}
+
 - (nullable NSDictionary<NSString *, id> *)cachedPreferencesCopy {
   std::lock_guard<std::mutex> lock(_prefsMutex);
   return _latestPreferences;
@@ -9012,16 +9141,22 @@ static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
         },
         globalCtx)));
   }
+  __weak SXEngineRuntime *weakSelf = self;
   CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(^{
     [[SXExtensionManager sharedManager] captureSessionIDBase];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SXEngineRuntime *strongSelf = weakSelf;
+      if (!strongSelf) return;
+      [[SXExtensionManager sharedManager] waitForStartupExtensionsReadyWithCompletion:^{
+        SXEngineRuntime *innerSelf = weakSelf;
+        if (!innerSelf) return;
+        innerSelf->_startupExtensionsReady = YES;
+        for (SXBrowserTab *tab in [innerSelf.mutableTabs copy]) {
+          [tab createChromiumBrowserIfNeeded];
+        }
+      }];
+    });
   })));
-  for (SXBrowserTab *tab in [self.mutableTabs copy]) {
-    [tab createChromiumBrowserIfNeeded];
-  }
-  // Command-line extensions finish loading shortly after the context is up.
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-    [[SXExtensionManager sharedManager] reconcilePrivateBrowsingAccessWithRetries:2];
-  });
 }
 
 - (void)notifyNavigationBurst {
@@ -10003,6 +10138,7 @@ static void SXQuitLog(const char *step) {
   [self.mutableTabs removeAllObjects];
   self.initialized = NO;
   _contextInitialized = NO;
+  _startupExtensionsReady = NO;
 
   // Only invoke CefShutdown() when every CefBrowser has cleanly reached OnBeforeClose;
   // calling CefShutdown() with a wedged browser still alive triggers a fatal CEF SIGTRAP.

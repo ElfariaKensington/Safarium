@@ -1,5 +1,39 @@
 import AppKit
+import Darwin
 import UniformTypeIdentifiers
+
+enum AppBrandManager {
+    private typealias GetCurrentASNFn = @convention(c) () -> UnsafeRawPointer?
+    private typealias SetInfoItemFn = @convention(c) (Int32, UnsafeRawPointer, CFString, CFTypeRef?, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+
+    private struct LaunchServicesHandles {
+        let getASN: GetCurrentASNFn
+        let setInfoItem: SetInfoItemFn
+        let displayNameKey: CFString
+    }
+
+    private static let lsHandles: LaunchServicesHandles? = {
+        guard let cs = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY),
+              let getASNSym = dlsym(cs, "_LSGetCurrentApplicationASN"),
+              let setInfoSym = dlsym(cs, "_LSSetApplicationInformationItem"),
+              let keySym = dlsym(cs, "_kLSDisplayNameKey") else {
+            return nil
+        }
+        return LaunchServicesHandles(
+            getASN: unsafeBitCast(getASNSym, to: GetCurrentASNFn.self),
+            setInfoItem: unsafeBitCast(setInfoSym, to: SetInfoItemFn.self),
+            displayNameKey: keySym.assumingMemoryBound(to: CFString.self).pointee
+        )
+    }()
+
+    /// Updates LaunchServices' `_kLSDisplayNameKey` for the running process so macOS's menu bar,
+    /// Cmd+Tab switcher, Dock tooltip, Force Quit dialog, and Activity Monitor reflect the chosen name.
+    @discardableResult
+    static func setLaunchServicesDisplayName(_ name: String) -> Bool {
+        guard let handles = lsHandles, let asn = handles.getASN() else { return false }
+        return handles.setInfoItem(-2, asn, handles.displayNameKey, name as CFString, nil) == noErr
+    }
+}
 
 enum AppIconManager {
     private static let stockSafariPaths: [String] = [
@@ -7,15 +41,67 @@ enum AppIconManager {
         "/Applications/Safari.app"
     ]
 
-    static func stockSafariIcon() -> NSImage? {
+    private static var cachedStockIcon: NSImage?
+    private static var cachedStockAppearanceName: NSAppearance.Name?
+
+    private static func rasterize(_ source: NSImage, appearance: NSAppearance?) -> NSImage? {
+        let pixelSize = 1024
+        let pointSize: CGFloat = 512
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelSize,
+            pixelsHigh: pixelSize,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        rep.size = NSSize(width: pointSize, height: pointSize)
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            ctx.imageInterpolation = .high
+            let drawBlock = {
+                source.draw(
+                    in: NSRect(x: 0, y: 0, width: pointSize, height: pointSize),
+                    from: .zero,
+                    operation: .copy,
+                    fraction: 1.0
+                )
+            }
+            if let appearance {
+                appearance.performAsCurrentDrawingAppearance(drawBlock)
+            } else {
+                drawBlock()
+            }
+            ctx.flushGraphics()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let rendered = NSImage(size: NSSize(width: pointSize, height: pointSize))
+        rendered.addRepresentation(rep)
+        return rendered
+    }
+
+    static func stockSafariIcon(forceRefresh: Bool = false) -> NSImage? {
+        let currentAppearance = NSApp?.effectiveAppearance
+        let appearanceName = currentAppearance?.bestMatch(from: [.darkAqua, .aqua])
+        if !forceRefresh, let cached = cachedStockIcon, cachedStockAppearanceName == appearanceName {
+            return cached.copy() as? NSImage ?? cached
+        }
+
         let fm = FileManager.default
         for rawPath in stockSafariPaths where fm.fileExists(atPath: rawPath) {
             // Resolve symlinks first (/Applications/Safari.app is a symlink to the Cryptex bundle);
             // otherwise NSWorkspace.icon(forFile:) returns an alias-badged icon with a shortcut arrow.
             let resolvedPath = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path
-            // Icon Services images have a 32pt logical size even when they contain larger renditions.
-            // App-switcher consumers can flatten that dynamic image at 32px. Load Safari's original
-            // multi-resolution ICNS instead so Dock and Alt-Tab receive the full 512/1024px artwork.
+            // Prefer a full-resolution (>= 512px) ICNS if present, otherwise rasterize Icon Services'
+            // dynamic icon into a concrete 1024px bitmap matching the current system appearance so
+            // AppKit/Dock never flattens it to 32px or drops the dynamic rep on theme/Dock refreshes.
             if let bundle = Bundle(path: resolvedPath) {
                 let names = [bundle.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
                              bundle.object(forInfoDictionaryKey: "CFBundleIconName") as? String,
@@ -25,20 +111,36 @@ enum AppIconManager {
                     if let url = bundle.url(forResource: stem, withExtension: "icns"),
                        let image = NSImage(contentsOf: url), image.isValid,
                        (image.representations.map(\.pixelsWide).max() ?? 0) >= 512 {
-                        return image
+                        cachedStockIcon = image
+                        cachedStockAppearanceName = appearanceName
+                        return image.copy() as? NSImage ?? image
                     }
                 }
             }
             let icon = NSWorkspace.shared.icon(forFile: resolvedPath)
-            if icon.isValid, let copy = icon.copy() as? NSImage {
-                copy.size = NSSize(width: 512, height: 512)
-                return copy
+            if icon.isValid {
+                let finalImage: NSImage
+                if let rasterized = rasterize(icon, appearance: currentAppearance) {
+                    finalImage = rasterized
+                } else if let copy = icon.copy() as? NSImage {
+                    copy.size = NSSize(width: 512, height: 512)
+                    finalImage = copy
+                } else {
+                    continue
+                }
+                cachedStockIcon = finalImage
+                cachedStockAppearanceName = appearanceName
+                return finalImage.copy() as? NSImage ?? finalImage
             }
         }
         return nil
     }
 
     static func bundledSafariumIcon() -> NSImage? {
+        if let url = Bundle.main.url(forResource: "SafariumAppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let img = NSImage(contentsOf: url) {
             return img
@@ -46,12 +148,241 @@ enum AppIconManager {
         return NSImage(named: NSImage.applicationIconName)
     }
 
-    static func applyCurrentPreference() {
+    private static let bundleSyncQueue = DispatchQueue(label: "com.safarium.bundle-branding-sync", qos: .utility)
+
+    static func makeICNSData(from source: NSImage) -> Data? {
+        let entries: [(tag: String, px: Int)] = [
+            ("ic07", 128),
+            ("ic08", 256),
+            ("ic09", 512),
+            ("ic10", 1024)
+        ]
+        var body = Data()
+        for entry in entries {
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: entry.px,
+                pixelsHigh: entry.px,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else {
+                return nil
+            }
+            let pt = CGFloat(entry.px)
+            rep.size = NSSize(width: pt, height: pt)
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                ctx.imageInterpolation = .high
+                source.draw(
+                    in: NSRect(x: 0, y: 0, width: pt, height: pt),
+                    from: .zero,
+                    operation: .copy,
+                    fraction: 1.0
+                )
+                ctx.flushGraphics()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+            body.append(contentsOf: entry.tag.utf8)
+            var chunkLen = UInt32(8 + png.count).bigEndian
+            body.append(Data(bytes: &chunkLen, count: 4))
+            body.append(png)
+        }
+        var out = Data("icns".utf8)
+        var totalLen = UInt32(8 + body.count).bigEndian
+        out.append(Data(bytes: &totalLen, count: 4))
+        out.append(body)
+        return out
+    }
+
+    private static func runProcess(_ launchPath: String, _ arguments: [String]) -> (status: Int32, stdout: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: launchPath)
+        proc.arguments = arguments
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        } catch {
+            return (-1, "")
+        }
+    }
+
+    private static func resignBundlePreservingEntitlements(at bundlePath: String) {
+        // Prefer an installed Apple Development certificate (matching scripts/run.sh), else ad-hoc.
+        let findRes = runProcess("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])
+        var identities: [String] = []
+        if findRes.status == 0 {
+            for line in findRes.stdout.components(separatedBy: .newlines) {
+                if line.contains("Apple Development"), !line.contains("REVOKED") {
+                    let tokens = line.split(whereSeparator: { $0.isWhitespace })
+                    if tokens.count >= 2 {
+                        identities.append(String(tokens[1]))
+                    }
+                }
+            }
+        }
+        for id in identities {
+            let res = runProcess("/usr/bin/codesign", [
+                "--force", "--sign", id, "--preserve-metadata=entitlements", bundlePath
+            ])
+            if res.status == 0 {
+                return
+            }
+        }
+        _ = runProcess("/usr/bin/codesign", [
+            "--force", "--sign", "-", "--preserve-metadata=entitlements", bundlePath
+        ])
+    }
+
+    private static func updateDockPersistentLabel(bundleID: String, desiredLabel: String) -> Bool {
+        let domain = "com.apple.dock" as CFString
+        let key = "persistent-apps" as CFString
+        CFPreferencesAppSynchronize(domain)
+        guard let raw = CFPreferencesCopyAppValue(key, domain) as? [[String: Any]] else {
+            return false
+        }
+        var updated = raw
+        var changed = false
+        for i in updated.indices {
+            guard var tileData = updated[i]["tile-data"] as? [String: Any],
+                  (tileData["bundle-identifier"] as? String) == bundleID else {
+                continue
+            }
+            if (tileData["file-label"] as? String) != desiredLabel {
+                tileData["file-label"] = desiredLabel
+                updated[i]["tile-data"] = tileData
+                changed = true
+            }
+        }
+        guard changed else { return false }
+        CFPreferencesSetAppValue(key, updated as CFArray, domain)
+        CFPreferencesAppSynchronize(domain)
+        return true
+    }
+
+    /// Synchronizes the `.app` bundle's on-disk `AppIcon.icns`, `Info.plist` display name, and Dock
+    /// `file-label` so the chosen Safari/Safarium branding persists across quits, Dock restarts, and reboots.
+    static func syncPersistentBundleBranding(safariIcon: NSImage?, force: Bool = false) {
+        guard ProcessInfo.processInfo.environment["SAFARIUM_USER_DATA_DIR"] == nil else { return }
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension == "app" else { return }
+
         let useStock = BrowserSettings.shared.useStockSafariAppIcon
-        if useStock, let safariIcon = stockSafariIcon() {
+        let desiredName = BrowserSettings.shared.effectiveAppDisplayName
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.safarium.browser"
+        let icnsData = useStock ? safariIcon.flatMap { makeICNSData(from: $0) } : nil
+
+        bundleSyncQueue.async {
+            let fm = FileManager.default
+            let contentsURL = bundleURL.appendingPathComponent("Contents", isDirectory: true)
+            let resourcesURL = contentsURL.appendingPathComponent("Resources", isDirectory: true)
+            let stockIconURL = resourcesURL.appendingPathComponent("SafariAppIcon.icns")
+            let infoPlistURL = contentsURL.appendingPathComponent("Info.plist")
+
+            var bundleChanged = false
+
+            // Remove any legacy Icon\r custom icon detritus so IconServices reads CFBundleIconFile cleanly
+            // and codesign stays strictly valid.
+            let legacyIconURL = bundleURL.appendingPathComponent("Icon\r")
+            if fm.fileExists(atPath: legacyIconURL.path) {
+                try? fm.removeItem(at: legacyIconURL)
+                _ = runProcess("/usr/bin/xattr", ["-d", "com.apple.FinderInfo", bundleURL.path])
+                bundleChanged = true
+            }
+
+            // 1. Write SafariAppIcon.icns when stock icon is selected (using a distinct filename from AppIcon.icns
+            //    so macOS IconServices computes a fresh digest and never serves the stale cached Safarium icon).
+            let desiredIconFile = useStock ? "SafariAppIcon" : "AppIcon"
+            if useStock, let icnsData, (force || !fm.fileExists(atPath: stockIconURL.path)) {
+                if (try? icnsData.write(to: stockIconURL, options: .atomic)) != nil {
+                    bundleChanged = true
+                }
+            }
+
+            // 2. Sync CFBundleName, CFBundleDisplayName, and CFBundleIconFile in Info.plist
+            if let plistData = try? Data(contentsOf: infoPlistURL),
+               var plist = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any] {
+                let curName = plist["CFBundleName"] as? String
+                let curDisplay = plist["CFBundleDisplayName"] as? String
+                let curIconFile = plist["CFBundleIconFile"] as? String
+                if curName != desiredName || curDisplay != desiredName || curIconFile != desiredIconFile {
+                    plist["CFBundleName"] = desiredName
+                    plist["CFBundleDisplayName"] = desiredName
+                    plist["CFBundleIconFile"] = desiredIconFile
+                    if let outData = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
+                       (try? outData.write(to: infoPlistURL, options: .atomic)) != nil {
+                        bundleChanged = true
+                    }
+                }
+            }
+
+            // 3. Re-sign and re-register if the bundle changed
+            if bundleChanged {
+                resignBundlePreservingEntitlements(at: bundleURL.path)
+                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: bundleURL.path)
+                _ = runProcess(
+                    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                    ["-f", bundleURL.path]
+                )
+            }
+
+            // 4. Sync pinned Dock tile label
+            let dockLabelChanged = updateDockPersistentLabel(bundleID: bundleID, desiredLabel: desiredName)
+
+            if bundleChanged || dockLabelChanged {
+                if bundleChanged {
+                    // Clear Dock's per-user icon cache so Dock immediately reads the new CFBundleIconFile
+                    // instead of serving the previously cached icon when Safarium is quit or after a reboot.
+                    var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+                    if confstr(_CS_DARWIN_USER_CACHE_DIR, &buf, buf.count) > 0 {
+                        let cacheDir = String(cString: buf)
+                        let dockCacheURL = URL(fileURLWithPath: cacheDir, isDirectory: true)
+                            .appendingPathComponent("com.apple.dock.iconcache")
+                        try? fm.removeItem(at: dockCacheURL)
+                    }
+                }
+                DispatchQueue.main.async {
+                    NSWorkspace.shared.noteFileSystemChanged(bundleURL.path)
+                }
+                _ = runProcess("/usr/bin/killall", ["Dock"])
+            }
+        }
+    }
+
+    static func applyCurrentPreference(forceRefresh: Bool = false) {
+        let useStock = BrowserSettings.shared.useStockSafariAppIcon
+        if useStock, let safariIcon = stockSafariIcon(forceRefresh: forceRefresh) {
             NSApp.applicationIconImage = safariIcon
+            let tileSize = NSApp.dockTile.size
+            let imageView: NSImageView
+            if let existing = NSApp.dockTile.contentView as? NSImageView {
+                imageView = existing
+                imageView.frame = NSRect(origin: .zero, size: tileSize)
+            } else {
+                imageView = NSImageView(frame: NSRect(origin: .zero, size: tileSize))
+                imageView.imageScaling = .scaleProportionallyUpOrDown
+                imageView.imageAlignment = .alignCenter
+                NSApp.dockTile.contentView = imageView
+            }
+            imageView.image = safariIcon
+            NSApp.dockTile.display()
+            syncPersistentBundleBranding(safariIcon: safariIcon, force: forceRefresh)
         } else {
+            NSApp.dockTile.contentView = nil
             NSApp.applicationIconImage = bundledSafariumIcon()
+            NSApp.dockTile.display()
+            syncPersistentBundleBranding(safariIcon: nil, force: forceRefresh)
         }
     }
 }
@@ -96,6 +427,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var terminationSignalSources: [DispatchSourceSignal] = []
     private var workspacePowerOffObserver: NSObjectProtocol?
     private var workspaceSessionResignObserver: NSObjectProtocol?
+    private var workspaceIconRefreshObservers: [NSObjectProtocol] = []
+    private var distributedThemeObserver: NSObjectProtocol?
+    private var appAppearanceObservation: NSKeyValueObservation?
     private var sessionPersistWorkItem: DispatchWorkItem?
     private var lastPrivateWindowFrame: NSRect?
     private var closedNormalWindowFrames: [NSRect] = []
@@ -482,7 +816,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ProcessInfo.processInfo.processName = BrowserSettings.shared.effectiveAppDisplayName
         setupMainMenu()
         applyAppDisplayName()
-        DispatchQueue.main.async { [weak self] in if let self { AIGate.shared.start(app: self) } }
+        installAppIdentityObservers()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.applyAppDisplayName()
+            AppIconManager.applyCurrentPreference()
+            AIGate.shared.start(app: self)
+        }
         if ProcessInfo.processInfo.environment["SAFARIUM_FREEZE_DEBUG"] != nil {
             // Debug-only hook for automated animation measurements (scripts/flicker): toggles Tab Overview through the
             // same path as the toolbar button while the app stays in the background.
@@ -590,9 +930,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if key == BrowserSettings.Key.removeHistory {
                 AssetLoader.shared.pruneHistoryIfNeeded()
             } else if key == BrowserSettings.Key.useStockSafariAppIcon {
-                AppIconManager.applyCurrentPreference()
+                AppIconManager.applyCurrentPreference(forceRefresh: true)
             } else if key == BrowserSettings.Key.useSafariAppName {
                 self.applyAppDisplayName()
+                AppIconManager.syncPersistentBundleBranding(
+                    safariIcon: BrowserSettings.shared.useStockSafariAppIcon ? AppIconManager.stockSafariIcon() : nil,
+                    force: false
+                )
             } else if key == BrowserSettings.Key.showDeveloperFeatures {
                 self.developMenuItem?.isHidden = !BrowserSettings.shared.showDeveloperFeatures
             }
@@ -716,6 +1060,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         NotifyMeService.shared.refreshNotificationPermission()
+        if BrowserSettings.shared.useSafariAppName {
+            applyAppDisplayName()
+        }
+        if BrowserSettings.shared.useStockSafariAppIcon {
+            AppIconManager.applyCurrentPreference()
+        }
     }
 
     func applicationWillResignActive(_ notification: Notification) {
@@ -749,6 +1099,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(workspaceSessionResignObserver)
             self.workspaceSessionResignObserver = nil
         }
+        for observer in workspaceIconRefreshObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        workspaceIconRefreshObservers.removeAll()
+        if let distributedThemeObserver {
+            DistributedNotificationCenter.default().removeObserver(distributedThemeObserver)
+            self.distributedThemeObserver = nil
+        }
+        appAppearanceObservation?.invalidate()
+        appAppearanceObservation = nil
         guard !isWipingAllData else { return }
         persistAllStateImmediately(flushDisk: true)
         // Take every window off screen first: the engine shutdown below waits for page processes to close (up to a
@@ -802,8 +1162,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    private func installAppIdentityObservers() {
+        let refreshIdentity: (_ forceIconRefresh: Bool) -> Void = { [weak self] forceIconRefresh in
+            guard let self else { return }
+            if BrowserSettings.shared.useSafariAppName {
+                self.applyAppDisplayName()
+            }
+            if BrowserSettings.shared.useStockSafariAppIcon {
+                AppIconManager.applyCurrentPreference(forceRefresh: forceIconRefresh)
+            }
+        }
+
+        appAppearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { _, _ in
+            DispatchQueue.main.async {
+                refreshIdentity(true)
+            }
+        }
+
+        distributedThemeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            refreshIdentity(true)
+        }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let wakeNames: [NSNotification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ]
+        for name in wakeNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+                refreshIdentity(false)
+            }
+            workspaceIconRefreshObservers.append(obs)
+        }
+        let dockLaunchObs = wsCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            if app?.bundleIdentifier == "com.apple.dock" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    refreshIdentity(false)
+                }
+            }
+        }
+        workspaceIconRefreshObservers.append(dockLaunchObs)
+    }
+
     private func applyAppDisplayName() {
         let name = BrowserSettings.shared.effectiveAppDisplayName
+        AppBrandManager.setLaunchServicesDisplayName(name)
         ProcessInfo.processInfo.processName = name
         appMenuTopItem?.title = name
         appMenuRef?.title = name
@@ -811,6 +1224,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appExtensionsMenuItem?.title = "\(name) Extensions…"
         hideAppMenuItem?.title = "Hide \(name)"
         quitAppMenuItem?.title = "Quit \(name)"
+        appMenuRef?.update()
+    }
+
+    @objc private func showAboutPanelAction() {
+        let name = BrowserSettings.shared.effectiveAppDisplayName
+        var options: [NSApplication.AboutPanelOptionKey: Any] = [
+            .applicationName: name
+        ]
+        if let icon = NSApp.applicationIconImage {
+            options[.applicationIcon] = icon
+        }
+        NSApp.orderFrontStandardAboutPanel(options: options)
     }
 
     private func setupMainMenu() {
@@ -824,7 +1249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appMenu.delegate = self
         self.appMenuRef = appMenu
 
-        let aboutItem = makeMenuItem("About \(appName)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        let aboutItem = makeMenuItem("About \(appName)", action: #selector(showAboutPanelAction))
         self.aboutAppMenuItem = aboutItem
         appMenu.addItem(aboutItem)
         let extItem = makeMenuItem("\(appName) Extensions…", action: #selector(manageExtensionsAction))

@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import QuartzCore
 import ScreenCaptureKit
 
@@ -306,6 +307,10 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
     /// the whole screen inside it, which left the video smaller than the in-page one at hand-over.
     var fillsSourceRect = false
 
+    /// Intrinsic video aspect ratio (`videoWidth / videoHeight`) when known; keeps fullscreen picture geometry
+    /// exact even when the in-page video rect was partially clipped offscreen or styled with `object-fit: cover`.
+    var videoAspectRatio: CGFloat?
+
     /// The browser window the video came from (its page shows the placeholder while the tab is here).
     weak var browserWindow: NSWindow?
 
@@ -478,7 +483,14 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         super.init(window: win)
         win.delegate = self
         win.eventInterceptor = { [weak self, weak win] event in
-            guard let self, let win, [.magnify, .smartMagnify, .scrollWheel].contains(event.type) else { return false }
+            guard let self, let win else { return false }
+            if event.type == .gesture {
+                self.videoZoom.handleTouchEvent(event)
+                return false
+            }
+            guard [.magnify, .smartMagnify, .scrollWheel].contains(event.type) else {
+                return false
+            }
             if event.type != .scrollWheel {
                 self.dbg("zoom event type=\(event.type.rawValue) video=\(self.fillsSourceRect) entered=\(self.didFinalizeEnter) exiting=\(self.isExiting) transition=\(self.isTransitionInFlight) fs=\(self.isShownFullScreen)")
             }
@@ -497,6 +509,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         }
 
         rootView.wantsLayer = true
+        rootView.allowedTouchTypes = [.indirect]
         rootView.layer?.masksToBounds = false
         rootView.layer?.backgroundColor = NSColor.clear.cgColor
         rootView.frame = NSRect(origin: .zero, size: initialWindowFrame.size)
@@ -514,6 +527,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         // (`masksToBounds = false`) so macOS WindowServer can promote Chromium's HDR/EDR video
         // `CALayerHost` directly to a hardware display overlay without brightness oscillation.
         zoomView.wantsLayer = true
+        zoomView.allowedTouchTypes = [.indirect]
         zoomView.frame = NSRect(x: initialFrame.minX - initialWindowFrame.minX, y: initialFrame.minY - initialWindowFrame.minY,
                                 width: initialFrame.width, height: initialFrame.height)
         zoomView.autoresizingMask = [.width, .height]
@@ -522,6 +536,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         rootView.addSubview(zoomView)
 
         contentHostView.wantsLayer = true
+        contentHostView.allowedTouchTypes = [.indirect]
         contentHostView.frame = zoomView.bounds
         contentHostView.autoresizingMask = [.width, .height]
         contentHostView.isHidden = false
@@ -712,6 +727,8 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         let ar: CGFloat
         if let hint = aspectRatioHint, hint > 0.2, hint < 6.0 {
             ar = hint
+        } else if let known = videoAspectRatio, known > 0.2, known < 6.0 {
+            ar = known
         } else if fillsSourceRect {
             let src = resolvedSourceScreenRect(for: win)
             ar = src.height > 1 ? (src.width / src.height) : (bounds.width / max(1, bounds.height))
@@ -1158,12 +1175,17 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         guard transitionToken == token, !isExiting else { return }
         onWillStartEnterZoom?()
         let sourceRect = resolvedSourceScreenRect(for: window)
+        let localSourceRect = zoomView.convert(window.convertFromScreen(sourceRect), from: nil)
         let startTransform = transformForFittingContent(in: sourceRect, window: window)
         // Freeze the captured video frame (with HDR when available) for the ENTIRE enter animation while audio
         // keeps playing; reveal the live video and fade away the still only after both zoom and paint finish.
         let coverStill: CGImage? = fillsSourceRect ? latestStill?.image : nil
         enterStillCovering = coverStill != nil
         isFadingOutEnterStill = false
+        let picRect = fullscreenVideoPictureRectInRoot(window: window)
+        let localPicRect = NSRect(x: picRect.minX - zoomView.frame.minX,
+                                  y: picRect.minY - zoomView.frame.minY,
+                                  width: picRect.width, height: picRect.height)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1171,24 +1193,24 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         backdropView.layer?.removeAllAnimations()
         backdropView.layer?.opacity = 0.0
         zoomView.layer?.removeAllAnimations()
-        zoomView.pinnedTransform = startTransform
         contentHostView.isHidden = false
         contentHostView.alphaValue = 1.0
         if let coverStill {
-            let picRect = fullscreenVideoPictureRectInRoot(window: window)
-            let localPicRect = NSRect(x: picRect.minX - zoomView.frame.minX,
-                                      y: picRect.minY - zoomView.frame.minY,
-                                      width: picRect.width, height: picRect.height)
+            // Animate `enterStillLayer` directly from `localSourceRect` -> `localPicRect` (mirroring `preShrinkExit`),
+            // keeping `zoomView` at identity so clipped or `object-fit: cover` videos start pixel-exact on the page box
+            // without overflowing the toolbar or snapping on live reveal.
+            zoomView.pinnedTransform = CATransform3DIdentity
             contentHostView.layer?.opacity = 0.0
             configureDynamicRange(of: enterStillLayer, isHDR: latestStill?.isHDR == true)
             enterStillLayer.removeAllAnimations()
             enterStillLayer.contents = coverStill
             enterStillLayer.opacity = 1.0
-            enterStillLayer.frame = localPicRect
+            enterStillLayer.frame = localSourceRect
             enterStillLayer.isHidden = false
             exitStillLayer.removeAllAnimations()
             exitStillLayer.isHidden = true
         } else {
+            zoomView.pinnedTransform = startTransform
             contentHostView.layer?.opacity = 1.0
             enterStillLayer.isHidden = true
         }
@@ -1205,13 +1227,24 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             isTransitionInFlight = true
             applyFullscreenPresentationOptions()
             transitionToken &+= 1
-            runEnterZoom(duration: Self.sameSpaceEnterDuration) { [weak self] in
-                guard let self else { return }
-                self.isTransitionInFlight = false
-                self.isPresented = true
-                self.didEnterFullScreenReceived = true
-                self.enterAnimationFinished = true
-                self.finalizeEnterIfReady()
+            if coverStill != nil {
+                runEnterStillZoom(from: localSourceRect, to: localPicRect, duration: Self.sameSpaceEnterDuration) { [weak self] in
+                    guard let self else { return }
+                    self.isTransitionInFlight = false
+                    self.isPresented = true
+                    self.didEnterFullScreenReceived = true
+                    self.enterAnimationFinished = true
+                    self.finalizeEnterIfReady()
+                }
+            } else {
+                runEnterZoom(duration: Self.sameSpaceEnterDuration) { [weak self] in
+                    guard let self else { return }
+                    self.isTransitionInFlight = false
+                    self.isPresented = true
+                    self.didEnterFullScreenReceived = true
+                    self.enterAnimationFinished = true
+                    self.finalizeEnterIfReady()
+                }
             }
             return
         }
@@ -1223,7 +1256,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             isTransitionInFlight = true
             transitionToken &+= 1
             let zoomToken = transitionToken
-            runEnterZoom(duration: Self.preZoomEnterDuration) { [weak self, weak window] in
+            runEnterStillZoom(from: localSourceRect, to: localPicRect, duration: Self.preZoomEnterDuration) { [weak self, weak window] in
                 guard let self, let window, self.transitionToken == zoomToken, !self.isExiting else { return }
                 self.enterAnimationFinished = true
                 // Keep the static opaque frozen frame up during `toggleFullScreen` (zero GPU/HDR overlay churn
@@ -1235,6 +1268,59 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         }
         isCustomAnimationActive = true
         window.toggleFullScreen(nil)
+    }
+
+    /// Animates `enterStillLayer` directly from `from` (exact in-page source rect) to `to` (fullscreen picture rect)
+    /// while fading the cinema-black backdrop in, mirroring `preShrinkExit`.
+    private func runEnterStillZoom(from: NSRect, to: NSRect, duration: TimeInterval, completion: @escaping () -> Void) {
+        let token = transitionToken
+        let animDuration = max(0.24, duration - 0.03)
+        let timing = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(animDuration)
+        CATransaction.setAnimationTimingFunction(timing)
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, self.transitionToken == token, !self.isExiting else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.enterStillLayer.frame = to
+            self.enterStillLayer.removeAnimation(forKey: "sxEnterPos")
+            self.enterStillLayer.removeAnimation(forKey: "sxEnterSize")
+            if let backdropLayer = self.backdropView.layer {
+                backdropLayer.removeAnimation(forKey: Self.backdropAnimKey)
+                backdropLayer.opacity = 1.0
+            }
+            CATransaction.commit()
+            completion()
+        }
+        let pos = CABasicAnimation(keyPath: "position")
+        pos.preferFullRefreshRate()
+        pos.fromValue = NSValue(point: NSPoint(x: from.midX, y: from.midY))
+        pos.toValue = NSValue(point: NSPoint(x: to.midX, y: to.midY))
+        let size = CABasicAnimation(keyPath: "bounds.size")
+        size.preferFullRefreshRate()
+        size.fromValue = NSValue(size: from.size)
+        size.toValue = NSValue(size: to.size)
+        for a in [pos, size] {
+            a.duration = animDuration
+            a.timingFunction = timing
+            a.fillMode = .forwards
+            a.isRemovedOnCompletion = false
+        }
+        enterStillLayer.add(pos, forKey: "sxEnterPos")
+        enterStillLayer.add(size, forKey: "sxEnterSize")
+        if let backdropLayer = backdropView.layer {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.preferFullRefreshRate()
+            fade.fromValue = backdropLayer.presentation()?.opacity ?? backdropLayer.opacity
+            fade.toValue = Float(1.0)
+            fade.duration = animDuration * 0.72
+            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            fade.fillMode = .forwards
+            fade.isRemovedOnCompletion = false
+            backdropLayer.add(fade, forKey: Self.backdropAnimKey)
+        }
+        CATransaction.commit()
     }
 
     /// The enter zoom: `zoomView` (carrying `enterStillLayer` when frozen, or the live view) scales smoothly
@@ -1652,7 +1738,119 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         finalizeExitIfReady()
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        videoZoom.endPhysicalGestureIfNeeded()
+    }
+
+    func windowDidResignMain(_ notification: Notification) {
+        videoZoom.endPhysicalGestureIfNeeded()
+    }
+
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
         finishExitAndClose()
     }
+}
+
+/// Native macOS Safari frosted-glass tab placeholder shown in the owning browser tab while its video is
+/// playing in a separate Full Screen Space. Displays the live fullscreen video blurred behind a within-window
+/// frosted glass surface (`NSVisualEffectView`), and exits fullscreen when clicked.
+final class HTMLVideoFullscreenTabOverlayView: NSView {
+    var onExitRequested: (() -> Void)?
+
+    private let videoBackdropView = NSView()
+    private let effectView = NSVisualEffectView()
+    private let titleLabel = NSTextField(labelWithString: "Click to Exit Full Screen")
+    private var trackingMouseDown = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        isHidden = true
+
+        // Live fullscreen video backdrop, overscanned slightly so Gaussian blur never darkens the edges.
+        videoBackdropView.translatesAutoresizingMaskIntoConstraints = false
+        videoBackdropView.wantsLayer = true
+        videoBackdropView.layerUsesCoreImageFilters = true
+        videoBackdropView.layer?.contentsGravity = .resizeAspectFill
+        videoBackdropView.layer?.magnificationFilter = .trilinear
+        videoBackdropView.layer?.masksToBounds = true
+        videoBackdropView.layer?.backgroundColor = NSColor.black.cgColor
+        videoBackdropView.layer?.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        if let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(36.0, forKey: kCIInputRadiusKey)
+            videoBackdropView.layer?.filters = [blur]
+        }
+        addSubview(videoBackdropView)
+
+        effectView.translatesAutoresizingMaskIntoConstraints = false
+        effectView.material = .popover
+        effectView.blendingMode = .withinWindow
+        effectView.state = .active
+        addSubview(effectView)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 27, weight: .regular)
+        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.alignment = .center
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.isSelectable = false
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        effectView.addSubview(titleLabel)
+
+        let overscan: CGFloat = 64
+        NSLayoutConstraint.activate([
+            videoBackdropView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: -overscan),
+            videoBackdropView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: overscan),
+            videoBackdropView.topAnchor.constraint(equalTo: topAnchor, constant: -overscan),
+            videoBackdropView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: overscan),
+
+            effectView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            effectView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            effectView.topAnchor.constraint(equalTo: topAnchor),
+            effectView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            titleLabel.centerXAnchor.constraint(equalTo: effectView.centerXAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: effectView.centerYAnchor),
+            titleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: effectView.leadingAnchor, constant: 24),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: effectView.trailingAnchor, constant: -24)
+        ])
+
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Click to Exit Full Screen")
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func updateVideoFrame(_ image: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoBackdropView.layer?.contents = image
+        CATransaction.commit()
+    }
+
+    func clearVideoFrame() {
+        updateVideoFrame(nil)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        trackingMouseDown = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard trackingMouseDown else { return }
+        trackingMouseDown = false
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onExitRequested?()
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
 }

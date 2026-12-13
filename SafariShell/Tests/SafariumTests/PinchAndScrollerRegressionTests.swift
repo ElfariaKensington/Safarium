@@ -27,10 +27,13 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         var isAudioMuted: Bool = false
 
         var overshootScales: [CGFloat] = []
+        var currentOvershootScale: CGFloat = 1.0
         var endOvershootCount: Int = 0
+        var endOvershootVelocities: [CGFloat] = []
         var resetPageScaleCount: Int = 0
         var pinchInteractionStates: [Bool] = []
         var scrolledToYs: [CGFloat] = []
+        var executedAllFramesScripts: [String] = []
 
         func loadURL(_ url: URL) { currentURL = url }
         func loadInput(_ input: String) {}
@@ -44,7 +47,7 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         func stopFinding(clearSelection: Bool) {}
         func showDevTools() {}
         func executeJavaScript(_ script: String) {}
-        func executeJavaScriptInAllFrames(_ script: String) {}
+        func executeJavaScriptInAllFrames(_ script: String) { executedAllFramesScripts.append(script) }
         func executeJavaScriptInAuthPopup(_ script: String) {}
         func closeAuthPopup() {}
         func printPage() {}
@@ -67,13 +70,21 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
             pageScale = 1.0
         }
         func setPageOvershootScale(_ scale: CGFloat) {
+            currentOvershootScale = scale
             overshootScales.append(scale)
         }
         func setPageOvershootScale(_ scale: CGFloat, anchorPoint: NSPoint) {
+            currentOvershootScale = scale
             overshootScales.append(scale)
         }
         func endPageOvershoot() {
             endOvershootCount += 1
+            currentOvershootScale = 1.0
+        }
+        func endPageOvershoot(velocity: CGFloat) {
+            endOvershootCount += 1
+            endOvershootVelocities.append(velocity)
+            currentOvershootScale = 1.0
         }
         func setPinchInteractionActive(_ active: Bool) {
             pinchInteractionStates.append(active)
@@ -603,6 +614,527 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         if let ev = NSEvent(cgEvent: cg) {
             XCTAssertFalse(swipe.handleScrollWheel(ev), "Horizontal pan while zoomed-in must pan viewport, not trigger Back swipe")
             XCTAssertFalse(swipe.isTrackingOrAnimating)
+        }
+    }
+
+    func testFullscreenVideoZoomInOutAndRubberBandHoldAcrossMidTouchEnd() throws {
+        let tab = PinchStubTab()
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+
+        let zoom = FullscreenVideoZoom()
+        zoom.attach(to: tab)
+
+        var t: TimeInterval = 50.0
+        // 0. Zoom IN (1x -> >1.5x) works cleanly and updates `<video>` directly (never `documentElement`).
+        zoom.handleIndirectTouchCount(2)
+        XCTAssertTrue(zoom.handle(try makeMagnifyEvent(magnification: 0.12, phase: .began, time: t), in: win))
+        for _ in 0..<4 {
+            t += 0.008
+            XCTAssertTrue(zoom.handle(try makeMagnifyEvent(magnification: 0.12, phase: .changed, time: t), in: win))
+        }
+        XCTAssertGreaterThan(zoom.scale, 1.5, "Video pinch-to-zoom IN must scale smoothly above 1.0x")
+        XCTAssertTrue(tab.executedAllFramesScripts.first?.contains("t.style.setProperty('--sx-s'") == true,
+                      "Video zoom must install transform script on video/media container, never documentElement")
+        XCTAssertLessThan(tab.executedAllFramesScripts.last?.count ?? 9999, 140,
+                          "High-frequency 120Hz pinch ticks must send compact calls instead of reparsing the full script")
+        t += 0.008
+        XCTAssertTrue(zoom.handle(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), in: win))
+        zoom.handleIndirectTouchCount(0)
+        XCTAssertGreaterThan(zoom.scale, 1.5, "Releasing fingers after zoom IN must keep zoomed scale")
+
+        // Reset back to 1.0x via pinch out.
+        zoom.reset()
+        XCTAssertEqual(zoom.scale, 1.0, accuracy: 0.0001)
+
+        // 1. Two fingers touch trackpad and pinch inward below 1.0x -> enters smooth rubber band.
+        zoom.handleIndirectTouchCount(2)
+        t += 0.05
+        XCTAssertTrue(zoom.handle(try makeMagnifyEvent(magnification: -0.05, phase: .began, time: t), in: win))
+        for _ in 0..<6 {
+            t += 0.008
+            XCTAssertTrue(zoom.handle(try makeMagnifyEvent(magnification: -0.07, phase: .changed, time: t), in: win))
+        }
+        let scaleBeforePrematureEnd = zoom.scale
+        XCTAssertLessThan(scaleBeforePrematureEnd, 0.94)
+        XCTAssertTrue(zoom.isRubberBanding)
+
+        // 2. macOS ends `.magnify` mid-touch while 2 fingers are still on trackpad -> must NOT snap back!
+        t += 0.008
+        let scriptsBeforeEnd = tab.executedAllFramesScripts.count
+        XCTAssertTrue(zoom.handle(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), in: win))
+        XCTAssertEqual(zoom.scale, scaleBeforePrematureEnd, accuracy: 0.0001,
+                       "Must hold fullscreen video rubber-band scale while 2 fingers remain on trackpad")
+        XCTAssertEqual(tab.executedAllFramesScripts.count, scriptsBeforeEnd,
+                       "Must not emit spring-back Z.z(1,...,1) while fingers remain down")
+
+        // 3. Accidental two-finger scroll drift while holding rubber band is swallowed.
+        if let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: -10, wheel2: 0, wheel3: 0),
+           let scrollEv = NSEvent(cgEvent: cg) {
+            XCTAssertTrue(zoom.handle(scrollEv, in: win), "Scroll drift during rubber-band hold must be swallowed")
+        }
+
+        // 4. Resumed `.magnify` `.began` without lifting fingers continues smoothly downward (no jump toward 1.0).
+        t += 0.016
+        XCTAssertTrue(zoom.handle(try makeMagnifyEvent(magnification: -0.05, phase: .began, time: t), in: win))
+        XCTAssertLessThanOrEqual(zoom.scale, scaleBeforePrematureEnd,
+                                 "Resumed pinch during same physical touch must continue smoothly without resetting rawScale")
+
+        // 5. Mid-touch end again, then fingers finally lift (count -> 0) -> triggers animated spring back to 1.0x.
+        t += 0.008
+        XCTAssertTrue(zoom.handle(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), in: win))
+        XCTAssertLessThan(zoom.scale, 1.0)
+        zoom.handleIndirectTouchCount(0)
+        XCTAssertEqual(zoom.scale, 1.0, accuracy: 0.0001)
+        XCTAssertTrue(tab.executedAllFramesScripts.last?.contains(".z(1,") == true)
+        XCTAssertTrue(tab.executedAllFramesScripts.last?.contains(",1)") == true)
+        let installedScript = tab.executedAllFramesScripts.first ?? ""
+        XCTAssertTrue(installedScript.contains("Z.animTo=function"),
+                      "Video zoom spring-back must animate via WAAPI/rAF (not CSS transition) so video overlay canvases stay locked")
+        XCTAssertTrue(installedScript.contains("will-change:transform"),
+                      "Video zoom must promote target with will-change:transform for smooth 120Hz GPU scaling")
+        XCTAssertFalse(installedScript.contains("transform .3s"),
+                       "Must not use CSS transform transition on <video>, which stalls MutationObserver-tracked overlays after release")
+
+        // 6. Trailing zero-delta `.magnify` `.ended` arriving right after finger lift must NOT cancel the spring.
+        let countAfterRelease = tab.executedAllFramesScripts.count
+        t += 0.004
+        XCTAssertTrue(zoom.handle(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), in: win))
+        XCTAssertEqual(tab.executedAllFramesScripts.count, countAfterRelease,
+                       "Trailing zero-delta .ended after lift must not overwrite transition with anim=0")
+
+        // 7. Fresh zoom instance without live touch telemetry still snaps back immediately on `.magnify` `.ended`.
+        let noTouchZoom = FullscreenVideoZoom()
+        noTouchZoom.attach(to: tab)
+        t += 0.5
+        XCTAssertTrue(noTouchZoom.handle(try makeMagnifyEvent(magnification: -0.08, phase: .began, time: t), in: win))
+        XCTAssertLessThan(noTouchZoom.scale, 1.0)
+        t += 0.008
+        XCTAssertTrue(noTouchZoom.handle(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), in: win))
+        XCTAssertEqual(noTouchZoom.scale, 1.0, accuracy: 0.0001)
+    }
+
+    func testPageOvershootHoldsAcrossMidTouchMagnifyEndUntilFingersLift() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.isHidden = true
+        let coordinator = PinchGestureCoordinator()
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in },
+            onSelectTabByID: { _ in }
+        )
+
+        tab.pageScale = 1.3
+        var t: TimeInterval = 80.0
+        coordinator.handleIndirectTouchCount(2, activeTab: tab)
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.001, phase: .began, time: t), context: ctx))
+        t += 0.008
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.02, phase: .changed, time: t), context: ctx))
+
+        // Reach 1.0x and enter page overshoot rubber band.
+        tab.pageScale = 1.0
+        t += 0.008
+        XCTAssertTrue(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.05, phase: .changed, time: t), context: ctx))
+        t += 0.008
+        XCTAssertTrue(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.05, phase: .changed, time: t), context: ctx))
+        let scaleBeforeMidEnd = try XCTUnwrap(tab.overshootScales.last)
+        XCTAssertLessThan(scaleBeforeMidEnd, 0.96)
+
+        // Spurious mid-touch `.magnify` `.ended` while 2 fingers remain on trackpad: must hold rubber band!
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx)
+        XCTAssertEqual(tab.endOvershootCount, 0, "Page overshoot must stay held while 2 fingers remain down")
+        XCTAssertTrue(coordinator.isActive)
+
+        // Resuming pinch without lifting fingers continues cleanly below previous scale.
+        t += 0.016
+        XCTAssertTrue(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.05, phase: .began, time: t), context: ctx))
+        let resumedScale = try XCTUnwrap(tab.overshootScales.last)
+        XCTAssertLessThan(resumedScale, scaleBeforeMidEnd)
+
+        // End magnify then lift fingers -> releases immediately.
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx)
+        XCTAssertEqual(tab.endOvershootCount, 0)
+        coordinator.handleIndirectTouchCount(0, activeTab: tab)
+        XCTAssertEqual(tab.endOvershootCount, 1)
+        XCTAssertFalse(coordinator.isActive)
+    }
+
+    func testPrivateAutoLockDelayDefaultsToFiveMinutes() {
+        XCTAssertNil(ProcessInfo.processInfo.environment["SAFARIUM_PRIVATE_LOCK_DELAY"])
+        XCTAssertEqual(SafariWindowController.privateAutoLockDelay, 300.0, accuracy: 0.001)
+    }
+
+    func testHTMLVideoFullscreenTabOverlayClickExitsAndHasSafariLabel() throws {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
+        win.contentView = host
+
+        let overlay = HTMLVideoFullscreenTabOverlayView(frame: host.bounds)
+        overlay.translatesAutoresizingMaskIntoConstraints = true
+        overlay.isHidden = false
+        host.addSubview(overlay)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(overlay.accessibilityLabel(), "Click to Exit Full Screen")
+        let backdrop = try XCTUnwrap(overlay.subviews.first)
+        XCTAssertTrue(backdrop.layerUsesCoreImageFilters)
+        let effectView = try XCTUnwrap(overlay.subviews.compactMap { $0 as? NSVisualEffectView }.first)
+        XCTAssertEqual(effectView.blendingMode, .withinWindow)
+        XCTAssertEqual(effectView.material, .popover)
+        let label = try XCTUnwrap(effectView.subviews.first as? NSTextField)
+        XCTAssertEqual(label.stringValue, "Click to Exit Full Screen")
+
+        // Verify live video frame updates populate and clear the blurred backdrop layer cleanly.
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 16, height: 9, bitsPerComponent: 8, bytesPerRow: 64,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let frameImg = try XCTUnwrap(ctx.makeImage())
+        overlay.updateVideoFrame(frameImg)
+        XCTAssertNotNil(backdrop.layer?.contents)
+        overlay.clearVideoFrame()
+        XCTAssertNil(backdrop.layer?.contents)
+
+        var exitCount = 0
+        overlay.onExitRequested = { exitCount += 1 }
+
+        final class SyntheticMouseEvent: NSEvent {
+            private let t: NSEvent.EventType
+            private let loc: NSPoint
+            init(type: NSEvent.EventType, location: NSPoint) { self.t = type; self.loc = location; super.init() }
+            required init?(coder: NSCoder) { fatalError() }
+            override var type: NSEvent.EventType { t }
+            override var locationInWindow: NSPoint { loc }
+        }
+
+        // Clicking inside invokes onExitRequested.
+        overlay.mouseDown(with: SyntheticMouseEvent(type: .leftMouseDown, location: NSPoint(x: 500, y: 350)))
+        overlay.mouseUp(with: SyntheticMouseEvent(type: .leftMouseUp, location: NSPoint(x: 500, y: 350)))
+        XCTAssertEqual(exitCount, 1)
+
+        // Dragging outside before mouseUp cancels the click.
+        overlay.mouseDown(with: SyntheticMouseEvent(type: .leftMouseDown, location: NSPoint(x: 500, y: 350)))
+        overlay.mouseUp(with: SyntheticMouseEvent(type: .leftMouseUp, location: NSPoint(x: -50, y: -50)))
+        XCTAssertEqual(exitCount, 1)
+    }
+
+    func testPinchZoomOutRubberBandTriggersEvenWhenVisualViewportStallsSlightlyAboveOneX() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.isHidden = true
+        let coordinator = PinchGestureCoordinator()
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in },
+            onSelectTabByID: { _ in }
+        )
+
+        // Case 1: Page started with tiny residual zoom (1.015x) where Chromium's 0.38 deadzone never unlocks.
+        tab.pageScale = 1.015
+        var t: TimeInterval = 100.0
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.001, phase: .began, time: t), context: ctx))
+        t += 0.008
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.01, phase: .changed, time: t), context: ctx))
+        for _ in 0..<4 {
+            t += 0.008
+            _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.03, phase: .changed, time: t), context: ctx)
+        }
+        XCTAssertFalse(tab.overshootScales.isEmpty, "Residual micro-zoom must still trigger page rubber-band overshoot")
+        XCTAssertLessThan(tab.overshootScales.last ?? 1.0, 1.0)
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx)
+        XCTAssertEqual(tab.resetPageScaleCount, 1, "Ending overshoot from residual micro-zoom must reset pageScale cleanly to 1.0")
+        XCTAssertEqual(tab.pageScale, 1.0, accuracy: 0.001)
+
+        // Case 2: Fast continuous pinch-in (1.0 -> 1.8x) then pinch-out (1.8 -> 1.0x -> overshoot) while
+        // Blink's main-thread `visualViewport.resize` lags 2–3 frames behind Chromium's GPU compositor
+        // (draining stale 1.32 -> 1.15 values after GPU already hit 1.00x).
+        tab.overshootScales.removeAll()
+        tab.pageScale = 1.0
+        t += 0.5
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .began, time: t), context: ctx))
+        t += 0.008
+        XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.02, phase: .changed, time: t), context: ctx))
+        // Zoom IN to 1.8x (deadzone unlocks)
+        for (sc, dm) in [(CGFloat(1.2), CGFloat(0.18)), (1.5, 0.22), (1.8, 0.18)] {
+            tab.pageScale = sc
+            t += 0.016
+            XCTAssertFalse(coordinator.handleMagnify(try makeMagnifyEvent(magnification: dm, phase: .changed, time: t), context: ctx))
+        }
+        // Fast zoom OUT: GPU compositor reaches 1.0x after ~-0.59, while Blink telemetry lags behind at 1.48 -> 1.24 -> 1.12.
+        for (laggedScale, dm) in [(CGFloat(1.75), CGFloat(-0.15)), (1.48, -0.18), (1.24, -0.18), (1.12, -0.15)] {
+            tab.pageScale = laggedScale
+            t += 0.012
+            _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: dm, phase: .changed, time: t), context: ctx)
+        }
+        // User keeps pinching inward past 1.0x while telemetry is still lagging at 1.12 -> MUST rubber-band immediately!
+        t += 0.012
+        let enteredOvershoot = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.06, phase: .changed, time: t), context: ctx)
+        XCTAssertTrue(enteredOvershoot, "Fast pinch-in-then-out must engage rubber-band immediately when GPU reaches 1.0x despite lagged visualViewport telemetry")
+        XCTAssertFalse(tab.overshootScales.isEmpty)
+        XCTAssertLessThan(tab.overshootScales.last ?? 1.0, 1.0)
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx)
+        XCTAssertEqual(tab.pageScale, 1.0, accuracy: 0.001)
+    }
+
+    func testRubberBandAndInverseRoundTripIsExact() {
+        let d = PinchGestureCoordinator.overshootDimension
+        for overflow in [CGFloat(0.01), 0.05, 0.15, 0.4, 1.0, 2.5] {
+            let offset = PinchGestureCoordinator.rubberBand(overflow, dimension: d)
+            let recovered = PinchGestureCoordinator.inverseRubberBand(offset, dimension: d)
+            XCTAssertEqual(recovered, overflow, accuracy: 0.0001)
+            let scale = PinchGestureCoordinator.overshootScale(forAccum: -overflow)
+            XCTAssertEqual(scale, 1.0 - offset, accuracy: 0.0001)
+        }
+    }
+
+    func testMidFlightOvershootSpringCatchHasZeroJumpAndNeverOpensTabOverview() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.isHidden = true
+        let coordinator = PinchGestureCoordinator()
+        var overviewActivated = false
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { active in if active { overviewActivated = true } },
+            onSelectTabByID: { _ in }
+        )
+
+        // Simulate a spring mid-flight returning from 0.85 -> 1.0, currently at 0.92.
+        tab.pageScale = 1.0
+        tab.currentOvershootScale = 0.92
+
+        var t: TimeInterval = 200.0
+        // User puts 2 fingers back down mid-spring: catches at exact 0.92 without jumping or opening Tab Overview!
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .began, time: t), context: ctx)
+        XCTAssertEqual(tab.overshootScales.last ?? 0, 0.92, accuracy: 0.0001)
+        XCTAssertFalse(overviewActivated, "Catching an active overshoot spring must never launch Tab Overview")
+
+        // Pinching inward continues smoothly strictly below 0.92 (no jump back to 1.0!).
+        t += 0.008
+        let consumed = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.05, phase: .changed, time: t), context: ctx)
+        XCTAssertTrue(consumed)
+        let nextScale = try XCTUnwrap(tab.overshootScales.last)
+        XCTAssertLessThan(nextScale, 0.92)
+        XCTAssertGreaterThan(nextScale, 0.85)
+        XCTAssertFalse(overviewActivated)
+    }
+
+    func testReversingOutOfOvershootResetsExactOneXWithoutFrozenDeadbandAndHandsOffCleanly() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.isHidden = true
+        let coordinator = PinchGestureCoordinator()
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in },
+            onSelectTabByID: { _ in }
+        )
+
+        // Enter overshoot from zoomed-in state.
+        tab.pageScale = 1.05
+        var t: TimeInterval = 300.0
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .began, time: t), context: ctx)
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.03, phase: .changed, time: t), context: ctx)
+        tab.pageScale = 1.0
+        t += 0.008
+        XCTAssertTrue(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.06, phase: .changed, time: t), context: ctx))
+        XCTAssertLessThan(tab.currentOvershootScale, 0.98)
+
+        // Reverse outward right into the 0...0.008 hysteresis band: visual scale MUST reach exact 1.0 (never freeze below 1.0!).
+        t += 0.008
+        XCTAssertTrue(coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.063, phase: .changed, time: t), context: ctx))
+        XCTAssertEqual(tab.currentOvershootScale, 1.0, accuracy: 0.0001)
+
+        // Continue outward past hysteresis: hands cleanly back to Chromium zoom (returns false!).
+        t += 0.008
+        let handedBack = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.04, phase: .changed, time: t), context: ctx)
+        XCTAssertFalse(handedBack, "Reversing outward past 1.0x must hand back to Chromium zoom immediately")
+        XCTAssertEqual(tab.currentOvershootScale, 1.0, accuracy: 0.0001)
+
+        // Tiny trackpad micro-jitter (-0.003) right after crossing into zoom-in must NOT thrash back into overshoot.
+        t += 0.008
+        let jitterConsumed = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.003, phase: .changed, time: t), context: ctx)
+        XCTAssertFalse(jitterConsumed, "Micro-jitter immediately after crossing above 1.0x must not thrash back into overshoot")
+    }
+
+    func testStationaryTwoFingerHoldOverTwoSecondsDoesNotSnapOvershootBack() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.isHidden = true
+        let coordinator = PinchGestureCoordinator()
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in },
+            onSelectTabByID: { _ in }
+        )
+
+        tab.pageScale = 1.2
+        var t: TimeInterval = 400.0
+        coordinator.handleIndirectTouchCount(2, activeTab: tab)
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .began, time: t), context: ctx)
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.02, phase: .changed, time: t), context: ctx)
+        tab.pageScale = 1.0
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.10, phase: .changed, time: t), context: ctx)
+        let heldScale = try XCTUnwrap(tab.overshootScales.last)
+        XCTAssertLessThan(heldScale, 0.96)
+
+        // User holds 2 fingers completely motionless for 2.5s; macOS sends `.ended` with no new touch events.
+        t += 2.5
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx)
+        XCTAssertEqual(tab.endOvershootCount, 0, "Stationary 2-finger hold >2s must NOT expire and snap back")
+        XCTAssertTrue(coordinator.isWaitingForPhysicalRelease)
+
+        // Resuming pinch after another 1.5s without lifting fingers continues smoothly from heldScale.
+        t += 1.5
+        XCTAssertTrue(coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.06, phase: .began, time: t), context: ctx))
+        XCTAssertLessThan(tab.currentOvershootScale, heldScale)
+
+        // Lifting fingers releases immediately.
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx)
+        coordinator.handleIndirectTouchCount(0, activeTab: tab)
+        XCTAssertEqual(tab.endOvershootCount, 1)
+        XCTAssertFalse(coordinator.isActive)
+    }
+
+    func testOvershootReleasePreservesOutwardVelocityAndDropsStalePausedVelocity() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.isHidden = true
+        let coordinator = PinchGestureCoordinator()
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in },
+            onSelectTabByID: { _ in }
+        )
+
+        // 1. Active outward flick release -> positive outward velocity passed to spring.
+        tab.pageScale = 1.2
+        var t: TimeInterval = 500.0
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .began, time: t), context: ctx)
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.02, phase: .changed, time: t), context: ctx)
+        tab.pageScale = 1.0
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.20, phase: .changed, time: t), context: ctx)
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.08, phase: .changed, time: t), context: ctx)
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx)
+        XCTAssertGreaterThan(try XCTUnwrap(tab.endOvershootVelocities.last), 0.1)
+
+        // 2. Paused >60ms before release -> stale velocity dropped to 0.
+        tab.pageScale = 1.2
+        t += 0.5
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .began, time: t), context: ctx)
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.02, phase: .changed, time: t), context: ctx)
+        tab.pageScale = 1.0
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: -0.20, phase: .changed, time: t), context: ctx)
+        t += 0.100 // paused >50ms
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .ended, time: t), context: ctx)
+        XCTAssertEqual(try XCTUnwrap(tab.endOvershootVelocities.last), 0.0, accuracy: 0.0001)
+    }
+
+    func testHighZoomWiggleNeverPrematurelyTriggersOvershoot() throws {
+        let tab = PinchStubTab()
+        let mainPane = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        mainPane.addSubview(tab.contentView)
+        let overview = TabOverviewView(frame: NSRect(x: 0, y: 0, width: 1200, height: 752))
+        overview.isHidden = true
+        let coordinator = PinchGestureCoordinator()
+        let ctx = PinchGestureCoordinator.Context(
+            activeTab: tab,
+            mainPaneView: mainPane,
+            tabOverviewView: overview,
+            currentTheme: .defaultLight,
+            buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {},
+            onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in },
+            onSelectTabByID: { _ in }
+        )
+
+        tab.pageScale = 1.0
+        var t: TimeInterval = 600.0
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.0, phase: .began, time: t), context: ctx)
+        t += 0.008
+        _ = coordinator.handleMagnify(try makeMagnifyEvent(magnification: 0.02, phase: .changed, time: t), context: ctx)
+        // Zoom in to 3.5x and wiggle back and forth around 1.45x (still clearly zoomed in).
+        for (sc, dm) in [(CGFloat(1.8), CGFloat(0.6)), (2.8, 0.55), (3.5, 0.35), (2.4, -0.30), (1.7, -0.28), (1.45, -0.14), (1.52, 0.06), (1.44, -0.06)] {
+            tab.pageScale = sc
+            t += 0.016
+            let consumed = coordinator.handleMagnify(try makeMagnifyEvent(magnification: dm, phase: .changed, time: t), context: ctx)
+            XCTAssertFalse(consumed, "Must never engage overshoot while genuinely zoomed in at \(sc)x")
+            XCTAssertTrue(tab.overshootScales.isEmpty)
         }
     }
 }

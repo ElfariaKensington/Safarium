@@ -383,6 +383,7 @@ SX_EXPORT
 @property (nonatomic, readonly) BOOL canScrollRight;
 @property (nonatomic, readonly) BOOL pageConsumesPinchZoom;
 @property (nonatomic, readonly) CGFloat pageScale;
+@property (nonatomic, readonly) CGFloat currentOvershootScale;
 @property (nonatomic, readonly) BOOL isScrolledToTop;
 @property (nonatomic, readonly) CGFloat overscrollY;
 @property (nonatomic, readonly, getter=isPullToRefreshArmed) BOOL pullToRefreshArmed;
@@ -589,8 +590,12 @@ SX_EXPORT
 - (void)setPageOvershootScale:(CGFloat)scale;
 - (void)setPageOvershootScale:(CGFloat)scale anchorPoint:(NSPoint)anchorPoint;
 
-/// Releases page overshoot scale with a critically damped spring (`W = 16`, ~0.35s) back to 1.0.
+/// Releases page overshoot scale with a critically damped 120Hz spring back to 1.0.
 - (void)endPageOvershoot;
+
+/// Releases page overshoot scale preserving the live pinch release velocity (scale/sec).
+- (void)endPageOvershootWithVelocity:(CGFloat)velocity
+    NS_SWIFT_NAME(endPageOvershoot(velocity:));
 
 /// Forwards macOS trackpad scroll gesture phases into the renderer's Safari rubber-band state machine.
 /// (`SXEngineRuntime` also forwards these automatically for visible tabs.)

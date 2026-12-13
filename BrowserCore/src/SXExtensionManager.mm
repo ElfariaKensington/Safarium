@@ -21,6 +21,7 @@
 #include "include/wrapper/cef_helpers.h"
 
 #include <fnmatch.h>
+#include <unordered_set>
 #import <CommonCrypto/CommonDigest.h>
 #import <CommonCrypto/CommonHMAC.h>
 
@@ -2308,6 +2309,12 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
   std::string _activeTabURL;
   std::string _activeTabTitle;
   std::atomic<bool> _badgeNotifyPending;
+  std::unordered_set<std::string> _expectedStartupDynExtKeys;
+  std::unordered_set<std::string> _readyStartupDynExtKeys;
+  BOOL _clearedSWCacheThisLaunch;
+  BOOL _startupIncognitoReconciled;
+  BOOL _startupGateReleased;
+  void (^_startupGateCompletion)(void);
 }
 
 @property (nonatomic, copy) NSString *profileRootDir;
@@ -2625,8 +2632,59 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
 
   // Chromium's tab IDs come from its session-ID counter; the SW catch-up probes around this base with
   // chrome.tabs.get because chrome.tabs.query does not list Safarium's tabs (see SXDynamicScriptCatchUpJS).
+  // Also return all real Chromium tab IDs reported via `/real-tab` across extensions so long-running sessions
+  // and private tabs are discovered directly without blind ID guessing.
   if (method == "GET" && path == "/tab-id-base") {
-    SXSendHTTPResponse(cfd, 200, "OK", "{\"base\":" + std::to_string(_sessionIDBase.load()) + "}");
+    std::unordered_set<int> knownSet;
+    {
+      std::lock_guard<std::mutex> lock(_bridgeMutex);
+      for (const auto &kv : _realTabIdByNormURL) {
+        if (kv.second > 0) knownSet.insert(kv.second);
+      }
+      for (const auto &kv : _realTabIdByHost) {
+        if (kv.second > 0) knownSet.insert(kv.second);
+      }
+      if (_lastRealWebTabId > 0) knownSet.insert(_lastRealWebTabId);
+    }
+    std::string knownJson = "[";
+    bool first = true;
+    for (int id : knownSet) {
+      if (!first) knownJson += ",";
+      first = false;
+      knownJson += std::to_string(id);
+    }
+    knownJson += "]";
+    SXSendHTTPResponse(cfd, 200, "OK",
+                       "{\"base\":" + std::to_string(_sessionIDBase.load()) +
+                           ",\"knownTabIds\":" + knownJson + "}");
+    return;
+  }
+
+  // Sent by SXDynamicScriptCatchUpJS as soon as an extension finishes its startup `registerContentScripts()`.
+  // Releases the initial-tab startup gate so restored/first tabs receive `document_start` scriptlets & CSS on time.
+  if (method == "POST" && path == "/dyn-scripts-ready") {
+    BOOL shouldRelease = NO;
+    {
+      std::lock_guard<std::mutex> lock(_bridgeMutex);
+      _readyStartupDynExtKeys.insert(bridgeKey);
+      if (_startupIncognitoReconciled && !_startupGateReleased && _startupGateCompletion) {
+        BOOL allReady = YES;
+        for (const auto &k : _expectedStartupDynExtKeys) {
+          if (_readyStartupDynExtKeys.find(k) == _readyStartupDynExtKeys.end()) {
+            allReady = NO;
+            break;
+          }
+        }
+        shouldRelease = allReady;
+      }
+    }
+    if (shouldRelease) {
+      // Allow a brief slice for Chromium's UserScriptLoader IPC to propagate to renderers.
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [self releaseStartupGateNow:@"dyn-scripts-ready"];
+      });
+    }
+    SXSendHTTPResponse(cfd, 200, "OK", "{\"ok\":true}");
     return;
   }
 
@@ -2773,9 +2831,11 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
   if (method == "GET" && path == "/active-tab") {
     uint64_t seq = 0;
     int tid = 1;
+    int realTid = -1;
     bool incog = false;
     std::string urlStr;
     std::string titleStr;
+    NSMutableArray<NSNumber *> *knownIds = [NSMutableArray array];
     {
       std::lock_guard<std::mutex> lock(_bridgeMutex);
       seq = _activeTabSeq;
@@ -2783,10 +2843,17 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       incog = _activeTabIncognito;
       urlStr = _activeTabURL;
       titleStr = _activeTabTitle;
+      realTid = [self lockedResolvedRealTabIdForURLString:urlStr incognito:incog];
+      std::unordered_set<int> seen;
+      for (const auto &kv : _realTabIdByNormURL) {
+        if (kv.second > 0 && seen.insert(kv.second).second) [knownIds addObject:@(kv.second)];
+      }
     }
     NSDictionary *resp = @{
       @"tabSeq" : @(seq),
       @"activeTabId" : @(tid),
+      @"realActiveTabId" : @(realTid),
+      @"knownRealTabIds" : knownIds,
       @"activeTabIncognito" : @(incog),
       @"activeTabUrl" : [NSString stringWithUTF8String:urlStr.c_str()] ?: @"",
       @"activeTabTitle" : [NSString stringWithUTF8String:titleStr.c_str()] ?: @"",
@@ -2893,6 +2960,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
     std::vector<long long> removedWinIds;
     uint64_t outTabSeq = 0;
     int outActiveTabId = 1;
+    int outRealActiveTabId = -1;
     bool outActiveTabIncognito = false;
     std::string outActiveTabURL;
     std::string outActiveTabTitle;
@@ -2929,6 +2997,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
         outActiveTabIncognito = _activeTabIncognito;
         outActiveTabURL = _activeTabURL;
         outActiveTabTitle = _activeTabTitle;
+        outRealActiveTabId = [self lockedResolvedRealTabIdForURLString:_activeTabURL incognito:_activeTabIncognito];
       }
     }
     if (clicks.empty() && removedWinIds.empty() && !hasTabChange) {
@@ -2953,6 +3022,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
     if (hasTabChange) {
       respObj[@"tabSeq"] = @(outTabSeq);
       respObj[@"activeTabId"] = @(outActiveTabId);
+      respObj[@"realActiveTabId"] = @(outRealActiveTabId);
       respObj[@"activeTabIncognito"] = @(outActiveTabIncognito);
       respObj[@"activeTabUrl"] = [NSString stringWithUTF8String:outActiveTabURL.c_str()] ?: @"";
       respObj[@"activeTabTitle"] = [NSString stringWithUTF8String:outActiveTabTitle.c_str()] ?: @"";
@@ -3274,12 +3344,13 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       }
     }
   }
-  NSString *currentSig = [NSString stringWithFormat:@"V16:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
+  NSString *currentSig = [NSString stringWithFormat:@"V17:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
   NSString *sigPath = self.extensionsRootDir.length
                           ? [self.extensionsRootDir stringByAppendingPathComponent:@".bridge_sig"]
                           : nil;
   NSString *savedSig = sigPath ? [NSString stringWithContentsOfFile:sigPath encoding:NSUTF8StringEncoding error:nil] : nil;
   if (anyBridgeChanged || ![savedSig isEqualToString:currentSig]) {
+    _clearedSWCacheThisLaunch = YES;
     [self invalidateStaleServiceWorkerScriptCache];
     if (sigPath) {
       [currentSig writeToFile:sigPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -3837,44 +3908,46 @@ static BOOL SXIsDescribedExtension(NSString *directory) {
 static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictionary *manifest, NSString *manifestPath) {
   NSFileManager *fm = [NSFileManager defaultManager];
   NSString *polyfillPath = [dir stringByAppendingPathComponent:@"sx-mv3-polyfill.js"];
-  if (![fm fileExistsAtPath:polyfillPath]) return NO;
+  BOOL hasPolyfill = [fm fileExistsAtPath:polyfillPath];
 
   BOOL modified = NO;
   BOOL manifestModified = NO;
 
   // 1. Ensure EVERY .html/.htm page in a converted extension loads /sx-mv3-polyfill.js so `self.browser` is defined.
-  NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:dir];
-  NSString *rel = nil;
-  while ((rel = [enumerator nextObject]) != nil) {
-    NSString *firstComp = [[rel pathComponents] firstObject];
-    if ([firstComp isEqualToString:@"_metadata"] || [firstComp isEqualToString:@"node_modules"]) {
-      [enumerator skipDescendants];
-      continue;
-    }
-    NSString *ext = [[rel pathExtension] lowercaseString];
-    if (![ext isEqualToString:@"html"] && ![ext isEqualToString:@"htm"]) continue;
-    NSString *abs = SXContainedPath(dir, rel);
-    if (!abs) continue;
-    NSString *html = [NSString stringWithContentsOfFile:abs encoding:NSUTF8StringEncoding error:nil];
-    if (!html.length || [html containsString:@"sx-mv3-polyfill.js"]) continue;
-    NSString *tag = @"<script src=\"/sx-mv3-polyfill.js\"></script>";
-    NSRange headRange = [html rangeOfString:@"<head>" options:NSCaseInsensitiveSearch];
-    NSString *patched = nil;
-    if (headRange.location != NSNotFound) {
-      patched = [html stringByReplacingCharactersInRange:NSMakeRange(NSMaxRange(headRange), 0)
-                                              withString:[NSString stringWithFormat:@"\n  %@", tag]];
-    } else {
-      NSRange scriptRange = [html rangeOfString:@"<script" options:NSCaseInsensitiveSearch];
-      if (scriptRange.location != NSNotFound) {
-        patched = [html stringByReplacingCharactersInRange:NSMakeRange(scriptRange.location, 0)
-                                                withString:[NSString stringWithFormat:@"%@\n", tag]];
-      } else {
-        patched = [NSString stringWithFormat:@"%@\n%@", tag, html];
+  if (hasPolyfill) {
+    NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:dir];
+    NSString *rel = nil;
+    while ((rel = [enumerator nextObject]) != nil) {
+      NSString *firstComp = [[rel pathComponents] firstObject];
+      if ([firstComp isEqualToString:@"_metadata"] || [firstComp isEqualToString:@"node_modules"]) {
+        [enumerator skipDescendants];
+        continue;
       }
-    }
-    if (patched && ![patched isEqualToString:html]) {
-      [patched writeToFile:abs atomically:YES encoding:NSUTF8StringEncoding error:nil];
-      modified = YES;
+      NSString *ext = [[rel pathExtension] lowercaseString];
+      if (![ext isEqualToString:@"html"] && ![ext isEqualToString:@"htm"]) continue;
+      NSString *abs = SXContainedPath(dir, rel);
+      if (!abs) continue;
+      NSString *html = [NSString stringWithContentsOfFile:abs encoding:NSUTF8StringEncoding error:nil];
+      if (!html.length || [html containsString:@"sx-mv3-polyfill.js"]) continue;
+      NSString *tag = @"<script src=\"/sx-mv3-polyfill.js\"></script>";
+      NSRange headRange = [html rangeOfString:@"<head>" options:NSCaseInsensitiveSearch];
+      NSString *patched = nil;
+      if (headRange.location != NSNotFound) {
+        patched = [html stringByReplacingCharactersInRange:NSMakeRange(NSMaxRange(headRange), 0)
+                                                withString:[NSString stringWithFormat:@"\n  %@", tag]];
+      } else {
+        NSRange scriptRange = [html rangeOfString:@"<script" options:NSCaseInsensitiveSearch];
+        if (scriptRange.location != NSNotFound) {
+          patched = [html stringByReplacingCharactersInRange:NSMakeRange(scriptRange.location, 0)
+                                                  withString:[NSString stringWithFormat:@"%@\n", tag]];
+        } else {
+          patched = [NSString stringWithFormat:@"%@\n%@", tag, html];
+        }
+      }
+      if (patched && ![patched isEqualToString:html]) {
+        [patched writeToFile:abs atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        modified = YES;
+      }
     }
   }
 
@@ -3999,6 +4072,133 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
     }
   }
 
+  // 4. Preserve sender.documentId for uBOL insertCSS/removeCSS/injectCSSProceduralAPI so Prerender2
+  //    documents and rapid redirects (e.g. JS-challenge redirects) always receive their CSS & procedural API.
+  NSString *ubolBgPath = SXContainedPath(dir, @"js/background.js");
+  if (ubolBgPath && [fm fileExistsAtPath:ubolBgPath]) {
+    NSString *bgSrc = [NSString stringWithContentsOfFile:ubolBgPath encoding:NSUTF8StringEncoding error:nil];
+    if (bgSrc.length &&
+        ![bgSrc containsString:@"/*SX_CHROMIUM_DOCID_V1*/"] &&
+        [bgSrc containsString:@"case 'injectCSSProceduralAPI':"] &&
+        [bgSrc containsString:@"target: { tabId, frameIds: [ frameId ] },"]) {
+      NSString *oldBlock =
+          @"    case 'insertCSS':\n"
+          @"        if ( frameId === false ) { return false; }\n"
+          @"        // https://bugs.webkit.org/show_bug.cgi?id=262491\n"
+          @"        if ( frameId !== 0 && webextFlavor === 'safari' ) { return; }\n"
+          @"        return browser.scripting.insertCSS({\n"
+          @"            css: request.css,\n"
+          @"            origin: 'USER',\n"
+          @"            target: { tabId, frameIds: [ frameId ] },\n"
+          @"        }).catch(reason => {\n"
+          @"            ubolLog(`insertCSS/${reason}`);\n"
+          @"        });\n"
+          @"\n"
+          @"    case 'removeCSS':\n"
+          @"        if ( frameId === false ) { return false; }\n"
+          @"        // https://bugs.webkit.org/show_bug.cgi?id=262491\n"
+          @"        if ( frameId !== 0 && webextFlavor === 'safari' ) { return; }\n"
+          @"        return browser.scripting.removeCSS({\n"
+          @"            css: request.css,\n"
+          @"            origin: 'USER',\n"
+          @"            target: { tabId, frameIds: [ frameId ] },\n"
+          @"        }).catch(reason => {\n"
+          @"            ubolLog(`removeCSS/${reason}`);\n"
+          @"        });\n"
+          @"\n"
+          @"    case 'injectCSSProceduralAPI':\n"
+          @"        return browser.scripting.executeScript({\n"
+          @"            files: [ '/js/scripting/css-procedural-api.js' ],\n"
+          @"            target: { tabId, frameIds: [ frameId ] },\n"
+          @"            injectImmediately: true,\n"
+          @"        }).catch(reason => {\n"
+          @"            ubolLog(`executeScript/${reason}`);\n"
+          @"        });";
+      NSString *newBlock =
+          @"    /*SX_CHROMIUM_DOCID_V1*/\n"
+          @"    case 'insertCSS': {\n"
+          @"        if ( frameId === false ) { return false; }\n"
+          @"        if ( frameId !== 0 && webextFlavor === 'safari' ) { return; }\n"
+          @"        const target = sender?.documentId ? { tabId, documentIds: [ sender.documentId ] } : { tabId, frameIds: [ frameId ] };\n"
+          @"        return browser.scripting.insertCSS({\n"
+          @"            css: request.css,\n"
+          @"            origin: 'USER',\n"
+          @"            target,\n"
+          @"        }).catch(reason => {\n"
+          @"            ubolLog(`insertCSS/${reason}`);\n"
+          @"        });\n"
+          @"    }\n"
+          @"\n"
+          @"    case 'removeCSS': {\n"
+          @"        if ( frameId === false ) { return false; }\n"
+          @"        if ( frameId !== 0 && webextFlavor === 'safari' ) { return; }\n"
+          @"        const target = sender?.documentId ? { tabId, documentIds: [ sender.documentId ] } : { tabId, frameIds: [ frameId ] };\n"
+          @"        return browser.scripting.removeCSS({\n"
+          @"            css: request.css,\n"
+          @"            origin: 'USER',\n"
+          @"            target,\n"
+          @"        }).catch(reason => {\n"
+          @"            ubolLog(`removeCSS/${reason}`);\n"
+          @"        });\n"
+          @"    }\n"
+          @"\n"
+          @"    case 'injectCSSProceduralAPI': {\n"
+          @"        if ( frameId === false ) { return false; }\n"
+          @"        const target = sender?.documentId ? { tabId, documentIds: [ sender.documentId ] } : { tabId, frameIds: [ frameId ] };\n"
+          @"        return browser.scripting.executeScript({\n"
+          @"            files: [ '/js/scripting/css-procedural-api.js' ],\n"
+          @"            target,\n"
+          @"            injectImmediately: true,\n"
+          @"        }).catch(reason => {\n"
+          @"            ubolLog(`executeScript/${reason}`);\n"
+          @"        });\n"
+          @"    }";
+      if ([bgSrc containsString:oldBlock]) {
+        NSString *patched = [bgSrc stringByReplacingOccurrencesOfString:oldBlock withString:newBlock];
+        [patched writeToFile:ubolBgPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        modified = YES;
+      }
+    }
+  }
+
+  // 5. Retry uBOL css-api insertCSS briefly if the MV3 service worker is waking up or restarting.
+  NSString *ubolCssApiPath = SXContainedPath(dir, @"js/scripting/css-api.js");
+  if (ubolCssApiPath && [fm fileExistsAtPath:ubolCssApiPath]) {
+    NSString *apiSrc = [NSString stringWithContentsOfFile:ubolCssApiPath encoding:NSUTF8StringEncoding error:nil];
+    if (apiSrc.length &&
+        ![apiSrc containsString:@"/*SX_CHROMIUM_CSSAPI_RETRY_V1*/"] &&
+        [apiSrc containsString:@"self.cssAPI = {"] &&
+        [apiSrc containsString:@"what: 'insertCSS',"]) {
+      NSString *patchedCssApi =
+          @"/*SX_CHROMIUM_CSSAPI_RETRY_V1*/\n"
+          @"(api => {\n"
+          @"    if ( typeof api === 'object' ) { return; }\n"
+          @"    const inserted = new Set();\n"
+          @"    const send = (css, retries) => {\n"
+          @"        if ( !css ) { return; }\n"
+          @"        try {\n"
+          @"            chrome.runtime.sendMessage({ what: 'insertCSS', css }).catch(() => {\n"
+          @"                if ( retries > 0 && chrome?.runtime?.id ) {\n"
+          @"                    self.setTimeout(() => send(css, retries - 1), retries === 2 ? 200 : 700);\n"
+          @"                }\n"
+          @"            });\n"
+          @"        } catch (_) {}\n"
+          @"    };\n"
+          @"    self.cssAPI = {\n"
+          @"        insert(css) {\n"
+          @"            inserted.add(css);\n"
+          @"            send(css, 2);\n"
+          @"        },\n"
+          @"    };\n"
+          @"    self.addEventListener('pagereveal', () => {\n"
+          @"        if ( inserted.size ) { send(Array.from(inserted).join('\\n'), 2); }\n"
+          @"    });\n"
+          @"})(self.cssAPI);\n";
+      [patchedCssApi writeToFile:ubolCssApiPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      modified = YES;
+    }
+  }
+
   if (manifestModified) {
     NSData *updated = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:nil];
     if (updated) {
@@ -4020,13 +4220,17 @@ static BOOL SXRepairConvertedExtensionDirectory(NSString *dir, NSMutableDictiona
 static NSString *SXDynamicScriptCatchUpJS(void) {
   return @(R"SXJS((function(BASE,TOK,KEY){try{
 if(globalThis.__sxDynCatchup)return;globalThis.__sxDynCatchup=true;
-if(typeof chrome==='undefined'||!chrome||!chrome.scripting||!chrome.tabs||!chrome.storage||!chrome.storage.session)return;
-const SCAN=300;
-const sc=chrome.scripting,swStart=Date.now(),WINDOW_MS=30000,MARGIN_MS=100,FLAG='__sxDynCatchupSession';
+if(typeof chrome==='undefined'||!chrome||!chrome.scripting||!chrome.tabs)return;
+const SCAN=400;
+const sc=chrome.scripting,swStart=Date.now(),WINDOW_MS=60000;
 const tabsQuery=chrome.tabs.query.bind(chrome.tabs),tabsGet=chrome.tabs.get.bind(chrome.tabs),exec=sc.executeScript.bind(sc),css=sc.insertCSS.bind(sc);
 const getReg=sc.getRegisteredContentScripts.bind(sc);
 const log=globalThis.__sxDynCatchupLog=[];const note=(o)=>{if(log.length<200)log.push(o);};
-const firstRun=chrome.storage.session.get(FLAG).then((r)=>{if(r&&r[FLAG])return false;return chrome.storage.session.set({[FLAG]:1}).then(()=>true,()=>true);},()=>false);
+const caught=new Set();
+let readySent=false;
+const signalReady=()=>{if(readySent)return;readySent=true;try{fetch(BASE+'/dyn-scripts-ready?token='+TOK+'&key='+KEY,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:'{}'}).catch(()=>{});}catch(_){}};
+// If persisted registrations already survived (e.g. SW idle wake-up without reinstall), signal ready immediately.
+try{Promise.resolve(getReg({})).then((defs)=>{if(Array.isArray(defs)&&defs.length>0)signalReady();},()=>{});}catch(_){}
 const glob=(g,s)=>{let gi=0,si=0,star=-1,mark=0;while(si<s.length){if(gi<g.length&&g[gi]===s[si]){gi++;si++;}else if(gi<g.length&&g[gi]==='*'){star=gi++;mark=si;}else if(star>=0){gi=star+1;si=++mark;}else return false;}while(gi<g.length&&g[gi]==='*')gi++;return gi===g.length;};
 const matchOne=(pat,href)=>{let u;try{u=new URL(href);}catch(_){return false;}const sch=u.protocol.slice(0,-1);
 if(pat==='<all_urls>')return['http','https','file','ws','wss','ftp'].includes(sch);
@@ -4039,27 +4243,57 @@ const matches=(d,href)=>(d.matches||[]).some((p)=>matchOne(p,href))&&!(d.exclude
 const probe=()=>{const n=performance.getEntriesByType('navigation')[0]||{},o=performance.timeOrigin;
 const dcl=n.domContentLoadedEventStart>0?o+n.domContentLoadedEventStart:0,dclEnd=n.domContentLoadedEventEnd>0?o+n.domContentLoadedEventEnd:0,load=n.loadEventStart>0?o+n.loadEventStart:0;
 const idle=[load,dclEnd?dclEnd+200:0].filter((x)=>x>0);
-return{u:location.href,start:o+(n.responseStart>0?n.responseStart:0),end:dcl,idle:idle.length?Math.min(...idle):0};};
-// Before the register call no renderer can hold these scripts; the margin covers commit lag after responseStart.
-const passed=(d,p,callAt)=>{const run=d.runAt||'document_idle';const t=run==='document_start'?p.start:(run==='document_end'?p.end:p.idle);return t>0&&t<callAt-MARGIN_MS;};
+return{u:location.href,rs:document.readyState,start:o+(n.responseStart>0?n.responseStart:0),end:dcl,idle:idle.length?Math.min(...idle):0,hasCssAPI:typeof self.cssAPI==='object',hasIsoAPI:typeof self.isolatedAPI==='object'};};
+// Cover the full window up to regAt + UserScriptLoader IPC lag (no dead zone around callAt).
+const needsInject=(d,p,callAt,regAt)=>{
+const run=d.runAt||'document_idle';
+const t=run==='document_start'?p.start:(run==='document_end'?p.end:p.idle);
+if(!(t>0))return false;
+if(t<callAt)return true;
+if(t>regAt+220)return false;
+// Borderline commit between callAt and regAt+220ms: skip if isolated uBOL API already ran here.
+if((d.id==='css-specific'||d.id==='css-generic-all'||d.id==='css-generic-some')&&p.hasCssAPI)return false;
+if(d.world!=='MAIN'&&d.id==='scriptlets-isolated'&&p.hasIsoAPI)return false;
+return true;
+};
+const discoverTabs=async()=>{
+const tabs=new Map();try{for(const t of await tabsQuery({}))if(t&&typeof t.id==='number'&&t.id>0)tabs.set(t.id,t);}catch(_){}
+try{const r=await fetch(BASE+'/tab-id-base?token='+TOK+'&key='+KEY);const j=await r.json();
+const b=Number(j&&j.base)||0;const known=Array.isArray(j&&j.knownTabIds)?j.knownTabIds:[];
+const probes=new Set();
+for(const kid of known){if(typeof kid==='number'&&kid>0&&!tabs.has(kid))probes.add(kid);}
+const centers=[];if(b>0)centers.push(b);if(known.length){const mx=Math.max(...known.filter((x)=>typeof x==='number'&&x>0));if(mx>0&&Math.abs(mx-b)>SCAN/2)centers.push(mx);}
+for(const c of centers){for(let id=Math.max(1,c-SCAN);id<=c+SCAN;id++){if(!tabs.has(id))probes.add(id);}}
+if(probes.size){const ps=[];for(const id of probes){ps.push(tabsGet(id).then((t)=>{if(t&&typeof t.id==='number'&&t.id>0)tabs.set(t.id,t);},()=>{}));}await Promise.all(ps);}}catch(_){}
+return tabs;
+};
+const catchUpPass=async(defs,callAt,regAt,allowRetry)=>{
+const tabs=await discoverTabs();
+note({tabs:Array.from(tabs.keys()),retry:!allowRetry});
+let injected=0;const retryLater=[];
+for(const tab of tabs.values()){if(!tab||typeof tab.id!=='number'||tab.id<0||tab.discarded)continue;
+let frames=[];try{frames=await exec({target:{tabId:tab.id,allFrames:true},func:probe,injectImmediately:true});}catch(e){note({tab:tab.id,probeErr:String(e)});if(allowRetry&&tab.status==='loading')retryLater.push(tab.id);continue;}
+let sawUncommitted=false;
+for(const d of defs){for(const f of frames){const p=f&&f.result;if(!p||(!d.allFrames&&f.frameId!==0)||!matches(d,p.u))continue;
+if(p.start===0||p.rs==='loading')sawUncommitted=true;
+const docKey=d.id+'|'+(f.documentId||(tab.id+':'+f.frameId+':'+p.u+':'+Math.round(p.start)));
+if(caught.has(docKey))continue;
+const ok=needsInject(d,p,callAt,regAt);note({id:d.id,tab:tab.id,frame:f.frameId,run:d.runAt,start:p.start,end:p.end,idle:p.idle,regAt,inject:ok});if(!ok)continue;
+const target=f.documentId?{tabId:tab.id,documentIds:[f.documentId]}:{tabId:tab.id,frameIds:[f.frameId]};
+try{if(d.css&&d.css.length)await css({target,files:d.css});if(d.js&&d.js.length)await exec({target,files:d.js,world:d.world||'ISOLATED',injectImmediately:true});caught.add(docKey);injected++;}catch(_){if(allowRetry)sawUncommitted=true;}}}
+if(allowRetry&&sawUncommitted)retryLater.push(tab.id);}
+if(injected)console.info('[sx-dyn-catchup] injected '+injected+' script(s) skipped by Chromium at launch');
+if(allowRetry&&retryLater.length){setTimeout(()=>{catchUpPass(defs,callAt,regAt,false).catch(()=>{});},450);}
+};
 const catchUp=async(ids,callAt,regAt)=>{
-const fr=await firstRun;note({ids,callAt,regAt,first:fr});
-if(regAt-swStart>WINDOW_MS||!ids.length||!fr)return;
+signalReady();
+note({ids,callAt,regAt});
+if(regAt-swStart>WINDOW_MS||!ids.length)return;
 let defs=[];try{defs=await getReg({ids});}catch(_){return;}
 defs=defs.filter((d)=>d&&d.persistAcrossSessions!==false&&((d.js&&d.js.length)||(d.css&&d.css.length)));
 if(!defs.length)return;
-const tabs=new Map();try{for(const t of await tabsQuery({}))if(t&&typeof t.id==='number')tabs.set(t.id,t);}catch(_){}
-// chrome.tabs.query does not enumerate Safarium's tabs; tab IDs are sequential session IDs, so probe around the base.
-try{const r=await fetch(BASE+'/tab-id-base?token='+TOK+'&key='+KEY);const b=Number((await r.json()).base)||0;
-if(b>0){const ps=[];for(let id=Math.max(1,b-SCAN);id<=b+SCAN;id++){if(!tabs.has(id))ps.push(tabsGet(id).then((t)=>{if(t&&typeof t.id==='number')tabs.set(t.id,t);},()=>{}));}await Promise.all(ps);}}catch(_){}
-note({tabs:Array.from(tabs.keys())});
-let injected=0;
-for(const tab of tabs.values()){if(!tab||typeof tab.id!=='number'||tab.id<0||tab.discarded)continue;
-let frames=[];try{frames=await exec({target:{tabId:tab.id,allFrames:true},func:probe,injectImmediately:true});}catch(e){note({tab:tab.id,probeErr:String(e)});continue;}
-for(const d of defs){for(const f of frames){const p=f&&f.result;if(!p||(!d.allFrames&&f.frameId!==0)||!matches(d,p.u))continue;const ok=passed(d,p,callAt);note({id:d.id,tab:tab.id,frame:f.frameId,run:d.runAt,start:p.start,end:p.end,idle:p.idle,regAt,inject:ok});if(!ok)continue;
-const target=f.documentId?{tabId:tab.id,documentIds:[f.documentId]}:{tabId:tab.id,frameIds:[f.frameId]};
-try{if(d.css&&d.css.length)await css({target,files:d.css});if(d.js&&d.js.length)await exec({target,files:d.js,world:d.world||'ISOLATED',injectImmediately:true});injected++;}catch(_){}}}}
-if(injected)console.info('[sx-dyn-catchup] injected '+injected+' script(s) skipped by Chromium at launch');};
+await catchUpPass(defs,callAt,regAt,true);
+};
 const idsOf=(arg)=>(Array.isArray(arg)?arg:[]).map((x)=>x&&x.id).filter((x)=>typeof x==='string');
 const wrap=(name)=>{const orig=sc[name];if(typeof orig!=='function')return;
 const fn=function(scripts,cb){const ids=idsOf(scripts),callAt=Date.now();
@@ -4070,6 +4304,8 @@ wrap('registerContentScripts');wrap('updateContentScripts');
 }catch(_){}})
 )SXJS");
 }
+
+static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
 
 - (BOOL)ensureServiceWorkerBridgeInDirectory:(NSString *)dir {
   if (!dir.length) return NO;
@@ -4190,7 +4426,8 @@ wrap('registerContentScripts');wrap('updateContentScripts');
          @[ @"/*SX_SW_BRIDGE_START_V13*/", @"/*SX_SW_BRIDGE_END_V13*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V14*/", @"/*SX_SW_BRIDGE_END_V14*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V15*/", @"/*SX_SW_BRIDGE_END_V15*/" ],
-         @[ @"/*SX_SW_BRIDGE_START_V16*/", @"/*SX_SW_BRIDGE_END_V16*/" ]
+         @[ @"/*SX_SW_BRIDGE_START_V16*/", @"/*SX_SW_BRIDGE_END_V16*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V17*/", @"/*SX_SW_BRIDGE_END_V17*/" ]
        ]) {
     NSRange sRange = [cleanBody rangeOfString:pair[0]];
     NSRange eRange = [cleanBody rangeOfString:pair[1]];
@@ -4209,16 +4446,40 @@ wrap('registerContentScripts');wrap('updateContentScripts');
     cleanBody = [cleanBody substringFromIndex:modImportLine.length];
   }
 
-  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V16*/";
-  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V16*/";
+  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V17*/";
+  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V17*/";
   NSString *loopbackHost = [NSString stringWithFormat:@"%d.%d.%d.%d", 127, 0, 0, 1];
   NSString *baseURL = [NSString stringWithFormat:@"http://%@:%u", loopbackHost, (unsigned)_bridgePort];
   NSString *canonDir = [[dir stringByStandardizingPath] stringByResolvingSymlinksInPath];
   const std::string extKey = SXBridgeKeyForDirectory(canonDir);
+  BOOL expectsDynScripts = NO;
+  NSArray *manifestPerms = [manifest[@"permissions"] isKindOfClass:[NSArray class]] ? manifest[@"permissions"] : nil;
+  if ([manifestPerms containsObject:@"scripting"]) {
+    if ([manifestPerms containsObject:@"declarativeNetRequest"] ||
+        [manifestPerms containsObject:@"declarativeNetRequestWithHostAccess"]) {
+      expectsDynScripts = YES;
+    } else if (self.profileRootDir.length) {
+      NSDictionary *chromium = SXChromiumExtensionSettings(self.profileRootDir);
+      NSString *compPath = SXComparableExtensionPath(canonDir);
+      for (NSDictionary *s in chromium.allValues) {
+        if (![s isKindOfClass:[NSDictionary class]] || ![s[@"path"] isKindOfClass:[NSString class]]) continue;
+        if ([SXComparableExtensionPath(s[@"path"]) isEqualToString:compPath]) {
+          NSArray *pats = [s[@"persistent_script_url_patterns"] isKindOfClass:[NSArray class]]
+                              ? s[@"persistent_script_url_patterns"]
+                              : nil;
+          if (pats.count > 0) expectsDynScripts = YES;
+          break;
+        }
+      }
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(_bridgeMutex);
     _bridgeDirByKey[extKey] = canonDir.UTF8String;
     _bridgeTabAccessByKey[extKey] = SXManifestGrantsTabAccess(canonDir);
+    if (expectsDynScripts) {
+      _expectedStartupDynExtKeys.insert(extKey);
+    }
   }
   NSString *tokStr = [NSString stringWithUTF8String:SXBridgeTokenForKey(_bridgeToken, extKey).c_str()];
   NSString *keyStr = [NSString stringWithUTF8String:extKey.c_str()];
@@ -4256,7 +4517,8 @@ wrap('registerContentScripts');wrap('updateContentScripts');
       "  }\n"
       "  return null;\n"
       "};\n"
-      "const isSynthTabId=(tid)=>typeof tid==='number'&&(synthTabs.has(tid)||(tid>0&&tid<100000&&!realTabsById.has(tid)));\n"
+      "const SYNTH_BASE=-500000000;\n"
+      "const isSynthTabId=(tid)=>typeof tid==='number'&&(synthTabs.has(tid)||(tid<=SYNTH_BASE&&tid>-1000000000));\n"
       "const remapRealTabId=(tid)=>{\n"
       "  if(typeof tid!=='number')return tid;\n"
       "  if(!isSynthTabId(tid))return tid;\n"
@@ -4336,7 +4598,7 @@ wrap('registerContentScripts');wrap('updateContentScripts');
       "  }catch(_){}\n"
       "};\n"
       "const makeSynthTab=(id,url,title,incog)=>({\n"
-      "  id:(typeof id==='number'&&id>0)?id:1,\n"
+      "  id:(typeof id==='number'&&id!==0)?id:(SYNTH_BASE-1),\n"
       "  index:0,windowId:1,active:true,highlighted:true,selected:true,pinned:false,incognito:!!incog,\n"
       "  status:'complete',url:url||'',pendingUrl:url||'',title:title||'',width:1200,height:800\n"
       "});\n"
@@ -4361,7 +4623,15 @@ wrap('registerContentScripts');wrap('updateContentScripts');
       "    return Promise.resolve(res);\n"
       "  }catch(_){return respondMaybeCb(undefined,cb);}\n"
       "};\n"
-      "const applyNativeActiveTab=(tabId,url,title,incog)=>{\n"
+      "const hydrateKnownRealTabs=(ids)=>{\n"
+      "  if(!origGet||!Array.isArray(ids))return;\n"
+      "  for(const kid of ids){\n"
+      "    if(typeof kid!=='number'||kid<=0||realTabsById.has(kid))continue;\n"
+      "    try{origGet(kid,(t)=>{if(chrome.runtime&&chrome.runtime.lastError)return;if(t&&isWebTab(t))rememberRealTab(t);});}catch(_){}\n"
+      "  }\n"
+      "};\n"
+      "const applyNativeActiveTab=(tabId,url,title,incog,realTabIdHint,knownIds)=>{\n"
+      "  hydrateKnownRealTabs(knownIds);\n"
       "  const prev=sxActiveTab;\n"
       "  const cleanUrl=typeof url==='string'?url:'';\n"
       "  const isIncog=!!incog;\n"
@@ -4369,7 +4639,8 @@ wrap('registerContentScripts');wrap('updateContentScripts');
       "    sxActiveTab=null;\n"
       "    return;\n"
       "  }\n"
-      "  const realMatch=findRealTabForUrl(cleanUrl,isIncog);\n"
+      "  let realMatch=(typeof realTabIdHint==='number'&&realTabIdHint>0)?realTabsById.get(realTabIdHint):null;\n"
+      "  if(!realMatch)realMatch=findRealTabForUrl(cleanUrl,isIncog);\n"
       "  let tabObj;\n"
       "  if(realMatch){\n"
       "    tabObj=Object.assign({},realMatch,{url:realMatch.url||cleanUrl,incognito:isIncog,active:true,highlighted:true,selected:true});\n"
@@ -4377,8 +4648,15 @@ wrap('registerContentScripts');wrap('updateContentScripts');
       "    realTabsByUrl.set(tabUrlKey(cleanUrl,isIncog),tabObj);\n"
       "    if(!isIncog)realTabsByUrl.set(cleanUrl,tabObj);\n"
       "    tabUrls.set(tabObj.id,tabObj.url);\n"
+      "  }else if(typeof realTabIdHint==='number'&&realTabIdHint>0){\n"
+      "    tabObj=makeSynthTab(realTabIdHint,cleanUrl,title,isIncog);\n"
+      "    realTabsById.set(realTabIdHint,tabObj);\n"
+      "    realTabsByUrl.set(tabUrlKey(cleanUrl,isIncog),tabObj);\n"
+      "    if(!isIncog)realTabsByUrl.set(cleanUrl,tabObj);\n"
+      "    tabUrls.set(realTabIdHint,cleanUrl);\n"
+      "    if(origGet){try{origGet(realTabIdHint,(t)=>{if(chrome.runtime&&chrome.runtime.lastError)return;if(t&&isWebTab(t))rememberRealTab(t);});}catch(_){}}\n"
       "  }else{\n"
-      "    const synthId=(typeof tabId==='number'&&tabId>0)?(100000+tabId):100001;\n"
+      "    const synthId=(typeof tabId==='number'&&tabId>0)?(SYNTH_BASE-tabId):(SYNTH_BASE-1);\n"
       "    tabObj=makeSynthTab(synthId,cleanUrl,title,isIncog);\n"
       "    synthTabs.set(synthId,tabObj);\n"
       "    tabUrls.set(synthId,cleanUrl);\n"
@@ -4532,7 +4810,7 @@ wrap('registerContentScripts');wrap('updateContentScripts');
       "      let u=(props&&props.url)?String(props.url):'';\n"
       "      if(u&&!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u)){try{if(chrome.runtime&&chrome.runtime.getURL)u=chrome.runtime.getURL(u.replace(/^\\/+/,''));}catch(_){}}\n"
       "      if(u)postJSON('/open-tab',{extId:EXT_ID,url:u});\n"
-      "      const created=makeSynthTab(Math.floor(Math.random()*90000)+200000,u,'');\n"
+      "      const created=makeSynthTab(SYNTH_BASE-(Math.floor(Math.random()*90000)+100000),u,'');\n"
       "      return respondMaybeCb(created,cb);\n"
       "    };\n"
       "    const wrappedSendMessage=origSendMessage?function(tid,msg,opts,cb){\n"
@@ -4684,7 +4962,7 @@ wrap('registerContentScripts');wrap('updateContentScripts');
       "const startEventPoll=()=>{\n"
       "  if(pollStarted||!EXT_ID)return;pollStarted=true;\n"
       "  fetch(BASE+'/active-tab?token='+TOK+'&key='+KEY).then((r)=>r.status===200?r.json():null).then((d)=>{\n"
-      "    if(d&&typeof d.tabSeq==='number'){lastTabSeq=Math.max(lastTabSeq,d.tabSeq);applyNativeActiveTab(d.activeTabId,d.activeTabUrl,d.activeTabTitle,!!d.activeTabIncognito);}\n"
+      "    if(d&&typeof d.tabSeq==='number'){lastTabSeq=Math.max(lastTabSeq,d.tabSeq);applyNativeActiveTab(d.activeTabId,d.activeTabUrl,d.activeTabTitle,!!d.activeTabIncognito,d.realActiveTabId,d.knownRealTabIds);}\n"
       "  }).catch(()=>{});\n"
       "  (async()=>{\n"
       "    while(true){\n"
@@ -4694,7 +4972,7 @@ wrap('registerContentScripts');wrap('updateContentScripts');
       "          const data=await resp.json();\n"
       "          if(data&&typeof data.tabSeq==='number'&&data.tabSeq>lastTabSeq){\n"
       "            lastTabSeq=data.tabSeq;\n"
-      "            applyNativeActiveTab(data.activeTabId,data.activeTabUrl,data.activeTabTitle,!!data.activeTabIncognito);\n"
+      "            applyNativeActiveTab(data.activeTabId,data.activeTabUrl,data.activeTabTitle,!!data.activeTabIncognito,data.realActiveTabId,null);\n"
       "          }\n"
       "          if(data&&Array.isArray(data.clicks)){for(const c of data.clicks){dispatchMenuClick(c);}}\n"
       "          if(data&&Array.isArray(data.removedWindows)){for(const wid of data.removedWindows){for(const fn of winRemovedListeners){try{fn(wid,{windowId:wid,isWindowClosing:true});}catch(_){}}}}\n"
@@ -5416,8 +5694,103 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
   fprintf(stderr, "[ExtDynCatchup] session id base=%lld\n", base);
 }
 
+- (int)lockedResolvedRealTabIdForURLString:(const std::string &)urlStr incognito:(bool)isIncog {
+  if (urlStr.empty()) return -1;
+  NSString *nsUrl = [NSString stringWithUTF8String:urlStr.c_str()];
+  NSURL *u = nsUrl.length ? [NSURL URLWithString:nsUrl] : nil;
+  std::string normURL, host;
+  if (!SXExtractNormalizedBadgeURL(u, &normURL, &host)) return -1;
+  const std::string prefix = isIncog ? "1|" : "0|";
+  auto pit = _realTabIdByNormURL.find(prefix + normURL);
+  if (pit != _realTabIdByNormURL.end() && pit->second > 0) return pit->second;
+  auto phit = _realTabIdByHost.find(prefix + host);
+  if (phit != _realTabIdByHost.end() && phit->second > 0) return phit->second;
+  if (!isIncog) {
+    auto uit = _realTabIdByNormURL.find(normURL);
+    if (uit != _realTabIdByNormURL.end() && uit->second > 0) return uit->second;
+    auto hit = _realTabIdByHost.find(host);
+    if (hit != _realTabIdByHost.end() && hit->second > 0) return hit->second;
+  }
+  return -1;
+}
+
+- (void)releaseStartupGateNow:(NSString *)reason {
+  void (^cb)(void) = nil;
+  {
+    std::lock_guard<std::mutex> lock(_bridgeMutex);
+    if (_startupGateReleased) return;
+    _startupGateReleased = YES;
+    cb = _startupGateCompletion;
+    _startupGateCompletion = nil;
+  }
+  if (cb) {
+    fprintf(stderr, "[ExtStartupGate] released (%s)\n", reason.UTF8String);
+    if ([NSThread isMainThread]) {
+      cb();
+    } else {
+      dispatch_async(dispatch_get_main_queue(), cb);
+    }
+  }
+}
+
+- (void)waitForStartupExtensionsReadyWithCompletion:(void (^)(void))completion {
+  if (!completion) return;
+  {
+    std::lock_guard<std::mutex> lock(_bridgeMutex);
+    if (_startupGateReleased) {
+      dispatch_async(dispatch_get_main_queue(), completion);
+      return;
+    }
+    _startupGateCompletion = [completion copy];
+  }
+
+  // Reconcile incognito permissions BEFORE initial/restored tabs load so Chromium never reloads
+  // extensions mid-page-load and invalidates active content script contexts.
+  __weak SXExtensionManager *weakSelf = self;
+  [self reconcilePrivateBrowsingAccessWithRetries:2 completion:^(BOOL changed) {
+    SXExtensionManager *strongSelf = weakSelf;
+    if (!strongSelf) return;
+    BOOL allReady = YES;
+    size_t pendingCount = 0;
+    {
+      std::lock_guard<std::mutex> lock(strongSelf->_bridgeMutex);
+      if (changed) {
+        // Reloading extensions clears newly-registered dynamic scripts; wait for reloaded SWs too.
+        strongSelf->_readyStartupDynExtKeys.clear();
+      }
+      strongSelf->_startupIncognitoReconciled = YES;
+      for (const auto &k : strongSelf->_expectedStartupDynExtKeys) {
+        if (strongSelf->_readyStartupDynExtKeys.find(k) == strongSelf->_readyStartupDynExtKeys.end()) {
+          allReady = NO;
+          pendingCount++;
+        }
+      }
+    }
+    if (allReady) {
+      [strongSelf releaseStartupGateNow:changed ? @"incognito-synced-no-dyn" : @"immediate"];
+      return;
+    }
+    // Bound startup delay so tabs still open promptly even if an extension has no dynamic scripts to register.
+    const double timeoutSec = (changed || strongSelf->_clearedSWCacheThisLaunch) ? 3.0 : 1.6;
+    fprintf(stderr, "[ExtStartupGate] waiting up to %.1fs for %zu dynamic-script extension(s)\n",
+            timeoutSec, pendingCount);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSec * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                     [weakSelf releaseStartupGateNow:@"timeout"];
+                   });
+  }];
+}
+
 - (void)reconcilePrivateBrowsingAccessWithRetries:(int)retries {
-  if (!_liveLoader || !self.profileRootDir.length) return;
+  [self reconcilePrivateBrowsingAccessWithRetries:retries completion:nil];
+}
+
+- (void)reconcilePrivateBrowsingAccessWithRetries:(int)retries
+                                       completion:(nullable void (^)(BOOL changed))completion {
+  if (!_liveLoader || !self.profileRootDir.length) {
+    if (completion) completion(NO);
+    return;
+  }
   NSFileManager *fm = [NSFileManager defaultManager];
   NSMutableArray<NSDictionary *> *want = [NSMutableArray array];
   for (NSDictionary *entry in self.registryEntries) {
@@ -5427,7 +5800,10 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
     if (!enabled || !path.length || ![fm fileExistsAtPath:[path stringByAppendingPathComponent:@"manifest.json"]]) continue;
     [want addObject:@{ @"id" : eid, @"path" : path, @"allow" : @([entry[@"allowInPrivate"] boolValue]) }];
   }
-  if (!want.count) return;
+  if (!want.count) {
+    if (completion) completion(NO);
+    return;
+  }
 
   NSDictionary *chromium = SXChromiumExtensionSettings(self.profileRootDir);
   if (chromium) {
@@ -5449,18 +5825,28 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
         break;
       }
     }
-    if (allMatch) return;
+    if (allMatch) {
+      if (completion) completion(NO);
+      return;
+    }
   }
 
   NSData *specData = [NSJSONSerialization dataWithJSONObject:want options:0 error:nil];
   NSString *spec = specData ? [[NSString alloc] initWithData:specData encoding:NSUTF8StringEncoding] : nil;
-  if (!spec.length) return;
+  if (!spec.length) {
+    if (completion) completion(NO);
+    return;
+  }
   __weak SXExtensionManager *weakSelf = self;
-  _liveLoader->SyncIncognitoAccess(spec.UTF8String, [weakSelf, retries](bool success, const std::string& resultJSON) {
+  void (^completionCopy)(BOOL) = [completion copy];
+  _liveLoader->SyncIncognitoAccess(spec.UTF8String, [weakSelf, retries, completionCopy](bool success, const std::string& resultJSON) {
     NSString *res = [NSString stringWithUTF8String:resultJSON.c_str()] ?: @"";
     dispatch_async(dispatch_get_main_queue(), ^{
       SXExtensionManager *strongSelf = weakSelf;
-      if (!strongSelf) return;
+      if (!strongSelf) {
+        if (completionCopy) completionCopy(NO);
+        return;
+      }
       NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:[res dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data]
                                                           options:0
                                                             error:nil];
@@ -5471,12 +5857,13 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
               (unsigned long)[changed count], (unsigned long)[failed count], (unsigned long)[missing count],
               res.length ? res.UTF8String : "(no result: loader timeout)");
       if ([changed count] > 0) [[SXEngineRuntime sharedRuntime] notifyExtensionsUpdated];
+      if (completionCopy) completionCopy([changed count] > 0);
       // Command-line extensions may still be loading right after startup; a timeout or a not-yet-listed
       // extension gets one more pass.
       BOOL incomplete = !success || !obj || [missing count] > 0 || [failed count] > 0;
       if (incomplete && retries > 0) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-          [weakSelf reconcilePrivateBrowsingAccessWithRetries:retries - 1];
+          [weakSelf reconcilePrivateBrowsingAccessWithRetries:retries - 1 completion:nil];
         });
       }
     });

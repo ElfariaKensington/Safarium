@@ -233,15 +233,16 @@ final class AddressBarPopoverController: NSObject {
                 contentHeight: contentContainer?.preferredHeight ?? targetFrame.height,
                 resetScroll: true
             )
+            // Set initial alpha BEFORE attaching as a child window so AppKit's `addChildWindow`
+            // never orders the panel onscreen at alpha=1.0 for 1 frame before the glide-in animation.
+            panel.alphaValue = MotionPreference.reduced ? 1.0 : 0.0
             if panel.parent == nil {
                 parentWindow.addChildWindow(panel, ordered: .above)
             }
             if MotionPreference.reduced {
-                panel.alphaValue = 1.0
                 panel.orderFront(nil)
             } else {
                 let showFrameRev = panelFrameRevision
-                panel.alphaValue = 0.0
                 panel.orderFront(nil)
                 DispatchQueue.main.async { [weak self, weak panel] in
                     guard let self, let panel, !self.isClosing else { return }
