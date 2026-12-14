@@ -3871,16 +3871,11 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   CefString(&browserSettings.fantasy_font_family).FromASCII("Papyrus");
   browserSettings.default_font_size = 16;
   browserSettings.default_fixed_font_size = 13;
-  // Match pre-paint background to Dark Mode or Private Browsing to prevent white flashes during navigation.
-  BOOL preferDarkPrepaint = _incognito;
-  if (!preferDarkPrepaint && NSApp) {
-    NSAppearanceName best = [NSApp.effectiveAppearance
-        bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
-    preferDarkPrepaint = [best isEqualToString:NSAppearanceNameDarkAqua];
-  }
-  browserSettings.background_color = preferDarkPrepaint
-      ? CefColorSetARGB(0xFF, 0x1C, 0x1C, 0x1E)
-      : CefColorSetARGB(0xFF, 0xFF, 0xFF, 0xFF);
+  // Always keep Blink's default document canvas base background white (#FFFFFF), matching Safari/Chrome.
+  // Pages without an explicit html/body background-color (e.g. Cloudflare 5xx error pages, plain HTML)
+  // rely on a white canvas for dark body text; setting a dark base here paints dark-on-dark text.
+  // Pages opting into `color-scheme: dark` still paint their dark CSS Canvas automatically.
+  browserSettings.background_color = CefColorSetARGB(0xFF, 0xFF, 0xFF, 0xFF);
   NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
   if ([ud objectForKey:@"Safarium.Pref.EnableJavaScript"] != nil &&
       ![ud boolForKey:@"Safarium.Pref.EnableJavaScript"]) {

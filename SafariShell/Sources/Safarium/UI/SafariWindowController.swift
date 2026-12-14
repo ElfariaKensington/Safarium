@@ -176,7 +176,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let inspectPageView = InspectPageView()
     private let pageLoadErrorView = PageLoadErrorView()
     private let pageProblemBanner = PageProblemBannerView()
-    private var pageProblemBannerTop: NSLayoutConstraint?
+    private var pageProblemBannerHeight: NSLayoutConstraint?
     /// Tabs whose renderer died while in the background: loaded again when shown (Safari behaviour).
     private var renderProcessGoneTabIDs: [String: RenderProcessTerminationReason] = [:]
     /// When a crashed tab was last auto-reloaded; a second crash shortly after shows the error page.
@@ -278,13 +278,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         chromeRowsAboveFindBar + (findBarHeightConstraint?.constant ?? 0)
     }
 
-    /// The Notify Me bar: the last row, under the toolbar glass rather than inside it (the glass and its soft edge
-    /// end above it), still pushing the page down.
+    /// The Notify Me bar and Page Problem banner: rows under the toolbar glass rather than inside it
+    /// (the glass and its soft edge end above them), still pushing the page down.
     private var notifyMeRowHeight: CGFloat { notifyMeBannerHeight?.constant ?? 0 }
+    private var pageProblemRowHeight: CGFloat { pageProblemBannerHeight?.constant ?? 0 }
 
     /// Height of the rows below the toolbar.
     private var extraChromeRowsHeight: CGFloat {
-        glassChromeRowsHeight + notifyMeRowHeight
+        glassChromeRowsHeight + notifyMeRowHeight + pageProblemRowHeight
     }
     private let verticalTabRailView = VerticalTabRailView()
     private var verticalTabRailWidthConstraint: NSLayoutConstraint?
@@ -968,22 +969,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             pageLoadErrorView.bottomAnchor.constraint(equalTo: contentStageView.bottomAnchor)
         ])
 
-        // 4c-3. Page problem notice (renderer crash / hung page) flush under the toolbar.
-        contentStageView.addSubview(pageProblemBanner)
-        let bannerTop = pageProblemBanner.topAnchor.constraint(equalTo: contentStageView.topAnchor, constant: SafariMetrics.toolbarHeight)
-        pageProblemBannerTop = bannerTop
-        NSLayoutConstraint.activate([
-            bannerTop,
-            pageProblemBanner.leadingAnchor.constraint(equalTo: contentStageView.leadingAnchor),
-            pageProblemBanner.trailingAnchor.constraint(equalTo: contentStageView.trailingAnchor),
-        ])
-        pageProblemBanner.onAction = { [weak self] kind, tabID in
-            guard let self, kind == .unresponsive,
-                  let tab = self.tabs.first(where: { $0.tabID == tabID }) else { return }
-            self.userTerminatedRendererTabIDs.insert(tabID)
-            tab.terminateUnresponsiveRenderer()
-        }
-
         swipeNavigationController.attach(stageView: contentStageView, targetPageView: webContentHost)
         swipeNavigationController.fallbackBackgroundProvider = { [weak self] in
             self?.activeTab?.pageBackgroundColor
@@ -1109,6 +1094,26 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             NotificationCenter.default.addObserver(
                 self, selector: #selector(notifyMeTasksDidChange), name: NotifyMeService.tasksDidChange, object: nil
             )
+        }
+
+        // Page problem notice (renderer crash / hung page) positioned above the webview so it pushes page content down.
+        mainPaneView.addSubview(pageProblemBanner, positioned: .below, relativeTo: toolbarBarView)
+        let problemHeight = pageProblemBanner.heightAnchor.constraint(equalToConstant: 0)
+        pageProblemBannerHeight = problemHeight
+        NSLayoutConstraint.activate([
+            pageProblemBanner.leadingAnchor.constraint(equalTo: verticalTabRailView.trailingAnchor),
+            pageProblemBanner.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
+            pageProblemBanner.topAnchor.constraint(equalTo: notifyMeBanner.bottomAnchor),
+            problemHeight
+        ])
+        pageProblemBanner.onAction = { [weak self] kind, tabID in
+            guard let self, kind == .unresponsive,
+                  let tab = self.tabs.first(where: { $0.tabID == tabID }) else { return }
+            self.userTerminatedRendererTabIDs.insert(tabID)
+            tab.terminateUnresponsiveRenderer()
+        }
+        pageProblemBanner.onVisibilityChanged = { [weak self] in
+            self?.updateSetupBannerLayout()
         }
 
         // 6c. Exact macOS 27.3 Safari Full-Width `43 pt` Find Banner (`⌘F` / `⌘G` / `⌘⇧G`)
@@ -4944,7 +4949,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let targetH = SafariMetrics.findBannerHeight
             let animate = !MotionPreference.reduced && (window?.isVisible == true)
             let stripBefore = chromeRowsAboveFindBar
-            let totalExtra = stripBefore + targetH
+            let totalExtra = stripBefore + targetH + notifyMeRowHeight + pageProblemRowHeight
             findBarAnimToken += 1
             let tok = findBarAnimToken
 
@@ -5030,7 +5035,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         activeTab?.stopFinding(clearSelection: true)
         activeTab?.focusWebContent()
-        let stripAfter = chromeRowsAboveFindBar
+        let stripAfter = chromeRowsAboveFindBar + notifyMeRowHeight + pageProblemRowHeight
         let animate = !MotionPreference.reduced && (window?.isVisible == true)
         findBarAnimToken += 1
         let tok = findBarAnimToken
@@ -8068,14 +8073,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private func updateSetupBannerLayout() {
         let describedVisible = pendingDescribedExtension != nil && !isHTMLFullscreenActive
         let notifyVisible = !isNotifyMeBannerDismissed && !displayedNotifyMeTasks.isEmpty && !isHTMLFullscreenActive
+        let problemVisible = (pageProblemBanner.kind != nil) && !isHTMLFullscreenActive
         let describedHeight: CGFloat = describedVisible ? 58 : 0
         let notifyHeight: CGFloat = notifyVisible ? NotifyMeBanner.height : 0
+        let problemHeight: CGFloat = problemVisible ? PageProblemBannerView.barHeight : 0
         describedExtensionBanner.isHidden = !describedVisible
         notifyMeBanner.isHidden = !notifyVisible
+        pageProblemBanner.isHidden = !problemVisible
         guard describedExtensionBannerHeight?.constant != describedHeight ||
-                notifyMeBannerHeight?.constant != notifyHeight else { return }
+                notifyMeBannerHeight?.constant != notifyHeight ||
+                pageProblemBannerHeight?.constant != problemHeight else { return }
         describedExtensionBannerHeight?.constant = describedHeight
         notifyMeBannerHeight?.constant = notifyHeight
+        pageProblemBannerHeight?.constant = problemHeight
         toolbarFrostView.topBarHeight = SafariMetrics.toolbarHeight + chromeRowsAboveFindBar
         toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + glassChromeRowsHeight
         tabOverviewView.toolbarTopInsetPoints = toolbarStackHeight
@@ -9199,7 +9209,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let favH: CGFloat = showFavorites ? FavoritesBarView.barHeight : 0.0
         let findH: CGFloat = isFindBarVisible ? SafariMetrics.findBannerHeight : 0.0
         let stripH = sepH + favH + (describedExtensionBannerHeight?.constant ?? 0)
-        let totalExtra = stripH + findH + notifyMeRowHeight
+        let totalExtra = stripH + findH + notifyMeRowHeight + pageProblemRowHeight
 
         let oldSepH = separateTabStripHeightConstraint?.constant ?? 0.0
         let oldFavH = favoritesBarHeightConstraint?.constant ?? 0.0
@@ -10069,7 +10079,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func showPageProblemBanner(_ kind: PageProblemBannerView.Kind, for tab: BrowserTabEngine) {
-        pageProblemBannerTop?.constant = webPageTopInset
         pageProblemBanner.show(kind, tabID: tab.tabID)
     }
 

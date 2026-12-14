@@ -201,4 +201,22 @@ final class StabilityRegressionTests: HermeticTestCase {
             "setExtensionWithID:enabled: must fall back to LoadUnpacked when SetEnabled fails"
         )
     }
+
+    // MARK: default document canvas stays white so unstyled / Cloudflare error pages remain legible
+
+    func testDefaultDocumentCanvasBackgroundIsWhite() throws {
+        let bridgeURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("BrowserCore/src/SafariumEngineBridge.mm")
+        let source = try String(contentsOf: bridgeURL, encoding: .utf8)
+        XCTAssertTrue(
+            source.contains("browserSettings.background_color = CefColorSetARGB(0xFF, 0xFF, 0xFF, 0xFF);"),
+            "Blink base background_color must stay opaque white so pages without html/body background-color render legibly"
+        )
+        XCTAssertFalse(
+            source.contains("preferDarkPrepaint"),
+            "Setting browserSettings.background_color dark turns unstyled pages dark-on-dark in Dark Mode and Private Browsing"
+        )
+    }
 }

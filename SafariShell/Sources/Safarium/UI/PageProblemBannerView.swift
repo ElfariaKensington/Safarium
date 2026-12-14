@@ -14,6 +14,7 @@ final class PageProblemBannerView: NSView {
     private(set) var kind: Kind?
     private(set) var tabID: String?
     var onAction: ((Kind, String) -> Void)?
+    var onVisibilityChanged: (() -> Void)?
 
     private let bottomHairline = NSView()
     private let closeButton = NSButton()
@@ -25,6 +26,7 @@ final class PageProblemBannerView: NSView {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
+        layer?.masksToBounds = true
         isHidden = true
         alphaValue = 0
 
@@ -60,8 +62,6 @@ final class PageProblemBannerView: NSView {
         addSubview(actionButton)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: Self.barHeight),
-
             closeButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 16),
@@ -84,6 +84,10 @@ final class PageProblemBannerView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: Self.barHeight)
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -115,6 +119,7 @@ final class PageProblemBannerView: NSView {
         }
         applyAppearanceColors()
         isHidden = false
+        onVisibilityChanged?()
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             animator().alphaValue = 1
@@ -134,6 +139,12 @@ final class PageProblemBannerView: NSView {
         hideWorkItem = nil
         self.kind = nil
         self.tabID = nil
+        if let onVisibilityChanged {
+            alphaValue = 0
+            isHidden = true
+            onVisibilityChanged()
+            return
+        }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.16
             animator().alphaValue = 0

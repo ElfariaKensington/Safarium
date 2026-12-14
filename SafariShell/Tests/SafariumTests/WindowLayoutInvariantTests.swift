@@ -390,6 +390,44 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
         wc.tabEngine(tab, didUpdateScrollY: 2000 - (800 - baseInset), contentHeight: 2000)
         XCTAssertEqual(scroller?.frame.height ?? 0, 800 - baseInset, accuracy: 0.5)
     }
+
+    func testPageProblemBannerSitsAboveWebViewAndUpdatesTopInset() throws {
+        let eng = T8SpyEngine()
+        let (wc, _) = makeWindow(engine: eng)
+        _ = openTabs(wc, count: 1)
+        let tab = eng.created[0]
+        setContent(wc, 1200, 800)
+
+        let banner = try XCTUnwrap(t8Mirror(wc, "pageProblemBanner") as? PageProblemBannerView)
+        let mainPane = try XCTUnwrap(t8Mirror(wc, "mainPaneView") as? NSView)
+        let contentStage = try XCTUnwrap(t8Mirror(wc, "contentStageView") as? NSView)
+        let scroller = try XCTUnwrap(t8Mirror(wc, "webViewportScrollerView") as? WebViewportScrollerView)
+        XCTAssertTrue(banner.superview === mainPane, "problem banner must live in mainPaneView chrome stack, not inside contentStageView over the webview")
+        XCTAssertFalse(banner.isDescendant(of: contentStage))
+        XCTAssertTrue(banner.isHidden)
+
+        let baseInset = try XCTUnwrap(tab.appliedTopContentInsets.last)
+        let baseScrollerH = scroller.frame.height
+
+        wc.tabEngine(tab, renderProcessDidChangeResponsiveness: false)
+        win(wc).contentView?.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(banner.isHidden)
+        XCTAssertEqual(banner.frame.height, PageProblemBannerView.barHeight, accuracy: 0.5)
+        let shownInset = try XCTUnwrap(tab.appliedTopContentInsets.last)
+        XCTAssertEqual(shownInset, baseInset + PageProblemBannerView.barHeight, accuracy: 0.5)
+        XCTAssertEqual(scroller.frame.height, baseScrollerH - PageProblemBannerView.barHeight, accuracy: 0.5)
+        // AppKit mainPaneView is bottom-up: web content starts below banner.frame.minY (`800 - shownInset`).
+        XCTAssertEqual(800 - banner.frame.minY, shownInset, accuracy: 0.5)
+
+        wc.tabEngine(tab, renderProcessDidChangeResponsiveness: true)
+        win(wc).contentView?.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(banner.isHidden)
+        let restoredInset = try XCTUnwrap(tab.appliedTopContentInsets.last)
+        XCTAssertEqual(restoredInset, baseInset, accuracy: 0.5)
+        XCTAssertEqual(scroller.frame.height, baseScrollerH, accuracy: 0.5)
+    }
 }
 
 /// The optical pinch curve now lives on `PinchGestureCoordinator`; with an empty overview (zero-size page/card) it
