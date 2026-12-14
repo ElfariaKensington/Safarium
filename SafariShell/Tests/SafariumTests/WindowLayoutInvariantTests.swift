@@ -45,6 +45,30 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
         }
     }
 
+    func testSidebarReopenKeepsDockedHeaderColorInsteadOfInkExtremes() throws {
+        let settings = BrowserSettings.shared
+        let old = (settings.softEdgeToolbar, settings.refractiveGlassToolbar)
+        defer { settings.softEdgeToolbar = old.0; settings.refractiveGlassToolbar = old.1 }
+        settings.refractiveGlassToolbar = false
+        settings.softEdgeToolbar = true
+        let (wc, _) = makeWindow()
+        let tab = try XCTUnwrap(openTabs(wc, count: 1).first as? T8SpyTab)
+        let sidebar = try XCTUnwrap(t8Mirror(wc, "sidebarView") as? SafariSidebarView)
+        let overlay = try XCTUnwrap(t8Mirror(sidebar, "darkTintOverlay") as? NSView)
+        let frost = try XCTUnwrap(t8Mirror(wc, "toolbarFrostView") as? ToolbarGlassView)
+        for level in [0.06, 0.97, 0.32] {
+            let bar = NSColor(srgbRed: level, green: level, blue: level, alpha: 0.9)
+            tab.fixedHeaderColor = bar
+            wc.tabEngine(tab, didUpdateFixedHeaderColor: bar)
+            let stops = frost.tintGradientColorStopsForTesting.map { $0.alpha }
+            wc.toggleSidebar()
+            XCTAssertEqual(overlay.layer?.backgroundColor, bar.withAlphaComponent(1).cgColor)
+            XCTAssertEqual(frost.tintGradientColorStopsForTesting.map { $0.alpha }, stops)
+            wc.toggleSidebar()
+            XCTAssertEqual(frost.softEdgeTopColor, bar.withAlphaComponent(1))
+        }
+    }
+
     func testStartPageRestoresLightCanvasAndSidebarAfterZoomedScroll() throws {
         let settings = BrowserSettings.shared
         let old = (settings.softEdgeToolbar, settings.refractiveGlassToolbar)
@@ -331,6 +355,14 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
             XCTAssertEqual(tint.mask?.frame, band)
             XCTAssertEqual(rail.frame, CGRect(x: 0, y: 0, width: 52, height: band.minY))
             XCTAssertEqual(rail.backgroundColor, bar.withAlphaComponent(1).cgColor)
+            XCTAssertEqual(rail.backgroundColor, frost.softEdgeTopColor?.cgColor)
+            for offset in [0.25, 0.8, 1.0, 0.6, 0.0] {
+                let x = offset * SafariMetrics.sidebarDefaultWidth
+                frost.setRailSlideOffset(x)
+                XCTAssertEqual(rail.frame.minX, x, accuracy: 0.001)
+                XCTAssertEqual(rail.backgroundColor, bar.withAlphaComponent(1).cgColor)
+                XCTAssertEqual(tint.mask?.frame, band)
+            }
         }
         frost.apply(prefersLightInk: true, sampledColor: .black, neutralTop: true, animated: false)
         XCTAssertNil(tint.mask)

@@ -6334,6 +6334,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         sidebarView.layer?.transform = CATransform3DMakeTranslation(-sidebarW * (1.0 - p), 0.0, 0.0)
         contentStageView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
         verticalTabRailView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
+        toolbarFrostView.setRailSlideOffset(sidebarW * p)
         separateTabStripView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
         favoritesBarView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
         findBarView.layer?.transform = CATransform3DMakeTranslation(sidebarW * p, 0.0, 0.0)
@@ -6387,6 +6388,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         sidebarView.layer?.transform = CATransform3DIdentity
         contentStageView.layer?.transform = CATransform3DIdentity
         verticalTabRailView.layer?.transform = CATransform3DIdentity
+        toolbarFrostView.setRailSlideOffset(0)
         separateTabStripView.layer?.transform = CATransform3DIdentity
         favoritesBarView.layer?.transform = CATransform3DIdentity
         findBarView.layer?.transform = CATransform3DIdentity

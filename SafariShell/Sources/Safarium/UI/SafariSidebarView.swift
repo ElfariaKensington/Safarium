@@ -406,11 +406,13 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
     /// Lightweight GPU-only tint update for active scroll or fixed-header color sync (avoids AppKit rebuilds).
     func applyTintColor(_ color: NSColor, prefersLightInk: Bool, animated: Bool, toolbar: ToolbarGlassView? = nil) {
         let srgb = color.usingColorSpace(.sRGB) ?? color
+        guard let layer = darkTintOverlay.layer else { return }
+        if let toolbar, let top = toolbar.softEdgeTopColor {
+            ToolbarGlassView.applySideTint(top.cgColor, to: layer, duration: animated ? toolbar.lastTintDuration : 0)
+            return
+        }
         let tintColor: NSColor
-        if let top = toolbar?.softEdgeTopColor {
-            // Cover the behind-window sidebar material with the toolbar's actual tint.
-            tintColor = top
-        } else if prefersLightInk {
+        if prefersLightInk {
             let base = srgb.blended(withFraction: 0.35, of: NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0))
                 ?? NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0)
             tintColor = base.withAlphaComponent(0.50)
@@ -419,14 +421,9 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
             tintColor = base.withAlphaComponent(0.42)
         }
         CATransaction.begin()
-        if let toolbar, toolbar.softEdgeTopColor != nil {
-            CATransaction.setAnimationDuration(animated ? toolbar.lastTintDuration : 0)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
-        } else {
-            CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0)
-        }
+        CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0)
         if !animated { CATransaction.setDisableActions(true) }
-        darkTintOverlay.layer?.backgroundColor = tintColor.cgColor
+        layer.backgroundColor = tintColor.cgColor
         CATransaction.commit()
     }
 

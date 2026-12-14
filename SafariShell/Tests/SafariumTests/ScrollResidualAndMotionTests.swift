@@ -87,6 +87,33 @@ final class ScrollResidualAndMotionTests: HermeticTestCase {
         XCTAssertEqual(ctx.evaluateScript("reports.join(',')")?.toString(), "255,244,-255,80")
     }
 
+    func testOffscreenDrawerDoesNotUndockHeaderWhenSidebarNarrowsViewport() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("BrowserCore/src/SXHelperMain.mm"), encoding: .utf8)
+        let detector = try XCTUnwrap(source.range(of: "function installReadOnlyFixedHeaderDetector()"))
+        let start = try XCTUnwrap(source.range(of: "let lastKey = '';", range: detector.upperBound..<source.endIndex))
+        let end = try XCTUnwrap(source.range(of: "let rafPending = false;", range: start.upperBound..<source.endIndex))
+        let ctx = try XCTUnwrap(JSContext())
+        ctx.evaluateScript("""
+            const reported = [], bar = {}, sxTopInset = {px: 0}, performance = {now: () => 0};
+            let left = -240;
+            const drawer = {tagName:'DIV', getBoundingClientRect: () =>
+                ({left, right:left+240, top:-120, bottom:848, width:240, height:968})};
+            const window = {scrollY:0, getComputedStyle: () => ({backgroundColor:'rgb(255, 255, 255)'})};
+            const document = {body:{},documentElement:{clientWidth:908},
+                elementsFromPoint: x => x < 50 ? [drawer,bar] : [bar]};
+            function reportFixedHeader(active) { reported.push(active); }
+            \(source[start.lowerBound..<end.lowerBound])
+            isQualifyingFixedBar = node => node === bar ? [15,15,15,1] : null;
+            probeFixedHeader(false);
+            left = 0; probeFixedHeader(false);
+            left = -240; probeFixedHeader(true);
+        """)
+        XCTAssertNil(ctx.exception)
+        XCTAssertEqual(ctx.evaluateScript("reported.join(',')")?.toString(), "true,false,true")
+    }
+
     func testPinchSharesPanAndResizeFrameAndPublishesIdleOnce() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

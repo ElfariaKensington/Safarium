@@ -3655,6 +3655,10 @@ class SXHelperApp : public CefApp,
                     // Front-to-back occlusion guard: only an opaque non-bar surface actually touching the bar's
                     // top seam (`tr.top <= barTop + 2`) occludes the top edge; interior header controls sit lower.
                     const tr = topEl.getBoundingClientRect();
+                    // Offscreen drawers can still hit via a shadow or an
+                    // overflowing child. Their fill ends at the actual box.
+                    if (probeXs[xi] < tr.left || probeXs[xi] >= tr.right ||
+                        probeYs[yi] < tr.top || probeYs[yi] >= tr.bottom) continue;
                     if (tr.width >= 24 && tr.height >= 12 && tr.top <= barTop + 2) {
                       const tag = topEl.tagName;
                       if (tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS') {

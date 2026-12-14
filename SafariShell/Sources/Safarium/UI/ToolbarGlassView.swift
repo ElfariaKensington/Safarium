@@ -108,6 +108,14 @@ final class ToolbarGlassView: NSView {
     private let lShapeBackdropMaskLayer = CALayer()
     private let lShapeTintMaskLayer = CALayer()
     private let railFill = CALayer()
+
+    // The main pane is resized only at the end of the sidebar slide.
+    // Move the fill with the icon column during the intervening frames.
+    func setRailSlideOffset(_ offset: CGFloat) {
+        guard railFill.superlayer != nil else { return }
+        railFill.position.x = offset + railFill.bounds.width * 0.5
+    }
+
     private let dockedBlurMask = CALayer()
     private let dockedTintMask = CALayer()
     private var fallbackEffectView: NSVisualEffectView?
@@ -594,49 +602,30 @@ final class ToolbarGlassView: NSView {
         let tintDuration: TimeInterval = crossfade ? SafariMetrics.topEdgeTintAnimationDuration :
             (animated && !enteringNeutral && !MotionPreference.reduced ?
                 (fixedHeaderChanged ? 0.09 : SafariMetrics.topEdgeTintAnimationDuration) : 0)
-        if soft, isStartPage, let customVeilColor {
+        // The sidebar and vertical rail have no web content beneath them.
+        // Resolve the same opaque surface for both, including on first reveal.
+        if !soft {
+            softEdgeTopColor = nil
+        } else if let customVeilColor {
             softEdgeTopColor = customVeilColor.withAlphaComponent(1)
-        } else if neutralFrost, prefersLightInk,
-           let source = (customVeilColor ?? sampledColor)?.usingColorSpace(.sRGB) {
-            // The sidebar sits over the desktop. Match the neutral composite
-            // using the existing sample, without another surface readback.
-            let luma = 0.2126 * source.redComponent + 0.7152 * source.greenComponent + 0.0722 * source.blueComponent
-            let gray = luma * (1 - strength)
-            softEdgeTopColor = NSColor(srgbRed: gray, green: gray, blue: gray, alpha: 1)
-        } else {
-            softEdgeTopColor = soft && (customVeilColor == nil || neutralFrost) ? softTint : nil
-        }
-        if soft && verticalRailWidth > 0.5 {
-            // The rail has no page behind it. Continue the docked surface, or
-            // composite the neutral toolbar tint over the current page sample.
-            let railColor: NSColor
-            if let fixedHeaderColor {
-                railColor = fixedHeaderColor.withAlphaComponent(1)
-            } else if neutralFrost || customVeilColor != nil {
-                railColor = softEdgeTopColor ?? customVeilColor ?? softTint
+        } else if let fixedHeaderColor {
+            softEdgeTopColor = fixedHeaderColor.withAlphaComponent(1)
+        } else if neutralFrost {
+            if prefersLightInk, let source = sampledColor?.usingColorSpace(.sRGB) {
+                let luma = 0.2126 * source.redComponent + 0.7152 * source.greenComponent + 0.0722 * source.blueComponent
+                let gray = luma * (1 - strength)
+                softEdgeTopColor = NSColor(srgbRed: gray, green: gray, blue: gray, alpha: 1)
             } else {
-                railColor = Self.interpolateSRGBColor(
-                    from: (sampledColor ?? softTint).withAlphaComponent(1),
-                    to: softTint, fraction: strength
-                )
+                softEdgeTopColor = softTint
             }
-            if railFill.backgroundColor != railColor.cgColor {
-                let previous = railFill.presentation()?.backgroundColor ?? railFill.backgroundColor
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                railFill.backgroundColor = railColor.cgColor
-                if tintDuration > 0, let previous {
-                    let fade = CABasicAnimation(keyPath: "backgroundColor")
-                    fade.fromValue = previous
-                    fade.toValue = railColor.cgColor
-                    fade.duration = tintDuration
-                    fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    railFill.add(fade, forKey: "railTint")
-                } else {
-                    railFill.removeAnimation(forKey: "railTint")
-                }
-                CATransaction.commit()
-            }
+        } else {
+            softEdgeTopColor = Self.interpolateSRGBColor(
+                from: (sampledColor ?? softTint).withAlphaComponent(1),
+                to: softTint, fraction: strength
+            )
+        }
+        if verticalRailWidth > 0.5, let railColor = softEdgeTopColor {
+            Self.applySideTint(railColor.cgColor, to: railFill, duration: tintDuration)
         }
         lastTintDuration = tintDuration
         CATransaction.setAnimationDuration(tintDuration)
@@ -681,6 +670,26 @@ final class ToolbarGlassView: NSView {
         pageTopFill.backgroundColor = insetColor?.cgColor
         lastPageOffset = nil
         updatePageOffset(pageOffset)
+        CATransaction.commit()
+    }
+
+    static func applySideTint(_ color: CGColor, to layer: CALayer, duration: TimeInterval) {
+        let key = "softEdgeSideTint"
+        guard layer.backgroundColor != color else { return }
+        let previous = layer.presentation()?.backgroundColor ?? layer.backgroundColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.backgroundColor = color
+        if duration > 0, let previous {
+            let fade = CABasicAnimation(keyPath: "backgroundColor")
+            fade.fromValue = previous
+            fade.toValue = color
+            fade.duration = duration
+            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.add(fade, forKey: key)
+        } else {
+            layer.removeAnimation(forKey: key)
+        }
         CATransaction.commit()
     }
 
@@ -891,7 +900,7 @@ final class ToolbarGlassView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             if railFill.superlayer == nil { tintOverlayView.layer?.addSublayer(railFill) }
-            railFill.frame = CGRect(x: 0, y: 0, width: verticalRailWidth, height: seam)
+            railFill.frame = CGRect(x: railFill.frame.minX, y: 0, width: verticalRailWidth, height: seam)
             if hasFixedHeader {
                 // A stretched bitmap can expose a row of unblurred pixels.
                 // Clip both surfaces to the exact same toolbar rectangle.
@@ -907,6 +916,7 @@ final class ToolbarGlassView: NSView {
             }
             CATransaction.commit()
         } else if railFill.superlayer != nil {
+            setRailSlideOffset(0)
             railFill.removeFromSuperlayer()
         }
 
