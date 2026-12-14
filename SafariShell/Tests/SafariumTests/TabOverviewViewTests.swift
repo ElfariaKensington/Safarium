@@ -31,6 +31,27 @@ final class TabOverviewViewTests: HermeticTestCase {
         overview.layoutSubtreeIfNeeded()
     }
 
+    func testToolbarCoverFollowsOverviewThroughThemeChangesAndDismissal() throws {
+        let cover = overview.toolbarBackdrop
+        let grid = try XCTUnwrap(t8Mirror(overview, "backdropView") as? NSView)
+        XCTAssertTrue(cover.isHidden)
+        overview.beginZoomTransition(cards: [card("a", active: true)], tabId: "a", progress: 0)
+        XCTAssertFalse(cover.isHidden)
+        for progress in [0.01, 0.5, 1.0] {
+            overview.setTransitionProgress(progress)
+            XCTAssertEqual(cover.layer?.opacity, grid.layer?.opacity)
+        }
+        overview.endZoomTransition(keepPresented: true)
+        XCTAssertEqual(cover.layer?.opacity, 1)
+        for theme in [AdaptiveChromeTheme.defaultDark, .defaultLight] {
+            overview.apply(theme: theme)
+            XCTAssertEqual(cover.layer?.backgroundColor, grid.layer?.backgroundColor)
+            XCTAssertEqual(cover.layer?.backgroundColor?.alpha, 1)
+        }
+        overview.endZoomTransition(keepPresented: false)
+        XCTAssertTrue(cover.isHidden)
+    }
+
     // MARK: - helpers
 
     private func card(_ id: String, title: String? = nil, url: String? = "https://example.com/",

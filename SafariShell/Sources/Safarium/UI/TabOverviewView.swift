@@ -83,6 +83,17 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     var isTransitioning: Bool { zoomCardId != nil || springDisplayLink != nil }
 
     private let backdropView = NSView()
+    // This strip lives above the page frost and below the controls. Keep the
+    // grid's own bounds unchanged so the zoom and hit-test coordinates match.
+    private final class ToolbarBackdrop: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    let toolbarBackdrop: NSView = ToolbarBackdrop()
+
+    private func setBackdropOpacity(_ value: CGFloat) {
+        backdropView.setLayerOpacity(value)
+        toolbarBackdrop.setLayerOpacity(value)
+    }
     private let scrollView = NSScrollView()
     private let gridCanvasView = FlippedOverviewCanvas()
     private let searchPillContainer = NSView()
@@ -139,6 +150,9 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         layer?.masksToBounds = true
         isHidden = true
 
+        toolbarBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        toolbarBackdrop.wantsLayer = true
+        toolbarBackdrop.isHidden = true
         backdropView.translatesAutoresizingMaskIntoConstraints = false
         backdropView.wantsLayer = true
         addSubview(backdropView)
@@ -217,6 +231,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.118, alpha: 1.0).cgColor
             : NSColor(srgbRed: 0.894, green: 0.894, blue: 0.894, alpha: 1.0).cgColor
 
+        toolbarBackdrop.layer?.backgroundColor = backdropView.layer?.backgroundColor
         searchPillContainer.appearance = NSAppearance(named: isDarkMode ? .darkAqua : .aqua)
         searchPillContainer.layer?.backgroundColor = isDarkMode
             ? NSColor.white.withAlphaComponent(0.14).cgColor
@@ -414,6 +429,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         gridCanvasView.layer?.masksToBounds = false
 
         setTransitionProgress(progress)
+        toolbarBackdrop.isHidden = false
         self.isHidden = false
         let tBeforeCommit = Self.debugFrames ? CACurrentMediaTime() : 0
         CATransaction.commit()
@@ -503,7 +519,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         // Fades go straight to layer opacity: NSView.alphaValue re-renders the views' contents (icons, text) every frame.
         // Solid within the first few % of travel: the full-size live page sits behind the backdrop, so a partly
         // transparent backdrop showed it as a ghost "double image" around a held, slightly shrunken pinch card.
-        backdropView.setLayerOpacity(cardProgress * 30)
+        setBackdropOpacity(cardProgress * 30)
         // Exact macOS 27.3 Safari (`01_ov_enter_6tabs.png` / `05_ov_exit_esc.png`):
         // Search Tabs stays hidden during the zoom-out and fades in cleanly as the grid lands; disappears immediately on exit.
         searchPillContainer.setLayerOpacity((cardProgress - 0.82) / 0.18)
@@ -594,7 +610,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         let p = max(0, min(1, raw))
         transitionProgress = p
         guard zoomCardId != nil else {
-            backdropView.setLayerOpacity(p)
+            setBackdropOpacity(p)
             return
         }
         let a = fullPageRect
@@ -770,7 +786,8 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         zoomAnchorInDoc = .zero
         zoomCardRestFrame = .zero
         scrollView.contentView.layer?.masksToBounds = true
-        backdropView.setLayerOpacity(1)
+        toolbarBackdrop.isHidden = !keepPresented
+        setBackdropOpacity(1)
         searchPillContainer.setLayerOpacity(1)
         if !keepPresented {
             isHidden = true

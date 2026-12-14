@@ -75,6 +75,7 @@ final class WebViewportScrollerView: NSView {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.prefersAlwaysVisible = NSScroller.preferredScrollerStyle == .legacy
             self?.refreshVisibilityForPreferredStyle()
         }
     }
@@ -168,13 +169,14 @@ final class WebViewportScrollerView: NSView {
         self.topObscuredInset = clampedTopInset
         self.pageScale = clampedScale
 
+        // Keep the latest metrics, but do not commit hidden thumb geometry
+        // on every zoom or pan. Returning to 1x changes the scale and relayouts.
+        if !canScroll {
+            if isVisibleState || isDraggingThumb || isHoverExpanded { hideImmediately() }
+            return
+        }
         if !unchanged {
             layoutScrollerLayers(animatedWidth: false)
-        }
-
-        if !canScroll {
-            hideImmediately()
-            return
         }
         if prefersAlwaysVisible {
             showScroller()
@@ -292,9 +294,7 @@ final class WebViewportScrollerView: NSView {
 
     // MARK: - Geometry & Styling
 
-    private var prefersAlwaysVisible: Bool {
-        NSScroller.preferredScrollerStyle == .legacy
-    }
+    private var prefersAlwaysVisible = NSScroller.preferredScrollerStyle == .legacy
 
     private var maxScrollOffset: CGFloat {
         max(0, contentHeight - fullViewportHeight)
@@ -365,7 +365,7 @@ final class WebViewportScrollerView: NSView {
             trackLayer.frame = trackRect
         }
         thumbLayer.frame = NSRect(x: thumbX, y: geom.thumbY, width: thumbW, height: geom.thumbH)
-        thumbLayer.cornerRadius = thumbW * 0.5
+        if thumbLayer.cornerRadius != thumbW * 0.5 { thumbLayer.cornerRadius = thumbW * 0.5 }
         CATransaction.commit()
     }
 
@@ -435,7 +435,7 @@ final class WebViewportScrollerView: NSView {
         layoutScrollerLayers(animatedWidth: false)
         updateColors(animated: false)
         if !canScroll {
-            hideImmediately()
+            if isVisibleState || isDraggingThumb || isHoverExpanded { hideImmediately() }
         } else if prefersAlwaysVisible {
             cancelAutoHide()
             showScroller()

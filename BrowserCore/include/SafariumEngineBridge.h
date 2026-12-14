@@ -510,6 +510,8 @@ SX_EXPORT
 /// Whether Safarium's Liquid Glass toolbar mode is active; disables the opaque DOM fixed-header shelf
 /// so scrolled content refracts behind the glass while ToolbarGlassView smoothly gradients into fixed bars.
 @property (nonatomic) BOOL refractiveGlassToolbar;
+/// Use the rendered background behind the toolbar for light/dark appearance.
+@property (nonatomic) BOOL softEdgeToolbar;
 - (void)executeJavaScript:(NSString *)script;
 /// In-process Chrome DevTools Protocol call on this tab — no remote-debugging port is opened. `paramsJSON` is a JSON
 /// object (or nil). The completion runs on the main thread with the method's result object as JSON, or an error

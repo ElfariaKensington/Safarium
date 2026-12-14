@@ -501,7 +501,7 @@ class SXTelemetryV8Handler : public CefV8Handler {
     if (!frame_ || !frame_->IsValid()) {
       return false;
     }
-    if (name == "reportMetrics" && arguments.size() >= 4) {
+    if (name == "reportMetrics" && arguments.size() >= 12) {
       CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.telemetry");
       CefRefPtr<CefListValue> args = msg->GetArgumentList();
       args->SetDouble(0, arguments[0]->GetDoubleValue());
@@ -514,6 +514,8 @@ class SXTelemetryV8Handler : public CefV8Handler {
       args->SetBool(7, arguments.size() >= 8 ? arguments[7]->GetBoolValue() : false);
       args->SetBool(8, arguments.size() >= 9 ? arguments[8]->GetBoolValue() : false);
       args->SetBool(9, arguments.size() >= 10 ? arguments[9]->GetBoolValue() : false);
+      args->SetDouble(10, arguments[10]->GetDoubleValue());
+      args->SetBool(11, arguments[11]->GetBoolValue());
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
@@ -597,6 +599,7 @@ class SXTelemetryV8Handler : public CefV8Handler {
       args->SetDouble(2, arguments[2]->GetDoubleValue());
       args->SetDouble(3, arguments[3]->GetDoubleValue());
       args->SetDouble(4, arguments.size() >= 5 ? arguments[4]->GetDoubleValue() : 1.0);
+      args->SetBool(5, arguments.size() >= 6 && arguments[5]->GetBoolValue());
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
@@ -705,6 +708,7 @@ struct SXPopupContextInfo {
 struct SXPrivacyRenderConfig {
   int ref_count = 0;
   int top_inset = 0;   // px the page is inset below Safarium's toolbar (0 = not a toolbar tab, e.g. sign-in popup)
+  int native_top_inset_px = 0;  // obscured Chromium top inset in DIPs when native inset is active
   bool glass_mode = false;
   bool defer_media = false;
   bool is_private = false;
@@ -799,6 +803,9 @@ class SXHelperApp : public CefApp,
     if (extra_info) {
       if (extra_info->HasKey("sx_top_inset") && extra_info->GetType("sx_top_inset") == VTYPE_INT) {
         pcfg.top_inset = std::max(0, extra_info->GetInt("sx_top_inset"));
+      }
+      if (extra_info->HasKey("sx_native_top_inset_px") && extra_info->GetType("sx_native_top_inset_px") == VTYPE_INT) {
+        pcfg.native_top_inset_px = std::max(0, extra_info->GetInt("sx_native_top_inset_px"));
       }
       if (extra_info->HasKey("sx_glass_mode") && extra_info->GetType("sx_glass_mode") == VTYPE_BOOL) {
         pcfg.glass_mode = extra_info->GetBool("sx_glass_mode");
@@ -2980,7 +2987,7 @@ class SXHelperApp : public CefApp,
     CefRefPtr<CefV8Value> installer;
     CefRefPtr<CefV8Exception> exception;
     const char* kInstallerJS = R"JS(
-      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode, _unusedDeferMedia) {
+      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode, _unusedDeferMedia, initialNativeTopInset) {
         // Shared hook so calling `video.requestFullscreen()` directly (even on a `<video>` without `controls`)
         // promotes Safarium's Liquid Glass `.sx-vp-host` wrapper into fullscreen instead of showing Chromium's gray controls.
         // Fullscreen source-rect/gate/still hooks are installed for all frames by InstallFullscreenHooksIfNeeded.
@@ -3029,11 +3036,84 @@ class SXHelperApp : public CefApp,
         function syncRootBlinkOverscroll(_allowInner) {}
         function disableRootBlinkOverscroll() {}
 
-        // Obscured top content inset is handled natively in C++ by Chromium 156 (WebContentsViewCocoa /
+        // Obscured top content inset is handled natively in C++ by Chromium (WebContentsViewCocoa /
         // RenderWidgetHostViewCocoa / Blink WebViewImpl), so ZERO CSS border-top, ZERO fixed/sticky inline
-        // `top` shifting, ZERO 100vh child clamping, and ZERO IntersectionObserver proxying run in JS.
-        // Only root scrollbar hiding (`WebViewportScrollerView` renders the scrollbar below the toolbar in AppKit)
-        // and lightweight read-only scroll/DOM mutation hooks remain.
+        // `top` shifting, and ZERO 100vh child clamping run in JS. However, Chromium's obscured top inset
+        // leaves Blink's viewport IntersectionObserver `rootBounds.top` at `-inset` instead of `0`, which breaks
+        // sticky sentinel observers (e.g. Apple localnav `rootMargin: -53px`). Offset viewport-root top margin by
+        // `-inset` so `rootBounds` matches the unobscured viewport while leaving explicit element roots untouched.
+        (function installNativeInsetIntersectionObserverFix() {
+          const inset = (typeof initialNativeTopInset === 'number' && initialNativeTopInset > 0) ? Math.round(initialNativeTopInset) : 0;
+          if (inset <= 0 || window.top !== window ||
+              location.protocol === 'devtools:' || location.protocol === 'chrome-extension:') {
+            return;
+          }
+          const OrigIO = window.IntersectionObserver;
+          if (!OrigIO || OrigIO.__sxInsetWrapped) return;
+          const origMargins = new WeakMap();
+          const rmDesc = Object.getOwnPropertyDescriptor(OrigIO.prototype, 'rootMargin');
+          function parseTokens(raw) {
+            const parts = String(raw == null ? '0px' : raw).trim().split(/\s+/);
+            const t = parts[0] || '0px';
+            const r = parts[1] !== undefined ? parts[1] : t;
+            const b = parts[2] !== undefined ? parts[2] : t;
+            const l = parts[3] !== undefined ? parts[3] : r;
+            return [t, r, b, l];
+          }
+          function adjustTopMargin(raw) {
+            const toks = parseTokens(raw);
+            const top = toks[0];
+            const pxMatch = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))px$/i.exec(top);
+            let nextTop = null;
+            if (pxMatch) {
+              nextTop = (parseFloat(pxMatch[1]) - inset) + 'px';
+            } else {
+              const pctMatch = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))%$/i.exec(top);
+              if (pctMatch) {
+                const pct = parseFloat(pctMatch[1]);
+                const fullH = (window.innerHeight || 0) + inset;
+                nextTop = ((pct === 0 ? 0 : (pct / 100) * fullH) - inset) + 'px';
+              }
+            }
+            if (nextTop === null) return null;
+            return {
+              origNormalized: toks.join(' '),
+              adjusted: nextTop + ' ' + toks[1] + ' ' + toks[2] + ' ' + toks[3]
+            };
+          }
+          const WrappedIO = function IntersectionObserver(callback, options) {
+            if (!(this instanceof WrappedIO)) {
+              return OrigIO.call(this, callback, options);
+            }
+            const opts = options || undefined;
+            const usesViewportRoot = !opts || !opts.root || opts.root === document;
+            if (usesViewportRoot) {
+              const adj = adjustTopMargin(opts ? opts.rootMargin : undefined);
+              if (adj) {
+                const patchedOpts = opts ? Object.assign({}, opts, { rootMargin: adj.adjusted }) : { rootMargin: adj.adjusted };
+                const inst = new OrigIO(callback, patchedOpts);
+                origMargins.set(inst, adj.origNormalized);
+                return inst;
+              }
+            }
+            return new OrigIO(callback, opts);
+          };
+          WrappedIO.prototype = OrigIO.prototype;
+          try { Object.defineProperty(WrappedIO, '__sxInsetWrapped', { value: true }); } catch (_) {}
+          if (rmDesc && typeof rmDesc.get === 'function') {
+            try {
+              Object.defineProperty(OrigIO.prototype, 'rootMargin', {
+                configurable: true,
+                enumerable: rmDesc.enumerable,
+                get: function() {
+                  return origMargins.has(this) ? origMargins.get(this) : rmDesc.get.call(this);
+                }
+              });
+            } catch (_) {}
+          }
+          window.IntersectionObserver = WrappedIO;
+        })();
+
         const sxTopInset = {
           px: 0,
           lastScrollAt: -1e9,
@@ -3108,16 +3188,18 @@ class SXHelperApp : public CefApp,
           let lastKey = '';
           let lastPageBgKey = '';
           let lastEdgeKey = '';
-          function notify(hasFixed, rgb) {
+          let lastEdgeProbeAt = -Infinity;
+          let lastEdgeRGB = null;
+          function notify(hasFixed, rgb, overlay = false) {
             const a = (rgb && rgb.length > 3) ? rgb[3] : 1;
-            const key = hasFixed && rgb ? ('1:' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + a.toFixed(2)) : '0';
+            const key = overlay ? 'overlay' : hasFixed && rgb ? ('1:' + rgb[0] + ',' + rgb[1] + ',' + rgb[2] + ',' + a.toFixed(2)) : '0';
             if (key === lastKey) return;
             lastKey = key;
             if (typeof reportFixedHeader === 'function') {
               if (hasFixed && rgb) {
                 reportFixedHeader(true, rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, a);
               } else {
-                reportFixedHeader(false, 0, 0, 0, 0);
+                reportFixedHeader(false, 0, 0, 0, 0, overlay);
               }
             }
           }
@@ -3222,11 +3304,10 @@ class SXHelperApp : public CefApp,
             return true;
           }
 
-          function isFlushFullWidthRect(rect, vw, vh, barTop) {
+          function isDockedBarRect(rect, vw, vh, barTop) {
             if (!rect) return false;
             const maxBarH = Math.min(136, Math.max(64, vh * 0.25));
-            return rect.left <= 1.5 &&
-                   rect.right >= vw - 1.5 &&
+            return rect.width >= vw * 0.60 && rect.left <= vw * 0.5 && rect.right >= vw * 0.5 &&
                    rect.height >= 26 &&
                    rect.height <= maxBarH &&
                    rect.top <= barTop + 1.5 &&
@@ -3235,32 +3316,44 @@ class SXHelperApp : public CefApp,
           }
 
           function isActuallyStickyToViewportTop(node, rect, vw, vh, barTop) {
-            let p = node.parentElement;
+            let p = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
             let hops = 0;
             let foundInnerScroller = false;
             while (p && p.nodeType === 1 && p !== document.documentElement && hops < 16) {
               let pcs;
               try { pcs = window.getComputedStyle(p); } catch (_) { return false; }
-              const oy = pcs ? (pcs.overflowY || 'visible') : 'visible';
-              if (p !== document.body) {
-                if (oy === 'hidden') {
-                  // CSS spec: overflow:hidden ancestor breaks position:sticky completely.
-                  return false;
-                }
-                if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
-                  const pr = p.getBoundingClientRect();
-                  if (pr.left > 2 || pr.right < vw - 2 || pr.top > barTop + 2) return false;
-                  if (pr.height < Math.max(rect.height + 120, vh * 0.5)) return false;
-                  if (p.scrollHeight <= p.clientHeight + 4) return false;
-                  foundInnerScroller = true;
-                  break;
+              const pDisp = pcs ? pcs.display : '';
+              if (pDisp !== 'inline' && pDisp !== 'contents') {
+                const oy = pcs ? (pcs.overflowY || 'visible') : 'visible';
+                if (p !== document.body) {
+                  if (oy === 'hidden') {
+                    // CSS spec: overflow:hidden ancestor breaks position:sticky completely.
+                    return false;
+                  }
+                  if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
+                    const pr = p.getBoundingClientRect();
+                    if (pr.left > 2 || pr.right < vw - 2 || pr.top > barTop + 2) return false;
+                    if (pr.height < Math.max(rect.height + 120, vh * 0.5)) return false;
+                    if (p.scrollHeight <= p.clientHeight + 4) return false;
+                    foundInnerScroller = true;
+                    break;
+                  }
                 }
               }
-              p = p.parentElement;
+              p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
               hops++;
             }
             if (!foundInnerScroller) {
-              const parent = node.parentElement;
+              // Skip inline / contents wrappers (`<span>`, `display: contents`) to inspect the real sticky containing block.
+              let parent = node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+              let parentHops = 0;
+              while (parent && parent.nodeType === 1 && parent !== document.body && parent !== document.documentElement && parentHops < 16) {
+                let pcs;
+                try { pcs = window.getComputedStyle(parent); } catch (_) { break; }
+                if (!pcs || (pcs.display !== 'inline' && pcs.display !== 'contents')) break;
+                parent = parent.parentElement || (parent.getRootNode && parent.getRootNode().host) || null;
+                parentHops++;
+              }
               if (parent && parent !== document.body && parent !== document.documentElement) {
                 const pr = parent.getBoundingClientRect();
                 if (pr.height < Math.max(rect.height + 120, vh * 0.5)) return false;
@@ -3340,12 +3433,25 @@ class SXHelperApp : public CefApp,
             return scanKids(el.children) || (el.shadowRoot ? scanKids(el.shadowRoot.children) : null);
           }
 
-          function isQualifyingFixedBar(node, vw, vh, barTop) {
+          function isQualifyingFixedBar(node, vw, vh, barTop, surface) {
             if (!node || node === document.body || node === document.documentElement) return null;
             const tag = node.tagName;
             if (tag === 'THEAD' || tag === 'TR' || tag === 'TH' || tag === 'TD') return null;
             const rect = node.getBoundingClientRect();
-            if (!isFlushFullWidthRect(rect, vw, vh, barTop)) return null;
+            // A viewport-sized lightbox occupies the inset viewport but leaves
+            // the scrolled document behind the toolbar. Reuse this geometry
+            // and sample the painted scrim instead of its CSS background.
+            if (rect.width >= vw - 2 && Math.abs(rect.top - barTop) <= 2 &&
+                rect.bottom >= vh - 2 && window.scrollY > 0) {
+              const style = getComputedStyle(node);
+              if ((style.position === 'fixed' || tag === 'DIALOG') &&
+                  (tag === 'DIALOG' || node.getAttribute('aria-modal') === 'true' ||
+                   node.getAttribute('role') === 'dialog' || style.backdropFilter !== 'none' ||
+                   (parseBgRGBA(style.backgroundColor) || [])[3] > 0.1)) surface.overlay = true;
+              return null;
+            }
+            if (!isDockedBarRect(rect, vw, vh, barTop)) return null;
+            const inset = rect.left > 1.5 || rect.right < vw - 1.5;
             let cs;
             try { cs = window.getComputedStyle(node); } catch (_) { return null; }
             if (!cs || (cs.position !== 'fixed' && cs.position !== 'sticky')) return null;
@@ -3356,6 +3462,20 @@ class SXHelperApp : public CefApp,
               if (!isActuallyStickyToViewportTop(node, rect, vw, vh, barTop)) return null;
             }
             if (!isEffectivelyVisible(node, vw, barTop)) return null;
+            if (inset) {
+              // A sticky navigation row can span the main column while a
+              // sidebar occupies the rest. Require its own opaque paint.
+              if (cs.position !== 'sticky' || cs.backgroundImage !== 'none' ||
+                  !hasFullEdgeBackgroundBox(cs) || parseFloat(cs.opacity) < 0.99 ||
+                  Math.max(parseFloat(cs.borderTopLeftRadius), parseFloat(cs.borderTopRightRadius)) > 8 ||
+                  !(node.matches('nav,header,[role="navigation"],[role="tablist"]') ||
+                    node.querySelector('nav,[role="navigation"],[role="tablist"]'))) return null;
+              const rgba = parseBgRGBA(cs.backgroundColor);
+              if (!rgba || rgba[3] < 0.99) return null;
+              surface.columnNode = node;
+              surface.columnRect = rect;
+              return rgba;
+            }
             return extractOpaqueColorDeep(node, vw, barTop, 0);
           }
 
@@ -3397,17 +3517,20 @@ class SXHelperApp : public CefApp,
             }
             return null;
           }
-          function probeEdgeContentColor(vw, barTop, canvasRGB) {
+          function probeEdgeContentColor(vw, barTop, canvasRGB, moving) {
             const y = barTop + 3;
-            let ref = null;
-            const xs = [vw * 0.5, vw * 0.1, vw * 0.9];
-            for (let i = 0; i < xs.length; i++) {
-              const c = solidColorBehindPoint(xs[i], y, canvasRGB);
-              if (!c) return null;
-              if (!ref) ref = c;
-              else if (colorDiffMax(c, ref) > 6) return null;
-            }
-            return ref;
+            // During motion a single card or video must not veto two matching
+            // backgrounds. At rest require all three before trusting the DOM.
+            const center = solidColorBehindPoint(vw * 0.5, y, canvasRGB);
+            if (!center && !moving) return null;
+            const left = solidColorBehindPoint(vw * 0.1, y, canvasRGB);
+            const pair = center && left && colorDiffMax(center, left) <= 6;
+            if (moving && pair) return center;
+            if (!moving && !pair) return null;
+            const right = solidColorBehindPoint(vw * 0.9, y, canvasRGB);
+            if (!right) return null;
+            if (center && colorDiffMax(center, right) <= 6) return center;
+            return moving && left && colorDiffMax(left, right) <= 6 ? left : null;
           }
 
           function hasConflictingTopChildPaint(topEl, barNode, barRGB, vw, barTop) {
@@ -3432,6 +3555,11 @@ class SXHelperApp : public CefApp,
             return false;
           }
 
+          function headerOutsideViewport() {
+            const vv = window.visualViewport;
+            return vv && (vv.scale > 1.001 || vv.offsetTop > 1);
+          }
+
           function probeFixedHeader(fastLightDomOnly) {
             try {
               if (!document.body || !document.elementsFromPoint) {
@@ -3444,7 +3572,7 @@ class SXHelperApp : public CefApp,
               }
               // Pinch-zoomed: layout says the sticky bar is at the top, but on screen it is scaled/offset away
               // from the toolbar, so treating it as a docked header produced a hard unfeathered edge.
-              if (window.visualViewport && (window.visualViewport.scale > 1.01 || window.visualViewport.offsetTop > 1)) {
+              if (headerOutsideViewport()) {
                 notify(false, null);
                 return;
               }
@@ -3483,7 +3611,12 @@ class SXHelperApp : public CefApp,
               // Probe a 5x2 grid across the top edge and verify:
               // 1. No opaque non-descendant surface (e.g. sidebar, drawer, modal, hero) occludes the bar.
               // 2. No wide child inside the bar overpaints the top edge with media, gradients, or a different color.
-              // 3. Every probe point confirms a flush, full-width, opaque fixed/sticky bar with consistent RGB.
+              // 3. The bar and any exposed column margins agree across the seam.
+              // A full-width bar and its ancestors appear at every probe point.
+              // Reuse their layout/style result for this pass only.
+              const surface = { overlay: false };
+              let column = null;
+              const barColors = new Map();
               const probeMatches = [];
               let failed = false;
               for (let yi = 0; yi < probeYs.length && !failed; yi++) {
@@ -3501,7 +3634,8 @@ class SXHelperApp : public CefApp,
                     for (let hop = 0; hop < 16 && node && node !== document.body && node !== document.documentElement; hop++) {
                       if (!seen.has(node)) {
                         seen.add(node);
-                        const rgba = isQualifyingFixedBar(node, vw, vh, barTop);
+                        if (!barColors.has(node)) barColors.set(node, isQualifyingFixedBar(node, vw, vh, barTop, surface));
+                        const rgba = barColors.get(node);
                         if (rgba) {
                           foundBar = node;
                           foundRGB = rgba;
@@ -3514,6 +3648,7 @@ class SXHelperApp : public CefApp,
                       if (hasConflictingTopChildPaint(topEl, foundBar, foundRGB, vw, barTop)) {
                         break;
                       }
+                      if (!xi && !yi && surface.columnNode === foundBar) column = surface.columnRect;
                       hitRGB = foundRGB;
                       break;
                     }
@@ -3535,6 +3670,11 @@ class SXHelperApp : public CefApp,
                       }
                     }
                   }
+                  // Only fill gaps outside the center navigation row. A
+                  // contrasting sidebar or media must veto the transition.
+                  if (!hitRGB && column && (probeXs[xi] < column.left || probeXs[xi] >= column.right)) {
+                    hitRGB = solidColorBehindPoint(probeXs[xi], probeYs[yi], null);
+                  }
                   if (!hitRGB) {
                     failed = true;
                     break;
@@ -3544,7 +3684,7 @@ class SXHelperApp : public CefApp,
               }
 
               if (!failed && probeMatches.length === probeXs.length * probeYs.length) {
-                const ref = probeMatches[2];
+                const ref = column ? probeMatches[0] : probeMatches[2];
                 let consistent = true;
                 for (let i = 0; i < probeMatches.length; i++) {
                   if (colorDiffMax(probeMatches[i], ref) > 10) {
@@ -3557,28 +3697,18 @@ class SXHelperApp : public CefApp,
                 }
               }
 
-              let effectiveFixedRGB = matchedRGB;
-              if (matchedRGB && matchedRGB.length > 3 && matchedRGB[3] < 0.99) {
-                let baseBg = [255, 255, 255];
-                for (const bgEl of [document.body, document.documentElement]) {
-                  if (!bgEl) continue;
-                  try {
-                    const bgRGBA = parseBgRGBA(window.getComputedStyle(bgEl).backgroundColor);
-                    if (bgRGBA && bgRGBA[3] >= 0.85) {
-                      baseBg = [bgRGBA[0], bgRGBA[1], bgRGBA[2]];
-                      break;
-                    }
-                  } catch (_) {}
-                }
-                const a = matchedRGB[3];
-                effectiveFixedRGB = [
-                  Math.round(matchedRGB[0] * a + baseBg[0] * (1 - a)),
-                  Math.round(matchedRGB[1] * a + baseBg[1] * (1 - a)),
-                  Math.round(matchedRGB[2] * a + baseBg[2] * (1 - a)),
-                  1
-                ];
-              }
-              notify(!!matchedRGB, matchedRGB);
+              const overlay = surface.overlay;
+              if (overlay) matchedRGB = null;
+              const wasDocked = lastKey.startsWith('1:');
+              notify(!!matchedRGB, matchedRGB, overlay);
+
+              // Docking stays responsive, but avoid three more hit tests and a
+              // toolbar repaint for each passing card. Refresh immediately on
+              // undock, at the page origin and on the full settle pass.
+              const now = performance.now();
+              if (fastLightDomOnly && wasDocked === !!matchedRGB && window.scrollY > 0 &&
+                  (matchedRGB || now - lastEdgeProbeAt < 64)) return;
+              lastEdgeProbeAt = now;
 
               // Always report true page canvas background (from body/html, never skipping when a fixed
               // header exists and never sampling a hero banner image) so zoom-out overshoot & backdrop
@@ -3608,7 +3738,10 @@ class SXHelperApp : public CefApp,
                   }
                 }
                 // Content colour under the toolbar (4th argument = 1). -1 = unknown: the pixel sampler decides.
-                const edgeRGB = matchedRGB ? null : probeEdgeContentColor(vw, barTop, bgRGB);
+                const edgeRGB = matchedRGB || overlay ? null : probeEdgeContentColor(vw, barTop, bgRGB, fastLightDomOnly);
+                if (fastLightDomOnly && !wasDocked && window.scrollY > 0 &&
+                    lastEdgeKey && lastEdgeRGB && edgeRGB && colorDiffMax(lastEdgeRGB, edgeRGB) < 16) return;
+                lastEdgeRGB = edgeRGB;
                 const edgeKey = edgeRGB ? (edgeRGB[0] + ',' + edgeRGB[1] + ',' + edgeRGB[2]) : 'none';
                 if (edgeKey !== lastEdgeKey) {
                   lastEdgeKey = edgeKey;
@@ -3622,32 +3755,64 @@ class SXHelperApp : public CefApp,
           let rafPending = false;
           let scrollSettleTimer = 0;
           let mutDebounceTimer = 0;
-          let lastScrollProbeAt = 0;
-          function scheduleProbe() {
-            const vv = window.visualViewport;
-            if (vv && vv.scale > 1.01) return;
+          let lastScrollProbeAt = -1e9;
+          // Clear the previous docked state before skipping hit tests during a pinch.
+          // notify deduplicates repeated resize and pan events. On return to 1x,
+          // include shadow roots even if scroll momentum is still active.
+          let needsViewportRecheck = false;
+          function suspendHeaderProbe() {
+            if (!headerOutsideViewport()) return false;
+            if (!needsViewportRecheck) notify(false, null);
+            needsViewportRecheck = true;
+            lastScrollProbeAt = performance.now();
+            return true;
+          }
+          // Scroll, visualViewport and resize can fire in the same frame.
+          // Keep one scheduled pass, and only descend into shadow roots at rest.
+          let fullProbePending = false;
+          function queueProbe(full) {
+            fullProbePending = fullProbePending || full;
             if (rafPending) return;
             rafPending = true;
             requestAnimationFrame(function() {
               rafPending = false;
-              probeFixedHeader(sxTopInset.isScrolling());
+              const full = fullProbePending;
+              fullProbePending = false;
+              if (suspendHeaderProbe()) return;
+              const fast = !full && !needsViewportRecheck && sxTopInset.isScrolling();
+              if (fast) {
+                const now = performance.now();
+                if (now - lastScrollProbeAt < 40) return;
+                lastScrollProbeAt = now;
+              }
+              probeFixedHeader(fast);
+              needsViewportRecheck = false;
             });
           }
-          // Run a fast light-DOM check throttled at >=40ms during scroll so docking/undocking sticky bars
-          // (e.g. Google Images, Apple localnav) update the toolbar gradient immediately without waiting for
-          // scroll momentum to finish, then run a full shadow-DOM settle check 45ms after scroll stops.
+          function scheduleProbe() {
+            // visualViewport reads can force layout while the page's scroll
+            // handlers are still mutating styles. Read only inside queueProbe.
+            queueProbe(false);
+          }
+          let lastMovement = 0;
+          function settleProbe() {
+            const remaining = 80 - (performance.now() - lastMovement);
+            if (remaining > 0) {
+              scrollSettleTimer = setTimeout(settleProbe, remaining);
+              return;
+            }
+            scrollSettleTimer = 0;
+            queueProbe(true);
+          }
           function scheduleScrollProbe() {
             sxTopInset.noteScroll();
-            const now = performance.now();
-            if (now - lastScrollProbeAt >= 40) {
-              lastScrollProbeAt = now;
-              requestAnimationFrame(function() { probeFixedHeader(true); });
-            }
-            if (scrollSettleTimer) clearTimeout(scrollSettleTimer);
-            scrollSettleTimer = setTimeout(function() {
-              scrollSettleTimer = 0;
-              requestAnimationFrame(function() { probeFixedHeader(false); });
-            }, 45);
+            lastMovement = performance.now();
+            // A new gesture can arrive after the idle timeout but before paint.
+            fullProbePending = false;
+            // Viewport resize schedules the immediate return-to-1x check.
+            // A zoomed pan alone cannot reattach a fixed header.
+            if (lastMovement - lastScrollProbeAt >= 40) queueProbe(false);
+            if (!scrollSettleTimer) scrollSettleTimer = setTimeout(settleProbe, 80);
           }
           function scheduleMutationProbe() {
             if (sxTopInset.isScrolling()) return;
@@ -3661,6 +3826,31 @@ class SXHelperApp : public CefApp,
           // A page restored from the back/forward cache keeps this closure's dedupe state, but the toolbar has
           // shown other pages since: report its colours again.
           sxTopInset.forgetReported = function() { lastKey = ''; lastPageBgKey = ''; lastEdgeKey = ''; };
+          // A lightbox can replace a placeholder without changing the page
+          // dimensions or scroll position. Invalidate the unknown edge once
+          // the image actually covers the sample row. Never read layout in load.
+          let loadedImages = new Set();
+          document.addEventListener('load', function(event) {
+            const img = event.target;
+            if (!img || img.tagName !== 'IMG' || img.naturalWidth < 320 || sxTopInset.isScrolling()) return;
+            loadedImages.add(img);
+            if (loadedImages.size !== 1) return;
+            requestAnimationFrame(function() {
+              const images = loadedImages;
+              loadedImages = new Set();
+              if (sxTopInset.isScrolling() || headerOutsideViewport() || lastKey.startsWith('1:')) return;
+              const x = window.innerWidth / 2, y = sxTopInset.px + 3;
+              for (const image of images) {
+                if (!image.isConnected) continue;
+                const r = image.getBoundingClientRect();
+                if (r.left <= x && x < r.right && r.top <= y && y < r.bottom) {
+                  lastEdgeKey = '';
+                  queueProbe(true);
+                  break;
+                }
+              }
+            });
+          }, { capture: true, passive: true });
           window.addEventListener('load', scheduleProbe, { passive: true });
           window.addEventListener('pageshow', function() {
             // Always re-sync with browser on BFCache restore so stale fixedHeaderColor never persists.
@@ -3674,7 +3864,7 @@ class SXHelperApp : public CefApp,
           window.addEventListener('hashchange', scheduleProbe, { passive: true });
           if (window.visualViewport) {
             window.visualViewport.addEventListener('resize', scheduleProbe, { passive: true });
-            window.visualViewport.addEventListener('scroll', scheduleProbe, { passive: true });
+            window.visualViewport.addEventListener('scroll', scheduleScrollProbe, { passive: true });
           }
           window.addEventListener('yt-navigate-finish', scheduleProbe, { passive: true });
           const attachHeaderObserver = function() {
@@ -3687,12 +3877,21 @@ class SXHelperApp : public CefApp,
                   const t = rec.target;
                   if (!t) continue;
                   if (rec.type === 'childList') {
+                    if (lastKey === 'overlay' && rec.removedNodes.length) {
+                      scheduleProbe();
+                      return;
+                    }
                     if (rec.addedNodes && rec.addedNodes.length > 0) {
                       for (let j = 0; j < rec.addedNodes.length; j++) {
                         const n = rec.addedNodes[j];
                         if (n && n.nodeType === 1) {
                           const tag = n.tagName;
                           if (tag !== 'IFRAME' && tag !== 'SCRIPT' && tag !== 'STYLE' && tag !== 'LINK' && tag !== 'META' && tag !== 'NOSCRIPT') {
+                            if (tag === 'DIALOG' || n.getAttribute('role') === 'dialog' ||
+                                n.getAttribute('aria-modal') === 'true') {
+                              scheduleProbe();
+                              return;
+                            }
                             scheduleMutationProbe();
                             return;
                           }
@@ -5861,7 +6060,7 @@ class SXHelperApp : public CefApp,
           syncRootBlinkOverscroll(hasElasticInnerVertical && !rootScrollLatched);
         }
 
-        let lastY = -1, lastH = -1, lastVH = -1, lastS = -1, lastPinch = false;
+        let lastX = -1, lastY = -1, lastH = -1, lastVH = -1, lastS = -1, lastPinch = false;
         let pageScroller = null;
         function maybeAdoptPageScroller(el) {
           try {
@@ -5878,6 +6077,16 @@ class SXHelperApp : public CefApp,
         }
         let lastSentCanUp = false, lastSentCanDown = false, lastSentCanLeft = false, lastSentCanRight = false;
         let pinchEndTimer = null;
+        let lastScaleChangeAt = 0;
+        function finishPinch() {
+          const remaining = 140 - (performance.now() - lastScaleChangeAt);
+          if (remaining > 0) {
+            pinchEndTimer = setTimeout(finishPinch, remaining);
+            return;
+          }
+          pinchEndTimer = null;
+          scheduleMetrics();
+        }
         let cachedDocScrollH = 0, cachedDocScrollW = 0, docDimensionsDirty = true, lastBottomDimCheckAt = 0;
         if (typeof ResizeObserver !== 'undefined') {
           try {
@@ -5917,7 +6126,16 @@ class SXHelperApp : public CefApp,
         function emitMetrics(isPinching, force) {
           const se = document.scrollingElement || document.documentElement || document.body;
           const vv = window.visualViewport;
-          const vvScale = (vv && vv.scale) ? vv.scale : 1.0;
+          const vvScale = (vv && vv.scale) || 1.0;
+          // Use the same viewport read for pan and resize, with one trailing
+          // idle timer rather than forcing layout in every resize listener.
+          if (lastS > 0 && Math.abs(vvScale - lastS) > 0.001) {
+            lastScaleChangeAt = performance.now();
+            if (pinchEndTimer === null) pinchEndTimer = setTimeout(finishPinch, 140);
+          }
+          // A pinch also emits viewport scroll and synthetic wheel events. Keep one
+          // continuous gesture until scale settles, even on pan-only frames.
+          isPinching = isPinching || pinchEndTimer !== null;
           // Pinch-zoom pans the visual viewport without changing scrollY; count that pan too, or a zoomed page
           // that has slid under the toolbar is reported as "at the top" and gets no scroll-edge treatment.
           const vvPan = (vv && vvScale > 1.001)
@@ -5938,7 +6156,7 @@ class SXHelperApp : public CefApp,
           // Trust ResizeObserver (`docDimensionsDirty`) to avoid forcing synchronous Blink layout on
           // middle-page scroll frames, but refresh near the bottom edge in case dynamic page content
           // changed `scrollHeight` without changing `<html>`/`<body>` CSS box dimensions.
-          const nearBottom = cachedDocScrollH > 0 && y >= cachedDocScrollH - vh - 200;
+          const nearBottom = !isPinching && cachedDocScrollH > 0 && y >= cachedDocScrollH - vh - 200;
           const nowDim = nearBottom ? performance.now() : 0;
           if (force || docDimensionsDirty || cachedDocScrollH <= 0 || (nearBottom && (nowDim - lastBottomDimCheckAt) >= 120)) {
             if (nearBottom) lastBottomDimCheckAt = nowDim;
@@ -5951,14 +6169,15 @@ class SXHelperApp : public CefApp,
           const s = Math.round(vvScale * 1000) / 1000;
           const docMaxLeft = Math.max(0, docScrollWidth - layoutW);
           const vvOffsetLeft = (vv && vvScale > 1.001) ? Math.max(0, vv.offsetLeft || 0) : 0;
-          const vvWidth = (vv && vv.width) ? vv.width : layoutW;
+          const vvWidth = (vv && vvScale > 1.001 && vv.width) || layoutW;
           const vvMaxLeft = (vv && vvScale > 1.001) ? Math.max(0, layoutW - vvWidth) : 0;
           const canLeft = lastCanInnerLeft || docScrollLeft > 1.0 || vvOffsetLeft > 1.0;
           const canRight = lastCanInnerRight || (docScrollLeft < docMaxLeft - 1.0) || (vvScale > 1.001 && vvOffsetLeft < vvMaxLeft - 1.0);
           const consumesPinch = lastSurfaceConsumesPinch || ((performance.now() - lastCtrlWheelPreventedAt) < 8000);
 
+          const x = docScrollLeft + vvOffsetLeft;
           if (!force &&
-              Math.abs(y - lastY) < 0.25 &&
+              Math.abs(x - lastX) < 0.25 && Math.abs(y - lastY) < 0.25 &&
               Math.abs(h - lastH) < 0.5 &&
               Math.abs(vh - lastVH) < 0.5 &&
               Math.abs(s - lastS) < 0.0005 &&
@@ -5970,15 +6189,16 @@ class SXHelperApp : public CefApp,
               consumesPinch === lastSentConsumesPinch) {
             return;
           }
-          lastY = y; lastH = h; lastVH = vh; lastS = s; lastPinch = !!isPinching;
+          lastX = x; lastY = y; lastH = h; lastVH = vh; lastS = s; lastPinch = !!isPinching;
           lastSentCanUp = lastCanUp; lastSentCanDown = lastCanDown;
           lastSentCanLeft = canLeft; lastSentCanRight = canRight;
           lastSentConsumesPinch = consumesPinch;
-          reportMetrics(y, h, s, !!isPinching, vh, lastCanUp, lastCanDown, canLeft, canRight, consumesPinch);
+          reportMetrics(y, h, s, !!isPinching, vh, lastCanUp, lastCanDown, canLeft, canRight, consumesPinch, x, pinchOnImage);
         }
 
         let lastCtrlWheelPreventedAt = -1e9;
         let lastSurfaceConsumesPinch = false;
+        let pinchOnImage = false;
         let lastSentConsumesPinch = false;
 
         function updatePinchSurface(target) {
@@ -5987,8 +6207,7 @@ class SXHelperApp : public CefApp,
           let hops = 0;
           while (el && hops < 12) {
             const tag = el.tagName;
-            const cs = window.getComputedStyle(el);
-            if ((tag === 'CANVAS' && !el.hasAttribute('data-truehdr') && (!cs || cs.pointerEvents !== 'none')) ||
+            if ((tag === 'CANVAS' && !el.hasAttribute('data-truehdr') && window.getComputedStyle(el).pointerEvents !== 'none') ||
                 tag === 'PDF-VIEWER' ||
                 (tag === 'EMBED' && (el.type || '').indexOf('pdf') !== -1)) {
               const r = el.getBoundingClientRect();
@@ -6096,7 +6315,8 @@ class SXHelperApp : public CefApp,
               lastOverscrollTarget = t;
               syncInnerScrollerOverscroll(t);
               computeInnerScrollState(t, true);
-              updatePinchSurface(t);
+              pinchOnImage = !!(t && t.tagName === 'IMG' && t.complete && t.naturalWidth >= 320);
+            updatePinchSurface(t);
               scheduleMetrics();
             }
           }
@@ -6107,8 +6327,9 @@ class SXHelperApp : public CefApp,
           lastPtrY = e.clientY;
           if (e.ctrlKey) {
             const t = deepEventTarget(e);
+            pinchOnImage = !!(t && t.tagName === 'IMG' && t.complete && t.naturalWidth >= 320);
             updatePinchSurface(t);
-            emitMetrics(false, false);
+            scheduleMetrics();
             return;
           }
           if (lastSurfaceConsumesPinch) {
@@ -6138,7 +6359,7 @@ class SXHelperApp : public CefApp,
         window.addEventListener('wheel', function(e) {
           if (e.ctrlKey && e.defaultPrevented) {
             lastCtrlWheelPreventedAt = performance.now();
-            emitMetrics(false, false);
+            scheduleMetrics();
           }
         }, { passive: true, capture: false });
 
@@ -6201,15 +6422,7 @@ class SXHelperApp : public CefApp,
         }, { passive: true });
 
         if (window.visualViewport) {
-          window.visualViewport.addEventListener('resize', function() {
-            const s = window.visualViewport.scale || 1.0;
-            const pinching = Math.abs(s - lastS) > 0.001;
-            emitMetrics(pinching, false);
-            if (pinching) {
-              clearTimeout(pinchEndTimer);
-              pinchEndTimer = setTimeout(function() { emitMetrics(false, true); }, 140);
-            }
-          }, { passive: true });
+          window.visualViewport.addEventListener('resize', scheduleMetrics, { passive: true });
         }
 
         window.addEventListener('load', function() {
@@ -6836,15 +7049,20 @@ class SXHelperApp : public CefApp,
       args.push_back(CefV8Value::CreateFunction("reportNavReady", handler));
       {
         int topInset = 0;
+        int nativeTopInsetPx = 0;
         bool glassMode = false;
         bool deferMedia = false;
         auto pit = privacy_configs_.find(browser->GetIdentifier());
         if (pit != privacy_configs_.end()) {
           topInset = pit->second.top_inset;
+          nativeTopInsetPx = pit->second.native_top_inset_px;
           glassMode = pit->second.glass_mode;
           // The DevTools frontend (docked or detached) never sits under the toolbar; giving it the tab's inset
           // made installUnderToolbarInset add `html { border-top: 52px }`, a blank band above its tab row.
-          if (SXStartsWithCaseInsensitive(frame->GetURL().ToString(), "devtools://")) topInset = 0;
+          if (SXStartsWithCaseInsensitive(frame->GetURL().ToString(), "devtools://")) {
+            topInset = 0;
+            nativeTopInsetPx = 0;
+          }
           deferMedia = pit->second.defer_media;
         }
         args.push_back(CefV8Value::CreateInt(topInset));
@@ -6852,6 +7070,7 @@ class SXHelperApp : public CefApp,
         args.push_back(CefV8Value::CreateFunction("reportDragImageInfo", handler));
         args.push_back(CefV8Value::CreateBool(glassMode));
         args.push_back(CefV8Value::CreateBool(deferMedia));
+        args.push_back(CefV8Value::CreateInt(nativeTopInsetPx));
       }
       CefRefPtr<CefV8Value> ret = installer->ExecuteFunction(nullptr, args);
       if (ret && ret->IsArray() && ret->GetArrayLength() >= 3) {
@@ -7020,6 +7239,14 @@ class SXHelperApp : public CefApp,
       return true;
     }
     if (name == "sx.top_inset") {
+      CefRefPtr<CefListValue> args = message->GetArgumentList();
+      if (args && args->GetSize() >= 3 && args->GetType(2) == VTYPE_INT) {
+        int bid = browser->GetIdentifier();
+        auto pit = privacy_configs_.find(bid);
+        if (pit != privacy_configs_.end()) {
+          pit->second.native_top_inset_px = std::max(0, args->GetInt(2));
+        }
+      }
       return true;
     }
     if (name == "sx_privacy_config_update") {

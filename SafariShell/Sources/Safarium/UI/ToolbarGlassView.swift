@@ -24,9 +24,9 @@ final class ToolbarGlassView: NSView {
     /// Extra top page clearance in Liquid Glass mode (0pt so sticky/fixed headers dock flush under the toolbar with no peeking gap).
     static let refractiveContentClearance: CGFloat = 0.0
     static var refractiveTotalHeight: CGFloat { SafariMetrics.toolbarHeight + refractiveEdgeHeight }
-    /// Soft Edge mode: the band runs this much below the toolbar, feathered smoothly beneath the unified toolbar.
-    /// The page inset grows by the same amount, so the fade never covers page content.
-    static let softEdgeExtraHeight: CGFloat = 8.0
+    /// Soft Edge mode: stays strictly inside the toolbar stack (`0 pt` overhang so it never eats into the webview)
+    /// Blur and tint share the same fade on a free edge.
+    static let softEdgeExtraHeight: CGFloat = 0.0
     static var activeSoftEdgeExtraHeight: CGFloat {
         BrowserSettings.shared.isSoftEdgeToolbarActive ? softEdgeExtraHeight : 0.0
     }
@@ -35,7 +35,9 @@ final class ToolbarGlassView: NSView {
     }
 
     static let blurRadius: Double = 18.0
-    static let softEdgeBlurRadius: Double = 22.0
+    static let softEdgeBlurRadius: Double = 15.0
+    static let softEdgeOpacity: CGFloat = 0.90
+    static let neutralBlackOpacity: CGFloat = 0.20
     static let refractiveDisplacementAmount: Double = 6.5
     static let refractiveChromaticAmount: Double = 3.98
     static let refractiveSaturationAmount: Double = 1.98
@@ -51,6 +53,51 @@ final class ToolbarGlassView: NSView {
     private var fixedReflectionBackdropLayer: CALayer?
     private let fixedReflectionMaskLayer = CAGradientLayer()
     private let tintLayer = CAGradientLayer()
+    // Chromium leaves canvas above the first painted row. Back only that
+    // empty space with the row color. Fading this backing would expose the
+    // canvas a second time as the foreground tint falls off.
+    private let pageTopFill = CALayer()
+    // The backdrop layer already follows each compositor frame. During a
+    // gesture let it show through the last sampled tint, including over media
+    // where the renderer cannot supply a reliable solid CSS background.
+    private var scrolling = false
+    private var usesPageTint = false
+    private(set) var neutralFrost = false
+    private(set) var softEdgeTopColor: NSColor?
+    private(set) var lastTintDuration: TimeInterval = 0
+    var pageTintOpacity: Float { tintLayer.opacity }
+    func setScrolling(_ active: Bool) {
+        guard scrolling != active else { return }
+        scrolling = active
+        guard usesPageTint else { return }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(active ? 0.06 : 0.18)
+        tintLayer.opacity = active ? 0.28 : 1
+        CATransaction.commit()
+    }
+
+    private var lastPageOffset: CGFloat?
+    var pageTopFillHeight: CGFloat { pageTopFill.isHidden ? 0 : pageTopFill.bounds.height }
+    var pageTopFillColor: CGColor? { pageTopFill.backgroundColor }
+
+    func updatePageOffset(_ pageOffset: CGFloat?) {
+        // The document scrolls behind a docked surface. Its offset cannot
+        // expose the underlying page through the toolbar while it is docked.
+        let offset = hasFixedHeader ? 0 : pageOffset
+        if offset == nil && lastPageOffset == nil && pageTopFill.bounds.height == 0 { return }
+        let previous = lastPageOffset
+        lastPageOffset = offset
+        if let offset, let previous, offset >= topBarHeight, previous >= topBarHeight { return }
+        guard !pageTopFill.isHidden else { return }
+        let height = offset.map { max(0, min(bounds.height, topBarHeight) - max(0, $0)) } ?? 0
+        let frame = CGRect(x: 0, y: bounds.height - height, width: bounds.width, height: height)
+        guard pageTopFill.frame != frame else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pageTopFill.frame = frame
+        CATransaction.commit()
+    }
+
     private var liquidGlassView: NSView?
     private var liquidGlassLightView: NSView?
     private var liquidGlassDarkView: NSView?
@@ -60,11 +107,14 @@ final class ToolbarGlassView: NSView {
     private let lShapeLiquidMaskLayer = CALayer()
     private let lShapeBackdropMaskLayer = CALayer()
     private let lShapeTintMaskLayer = CALayer()
+    private let railFill = CALayer()
+    private let dockedBlurMask = CALayer()
+    private let dockedTintMask = CALayer()
     private var fallbackEffectView: NSVisualEffectView?
     private var builtForExtent: CGFloat = -1
     private var builtForSize: CGSize = .zero
     private var isRefractiveGlassEnabled: Bool = false
-    private var isSoftEdgeEnabled: Bool = false
+    private(set) var isSoftEdgeEnabled: Bool = false
     private var appliedRefractiveFrost: Double = -1.0
     private var appliedDisableToolbarGlassHDR: Bool = false
     private var hasFixedHeader: Bool = false
@@ -76,6 +126,16 @@ final class ToolbarGlassView: NSView {
         return zip(locs, cols).map { ($0.doubleValue, $1.alpha) }
     }
 
+    var tintGradientColorStopsForTesting: [(location: Double, red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat)] {
+        guard let locs = tintLayer.locations, let cols = tintLayer.colors as? [CGColor], locs.count == cols.count,
+              let srgb = CGColorSpace(name: CGColorSpace.sRGB) else { return [] }
+        return zip(locs, cols).compactMap { loc, col in
+            guard let c = col.converted(to: srgb, intent: .defaultIntent, options: nil),
+                  let comps = c.components, comps.count >= 3 else { return nil }
+            return (loc.doubleValue, comps[0], comps[1], comps[2], c.alpha)
+        }
+    }
+
     var backdropMaskStopsForTesting: [(location: Double, alpha: CGFloat)] {
         guard let locs = backdropFadeMaskLayer.locations, let cols = backdropFadeMaskLayer.colors as? [CGColor], locs.count == cols.count else { return [] }
         return zip(locs, cols).map { ($0.doubleValue, $1.alpha) }
@@ -83,6 +143,7 @@ final class ToolbarGlassView: NSView {
     private var lastPrefersLightInk: Bool = false
     private var lastSampledColor: NSColor?
     private var lastCustomVeilColor: NSColor?
+    private var lastIsStartPage = false
     private var lastFixedHeaderColor: NSColor?
 
     /// Non-zero when Vertical tab layout is active: extends the single unified glass surface down
@@ -166,7 +227,10 @@ final class ToolbarGlassView: NSView {
                 prefersLightInk: lastPrefersLightInk,
                 sampledColor: lastSampledColor,
                 customVeilColor: lastCustomVeilColor,
+                isStartPage: lastIsStartPage,
                 fixedHeaderColor: lastFixedHeaderColor,
+                pageOffset: lastPageOffset,
+                neutralTop: neutralFrost,
                 animated: false
             )
         } else if isRefractiveGlassEnabled && BrowserSettings.shared.disableToolbarGlassHDR {
@@ -185,15 +249,32 @@ final class ToolbarGlassView: NSView {
 
     /// Opacity profile from the top of the view (y = 0) to its bottom: solid through the toolbar, then a soft fade
     /// when `edgeHeight > 0` (Liquid Glass mode). Default mode (`edgeHeight == 0`) stays solid across the toolbar.
-    /// Soft Edge mode: blur and tint stay 100% solid across the entire toolbar (`0 ..< toolbarStackHeight`, matching
-    /// `webPageTopInset` so sticky headers never expose a transparent peeking gap above them) and feather smoothly to
-    /// zero over the `softEdgeExtraHeight` (8 pt) band immediately below the toolbar line.
-    static let softEdgeFadeHeight: Double = Double(softEdgeExtraHeight)
+    /// Compact mode holds through 22 pt, then fades to the page or header by 52 pt.
+    static let softEdgeFadeHeight: Double = 30.0
+    static let headerBlendHeight = softEdgeFadeHeight
     static func softEdgeProfile(atY y: Double, bandHeight h: Double) -> Double {
         let fade = min(softEdgeFadeHeight, max(1.0, h))
         let solidEnd = max(0.0, h - fade)
         guard y > solidEnd else { return 1.0 }
         return quinticFalloff(min(1.0, (y - solidEnd) / fade))
+    }
+
+    /// Interpolates two sRGB colors cleanly across a gradient stop.
+    static func interpolateSRGBColor(from start: NSColor, to end: NSColor, fraction t: CGFloat) -> NSColor {
+        let f = min(1.0, max(0.0, t))
+        let a = start.usingColorSpace(.sRGB) ?? start
+        let b = end.usingColorSpace(.sRGB) ?? end
+        // Interpolate premultiplied components. Straight RGB introduces
+        // a dark band as a translucent black stop approaches an opaque bar.
+        let alpha = a.alphaComponent * (1 - f) + b.alphaComponent * f
+        guard alpha > 0 else { return .clear }
+        let weight = b.alphaComponent * f / alpha
+        return NSColor(
+            srgbRed: a.redComponent + (b.redComponent - a.redComponent) * weight,
+            green: a.greenComponent + (b.greenComponent - a.greenComponent) * weight,
+            blue: a.blueComponent + (b.blueComponent - a.blueComponent) * weight,
+            alpha: alpha
+        )
     }
 
     static func profile(atY y: Double, viewHeight h: Double, edgeHeight edge: Double = Double(edgeHeight)) -> Double {
@@ -211,29 +292,41 @@ final class ToolbarGlassView: NSView {
         prefersLightInk: Bool,
         sampledColor: NSColor? = nil,
         customVeilColor: NSColor? = nil,
+        isStartPage: Bool = false,
         fixedHeaderColor: NSColor? = nil,
+        pageOffset: CGFloat? = nil,
+        neutralTop: Bool = false,
         animated: Bool
     ) {
+        let inkChanged = lastPrefersLightInk != prefersLightInk
         lastPrefersLightInk = prefersLightInk
         lastSampledColor = sampledColor
         lastCustomVeilColor = customVeilColor
+        lastIsStartPage = isStartPage
         lastFixedHeaderColor = fixedHeaderColor
 
         let refractive = BrowserSettings.shared.refractiveGlassToolbar
         let frost = BrowserSettings.shared.refractiveGlassFrost
         let disableHDR = refractive && BrowserSettings.shared.disableToolbarGlassHDR
-        if refractive != isRefractiveGlassEnabled
+        let soft = BrowserSettings.shared.isSoftEdgeToolbarActive && orientation == .top
+        let enteringNeutral = soft && neutralTop && !neutralFrost
+        let frostChanged = neutralFrost != (soft && neutralTop)
+        neutralFrost = soft && neutralTop
+        if soft != isSoftEdgeEnabled || refractive != isRefractiveGlassEnabled
             || (refractive && abs(frost - appliedRefractiveFrost) > 0.05)
             || disableHDR != appliedDisableToolbarGlassHDR {
             isRefractiveGlassEnabled = refractive
             appliedRefractiveFrost = frost
             appliedDisableToolbarGlassHDR = disableHDR
-            updateBackdropFiltersForMode()
-        }
-        let soft = BrowserSettings.shared.isSoftEdgeToolbarActive && orientation == .top
-        if soft != isSoftEdgeEnabled {
             isSoftEdgeEnabled = soft
             updateBackdropFiltersForMode()
+        } else if frostChanged, soft, let backdrop = backdropLayer {
+            // Keep the blur, capture scale and mask attached across 1x.
+            // Only saturation changes during a pinch.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            backdrop.setValue(neutralFrost ? 0.0 : 1.0, forKeyPath: "filters.colorSaturate.inputAmount")
+            CATransaction.commit()
         }
 
         fallbackEffectView?.appearance = NSAppearance(named: prefersLightInk ? .darkAqua : .aqua)
@@ -241,10 +334,18 @@ final class ToolbarGlassView: NSView {
         let neutral = prefersLightInk
             ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1)
             : NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        // The sampled hue belongs to the page and the lower seam only.
+        // Use the same hysteresis decision as the controls and sidebar.
+        let white: CGFloat = prefersLightInk ? 0 : 1
+        let softTint = NSColor(srgbRed: white, green: white, blue: white, alpha: 1)
         let base: NSColor
         let strength: CGFloat
-        if let customVeilColor {
-            base = customVeilColor
+        if neutralFrost {
+            // Keep the frost strength stable while panning over saturated images.
+            base = softTint
+            strength = prefersLightInk ? Self.neutralBlackOpacity : 1
+        } else if let customVeilColor {
+            base = soft && !isStartPage ? softTint : customVeilColor
             strength = refractive ? 0.08 : 0.24 // native pages: their wallpaper/background shows through clearly
         } else if let bar = fixedHeaderColor?.usingColorSpace(.sRGB) {
             // A fixed bar sits right under the toolbar, and the page paints a matching fixed veil
@@ -252,6 +353,9 @@ final class ToolbarGlassView: NSView {
             // so the toolbar and fixed bar blend into one continuous surface with zero brightness step.
             base = bar.withAlphaComponent(1)
             strength = refractive ? 0.12 : 0.32
+        } else if soft {
+            base = softTint
+            strength = prefersLightInk ? Self.neutralBlackOpacity : Self.softEdgeOpacity
         } else if let page = sampledColor?.usingColorSpace(.sRGB) {
             base = neutral.blended(withFraction: prefersLightInk ? 0.85 : 0.7, of: page) ?? page
             strength = refractive ? (prefersLightInk ? 0.10 : 0.06) : (prefersLightInk ? 0.72 : 0.66)
@@ -318,6 +422,34 @@ final class ToolbarGlassView: NSView {
                     locations.append(NSNumber(value: loc))
                     colors.append(bar.withAlphaComponent(a).cgColor)
                 }
+            } else if isSoftEdgeEnabled {
+                // Soft Edge mode on a fixed header: hold the toolbar's top shade across `0 ..< fadeStart`
+                // (`22 pt` in 52 pt compact mode), then smoothly transition over `headerBlendHeight` (`30 pt`)
+                // into the exact fixed header edge color at `toolbarEnd` (`0 pt` overhang into the webview).
+                let topStrength = prefersLightInk ? Self.neutralBlackOpacity : Self.softEdgeOpacity
+                let topBar = softTint.withAlphaComponent(topStrength * bar.alphaComponent)
+                let bottomBar = bar
+                let spanEnd = min(h, toolbarEnd)
+                let fadeStart = max(0.0, spanEnd - Self.headerBlendHeight)
+                let endLoc = min(1.0, spanEnd / h)
+                let hasClearTail = endLoc < 0.999
+                let steps = hasClearTail ? 8 : 10
+                locations.append(0.0)
+                colors.append(topBar.cgColor)
+                for i in 0...steps {
+                    let frac = Double(i) / Double(steps)
+                    let y = fadeStart + frac * max(0.0, spanEnd - fadeStart)
+                    let t = CGFloat(1.0 - Self.quinticFalloff(frac))
+                    locations.append(NSNumber(value: min(1.0, y / h)))
+                    colors.append(Self.interpolateSRGBColor(from: topBar, to: bottomBar, fraction: t).cgColor)
+                }
+                if hasClearTail {
+                    let afterLoc = min(1.0, (spanEnd + 0.5) / h)
+                    locations.append(NSNumber(value: afterLoc))
+                    colors.append(bottomBar.withAlphaComponent(0.0).cgColor)
+                    locations.append(1.0)
+                    colors.append(bottomBar.withAlphaComponent(0.0).cgColor)
+                }
             } else {
                 // Default mode: uniform toolbar tint matching the fixed bar, stopping strictly at `toolbarEnd`
                 // with zero gradient transition or spillover into the webview area.
@@ -339,14 +471,26 @@ final class ToolbarGlassView: NSView {
             }
         } else if verticalRailWidth > 0.5 {
             // In full-height L-shape vertical mode, run the top-toolbar surface over `0 ..< topBarHeight`
-            // (plus `activeEdge` fade only in Liquid Glass mode).
-            let topSolid = Double(topBarHeight)
+            // (plus `activeEdge` fade in Liquid Glass mode, or in-band `softEdgeFadeHeight` in Soft Edge mode).
+            let topTotal = Double(topBarHeight)
+            let topSolid = (isSoftEdgeEnabled && !isRefractiveGlassEnabled)
+                ? max(0.0, topTotal - Self.softEdgeFadeHeight)
+                : topTotal
             locations.append(0.0)
             colors.append(base.withAlphaComponent(strength).cgColor)
             locations.append(NSNumber(value: min(1.0, topSolid / h)))
             colors.append(base.withAlphaComponent(strength).cgColor)
             if activeEdge > 0.5 {
-                let topTotal = min(h, topSolid + activeEdge)
+                let fadeEnd = min(h, topTotal + activeEdge)
+                let fadeStops = 10
+                for i in 1...fadeStops {
+                    let frac = Double(i) / Double(fadeStops)
+                    let yPos = topSolid + frac * (fadeEnd - topSolid)
+                    let a = strength * CGFloat(Self.quinticFalloff(frac))
+                    locations.append(NSNumber(value: min(1.0, yPos / h)))
+                    colors.append(base.withAlphaComponent(a).cgColor)
+                }
+            } else if isSoftEdgeEnabled && !isRefractiveGlassEnabled {
                 let fadeStops = 10
                 for i in 1...fadeStops {
                     let frac = Double(i) / Double(fadeStops)
@@ -444,16 +588,99 @@ final class ToolbarGlassView: NSView {
         ToolbarGlassHDRGuard.shared.syncWithSettings()
 
         CATransaction.begin()
-        let tintDuration: TimeInterval = animated ? (fixedHeaderChanged ? 0.09 : SafariMetrics.topEdgeTintAnimationDuration) : 0
+        let crossfade = soft && !isStartPage && customVeilColor == nil &&
+            (inkChanged || frostChanged || fixedHeaderChanged) && animated &&
+            window != nil && !MotionPreference.reduced
+        let tintDuration: TimeInterval = crossfade ? SafariMetrics.topEdgeTintAnimationDuration :
+            (animated && !enteringNeutral && !MotionPreference.reduced ?
+                (fixedHeaderChanged ? 0.09 : SafariMetrics.topEdgeTintAnimationDuration) : 0)
+        if soft, isStartPage, let customVeilColor {
+            softEdgeTopColor = customVeilColor.withAlphaComponent(1)
+        } else if neutralFrost, prefersLightInk,
+           let source = (customVeilColor ?? sampledColor)?.usingColorSpace(.sRGB) {
+            // The sidebar sits over the desktop. Match the neutral composite
+            // using the existing sample, without another surface readback.
+            let luma = 0.2126 * source.redComponent + 0.7152 * source.greenComponent + 0.0722 * source.blueComponent
+            let gray = luma * (1 - strength)
+            softEdgeTopColor = NSColor(srgbRed: gray, green: gray, blue: gray, alpha: 1)
+        } else {
+            softEdgeTopColor = soft && (customVeilColor == nil || neutralFrost) ? softTint : nil
+        }
+        if soft && verticalRailWidth > 0.5 {
+            // The rail has no page behind it. Continue the docked surface, or
+            // composite the neutral toolbar tint over the current page sample.
+            let railColor: NSColor
+            if let fixedHeaderColor {
+                railColor = fixedHeaderColor.withAlphaComponent(1)
+            } else if neutralFrost || customVeilColor != nil {
+                railColor = softEdgeTopColor ?? customVeilColor ?? softTint
+            } else {
+                railColor = Self.interpolateSRGBColor(
+                    from: (sampledColor ?? softTint).withAlphaComponent(1),
+                    to: softTint, fraction: strength
+                )
+            }
+            if railFill.backgroundColor != railColor.cgColor {
+                let previous = railFill.presentation()?.backgroundColor ?? railFill.backgroundColor
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                railFill.backgroundColor = railColor.cgColor
+                if tintDuration > 0, let previous {
+                    let fade = CABasicAnimation(keyPath: "backgroundColor")
+                    fade.fromValue = previous
+                    fade.toValue = railColor.cgColor
+                    fade.duration = tintDuration
+                    fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    railFill.add(fade, forKey: "railTint")
+                } else {
+                    railFill.removeAnimation(forKey: "railTint")
+                }
+                CATransaction.commit()
+            }
+        }
+        lastTintDuration = tintDuration
         CATransaction.setAnimationDuration(tintDuration)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
-        if !animated { CATransaction.setDisableActions(true) }
+        if tintDuration == 0 { CATransaction.setDisableActions(true) }
         backdropLayer?.opacity = 1
         fixedReflectionContainerLayer.opacity = 0
         fallbackEffectView?.alphaValue = refractive ? 0 : 1
-        tintLayer.opacity = (refractive && !hasFixed) ? 0 : 1
+        usesPageTint = soft && !neutralFrost && !hasFixed && customVeilColor == nil
+        tintLayer.opacity = (refractive && !hasFixed) ? 0 : (usesPageTint && scrolling ? 0.28 : 1)
+        // AppKit can disable implicit actions during a gesture. Use a separate
+        // animation key so layout passes cannot replace a running crossfade.
+        let visible = crossfade ? (tintLayer.presentation() ?? tintLayer) : nil
+        let oldColors = visible?.colors
+        let oldLocations = visible?.locations
+        CATransaction.begin()
+        if crossfade { CATransaction.setDisableActions(true) }
         tintLayer.colors = normColors
         tintLayer.locations = normLocations
+        if crossfade, let oldColors, oldColors.count == normColors.count {
+            let fade = CABasicAnimation(keyPath: "colors")
+            fade.fromValue = oldColors
+            fade.toValue = normColors
+            fade.duration = tintDuration
+            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            tintLayer.add(fade, forKey: "softEdgeTint")
+            if let oldLocations, oldLocations.count == normLocations.count, oldLocations != normLocations {
+                let stops = CABasicAnimation(keyPath: "locations")
+                stops.fromValue = oldLocations
+                stops.toValue = normLocations
+                stops.duration = tintDuration
+                stops.timingFunction = fade.timingFunction
+                tintLayer.add(stops, forKey: "softEdgeStops")
+            }
+        } else if isStartPage || !soft || MotionPreference.reduced {
+            tintLayer.removeAnimation(forKey: "softEdgeTint")
+            tintLayer.removeAnimation(forKey: "softEdgeStops")
+        }
+        CATransaction.commit()
+        let insetColor = (fixedHeaderColor ?? sampledColor)?.usingColorSpace(.sRGB)
+        pageTopFill.isHidden = !soft || neutralFrost || customVeilColor != nil || (insetColor?.alphaComponent ?? 0) < 1
+        pageTopFill.backgroundColor = insetColor?.cgColor
+        lastPageOffset = nil
+        updatePageOffset(pageOffset)
         CATransaction.commit()
     }
 
@@ -461,6 +688,9 @@ final class ToolbarGlassView: NSView {
 
     private func buildLayers() {
         guard let root = layer else { return }
+        pageTopFill.isHidden = true
+        tintOverlayView.wantsLayer = true
+        tintOverlayView.layer?.addSublayer(pageTopFill)
         if orientation == .left {
             tintLayer.startPoint = CGPoint(x: 0, y: 0.5)
             tintLayer.endPoint = CGPoint(x: 1, y: 0.5)
@@ -572,6 +802,7 @@ final class ToolbarGlassView: NSView {
         guard let backdrop = backdropLayer,
               let filterClass = NSClassFromString("CAFilter") as? NSObject.Type,
               filterClass.responds(to: NSSelectorFromString("filterWithType:")) else {
+            updateBlurMask()
             return
         }
         var filters: [NSObject] = []
@@ -620,13 +851,18 @@ final class ToolbarGlassView: NSView {
             if backdrop.responds(to: NSSelectorFromString("setReducesCaptureBitDepth:")) {
                 backdrop.setValue(false, forKey: "reducesCaptureBitDepth")
             }
-            // Soft Edge: a progressive (variable) blur whose radius eases to 0 at the toolbar line; a gaussian blur
-            // under a gradient layer mask barely blurs the faded band, leaving page text crisp behind the tabs.
-            if let blur = filterClass.perform(NSSelectorFromString("filterWithType:"), with: isSoftEdgeEnabled ? "variableBlur" : "gaussianBlur")?
+            // One downsampled blur, feathered by the compositor without a radius map.
+            if let blur = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "gaussianBlur")?
                 .takeUnretainedValue() as? NSObject {
                 blur.setValue(isSoftEdgeEnabled ? Self.softEdgeBlurRadius : Self.blurRadius, forKey: "inputRadius")
                 blur.setValue(true, forKey: "inputNormalizeEdges")
                 filters.append(blur)
+            }
+            if isSoftEdgeEnabled,
+               let desaturate = filterClass.perform(NSSelectorFromString("filterWithType:"), with: "colorSaturate")?
+                .takeUnretainedValue() as? NSObject {
+                desaturate.setValue(neutralFrost ? 0.0 : 1.0, forKey: "inputAmount")
+                filters.append(desaturate)
             }
             backdrop.mask = nil
         }
@@ -649,6 +885,31 @@ final class ToolbarGlassView: NSView {
         builtForExtent = rawExtent
         builtForSize = bounds.size
 
+        let verticalSoft = isSoftEdgeEnabled && !isLeft && verticalRailWidth > 0.5
+        if verticalSoft {
+            let seam = max(0, bounds.height - topBarHeight)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if railFill.superlayer == nil { tintOverlayView.layer?.addSublayer(railFill) }
+            railFill.frame = CGRect(x: 0, y: 0, width: verticalRailWidth, height: seam)
+            if hasFixedHeader {
+                // A stretched bitmap can expose a row of unblurred pixels.
+                // Clip both surfaces to the exact same toolbar rectangle.
+                for mask in [dockedBlurMask, dockedTintMask] {
+                    mask.frame = CGRect(x: 0, y: seam, width: bounds.width, height: bounds.height - seam)
+                    mask.backgroundColor = NSColor.black.cgColor
+                }
+                backdropLayer?.mask = dockedBlurMask
+                fallbackEffectView?.layer?.mask = dockedBlurMask
+                tintLayer.mask = dockedTintMask
+                CATransaction.commit()
+                return
+            }
+            CATransaction.commit()
+        } else if railFill.superlayer != nil {
+            railFill.removeFromSuperlayer()
+        }
+
         // Unified L-shape mode when Vertical tab rail is visible: ONE single glass surface covers
         // both the top toolbar (matching Compact layout's exact solid/fade profile) and the left rail (`0 ..< verticalRailWidth`).
         if !isLeft && verticalRailWidth > 0.5 && bounds.width > 1 && bounds.height > 1 {
@@ -657,6 +918,8 @@ final class ToolbarGlassView: NSView {
             let topSeam = Double(topBarHeight) + ((isRefractiveGlassEnabled && hasFixedHeader) ? Double(Self.refractiveContentClearance) : 0.0)
             let topFade: Double = if isRefractiveGlassEnabled {
                 hasFixedHeader ? min(14.0, max(0.0, topSeam - 1.0)) : activeEdge
+            } else if isSoftEdgeEnabled {
+                hasFixedHeader ? 0.0 : min(Self.softEdgeFadeHeight, max(0.0, topSeam - 1.0))
             } else {
                 0.0
             }
@@ -693,14 +956,11 @@ final class ToolbarGlassView: NSView {
             lShapeLiquidMaskLayer.contentsGravity = .resize
             backdropLayer?.mask = lShapeBackdropMaskLayer
             liquidGlassView?.layer?.mask = lShapeLiquidMaskLayer
-            tintLayer.mask = lShapeTintMaskLayer
+            tintLayer.mask = isSoftEdgeEnabled ? nil : lShapeTintMaskLayer
+            fallbackEffectView?.layer?.mask = lShapeBackdropMaskLayer
             CATransaction.commit()
 
             if let backdrop = backdropLayer {
-                if isSoftEdgeEnabled && !isRefractiveGlassEnabled, let backdropMask {
-                    // Soft Edge builds a variableBlur; the L-shaped glass keeps Default's uniform blur.
-                    backdrop.setValue(backdropMask, forKeyPath: "filters.variableBlur.inputMaskImage")
-                }
                 if isRefractiveGlassEnabled {
                     if let lens = Self.makeLShapeRefractionMapImage(
                         width: w, height: h, topH: topTotal, railW: railW, topFade: topFade, leftFade: leftFade
@@ -725,19 +985,27 @@ final class ToolbarGlassView: NSView {
         // Standard top-only (Compact / Separate) mode: restore 1D gradient masks.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        backdropLayer?.mask = isRefractiveGlassEnabled ? backdropFadeMaskLayer : nil
+        backdropLayer?.mask = (isRefractiveGlassEnabled || isSoftEdgeEnabled) ? backdropFadeMaskLayer : nil
+        fallbackEffectView?.layer?.mask = isSoftEdgeEnabled ? backdropFadeMaskLayer : nil
         liquidGlassView?.layer?.mask = liquidGlassMaskLayer
         tintLayer.mask = nil
         CATransaction.commit()
-        if isSoftEdgeEnabled && !isRefractiveGlassEnabled && !isLeft, let backdrop = backdropLayer {
-            // Soft Edge: full blur across 0..toolbarStackHeight (`extent - softEdgeFadeHeight`), then feather
-            // smoothly across the 8pt tail below the toolbar line. When a full-width fixed header docks at
-            // `toolbarStackHeight`, cut blur cleanly right at that seam so it never bleeds onto the fixed bar.
-            let seam = max(0.0, extent - Self.softEdgeFadeHeight)
-            let fadeEnd = hasFixedHeader ? min(extent, seam + 0.5) : extent
-            if let blurMask = Self.makeMaskImage(viewHeight: extent, solidEndOverride: seam, fadeEndOverride: fadeEnd) {
-                backdrop.setValue(blurMask, forKeyPath: "filters.variableBlur.inputMaskImage")
+        if isSoftEdgeEnabled {
+            // A translucent header needs the blurred backdrop all the way to its seam.
+            let fade = min(extent, Self.softEdgeFadeHeight)
+            var locations: [NSNumber] = [0]
+            var colors = [NSColor.white.cgColor]
+            for index in 0...10 {
+                let u = Double(index) / 10
+                locations.append(NSNumber(value: 1 - fade * (1 - u) / extent))
+                colors.append(NSColor.white.withAlphaComponent(hasFixedHeader ? 1 : Self.quinticFalloff(u)).cgColor)
             }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            backdropFadeMaskLayer.locations = locations
+            backdropFadeMaskLayer.colors = colors
+            CATransaction.commit()
+            return
         }
 
         if isRefractiveGlassEnabled {

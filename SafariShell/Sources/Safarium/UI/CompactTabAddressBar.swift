@@ -3647,6 +3647,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         } else {
             CATransaction.setDisableActions(true)
         }
+        activePillGlassView?.alphaValue = isEditingAddress || isPrivateMode ? 1 : theme.toolbarMaterialOpacity
         var showSinglePillSDROutline = false
         var showSinglePillLightHairline = false
         if isEditingAddress {
@@ -3730,7 +3731,14 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             gv.effectIsInteractive = isStandalone
             gv.cornerRadius = activePillSurfaceView.layer?.cornerRadius ?? SafariMetrics.tabInnerCornerRadius
             var pillGlassTint: NSColor? = nil
-            if !isWindowFocused {
+            if theme.prefersLightInk && BrowserSettings.shared.isSoftEdgeToolbarActive {
+                pillGlassTint = isStandalone ? theme.glassTintColor : NSColor.black.withAlphaComponent(0.12)
+                activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
+                activePillSurfaceView.layer?.borderWidth = 0
+                activePillSurfaceView.layer?.shadowOpacity = 0
+                activePillSurfaceView.layer?.shadowPath = nil
+                showSinglePillSDROutline = hdrDisabled
+            } else if !isWindowFocused {
                 if isStandalone {
                     activePillGlassHost.isHidden = false
                     if hdrDisabled {
@@ -3942,6 +3950,9 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 activeDisplayLabel.textColor = phInk
                 centeredFaviconView.contentTintColor = phInk
             } else {
+                if activeFavicon == nil {
+                    centeredFaviconView.contentTintColor = placeholderSecondaryInk()
+                }
                 activeDisplayLabel.textColor = pillLightInk
                     ? NSColor.white.withAlphaComponent(0.96)
                     : NSColor(srgbRed: 0.30, green: 0.30, blue: 0.30, alpha: 1.0)

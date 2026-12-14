@@ -169,6 +169,22 @@ final class TopEdgeColorSamplerTests: HermeticTestCase {
 
     // MARK: Controller hysteresis
 
+    func testScrollCoalescesSmallTintChangesWithoutDeferringContrast() {
+        let controller = AdaptiveChromeController()
+        var calls = 0
+        controller.onThemeDidChange = { _, _ in calls += 1 }
+        controller.apply(sample: sample(.white, luminance: 1))
+        let pale = sample(color(0.95, 0.96, 0.95), luminance: 0.90)
+        controller.apply(sample: pale, scrolling: true)
+        XCTAssertEqual(calls, 1)
+        controller.apply(sample: pale)
+        XCTAssertEqual(calls, 2)
+        controller.apply(sample: sample(color(0.70, 0.70, 0.70), luminance: 0.45), scrolling: true)
+        controller.apply(sample: sample(color(0.67, 0.67, 0.67), luminance: 0.41), scrolling: true)
+        XCTAssertTrue(controller.currentTheme.prefersLightInk)
+        XCTAssertEqual(calls, 4)
+    }
+
     func testControllerStartsOnDefaultLightTheme() {
         XCTAssertEqual(AdaptiveChromeController().currentTheme, .defaultLight)
     }

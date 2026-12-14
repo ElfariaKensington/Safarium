@@ -2481,6 +2481,12 @@ static void SXApplyPreferencesDictionaryToContext(
   BOOL _pendingMainFrameNavigation;
   BOOL _scrollInteractionActive;
   BOOL _pinchInteractionActive;
+  CGFloat _visualPageX;
+  NSColor *_prePinchColor;
+  NSColor *_projectedColor;
+  CALayer *_pinchImage;
+  CGPoint _pinchOrigin;
+  BOOL _pinchCanPreview;
   BOOL _pendingOriginThemeReset;
   BOOL _pendingPageBackgroundReset;
   void (^_pendingFreezeStartAction)(void);
@@ -2530,12 +2536,9 @@ static void SXApplyPreferencesDictionaryToContext(
 @property (nonatomic, readwrite, strong) NSView *authPopupContainerView;
 @property (nonatomic, readwrite, strong, nullable) NSURL *activeAuthPopupURL;
 @property (nonatomic, strong) SXTopEdgeColorSampler *colorSampler;
-@property (nonatomic, strong, nullable) NSTimer *overshootSpringTimer;
-@property (nonatomic, strong, nullable) CADisplayLink *overshootDisplayLink API_AVAILABLE(macos(14.0));
 @property (nonatomic, readwrite) CGFloat currentOvershootScale;
-@property (nonatomic, assign) CFTimeInterval overshootSpringStart;
-@property (nonatomic, assign) double overshootSpringX0;
-@property (nonatomic, assign) double overshootSpringV0;
+@property (nonatomic, assign) NSUInteger overshootGeneration;
+@property (nonatomic, assign) BOOL overshootReturning;
 @property (nonatomic, assign) NSPoint overshootAnchor;
 @property (nonatomic, assign) BOOL hasOvershootAnchor;
 @property (nonatomic, weak, nullable) CALayer *overshootTargetLayer;
@@ -2573,6 +2576,7 @@ static void SXApplyPreferencesDictionaryToContext(
 @property (nonatomic, readwrite, strong, nullable) NSColor *lastSampledTopEdgeColor;
 @property (nonatomic, readwrite, strong, nullable) NSColor *fixedHeaderColor;
 @property (nonatomic, assign) CFTimeInterval domFixedHeaderChangedAt;
+@property (nonatomic) BOOL viewportOverlay;
 @property (nonatomic, strong, nullable) NSColor *domFixedHeaderColor;
 /// Solid colour of the content under the toolbar seam per the renderer's DOM probe (nil = not a flat colour).
 @property (nonatomic, strong, nullable) NSColor *domEdgeColor;
@@ -3288,7 +3292,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
             resultHandler(nil);
             return;
           }
-          if (s->_scrollSnapshotTimer || s->_previewCaptureInFlight) {
+          // Soft Edge needs contrast as soon as input settles. Share a capture
+          // already in flight, but never wait for the 900 ms thumbnail timer.
+          if (s->_previewCaptureInFlight || (s->_scrollSnapshotTimer && !s.softEdgeToolbar)) {
             // A copy is due or under way: read the strip from it (see deliverPreviewPiggybacks:).
             __block BOOL answered = NO;
             void (^once)(NSData *) = [^(NSData *data) {
@@ -3326,11 +3332,9 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     _colorSampler.topOffsetPointsProvider = ^CGFloat {
       SXBrowserTab *s = weakSelf;
       if (!s) return 0.0;
-      if (s.usesNativeTopContentInset) {
-        return MAX(0.0, round(s->_topContentInset));
-      }
-      double z = s.pageZoomFactor > 0.1 ? s.pageZoomFactor : 1.0;
-      return MAX(0.0, round(s->_topContentInset * z));
+      CGFloat zoom = s.usesNativeTopContentInset ? 1 : MAX(0.1, s.pageZoomFactor);
+      CGFloat inset = MAX(0, s->_topContentInset * zoom);
+      return round([s samplesBehindToolbar] ? inset * 0.5 : inset);
     };
     _colorSampler.automaticSampleSkipProvider = ^BOOL {
       SXBrowserTab *s = weakSelf;
@@ -3344,6 +3348,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
         return;
       }
       s.lastSampledTopEdgeColor = color;
+      if (s->_projectedColor && s.pageScale > 1.001) s->_projectedColor = color;
       [s reconcileFixedHeaderColorWithPixelSample];
       __weak SXBrowserTab *weakTab = s;
       [s deliverChromeUpdate:^{
@@ -3731,7 +3736,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     return;
   }
   if (hidden) {
-    if (_currentOvershootScale < 0.9995 || _overshootSpringTimer || _overshootDisplayLink) {
+    if (_currentOvershootScale < 0.9995 || _overshootReturning) {
       [self stopOvershootAnimation];
       [self applyHostOvershootTransform:1.0];
     }
@@ -3905,6 +3910,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     int rendererInset = self.usesNativeTopContentInset ? 0 : (int)lround(_topContentInset);
     extraInfo->SetInt("sx_top_inset", rendererInset);
     extraInfo->SetBool("sx_native_top_inset", self.usesNativeTopContentInset ? true : false);
+    extraInfo->SetInt("sx_native_top_inset_px", self.usesNativeTopContentInset ? (int)lround(_topContentInset) : 0);
     extraInfo->SetBool("sx_glass_mode", _refractiveGlassToolbar ? true : false);
     extraInfo->SetBool("sx_defer_media", (!_tabActiveState && !_hasEverBeenActivated) ? true : false);
   }
@@ -4080,6 +4086,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   }
   if (!_pendingOriginThemeReset) return;
   _pendingOriginThemeReset = NO;
+  self.viewportOverlay = NO;
   self.domFixedHeaderColor = nil;
   if (self.fixedHeaderColor != nil) {
     self.fixedHeaderColor = nil;
@@ -4114,6 +4121,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   self.explicitExtensionPageURL = [newScheme isEqualToString:@"chrome-extension"] ? url.absoluteString : nil;
   self.estimatedProgress = 0.0;
   self.loading = YES;
+  self.viewportOverlay = NO;
   self.domFixedHeaderColor = nil;
   if (self.fixedHeaderColor != nil) {
     // Defer clearing fixedHeaderColor until the incoming document commits/reveals so
@@ -4212,6 +4220,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.top_inset");
     msg->GetArgumentList()->SetInt(0, rendererInset);
     msg->GetArgumentList()->SetBool(1, _refractiveGlassToolbar ? true : false);
+    msg->GetArgumentList()->SetInt(2, self.usesNativeTopContentInset ? (int)lround(_topContentInset) : 0);
     _browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, msg);
   }
 }
@@ -4245,6 +4254,25 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   if (_incognito) {
     [[SXExtensionManager sharedManager] updateExtensionPageOverlayInsetForTab:self];
   }
+}
+
+// A docked bar or an empty inset takes its color from the page edge.
+// Once content covers the controls, the page below can be a different color.
+- (BOOL)samplesBehindToolbar {
+  if (!_softEdgeToolbar || _topContentInset <= 0) return NO;
+  if (self.pageScale > 1.001) return YES;
+  if (self.domFixedHeaderColor || self.viewportOverlay) return NO;
+  CGFloat zoom = self.usesNativeTopContentInset ? MAX(0.1, self.pageZoomFactor) : 1;
+  return self.scrollY * zoom >= _topContentInset * 0.5;
+}
+
+- (void)setSoftEdgeToolbar:(BOOL)enabled {
+  if (_softEdgeToolbar == enabled) return;
+  _softEdgeToolbar = enabled;
+  _projectedColor = _prePinchColor = nil;
+  if (!enabled) [self removePinchImage];
+  [self.colorSampler notifyPageZoomed:(!enabled && self.pageScale > 1.01)];
+  if (self.scrollY > 0) [self.colorSampler notifyScrollOffsetChanged];
 }
 
 - (void)setRefractiveGlassToolbar:(BOOL)refractiveGlassToolbar {
@@ -4288,6 +4316,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     self.domEdgeUntrusted = NO;
     [self.domEdgeConfirmedKeys removeAllObjects];
     self.domEdgeColor = nil;
+    self.viewportOverlay = NO;
     self.domFixedHeaderColor = nil;
     if (self.fixedHeaderColor != nil) {
       _pendingOriginThemeReset = YES;
@@ -4320,6 +4349,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
     self.domEdgeUntrusted = NO;
     [self.domEdgeConfirmedKeys removeAllObjects];
     self.domEdgeColor = nil;
+    self.viewportOverlay = NO;
     self.domFixedHeaderColor = nil;
     if (self.fixedHeaderColor != nil) {
       _pendingOriginThemeReset = YES;
@@ -4375,6 +4405,7 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   self.domEdgeUntrusted = NO;
   [self.domEdgeConfirmedKeys removeAllObjects];
   self.domEdgeColor = nil;
+  self.viewportOverlay = NO;
   self.domFixedHeaderColor = nil;
   if (self.fixedHeaderColor != nil) {
     _pendingOriginThemeReset = YES;
@@ -5500,11 +5531,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   _pageScale = 1.0;
   // Preserve an active overshoot spring-back (e.g. residual micro-zoom release);
   // otherwise clear any static overshoot transform immediately (e.g. Cmd+0).
-  BOOL springActive = (_overshootSpringTimer != nil);
-  if (@available(macOS 14.0, *)) {
-    if (_overshootDisplayLink != nil) springActive = YES;
-  }
-  if (!springActive) {
+  if (!_overshootReturning) {
     [self applyHostOvershootTransform:1.0];
   }
   if (_client && _browser && !_isClosed) {
@@ -5515,13 +5542,21 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   }
 }
 
-- (void)stopOvershootAnimation {
-  [_overshootSpringTimer invalidate];
-  _overshootSpringTimer = nil;
-  if (@available(macOS 14.0, *)) {
-    [_overshootDisplayLink invalidate];
-    _overshootDisplayLink = nil;
+- (CGFloat)currentOvershootScale {
+  // A second pinch can grab the spring at any displayed frame.
+  if (_overshootReturning) {
+    CALayer *visible = _overshootTargetLayer.presentationLayer;
+    if (visible) return visible.sublayerTransform.m11;
   }
+  return _currentOvershootScale;
+}
+
+- (void)stopOvershootAnimation {
+  if (!_overshootReturning) return;
+  _currentOvershootScale = self.currentOvershootScale;
+  _overshootReturning = NO;
+  ++_overshootGeneration;
+  [_overshootTargetLayer removeAnimationForKey:@"sx.overshoot"];
 }
 
 - (nullable NSView *)overshootTargetView {
@@ -5651,29 +5686,6 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   [self applyHostOvershootTransform:scale];
 }
 
-- (void)stepOvershootSpring {
-  double t = MAX(0.0, CACurrentMediaTime() - _overshootSpringStart);
-  static const double kOmega = 18.0;
-  double e = std::exp(-kOmega * t);
-  double x0 = _overshootSpringX0;
-  double v0 = _overshootSpringV0;
-  double c2 = v0 + kOmega * x0;
-  double x = (x0 + c2 * t) * e;
-  double v = (v0 - kOmega * c2 * t) * e;
-  if ((std::fabs(x) < 0.0004 && std::fabs(v) < 0.005) || t > 0.55) {
-    [self stopOvershootAnimation];
-    [self applyHostOvershootTransform:1.0];
-    return;
-  }
-  CGFloat nextScale = MAX(0.70, MIN(1.0, (CGFloat)(1.0 + x)));
-  [self applyHostOvershootTransform:nextScale];
-}
-
-- (void)handleOvershootDisplayLink:(CADisplayLink *)link API_AVAILABLE(macos(14.0)) {
-  (void)link;
-  [self stepOvershootSpring];
-}
-
 - (void)endPageOvershoot {
   [self endPageOvershootWithVelocity:0.0];
 }
@@ -5693,31 +5705,48 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   double clampedV = std::isfinite((double)velocity)
       ? fmax(-0.85, fmin(maxOutwardV, (double)velocity))
       : 0.0;
-  _overshootSpringX0 = x0;
-  _overshootSpringV0 = clampedV;
-  _overshootSpringStart = CACurrentMediaTime();
-
-  if (@available(macOS 14.0, *)) {
-    if (self.hostView.window) {
-      CADisplayLink *link = [self.hostView displayLinkWithTarget:self selector:@selector(handleOvershootDisplayLink:)];
-      link.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
-      [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-      _overshootDisplayLink = link;
-      return;
-    }
+  CALayer *layer = _overshootTargetLayer;
+  if (!layer || !self.hostView.window) {
+    [self applyHostOvershootTransform:1.0];
+    return;
   }
-  __weak SXBrowserTab *weakSelf = self;
-  _overshootSpringTimer = [NSTimer timerWithTimeInterval:(1.0 / 120.0)
-                                                 repeats:YES
-                                                   block:^(NSTimer * _Nonnull timer) {
-    SXBrowserTab *strongSelf = weakSelf;
-    if (!strongSelf) {
-      [timer invalidate];
-      return;
+
+  // Sample the same critically damped spring once. Interpolate the translation
+  // with the scale so the point under the fingers stays fixed throughout.
+  const CATransform3D start = layer.sublayerTransform;
+  const double c2 = clampedV + kOmega * x0;
+  NSMutableArray *frames = [NSMutableArray arrayWithCapacity:67];
+  for (int i = 0; i <= 66; ++i) {
+    double t = i / 120.0;
+    double x = (x0 + c2 * t) * std::exp(-kOmega * t);
+    if (x >= -0.0005 || i == 66) {
+      [frames addObject:[NSValue valueWithCATransform3D:CATransform3DIdentity]];
+      break;
     }
-    [strongSelf stepOvershootSpring];
+    x = fmax(-0.30, x);
+    CATransform3D frame = CATransform3DMakeScale(1.0 + x, 1.0 + x, 1.0);
+    frame.m41 = start.m41 * x / x0;
+    frame.m42 = start.m42 * x / x0;
+    [frames addObject:[NSValue valueWithCATransform3D:frame]];
+  }
+  CAKeyframeAnimation *spring = [CAKeyframeAnimation animationWithKeyPath:@"sublayerTransform"];
+  spring.values = frames;
+  spring.duration = (frames.count - 1) / 120.0;
+  spring.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+  NSUInteger generation = ++_overshootGeneration;
+  _overshootReturning = YES;
+  __weak SXBrowserTab *weakSelf = self;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  [CATransaction setCompletionBlock:^{
+    SXBrowserTab *tab = weakSelf;
+    if (!tab || tab->_overshootGeneration != generation) return;
+    tab->_overshootReturning = NO;
+    [tab applyHostOvershootTransform:1.0];
   }];
-  [[NSRunLoop mainRunLoop] addTimer:_overshootSpringTimer forMode:NSRunLoopCommonModes];
+  layer.sublayerTransform = CATransform3DIdentity;
+  [layer addAnimation:spring forKey:@"sx.overshoot"];
+  [CATransaction commit];
 }
 
 - (void)notifyScrollPhase:(SXScrollPhase)phase {
@@ -5741,9 +5770,80 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
   }
 }
 
+- (void)removePinchImage {
+  [_pinchImage removeFromSuperlayer];
+  _pinchImage = nil;
+  _pinchCanPreview = NO;
+}
+
+// Use the standing, unzoomed surface only for image pinches. Chromium keeps
+// receiving every native delta while the GPU scales the existing pixels.
+- (void)updatePinchImageAt:(CGPoint)origin scale:(CGFloat)scale onImage:(BOOL)onImage {
+  if (!_pinchInteractionActive || !_pinchCanPreview || scale <= 1.001) return;
+  if (!_pinchImage) {
+    if (!onImage) return;
+    id frame = self.currentFrameSurface;
+    if (!frame || CACurrentMediaTime() - _standbyCapturedAt > 15) {
+      _pinchCanPreview = NO;
+      return;
+    }
+    _pinchImage = [CALayer layer];
+    _pinchImage.contents = frame;
+    _pinchImage.anchorPoint = CGPointZero;
+    _pinchImage.bounds = self.hostView.bounds;
+    [self.hostView.layer addSublayer:_pinchImage];
+  }
+  CGFloat dx = origin.x - _pinchOrigin.x;
+  CGFloat dy = origin.y - _pinchOrigin.y;
+  CGFloat h = self.hostView.bounds.size.height;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  _pinchImage.position = CGPointMake(-dx * scale, self.hostView.isFlipped ? -dy * scale : h * (1 - scale) + dy * scale);
+  _pinchImage.transform = CATransform3DMakeScale(scale, scale, 1);
+  [CATransaction commit];
+}
+
+- (void)updatePinchContrastAt:(CGPoint)origin scale:(CGFloat)scale {
+  if (!_softEdgeToolbar || !_tabActiveState || _isClosed) return;
+  NSColor *c = nil;
+  if (scale > 1.001) {
+    CGFloat inset = MAX(0, _topContentInset);
+    CGRect strip = CGRectMake(origin.x, origin.y + 0.5 * inset / scale,
+                              self.hostView.bounds.size.width / scale, 3 / scale);
+    c = [self.colorSampler cachedPinchColorForStrip:strip];
+    if (!c) return;
+    double lum = SXRelativeLuminanceSRGB(c.redComponent, c.greenComponent, c.blueComponent);
+    NSColor *prev = _projectedColor;
+    prev = [prev colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (prev) {
+      double old = SXRelativeLuminanceSRGB(prev.redComponent, prev.greenComponent, prev.blueComponent);
+      if ((old < 0.80 && lum <= 0.88) || (old > 0.88 && lum >= 0.80) ||
+          (lum >= 0.80 && lum <= 0.88)) return;
+    }
+    if (!_projectedColor) _prePinchColor = self.lastSampledTopEdgeColor;
+    _projectedColor = c;
+  } else if (_projectedColor) {
+    c = _prePinchColor;
+    _projectedColor = _prePinchColor = nil;
+  }
+  if (!c) return;
+  [self.colorSampler forgetLastEmittedColor];
+  NSColor *rgb = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+  if ([self.delegate respondsToSelector:@selector(browserTab:didSampleTopEdgeColor:relativeLuminance:)]) {
+    [self.delegate browserTab:self didSampleTopEdgeColor:c
+           relativeLuminance:SXRelativeLuminanceSRGB(rgb.redComponent, rgb.greenComponent, rgb.blueComponent)];
+  }
+}
+
 - (void)setPinchInteractionActive:(BOOL)active {
   if (_isClosed) return;
   if (_pinchInteractionActive != active) {
+    if (active) {
+      _pinchCanPreview = _softEdgeToolbar && self.pageScale <= 1.001 && !self.pageConsumesPinchZoom;
+      _pinchOrigin = CGPointMake(_visualPageX, self.scrollY * self.pageZoomFactor);
+    } else {
+      [self removePinchImage];
+    }
     _pinchInteractionActive = active;
     [self.runtime notePinchInteractionActiveChanged:active];
   }
@@ -5786,7 +5886,7 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     CGFloat normalizedScale = (s <= 1.001) ? 1.0 : s;
     CGFloat prevScale = strongSelf->_pageScale;
     strongSelf->_pageScale = normalizedScale;
-    [strongSelf.colorSampler notifyPageZoomed:(normalizedScale > 1.01)];
+    [strongSelf.colorSampler notifyPageZoomed:(!strongSelf.softEdgeToolbar && normalizedScale > 1.01)];
     if ((fabs(normalizedScale - prevScale) > 0.0005 || ((prevScale > 1.001) != (normalizedScale > 1.001))) &&
         [strongSelf.delegate respondsToSelector:@selector(browserTab:didUpdatePageScale:isPinching:)]) {
       [strongSelf.delegate browserTab:strongSelf
@@ -5906,6 +6006,12 @@ static NSString *SXSanitizedSaveFileBaseName(NSString * _Nullable title, NSURL *
     return;
   }
   if (self.hostView.isHidden || self.hostView.alphaValue < 0.9) {
+    return;
+  }
+  // Delayed load/route callbacks use force even while a script or keyboard
+  // scroll has no NSEvent phase. Let the pending settle timer take their
+  // copy. Pointer-down and tab deactivation need the departing surface now.
+  if (_scrollSnapshotTimer && _tabActiveState && !_pointerDownCaptureArmed) {
     return;
   }
   if (!force && !_tabActiveState) {
@@ -7234,6 +7340,9 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
 }
 
 - (void)handleMainFrameLoadStart {
+  _projectedColor = _prePinchColor = nil;
+  _visualPageX = 0;
+  [self removePinchImage];
   _hasRendererScaleTelemetry = NO;
   _pageScale = 1.0;
   [self pushTopContentInsetToMainFrame];
@@ -7256,6 +7365,7 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   self.domEdgeUntrusted = NO;
   [self.domEdgeConfirmedKeys removeAllObjects];
   self.domEdgeColor = nil;
+  self.viewportOverlay = NO;
   self.domFixedHeaderColor = nil;
   if (self.fixedHeaderColor != nil) {
     _pendingOriginThemeReset = YES;
@@ -7422,7 +7532,9 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
             canInnerScrollDown:(BOOL)canInnerScrollDown
                  canScrollLeft:(BOOL)canScrollLeft
                 canScrollRight:(BOOL)canScrollRight
-         pageConsumesPinchZoom:(BOOL)pageConsumesPinchZoom {
+         pageConsumesPinchZoom:(BOOL)pageConsumesPinchZoom
+                         pageX:(CGFloat)pageX
+                  pinchOnImage:(BOOL)pinchOnImage {
   _hasRendererScaleTelemetry = YES;
   CGFloat normalizedY = scrollY < 0.01 ? 0.0 : scrollY;
   CGFloat normalizedScale = (pageScale <= 1.001) ? 1.0 : pageScale;
@@ -7447,6 +7559,19 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
                       fabs(normalizedScale - _pageScale) > 0.0005 ||
                       isPinching;
 
+  CGFloat zoom = self.pageZoomFactor;
+  _visualPageX = pageX * zoom;
+  CGPoint origin = CGPointMake(_visualPageX, normalizedY * zoom);
+  if (_pinchImage && normalizedScale < self.pageScale) [self removePinchImage];
+  [self updatePinchImageAt:origin scale:normalizedScale onImage:pinchOnImage];
+  if (_softEdgeToolbar) {
+    CGSize size = self.hostView.bounds.size;
+    self.colorSampler.magnifiedViewport = normalizedScale > 1;
+    self.colorSampler.viewport = CGRectMake(origin.x, origin.y, size.width / normalizedScale,
+                                             size.height / normalizedScale);
+  } else {
+    self.colorSampler.viewport = CGRectZero;
+  }
   self.scrollY = normalizedY;
   self.contentHeight = contentHeight;
   if (viewportHeight > 1.0) {
@@ -7459,9 +7584,12 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   self.pageConsumesPinchZoom = pageConsumesPinchZoom;
   _pageScale = normalizedScale;
 
+
   [self.colorSampler notifyPinchActive:(isPinching || _pinchInteractionActive)];
-  [self.colorSampler notifyPageZoomed:(normalizedScale > 1.01)];
-  if (scrollChanged) {
+  // Soft Edge follows the visual viewport once pinch input has settled.
+  // notifyPinchActive still prevents readbacks during magnification.
+  [self.colorSampler notifyPageZoomed:(!_softEdgeToolbar && normalizedScale > 1.01)];
+  if (scrollChanged || (_softEdgeToolbar && scaleBoundaryChanged)) {
     [self.colorSampler notifyScrollOffsetChanged];
   }
 
@@ -7482,6 +7610,11 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
            didUpdatePageScale:normalizedScale
                    isPinching:isPinching];
   }
+  // Apply after the dock/undock callback so the page canvas cannot replace
+  // the projected sample on the first frame of a pinch.
+  if (scaleChanged || _pinchInteractionActive || (normalizedScale > 1 && scrollChanged)) {
+    [self updatePinchContrastAt:origin scale:normalizedScale];
+  }
 }
 
 - (void)scheduleSettledScrollSnapshotCapture {
@@ -7498,15 +7631,16 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
       fabs(self.scrollY - _standbyScrollY) < 1.0) {
     return;
   }
-  if (_scrollSnapshotTimer) {  // rescheduled: readbacks waiting on it wait on the new one
-    dispatch_source_cancel(_scrollSnapshotTimer);
-    _scrollSnapshotTimer = nil;
+  dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC);
+  if (_scrollSnapshotTimer) {
+    dispatch_source_set_timer(_scrollSnapshotTimer, deadline, DISPATCH_TIME_FOREVER, 30 * NSEC_PER_MSEC);
+    return;
   }
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
   // The copy's PNG encode holds the main thread ~45 ms (see deliverPreviewPiggybacks:), so wait until the reader has
   // clearly stopped: a fling that starts while it runs loses its first frames. Clicks refresh the copy themselves
   // (refreshSnapshotForPointerDown), and a new scroll or swipe cancels this timer anyway.
-  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
+  dispatch_source_set_timer(timer, deadline,
                             DISPATCH_TIME_FOREVER, 30 * NSEC_PER_MSEC);
   __weak SXBrowserTab *weakSelf = self;
   dispatch_source_set_event_handler(timer, ^{
@@ -8612,7 +8746,11 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
 - (void)reconcileFixedHeaderColorWithPixelSample {
   if (_isClosed) return;
   NSColor *effective = nil;
-  if (self.domFixedHeaderColor && [self pixelSampleMatchesFixedHeaderColor:self.domFixedHeaderColor]) {
+  if (self.viewportOverlay && _softEdgeToolbar && self.pageScale <= 1.001) {
+    if (self.colorSampler.lastSampleCompletedAt >= self.domFixedHeaderChangedAt) {
+      effective = self.colorSampler.lastSampledColor;
+    }
+  } else if (self.domFixedHeaderColor && [self pixelSampleMatchesFixedHeaderColor:self.domFixedHeaderColor]) {
     effective = self.domFixedHeaderColor;
   }
   BOOL changed = NO;
@@ -8639,7 +8777,7 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
   }];
 }
 
-- (void)handleFixedHeaderColor:(nullable NSColor *)color {
+- (void)handleFixedHeaderColor:(nullable NSColor *)color viewportOverlay:(BOOL)overlay {
   if (_isClosed) return;
   _pendingOriginThemeReset = NO;
   BOOL domChanged = NO;
@@ -8653,12 +8791,18 @@ static NSView * _Nullable SXFindVisibleRenderWidgetView(NSView *root) {
                  fabs(a.blueComponent - b.blueComponent) > 0.004 ||
                  fabs(a.alphaComponent - b.alphaComponent) > 0.004;
   }
+  BOOL overlayChanged = self.viewportOverlay != overlay;
+  self.viewportOverlay = overlay;
+  if (overlayChanged) {
+    domChanged = YES;
+    [self.colorSampler forgetLastEmittedColor];
+  }
   self.domFixedHeaderColor = color;
   if (domChanged) {
     self.domFixedHeaderChangedAt = CACurrentMediaTime();
   }
   [self reconcileFixedHeaderColorWithPixelSample];
-  if (domChanged && color && _tabActiveState && !self.hostView.isHidden) {
+  if (domChanged && (color || overlayChanged) && _tabActiveState && !self.hostView.isHidden) {
     [self.colorSampler notifyScrollOffsetChanged];
   }
 }
@@ -8683,6 +8827,7 @@ static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
 /// YES while the toolbar shows a DOM edge colour this document's pixels already confirmed, so another automatic
 /// readback would only re-measure it.
 - (BOOL)domEdgeColorIsConfirmed {
+  if (self.viewportOverlay || [self samplesBehindToolbar]) return NO;
   NSColor *dom = self.domEdgeColor;
   if (!dom || self.domEdgeUntrusted || self.fixedHeaderColor != nil) return NO;
   if (CACurrentMediaTime() - self.domEdgeChangedAt < 0.15) return NO;
@@ -8690,6 +8835,7 @@ static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
 }
 
 - (BOOL)pixelSampleConfirmsDOMEdgeColor:(NSColor *)pixel {
+  if (self.viewportOverlay || [self samplesBehindToolbar]) return NO;
   NSColor *dom = self.domEdgeColor;
   if (!dom || self.domEdgeUntrusted || self.fixedHeaderColor != nil || !pixel) return NO;
   if (CACurrentMediaTime() - self.domEdgeChangedAt < 0.15) return NO;
@@ -8707,12 +8853,22 @@ static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
 
 - (void)handleEdgeContentColor:(nullable NSColor *)color {
   if (_isClosed) return;
+  // Unknown-to-unknown can represent a newly painted image. The renderer
+  // deduplicates ordinary probes. Reuse the scroll sampler's idle gate.
+  if (!color && _softEdgeToolbar && _tabActiveState && !_mainFrameLoading &&
+      !self.fixedHeaderColor && !_scrollInteractionActive && !_pinchInteractionActive) {
+    [self.colorSampler notifyScrollOffsetChanged];
+  }
   if ((color == nil) == (self.domEdgeColor == nil) && (!color || SXMaxChannelDelta(color, self.domEdgeColor) < 0.004)) {
     return;
   }
   self.domEdgeColor = color;
   self.domEdgeChangedAt = CACurrentMediaTime();
-  if (!color || self.domEdgeUntrusted || self.fixedHeaderColor != nil) return;
+  if (!color || self.fixedHeaderColor != nil || self.pageScale > 1.001) return;
+  // A seam hint is provisional while moving. The center pixel sample wins
+  // once input stops, even when the two rows have different backgrounds.
+  BOOL movingSoftEdge = _softEdgeToolbar && _scrollInteractionActive && !_pinchInteractionActive;
+  if (!movingSoftEdge && (self.domEdgeUntrusted || [self samplesBehindToolbar])) return;
   // Pixel samples are blocked while the user scrolls and debounced after; the DOM colour arrives within a frame or
   // two of the content reaching the toolbar, so the tint follows colour bands while scrolling.
   NSColor *srgb = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: color;
@@ -8735,7 +8891,7 @@ static double SXMaxChannelDelta(NSColor *a, NSColor *b) {
   self.pageBackgroundColor = srgb;
   [self syncHostCanvasBackgroundColor];
   [self flushPendingOriginThemeResetIfNeeded];
-  if (self.fixedHeaderColor != nil) return;
+  if (self.fixedHeaderColor != nil || [self samplesBehindToolbar]) return;
   double lum = SXRelativeLuminanceSRGB(srgb.redComponent, srgb.greenComponent, srgb.blueComponent);
   self.lastSampledTopEdgeColor = srgb;
   __weak SXBrowserTab *weakSelf = self;

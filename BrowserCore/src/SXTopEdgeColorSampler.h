@@ -23,6 +23,12 @@ typedef void (^SXTopEdgeStripReadbackProvider)(
 
 @interface SXTopEdgeColorSampler : NSObject
 
+/// Layout viewport captured by the next idle readback, in document points.
+@property (nonatomic) CGRect viewport;
+@property (nonatomic) BOOL magnifiedViewport;
+/// Returns a neutral sample of the projected toolbar strip, or nil outside the cached frame.
+- (nullable NSColor *)cachedPinchColorForStrip:(CGRect)strip;
+
 @property (nonatomic, assign) BOOL automaticSamplingEnabled;
 @property (nonatomic, assign) CGFloat stripHeightPoints;
 @property (nonatomic, copy, nullable) CGFloat (^topOffsetPointsProvider)(void);

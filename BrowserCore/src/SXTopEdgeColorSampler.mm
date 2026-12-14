@@ -27,12 +27,12 @@ static NSColor * _Nullable SXTrimmedMeanStripColorAtOffset(NSData *imageData,
                                                             size_t topStripPixels,
                                                             double * _Nullable outLuminance,
                                                             double * _Nullable outUniformity,
-                                                            double * _Nullable outEdgeDelta);
+                                                            double * _Nullable outEdgeDelta, NSMutableData *grid);
 
 NSColor * _Nullable SXTrimmedMeanTopStripColorFromImageData(NSData *imageData,
                                                             size_t topStripPixels,
                                                             double * _Nullable outLuminance) {
-  return SXTrimmedMeanStripColorAtOffset(imageData, 0, topStripPixels, outLuminance, nullptr, nullptr);
+  return SXTrimmedMeanStripColorAtOffset(imageData, 0, topStripPixels, outLuminance, nullptr, nullptr, nil);
 }
 
 static NSColor * _Nullable SXTrimmedMeanStripColorAtOffset(NSData *imageData,
@@ -40,7 +40,7 @@ static NSColor * _Nullable SXTrimmedMeanStripColorAtOffset(NSData *imageData,
                                                             size_t topStripPixels,
                                                             double * _Nullable outLuminance,
                                                             double * _Nullable outUniformity,
-                                                            double * _Nullable outEdgeDelta) {
+                                                            double * _Nullable outEdgeDelta, NSMutableData *grid) {
   if (!imageData || imageData.length == 0) {
     return nil;
   }
@@ -61,6 +61,22 @@ static NSColor * _Nullable SXTrimmedMeanStripColorAtOffset(NSData *imageData,
   if (fullW == 0 || fullH == 0) {
     CGImageRelease(fullImage);
     return nil;
+  }
+
+  // Reuse the idle decode. No compositor readback, JPEG decode or layout
+  // query is needed when the visual viewport moves across the page.
+  if (grid) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef map = CGBitmapContextCreate(grid.mutableBytes, 64, 64, 8, 256, space,
+        (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (map) {
+      CGContextSetInterpolationQuality(map, kCGInterpolationLow);
+      CGContextDrawImage(map, CGRectMake(0, 0, 64, 64), fullImage);
+      CGContextRelease(map);
+    } else {
+      grid.length = 0;
+    }
   }
 
   // Crop strictly the top 2-4pt strip (in device pixels) without touching Chromium viewport scale.
@@ -217,6 +233,11 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
 
 @interface SXTopEdgeColorSampler () {
   dispatch_queue_t _decodeQueue;
+  NSData *_pinchGrid;
+  CGRect _gridViewport;
+  // Keep the wider frame for the return gesture after a zoomed pan.
+  NSData *_detailGrid;
+  CGRect _detailViewport;
   dispatch_source_t _debounceTimer;
   dispatch_source_t _resizeIdleTimer;
 
@@ -225,6 +246,7 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
   BOOL _coalescedPending;
   BOOL _scrollGestureActive;
   BOOL _pinchActive;
+  CFTimeInterval _pinchSampleNotBefore;
   BOOL _pageZoomed;
   BOOL _resizeActive;
   uint64_t _generation;
@@ -302,19 +324,26 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
   if (_invalidated || !self.automaticSamplingEnabled) {
     return;
   }
-  [self cancelDebounceTimer];
-
   // Never schedule a sample while a scroll, momentum, pinch, or live resize is active.
   if ([self isUserInteracting]) {
+    [self cancelDebounceTimer];
     self.suppressedDuringInteractionCount++;
     return;
   }
 
+  // A pan update can arrive after AppKit ends a pinch. It must not
+  // shorten the quiet period before a full-surface readback.
+  delay = MAX(delay, _pinchSampleNotBefore - CACurrentMediaTime());
+  // Navigation and invalidation cancel this source when the generation changes.
+  dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.01, delay) * NSEC_PER_SEC));
+  if (_debounceTimer) {
+    dispatch_source_set_timer(_debounceTimer, deadline, DISPATCH_TIME_FOREVER, 15 * NSEC_PER_MSEC);
+    return;
+  }
   uint64_t scheduledGen = _generation;
   dispatch_source_t timer =
       dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-  int64_t delayNs = (int64_t)(MAX(0.01, delay) * NSEC_PER_SEC);
-  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, delayNs),
+  dispatch_source_set_timer(timer, deadline,
                             DISPATCH_TIME_FOREVER, 15 * NSEC_PER_MSEC);
 
   __weak SXTopEdgeColorSampler *weakSelf = self;
@@ -340,10 +369,37 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
 
 #pragma mark - Interaction & Lifecycle Signals
 
+- (NSColor *)cachedPinchColorForStrip:(CGRect)strip {
+  if (CGRectIsEmpty(strip)) return nil;
+  CGRect frame = _detailViewport;
+  NSData *grid = _detailGrid;
+  CGRect r = CGRectIntersection(strip, frame);
+  if (!grid || CGRectIsEmpty(r) || r.size.width < strip.size.width * 0.75) {
+    grid = _pinchGrid;
+    frame = _gridViewport;
+    r = CGRectIntersection(strip, frame);
+  }
+  if (!grid || CGRectIsEmpty(r) || r.size.width < strip.size.width * 0.75) return nil;
+  const uint8_t *bytes = (const uint8_t *)grid.bytes;
+  double samples[17];
+  int row = std::clamp((int)((CGRectGetMidY(r) - frame.origin.y) * 64 / frame.size.height), 0, 63);
+  for (int i = 0; i < 17; ++i) {
+    CGFloat x = r.origin.x + (i + 0.5) * r.size.width / 17;
+    int col = std::clamp((int)((x - frame.origin.x) * 64 / frame.size.width), 0, 63);
+    const uint8_t *pixel = bytes + (row * 64 + col) * 4;
+    samples[i] = (0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2]) / 255;
+  }
+  std::nth_element(samples, samples + 8, samples + 17);
+  return [NSColor colorWithSRGBRed:samples[8] green:samples[8] blue:samples[8] alpha:1];
+}
+
 - (void)notifyNavigationStarted {
+  _pinchGrid = _detailGrid = nil;
+  self.viewport = CGRectZero;
   if (_invalidated) return;
   _generation++;
   _coalescedPending = NO;
+  _pinchSampleNotBefore = 0;
   _hasLastEmittedRGB = NO;
   self.hasSampleForCurrentNavigation = NO;
   self.lastSampleCompletedAt = 0.0;
@@ -416,6 +472,9 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
   if (_invalidated) return;
   BOOL wasActive = _pinchActive;
   _pinchActive = active;
+  if (wasActive && !active) {
+    _pinchSampleNotBefore = CACurrentMediaTime() + 0.45;
+  }
   if (active) {
     _coalescedPending = NO;
     [self cancelDebounceTimer];
@@ -437,6 +496,7 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
 }
 
 - (void)notifyResizeActivity {
+  _pinchGrid = _detailGrid = nil;
   if (_invalidated) return;
   _resizeActive = YES;
   _coalescedPending = NO;
@@ -498,7 +558,10 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
     self.suppressedDuringInteractionCount++;
     return;
   }
-  if (!isExplicit && !_inFlight && self.automaticSampleSkipProvider && self.automaticSampleSkipProvider()) {
+  BOOL needsGrid = !CGRectIsEmpty(self.viewport) && (self.magnifiedViewport
+      ? (!_detailGrid || !CGRectEqualToRect(_detailViewport, self.viewport))
+      : (!_pinchGrid || !CGRectEqualToRect(_gridViewport, self.viewport)));
+  if (!needsGrid && !isExplicit && !_inFlight && self.automaticSampleSkipProvider && self.automaticSampleSkipProvider()) {
     _coalescedPending = NO;
     return;
   }
@@ -534,6 +597,8 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
   _inFlight = YES;
   _coalescedPending = NO;
   uint64_t capturedGen = _generation;
+  CGRect viewport = self.viewport;
+  BOOL magnified = self.magnifiedViewport;
   CGFloat stripHeight = MAX(2.0, MIN(4.0, rawStripHeight));
   // Use the host window's actual backing scale when available so mixed-DPI setups crop the exact toolbar seam.
   CGFloat backingScale = self.backingScaleProvider
@@ -561,8 +626,9 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
       double lum = 0.5;
       double uniformity = 1.0;
       double edgeDelta = 0.0;
+      NSMutableData *grid = CGRectIsEmpty(viewport) ? nil : [NSMutableData dataWithLength:64 * 64 * 4];
       NSColor *color = imageData
-                           ? SXTrimmedMeanStripColorAtOffset(imageData, topOffsetPx, topStripPx, &lum, &uniformity, &edgeDelta)
+                           ? SXTrimmedMeanStripColorAtOffset(imageData, topOffsetPx, topStripPx, &lum, &uniformity, &edgeDelta, grid)
                            : nil;
 
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -577,12 +643,23 @@ static constexpr NSTimeInterval kPostLoadSettleDelaySec = 0.15;
         s.lastSampleCompletedAt = s->_lastSampleCompletedAt;
 
         // Discard stale results from a previous navigation or closed tab.
-        if (s->_invalidated || s->_generation != capturedGen) {
+        if (s->_invalidated || s->_generation != capturedGen ||
+            (!isExplicit && [s isUserInteracting])) {
           if (completion) completion(nil, 0.5);
           return;
         }
 
         if (color) {
+          if (grid.length && CGRectEqualToRect(viewport, s.viewport)) {
+            if (magnified) {
+              s->_detailGrid = grid;
+              s->_detailViewport = viewport;
+            } else {
+              s->_detailGrid = nil;
+              s->_pinchGrid = grid;
+              s->_gridViewport = viewport;
+            }
+          }
           s.completedSampleCount++;
           s.lastSampledColor = color;
           s.lastRelativeLuminance = lum;

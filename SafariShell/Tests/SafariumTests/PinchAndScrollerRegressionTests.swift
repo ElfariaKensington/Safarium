@@ -152,6 +152,55 @@ final class PinchAndScrollerRegressionTests: HermeticTestCase {
         override var timestamp: TimeInterval { timeVal }
     }
 
+    private final class PinchWidget: NSView {
+        var immediateBegins = 0
+        var phases: [NSEvent.Phase] = []
+
+        @objc(magnifyWithEvent:isSyntheticallyInjected:)
+        func begin(_ event: NSEvent, immediate: Bool) {
+            if immediate { immediateBegins += 1 }
+            phases.append(event.phase)
+        }
+
+        override func magnify(with event: NSEvent) {
+            phases.append(event.phase)
+        }
+    }
+
+    func testImmediatePinchKeepsSendingDeltasUntilActualFloor() throws {
+        let tab = PinchStubTab()
+        let pane = tab.contentView
+        let overview = TabOverviewView(frame: pane.bounds)
+        overview.isHidden = true
+        let context = PinchGestureCoordinator.Context(
+            activeTab: tab, mainPaneView: pane, tabOverviewView: overview,
+            currentTheme: .defaultLight, buildOverviewCards: { [] },
+            onDismissAddressBarPopover: {}, onSetOverviewSnapshotCapturePaused: { _ in },
+            onUpdateToolbarForOverview: { _ in }, onSelectTabByID: { _ in }
+        )
+        let coordinator = PinchGestureCoordinator()
+        let widget = PinchWidget()
+        let begin = try makeMagnifyEvent(magnification: 0, phase: .began, time: 1)
+        tab.pageScale = 1.25
+        XCTAssertFalse(coordinator.handleMagnify(begin, context: context))
+        XCTAssertFalse(coordinator.beginNativePinch(on: pane, event: begin))
+        XCTAssertTrue(coordinator.beginNativePinch(on: widget, event: begin))
+        XCTAssertEqual(widget.immediateBegins, 1)
+        for (index, scale) in [1.25, 1.02, 1.005, 1.003, 1.0, 1.0].enumerated() {
+            tab.pageScale = scale
+            let change = try makeMagnifyEvent(magnification: -0.04, phase: .changed, time: 1.01 + Double(index) * 0.01)
+            XCTAssertTrue(coordinator.routeMagnify(change, context: context))
+            if index < 4 { XCTAssertTrue(tab.overshootScales.isEmpty) }
+            if index == 4 { XCTAssertEqual(tab.overshootScales.count, 1, "No idle tick at the native floor") }
+        }
+        XCTAssertFalse(tab.overshootScales.isEmpty)
+        let end = try makeMagnifyEvent(magnification: 0, phase: .ended, time: 1.07)
+        XCTAssertTrue(coordinator.routeMagnify(end, context: context))
+        XCTAssertFalse(coordinator.isRoutingNativePinch)
+        XCTAssertEqual(widget.phases, [.began, .changed, .changed, .changed, .changed, .changed, .ended])
+        XCTAssertEqual(tab.resetPageScaleCount, 0)
+    }
+
     // MARK: - 1. Pinch-In Then Pinch-Out With Real Chromium ~0.38 Deadzone Never Gets Stuck
 
     func testPinchZoomOutFromZoomedInPassesThroughChromiumDeadzoneAllTheWayToOneX() throws {

@@ -382,7 +382,7 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
         }
     }
 
-    func apply(theme: AdaptiveChromeTheme, animated: Bool) {
+    func apply(theme: AdaptiveChromeTheme, animated: Bool, toolbar: ToolbarGlassView? = nil) {
         let wasDark = currentTheme.prefersLightInk
         currentTheme = theme
         let dark = theme.prefersLightInk
@@ -390,20 +390,9 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
         visualEffectView.appearance = theme.preferredAppearance
         headerCapsule.apply(theme: theme, animated: animated)
 
-        let tintColor: NSColor
-        let srgb = theme.sampledColor.usingColorSpace(.sRGB) ?? theme.sampledColor
-        if dark {
-            let base = srgb.blended(withFraction: 0.35, of: NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0))
-                ?? NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0)
-            tintColor = base.withAlphaComponent(0.50)
-        } else {
-            let base = srgb.blended(withFraction: 0.25, of: .white) ?? srgb
-            tintColor = base.withAlphaComponent(0.42)
-        }
-
+        applyTintColor(theme.sampledColor, prefersLightInk: dark, animated: animated, toolbar: toolbar)
         CATransaction.begin()
         CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0.0)
-        darkTintOverlay.layer?.backgroundColor = tintColor.cgColor
         separatorLine.layer?.backgroundColor = dark
             ? NSColor.white.withAlphaComponent(0.12).cgColor
             : NSColor.black.withAlphaComponent(0.14).cgColor
@@ -415,10 +404,13 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
     }
 
     /// Lightweight GPU-only tint update for active scroll or fixed-header color sync (avoids AppKit rebuilds).
-    func applyTintColor(_ color: NSColor, prefersLightInk: Bool, animated: Bool) {
+    func applyTintColor(_ color: NSColor, prefersLightInk: Bool, animated: Bool, toolbar: ToolbarGlassView? = nil) {
         let srgb = color.usingColorSpace(.sRGB) ?? color
         let tintColor: NSColor
-        if prefersLightInk {
+        if let top = toolbar?.softEdgeTopColor {
+            // Cover the behind-window sidebar material with the toolbar's actual tint.
+            tintColor = top
+        } else if prefersLightInk {
             let base = srgb.blended(withFraction: 0.35, of: NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0))
                 ?? NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0)
             tintColor = base.withAlphaComponent(0.50)
@@ -427,7 +419,13 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
             tintColor = base.withAlphaComponent(0.42)
         }
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.10 : 0.0)
+        if let toolbar, toolbar.softEdgeTopColor != nil {
+            CATransaction.setAnimationDuration(animated ? toolbar.lastTintDuration : 0)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
+        } else {
+            CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0)
+        }
+        if !animated { CATransaction.setDisableActions(true) }
         darkTintOverlay.layer?.backgroundColor = tintColor.cgColor
         CATransaction.commit()
     }

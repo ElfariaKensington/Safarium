@@ -21,6 +21,7 @@ final class T8SpyTab: NSObject, BrowserTabEngine {
     var scrollY: CGFloat = 0
     var contentHeight: CGFloat = 1000
     var pageScale: CGFloat = 1.0
+    var fixedHeaderColor: NSColor?
     var lastTopEdgeColorSample: TopEdgeColorSample?
 
     private(set) var zoom: Double = 1.0

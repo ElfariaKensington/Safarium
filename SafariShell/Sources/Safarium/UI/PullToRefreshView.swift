@@ -1318,7 +1318,9 @@ final class NativePullToRefreshController: NSObject {
     }
 
     @objc private func handleDisplayLinkTick(_ link: CADisplayLink) {
-        step(at: CACurrentMediaTime())
+        // Sample the spring at presentation time so main-thread callback jitter
+        // does not change the distance traveled between consecutive frames.
+        step(at: link.targetTimestamp > link.timestamp ? link.targetTimestamp : link.timestamp)
     }
 
     private func step(at now: CFTimeInterval) {

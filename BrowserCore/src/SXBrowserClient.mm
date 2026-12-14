@@ -1366,6 +1366,8 @@ bool SXBrowserClient::OnProcessMessageReceived(
     BOOL canInnerScrollDown = (args->GetSize() >= 7) ? (args->GetBool(6) ? YES : NO) : NO;
     BOOL canScrollLeft = (args->GetSize() >= 8) ? (args->GetBool(7) ? YES : NO) : NO;
     BOOL canScrollRight = (args->GetSize() >= 9) ? (args->GetBool(8) ? YES : NO) : NO;
+    CGFloat pageX = args->GetSize() >= 11 ? args->GetDouble(10) : 0;
+    BOOL pinchOnImage = args->GetSize() >= 12 && args->GetBool(11);
     BOOL pageConsumesPinchZoom = (args->GetSize() >= 10) ? (args->GetBool(9) ? YES : NO) : NO;
 
     SXDispatchMain(^{
@@ -1378,7 +1380,7 @@ bool SXBrowserClient::OnProcessMessageReceived(
                      canInnerScrollDown:canInnerScrollDown
                           canScrollLeft:canScrollLeft
                          canScrollRight:canScrollRight
-                  pageConsumesPinchZoom:pageConsumesPinchZoom];
+                  pageConsumesPinchZoom:pageConsumesPinchZoom pageX:pageX pinchOnImage:pinchOnImage];
     });
     return true;
   }
@@ -1399,8 +1401,9 @@ bool SXBrowserClient::OnProcessMessageReceived(
                                blue:std::max(0.0, std::min(1.0, b))
                               alpha:std::max(0.0, std::min(1.0, a))]
         : nil;
+    BOOL overlay = args->GetSize() >= 6 && args->GetBool(5);
     SXDispatchMain(^{
-      [strongTab handleFixedHeaderColor:fixedColor];
+      [strongTab handleFixedHeaderColor:fixedColor viewportOverlay:overlay];
     });
     return true;
   }

@@ -181,6 +181,44 @@ final class PinchGestureCoordinator {
     private static let telemetryLatencyWindow: TimeInterval = 0.050
 
     private var mode: Mode = .idle
+    private weak var pinchWidget: NSView?
+    var isRoutingNativePinch: Bool { pinchWidget != nil }
+
+    // Keep the runtime dependency optional when swapping CEF frameworks.
+    func beginNativePinch(on widget: NSView, event: NSEvent) -> Bool {
+        let selector = NSSelectorFromString("magnifyWithEvent:isSyntheticallyInjected:")
+        guard widget.responds(to: selector), let imp = widget.method(for: selector) else { return false }
+        typealias Begin = @convention(c) (NSView, Selector, NSEvent, Bool) -> Void
+        pinchWidget = widget
+        unsafeBitCast(imp, to: Begin.self)(widget, selector, event, true)
+        return true
+    }
+
+    // Chromium 158 ignores scale updates until the gesture exceeds 1.5x or
+    // drops below 0.667x. Its two-argument entry point skips that threshold
+    // on begin. Keep the original event, anchor and native wheel dispatch.
+    // Older frameworks and page-owned gestures retain normal AppKit routing.
+    func routeMagnify(_ event: NSEvent, context: Context) -> Bool {
+        let began = event.phase.contains(.began)
+        let ended = !event.phase.intersection([.ended, .cancelled]).isEmpty
+        if began { pinchWidget = nil }
+        defer { if ended { pinchWidget = nil } }
+        if handleMagnify(event, context: context) { return true }
+        let tab = context.activeTab
+        if began {
+            guard mode != .idle, !tab.isNativeInternalPage, !tab.pageConsumesPinchZoom,
+                  let root = event.window?.contentView, let parent = root.superview,
+                  let widget = root.hitTest(parent.convert(event.locationInWindow, from: nil)),
+                  widget.isDescendant(of: tab.contentView),
+                  let cls = NSClassFromString("RenderWidgetHostViewCocoa"), widget.isKind(of: cls)
+            else { return false }
+            return beginNativePinch(on: widget, event: event)
+        }
+        guard let widget = pinchWidget, widget.window === event.window else { return false }
+        widget.magnify(with: event)
+        return true
+    }
+
     private var beganPassedToChromium: Bool = false
     /// Latched on `.began` so a continuous pinch-out that started zoomed in (> 1.0x) stops at 1.0x
     /// with rubber-band overshoot instead of accidentally launching Tab Overview.
@@ -220,6 +258,7 @@ final class PinchGestureCoordinator {
     }
 
     func reset() {
+        pinchWidget = nil
         mode = .idle
         beganPassedToChromium = false
         startedAtBaseScale = true
@@ -519,7 +558,17 @@ final class PinchGestureCoordinator {
                 reportedScale: reportedScale,
                 time: e.timestamp
             )
-            if shouldOvershoot && !tab.isNativeInternalPage && !tab.pageConsumesPinchZoom {
+            // With immediate native zoom, keep sending inward deltas until
+            // Chromium reports the floor. Predicting the crossing can strand
+            // the viewport at 1.005x and trigger a second zoom on release.
+            let reachedFloor = pinchWidget == nil || reportedScale <= 1.001
+            if shouldOvershoot && reachedFloor && !tab.isNativeInternalPage && !tab.pageConsumesPinchZoom {
+                // Telemetry rounds tiny residuals down to 1x. Clamp the native
+                // viewport and start the elastic transform on the same tick.
+                // The overshoot path consumes this event, so route it only once.
+                if let widget = pinchWidget, widget.window === e.window {
+                    widget.magnify(with: e)
+                }
                 // Defer Emulation.resetPageScaleFactor until release so DevTools IPC never stalls mid-pinch.
                 if reportedScale > 1.001 {
                     needsResetPageScaleOnEnd = true

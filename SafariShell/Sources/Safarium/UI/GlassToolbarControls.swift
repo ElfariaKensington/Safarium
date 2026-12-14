@@ -160,20 +160,31 @@ final class AdaptiveGlassSurfaceView: NSView {
         let inkChanged = (currentPrefersLightInk != prefersLightInk)
         currentPrefersLightInk = prefersLightInk
 
+        // View-backed layers often suppress implicit actions during input.
+        // Animate material properties only when their target actually changes.
+        func transition(_ layer: CALayer?, _ key: String, to value: Any) {
+            guard let layer else { return }
+            let name = "chrome." + key
+            let previous = (layer.presentation() ?? layer).value(forKey: key)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.setValue(value, forKey: key)
+            if animated, duration > 0, window?.isVisible == true, !MotionPreference.reduced, let previous {
+                let fade = CABasicAnimation(keyPath: key)
+                fade.fromValue = previous
+                fade.toValue = value
+                fade.duration = duration
+                fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer.add(fade, forKey: name)
+            } else {
+                layer.removeAnimation(forKey: name)
+            }
+            CATransaction.commit()
+        }
         if inkChanged {
             if let darkGlass {
-                let targetLight: Float = prefersLightInk ? 0.0 : 1.0
-                let targetDark: Float = prefersLightInk ? 1.0 : 0.0
-                CATransaction.begin()
-                if animated && window?.isVisible == true && !MotionPreference.reduced {
-                    CATransaction.setAnimationDuration(duration)
-                    CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
-                } else {
-                    CATransaction.setDisableActions(true)
-                }
-                lightGlass.layer?.opacity = targetLight
-                darkGlass.layer?.opacity = targetDark
-                CATransaction.commit()
+                transition(lightGlass.layer, "opacity", to: prefersLightInk ? 0.0 : 1.0)
+                transition(darkGlass.layer, "opacity", to: prefersLightInk ? 1.0 : 0.0)
             } else {
                 let target = NSAppearance(named: prefersLightInk ? .darkAqua : .aqua)
                 if lightGlass.appearance?.name != target?.name {
@@ -185,15 +196,7 @@ final class AdaptiveGlassSurfaceView: NSView {
         let targetCG = (tintColor ?? NSColor.clear).cgColor
         if currentTintCGColor != targetCG {
             currentTintCGColor = targetCG
-            CATransaction.begin()
-            if animated && window?.isVisible == true && !MotionPreference.reduced {
-                CATransaction.setAnimationDuration(duration)
-                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0))
-            } else {
-                CATransaction.setDisableActions(true)
-            }
-            tintOverlay.layer?.backgroundColor = targetCG
-            CATransaction.commit()
+            transition(tintOverlay.layer, "backgroundColor", to: targetCG)
         }
 
         if hdrDisabled || currentHDRDisabled != hdrDisabled {
@@ -1003,6 +1006,7 @@ final class GlassActionCapsule: NSView {
             }
             return baseTint
         }()
+        glassView.alphaValue = effectiveTheme.toolbarMaterialOpacity
         glassView.apply(
             prefersLightInk: effectiveTheme.prefersLightInk,
             tintColor: resolvedTint,

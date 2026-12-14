@@ -23,6 +23,12 @@ struct AdaptiveChromeTheme: Equatable {
         }
     }
 
+    // Keep the dark material translucent over mid-gray without fading its labels.
+    var toolbarMaterialOpacity: CGFloat {
+        guard prefersLightInk && BrowserSettings.shared.isSoftEdgeToolbarActive else { return 1 }
+        return 1 - 0.34 * min(1, relativeLuminance / 0.38)
+    }
+
     var primaryInkColor: NSColor {
         prefersLightInk
             ? NSColor.white.withAlphaComponent(0.94)
@@ -123,13 +129,20 @@ final class AdaptiveChromeController {
 
     private var hasAppliedSample: Bool = false
 
-    func apply(sample: TopEdgeColorSample, animated: Bool = true) {
+    func apply(sample: TopEdgeColorSample, animated: Bool = true, scrolling: Bool = false, isStartPage: Bool = false) {
         let lum = sample.relativeLuminance
         let nextLightInk: Bool
-        if currentTheme.prefersLightInk {
-            nextLightInk = lum <= SafariMetrics.luminanceSwitchToDarkInkThreshold
-        } else {
+        // Reserve light controls' background style for near-white surfaces.
+        // Two thresholds keep slight video luminance changes from flipping the controls.
+        let soft = BrowserSettings.shared.isSoftEdgeToolbarActive
+        if isStartPage {
+            // The native canvas is stable. Its contrast must not depend on
+            // the last website's ink or the video/scroll hysteresis band.
             nextLightInk = lum < SafariMetrics.luminanceSwitchToLightInkThreshold
+        } else if currentTheme.prefersLightInk {
+            nextLightInk = lum <= (soft ? 0.88 : SafariMetrics.luminanceSwitchToDarkInkThreshold)
+        } else {
+            nextLightInk = lum < (soft ? 0.80 : SafariMetrics.luminanceSwitchToLightInkThreshold)
         }
 
         // Skip redundant CATransactions when color & luminance state did not meaningfully change
@@ -139,7 +152,9 @@ final class AdaptiveChromeController {
             let dr = abs(prev.redComponent - next.redComponent)
             let dg = abs(prev.greenComponent - next.greenComponent)
             let db = abs(prev.blueComponent - next.blueComponent)
-            if max(dr, max(dg, db)) < 0.004 {
+            // The live backdrop already shows subtle changes during motion.
+            // Always let an ink switch through, even for a small RGB delta.
+            if max(dr, max(dg, db)) < (scrolling ? 0.085 : 0.004) {
                 return
             }
         }

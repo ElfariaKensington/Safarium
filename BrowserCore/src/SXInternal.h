@@ -116,10 +116,12 @@ class SXBrowserClient;
             canInnerScrollDown:(BOOL)canInnerScrollDown
                  canScrollLeft:(BOOL)canScrollLeft
                 canScrollRight:(BOOL)canScrollRight
-         pageConsumesPinchZoom:(BOOL)pageConsumesPinchZoom;
+         pageConsumesPinchZoom:(BOOL)pageConsumesPinchZoom
+                         pageX:(CGFloat)pageX
+                  pinchOnImage:(BOOL)pinchOnImage;
 - (void)handleOverscrollY:(CGFloat)overscrollY armed:(BOOL)armed;
 - (void)handlePullToRefreshTriggered;
-- (void)handleFixedHeaderColor:(nullable NSColor *)color;
+- (void)handleFixedHeaderColor:(nullable NSColor *)color viewportOverlay:(BOOL)overlay;
 - (void)handlePageBackgroundColor:(NSColor *)color;
 - (void)handleEdgeContentColor:(nullable NSColor *)color;
 - (void)handleFrame:(NSString *)frameID audible:(BOOL)audible;

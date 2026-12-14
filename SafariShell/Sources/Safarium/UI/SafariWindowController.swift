@@ -342,6 +342,22 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var linkOpenedTabIDs: Set<String> = []
 
     private let pinchCoordinator = PinchGestureCoordinator()
+    private var pinchMetricsLink: CADisplayLink?
+    private var pinchMetricsPending = false
+
+    // Only the shell's scrollbar follows this clock. Input and page scale go
+    // directly to Chromium, including when the renderer skips a frame.
+    @objc private func flushPinchMetrics(_ link: CADisplayLink) {
+        guard pinchMetricsPending, let tab = activeTab else { return }
+        pinchMetricsPending = false
+        syncElasticMetrics(for: tab, isFreshTelemetry: false)
+    }
+
+    private func stopPinchMetrics() {
+        pinchMetricsLink?.invalidate()
+        pinchMetricsLink = nil
+        pinchMetricsPending = false
+    }
     private var overviewOpenTarget: Bool {
         get { pinchCoordinator.overviewOpenTarget }
         set { pinchCoordinator.overviewOpenTarget = newValue }
@@ -1016,13 +1032,22 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             frostH
         ])
 
+        let overviewCover = tabOverviewView.toolbarBackdrop
+        mainPaneView.addSubview(overviewCover)
+        NSLayoutConstraint.activate([
+            overviewCover.leadingAnchor.constraint(equalTo: tabOverviewView.leadingAnchor),
+            overviewCover.trailingAnchor.constraint(equalTo: tabOverviewView.trailingAnchor),
+            overviewCover.topAnchor.constraint(equalTo: contentStageView.topAnchor),
+            overviewCover.bottomAnchor.constraint(equalTo: tabOverviewView.topAnchor)
+        ])
+
         // 6. Exact 52pt unified toolbar
         toolbarBarView.translatesAutoresizingMaskIntoConstraints = false
         toolbarBarView.wantsLayer = true
         toolbarBarView.layer?.masksToBounds = false
         mainPaneView.addSubview(toolbarBarView)
         // Float the vertical Liquid Glass tab capsule cleanly above toolbarFrostView on the left edge.
-        mainPaneView.addSubview(verticalTabRailView, positioned: .above, relativeTo: toolbarFrostView)
+        mainPaneView.addSubview(verticalTabRailView, positioned: .above, relativeTo: overviewCover)
         NSLayoutConstraint.activate([
             toolbarBarView.leadingAnchor.constraint(equalTo: mainPaneView.leadingAnchor),
             toolbarBarView.trailingAnchor.constraint(equalTo: mainPaneView.trailingAnchor),
@@ -1644,9 +1669,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         startPageView.onOpenInNewTabGroup = { [weak self] url in
             self?.createNewTab(url: url, activate: true)
         }
-        startPageView.onBackdropColorChanged = { [weak self] color in
+        startPageView.onBackdropColorChanged = { [weak self] _ in
             guard let self, self.activeTab?.isStartPage == true else { return }
-            self.chromeController.apply(sample: TopEdgeColorSample(color: color), animated: true)
+            self.applyStartPageChrome(animated: true)
         }
         startPageView.onOpenPrivacyReport = { [weak self] in
             self?.onOpenPrivacyReport?()
@@ -2144,12 +2169,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             } else if key == BrowserSettings.Key.showFullAddress || key == BrowserSettings.Key.alwaysShowTabTitles {
                 self.refreshToolbarUI()
             } else if key == BrowserSettings.Key.refractiveGlassToolbar || key == BrowserSettings.Key.refractiveGlassFrost || key == BrowserSettings.Key.disableToolbarGlassHDR || key == BrowserSettings.Key.softEdgeToolbar {
+                if key == BrowserSettings.Key.softEdgeToolbar || key == BrowserSettings.Key.refractiveGlassToolbar {
+                    for tab in self.tabs { self.syncPageTopInset(for: tab) }
+                }
                 let stripH = self.glassChromeRowsHeight
                 self.toolbarFrostHeightConstraint?.constant = ToolbarGlassView.activeTotalHeight + stripH
                 self.webViewportScrollerTopConstraint?.constant = self.webPageTopInset
                 self.updateVerticalTabRailVisibility(animated: false)
                 self.syncAndRedrawTabsAfterLayoutChange()
-                self.applyAdaptiveTheme(self.chromeController.currentTheme, animated: key != BrowserSettings.Key.refractiveGlassFrost && key != BrowserSettings.Key.disableToolbarGlassHDR)
+                let previous = self.chromeController.currentTheme
+                self.chromeController.apply(sample: TopEdgeColorSample(color: previous.sampledColor), animated: true, isStartPage: self.activeTab?.isStartPage == true)
+                if previous == self.chromeController.currentTheme {
+                    self.applyAdaptiveTheme(previous, animated: key != BrowserSettings.Key.refractiveGlassFrost && key != BrowserSettings.Key.disableToolbarGlassHDR)
+                }
 
             } else if key == BrowserSettings.Key.tabLayout {
                 self.applyTabLayoutPreference(animated: true)
@@ -2866,25 +2898,24 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let momentumEnded = momPhase.contains(.ended) || momPhase.contains(.cancelled)
             let fingersEnded = phase.contains(.ended) || phase.contains(.cancelled)
             let discreteWheel = phase.isEmpty && momPhase.isEmpty && (abs(event.scrollingDeltaY) > 0.05 || abs(event.scrollingDeltaX) > 0.05)
-            if trackpadActive {
+            if trackpadActive || discreteWheel {
                 self.scrollIdleWorkItem?.cancel()
                 self.scrollIdleWorkItem = nil
                 if !self.isTrackpadScrollActive {
                     self.isTrackpadScrollActive = true
+                    self.toolbarFrostView.setScrolling(true)
                     tab.setScrollInteractionActive(true)
                 }
-            } else if momentumEnded || fingersEnded || discreteWheel {
-                if discreteWheel {
-                    tab.setScrollInteractionActive(true)
+            }
+            if !trackpadActive && (momentumEnded || fingersEnded || discreteWheel) {
+                // Keep sampling and appearance changes paused across successive
+                // wheel ticks as well as the gap between touch and momentum.
+                self.scrollIdleWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.endTrackpadScrollInteraction()
                 }
-        // Keep a settle window across back-to-back scroll flicks so top-edge GPU readbacks don't stall Viz mid-scroll.
-        self.scrollIdleWorkItem?.cancel()
-        let settleDelay: TimeInterval = 0.18
-        let work = DispatchWorkItem { [weak self] in
-            self?.endTrackpadScrollInteraction()
-        }
-        self.scrollIdleWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay, execute: work)
+                self.scrollIdleWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
             }
             let pageBg = tab.pageBackgroundColor
             let effectiveBg = (pageBg?.alphaComponent ?? 0) > 0.5 ? pageBg! : self.defaultWebPrepaintCanvasColor
@@ -3154,7 +3185,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             }
         )
         let t0 = PinchGestureCoordinator.debugPinch ? CACurrentMediaTime() : 0
-        let consumed = pinchCoordinator.handleMagnify(e, context: ctx)
+        let consumed = pinchCoordinator.routeMagnify(e, context: ctx)
+        if pinchCoordinator.isRoutingNativePinch {
+            if pinchMetricsLink == nil {
+                let link = mainPaneView.displayLink(target: self, selector: #selector(flushPinchMetrics(_:)))
+                link.preferFullRefreshRate()
+                link.add(to: .main, forMode: .common)
+                pinchMetricsLink = link
+            }
+        } else if let link = pinchMetricsLink {
+            flushPinchMetrics(link)
+            stopPinchMetrics()
+        }
         if PinchGestureCoordinator.debugPinch {
             fputs(String(format: "[pinch] work=%.2fms phase=%d\n", (CACurrentMediaTime() - t0) * 1000, Int(e.phase.rawValue)), stderr)
         }
@@ -3703,9 +3745,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             let targetView: NSView = isStart ? startPageView : (isHistory ? historyPageView : (isInspect ? inspectPageView : webContentHost))
             swipeNavigationController.setActiveTargetView(targetView)
             if isStart {
-                let startColor = startPageView.effectiveTopColor
-                chromeController.apply(sample: TopEdgeColorSample(color: startColor), animated: true)
-                toolbarFrostView.apply(prefersLightInk: chromeController.currentTheme.prefersLightInk, customVeilColor: startColor, animated: true)
+                applyStartPageChrome(animated: true)
             } else if isHistory {
                 let histColor = historyPageView.effectiveTopColor
                 chromeController.apply(sample: TopEdgeColorSample(color: histColor), animated: true)
@@ -3739,18 +3779,59 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
     }
 
+    private func effectiveEdgeFixedHeaderColor(for tab: BrowserTabEngine?, resolvedFixed: NSColor?) -> NSColor? {
+        guard let resolvedFixed else { return nil }
+        if let rawFixed = tab?.fixedHeaderColor, rawFixed.alphaComponent >= 0.98 {
+            return rawFixed.withAlphaComponent(1.0)
+        }
+        return resolvedFixed
+    }
+
+    private func toolbarPageOffset(for tab: BrowserTabEngine?) -> CGFloat? {
+        guard let tab, tab.pageScale <= 1.001 else { return nil }
+        return tab.scrollY * CGFloat(tab.pageZoomFactor)
+    }
+
+    private var needsNeutralFrost: Bool {
+        guard let tab = activeTab else { return false }
+        return !tab.isNativeInternalPage && tab.pageScale > 1.001
+    }
+
+    // Keep the actual sample for the contrast threshold and for returning
+    // to 1x. Glass controls must not independently reintroduce its hue.
+    private func toolbarTheme(for sample: AdaptiveChromeTheme) -> AdaptiveChromeTheme {
+        guard needsNeutralFrost, BrowserSettings.shared.isSoftEdgeToolbarActive else { return sample }
+        return sample.prefersLightInk ? .defaultDark : .defaultLight
+    }
+
+    private func applyStartPageChrome(animated: Bool) {
+        let previous = chromeController.currentTheme
+        let color = startPageView.effectiveTopColor
+        chromeController.apply(sample: TopEdgeColorSample(color: color), animated: animated, isStartPage: true)
+        // Equal samples skip the theme callback, even if the page type changed.
+        if previous == chromeController.currentTheme {
+            applyAdaptiveTheme(previous, animated: animated)
+        }
+    }
+
     private func syncWebToolbarFrost(fixedColor: NSColor?, animated: Bool) {
         let effective = chromeController.currentTheme
         let activeColor = fixedColor ?? effective.sampledColor
+        // Preserve the sampled/resolved toolbar top tone in `sampledColor` while passing the exact
+        // DOM fixed header color in `fixedHeaderColor` for opaque bars so Soft Edge can gradient
+        // smoothly into the header at `webPageTopInset` with zero sharp seam.
+        let edgeFixedColor = effectiveEdgeFixedHeaderColor(for: activeTab, resolvedFixed: fixedColor)
         toolbarFrostView.apply(
             prefersLightInk: effective.prefersLightInk,
             sampledColor: activeColor,
             customVeilColor: nil,
-            fixedHeaderColor: fixedColor,
+            fixedHeaderColor: edgeFixedColor,
+            pageOffset: toolbarPageOffset(for: activeTab),
+            neutralTop: needsNeutralFrost,
             animated: animated
         )
         if !sidebarView.isHidden {
-            sidebarView.applyTintColor(activeColor, prefersLightInk: effective.prefersLightInk, animated: animated)
+            sidebarView.applyTintColor(activeColor, prefersLightInk: effective.prefersLightInk, animated: animated, toolbar: toolbarFrostView)
         }
         let backdrop = activeTab?.pageBackgroundColor ?? defaultWebPrepaintCanvasColor
         extensionBackdropFill.layer?.backgroundColor = backdrop.cgColor
@@ -3758,7 +3839,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func resolvedFixedHeaderColor(for tab: BrowserTabEngine, sampleOverride: NSColor? = nil) -> NSColor? {
-        guard let fixed = tab.fixedHeaderColor else { return nil }
+        // The layout viewport can retain a fixed bar after a pinch has moved
+        // it away from the visual viewport. Ignore late header callbacks too.
+        guard tab.pageScale <= 1.001, let fixed = tab.fixedHeaderColor else { return nil }
         // Translucent/frosted fixed headers (e.g. YouTube rgba(255,255,255,0.9) + blur(48px)) vary horizontally
         // as content scrolls underneath. Keep their true CSS base color and alpha so ToolbarGlassView blends
         // seamlessly into the frosted bar instead of painting a stale single-color opaque stripe across the bar.
@@ -3781,14 +3864,21 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     private func applyActiveWebToolbarChrome(for tab: BrowserTabEngine, animated: Bool) {
         let fixedColor = resolvedFixedHeaderColor(for: tab)
-        if let fixedColor {
-            chromeController.apply(sample: TopEdgeColorSample(color: fixedColor), animated: animated)
-        } else if let cachedSample = tab.lastTopEdgeColorSample {
-            chromeController.apply(sample: cachedSample, animated: animated)
-        } else {
-            chromeController.apply(sample: TopEdgeColorSample(color: defaultWebPrepaintCanvasColor), animated: animated)
+        // While a pinch is active the latest pixel sample still contains the
+        // docked header. Use the canvas until the visual viewport is sampled.
+        let detaching = BrowserSettings.shared.isSoftEdgeToolbarActive
+            && toolbarFrostView.isShowingFixedHeader && fixedColor == nil
+        let page = tab.pageBackgroundColor ?? defaultWebPrepaintCanvasColor
+        let color = fixedColor ?? (detaching ? page : tab.lastTopEdgeColorSample?.color ?? page)
+        let previous = chromeController.currentTheme
+        chromeController.apply(sample: TopEdgeColorSample(color: color), animated: animated)
+        if previous == chromeController.currentTheme {
+            if toolbarFrostView.isSoftEdgeEnabled && toolbarFrostView.neutralFrost != needsNeutralFrost {
+                applyAdaptiveTheme(previous, animated: animated)
+            } else {
+                syncWebToolbarFrost(fixedColor: fixedColor, animated: animated)
+            }
         }
-        syncWebToolbarFrost(fixedColor: fixedColor, animated: animated)
     }
 
     // MARK: - Navigation History Snapshots & Trackpad Swipe Helpers
@@ -3921,6 +4011,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         scrollIdleWorkItem?.cancel()
         scrollIdleWorkItem = nil
         isTrackpadScrollActive = false
+        toolbarFrostView.setScrolling(false)
         guard !elasticScrollEngine.isElasticInteractionActive && !nativePullToRefreshController.isActive && !pinchCoordinator.isActive else { return }
         activeTab?.setScrollInteractionActive(false)
     }
@@ -4212,12 +4303,14 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         swipeNavigationController.cancelImmediately()
         navigationTransitionCoordinator.cancelImmediately()
         deferredRevealWebToolbarSyncTabID = nil
+        stopPinchMetrics()
         pinchCoordinator.reset()
         // A scroll that began on the outgoing tab never delivers its end phase here; left set, it would keep
         // deferring every theme change (stale light/dark ink on the incoming tab's toolbar).
         scrollIdleWorkItem?.cancel()
         scrollIdleWorkItem = nil
         isTrackpadScrollActive = false
+        toolbarFrostView.setScrolling(false)
         dismissAddressBarPopover(animated: false)
         if tabAddressBar.isAddressBarEditing {
             tabAddressBar.endAddressEditing(restoreURL: true)
@@ -4310,9 +4403,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             chromeController.apply(sample: TopEdgeColorSample(color: errColor), animated: false)
             toolbarFrostView.apply(prefersLightInk: false, customVeilColor: errColor, animated: false)
         } else if tab.isStartPage {
-            let startColor = startPageView.effectiveTopColor
-            chromeController.apply(sample: TopEdgeColorSample(color: startColor), animated: false)
-            toolbarFrostView.apply(prefersLightInk: chromeController.currentTheme.prefersLightInk, customVeilColor: startColor, animated: false)
+            applyStartPageChrome(animated: false)
             if let win = window, let frView = win.firstResponder as? NSView, frView.isDescendant(of: webContentHost) {
                 win.makeFirstResponder(win)
             }
@@ -6112,6 +6203,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func toggleSidebar() {
         isSidebarOpen.toggle()
+        if isSidebarOpen && sidebarView.isHidden {
+            sidebarView.apply(theme: toolbarTheme(for: chromeController.currentTheme), animated: false, toolbar: toolbarFrostView)
+        }
         tabAddressBar.isSidebarOpen = isSidebarOpen
 
         if MotionPreference.reduced || window?.isVisible != true {
@@ -7898,7 +7992,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let prevWidths = ExtensionToolbarZone.allCases.map { extensionsCoordinator.requiredWidth(for: $0) }
         let visibleExtensions = visibleExtensionsForWindow(extensions)
         extensionsCoordinator.update(extensions: visibleExtensions)
-        extensionsCoordinator.apply(theme: chromeController.currentTheme, animated: false)
+        extensionsCoordinator.apply(theme: toolbarTheme(for: chromeController.currentTheme), animated: false)
         let newWidths = ExtensionToolbarZone.allCases.map { extensionsCoordinator.requiredWidth(for: $0) }
         if prevWidths != newWidths {
             updateToolbarExtensionConstraints(animated: animated)
@@ -8339,7 +8433,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let work = DispatchWorkItem { [weak self] in
             guard let self, let win = self.window else { return }
             self.windowAppearanceSyncWork = nil
-            if self.isTrackpadScrollActive || self.elasticScrollEngine.isElasticInteractionActive || self.nativePullToRefreshController.isActive || self.pinchCoordinator.isActive {
+            if self.isTrackpadScrollActive || self.elasticScrollEngine.isElasticInteractionActive || self.nativePullToRefreshController.isActive || self.pinchCoordinator.isActive || (self.activeTab?.currentOvershootScale ?? 1) < 1 {
                 self.scheduleWindowAppearanceSync(self.pendingWindowAppearance, delay: 0.25)
                 return
             }
@@ -8372,13 +8466,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // for that (control stacks keep a fixed appearance, so nothing re-measures); only the window-wide appearance
         // waits for an idle moment (scheduleWindowAppearanceSync).
         let isWebpage = (activeTab?.isNativeInternalPage == false) && tabLoadErrors[activeTab?.tabID ?? ""] == nil
-        let effectiveTheme = theme
+        let effectiveTheme = toolbarTheme(for: theme)
 
         // Sync NSWindow appearance so macOS 27 Tahoe renders authentic dark/light Liquid Glass
         // traffic lights (including unfocused glass rims) matching the live toolbar theme. On a web page's animated
         // colour change it waits for an idle moment: the window-wide appearance change walks every view in the
         // window, while the toolbar controls swap immutable light/dark glass surfaces on the GPU immediately.
-        if isWebpage && animated {
+        if isWebpage && (animated || pinchCoordinator.isActive || pinchMetricsLink != nil) {
             scheduleWindowAppearanceSync(effectiveTheme.preferredAppearance)
         } else {
             cancelWindowAppearanceSync()
@@ -8411,9 +8505,6 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if !verticalTabRailView.isHidden {
             verticalTabRailView.apply(theme: effectiveTheme)
         }
-        if !sidebarView.isHidden {
-            sidebarView.apply(theme: effectiveTheme, animated: animated)
-        }
         pullToRefreshView.apply(theme: effectiveTheme)
         if tabOverviewView.isPresented {
             tabOverviewView.apply(theme: effectiveTheme)
@@ -8440,6 +8531,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let activeFixedHeader: NSColor? = (isWebpage && activeTab != nil)
             ? resolvedFixedHeaderColor(for: activeTab!)
             : nil
+        let edgeFixedHeader = isWebpage
+            ? effectiveEdgeFixedHeaderColor(for: activeTab, resolvedFixed: activeFixedHeader)
+            : nil
         let startVeilColor: NSColor? = (activeTab?.isStartPage == true)
             ? startPageView.effectiveTopColor
             : ((activeTab?.isHistoryPage == true)
@@ -8447,11 +8541,17 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 : ((activeTab?.isInspectPage == true) ? inspectPageView.effectiveTopColor : nil))
         toolbarFrostView.apply(
             prefersLightInk: effectiveTheme.prefersLightInk,
-            sampledColor: effectiveTheme.sampledColor,
+            sampledColor: activeFixedHeader ?? theme.sampledColor,
             customVeilColor: startVeilColor,
-            fixedHeaderColor: activeFixedHeader,
+            isStartPage: activeTab?.isStartPage == true,
+            fixedHeaderColor: edgeFixedHeader,
+            pageOffset: isWebpage ? toolbarPageOffset(for: activeTab) : nil,
+            neutralTop: needsNeutralFrost,
             animated: animated
         )
+        if !sidebarView.isHidden {
+            sidebarView.apply(theme: effectiveTheme, animated: animated, toolbar: toolbarFrostView)
+        }
         let disableToolbarHDR = BrowserSettings.shared.isToolbarGlassHDRDisabled
         toolbarSDRClampOverlay.isClampActive = disableToolbarHDR
         verticalRailSDRClampOverlay.isClampActive = disableToolbarHDR && !verticalTabRailView.isHidden
@@ -9760,6 +9860,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func windowWillClose(_ notification: Notification) {
+        stopPinchMetrics()
         removePrivateLockObservers()
         restoreAuxiliaryWindowsAfterPrivateLock()
         closeNotifyMe(restoreFocus: false)
@@ -10151,8 +10252,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let work = DispatchWorkItem { [weak self] in
             guard let self, let tab = self.activeTab else { return }
             tab.sampleTopEdgeColor(stripHeight: SafariMetrics.topEdgeStripHeight) { [weak self] sample in
-                if let sample {
-                    self?.chromeController.apply(sample: sample, animated: true)
+                if let self, let sample, tab === self.activeTab {
+                    self.tabEngine(tab, didSampleTopEdgeColor: sample)
                 }
             }
         }
@@ -10224,7 +10325,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateScrollY scrollY: CGFloat, contentHeight: CGFloat) {
-        if tab === activeTab {
+        // A native pinch reports both pan and scale. Process the combined
+        // viewport in the scale callback without flashing the scroll thumb.
+        if tab === activeTab, pinchMetricsLink == nil {
+            toolbarFrostView.updatePageOffset(toolbarPageOffset(for: tab))
             nativePullToRefreshController.notifyScrollY(scrollY)
             syncElasticMetrics(for: tab)
         }
@@ -10235,9 +10339,32 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdatePageScale pageScale: CGFloat, isPinching: Bool) {
-        _ = pageScale
         if tab === activeTab {
-            syncElasticMetrics(for: tab, isFreshTelemetry: !isPinching)
+            toolbarFrostView.updatePageOffset(toolbarPageOffset(for: tab))
+            // Pages without a header also need a new gradient on crossing 1x.
+            // Keep subsequent pan and scale updates off the theme path.
+            let zoomed = pageScale > 1.001
+            let frostChanged = toolbarFrostView.isSoftEdgeEnabled && toolbarFrostView.neutralFrost != zoomed
+            let dockChanged = toolbarFrostView.isShowingFixedHeader != (!zoomed && tab.fixedHeaderColor != nil)
+            if (frostChanged || dockChanged), !tab.isNativeInternalPage, tabLoadErrors[tab.tabID] == nil {
+                if dockChanged {
+                    applyActiveWebToolbarChrome(for: tab, animated: true)
+                } else {
+                    // Only the frost and tab color change at the 1x boundary.
+                    // Keep extension updates, privacy UI and the recursive HDR
+                    // policy walk out of the compositor handoff.
+                    syncWebToolbarFrost(fixedColor: nil, animated: true)
+                    let theme = toolbarTheme(for: chromeController.currentTheme)
+                    tabAddressBar.apply(theme: theme, animated: true)
+                    if !separateTabStripView.isHidden { separateTabStripView.apply(theme: theme) }
+                    if !verticalTabRailView.isHidden { verticalTabRailView.apply(theme: theme) }
+                }
+            }
+            if pinchMetricsLink != nil && isPinching {
+                pinchMetricsPending = true
+            } else {
+                syncElasticMetrics(for: tab, isFreshTelemetry: !isPinching)
+            }
         }
     }
 
@@ -10340,8 +10467,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             return
         }
         let prevTheme = chromeController.currentTheme
-        chromeController.apply(sample: sample, animated: true)
-        if prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
+        let moving = isTrackpadScrollActive && !toolbarFrostView.isShowingFixedHeader
+            && BrowserSettings.shared.isSoftEdgeToolbarActive
+        chromeController.apply(sample: sample, animated: true, scrolling: moving)
+        if !moving, prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
            prevTheme.sampledColor == chromeController.currentTheme.sampledColor {
             syncWebToolbarFrost(fixedColor: nil, animated: true)
         }
@@ -10352,26 +10481,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         if deferredRevealWebToolbarSyncTabID == tab.tabID {
             deferredRevealWebToolbarSyncTabID = nil
         }
-        if let effectiveFixed = resolvedFixedHeaderColor(for: tab) {
-            let prevTheme = chromeController.currentTheme
-            let sample = TopEdgeColorSample(color: effectiveFixed)
-            chromeController.apply(sample: sample, animated: true)
-            if isTrackpadScrollActive ||
-               (prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
-                prevTheme.sampledColor == chromeController.currentTheme.sampledColor) {
-                syncWebToolbarFrost(fixedColor: effectiveFixed, animated: true)
-            }
-        } else {
-            let prevTheme = chromeController.currentTheme
-            if let cachedSample = tab.lastTopEdgeColorSample {
-                chromeController.apply(sample: cachedSample, animated: true)
-            }
-            if isTrackpadScrollActive ||
-               (prevTheme.prefersLightInk == chromeController.currentTheme.prefersLightInk &&
-                prevTheme.sampledColor == chromeController.currentTheme.sampledColor) {
-                syncWebToolbarFrost(fixedColor: nil, animated: true)
-            }
-        }
+        if tab.pageScale > 1.001 && !toolbarFrostView.isShowingFixedHeader { return }
+        applyActiveWebToolbarChrome(for: tab, animated: true)
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateNativeVideo id: String, srcURL: String, rect: NSRect, visible: Bool, autoplay: Bool) {
