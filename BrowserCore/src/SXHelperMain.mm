@@ -4465,6 +4465,8 @@ class SXHelperApp : public CefApp,
             :host {
               position: relative;
               box-sizing: border-box;
+              /* Keep the HUD's z-index below page UI layered above the video. */
+              isolation: isolate;
             }
             :host(.sx-vp-fs-only:not(:fullscreen):not(:-webkit-full-screen)) .hud {
               display: none !important;
