@@ -1401,7 +1401,10 @@ final class HoverableToolbarGlyphButton: NSButton {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if let r = hoverCircleFrame {
+        if var r = hoverCircleFrame {
+            // Revealing a hidden slot can change its height after the capsule
+            // measured it. Centre on the glyph using the final button bounds.
+            r.origin.y = bounds.midY - r.height / 2
             hoverCircleLayer.frame = r
             hoverCircleLayer.cornerRadius = min(r.width, r.height) / 2.0
             hoverCircleLayer.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner]

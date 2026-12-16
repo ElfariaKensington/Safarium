@@ -331,6 +331,59 @@ final class GlassToolbarControlsTests: HermeticTestCase {
         XCTAssertTrue(uiDescendants(of: cluster, as: NSView.self).contains { $0 === child })
     }
 
+    func testDownloadHoverCentresOnGlyphDuringReveal() throws {
+        let capsule = GlassActionCapsule(specs: [spec("downloads", width: 36), spec("share", width: 36)])
+        host(capsule, width: 78)
+        let button = try XCTUnwrap(capsule.button(for: "downloads") as? HoverableToolbarGlyphButton)
+        capsule.setHidden(true, for: "downloads", animated: false)
+        button.setFrameOrigin(.zero)
+        capsule.setHidden(false, for: "downloads", animated: false)
+        button.setFrameSize(NSSize(width: 36, height: 28))
+        button.layout()
+        let hover = try XCTUnwrap(uiPrivate(button, "hoverCircleLayer", as: CALayer.self))
+        XCTAssertEqual(hover.frame.midY, button.bounds.midY, accuracy: 0.01)
+    }
+
+    func testDownloadProgressSurvivesDismissalAndCompletionPreservesGeometry() throws {
+        let window = uiHostWindow(size: NSSize(width: 400, height: 80))
+        hosts.append(window)
+        let button = NSButton(frame: NSRect(x: 20, y: 4, width: 36, height: 32))
+        window.contentView?.addSubview(button)
+        let controller = DownloadAnimationController()
+        controller.attach(window: window, downloadsButton: button)
+        controller.onPauseDownload = { _ in XCTFail("Unexpected pause") }
+        controller.onCancelDownload = { _ in XCTFail("Unexpected cancellation") }
+        func update(_ bytes: Int64, total: Int64) {
+            let done = bytes == total
+            controller.handleDownloadUpdated(BrowserDownloadItem(
+                id: 1, suggestedFileName: "sample.bin", fullPath: nil, url: nil,
+                totalBytes: total, receivedBytes: bytes, percentComplete: -1,
+                isInProgress: !done, isComplete: done, isCanceled: false))
+        }
+        update(10, total: -1)
+        let ring = try XCTUnwrap(uiPrivate(controller, "progressRingLayer", as: CAShapeLayer.self))
+        XCTAssertEqual(ring.strokeEnd, 0.25)
+        controller.togglePopover()
+        let popup = try XCTUnwrap(uiPrivate(controller, "activePopover", as: NSPopover.self))
+        let rows = try XCTUnwrap(popup.contentViewController)
+        let stop = try XCTUnwrap(uiPrivate(rows, "onCancel", as: ((UInt32) -> Void).self))
+        // Offscreen windows don't present the popover. Deliver the same delegate
+        // notification as a click outside a visible transient popover.
+        controller.popoverWillClose(Notification(name: NSPopover.willCloseNotification, object: popup))
+        XCTAssertNil(uiPrivate(controller, "activePopover", as: NSPopover.self))
+        stop(1) // A delayed event from the dismissed row must be ignored.
+        update(60, total: 100)
+        XCTAssertEqual(ring.strokeEnd, 0.6, accuracy: 0.001)
+        XCTAssertNil(ring.animation(forKey: "indeterminate"))
+        let layer = try XCTUnwrap(button.layer)
+        let anchor = layer.anchorPoint
+        let position = layer.position
+        update(100, total: 100)
+        XCTAssertEqual(ring.opacity, 0)
+        XCTAssertEqual(layer.anchorPoint, anchor)
+        XCTAssertEqual(layer.position, position)
+    }
+
     /// Hover is a capsule-tall circle centred on the glyph, kept inside the capsule (flush at its ends).
     func testSegmentHoverIsCapsuleTallCircle() {
         let bf = GlassActionCapsule(specs: [spec("back", width: 36), spec("forward", width: 36)],

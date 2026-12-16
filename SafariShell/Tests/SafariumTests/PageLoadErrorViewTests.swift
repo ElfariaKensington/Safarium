@@ -221,6 +221,13 @@ final class PageLoadErrorViewTests: HermeticTestCase {
         XCTAssertEqual(l[1].stringValue, e.detailText)
     }
 
+    func testAppLinkErrorsNeverEmbedLaunchControls() throws {
+        let view = PageLoadErrorView(frame: .zero)
+        view.configure(error: err(-302, url: "mailto:user@example.com"))
+        let stack = try XCTUnwrap(view.subviews.compactMap { $0 as? NSStackView }.first)
+        XCTAssertFalse(stack.arrangedSubviews.contains { $0 is NSButton })
+    }
+
     func testConfigureReplacesPreviousText() {
         let view = PageLoadErrorView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         view.configure(error: err(-102))

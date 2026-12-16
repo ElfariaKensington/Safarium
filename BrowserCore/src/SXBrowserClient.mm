@@ -2000,6 +2000,10 @@ NSURL* SXURLFromCefTargetString(const CefString& target_url) {
   return url;
 }
 
+bool PromptForAppLink(SXBrowserTab* tab, NSURL* url) {
+  return tab.isTabActive && [SXBrowserTab promptForExternalURL:url inWindow:tab.contentView.window];
+}
+
 }  // namespace
 
 bool SXBrowserClient::OnOpenURLFromTab(CefRefPtr<CefBrowser> browser,
@@ -2036,6 +2040,7 @@ bool SXBrowserClient::OnOpenURLFromTab(CefRefPtr<CefBrowser> browser,
   if (!strongTab || !url) {
     return true;
   }
+  if (user_gesture && PromptForAppLink(strongTab, url)) return true;
   if (target_disposition != CEF_WOD_OFF_THE_RECORD) {
     std::string refUrl = ResolveReferrerURLFromFrame(browser, frame);
     RecordPendingNewTabReferrer(is_incognito_.load(std::memory_order_acquire),
@@ -2138,6 +2143,8 @@ bool SXBrowserClient::OnBeforePopup(CefRefPtr<CefBrowser> browser,
   }
 
   SXBrowserTab* strongTab = RetainTab();
+
+  if (user_gesture && url && PromptForAppLink(strongTab, url)) return true;
 
   // Preserve `window.opener` (`response_mode=web_message` / AppleJS popup postMessage) for
   // Sign in with Apple popups (`appleid.apple.com` / `idmsa.apple.com`) by hosting a genuine
@@ -3135,6 +3142,7 @@ bool SXBrowserClient::OnContextMenuCommand(
       NSURL* url = linkStr.length > 0 ? [NSURL URLWithString:linkStr] : nil;
       SXBrowserTab* strongTab = RetainTab();
       if (url) {
+        if (PromptForAppLink(strongTab, url)) return true;
         std::string refUrl = ResolveReferrerURLFromFrame(browser, frame);
         RecordPendingNewTabReferrer(is_incognito_.load(std::memory_order_acquire),
                                     params->GetLinkUrl().ToString(), url, refUrl);
@@ -3154,6 +3162,7 @@ bool SXBrowserClient::OnContextMenuCommand(
       NSString* linkStr = NSStringFromCefString(params->GetLinkUrl());
       NSURL* url = linkStr.length > 0 ? [NSURL URLWithString:linkStr] : nil;
       if (url) {
+        if (PromptForAppLink(RetainTab(), url)) return true;
         std::string refUrl = ResolveReferrerURLFromFrame(browser, frame);
         RecordPendingNewTabReferrer(is_incognito_.load(std::memory_order_acquire),
                                     params->GetLinkUrl().ToString(), url, refUrl);
@@ -3778,9 +3787,14 @@ bool SXBrowserClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
                                      bool is_redirect) {
   CEF_REQUIRE_UI_THREAD();
   (void)browser;
-  (void)user_gesture;
   if (frame && frame->IsMain() && request) {
     std::string urlUtf8 = request->GetURL().ToString();
+    // Server redirects and script handoffs often have no user gesture.
+    // The foreground sheet still requires an explicit Open before launching.
+    if (urlUtf8.rfind("https:", 0) != 0 && urlUtf8.rfind("http:", 0) != 0) {
+      NSURL* url = SXURLFromCefTargetString(request->GetURL());
+      if (url && PromptForAppLink(RetainTab(), url)) return true;
+    }
     if (!urlUtf8.empty() && urlUtf8.rfind("chrome-error://", 0) != 0 && !is_redirect) {
       {
         std::lock_guard<std::mutex> lock(inline_media_mutex_);

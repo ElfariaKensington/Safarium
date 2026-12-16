@@ -348,6 +348,13 @@ typedef NS_ENUM(NSInteger, SXWindowOpenDisposition) {
 /// A single Chromium web contents tab hosting `RenderWidgetHostViewCocoa` inside an AppKit `NSView`.
 SX_EXPORT
 @interface SXBrowserTab : NSObject
++ (nullable NSURL *)externalApplicationForURL:(NSURL *)url NS_SWIFT_NAME(externalApplication(for:));
+/// Only after the user confirms the named application.
++ (void)openExternalURL:(NSURL *)url withApplication:(NSURL *)app NS_SWIFT_NAME(openExternalURL(_:with:));
+/// Main thread only. Confirm foreground app handoffs, including redirects, before launching.
++ (BOOL)promptForExternalURL:(NSURL *)url inWindow:(nullable NSWindow *)window
+    NS_SWIFT_NAME(promptForExternalURL(_:in:));
+
 
 @property (nonatomic, readonly, copy) NSString *tabIdentifier;
 @property (nonatomic, weak, nullable) id<SXBrowserTabDelegate> delegate;
@@ -425,6 +432,8 @@ SX_EXPORT
 
 /// Whether this tab is currently the active foreground tab.
 @property (nonatomic, readonly) BOOL isTabActive;
+/// Inspect the committed frame, not the provisional URL shown in the address field.
+@property (nonatomic, readonly) BOOL hasBlankMainFrame;
 
 /// Whether this tab's Chromium GPU surface is currently kept live/warm in memory.
 @property (nonatomic, readonly) BOOL isSurfaceWarm;

@@ -3473,6 +3473,14 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
   }
 }
 
+- (BOOL)hasBlankMainFrame {
+  if (!_browser || _isClosed) return NO;
+  auto frame = _browser->GetMainFrame();
+  if (!frame || !frame->IsValid()) return NO;
+  const std::string url = frame->GetURL().ToString();
+  return url.empty() || url == "about:blank";
+}
+
 - (BOOL)isTabActive {
   return _tabActiveState;
 }
@@ -4098,6 +4106,54 @@ void SXEraseChromiumErrorPageInFrame(CefRefPtr<CefFrame> frame) {
       }
     }];
   }
+}
+
++ (NSURL *)externalApplicationForURL:(NSURL *)url {
+  NSString *scheme = url.scheme.lowercaseString;
+  if (!scheme.length) return nil;
+  static NSSet<NSString *> *internal;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    internal = [NSSet setWithArray:@[@"http", @"https", @"file", @"ftp", @"ws", @"wss",
+        @"about", @"data", @"javascript", @"blob", @"filesystem", @"view-source",
+        @"chrome", @"chrome-extension", @"chrome-error", @"chrome-untrusted", @"devtools", @"safarium"]];
+  });
+  if ([internal containsObject:scheme]) return nil;
+
+  NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+  NSURL *app = [workspace URLForApplicationToOpenURL:url];
+  if (!app || [app isEqual:NSBundle.mainBundle.bundleURL]) return nil;
+  return app;
+}
+
++ (void)openExternalURL:(NSURL *)url withApplication:(NSURL *)app {
+  [NSWorkspace.sharedWorkspace openURLs:@[url] withApplicationAtURL:app
+        configuration:[NSWorkspaceOpenConfiguration configuration]
+    completionHandler:^(NSRunningApplication *running, NSError *error) {
+      if (error) dispatch_async(dispatch_get_main_queue(), ^{ [NSApp presentError:error]; });
+    }];
+}
+
++ (BOOL)promptForExternalURL:(NSURL *)url inWindow:(NSWindow *)window {
+  if (!window.isVisible) return NO;
+  NSURL *app = [self externalApplicationForURL:url];
+  if (!app) return NO;
+  NSString *scheme = url.scheme.lowercaseString;
+  if (window.attachedSheet) return YES;
+
+  NSAlert *alert = [NSAlert new];
+  NSString *name = [NSFileManager.defaultManager displayNameAtPath:app.path];
+  alert.messageText = [NSString stringWithFormat:@"Open %@?", name];
+  alert.informativeText = [NSString stringWithFormat:@"This will send the “%@” link to %@.", scheme, name];
+  NSButton *openButton = [alert addButtonWithTitle:@"Open"];
+  openButton.keyEquivalent = @"\r";
+  NSButton *cancelButton = [alert addButtonWithTitle:@"Cancel"];
+  cancelButton.keyEquivalent = @"\033";
+  [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+    if (response != NSAlertFirstButtonReturn) return;
+    [self openExternalURL:url withApplication:app];
+  }];
+  return YES;
 }
 
 - (void)loadURL:(NSURL *)url {

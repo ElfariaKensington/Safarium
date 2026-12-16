@@ -247,6 +247,7 @@ struct NavigationHistoryEntry: Equatable {
 
 /// Narrow Swift protocol abstracting a single browser tab (implemented by MockBrowserEngine and ChromiumBrowserEngine).
 protocol BrowserTabEngine: AnyObject {
+    var hasBlankMainFrame: Bool { get }
     var tabID: String { get }
     var delegate: BrowserTabEngineDelegate? { get set }
 
@@ -387,6 +388,7 @@ protocol BrowserTabEngine: AnyObject {
 }
 
 extension BrowserTabEngine {
+    var hasBlankMainFrame: Bool { currentURL?.absoluteString == "about:blank" }
     func sendDevToolsMethod(_ method: String, params: [String: Any]?, timeout: TimeInterval,
                             completion: @escaping (Bool, [String: Any]) -> Void) {
         DispatchQueue.main.async { completion(false, ["message": "not supported by this tab engine"]) }
@@ -747,7 +749,7 @@ enum URLInputNormalizer {
         }
         // URL schemes are case-insensitive ("HTTP://", "Safarium://", "ABOUT:blank"); any explicit "scheme://" is also kept as typed.
         let lowered = trimmed.lowercased()
-        let knownPrefixes = ["safarium://", "http://", "https://", "about:", "chrome://", "chrome-extension://", "file://", "view-source:"]
+        let knownPrefixes = ["mailto:", "tel:", "sms:", "facetime:", "safarium://", "http://", "https://", "about:", "chrome://", "chrome-extension://", "file://", "view-source:"]
         let hasExplicitScheme = trimmed.range(of: #"^[A-Za-z][A-Za-z0-9+.\-]*://"#, options: .regularExpression) != nil
         if knownPrefixes.contains(where: { lowered.hasPrefix($0) }) || hasExplicitScheme {
             if let url = URL(string: trimmed) {

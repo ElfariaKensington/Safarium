@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 ///    folder not in the Dock) a local fallback replays the measured curve.
 /// 2. Toolbar button: arrow-only glyph inside a light-accent track ring with an accent progress arc from 12 o'clock.
 /// 3. Popover: native glass `NSPopover`, 533 pt wide, 46 pt header, 52 pt rows, accent selection, knock-out circle buttons.
-final class DownloadAnimationController: NSObject {
+final class DownloadAnimationController: NSObject, NSPopoverDelegate {
     private var downloads: [BrowserDownloadItem] = []
     private var speedByID: [UInt32: Double] = [:]
     private var lastSampleByID: [UInt32: (bytes: Int64, time: CFAbsoluteTime)] = [:]
@@ -204,7 +204,10 @@ final class DownloadAnimationController: NSObject {
                 self.onToolbarVisibilityChanged?(true)
             }
         }
-        vc.onCancel = { [weak self] id in self?.pauseDownload(id: id) }
+        vc.onCancel = { [weak self, weak vc] id in
+            guard let self, let vc, self.popoverVC === vc else { return }
+            self.pauseDownload(id: id)
+        }
         vc.onRetry = { [weak self] id in self?.reloadDownload(id: id) }
         vc.onRestart = { [weak self] id in self?.restartOrFailDownload(id: id) }
         vc.onRemove = { [weak self] id in
@@ -224,6 +227,7 @@ final class DownloadAnimationController: NSObject {
         self.popoverVC = vc
 
         let popover = NSPopover()
+        popover.delegate = self
         popover.behavior = .transient
         popover.animates = true
         popover.appearance = btn.window?.effectiveAppearance ?? NSApp.effectiveAppearance
@@ -233,7 +237,16 @@ final class DownloadAnimationController: NSObject {
     }
 
     func closePopover() {
-        activePopover?.close()
+        let popover = activePopover
+        activePopover = nil
+        popoverVC = nil
+        popover?.close()
+    }
+
+    // Clicking outside a transient popover bypasses closePopover(). Detach the
+    // rows before the closing animation, leaving the transfer and Dock intact.
+    func popoverWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSPopover, closing === activePopover else { return }
         activePopover = nil
         popoverVC = nil
     }
@@ -244,12 +257,12 @@ final class DownloadAnimationController: NSObject {
     }
 
     private func pauseDownload(id: UInt32) {
-        clearResumeWatchdog(id: id)
-        onPauseDownload?(id)
-        pendingFlights.removeValue(forKey: id)
         guard let idx = downloads.firstIndex(where: { $0.id == id }) else { return }
         let cur = downloads[idx]
         guard cur.isInProgress else { return }
+        clearResumeWatchdog(id: id)
+        onPauseDownload?(id)
+        pendingFlights.removeValue(forKey: id)
         downloads[idx] = BrowserDownloadItem(
             id: cur.id,
             suggestedFileName: cur.suggestedFileName,
@@ -656,11 +669,16 @@ final class DownloadAnimationController: NSObject {
     private func bounceDownloadsButton(scalePeak: CGFloat) {
         guard !MotionPreference.reduced else { return }
         guard let btn = downloadsButton, let layer = btn.layer else { return }
-        layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        layer.position = CGPoint(x: btn.frame.midX, y: btn.frame.midY)
-
-        let bounce = CAKeyframeAnimation(keyPath: "transform.scale")
-        bounce.values = [1.0, scalePeak, 0.94, 1.03, 1.0]
+        // AppKit owns the backing layer's anchor and position across toolbar relayouts.
+        let dx = layer.bounds.width * (0.5 - layer.anchorPoint.x)
+        let dy = layer.bounds.height * (0.5 - layer.anchorPoint.y)
+        let bounce = CAKeyframeAnimation(keyPath: "transform")
+        bounce.values = [1.0, scalePeak, 0.94, 1.03, 1.0].map { scale in
+            var transform = CATransform3DMakeScale(scale, scale, 1)
+            transform.m41 = dx * (1 - scale)
+            transform.m42 = dy * (1 - scale)
+            return NSValue(caTransform3D: transform)
+        }
         bounce.keyTimes = [0.0, 0.30, 0.62, 0.84, 1.0]
         bounce.duration = 0.36
         bounce.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
@@ -746,6 +764,22 @@ final class DownloadAnimationController: NSObject {
                 : AssetLoader.shared.symbol(named: "arrow.down.circle", pointSize: 16.0, weight: .regular)
         }
 
+        // With no Content-Length, the popover's byte count used to be the
+        // only sign of activity. Keep the toolbar alive while it is closed.
+        let unknownSize = active.contains { $0.totalBytes <= 0 && $0.percentComplete < 0 }
+        if unknownSize && !MotionPreference.reduced {
+            if ring.animation(forKey: "indeterminate") == nil {
+                let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+                spin.fromValue = 0
+                spin.toValue = flipped ? 2 * Double.pi : -2 * Double.pi
+                spin.duration = 1.2
+                spin.repeatCount = .infinity
+                ring.add(spin, forKey: "indeterminate")
+            }
+        } else {
+            ring.removeAnimation(forKey: "indeterminate")
+        }
+
         if !isDownloading {
             CATransaction.begin()
             CATransaction.setAnimationDuration(0.2)
@@ -765,7 +799,7 @@ final class DownloadAnimationController: NSObject {
             CATransaction.setAnimationDuration(0.14)
             track.opacity = 1.0
             ring.opacity = 1.0
-            ring.strokeEnd = CGFloat(max(0.001, min(1.0, avgProgress)))
+            ring.strokeEnd = unknownSize ? 0.25 : CGFloat(max(0.001, min(1.0, avgProgress)))
             CATransaction.commit()
         }
     }
@@ -822,8 +856,11 @@ private final class DockDownloadProgressPublisher {
             p.setUserInfoObject(animationImage, forKey: .fileAnimationImageKey)
             p.setUserInfoObject(NSValue(rect: originRect), forKey: .fileAnimationImageOriginalRectKey)
         }
-        p.cancellationHandler = { [weak self] in
-            DispatchQueue.main.async { self?.onCancel?(id) }
+        p.cancellationHandler = { [weak self, weak p] in
+            DispatchQueue.main.async {
+                guard let self, let p, self.progresses[id] === p else { return }
+                self.onCancel?(id)
+            }
         }
         p.publish()
         progresses[id] = p

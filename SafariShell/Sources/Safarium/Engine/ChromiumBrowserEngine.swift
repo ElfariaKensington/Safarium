@@ -362,6 +362,7 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
 
     private let isPrivate: Bool
     private var sxTab: SXBrowserTab?
+    var hasBlankMainFrame: Bool { !showingStartPage && sxTab?.hasBlankMainFrame == true }
     /// Set when the shell closes the tab, so `browserTabDidClose` can tell a page-initiated close apart.
     private var shellRequestedClose = false
     private let fallbackView = NSView()

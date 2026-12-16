@@ -32,6 +32,14 @@ final class URLInputNormalizerTests: HermeticTestCase {
         URLInputNormalizer.normalize(input, isPrivate: isPrivate).absoluteString
     }
 
+    func testExternalAppLinksRemainIntact() {
+        for link in ["codex://settings/connections", "mailto:user@example.com?subject=Hello%20there",
+                     "tel:123", "sms:123", "facetime:user@example.com"] {
+            XCTAssertEqual(norm(link), link)
+        }
+        XCTAssertEqual(norm("localhost:8080"), "http://localhost:8080")
+    }
+
     private func googleSearch(_ query: String) -> String {
         BrowserSettings.SearchEngine.google.searchURL(for: query).absoluteString
     }

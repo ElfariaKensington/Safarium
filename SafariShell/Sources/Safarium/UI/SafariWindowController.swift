@@ -239,6 +239,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
     private lazy var customizeToolbarSheet = CustomizeToolbarSheetView(toolbarStore: toolbarCustomizationStore)
     private let downloadController = DownloadAnimationController()
+    // CEF delivers progress through the initiating browser even after its blank
+    // tab leaves the strip. Keep it alive through pause/resume until termination.
+    private var downloadHosts: [UInt32: BrowserTabEngine] = [:]
 
     private let toolbarFrostView = ToolbarGlassView()
     private var toolbarFrostHeightConstraint: NSLayoutConstraint?
@@ -1346,6 +1349,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             downloadController.attach(window: window, downloadsButton: downloadsBtn, capsule: rightActionCapsule)
             downloadController.onCancelDownload = { [weak self] downloadID in
                 self?.engine.cancelDownload(id: downloadID)
+                self?.releaseDownloadHost(downloadID)
             }
             downloadController.onPauseDownload = { [weak self] downloadID in
                 self?.engine.pauseDownload(id: downloadID)
@@ -1476,8 +1480,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             guard let self else { return }
             self.dismissAddressBarPopover()
             let trimmedInput = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = URLInputNormalizer.normalize(trimmedInput, isPrivate: self.isPrivate)
+            if SXBrowserTab.promptForExternalURL(normalized, in: self.window) {
+                self.tabAddressBar.endAddressEditing(restoreURL: true)
+                return
+            }
             if !trimmedInput.isEmpty && !self.isPrivate {
-                let normalized = URLInputNormalizer.normalize(trimmedInput, isPrivate: false)
                 let lower = trimmedInput.lowercased()
                 let isDirectURL = !trimmedInput.contains(where: { $0.isWhitespace }) && (
                     lower.contains("://") || lower.contains(".") || lower == "localhost" || lower.hasPrefix("localhost:")
@@ -1502,8 +1510,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 self.overviewOpenTarget = false
                 self.updateToolbarForTabOverview(false)
                 self.tabOverviewView.closeAnimated()
-                let url = URLInputNormalizer.normalize(input, isPrivate: self.isPrivate)
-                self.createNewTab(url: url, activate: true)
+                self.createNewTab(url: normalized, activate: true)
                 return
             }
             if let tab = self.activeTab {
@@ -1704,16 +1711,19 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self?.navigateActiveTab(to: url)
         }
         addressBarPopover.onOpenInNewTab = { [weak self] url in
+            if SXBrowserTab.promptForExternalURL(url, in: self?.window) { return }
             self?.tabAddressBar.endAddressEditing(restoreURL: true)
             self?.dismissAddressBarPopover()
             self?.createNewTab(url: url, activate: true)
         }
         addressBarPopover.onOpenInNewWindow = { [weak self] url in
+            if SXBrowserTab.promptForExternalURL(url, in: self?.window) { return }
             self?.tabAddressBar.endAddressEditing(restoreURL: true)
             self?.dismissAddressBarPopover()
             (NSApp.delegate as? AppDelegate)?.openNewWindow(url: url, isPrivate: self?.isPrivate ?? false)
         }
         addressBarPopover.onOpenInNewTabGroup = { [weak self] url in
+            if SXBrowserTab.promptForExternalURL(url, in: self?.window) { return }
             self?.tabAddressBar.endAddressEditing(restoreURL: true)
             self?.dismissAddressBarPopover()
             self?.createNewTab(url: url, activate: true)
@@ -3204,6 +3214,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func navigateActiveTab(to url: URL) {
+        if SXBrowserTab.promptForExternalURL(url, in: window) { return }
         if url.scheme?.lowercased() == "http",
            BrowserSettings.shared.warnBeforeHTTP,
            let host = url.host?.lowercased(), !host.isEmpty,
@@ -4490,6 +4501,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         verticalTabRailView.dismissHoverPill()
         let wasActive = (index == activeTabIndex)
         let removed = tabs.remove(at: index)
+        let downloadOnly = downloadHosts.values.contains { $0 === removed }
+        if downloadOnly { removed.setTabActive(false) }
         selectedTabIDs.remove(removed.tabID)
         if selectedTabIDs.count <= 1 {
             selectedTabIDs.removeAll()
@@ -4528,7 +4541,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         NavigationSnapshotStore.shared.removeTab(removed.tabID)
         pinnedTabIDs.remove(removed.tabID)
         PrivacyReportStore.shared.removeTabStats(forTabID: removed.tabID)
-        if !isPrivate, let url = removed.currentURL, !removed.isStartPage, url.isWebURL {
+        if !downloadOnly, !isPrivate, let url = removed.currentURL, !removed.isStartPage, url.isWebURL {
             closedTabURLs.append(url)
             closedTabMeta.append((index: index, wasPinned: wasPinned, title: removed.title))
             lastTabClosedAt = CFAbsoluteTimeGetCurrent()
@@ -4544,7 +4557,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         pruneOrphanedTabSnapshots()
 
         if tabs.isEmpty {
-            removed.closeTab()
+            if !downloadOnly { removed.closeTab() }
             window?.close()
             return
         }
@@ -4558,7 +4571,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 }
                 refreshToolbarUI(animatedTabBar: true)
             }
-            removed.closeTab()
+            if !downloadOnly { removed.closeTab() }
             return
         }
         if !wasActive {
@@ -4566,7 +4579,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 activeTabIndex -= 1
             }
             refreshToolbarUI(animatedTabBar: true)
-            removed.closeTab()
+            if !downloadOnly { removed.closeTab() }
             return
         }
         // Switch to the surviving tab BEFORE tearing down the closed tab's Chromium view so there is
@@ -4576,8 +4589,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // Tearing the closed tab's Chromium view down stalls the main thread for ~50 ms and can commit a
         // half-updated frame (a blank page) before the revealed tab is on screen. Let the switch reach the
         // screen first; the closed tab sits behind the occluder until then.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            removed.closeTab()
+        if !downloadOnly {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                removed.closeTab()
+            }
         }
         if !isPrivate { onSessionStateDidChange?() }
     }
@@ -4975,6 +4990,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabAddressBar.focusAddressBar()
     }
     private func performReload(for tab: BrowserTabEngine, ignoringCache: Bool = false) {
+        if tab === activeTab, let error = tabLoadErrors[tab.tabID], error.errorCode == -302,
+           SXBrowserTab.promptForExternalURL(error.failedURL, in: window) { return }
         visuallyReadyTabIDs.remove(tab.tabID)
         resetTabPrivacyStatsBeforeReload(for: tab)
         refreshPrivacyShieldUI()
@@ -5473,7 +5490,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             selectTab(at: idx)
         }
         let targetURL = URLInputNormalizer.normalize(clip, isPrivate: isPrivate)
-        performActiveTabNavigation(to: targetURL)
+        if !SXBrowserTab.promptForExternalURL(targetURL, in: window) { performActiveTabNavigation(to: targetURL) }
     }
 
     @objc private func tabCtxTogglePin() {
@@ -9891,6 +9908,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabOverviewView.releaseCachedCards()
         cachedStartPageSnapshot = nil
         cachedStartPageSnapshotSize = .zero
+        for id in Array(downloadHosts.keys) { releaseDownloadHost(id) }
         let toClose = tabs
         tabs.removeAll()
         for tab in toClose {
@@ -10109,6 +10127,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didFailLoad error: BrowserPageLoadError) {
+        // Chromium can reject a custom scheme before OnBeforeBrowse runs.
+        if error.errorCode == -302, tab === activeTab,
+           SXBrowserTab.promptForExternalURL(error.failedURL, in: window) {
+            navigationTransitionCoordinator.cancelImmediately()
+            swipeNavigationController.finishTransitionRevealIfNeeded()
+            return
+        }
         visuallyReadyTabIDs.remove(tab.tabID)
         reloadingErrorTabIDs.remove(tab.tabID)
         tabLoadErrors[tab.tabID] = error
@@ -11615,10 +11640,28 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func tabEngine(_ tab: BrowserTabEngine, didStartDownload item: BrowserDownloadItem) {
         downloadController.handleDownloadStarted(item, fromOriginInWindow: lastMouseDownInWindow)
+        guard !item.isCanceled, item.isInProgress || item.isPaused || item.isComplete else { return }
+        if downloadHosts.values.contains(where: { $0 === tab }) {
+            if !item.isComplete { downloadHosts[item.id] = tab }
+            return
+        }
+        guard tabs.count > 1, linkOpenedTabIDs.contains(tab.tabID),
+              !pinnedTabIDs.contains(tab.tabID), !tab.canGoBack, tab.hasBlankMainFrame,
+              let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        downloadHosts[item.id] = tab
+        closeTab(at: index, keepOverviewOpen: isTabOverviewCurrentlyOpen)
+        if item.isComplete { releaseDownloadHost(item.id) }
+    }
+
+    private func releaseDownloadHost(_ id: UInt32) {
+        guard let host = downloadHosts.removeValue(forKey: id),
+              !downloadHosts.values.contains(where: { $0 === host }) else { return }
+        host.closeTab()
     }
 
     func tabEngine(_ tab: BrowserTabEngine, didUpdateDownload item: BrowserDownloadItem) {
         downloadController.handleDownloadUpdated(item)
+        if item.isComplete || item.isCanceled { releaseDownloadHost(item.id) }
         if item.isComplete,
            !item.isCanceled,
            BrowserSettings.shared.openSafeFilesAfterDownloading,
