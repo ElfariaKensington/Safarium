@@ -614,6 +614,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
                 gv.topAnchor.constraint(equalTo: activePillGlassHost.topAnchor),
                 gv.bottomAnchor.constraint(equalTo: activePillGlassHost.bottomAnchor)
             ])
+            gv.setInteractionTargetView(activePillSurfaceView)
             self.activePillGlassView = gv
         }
 

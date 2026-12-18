@@ -225,8 +225,12 @@ final class HDRPillHighlightView: NSView {
 
 /// Convenience factory for subtle HDR-lifted accents & active tab glass tint matching Real Safari 27.3.
 enum HDRColorFactory {
+    private static let savedFilterDefaults = NSMapTable<CALayer, NSMutableDictionary>.weakToStrongObjects()
+
     /// Clamps (or restores) toolbar glass layers and `NSGlassEffectView` internal filters strictly to SDR.
     /// Diff-checks before writing so repeated pre-commit guard passes incur zero unnecessary CoreAnimation mutations.
+    /// Saves each filter's original macOS defaults per layer before clamping so restoring preserves native values
+    /// (e.g. `darkAqua` `glassBackground.inputClamp = 1.308311` vs `aqua` `1.0`).
     /// Never sets `.automatic` when `disabled == false`, preserving macOS's default `.standard` baseline
     /// and leaving explicit `.constrainedHigh` active-tab pills untouched.
     static func applyToolbarGlassHDRPolicy(disabled: Bool, recursivelyTo layer: CALayer?) {
@@ -240,6 +244,19 @@ enum HDRColorFactory {
                     let type = (f.value(forKey: "type") as? String) ?? ""
                     let name = (f.value(forKey: "name") as? String) ?? type
                     if type == "glassBackground" {
+                        let map = savedFilterDefaults.object(forKey: layer) ?? {
+                            let d = NSMutableDictionary()
+                            savedFilterDefaults.setObject(d, forKey: layer)
+                            return d
+                        }()
+                        let mhKey = "\(name).inputMaxHeadroom"
+                        let clKey = "\(name).inputClamp"
+                        if map[mhKey] == nil, let mh = f.value(forKey: "inputMaxHeadroom") as? Double {
+                            map[mhKey] = mh
+                        }
+                        if map[clKey] == nil, let cl = f.value(forKey: "inputClamp") as? Double {
+                            map[clKey] = cl
+                        }
                         if (f.value(forKey: "inputMaxHeadroom") as? Double) != 1.0 {
                             layer.setValue(1.0, forKeyPath: "filters.\(name).inputMaxHeadroom")
                         }
@@ -247,28 +264,43 @@ enum HDRColorFactory {
                             layer.setValue(1.0, forKeyPath: "filters.\(name).inputClamp")
                         }
                     } else if type == "vibrantColorMatrix",
-                              let cur = f.value(forKey: "inputClamp") as? Double,
-                              cur != 1.0 {
-                        layer.setValue(1.0, forKeyPath: "filters.\(name).inputClamp")
-                    }
-                }
-            }
-        } else {
-            if let fs = layer.filters as? [NSObject] {
-                for f in fs {
-                    let type = (f.value(forKey: "type") as? String) ?? ""
-                    let name = (f.value(forKey: "name") as? String) ?? type
-                    if type == "glassBackground" {
-                        if (f.value(forKey: "inputMaxHeadroom") as? Double) != 1.2 {
-                            layer.setValue(1.2, forKeyPath: "filters.\(name).inputMaxHeadroom")
+                              let cur = f.value(forKey: "inputClamp") as? Double {
+                        let map = savedFilterDefaults.object(forKey: layer) ?? {
+                            let d = NSMutableDictionary()
+                            savedFilterDefaults.setObject(d, forKey: layer)
+                            return d
+                        }()
+                        let clKey = "\(name).inputClamp"
+                        if map[clKey] == nil {
+                            map[clKey] = cur
                         }
-                    } else if type == "vibrantColorMatrix",
-                              let cur = f.value(forKey: "inputClamp") as? Double,
-                              cur != 1.2 {
-                        layer.setValue(1.2, forKeyPath: "filters.\(name).inputClamp")
+                        if cur != 1.0 {
+                            layer.setValue(1.0, forKeyPath: "filters.\(name).inputClamp")
+                        }
                     }
                 }
             }
+        } else if let map = savedFilterDefaults.object(forKey: layer),
+                  let fs = layer.filters as? [NSObject] {
+            for f in fs {
+                let type = (f.value(forKey: "type") as? String) ?? ""
+                let name = (f.value(forKey: "name") as? String) ?? type
+                if type == "glassBackground" {
+                    if let mh = map["\(name).inputMaxHeadroom"] as? Double,
+                       (f.value(forKey: "inputMaxHeadroom") as? Double) != mh {
+                        layer.setValue(mh, forKeyPath: "filters.\(name).inputMaxHeadroom")
+                    }
+                    if let cl = map["\(name).inputClamp"] as? Double,
+                       (f.value(forKey: "inputClamp") as? Double) != cl {
+                        layer.setValue(cl, forKeyPath: "filters.\(name).inputClamp")
+                    }
+                } else if type == "vibrantColorMatrix",
+                          let cl = map["\(name).inputClamp"] as? Double,
+                          (f.value(forKey: "inputClamp") as? Double) != cl {
+                    layer.setValue(cl, forKeyPath: "filters.\(name).inputClamp")
+                }
+            }
+            savedFilterDefaults.removeObject(forKey: layer)
         }
         if let sublayers = layer.sublayers {
             for sub in sublayers {

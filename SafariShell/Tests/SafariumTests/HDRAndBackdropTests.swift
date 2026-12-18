@@ -189,12 +189,17 @@ final class HDRAndBackdropTests: HermeticTestCase {
             XCTAssertEqual(f.value(forKey: "inputClamp") as? Double, 1.0, "BeforeWaiting guard must keep vibrantColorMatrix inputClamp clamped to 1.0")
         }
 
-        // Now live-toggle Disable HDR OFF and verify headroom cleanly restores without needing a relaunch.
+        // Now live-toggle Disable HDR OFF and verify headroom AND native clamp cleanly restore without needing a relaunch.
         BrowserSettings.shared.disableToolbarGlassHDR = false
         win.displayIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         for (_, f) in findFilters(gv.layer, type: "glassBackground") {
-            XCTAssertEqual(f.value(forKey: "inputMaxHeadroom") as? Double, 1.2)
+            XCTAssertEqual((f.value(forKey: "inputMaxHeadroom") as? Double) ?? 0, 1.2, accuracy: 1e-5)
+            let restoredClamp = (f.value(forKey: "inputClamp") as? Double) ?? 0
+            XCTAssertGreaterThan(restoredClamp, 1.2, "darkAqua glassBackground inputClamp must restore above SDR 1.0")
+        }
+        for (_, f) in findFilters(gv.layer, type: "vibrantColorMatrix") where f.value(forKey: "inputClamp") != nil {
+            XCTAssertEqual((f.value(forKey: "inputClamp") as? Double) ?? 0, 1.2, accuracy: 1e-5)
         }
 
         let overlay = ToolbarSDRClampOverlayView(frame: NSRect(x: 0, y: 0, width: 600, height: 52))
@@ -215,6 +220,45 @@ final class HDRAndBackdropTests: HermeticTestCase {
         outline.apply(enabled: false, isDark: false)
         XCTAssertTrue(outline.isHidden)
         XCTAssertEqual(outline.layer?.borderWidth ?? -1, 0.0, accuracy: 0.01)
+    }
+
+    func testAdaptiveGlassSurfaceViewUsesNativeGlassTintColor() {
+        guard #available(macOS 26.0, *) else { return }
+        let surface = AdaptiveGlassSurfaceView(cornerRadius: 18, interactive: true)
+        let lightTint = NSColor(srgbRed: 0.85, green: 0.88, blue: 0.94, alpha: 0.16)
+        surface.apply(prefersLightInk: false, tintColor: lightTint, hdrDisabled: false, animated: false)
+
+        let glassViews = surface.subviews.compactMap { $0 as? NSGlassEffectView }
+        XCTAssertEqual(glassViews.count, 2)
+        let lightGV = glassViews.first { $0.appearance?.name == .aqua }
+        let darkGV = glassViews.first { $0.appearance?.name == .darkAqua }
+        XCTAssertEqual(lightGV?.tintColor?.cgColor, lightTint.cgColor, "Light glass must receive native tintColor directly")
+        XCTAssertNil(darkGV?.tintColor, "Inactive dark glass should not be mutated until needed")
+
+        for sub in surface.subviews where !(sub is NSGlassEffectView) {
+            XCTAssertTrue(sub.isHidden, "Flat tintOverlay must stay hidden on macOS 26+ so it never covers glass specular shine")
+        }
+
+        let darkTint = NSColor(srgbRed: 0.14, green: 0.18, blue: 0.28, alpha: 0.24)
+        surface.apply(prefersLightInk: true, tintColor: darkTint, hdrDisabled: false, animated: false)
+        XCTAssertEqual(darkGV?.tintColor?.cgColor, darkTint.cgColor, "Dark glass must receive native tintColor directly")
+
+        if #available(macOS 27.0, *) {
+            let win = NSWindow(
+                contentRect: NSRect(x: -2000, y: -2000, width: 200, height: 80),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            let target = NSStackView(frame: NSRect(x: 0, y: 0, width: 100, height: 36))
+            surface.frame = target.frame
+            surface.setInteractionTargetView(target)
+            win.contentView?.addSubview(surface)
+            win.contentView?.addSubview(target)
+            win.displayIfNeeded()
+            let flexCount = target.gestureRecognizers.filter { $0.name == "AppKit.FlexiGlass" }.count
+            XCTAssertEqual(flexCount, 2, "Both light and dark NSGlassEffectViews must attach AppKit.FlexiGlass to the interaction target view")
+        }
     }
 
     func testQuinticFalloffEndpoints() {

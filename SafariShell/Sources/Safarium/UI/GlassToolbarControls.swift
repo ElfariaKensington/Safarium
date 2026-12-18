@@ -7,19 +7,25 @@ import AppKit
 /// - Left Group 2: `[chevron.backward]` (`38 × 38 pt`) or `[chevron.backward  chevron.forward]` (`75 × 38 pt`)
 /// - Right Group: `[arrow.down.circle  square.and.arrow.up  plus  square.on.square]` (`155 × 38 pt`)
 /// - Sidebar Header: `[plus.square.on.square  sidebar.left]` (`76 × 38 pt`)
-/// Immutable light/dark `NSGlassEffectView` pair plus a pure-GPU `CALayer` tint overlay.
-/// Never mutates `NSGlassEffectView.appearance` or `tintColor` after init: on macOS 26/27 those mutations
+/// Immutable light/dark `NSGlassEffectView` pair.
+/// Never mutates `NSGlassEffectView.appearance` after init: on macOS 26/27 appearance mutations
 /// force `NSGlassEffectView`'s internal SwiftUI `ViewGraph` / `SDFLayer` to rebuild on the main thread
 /// (~4–5 ms per glass view) and cause content inside `contentView` to fade through vibrancy filters for ~0.45 s.
 /// Swapping light <-> dark is pure GPU opacity crossfade (0 ms layout/SwiftUI cost).
+/// On macOS 26+, `tintColor` is applied directly to the active `NSGlassEffectView` (only when changed)
+/// so the tint modulates inside `CABackdropLayer` underneath the native specular rim and preserves HDR shine.
+/// The flat `tintOverlay` is retained solely for the macOS < 26 `NSVisualEffectView` fallback.
 final class AdaptiveGlassSurfaceView: NSView {
     private let lightGlass: NSView
     private let darkGlass: NSView?
     private let tintOverlay = NSView()
     private var currentCornerRadius: CGFloat
     private var currentInteractive: Bool
+    private weak var interactionTargetView: NSView?
     private var currentPrefersLightInk: Bool?
     private var currentTintCGColor: CGColor?
+    private var currentLightTintCGColor: CGColor?
+    private var currentDarkTintCGColor: CGColor?
     private var currentHDRDisabled: Bool?
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -93,6 +99,7 @@ final class AdaptiveGlassSurfaceView: NSView {
         tintOverlay.layer?.cornerCurve = .continuous
         tintOverlay.layer?.masksToBounds = true
         tintOverlay.layer?.backgroundColor = NSColor.clear.cgColor
+        tintOverlay.isHidden = (darkGlass != nil)
         addSubview(tintOverlay)
         NSLayoutConstraint.activate([
             tintOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -130,9 +137,34 @@ final class AdaptiveGlassSurfaceView: NSView {
             if #available(macOS 27.0, *) {
                 if let lg = lightGlass as? NSGlassEffectView { lg.effectIsInteractive = newValue }
                 if let dg = darkGlass as? NSGlassEffectView { dg.effectIsInteractive = newValue }
+                if let target = interactionTargetView {
+                    attachInteractionTarget(target)
+                }
             }
             #endif
         }
+    }
+
+    /// Routes macOS 27's native `AppKit.FlexiGlass` touchdown + drag recognizer onto `target`
+    /// so toolbar controls placed outside `NSGlassEffectView.contentView` still trigger the
+    /// full Liquid Glass specular HDR shine and elastic stretch on press and drag.
+    func setInteractionTargetView(_ target: NSView?) {
+        interactionTargetView = target
+        attachInteractionTarget(target)
+    }
+
+    private func attachInteractionTarget(_ target: NSView?) {
+        #if compiler(>=6.4)
+        if #available(macOS 27.0, *) {
+            let sel = NSSelectorFromString("set_flexInteractionGestureTargetView:")
+            if let lg = lightGlass as? NSGlassEffectView, lg.responds(to: sel) {
+                lg.perform(sel, with: target)
+            }
+            if let dg = darkGlass as? NSGlassEffectView, dg.responds(to: sel) {
+                dg.perform(sel, with: target)
+            }
+        }
+        #endif
     }
 
     @available(macOS 26.0, *)
@@ -181,6 +213,31 @@ final class AdaptiveGlassSurfaceView: NSView {
             }
             CATransaction.commit()
         }
+        if #available(macOS 26.0, *), darkGlass != nil {
+            let targetCG = tintColor?.cgColor
+            if prefersLightInk {
+                if currentDarkTintCGColor != targetCG {
+                    currentDarkTintCGColor = targetCG
+                    if let dg = darkGlass as? NSGlassEffectView {
+                        dg.tintColor = tintColor
+                    }
+                }
+            } else {
+                if currentLightTintCGColor != targetCG {
+                    currentLightTintCGColor = targetCG
+                    if let lg = lightGlass as? NSGlassEffectView {
+                        lg.tintColor = tintColor
+                    }
+                }
+            }
+        } else {
+            let targetCG = (tintColor ?? NSColor.clear).cgColor
+            if currentTintCGColor != targetCG {
+                currentTintCGColor = targetCG
+                transition(tintOverlay.layer, "backgroundColor", to: targetCG)
+            }
+        }
+
         if inkChanged {
             if let darkGlass {
                 transition(lightGlass.layer, "opacity", to: prefersLightInk ? 0.0 : 1.0)
@@ -193,18 +250,14 @@ final class AdaptiveGlassSurfaceView: NSView {
             }
         }
 
-        let targetCG = (tintColor ?? NSColor.clear).cgColor
-        if currentTintCGColor != targetCG {
-            currentTintCGColor = targetCG
-            transition(tintOverlay.layer, "backgroundColor", to: targetCG)
-        }
-
-        if hdrDisabled || currentHDRDisabled != hdrDisabled {
+        if hdrDisabled || (currentHDRDisabled == true && !hdrDisabled) {
             currentHDRDisabled = hdrDisabled
             HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: lightGlass.layer)
             if let darkGlass {
                 HDRColorFactory.applyToolbarGlassHDRPolicy(disabled: hdrDisabled, recursivelyTo: darkGlass.layer)
             }
+        } else if currentHDRDisabled == nil {
+            currentHDRDisabled = hdrDisabled
         }
     }
 }
@@ -256,7 +309,7 @@ final class GlassActionCapsule: NSView {
         }
     }
 
-    private let glassView: AdaptiveGlassSurfaceView
+    private let glassView: NSView
     private let sdrOutlineView = PassthroughSDROutlineView(cornerRadius: SafariMetrics.glassButtonCornerRadius)
     private let stackView = NSStackView()
     private var buttons: [String: NSButton] = [:]
@@ -270,6 +323,8 @@ final class GlassActionCapsule: NSView {
     private var hiddenIDs: Set<String> = []
     private var theme: AdaptiveChromeTheme = .defaultLight
     private var lastAppliedButtonInk: Bool?
+    private var lastAppliedGlassTintCG: CGColor?
+    private var lastAppliedGlassHDRDisabled: Bool?
     private let forceSystemLightAppearance: Bool
     private let fullSlotHover: Bool
     private let showsSegmentDivider: Bool
@@ -324,10 +379,25 @@ final class GlassActionCapsule: NSView {
         self.fullSlotHover = fullSlotHover
         self.showsSegmentDivider = showsSegmentDivider
 
-        self.glassView = AdaptiveGlassSurfaceView(
-            cornerRadius: SafariMetrics.glassButtonCornerRadius,
-            interactive: true
-        )
+        if #available(macOS 26.0, *) {
+            let gv = NSGlassEffectView()
+            gv.style = .regular
+            gv.cornerRadius = SafariMetrics.glassButtonCornerRadius
+            #if compiler(>=6.4)
+            if #available(macOS 27.0, *) {
+                gv.effectIsInteractive = true
+            }
+            #endif
+            self.glassView = gv
+            ToolbarGlassHDRGuard.shared.register(gv)
+        } else {
+            let vev = NSVisualEffectView()
+            vev.material = .hudWindow
+            vev.blendingMode = .withinWindow
+            vev.wantsLayer = true
+            vev.layer?.cornerRadius = SafariMetrics.glassButtonCornerRadius
+            self.glassView = vev
+        }
 
         let initialWidth = specs.reduce(horizontalPadding * 2) { $0 + $1.width }
         super.init(frame: NSRect(x: 0, y: 0, width: initialWidth, height: SafariMetrics.glassButtonSize))
@@ -420,17 +490,22 @@ final class GlassActionCapsule: NSView {
         }
         updateFullSlotHoverCorners()
 
-        // Place glyphs above the immutable light/dark glass pair so they never pass through
-        // NSGlassEffectView's ~0.45 s vibrancy transition when light <-> dark ink flips.
-        stackView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stackView, positioned: .above, relativeTo: sdrOutlineView)
-        NSLayoutConstraint.activate([
-            stackView.leadingAnchor.constraint(equalTo: glassView.leadingAnchor),
-            stackView.trailingAnchor.constraint(equalTo: glassView.trailingAnchor),
-            stackView.topAnchor.constraint(equalTo: glassView.topAnchor),
-            stackView.bottomAnchor.constraint(equalTo: glassView.bottomAnchor)
-        ])
-        stackView.appearance = NSAppearance(named: .aqua)
+        // Host the button stack directly inside NSGlassEffectView.contentView so macOS 27 composites
+        // hover circles behind the native FlexiGlass HDR touchdown + drag shine — matching Safari.
+        if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
+            stackView.translatesAutoresizingMaskIntoConstraints = true
+            stackView.autoresizingMask = [.width, .height]
+            gv.contentView = stackView
+        } else {
+            stackView.translatesAutoresizingMaskIntoConstraints = false
+            glassView.addSubview(stackView)
+            NSLayoutConstraint.activate([
+                stackView.leadingAnchor.constraint(equalTo: glassView.leadingAnchor),
+                stackView.trailingAnchor.constraint(equalTo: glassView.trailingAnchor),
+                stackView.topAnchor.constraint(equalTo: glassView.topAnchor),
+                stackView.bottomAnchor.constraint(equalTo: glassView.bottomAnchor)
+            ])
+        }
 
         updateAppearance(animated: false, forceButtons: true)
     }
@@ -990,6 +1065,47 @@ final class GlassActionCapsule: NSView {
         updateAppearance(animated: animated, forceButtons: false)
     }
 
+    private func applyInteractiveHDRLift(to gv: NSGlassEffectView, disabled: Bool) {
+        if #available(macOS 26.0, *) {
+            let targetRange: CALayer.DynamicRange = disabled ? .standard : .constrainedHigh
+            if gv.layer?.preferredDynamicRange != targetRange {
+                gv.layer?.preferredDynamicRange = targetRange
+            }
+        }
+        guard !disabled else { return }
+        func lift(_ layer: CALayer?) {
+            guard let layer else { return }
+            if let fs = layer.filters as? [NSObject] {
+                for f in fs {
+                    let type = (f.value(forKey: "type") as? String) ?? ""
+                    let name = (f.value(forKey: "name") as? String) ?? type
+                    if type == "glassBackground" {
+                        if let cur = f.value(forKey: "inputMaxHeadroom") as? Double, cur < 1.44 {
+                            layer.setValue(1.45, forKeyPath: "filters.\(name).inputMaxHeadroom")
+                        }
+                    } else if type == "vibrantColorMatrix",
+                              let cur = f.value(forKey: "inputClamp") as? Double,
+                              cur < 1.44 {
+                        layer.setValue(1.45, forKeyPath: "filters.\(name).inputClamp")
+                    }
+                }
+            }
+            for sub in layer.sublayers ?? [] {
+                lift(sub)
+            }
+        }
+        lift(gv.layer)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil, #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView else { return }
+        DispatchQueue.main.async { [weak self, weak gv] in
+            guard let self, let gv else { return }
+            self.applyInteractiveHDRLift(to: gv, disabled: BrowserSettings.shared.isToolbarGlassHDRDisabled)
+        }
+    }
+
     private func updateAppearance() {
         updateAppearance(animated: false, forceButtons: true)
     }
@@ -1006,14 +1122,29 @@ final class GlassActionCapsule: NSView {
             }
             return baseTint
         }()
-        glassView.apply(
-            prefersLightInk: effectiveTheme.prefersLightInk,
-            tintColor: resolvedTint,
-            hdrDisabled: hdrDisabled,
-            animated: animated
-        )
-
         let inkChanged = (lastAppliedButtonInk != effectiveTheme.prefersLightInk)
+        let targetAppearance = effectiveTheme.preferredAppearance
+        if inkChanged || glassView.appearance?.name != targetAppearance?.name {
+            glassView.appearance = targetAppearance
+        }
+        if #available(macOS 26.0, *), let gv = glassView as? NSGlassEffectView {
+            let targetTintCG = resolvedTint?.cgColor
+            if lastAppliedGlassTintCG != targetTintCG {
+                lastAppliedGlassTintCG = targetTintCG
+                gv.tintColor = resolvedTint
+            }
+            if hdrDisabled || (lastAppliedGlassHDRDisabled == true && !hdrDisabled) {
+                lastAppliedGlassHDRDisabled = hdrDisabled
+                HDRColorFactory.applyToolbarGlassHDRPolicy(
+                    disabled: hdrDisabled,
+                    recursivelyTo: gv.layer
+                )
+            } else if lastAppliedGlassHDRDisabled == nil {
+                lastAppliedGlassHDRDisabled = hdrDisabled
+            }
+            applyInteractiveHDRLift(to: gv, disabled: hdrDisabled)
+        }
+
         if inkChanged || forceButtons {
             lastAppliedButtonInk = effectiveTheme.prefersLightInk
             updateSegmentDivider(animated: false)
@@ -1509,6 +1640,13 @@ final class HoverableToolbarGlyphButton: NSButton {
         setPressedHighlight(true)
         let deadline = Date(timeIntervalSinceNow: max(0.05, longPressDelay))
         var isInside = true
+        var flexRecognizers: [NSGestureRecognizer] = []
+        var ancestor: NSView? = superview
+        while let cur = ancestor {
+            flexRecognizers.append(contentsOf: cur.gestureRecognizers.filter { $0.name == "AppKit.FlexiGlass" })
+            if #available(macOS 26.0, *), cur is NSGlassEffectView { break }
+            ancestor = cur.superview
+        }
 
         while let next = win.nextEvent(
             matching: [.leftMouseUp, .leftMouseDragged],
@@ -1519,6 +1657,7 @@ final class HoverableToolbarGlyphButton: NSButton {
             let pt = convert(next.locationInWindow, from: nil)
             isInside = bounds.insetBy(dx: -4, dy: -4).contains(pt)
             if next.type == .leftMouseUp {
+                flexRecognizers.forEach { $0.mouseUp(with: next) }
                 setPressedHighlight(false)
                 let clicked = bounds.contains(pt)
                 syncHoverAfterTracking()
@@ -1527,10 +1666,15 @@ final class HoverableToolbarGlyphButton: NSButton {
                 }
                 return
             }
+            flexRecognizers.forEach { $0.mouseDragged(with: next) }
             setPressedHighlight(isInside)
         }
 
         if isInside, let menu = longPressMenuProvider?(), !menu.items.isEmpty {
+            let cancelSel = NSSelectorFromString("mouseCancelled:")
+            for gr in flexRecognizers where gr.responds(to: cancelSel) {
+                gr.perform(cancelSel, with: event)
+            }
             presentAttachedMenu(menu)
             return
         }
@@ -1545,6 +1689,7 @@ final class HoverableToolbarGlyphButton: NSButton {
             let insideNow = bounds.contains(pt)
             setPressedHighlight(insideNow)
             if next.type == .leftMouseUp {
+                flexRecognizers.forEach { $0.mouseUp(with: next) }
                 setPressedHighlight(false)
                 syncHoverAfterTracking()
                 if insideNow {
@@ -1552,6 +1697,7 @@ final class HoverableToolbarGlyphButton: NSButton {
                 }
                 return
             }
+            flexRecognizers.forEach { $0.mouseDragged(with: next) }
         }
     }
 
