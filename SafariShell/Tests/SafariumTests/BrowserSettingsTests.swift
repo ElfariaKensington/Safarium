@@ -783,7 +783,7 @@ final class BrowserSettingsTests: HermeticTestCase {
         XCTAssertEqual(d["askForEachDownload"] as? Bool, false)
         XCTAssertEqual(d["allowUnsignedExtensions"] as? Bool, true)
         XCTAssertEqual(d["autofillPasswords"] as? Bool, false)
-        XCTAssertEqual(d["autofillAddresses"] as? Bool, true)
+        XCTAssertEqual(d["autofillAddresses"] as? Bool, false)
         XCTAssertEqual(d["autofillCards"] as? Bool, false)
         XCTAssertEqual(d["customStyleSheetPath"] as? String, "")
         XCTAssertEqual(d["downloadDirectory"] as? String, s.resolvedDownloadDirectoryPath)

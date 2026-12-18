@@ -964,7 +964,7 @@ final class BrowserSettings {
             "askForEachDownload": askForEachDownload,
             "allowUnsignedExtensions": devAllowUnsignedExtensions,
             "autofillPasswords": bool(Key.autofillPasswords, default: false),
-            "autofillAddresses": bool(Key.autofillAddresses, default: true),
+            "autofillAddresses": bool(Key.autofillAddresses, default: false),
             "autofillCards": bool(Key.autofillCards, default: false),
             "customStyleSheetPath": customStyleSheetPath
         ]

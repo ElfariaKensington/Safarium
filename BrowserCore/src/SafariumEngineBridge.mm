@@ -2313,6 +2313,37 @@ CefRefPtr<CefDictionaryValue> SXBuildPrivacyConfigUpdateDictionary(bool isPrivat
   return cfg;
 }
 
+static void SXDisableChromiumAutofillInContext(CefRefPtr<CefRequestContext> ctx) {
+  if (!ctx) return;
+  auto setFalse = [&](const char *name) {
+    CefRefPtr<CefValue> v = CefValue::Create();
+    v->SetBool(false);
+    CefString err;
+    ctx->SetPreference(name, v, err);
+  };
+  // Disable all built-in Chromium password, address, payment, AI, and autocomplete autofill
+  // so no browser autofill popups appear and third-party password managers (e.g. Bitwarden) are unaffected.
+  setFalse("credentials_enable_service");
+  setFalse("credentials_enable_autosignin");
+  setFalse("profile.password_manager_enabled");
+  setFalse("profile.password_manager_leak_detection");
+  setFalse("autofill.enabled");
+  setFalse("autofill.profile_enabled");
+  setFalse("autofill.credit_card_enabled");
+  setFalse("autofill.credit_card_fido_auth_enabled");
+  setFalse("autofill.bnpl_enabled");
+  setFalse("autofill.email_verification_enabled");
+  setFalse("autofill.wallet_import_enabled");
+  setFalse("autofill.payment_card_benefits");
+  setFalse("autofill.payment_cvc_storage");
+  setFalse("autofill.autofill_ai.identity_entities_enabled");
+  setFalse("autofill.autofill_ai.shopping_entities_enabled");
+  setFalse("autofill.autofill_ai.travel_entities_enabled");
+  setFalse("autofill.gmail_otp_filling.enabled");
+  setFalse("autofill.at_memory.double_ctrl_trigger_enabled");
+  setFalse("payments.can_make_payment_enabled");
+}
+
 static void SXApplyPrivacySnapshotToContext(
     CefRefPtr<CefRequestContext> ctx,
     const std::shared_ptr<const sx::privacy::PolicySnapshot>& snap,
@@ -2343,13 +2374,7 @@ static void SXApplyPrivacySnapshotToContext(
   setBoolPref("privacy_sandbox.m1.topics_enabled", false);
   setBoolPref("privacy_sandbox.m1.fledge_enabled", false);
   setBoolPref("privacy_sandbox.m1.ad_measurement_enabled", false);
-  setBoolPref("credentials_enable_service", false);
-  setBoolPref("credentials_enable_autosignin", false);
-  setBoolPref("profile.password_manager_enabled", false);
-  setBoolPref("profile.password_manager_leak_detection", false);
-  setBoolPref("autofill.credit_card_enabled", false);
-  setBoolPref("autofill.credit_card_fido_auth_enabled", false);
-  setBoolPref("payments.can_make_payment_enabled", false);
+  SXDisableChromiumAutofillInContext(ctx);
   // Strictly block network prediction in Private Browsing (2 = NETWORK_PREDICTION_NEVER);
   // allow Speculation Rules prefetch/prerender and preconnect in standard profiles (0 = ALWAYS).
   setIntPref("net.network_prediction_options", isIncognito ? 2 : 0);
@@ -2388,28 +2413,13 @@ static void SXApplyPreferencesDictionaryToContext(
     ctx->SetPreference(name, v, err);
   };
 
-  auto setLiteralBool = [&](const char *name, bool val) {
-    CefRefPtr<CefValue> v = CefValue::Create();
-    v->SetBool(val);
-    CefString err;
-    ctx->SetPreference(name, v, err);
-  };
-
   setBool("safebrowsing.enabled", @"warnFraudulent");
   setBool("enable_do_not_track", @"preventCrossSiteTracking");
   setBool("webkit.webprefs.javascript_enabled", @"enableJavaScript");
   setBool("download.prompt_for_download", @"askForEachDownload");
   setBool("extensions.ui.developer_mode", @"allowUnsignedExtensions");
-  // Keep Chromium's built-in password & payment card managers disabled so third-party
-  // password managers (e.g. Bitwarden) own credential and card autofill without interference.
-  setLiteralBool("credentials_enable_service", false);
-  setLiteralBool("credentials_enable_autosignin", false);
-  setLiteralBool("profile.password_manager_enabled", false);
-  setLiteralBool("profile.password_manager_leak_detection", false);
-  setLiteralBool("autofill.credit_card_enabled", false);
-  setLiteralBool("autofill.credit_card_fido_auth_enabled", false);
-  setLiteralBool("payments.can_make_payment_enabled", false);
-  setBool("autofill.profile_enabled", @"autofillAddresses");
+  // Keep all built-in Chromium autofill managers disabled regardless of stored shell preferences.
+  SXDisableChromiumAutofillInContext(ctx);
 
   if ([prefsCopy[@"enableJavaScript"] isKindOfClass:[NSNumber class]]) {
     BOOL jsOn = [prefsCopy[@"enableJavaScript"] boolValue];

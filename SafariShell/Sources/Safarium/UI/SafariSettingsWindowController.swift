@@ -927,7 +927,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             label: "AutoFill web forms:",
             title: "User names and passwords",
             key: PrefKey.autofillPasswords,
-            defaultValue: true,
+            defaultValue: false,
             buttonTitle: "Passwords…",
             buttonLeadingOffset: 248
         ) { [weak self] in
@@ -940,15 +940,15 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
             title: "Addresses and contact info",
             caption: nil,
             key: PrefKey.autofillAddresses,
-            defaultValue: true
+            defaultValue: false
         ), to: stack, spacingAfter: 12)
 
         addFormRow(makeFormCheckboxRow(
             label: nil,
             title: "Credit cards",
-            caption: "Saved credentials are managed in macOS Passwords. Addresses and payment methods use Chromium AutoFill.",
+            caption: "Built-in Chromium AutoFill is disabled. Use a third-party password manager extension such as Bitwarden.",
             key: PrefKey.autofillCards,
-            defaultValue: true
+            defaultValue: false
         ), to: stack, spacingAfter: 0)
 
         return pane

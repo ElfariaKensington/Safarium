@@ -6,6 +6,9 @@ struct SafariumMain {
     static func main() {
         IsolatedProfile.installIfRequested()
 
+        // Disable macOS heuristic AutoFill popovers (Contacts/OTP/form bubbles) app-wide before AppKit/CEF init.
+        UserDefaults.standard.register(defaults: ["NSAutoFillHeuristicControllerEnabled": false])
+
         // Install Chromium CrAppProtocol hooks on NSApplication before running the event loop.
         ChromiumRuntimeBootstrap.installHooksIfAvailable()
 
