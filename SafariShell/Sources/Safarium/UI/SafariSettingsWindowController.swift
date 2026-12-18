@@ -2556,7 +2556,7 @@ final class SafariSettingsWindowController: NSWindowController, NSToolbarDelegat
         field.placeholderString = placeholder
         field.font = NSFont.systemFont(ofSize: 13)
         #if compiler(>=6.4)
-        if #available(macOS 26.0, *) { field.borderShape = .roundedRectangle }
+        if #available(macOS 26.1, *) { field.borderShape = .roundedRectangle }
         #endif
         field.widthAnchor.constraint(equalToConstant: 296).isActive = true
         return field
