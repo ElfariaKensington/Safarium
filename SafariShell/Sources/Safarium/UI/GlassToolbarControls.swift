@@ -1006,7 +1006,6 @@ final class GlassActionCapsule: NSView {
             }
             return baseTint
         }()
-        glassView.alphaValue = effectiveTheme.toolbarMaterialOpacity
         glassView.apply(
             prefersLightInk: effectiveTheme.prefersLightInk,
             tintColor: resolvedTint,

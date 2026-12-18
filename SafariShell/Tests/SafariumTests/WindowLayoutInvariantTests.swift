@@ -23,171 +23,11 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
 
     // MARK: - Window chrome
 
-    func testSoftEdgeSidebarMatchesToolbarOnOpenAndLiveContrastChanges() throws {
-        let settings = BrowserSettings.shared
-        let old = (settings.softEdgeToolbar, settings.refractiveGlassToolbar)
-        defer { settings.softEdgeToolbar = old.0; settings.refractiveGlassToolbar = old.1 }
-        settings.refractiveGlassToolbar = false
-        settings.softEdgeToolbar = true
-        let (wc, _) = makeWindow()
-        let tab = try XCTUnwrap(openTabs(wc, count: 1).first as? T8SpyTab)
-        let frost = try XCTUnwrap(t8Mirror(wc, "toolbarFrostView") as? ToolbarGlassView)
-        let sidebar = try XCTUnwrap(t8Mirror(wc, "sidebarView") as? SafariSidebarView)
-        let overlay = try XCTUnwrap(t8Mirror(sidebar, "darkTintOverlay") as? NSView)
-        let chrome = try XCTUnwrap(t8Mirror(wc, "chromeController") as? AdaptiveChromeController)
-        for (gray, dark) in [(0.78, true), (0.93, true), (0.97, false), (0.93, false), (0.89, true)] {
-            let color = NSColor(srgbRed: gray, green: gray, blue: gray, alpha: 1)
-            wc.tabEngine(tab, didSampleTopEdgeColor: TopEdgeColorSample(color: color))
-            if sidebar.isHidden { wc.toggleSidebar() }
-            XCTAssertEqual(chrome.currentTheme.prefersLightInk, dark)
-            XCTAssertEqual(overlay.layer?.backgroundColor, frost.softEdgeTopColor?.cgColor)
-            XCTAssertEqual(overlay.layer?.backgroundColor?.alpha, 1)
-        }
-    }
-
-    func testSidebarReopenKeepsDockedHeaderColorInsteadOfInkExtremes() throws {
-        let settings = BrowserSettings.shared
-        let old = (settings.softEdgeToolbar, settings.refractiveGlassToolbar)
-        defer { settings.softEdgeToolbar = old.0; settings.refractiveGlassToolbar = old.1 }
-        settings.refractiveGlassToolbar = false
-        settings.softEdgeToolbar = true
-        let (wc, _) = makeWindow()
-        let tab = try XCTUnwrap(openTabs(wc, count: 1).first as? T8SpyTab)
-        let sidebar = try XCTUnwrap(t8Mirror(wc, "sidebarView") as? SafariSidebarView)
-        let overlay = try XCTUnwrap(t8Mirror(sidebar, "darkTintOverlay") as? NSView)
-        let frost = try XCTUnwrap(t8Mirror(wc, "toolbarFrostView") as? ToolbarGlassView)
-        for level in [0.06, 0.97, 0.32] {
-            let bar = NSColor(srgbRed: level, green: level, blue: level, alpha: 0.9)
-            tab.fixedHeaderColor = bar
-            wc.tabEngine(tab, didUpdateFixedHeaderColor: bar)
-            let stops = frost.tintGradientColorStopsForTesting.map { $0.alpha }
-            wc.toggleSidebar()
-            XCTAssertEqual(overlay.layer?.backgroundColor, bar.withAlphaComponent(1).cgColor)
-            XCTAssertEqual(frost.tintGradientColorStopsForTesting.map { $0.alpha }, stops)
-            wc.toggleSidebar()
-            XCTAssertEqual(frost.softEdgeTopColor, bar.withAlphaComponent(1))
-        }
-    }
-
-    func testStartPageRestoresLightCanvasAndSidebarAfterZoomedScroll() throws {
-        let settings = BrowserSettings.shared
-        let old = (settings.softEdgeToolbar, settings.refractiveGlassToolbar)
-        defer { settings.softEdgeToolbar = old.0; settings.refractiveGlassToolbar = old.1 }
-        settings.refractiveGlassToolbar = false
-        settings.softEdgeToolbar = true
-        let (wc, _) = makeWindow()
-        let tab = try XCTUnwrap(openTabs(wc, count: 1).first as? T8SpyTab)
-        let frost = try XCTUnwrap(t8Mirror(wc, "toolbarFrostView") as? ToolbarGlassView)
-        let sidebar = try XCTUnwrap(t8Mirror(wc, "sidebarView") as? SafariSidebarView)
-        let overlay = try XCTUnwrap(t8Mirror(sidebar, "darkTintOverlay") as? NSView)
-        wc.toggleSidebar()
-        func checkNeutral() throws {
-            let top = try XCTUnwrap(frost.tintGradientColorStopsForTesting.first)
-            XCTAssertTrue(top.red == 0 || top.red == 1)
-            XCTAssertEqual(top.green, top.red)
-            XCTAssertEqual(top.blue, top.red)
-            XCTAssertEqual(top.alpha, top.red == 0 ? 0.20 : 1, accuracy: 0.001)
-            XCTAssertEqual(frost.pageTintOpacity, 1)
-            XCTAssertEqual(frost.pageTopFillHeight, 0)
-            XCTAssertEqual(overlay.layer?.backgroundColor, try XCTUnwrap(frost.softEdgeTopColor).cgColor)
-        }
-        wc.tabEngine(tab, didSampleTopEdgeColor: TopEdgeColorSample(color: .purple))
-        frost.setScrolling(true)
-        tab.pageScale = 2
-        wc.tabEngine(tab, didUpdatePageScale: 2, isPinching: true)
-        try checkNeutral()
-        for color in [NSColor.white, .orange] {
-            tab.lastTopEdgeColorSample = TopEdgeColorSample(color: color)
-            wc.tabEngine(tab, didSampleTopEdgeColor: try XCTUnwrap(tab.lastTopEdgeColorSample))
-            wc.tabEngine(tab, didUpdateScrollY: 240, contentHeight: 3000)
-            try checkNeutral()
-        }
-        let start = wc.createNewTab(url: URL(string: "safarium://start"), activate: true)
-        XCTAssertTrue(start.isStartPage)
-        let chrome = try XCTUnwrap(t8Mirror(wc, "chromeController") as? AdaptiveChromeController)
-        let page = try XCTUnwrap(t8Mirror(wc, "startPageView") as? StartPageView)
-        let canvas = page.effectiveTopColor
-        for _ in 0..<2 {
-            wc.selectTab(at: try XCTUnwrap(t8Tabs(wc).firstIndex { $0 === start }))
-            XCTAssertFalse(chrome.currentTheme.prefersLightInk)
-            XCTAssertFalse(frost.neutralFrost)
-            XCTAssertEqual(overlay.layer?.backgroundColor, canvas.cgColor)
-            let top = try XCTUnwrap(frost.tintGradientColorStopsForTesting.first)
-            XCTAssertEqual(top.red, canvas.redComponent, accuracy: 0.001)
-            XCTAssertEqual(top.green, canvas.greenComponent, accuracy: 0.001)
-            XCTAssertEqual(top.blue, canvas.blueComponent, accuracy: 0.001)
-            wc.selectTab(at: try XCTUnwrap(t8Tabs(wc).firstIndex { $0 === tab }))
-            try checkNeutral()
-        }
-        tab.pageScale = 1
-        wc.tabEngine(tab, didUpdatePageScale: 1, isPinching: false)
-        XCTAssertFalse(frost.neutralFrost)
-        let restored = try XCTUnwrap(frost.tintGradientColorStopsForTesting.first)
-        XCTAssertEqual(restored.alpha, restored.red == 0 ? 0.20 : ToolbarGlassView.softEdgeOpacity, accuracy: 0.001)
-    }
-
-    func testStaticBannerCoversExposedCanvasOnlyAtPageOrigin() throws {
-        let settings = BrowserSettings.shared
-        let old = (settings.softEdgeToolbar, settings.refractiveGlassToolbar)
-        defer { settings.softEdgeToolbar = old.0; settings.refractiveGlassToolbar = old.1 }
-        settings.refractiveGlassToolbar = false
-        settings.softEdgeToolbar = true
-        let (wc, _) = makeWindow()
-        let tab = try XCTUnwrap(openTabs(wc, count: 1).first as? T8SpyTab)
-        let frost = try XCTUnwrap(t8Mirror(wc, "toolbarFrostView") as? ToolbarGlassView)
-        wc.tabEngine(tab, didSampleTopEdgeColor: TopEdgeColorSample(color: .black))
-        XCTAssertFalse(frost.isShowingFixedHeader)
-        XCTAssertEqual(frost.pageTopFillHeight, 52)
-        XCTAssertEqual(frost.pageTopFillColor?.alpha, 1)
-        XCTAssertEqual(frost.pageTopFillColor?.components?.first, 0)
-        for (y, height) in [(3, 49), (26, 26), (52, 0), (400, 0), (0, 52)] {
-            tab.scrollY = CGFloat(y)
-            wc.tabEngine(tab, didUpdateScrollY: tab.scrollY, contentHeight: 2000)
-            XCTAssertEqual(frost.pageTopFillHeight, CGFloat(height))
-        }
-        tab.pageScale = 2
-        wc.tabEngine(tab, didUpdatePageScale: 2, isPinching: true)
-        XCTAssertEqual(frost.pageTopFillHeight, 0)
-    }
-
-    func testPinchContrastFadesInBothDirectionsWithImplicitActionsDisabled() throws {
-        let settings = BrowserSettings.shared
-        let old = (settings.softEdgeToolbar, settings.refractiveGlassToolbar)
-        let previousMotion = MotionPreference.overrideForTesting
-        defer {
-            settings.softEdgeToolbar = old.0
-            settings.refractiveGlassToolbar = old.1
-            MotionPreference.overrideForTesting = previousMotion
-        }
-        MotionPreference.overrideForTesting = false
-        settings.refractiveGlassToolbar = false
-        settings.softEdgeToolbar = true
-        let (wc, _) = makeWindow()
-        let tab = try XCTUnwrap(openTabs(wc, count: 1).first as? T8SpyTab)
-        let frost = try XCTUnwrap(t8Mirror(wc, "toolbarFrostView") as? ToolbarGlassView)
-        let layer = try XCTUnwrap(t8Mirror(frost, "tintLayer") as? CAGradientLayer)
-        wc.tabEngine(tab, didSampleTopEdgeColor: TopEdgeColorSample(color: .white))
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        for (scale, color) in [(2.0, NSColor.black), (1.4, NSColor.white), (1.0, NSColor.black)] {
-            tab.pageScale = scale
-            wc.tabEngine(tab, didUpdatePageScale: scale, isPinching: true)
-            layer.removeAllAnimations()
-            wc.tabEngine(tab, didSampleTopEdgeColor: TopEdgeColorSample(color: color))
-            let fade = try XCTUnwrap(layer.animation(forKey: "softEdgeTint") as? CABasicAnimation)
-            XCTAssertEqual(fade.keyPath, "colors")
-            XCTAssertEqual(fade.duration, SafariMetrics.topEdgeTintAnimationDuration)
-            XCTAssertEqual(frost.tintGradientColorStopsForTesting.first?.red, color == .black ? 0 : 1)
-        }
-    }
-
     func testPinchUndocksFixedHeaderUntilViewportReturnsToBaseScale() throws {
         let settings = BrowserSettings.shared
-        let old = (settings.softEdgeToolbar, settings.refractiveGlassToolbar)
-        defer { settings.softEdgeToolbar = old.0; settings.refractiveGlassToolbar = old.1 }
+        let oldRefractive = settings.refractiveGlassToolbar
+        defer { settings.refractiveGlassToolbar = oldRefractive }
         settings.refractiveGlassToolbar = false
-        settings.softEdgeToolbar = true
         let (wc, _) = makeWindow()
         let tab = try XCTUnwrap(openTabs(wc, count: 1).first as? T8SpyTab)
         let frost = try XCTUnwrap(t8Mirror(wc, "toolbarFrostView") as? ToolbarGlassView)
@@ -195,13 +35,12 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
         tab.fixedHeaderColor = .blue
         wc.tabEngine(tab, didUpdateFixedHeaderColor: .blue)
         XCTAssertTrue(frost.isShowingFixedHeader)
-        wc.tabEngine(tab, didUpdateScrollY: 500, contentHeight: 2000)
-        XCTAssertEqual(frost.pageTopFillHeight, 52)
+        XCTAssertEqual(frost.tintGradientColorStopsForTesting.last?.alpha ?? 0, 1, accuracy: 0.001)
 
         tab.pageScale = 1.5
         wc.tabEngine(tab, didUpdatePageScale: 1.5, isPinching: true)
         XCTAssertFalse(frost.isShowingFixedHeader)
-        XCTAssertEqual(frost.tintGradientColorStopsForTesting.last?.alpha, 0)
+        XCTAssertLessThan(frost.tintGradientColorStopsForTesting.last?.alpha ?? 1, 1)
         wc.tabEngine(tab, didUpdateFixedHeaderColor: .blue)
         wc.tabEngine(tab, didUpdatePageScale: 1.5, isPinching: false)
         XCTAssertFalse(frost.isShowingFixedHeader)
@@ -209,7 +48,7 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
         tab.pageScale = 1
         wc.tabEngine(tab, didUpdatePageScale: 1, isPinching: false)
         XCTAssertTrue(frost.isShowingFixedHeader)
-        XCTAssertEqual(frost.tintGradientColorStopsForTesting.last?.alpha, 1)
+        XCTAssertEqual(frost.tintGradientColorStopsForTesting.last?.alpha ?? 0, 1, accuracy: 0.001)
     }
 
     func testMinSizeMatchesSafariMetrics() {
@@ -332,45 +171,6 @@ final class WindowLayoutInvariantTests: T8WindowTestCase {
     }
 
     // MARK: - Constraint conflicts
-
-    func testVerticalSoftEdgeClipsDockedHeaderAndColorsRail() throws {
-        let settings = BrowserSettings.shared
-        let old = (settings.softEdgeToolbar, settings.refractiveGlassToolbar)
-        defer { settings.softEdgeToolbar = old.0; settings.refractiveGlassToolbar = old.1 }
-        settings.refractiveGlassToolbar = false
-        settings.softEdgeToolbar = true
-        let frost = ToolbarGlassView(frame: NSRect(x: 0, y: 0, width: 1143, height: 1209))
-        frost.verticalRailWidth = 52
-        frost.layoutSubtreeIfNeeded()
-        let tint = try XCTUnwrap(t8Mirror(frost, "tintLayer") as? CAGradientLayer)
-        let blur = try XCTUnwrap(t8Mirror(frost, "backdropLayer") as? CALayer)
-        let rail = try XCTUnwrap(t8Mirror(frost, "railFill") as? CALayer)
-        for (height, dark) in [(1209.0, true), (835.0, false), (991.0, true)] {
-            frost.setFrameSize(NSSize(width: 1143, height: height))
-            frost.layoutSubtreeIfNeeded()
-            let bar = NSColor(white: dark ? 0.06 : 1, alpha: 0.9)
-            frost.apply(prefersLightInk: dark, sampledColor: .white, fixedHeaderColor: bar, animated: false)
-            let band = CGRect(x: 0, y: height - 52, width: 1143, height: 52)
-            XCTAssertEqual(blur.mask?.frame, band)
-            XCTAssertEqual(tint.mask?.frame, band)
-            XCTAssertEqual(rail.frame, CGRect(x: 0, y: 0, width: 52, height: band.minY))
-            XCTAssertEqual(rail.backgroundColor, bar.withAlphaComponent(1).cgColor)
-            XCTAssertEqual(rail.backgroundColor, frost.softEdgeTopColor?.cgColor)
-            for offset in [0.25, 0.8, 1.0, 0.6, 0.0] {
-                let x = offset * SafariMetrics.sidebarDefaultWidth
-                frost.setRailSlideOffset(x)
-                XCTAssertEqual(rail.frame.minX, x, accuracy: 0.001)
-                XCTAssertEqual(rail.backgroundColor, bar.withAlphaComponent(1).cgColor)
-                XCTAssertEqual(tint.mask?.frame, band)
-            }
-        }
-        frost.apply(prefersLightInk: true, sampledColor: .black, neutralTop: true, animated: false)
-        XCTAssertNil(tint.mask)
-        XCTAssertEqual(rail.backgroundColor, frost.softEdgeTopColor?.cgColor)
-        frost.verticalRailWidth = 0
-        XCTAssertNil(rail.superlayer)
-        XCTAssertNil(tint.mask)
-    }
 
     func testVerticalRailWidthConstraintDoesNotConflictWhileHidden() {
         let (wc, _) = makeWindow()

@@ -1235,7 +1235,6 @@ final class ExtensionsToolbarCapsuleView: NSView {
             }
             return theme.glassTintColor
         }()
-        glassView.alphaValue = theme.toolbarMaterialOpacity
         glassView.apply(
             prefersLightInk: theme.prefersLightInk,
             tintColor: resolvedTint,

@@ -974,7 +974,8 @@ private enum SafariDownloadFlyImage {
 
 private enum DLMetrics {
     static let minWidth: CGFloat = 280
-    static let maxWidth: CGFloat = 440
+    static let progressWidth: CGFloat = 533
+    static let maxWidth: CGFloat = 640
     static let header: CGFloat = 46
     static let row: CGFloat = 52
     static let bottom: CGFloat = 12
@@ -1017,7 +1018,7 @@ private func drawString(_ s: String, font: NSFont, color: NSColor, baseline: CGF
     (s as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs)
 }
 
-private final class SafariDownloadsPopoverViewController: NSViewController {
+final class SafariDownloadsPopoverViewController: NSViewController {
     var onClear: (() -> Void)?
     var onCancel: ((UInt32) -> Void)?
     var onRetry: ((UInt32) -> Void)?
@@ -1041,18 +1042,9 @@ private final class SafariDownloadsPopoverViewController: NSViewController {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private var preferredWidth: CGFloat {
-        guard !items.isEmpty else { return DLMetrics.minWidth }
-        let nameAttrs: [NSAttributedString.Key: Any] = [.font: DLMetrics.nameFont]
-        var maxTextW: CGFloat = 0
-        for item in items {
-            let name = item.suggestedFileName.isEmpty ? "Download" : item.suggestedFileName
-            let w = ceil((name as NSString).size(withAttributes: nameAttrs).width)
-            if w > maxTextW { maxTextW = w }
-        }
-        let needed = DLMetrics.textX + maxTextW + DLMetrics.textToButtonGap + DLMetrics.primaryButtonRightInset + DLMetrics.buttonPointSize * 0.5 + 8
-        return max(DLMetrics.minWidth, min(DLMetrics.maxWidth, ceil(needed)))
-    }
+    // Keep the controls stationary as the speed and remaining time fluctuate.
+    // Each newly opened popover starts with a fresh measurement.
+    private var preferredWidth = DLMetrics.minWidth
 
     private var preferredHeight: CGFloat {
         let rows = max(1, min(items.count, DLMetrics.maxVisibleRows))
@@ -1083,8 +1075,8 @@ private final class SafariDownloadsPopoverViewController: NSViewController {
         listView.onBackgroundClick = { [weak self] in self?.select(nil) }
 
         view = root
-        preferredContentSize = NSSize(width: preferredWidth, height: preferredHeight)
         syncRows()
+        root.setFrameSize(preferredContentSize)
     }
 
     func update(items: [BrowserDownloadItem], speeds: [UInt32: Double]) {
@@ -1130,6 +1122,7 @@ private final class SafariDownloadsPopoverViewController: NSViewController {
                 rowViewsByID[item.id] = row
             }
             row.apply(item: item, bytesPerSecond: speeds[item.id] ?? 0)
+            preferredWidth = max(preferredWidth, row.requiredWidth)
         }
         layoutEverything()
         select(selectedID)
@@ -1440,7 +1433,7 @@ private final class DownloadsListView: FlippedDownloadsView {
 
 private final class SafariDownloadRowView: FlippedDownloadsView {
     private var item: BrowserDownloadItem
-    private var bytesPerSecond: Double = 0
+    private var status = ""
     private var icon: NSImage
     private var hoverStatus: String?
 
@@ -1498,7 +1491,7 @@ private final class SafariDownloadRowView: FlippedDownloadsView {
 
     func apply(item: BrowserDownloadItem, bytesPerSecond: Double) {
         self.item = item
-        self.bytesPerSecond = bytesPerSecond
+        status = Self.formatStatus(item, bytesPerSecond: bytesPerSecond)
         if item.isInProgress {
             primaryButton.isHidden = false
             primaryButton.symbolName = "xmark.circle.fill"
@@ -1545,8 +1538,20 @@ private final class SafariDownloadRowView: FlippedDownloadsView {
         revealButton.frame = NSRect(x: revealX - d / 2, y: DLMetrics.buttonCenterY - d / 2, width: d, height: d)
     }
 
-    private var statusText: String {
-        if let hoverStatus { return hoverStatus }
+    private var statusText: String { hoverStatus ?? status }
+
+    var requiredWidth: CGFloat {
+        let name = item.suggestedFileName.isEmpty ? "Download" : item.suggestedFileName
+        let nameWidth = (name as NSString).size(withAttributes: [.font: DLMetrics.nameFont]).width
+        let statusWidth = (status as NSString).size(withAttributes: [.font: DLMetrics.statusFont]).width
+        let margins = DLMetrics.textX + DLMetrics.textToButtonGap + DLMetrics.primaryButtonRightInset
+            + DLMetrics.buttonPointSize / 2 + 8
+        let minimum = item.isInProgress ? DLMetrics.progressWidth : DLMetrics.minWidth
+        // Bound long filenames, but always leave room for the full localized status.
+        return max(minimum, min(DLMetrics.maxWidth, ceil(nameWidth + margins)), ceil(statusWidth + margins))
+    }
+
+    private static func formatStatus(_ item: BrowserDownloadItem, bytesPerSecond: Double) -> String {
         let recv = Self.bytes(item.receivedBytes)
         let tot = item.totalBytes > 0 ? Self.bytes(item.totalBytes) : nil
         if item.isPaused {

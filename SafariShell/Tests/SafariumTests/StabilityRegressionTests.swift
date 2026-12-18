@@ -2,7 +2,7 @@ import XCTest
 import AppKit
 @testable import Safarium
 
-/// 2026-11-30 regressions: page-opened tabs, renderer-crash copy, Soft Edge toolbar profile.
+/// 2026-11-30 regressions: page-opened tabs, renderer-crash copy.
 @MainActor
 final class StabilityRegressionTests: HermeticTestCase {
 
@@ -49,41 +49,6 @@ final class StabilityRegressionTests: HermeticTestCase {
         // Net errors keep Safari's normal copy.
         let net = BrowserPageLoadError(failedURL: url, errorCode: -105, errorText: "")
         XCTAssertEqual(net.headingText, "Safarium Can’t Open the Page")
-    }
-
-    // MARK: Soft Edge toolbar: 30pt tint fade (22..52pt), zero overhang into the webview
-
-    func testSoftEdgeProfileStaysInsideTheBand() {
-        let h = Double(SafariMetrics.toolbarHeight + ToolbarGlassView.softEdgeExtraHeight)
-        XCTAssertEqual(ToolbarGlassView.softEdgeExtraHeight, 0)
-        XCTAssertEqual(ToolbarGlassView.softEdgeFadeHeight, 30.0)
-        XCTAssertEqual(h, Double(SafariMetrics.toolbarHeight))
-        // Solid through y = 22 pt, midpoint 0.5 at y = 37 pt, reaches 0 strictly at y = 52 pt (`0 pt` webview overlap).
-        XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: 0, bandHeight: h), 1.0)
-        XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: h - ToolbarGlassView.softEdgeFadeHeight, bandHeight: h), 1.0)
-        XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: 22, bandHeight: h), 1.0)
-        XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: 37, bandHeight: h), 0.5, accuracy: 1e-9)
-        XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: Double(SafariMetrics.toolbarHeight), bandHeight: h), 0.0, accuracy: 1e-9)
-        XCTAssertEqual(ToolbarGlassView.softEdgeProfile(atY: h, bandHeight: h), 0.0, accuracy: 1e-9)
-        var last = 1.0
-        for i in 0...104 {
-            let v = ToolbarGlassView.softEdgeProfile(atY: Double(i) * 0.5, bandHeight: h)
-            XCTAssertLessThanOrEqual(v, last + 1e-12)
-            XCTAssertGreaterThanOrEqual(v, 0)
-            last = v
-        }
-        XCTAssertEqual(ToolbarGlassView.edgeHeight, 0)
-    }
-
-    func testSoftEdgeIsIgnoredWhileLiquidGlassIsOn() {
-        let s = BrowserSettings.shared
-        let (soft, glass) = (s.softEdgeToolbar, s.refractiveGlassToolbar)
-        defer { s.softEdgeToolbar = soft; s.refractiveGlassToolbar = glass }
-        s.softEdgeToolbar = true
-        s.refractiveGlassToolbar = false
-        XCTAssertTrue(s.isSoftEdgeToolbarActive)
-        s.refractiveGlassToolbar = true
-        XCTAssertFalse(s.isSoftEdgeToolbarActive)
     }
 
     // MARK: scrolling is never blocked during an overshoot (user has had this regress many times)
@@ -218,72 +183,5 @@ final class StabilityRegressionTests: HermeticTestCase {
             source.contains("preferDarkPrepaint"),
             "Setting browserSettings.background_color dark turns unstyled pages dark-on-dark in Dark Mode and Private Browsing"
         )
-    }
-
-    // MARK: Soft Edge fixed-header shade gradient
-
-    func testSoftEdgeFixedHeaderTransitionsBetweenTopAndBottomShades() {
-        let wasSoft = BrowserSettings.shared.softEdgeToolbar
-        let wasRefractive = BrowserSettings.shared.refractiveGlassToolbar
-        defer {
-            BrowserSettings.shared.softEdgeToolbar = wasSoft
-            BrowserSettings.shared.refractiveGlassToolbar = wasRefractive
-        }
-        BrowserSettings.shared.refractiveGlassToolbar = false
-        BrowserSettings.shared.softEdgeToolbar = true
-
-        let view = ToolbarGlassView(orientation: .top, frame: NSRect(x: 0, y: 0, width: 800, height: SafariMetrics.toolbarHeight))
-        view.layoutSubtreeIfNeeded()
-        let topShade = NSColor(srgbRed: 44.0 / 255.0, green: 104.0 / 255.0, blue: 230.0 / 255.0, alpha: 1.0)
-        let headerShade = NSColor(srgbRed: 29.0 / 255.0, green: 111.0 / 255.0, blue: 232.0 / 255.0, alpha: 1.0)
-        view.apply(prefersLightInk: true, sampledColor: topShade, fixedHeaderColor: headerShade, animated: false)
-
-        let stops = view.tintGradientColorStopsForTesting
-        XCTAssertEqual(stops.count, 12)
-        // Top 0..22pt stays black even for a saturated blue page.
-        let fadeStartLoc = (Double(SafariMetrics.toolbarHeight) - ToolbarGlassView.headerBlendHeight) / Double(SafariMetrics.toolbarHeight)
-        XCTAssertEqual(stops.first!.location, 0.0, accuracy: 0.001)
-        XCTAssertEqual(stops.first!.red, 0, accuracy: 0.01)
-        XCTAssertEqual(stops[1].location, fadeStartLoc, accuracy: 0.001)
-        XCTAssertEqual(stops[1].red, 0, accuracy: 0.01)
-        XCTAssertEqual(stops[1].green, 0, accuracy: 0.001)
-        XCTAssertEqual(stops[1].blue, 0, accuracy: 0.001)
-        // The composite must approach the header monotonically, with no dark stripe.
-        let mid = stops[6]
-        XCTAssertEqual(mid.red * mid.alpha, 14.5 / 255.0, accuracy: 0.001)
-        let composite = stops.map { $0.red * $0.alpha + (29.0 / 255.0) * (1 - $0.alpha) }
-        for (a, b) in zip(composite, composite.dropFirst()) {
-            XCTAssertLessThanOrEqual(a, b + 0.0001)
-        }
-        XCTAssertEqual(mid.alpha, 0.60, accuracy: 0.001)
-        // Bottom (y = 52pt) arrives at the exact header shade
-        XCTAssertEqual(stops.last!.location, 1.0, accuracy: 0.001)
-        XCTAssertEqual(stops.last!.red, 29.0 / 255.0, accuracy: 0.01)
-        XCTAssertEqual(stops.last!.green, 111.0 / 255.0, accuracy: 0.01)
-        XCTAssertEqual(stops.last!.alpha, 1.0, accuracy: 0.001)
-
-        XCTAssertEqual(stops[0].alpha, 0.20, accuracy: 0.001)
-        XCTAssertEqual(view.backdropMaskStopsForTesting.last?.alpha, 1)
-        view.apply(prefersLightInk: true, sampledColor: headerShade,
-                   fixedHeaderColor: headerShade.withAlphaComponent(0.75), animated: false)
-        XCTAssertEqual(view.tintGradientColorStopsForTesting.first!.alpha, 0.15, accuracy: 0.001)
-        XCTAssertEqual(view.tintGradientColorStopsForTesting.last!.alpha, 0.75, accuracy: 0.001)
-        view.apply(prefersLightInk: true, sampledColor: topShade, animated: false)
-        view.setScrolling(true)
-        XCTAssertLessThan(view.pageTintOpacity, 0.5)
-        view.apply(prefersLightInk: true, sampledColor: topShade, fixedHeaderColor: headerShade, animated: false)
-        XCTAssertEqual(view.pageTintOpacity, 1)
-        view.apply(prefersLightInk: false, sampledColor: NSColor(srgbRed: 1, green: 0.98, blue: 0.88, alpha: 1), animated: false)
-        XCTAssertEqual(view.tintGradientColorStopsForTesting[0].blue, 1, accuracy: 0.001)
-        XCTAssertLessThan(view.pageTintOpacity, 0.5)
-        view.setScrolling(false)
-        XCTAssertEqual(view.pageTintOpacity, 1)
-        let free = view.tintGradientColorStopsForTesting
-        XCTAssertEqual(free.first!.alpha, 0.90, accuracy: 0.001)
-        XCTAssertEqual(free.last?.alpha, 0)
-        XCTAssertEqual(view.backdropMaskStopsForTesting.last?.alpha, 0)
-        for (a, b) in zip(free, free.dropFirst()) {
-            XCTAssertGreaterThanOrEqual(a.alpha, b.alpha)
-        }
     }
 }

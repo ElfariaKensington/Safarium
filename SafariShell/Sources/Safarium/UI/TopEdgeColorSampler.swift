@@ -23,12 +23,6 @@ struct AdaptiveChromeTheme: Equatable {
         }
     }
 
-    // Keep the dark material translucent over mid-gray without fading its labels.
-    var toolbarMaterialOpacity: CGFloat {
-        guard prefersLightInk && BrowserSettings.shared.isSoftEdgeToolbarActive else { return 1 }
-        return 1 - 0.34 * min(1, relativeLuminance / 0.38)
-    }
-
     var primaryInkColor: NSColor {
         prefersLightInk
             ? NSColor.white.withAlphaComponent(0.94)
@@ -132,17 +126,14 @@ final class AdaptiveChromeController {
     func apply(sample: TopEdgeColorSample, animated: Bool = true, scrolling: Bool = false, isStartPage: Bool = false) {
         let lum = sample.relativeLuminance
         let nextLightInk: Bool
-        // Reserve light controls' background style for near-white surfaces.
-        // Two thresholds keep slight video luminance changes from flipping the controls.
-        let soft = BrowserSettings.shared.isSoftEdgeToolbarActive
         if isStartPage {
             // The native canvas is stable. Its contrast must not depend on
             // the last website's ink or the video/scroll hysteresis band.
             nextLightInk = lum < SafariMetrics.luminanceSwitchToLightInkThreshold
         } else if currentTheme.prefersLightInk {
-            nextLightInk = lum <= (soft ? 0.88 : SafariMetrics.luminanceSwitchToDarkInkThreshold)
+            nextLightInk = lum <= SafariMetrics.luminanceSwitchToDarkInkThreshold
         } else {
-            nextLightInk = lum < (soft ? 0.80 : SafariMetrics.luminanceSwitchToLightInkThreshold)
+            nextLightInk = lum < SafariMetrics.luminanceSwitchToLightInkThreshold
         }
 
         // Skip redundant CATransactions when color & luminance state did not meaningfully change

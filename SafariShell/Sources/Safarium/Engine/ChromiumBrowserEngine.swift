@@ -691,7 +691,6 @@ final class ChromiumTabAdapter: NSObject, BrowserTabEngine, SXBrowserTabDelegate
 
     func setRefractiveGlassToolbar(_ enabled: Bool) {
         sxTab?.refractiveGlassToolbar = enabled
-        sxTab?.softEdgeToolbar = BrowserSettings.shared.isSoftEdgeToolbarActive
     }
 
     func setPageZoomFactor(_ factor: Double) {

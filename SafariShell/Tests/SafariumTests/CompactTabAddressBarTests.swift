@@ -96,6 +96,24 @@ final class CompactTabAddressBarTests: HermeticTestCase {
         window = nil
     }
 
+    func testSelectedTabUsesNeutralOutlineInBothThemes() throws {
+        let unwrappedBar = try XCTUnwrap(bar)
+        let surface: NSView = try XCTUnwrap(uiPrivate(unwrappedBar, "activePillSurfaceView"))
+        load([item("Other"),
+              TabPresentationItem(id: "selected", title: "Selected", url: nil, favicon: nil,
+                                  isLoading: false, progress: 0, isActive: false, isSelected: true),
+              TabPresentationItem(id: "active", title: "Active", url: URL(string: "https://example.com"),
+                                  favicon: nil, isLoading: false, progress: 0, isActive: true, isSelected: true)])
+        for theme in [AdaptiveChromeTheme.defaultLight, .defaultDark] {
+            bar.apply(theme: theme, animated: false)
+            let border = try XCTUnwrap(surface.layer?.borderColor)
+            let color = try XCTUnwrap(NSColor(cgColor: border)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(color.redComponent, color.greenComponent, accuracy: 0.001)
+            XCTAssertEqual(color.blueComponent, color.greenComponent, accuracy: 0.001)
+            XCTAssertGreaterThan(surface.layer?.borderWidth ?? 0, 0)
+        }
+    }
+
     // MARK: - helpers
 
     private func item(_ id: String, active: Bool = false, pinned: Bool = false, url: String? = nil,

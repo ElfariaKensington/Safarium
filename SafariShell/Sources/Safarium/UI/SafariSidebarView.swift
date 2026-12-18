@@ -382,7 +382,7 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
         }
     }
 
-    func apply(theme: AdaptiveChromeTheme, animated: Bool, toolbar: ToolbarGlassView? = nil) {
+    func apply(theme: AdaptiveChromeTheme, animated: Bool) {
         let wasDark = currentTheme.prefersLightInk
         currentTheme = theme
         let dark = theme.prefersLightInk
@@ -390,7 +390,7 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
         visualEffectView.appearance = theme.preferredAppearance
         headerCapsule.apply(theme: theme, animated: animated)
 
-        applyTintColor(theme.sampledColor, prefersLightInk: dark, animated: animated, toolbar: toolbar)
+        applyTintColor(theme.sampledColor, prefersLightInk: dark, animated: animated)
         CATransaction.begin()
         CATransaction.setAnimationDuration(animated ? SafariMetrics.topEdgeTintAnimationDuration : 0.0)
         separatorLine.layer?.backgroundColor = dark
@@ -404,13 +404,9 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
     }
 
     /// Lightweight GPU-only tint update for active scroll or fixed-header color sync (avoids AppKit rebuilds).
-    func applyTintColor(_ color: NSColor, prefersLightInk: Bool, animated: Bool, toolbar: ToolbarGlassView? = nil) {
+    func applyTintColor(_ color: NSColor, prefersLightInk: Bool, animated: Bool) {
         let srgb = color.usingColorSpace(.sRGB) ?? color
         guard let layer = darkTintOverlay.layer else { return }
-        if let toolbar, let top = toolbar.softEdgeTopColor {
-            ToolbarGlassView.applySideTint(top.cgColor, to: layer, duration: animated ? toolbar.lastTintDuration : 0)
-            return
-        }
         let tintColor: NSColor
         if prefersLightInk {
             let base = srgb.blended(withFraction: 0.35, of: NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0))

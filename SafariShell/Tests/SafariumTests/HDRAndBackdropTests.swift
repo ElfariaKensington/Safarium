@@ -86,7 +86,7 @@ final class HDRAndBackdropTests: HermeticTestCase {
 
     // MARK: ToolbarGlassView shape
 
-    func testGlassCoversToolbarPlusSoftEdge() {
+    func testGlassCoversToolbar() {
         XCTAssertEqual(ToolbarGlassView.edgeHeight, 0)
         XCTAssertEqual(ToolbarGlassView.totalHeight, SafariMetrics.toolbarHeight)
         XCTAssertEqual(ToolbarGlassView.refractiveEdgeHeight, 26)

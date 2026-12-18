@@ -3647,7 +3647,6 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         } else {
             CATransaction.setDisableActions(true)
         }
-        activePillGlassView?.alphaValue = isEditingAddress || isPrivateMode ? 1 : theme.toolbarMaterialOpacity
         var showSinglePillSDROutline = false
         var showSinglePillLightHairline = false
         if isEditingAddress {
@@ -3731,14 +3730,7 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             gv.effectIsInteractive = isStandalone
             gv.cornerRadius = activePillSurfaceView.layer?.cornerRadius ?? SafariMetrics.tabInnerCornerRadius
             var pillGlassTint: NSColor? = nil
-            if theme.prefersLightInk && BrowserSettings.shared.isSoftEdgeToolbarActive {
-                pillGlassTint = isStandalone ? theme.glassTintColor : NSColor.black.withAlphaComponent(0.12)
-                activePillSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
-                activePillSurfaceView.layer?.borderWidth = 0
-                activePillSurfaceView.layer?.shadowOpacity = 0
-                activePillSurfaceView.layer?.shadowPath = nil
-                showSinglePillSDROutline = hdrDisabled
-            } else if !isWindowFocused {
+            if !isWindowFocused {
                 if isStandalone {
                     activePillGlassHost.isHidden = false
                     if hdrDisabled {
@@ -3918,7 +3910,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
         activePillHoverTintView.layer?.cornerRadius = hoverRadius
         if items.first(where: { $0.isActive })?.isSelected == true {
             activePillSurfaceView.layer?.borderWidth = 1.5
-            activePillSurfaceView.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+            activePillSurfaceView.layer?.borderColor = (pillLightInk ? NSColor.white : .black)
+                .withAlphaComponent(pillLightInk ? 0.36 : 0.26).cgColor
         }
         CATransaction.commit()
 
@@ -4564,9 +4557,10 @@ private final class CompactInactiveTabView: NSView {
         } else if isSelected {
             let r = bounds.insetBy(dx: SafariMetrics.tabInnerInset, dy: SafariMetrics.tabInnerInset)
             let selPath = NSBezierPath(roundedRect: r, xRadius: r.height * 0.5, yRadius: r.height * 0.5)
-            NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.28 : 0.16).setFill()
+            let selection = isDark ? NSColor.white : .black
+            selection.withAlphaComponent(isDark ? 0.15 : 0.10).setFill()
             selPath.fill()
-            NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.68 : 0.52).setStroke()
+            selection.withAlphaComponent(isDark ? 0.26 : 0.18).setStroke()
             selPath.lineWidth = 1.0
             selPath.stroke()
         } else if isTabHovered || springLoadHighlight == .standard {

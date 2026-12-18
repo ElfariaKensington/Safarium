@@ -37,6 +37,31 @@ final class DownloadAnimationTests: HermeticTestCase {
         return url.path
     }
 
+    @MainActor
+    func testPopoverFitsTransferDetailsWithoutShrinkingBetweenUpdates() throws {
+        let file = BrowserDownloadItem(id: 1, suggestedFileName: "assets.zpaq", fullPath: nil, url: nil,
+                                       totalBytes: 5_830_000_000, receivedBytes: 1_590_000_000,
+                                       percentComplete: 27, isInProgress: true, isComplete: false, isCanceled: false)
+        let panel = SafariDownloadsPopoverViewController(items: [file], speeds: [1: 26_000_000])
+        let view = panel.view
+        view.layoutSubtreeIfNeeded()
+        let width = panel.preferredContentSize.width
+        XCTAssertGreaterThanOrEqual(width, 533)
+        XCTAssertEqual(view.bounds.width, width)
+        let list = try XCTUnwrap(view.subviews.compactMap { $0 as? NSScrollView }.first?.documentView)
+        let row = try XCTUnwrap(list.subviews.first)
+        var previousWidth = width
+        for speed in [26_000_000.0, 410_000, 0] {
+            panel.update(items: [file], speeds: [1: speed])
+            let text = try XCTUnwrap(uiPrivate(row, "status", as: String.self))
+            let measured = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)])
+            XCTAssertGreaterThanOrEqual(panel.preferredContentSize.width - 152.5, measured.width)
+            XCTAssertGreaterThanOrEqual(panel.preferredContentSize.width, previousWidth)
+            previousWidth = panel.preferredContentSize.width
+            if speed > 0 { XCTAssertTrue(text.contains("remaining")) }
+        }
+    }
+
     // MARK: On-disk progress file detection
 
     func testPrefersCrdownloadCandidateOverFinalPath() {
