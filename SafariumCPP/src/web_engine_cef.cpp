@@ -2589,7 +2589,7 @@ public:
         if (!browser || !browser->GetHost()) return nullptr;
         auto host = browser->GetHost();
         CefWindowInfo window;
-        window.SetAsWindowless(nullptr);
+        window.SetAsWindowless(kNullWindowHandle);
         CefBrowserSettings settings;
         settings.windowless_frame_rate = 60;
         CefPoint point(inspectX, inspectY);
@@ -3236,7 +3236,7 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
         new SafariumCefClient(widthPt, heightPt, scaleFactor, std::move(callbacks));
 
     CefWindowInfo windowInfo;
-    windowInfo.SetAsWindowless(nullptr);
+    windowInfo.SetAsWindowless(kNullWindowHandle);
 
     CefBrowserSettings browserSettings;
     browserSettings.windowless_frame_rate = 120;
