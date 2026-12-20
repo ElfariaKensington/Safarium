@@ -1,0 +1,304 @@
+cmake_minimum_required(VERSION 3.20)
+project(SafariumCPP LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(SAFARIUM_LIQUIDGLASS_DIR "" CACHE PATH "Path to local LiquidGlassCPP checkout")
+if(NOT SAFARIUM_LIQUIDGLASS_DIR)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../LiquidGlassCPP/CMakeLists.txt")
+        set(SAFARIUM_LIQUIDGLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../LiquidGlassCPP")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/LiquidGlassCPP/CMakeLists.txt")
+        set(SAFARIUM_LIQUIDGLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/LiquidGlassCPP")
+    endif()
+endif()
+
+set(LG_BUILD_DEMO OFF CACHE BOOL "" FORCE)
+
+if(SAFARIUM_LIQUIDGLASS_DIR AND EXISTS "${SAFARIUM_LIQUIDGLASS_DIR}/CMakeLists.txt")
+    message(STATUS "SafariumCPP: Using local LiquidGlassCPP at ${SAFARIUM_LIQUIDGLASS_DIR}")
+    add_subdirectory("${SAFARIUM_LIQUIDGLASS_DIR}" "${CMAKE_BINARY_DIR}/LiquidGlassCPP")
+    set(LG_SOURCE_DIR "${SAFARIUM_LIQUIDGLASS_DIR}")
+else()
+    message(FATAL_ERROR
+        "LiquidGlassCPP not found. Pass -DSAFARIUM_LIQUIDGLASS_DIR=/path/to/LiquidGlassCPP "
+        "or place it in third_party/LiquidGlassCPP.")
+endif()
+
+if(APPLE)
+    set(SAFARIUM_SHADER_FILE "${LG_SOURCE_DIR}/src/shaders.metal")
+elseif(WIN32)
+    set(SAFARIUM_SHADER_FILE "${LG_SOURCE_DIR}/src/shaders.hlsl")
+elseif(UNIX)
+    set(SAFARIUM_SHADER_FILE "${LG_SOURCE_DIR}/src/shaders.glsl")
+endif()
+
+set(BROWSER_CORE "${CMAKE_CURRENT_SOURCE_DIR}/../BrowserCore/src")
+set_source_files_properties("${BROWSER_CORE}/SXPrivacyEngine.mm" PROPERTIES LANGUAGE CXX)
+if(WIN32)
+    # CEF 158's sandbox bootstrap loads the matching client DLL by basename.
+    add_library(SafariumCPP SHARED)
+    set_target_properties(SafariumCPP PROPERTIES PREFIX "")
+else()
+    add_executable(SafariumCPP)
+endif()
+target_sources(SafariumCPP PRIVATE
+    "${BROWSER_CORE}/SXPrivacyEngine.mm"
+    src/main.cpp
+    src/browser_toolbar.cpp
+    src/browser_settings.cpp
+    src/browsing_stores.cpp
+    src/privacy_engine.cpp
+    src/web_engine_cef.cpp
+    src/safarium_app.cpp
+)
+
+target_include_directories(SafariumCPP PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${BROWSER_CORE}")
+target_link_libraries(SafariumCPP PRIVATE LiquidGlass)
+
+if(MINGW)
+    # Use the SQLite implementation shipped with Windows. Only the header is needed.
+    find_path(SQLite3_INCLUDE_DIR sqlite3.h REQUIRED)
+    set(sqlite_def "${CMAKE_CURRENT_SOURCE_DIR}/cmake/winsqlite3.def")
+    set(sqlite_import "${CMAKE_CURRENT_BINARY_DIR}/libwinsqlite3.a")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${sqlite_def}")
+    execute_process(COMMAND "${CMAKE_DLLTOOL}" -d "${sqlite_def}" -l "${sqlite_import}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+    add_library(SQLite3::SQLite3 STATIC IMPORTED)
+    set_target_properties(SQLite3::SQLite3 PROPERTIES IMPORTED_LOCATION "${sqlite_import}"
+                          INTERFACE_INCLUDE_DIRECTORIES "${SQLite3_INCLUDE_DIR}")
+else()
+    find_package(SQLite3 REQUIRED)
+endif()
+target_link_libraries(SafariumCPP PRIVATE SQLite3::SQLite3)
+if(WIN32)
+    target_link_libraries(SafariumCPP PRIVATE shlwapi bcrypt shell32)
+    target_compile_definitions(SafariumCPP PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MINGW)
+        target_link_options(SafariumCPP PRIVATE -static)
+    endif()
+elseif(UNIX AND NOT APPLE)
+    find_package(Threads REQUIRED)
+    target_link_libraries(SafariumCPP PRIVATE Threads::Threads)
+endif()
+
+# Cross-platform Chromium Embedded Framework (CEF) OSR engine integration (macOS, Windows, Linux)
+set(SAFARIUM_CEF_ROOT "" CACHE PATH "Path to CEF binary distribution root (containing include/cef_app.h)")
+set(SAFARIUM_CEF_WRAPPER "" CACHE FILEPATH "Path to prebuilt libcef_dll_wrapper static library")
+
+if(NOT SAFARIUM_CEF_ROOT)
+    if(APPLE)
+        set(SAFARIUM_CEF_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../BrowserCore/third_party/cef")
+    elseif(WIN32)
+        file(GLOB _cef_win_candidates "${CMAKE_CURRENT_SOURCE_DIR}/../build/cef-prebuilt/*windows64*/include/cef_app.h")
+        if(_cef_win_candidates)
+            list(GET _cef_win_candidates 0 _cef_header)
+            get_filename_component(SAFARIUM_CEF_ROOT "${_cef_header}/../.." ABSOLUTE)
+        endif()
+    elseif(UNIX)
+        file(GLOB _cef_lin_candidates "${CMAKE_CURRENT_SOURCE_DIR}/../build/cef-prebuilt/*linux*")
+        if(_cef_lin_candidates)
+            list(GET _cef_lin_candidates 0 SAFARIUM_CEF_ROOT)
+        endif()
+    endif()
+endif()
+
+if(NOT SAFARIUM_CEF_WRAPPER AND SAFARIUM_CEF_ROOT)
+    if(APPLE)
+        set(SAFARIUM_CEF_WRAPPER "${CMAKE_CURRENT_SOURCE_DIR}/../BrowserCore/build/libcef_dll_wrapper/libcef_dll_wrapper.a")
+    elseif(WIN32)
+        if(EXISTS "${SAFARIUM_CEF_ROOT}/build/libcef_dll_wrapper/Release/libcef_dll_wrapper.lib")
+            set(SAFARIUM_CEF_WRAPPER "${SAFARIUM_CEF_ROOT}/build/libcef_dll_wrapper/Release/libcef_dll_wrapper.lib")
+        elseif(EXISTS "${SAFARIUM_CEF_ROOT}/Release/libcef_dll_wrapper.lib")
+            set(SAFARIUM_CEF_WRAPPER "${SAFARIUM_CEF_ROOT}/Release/libcef_dll_wrapper.lib")
+        elseif(EXISTS "${SAFARIUM_CEF_ROOT}/libcef_dll_wrapper/libcef_dll_wrapper.lib")
+            set(SAFARIUM_CEF_WRAPPER "${SAFARIUM_CEF_ROOT}/libcef_dll_wrapper/libcef_dll_wrapper.lib")
+        endif()
+    elseif(UNIX)
+        if(EXISTS "${SAFARIUM_CEF_ROOT}/build/libcef_dll_wrapper/libcef_dll_wrapper.a")
+            set(SAFARIUM_CEF_WRAPPER "${SAFARIUM_CEF_ROOT}/build/libcef_dll_wrapper/libcef_dll_wrapper.a")
+        elseif(EXISTS "${SAFARIUM_CEF_ROOT}/libcef_dll_wrapper/libcef_dll_wrapper.a")
+            set(SAFARIUM_CEF_WRAPPER "${SAFARIUM_CEF_ROOT}/libcef_dll_wrapper/libcef_dll_wrapper.a")
+        endif()
+    endif()
+endif()
+
+set(_safarium_cef_wrapper_target "")
+if(SAFARIUM_CEF_ROOT AND EXISTS "${SAFARIUM_CEF_ROOT}/include/cef_app.h")
+    if(SAFARIUM_CEF_WRAPPER AND EXISTS "${SAFARIUM_CEF_WRAPPER}")
+        set(_safarium_cef_wrapper_target "${SAFARIUM_CEF_WRAPPER}")
+    elseif(EXISTS "${SAFARIUM_CEF_ROOT}/libcef_dll/wrapper/libcef_dll_wrapper.cc")
+        # Build libcef_dll_wrapper directly from source when no prebuilt wrapper archive is present
+        file(GLOB _cef_wrap_srcs
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/shutdown_checker.cc"
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/transfer_util.cc"
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/base/*.cc"
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/cpptoc/*.cc"
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/cpptoc/views/*.cc"
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/cpptoc/test/*.cc"
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/ctocpp/*.cc"
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/ctocpp/views/*.cc"
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/ctocpp/test/*.cc"
+            "${SAFARIUM_CEF_ROOT}/libcef_dll/wrapper/*.cc"
+        )
+        list(FILTER _cef_wrap_srcs EXCLUDE REGEX "libcef_dll_dylib\.cc$")
+        if(NOT WIN32)
+            list(FILTER _cef_wrap_srcs EXCLUDE REGEX "_win\.cc$")
+        endif()
+        if(NOT APPLE)
+            list(FILTER _cef_wrap_srcs EXCLUDE REGEX "_mac\.(cc|mm)$")
+        endif()
+        # Exclude DLL-side cpptoc/ctocpp stubs if libcef_dll was copied raw without make_distrib.py
+        set(_cef_wrap_client_srcs "")
+        foreach(_src ${_cef_wrap_srcs})
+            string(REGEX REPLACE "\.cc$" ".h" _hdr "${_src}")
+            set(_is_dll_only OFF)
+            if(_src MATCHES "/(cpptoc|ctocpp)/" AND EXISTS "${_hdr}")
+                file(READ "${_hdr}" _hdr_head LIMIT 1200)
+                if(_hdr_head MATCHES "BUILDING_CEF_SHARED")
+                    set(_is_dll_only ON)
+                endif()
+            endif()
+            if(NOT _is_dll_only)
+                list(APPEND _cef_wrap_client_srcs "${_src}")
+            endif()
+        endforeach()
+        add_library(safarium_libcef_dll_wrapper STATIC ${_cef_wrap_client_srcs})
+        target_compile_definitions(safarium_libcef_dll_wrapper PRIVATE WRAPPING_CEF_SHARED)
+        if(WIN32)
+            target_compile_definitions(safarium_libcef_dll_wrapper PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_compile_definitions(safarium_libcef_dll_wrapper PRIVATE UNICODE _UNICODE)
+            if(MINGW)
+                set_source_files_properties("${SAFARIUM_CEF_ROOT}/libcef_dll/base/cef_logging.cc" PROPERTIES COMPILE_OPTIONS "-include;cstdint")
+            endif()
+        endif()
+        target_include_directories(safarium_libcef_dll_wrapper PUBLIC "${SAFARIUM_CEF_ROOT}")
+        set(_safarium_cef_wrapper_target safarium_libcef_dll_wrapper)
+    endif()
+endif()
+
+if(SAFARIUM_CEF_ROOT AND EXISTS "${SAFARIUM_CEF_ROOT}/include/cef_app.h" AND _safarium_cef_wrapper_target)
+    message(STATUS "SafariumCPP: CEF OSR (${SAFARIUM_CEF_ROOT})")
+
+    target_include_directories(SafariumCPP PRIVATE "${SAFARIUM_CEF_ROOT}")
+    target_link_libraries(SafariumCPP PRIVATE "${_safarium_cef_wrapper_target}")
+    if(WIN32)
+        target_link_libraries(SafariumCPP PRIVATE wintrust crypt32)
+        if(NOT EXISTS "${SAFARIUM_CEF_ROOT}/Release/libcef.dll" OR NOT EXISTS "${SAFARIUM_CEF_ROOT}/Resources/icudtl.dat")
+            message(FATAL_ERROR "The Windows CEF distribution is missing libcef.dll or Resources/icudtl.dat")
+        endif()
+        if(EXISTS "${SAFARIUM_CEF_ROOT}/Release/libcef.dll.lib")
+            target_link_libraries(SafariumCPP PRIVATE "${SAFARIUM_CEF_ROOT}/Release/libcef.dll.lib")
+        elseif(EXISTS "${SAFARIUM_CEF_ROOT}/Release/libcef.lib")
+            target_link_libraries(SafariumCPP PRIVATE "${SAFARIUM_CEF_ROOT}/Release/libcef.lib")
+        else()
+            message(FATAL_ERROR "CEF import library missing in ${SAFARIUM_CEF_ROOT}/Release")
+        endif()
+        if(NOT EXISTS "${SAFARIUM_CEF_ROOT}/Release/bootstrap.exe")
+            message(FATAL_ERROR "Windows requires the sandbox bootstrap from the matching CEF distribution")
+        endif()
+        add_custom_command(TARGET SafariumCPP POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${SAFARIUM_CEF_ROOT}/Release/bootstrap.exe" "$<TARGET_FILE_DIR:SafariumCPP>/SafariumCPP.exe")
+        foreach(notice LICENSE.txt CREDITS.html)
+            if(EXISTS "${SAFARIUM_CEF_ROOT}/${notice}")
+                add_custom_command(TARGET SafariumCPP POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${SAFARIUM_CEF_ROOT}/${notice}" "$<TARGET_FILE_DIR:SafariumCPP>/CEF-${notice}")
+            endif()
+        endforeach()
+        # Copy CEF Windows runtime DLLs, V8/Vulkan assets, and Resources alongside SafariumCPP.exe
+        file(GLOB _cef_win_runtime
+            "${SAFARIUM_CEF_ROOT}/Release/*.dll"
+            "${SAFARIUM_CEF_ROOT}/Release/*.bin"
+            "${SAFARIUM_CEF_ROOT}/Release/*.json"
+        )
+        foreach(_f ${_cef_win_runtime})
+            add_custom_command(TARGET SafariumCPP POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_f}" "$<TARGET_FILE_DIR:SafariumCPP>/"
+            )
+        endforeach()
+        if(EXISTS "${SAFARIUM_CEF_ROOT}/Resources")
+            add_custom_command(TARGET SafariumCPP POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_directory "${SAFARIUM_CEF_ROOT}/Resources" "$<TARGET_FILE_DIR:SafariumCPP>/"
+                COMMENT "Copying CEF Resources alongside SafariumCPP"
+            )
+        endif()
+    elseif(UNIX AND NOT APPLE AND EXISTS "${SAFARIUM_CEF_ROOT}/Release/libcef.so")
+        target_link_libraries(SafariumCPP PRIVATE "${SAFARIUM_CEF_ROOT}/Release/libcef.so")
+        set_target_properties(SafariumCPP PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+        file(GLOB _cef_lin_runtime
+            "${SAFARIUM_CEF_ROOT}/Release/*.so*"
+            "${SAFARIUM_CEF_ROOT}/Release/*.bin"
+            "${SAFARIUM_CEF_ROOT}/Release/*.json"
+        )
+        foreach(_f ${_cef_lin_runtime})
+            add_custom_command(TARGET SafariumCPP POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_f}" "$<TARGET_FILE_DIR:SafariumCPP>/"
+            )
+        endforeach()
+        if(EXISTS "${SAFARIUM_CEF_ROOT}/Resources")
+            add_custom_command(TARGET SafariumCPP POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_directory "${SAFARIUM_CEF_ROOT}/Resources" "$<TARGET_FILE_DIR:SafariumCPP>/"
+                COMMENT "Copying CEF Resources alongside SafariumCPP"
+            )
+        endif()
+    endif()
+else()
+    message(FATAL_ERROR "A working CEF distribution and wrapper are required. Set SAFARIUM_CEF_ROOT and optionally SAFARIUM_CEF_WRAPPER.")
+endif()
+
+if(APPLE)
+    target_compile_options(SafariumCPP PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -mmacosx-version-min=14.0)
+elseif(WIN32)
+    if(MSVC)
+        target_compile_options(SafariumCPP PRIVATE /W3 /utf-8 /EHsc)
+    else()
+        target_compile_options(SafariumCPP PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+    endif()
+elseif(UNIX)
+    target_compile_options(SafariumCPP PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+endif()
+
+add_custom_command(TARGET SafariumCPP POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${SAFARIUM_SHADER_FILE}"
+        "$<TARGET_FILE_DIR:SafariumCPP>/"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/Assets/Components"
+        "$<TARGET_FILE_DIR:SafariumCPP>/Assets/Components"
+    COMMENT "Copying LiquidGlass shader and SafariShell components"
+)
+
+if(APPLE)
+    target_compile_definitions(SafariumCPP PRIVATE SAFARIUM_BUNDLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../build/Safarium.app")
+endif()
+include(cmake/DistractionScripts.cmake)
+
+if(WIN32)
+    set(launch_path "$<TARGET_FILE_DIR:SafariumCPP>/SafariumCPP.exe")
+else()
+    set(launch_path "$<TARGET_FILE:SafariumCPP>")
+endif()
+add_custom_target(preview
+    COMMAND "${launch_path}"
+    DEPENDS SafariumCPP
+    WORKING_DIRECTORY "$<TARGET_FILE_DIR:SafariumCPP>"
+    USES_TERMINAL VERBATIM)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(SafariumStoreTests tests/stores.cpp src/browser_settings.cpp src/browsing_stores.cpp
+        src/privacy_engine.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
+    target_include_directories(SafariumStoreTests PRIVATE src "${BROWSER_CORE}")
+    target_link_libraries(SafariumStoreTests PRIVATE SQLite3::SQLite3)
+    if(WIN32)
+        target_compile_definitions(SafariumStoreTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(SafariumStoreTests PRIVATE bcrypt)
+        if(MINGW)
+            target_link_options(SafariumStoreTests PRIVATE -static)
+        endif()
+    endif()
+    add_test(NAME SafariumStoreTests COMMAND SafariumStoreTests)
+endif()

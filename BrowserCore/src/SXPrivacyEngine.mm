@@ -1,7 +1,11 @@
 // SXPrivacyEngine.mm
 // Comprehensive C++/Objective-C++ privacy engine for Safarium BrowserCore.
 
-#import "SXPrivacyEngine.h"
+#include "SXPrivacyEngine.h"
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#endif
 
 #include <stdlib.h>
 #include <algorithm>
@@ -741,6 +745,7 @@ std::string URLDecodeLower(std::string_view s) {
   return out;
 }
 
+#ifdef __OBJC__
 bool ReadBoolDefault(NSUserDefaults* ud, NSString* key, bool fallback) {
   id val = [ud objectForKey:key];
   if (val == nil) return fallback;
@@ -784,6 +789,8 @@ void PopulateHostSetFromPolicy(NSDictionary<NSString*, id>* policy,
     }
   }
 }
+
+#endif
 
 bool HostMatchesDomainOrSubdomain(std::string_view host, std::string_view domain) {
   if (host == domain) return true;
@@ -1097,7 +1104,13 @@ SXPrivacyEngine::SXPrivacyEngine()
 
 std::string SXPrivacyEngine::GenerateRandomHexSalt32() {
   uint8_t bytes[16] = {};
+#ifdef _WIN32
+  if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+    std::abort();
+  }
+#else
   arc4random_buf(bytes, sizeof(bytes));
+#endif
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
   out.reserve(32);
@@ -1108,6 +1121,7 @@ std::string SXPrivacyEngine::GenerateRandomHexSalt32() {
   return out;
 }
 
+#ifdef __OBJC__
 void SXPrivacyEngine::InitializeDefaultsFromUserDefaults() {
   @autoreleasepool {
     NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
@@ -1194,6 +1208,8 @@ std::shared_ptr<const PolicySnapshot> SXPrivacyEngine::UpdatePolicyFromDictionar
   }
   return next;
 }
+
+#endif
 
 std::shared_ptr<const PolicySnapshot> SXPrivacyEngine::Snapshot() const {
   std::lock_guard<std::mutex> lock(policy_mutex_);

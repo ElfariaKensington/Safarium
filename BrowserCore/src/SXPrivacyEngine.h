@@ -4,7 +4,9 @@
 
 #pragma once
 
+#ifdef __OBJC__
 #import <Foundation/Foundation.h>
+#endif
 
 #include <memory>
 #include <mutex>
@@ -81,12 +83,14 @@ class SXPrivacyEngine {
  public:
   static SXPrivacyEngine& Shared();
 
+#ifdef __OBJC__
   // Reads initial policy from NSUserDefaults; call from main thread during runtime init.
   void InitializeDefaultsFromUserDefaults();
 
   // Replaces the immutable policy snapshot atomically from an Objective-C dictionary.
   std::shared_ptr<const PolicySnapshot> UpdatePolicyFromDictionary(NSDictionary<NSString*, id>* policy);
 
+#endif
   // Fast thread-safe snapshot accessor for TID_IO / TID_UI.
   std::shared_ptr<const PolicySnapshot> Snapshot() const;
 
