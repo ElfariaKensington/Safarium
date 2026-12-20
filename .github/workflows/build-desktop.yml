@@ -60,12 +60,18 @@ jobs:
           tar -xjf $archive.FullName -C build/cef-prebuilt
           Remove-Item $archive.FullName -Force
 
+      - name: Install SQLite3 via vcpkg
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sqlite3:x64-windows
+
       - name: Configure Safarium (Windows x64)
         shell: pwsh
         run: |
           $cefDir = Get-ChildItem -Path build/cef-prebuilt -Directory -Filter "*windows64*" | Select-Object -First 1
           if (-not $cefDir) { throw "Extracted Windows CEF directory not found" }
           cmake -S SafariumCPP -B build-win -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             -DSAFARIUM_LIQUIDGLASS_DIR="$PWD/LiquidGlassCPP" `
             -DSAFARIUM_CEF_ROOT="$($cefDir.FullName)"
 
