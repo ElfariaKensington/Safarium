@@ -65,7 +65,7 @@ jobs:
         run: |
           $cefDir = Get-ChildItem -Path build/cef-prebuilt -Directory -Filter "*windows64*" | Select-Object -First 1
           if (-not $cefDir) { throw "Extracted Windows CEF directory not found" }
-          cmake -S SafariumCPP -B build-win -G "Visual Studio 17 2022" -A x64 `
+          cmake -S SafariumCPP -B build-win -A x64 `
             -DSAFARIUM_LIQUIDGLASS_DIR="$PWD/LiquidGlassCPP" `
             -DSAFARIUM_CEF_ROOT="$($cefDir.FullName)"
 
@@ -146,6 +146,7 @@ jobs:
             cmake ninja-build pkg-config file bzip2 \
             libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxfixes-dev \
             libgl1-mesa-dev libglu1-mesa-dev \
+            libfreetype-dev libpng-dev libfontconfig1-dev libglib2.0-dev \
             libsqlite3-dev libssl-dev libsecret-1-dev \
             libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 \
             libcups2t64 libdrm2 libgbm1 libasound2t64 libpango-1.0-0 libcairo2
