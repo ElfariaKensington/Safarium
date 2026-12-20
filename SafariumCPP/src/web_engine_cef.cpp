@@ -17,6 +17,7 @@
 #endif
 
 #include "include/cef_app.h"
+#include "include/cef_task.h"
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_context_menu_handler.h"
@@ -38,6 +39,18 @@
 namespace safarium {
 
 namespace {
+
+// A tab can be closed while asynchronous CreateBrowser is still pending.
+// Let Chromium finish OnAfterCreated before tearing down the new browser.
+class CloseCreatedBrowser final : public CefTask {
+    CefRefPtr<CefBrowser> browser_;
+public:
+    explicit CloseCreatedBrowser(CefRefPtr<CefBrowser> browser) : browser_(std::move(browser)) {}
+    void Execute() override {
+        if (browser_->IsValid()) browser_->GetHost()->CloseBrowser(true);
+    }
+    IMPLEMENT_REFCOUNTING(CloseCreatedBrowser);
+};
 
 struct EnginePrivacyConfig {
     std::mutex mu;
@@ -433,7 +446,7 @@ public:
     // CefLifeSpanHandler
     void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
         if (detached_.load()) {
-            browser->GetHost()->CloseBrowser(true);
+            CefPostTask(TID_UI, new CloseCreatedBrowser(browser));
             return;
         }
         std::string pending;

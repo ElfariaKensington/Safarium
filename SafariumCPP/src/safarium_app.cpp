@@ -153,8 +153,8 @@ std::string SafariumApp::extractDomain(const std::string& url) {
     return host;
 }
 
-ToolbarArtwork SafariumApp::makeDomainArtwork(const std::string& domain, uint32_t brandHex) {
-    return [this, domain, brandHex](const ElementContext& c, DrawList& out, Rect r, float a) {
+ToolbarArtwork SafariumApp::makeDomainArtwork(const std::string& domain) {
+    return [this, domain](const ElementContext& c, DrawList& out, Rect r, float a) {
         auto it = images_.find("ico:" + domain);
         if (it != images_.end() && it->second) {
             ImageStyle st;
@@ -164,10 +164,8 @@ ToolbarArtwork SafariumApp::makeDomainArtwork(const std::string& domain, uint32_
             st.radius = 3.5f;
             out.drawImage(it->second, r, st);
         } else {
-            out.uiMainRects.push_back(makeRectCmd(c, r, 3.5f, Vec4::hex(brandHex, a)));
-            std::string mono = domain.empty() ? "?" : std::string(1, (char)std::toupper((unsigned char)domain[0]));
-            putTextCmd(c, out, mono, r.center().x, r.center().y, std::max(8.0f, r.w * 0.58f),
-                       FontWeight::Bold, Vec4::rgba(1, 1, 1, a), 1, 1);
+            putTextCmd(c, out, "sf:globe", r.center().x, r.center().y, std::min(15.f, r.w),
+                       FontWeight::Regular, toolbarInk(c, .6f * a), 1, 1);
         }
     };
 }
@@ -578,7 +576,14 @@ void SafariumApp::setupToolbar() {
         }
     };
 
-    // 5. Tab context menu enrichment (matching Safari/ToolbarPreview)
+    bar_.onTabDetach = [this](int index, Vec2) {
+        if (bar_.tabs.size() <= 1 || index < 0 || index >= (int)bar_.tabs.size()) return;
+        const auto& tab = bar_.tabs[index];
+        auto child = std::make_shared<SafariumApp>(privateMode_);
+        child->navigateActiveTab(tab.address, tab.title);
+        child->toolbar().tabs.front().pinned = tab.pinned;
+        if (openWindow(child, WindowKind::Independent)) closeTab(index);
+    };
     bar_.prepareTabMenu = [this](int index, std::vector<ContextMenu::Item>& items) {
         ContextMenu::Item groups{"Move to Tab Group"};
         ContextMenu::Item create{"New Tab Group with This Tab"};
@@ -594,12 +599,7 @@ void SafariumApp::setupToolbar() {
         }
         ContextMenu::Item move{"Move Tab to New Window"};
         move.enabled = bar_.tabs.size() > 1;
-        move.action = [this, index] {
-            if (index < 0 || index >= (int)bar_.tabs.size()) return;
-            auto child = std::make_shared<SafariumApp>(privateMode_);
-            child->navigateActiveTab(bar_.tabs[index].address, bar_.tabs[index].title);
-            if (openWindow(child, WindowKind::Independent)) closeTab(index);
-        };
+        move.action = [this, index] { bar_.onTabDetach(index, {}); };
         if (items.size() >= 2 && !privateMode_) items.insert(items.end() - 2, {move, groups});
     };
 
@@ -612,25 +612,40 @@ void SafariumApp::setupToolbar() {
         handleAddressPanelInput(ev, b);
     };
 
-    // 7. Detached Tab Drag Preview (renders real web frame when available, else clean themed card)
     bar_.drawDragPreview = [this](const ElementContext& c, DrawList& out, int index, Rect b) {
         if (index < 0 || index >= (int)bar_.tabs.size()) return;
-        bool isStart = bar_.tabs[index].address.empty();
-        if (!isStart && index < (int)webTabs_.size() && webTabs_[index].frame) {
-            ImageStyle st;
-            st.layer = ImageLayer::Overlay;
-            st.scale = ImageScale::Fill;
-            st.radius = 6.0f;
-            out.drawImage(webTabs_[index].frame, b, st);
-        } else {
-            out.uiOverlayRects.push_back(makeRectCmd(c, b, 6.0f, Vec4::hex(c.darkMode ? 0x1C1C1E : 0xF2F2F7)));
-            std::string label = isStart ? "Start Page" : extractDomain(bar_.tabs[index].address);
-            putTextCmd(c, out, label, b.center().x, b.center().y, 12.0f, FontWeight::Semibold,
-                       Vec4::hex(c.darkMode ? 0xffffff : 0x1d1d1f, 0.78f), 1, 2);
+        const auto& tab = bar_.tabs[index];
+        const bool start = tab.address.empty();
+        if (!start && !tab.address.starts_with("safarium://") && index < (int)webTabs_.size()) {
+            auto& slot = webTabs_[index];
+            if (slot.tab) slot.tab->consumeFrame(slot.frame);
+            if (slot.frame) {
+                ImageStyle st;
+                st.layer = ImageLayer::Overlay;
+                st.scale = ImageScale::Fill;
+                st.radius = 18;
+                out.drawImage(slot.frame, b, st);
+                return;
+            }
         }
+        out.uiOverlayRects.push_back(makeRectCmd(c, b, 18, Vec4::hex(c.darkMode ? 0x292A2E : 0xF2F4F7, .96f)));
+        putTextCmd(c, out, start ? "sf:safari" : "sf:globe", b.center().x, b.center().y,
+                   30, FontWeight::Regular, toolbarInk(c, c.darkMode ? .42f : .32f), 1, 2);
     };
 
-    // 8. Wire EVERY BrowserToolbar action to real browser state
+    bar_.onReorder = [this](const std::vector<int>& order) {
+        syncWebTabsSize();
+        syncHistoriesSize();
+        auto slots = std::move(webTabs_);
+        auto histories = std::move(histories_);
+        webTabs_.clear();
+        histories_.clear();
+        for (int i : order) {
+            webTabs_.push_back(std::move(slots[i]));
+            histories_.push_back(std::move(histories[i]));
+        }
+        syncNavState();
+    };
     bar_.onAction = [this](A act, int idx) {
         syncHistoriesSize();
         switch (act) {
@@ -721,6 +736,7 @@ void SafariumApp::setupToolbar() {
             break;
         }
         case A::Select:
+            syncWebTabsSize();
             setTabOverviewOpen(false);
             scrollY_ = 0.0f;
             syncNavState();
@@ -730,6 +746,7 @@ void SafariumApp::setupToolbar() {
                     ensureWebTabFor(bar_.selected, addr);
                 }
             }
+            restoreZoomForActiveTab();
             break;
         case A::NewTab:
             setTabOverviewOpen(false);
@@ -739,32 +756,17 @@ void SafariumApp::setupToolbar() {
             openDefaultPage(settingsStore_.data().newTabsOpenWith);
             syncNavState();
             break;
-        case A::Close: {
-            bool wasDevTools = false;
-            if (idx >= 0 && idx < (int)webTabs_.size()) {
-                if (webTabs_[idx].url.rfind("devtools://", 0) == 0) wasDevTools = true;
-                if (idx < (int)histories_.size()) histories_.erase(histories_.begin() + idx);
-                if (webTabs_[idx].tab) webTabs_[idx].tab->close();
-                webTabs_.erase(webTabs_.begin() + idx);
-            }
-            if (wasDevTools) {
-                for (auto& slot : webTabs_) {
-                    if (slot.tab) slot.tab->clearDevToolsOverlay();
-                }
-            }
-            syncWebTabsSize();
-            syncHistoriesSize();
-            syncNavState();
-            restoreZoomForActiveTab();
+        case A::Close:
+            closeTab(idx);
             break;
-        }
+        case A::Reopen:
+            reopenClosedTab(idx);
+            break;
         case A::Duplicate:
             duplicateTab(idx);
             syncNavState();
             break;
-        case A::Reorder:
         case A::Pin:
-            reconcileWebTabsOrder();
             syncHistoriesSize();
             syncNavState();
             break;
@@ -801,8 +803,10 @@ void SafariumApp::syncNavState() {
     syncHistoriesSize();
     if (bar_.selected >= 0 && bar_.selected < (int)histories_.size()) {
         const auto& h = histories_[bar_.selected];
-        bar_.canGoBack = (h.cursor > 0);
-        bar_.canGoForward = (h.cursor + 1 < (int)h.stack.size());
+        const auto* slot = bar_.selected < (int)webTabs_.size() && !activeTabIsStartPage() &&
+                           !activeTabIsHistoryPage() ? &webTabs_[bar_.selected] : nullptr;
+        bar_.canGoBack = h.cursor > 0 || (slot && slot->canGoBack);
+        bar_.canGoForward = h.cursor + 1 < (int)h.stack.size() || (slot && slot->canGoForward);
         bar_.canShare = !bar_.tabs[bar_.selected].address.empty();
     } else {
         bar_.canGoBack = false;
@@ -838,39 +842,6 @@ int SafariumApp::findTabIndexBySlotId(uint64_t slotId) const {
     return -1;
 }
 
-void SafariumApp::reconcileWebTabsOrder() {
-    std::vector<WebTabSlot> oldSlots = std::move(webTabs_);
-    std::vector<bool> used(oldSlots.size(), false);
-    webTabs_.clear();
-    webTabs_.resize(bar_.tabs.size());
-    for (size_t i = 0; i < bar_.tabs.size(); ++i) {
-        const std::string& addr = bar_.tabs[i].address;
-        int match = -1;
-        for (size_t j = 0; j < oldSlots.size(); ++j) {
-            if (!used[j] && oldSlots[j].url == addr && !addr.empty()) {
-                match = (int)j;
-                break;
-            }
-        }
-        if (match < 0 && addr.empty()) {
-            for (size_t j = 0; j < oldSlots.size(); ++j) {
-                if (!used[j] && oldSlots[j].url.empty()) {
-                    match = (int)j;
-                    break;
-                }
-            }
-        }
-        if (match >= 0) {
-            used[match] = true;
-            webTabs_[i] = std::move(oldSlots[match]);
-        } else {
-            webTabs_[i].slotId = nextTabSlotId_++;
-            webTabs_[i].url = addr;
-        }
-        updateTabAudioIndicator((int)i);
-    }
-}
-
 void SafariumApp::updateTabAudioIndicator(int idx) {
     if (idx < 0 || idx >= (int)bar_.tabs.size() || idx >= (int)webTabs_.size()) return;
     bool muted = webTabs_[idx].muted;
@@ -891,23 +862,7 @@ void SafariumApp::updateTabAudioIndicator(int idx) {
 }
 
 void SafariumApp::reorderTab(int from, int to) {
-    if (from == to || from < 0 || to < 0 || from >= (int)bar_.tabs.size() || to >= (int)bar_.tabs.size()) return;
-    syncWebTabsSize();
-    syncHistoriesSize();
-    auto movedTab = std::move(bar_.tabs[from]);
-    bar_.tabs.erase(bar_.tabs.begin() + from);
-    bar_.tabs.insert(bar_.tabs.begin() + to, std::move(movedTab));
-    auto movedWeb = std::move(webTabs_[from]);
-    webTabs_.erase(webTabs_.begin() + from);
-    webTabs_.insert(webTabs_.begin() + to, std::move(movedWeb));
-    auto movedHist = std::move(histories_[from]);
-    histories_.erase(histories_.begin() + from);
-    histories_.insert(histories_.begin() + to, std::move(movedHist));
-    if (bar_.selected == from) bar_.selected = to;
-    else if (from < bar_.selected && bar_.selected <= to) --bar_.selected;
-    else if (to <= bar_.selected && bar_.selected < from) ++bar_.selected;
-    bar_.layout(vpW_, vpH_);
-    syncNavState();
+    bar_.moveTab(from, to);
 }
 
 void SafariumApp::togglePinTab(int idx) {
@@ -1249,9 +1204,9 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url) {
             int idx = findTabIndexBySlotId(sid);
             if (idx >= 0) setTabAudioPlaying(idx, audible);
         };
-        cbs.onOpenNewTab = [this](const std::string& newUrl) {
+        cbs.onOpenNewTab = [this, sid](const std::string& newUrl) {
             std::lock_guard<std::mutex> lk(pendingNewTabMu_);
-            pendingNewTabUrls_.push_back(newUrl);
+            pendingNewTabUrls_.emplace_back(sid, newUrl);
         };
         cbs.onDownloadUpdated = [this](const WebDownloadUpdate& dl) {
             auto fmtSize = [](int64_t b) -> std::string {
@@ -1347,49 +1302,60 @@ void SafariumApp::restoreZoomForActiveTab() {
 }
 
 void SafariumApp::closeTab(int idx) {
-    if (bar_.tabs.size() <= 1 || idx < 0 || idx >= (int)bar_.tabs.size()) return;
+    if (idx < 0 || idx >= (int)bar_.tabs.size()) return;
+    if (bar_.tabs.size() == 1) {
+        if (bar_.windowAction) bar_.windowAction(0);
+        return;
+    }
     syncWebTabsSize();
     syncHistoriesSize();
-    const auto closed = bar_.tabs[idx];
-    bool wasDevTools = (closed.address.rfind("devtools://", 0) == 0);
-    if (!closed.address.empty() && !wasDevTools && closed.address.rfind("safarium://", 0) != 0) {
-        bar_.recentlyClosed.insert(bar_.recentlyClosed.begin(), closed);
-        if (bar_.recentlyClosed.size() > 20) bar_.recentlyClosed.pop_back();
+    const bool active = idx == bar_.selected;
+    const auto& tab = bar_.tabs[idx];
+    const bool devTools = tab.address.starts_with("devtools://");
+    if (!privateMode_ && (tab.address.starts_with("https://") || tab.address.starts_with("http://"))) {
+        bar_.recentlyClosed.insert(bar_.recentlyClosed.begin(), ClosedTab{tab, idx});
+        if (bar_.recentlyClosed.size() > 50) bar_.recentlyClosed.pop_back();
     }
-    if (idx == bar_.selected && findBarOpen_) {
-        findBarOpen_ = false;
-        findBarFocused_ = false;
-    }
-    if (idx < (int)webTabs_.size()) {
-        if (webTabs_[idx].tab) {
-            webTabs_[idx].tab->stopFinding();
-            webTabs_[idx].tab->close();
-        }
-        webTabs_.erase(webTabs_.begin() + idx);
-    }
+    auto removed = std::move(webTabs_[idx]);
+    webTabs_.erase(webTabs_.begin() + idx);
+    histories_.erase(histories_.begin() + idx);
     bar_.tabs.erase(bar_.tabs.begin() + idx);
-    if (idx < (int)histories_.size()) histories_.erase(histories_.begin() + idx);
-    if (wasDevTools) {
-        for (auto& slot : webTabs_) {
-            if (slot.tab) slot.tab->clearDevToolsOverlay();
-        }
+    if (devTools) {
+        for (auto& slot : webTabs_) if (slot.tab) slot.tab->clearDevToolsOverlay();
     }
-    selectTab(std::min(bar_.selected, (int)bar_.tabs.size() - 1));
+    if (active) {
+        findBarOpen_ = findBarFocused_ = false;
+        int parent = findTabIndexBySlotId(removed.openerId);
+        int next = parent >= 0 ? parent : std::min(idx, int(bar_.tabs.size()) - 1);
+        bool overview = tabOverviewOpen_;
+        selectTab(next);
+        if (overview) setTabOverviewOpen(true);
+    } else {
+        if (idx < bar_.selected) --bar_.selected;
+        syncNavState();
+        bar_.layout(vpW_, vpH_);
+    }
+    if (removed.tab) {
+        removed.tab->stopFinding();
+        removed.tab->close();
+    }
 }
 
-bool SafariumApp::reopenLastClosedTab() {
-    if (bar_.recentlyClosed.empty()) return false;
-    auto t = bar_.recentlyClosed.front();
-    bar_.recentlyClosed.erase(bar_.recentlyClosed.begin());
-    bar_.tabs.push_back(t);
+bool SafariumApp::reopenLastClosedTab() { return reopenClosedTab(0); }
+
+bool SafariumApp::reopenClosedTab(int index) {
+    if (index < 0 || index >= (int)bar_.recentlyClosed.size()) return false;
     syncHistoriesSize();
     syncWebTabsSize();
-    int newIdx = (int)bar_.tabs.size() - 1;
-    if (!t.address.empty()) {
-        histories_[newIdx].stack = {"", t.address};
-        histories_[newIdx].cursor = 1;
-    }
-    selectTab(newIdx);
+    auto tab = std::move(bar_.recentlyClosed[index]);
+    bar_.recentlyClosed.erase(bar_.recentlyClosed.begin() + index);
+    int pins = std::count_if(bar_.tabs.begin(), bar_.tabs.end(), [](const auto& t) { return t.pinned; });
+    int at = tab.pinned ? std::min(tab.index, pins) : std::clamp(tab.index, pins, int(bar_.tabs.size()));
+    histories_.insert(histories_.begin() + at, TabHistory{{tab.address}, 0});
+    webTabs_.insert(webTabs_.begin() + at, WebTabSlot{});
+    tab.pageIndicator = {};
+    bar_.tabs.insert(bar_.tabs.begin() + at, std::move(tab));
+    selectTab(at);
     return true;
 }
 
@@ -1440,7 +1406,7 @@ bool SafariumApp::moveTabToGroup(int tabIdx, int targetGroupIdx) {
         }
         bar_.tabs.erase(bar_.tabs.begin() + tabIdx);
         if (tabIdx < (int)histories_.size()) histories_.erase(histories_.begin() + tabIdx);
-        selectTab(std::min(bar_.selected, (int)bar_.tabs.size() - 1));
+        selectTab(bar_.selected - (tabIdx < bar_.selected));
     }
 
     std::vector<TabGroupTab> curTabs;
@@ -2056,13 +2022,6 @@ void SafariumApp::selectTab(int index) {
     if (bar_.tabs.empty()) return;
     int clamped = std::clamp(index, 0, (int)bar_.tabs.size() - 1);
     bar_.select(clamped);
-    scrollY_ = 0.0f;
-    syncNavState();
-    const auto& addr = bar_.tabs[clamped].address;
-    if (!addr.empty() && addr.rfind("safarium://", 0) != 0) {
-        ensureWebTabFor(clamped, addr);
-    }
-    restoreZoomForActiveTab();
 }
 
 void SafariumApp::ensureAssetsLoaded(Renderer& renderer) {
@@ -2461,18 +2420,21 @@ void SafariumApp::tick(float dt) {
 
     WebEngine::shared().pumpMessageLoop();
     {
-        std::vector<std::string> urls;
+        decltype(pendingNewTabUrls_) urls;
         {
             std::lock_guard<std::mutex> lk(pendingNewTabMu_);
             urls.swap(pendingNewTabUrls_);
         }
-        for (const auto& u : urls) {
-            int insertIdx = std::clamp(bar_.selected + 1, 0, (int)bar_.tabs.size());
+        for (const auto& [opener, u] : urls) {
+            const int parent = findTabIndexBySlotId(opener);
+            if (parent < 0) continue;
+            int insertIdx = parent + 1;
             std::string dom = extractDomain(u);
             bar_.tabs.insert(bar_.tabs.begin() + insertIdx, {dom.empty() ? u : dom, u, makeDomainArtwork(dom)});
             webTabs_.insert(webTabs_.begin() + insertIdx, WebTabSlot{});
             histories_.insert(histories_.begin() + insertIdx, TabHistory{});
             syncWebTabsSize();
+            webTabs_[insertIdx].openerId = opener;
             selectTab(insertIdx);
             navigateActiveTab(u);
         }
@@ -2487,6 +2449,10 @@ void SafariumApp::tick(float dt) {
         sidebarAnimElapsed_ = std::min(0.35f, sidebarAnimElapsed_ + dt);
         float e = criticallyDampedProgress(sidebarAnimElapsed_, 0.35f, 20.5f);
         sidebarProgress_ = lerpf(sidebarAnimStart_, sidebarAnimTarget_, e);
+        if (sidebarAnimElapsed_ >= 0.35f) {
+            sidebarProgress_ = sidebarAnimTarget_;
+            setViewport(vpW_, vpH_);
+        }
     } else {
         sidebarProgress_ = sidebarAnimTarget_;
     }
@@ -3035,6 +3001,19 @@ void SafariumApp::onInput(const InputEvent& ev) {
         return;
     }
     if (ev.type == InputEvent::MiddleMouseDown || ev.type == InputEvent::MiddleMouseUp) {
+        const Vec2 point{ev.x, ev.y};
+        const int row = sidebarLayout_.hitTest(point, sidebarItems_);
+        if (sidebarMode_ == SidebarMode::Tabs && row > 0 && row <= int(webTabs_.size()) &&
+            sidebarItems_[row].id.starts_with("tab:")) {
+            const auto id = webTabs_[row - 1].slotId;
+            if (ev.type == InputEvent::MiddleMouseDown) sidebarMiddleDown_ = id;
+            else {
+                if (id && id == sidebarMiddleDown_) closeTab(row - 1);
+                sidebarMiddleDown_ = 0;
+            }
+            return;
+        }
+        if (sidebarMiddleDown_) { sidebarMiddleDown_ = 0; return; }
         if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
             bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
             float ox = webOriginX(), oy = webOriginY();
@@ -3069,6 +3048,11 @@ void SafariumApp::onInput(const InputEvent& ev) {
         return;
     }
     if (ev.type == InputEvent::Scroll) {
+        if (sidebarLayout_.bounds.contains({ev.x, ev.y}) && sidebarOpen_) {
+            sidebarScroll_ = clampf(sidebarScroll_ - ev.dy * (ev.precise ? 1.f : Metrics::kSidebarRowH),
+                                    0, sidebarLayout_.maxScroll);
+            return;
+        }
         if (!tabOverviewOpen_ && !bar_.editing()) {
             if (activeTabIsStartPage()) {
                 startScroll_.input(ev);
@@ -3439,9 +3423,9 @@ void SafariumApp::onInput(const InputEvent& ev) {
         }
 
         // Sidebar clicks via LiquidGlassCPP SidebarLayout::hitTest + activateSidebarItem
-        if (currentSidebarProgress() > 0.5f && sidebarLayout_.bounds.contains(mouse_)) {
+        if (currentSidebarProgress() > 0.5f && sidebarLayout_.viewport.contains(mouse_)) {
             // Check hover close buttons on live tab rows first
-            if (sidebarMode_ == SidebarMode::Tabs && bar_.tabs.size() > 1) {
+            if (sidebarMode_ == SidebarMode::Tabs) {
                 for (const auto& [tabIdx, cr] : sidebarCloseBtnRects_) {
                     if (cr.inset(-3.0f).contains(mouse_) && tabIdx >= 0 && tabIdx < (int)bar_.tabs.size()) {
                         bar_.closeTab(tabIdx);
@@ -4124,7 +4108,8 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
         for (int i = 0; i < (int)bar_.tabs.size(); ++i) {
             SidebarItem it;
             it.id = "tab:" + std::to_string(i);
-            it.label = ellipsizeLabel(bar_.tabs[i].title, 18);
+            const auto& tab = bar_.tabs[i];
+            it.label = fitToolbarLabel(renderer, tab.title.empty() ? extractDomain(tab.address) : tab.title, 123);
             it.indentLevel = 1;
             it.style.height = Metrics::kSidebarRowH;
             it.style.cornerRadius = 8.0f;
@@ -4137,15 +4122,12 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
             it.style.fontWeight = FontWeight::Regular;
             it.style.labelColor = primaryInk;
             it.style.hoverFillColor = hoverPill;
-            if (bar_.tabs[i].address.empty()) {
-                it.customLeading = makeSymbolLeading("sf:star", 14.0f, FontWeight::Regular, secondaryInk);
-            } else {
-                std::string dom = extractDomain(bar_.tabs[i].address);
-                uint32_t brand = (dom.find("github") != std::string::npos) ? 0x24292E :
-                                 (dom.find("google") != std::string::npos) ? 0x4285F4 : 0x007AFF;
-                it.customLeading = makeDomainLeading(dom, "", brand, 18.0f);
-            }
-            if (bar_.tabs.size() > 1) {
+            std::string dom = extractDomain(tab.address);
+            if (images_.count("ico:" + dom))
+                it.customLeading = makeDomainLeading(dom, "", 0, 18.f);
+            else
+                it.customLeading = makeSymbolLeading("sf:globe", 15.f, FontWeight::Regular, secondaryInk);
+            {
                 it.customTrailing = [this, &ctx, i, secondaryInk](const SidebarCustomContext& sc) {
                     Rect cr = {sc.rect.right() - 22.0f, sc.rect.center().y - 9.0f, 18.0f, 18.0f};
                     sidebarCloseBtnRects_.push_back({i, cr});
@@ -4360,12 +4342,15 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
         sidebarItems_.push_back(std::move(bmHdr));
 
         std::string qLower = bookmarkSearchEdit_.text;
+        const auto start = qLower.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) qLower.clear();
+        else qLower = qLower.substr(start, qLower.find_last_not_of(" \t\r\n") - start + 1);
         for (char& ch : qLower) ch = (char)std::tolower((unsigned char)ch);
 
         for (size_t i = 0; i < bookmarks_.size(); ++i) {
             const auto& b = bookmarks_[i];
             if (!qLower.empty()) {
-                std::string tLow = b.title, dLow = b.domain;
+                std::string tLow = b.title, dLow = b.url;
                 for (char& ch : tLow) ch = (char)std::tolower((unsigned char)ch);
                 for (char& ch : dLow) ch = (char)std::tolower((unsigned char)ch);
                 if (tLow.find(qLower) == std::string::npos && dLow.find(qLower) == std::string::npos) continue;
@@ -4470,7 +4455,11 @@ void SafariumApp::drawSidebar(const ElementContext& ctx, DrawList& out, Renderer
     m.bottom = 14.0f;
     m.spacing = 0.0f;
     m.rowHeight = Metrics::kSidebarRowH;
+    if (lastSidebarMode_ != sidebarMode_) sidebarScroll_ = 0;
+    lastSidebarMode_ = sidebarMode_;
+    m.scroll = sidebarScroll_;
     sidebarLayout_ = layoutSidebar(sbR, sidebarItems_, sidebarCfg_, m);
+    sidebarScroll_ = sidebarLayout_.scroll;
 
     SidebarState st;
     st.selected = sidebarSelectedIdx_;
@@ -5325,7 +5314,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     bar_.sidebarVisible = (currentSidebarProgress() > 0.005f);
     bar_.sidebarInset = currentSidebarVisibleW();
     bar_.layout(vpW_, vpH_);
-    // Draw the untouched, 94-capture-verified BrowserToolbar + DownloadPopover + ContextMenus!
+    bar_.showTabPreviews = !tabOverviewOpen_;
     bar_.draw(ctx, out, renderer);
 
     // Secondary Safarium overlays

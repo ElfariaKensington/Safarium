@@ -60,7 +60,7 @@ struct TabHistory {
 };
 
 struct WebTabSlot {
-    uint64_t slotId = 0;
+    uint64_t slotId = 0, openerId = 0;
     std::unique_ptr<WebTab> tab;
     lg::Image frame;
     std::string url;
@@ -267,6 +267,9 @@ private:
     lg::SidebarConfig sidebarCfg_{};
     std::vector<lg::SidebarItem> sidebarItems_;
     lg::SidebarLayout sidebarLayout_{};
+    float sidebarScroll_ = 0;
+    SidebarMode lastSidebarMode_ = SidebarMode::Tabs;
+    uint64_t sidebarMiddleDown_ = 0;
     int sidebarSelectedIdx_ = -1;
     lg::ScrollView startScroll_{};
     lg::ScrollView historyScroll_{};
@@ -415,7 +418,7 @@ private:
     std::vector<TabHistory> histories_;
     std::vector<WebTabSlot> webTabs_;
     std::mutex pendingNewTabMu_;
-    std::vector<std::string> pendingNewTabUrls_;
+    std::vector<std::pair<uint64_t, std::string>> pendingNewTabUrls_;
     std::unordered_map<uint32_t, int> cefDownloadIdx_;
 
     // Content datasets
@@ -433,12 +436,12 @@ private:
     void syncNavState();
     void syncHistoriesSize();
     void syncWebTabsSize();
-    void reconcileWebTabsOrder();
+    bool reopenClosedTab(int index);
     int findTabIndexBySlotId(uint64_t slotId) const;
     void updateTabAudioIndicator(int idx);
     void openWebContextMenu(const WebContextMenuParams& params);
     void ensureWebTabFor(int index, const std::string& url);
-    lg::ToolbarArtwork makeDomainArtwork(const std::string& domain, uint32_t brandHex = 0x007AFF);
+    lg::ToolbarArtwork makeDomainArtwork(const std::string& domain);
     static std::string extractDomain(const std::string& url);
     bool activeTabIsStartPage() const;
     bool activeTabIsHistoryPage() const;

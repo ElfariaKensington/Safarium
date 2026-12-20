@@ -33,6 +33,8 @@ struct BrowserTab {
     ToolbarArtwork pageIndicator{}; // Optional replacement for the disclosure chevron.
 };
 
+struct ClosedTab : BrowserTab { int index; };
+
 class BrowserToolbar {
   public:
     enum class Action {
@@ -48,7 +50,7 @@ class BrowserToolbar {
         Select,
         Close,
         NewTab,
-        Reorder,
+        Reopen,
         Pin,
         ManageExtension,
         CustomizeToolbar,
@@ -57,7 +59,8 @@ class BrowserToolbar {
     std::function<void(Action, int)> onAction;
     std::function<void(int)> windowAction;
     std::vector<BrowserTab> tabs;
-    std::vector<BrowserTab> recentlyClosed;
+    std::vector<ClosedTab> recentlyClosed;
+    std::function<void(const std::vector<int>&)> onReorder;
     int selected = 0;
     TabTransition transition;
     ToolbarGroup extensions;
@@ -110,10 +113,12 @@ class BrowserToolbar {
     Rect downloadButton() const;
     void select(int i);
     void newTab();
+    void moveTab(int from, int to);
     void closeTab(int i);
     void focusAddress();
 
   private:
+    bool sidebarHeader_ = false;
     float contentLeft_ = 0;
     enum class Part { Empty, Light, Side, Nav, Extension, Tools, Tab, MiddleClose, Close, Page, Reload, Editor };
     struct Hit {
@@ -127,6 +132,7 @@ class BrowserToolbar {
     float dwell_ = 0;
     float width_ = 0, height_ = 0, time_ = 0, hold_ = 0;
     Rect track_;
+    std::vector<Rect> slots_;
     Vec2 mouse_{-100, -100}, origin_;
     Hit down_, hover_;
     bool active_ = true, editing_ = false, dragging_ = false, picked_ = false;
@@ -160,7 +166,7 @@ class BrowserToolbar {
     void context(Hit);
     void command(int);
     void send(Action, int);
-    void moveTab(int from, int to);
+    void applyOrder(const std::vector<int>& order);
     void drawToolTip(const ElementContext &, DrawList &, Renderer &) const;
     void drawTabs(const ElementContext &, DrawList &, Renderer &);
     void drawTab(const ElementContext &, DrawList &, Renderer &, int, Rect, bool moving, bool current);
