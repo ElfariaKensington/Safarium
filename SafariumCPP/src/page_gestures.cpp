@@ -1,0 +1,507 @@
+#include "safarium_app.hpp"
+#include "json_lite.hpp"
+#include <algorithm>
+#include <chrono>
+
+namespace safarium {
+using namespace lg;
+namespace {
+double gestureTime() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
+
+void SafariumApp::updatePageMetrics(WebTabSlot& slot) {
+    if (!slot.tab || slot.metricsRequestInFlight) return;
+    slot.metricsRequestInFlight = true;
+    slot.tab->requestPageInfo("Page.getLayoutMetrics", {}, [this,id=slot.slotId,request=++slot.metricsRequest,
+                                                           rev=slot.navigationRevision](Json response) {
+        int index = findTabIndexBySlotId(id);
+        if (index < 0) return;
+        auto& current = webTabs_[index];
+        if (request != current.metricsRequest || rev != current.navigationRevision) return;
+        current.metricsRequestInFlight = false;
+        const auto& view = response.get("cssVisualViewport");
+        const auto& content = response.get("cssContentSize");
+        if (!view.isObject() || !content.isObject() || view.get("clientWidth").asDouble() <= 0) return;
+        if (!current.viewport.hasInnerMetrics) {
+            const float scale = float(view.get("scale").asDouble(1));
+            current.viewportScale = scale <= 1.001f ? 1.f : scale;
+            current.scrollX = view.get("pageX").asDouble();
+            auto& v = current.viewport;
+            v.x = current.scrollX;
+            v.y = view.get("pageY").asDouble();
+            v.height = response.get("cssLayoutViewport").get("clientHeight").asDouble(
+                view.get("clientHeight").asDouble() * current.viewportScale);
+            v.contentHeight = content.get("height").asDouble();
+            v.scale = current.viewportScale;
+            if (index == bar_.selected) syncPageScroll(current,true);
+        }
+        current.maxScrollX = std::max(0.,content.get("width").asDouble() - view.get("clientWidth").asDouble());
+    });
+}
+
+void SafariumApp::updateNavigationEntries(WebTabSlot& slot) {
+    if (!slot.tab) return;
+    slot.tab->requestPageInfo("Page.getNavigationHistory", {}, [this,id=slot.slotId,rev=slot.navigationRevision](Json response) {
+        int index = findTabIndexBySlotId(id);
+        if (index < 0 || webTabs_[index].navigationRevision != rev) return;
+        auto& current = webTabs_[index];
+        int pos = response.get("currentIndex").asInt(-1);
+        auto& entries = response.get("entries").aval;
+        if (pos < 0 || pos >= int(entries.size()) || entries[pos].get("url").sval != current.url) return;
+        auto entry = [&](int i) { return i >= 0 && i < int(entries.size()) ? entries[i].get("id").asInt() : 0; };
+        current.entryId = entry(pos);
+        current.backEntryId = entry(pos-1);
+        current.forwardEntryId = entry(pos+1);
+    });
+}
+
+void SafariumApp::rememberFrame(WebTabSlot& slot) {
+    if (!slot.entryId || !slot.frame || slot.failure.error()) return;
+    auto bounds = webBounds();
+    // Move the image out of CEF's reusable surface so future paints cannot change it.
+    std::erase_if(snapshots_, [&](auto& s) { return s.slot == slot.slotId && s.entry == slot.entryId; });
+    snapshots_.push_back({slot.slotId,slot.entryId,std::move(slot.frame),{bounds.w,bounds.h},slot.pageBackground});
+    slot.entryId = 0;
+    size_t bytes = 0;
+    for (auto& s : snapshots_) bytes += size_t(s.image.width())*s.image.height()*4;
+    while (snapshots_.size() > 6 || bytes > 64*1024*1024) {
+        auto& image = snapshots_.front().image;
+        bytes -= size_t(image.width())*image.height()*4;
+        snapshots_.erase(snapshots_.begin());
+    }
+}
+
+void SafariumApp::syncPageScroll(const WebTabSlot& slot, bool fresh) {
+    if (activeTabIsStartPage() || activeTabIsHistoryPage()) return;
+    const auto& v = slot.viewport;
+    if (fresh) pullRefresh_.notifyScrollY(v.y);
+    const float zoom = std::max(.25f,zoomPercent_*.01f);
+    elastic_.updateMetrics({v.y,v.contentHeight,v.height>1 ? v.height : webBounds().h/zoom,
+        v.innerUp,v.innerDown,v.scale <= 1.01f,slot.isLoading,v.scale,zoom},fresh,gestureTime());
+}
+
+void SafariumApp::loadingChanged(bool loading) {
+    pullRefresh_.notifyPageLoadingStateChanged(loading,gestureTime());
+}
+
+void SafariumApp::stepScroll() {
+    const auto now = gestureTime();
+    if (activeTabIsStartPage()) {
+        elastic_.reducedMotion = prefersReducedMotion();
+        elastic_.updateMetrics({.scrollY = startScroll_.offset().y,
+                                .contentHeight = startScroll_.contentSize.y,
+                                .viewportHeight = startScroll_.frame.h,
+                                .synchronousPosition = true}, true, now);
+    } else if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+        auto& slot = webTabs_[bar_.selected];
+        if (slot.pinchMetricsPending) {
+            slot.pinchMetricsPending = false;
+            syncPageScroll(slot,false);
+        }
+    }
+    pullRefresh_.step(now);
+    elastic_.stepAnimation(now);
+}
+
+float SafariumApp::startPageVisualScrollY() const {
+    return startScroll_.offset().y - elastic_.overscrollY();
+}
+
+void SafariumApp::startPageScroll(const InputEvent& ev) {
+    // The Start Page supplies synchronous scroll metrics to the same edge
+    // physics used by web content. The ScrollView owns the bounded position.
+    if (!startScroll_.frame.contains({ev.x, ev.y}) && !elastic_.isElasticInteractionActive()) return;
+    const auto now = gestureTime();
+    if (elastic_.isAnimatingKeyboardScroll()) elastic_.resetImmediately();
+    elastic_.reducedMotion = prefersReducedMotion();
+    elastic_.updateMetrics({.scrollY = startScroll_.offset().y,
+                                .contentHeight = startScroll_.contentSize.y,
+                                .viewportHeight = startScroll_.frame.h,
+                                .synchronousPosition = true}, true, now);
+    auto event = ev;
+    if (!event.precise) {
+        event.dx *= 40.f;
+        event.dy *= 40.f;
+    }
+    const auto result = elastic_.handle(event, now);
+    const float delta = result.consumed ? 0.f : result.residualDeltaY.value_or(event.dy);
+    if (delta != 0.f) startScroll_.scrollTo({0.f, startScroll_.offset().y - delta});
+    scrollY_ = startScroll_.offset().y;
+}
+
+void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
+    auto& slot = webTabs_[bar_.selected];
+    const auto& v = slot.viewport;
+    const auto now = gestureTime();
+    const bool begins = ev.phase == ScrollPhase::MayBegin || ev.phase == ScrollPhase::Began;
+    const bool ends = ev.phase == ScrollPhase::Ended || ev.phase == ScrollPhase::Cancelled || ev.phase == ScrollPhase::MomentumEnded;
+    if (begins || ev.phase == ScrollPhase::Unspecified) syncPageScroll(slot, false);
+    if (begins) {
+        wheelRemainder_ = {};
+        const float zoom = std::max(.25f,zoomPercent_*.01f);
+        slot.tab->probeScrollState(int(std::round(x/zoom)),int(std::round(y/zoom)));
+    }
+    elastic_.reducedMotion = prefersReducedMotion();
+    float dy = ev.dy;
+    if (!webFullscreen_ && !pinch_.active()) {
+        using Kind = PullRefreshResult::Kind;
+        const auto pull = pullRefresh_.input(ev,{v.y<=1 && !v.innerUp,v.y,v.innerUp,true,webBounds().h},now);
+        if (pull.kind != Kind::passThrough) {
+            if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
+            if (pull.snapToTop) slot.tab->executeJavaScript("window.scrollTo({top:0,behavior:'instant'})");
+            if (pull.kind != Kind::forwardResidual) return;
+            dy = pull.deltaY;
+        } else if (v.height > 1 && v.contentHeight > 0) {
+            // The source's native Chromium compositor owns these remaining
+            // events. Windowless CEF supplies wheel deltas; the ported engine
+            // supplies the same edge translation and residual delta.
+            const auto elastic = elastic_.handle(ev,now);
+            if (elastic.consumed) return;
+            dy = elastic.residualDeltaY.value_or(dy);
+        }
+    }
+    const float scale = ev.precise ? 1.f : 40.f;
+    const float totalX = ev.dx * scale + wheelRemainder_.x;
+    const float totalY = dy * scale + wheelRemainder_.y;
+    const int dx = int(std::round(totalX)), deltaY = int(std::round(totalY));
+    wheelRemainder_ = ends ? Vec2{} : Vec2{totalX-dx,totalY-deltaY};
+    if (dx || deltaY) slot.tab->sendMouseWheel(x,y,dx,deltaY);
+}
+
+void SafariumApp::webGlide(int direction,bool repeat,float x,float y,bool line) {
+    if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size()) || activeTabIsStartPage() ||
+        activeTabIsHistoryPage() || tabOverviewOpen_ || bar_.editing() || swipe_.isTrackingOrAnimating()) return;
+    glidePoint_ = x>=0 && x<=1 && y>=0 && y<=1 ? Vec2{x,y} : Vec2{.5f,.5f};
+    syncPageScroll(webTabs_[bar_.selected],!elastic_.isElasticInteractionActive());
+    elastic_.triggerSpaceScroll(direction,repeat,false,line,gestureTime());
+}
+
+bool SafariumApp::startKeyboardScroll(const InputEvent& ev) {
+    const bool up = ev.keyCode == KeyCode::UpArrow, down = ev.keyCode == KeyCode::DownArrow;
+    const bool mod = ev.cmd || ev.ctrl;
+    if (ev.alt || (ev.shift && (mod || ev.ch != ' '))) return false;
+    if (!mod && (ev.ch == ' ' || up || down)) {
+        elastic_.updateMetrics({.scrollY = scrollY_,
+                                .contentHeight = startScroll_.contentSize.y,
+                                .viewportHeight = startScroll_.frame.h,
+                                .synchronousPosition = true}, true, gestureTime());
+        elastic_.triggerSpaceScroll(up || ev.shift ? 1 : -1,elastic_.isAnimatingKeyboardScroll(),true,up || down,gestureTime());
+        return true;
+    }
+    if ((mod && (up || down)) || (!mod && (ev.keyCode==KeyCode::Home || ev.keyCode==KeyCode::End))) {
+        elastic_.resetImmediately();
+        startScroll_.scrollTo({0,up || ev.keyCode==KeyCode::Home ? 0 : startScroll_.maxOffset().y});
+        return true;
+    }
+    return false;
+}
+
+void SafariumApp::configureGestures() {
+    pullRefresh_.onTriggerRefresh = [this] {
+        if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return false;
+        auto& slot = webTabs_[bar_.selected];
+        if (!slot.tab) return false;
+        return slot.tab->reload(false);
+    };
+    elastic_.onSyntheticScroll = [this](float delta,ScrollPhase phase) {
+        if (activeTabIsStartPage()) {
+            if (delta) startScroll_.scrollTo({0,startScroll_.offset().y-delta});
+            return;
+        }
+        if (phase == ScrollPhase::Began) scrollRemainder_ = 0;
+        float total = scrollRemainder_ + delta;
+        int whole = int(std::round(total));
+        scrollRemainder_ = phase == ScrollPhase::Ended ? 0 : total-whole;
+        if (whole && bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+            auto bounds = webBounds();
+            if (auto& tab = webTabs_[bar_.selected].tab)
+                tab->sendMouseWheel(int(bounds.w*glidePoint_.x),int(bounds.h*glidePoint_.y),0,whole);
+        }
+    };
+    swipe_.canGoBack = [this] { return bar_.canGoBack; };
+    swipe_.canGoForward = [this] { return bar_.canGoForward; };
+    swipe_.canScrollHorizontally = [this](SwipeDirection direction) {
+        if (activeTabIsStartPage() || activeTabIsHistoryPage()) return false;
+        const auto& slot = webTabs_[bar_.selected];
+        if (slot.viewportScale > 1.01f) return true;
+        if (slot.viewport.hasInnerMetrics)
+            return direction == SwipeDirection::back ? slot.viewport.left : slot.viewport.right;
+        if (slot.maxScrollX >= 0)
+            return direction == SwipeDirection::back ? slot.scrollX > .5f : slot.scrollX < slot.maxScrollX - .5f;
+        return false;
+    };
+    swipe_.onBeginSwipe = [this](SwipeDirection direction) {
+        auto& slot = webTabs_[bar_.selected];
+        int entry = direction == SwipeDirection::back ? slot.backEntryId : slot.forwardEntryId;
+        swipeDestination_ = {};
+        for (auto& s : snapshots_) if (s.slot == slot.slotId && s.entry == entry) swipeDestination_ = s;
+    };
+    swipe_.onCommitNavigation = [this](SwipeDirection direction) {
+        stepHistory(direction == SwipeDirection::forward);
+        if (activeTabIsStartPage() || activeTabIsHistoryPage() || !swipeDestination_.image)
+            swipe_.finishTransitionRevealIfNeeded();
+    };
+}
+
+void SafariumApp::resetGestures(bool preserveRefresh) {
+    startScroll_.input(InputEvent::signal(InputEvent::Cancel));
+    dust_.clearAll();
+    if (preserveRefresh) pullRefresh_.cancelInteraction(gestureTime());
+    else pullRefresh_.resetImmediately();
+    elastic_.resetImmediately();
+    scrollRemainder_ = 0;
+    wheelRemainder_ = {};
+    swipe_.cancelImmediately();
+    swipeDestination_ = {};
+    pinch_.reset();
+    for (auto& slot : webTabs_) if (slot.tab) slot.tab->sendPinch(WebPinchPhase::End, 0, 0);
+    overshoot_.snap(1);
+    if (!overviewAnimating_) pinchCard_ = -1;
+    if (interactiveOverview_) {
+        interactiveOverview_ = false;
+        setTabOverviewOpen(tabOverviewOpen_,true);
+    }
+}
+
+bool SafariumApp::pageSwipe(const InputEvent& ev) {
+    if (!ev.precise || bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return false;
+    auto pane = webBounds();
+    if (!swipe_.isTrackingOrAnimating() && !pane.contains({ev.x,ev.y})) return false;
+    swipe_.setStageWidth(pane.w);
+    auto& slot = webTabs_[bar_.selected];
+    if (ev.phase == ScrollPhase::MayBegin || ev.phase == ScrollPhase::Began) {
+        if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && slot.tab && pane.contains({ev.x, ev.y})) {
+            const float zoom = std::max(.25f, zoomPercent_ * .01f);
+            slot.tab->probeScrollState(int(std::round((ev.x - pane.x) / zoom)),
+                                       int(std::round((ev.y - pane.y) / zoom)));
+        }
+    }
+    if (ev.phase == ScrollPhase::Began || ev.phase == ScrollPhase::Ended || ev.phase == ScrollPhase::MomentumEnded)
+        updatePageMetrics(slot);
+    return swipe_.input(ev,gestureTime());
+}
+
+bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane, const WebTabSlot& slot) {
+    auto v = swipe_.visuals();
+    if (!v) return false;
+
+    auto clipRect = [&](Rect r) -> Rect {
+        const float x0 = std::max(r.x, pane.x), y0 = std::max(r.y, pane.y);
+        const float x1 = std::min(r.x + r.w, pane.x + pane.w), y1 = std::min(r.y + r.h, pane.y + pane.h);
+        return {x0, y0, std::max(0.f, x1 - x0), std::max(0.f, y1 - y0)};
+    };
+    auto drawRectBackdrop = [&](Rect r, Vec4 color) {
+        if (color.w <= .001f) return;
+        Rect cr = clipRect(r);
+        if (cr.w <= .5f || cr.h <= .5f) return;
+        out.backdropRects.push_back(makeRectCmd(ctx, cr, 0.f, color));
+    };
+    auto drawImageBackdrop = [&](const Image& image, Rect r, Rect clip, float opacity) {
+        if (!image || opacity <= .001f) return;
+        Rect cr = clipRect(clip);
+        if (cr.w <= .5f || cr.h <= .5f) return;
+        ImageStyle style;
+        style.layer = ImageLayer::Backdrop;
+        style.clipRect = {cr.x, cr.y, cr.w, cr.h};
+        style.scale = ImageScale::Stretch;
+        style.opacity = opacity;
+        out.drawImage(image, r, style);
+    };
+    auto ensureShadowImage = [&]() {
+        if (swipeShadowImage_) return;
+        constexpr int w = 24;
+        uint8_t px[w * 4];
+        for (int i = 0; i < w; ++i) {
+            const float u = float(i) / float(w - 1);
+            // Exact SwipeEdgeShadowView stops: 0.0 -> 0.0, 0.55 -> 0.06, 1.0 -> 0.18
+            const float a = u <= .55f
+                ? (u / .55f) * .06f
+                : .06f + ((u - .55f) / .45f) * .12f;
+            px[i * 4 + 0] = 0;
+            px[i * 4 + 1] = 0;
+            px[i * 4 + 2] = 0;
+            px[i * 4 + 3] = uint8_t(std::clamp(std::lround(a * 255.f), 0l, 255l));
+        }
+        swipeShadowImage_ = Image::fromPixels(w, 1, px, PixelFormat::PremultipliedRGBA8);
+    };
+
+    const Vec4 fallbackBg = swipeDestination_.background.w > 0
+        ? swipeDestination_.background
+        : (slot.pageBackground.w > 0 ? slot.pageBackground : Vec4::rgba(.94f, .94f, .95f, 1.f));
+    const Vec4 currentBg = slot.pageBackground.w > 0
+        ? slot.pageBackground
+        : Vec4::hex(ctx.darkMode ? 0x161618 : 0xffffff);
+
+    auto drawDestination = [&]() {
+        const Rect destBox{pane.x + v->destinationX, pane.y, pane.w, pane.h};
+        drawRectBackdrop(destBox, {fallbackBg.x, fallbackBg.y, fallbackBg.z, fallbackBg.w * v->opacity});
+        if (swipeDestination_.image) {
+            Rect imgRect = destBox;
+            if (swipeDestination_.size.x >= 32.f && swipeDestination_.size.y >= 32.f) {
+                const float dw = std::abs(pane.w - swipeDestination_.size.x);
+                const float dh = std::abs(pane.h - swipeDestination_.size.y);
+                if (dw > 2.f || dh > 2.f) {
+                    imgRect = {destBox.x, destBox.y, swipeDestination_.size.x, swipeDestination_.size.y};
+                }
+            }
+            drawImageBackdrop(swipeDestination_.image, imgRect, destBox, v->opacity);
+        }
+    };
+    auto drawCurrent = [&]() {
+        const Rect curBox{pane.x + v->currentX, pane.y, pane.w, pane.h};
+        drawRectBackdrop(curBox, currentBg);
+        drawImageBackdrop(slot.frame, curBox, curBox, 1.f);
+    };
+    auto drawVeil = [&](Rect overRect) {
+        if (v->veilOpacity > .001f)
+            drawRectBackdrop(overRect, Vec4::rgba(0.f, 0.f, 0.f, v->veilOpacity));
+    };
+    auto drawShadow = [&]() {
+        if (v->committed || v->shadowOpacity <= .001f) return;
+        ensureShadowImage();
+        const float sw = SwipeNavigationController::edgeShadowWidth;
+        const Rect sr{pane.x + v->shadowX - sw, pane.y, sw, pane.h};
+        drawImageBackdrop(swipeShadowImage_, sr, pane, v->shadowOpacity);
+    };
+
+    if (v->committed) {
+        if (v->opacity < .999f) drawCurrent();
+        drawDestination();
+        return true;
+    }
+
+    if (!v->destinationAboveCurrent) {
+        // .back: underlay destination -> dimming veil -> edge shadow -> sliding current page
+        drawDestination();
+        drawVeil({pane.x, pane.y, std::max(0.f, v->currentX), pane.h});
+        drawShadow();
+        drawCurrent();
+    } else {
+        // .forward: parallax current page -> dimming veil -> edge shadow -> incoming destination
+        drawCurrent();
+        drawVeil(pane);
+        drawShadow();
+        drawDestination();
+    }
+    return true;
+}
+
+void SafariumApp::pageMagnify(const InputEvent& event) {
+    if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return;
+    auto& slot = webTabs_[bar_.selected];
+    PagePinchContext ctx{};
+    auto cb = contentBounds();
+    const auto pane = webBounds();
+    const bool startsPinch = event.type == InputEvent::Magnify &&
+        (event.phase == ScrollPhase::MayBegin || event.phase == ScrollPhase::Began);
+    const bool contactsStarting = event.type == InputEvent::GestureContacts && event.contactCount >= 2 && !pinch_.active();
+    if (slot.tab && (startsPinch || contactsStarting) && pane.contains({event.x,event.y})) {
+        const float zoom = std::max(.25f,zoomPercent_*.01f);
+        slot.tab->probeScrollState(int(std::round((event.x-pane.x)/zoom)),
+                                  int(std::round((event.y-pane.y)/zoom)));
+    }
+    if (!tabOverviewOpen_ && !overviewAnimating_ &&
+        (event.phase == ScrollPhase::Began || event.phase == ScrollPhase::MayBegin)) {
+        overviewSearchEdit_.setText("");
+        overviewScrollY_ = 0;
+    }
+    ctx.mainPane = cb;
+    if (slot.tab && event.type == InputEvent::Magnify &&
+        (event.phase == ScrollPhase::Began || event.phase == ScrollPhase::MayBegin) && !slot.viewport.hasInnerMetrics)
+        updatePageMetrics(slot);
+    // Overview geometry is consumed only when the gesture chooses an
+    // overview transition. Native page pinch ticks do not lay out the grid.
+    if (!pinch_.active() || pinch_.mode() == PagePinchMode::Undecided ||
+        event.phase == ScrollPhase::Began || event.phase == ScrollPhase::MayBegin) {
+        auto visible = overviewVisibleTabs();
+        if (visible.empty() && tabOverviewOpen_ && event.type == InputEvent::Magnify && event.magnification > 0) {
+            overviewSearchEdit_.setText("");
+            overviewScrollY_ = 0;
+            visible = overviewVisibleTabs();
+        }
+        auto grid = computeOverviewGrid(cb);
+        ctx.fullPage = overviewPageRect();
+        ctx.cardIndex = pinchCard_ < 0 ? bar_.selected : pinchCard_;
+        if (tabOverviewOpen_ && pinchCard_ < 0) {
+            for (int i=0; i<int(visible.size()); ++i)
+                if (grid.cardRect(i).contains({event.x,event.y})) { ctx.cardIndex = visible[i]; break; }
+        }
+        auto card = std::find(visible.begin(), visible.end(), ctx.cardIndex);
+        if (card == visible.end() && !visible.empty()) {
+            card = visible.begin();
+            ctx.cardIndex = *card;
+        }
+        ctx.card = grid.cardRect(card == visible.end() ? 0 : int(card - visible.begin()));
+        ctx.card.y += Metrics::kOverviewCardHeaderH;
+        ctx.card.h -= Metrics::kOverviewCardHeaderH;
+    }
+    ctx.currentZoomRect = overviewZoomRect_;
+    ctx.overviewPresented = tabOverviewOpen_ || overviewAnimating_;
+    ctx.overviewOpenTarget = tabOverviewOpen_;
+    ctx.overviewTransitioning = overviewAnimating_;
+    ctx.nativeInternalPage = activeTabIsStartPage() || activeTabIsHistoryPage();
+    ctx.pageScale = slot.viewportScale;
+    ctx.pageConsumesPinchZoom = slot.viewport.consumesPinch;
+    // SendGestureEvent enters Chromium's gesture compositor. Let its reported
+    // scale reach 1x before applying the source's elastic floor transform.
+    ctx.nativePinchRouting = !ctx.pageConsumesPinchZoom;
+    ctx.currentOvershootScale = overshoot_.value;
+    auto result = pinch_.handle(event,ctx,gestureTime());
+    if (result.handled && slot.tab && !ctx.nativeInternalPage) {
+        const float x = event.x - pane.x, y = event.y - pane.y;
+        const bool ended = event.phase == ScrollPhase::Ended || event.phase == ScrollPhase::Cancelled;
+        if (result.forwardToPage) {
+            // AppKit's native view ignores mayBegin, and a begin primes the
+            // compositor without applying its magnification as an update.
+            if (event.phase == ScrollPhase::Began)
+                slot.tab->sendPinch(WebPinchPhase::Begin, x, y, 1.f, ctx.nativePinchRouting);
+            else if (!ended && event.phase != ScrollPhase::MayBegin && result.forwardMagnification != 0)
+                slot.tab->sendPinch(WebPinchPhase::Update, x, y,
+                                    std::clamp(1.f + result.forwardMagnification, .5f, 2.f), ctx.nativePinchRouting);
+        }
+        if (ended)
+            slot.tab->sendPinch(WebPinchPhase::End, x, y);
+        if (result.resetPageScaleOnRelease) slot.tab->setPageScale(1);
+        if (result.refreshPageScale && !slot.viewport.hasInnerMetrics) updatePageMetrics(slot);
+        if (result.overshootScale) {
+            overshootAnchor_ = result.overshootAnchor;
+            overshoot_.snap(*result.overshootScale);
+        }
+        if (result.overshootReleaseVelocity) {
+            overshoot_.release(*result.overshootReleaseVelocity);
+        }
+    }
+    if (!result.overview) return;
+    const auto& update = *result.overview;
+    if (update.stage == OverviewPinchUpdate::Stage::Finish) {
+        interactiveOverview_ = false;
+        if (!update.keepOpen && !update.opening && update.cardIndex != bar_.selected)
+            closeOverviewSelecting(update.cardIndex,update.velocity);
+        else {
+            overviewSelectionSlot_ = 0;
+            startOverviewTransition(update.keepOpen,false,update.velocity,update.keepOpen ? (update.opening ? .06f : .05f) : 0.f);
+        }
+        return;
+    }
+    if (!interactiveOverview_) {
+        overviewSelectionSlot_ = 0;
+        dismissPopovers();
+        pinchCard_ = update.cardIndex;
+        overviewAnchorDoc_ = ctx.card;
+        overviewFullK_ = ctx.fullPage.w / std::max(1.f,ctx.card.w);
+        if (update.opening) {
+            tabOverviewOpen_ = true;
+            for (auto& tab : webTabs_) if (tab.tab) tab.tab->consumeFrame(tab.frame);
+        } else if (pinchCard_ >= 0 && pinchCard_ < int(bar_.tabs.size()) && bar_.tabs[pinchCard_].isWebPage()) {
+            ensureWebTabFor(pinchCard_,bar_.tabs[pinchCard_].address);
+        }
+    }
+
+    interactiveOverview_ = overviewAnimating_ = true;
+    overviewZoomRect_ = update.frame;
+    overviewCardProgress_ = update.backdrop;
+    overviewKCur_ = update.frame.w / std::max(1.f,overviewAnchorDoc_.w);
+}
+} // namespace safarium

@@ -1,0 +1,159 @@
+#pragma once
+
+#include "swipe_navigation.hpp"
+#include <cmath>
+#include <stdexcept>
+#include <vector>
+
+inline void runSwipeNavigationTests() {
+    using safarium::SwipeNavigationController;
+    using Direction = SwipeNavigationController::Direction;
+    using Phase = lg::ScrollPhase;
+    using lg::InputEvent;
+    auto check = [](bool condition, const char* message) {
+        if (!condition) throw std::runtime_error(message);
+    };
+    auto near = [](float a, float b) { return std::abs(a - b) < .01f; };
+
+    SwipeNavigationController swipe;
+    swipe.setStageWidth(800);
+    swipe.canGoBack = [] { return true; };
+    swipe.canGoForward = [] { return true; };
+    std::vector<Direction> commits;
+    std::vector<Direction> starts;
+    swipe.onBeginSwipe = [&](Direction dir) { starts.push_back(dir); };
+    swipe.onCommitNavigation = [&](Direction dir) {
+        auto frame = swipe.visuals();
+        check(frame && frame->committed && frame->destinationAboveCurrent &&
+              frame->currentX == 0 && frame->destinationX == 0,
+              "Committed snapshot must be promoted before history changes");
+        commits.push_back(dir);
+    };
+    auto scroll = [&](float dx, float dy, double time, Phase phase, bool precise = true) {
+        auto event = InputEvent::signal(InputEvent::Scroll);
+        event.dx = dx;
+        event.dy = dy;
+        event.phase = phase;
+        event.precise = precise;
+        return swipe.input(event, time);
+    };
+    auto reset = [&] {
+        swipe.cancelImmediately();
+        swipe.useCompositorOverscrollStart = false;
+        swipe.canScrollHorizontally = {};
+        swipe.canGoBack = [] { return true; };
+        swipe.canGoForward = [] { return true; };
+        starts.clear();
+        commits.clear();
+    };
+
+    check(!swipe.isTrackingOrAnimating() && !swipe.visuals(), "Idle swipe state");
+    check(!scroll(30, 0, 1, Phase::Began, false), "Discrete wheel stays with page");
+    check(!scroll(6, 0, 1, Phase::Began), "Jitter below horizontal start");
+    check(!scroll(14, 9, 1, Phase::Began), "Diagonal gesture stays with page");
+    check(!scroll(0, 12, 1, Phase::Began) &&
+          !scroll(40, 0, 1.02, Phase::Changed), "Vertical lockout persists throughout touch");
+    check(!scroll(30, 0, 1.03, Phase::MomentumChanged), "Momentum alone cannot start swipe");
+    swipe.canGoBack = [] { return false; };
+    check(!scroll(30, 0, 2, Phase::Began), "Back unavailable");
+    swipe.canGoForward = [] { return false; };
+    check(!scroll(-30, 0, 3, Phase::Began), "Forward unavailable");
+    reset();
+    swipe.canScrollHorizontally = [](Direction d) { return d == Direction::back; };
+    check(!scroll(20, 0, 1, Phase::Began) && !scroll(-25, 0, 1.1, Phase::Changed),
+          "Horizontal scroller blocks history for current touch");
+    reset();
+
+    swipe.useCompositorOverscrollStart = true;
+    for (int i = 0; i < 8; ++i)
+        check(!scroll(.6f, 1.5f, 1 + i * .008, i ? Phase::Changed : Phase::Began), "Steady vertical scroll");
+    swipe.handleCompositorHorizontalOverscroll(12, 2, 1.1);
+    check(!swipe.isTrackingOrAnimating(), "Vertical intent blocks compositor swipe");
+    check(!scroll(5, 0, 2, Phase::Began), "Compositor owns horizontal admission");
+    swipe.handleCompositorHorizontalOverscroll(5, 5, 2);
+    check(!swipe.isTrackingOrAnimating(), "Small compositor overscroll rejected");
+    check(!scroll(7, 1, 2.01, Phase::Changed), "Horizontal delta reaches compositor");
+    swipe.handleCompositorHorizontalOverscroll(-12, -7, 2.01);
+    check(!swipe.isTrackingOrAnimating(), "Compositor direction must match touch");
+    swipe.handleCompositorHorizontalOverscroll(12, 7, 2.01);
+    check(swipe.isTrackingOrAnimating() && starts == std::vector<Direction>{Direction::back},
+          "Confirmed unconsumed root overscroll starts swipe");
+    reset();
+
+    check(scroll(10, 0, 1, Phase::Began) && scroll(300, 0, 1.1, Phase::Changed),
+          "Deliberate horizontal Back gesture starts and tracks");
+    auto back = swipe.visuals();
+    check(back && near(back->progress, .3875f) && near(back->currentX, 310) &&
+          near(back->destinationX, -107.8f) && near(back->shadowX, 310) &&
+          !back->destinationAboveCurrent && near(back->veilOpacity, .08575f),
+          "Back visual layer motion and parallax");
+    check(scroll(0, 0, 1.2, Phase::Ended) && swipe.isTrackingOrAnimating() && commits.empty(),
+          "Commit waits for animation completion");
+    swipe.tick(.05f);
+    check(swipe.visuals() && swipe.visuals()->currentX > 310 && commits.empty(),
+          "Back animates toward destination");
+    check(scroll(20, 0, 1.25, Phase::MomentumChanged), "Residual momentum swallowed while settling");
+    swipe.tick(.15f);
+    check(commits == std::vector<Direction>{Direction::back} &&
+          !swipe.isTrackingOrAnimating() && swipe.isHoldingCommittedSnapshot(),
+          "Commit exactly once and hold snapshot for destination paint");
+    swipe.finishTransitionRevealIfNeeded();
+    check(!swipe.visuals() && !swipe.isHoldingCommittedSnapshot(), "Reveal removes committed overlay");
+    reset();
+
+    check(scroll(-10, 0, 1, Phase::Began) && scroll(-300, 0, 1.1, Phase::Changed),
+          "Forward gesture starts and tracks");
+    auto forward = swipe.visuals();
+    check(forward && forward->destinationAboveCurrent && near(forward->currentX, -68.2f) &&
+          near(forward->destinationX, 490) && near(forward->shadowX, 490) &&
+          near(forward->veilOpacity, .05425f), "Forward visual layer motion and dimming");
+    scroll(0, 0, 1.2, Phase::Ended);
+    swipe.tick(.12f);
+    check(commits == std::vector<Direction>{Direction::forward}, "Forward navigation commits once");
+    swipe.tick(.90f);
+    check(!swipe.isHoldingCommittedSnapshot() && swipe.visuals() && swipe.visuals()->opacity < 1,
+          "Unpainted destination times out and fades");
+    swipe.tick(.08f);
+    check(!swipe.visuals(), "Timed-out snapshot removed");
+    reset();
+
+    scroll(10, 0, 1, Phase::Began);
+    scroll(60, 0, 1.1, Phase::Changed);
+    scroll(0, 0, 1.2, Phase::Ended);
+    swipe.tick(.05f);
+    check(swipe.visuals() && swipe.visuals()->currentX < 70, "Short swipe reverses smoothly");
+    swipe.tick(.2f);
+    check(commits.empty() && !swipe.visuals(), "Slow short swipe cancels");
+    reset();
+
+    scroll(10, 0, 1, Phase::Began);
+    scroll(75, 0, 1.01, Phase::Changed);
+    scroll(0, 0, 1.02, Phase::Ended);
+    swipe.tick(.3f);
+    check(commits == std::vector<Direction>{Direction::back}, "Fast flick above ten percent commits");
+    reset();
+
+    scroll(10, 0, 1, Phase::Began);
+    scroll(50, 0, 1.01, Phase::Changed);
+    scroll(0, 0, 1.02, Phase::Ended);
+    swipe.tick(.3f);
+    check(commits.empty() && !swipe.visuals(), "Fast flick below ten percent cancels");
+    reset();
+
+    scroll(20, 0, 1, Phase::Began);
+    check(scroll(0, 0, 1.05, Phase::MomentumBegan), "Finger lift to momentum ends tracking");
+    swipe.tick(.3f);
+    check(!swipe.isTrackingOrAnimating(), "Momentum-finalized short swipe settles");
+    reset();
+
+    scroll(10, 0, 1, Phase::Began);
+    scroll(300, 0, 1.1, Phase::Changed);
+    scroll(0, 0, 1.2, Phase::Ended);
+    check(scroll(30, 0, 1.22, Phase::Began) && commits == std::vector<Direction>{Direction::back} &&
+          swipe.isTrackingOrAnimating() && !swipe.isHoldingCommittedSnapshot(),
+          "New touch finalizes prior committed animation and starts fresh");
+    swipe.cancelImmediately();
+    check(!swipe.isTrackingOrAnimating() && !swipe.visuals(), "Cancellation clears all overlays");
+    swipe.setStageWidth(0);
+    check(!scroll(30, 0, 1, Phase::Began), "Unattached stage refuses swipe");
+}

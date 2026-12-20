@@ -1,0 +1,2222 @@
+#include "safarium_app.hpp"
+#include "described_extension_installation.hpp"
+#include "local_extension_install.hpp"
+#include "json_lite.hpp"
+#include "notify_live_cases.hpp"
+#include "trackpad_replay.hpp"
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <thread>
+
+using namespace safarium;
+using namespace lg;
+namespace fs = std::filesystem;
+
+// Check key and pointer dispatch before starting Chromium so these synthetic URLs
+// never result in network requests.
+static bool exerciseAddressBar() {
+    SafariumApp app(true);
+    auto& bar = app.toolbar();
+    auto type = [&](std::string text) {
+        bar.focusAddress();
+        auto event = InputEvent::signal(InputEvent::KeyDown);
+        event.text = std::move(text);
+        app.onInput(event);
+    };
+    auto key = [&](uint32_t code) {
+        auto event = InputEvent::signal(InputEvent::KeyDown);
+        event.keyCode = code;
+        app.onInput(event);
+    };
+    auto& settings = app.settingsStore().data();
+    settings.samePrivateSearch = false;
+    settings.privateSearchEngine = SearchEngineId::Kagi;
+    app.navigateActiveTab("https://journal.example.org/");
+    bar.newTab();
+    type("journal");
+    if (bar.addressPanelHeight >= 460 || bar.tabs[1].address != "") return false;
+    key(KeyCode::DownArrow);
+    key(KeyCode::Return);
+    if (bar.editing() || bar.selected != 0 || bar.tabs.size() != 2) return false;
+    app.selectTab(1);
+    type("journal");
+    const auto panel = bar.addressPanel();
+    auto click = InputEvent::signal(InputEvent::MouseDown);
+    click.x = panel.center().x;
+    click.y = panel.y + 8 + 44 + 28 + 20; // Center of the first Switch to Tab row.
+    app.onInput(click);
+    click.type = InputEvent::MouseUp;
+    app.onInput(click);
+    if (bar.editing() || bar.selected != 0 || bar.tabs.size() != 2) return false;
+    app.selectTab(1);
+    type("journal");
+    key(KeyCode::UpArrow);
+    key(KeyCode::Return);
+    if (bar.tabs[1].address != "https://kagi.com/search?q=journal") return false;
+    type("localhost:8080/api");
+    key(KeyCode::Return);
+    if (bar.tabs[1].address != "http://localhost:8080/api") return false;
+    auto bookmark = InputEvent::signal(InputEvent::KeyDown);
+    bookmark.ctrl = true;
+    bookmark.ch = 'd';
+    auto originalCount = app.bookmarksStore().all().size();
+    app.onInput(bookmark);
+    app.onInput(bookmark);
+    bookmark.shift = true;
+    app.onInput(bookmark);
+    const auto& url = bar.tabs[1].address;
+    if (app.bookmarksStore().all().size() != originalCount + 2 ||
+        !app.bookmarksStore().isBookmarked(url) || !app.bookmarksStore().isInReadingList(url) ||
+        !BookmarksStore().isBookmarked(url)) return false;
+    type("cancel the edit");
+    key(KeyCode::Escape);
+    return !bar.editing() && bar.tabs[1].address == "http://localhost:8080/api";
+}
+
+// Exercise actual CEF callbacks using a local document and a second window
+// model. WindowAccess supplies the platform boundary without showing a window.
+static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& renderer) {
+    auto fail = [](const char* message) { std::cerr << message << '\n'; return 1; };
+#ifdef __APPLE__
+    {
+        ElementContext context{};
+        context.vpW = app.windowConfig().defaultWidth;
+        context.vpH = app.windowConfig().defaultHeight;
+        context.displayHeadroom = 2.5f;
+        const Rect viewport{0,0,context.vpW,context.vpH};
+        DrawList frame;
+        frame.backdrop.viewportW = context.vpW;
+        frame.backdrop.viewportH = context.vpH;
+        frame.backdropRects.push_back(makeRectCmd(context,viewport,0,Vec4::hex(0xffffff)));
+        DistractionDustOverlay dust;
+        dust.spawnBurst({240,240,180,120},1,8721,2.3f);
+        dust.draw(context,frame,viewport,1.15,2);
+        HDRFrameStats stats;
+        const bool requested = renderer.measureNextFrameHDR([&](HDRFrameStats result) { stats = result; });
+        const bool rendered = requested && renderer.renderImmediate(frame,true);
+        std::cout << "Distraction dust Metal peak " << stats.maxRGB << ", pixels above SDR " << stats.pixelsAboveSDR << '\n';
+        if (!rendered || !stats.valid || stats.maxRGB <= 1.1f || stats.pixelsAboveSDR == 0)
+            return fail("Distraction dust did not preserve HDR exposure in the Metal compositor");
+    }
+    {
+        ElementContext context{};
+        context.vpW = app.windowConfig().defaultWidth;
+        context.vpH = app.windowConfig().defaultHeight;
+        DrawList frame;
+        frame.backdrop.viewportW = context.vpW;
+        frame.backdrop.viewportH = context.vpH;
+        frame.backdropRects.push_back(makeRectCmd(context, {0, 0, context.vpW, context.vpH}, 0,
+                                                  Vec4::hex(0xffffff)));
+        drawScrollEdgeEffect(context, frame, {0, 0, context.vpW, 74}, 22, Vec4::hex(0xffffff, .34f), .92f);
+        drawTabTrack(context, frame, {120, 8, 480, 36});
+        drawTabSurface(context, frame, {363, 11, 234, 30});
+        if (frame.glassMain.size() != 3 ||
+            frame.glassMain[0].refractionHeight != 0.f ||
+            frame.glassMain[1].refractionHeight >= -.5f ||
+            frame.glassMain[2].tabContact <= 0.f)
+            return fail("Tab track must be rendered between the scroll-edge blur and the selected tab");
+        auto capture = page.parent_path() / "tab-track-composition.png";
+        if (!renderer.captureNextFrameToPNG(capture.string()) || !renderer.renderImmediate(frame, true))
+            return fail("Could not capture the composed toolbar");
+        auto image = loadImageFile(capture);
+        if (!image) return fail("Could not read the composed toolbar capture");
+        const auto pixels = image.pixels();
+        auto luminance = [&](float x, float y) {
+            const auto px = size_t(x * image.width() / context.vpW);
+            const auto py = size_t(y * image.height() / context.vpH);
+            const size_t offset = (py * image.width() + px) * 4;
+            return (int(pixels[offset]) + int(pixels[offset + 1]) + int(pixels[offset + 2])) / 3;
+        };
+        if (luminance(60, 26) - luminance(180, 26) < 5)
+            return fail("Recessed tab track lost visible contrast after the scroll-edge blur");
+
+        // Standard chrome leaves a dark detail sharp. The refractive
+        // viewport begins higher, at the bottom of the floating pills.
+        frame.glassMain.clear();
+        frame.backdropRects.push_back(makeRectCmd(context, {0, 52, context.vpW, 12}, 0, Vec4::hex(0)));
+        auto captureEdge = [&](bool refractive, float frost = 0.f) {
+            frame.glassMain.clear();
+            drawToolbarBackdrop(context, frame, {0, 0, context.vpW, 52}, refractive, frost, {});
+            if (!renderer.captureNextFrameToPNG(capture.string()) || !renderer.renderImmediate(frame, true))
+                return Image{};
+            return loadImageFile(capture);
+        };
+        const auto standard = captureEdge(false);
+        frame.backdropRects.back().y -= toolbarGlassUnderlap;
+        const auto glass = captureEdge(true);
+        if (!standard || !glass) return fail("Could not capture both toolbar materials");
+        auto redAt = [&](const Image& source, float y) {
+            const auto row = size_t(y * source.height() / context.vpH);
+            return int(source.pixels()[(row * source.width() + source.width() / 2) * 4]);
+        };
+        if (redAt(standard, 53) > 5 || redAt(standard, 65) < 250)
+            return fail("Standard toolbar softened page pixels below the seam");
+        if (redAt(standard, 50) - redAt(glass, 50) < 30 || redAt(glass, 79) < 250)
+            return fail("Refractive toolbar did not bend page content within its fade region");
+        // A neutral stripe must stay neutral as it crosses the lens. A
+        // second copy of the edge would leave a dark line below y=56.
+        const auto glassPixels = glass.pixels();
+        for (int row = int(43 * glass.height() / context.vpH); row < 70 * glass.height() / context.vpH; ++row) {
+            const size_t pixel = (size_t(row) * glass.width() + glass.width() / 2) * 4;
+            if (std::abs(int(glassPixels[pixel]) - int(glassPixels[pixel + 2])) > 24)
+                return fail("Refractive toolbar split a neutral edge into colored outlines");
+        }
+        if (redAt(glass, 63) < 238)
+            return fail("Refractive toolbar retained a second copy of the original edge");
+        // Scroll a stripe up behind the track. Its reflection must move
+        // down within the upper 8pt while the direct image moves up.
+        frame.backdropRects.back() = makeRectCmd(context, {0, 30, context.vpW, 6}, 0, Vec4::hex(0));
+        const auto before = captureEdge(true);
+        frame.backdropRects.back().y -= 12;
+        const auto after = captureEdge(true);
+        if (!before || !after || redAt(standard, 3) < 245 ||
+            redAt(before, 1.5f) > 85 || redAt(before, 5.5f) < 200 ||
+            redAt(after, 1.5f) < 200 || redAt(after, 5.5f) > 85 ||
+            redAt(before, 33) >= redAt(after, 33) || redAt(after, 21) >= redAt(before, 21))
+            return fail("Upper toolbar reflection did not move opposite the page");
+
+        // The same 6pt stripe passes through both the body and the reflected lip.
+        const auto medium = captureEdge(true, 10);
+        const auto heavy = captureEdge(true, 24);
+        if (!medium || !heavy) return fail("Could not capture toolbar frost levels");
+        for (float y : {5.5f, 21.f}) {
+            const int clear = redAt(after, y);
+            const int mid = redAt(medium, y);
+            const int full = redAt(heavy, y);
+            std::cout << "Toolbar frost 0/10/24 at y=" << y << " " << clear << "/" << mid << "/" << full << '\n';
+            if (clear > 5 || mid < clear + 10 || full < mid + 10)
+                return fail("Frost must soften both the reflection and the toolbar progressively");
+        }
+        if (redAt(heavy, 79) != redAt(after, 79))
+            return fail("Frost leaked outside the toolbar feather");
+        // The Default material uses a fixed Gaussian with sigma 18pt.
+        // The Liquid Glass slider should have no effect on this profile.
+        const auto frosted = captureEdge(false, 0);
+        const auto frostedMax = captureEdge(false, 24);
+        frame.backdropRects.back() = makeRectCmd(context, {context.vpW * .5f - 3, 0, 6, context.vpH}, 0, Vec4::hex(0));
+        const auto rotated = captureEdge(false, 0);
+        if (!frosted || !frostedMax || !rotated) return fail("Could not capture Default Gaussian stripes");
+        const int horizontal = redAt(rotated, 21);
+        const int vertical = redAt(frosted, 21);
+        std::cout << "Gaussian stripe horizontal " << horizontal << ", vertical " << vertical << '\n';
+        if (std::abs(horizontal - vertical) > 5 || std::abs(vertical - 221) > 6 ||
+            redAt(frostedMax, 21) != vertical || redAt(frosted, 3) <= vertical)
+            return fail("Toolbar frost does not match the Gaussian stripe response on both axes");
+
+        // At the top rim the track bends the blue band into view. At its
+        // center the label background transmits a fraction of the page color.
+        frame.backdropRects.back() = makeRectCmd(context, {0, 14, context.vpW, 24}, 0, Vec4::hex(0x4285f4));
+        frame.glassMain.clear();
+        drawToolbarBackdrop(context, frame, {0, 0, context.vpW, 52}, true, 10, Vec4::hex(0xededf0, .06f));
+        drawTabTrack(context, frame, {120, 8, 480, 36});
+        if (!renderer.captureNextFrameToPNG(capture.string()) || !renderer.renderImmediate(frame, true))
+            return fail("Could not capture the refractive tab track");
+        const auto trackImage = loadImageFile(capture);
+        if (!trackImage) return fail("Missing tab track capture");
+        auto blueContrast = [&](float x, float y) {
+            const size_t col = size_t(x * trackImage.width() / context.vpW);
+            const size_t row = size_t(y * trackImage.height() / context.vpH);
+            const size_t offset = (row * trackImage.width() + col) * 4;
+            const auto rgba = trackImage.pixels();
+            return int(rgba[offset + 2]) - int(rgba[offset]);
+        };
+        const float transmitted = blueContrast(260, 26);
+        const float exposed = blueContrast(60, 26);
+        if (exposed < 115 || transmitted < .32f * exposed || transmitted > .48f * exposed)
+            return fail("Toolbar lost the color contrast between the lens and the tab track");
+        if (blueContrast(260, 10) <= blueContrast(60, 10) + 5)
+            return fail("Tab track rim did not refract the band underneath it");
+        // Read the FP16 target before PNG conversion clips extended white.
+        context.windowActive = true;
+        auto toolbarPeak = [&](bool liquid, float headroom, bool track, float frost = 10.f) {
+            context.displayHeadroom = headroom;
+            frame.glassMain.clear();
+            drawToolbarBackdrop(context, frame, {0, 0, context.vpW, 52}, liquid, frost, {});
+            if (track) drawTabTrack(context, frame, {120, 8, 480, 36});
+            HDRFrameStats stats{};
+            if (!renderer.measureNextFrameHDR([&](HDRFrameStats s) { stats = s; }) ||
+                !renderer.renderImmediate(frame, true) || !stats.valid) return -1.f;
+            return stats.maxRGB;
+        };
+        const float body = toolbarPeak(true, 2.f, false);
+        const float rim = toolbarPeak(true, 2.f, true);
+        const float sdr = toolbarPeak(true, 1.f, true);
+        const float standardPeak = toolbarPeak(false, 2.f, true);
+        std::cout << "Toolbar FP16 body " << body << ", rim " << rim
+                  << ", SDR " << sdr << ", default " << standardPeak << '\n';
+        for (float frost : {0.f, 24.f}) {
+            const float peak = toolbarPeak(false, 2.f, false, frost);
+            if (peak < .99f || peak > 1.f) return fail("Default toolbar frost exceeded SDR white");
+        }
+        if (body < 1.075f || body > 1.09f || rim < 1.16f || rim > 1.20f ||
+            sdr < .99f || sdr > 1.f || standardPeak < .99f || standardPeak > 1.f)
+            return fail("Unexpected HDR range for the toolbar or its recessed track");
+    }
+#endif
+    {
+        // Start Page draws from the visual scroll offset while keeping the
+        // logical content extent and keyboard scrolling bounded.
+        const auto original = app.settingsStore().data().refractiveGlassToolbar;
+        app.settingsStore().data().refractiveGlassToolbar = false;
+        app.setViewport(1200, 800);
+        auto draw = [&] {
+            DrawList frame;
+            app.buildDrawList(frame, renderer);
+            return frame;
+        };
+        auto favoriteY = [](const DrawList& frame) {
+            for (const auto& label : frame.texts)
+                if (label.text == "Favorites") return label.y;
+            return -1000.f;
+        };
+        auto scroll = [&](float dy, ScrollPhase phase, Vec2 point = {500, 400}) {
+            auto event = InputEvent::signal(InputEvent::Scroll);
+            event.x = point.x;
+            event.y = point.y;
+            event.dy = dy;
+            event.precise = true;
+            event.phase = phase;
+            app.onInput(event);
+        };
+        auto settle = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
+            while (std::chrono::steady_clock::now() < deadline) {
+                app.tick(1.f/120.f);
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            }
+        };
+        auto edge = [](const DrawList& frame) -> const GlassCmdGPU* {
+            for (const auto& glass : frame.glassMain)
+                if (glass.shapeCount == 1 && glass.refractionHeight == 0.f) return &glass;
+            return nullptr;
+        };
+        const auto initial = draw();
+        const float top = favoriteY(initial);
+        if (top < 0) return fail("Start Page favorite layout missing");
+        app.toolbar().focusAddress();
+        const auto addressPoint = app.toolbar().tabRect(app.toolbar().selected).center();
+        scroll(100.f, ScrollPhase::Began, addressPoint);
+        const auto stretched = draw();
+        const float expectedUpper = ElasticScrollEngine::hyperbolicElasticDelta(100.f, 800.f - Metrics::kToolbarHeight);
+        if (std::abs((favoriteY(stretched) - top) - expectedUpper) > 2.f || !app.toolbar().editing())
+            return fail("Start Page did not stretch while the address field was focused");
+        scroll(0, ScrollPhase::Ended, addressPoint);
+        settle();
+        if (std::abs(favoriteY(draw()) - top) > 1.f || !app.toolbar().editing())
+            return fail("Start Page did not rebound while preserving address focus");
+
+        // On a viewport that fits all content, the bounded scroll stays at
+        // zero even while the lower elastic displacement moves tiles up.
+        app.setViewport(1200, 1600);
+        const float fittedTop = favoriteY(draw());
+        scroll(-200.f, ScrollPhase::Began);
+        const auto fittedStretch = draw();
+        const auto* fittedEdge = edge(fittedStretch);
+        if (favoriteY(fittedStretch) >= fittedTop - 24.f || !fittedEdge || fittedEdge->transparency > .01f)
+            return fail("Start Page lower stretch lost scroll-edge glass while the content fit the viewport");
+        scroll(0, ScrollPhase::Ended);
+        settle();
+        if (std::abs(favoriteY(draw()) - fittedTop) > 1.f)
+            return fail("Fitted Start Page failed to return to rest");
+
+        app.setViewport(1200, 520);
+        draw();
+        scroll(-65.f, ScrollPhase::Began);
+        if (favoriteY(draw()) >= top - 5.f || !app.toolbar().editing())
+            return fail("Focused address panel blocked ordinary Start Page scrolling");
+        scroll(0, ScrollPhase::Ended);
+        auto escapeAddress = InputEvent::signal(InputEvent::KeyDown);
+        escapeAddress.keyCode = KeyCode::Escape;
+        app.onInput(escapeAddress);
+        auto end = InputEvent::signal(InputEvent::KeyDown);
+        end.keyCode = KeyCode::End;
+        app.onInput(end);
+        auto bottom = draw();
+        const float bottomY = favoriteY(bottom);
+        if (bottomY >= top - 1.f) return fail("Start Page fixture did not scroll to its lower edge");
+        const auto* defaultEdge = edge(bottom);
+        if (!defaultEdge || defaultEdge->shapes[0].radius > .5f ||
+            std::abs(defaultEdge->shapes[0].hy * 2 - Metrics::kToolbarHeight) > 1.f)
+            return fail("Default Start Page toolbar blur extended below the toolbar");
+        if (!defaultEdge->toolbarSurface || defaultEdge->refractionAmount != 0.f ||
+            defaultEdge->hdrMaxHeadroom > 1.f || defaultEdge->hdrHoverShine > 0.f || defaultEdge->hdrPressShine > 0.f)
+            return fail("Default toolbar backdrop unexpectedly enabled glass HDR");
+        app.toolbar().focusAddress();
+        scroll(-100.f, ScrollPhase::Began);
+        if (favoriteY(draw()) > bottomY - 10.f || !app.toolbar().editing())
+            return fail("Focused address panel blocked Start Page lower elastic displacement");
+        scroll(0, ScrollPhase::Ended);
+        settle();
+        if (std::abs(favoriteY(draw()) - bottomY) > 1.f)
+            return fail("Start Page did not rebound from its lower edge");
+        // Keep focus in the address field and reverse before each recoil
+        // finishes. Tick between input and drawing so a stale spring is visible.
+        const float travel = top - bottomY;
+        const float overflow = 48.f;
+        const float extension = ElasticScrollEngine::hyperbolicElasticDelta(overflow, 520.f - Metrics::kToolbarHeight);
+        scroll(-overflow, ScrollPhase::Began);
+        for (int pass = 0; pass < 6; ++pass) {
+            const float direction = pass % 2 == 0 ? 1.f : -1.f;
+            const bool retouch = pass % 3 != 0;
+            if (retouch) {
+                scroll(0, ScrollPhase::Ended);
+                app.tick(1.f / 120.f);
+                scroll(0, ScrollPhase::Began);
+            }
+            const float target = direction > 0 ? top : bottomY;
+            const float distance = std::abs(target - favoriteY(draw()));
+            if (distance < travel) return fail("Start Page reversal started inside the page");
+            scroll(direction * (distance + overflow), ScrollPhase::Changed);
+            app.tick(1.f / 120.f);
+            const float pastEdge = direction * (favoriteY(draw()) - target);
+            if (std::abs(pastEdge - extension) > 2.f || !app.toolbar().editing())
+                return fail("Start Page lost displacement on a rapid edge-to-edge reversal");
+        }
+        scroll(0, ScrollPhase::Ended);
+        settle();
+        scroll(20.f, ScrollPhase::Began);
+        scroll(0, ScrollPhase::Ended);
+        if (favoriteY(draw()) <= bottomY + 10.f)
+            return fail("Start Page did not move away from its lower edge");
+        scroll(-70.f, ScrollPhase::MomentumBegan);
+        if (favoriteY(draw()) >= bottomY - 1.f)
+            return fail("Start Page paused at its lower edge before bouncing");
+        scroll(25.f, ScrollPhase::MomentumChanged);
+        scroll(0, ScrollPhase::MomentumEnded);
+        settle();
+        if (favoriteY(draw()) <= bottomY + 10.f || !app.toolbar().editing())
+            return fail("Immediate opposite momentum failed to leave the lower edge");
+        app.settingsStore().data().refractiveGlassToolbar = true;
+        auto refractive = draw();
+        const auto* glassEdge = edge(refractive);
+        if (!glassEdge || glassEdge->toolbarSurface || glassEdge->shapes[0].radius <= .5f)
+            return fail("Refractive toolbar lost its optional soft edge");
+        app.settingsStore().data().refractiveGlassToolbar = original;
+        app.onInput(escapeAddress);
+        end.keyCode = KeyCode::Home;
+        app.onInput(end);
+        app.setViewport(1200, 800);
+        draw();
+    }
+    {
+        BrowserToolbar toolbar;
+        safarium::ToolbarCustomizationStore customization(false, false);
+        toolbar.customization = &customization;
+        toolbar.layout(950, 700);
+        toolbar.toolTipDelay = .1f;
+        toolbar.drawAddressContent = [](const ElementContext&, DrawList&, Rect) {};
+        const auto point = toolbar.actionButtonFrame(safarium::ToolbarItem::newTab).center();
+        auto hover = InputEvent::signal(InputEvent::MouseMove);
+        hover.x = point.x;
+        hover.y = point.y;
+        toolbar.input(hover);
+        ElementContext context{};
+        context.vpW = 950;
+        context.vpH = 700;
+        auto tooltipVisible = [&] {
+            for (int i = 0; i < 24; ++i) toolbar.tick(.016f);
+            DrawList frame;
+            toolbar.draw(context, frame, renderer);
+            return std::any_of(frame.texts.begin(), frame.texts.end(), [](const auto& label) {
+                return label.text == "New tab";
+            });
+        };
+        if (!tooltipVisible()) return fail("Toolbar tooltip did not appear before address editing");
+        toolbar.focusAddress();
+        if (tooltipVisible()) return fail("Toolbar tooltip covered the address suggestions");
+        auto escape = InputEvent::signal(InputEvent::KeyDown);
+        escape.keyCode = KeyCode::Escape;
+        toolbar.input(escape);
+        if (!tooltipVisible()) return fail("Toolbar tooltip did not return after the address panel closed");
+    }
+    {
+        BrowserToolbar reorder;
+        reorder.tabs = {{"First", "https://first.example"}, {"Drag Me", "https://second.example"},
+                        {"Third", "https://third.example"}};
+        reorder.layout(1200,800);
+        ElementContext context{};
+        context.vpW = 1200; context.vpH = 800;
+        auto position = [&]() {
+            DrawList frame;
+            reorder.draw(context,frame,renderer);
+            for (const auto& text : frame.texts) if (text.text == "Drag Me") return text.x;
+            return -1.f;
+        };
+        auto event = InputEvent::signal(InputEvent::MouseDown);
+        event.x = reorder.tabRect(1).center().x;
+        event.y = 26;
+        reorder.input(event);
+        event.type = InputEvent::MouseMove;
+        event.x = reorder.tabRect(2).center().x - 20;
+        reorder.input(event);
+        reorder.tick(.1f);
+        event.type = InputEvent::MouseUp;
+        reorder.input(event);
+        if (reorder.tabs[2].title != "Drag Me") return fail("In-track release reorders tab identity");
+        const float release = position();
+        reorder.tick(.10f);
+        const float settling = position();
+        reorder.tick(.17f);
+        const float settled = position();
+        if (release < 0 || settled - release <= 2 || settling <= release || settled < settling)
+            return fail("In-track release must interpolate from the dragged card to its final slot");
+    }
+    {
+        BrowserToolbar hdr;
+        hdr.tabs.front().address = "https://example.test/";
+        ElementContext context{};
+        context.vpW = 1200; context.vpH = 800;
+        for (const auto* layout : {"compact", "separate", "vertical"}) {
+            hdr.tabLayout = layout;
+            hdr.layout(1200, 800);
+            const auto anchor = hdr.tabRect(0).center();
+            DrawList frame, reference;
+            auto selected = [&]() -> const GlassCmdGPU* {
+                for (const auto& glass : frame.glassMain) {
+                    if (glass.shapeCount && glass.refractionHeight > .5f &&
+                        std::abs(glass.shapes[0].cx - anchor.x) < 1.f &&
+                        std::abs(glass.shapes[0].cy - anchor.y) < 1.f)
+                        return &glass;
+                }
+                return nullptr;
+            };
+            context.displayHeadroom = 4.f;
+            if (hdr.tabLayout == "compact") drawTabSurface(context, reference, hdr.tabRect(0).inset(3));
+            else drawToolbarSurface(context, reference, hdr.tabRect(0));
+            hdr.draw(context, frame, renderer);
+            const auto* pill = selected();
+            const auto& expected = reference.glassMain.back();
+            if (!pill || pill->hdrRestingExposure != expected.hdrRestingExposure ||
+                pill->hdrRestingRimStrength != expected.hdrRestingRimStrength ||
+                pill->hdrRestingSheenOpacity != expected.hdrRestingSheenOpacity ||
+                pill->hdrRestingExposure <= 1.f || pill->hdrRestingRimStrength <= 0.f || pill->tintColor.w > .001f)
+                return fail("Unfocused address pill must use LiquidGlassCPP's calibrated HDR material");
+            auto holdAddress = InputEvent::signal(InputEvent::MouseDown);
+            holdAddress.x = anchor.x;
+            holdAddress.y = anchor.y;
+            hdr.input(holdAddress);
+            hdr.tick(.016f);
+            frame.clear(); hdr.draw(context, frame, renderer);
+            pill = selected();
+            if (!pill || pill->pressAmount <= 0.f || pill->hdrPressShine <= 0.f)
+                return fail("Unfocused address capsule must respond to a held pointer");
+            hdr.input(InputEvent::signal(InputEvent::Cancel));
+            hdr.tick(.016f);
+            frame.clear(); hdr.draw(context, frame, renderer);
+            pill = selected();
+            if (!pill || pill->pressAmount > 0.f)
+                return fail("Address capsule must clear press feedback on cancellation");
+            context.displayHeadroom = 1.f;
+            frame.clear(); hdr.draw(context, frame, renderer);
+            pill = selected();
+            if (!pill || pill->hdrRestingExposure != 1.f || pill->hdrDisplayHeadroom != 1.f)
+                return fail("SDR address pill must not apply extended-range exposure");
+            context.displayHeadroom = 4.f;
+            hdr.focusAddress();
+            frame.clear(); hdr.draw(context, frame, renderer);
+            pill = selected();
+            if (!pill || pill->hdrRestingExposure != 1.f || pill->hdrMaxHeadroom != 1.f ||
+                pill->hdrRestingRimStrength != 0.f || pill->hdrRestingSheenOpacity != 0.f)
+                return fail("Focused address field must remain SDR");
+            auto escape = InputEvent::signal(InputEvent::KeyDown);
+            escape.keyCode = KeyCode::Escape;
+            hdr.input(escape);
+        }
+    }
+    {
+        BrowserToolbar toolbar;
+        toolbar.tabs.front().address = "https://example.test/";
+        toolbar.pageItems = {{"Reload Page", 1}};
+        toolbar.layout(1200, 800);
+        const auto tab = toolbar.tabRect(0);
+        auto press = InputEvent::signal(InputEvent::MouseDown);
+        press.x = tab.right() - 23; press.y = tab.center().y;
+        toolbar.input(press);
+        press.type = InputEvent::MouseUp;
+        toolbar.input(press);
+        if (!toolbar.menuOpen()) return fail("Page Menu fixture did not open");
+        ElementContext context{};
+        context.vpW = 1200; context.vpH = 800;
+        DrawList frame;
+        toolbar.draw(context, frame, renderer);
+        for (const auto& text : frame.texts)
+            if (text.text == "sf:chevron.down" && tab.contains({text.x,text.y}))
+                return fail("Page Menu added a disclosure chevron to the address field");
+        for (const auto& rect : frame.uiMainRects)
+            if (rect.w == 24 && rect.h == 24 && rect.radius == 12 && tab.contains({rect.x + 12,rect.y + 12}))
+                return fail("Page Menu added a circular background to the address field");
+    }
+    {
+        BrowserToolbar single;
+        single.layout(1200, 800);
+        const auto start = single.tabRect(0).center();
+        auto down = InputEvent::signal(InputEvent::MouseDown);
+        down.x = start.x; down.y = start.y;
+        single.input(down);
+        auto moved = InputEvent::signal(InputEvent::MouseMove);
+        moved.x = start.x + 20; moved.y = start.y + 180;
+        single.input(moved);
+        single.setReducedMotion(true);
+        single.tick(.2f);
+        DrawList frame, popup;
+        frame.popupTarget = &popup;
+        ElementContext context{};
+        context.vpW = 1200; context.vpH = 800;
+        single.draw(context, frame, renderer);
+        const TabDrag original;
+        if (!single.dragging() || !popup.popupIgnoresMouse ||
+            std::abs(popup.popupFrame.w - (original.previewWidth + 24)) > .01f ||
+            std::abs(popup.popupFrame.h - (original.previewHeight + 24)) > .01f)
+            return fail("Single tab must use the original detached preview on a mouse-transparent external canvas even inside its source window");
+        single.input(InputEvent::signal(InputEvent::Cancel));
+        frame.clear(); popup.clear();
+        single.draw(context, frame, renderer);
+        if (single.dragging() || popup.popupFrame.w > 0)
+            return fail("Cancelling the single tab drag must remove the external preview");
+    }
+    std::shared_ptr<SafariumApp> child;
+    auto& bar = app.toolbar();
+    auto until = [&](auto predicate) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (std::chrono::steady_clock::now() < deadline) {
+            app.tick(1.f / 60);
+            if (child) child->tick(1.f / 60);
+            if (predicate()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    auto click = [&](int i) {
+        auto point = bar.tabRect(i).center();
+        auto ev = InputEvent::signal(InputEvent::MouseDown);
+        ev.x = point.x;
+        ev.y = point.y;
+        ev.cmd = true;
+        app.onInput(ev);
+        ev.type = InputEvent::MouseUp;
+        app.onInput(ev);
+    };
+    auto key = [&](char ch, bool shift = false) {
+        auto ev = InputEvent::signal(InputEvent::KeyDown);
+        ev.cmd = true;
+        ev.shift = shift;
+        ev.ch = ch;
+        app.onInput(ev);
+    };
+    for (int i = 0; i < 2; ++i) {
+        if (i) bar.newTab();
+        app.navigateActiveTab("file://" + page.string());
+        if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[i].title == "Loaded"; }))
+            return fail("Local document failed to load");
+        app.executeActiveTabJs("document.title = 'Edited'");
+        if (!until([&] { return bar.tabs[i].title == "Edited"; })) return fail("Title callback missing");
+    }
+    bar.newTab();
+    app.selectTab(0);
+    click(1);
+    key('r', true);
+    if (!until([&] { return bar.loadingProgressOpacity()>0 && bar.loadingProgressFraction()>0; }))
+        return fail("CEF explicit reload did not present the active tab progress bar");
+    if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[0].title == "Loaded"; }) ||
+        bar.tabs[1].title != "Edited") return fail("Reload from origin should affect only the active tab");
+    app.executeActiveTabJs("document.title = 'Edited'");
+    if (!until([&] { return bar.tabs[0].title == "Edited"; })) return fail("Active tab did not update");
+    key('r');
+    if (!until([&] { return bar.tabs[0].title == "Loaded" && bar.tabs[1].title == "Loaded"; }))
+        return fail("Ordinary reload should affect both selected tabs");
+
+    app.selectTab(1);
+    app.executeActiveTabJs("window.liveMarker = 42; document.title = 'Ready'");
+    if (!until([&] { return bar.tabs[1].title == "Ready"; })) return fail("Page did not become ready");
+    app.toggleMuteTab(1);
+    if (app.duplicateTab(1) != 3 || app.isTabMuted(3) || bar.tabs[3].pageIndicator)
+        return fail("Duplicate should append without the source audio state");
+    key('w');
+    app.selectTab(0);
+    bar.onTabDetach(1, {});
+    if (bar.tabs.size() != 3) return fail("Failed window creation must leave the tab intact");
+    lg::detail::WindowAccess::attach(app, [&](std::shared_ptr<PlatformApp> ptr, WindowKind) {
+        child = std::static_pointer_cast<SafariumApp>(ptr);
+        return true;
+    }, [] {});
+    bar.onTabDetach(1, {});
+    lg::detail::WindowAccess::detach(app);
+    if (!child || child->toolbar().tabs.size() != 1 || !child->isTabMuted(0) ||
+        bar.tabs.size() != 2 || bar.selected != 0) return fail("Incorrect state after tear-off");
+    child->executeActiveTabJs("document.title = window.liveMarker === 42 ? 'Preserved' : 'Lost'");
+    if (!until([&] { return child->toolbar().tabs[0].title == "Preserved"; }) ||
+        bar.tabs[0].title != "Loaded") return fail("Transfer lost the live page or updated the wrong window");
+
+    auto draw = [&]() {
+        DrawList list;
+        app.buildDrawList(list, renderer);
+        return list;
+    };
+    auto hit = [&](float x, float y, bool ctrl = false) {
+        auto e = InputEvent::signal(InputEvent::MouseDown);
+        e.x = x;
+        e.y = y;
+        e.ctrl = ctrl;
+        app.onInput(e);
+        e.type = InputEvent::MouseUp;
+        app.onInput(e);
+    };
+    auto special = [&](uint32_t code) {
+        auto e = InputEvent::signal(InputEvent::KeyDown);
+        e.keyCode = code;
+        app.onInput(e);
+    };
+    auto type = [&](const char* text) {
+        auto e = InputEvent::signal(InputEvent::KeyDown);
+        e.text = text;
+        app.onInput(e);
+    };
+    auto frameIs = [&](int w, int h) {
+        draw();
+        return app.activeWebFrameWidth() == w * 2 && app.activeWebFrameHeight() == h * 2;
+    };
+    app.setViewport(1200, 800);
+    if (bar.favoritesBarVisible || !until([&] { return frameIs(1200, 748); }))
+        return fail("Unexpected initial chrome height");
+    app.setViewport(1100, 800);
+    {
+        // Before the next compositor paint, the previous surface must retain
+        // its logical size and be clipped by the new viewport.
+        const auto frame = draw();
+        auto page = std::find_if(frame.images.begin(), frame.images.end(), [](const auto& image) {
+            return image.image.width() == 2400 && image.image.height() == 1496;
+        });
+        if (page == frame.images.end() || page->frame.w != 1200 || page->frame.h != 748 ||
+            page->style.clipRect.z != 1100)
+            return fail("Resize stretched the previous Chromium surface");
+    }
+    if (!until([&] { return frameIs(1100, 748); })) return fail("Chromium did not repaint at the new size");
+    app.setViewport(1200, 800);
+    if (!until([&] { return frameIs(1200, 748); })) return fail("Chromium did not restore the viewport");
+    key('b', true);
+    if (!until([&] { return child->toolbar().favoritesBarVisible && frameIs(1200, 720); }) ||
+        !BrowserSettingsStore().data().showFavoritesBar) return fail("Favorites preference or viewport");
+    auto& preferences = app.settingsStore().data();
+    preferences.tabLayout = "separate";
+    if (!until([&] { return frameIs(1200,682) && child->toolbar().tabLayout == "separate"; }))
+        return fail("Separate layout did not reserve 38pt with favorites or propagate to child");
+    if (!bar.separateTabRect || bar.separateTabRect(0).h <= 0) return fail("Separate strip has no tab targets");
+    auto second = bar.separateTabRect(1).center();
+    hit(second.x,second.y);
+    if (bar.selected != 1) return fail("Separate strip did not select second tab");
+    auto first = bar.separateTabRect(0).center();
+    hit(first.x,first.y);
+    if (bar.selected != 0) return fail("Separate strip did not restore first tab");
+    preferences.tabLayout = "vertical";
+    if (!until([&] { return frameIs(1148,720); })) return fail("Vertical rail did not reserve 52pt");
+    hit(26,114);
+    if (bar.selected != 1) return fail("Vertical tab did not activate");
+    hit(26,78);
+    if (bar.selected != 0) return fail("Vertical rail did not restore first tab");
+    app.setSidebarOpen(true,true);
+    if (!until([&] { return frameIs(908,720); })) return fail("Rail must remain visible beside sidebar");
+    app.setSidebarOpen(false,true);
+    preferences.cmdNumberSwitch = false;
+    app.tick(.016f);
+    key('2');
+    if (bar.selected != 0) return fail("Disabled number shortcut still switched tabs");
+    preferences.cmdNumberSwitch = true;
+    preferences.tabLayout = "compact";
+    if (!until([&] { return frameIs(1200,720); })) return fail("Switching back left stale rail or strip insets");
+    auto list = draw();
+    int visible = 0;
+    for (const auto& label : list.texts)
+        if (label.y == 66 && label.text.starts_with("Local favorite ")) ++visible;
+    if (!visible || visible >= 20) return fail("Expected visible and overflow favorites");
+    key('f');
+    type("Local");
+    key('f');
+    type("test");
+    if (!app.isFindBarOpen() || app.findBarQuery() != "test" ||
+        !until([&] { return frameIs(1200, 677); })) {
+        std::cerr << "Find fixture: open=" << app.isFindBarOpen() << " query=" << app.findBarQuery()
+                  << " frame=" << app.activeWebFrameWidth() << "x" << app.activeWebFrameHeight() << '\n';
+        return fail("Find must refocus and reserve 43 points");
+    }
+    if (!until([&] {
+        auto frame = draw();
+        for (const auto& label : frame.texts) if (label.text == "1 of 1") return true;
+        return false;
+    })) return fail("Find result from Chromium missing");
+    app.executeActiveTabJs("window.liveMarker = 7; document.onclick = e => document.title = 'Y' + e.clientY;"
+                           "document.title = 'Listening'");
+    if (!until([&] { return bar.tabs[0].title == "Listening"; })) return fail("Click listener not ready");
+    hit(420, 163);
+    if (!until([&] { return bar.tabs[0].title == "Y40"; })) return fail("Web click used wrong chrome inset");
+    special(KeyCode::Escape);
+    if (app.isFindBarOpen() || !until([&] { return frameIs(1200, 720); })) return fail("Find did not release space");
+    app.setWebFullscreen(true);
+    if (!until([&] { return frameIs(1200, 800); })) return fail("Fullscreen must cover all chrome");
+    hit(600, 26);
+    if (!until([&] { return bar.tabs[0].title == "Y26"; })) return fail("Hidden toolbar consumed fullscreen input");
+    auto pinch = InputEvent::signal(InputEvent::Magnify);
+    pinch.phase = ScrollPhase::Began;
+    pinch.x = 300; pinch.y = 200; pinch.magnification = .5f;
+    const int originalZoom = app.zoomPercent();
+    app.onInput(pinch);
+    app.executeActiveTabJs("document.title = window.__sxVZ?.v3 ? 'Video zoom installed' : 'Missing video zoom'");
+    if (!until([&] { return bar.tabs[0].title == "Video zoom installed"; }) || app.zoomPercent() != originalZoom)
+        return fail("Fullscreen pinch should install the Swift script without changing website zoom");
+    FullscreenZoom zoom;
+    if (!zoom.input(pinch, 1200, 800).script.ends_with("Z.z(1.5,0.25,0.25,0);})();"))
+        return fail("Fullscreen pinch anchor or scale");
+    pinch.phase = ScrollPhase::Changed;
+    pinch.magnification = 4;
+    zoom.input(pinch, 1200, 800);
+    if (zoom.scale() != 5) return fail("Fullscreen pinch cap");
+    auto pan = InputEvent::signal(InputEvent::Scroll);
+    pan.dx = 120; pan.dy = -80;
+    if (zoom.input(pan, 1200, 800).consumed) return fail("Ordinary wheel pan should pass through");
+    pan.precise = true;
+    if (!zoom.input(pan, 1200, 800).script.ends_with(".pan(0.1,-0.1);")) return fail("Pointer-relative video panning");
+    zoom.reset();
+    pinch.magnification = -.5f;
+    zoom.input(pinch, 1200, 800);
+    if (zoom.scale() >= 1 || zoom.scale() < .82f || !zoom.input(pan, 1200, 800).consumed)
+        return fail("Video pinch overshoot or drift suppression");
+    pinch.phase = ScrollPhase::Ended;
+    pinch.magnification = 0;
+    if (!zoom.input(pinch, 1200, 800).script.ends_with(".z(1,0.25,0.25,1);") || zoom.scale() != 1)
+        return fail("Video pinch release did not spring back");
+    app.setWebFullscreen(false);
+    auto magnify = [&](ScrollPhase phase, float delta) {
+        auto e = InputEvent::signal(InputEvent::Magnify);
+        e.phase = phase; e.x = 500; e.y = 350; e.magnification = delta; app.onInput(e);
+    };
+    const std::string cursorCSS = std::to_string(500.0 * 100 / originalZoom);
+    app.executeActiveTabJs("window.__pinchCursorCSS=" + cursorCSS + ";"
+                           "window.__pinchAnchorX=visualViewport.pageLeft+__pinchCursorCSS/visualViewport.scale;"
+                           "document.title='Viewport anchor ready';");
+    if (!until([&] { return bar.tabs[0].title == "Viewport anchor ready"; })) return fail("Pinch anchor setup failed");
+    magnify(ScrollPhase::Began,0);
+    for (int i = 0; i < 16; ++i) {
+        magnify(ScrollPhase::Changed,.02f);
+        app.tick(1.f/120);
+        draw();
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
+    app.executeActiveTabJs("(()=>{let n=180;function check(){if(visualViewport.scale>1.1 && visualViewport.pageLeft>5 && "
+                           "Math.abs((__pinchAnchorX-visualViewport.pageLeft)*visualViewport.scale-__pinchCursorCSS)<15) document.title='Viewport zoomed';"
+                           "else if(--n) requestAnimationFrame(check)}check()})()");
+    if (!until([&] { return bar.tabs[0].title == "Viewport zoomed"; }) || app.zoomPercent() != originalZoom)
+        return fail("Pinch should zoom the visual viewport toward the cursor without changing website zoom");
+    magnify(ScrollPhase::Ended,0);
+    key('0');
+    app.executeActiveTabJs("(()=>{let n=180;function check(){if(visualViewport.scale===1) document.title='Viewport reset';"
+                           "else if(--n) requestAnimationFrame(check)}check()})()");
+    if (!until([&] { return bar.tabs[0].title == "Viewport reset"; })) return fail("Zoom reset must also reset visual viewport");
+    app.executeActiveTabJs("window.pinchCanvas=document.createElement('canvas');"
+                           "pinchCanvas.style='position:fixed;inset:0;width:100%;height:100%;z-index:1000';"
+                           "document.body.append(pinchCanvas);window.pinchWheels=0;"
+                           "pinchCanvas.addEventListener('wheel',e=>{if(e.ctrlKey)++window.pinchWheels});"
+                           "requestAnimationFrame(()=>document.title='Canvas ready');");
+    if (!until([&] { return bar.tabs[0].title == "Canvas ready"; })) return fail("Page-owned pinch setup failed");
+    auto canvasMove = InputEvent::signal(InputEvent::MouseMove);
+    canvasMove.x = 560; canvasMove.y = 400;
+    app.onInput(canvasMove);
+    for (int i = 0; i < 30; ++i) { app.tick(1.f/120); std::this_thread::sleep_for(std::chrono::milliseconds(8)); }
+    canvasMove.x = 500; canvasMove.y = 350;
+    app.onInput(canvasMove);
+    magnify(ScrollPhase::MayBegin,0);
+    for (int i = 0; i < 30; ++i) { app.tick(1.f/120); std::this_thread::sleep_for(std::chrono::milliseconds(8)); }
+    app.executeActiveTabJs("window.canvasInitialScale=visualViewport.scale;document.title='Canvas scale ready';");
+    if (!until([&] { return bar.tabs[0].title == "Canvas scale ready"; })) return fail("Canvas scale setup failed");
+    magnify(ScrollPhase::Began,0);
+    for (int i = 0; i < 5; ++i) {
+        magnify(ScrollPhase::Changed,.02f);
+        app.tick(1.f/120);
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    }
+    magnify(ScrollPhase::Ended,0);
+    app.executeActiveTabJs("(()=>{let n=180;function check(){if(pinchWheels>0&&Math.abs(visualViewport.scale-canvasInitialScale)<.001)"
+                           "document.title='Canvas threshold preserved';else if(--n)requestAnimationFrame(check);"
+                           "else document.title='Canvas wheel count '+pinchWheels+' scale '+visualViewport.scale+' initial '+canvasInitialScale}check()})()");
+    if (!until([&] { return bar.tabs[0].title == "Canvas threshold preserved" || bar.tabs[0].title.starts_with("Canvas wheel count"); }) ||
+        bar.tabs[0].title != "Canvas threshold preserved") {
+        std::cerr << bar.tabs[0].title << '\n';
+        return fail("Page-owned pinch must deliver wheel input below Chromium's native zoom threshold");
+    }
+    app.executeActiveTabJs("pinchCanvas.remove();document.title='Canvas removed';");
+    if (!until([&] { return bar.tabs[0].title == "Canvas removed"; })) return fail("Page-owned pinch cleanup failed");
+    app.onInput(canvasMove);
+    // A final compositor pinch update may arrive after the canvas wheel
+    // callback. Reset the visual viewport before checking fixed page pixels.
+    key('0');
+    app.executeActiveTabJs("(()=>{let stable=0;function check(){"
+                           "stable=visualViewport.scale===1 && visualViewport.offsetTop===0 ? stable+1 : 0;"
+                           "if(stable>=3)document.title='Wheel viewport ready';else requestAnimationFrame(check)"
+                           "}check()})()");
+    if (!until([&] { return bar.tabs[0].title == "Wheel viewport ready"; }))
+        return fail("Canvas pinch left a non-default visual viewport");
+    app.executeActiveTabJs("document.body.style.minHeight='4000px'; window.scrollTo(0,1000);"
+                           "requestAnimationFrame(()=>requestAnimationFrame(()=>{"
+                           "addEventListener('scroll',()=>{if(scrollY>1000)document.title='Focused wheel moved'},{once:true});"
+                           "document.title='Ready for focused wheel'}));");
+    if (!until([&] { return bar.tabs[0].title == "Ready for focused wheel"; })) return fail("Focused wheel setup failed");
+    auto wheel = [&](ScrollPhase phase, float delta) {
+        auto event = InputEvent::signal(InputEvent::Scroll);
+        event.precise = true; event.phase = phase; event.x = 500; event.y = 350; event.dy = delta;
+        app.onInput(event);
+    };
+    bar.focusAddress();
+    wheel(ScrollPhase::Unspecified, -120);
+    if (!until([&] { return bar.tabs[0].title == "Focused wheel moved"; }) || !bar.editing())
+        return fail("Focused address panel blocked real Chromium wheel scrolling");
+    app.executeActiveTabJs("window.scrollTo(0,4000);"
+                           "requestAnimationFrame(()=>requestAnimationFrame(()=>document.title='At bottom'));");
+    if (!until([&] { return bar.tabs[0].title == "At bottom"; })) return fail("Elastic scroll setup failed");
+    float gesturePageTop = 80.f;
+    auto pageOffset = [&] {
+        const auto list = draw();
+        for (const auto& image : list.images)
+            if (image.image.width() == 2400 && image.image.height() == int((800.f - gesturePageTop) * 2.f))
+                return image.frame.y - gesturePageTop;
+        return 1000.f;
+    };
+    wheel(ScrollPhase::MayBegin, 0);
+    // Let the renderer report the probed scroll position before contact.
+    for (int i = 0; i < 12; ++i) { app.tick(1.f/120); std::this_thread::sleep_for(std::chrono::milliseconds(8)); }
+    wheel(ScrollPhase::Began, -30);
+    wheel(ScrollPhase::Changed, -70);
+    const float stretch = pageOffset();
+    if (stretch >= -10 || stretch < -100 || !bar.editing()) return fail("Focused address panel blocked Chromium elastic scrolling");
+    wheel(ScrollPhase::Changed, 5);
+    if (std::abs(pageOffset() - stretch - 5) > 1) return fail("Elastic reversal did not unwind one-to-one");
+    wheel(ScrollPhase::Ended, 0);
+    if (!until([&] { return std::abs(pageOffset()) < .01f; })) return fail("Elastic scroll did not settle back to the viewport");
+    // Only the refractive material crosses the top of the web viewport.
+    const bool originalGlass = preferences.refractiveGlassToolbar;
+    preferences.refractiveGlassToolbar = true;
+    preferences.showFavoritesBar = false;
+    app.setViewport(1200, 800);
+    gesturePageTop = Metrics::kToolbarHeight - toolbarGlassUnderlap;
+    if (!until([&] { return frameIs(1200, int(800 - gesturePageTop)); })) return fail("Compact pull fixture did not resize");
+    auto hasBlueRow = [&](int height, int row, int column = 1200) {
+        const auto frame = draw();
+        for (const auto& call : frame.images) {
+            if (call.image.width() != 2400 || call.image.height() != height) continue;
+            const auto pixels = call.image.pixels();
+            const auto offset = (size_t(row) * 2400 + column) * 4;
+            return pixels[offset + 2] > pixels[offset] + 100;
+        }
+        return false;
+    };
+    // A bottom stretch translates the live page without changing scrollY.
+    // Exercise this separately from the rows retained during document scroll.
+    app.executeActiveTabJs("const bounceBand = document.createElement('div');"
+                           "bounceBand.style.cssText='position:fixed;top:66px;left:25%;width:50%;height:104px;background:#4285f4';"
+                           "document.body.appendChild(bounceBand);window.scrollTo(0,4000);"
+                           "requestAnimationFrame(()=>requestAnimationFrame(()=>document.title='Bounce ready'));");
+    if (!until([&] { return bar.tabs[0].title == "Bounce ready"; })) return fail("Bottom stretch setup failed");
+    wheel(ScrollPhase::MayBegin, 0);
+    if (!until([&] { return hasBlueRow(int(2 * (800 - gesturePageTop)), 220); }))
+        return fail("Blue band did not reach the live viewport");
+    wheel(ScrollPhase::Began, -80);
+    wheel(ScrollPhase::Changed, -200);
+    const auto bounceFrame = draw();
+    if (pageOffset() >= -gesturePageTop || !std::any_of(bounceFrame.images.begin(), bounceFrame.images.end(),
+        [&](const auto& image) {
+            return image.image.width() == 2400 && image.image.height() == int(2 * (800 - gesturePageTop)) &&
+                   image.frame.y < 0 && image.style.clipRect.y == 0 && image.style.clipRect.w == 800;
+        })) return fail("Bottom stretch clipped live content at the tab track");
+#ifdef __APPLE__
+    const auto bounceCapture = page.parent_path() / "toolbar-bounce.png";
+    if (!renderer.captureNextFrameToPNG(bounceCapture.string()) || !renderer.renderImmediate(bounceFrame, true))
+        return fail("Could not render the bottom stretch");
+    const auto bounceImage = loadImageFile(bounceCapture);
+    if (!bounceImage) return fail("Could not read the bottom stretch");
+    auto bandContrast = [&](int y) {
+        const auto pixels = bounceImage.pixels();
+        const int width = bounceImage.width();
+        const int row = y * bounceImage.height() / 800;
+        int peak = 0;
+        for (int x = width / 3; x < width * 2 / 3; ++x) {
+            const size_t i = (size_t(row) * width + x) * 4;
+            peak = std::max(peak, int(pixels[i + 2]) - int(pixels[i]));
+        }
+        return peak;
+    };
+    if (bandContrast(4) < 80 || bandContrast(15) < 25)
+        return fail("Bottom stretch lost the page color above or inside the tab track");
+#endif
+    wheel(ScrollPhase::Ended, 0);
+    if (!until([&] { return std::abs(pageOffset()) < .01f; })) return fail("Compact bottom stretch did not settle");
+    app.executeActiveTabJs("bounceBand.remove();");
+    app.executeActiveTabJs("const pullFixture = document.createElement('div'); pullFixture.id = 'pullFixture';"
+                           "pullFixture.style.cssText='position:fixed;right:18px;top:30px;width:85px;height:40px;"
+                           "border-radius:20px;background:#1a73e8'; document.body.appendChild(pullFixture);"
+                           "const stripeFixture=document.createElement('div'); stripeFixture.id='stripeFixture';"
+                           "stripeFixture.style.cssText='position:fixed;z-index:9999;top:0;left:0;right:0;height:12px;background:linear-gradient(90deg,#fff 0%,#fff 25%,#333 25%,#333 50%,#fff 50%)';"
+                           "document.body.appendChild(stripeFixture);"
+                           "window.scrollTo(0,0); requestAnimationFrame(()=>requestAnimationFrame(()=>document.title='At top'));");
+    if (!until([&] { return bar.tabs[0].title == "At top"; })) return fail("Pull-to-refresh setup failed");
+    wheel(ScrollPhase::MayBegin, 0);
+    for (int i = 0; i < 12; ++i) { app.tick(1.f/120); std::this_thread::sleep_for(std::chrono::milliseconds(8)); }
+    // The renderer can report the title before the corresponding CEF paint.
+    // Check the centers of the light and dark bands, away from antialiased edges.
+    int lightSample = -1, darkSample = -1;
+    if (!until([&] {
+        const auto frame = draw();
+        for (const auto& image : frame.images) {
+            if (image.image.width() != 2400 || image.image.height() != int(2 * (800 - gesturePageTop))) continue;
+            const auto pixels = image.image.pixels();
+            const size_t row = 8 * 2400 * 4;
+            if (pixels.size() <= row + 900 * 4) continue;
+            darkSample = pixels[row + 900 * 4];
+            lightSample = pixels[row + 300 * 4];
+            if (darkSample < 100 && lightSample > 200) return true;
+        }
+        return false;
+    })) {
+        std::cerr << "Toolbar band samples " << lightSample << ", " << darkSample << '\n';
+        return fail("Timed out waiting for the striped toolbar fixture to paint");
+    }
+    const auto restFrame = draw();
+    const auto actionCenter = bar.actionGroup().frame.center();
+    auto actionGlass = [&](const DrawList& frame) -> const GlassCmdGPU* {
+        for (const auto& glass : frame.glassMain)
+            if (glass.refractionHeight > .5f && glass.shapeCount == 1 &&
+                std::abs(glass.shapes[0].cx - actionCenter.x) < .1f &&
+                std::abs(glass.shapes[0].cy - actionCenter.y) < .1f)
+                return &glass;
+        return nullptr;
+    };
+    const auto* restingGlass = actionGlass(restFrame);
+    if (!restingGlass) return fail("Right toolbar glass missing at rest");
+    auto stableActionGlass = [&](const DrawList& frame) {
+        const auto* glass = actionGlass(frame);
+        return glass && glass->shapes[0].hx == restingGlass->shapes[0].hx &&
+               glass->shapes[0].hy == restingGlass->shapes[0].hy &&
+               glass->shapes[0].scale == restingGlass->shapes[0].scale &&
+               glass->shadowAlpha == restingGlass->shadowAlpha &&
+               glass->shadowBlur == restingGlass->shadowBlur &&
+               glass->shadowOffsetY == restingGlass->shadowOffsetY;
+    };
+#ifdef __APPLE__
+    // Inspect the actual rendered right toolbar during the same pull as the
+    // page content translates, including the outside shadow of the group.
+    const auto pullCapture = page.parent_path() / "pull-toolbar.png";
+    auto captureToolbar = [&](const DrawList& frame) -> Image {
+        if (!renderer.captureNextFrameToPNG(pullCapture.string()) || !renderer.renderImmediate(frame, true)) return {};
+        return loadImageFile(pullCapture);
+    };
+    const auto restToolbar = captureToolbar(restFrame);
+    if (!restToolbar) return fail("Could not capture toolbar at rest");
+#endif
+    wheel(ScrollPhase::Began, 30);
+    wheel(ScrollPhase::Changed, 30);
+    if (pageOffset() <= 5 || pageOffset() >= 104) return fail("Pull-to-refresh lost ownership of the top edge");
+    auto hasStretchedTopRow = [](const DrawList& frame) {
+        return std::any_of(frame.images.begin(), frame.images.end(), [](const auto& image) {
+            return image.frame.y == 0.f && image.style.source.h > 0.f && image.style.source.h <= 2.f;
+        });
+    };
+    auto chromeColor = [&](const DrawList& frame) -> Vec4 {
+        for (const auto& rect : frame.backdropRects)
+            if (rect.x == 0.f && rect.y == 0.f && rect.w == 1200.f && rect.h == gesturePageTop)
+                return rect.fillColor;
+        return {};
+    };
+    auto difference = [](Vec4 a, Vec4 b) {
+        return std::abs(a.x - b.x) + std::abs(a.y - b.y) + std::abs(a.z - b.z);
+    };
+    const auto pulledFrame = draw();
+    const Vec4 restingColor = chromeColor(restFrame);
+    const Vec4 revealedColor = chromeColor(pulledFrame);
+    if (hasStretchedTopRow(restFrame) || hasStretchedTopRow(pulledFrame) ||
+        restingColor.w != 1.f || revealedColor.w != 1.f || !stableActionGlass(pulledFrame))
+        return fail("Toolbar must use a solid sampled edge color without stretching page pixels");
+    auto isReveal = [&](const UIRectCmdGPU& rect) {
+        return rect.x == 0.f && rect.y == gesturePageTop && rect.w == 1200.f && rect.h > 0.f && rect.h < 104.f;
+    };
+    const auto reveal = std::find_if(pulledFrame.backdropRects.begin(), pulledFrame.backdropRects.end(), isReveal);
+    const auto pageBackground = std::find_if(pulledFrame.backdropRects.begin(), pulledFrame.backdropRects.end(),
+        [](const UIRectCmdGPU& rect) {
+            return rect.x == 0.f && rect.y == 0.f && rect.w == 1200.f && rect.h == 800.f;
+        });
+    if (reveal == pulledFrame.backdropRects.end() || pageBackground == pulledFrame.backdropRects.end() ||
+        difference(reveal->fillColor, pageBackground->fillColor) > .001f ||
+        std::any_of(pulledFrame.uiMainRects.begin(), pulledFrame.uiMainRects.end(), isReveal))
+        {
+            std::cerr << "Reveal: " << (reveal != pulledFrame.backdropRects.end())
+                      << " background: " << (pageBackground != pulledFrame.backdropRects.end())
+                      << " offset: " << pageOffset() << '\n';
+            for (const auto& rect : pulledFrame.backdropRects)
+                std::cerr << "Backdrop " << rect.x << " " << rect.y << " " << rect.w << " " << rect.h
+                          << " rgb " << rect.fillColor.x << " " << rect.fillColor.y << " " << rect.fillColor.z << '\n';
+            return fail("Rubber-band reveal must be rendered underneath the toolbar's reflection");
+        }
+#ifdef __APPLE__
+    const auto pulledToolbar = captureToolbar(pulledFrame);
+    if (!pulledToolbar || pulledToolbar.width() != restToolbar.width() || pulledToolbar.height() != restToolbar.height())
+        return fail("Could not capture toolbar during pull");
+    const auto toolbarRegion = bar.actionGroup().frame.inset(-12.f);
+    auto toolbarDifference = [&](const Image& frame) {
+        if (!frame || frame.width() != restToolbar.width() || frame.height() != restToolbar.height()) return 255.0;
+        const auto a = restToolbar.pixels(), b = frame.pixels();
+        const int width = restToolbar.width(), height = restToolbar.height();
+        const int x0 = std::max(0, int(toolbarRegion.x * width / 1200));
+        const int x1 = std::min(width, int(toolbarRegion.right() * width / 1200));
+        const int y0 = std::max(0, int(toolbarRegion.y * height / 800));
+        const int y1 = std::min(height, int(toolbarRegion.bottom() * height / 800));
+        double sum = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                for (int channel = 0; channel < 3; ++channel) {
+                    const auto index = (size_t(y) * width + x) * 4 + channel;
+                    sum += std::abs(int(a[index]) - int(b[index]));
+                }
+        return sum / std::max(1, (x1 - x0) * (y1 - y0) * 3);
+    };
+    // Reproduce the former bug in a separate draw list: the opaque reveal
+    // covers the glass as a foreground rectangle. The real Metal output
+    // must retain the reflection in the band below the chrome boundary.
+    auto clippedFrame = pulledFrame;
+    clippedFrame.uiMainRects.push_back(*reveal);
+    const auto clippedToolbar = captureToolbar(clippedFrame);
+    if (!clippedToolbar || clippedToolbar.width() != pulledToolbar.width() ||
+        clippedToolbar.height() != pulledToolbar.height()) return fail("Could not capture the clipped-reflection fixture");
+    const auto goodPixels = pulledToolbar.pixels(), clippedPixels = clippedToolbar.pixels();
+    double reflectionDifference = 0;
+    size_t reflectionSamples = 0;
+    const int width = pulledToolbar.width(), height = pulledToolbar.height();
+    const int x0 = int(bar.actionGroup().frame.x * width / 1200);
+    const int x1 = std::min(width, int(bar.actionGroup().frame.right() * width / 1200));
+    const int y0 = int(gesturePageTop * height / 800);
+    const int y1 = std::min(height, int((gesturePageTop + 8.f) * height / 800));
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x)
+            for (int channel = 0; channel < 3; ++channel) {
+                const auto index = (size_t(y) * width + x) * 4 + channel;
+                reflectionDifference += std::abs(int(goodPixels[index]) - int(clippedPixels[index]));
+                ++reflectionSamples;
+            }
+    if (!reflectionSamples || reflectionDifference / reflectionSamples < .5)
+        return fail("Metal output did not preserve the reflection under the toolbar during the reveal");
+    std::cout << "Preserved reflection band pixel difference: " << reflectionDifference / reflectionSamples << '\n';
+#endif
+    if (difference(restingColor, pageBackground->fillColor) <= .001f)
+        return fail("Striped edge fixture must differ from the page background");
+    if (difference(revealedColor, restingColor) > .001f)
+        return fail("Pulling past the top edge changed the toolbar tint");
+    const float pulledOffset = pageOffset();
+    wheel(ScrollPhase::Ended, 0);
+    bool sawIntermediateOffset = false;
+    bool recoilStable = true;
+    if (!until([&] {
+        const auto frame = draw();
+        const auto color = chromeColor(frame);
+        const auto distance = difference(color, restingColor);
+        const auto offset = pageOffset();
+        recoilStable &= stableActionGlass(frame) && !hasStretchedTopRow(frame) &&
+            color.w == 1.f && distance <= .001f &&
+            !std::any_of(frame.uiMainRects.begin(), frame.uiMainRects.end(), isReveal) &&
+            (offset <= .05f || std::any_of(frame.backdropRects.begin(), frame.backdropRects.end(), isReveal));
+        if (offset > .05f && offset < pulledOffset - .05f && !sawIntermediateOffset) {
+            sawIntermediateOffset = true;
+#ifdef __APPLE__
+            if (!captureToolbar(frame)) recoilStable = false;
+#endif
+        }
+        return std::abs(offset) < .01f;
+    }) || !bar.editing() || !sawIntermediateOffset || !recoilStable ||
+        difference(chromeColor(draw()), restingColor) > .001f)
+        return fail("Focused top pull did not preserve the toolbar's sampled color");
+#ifdef __APPLE__
+    if (toolbarDifference(captureToolbar(draw())) > 1.0)
+        return fail("Right toolbar did not return to its resting material after recoil");
+#endif
+    // Once the band is above the CEF viewport the next scroll produces
+    // another all-white paint. Its color must still travel through the lens.
+    app.executeActiveTabJs("pullFixture.remove(); stripeFixture.style.cssText="
+                           "'position:absolute;top:364px;left:0;right:0;height:20px;background:#4285f4';"
+                           "const fixedRail=document.createElement('div');"
+                           "fixedRail.style.cssText='position:fixed;inset:0 auto 0 0;width:80px;"
+                           "background:linear-gradient(white 64px,#4285f4 64px 84px,white 84px)';"
+                           "document.body.append(fixedRail);"
+                           "window.scrollTo(0,300);");
+    const int stripHeight = int(gesturePageTop * 2);
+    if (!until([&] { return hasBlueRow(int(2 * (800 - gesturePageTop)), 148); }))
+        return fail("Toolbar scroll band did not reach the page viewport");
+    app.executeActiveTabJs("window.scrollTo(0,398);");
+    if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
+        return fail("Scroll band did not enter the toolbar");
+    if (!hasBlueRow(int(2 * (800 - gesturePageTop)), 148, 72) ||
+        hasBlueRow(stripHeight, stripHeight - 48, 72))
+        return fail("Fixed sidebar icon was copied into the toolbar");
+    app.executeActiveTabJs("window.scrollTo(0,442);");
+    if (!until([&] { return !hasBlueRow(stripHeight, stripHeight - 48); }))
+        return fail("Toolbar froze over a uniform page");
+    app.executeActiveTabJs("window.scrollTo(0,398);");
+    if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
+        return fail("Toolbar lost the band after reversing direction");
+    // A repaint at the document origin can resemble a scroll. There are
+    // no rows above the page for the toolbar to retain in this case.
+    app.executeActiveTabJs("fixedRail.remove(); window.scrollTo(0,0); stripeFixture.style.top='30px';");
+    if (!until([&] { return hasBlueRow(int(2 * (800 - gesturePageTop)), 80); }))
+        return fail("Toolbar repaint fixture did not reach the document origin");
+    app.executeActiveTabJs("stripeFixture.style.top='-20px';");
+    if (!until([&] { return !hasBlueRow(int(2 * (800 - gesturePageTop)), 80); }))
+        return fail("Toolbar repaint fixture did not disappear");
+    for (const auto& call : draw().images)
+        if (call.image.width() == 2400 && call.image.height() == stripHeight)
+            return fail("Toolbar retained stale pixels at the document origin");
+    app.executeActiveTabJs("stripeFixture.style.top='196px';");
+    if (!until([&] { return hasBlueRow(int(2 * (800 - gesturePageTop)), 412); }))
+        return fail("Fast scroll fixture did not paint");
+    app.executeActiveTabJs("window.scrollTo(0,230);");
+    if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
+        return fail("Toolbar dropped the color band during a single large scroll");
+    app.executeActiveTabJs("window.scrollTo(0,0);");
+    preferences.refractiveGlassToolbar = originalGlass;
+    auto escapeAddress = InputEvent::signal(InputEvent::KeyDown);
+    escapeAddress.keyCode = KeyCode::Escape;
+    app.onInput(escapeAddress);
+    app.executeActiveTabJs("document.getElementById('pullFixture')?.remove(); document.getElementById('stripeFixture')?.remove(); document.body.style.minHeight='';");
+    preferences.showFavoritesBar = true;
+    app.setViewport(1200, 800);
+    if (!until([&] { return frameIs(1200, 720); })) return fail("Could not restore favorites after the pull fixture");
+    app.setSidebarOpen(true, true);
+    if (!until([&] { return frameIs(960, 720); })) return fail("Sidebar and favorites must compose");
+    hit(262, 66);
+    if (!bar.tabs[0].address.empty() || !bar.canGoBack) return fail("Grid did not navigate to Start Page");
+    key('f');
+    if (app.isFindBarOpen()) return fail("Find is unavailable on Start Page");
+    key('d');
+    key('d', true);
+    if (app.bookmarksStore().all().size() != 20) return fail("Native pages must not be saved");
+    app.executeActiveTabJs("document.title = 'Page behind grid'; location.hash = 'behind'");
+    // Give the renderer time to deliver both callbacks while the native page is showing.
+    for (int i = 0; i < 30; ++i) {
+        app.tick(.01f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (bar.tabs[0].title != "Start Page" || !bar.tabs[0].address.empty())
+        return fail("Hidden page changed the Start Page");
+    key('[');
+    if (bar.tabs[0].address != "file://" + page.string() + "#behind" ||
+        bar.tabs[0].title != "Page behind grid") return fail("Back did not restore the live title and address");
+    app.executeActiveTabJs("document.title = window.liveMarker === 7 ? 'Returned' : 'Lost'");
+    if (!until([&] { return bar.tabs[0].title == "Returned"; })) return fail("Back lost the live document");
+    app.setSidebarOpen(false, true);
+    draw();
+    hit(55, 66, true);
+    if (bar.tabs.size() != 3 || bar.selected != 2 || !bar.tabs[2].address.ends_with("#0"))
+        return fail("Modified favorite click must open a selected tab");
+    if (!until([&] { return bar.tabs[2].title == "Loaded"; })) return fail("Favorite did not load");
+    app.executeActiveTabJs("window.onhashchange = () => document.title = location.hash; document.title = 'Ready'");
+    if (!until([&] { return bar.tabs[2].title == "Ready"; })) return fail("Missing hash listener");
+    draw();
+    hit(1184, 66);
+    special(KeyCode::DownArrow);
+    special(KeyCode::Return);
+    if (!bar.tabs[2].address.ends_with("#" + std::to_string(visible)) || bar.tabs.size() != 3)
+        return fail("Overflow menu did not open the first hidden item in place");
+    if (!until([&] { return !app.isActiveWebLoading() && bar.canGoBack &&
+                            bar.tabs[2].title == "#" + std::to_string(visible); }))
+        return fail("Overflow navigation failed");
+    key('[');
+    if (!until([&] { return bar.tabs[2].title == "#0" && bar.tabs[2].address.ends_with("#0") && bar.canGoForward; }))
+        return fail("Back did not reach the first favorite");
+    key('[');
+    if (!bar.tabs[2].address.empty()) return fail("Duplicate browser history entry before Start Page");
+    key(']');
+    if (!bar.tabs[2].address.ends_with("#0")) return fail("Forward lost the live favorite");
+    key(']');
+    if (!until([&] { return bar.tabs[2].address.ends_with("#" + std::to_string(visible)); }))
+        return fail("Forward did not reach overflow favorite");
+    app.executeActiveTabJs("location.hash = 'menu-third'");
+    if (!until([&] { return bar.tabs[2].address.ends_with("#menu-third") && bar.tabs[2].title == "#menu-third"; }))
+        return fail("History menu fixture did not navigate");
+    auto navMenu = [&](int direction, bool hold) {
+        draw(); // Recompute navigation button geometry for the new history state.
+        auto p = bar.navigationGroup().cell(direction).center();
+        auto event = InputEvent::signal(hold ? InputEvent::MouseDown : InputEvent::ContextMenu);
+        event.x = p.x; event.y = p.y;
+        event.alt = !hold;
+        app.onInput(event);
+        if (hold) {
+            for (int i = 0; i < 36; ++i) app.tick(1.f / 60);
+            event.type = InputEvent::MouseUp;
+            app.onInput(event);
+        }
+        return bar.menuOpen();
+    };
+    // Let the asynchronous Chromium navigation list reach the toolbar.
+    std::vector<ContextMenu::Item> historyItems;
+    if (!until([&] { historyItems.clear(); bar.prepareHistoryMenu(false, false, historyItems); return historyItems.size() >= 3; })) {
+        std::cerr << "Back history item count " << historyItems.size() << '\n';
+        return fail("Chromium navigation list did not arrive");
+    }
+    if (!navMenu(0, false)) return fail("Right-click Back did not open session history");
+    special(KeyCode::Home); special(KeyCode::DownArrow); special(KeyCode::Return);
+    if (!until([&] { return bar.tabs[2].address.ends_with("#0") && bar.canGoForward; }))
+        { std::cerr << "Back menu result suffix: " << bar.tabs[2].address.substr(bar.tabs[2].address.find('#') == std::string::npos ? bar.tabs[2].address.size() : bar.tabs[2].address.find('#')) << '\n';
+          return fail("Back history menu did not jump two entries"); }
+    for (int i = 0; i < 20; ++i) { app.tick(1.f / 60); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+    if (!navMenu(1, true)) return fail("Holding Forward did not open session history");
+    special(KeyCode::DownArrow); special(KeyCode::DownArrow); special(KeyCode::Return);
+    if (!until([&] { return bar.tabs[2].address.ends_with("#menu-third"); }))
+        return fail("Forward history menu did not jump two entries");
+    key('b', true);
+    if (bar.favoritesBarVisible || BrowserSettingsStore().data().showFavoritesBar)
+        return fail("Hiding Favorites was not persisted");
+    auto has = [](const DrawList& list, const std::string& text) {
+        return std::any_of(list.texts.begin(), list.texts.end(), [&](const auto& t) { return t.text == text; });
+    };
+    auto pointer = [&](InputEvent::Type event, float x, float y, bool alt = false) {
+        auto e = InputEvent::signal(event);
+        e.x = x; e.y = y; e.alt = alt;
+        app.onInput(e);
+    };
+    const auto missing = page.parent_path() / "retry.html";
+    const auto retryUrl = "file://" + missing.string();
+    app.navigateActiveTab(retryUrl);
+    if (!until([&] { return has(draw(), "Safarium Can’t Open the Page"); }) ||
+        bar.tabs[bar.selected].address != retryUrl)
+        return fail("Missing local document should present the native load error and keep its URL");
+    std::ofstream(missing) << "<title>Retry succeeded</title>";
+    key('r');
+    if (!until([&] { return bar.tabs[bar.selected].title == "Retry succeeded" &&
+        !has(draw(), "Safarium Can’t Open the Page"); })) return fail("Page error did not clear after a successful retry");
+    app.executeActiveTabJs(
+        "window.pointerEvents = 0;"
+        "addEventListener('mousemove', () => ++window.pointerEvents);"
+        "addEventListener('contextmenu', e => { e.preventDefault(); ++window.pointerEvents; });"
+        "document.title = 'Pointer fixture ready';");
+    if (!until([&] { return bar.tabs[bar.selected].title == "Pointer fixture ready"; }))
+        return fail("Web pointer fixture did not start");
+    const auto downloadsAnchor = bar.downloadButton().center();
+    hit(downloadsAnchor.x, downloadsAnchor.y);
+    if (!bar.downloads.isOpen()) return fail("Downloads fixture did not open");
+    pointer(InputEvent::MouseMove, 400, 420);
+    pointer(InputEvent::ContextMenu, 400, 420);
+    if (bar.downloads.isOpen()) return fail("Right-click outside Downloads did not dismiss it");
+    app.executeActiveTabJs("document.title = 'Pointer events ' + window.pointerEvents");
+    if (!until([&] { return bar.tabs[bar.selected].title.starts_with("Pointer events "); }) ||
+        bar.tabs[bar.selected].title != "Pointer events 0")
+        return fail("Downloads popover leaked hover or context menu events to CEF");
+    // The settings popover is opened over the already-loaded local fixture;
+    // supplying a host in the toolbar does not navigate to an external site.
+    const auto originalAddress = bar.tabs[bar.selected].address;
+    bar.tabs[bar.selected].address = "https://popover.example.test/";
+    const auto settingsTitle = "When visiting popover.example.test:";
+    app.executeActiveTabJs(
+        "window.pointerEvents = 0;"
+        "addEventListener('mousedown', () => ++window.pointerEvents);"
+        "addEventListener('mouseup', () => ++window.pointerEvents);"
+        "addEventListener('wheel', () => ++window.pointerEvents);");
+    auto settlePopover = [&] { for (int i = 0; i < 90; ++i) app.tick(1.f / 60); };
+    auto toolbarTab = bar.tabRect(bar.selected);
+    const Vec2 pageMenuPoint{bar.tabLayout == "compact" ? toolbarTab.right() - 20.f : toolbarTab.x + 20.f, toolbarTab.center().y};
+    app.setWebsiteSettingsOpen(true, true);
+    if (!has(draw(), settingsTitle)) return fail("Website Settings fixture did not open");
+    hit(pageMenuPoint.x, pageMenuPoint.y);
+    settlePopover();
+    if (bar.menuOpen() || has(draw(), settingsTitle)) return fail("Outside click on Page Menu did not dismiss and consume Website Settings");
+    for (auto press : {InputEvent::MouseDown, InputEvent::ContextMenu, InputEvent::MiddleMouseDown}) {
+        app.setWebsiteSettingsOpen(true, true);
+        const auto frame = draw();
+        if (!has(frame, settingsTitle)) return fail("Website Settings did not reopen");
+        const Vec2 inside{toolbarTab.center().x, toolbarTab.bottom() + 85.f};
+        pointer(InputEvent::MouseMove, inside.x, inside.y);
+        pointer(InputEvent::Scroll, inside.x, inside.y);
+        pointer(press, 400, 425);
+        if (press == InputEvent::MouseDown) pointer(InputEvent::MouseUp, 400, 425);
+        if (press == InputEvent::MiddleMouseDown) pointer(InputEvent::MiddleMouseUp, 400, 425);
+        settlePopover();
+        if (has(draw(), settingsTitle)) return fail("Outside pointer press did not close Website Settings");
+    }
+    app.setWebsiteSettingsOpen(true, true);
+    special(KeyCode::Escape);
+    settlePopover();
+    if (has(draw(), settingsTitle)) return fail("Escape did not close Website Settings");
+    app.executeActiveTabJs("document.title = 'Popover events ' + window.pointerEvents");
+    if (!until([&] { return bar.tabs[bar.selected].title.starts_with("Popover events "); }) ||
+        bar.tabs[bar.selected].title != "Popover events 0")
+        return fail("Website Settings leaked a pointer or scroll event to the page");
+    bar.tabs[bar.selected].address = originalAddress;
+    app.executeActiveTabJs(
+        "addEventListener('mousedown', e => { if (e.button === 2) document.title = 'Web right click received'; });"
+        "document.title = 'Plain pointer fixture ready';");
+    if (!until([&] { return bar.tabs[bar.selected].title == "Plain pointer fixture ready"; }))
+        return fail("Plain pointer fixture did not start");
+    pointer(InputEvent::ContextMenu, 410, 425);
+    if (!until([&] { return bar.tabs[bar.selected].title == "Web right click received"; }))
+        return fail("Right-click on unobstructed web content no longer reaches CEF");
+
+    app.navigateActiveTab("");
+    auto start = draw();
+    if (!has(start, "Recently Viewed") || !has(start, "Show All") ||
+        !has(start, "No trackers prevented in the last 30 days")) return fail("Empty standard Start Page sections");
+    auto editContentAnimating = [&] {
+        for (int i = 0; i < 90; ++i) {
+            app.tick(1.f/120);
+            const auto frame = draw();
+            const auto heading = std::find_if(frame.texts.begin(), frame.texts.end(), [](const auto& text) {
+                return text.text == "Sections" && text.drawScale > .02f && text.drawScale < .85f;
+            });
+            if (heading == frame.texts.end()) continue;
+            return std::any_of(frame.texts.begin(), frame.texts.end(), [&](const auto& text) {
+                return text.text == "Background Image" && std::abs(text.drawScale - heading->drawScale) < .001f;
+            });
+        }
+        return false;
+    };
+    app.setEditPopoverOpen(true);
+    if (!editContentAnimating()) return fail("Start Page Edit controls did not animate with its opening glass");
+    settlePopover();
+    app.setEditPopoverOpen(false);
+    if (!editContentAnimating()) return fail("Start Page Edit controls disappeared before its closing glass");
+    settlePopover();
+    for (auto press : {InputEvent::MouseDown, InputEvent::ContextMenu, InputEvent::MiddleMouseDown}) {
+        app.setEditPopoverOpen(true, true);
+        if (!has(draw(), "Sections")) return fail("Start Page Edit fixture did not open");
+        const auto toolbarPoint = bar.downloadButton().center();
+        pointer(press, toolbarPoint.x, toolbarPoint.y);
+        if (press == InputEvent::MouseDown) pointer(InputEvent::MouseUp, toolbarPoint.x, toolbarPoint.y);
+        if (press == InputEvent::MiddleMouseDown) pointer(InputEvent::MiddleMouseUp, toolbarPoint.x, toolbarPoint.y);
+        settlePopover();
+        if (bar.downloads.isOpen() || has(draw(), "Sections")) return fail("Start Page Edit outside click leaked to the toolbar");
+    }
+    {
+        SafariumApp privateWindow(true);
+        privateWindow.setViewport(1200, 800);
+        privateWindow.setEditPopoverOpen(true, true);
+        DrawList priv;
+        privateWindow.buildDrawList(priv, renderer);
+        if (!has(priv, "Private Browsing") || has(priv, "Recently Viewed") || has(priv, "Privacy Report") ||
+            !has(priv, "Background Image")) return fail("Private Start Page and Edit controls leaked regular sections");
+        DeviceAuthCompletion authCompletion;
+        std::string submitted;
+        detail::WindowAccess::attachDeviceAuth(privateWindow,
+            [&](DeviceAuthRequest, DeviceAuthCompletion done) { authCompletion=std::move(done); return true; },
+            []{}, [](std::optional<Rect>) { return false; });
+        detail::WindowAccess::attachPasswordVerification(privateWindow,
+            [&](std::string password, DeviceAuthCompletion done) {
+                submitted=std::move(password);
+                authCompletion=std::move(done);
+                return true;
+            }, []{});
+        privateWindow.toolbar().tabs[0].title="Private fixture page";
+        bool synchronousLockedFrame=false;
+        detail::WindowAccess::attachImmediateFrame(privateWindow,[&](FrameSubmissionOptions options,FrameSubmissionCompletion completion) {
+            DrawList submitted;
+            privateWindow.buildDrawList(submitted,renderer);
+            synchronousLockedFrame=options.waitForCompletion&&privateWindow.isPrivateWindowLocked()&&
+                has(submitted,"Private Browsing Is Locked")&&!has(submitted,"Private fixture page");
+            FrameSubmissionResult result{FrameSubmissionStatus::Presented,FrameSubmissionGuarantee::CompositorHandedOff,{}};
+            if(completion) completion(result);
+            return result;
+        });
+        privateWindow.onSystemSessionEvent(SystemSessionEvent::ScreenLocked);
+        if(!synchronousLockedFrame) return fail("Session lock did not request a synchronous locked frame");
+        privateWindow.buildDrawList(priv, renderer);
+        if (!privateWindow.isPrivateWindowLocked() || !has(priv,"Private Browsing Is Locked") ||
+            has(priv,"Private fixture page") || has(priv,"Background Image"))
+            return fail("System lock must obscure private content");
+        const auto authCaps=queryDeviceAuthCapabilities();
+        if (authCaps.inlinePasswordVerification) {
+            if (authCaps.biometricsOrCompanion) {
+                for (const auto& text:priv.texts) if (text.text=="Use Password...") {
+                    auto press=InputEvent::signal(InputEvent::MouseDown);
+                    press.x=text.x;press.y=text.y;privateWindow.onInput(press);
+                    press.type=InputEvent::MouseUp;privateWindow.onInput(press);
+                    break;
+                }
+                privateWindow.buildDrawList(priv,renderer);
+            }
+            auto enter=InputEvent::signal(InputEvent::KeyDown);
+            enter.text="fixture-password"; enter.ch='f';
+            privateWindow.onInput(enter);
+            enter.text.clear(); enter.ch=0; enter.keyCode=KeyCode::Return;
+            privateWindow.onInput(enter);
+            if (!authCompletion || submitted!="fixture-password")
+                return fail("Private password must use the OS verification adapter");
+            auto denied=std::exchange(authCompletion,{});
+            denied({DeviceAuthStatus::Failed,{}});
+            if (!privateWindow.isPrivateWindowLocked()) return fail("Failed private authentication unlocked tabs");
+            privateWindow.onInput(enter);
+            if (!authCompletion) return fail("Private lock did not permit retry");
+            auto stale=std::exchange(authCompletion,{});
+            privateWindow.onSystemSessionEvent(SystemSessionEvent::ScreenLocked);
+            stale({DeviceAuthStatus::Matched,{}});
+            if (!privateWindow.isPrivateWindowLocked()) return fail("Stale private authentication unlocked tabs");
+            privateWindow.buildDrawList(priv,renderer);
+            enter.keyCode=0; enter.ch='f'; enter.text="fixture-password";
+            privateWindow.onInput(enter);
+            enter.keyCode=KeyCode::Return; enter.ch=0; enter.text.clear();
+            privateWindow.onInput(enter);
+            if (!authCompletion) return fail("Private lock did not permit authentication after session relock");
+            auto verified=std::exchange(authCompletion,{});
+            verified({DeviceAuthStatus::Matched,{}});
+            if (privateWindow.isPrivateWindowLocked()) return fail("Verified owner did not unlock Private Browsing");
+        }
+        detail::WindowAccess::detach(privateWindow);
+    }
+
+    constexpr float x = 271, y = 185;
+    const auto before = bar.tabs.size();
+    pointer(InputEvent::MouseDown, x, y);
+    if (!bar.tabs[bar.selected].address.empty()) return fail("Favorite opened on press");
+    pointer(InputEvent::MouseUp, x + 94, y);
+    pointer(InputEvent::MiddleMouseDown, x, y);
+    pointer(InputEvent::MiddleMouseUp, x + 94, y);
+    if (bar.tabs.size() != before || !bar.tabs[bar.selected].address.empty()) return fail("Release outside opened a tile");
+    pointer(InputEvent::MouseDown, x, y);
+    pointer(InputEvent::MouseMove, x + 94, y);
+    if (!has(draw(), "Show Less")) return fail("Dragging should expand the collapsed grid");
+    app.onInput(InputEvent::signal(InputEvent::Cancel));
+    if (!has(draw(), "Show All") || !app.bookmarksStore().all()[0].url.ends_with("#0"))
+        return fail("Cancelled drag failed to restore original grid");
+    pointer(InputEvent::MouseDown, x, y);
+    pointer(InputEvent::MouseMove, x + 94, y);
+    draw();
+    pointer(InputEvent::MouseUp, x + 94, y);
+    if (!has(draw(), "Show All") || !BookmarksStore().all()[0].url.ends_with("#1"))
+        return fail("Favorite move did not persist or auto-collapse");
+    auto menu = [&](int index) {
+        pointer(InputEvent::ContextMenu, x, y);
+        special(KeyCode::Home);
+        for (int i = 0; i < index; ++i) special(KeyCode::DownArrow);
+        special(KeyCode::Return);
+    };
+    menu(2);
+    if (!has(draw(), "Rename Favorite")) return fail("Missing Rename sheet");
+    type("  Saved name  ");
+    special(KeyCode::Return);
+    if (BookmarksStore().all()[0].title != "Saved name") return fail("Renamed favorite did not persist");
+    menu(3);
+    if (!has(draw(), "Edit Address")) return fail("Missing Edit Address sheet");
+    type("unused.example");
+    special(KeyCode::Escape);
+    if (!BookmarksStore().all()[0].url.ends_with("#1")) return fail("Cancelled edit changed favorite");
+    pointer(InputEvent::MiddleMouseDown, x, y + 48);
+    pointer(InputEvent::MiddleMouseUp, x, y + 48);
+    if (bar.tabs.size() != before + 1 || !bar.tabs[bar.selected].address.ends_with("#1"))
+        return fail("Middle-clicking a favorite label should open it in a selected tab");
+    key('w');
+    draw();
+    menu(3);
+    type("docs.example/guide");
+    special(KeyCode::Return);
+    if (BookmarksStore().all()[0].url != "https://docs.example/guide")
+        return fail("Saved address was not normalized");
+    menu(5);
+    if (BookmarksStore().all().size() != 19) return fail("Context menu delete was not persisted");
+    pointer(InputEvent::MouseDown, 241, 154, true);
+    pointer(InputEvent::MouseUp, 241, 154, true);
+    if (BookmarksStore().all().size() != 18) return fail("Option badge delete was not persisted");
+
+    auto labelPoint = [&](const std::string& text) {
+        auto frame = draw();
+        for (const auto& label : frame.texts)
+            if (label.tier == 2 && label.text == text) return Vec2{label.x, label.y};
+        return Vec2{-1, -1};
+    };
+    auto itemPoint = [&](safarium::ToolbarItem item) {
+        for (int px = 0; px < 1200; ++px)
+            if (bar.customizableItemAt({float(px), 26}) == item) return Vec2{float(px + 12), 26};
+        return Vec2{-1, -1};
+    };
+    using Item = safarium::ToolbarItem;
+    bar.onAction(BrowserToolbar::Action::CustomizeToolbar, -1);
+    auto home = labelPoint("Home");
+    if (home.x < 0 || !bar.customizing) return fail("Customize Toolbar sheet did not open");
+    hit(home.x, home.y);
+    if (!ToolbarCustomizationStore().isVisibleInToolbar(Item::home) || ToolbarCustomizationStore(true).isVisibleInToolbar(Item::home))
+        return fail("Regular toolbar edits must persist independently of private toolbars");
+    auto done = labelPoint("Done");
+    hit(done.x, done.y);
+    if (bar.customizing || itemPoint(Item::home).x < 0) return fail("Done did not expose the new Home item");
+    app.settingsStore().data().homepage = "file://" + page.string();
+    auto homeBtn = itemPoint(Item::home);
+    hit(homeBtn.x, homeBtn.y);
+    if (!until([&] { return bar.tabs[bar.selected].title == "Loaded"; })) return fail("Custom Home action did not navigate");
+    const std::string jsSample = "Site <label> • \"Main\" \u2028 \u2029 🌍";
+    app.executeActiveTabJs("document.title = " + Json::escape(jsSample, true));
+    if (!until([&] { return bar.tabs[bar.selected].title == jsSample; }))
+        return fail("JSStringLiteral failed to round-trip through the local renderer");
+
+    TrackpadReplay replay;
+    replay.onEvent = [&](const InputEvent& event){ app.onInput(event); };
+    if (!replay.startScroll("40 12 0 0 .5 .5 8",{0,0,1200,800})) return fail("Replay spec");
+    for (int i=0;i<40 && replay.active();++i) replay.tick(.008);
+    if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[bar.selected].title == "Loaded"; }))
+        return fail("Pull at the top did not reload the current document");
+
+    key('=');
+    key('=');
+    if (app.zoomPercent() != 125) return fail("Keyboard zoom should use the source's discrete levels");
+    key('-');
+    if (app.zoomPercent() != 115) return fail("Zoom out skipped a level");
+    key('0');
+    bar.onAction(BrowserToolbar::Action::CustomizeToolbar, -1);
+    auto reset = labelPoint("… or drag the default set into the toolbar.");
+    hit(reset.x + 70, reset.y + 55);
+    special(KeyCode::Escape);
+    if (bar.customizing || ToolbarCustomizationStore().isVisibleInToolbar(Item::home))
+        return fail("Reset or Escape left toolbar customizations applied");
+    app.navigateActiveTab("");
+    draw();
+    auto shield = itemPoint(Item::privacyReport);
+    if (shield.x < 0) return fail("No default privacy shield");
+    hit(shield.x, shield.y);
+    if (!has(draw(), "No known trackers found on this webpage") || !has(draw(), "Privacy Report…"))
+        return fail("Privacy shield did not present the popup");
+    if (!until([&] { return labelPoint("Privacy Report…").y > 205; }))
+        return fail("Privacy popover footer did not settle");
+    const auto reportButton = labelPoint("Privacy Report…");
+    const auto websiteButton = labelPoint("Website Settings…");
+    pointer(InputEvent::MouseDown, reportButton.x, reportButton.y);
+    if (!has(draw(), "Privacy Report…")) return fail("Privacy Report activated on touch-down");
+    pointer(InputEvent::MouseMove, websiteButton.x, websiteButton.y);
+    pointer(InputEvent::MouseUp, websiteButton.x, websiteButton.y);
+    if (!has(draw(), "Privacy Report…"))
+        return fail("Dragging across the privacy footer incorrectly activated a button");
+    pointer(InputEvent::MouseDown, reportButton.x, reportButton.y);
+    pointer(InputEvent::MouseMove, websiteButton.x, websiteButton.y);
+    pointer(InputEvent::MouseMove, reportButton.x, reportButton.y);
+    pointer(InputEvent::MouseUp, reportButton.x, reportButton.y);
+    if (!has(draw(), "Trackers")) return fail("Re-entering the captured Privacy Report button did not activate it");
+    app.setPrivacySheetOpen(false, true);
+    hit(shield.x, shield.y);
+    special(KeyCode::Escape);
+    if (!until([&] {return !has(draw(), "Privacy Report…");})) return fail("Privacy popup did not dismiss");
+
+    auto& report = app.privacyEngine();
+    for (int n = 0; n < 14; ++n) report.recordEvent("trackerBlocked","site"+std::to_string(n)+".example","doubleclick.net","advertising");
+    app.setPrivacySheetOpen(true);
+    if (!has(draw(),"14 websites") || !has(draw(),"Trackers Prevented on site0.example"))
+        return fail("Report did not select the first ranked website");
+    auto row = labelPoint("site0.example");
+    auto scroll = InputEvent::signal(InputEvent::Scroll);
+    scroll.x = row.x; scroll.y = row.y; scroll.dy = -40;
+    app.onInput(scroll);
+    auto last = labelPoint("site9.example");
+    if (last.x < 0) return fail("Report still limited to the first rows");
+    hit(last.x,last.y);
+    if (!has(draw(),"Trackers Prevented on site9.example")) return fail("Scrolled report selection missed row");
+    auto trackers = labelPoint("Trackers");
+    hit(trackers.x,trackers.y);
+    if (!has(draw(),"Observed Tracker Hosts") || !has(draw(),"Websites Contacting google.com"))
+        return fail("Tracker details not populated");
+    key('f');
+    auto filter = InputEvent::signal(InputEvent::KeyDown);
+    filter.text = "unmatched";
+    app.onInput(filter);
+    if (!has(draw(),"No Matches for \"unmatched\"")) return fail("Privacy report search was not applied");
+    special(KeyCode::Escape);
+    auto clear = labelPoint("Clear Report");
+    hit(clear.x,clear.y);
+    if (!has(draw(),"No Trackers Prevented Yet") || report.summary().totalBlockedRequests)
+        return fail("Clear Report did not refresh both panes");
+    special(KeyCode::Escape);
+    magnify(ScrollPhase::Began,0);
+    magnify(ScrollPhase::Changed,-.02f);
+    magnify(ScrollPhase::Changed,-.65f);
+    magnify(ScrollPhase::Ended,0);
+    if (!app.isTabOverviewOpen()) return fail("Inward pinch on Start Page should commit overview");
+    for (int i=0;i<20;++i) app.tick(.016f);
+    auto overviewAddCard = [](const DrawList& frame) {
+        return std::any_of(frame.texts.begin(), frame.texts.end(), [](const auto& label) {
+            return label.text == "sf:plus" && label.sizePt >= 30;
+        });
+    };
+    if (!overviewAddCard(draw())) return fail("Overview should provide an add-card when unfiltered");
+    auto overviewSearch = labelPoint("Search Tabs");
+    if (overviewSearch.x < 0) return fail("Overview search field missing");
+    hit(overviewSearch.x, overviewSearch.y);
+    filter.text = "no-overview-match-fixture";
+    app.onInput(filter);
+    if (overviewAddCard(draw())) return fail("Filtered overview should hide the add-card");
+    hit(1200 - 9 - 15, overviewSearch.y);
+    if (!overviewAddCard(draw())) return fail("Clearing overview search should restore the add-card");
+    magnify(ScrollPhase::Began,0);
+    magnify(ScrollPhase::Changed,.02f);
+    magnify(ScrollPhase::Changed,.85f);
+    magnify(ScrollPhase::Ended,0);
+    if (app.isTabOverviewOpen()) return fail("Outward pinch should exit overview");
+    for (int i=0;i<20;++i) app.tick(.016f);
+
+    app.setSidebarOpen(true, true);
+    app.setSidebarMode(SidebarMode::Bookmarks);
+    auto headerPoint = [&](const std::string& symbol) {
+        for (const auto& label : draw().texts)
+            if (label.text == symbol && label.x < 240 && label.y > 52) return Vec2{label.x, label.y};
+        return Vec2{-1, -1};
+    };
+    const auto more = headerPoint("sf:ellipsis");
+    if (more.x < 0) return fail("Bookmarks sidebar header menu button missing");
+    pointer(InputEvent::MouseDown, more.x, more.y);
+    if (has(draw(), "Show Favorites")) return fail("Sidebar More should wait for mouse up");
+    pointer(InputEvent::MouseUp, more.x, more.y);
+    if (!has(draw(), "Show Favorites")) return fail("Sidebar More did not activate on mouse up");
+    special(KeyCode::Escape);
+    const auto backHeader = headerPoint("sf:chevron.backward");
+    if (backHeader.x < 0) return fail("Bookmarks sidebar back button missing");
+    pointer(InputEvent::MouseDown, backHeader.x, backHeader.y);
+    if (headerPoint("sf:chevron.backward").x < 0) return fail("Sidebar Back should wait for mouse up");
+    pointer(InputEvent::MouseUp, backHeader.x, backHeader.y);
+    if (headerPoint("sf:chevron.backward").x >= 0) return fail("Sidebar Back did not activate on mouse up");
+    app.setSidebarOpen(false, true);
+
+    app.setSettingsSheetOpen(true);
+    auto chooseSetting = [&](const char* name) {
+        auto p = labelPoint(name);
+        if (p.x<0) return false;
+        hit(p.x,p.y);
+        return true;
+    };
+    if (!chooseSetting("Security") || !chooseSetting("Enable JavaScript") || BrowserSettingsStore().data().enableJavaScript ||
+        !chooseSetting("Enable JavaScript") || !BrowserSettingsStore().data().enableJavaScript)
+        return fail("Security preference click and restoration");
+    if (!chooseSetting("AutoFill") || labelPoint("User names and passwords").x<0 ||
+        !chooseSetting("Privacy") || labelPoint("Trim cross-origin referrers").x<0 ||
+        !chooseSetting("Advanced Settings") || !chooseSetting("Use Global Privacy Control") ||
+        !BrowserSettingsStore().data().globalPrivacyControl || !chooseSetting("Use Global Privacy Control") ||
+        !chooseSetting("Show features for web developers") || !chooseSetting("Developer") ||
+        labelPoint("Open Web Inspector in separate window").x<0)
+        return fail("Privacy, AutoFill, Advanced, and Developer preference navigation");
+    auto tabButton = labelPoint("Tabs");
+    if (tabButton.x < 0) return fail("Settings is missing the Tabs pane");
+    hit(tabButton.x,tabButton.y);
+    for (auto title : {"Separate","Vertical","Compact"}) {
+        auto item = labelPoint(title);
+        if (item.x < 0) return fail("Tabs pane is missing layout cards");
+        hit(item.x,item.y);
+        auto name = std::string(title);
+        name[0] = char(std::tolower(name[0]));
+        if (BrowserSettingsStore().data().tabLayout != name || bar.tabLayout != name)
+            return fail("Tabs pane preference did not persist or update toolbar");
+    }
+    special(KeyCode::Escape);
+    // Native settings/report windows are independent and retain their identity on reopening.
+    std::shared_ptr<SafariumApp> preferenceWindow, privacyWindow;
+    lg::WindowResizeOptions resizeOptions{};
+    float resizedHeight = 0;
+    bool raised = false;
+    std::string currentTitle;
+    lg::detail::WindowAccess::attach(app, [&](std::shared_ptr<PlatformApp> ptr, WindowKind kind) {
+        if (kind != WindowKind::Independent) return false;
+        auto window = std::static_pointer_cast<SafariumApp>(ptr);
+        if (window->windowConfig().title == "Privacy Report") privacyWindow = window;
+        else {
+            preferenceWindow = window;
+            lg::detail::WindowAccess::attachWindowManagement(*window,
+                [&](float w, float h, WindowResizeOptions options) {
+                    resizeOptions = options; resizedHeight = h; preferenceWindow->setViewport(w,h); return true;
+                }, [&](const std::string& title) { currentTitle = title; }, [&](bool) { raised = true; });
+        }
+        return true;
+    }, [] {});
+    app.setSettingsTab(0);
+    app.setSettingsSheetOpen(true);
+    if (!preferenceWindow || preferenceWindow->windowConfig().defaultWidth != 820 ||
+        preferenceWindow->windowConfig().resizable || app.isSettingsSheetOpen())
+        return fail("Settings did not create the source independent preferences window");
+    preferenceWindow->setSettingsTab(1);
+    if (currentTitle != "Search" || resizedHeight != 414 || !resizeOptions.preserveTopEdge)
+        return fail("Settings pane did not request native resizing with a fixed top edge");
+    app.setSettingsSheetOpen(true);
+    if (!raised) return fail("Settings did not activate the existing window");
+    app.setPrivacySheetOpen(true);
+    if (!privacyWindow || privacyWindow->windowConfig().defaultWidth != 820 ||
+        privacyWindow->windowConfig().defaultHeight != 580)
+        return fail("Privacy Report did not create the source independent window");
+    DrawList windowDraw;
+    privacyWindow->buildDrawList(windowDraw, renderer);
+    if (!has(windowDraw, "Privacy Report") || !has(windowDraw, "Privacy Settings…") || has(windowDraw, "Done"))
+        return fail("Privacy Report rendered the altered modal header/footer");
+    lg::detail::WindowAccess::detach(app);
+    preferenceWindow.reset();
+    privacyWindow.reset();
+    // The file-panel adapter is exercised with a headless native-service backend.
+    FileDialogOptions requestedFileDialog;
+    FileDialogCompletion fileCompletion;
+    lg::detail::WindowAccess::attachDialogs(app, [&](FileDialogOptions options, FileDialogCompletion done) {
+        requestedFileDialog = std::move(options);
+        fileCompletion = std::move(done);
+        return true;
+    }, [&] {
+        if (fileCompletion) { auto done = std::move(fileCompletion); done({FileDialogStatus::Cancelled, {}, {}}); }
+    });
+    auto clickLabel = [&](const std::string& prefix, float maxX = 10000.f) {
+        for (const auto& label : draw().texts) if (label.text.starts_with(prefix) && label.x < maxX) {
+            hit(label.x + 2, label.y);
+            return true;
+        }
+        return false;
+    };
+    app.setSidebarOpen(true, true);
+    app.setSidebarMode(SidebarMode::Bookmarks);
+    const auto importFile = page.parent_path() / "file-dialog-fixture.html";
+    std::ofstream(importFile) << R"(<DL><p><DT><A HREF="https://file-dialog.example.test/">File fixture</A></DL>)";
+    if (!clickLabel("sf:ellipsis", 240) || !clickLabel("Import Browsing") || !fileCompletion ||
+        requestedFileDialog.mode != FileDialogMode::OpenFilesAndFolders || requestedFileDialog.acceptLabel != "Import")
+        return fail("Source import native file-panel routing");
+    { auto done = std::move(fileCompletion); done({FileDialogStatus::Accepted, {importFile.string()}, {}}); }
+    if (app.isFileDialogOpen() || !app.bookmarksStore().isBookmarked("https://file-dialog.example.test/"))
+        return fail("Native file-panel import callback did not save bookmarks");
+    const auto exportFile = page.parent_path() / "native-export.html";
+    std::ofstream(exportFile) << "Replace this fixture";
+    if (!clickLabel("sf:ellipsis", 240) || !clickLabel("Export Bookmarks") || !fileCompletion ||
+        requestedFileDialog.mode != FileDialogMode::SaveFile || requestedFileDialog.suggestedName != "Safarium Bookmarks.html")
+        return fail("Source export native save-panel routing");
+    { auto done = std::move(fileCompletion); done({FileDialogStatus::Accepted, {exportFile.string()}, {}}); }
+    std::ifstream exported(exportFile);
+    if (std::string(std::istreambuf_iterator<char>(exported), {}).find("File fixture") == std::string::npos)
+        return fail("Native save-panel callback did not write the accepted export");
+    lg::detail::WindowAccess::detachDialogs(app);
+    lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = true});
+    app.setSidebarOpen(false);
+    draw();
+    if (bar.sidebarInset > .01f) return fail("Reduce Motion sidebar closure did not snap");
+    lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
+
+    // The actual CEF prompt is presented by the library alert, preserving its input/result path.
+    const auto dialogFile = page.parent_path() / "dialog-fixture.html";
+    std::ofstream(dialogFile) << "<!doctype html><title>Dialog fixture loaded</title><h1>Dialog test</h1>";
+    app.navigateActiveTab("file://" + dialogFile.string());
+    if (!until([&] { return bar.tabs[bar.selected].title == "Dialog fixture loaded" && !app.isActiveWebLoading(); }))
+        return fail("Dialog fixture did not load");
+    app.executeActiveTabJs("document.title = 'Prompt ' + prompt('Local prompt', 'Default');");
+    if (!until([&] { return app.isJsDialogOpen(); }) || app.activeJsDialog().type != WebJsDialogType::Prompt)
+        return fail("CEF prompt did not present an alert");
+    draw();
+    key('a'); type("Response"); special(KeyCode::Return);
+    if (!until([&] { return !app.isJsDialogOpen() && bar.tabs[bar.selected].title == "Prompt Response"; }))
+        return fail("CEF prompt did not return edited text");
+    app.executeActiveTabJs("document.title = 'Confirm ' + confirm('Local confirmation');");
+    if (!until([&] { return app.isJsDialogOpen(); })) return fail("CEF confirmation did not present an alert");
+    special(KeyCode::Escape);
+    if (!until([&] { return !app.isJsDialogOpen() && bar.tabs[bar.selected].title == "Confirm false"; }))
+        return fail("CEF confirmation cancellation did not return to the page");
+    app.executeActiveTabJs("window.liveMarker=93; window.onbeforeunload=e=>{e.preventDefault();e.returnValue='';}; document.title='Before unload ready';");
+    if (!until([&] { return bar.tabs[bar.selected].title == "Before unload ready"; })) return fail("Before-unload fixture setup");
+    hit(600, 220);
+    app.navigateActiveTab("file://" + page.string());
+    if (!until([&] { return app.isJsDialogOpen(); }) || app.activeJsDialog().type != WebJsDialogType::BeforeUnload)
+        return fail("CEF before-unload confirmation did not present the source warning");
+    special(KeyCode::Escape);
+    if (!until([&] { return !app.isJsDialogOpen() && bar.tabs[bar.selected].address.ends_with("dialog-fixture.html"); }))
+        return fail("Canceled before-unload did not restore the active address");
+    app.executeActiveTabJs("window.onbeforeunload=null; document.title=window.liveMarker===93?'Still here':'Lost page';");
+    if (!until([&] { return bar.tabs[bar.selected].title == "Still here"; })) return fail("Before-unload cancellation lost the original page");
+    app.executeActiveTabJs("navigator.geolocation.getCurrentPosition(()=>document.title='Location unexpected', e=>document.title='Location '+e.code);");
+    if (!until([&] { return app.isPermissionDialogOpen(); })) return fail("CEF location permission did not present the source alert");
+    special(KeyCode::Escape);
+    if (!until([&] { return !app.isPermissionDialogOpen() && bar.tabs[bar.selected].title == "Location 1"; }))
+        return fail("Denied location permission did not return to the requesting document");
+    PageFailureState problem;
+    problem.fail({"https://example.com/", -3, {}});
+    if (problem.error()) return fail("Aborted navigation became an error page");
+    problem.rendererTerminated(WebRenderTermination::EvictedForMemory, retryUrl);
+    if (!problem.takeRecovery() || problem.bannerHeight()) return fail("Memory eviction should recover quietly");
+    problem.rendererTerminated(WebRenderTermination::Crashed, retryUrl);
+    if (!problem.takeRecovery() || problem.takeRecovery() || problem.bannerHeight() != 36)
+        return fail("First crash should recover exactly once and display a banner");
+    problem.rendererTerminated(WebRenderTermination::Crashed, retryUrl);
+    if (!problem.error() || problem.error()->errorCode != PageFailureState::kRepeatedRendererCrash || problem.takeRecovery())
+        return fail("Repeated crash must stop the reload loop");
+    problem.clearError();
+    problem.setResponsive(false);
+    auto action = InputEvent::signal(InputEvent::MouseDown);
+    action.x = 756; action.y = 18;
+    Rect bounds{0, 0, 800, 36};
+    if (problem.bannerInput(action, bounds) != PageBannerAction::Consumed) return fail("Hung page banner missed press");
+    action.type = InputEvent::MouseUp;
+    if (problem.bannerInput(action, bounds) != PageBannerAction::Reload || problem.bannerHeight())
+        return fail("Hung page reload did not dismiss banner");
+    // Exercise the real browser extension manager on an inert unpacked package.
+    const auto package = page.parent_path() / "extension-fixture";
+    fs::create_directory(package);
+    std::ofstream(package / "manifest.json") << R"({"manifest_version":3,"name":"Local extension fixture","version":"1.0","action":{"default_title":"Fixture"}})";
+    auto& engine = WebEngine::shared();
+    struct ExtensionResult { bool completed = false, success = false; std::string detail; };
+    auto installed = std::make_shared<ExtensionResult>();
+    engine.loadUnpackedExtension(package.string(), [installed](bool ok, std::string result) {
+        installed->completed = true; installed->success = ok; installed->detail = std::move(result);
+    });
+    if (!until([&] { return installed->completed; }) || !installed->success) {
+        std::cerr << "Extension install status: " << (installed->completed ? installed->detail : "No completion") << '\n';
+        return fail("Live extension manager did not install a local package");
+    }
+    const auto extensionID = installed->detail;
+    auto change = [&](const char* name, auto operation) {
+        auto result = std::make_shared<ExtensionResult>();
+        operation([result](bool ok, std::string detail) { result->completed = true; result->success = ok; result->detail = std::move(detail); });
+        const bool success = until([&] { return result->completed; }) && result->success;
+        if (!success) std::cerr << "Extension " << name << ": " << (result->completed ? result->detail : "No completion") << '\n';
+        return success;
+    };
+    if (!change("disable", [&](auto done) { engine.setExtensionEnabled(extensionID, false, done); }) ||
+        !change("enable", [&](auto done) { engine.setExtensionEnabled(extensionID, true, done); }) ||
+        !change("allow private access", [&](auto done) { engine.setExtensionPrivateAccess(extensionID, true, done); }) ||
+        !change("revoke private access", [&](auto done) { engine.setExtensionPrivateAccess(extensionID, false, done); }))
+        return fail("Live extension manager did not complete enable/disable or private-access configuration");
+    auto removal = std::make_shared<ExtensionResult>();
+    engine.uninstallExtension(extensionID, [removal](bool ok, std::string detail) {
+        removal->completed = true; removal->success = ok; removal->detail = std::move(detail);
+    });
+    if (!until([&] { return removal->completed; })) return fail("Extension removal did not return a result");
+    if (!removal->success) {
+        if (removal->detail.find("user gesture") == std::string::npos) return fail("Extension removal returned an unexpected failure");
+        if (!change("disable after rejected uninstall", [&](auto done) { engine.setExtensionEnabled(extensionID, false, done); }))
+            return fail("Extension manager could not disable fixture after rejected removal");
+    }
+    auto registry = std::make_shared<ExtensionRegistryStore>();
+    DescribedExtension description{"Local reviewed fixture", "An inert stylesheet", {"example.test"}, {
+        {"manifest.json", R"({"manifest_version":3,"name":"Fixture","version":"1.0","action":{"default_popup":"popup.html"},"content_scripts":[{"matches":["https://example.test/*"],"css":["style.css"]}]})"},
+        {"popup.html", "<!doctype html><title>Fixture</title>"},
+        {"style.css", "body { color: inherit; }"}
+    }};
+    DescribedExtensionDraft draft(description);
+    draft.allowedSites = {"example.test"};
+    auto described = std::make_shared<ExtensionResult>();
+    auto complete = [described](bool ok, std::string detail) {
+        described->completed = true; described->success = ok; described->detail = std::move(detail);
+    };
+    DescribedExtensionInstallation::install(draft, std::nullopt, registry, complete);
+    if (!until([&] { return described->completed; }) || !described->success) {
+        std::cerr << "Described-extension install: " << (described->completed ? described->detail : "No completion") << '\n';
+        return fail("Reviewed described-extension fixture did not install");
+    }
+    const auto describedID = described->detail;
+    auto stored = registry->extensions();
+    auto entry = std::find_if(stored.begin(), stored.end(), [&](const auto& item) { return item.id == describedID; });
+    if (entry == stored.end() || entry->supportsPrivate || registry->setAllowInPrivate(describedID, true) ||
+        DescribedExtensionInstallation::read(entry->path) != draft)
+        return fail("Installed described-extension metadata did not round-trip");
+    auto packagePath = entry->path;
+    {
+        SafariumApp extensionWindow(false);
+        extensionWindow.setViewport(1200, 800);
+        int slot = -1;
+        for (int i = 0; i < int(extensionWindow.toolbar().extensions.buttons.size()); ++i) {
+            const auto* ext = extensionWindow.toolbarExtensionForSlot(i);
+            if (ext && ext->id == describedID) slot = i;
+        }
+        if (slot < 0) return fail("Extension popup fixture absent from toolbar");
+        extensionWindow.setExtensionPopoverIdx(slot);
+        if (extensionWindow.activeExtensionPopoverIdx() != slot) return fail("Extension popup fixture did not open");
+        auto extensionContentAnimating = [&] {
+            for (int i = 0; i < 90; ++i) {
+                extensionWindow.tick(1.f/120);
+                DrawList frame;
+                extensionWindow.buildDrawList(frame,renderer);
+                if (std::any_of(frame.texts.begin(),frame.texts.end(),[](const auto& text) {
+                    return text.text == "Manage" && text.drawScale > .02f && text.drawScale < .85f;
+                })) return true;
+            }
+            return false;
+        };
+        if (!extensionContentAnimating()) return fail("Extension popup content did not animate on opening");
+        for (int i = 0; i < 90; ++i) extensionWindow.tick(1.f/60);
+        const auto point = extensionWindow.toolbar().downloadButton().center();
+        auto press = InputEvent::signal(InputEvent::MouseDown);
+        press.x = point.x; press.y = point.y;
+        extensionWindow.onInput(press);
+        press.type = InputEvent::MouseUp;
+        extensionWindow.onInput(press);
+        if (extensionWindow.activeExtensionPopoverIdx() >= 0 || extensionWindow.toolbar().downloads.isOpen())
+            return fail("Extension outside click did not dismiss and consume the popup");
+        if (!extensionContentAnimating()) return fail("Extension popup content did not survive closing animation");
+    }
+    auto next = draft;
+    next.plan.name = "Updated local fixture";
+    next.allowedSites.clear();
+    *described = {};
+    DescribedExtensionInstallation::install(next, describedID, registry, complete);
+    if (!until([&] { return described->completed; }) || !described->success || described->detail != describedID) {
+        std::cerr << "Described-extension update: " << (described->completed ? described->detail : "No completion") << '\n';
+        return fail("Described-extension update did not preserve its runtime identity");
+    }
+    ++next.revision;
+    if (DescribedExtensionInstallation::read(packagePath) != next)
+        return fail("Updated described-extension revision did not persist");
+    *described = {};
+    DescribedExtensionInstallation::remove(draft, describedID, registry, complete);
+    if (!described->completed || described->success)
+        return fail("Stale described-extension revision was accepted");
+    *described = {};
+    DescribedExtensionInstallation::remove(next, describedID, registry, complete);
+    if (!until([&] { return described->completed; }) || !described->success || fs::exists(packagePath) ||
+        std::any_of(registry->extensions().begin(), registry->extensions().end(), [&](const auto& item) { return item.id == describedID; }))
+        return fail("Described-extension removal did not clear its managed package and registry");
+    auto localFolder = page.parent_path() / "managed-extension-fixture";
+    fs::create_directory(localFolder);
+    std::ofstream(localFolder / "manifest.json") << R"({"manifest_version":3,"name":"Managed local fixture","version":"1.0","action":{"default_title":"Fixture"}})";
+    auto localJob = std::make_shared<LocalExtensionInstall>(localFolder,false,registry,[] {});
+    if (!until([&] { localJob->advance(); return localJob->finished(); }) || !localJob->error().empty()) {
+        std::cerr << "Local extension install: " << localJob->error() << '\n';
+        return fail("Local extension folder did not install");
+    }
+    auto managed = std::find_if(registry->extensions().begin(),registry->extensions().end(),
+        [](const auto& ext) { return ext.name=="Managed local fixture"; });
+    if (managed == registry->extensions().end() || !managedExtensionDirectory(managed->path) ||
+        !fs::is_regular_file(fs::path(managed->path)/"manifest.json"))
+        return fail("Local extension was not copied to the managed profile");
+    auto managedId = managed->id;
+    fs::remove_all(localFolder);
+    if (!change("disable managed local fixture",[&](auto done){engine.setExtensionEnabled(managedId,false,done);}))
+        return fail("Managed local extension could not be disabled");
+    // Exercise the source history page without navigating to the synthetic fixture URLs.
+    SafariumApp historyView;
+    historyView.setViewport(1200,800);
+    const double now=notificationTime();
+    const std::string oldMatch="https://matching-history.example.test/", oldOther="https://other-history.example.test/";
+    if(!historyView.historyStore().mergeImported({
+        {"https://today-history.example.test/","Today history fixture",1,now},
+        {oldMatch,"Older matching fixture",1,now-3*86400},
+        {oldOther,"Older distinct fixture",1,now-3*86400}})) return fail("History fixture import failed");
+    historyView.openHistoryPage();
+    DrawList history;
+    auto historyDraw=[&]{historyView.buildDrawList(history,renderer);};
+    auto historyClick=[&](std::string label,int count=1){
+        for(const auto& call:history.texts) if(call.text==label) {
+            auto e=InputEvent::signal(InputEvent::MouseDown);
+            e.x=call.x+(call.align==0?5:0);e.y=call.y;e.clickCount=count;
+            historyView.onInput(e);e.type=InputEvent::MouseUp;historyView.onInput(e);
+            return true;
+        }
+        return false;
+    };
+    historyDraw();
+    if(!has(history,"Website")||!has(history,"Address")||!has(history,"Last Visited Today")||
+       !has(history,"Today history fixture")||has(history,"Older matching fixture"))
+        return fail("History day grouping or initial collapsed state");
+    historyView.openHistoryPage();
+    if(historyView.toolbar().tabs.size()!=1) return fail("History action did not reuse the existing history tab");
+    if(!historyClick("Search")) return fail("History search field missing");
+    auto historyFilter=InputEvent::signal(InputEvent::KeyDown);
+    historyFilter.text="Older matching";historyFilter.ch='O';
+    historyView.onInput(historyFilter);
+    historyDraw();
+    if(!has(history,"Older matching fixture")||has(history,"Older distinct fixture")||has(history,"Today history fixture"))
+        return fail("History search did not expand only matching entries");
+    if(!historyClick("Older matching fixture")) return fail("History outline row not selectable");
+    auto erase=InputEvent::signal(InputEvent::KeyDown);erase.keyCode=KeyCode::Backspace;
+    historyView.onInput(erase);
+    historyDraw();
+    if(!has(history,"No Matching History")||!historyView.historyStore().search(oldMatch).empty()||
+       historyView.historyStore().search(oldOther).empty()) return fail("History deletion did not respect selected row");
+    historyView.setClearHistorySheetOpen(true);
+    historyDraw();
+    if(!has(history,"Last Hour")||!has(history,"Clear History")) return fail("Clear History source default/range");
+    historyView.setClearHistorySheetOpen(false);
+
+    // Live CEF verification: background tab thumbnail capture + background media deferral + per-tab mute.
+    {
+        auto bgPage = page.parent_path() / "bg_media.html";
+        {
+            std::ofstream out(bgPage);
+            out << "<!doctype html><html><head><title>BGInit</title></head>"
+                << "<body style='margin:0;background:#1a4b8c;color:#fff;font:700 64px system-ui;'>"
+                << "<div style='padding:80px;background:linear-gradient(135deg,#ff4d4d,#1a4b8c);'>BG THUMBNAIL</div>"
+                << "<video id='v' autoplay playsinline width='320' height='180'></video>"
+                << "<script>"
+                << "window.__playFired=0;"
+                << "const v=document.getElementById('v');"
+                << "v.addEventListener('play',()=>{window.__playFired++;});"
+                << "try{const p=v.play();if(p&&p.catch)p.catch(()=>{});}catch(_){}"
+                << "const sync=()=>{document.title='BG:'+(v.paused?'paused':'playing')+':'+window.__playFired;};"
+                << "sync(); setInterval(sync, 120);"
+                << "</script></body></html>";
+        }
+        auto openerPage = page.parent_path() / "bg_opener.html";
+        {
+            std::ofstream out(openerPage);
+            out << "<!doctype html><html><head><title>Opener</title></head>"
+                << "<body style='margin:0'>"
+                << "<a id='lnk' href='file://" << bgPage.string() << "' "
+                << "style='display:block;width:100vw;height:100vh;background:#222;color:#fff'>Open BG</a>"
+                << "</body></html>";
+        }
+        app.setTabOverviewOpen(false, true);
+        app.settingsStore().data().activateNewTabs = false;
+        while (bar.tabs.size() > 1) app.closeTab(int(bar.tabs.size()) - 1);
+        app.selectTab(0);
+        app.navigateActiveTab("file://" + openerPage.string());
+        if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[0].title == "Opener"; }))
+            return fail("Opener page failed to load for background tab test");
+
+        // Open bg_media.html in a background tab (exact path used by Cmd+click / middle-click / context menu).
+        app.openBackgroundTab("file://" + bgPage.string());
+        if (!until([&] { return bar.tabs.size() == 2; }))
+            return fail("openBackgroundTab did not open a background tab");
+        if (bar.selected != 0)
+            return fail("Background tab unexpectedly stole active selection");
+        if (!until([&] { return bar.tabs[1].title.starts_with("BG:"); }))
+            return fail("Background tab did not finish loading");
+        // Auto-mute for background load must NOT show as user-muted in the UI.
+        if (app.isTabMuted(1))
+            return fail("Background auto-mute leaked into user isTabMuted()");
+        // Media must remain paused while the tab has never been activated.
+        if (bar.tabs[1].title != "BG:paused:0")
+            return fail("Background tab started media before first activation");
+
+        // Open Tab Overview and verify the background tab renders a real thumbnail image (not empty placeholder).
+        app.setTabOverviewOpen(true, true);
+        bool bgHasOverviewImage = until([&] {
+            DrawList ov;
+            app.buildDrawList(ov, renderer);
+            int mainImages = 0;
+            for (const auto& img : ov.images) {
+                if (img.style.layer == ImageLayer::Main && img.image && img.image.width() > 64) ++mainImages;
+            }
+            return mainImages >= 2;
+        });
+        if (!bgHasOverviewImage)
+            return fail("Background tab thumbnail remained empty in Tab Overview");
+        // Capturing the background thumbnail must NOT ungate background media playback.
+        if (bar.tabs[1].title != "BG:paused:0")
+            return fail("Background snapshot capture accidentally triggered media playback");
+
+        app.setTabOverviewOpen(false, true);
+        // Per-tab audio mute toggle affects only the target tab.
+        app.toggleMuteTab(1);
+        if (!app.isTabMuted(1) || app.isTabMuted(0) || !bar.tabs[1].pageIndicator)
+            return fail("Per-tab mute toggle did not update only the target tab");
+        app.toggleMuteTab(1);
+        if (app.isTabMuted(1))
+            return fail("Per-tab unmute did not clear mute state");
+
+        // Real CEF middle-click and Cmd+click on a link must flow through OnOpenURLFromTab into background tabs.
+        auto linkPage = page.parent_path() / "link_click.html";
+        std::ofstream(linkPage)
+            << "<!doctype html><title>LinkHost</title>"
+            << "<body style='margin:0'><a href='file://" << page.string()
+            << "' style='display:block;width:100vw;height:100vh'>Open</a></body>";
+        while (bar.tabs.size() > 1) app.closeTab(int(bar.tabs.size()) - 1);
+        app.selectTab(0);
+        app.navigateActiveTab("file://" + linkPage.string());
+        if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[0].title == "LinkHost" && app.hasActiveWebFrame(); }))
+            return fail("LinkHost page failed to load for middle-click test");
+        {
+            InputEvent mv = InputEvent::signal(InputEvent::MouseMove);
+            mv.x = 400; mv.y = 300;
+            app.onInput(mv);
+            app.tick(0.016f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50)); app.tick(0.016f);
+            InputEvent md = InputEvent::signal(InputEvent::MiddleMouseDown);
+            md.x = 400; md.y = 300; md.clickCount = 1;
+            app.onInput(md);
+            app.tick(0.016f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50)); app.tick(0.016f);
+            InputEvent mu = InputEvent::signal(InputEvent::MiddleMouseUp);
+            mu.x = 400; mu.y = 300; mu.clickCount = 1;
+            app.onInput(mu);
+            if (!until([&] { return bar.tabs.size() == 2; }))
+                return fail("Middle-clicking a web link did not open a new tab via OnOpenURLFromTab");
+            if (bar.selected != 0)
+                return fail("Middle-clicking a web link unexpectedly activated the new tab");
+        }
+        {
+            InputEvent ld = InputEvent::signal(InputEvent::MouseDown);
+            ld.x = 400; ld.y = 300; ld.clickCount = 1; ld.cmd = true;
+            app.onInput(ld);
+            app.tick(0.016f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50)); app.tick(0.016f);
+            InputEvent lu = InputEvent::signal(InputEvent::MouseUp);
+            lu.x = 400; lu.y = 300; lu.clickCount = 1; lu.cmd = true;
+            app.onInput(lu);
+            if (!until([&] { return bar.tabs.size() == 3; }))
+                return fail("Cmd+clicking a web link did not open a new tab via OnOpenURLFromTab");
+            if (bar.selected != 0)
+                return fail("Cmd+clicking a web link unexpectedly activated the new tab");
+        }
+#ifdef __APPLE__
+        // Real CEF macOS Cocoa text editing shortcuts (Opt+Backspace, Cmd+Backspace, Cmd+Z) on <input>.
+        auto editPage = page.parent_path() / "edit_keys.html";
+        std::ofstream(editPage)
+            << "<!doctype html><title>EditKeys</title>"
+            << "<body><input id='t' value='hello world' autofocus style='width:300px;height:40px'>"
+            << "<script>const i=document.getElementById('t');i.focus();i.setSelectionRange(i.value.length,i.value.length);"
+            << "const sync=()=>{document.title='VAL:'+i.value+'|';};i.addEventListener('input',sync);sync();</script></body>";
+        while (bar.tabs.size() > 1) app.closeTab(int(bar.tabs.size()) - 1);
+        app.selectTab(0);
+        app.navigateActiveTab("file://" + editPage.string());
+        if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[0].title == "VAL:hello world|" && app.hasActiveWebFrame(); }))
+            return fail("EditKeys page failed to load");
+        {
+            InputEvent cl = InputEvent::signal(InputEvent::MouseDown);
+            cl.x = 200; cl.y = 80; cl.clickCount = 1;
+            app.onInput(cl);
+            InputEvent cu = InputEvent::signal(InputEvent::MouseUp);
+            cu.x = 200; cu.y = 80; cu.clickCount = 1;
+            app.onInput(cu);
+            app.tick(0.016f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50)); app.tick(0.016f);
+
+            InputEvent kd = InputEvent::signal(InputEvent::KeyDown);
+            kd.keyCode = KeyCode::Backspace; kd.alt = true;
+            app.onInput(kd);
+            if (!until([&] { return bar.tabs[0].title == "VAL:hello |"; })) {
+                std::cerr << "After Opt+Backspace title=" << bar.tabs[0].title << "\n";
+                return fail("Opt+Backspace did not delete word backward in web input");
+            }
+            InputEvent cmdBs = InputEvent::signal(InputEvent::KeyDown);
+            cmdBs.keyCode = KeyCode::Backspace; cmdBs.cmd = true;
+            app.onInput(cmdBs);
+            if (!until([&] { return bar.tabs[0].title == "VAL:|"; })) {
+                std::cerr << "After Cmd+Backspace title=" << bar.tabs[0].title << "\n";
+                return fail("Cmd+Backspace did not delete to beginning of line in web input");
+            }
+            InputEvent undo = InputEvent::signal(InputEvent::KeyDown);
+            undo.ch = 'z'; undo.cmd = true;
+            app.onInput(undo);
+            if (!until([&] { return bar.tabs[0].title == "VAL:hello |"; })) {
+                std::cerr << "After Cmd+Z title=" << bar.tabs[0].title << "\n";
+                return fail("Cmd+Z did not undo in web input");
+            }
+        }
+#endif
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
+    if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
+    if (!exerciseAddressBar()) {
+        std::cerr << "Address bar dispatch failed\n";
+        fs::remove_all(dir);
+        return 1;
+    }
+    auto page = dir / "local.html";
+    std::ofstream(page) << "<!doctype html><title>Loaded</title><h1>Local tab test</h1>";
+    // Local-only URLs let the real renderer and CEF exercise overflow without network requests.
+    Json favorites = Json::array();
+    for (int i = 0; i < 20; ++i) {
+        Json item = Json::object();
+        item["title"] = Json("Local favorite " + std::to_string(i));
+        item["url"] = Json("file://" + page.string() + "#" + std::to_string(i));
+        favorites.push(std::move(item));
+    }
+    if (!Json::saveFile((dir / "bookmarks-cpp.json").string(), favorites, 0)) return 1;
+    SafariumApp app;
+    auto& engine = WebEngine::shared();
+    int result = 1;
+    if (engine.initialize(argc, argv, nullptr, &app.privacyEngine(), app.settingsStore().data().downloadsLocation)) {
+        result = runHeadlessSession(app, 2, [&](Renderer& renderer) {
+            lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
+            if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL"))
+                return exerciseNotifyLive(app, renderer, url);
+            return exerciseTabs(app, page, renderer);
+        });
+        app.closeWebTabs();
+        engine.shutdown();
+    }
+    fs::remove_all(dir);
+    return result;
+}

@@ -1,8 +1,29 @@
+#include "trackpad_replay_cases.hpp"
+#include "video_overlay_cases.hpp"
+#include "swipe_navigation_cases.hpp"
+#include "page_pinch_cases.hpp"
+#include "pull_refresh_cases.hpp"
+#include "elastic_scroll_cases.hpp"
+#include "distraction_dust_cases.hpp"
+#include "website_data_cases.hpp"
 #include "browser_toolbar.hpp"
+#include "separate_strip.hpp"
+#include "vertical_rail.hpp"
+#include "safarium_metrics.hpp"
+#include "settings_ui_state.hpp"
+#include "tab_drop_window.hpp"
 #include <cmath>
 #include <iostream>
 
 int main() {
+    runPagePinchTests();
+    runPullRefreshTests();
+    runElasticScrollTests();
+    runDistractionDustTests();
+    runTrackpadReplayTests();
+    runVideoOverlayTests();
+    runWebsiteDataTests();
+    runSwipeNavigationTests();
     using namespace lg;
     BrowserToolbar bar;
     bar.canGoBack = false;
@@ -10,6 +31,179 @@ int main() {
     auto check = [&](bool good, const char* what) {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
+    {
+        ElementContext context{};
+        context.showButtonFocusRings = false;
+        DrawList frame;
+        GlassButton button;
+        button.frame = {20, 20, 120, 28};
+        bool activated = false;
+        button.config.onClick = [&] { activated = true; };
+        button.focus();
+        button.draw(context, frame);
+        check(frame.glassMain.size() == 1 && frame.glassMain.front().focusAmount == 0 &&
+              frame.uiMainRects.empty(), "Focused glass buttons omit both focus rings");
+
+        PopUpButton dropdown;
+        dropdown.frame = {20, 60, 160, 24};
+        dropdown.addItem("First", 1);
+        dropdown.setValue(1);
+        dropdown.focus();
+        frame.clear();
+        dropdown.draw(context, frame);
+        check(frame.uiMainRects.size() == 1, "Focused dropdowns draw only the button surface");
+
+        auto space = InputEvent::signal(InputEvent::KeyDown);
+        space.ch = ' ';
+        button.input(space);
+        dropdown.input(space, context);
+        check(activated && dropdown.isOpen(), "Hidden rings preserve keyboard activation");
+
+        context.showButtonFocusRings = true;
+        frame.clear();
+        button.draw(context, frame);
+        check(!frame.uiMainRects.empty(), "LiquidGlass clients can still show button focus rings");
+    }
+    {
+        ElementContext context{};
+        context.vpW = 800;
+        context.vpH = 600;
+        context.windowActive = true;
+        context.displayHeadroom = 2.f;
+        DrawList frame;
+        GlassButton button;
+        safarium::configureGlassCapsuleButton(button, "Privacy Settings…");
+        button.frame = {20, 20, 140, 24};
+        int activations = 0;
+        button.config.onClick = [&] { ++activations; };
+        auto pointer = [](InputEvent::Type type, float x, float y) {
+            auto event = InputEvent::signal(type);
+            event.x = x;
+            event.y = y;
+            return event;
+        };
+        button.input(pointer(InputEvent::MouseDown, 90, 32));
+        button.tick(.016f, true);
+        button.draw(context, frame);
+        check(frame.glassOverlay.size() == 1 &&
+              frame.glassOverlay.front().pressAmount > 0 &&
+              frame.glassOverlay.front().hdrPressShine > 0,
+              "Settings capsule retains glass feedback on press");
+        button.input(pointer(InputEvent::MouseMove, 180, 32));
+        button.input(pointer(InputEvent::MouseUp, 180, 32));
+        button.tick(.016f, true);
+        frame.clear();
+        button.draw(context, frame);
+        check(activations == 0 && frame.glassOverlay.front().pressAmount == 0,
+              "Settings capsule release outside cancels and clears the feedback");
+        button.input(pointer(InputEvent::MouseDown, 90, 32));
+        button.input(pointer(InputEvent::MouseUp, 90, 32));
+        check(activations == 1, "Settings capsule release inside activates once");
+
+        PopUpButton popup;
+        safarium::configureSettingsPopup(popup);
+        popup.frame = {20, 60, 180, 24};
+        popup.addItem("First", 1);
+        popup.setValue(1);
+        popup.input(pointer(InputEvent::MouseMove, 90, 72), context);
+        frame.clear();
+        popup.draw(context, frame);
+        check(frame.glassOverlay.empty() && frame.uiOverlayRects.size() == 1 &&
+              frame.uiOverlayRects.front().radius == popup.frame.h / 2.f &&
+              frame.uiOverlayRects.front().fillColor.w == 1.f &&
+              frame.uiOverlayRects.front().fillColor.x == Vec4::hex(0xeaeaea).x &&
+              frame.uiOverlayRects.front().shadowBlur == 0.f && !popup.drawBackground,
+              "Settings popups use an opaque gray capsule surface");
+        const Rect panel{20, 100, 360, 280};
+        for (bool active : {true, false}) {
+            context.windowActive = active;
+            frame.clear();
+            safarium::drawSettingsGlassPanel(context, frame, panel);
+            check(frame.glassOverlay.size() == 1 && frame.uiOverlayRects.empty(),
+                  "Settings panel uses the shared glass renderer");
+            const auto& glass = frame.glassOverlay.front();
+            check(glass.shapes[0].radius == 14.f &&
+                  glass.shapes[0].hx == panel.w / 2.f &&
+                  glass.shapes[0].hy == panel.h / 2.f &&
+                  glass.fillColor.w < .35f && glass.refractionAmount > 0.f &&
+                  glass.shadowAlpha > 0.f && glass.hoverAmount == 0.f,
+                  "Settings panel retains translucent, noninteractive glass even when inactive");
+        }
+    }
+    {
+        BrowserToolbar single;
+        single.layout(1200, 800);
+        int drops = 0;
+        single.onTabDetach = [&](int index, Vec2) {
+            check(index == 0, "Single-tab drop must keep the same tab");
+            ++drops;
+        };
+        auto pointer = [&](InputEvent::Type type, Vec2 p) {
+            auto event = InputEvent::signal(type);
+            event.x = p.x;
+            event.y = p.y;
+            return single.input(event);
+        };
+        const auto tab = single.tabRect(0).center();
+        pointer(InputEvent::MouseDown, tab);
+        pointer(InputEvent::MouseMove, tab + Vec2{6, 0});
+        pointer(InputEvent::MouseUp, tab + Vec2{6, 0});
+        check(drops == 1 && !single.editing(), "Single tab tears off at five points even inside the strip");
+        pointer(InputEvent::MouseDown, tab);
+        pointer(InputEvent::MouseMove, tab + Vec2{0, 60});
+        single.input(InputEvent::signal(InputEvent::Cancel));
+        pointer(InputEvent::MouseUp, tab);
+        check(drops == 1 && !single.editing(), "Cancel must consume the single-tab drag");
+        pointer(InputEvent::MouseDown, tab);
+        pointer(InputEvent::MouseUp, tab);
+        check(single.editing(), "A plain single-tab click still edits the address");
+
+        const auto target = safarium::tabDropWindowFrame({940, 78}, {800, 540}, {0, 40, 1500, 900}, 12, 26);
+        check(target.x == 540 && target.y == 52 && target.w == 800 && target.h == 540,
+              "A single tab reuses the window size and lands under the pointer");
+    }
+    {
+        BrowserToolbar progress;
+        progress.updateLoadingProgress(1, 0, true, "https://example.com/");
+        progress.tick(.10f);
+        check(!progress.pageLoading && progress.loadingProgressOpacity()==0, "Loading feedback observes the source 140ms grace");
+        progress.updateLoadingProgress(1, 1, false, "https://example.com/");
+        progress.tick(.25f);
+        check(progress.loadingProgressOpacity()==0, "Fast navigation never flashes the loading bar");
+        progress.beginImmediateReloadFeedback(1);
+        progress.updateLoadingProgress(1, 0, true, "https://example.com/");
+        progress.tick(.07f);
+        check(progress.pageLoading && progress.loadingProgressFraction()>0, "Explicit reload presents immediate progress");
+        progress.updateLoadingProgress(1, .55f, true, "https://example.com/");
+        progress.tick(.20f);
+        check(progress.loadingProgressFraction()>=.549f, "CEF milestones advance the active tab bar");
+        progress.updateLoadingProgress(1, .40f, true, "https://example.com/");
+        progress.tick(.20f);
+        check(progress.loadingProgressFraction()>=.549f, "Progress does not regress within a navigation");
+        progress.updateLoadingProgress(1, 1, false, "https://example.com/");
+        progress.tick(.10f);
+        check(!progress.pageLoading && progress.loadingProgressOpacity()>.99f, "Completion retains the fill before fading");
+        progress.tick(.40f);
+        check(progress.loadingProgressOpacity()==0, "Completion fades the bar");
+        progress.updateLoadingProgress(2, .62f, true, "https://example.org/");
+        check(progress.loadingProgressFraction()>.619f && progress.pageLoading, "Selecting an already loading tab resumes its progress");
+        progress.updateLoadingProgress(0, 1.f, false, {});
+        check(progress.loadingProgressOpacity()==0 && !progress.pageLoading, "Start Page hides progress");
+    }
+    check(safarium::Metrics::activeTabLinearExposure(1.f) == 1.f &&
+          std::abs(safarium::Metrics::activeTabLinearExposure(2.f) - 1.042f) < .0001f &&
+          std::abs(safarium::Metrics::activeTabLinearExposure(10.f) - 1.0672f) < .0001f,
+          "Active tab HDR exposure follows SafariMetrics headroom mapping");
+    BrowserTab address{"Example", "https://WWW.Example.com:8443/path?q=1"};
+    check(bar.displayAddress(address) == "example.com", "Compact host omits port and www");
+    bar.showFullWebsiteAddress = true;
+    check(bar.displayAddress(address) == address.address, "Full address preference");
+    bar.showFullWebsiteAddress = false;
+    check(bar.displayAddress({"File", "file:///tmp/example.html"}) == "file:///tmp/example.html",
+          "Hostless URL display");
+    check(bar.displayAddress({"Start Page", {}}) == "Start Page", "Missing URL display");
+    check(bar.displayAddress({"History", "safarium://history"}) == "Search or enter website name",
+          "Internal address placeholder");
     // SafariMetricsTests and CompactTabAddressBarTests in SafariShell.
     for (auto [width, expected] : std::vector<std::pair<int,int>>{
              {834,280}, {1000,280}, {1200,290}, {1440,348}, {1600,387}}) {
@@ -58,5 +252,507 @@ int main() {
     bar.onReorder = [&](const auto& indices) { order = indices; };
     bar.moveTab(0, 2);
     check(order == std::vector<int>{1,2,0} && bar.selected == 2, "Duplicate URLs retain identity");
+    // SafariShell WindowTabLifecycleTests. Use actual pointer and key events,
+    // including a hold long enough for an ordinary click to switch tabs.
+    auto click = [&](int index, bool cmd, bool shift, bool ctrl = false) {
+        auto pt = bar.tabRect(index).center();
+        auto ev = InputEvent::signal(InputEvent::MouseDown);
+        ev.x = pt.x;
+        ev.y = pt.y;
+        ev.cmd = cmd;
+        ev.shift = shift;
+        ev.ctrl = ctrl;
+        check(bar.input(ev), "Capture tab press");
+        bar.tick(.1f);
+        ev.type = InputEvent::MouseUp;
+        check(bar.input(ev), "Consume tab release");
+    };
+    auto key = [&](uint32_t code, char ch = 0) {
+        auto ev = InputEvent::signal(InputEvent::KeyDown);
+        ev.keyCode = code;
+        ev.ch = ch;
+        ev.ctrl = ch != 0;
+        bar.input(ev);
+    };
+    std::vector<std::string> closed;
+    bar.onAction = [&](BrowserToolbar::Action action, int index) {
+        if (action == BrowserToolbar::Action::Close) {
+            closed.push_back(bar.tabs.at(index).title);
+            bar.eraseTab(index);
+            bar.layout(1200, 800);
+        }
+    };
+    auto reset = [&] {
+        bar.tabs = {{"beta", "http://z.example/a"}, {"Alpha", "https://b.example/"},
+                    {"Zulu", "https://a.example/"}, {"gamma", "http://a.example/z"}};
+        bar.select(0);
+        closed.clear();
+    };
+    reset();
+    click(2, true, false);
+    check(bar.selected == 0 && bar.multiSelection() == std::set<int>{0, 2}, "Command adds an inactive tab");
+    click(2, true, false);
+    check(bar.multiSelection().empty(), "Toggle collapses single selection");
+    click(2, false, true);
+    check(bar.multiSelection() == std::set<int>{0, 1, 2}, "Shift range from active tab");
+    key(KeyCode::Escape);
+    check(bar.multiSelection().empty(), "Escape clears tab selection");
+    click(2, false, false, true);
+    click(3, false, true);
+    check(bar.multiSelection() == std::set<int>{2, 3}, "Range starts at last Ctrl-click");
+    bar.select(1);
+    click(2, false, true);
+    key(0, 'w');
+    check(closed == std::vector<std::string>{"Zulu", "Alpha"} && bar.tabs.size() == 2 &&
+          bar.multiSelection().empty(), "Close selected tabs in reverse strip order");
+
+    reset();
+    click(2, true, false);
+    click(0, true, false);
+    check(bar.selected == 2 && bar.multiSelection().empty(), "Removing active tab selects first survivor");
+    click(1, true, false);
+    bar.moveTab(1, 3);
+    check(bar.selected == 1 && bar.multiSelection() == std::set<int>{1, 3}, "Reordering preserves selection");
+    click(2, false, true);
+    check(bar.multiSelection() == std::set<int>{2, 3}, "Anchor follows reordered tab");
+    bar.closeTab(0);
+    check(bar.multiSelection() == std::set<int>{1, 2}, "Background close preserves selected identities");
+    click(0, false, false);
+    check(bar.multiSelection().empty() && bar.editing(), "Active click clears selection and focuses address");
+
+    reset();
+    auto dragEvent = InputEvent::signal(InputEvent::MouseDown);
+    dragEvent.x = bar.tabRect(1).center().x;
+    dragEvent.y = 26;
+    check(bar.input(dragEvent), "Capture inactive tab");
+    bar.tick(.2f);
+    check(bar.selected == 0, "Holding an inactive tab does not switch selection");
+    dragEvent.type = InputEvent::MouseMove;
+    dragEvent.x = bar.tabRect(3).center().x;
+    bar.input(dragEvent);
+    bar.tick(.1f);
+    check(bar.selected == 0, "Inactive tab drag retains active tab");
+    dragEvent.type = InputEvent::MouseUp;
+    bar.input(dragEvent);
+    check(bar.selected == 0 && bar.tabs[3].title == "Alpha", "Inactive reorder preserves active identity");
+    bar.tick(.27f);
+
+    reset();
+    auto ev = InputEvent::signal(InputEvent::MouseDown);
+    ev.cmd = true;
+    ev.x = bar.tabRect(1).center().x;
+    ev.y = 26;
+    bar.input(ev);
+    ev.type = InputEvent::MouseUp;
+    ev.y = 100;
+    bar.input(ev);
+    check(bar.multiSelection().empty(), "Releasing outside cancels a modified click");
+
+    click(2, true, false);
+    ev.type = InputEvent::ContextMenu;
+    ev.x = bar.tabRect(2).center().x;
+    ev.y = 26;
+    ev.cmd = false;
+    bar.input(ev);
+    key(KeyCode::Home);
+    key(KeyCode::DownArrow);
+    key(KeyCode::Return);
+    check(bar.tabs[0].pinned && bar.tabs[1].pinned && bar.tabs[1].title == "Zulu" &&
+          bar.multiSelection() == std::set<int>{0, 1}, "Context menu pins selected tabs in strip order");
+
+    reset();
+    bar.togglePin(2);
+    check(bar.tabs[0].title == "Zulu" && bar.selected == 1, "Pin moves to front and preserves active tab");
+    bar.moveTab(0, 3);
+    bar.moveTab(1, 0);
+    check(bar.tabs[0].pinned && bar.tabs[1].title == "beta", "Drag respects pin boundary");
+    bar.arrangeTabs(false);
+    check(bar.tabs[0].title == "Zulu" && bar.tabs[1].title == "Alpha" && bar.tabs[2].title == "beta" &&
+          bar.tabs[3].title == "gamma" && bar.selected == 2, "Arrange titles ignoring case, pins first");
+    bar.togglePin(0);
+    bar.tabs.push_back({"Apple", {}});
+    bar.arrangeTabs(true);
+    check(bar.tabs[0].title == "gamma" && bar.tabs[1].title == "Zulu" && bar.tabs[2].title == "Alpha" &&
+          bar.tabs[3].title == "Apple" && bar.selected == 4, "Website sort ties use title and nil URL uses Start Page");
+
+    reset();
+    bar.togglePin(0);
+    bar.togglePin(1);
+    bar.togglePin(2);
+    bar.togglePin(3);
+    check(bar.tabs.size() == 5 && bar.tabs.back().address.empty() && bar.selected == 0,
+          "Pinning last regular tab adds a background Start Page");
+    bar.togglePin(0);
+    check(bar.tabs[3].title == "beta" && bar.selected == 3 && !bar.tabs[3].pinned,
+          "Unpin places active tab after remaining pins");
+
+    using Range = BrowserToolbar::CloseRange;
+    for (auto range : {Range::Left, Range::Right, Range::Others}) {
+        reset();
+        bar.togglePin(0);
+        bar.closeTabsAround(2, range);
+        check(bar.tabs.front().pinned && bar.tabs.front().title == "beta", "Bulk close protects pins");
+        if (range == Range::Left) check(closed == std::vector<std::string>{"Alpha"}, "Close left");
+        if (range == Range::Right) check(closed == std::vector<std::string>{"gamma"}, "Close right");
+        if (range == Range::Others) check(closed == std::vector<std::string>{"gamma", "Alpha"}, "Close others");
+    }
+
+    // SafariShell TabHoverPreviewTests: use the actual pointer and frame loop.
+    BrowserToolbar previews;
+    previews.canGoBack = false;
+    previews.tabs = {{"Active", "https://active.example"}, {"Second", "https://second.example"},
+                     {"Third", "https://third.example"}};
+    previews.layout(1200, 800);
+    auto previewPointer = [&](Vec2 position, InputEvent::Type type = InputEvent::MouseMove) {
+        auto evt = InputEvent::signal(type);
+        evt.x = position.x;
+        evt.y = position.y;
+        return previews.input(evt);
+    };
+    previewPointer(previews.tabRect(1).center());
+    previews.tick(.64f);
+    check(previews.previewTab() == -1, "Preview waits for initial hover");
+    previews.tick(.02f);
+    check(previews.previewTab() == 1 && previews.previewRect().w == 276 && previews.previewRect().h == 224,
+          "Preview opens at Swift card dimensions");
+    previewPointer(previews.tabRect(2).center());
+    previews.tick(.03f);
+    check(previews.previewTab() == 1, "Previous preview stays visible through switch delay");
+    previews.tick(.02f);
+    previews.tick(.15f);
+    check(previews.previewTab() == 2 &&
+          std::abs(previews.previewRect().center().x - previews.tabRect(2).center().x) < 1,
+          "Preview switches quickly and aligns to new tab");
+    auto previewCenter = previews.previewRect().center();
+    previewPointer(previewCenter);
+    previews.tick(.3f);
+    check(previews.previewTab() == 2, "Pointer inside preview preserves card");
+    previewPointer({20, 600});
+    previews.tick(.13f);
+    check(previews.previewTab() == 2, "Card stays visible through dismissal grace period");
+    previews.tick(.02f);
+    check(previews.previewTab() == -1, "Card closes after leaving anchor and preview");
+    previewPointer(previews.tabRect(1).center());
+    previews.tick(.66f);
+    previewCenter = previews.previewRect().center();
+    check(previewPointer(previewCenter, InputEvent::MouseDown) &&
+          previewPointer(previewCenter, InputEvent::MouseUp) &&
+          previews.selected == 1 && previews.previewTab() == -1, "Card click selects the previewed tab");
+    previewPointer(previews.tabRect(2).center());
+    previews.tick(.66f);
+    previews.input(InputEvent::signal(InputEvent::FocusLost));
+    check(previews.previewTab() == -1, "Focus loss dismisses hover preview");
+    previews.input(InputEvent::signal(InputEvent::FocusGained));
+    previewPointer(previews.tabRect(1).center());
+    previews.tick(.7f);
+    check(previews.previewTab() == -1, "Active compact tab has no preview");
+    // Swift CustomizeToolbarSheetView: action capsules keep the store's order and use the same hit targets.
+    using Item = safarium::ToolbarItem;
+    safarium::ToolbarCustomizationStore customization(false, false);
+    customization.leftActionOrder = {Item::downloads, Item::history};
+    customization.rightActionOrder = {Item::tabOverview, Item::newTab, Item::share};
+    customization.leftClusters = {Item::sidebar, Item::privacyReport};
+    customization.rightClusters = {Item::backForward};
+    BrowserToolbar customized;
+    customized.customization = &customization;
+    customized.canGoBack = true;
+    customized.layout(1200, 800);
+    auto download = customized.downloadButton();
+    check(download.w > 0 && download.x < customized.tabRect(0).x &&
+          customized.customizableItemAt(download.center()) == Item::downloads,
+          "Moving Downloads to the left moves its anchor and hit target");
+    check(customized.actionGroup().buttons.size() == 3 &&
+          customized.customizableItemAt(customized.actionGroup().cell(0).center()) == Item::tabOverview &&
+          customized.customizableItemAt(customized.actionGroup().cell(1).center()) == Item::newTab,
+          "Right actions preserve the customized order");
+    std::optional<Item> activated;
+    customized.onCustomAction = [&](Item item) { activated = item; };
+    auto customClick = [&](Vec2 point) {
+        auto event = InputEvent::signal(InputEvent::MouseDown);
+        event.x = point.x; event.y = point.y;
+        check(customized.input(event), "Customized button captures press");
+        event.type = InputEvent::MouseUp;
+        check(customized.input(event), "Customized button consumes release");
+    };
+    customClick({download.center().x + download.w, download.center().y});
+    check(activated == Item::history, "Left optional action dispatches its item ID");
+    customClick(customized.actionGroup().cell(1).center());
+    check(customized.tabs.size() == 2, "Reordered core New Tab still creates a tab");
+    customization.leftActionOrder = {Item::history};
+    customized.layout(1200, 800);
+    check(customized.downloadButton().w == 0, "Removed Downloads has no anchor or hit target while idle");
+    customized.placeCustomItem(Item::settings, {100, 26});
+    check(customization.leftActionOrder == std::vector<Item>{Item::settings, Item::history},
+          "Palette drop inserts before the existing left action");
+    customized.placeCustomItem(Item::history, customized.actionGroup().cell(0).center());
+    check(customization.leftActionOrder == std::vector<Item>{Item::settings} &&
+          customization.rightActionOrder.front() == Item::history,
+          "Toolbar drag moves an existing action across the address bar");
+    customized.placeCustomItem(Item::fixedSpace, {100, 26});
+    check(customization.leftSpacerExtraWidth() == 24, "Fixed Space reserves 24 points on the selected side");
+    bool foundSpace = false;
+    for (int x = 0; x < 1200; ++x)
+        foundSpace |= customized.customizableItemAt({float(x), 26}) == Item::fixedSpace;
+    check(foundSpace, "Placed spacer has an identifiable customization hit region");
+    customized.placeCustomItem(Item::sidebar, {1199, 26});
+    check(customized.sidebarGroup().frame.center().x > customized.tabRect(0).center().x,
+          "Free-standing sidebar cluster can move behind the address bar");
+    customized.placeCustomItem(Item::addressBar, {1199, 26});
+    check(customization.rightClusters.empty(), "Moving the address bar re-splits visible clusters");
+    customization.setVisible(false, Item::addressBar);
+    customized.layout(1200, 800);
+    customized.focusAddress();
+    check(!customized.editing() && customized.customizableItemAt(customized.tabRect(0).center()) != Item::addressBar,
+          "Hidden address bar is absent from hit testing and cannot start editing");
+    // Verify Downloads button hover highlight renders and Privacy Report anchor matches shield center.
+    {
+        BrowserToolbar hoverBar;
+        safarium::ToolbarCustomizationStore defaultCust(false, false);
+        hoverBar.customization = &defaultCust;
+        hoverBar.showDownloads = true;
+        hoverBar.layout(1200, 800);
+        const Rect dlBtn = hoverBar.downloadButton();
+        const Rect privBtn = hoverBar.actionButtonFrame(Item::privacyReport);
+        check(dlBtn.w > 0 && privBtn.w > 0, "Default toolbar exposes downloads and privacy shield frames");
+        ElementContext hc{};
+        hc.vpW = 1200; hc.vpH = 800; hc.windowActive = true;
+        Renderer dummyRenderer;
+        DrawList idleOut, hoverOut;
+        hoverBar.draw(hc, idleOut, dummyRenderer);
+        auto moveEv = InputEvent::signal(InputEvent::MouseMove);
+        moveEv.x = dlBtn.center().x; moveEv.y = dlBtn.center().y;
+        hoverBar.input(moveEv);
+        hoverBar.tick(0.016f);
+        hoverBar.draw(hc, hoverOut, dummyRenderer);
+        check(hoverOut.uiMainRects.size() > idleOut.uiMainRects.size(),
+              "Hovering Downloads button emits hover highlight rect");
+    }
+    // Cross-window tab drag: external drop slot gap animation, pill morph, and 0.27s drop insertion reflow.
+    {
+        BrowserToolbar dropBar;
+        dropBar.canGoBack = false;
+        dropBar.tabs = {{"One", "https://one.example"}, {"Two", "https://two.example"}};
+        dropBar.layout(1200, 800);
+        const Rect rest0 = dropBar.tabRect(0);
+        const Rect rest1 = dropBar.tabRect(1);
+        check(rest0.w > 0 && rest1.w > 0, "Two-tab bar has valid resting rects");
+
+        // 1. Live hover over target window opens a smooth spring gap at index 1.
+        dropBar.setExternalDrop(1, false);
+        check(dropBar.externalDropIndex() == 1, "External drop index is active");
+        const Rect gapSlot = dropBar.externalDropSlotRect();
+        check(gapSlot.w > 0 && gapSlot.x > rest0.x, "External drop gap slot has valid geometry between tabs");
+        dropBar.tick(0.05f);
+        const auto midGap = dropBar.captureVisualTabRects();
+        check(midGap.size() == 2 && midGap[1].x > rest1.x + 1.f,
+              "External drop gap smoothly shifts trailing tab right during hover");
+        dropBar.tick(0.40f);
+        const auto settledGap = dropBar.captureVisualTabRects();
+        check(settledGap[1].x > midGap[1].x,
+              "External drop gap continues opening smoothly toward full target slot");
+
+        // 2. Leaving target window without dropping closes the gap smoothly via 0.27s reflow.
+        dropBar.clearExternalDrop(true);
+        check(dropBar.externalDropIndex() == -1 && dropBar.isDropReflowActive(),
+              "Clearing external drop triggers smooth close reflow animation");
+        dropBar.tick(0.28f);
+        check(!dropBar.isDropReflowActive(), "External drop close reflow finishes after 0.27s");
+
+        // 3. Cross-window drop insertion captures pre-insertion gap rects and animates smoothly into final slots.
+        dropBar.setExternalDrop(1, false);
+        dropBar.tick(0.20f);
+        const auto preSlots = dropBar.captureVisualTabRects();
+        const Rect incomingStart{gapSlot.x + 18.f, gapSlot.y, gapSlot.w, gapSlot.h};
+        dropBar.clearExternalDrop(false);
+        dropBar.tabs.insert(dropBar.tabs.begin() + 1, BrowserTab{"Incoming", "https://incoming.example"});
+        dropBar.layout(1200, 800);
+        dropBar.select(1);
+        dropBar.beginDropReflow(preSlots, 1, incomingStart);
+        check(dropBar.isDropReflowActive(), "Cross-window drop insertion starts smooth reflow animation");
+        const auto firstDrop = dropBar.captureVisualTabRects();
+        check(std::abs(firstDrop[1].x - incomingStart.x) < .01f &&
+              std::abs(firstDrop[1].y - incomingStart.y) < .01f,
+              "First receiving frame retains the incoming preview position");
+        dropBar.tick(0.10f);
+        const auto midDrop = dropBar.captureVisualTabRects();
+        const Rect final1 = dropBar.tabRect(1);
+        check(midDrop.size() == 3 &&
+              std::abs(midDrop[1].x - final1.x) < std::abs(incomingStart.x - final1.x),
+              "Inserted tab glides smoothly from incoming drop rect toward final resting slot");
+        dropBar.tick(0.20f);
+        check(dropBar.isDropReflowActive(), "Cross-window drop continues through 0.30s");
+        dropBar.tick(0.10f);
+        check(!dropBar.isDropReflowActive(), "Cross-window drop settles after 0.38s");
+
+        // 4. Dragged floating preview smoothly morphs back to matching tab pill when hovering another window.
+        dropBar.setExternalDragHover(true, 180.f, 36.f);
+        dropBar.tick(0.05f);
+        const float morphHalf = dropBar.externalDragMorph();
+        check(morphHalf < 0.9f && morphHalf > 0.0f, "Hovering target window morphs preview card smoothly toward tab pill");
+        for (int f = 0; f < 25; ++f) dropBar.tick(0.016f);
+        check(dropBar.externalDragMorph() < 0.02f, "External drag morph settles to tab pill");
+        dropBar.setExternalDragHover(false);
+        for (int f = 0; f < 25; ++f) dropBar.tick(0.016f);
+        check(dropBar.externalDragMorph() > 0.98f, "Leaving target window morphs pill smoothly back to preview card");
+
+        // 5. Source Compact bar preserves reflowed dragSlots_ inside onTabDetach (no snap-back narrow).
+        BrowserToolbar srcBar;
+        srcBar.canGoBack = false;
+        srcBar.tabs = {{"A", "https://a.example"}, {"B", "https://b.example"}, {"C", "https://c.example"}};
+        srcBar.layout(1200, 800);
+        const float staleWidth0 = srcBar.tabRect(0).w;
+        float capturedWidth0 = 0.f;
+        bool detachedCalled = false;
+        srcBar.onTabDetach = [&](int idx, Vec2) {
+            detachedCalled = (idx == 2);
+            const auto captured = srcBar.captureVisualTabRects();
+            if (captured.size() == 3) capturedWidth0 = captured[0].w;
+        };
+        auto sendPtr = [&](InputEvent::Type type, Vec2 p) {
+            auto ev = InputEvent::signal(type);
+            ev.x = p.x; ev.y = p.y;
+            srcBar.input(ev);
+        };
+        const Vec2 tab2Center = srcBar.tabRect(2).center();
+        sendPtr(InputEvent::MouseDown, tab2Center);
+        sendPtr(InputEvent::MouseMove, {tab2Center.x, tab2Center.y + 80.f});
+        for (int f = 0; f < 20; ++f) srcBar.tick(0.016f);
+        sendPtr(InputEvent::MouseUp, {tab2Center.x, tab2Center.y + 80.f});
+        check(detachedCalled && capturedWidth0 > staleWidth0 + 10.f,
+              "Source Compact bar preserves widened dragSlots_ during onTabDetach instead of snapping narrow");
+
+        // 6. SeparateStrip external drop gap, drop reflow, and MouseUp-only close button.
+        BrowserToolbar sepBar;
+        sepBar.tabs = {{"One", "https://one.example"}, {"Two", "https://two.example"}};
+        sepBar.layout(1200, 800);
+        safarium::SeparateStrip strip;
+        strip.layout({0, 52, 1200, safarium::SeparateStrip::kHeight}, sepBar);
+        const Rect sepRest1 = strip.tabRect(1);
+        strip.setExternalDrop(1);
+        check(strip.externalDropIndex() == 1 && strip.externalDropSlotRect().w > 0,
+              "SeparateStrip opens external drop slot at index 1");
+        for (int f = 0; f < 10; ++f) strip.tick(0.016f);
+        check(strip.tabRect(1).x > sepRest1.x + 10.f,
+              "SeparateStrip trailing tab smoothly slides right to open gap");
+        const auto sepPre = strip.currentSlots();
+        const Rect sepGap = strip.externalDropSlotRect();
+        strip.clearExternalDrop();
+        sepBar.tabs.insert(sepBar.tabs.begin() + 1, BrowserTab{"In", "https://in.example"});
+        strip.layout({0, 52, 1200, safarium::SeparateStrip::kHeight}, sepBar);
+        strip.beginDropReflow(sepPre, 1, {sepGap.x + 25.f, sepGap.y, sepGap.w, sepGap.h});
+        const float sepStartX = strip.tabRect(1).x;
+        strip.tick(0.05f);
+        check(strip.tabRect(1).x < sepStartX,
+              "SeparateStrip drop reflow glides newly inserted tab smoothly into resting slot");
+        const float sepEarlyX = strip.tabRect(1).x;
+        strip.tick(0.14f);
+        check(strip.tabRect(1).x < sepEarlyX,
+              "SeparateStrip keeps moving at the midpoint of the handoff");
+        strip.tick(0.20f);
+        const float sepSettledX = strip.tabRect(1).x;
+        strip.tick(0.10f);
+        check(std::abs(strip.tabRect(1).x - sepSettledX) < .01f,
+              "SeparateStrip finishes its cross-window reflow");
+
+        // 7. VerticalRail external drop gap, drop reflow, and detach preserves source rowAnimation_.
+        BrowserToolbar railBar;
+        railBar.tabs = {{"One", "https://one.example"}, {"Two", "https://two.example"}, {"Three", "https://three.example"}};
+        railBar.layout(1200, 800);
+        safarium::VerticalRail rail;
+        rail.layout({0, 0, safarium::VerticalRail::width, 800}, railBar);
+        const float row1RestY = rail.tabRect(1).y;
+        rail.setExternalDrop(1);
+        check(rail.externalDropIndex() == 1 && rail.externalDropSlotRect().h == safarium::VerticalRail::rowSize,
+              "VerticalRail opens external drop slot at index 1");
+        check(rail.tabRect(1).y > row1RestY + 30.f,
+              "VerticalRail shifts trailing row down by rowStride for external drop gap");
+        rail.clearExternalDrop();
+        for (int f = 0; f < 15; ++f) rail.tick(0.016f);
+        // Verify detaching a row from VerticalRail does NOT wipe out source beginDropReflow rowAnimation_.
+        bool railDetached = false;
+        railBar.onTabDetach = [&](int idx, Vec2) {
+            railDetached = true;
+            auto preY = rail.currentVisualY();
+            railBar.tabs.erase(railBar.tabs.begin() + idx);
+            if (idx < int(preY.size())) preY.erase(preY.begin() + idx);
+            rail.layout({0, 0, safarium::VerticalRail::width, 800}, railBar);
+            rail.beginDropReflow(std::move(preY));
+        };
+        const Vec2 row0Center = rail.tabRect(0).center();
+        auto railPtr = [&](InputEvent::Type type, Vec2 p) {
+            auto ev = InputEvent::signal(type);
+            ev.x = p.x; ev.y = p.y;
+            rail.input(ev, railBar);
+        };
+        railPtr(InputEvent::MouseDown, row0Center);
+        railPtr(InputEvent::MouseMove, {row0Center.x + 90.f, row0Center.y});
+        railPtr(InputEvent::MouseUp, {row0Center.x + 90.f, row0Center.y});
+        check(railDetached && rail.isAnimatingRows(),
+              "VerticalRail detach preserves source rowAnimation_ reflow instead of snapping");
+        rail.tick(0.20f);
+        const auto railBeforeInsert = rail.currentVisualY();
+        railBar.tabs.insert(railBar.tabs.begin() + 1, BrowserTab{"Incoming", "https://incoming.example"});
+        rail.layout({0, 0, safarium::VerticalRail::width, 800}, railBar);
+        const float railEndY = rail.tabRect(1).y;
+        const float railStartY = railEndY + 80.f;
+        rail.beginDropReflow(railBeforeInsert, 1, railStartY);
+        check(std::abs(rail.currentVisualY()[1] - railStartY) < .01f,
+              "VerticalRail starts the incoming row at the preview position");
+        rail.tick(0.19f);
+        check(rail.isAnimatingRows() && rail.currentVisualY()[1] < railStartY,
+              "VerticalRail continues to animate midway through the handoff");
+        rail.tick(0.20f);
+        check(!rail.isAnimatingRows(), "VerticalRail completes its cross-window handoff");
+    }
+    // Per-tab audio mute button click tests (active pill, inactive compact tab, separate strip)
+    {
+        BrowserToolbar audioBar;
+        audioBar.tabs = {
+            {"Playing Active", "https://youtube.com/watch?v=1"},
+            {"Playing Bg", "https://youtube.com/watch?v=2"}
+        };
+        auto dummySpeaker = [](const ElementContext&, DrawList&, Rect, float) {};
+        audioBar.tabs[0].pageIndicator = dummySpeaker;
+        audioBar.tabs[1].pageIndicator = dummySpeaker;
+        audioBar.selected = 0;
+        audioBar.layout(1200, 800);
+        int audioClicked = -1;
+        int selectedBefore = audioBar.selected;
+        audioBar.onAction = [&](BrowserToolbar::Action a, int i) {
+            if (a == BrowserToolbar::Action::Audio) audioClicked = i;
+        };
+        auto clickAt = [&](BrowserToolbar& tb, float x, float y) {
+            auto d = InputEvent::signal(InputEvent::MouseDown); d.x = x; d.y = y; tb.input(d);
+            auto u = InputEvent::signal(InputEvent::MouseUp);   u.x = x; u.y = y; tb.input(u);
+        };
+        // Inactive tab trailing speaker button toggles mute without switching tabs.
+        const Rect bgRect = audioBar.tabRect(1);
+        clickAt(audioBar, bgRect.right() - 15.f, bgRect.center().y);
+        check(audioClicked == 1, "Inactive compact tab speaker click emits Action::Audio for that tab");
+        check(audioBar.selected == selectedBefore, "Inactive compact tab speaker click does not switch tabs");
+        // Active compact tab pill speaker indicator (trailing: right - 47) emits Action::Audio (not Page menu).
+        audioClicked = -1;
+        const Rect actRect = audioBar.tabRect(0);
+        clickAt(audioBar, actRect.right() - 47.f, actRect.center().y);
+        check(audioClicked == 0, "Active compact tab speaker click emits Action::Audio");
+        // Separate mode: standalone address bar speaker indicator (leading: x + 44) emits Action::Audio,
+        // and SeparateStrip trailing speaker button toggles mute without switching tabs.
+        audioBar.tabLayout = "separate";
+        audioBar.layout(1200, 800);
+        audioClicked = -1;
+        const Rect addrRect = audioBar.tabRect(0);
+        clickAt(audioBar, addrRect.x + 44.f, addrRect.center().y);
+        check(audioClicked == 0, "Standalone address bar speaker click emits Action::Audio");
+        safarium::SeparateStrip audioStrip;
+        audioStrip.layout({0, 52, 1200, safarium::SeparateStrip::kHeight}, audioBar);
+        audioClicked = -1;
+        const Rect stripBg = audioStrip.tabRect(1);
+        auto sd = InputEvent::signal(InputEvent::MouseDown); sd.x = stripBg.right() - 15.f; sd.y = stripBg.center().y;
+        auto su = InputEvent::signal(InputEvent::MouseUp);   su.x = stripBg.right() - 15.f; su.y = stripBg.center().y;
+        audioStrip.input(sd, audioBar);
+        audioStrip.input(su, audioBar);
+        check(audioClicked == 1, "SeparateStrip trailing speaker click emits Action::Audio");
+        check(audioBar.selected == 0, "SeparateStrip speaker click does not switch tabs");
+    }
     return failures != 0;
 }

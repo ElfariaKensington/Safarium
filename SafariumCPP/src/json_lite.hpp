@@ -1,4 +1,5 @@
 #pragma once
+#include "utf8.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -59,11 +60,18 @@ struct Json {
         aval.push_back(std::move(v));
     }
 
-    static std::string escape(const std::string& s) {
+    static std::string escape(const std::string& s, bool forJavaScript = false) {
         std::string out;
         out.reserve(s.size() + 2);
         out.push_back('"');
-        for (unsigned char c : s) {
+        for (size_t i = 0; i < s.size(); ++i) {
+            unsigned char c = s[i];
+            if (forJavaScript && c == 0xe2 && i + 2 < s.size() && uint8_t(s[i + 1]) == 0x80 &&
+                (uint8_t(s[i + 2]) == 0xa8 || uint8_t(s[i + 2]) == 0xa9)) {
+                out += uint8_t(s[i + 2]) == 0xa8 ? "\\u2028" : "\\u2029";
+                i += 2;
+                continue;
+            }
             switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -73,9 +81,9 @@ struct Json {
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
             default:
-                if (c < 0x20) {
+                if (c < 0x20 || (forJavaScript && (c == '<' || c == 0x7f))) {
                     char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    std::snprintf(buf, sizeof(buf), "\\u%04X", unsigned(c));
                     out += buf;
                 } else {
                     out.push_back((char)c);
@@ -149,6 +157,19 @@ struct Json {
         void skipWs() {
             while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
         }
+        bool hexQuad(uint32_t& value) {
+            if (i + 4 > s.size()) return false;
+            value = 0;
+            for (int k = 0; k < 4; ++k) {
+                char c = s[i++];
+                value <<= 4;
+                if (c >= '0' && c <= '9') value |= c - '0';
+                else if (c >= 'a' && c <= 'f') value |= c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') value |= c - 'A' + 10;
+                else return false;
+            }
+            return true;
+        }
         bool parseString(std::string& out) {
             if (i >= s.size() || s[i] != '"') return false;
             ++i;
@@ -168,30 +189,22 @@ struct Json {
                     case 'r':  out.push_back('\r'); break;
                     case 't':  out.push_back('\t'); break;
                     case 'u': {
-                        if (i + 4 <= s.size()) {
-                            unsigned cp = 0;
-                            for (int k = 0; k < 4; ++k) {
-                                char h = s[i++];
-                                cp <<= 4;
-                                if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
-                                else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
-                                else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
-                            }
-                            if (cp < 0x80) out.push_back((char)cp);
-                            else if (cp < 0x800) {
-                                out.push_back((char)(0xC0 | (cp >> 6)));
-                                out.push_back((char)(0x80 | (cp & 0x3F)));
-                            } else {
-                                out.push_back((char)(0xE0 | (cp >> 12)));
-                                out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                                out.push_back((char)(0x80 | (cp & 0x3F)));
-                            }
+                        uint32_t cp;
+                        if (!hexQuad(cp)) return false;
+                        if (cp >= 0xd800 && cp <= 0xdbff) {
+                            uint32_t low;
+                            if (s.compare(i, 2, "\\u") != 0) return false;
+                            i += 2;
+                            if (!hexQuad(low) || low < 0xdc00 || low > 0xdfff) return false;
+                            cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
                         }
+                        if (!appendScalar(out, cp)) return false;
                         break;
                     }
-                    default: out.push_back(e); break;
+                    default: return false;
                     }
                 } else {
+                    if (static_cast<unsigned char>(c) < 32) return false;
                     out.push_back(c);
                 }
             }

@@ -1,0 +1,467 @@
+#include "separate_strip.hpp"
+#include "browser_settings.hpp"
+#include "safarium_metrics.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+
+namespace safarium {
+using namespace lg;
+namespace {
+
+bool valid(Rect r) { return r.w > 0 && r.h > 0; }
+Vec4 clip(Rect r) { return {r.x, r.y, r.w, r.h}; }
+bool same(Rect a, Rect b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
+
+std::string labelFor(const BrowserTab& tab) {
+    const bool start = tab.address.empty() || tab.address.starts_with("safarium://");
+    if (start) return "Start Page";
+    if (!tab.title.empty()) return tab.title;
+    auto host = BrowserSettingsStore::normalizeHost(tab.address);
+    return host.empty() ? tab.address : host;
+}
+
+std::string fitLabel(Renderer& renderer, const std::string& text, float width, FontWeight weight) {
+    constexpr float size = 12.5f;
+    if (width <= 0) return {};
+    if (renderer.measureTextWidth(text, size, weight) <= width) return text;
+    if (renderer.measureTextWidth("…", size, weight) > width) return {};
+    size_t end = 0;
+    while (end < text.size()) {
+        size_t next = end + 1;
+        while (next < text.size() && (static_cast<unsigned char>(text[next]) & 0xc0) == 0x80) ++next;
+        if (renderer.measureTextWidth(text.substr(0, next) + "…", size, weight) > width) break;
+        end = next;
+    }
+    return text.substr(0, end) + "…";
+}
+
+} // namespace
+
+void SeparateStrip::layout(Rect bounds, BrowserToolbar& toolbar) {
+    if (!valid(bounds) || toolbar.tabs.empty()) {
+        updateHover(-1);
+        cancelDrag();
+        bounds_ = track_ = {};
+        slots_.clear(); targets_.clear(); order_.clear(); dropOrigins_.clear();
+        return;
+    }
+    bounds.h = std::min(bounds.h, kHeight);
+    const bool resized = !same(bounds_, bounds);
+    bounds_ = bounds;
+    const float inset = std::min(kHorizontalInset, bounds.w * .5f);
+    track_ = {bounds.x + inset, bounds.y, std::max(0.f, bounds.w - inset * 2), std::min(kTrackHeight, bounds.h)};
+    if (!valid(track_)) {
+        updateHover(-1); cancelDrag(); slots_.clear(); targets_.clear(); order_.clear(); dropOrigins_.clear();
+        return;
+    }
+    const bool countChanged = order_.size() != toolbar.tabs.size();
+    if (countChanged) {
+        dropOrigins_.clear();
+        updateHover(-1);
+        cancelDrag();
+        externalDropIndex_ = -1;
+        externalDropSlot_ = {};
+        order_.resize(toolbar.tabs.size());
+        std::iota(order_.begin(), order_.end(), 0);
+        targets_.resize(order_.size());
+        slots_.resize(order_.size());
+    }
+    if (resized && captured_) cancelDrag();
+    retarget();
+    if (resized) {
+        dropOrigins_.clear();
+        slots_ = targets_;
+    }
+    else if (countChanged) {
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (!valid(slots_[i])) slots_[i] = {targets_[i].x, targets_[i].y, 0, targets_[i].h};
+        }
+    }
+    if (hovered_ >= int(slots_.size())) updateHover(-1);
+}
+
+void SeparateStrip::retarget() {
+    if (order_.empty()) {
+        externalDropSlot_ = {};
+        return;
+    }
+    const bool hasGap = externalDropIndex_ >= 0 && !dragging_;
+    const int gapIndex = hasGap ? std::clamp(externalDropIndex_, 0, int(order_.size())) : -1;
+    const int slotCount = int(order_.size()) + (hasGap ? 1 : 0);
+    const float width = track_.w / float(std::max(1, slotCount));
+    for (size_t position = 0; position < order_.size(); ++position) {
+        const int shifted = int(position) + (hasGap && int(position) >= gapIndex ? 1 : 0);
+        targets_[order_[position]] = {track_.x + width * float(shifted), track_.y, width, track_.h};
+    }
+    if (hasGap) externalDropSlot_ = {track_.x + width * float(gapIndex), track_.y, width, track_.h};
+    else externalDropSlot_ = {};
+}
+
+void SeparateStrip::setExternalDrop(int insertionIndex) {
+    if (!visible() || order_.empty()) return;
+    const int clamped = std::clamp(insertionIndex, 0, int(order_.size()));
+    if (externalDropIndex_ == clamped) return;
+    externalDropIndex_ = clamped;
+    retarget();
+}
+
+void SeparateStrip::clearExternalDrop() {
+    if (externalDropIndex_ < 0) return;
+    externalDropIndex_ = -1;
+    retarget();
+}
+
+Rect SeparateStrip::externalDropSlotRect() const {
+    return externalDropIndex_ >= 0 ? externalDropSlot_ : Rect{};
+}
+
+void SeparateStrip::beginDropReflow(std::vector<Rect> fromSlots, int insertedIndex, Rect incomingStart) {
+    if (targets_.empty()) return;
+    slots_.resize(targets_.size());
+    if (insertedIndex >= 0 && insertedIndex < int(targets_.size()) && fromSlots.size() + 1 == targets_.size()) {
+        for (int i = 0; i < int(targets_.size()); ++i) {
+            if (i < insertedIndex) slots_[i] = fromSlots[i];
+            else if (i == insertedIndex) slots_[i] = valid(incomingStart) ? incomingStart : targets_[i];
+            else slots_[i] = fromSlots[i - 1];
+        }
+        dropOrigins_ = slots_;
+        dropElapsed_ = 0;
+    } else if (fromSlots.size() == targets_.size()) {
+        dropOrigins_.clear();
+        slots_ = std::move(fromSlots);
+    }
+}
+
+void SeparateStrip::tick(float dt) {
+    if (!visible() || dt <= 0) return;
+    if (captured_ || dropOrigins_.size() != slots_.size()) dropOrigins_.clear();
+    if (!dropOrigins_.empty()) {
+        dropElapsed_ = std::min(Metrics::kCrossWindowTabDropDuration, dropElapsed_ + dt);
+        const float x = dropElapsed_ / Metrics::kCrossWindowTabDropDuration;
+        const float t = x * x * (3.f - 2.f * x);
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const auto a = dropOrigins_[i];
+            const auto b = targets_[i];
+            slots_[i] = {lerpf(a.x,b.x,t),lerpf(a.y,b.y,t),lerpf(a.w,b.w,t),lerpf(a.h,b.h,t)};
+        }
+        if (x >= 1.f) dropOrigins_.clear();
+    } else {
+        const float amount = 1 - std::exp(-std::min(dt, .1f) * 20.f);
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (dragging_ && int(i) == pressed_) continue;
+            auto& r = slots_[i];
+            const auto target = targets_[i];
+            auto move = [&](float a, float b) { return std::abs(a - b) < .1f ? b : lerpf(a, b, amount); };
+            r = {move(r.x,target.x), move(r.y,target.y), move(r.w,target.w), move(r.h,target.h)};
+        }
+    }
+    const float target = hovered_ >= 0 ? 1.f : 0.f;
+    hoverOpacity_ = lerpf(hoverOpacity_, target, 1 - std::exp(-dt * 25.f));
+}
+
+Rect SeparateStrip::tabRect(int index) const {
+    return index >= 0 && index < int(slots_.size()) ? slots_[index] : Rect{};
+}
+int SeparateStrip::tabAt(Vec2 point) const {
+    if (!visible() || !track_.contains(point)) return -1;
+    for (auto index : order_) if (valid(tabRect(index)) && tabRect(index).contains(point)) return index;
+    return -1;
+}
+Rect SeparateStrip::closeRect(int index) const {
+    const auto r = tabRect(index);
+    return r.w >= 28 ? Rect{r.x + 6, r.y + std::floor((r.h - 18) * .5f), 18, 18} : Rect{};
+}
+void SeparateStrip::updateHover(int index) {
+    if (index == hovered_) return;
+    if (hovered_ >= 0 && onHoverChanged) onHoverChanged(hovered_, tabRect(hovered_), false);
+    hovered_ = index;
+    if (hovered_ >= 0 && onHoverChanged) onHoverChanged(hovered_, tabRect(hovered_), true);
+}
+void SeparateStrip::cancelDrag() {
+    captured_ = dragging_ = outside_ = false;
+    pressed_ = -1;
+    closePressed_ = -1;
+    if (!order_.empty()) {
+        std::iota(order_.begin(), order_.end(), 0);
+        retarget();
+    }
+}
+
+void SeparateStrip::updateDrag(BrowserToolbar& toolbar) {
+    if (!dragging_ || pressed_ < 0 || pressed_ >= int(toolbar.tabs.size())) return;
+    outside_ = toolbar.tabs.size() == 1 || pointer_.y < track_.y - 18 || pointer_.y > track_.bottom() + 18 ||
+               pointer_.x < track_.x - 28 || pointer_.x > track_.right() + 28;
+    const float width = dragOrigin_.w;
+    const float x = clampf(dragOrigin_.x + pointer_.x - pressOrigin_.x, track_.x, std::max(track_.x, track_.right() - width));
+    slots_[pressed_] = {x, track_.y, width, track_.h};
+    if (outside_ || order_.size() < 2) return;
+    const auto fromIt = std::find(order_.begin(), order_.end(), pressed_);
+    if (fromIt == order_.end()) return;
+    const int from = int(fromIt - order_.begin());
+    const bool pinned = toolbar.tabs[pressed_].pinned;
+    int to = from;
+    // Reference: moving past a neighbor's midpoint, with two points of hysteresis.
+    for (int i = from - 1; i >= 0; --i) {
+        const int neighbor = order_[i];
+        if (toolbar.tabs[neighbor].pinned != pinned) break;
+        if (slots_[pressed_].x < targets_[neighbor].center().x - 2) to = i;
+        else break;
+    }
+    if (to == from) for (int i = from + 1; i < int(order_.size()); ++i) {
+        const int neighbor = order_[i];
+        if (toolbar.tabs[neighbor].pinned != pinned) break;
+        if (slots_[pressed_].right() > targets_[neighbor].center().x + 2) to = i;
+        else break;
+    }
+    if (to != from) {
+        order_.erase(order_.begin() + from);
+        order_.insert(order_.begin() + to, pressed_);
+        retarget();
+    }
+}
+
+bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
+    using E = InputEvent;
+    if (!visible() || toolbar.tabs.empty()) return false;
+    if (e.type == E::Cancel || e.type == E::FocusLost) {
+        const bool consumed = captured_;
+        updateHover(-1); cancelDrag();
+        return consumed;
+    }
+    if (e.type == E::PointerLeave) {
+        updateHover(-1);
+        return captured_;
+    }
+    if (e.type == E::KeyDown) {
+        if (e.keyCode != KeyCode::Escape || !captured_) return false;
+        cancelDrag();
+        updateHover(-1);
+        return true;
+    }
+    pointer_ = {e.x, e.y};
+    const auto index = tabAt(pointer_);
+    const bool inside = track_.contains(pointer_);
+    if (e.type == E::MouseMove) {
+        if (captured_) {
+            if (closePressed_ >= 0) return true;
+            if (!dragging_ && (pointer_ - pressOrigin_).lenSq() > 25) {
+                dragging_ = true;
+                updateHover(-1);
+                toolbar.dismissTabPreview();
+            }
+            if (dragging_) updateDrag(toolbar);
+            return true;
+        }
+        updateHover(index);
+        return inside;
+    }
+    if (e.type == E::ContextMenu) {
+        if (index < 0) return false;
+        updateHover(-1); cancelDrag();
+        toolbar.dismissTabPreview();
+        toolbar.openTabContextMenu(index, pointer_);
+        return true;
+    }
+    if (e.type == E::MiddleMouseDown) {
+        if (index < 0) return false;
+        updateHover(-1); cancelDrag();
+        toolbar.dismissTabPreview();
+        toolbar.closeTab(index);
+        return true;
+    }
+    if (e.type == E::MouseDown) {
+        if (index < 0) return false;
+        updateHover(index);
+        toolbar.dismissTabPreview();
+        const auto close = closeRect(index);
+        if (valid(close) && close.inset(-2).contains(pointer_)) {
+            captured_ = true;
+            closePressed_ = index;
+            audioPressed_ = -1;
+            pressed_ = -1;
+            return true;
+        }
+        const auto tabR = tabRect(index);
+        if (index < int(toolbar.tabs.size()) && toolbar.tabs[index].pageIndicator &&
+            tabR.w >= 54 && std::abs(pointer_.x - (tabR.right() - 15.f)) <= 10) {
+            captured_ = true;
+            audioPressed_ = index;
+            closePressed_ = -1;
+            pressed_ = -1;
+            return true;
+        }
+        captured_ = true;
+        closePressed_ = -1;
+        audioPressed_ = -1;
+        pressed_ = index;
+        pressOrigin_ = pointer_;
+        dragOrigin_ = tabRect(index);
+        shift_ = e.shift;
+        command_ = e.cmd || e.ctrl;
+        return true;
+    }
+    if (e.type == E::MouseUp && captured_) {
+        if (audioPressed_ >= 0) {
+            const int targetAudio = audioPressed_;
+            const auto tabR = tabRect(targetAudio);
+            audioPressed_ = -1;
+            cancelDrag();
+            if (targetAudio >= 0 && targetAudio < int(toolbar.tabs.size()) &&
+                toolbar.tabs[targetAudio].pageIndicator && tabR.w >= 54 &&
+                std::abs(pointer_.x - (tabR.right() - 15.f)) <= 12) {
+                if (toolbar.onAction) toolbar.onAction(BrowserToolbar::Action::Audio, targetAudio);
+            }
+            return true;
+        }
+        if (closePressed_ >= 0) {
+            const int targetClose = closePressed_;
+            const auto close = closeRect(targetClose);
+            cancelDrag();
+            if (valid(close) && close.inset(-2).contains(pointer_) &&
+                targetClose >= 0 && targetClose < int(toolbar.tabs.size())) {
+                updateHover(-1);
+                toolbar.closeTab(targetClose);
+            }
+            layout(bounds_, toolbar);
+            return true;
+        }
+        const int from = pressed_;
+        if (dragging_ && from >= 0 && from < int(toolbar.tabs.size())) {
+            updateDrag(toolbar);
+            const auto it = std::find(order_.begin(), order_.end(), from);
+            const int to = it == order_.end() ? from : int(it - order_.begin());
+            const bool detach = outside_;
+            // Remap slot geometry into the committed model's final order so the
+            // neighboring pills settle in place instead of jumping back first.
+            std::vector<Rect> movedSlots;
+            for (auto i : order_) movedSlots.push_back(slots_[i]);
+            cancelDrag();
+            slots_ = std::move(movedSlots);
+            toolbar.moveTab(from, to);
+            if (detach && toolbar.onTabDetach) toolbar.onTabDetach(to, pointer_);
+        } else {
+            const bool range = shift_, toggle = command_;
+            cancelDrag();
+            if (from == index && index >= 0 && index < int(toolbar.tabs.size())) {
+                if ((range || toggle) && toolbar.tabs.size() >= 2) toolbar.modifyTabSelection(index, range);
+                else toolbar.select(index);
+            }
+        }
+        updateHover(-1);
+        layout(bounds_, toolbar);
+        return true;
+    }
+    return inside && (e.type == E::MouseUp || e.type == E::MiddleMouseUp);
+}
+
+void SeparateStrip::drawSlot(const ElementContext& ctx, DrawList& out, Renderer& renderer,
+                             BrowserToolbar& toolbar, int index, bool raised) {
+    const auto r = tabRect(index);
+    if (!valid(r) || index < 0 || index >= int(toolbar.tabs.size())) return;
+    const auto& tab = toolbar.tabs[index];
+    const bool current = index == toolbar.selected;
+    const bool hover = index == hovered_ && !dragging_;
+    const bool marked = toolbar.multiSelection().contains(index);
+    const bool dark = ctx.darkMode;
+    const auto radius = std::min(r.w,r.h)*.5f;
+    const auto tabClip = clip(track_);
+    auto& fills = raised ? out.uiOverlayRects : out.uiMainRects;
+    const int tier = raised ? 2 : 1;
+    if (raised && !current) {
+        fills.push_back(makeRectCmd(ctx,r,radius,Vec4::rgba(1,1,1,dark ? .16f : .88f),{},0,{},0,0,tabClip));
+    } else if (marked) {
+        auto accent = themeFor(ctx).accentBlue;
+        auto border = accent;
+        accent.w = dark ? .28f : .16f; border.w = dark ? .68f : .52f;
+        fills.push_back(makeRectCmd(ctx,r,radius,accent,border,1,{},0,0,tabClip));
+    } else if (hover) {
+        fills.push_back(makeRectCmd(ctx,r,radius,toolbarInk(ctx,(dark ? .08f : .055f)*hoverOpacity_),{},0,{},0,0,tabClip));
+    }
+    const auto close = closeRect(index);
+    const auto cy = r.center().y;
+    if (hover && valid(close)) {
+        const bool closeHover = close.inset(-2).contains(pointer_);
+        if (closeHover) fills.push_back(makeRectCmd(ctx,close,9,toolbarInk(ctx,dark ? .14f : .085f),{},0,{},0,0,tabClip));
+        putTextCmd(ctx,out,"sf:xmark",close.center().x,close.center().y,9.5f,FontWeight::Semibold,
+                   toolbarInk(ctx,(closeHover ? dark ? .94f : .84f : dark ? .56f : .46f)*hoverOpacity_),1,tier,tabClip);
+    }
+    const bool start = tab.address.empty() || tab.address.starts_with("safarium://");
+    const auto weight = current ? FontWeight::Medium : FontWeight::Regular;
+    const float iconSize = std::min(14.0f, r.w);
+    const bool hasAudio = bool(tab.pageIndicator) && r.w >= 54;
+    const float left = r.x + 28, right = r.right() - (hasAudio ? 26.f : 14.f);
+    const float titleRoom = right - left - iconSize - 6;
+    const auto label = fitLabel(renderer,labelFor(tab),titleRoom,weight);
+    const float labelWidth = label.empty() ? 0 : renderer.measureTextWidth(label,12.5f,weight);
+    const float contentWidth = iconSize + (label.empty() ? 0 : 6+labelWidth);
+    const float x = titleRoom > 0 ? clampf(r.center().x - contentWidth*.5f,left,std::max(left,right-contentWidth)) : r.center().x-iconSize*.5f;
+    const auto color = toolbarInk(ctx,current ? (dark ? .95f : .88f) : (dark ? .68f : .60f));
+    Rect icon{x,cy-iconSize*.5f,iconSize,iconSize};
+    if (!start && tab.favicon) {
+        if (!raised) drawToolbarArtwork(ctx,out,tab.favicon,icon,1,current ? 1.f : 0.f);
+        else {
+            DrawList lifted;
+            drawToolbarArtwork(ctx,lifted,tab.favicon,icon,1,current ? 1.f : 0.f);
+            for (auto& image : lifted.images) {
+                image.style.layer = ImageLayer::Overlay;
+                image.afterRects += out.uiOverlayRects.size();
+                out.images.push_back(std::move(image));
+            }
+            for (auto& shape : lifted.uiMainRects) out.uiOverlayRects.push_back(shape);
+            for (auto& label : lifted.texts) { label.tier=2; out.texts.push_back(std::move(label)); }
+        }
+    } else {
+        auto iconInk = color; iconInk.w *= .75f;
+        putTextCmd(ctx,out,start ? "sf:star" : "sf:globe",icon.center().x,cy,std::min(12.f,iconSize),FontWeight::Regular,iconInk,1,tier,tabClip);
+    }
+    if (!label.empty()) putTextCmd(ctx,out,label,icon.right()+6,cy,12.5f,weight,color,0,tier,tabClip);
+    if (hasAudio) tab.pageIndicator(ctx, out, {r.right() - 15.f - 9.f, cy - 9.f, 18.f, 18.f}, 1.f);
+}
+
+void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& renderer, BrowserToolbar& toolbar) {
+    if (!visible() || !valid(track_) || order_.size() != toolbar.tabs.size()) return;
+    const bool dark = ctx.darkMode;
+    const auto radius = std::min(track_.w, track_.h)*.5f;
+    if (refractiveGlass) {
+        // Seed the recessed track underneath the live active pill glass.
+        drawTabTrack(ctx, out, track_);
+        const auto tint = hdrDisabled && dark ? Vec4::rgba(.24f,.24f,.27f,.36f) :
+            Vec4::rgba(0,0,0,hdrDisabled ? .085f : dark ? .22f : .06f);
+        auto glass = makeGlassCmd(ctx,track_,radius,GlassVariant::Regular,tint,clip(bounds_));
+        glass.shadowAlpha = 0;
+        out.glassMain.push_back(glass);
+        if (hdrDisabled) out.uiMainRects.push_back(makeRectCmd(ctx,track_,radius,{},toolbarInk(ctx,dark ? .16f : .12f),.5f));
+    } else {
+        drawTabTrack(ctx, out, track_);
+    }
+    const auto active = tabRect(toolbar.selected);
+    // Thin separators vanish on either side of the active or hovered tab.
+    for (size_t i=1;i<order_.size();++i) {
+        const int left=order_[i-1], right=order_[i];
+        if (left==toolbar.selected || right==toolbar.selected || left==hovered_ || right==hovered_) continue;
+        const float x = std::round(targets_[right].x);
+        const float y = track_.y + std::floor((track_.h - 14)*.5f);
+        out.uiMainRects.push_back(makeRectCmd(ctx,{x,y,1,14},0,toolbarInk(ctx,dark ? .16f : .12f),{},0,{},0,0,clip(track_)));
+    }
+    auto pill = [&](Rect r, bool raised) {
+        if (!valid(r)) return;
+        const bool hovered = hovered_ == toolbar.selected;
+        const bool pressed = captured_ && pressed_ == toolbar.selected && hovered;
+        drawTabSurface(ctx, out, r.inset(2.5f, 3.f), hovered, false, false,
+                       toolbar.tabs[toolbar.selected].address.empty(), {}, pressed, raised, clip(track_));
+    };
+    if (!dragging_ || pressed_ != toolbar.selected) pill(active,false);
+    for (auto index : order_) if (!dragging_ || index != pressed_) drawSlot(ctx,out,renderer,toolbar,index,false);
+    if (dragging_ && pressed_ >= 0 && pressed_ < int(slots_.size())) {
+        if (outside_) {
+            toolbar.drawSingleTabDragPreview(ctx, out, renderer, pressed_, pointer_);
+        } else {
+            if (pressed_ == toolbar.selected) pill(tabRect(pressed_),true);
+            drawSlot(ctx,out,renderer,toolbar,pressed_,true);
+        }
+    }
+}
+
+} // namespace safarium

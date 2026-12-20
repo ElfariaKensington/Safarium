@@ -2,14 +2,24 @@
 #include "json_lite.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
+#include "utf8.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <iomanip>
+#include <locale>
+#include <limits>
+#include <random>
 #include <set>
+#include <sstream>
 #include <unordered_set>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace safarium {
 
@@ -24,9 +34,89 @@ double nowUnix() {
     return static_cast<double>(std::time(nullptr));
 }
 
-bool containsICase(const std::string& haystack, const std::string& needle) {
-    if (needle.empty()) return true;
-    return toLower(haystack).find(toLower(needle)) != std::string::npos;
+// Use a fixed locale for matching, independent of the user's keyboard or
+// process locale. Keep the original UTF-8 strings for display and navigation.
+std::wstring searchKey(const std::string& text) {
+    std::wstring key(text.size(), L'\0');
+    if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return c < 128; })) {
+        std::transform(text.begin(), text.end(), key.begin(), [](char c) {
+            return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+        });
+        return key;
+    }
+#ifdef _WIN32
+    int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), key.data(), int(key.size()));
+    if (length > 0) {
+        key.resize(length);
+        LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, key.data(), length, key.data(), length,
+                      nullptr, nullptr, 0);
+        return key;
+    }
+#else
+    static const auto locale = [] {
+        for (auto name : {"C.UTF-8", "en_US.UTF-8"}) {
+            try { return std::locale(name); } catch (const std::runtime_error&) {}
+        }
+        return std::locale::classic();
+    }();
+    const auto& codec = std::use_facet<std::codecvt<wchar_t, char, std::mbstate_t>>(locale);
+    std::mbstate_t state{};
+    const char* next;
+    wchar_t* end;
+    if (codec.in(state, text.data(), text.data() + text.size(), next,
+                 key.data(), key.data() + key.size(), end) == std::codecvt_base::ok) {
+        key.resize(end - key.data());
+        std::use_facet<std::ctype<wchar_t>>(locale).tolower(key.data(), key.data() + key.size());
+        return key;
+    }
+#endif
+    auto fallback = toLower(text);
+    return {fallback.begin(), fallback.end()};
+}
+
+std::string trimStoreText(const std::string& text) {
+    auto first = text.find_first_not_of(" \t\r\n\f\v");
+    if (first == std::string::npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t\r\n\f\v") - first + 1);
+}
+
+bool isWebUrl(const std::string& url) {
+    auto colon = url.find(':');
+    if (colon == std::string::npos) return false;
+    auto scheme = toLower(url.substr(0, colon));
+    return scheme == "https" || scheme == "http";
+}
+
+// AssetLoader.normalizedURLKey uses the host, non-default port, path and query.
+std::string storeUrlKey(const std::string& raw) {
+    auto url = trimStoreText(raw);
+    auto schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return url;
+    auto start = schemeEnd + 3;
+    auto end = url.find_first_of("/?#", start);
+    auto authority = url.substr(start, end - start);
+    auto at = authority.rfind('@');
+    if (at != std::string::npos) authority.erase(0, at + 1);
+    auto host = BrowserSettingsStore::extractHost(authority);
+    if (host.empty()) return url;
+    auto port = authority.substr(host.size());
+    auto scheme = toLower(url.substr(0, schemeEnd));
+    if ((scheme == "https" && port == ":443") || (scheme == "http" && port == ":80")) port.clear();
+    if (host.starts_with("www.") && host.size() > 4) host.erase(0, 4);
+    if (end == std::string::npos) return host + port;
+    auto fragment = url.find('#', end);
+    auto query = url.find('?', end);
+    if (fragment != std::string::npos && query > fragment) query = std::string::npos;
+    auto path = url.substr(end, std::min(query, fragment) - end);
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    auto queryText = query == std::string::npos ? std::string{} : url.substr(query + 1, fragment - query - 1);
+    return host + port + path + (queryText.empty() ? "" : "?" + queryText);
+}
+
+std::string storeDisplayTitle(const std::string& url) {
+    auto host = BrowserSettingsStore::extractHost(url);
+    if (host.starts_with("www.")) host.erase(0, 4);
+    return host.empty() ? url : host;
 }
 
 uint32_t parseHexColor(const std::string& hexStr, uint32_t fallback = 0x007AFF) {
@@ -58,6 +148,24 @@ std::string extractHostLabelFromPattern(const std::string& pattern) {
 
 } // namespace
 
+std::string foldedBrowserText(const std::string& trimmed) {
+    const auto key = searchKey(trimmed);
+    std::string normalized;
+    normalized.reserve(trimmed.size());
+    for (size_t i = 0; i < key.size(); ++i) {
+        uint32_t cp = key[i];
+        if constexpr (sizeof(wchar_t) == 2) {
+            if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < key.size()) {
+                uint32_t low = key[++i];
+                if (low < 0xdc00 || low > 0xdfff) return toLower(trimmed);
+                cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+            }
+        }
+        if (!appendScalar(normalized, cp)) return toLower(trimmed);
+    }
+    return normalized;
+}
+
 // ============================================================================
 // HistoryStore
 // ============================================================================
@@ -68,6 +176,7 @@ HistoryStore::HistoryStore() {
 }
 
 bool HistoryStore::load() {
+    ++revision_;
     entries_.clear();
     Json root;
     if (!Json::loadFile(filePath_, root) || !root.isArray()) return false;
@@ -79,16 +188,17 @@ bool HistoryStore::load() {
         e.url = item.get("url").asString();
         if (e.url.empty()) continue;
         e.title = item.get("title").asString();
-        e.visitCount = std::max(1, item.get("visitCount").asInt(1));
+        e.visitCount = static_cast<int>(std::clamp(item.get("visitCount").asDouble(1),
+                                                 1.0, double(std::numeric_limits<int>::max())));
         if (item.has("lastVisited") && item.get("lastVisited").isNumber()) {
             double raw = item.get("lastVisited").asDouble();
             e.lastVisitedUnix = (raw < 1200000000.0) ? (raw + kCFAbsoluteTimeEpochOffset) : raw;
         }
-        if (e.title.empty()) e.title = BrowserSettingsStore::extractHost(e.url);
+        if (e.title.empty()) e.title = storeDisplayTitle(e.url);
         entries_.push_back(std::move(e));
     }
 
-    std::sort(entries_.begin(), entries_.end(), [](const HistoryEntry& a, const HistoryEntry& b) {
+    std::stable_sort(entries_.begin(), entries_.end(), [](const HistoryEntry& a, const HistoryEntry& b) {
         return a.lastVisitedUnix > b.lastVisitedUnix;
     });
     return true;
@@ -112,39 +222,90 @@ bool HistoryStore::save() const {
 }
 
 void HistoryStore::recordVisit(const std::string& url, const std::string& title) {
-    if (url.empty() || url.rfind("safarium:", 0) == 0 || url.rfind("about:", 0) == 0) return;
-    double now = nowUnix();
-    for (auto& e : entries_) {
-        if (e.url == url) {
-            e.visitCount += 1;
-            e.lastVisitedUnix = now;
-            if (!title.empty()) e.title = title;
-            std::sort(entries_.begin(), entries_.end(), [](const HistoryEntry& a, const HistoryEntry& b) {
-                return a.lastVisitedUnix > b.lastVisitedUnix;
-            });
-            save();
-            return;
-        }
+    if (!isWebUrl(url)) return;
+    auto cleanTitle = trimStoreText(title);
+    auto key = storeUrlKey(url);
+    auto previous = std::find_if(entries_.begin(), entries_.end(), [&](const HistoryEntry& e) {
+        return storeUrlKey(e.url) == key;
+    });
+    HistoryEntry entry;
+    entry.url = url;
+    entry.title = cleanTitle.empty() ? storeDisplayTitle(url) : cleanTitle;
+    entry.lastVisitedUnix = nowUnix();
+    bool repeatedVisit = previous != entries_.end();
+    if (repeatedVisit) {
+        if (cleanTitle.empty()) entry.title = previous->title;
+        entry.visitCount = previous->visitCount;
+        if (entry.visitCount < std::numeric_limits<int>::max()) ++entry.visitCount;
+        entries_.erase(previous);
     }
-    HistoryEntry e;
-    e.url = url;
-    e.title = title.empty() ? BrowserSettingsStore::extractHost(url) : title;
-    e.visitCount = 1;
-    e.lastVisitedUnix = now;
-    entries_.insert(entries_.begin(), std::move(e));
-    if (entries_.size() > 5000) entries_.resize(5000);
+    entries_.insert(entries_.begin(), std::move(entry));
+    if (!repeatedVisit && entries_.size() > 2500) entries_.resize(2500);
+    ++revision_;
     save();
 }
 
-bool HistoryStore::removeUrl(const std::string& url) {
-    auto oldSize = entries_.size();
-    entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-                                  [&](const HistoryEntry& e) { return e.url == url; }),
-                   entries_.end());
-    if (entries_.size() != oldSize) {
-        save();
-        return true;
+bool HistoryStore::updateTitle(const std::string& url, const std::string& title) {
+    if (!isWebUrl(url)) return false;
+    auto cleanTitle = trimStoreText(title);
+    if (cleanTitle.empty() || toLower(cleanTitle) == "about:blank") return false;
+    auto key = storeUrlKey(url);
+    for (auto& entry : entries_) {
+        if (storeUrlKey(entry.url) == key && entry.title != cleanTitle) {
+            entry.title = cleanTitle;
+            ++revision_;
+            save();
+            return true;
+        }
     }
+    return false;
+}
+
+bool HistoryStore::mergeImported(const std::vector<HistoryEntry>& imported) {
+    auto next = entries_;
+    std::unordered_map<std::string, size_t> indices;
+    for (size_t i = 0; i < next.size(); ++i) indices[storeUrlKey(next[i].url)] = i;
+    for (auto item : imported) {
+        if (!isWebUrl(item.url)) continue;
+        auto key = storeUrlKey(item.url);
+        if (key.empty()) continue;
+        item.visitCount = std::max(1, item.visitCount);
+        auto [it, inserted] = indices.emplace(key, next.size());
+        if (inserted) {
+            if (item.title.empty()) item.title = storeDisplayTitle(item.url);
+            next.push_back(std::move(item));
+        } else {
+            auto& previous = next[it->second];
+            previous.visitCount = std::max(previous.visitCount, item.visitCount);
+            if (item.lastVisitedUnix > previous.lastVisitedUnix) {
+                previous.lastVisitedUnix = item.lastVisitedUnix;
+                if (!item.title.empty()) previous.title = item.title;
+            }
+        }
+    }
+    std::stable_sort(next.begin(), next.end(), [](const auto& a, const auto& b) {
+        return a.lastVisitedUnix > b.lastVisitedUnix;
+    });
+    if (next.size() > 3000) next.resize(3000);
+    entries_.swap(next);
+    if (save()) { ++revision_; return true; }
+    entries_.swap(next);
+    return false;
+}
+
+bool HistoryStore::removeUrl(const std::string& url) {
+    return removeURLs({url});
+}
+
+bool HistoryStore::removeURLs(const std::vector<std::string>& urls) {
+    std::unordered_set<std::string> keys;
+    for (const auto& url : urls) keys.insert(storeUrlKey(url));
+    auto next = entries_;
+    std::erase_if(next, [&](const HistoryEntry& entry) { return keys.contains(storeUrlKey(entry.url)); });
+    if (next.size() == entries_.size()) return false;
+    entries_.swap(next);
+    if (save()) { ++revision_; return true; }
+    entries_.swap(next);
     return false;
 }
 
@@ -167,18 +328,20 @@ double HistoryStore::cutoffForRange(ClearHistoryRange range) {
 int HistoryStore::clearSince(double cutoff) {
     auto oldSize = entries_.size();
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-                                  [&](const HistoryEntry& e) { return e.lastVisitedUnix >= cutoff; }),
+                                  [&](const HistoryEntry& e) { return cutoff == 0 || e.lastVisitedUnix >= cutoff; }),
                    entries_.end());
     int removed = static_cast<int>(oldSize - entries_.size());
-    if (removed > 0) save();
+    if (removed > 0) { ++revision_; save(); }
     return removed;
 }
 
 std::vector<HistoryEntry> HistoryStore::search(const std::string& query, size_t maxResults) const {
     std::vector<HistoryEntry> out;
+    if (!maxResults) return out;
+    auto q = searchKey(query);
     out.reserve(std::min(maxResults, entries_.size()));
     for (const auto& e : entries_) {
-        if (query.empty() || containsICase(e.title, query) || containsICase(e.url, query)) {
+        if (q.empty() || searchKey(e.title).find(q) != std::wstring::npos || searchKey(e.url).find(q) != std::wstring::npos) {
             out.push_back(e);
             if (out.size() >= maxResults) break;
         }
@@ -242,8 +405,9 @@ void BookmarksStore::seedDefaultsIfEmpty() {
                     r.folder = folderName;
                     r.colorHex = parseHexColor(ch.get("color").asString(), 0x007AFF);
                     r.addedUnix = now;
+                    r.builtIn = true;
                     if (!r.url.empty()) {
-                        if (folderName == "Favorites") seenFavUrls.insert(r.url);
+                        if (folderName == "Favorites") seenFavUrls.insert(storeUrlKey(r.url));
                         items_.push_back(std::move(r));
                     }
                 }
@@ -265,13 +429,14 @@ void BookmarksStore::seedDefaultsIfEmpty() {
         {"Hacker News",    "https://news.ycombinator.com/",   0xFF6600},
     };
     for (const auto& ef : kExtraDefaultFavorites) {
-        if (seenFavUrls.insert(ef.url).second) {
+        if (seenFavUrls.insert(storeUrlKey(ef.url)).second) {
             BookmarkRecord r;
             r.title = ef.title;
             r.url = ef.url;
             r.folder = "Favorites";
             r.colorHex = ef.color;
             r.addedUnix = now;
+            r.builtIn = true;
             items_.push_back(std::move(r));
         }
     }
@@ -290,6 +455,7 @@ bool BookmarksStore::load() {
         r.folder = v.get("folder").asString("Favorites");
         r.colorHex = parseHexColor(v.get("color").asString(), 0x007AFF);
         r.addedUnix = v.get("addedUnix").asDouble();
+        r.builtIn = v.get("builtIn").asBool();
         if (!r.url.empty()) items_.push_back(std::move(r));
     }
     return true;
@@ -306,26 +472,146 @@ bool BookmarksStore::save() const {
         obj["folder"] = Json(r.folder);
         obj["color"] = Json(formatHexColor(r.colorHex));
         obj["addedUnix"] = Json(r.addedUnix);
+        if (r.builtIn) obj["builtIn"] = Json(true);
         arr.push(std::move(obj));
     }
-    return Json::saveFile(filePath_, arr, 2);
+    const auto temporary = filePath_ + ".tmp";
+    if (Json::saveFile(temporary,arr,2)) {
+        std::filesystem::rename(temporary,filePath_,ec);
+        if (!ec) return true;
+    }
+    std::filesystem::remove(temporary,ec);
+    return false;
+}
+
+// AssetLoader.canonicalFavoriteHomepageKeys treats only root and locale
+// paths with non-content query parameters as interchangeable homepages.
+static std::vector<std::string> homepageKeys(const BookmarkRecord& item) {
+    std::string host = BrowserSettingsStore::extractHost(item.url);
+    if (host.empty()) return {};
+    if (host.starts_with("www.")) host.erase(0,4);
+    else if (host.starts_with("m.")) host.erase(0,2);
+    auto url = storeUrlKey(item.url);
+    auto q = url.find('?');
+    if (q != std::string::npos) {
+        static const std::set<std::string> ignored{"client","channel","source","ref","hl","gl",
+            "utm_source","utm_medium","utm_campaign","utm_term","utm_content"};
+        std::istringstream params(url.substr(q+1));
+        std::string pair;
+        while (std::getline(params,pair,'&'))
+            if (!ignored.count(toLower(pair.substr(0,pair.find('='))))) return {};
+        url.resize(q);
+    }
+    if (auto pos = url.find('/'); pos != std::string::npos) {
+        auto path = url.substr(pos+1);
+        auto letters = [](const std::string& s) {
+            return s.size()==2 && std::isalpha((unsigned char)s[0]) && std::isalpha((unsigned char)s[1]);
+        };
+        if (!letters(path) && !(path.size()==5 && path[2]=='-' && letters(path.substr(0,2)) && letters(path.substr(3)))) return {};
+    }
+    std::vector<std::string> keys{"host:"+host};
+    std::istringstream stream(host);
+    std::vector<std::string> labels;
+    std::string value;
+    while (std::getline(stream,value,'.')) labels.push_back(value);
+    auto n = labels.size();
+    auto title = toLower(trimStoreText(item.title));
+    if (n>=2 && !title.empty()) {
+        static const std::set<std::string> second{"com","co","org","net","gov","edu"};
+        auto brand = labels[n>=3 && labels.back().size()==2 && second.count(labels[n-2]) ? n-3 : n-2];
+        keys.push_back("brand:"+brand+"|"+title);
+    }
+    return keys;
+}
+
+bool BookmarksStore::mergeImported(const std::vector<BookmarkRecord>& incoming) {
+    auto next = items_;
+    std::set<std::string> exact, reading;
+    std::unordered_map<std::string,std::vector<size_t>> homes;
+    auto index = [&](size_t i) {
+        const auto& r = next[i];
+        if (r.folder=="Reading List") reading.insert(storeUrlKey(r.url));
+        if (!r.folder.empty() && r.folder!="Favorites") return;
+        exact.insert(storeUrlKey(r.url));
+        for (const auto& key : homepageKeys(r)) homes[key].push_back(i);
+    };
+    for (size_t i=0;i<next.size();++i) index(i);
+    bool changed = false;
+    for (auto item : incoming) {
+        if (!isWebUrl(item.url)) continue;
+        const bool read = item.folder=="Reading List";
+        item.folder = read ? "Reading List" : "Favorites";
+        if ((read ? reading : exact).count(storeUrlKey(item.url))) continue;
+        item.addedUnix = nowUnix();
+        item.builtIn = false;
+        std::set<size_t> matches;
+        if (!read) for (const auto& key : homepageKeys(item)) {
+            if (auto it=homes.find(key); it!=homes.end())
+                for (auto i:it->second) if (!next[i].url.empty()) matches.insert(i);
+        }
+        if (!matches.empty()) {
+            if (std::any_of(matches.begin(),matches.end(),[&](auto i){return !next[i].builtIn;})) continue;
+            for (auto i:matches) { exact.erase(storeUrlKey(next[i].url)); next[i].url.clear(); }
+            auto i=*matches.begin();
+            next[i]=std::move(item);
+            index(i);
+        } else {
+            next.push_back(std::move(item));
+            index(next.size()-1);
+        }
+        changed = true;
+    }
+    if (!changed) return true;
+    std::erase_if(next,[](const auto& item){return item.url.empty();});
+    next.swap(items_);
+    if (save()) return true;
+    next.swap(items_);
+    return false;
+}
+
+std::string BookmarksStore::netscapeHTML() const {
+    auto escaped = [](const std::string& value, bool href) {
+        std::string result;
+        for (char c : value) {
+            if (c=='&') result+="&amp;";
+            else if (href && c=='"') result+="&quot;";
+            else if (!href && c=='<') result+="&lt;";
+            else if (!href && c=='>') result+="&gt;";
+            else result+=c;
+        }
+        return result;
+    };
+    std::string html=R"(<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
+<TITLE>Safarium Bookmarks</TITLE>
+<H1>Safarium Bookmarks</H1>
+<DL><p>)";
+    for (const auto& r:items_) if (r.folder.empty() || r.folder=="Favorites")
+        html += "\n    <DT><A HREF=\"" + escaped(r.url,true) + "\">" + escaped(r.title,false) + "</A>";
+    return html+"\n</DL><p>";
 }
 
 void BookmarksStore::addBookmark(const std::string& title, const std::string& url, const std::string& folder) {
-    if (url.empty()) return;
-    for (auto& r : items_) {
-        if (r.url == url && r.folder == folder) {
-            if (!title.empty()) r.title = title;
-            save();
-            return;
-        }
+    if (!isWebUrl(url)) return;
+    auto actualFolder = folder.empty() ? "Favorites" : folder;
+    auto key = storeUrlKey(url);
+    for (const auto& r : items_) {
+        if (r.folder == actualFolder && storeUrlKey(r.url) == key) return;
     }
+    auto cleanTitle = trimStoreText(title);
     BookmarkRecord r;
-    r.title = title.empty() ? BrowserSettingsStore::extractHost(url) : title;
+    r.title = cleanTitle.empty() ? storeDisplayTitle(url) : cleanTitle;
     r.url = url;
-    r.folder = folder.empty() ? "Favorites" : folder;
+    r.folder = actualFolder;
     r.addedUnix = nowUnix();
-    items_.push_back(std::move(r));
+    if (actualFolder == "Reading List") {
+        auto first = std::find_if(items_.begin(), items_.end(), [](const BookmarkRecord& item) {
+            return item.folder == "Reading List";
+        });
+        items_.insert(first, std::move(r));
+    } else {
+        items_.push_back(std::move(r));
+    }
     save();
 }
 
@@ -333,8 +619,11 @@ bool BookmarksStore::updateBookmark(const std::string& oldUrl, const std::string
                                     const std::string& newUrl, const std::string& newFolder) {
     for (auto& b : items_) {
         if (b.url == oldUrl) {
-            if (!newTitle.empty()) b.title = newTitle;
-            if (!newUrl.empty()) b.url = newUrl;
+            auto title = trimStoreText(newTitle);
+            auto url = trimStoreText(newUrl);
+            b.builtIn = false;
+            if (!title.empty()) b.title = title;
+            if (!url.empty()) b.url = url;
             if (!newFolder.empty()) b.folder = newFolder;
             save();
             return true;
@@ -344,9 +633,10 @@ bool BookmarksStore::updateBookmark(const std::string& oldUrl, const std::string
 }
 
 bool BookmarksStore::removeBookmark(const std::string& url, const std::string& folder) {
+    auto key = storeUrlKey(url);
     auto oldSize = items_.size();
     items_.erase(std::remove_if(items_.begin(), items_.end(), [&](const BookmarkRecord& r) {
-        return r.url == url && (folder.empty() || r.folder == folder);
+        return storeUrlKey(r.url) == key && (folder.empty() || r.folder == folder);
     }), items_.end());
     if (items_.size() != oldSize) {
         save();
@@ -355,16 +645,76 @@ bool BookmarksStore::removeBookmark(const std::string& url, const std::string& f
     return false;
 }
 
+std::vector<size_t> BookmarksStore::favoriteIndices() const {
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (items_[i].folder == "Favorites" || items_[i].folder.empty()) indices.push_back(i);
+    }
+    return indices;
+}
+
+bool BookmarksStore::moveFavorite(int from, int to, const std::string& expectedUrl) {
+    const auto indices = favoriteIndices();
+    if (from < 0 || to < 0 || size_t(from) >= indices.size() || size_t(to) >= indices.size() ||
+        items_[indices[from]].url != expectedUrl) return false;
+    if (from == to) return true;
+
+    auto previous = items_;
+    const int step = from < to ? 1 : -1;
+    for (int i = from; i != to; i += step) {
+        std::swap(items_[indices[i]], items_[indices[i + step]]);
+    }
+    if (save()) return true;
+    items_ = std::move(previous);
+    return false;
+}
+
+bool BookmarksStore::editFavorite(int index, const std::string& expectedUrl,
+                                  const std::string& title, const std::string& url) {
+    const auto indices = favoriteIndices();
+    if (index < 0 || size_t(index) >= indices.size() || items_[indices[index]].url != expectedUrl) return false;
+    auto& favorite = items_[indices[index]];
+    auto cleanTitle = trimStoreText(title);
+    auto cleanUrl = trimStoreText(url);
+    if (!cleanUrl.empty() && cleanUrl != favorite.url) {
+        if (!isWebUrl(cleanUrl)) return false;
+        const auto key = storeUrlKey(cleanUrl);
+        for (auto i : indices) {
+            if (i != indices[index] && storeUrlKey(items_[i].url) == key) return false;
+        }
+    }
+    auto previous = favorite;
+    favorite.builtIn = false;
+    if (!cleanTitle.empty()) favorite.title = std::move(cleanTitle);
+    if (!cleanUrl.empty()) favorite.url = std::move(cleanUrl);
+    if (save()) return true;
+    favorite = std::move(previous);
+    return false;
+}
+
+bool BookmarksStore::deleteFavorite(int index, const std::string& expectedUrl) {
+    const auto indices = favoriteIndices();
+    if (index < 0 || size_t(index) >= indices.size() || items_[indices[index]].url != expectedUrl) return false;
+    const auto position = items_.begin() + indices[index];
+    auto previous = *position;
+    items_.erase(position);
+    if (save()) return true;
+    items_.insert(items_.begin() + indices[index], std::move(previous));
+    return false;
+}
+
 bool BookmarksStore::isBookmarked(const std::string& url) const {
+    auto key = storeUrlKey(url);
     for (const auto& r : items_) {
-        if (r.url == url && r.folder != "Reading List") return true;
+        if (storeUrlKey(r.url) == key && r.folder != "Reading List") return true;
     }
     return false;
 }
 
 bool BookmarksStore::isInReadingList(const std::string& url) const {
+    auto key = storeUrlKey(url);
     for (const auto& r : items_) {
-        if (r.url == url && r.folder == "Reading List") return true;
+        if (storeUrlKey(r.url) == key && r.folder == "Reading List") return true;
     }
     return false;
 }
@@ -379,9 +729,10 @@ std::vector<BookmarkRecord> BookmarksStore::inFolder(const std::string& folder) 
 
 std::vector<BookmarkRecord> BookmarksStore::search(const std::string& query, const std::string& folderFilter) const {
     std::vector<BookmarkRecord> out;
+    auto q = searchKey(query);
     for (const auto& r : items_) {
         if (!folderFilter.empty() && r.folder != folderFilter) continue;
-        if (query.empty() || containsICase(r.title, query) || containsICase(r.url, query)) {
+        if (q.empty() || searchKey(r.title).find(q) != std::wstring::npos || searchKey(r.url).find(q) != std::wstring::npos) {
             out.push_back(r);
         }
     }
@@ -392,84 +743,531 @@ std::vector<BookmarkRecord> BookmarksStore::search(const std::string& query, con
 // SuggestionEngine
 // ============================================================================
 
-std::vector<OmniboxSuggestion> SuggestionEngine::suggest(
-    const std::string& rawQuery,
-    const HistoryStore& history,
-    const BookmarksStore& bookmarks,
-    SearchEngineId engine,
-    size_t maxResults)
-{
-    std::vector<OmniboxSuggestion> out;
-    std::string q = toLower(rawQuery);
-    if (q.empty()) {
-        const auto& entries = history.entries();
-        for (size_t i = 0; i < entries.size() && out.size() < maxResults; ++i) {
-            OmniboxSuggestion s;
-            s.kind = SuggestionKind::History;
-            s.title = entries[i].title;
-            s.subtitle = BrowserSettingsStore::extractHost(entries[i].url);
-            s.url = entries[i].url;
-            s.score = 100.0 - static_cast<double>(i);
-            out.push_back(std::move(s));
-        }
-        return out;
-    }
+// AddressBarPopoverView.normalizedURLKey ignores the scheme and leading www,
+// but distinct ports, case-sensitive paths, and queries must remain distinct.
+static std::string suggestionKey(const std::string& url) {
+    auto start = url.find("://");
+    start = start == std::string::npos ? 0 : start + 3;
+    auto end = url.find_first_of("/?#", start);
+    auto host = toLower(url.substr(start, end - start));
+    if (host.starts_with("www.")) host.erase(0, 4);
+    if (end == std::string::npos) return host;
+    auto query = url.find_first_of("?#", end);
+    auto path = url.substr(end, query - end);
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    return host + path + (query == std::string::npos ? "" : url.substr(query));
+}
 
-    std::unordered_map<std::string, OmniboxSuggestion> dedup;
-    auto consider = [&](OmniboxSuggestion cand) {
-        auto it = dedup.find(cand.url);
-        if (it == dedup.end() || cand.score > it->second.score) {
-            dedup[cand.url] = std::move(cand);
+namespace {
+
+double usageNow(double now) { return now < 0 ? nowUnix() : now; }
+double usageDecay(double score, double last, double now) {
+    return score * std::pow(0.5, std::max(0.0, now - last) / (14.0 * 86400.0));
+}
+std::string usageQuery(const std::string& query) {
+    auto trimmed = trimStoreText(query);
+    return foldedBrowserText(trimmed);
+}
+std::vector<std::string> usagePrefixes(const std::string& query, size_t limit) {
+    std::vector<std::string> prefixes;
+    for (size_t i = 1; i <= query.size() && prefixes.size() < limit; ++i) {
+        if (i == query.size() || (static_cast<unsigned char>(query[i]) & 0xc0) != 0x80)
+            prefixes.push_back(query.substr(0, i));
+    }
+    return prefixes;
+}
+std::string usagePrefix(const std::string& query) {
+    auto prefixes = usagePrefixes(usageQuery(query), 24);
+    return prefixes.empty() ? std::string{} : prefixes.back();
+}
+std::string decodeUsageParam(const std::string& raw) {
+    std::string decoded;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size() && std::isxdigit(static_cast<unsigned char>(raw[i+1])) &&
+            std::isxdigit(static_cast<unsigned char>(raw[i+2]))) {
+            decoded += static_cast<char>(std::strtol(raw.substr(i+1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else decoded += raw[i] == '+' ? ' ' : raw[i];
+    }
+    return decoded;
+}
+std::vector<std::string> usageParams(const std::string& url) {
+    std::vector<std::string> parts;
+    auto first = url.find('?');
+    auto end = url.find('#');
+    if (first == std::string::npos || first > end) return parts;
+    end = std::min(end, url.size());
+    for (size_t pos = first + 1; pos < end;) {
+        auto next = std::min(url.find('&', pos), end);
+        parts.push_back(url.substr(pos, next - pos));
+        pos = next + 1;
+    }
+    return parts;
+}
+std::string usagePath(const std::string& url) {
+    auto scheme = url.find("://");
+    if (scheme == std::string::npos) return {};
+    auto first = url.find_first_of("/?#", scheme + 3);
+    if (first == std::string::npos || url[first] != '/') return {};
+    return toLower(url.substr(first, url.find_first_of("?#", first) - first));
+}
+std::string usageTitle(const std::string& title, const std::string& host) {
+    auto value = trimStoreText(title);
+    return toLower(value) == "about:blank" || toLower(value) == host ? std::string{} : value;
+}
+template<class Map, class Score>
+void trimUsageMap(Map& map, size_t limit, Score score) {
+    if (map.size() <= limit) return;
+    std::vector<std::pair<double, std::string>> ranked;
+    for (const auto& [key, value] : map) ranked.emplace_back(score(value), key);
+    std::sort(ranked.begin(), ranked.end(), std::greater<>());
+    for (size_t i = limit; i < ranked.size(); ++i) map.erase(ranked[i].second);
+}
+}
+
+std::string SuggestionUsageStore::canonicalURL(const std::string& url) {
+    static const std::unordered_set<std::string> tracking = {"fbclid", "gclid", "msclkid", "dclid", "yclid",
+        "mc_cid", "mc_eid", "ref_src", "ref_url", "igshid", "si", "_hsenc", "_hsmi", "spm", "ved", "ei", "gs_lcrp", "oq", "sourceid", "sclient"};
+    auto params = usageParams(url);
+    if (params.empty()) return url;
+    std::string query;
+    bool stripped = false;
+    for (const auto& part : params) {
+        auto name = toLower(decodeUsageParam(part.substr(0, part.find('='))));
+        if (name.starts_with("utm_") || tracking.contains(name)) { stripped = true; continue; }
+        query += (query.empty() ? "?" : "&") + part;
+    }
+    if (!stripped) return url;
+    auto fragment = url.find('#');
+    return url.substr(0, url.find('?')) + query + (fragment == std::string::npos ? "" : url.substr(fragment));
+}
+
+std::string SuggestionUsageStore::normalizeURLKey(const std::string& url) {
+    auto key = storeUrlKey(canonicalURL(url));
+    auto query = key.find('?');
+    return toLower(key.substr(0, query)) + (query == std::string::npos ? "" : key.substr(query));
+}
+
+std::string SuggestionUsageStore::extractedSearchQuery(const std::string& url) {
+    auto host = BrowserSettingsStore::normalizeHost(url);
+    auto path = usagePath(url);
+    std::string parameter;
+    if ((host == "google.com" || host.starts_with("google.") || host == "bing.com") && (path == "/search" || path == "/search/")) parameter = "q";
+    else if (host == "duckduckgo.com" && (path.empty() || path == "/")) parameter = "q";
+    else if (path.starts_with("/search")) {
+        if (host == "search.yahoo.com") parameter = "p";
+        else if (host == "ecosia.org" || host == "kagi.com" || host == "perplexity.ai") parameter = "q";
+    }
+    if (parameter.empty()) return {};
+    for (const auto& part : usageParams(url)) {
+        auto sep = part.find('=');
+        if (sep == std::string::npos || toLower(decodeUsageParam(part.substr(0, sep))) != parameter) continue;
+        auto value = trimStoreText(decodeUsageParam(part.substr(sep+1)));
+        return value.size() <= 120 && !isWebUrl(value) ? value : std::string{};
+    }
+    return {};
+}
+
+bool SuggestionUsageStore::isLowQualitySuggestionURL(const std::string& url) {
+    static const std::unordered_set<std::string> hosts = {"accounts.google.com", "accounts.youtube.com", "login.microsoftonline.com",
+        "login.live.com", "appleid.apple.com", "idmsa.apple.com", "auth0.com", "t.co", "l.facebook.com", "lm.facebook.com",
+        "l.instagram.com", "out.reddit.com", "click.redditmail.com", "safelinks.protection.outlook.com", "i.redd.it", "preview.redd.it",
+        "v.redd.it", "external-preview.redd.it", "pbs.twimg.com", "video.twimg.com", "cdn.discordapp.com", "media.discordapp.net",
+        "lh3.googleusercontent.com", "avatars.githubusercontent.com"};
+    static const std::unordered_set<std::string> segments = {"oauth", "oauth2", "authorize", "signin", "sign-in", "login", "log-in",
+        "logout", "signout", "sign-out", "sso", "saml", "callback", "auth-callback", "consent", "checksession", "2fa", "mfa", "challenge", "aclk", "imgres", "sorry"};
+    static const std::unordered_set<std::string> extensions = {"png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "avif", "woff", "woff2",
+        "ttf", "otf", "css", "js", "mjs", "map", "mp4", "m4s", "webm", "m3u8"};
+    auto host = BrowserSettingsStore::normalizeHost(url);
+    if (host.empty() || hosts.contains(host) || !extractedSearchQuery(url).empty()) return true;
+    for (const auto* prefix : {"auth.", "sso.", "login.", "signin.", "id."}) if (host.starts_with(prefix)) return true;
+    auto path = usagePath(url);
+    if ((host == "google.com" || host.starts_with("google.")) && (path == "/url" || path.starts_with("/url/") || path == "/webhp")) return true;
+    if (host == "youtube.com" && (path == "/results" || path == "/redirect")) return true;
+    for (size_t pos = 0; pos < path.size();) {
+        auto end = path.find('/', pos);
+        if (segments.contains(path.substr(pos, end - pos))) return true;
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    auto dot = path.rfind('.');
+    return dot != std::string::npos && extensions.contains(path.substr(dot + 1));
+}
+
+SuggestionUsageStore::SuggestionUsageStore()
+    : filePath_(BrowserSettingsStore::appSupportDir() + "/suggestion-usage.json") { load(); }
+
+void SuggestionUsageStore::bump(Bucket& bucket, const std::string& key, double weight,
+                                const std::string& display, const std::string& title, double now) {
+    auto& entry = bucket[key];
+    entry.score = usageDecay(entry.score, entry.lastSelected, now) + weight;
+    if (entry.count < std::numeric_limits<int>::max()) ++entry.count;
+    entry.lastSelected = std::max(entry.lastSelected, now);
+    if (!display.empty()) entry.displayURL = display;
+    if (!title.empty()) entry.title = title;
+}
+void SuggestionUsageStore::bumpIntent(const std::string& prefix, bool url, double weight, double now) {
+    auto& intent = intentStats_[prefix];
+    intent.urlScore = usageDecay(intent.urlScore, intent.lastUpdated, now);
+    intent.searchScore = usageDecay(intent.searchScore, intent.lastUpdated, now);
+    (url ? intent.urlScore : intent.searchScore) += weight;
+    intent.lastUpdated = now;
+}
+void SuggestionUsageStore::prune(double now) {
+    auto score = [now](const Entry& e) { return usageDecay(e.score, e.lastSelected, now); };
+    auto best = [&](const Bucket& bucket) {
+        double value = 0;
+        for (const auto& [key, entry] : bucket) value = std::max(value, score(entry));
+        return value;
+    };
+    trimUsageMap(urlStats_, 700, score);
+    trimUsageMap(domainStats_, 300, score);
+    trimUsageMap(searchStats_, 300, score);
+    for (auto& [key, bucket] : prefixURLStats_) trimUsageMap(bucket, 8, score);
+    for (auto& [key, bucket] : prefixSearchStats_) trimUsageMap(bucket, 6, score);
+    trimUsageMap(prefixURLStats_, 500, best);
+    trimUsageMap(prefixSearchStats_, 300, best);
+    trimUsageMap(intentStats_, 400, [now](const Intent& i) { return usageDecay(i.urlScore + i.searchScore, i.lastUpdated, now); });
+}
+void SuggestionUsageStore::recordURLSelection(const std::string& query, const std::string& url, const std::string& title, bool isPrivate, double now) {
+    if (isPrivate || !isWebUrl(url)) return;
+    auto extracted = extractedSearchQuery(url);
+    if (!extracted.empty()) { recordSearchSelection(query, extracted, false, 1, now); return; }
+    auto prefix = usagePrefix(query);
+    auto host = BrowserSettingsStore::normalizeHost(url);
+    if (host.empty() || (isLowQualitySuggestionURL(url) && prefix.find(host) == std::string::npos)) return;
+    now = usageNow(now);
+    const auto canonical = canonicalURL(url), key = normalizeURLKey(canonical), cleanTitle = usageTitle(title, host);
+    double weight = prefix.empty() ? 0.65 : 1.0;
+    bump(urlStats_, key, weight, canonical, cleanTitle, now);
+    bump(domainStats_, host, weight, host, "", now);
+    auto prefixes = usagePrefixes(prefix, 24);
+    for (size_t i = 0; i < prefixes.size(); ++i) {
+        const auto& p = prefixes[i];
+        bool exact = i + 1 == prefixes.size();
+        auto& bucket = prefixURLStats_[p];
+        for (auto& [other, e] : bucket) if (other != key) {
+            e.score = usageDecay(e.score, e.lastSelected, now) * (exact ? 0.80 : 0.90);
+            e.lastSelected = now;
+        }
+        bump(bucket, key, exact ? 1.0 : i ? 0.65 : 0.45, canonical, cleanTitle, now);
+        bumpIntent(p, true, exact ? 1.0 : 0.45, now);
+    }
+    if (auto it = prefixSearchStats_.find(prefix); it != prefixSearchStats_.end()) for (auto& [key, e] : it->second) {
+        e.score = usageDecay(e.score, e.lastSelected, now) * 0.85; e.lastSelected = now;
+    }
+    prune(now); save();
+}
+void SuggestionUsageStore::recordPassiveVisit(const std::string& url, const std::string& title, bool isPrivate, double now) {
+    if (isPrivate || !isWebUrl(url)) return;
+    auto extracted = extractedSearchQuery(url);
+    if (!extracted.empty()) { recordSearchSelection(extracted, extracted, false, 0.70, now); return; }
+    if (isLowQualitySuggestionURL(url)) return;
+    now = usageNow(now);
+    auto host = BrowserSettingsStore::normalizeHost(url), canonical = canonicalURL(url);
+    bump(urlStats_, normalizeURLKey(canonical), 0.25, canonical, usageTitle(title, host), now);
+    bump(domainStats_, host, 0.20, host, "", now);
+    prune(now); save();
+}
+void SuggestionUsageStore::recordSearchSelection(const std::string& query, const std::string& searchQuery, bool isPrivate, double weight, double now) {
+    if (isPrivate) return;
+    auto display = trimStoreText(searchQuery), key = usageQuery(display);
+    if (key.empty() || key.size() > 120) return;
+    now = usageNow(now);
+    auto prefixes = usagePrefixes(usageQuery(query).empty() ? key : usageQuery(query), 24);
+    const auto& exact = prefixes.back();
+    bump(searchStats_, key, weight, display, display, now);
+    for (size_t i = 0; i < prefixes.size(); ++i) {
+        bump(prefixSearchStats_[prefixes[i]], key, weight * (i + 1 == prefixes.size() ? 1.0 : i ? 0.55 : 0.35), display, display, now);
+    }
+    bumpIntent(exact, false, weight, now);
+    auto searchPrefixes = usagePrefixes(key, 16);
+    for (size_t i = 1; i < searchPrefixes.size(); ++i) if (std::find(prefixes.begin(), prefixes.end(), searchPrefixes[i]) == prefixes.end())
+        bump(prefixSearchStats_[searchPrefixes[i]], key, weight * 0.50, display, display, now);
+    if (auto it = prefixURLStats_.find(exact); it != prefixURLStats_.end()) for (auto& [key, e] : it->second) {
+        e.score = usageDecay(e.score, e.lastSelected, now) * 0.85; e.lastSelected = now;
+    }
+    prune(now); save();
+}
+void SuggestionUsageStore::updateStoredTitle(const std::string& url, const std::string& title, bool isPrivate) {
+    if (isPrivate || !isWebUrl(url)) return;
+    auto clean = usageTitle(title, BrowserSettingsStore::normalizeHost(url));
+    if (clean.empty()) return;
+    auto key = normalizeURLKey(url);
+    bool changed = false;
+    auto update = [&](Bucket& bucket) { if (auto it = bucket.find(key); it != bucket.end() && it->second.title != clean) { it->second.title = clean; changed = true; } };
+    update(urlStats_);
+    for (auto& [prefix, bucket] : prefixURLStats_) update(bucket);
+    if (changed) save();
+}
+
+bool SuggestionUsageStore::prefersSearchIntent(const std::string& query, double now) const {
+    auto it = intentStats_.find(usagePrefix(query));
+    if (it == intentStats_.end()) return false;
+    now = usageNow(now);
+    double search = usageDecay(it->second.searchScore, it->second.lastUpdated, now);
+    return search >= 1.35 && search > usageDecay(it->second.urlScore, it->second.lastUpdated, now) * 1.55;
+}
+SuggestionUsageStore::Boost SuggestionUsageStore::learnedBoost(const std::string& query, const std::string& url, double now) const {
+    Boost boost;
+    now = usageNow(now);
+    auto key = normalizeURLKey(url), prefix = usagePrefix(query), host = BrowserSettingsStore::normalizeHost(url);
+    auto score = [&](const Bucket& bucket, const std::string& k) {
+        auto it = bucket.find(k);
+        return it == bucket.end() ? 0.0 : usageDecay(it->second.score, it->second.lastSelected, now);
+    };
+    boost.prefersSearchOverURL = prefersSearchIntent(query, now);
+    if (!prefix.empty()) {
+        auto exact = prefixURLStats_.find(prefix);
+        if (exact != prefixURLStats_.end() && exact->second.contains(key)) {
+            double value = score(exact->second, key);
+            if (value > 0.05) boost.totalScore += std::min(1650.0, 450 + std::log2(value + 1) * 540);
+            boost.hasStrongPrefixMatch = value >= 0.70;
+        } else {
+            double best = 0;
+            for (const auto& [p, bucket] : prefixURLStats_) if (p.size() > prefix.size() && p.starts_with(prefix)) best = std::max(best, score(bucket, key));
+            if (best > 0.15) boost.totalScore += std::min(700.0, 190 + std::log2(best + 1) * 250);
+            boost.hasStrongPrefixMatch = best >= 1.35;
+        }
+    }
+    double urlScore = score(urlStats_, key), domainScore = score(domainStats_, host);
+    if (urlScore > 0.05) boost.totalScore += std::min(560.0, 110 + std::log2(urlScore + 1) * 175);
+    if (domainScore > 0.05) boost.totalScore += std::min(320.0, std::log2(domainScore + 1) * 105);
+    boost.isStrongDomainHabit = domainScore >= 2;
+    if (boost.prefersSearchOverURL && !boost.hasStrongPrefixMatch) boost.totalScore *= 0.65;
+    return boost;
+}
+std::vector<SuggestionUsageStore::Entry> SuggestionUsageStore::learnedURLCandidates(const std::string& query, double now) const {
+    auto q = usageQuery(query), prefix = usagePrefix(query);
+    if (prefix.empty()) return {};
+    now = usageNow(now);
+    Bucket best;
+    auto consider = [&](const std::string& key, Entry e, double threshold, double weight) {
+        double decayed = usageDecay(e.score, e.lastSelected, now);
+        if (decayed < threshold) return;
+        e.score = decayed * weight;
+        if (!best.contains(key) || best.at(key).score < e.score) best[key] = std::move(e);
+    };
+    for (const auto& [p, bucket] : prefixURLStats_) if (p.starts_with(prefix)) {
+        for (const auto& [key, e] : bucket) consider(key, e, p == prefix ? 0.18 : 0.35, p == prefix ? 2.0 : 1.15);
+    }
+    if (q.size() >= 2) for (const auto& [key, e] : urlStats_) {
+        if (key.find(q) != std::string::npos || usageQuery(e.title).find(q) != std::string::npos) consider(key, e, 0.85, 0.75);
+    }
+    trimUsageMap(best, 8, [](const Entry& e) { return e.score; });
+    std::vector<Entry> result;
+    for (const auto& [key, e] : best) result.push_back(e);
+    std::sort(result.begin(), result.end(), [](const Entry& a, const Entry& b) { return a.score == b.score ? a.displayURL < b.displayURL : a.score > b.score; });
+    return result;
+}
+std::vector<std::string> SuggestionUsageStore::learnedSearchSuggestions(const std::string& query, double now) const {
+    auto q = usageQuery(query), prefix = usagePrefix(query);
+    if (q.empty()) return {};
+    now = usageNow(now);
+    std::istringstream input(q);
+    std::vector<std::string> tokens;
+    for (std::string token; input >> token;) tokens.push_back(token);
+    auto multiMatch = [&](const std::string& key) {
+        return tokens.size() > 1 && std::all_of(tokens.begin(), tokens.end(), [&](const auto& token) { return key.find(token) != std::string::npos; });
+    };
+    Bucket best;
+    auto consider = [&](const std::string& key, Entry e, double weight) {
+        e.score = usageDecay(e.score, e.lastSelected, now) * weight;
+        if (key == q || e.score < 0.30 || e.displayURL.empty()) return;
+        if (!best.contains(key) || best.at(key).score < e.score) best[key] = std::move(e);
+    };
+    for (const auto& [p, bucket] : prefixSearchStats_) if (p.starts_with(prefix)) {
+        for (const auto& [key, e] : bucket) if (key.starts_with(q) || multiMatch(key)) consider(key, e, p == prefix ? 1.35 : 0.80);
+    }
+    for (const auto& [key, e] : searchStats_) {
+        if (usageDecay(e.score, e.lastSelected, now) < 0.30) continue;
+        if (key.starts_with(q)) consider(key, e, 1.25);
+        else if (multiMatch(key)) consider(key, e, 0.95);
+        else if (tokens.size() == 1 && q.size() >= 2) {
+            for (size_t pos = 1; (pos = key.find(q, pos)) != std::string::npos; ++pos) {
+                if (!std::isalnum(static_cast<unsigned char>(key[pos - 1]))) { consider(key, e, 0.85); break; }
+            }
+        }
+    }
+    trimUsageMap(best, 4, [](const Entry& e) { return e.score; });
+    std::vector<Entry> ranked;
+    for (const auto& [key, e] : best) ranked.push_back(e);
+    std::sort(ranked.begin(), ranked.end(), [](const Entry& a, const Entry& b) { return a.score == b.score ? a.displayURL < b.displayURL : a.score > b.score; });
+    std::vector<std::string> result;
+    for (const auto& e : ranked) result.push_back(e.displayURL);
+    return result;
+}
+void SuggestionUsageStore::removeURLs(const std::vector<std::string>& urls) {
+    for (const auto& url : urls) {
+        auto key = normalizeURLKey(url);
+        urlStats_.erase(key);
+        for (auto& [prefix, bucket] : prefixURLStats_) bucket.erase(key);
+    }
+    std::erase_if(prefixURLStats_, [](const auto& item) { return item.second.empty(); });
+    save();
+}
+void SuggestionUsageStore::removeEntries(double cutoff) {
+    auto remove = [cutoff](Bucket& bucket) { std::erase_if(bucket, [cutoff](const auto& item) { return item.second.lastSelected >= cutoff; }); };
+    for (auto* bucket : {&urlStats_, &domainStats_, &searchStats_}) remove(*bucket);
+    for (auto* map : {&prefixURLStats_, &prefixSearchStats_}) {
+        for (auto& [key, bucket] : *map) remove(bucket);
+        std::erase_if(*map, [](const auto& item) { return item.second.empty(); });
+    }
+    std::erase_if(intentStats_, [cutoff](const auto& item) { return item.second.lastUpdated >= cutoff; });
+    save();
+}
+void SuggestionUsageStore::clearAll() {
+    urlStats_.clear(); domainStats_.clear(); searchStats_.clear();
+    prefixURLStats_.clear(); prefixSearchStats_.clear(); intentStats_.clear();
+    save();
+}
+void SuggestionUsageStore::save() const {
+    auto writeBucket = [](const Bucket& bucket) {
+        Json result = Json::object();
+        for (const auto& [key, e] : bucket) {
+            Json item = Json::object();
+            item["score"] = e.score; item["count"] = e.count; item["lastSelected"] = e.lastSelected;
+            item["displayURL"] = e.displayURL; item["title"] = e.title;
+            result[key] = std::move(item);
+        }
+        return result;
+    };
+    auto writePrefixes = [&](const PrefixBuckets& prefixes) {
+        Json result = Json::object();
+        for (const auto& [key, bucket] : prefixes) result[key] = writeBucket(bucket);
+        return result;
+    };
+    Json root = Json::object();
+    root["version"] = 2;
+    root["urlStats"] = writeBucket(urlStats_); root["domainStats"] = writeBucket(domainStats_); root["searchStats"] = writeBucket(searchStats_);
+    root["prefixURLStats"] = writePrefixes(prefixURLStats_); root["prefixSearchStats"] = writePrefixes(prefixSearchStats_);
+    Json intents = Json::object();
+    for (const auto& [key, intent] : intentStats_) {
+        Json item = Json::object();
+        item["urlScore"] = intent.urlScore; item["searchScore"] = intent.searchScore; item["lastUpdated"] = intent.lastUpdated;
+        intents[key] = std::move(item);
+    }
+    root["prefixIntentStats"] = std::move(intents);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(filePath_).parent_path(), ec);
+    const auto temporary = filePath_ + ".tmp";
+    if (Json::saveFile(temporary, root, -1)) {
+        std::filesystem::rename(temporary, filePath_, ec);
+    }
+    std::filesystem::remove(temporary, ec);
+}
+void SuggestionUsageStore::load() {
+    Json root;
+    if (!Json::loadFile(filePath_, root) || !root.isObject()) return;
+    auto readBucket = [](const Json& json) {
+        Bucket bucket;
+        for (const auto& [key, e] : json.oval) {
+            double score = e.get("score").asDouble(), count = e.get("count").asDouble(), last = e.get("lastSelected").asDouble();
+            if (!std::isfinite(score) || score <= 0 || !std::isfinite(count) || count < 1 || !std::isfinite(last)) continue;
+            bucket[key] = {score, static_cast<int>(std::min(count, double(std::numeric_limits<int>::max()))), last,
+                           e.get("displayURL").asString(), e.get("title").asString()};
+        }
+        return bucket;
+    };
+    auto readPrefixes = [&](const Json& json) {
+        PrefixBuckets result;
+        for (const auto& [key, bucket] : json.oval) result[key] = readBucket(bucket);
+        return result;
+    };
+    urlStats_ = readBucket(root.get("urlStats")); domainStats_ = readBucket(root.get("domainStats")); searchStats_ = readBucket(root.get("searchStats"));
+    prefixURLStats_ = readPrefixes(root.get("prefixURLStats")); prefixSearchStats_ = readPrefixes(root.get("prefixSearchStats"));
+    for (const auto& [key, item] : root.get("prefixIntentStats").oval) {
+        intentStats_[key] = {item.get("urlScore").asDouble(), item.get("searchScore").asDouble(), item.get("lastUpdated").asDouble()};
+    }
+    prune(nowUnix());
+}
+
+std::vector<OmniboxSuggestion> SuggestionEngine::suggest(
+    const std::string& rawQuery, const HistoryStore& history, const BookmarksStore& bookmarks,
+    SearchEngineId engine, size_t maxResults, bool isPrivate, const std::vector<OpenTabSuggestion>& openTabs,
+    const SuggestionUsageStore* usage)
+{
+    auto start = rawQuery.find_first_not_of(" \t\n\r");
+    if (start == std::string::npos || !maxResults) return {};
+    auto query = rawQuery.substr(start, rawQuery.find_last_not_of(" \t\n\r") - start + 1);
+    auto q = searchKey(query);
+    if (isPrivate) usage = nullptr;
+    const bool prefersSearch = usage && usage->prefersSearchIntent(query);
+    std::vector<OmniboxSuggestion> matches, switches;
+    OmniboxSuggestion top;
+    auto consider = [&](SuggestionKind kind, const std::string& title, const std::string& url,
+                        double bonus, uint64_t slotId = 0, bool active = false) {
+        if (!url.starts_with("https://") && !url.starts_with("http://")) return;
+        auto host = BrowserSettingsStore::normalizeHost(url);
+        if (host.empty()) return;
+        if (usage && !SuggestionUsageStore::extractedSearchQuery(url).empty()) return;
+        if (usage && SuggestionUsageStore::isLowQualitySuggestionURL(url) &&
+            kind == SuggestionKind::History && usageQuery(query).find(host) == std::string::npos) return;
+        const auto learned = usage ? usage->learnedBoost(query, url) : SuggestionUsageStore::Boost{};
+        auto lowerTitle = searchKey(title);
+        auto lowerURL = searchKey(url);
+        auto display = url.substr(url.find("://") + 3);
+        if (display.starts_with("www.")) display.erase(0, 4);
+        auto lowerDisplay = std::wstring_view(lowerURL).substr(lowerURL.find(L"://") + 3);
+        if (lowerDisplay.starts_with(L"www.")) lowerDisplay.remove_prefix(4);
+        bool prefix = lowerDisplay.starts_with(q) || lowerURL.starts_with(q) || lowerTitle.starts_with(q);
+        const bool strongPrefix = learned.hasStrongPrefixMatch;
+        if (!prefix && !strongPrefix && lowerTitle.find(q) == std::wstring::npos && lowerURL.find(q) == std::wstring::npos) return;
+        // The native C++ match scores use a tenfold smaller scale than the Swift scorer.
+        double score = (prefix ? 100.0 : strongPrefix ? 70.0 : 50.0) + bonus + learned.totalScore / 10.0;
+        if ((prefix || strongPrefix) && score > top.score && (strongPrefix || query.find(' ') == std::string::npos) &&
+            (!prefersSearch || strongPrefix || q == searchKey(host) || query.find('.') != std::string::npos)) {
+            auto subtitle = kind == SuggestionKind::SwitchToTab || title.empty() || lowerTitle == searchKey(host) ? display : title;
+            top = {SuggestionKind::TopHit, host, subtitle, url, score};
+        }
+        auto label = title.empty() ? host : title;
+        if (kind == SuggestionKind::SwitchToTab) {
+            if (!active && switches.size() < 3)
+                switches.push_back({kind, label, host + " • Opened Tab", url, score, slotId});
+        } else {
+            matches.push_back({kind, label, display, url, score});
         }
     };
-
-    for (const auto& b : bookmarks.all()) {
-        std::string host = BrowserSettingsStore::extractHost(b.url);
-        double score = 0.0;
-        if (toLower(host).rfind(q, 0) == 0 || toLower(b.title).rfind(q, 0) == 0) score = 120.0;
-        else if (containsICase(b.title, q) || containsICase(b.url, q)) score = 80.0;
-        if (score > 0.0) {
-            OmniboxSuggestion s;
-            s.kind = (score >= 120.0) ? SuggestionKind::TopHit : SuggestionKind::Bookmark;
-            s.title = b.title;
-            s.subtitle = host;
-            s.url = b.url;
-            s.score = score;
-            consider(std::move(s));
-        }
+    for (const auto& tab : openTabs)
+        consider(SuggestionKind::SwitchToTab, tab.title, tab.url, 50, tab.slotId, tab.active);
+    for (const auto& b : bookmarks.all()) consider(SuggestionKind::Bookmark, b.title, b.url, 20);
+    if (!isPrivate) {
+        for (const auto& h : history.entries())
+            consider(SuggestionKind::History, h.title, h.url, std::min(30.0, std::log2(1.0 + h.visitCount) * 6.0));
     }
-
-    for (const auto& h : history.entries()) {
-        std::string host = BrowserSettingsStore::extractHost(h.url);
-        double score = 0.0;
-        if (toLower(host).rfind(q, 0) == 0) score = 115.0 + std::min(30.0, std::log2(1.0 + h.visitCount) * 6.0);
-        else if (toLower(h.title).rfind(q, 0) == 0) score = 100.0 + std::min(25.0, std::log2(1.0 + h.visitCount) * 5.0);
-        else if (containsICase(h.title, q) || containsICase(h.url, q)) score = 60.0 + std::min(20.0, std::log2(1.0 + h.visitCount) * 4.0);
-        if (score > 0.0) {
-            OmniboxSuggestion s;
-            s.kind = (score >= 125.0) ? SuggestionKind::TopHit : SuggestionKind::History;
-            s.title = h.title;
-            s.subtitle = host;
-            s.url = h.url;
-            s.score = score;
-            consider(std::move(s));
-        }
+    if (usage) for (const auto& candidate : usage->learnedURLCandidates(query)) {
+        consider(SuggestionKind::History, candidate.title, candidate.displayURL, std::min(30.0, std::log2(1.0 + candidate.count) * 6.0));
     }
-
-    for (auto& [_, v] : dedup) out.push_back(std::move(v));
-    std::sort(out.begin(), out.end(), [](const OmniboxSuggestion& a, const OmniboxSuggestion& b) {
-        return a.score > b.score;
-    });
-    if (out.size() > maxResults - 1) out.resize(maxResults - 1);
-
-    OmniboxSuggestion searchSug;
-    searchSug.kind = SuggestionKind::Search;
-    searchSug.title = rawQuery;
-    searchSug.subtitle = std::string("Search ") + BrowserSettingsStore::searchEngineInfo(engine).name;
-    searchSug.url = BrowserSettingsStore::buildSearchUrl(engine, rawQuery);
-    searchSug.score = 10.0;
-    out.push_back(std::move(searchSug));
-    return out;
+    auto search = BrowserSettingsStore::buildSearchUrl(engine, query);
+    auto resolved = BrowserSettingsStore::resolveInputToUrl(engine, query);
+    // An explicit address with a path must never be replaced by a longer history match.
+    if (resolved != search && (query.find('.') != std::string::npos || query.find("://") != std::string::npos)) {
+        auto domain = BrowserSettingsStore::normalizeHost(resolved);
+        top = {SuggestionKind::TopHit, domain.empty() ? query : domain, resolved, resolved};
+    }
+    std::vector<OmniboxSuggestion> rows;
+    std::unordered_set<std::string> seen;
+    if (!top.url.empty() && maxResults > 1) {
+        seen.insert(suggestionKey(top.url));
+        rows.push_back(std::move(top));
+    }
+    for (auto& item : switches) {
+        if (rows.size() + 1 >= maxResults) break;
+        rows.push_back(std::move(item));
+    }
+    rows.push_back({SuggestionKind::Search, query, BrowserSettingsStore::searchEngineInfo(engine).name, search});
+    if (usage) for (const auto& learned : usage->learnedSearchSuggestions(query)) {
+        if (rows.size() >= maxResults) break;
+        rows.push_back({SuggestionKind::Search, learned, BrowserSettingsStore::searchEngineInfo(engine).name,
+                        BrowserSettingsStore::buildSearchUrl(engine, learned)});
+    }
+    std::stable_sort(matches.begin(), matches.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+    auto limit = std::min(maxResults, rows.size() + 4);
+    for (auto& item : matches) {
+        if (rows.size() >= limit) break;
+        if (seen.insert(suggestionKey(item.url)).second) rows.push_back(std::move(item));
+    }
+    return rows;
 }
 
 // ============================================================================
@@ -575,6 +1373,8 @@ bool ExtensionRegistryStore::load() {
 
         Json mv;
         if (Json::loadFile(ext.path + "/manifest.json", mv) && mv.isObject()) {
+            ext.supportsPrivate = mv.get("incognito").asString() != "not_allowed";
+            if (!ext.supportsPrivate) ext.allowInPrivate = false;
             ext.name = mv.get("name").asString();
             ext.version = mv.get("version").asString();
             ext.description = mv.get("description").asString();
@@ -707,7 +1507,9 @@ bool ExtensionRegistryStore::load() {
 
 bool ExtensionRegistryStore::save() const {
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(registryPath_).parent_path(), ec);
+    auto path = std::filesystem::path(std::u8string(registryPath_.begin(), registryPath_.end()));
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return false;
     Json arr = Json::array();
     for (const auto& e : extensions_) {
         Json obj = Json::object();
@@ -718,7 +1520,18 @@ bool ExtensionRegistryStore::save() const {
         obj["installedAt"] = Json(e.installedAt);
         arr.push(std::move(obj));
     }
-    return Json::saveFile(registryPath_, arr, 2);
+    auto temporary = path;
+    temporary += ".tmp-" + std::to_string(std::random_device{}());
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    out << arr.dump(2) << '\n';
+    out.close();
+    if (out) std::filesystem::rename(temporary, path, ec);
+    if (!out || ec) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        return false;
+    }
+    return true;
 }
 
 std::vector<InstalledExtension> ExtensionRegistryStore::enabledExtensions() const {
@@ -729,12 +1542,35 @@ std::vector<InstalledExtension> ExtensionRegistryStore::enabledExtensions() cons
     return out;
 }
 
+bool ExtensionRegistryStore::registerInstalled(const std::string& id, const std::string& path) {
+    if (id.empty() || path.empty()) return false;
+    auto previous = extensions_;
+    auto it = std::find_if(extensions_.begin(), extensions_.end(), [&](const auto& entry) { return entry.id == id; });
+    if (it == extensions_.end()) {
+        InstalledExtension record; record.id = id; record.path = path; record.installedAt = nowUnix();
+        extensions_.push_back(std::move(record));
+    } else { it->path = path; it->enabled = true; }
+    if (!save()) { extensions_ = std::move(previous); return false; }
+    load();
+    return true;
+}
+
+bool ExtensionRegistryStore::removeInstalled(const std::string& id) {
+    auto previous = extensions_;
+    std::erase_if(extensions_, [&](const auto& entry) { return entry.id == id; });
+    if (extensions_.size() == previous.size()) return false;
+    if (!save()) { extensions_ = std::move(previous); return false; }
+    return true;
+}
+
 bool ExtensionRegistryStore::setEnabled(const std::string& id, bool enabled) {
     for (auto& e : extensions_) {
         if (e.id == id) {
+            bool old = e.enabled;
             e.enabled = enabled;
-            save();
-            return true;
+            if (save()) return true;
+            e.enabled = old;
+            return false;
         }
     }
     return false;
@@ -743,9 +1579,12 @@ bool ExtensionRegistryStore::setEnabled(const std::string& id, bool enabled) {
 bool ExtensionRegistryStore::setAllowInPrivate(const std::string& id, bool allow) {
     for (auto& e : extensions_) {
         if (e.id == id) {
+            if (allow && !e.supportsPrivate) return false;
+            bool old = e.allowInPrivate;
             e.allowInPrivate = allow;
-            save();
-            return true;
+            if (save()) return true;
+            e.allowInPrivate = old;
+            return false;
         }
     }
     return false;
@@ -755,63 +1594,483 @@ bool ExtensionRegistryStore::setAllowInPrivate(const std::string& id, bool allow
 // NotifyMeStore
 // ============================================================================
 
+namespace {
+
+constexpr const char* notifyFrequencies[] = {"Minutes", "Hours", "Days", "Weeks", "Months"};
+constexpr const char* notifyOperations[] = {"changes", "contains", "doesNotContain", "equals", "above", "atLeast", "below", "atMost"};
+
+std::string notifyUUID() {
+    std::array<unsigned char, 16> bytes{};
+    std::random_device random;
+    for (auto& byte : bytes) byte = static_cast<unsigned char>(random());
+    bytes[6] = static_cast<unsigned char>((bytes[6] & 0x0F) | 0x40);
+    bytes[8] = static_cast<unsigned char>((bytes[8] & 0x3F) | 0x80);
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string result;
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) result += '-';
+        result += hex[bytes[i] >> 4];
+        result += hex[bytes[i] & 15];
+    }
+    return result;
+}
+
+bool notifyFrequencyValid(NotifyFrequency unit) {
+    return int(unit) >= 0 && int(unit) < int(std::size(notifyFrequencies));
+}
+
+bool notifyOperationValid(NotifyOperation operation) {
+    return int(operation) >= 0 && int(operation) < int(std::size(notifyOperations));
+}
+
+bool notifyProviderValid(const std::string& provider) {
+    static const std::set<std::string> providers = {"antigravity", "claudeCode", "codex", "openAI",
+                                                   "claude", "gemini", "compatible", "local"};
+    return providers.contains(provider);
+}
+
+bool notifyNumber(const Json& obj, const char* key, double& result) {
+    const auto& value = obj.get(key);
+    if (!value.isNumber() || !std::isfinite(value.asDouble())) return false;
+    result = value.asDouble();
+    return true;
+}
+
+// Foundation's default JSON date representation is seconds from 2001-01-01.
+bool notifyDate(const Json& obj, const char* key, double& result) {
+    if (!notifyNumber(obj, key, result)) return false;
+    result += kCFAbsoluteTimeEpochOffset;
+    return std::isfinite(result);
+}
+
+bool notifyInteger(const Json& obj, const char* key, int& result) {
+    double value = 0;
+    if (!notifyNumber(obj, key, value) || value != std::trunc(value) ||
+        value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) return false;
+    result = static_cast<int>(value);
+    return true;
+}
+
+Json encodeNotifyTask(const NotifyMeTask& task) {
+    Json obj = Json::object();
+    obj["id"] = task.id;
+    obj["url"] = task.url;
+    obj["prompt"] = task.prompt;
+    obj["active"] = task.active;
+    obj["createdAt"] = task.createdAt;
+    if (!task.isValid()) return obj; // Preserve a legacy unscheduled draft.
+
+    obj["summary"] = task.summary;
+    Json schedule = Json::object();
+    schedule["interval"] = task.schedule.interval;
+    schedule["unit"] = notifyFrequencies[int(task.schedule.unit)];
+    schedule["hour"] = task.schedule.hour;
+    schedule["minute"] = task.schedule.minute;
+    if (task.schedule.onceAt) schedule["onceAt"] = *task.schedule.onceAt - kCFAbsoluteTimeEpochOffset;
+    obj["schedule"] = std::move(schedule);
+    obj["scheduleStart"] = task.scheduleStart - kCFAbsoluteTimeEpochOffset;
+    obj["nextCheck"] = task.nextCheck - kCFAbsoluteTimeEpochOffset;
+    obj["previousDigest"] = task.previousDigest;
+    obj["wasMatching"] = task.wasMatching;
+    if (task.target) {
+        Json target = Json::object();
+        target["selector"] = task.target->selector;
+        target["tag"] = task.target->tag;
+        target["context"] = task.target->context;
+        obj["target"] = std::move(target);
+    }
+    if (task.condition) {
+        Json condition = Json::object();
+        condition["operation"] = notifyOperations[int(task.condition->operation)];
+        if (task.condition->text) condition["text"] = *task.condition->text;
+        if (task.condition->number) condition["number"] = *task.condition->number;
+        obj["condition"] = std::move(condition);
+    }
+    if (task.aiDestination) {
+        Json destination = Json::object();
+        destination["provider"] = task.aiDestination->provider;
+        destination["endpoint"] = task.aiDestination->endpoint;
+        obj["aiDestination"] = std::move(destination);
+    }
+    if (task.priorEvidence) {
+        Json evidence = Json::array();
+        for (const auto& item : *task.priorEvidence) evidence.push(item);
+        obj["priorEvidence"] = std::move(evidence);
+    }
+    if (task.pendingNotice) obj["pendingNotice"] = *task.pendingNotice;
+    return obj;
+}
+
+void writeNotifyJson(std::ostream& file, const Json& value) {
+    // Preserve fractional schedule timestamps and numeric conditions at full precision.
+    if (value.isNumber()) {
+        file << std::setprecision(std::numeric_limits<double>::max_digits10) << value.nval;
+    } else if (value.isArray()) {
+        file << '[';
+        bool first = true;
+        for (const auto& item : value.aval) {
+            if (!first) file << ',';
+            first = false;
+            writeNotifyJson(file, item);
+        }
+        file << ']';
+    } else if (value.isObject()) {
+        file << '{';
+        bool first = true;
+        for (const auto& [key, item] : value.oval) {
+            if (!first) file << ',';
+            first = false;
+            file << Json::escape(key) << ':';
+            writeNotifyJson(file, item);
+        }
+        file << '}';
+    } else {
+        file << value.dump(-1);
+    }
+}
+
+bool decodeNotifyTask(const Json& obj, NotifyMeTask& task) {
+    if (!obj.isObject() || !obj.get("url").isString() || !obj.get("prompt").isString()) return false;
+    task.id = obj.get("id").asString();
+    task.url = obj.get("url").asString();
+    task.prompt = obj.get("prompt").asString();
+    task.active = obj.get("active").asBool(true);
+    task.createdAt = obj.get("createdAt").asDouble();
+    if (task.url.empty() || !std::isfinite(task.createdAt)) return false;
+    if (!obj.has("schedule")) {
+        if (task.id.empty()) task.id = notifyUUID();
+        return true; // Previous C++ format had only the above five fields.
+    }
+
+    const auto& schedule = obj.get("schedule");
+    if (!schedule.isObject() || !notifyInteger(schedule, "interval", task.schedule.interval) ||
+        !notifyInteger(schedule, "hour", task.schedule.hour) ||
+        !notifyInteger(schedule, "minute", task.schedule.minute)) return false;
+    auto frequency = toLower(schedule.get("unit").asString());
+    bool foundFrequency = false;
+    for (int i = 0; i < int(std::size(notifyFrequencies)); ++i) {
+        if (frequency == toLower(notifyFrequencies[i])) {
+            task.schedule.unit = static_cast<NotifyFrequency>(i);
+            foundFrequency = true;
+            break;
+        }
+    }
+    if (!foundFrequency) return false;
+    if (!schedule.get("onceAt").isNull()) {
+        double once = 0;
+        if (!notifyDate(schedule, "onceAt", once)) return false;
+        task.schedule.onceAt = once;
+    }
+    if (!notifyDate(obj, "scheduleStart", task.scheduleStart) ||
+        !notifyDate(obj, "nextCheck", task.nextCheck) ||
+        !obj.get("summary").isString() || !obj.get("previousDigest").isString() ||
+        !obj.get("wasMatching").isBool() || task.id.empty()) return false;
+    if (!obj.has("createdAt")) task.createdAt = task.scheduleStart;
+    task.summary = obj.get("summary").asString();
+    task.previousDigest = obj.get("previousDigest").asString();
+    task.wasMatching = obj.get("wasMatching").asBool();
+
+    const auto& target = obj.get("target");
+    if (!target.isNull()) {
+        if (!target.isObject() || !target.get("selector").isString() ||
+            !target.get("tag").isString() || !target.get("context").isString()) return false;
+        task.target = NotifyTarget{target.get("selector").asString(), target.get("tag").asString(), target.get("context").asString()};
+    }
+    const auto& condition = obj.get("condition");
+    if (!condition.isNull()) {
+        if (!condition.isObject()) return false;
+        NotifyCondition rule;
+        const auto operation = condition.get("operation").asString();
+        bool found = false;
+        for (int i = 0; i < int(std::size(notifyOperations)); ++i) {
+            if (operation == notifyOperations[i]) {
+                rule.operation = static_cast<NotifyOperation>(i);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+        if (!condition.get("text").isNull()) {
+            if (!condition.get("text").isString()) return false;
+            rule.text = condition.get("text").asString();
+        }
+        if (!condition.get("number").isNull()) {
+            double number = 0;
+            if (!notifyNumber(condition, "number", number)) return false;
+            rule.number = number;
+        }
+        task.condition = rule;
+    }
+
+    const auto& destination = obj.get("aiDestination");
+    if (!destination.isNull()) {
+        if (!destination.isObject() || !destination.get("provider").isString() ||
+            !destination.get("endpoint").isString()) return false;
+        task.aiDestination = NotifyAIDestination{destination.get("provider").asString(), destination.get("endpoint").asString()};
+    }
+    const auto& evidence = obj.get("priorEvidence");
+    if (!evidence.isNull()) {
+        if (!evidence.isArray()) return false;
+        task.priorEvidence.emplace();
+        for (const auto& item : evidence.aval) {
+            if (!item.isString()) return false;
+            task.priorEvidence->push_back(item.asString());
+        }
+    }
+    if (!obj.get("pendingNotice").isNull()) {
+        if (!obj.get("pendingNotice").isString()) return false;
+        task.pendingNotice = obj.get("pendingNotice").asString();
+    }
+    return task.isValid();
+}
+
+std::string notifyNotMetMessage(const NotifyMeTask& task, double now) {
+    if (now < 0) now = nowUnix();
+    const std::time_t time = static_cast<std::time_t>(now);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &time);
+#else
+    localtime_r(&time, &local);
+#endif
+    char label[8] = {};
+    std::strftime(label, sizeof(label), "%H:%M", &local);
+    return "Checked at " + std::string(label) + " — not met: " + task.summary;
+}
+
+} // namespace
+
+bool NotifyMeTask::isValid() const {
+    if (!notifyFrequencyValid(schedule.unit) || !schedule.isValid() || !isNotifyPageURL(url) ||
+        !std::isfinite(scheduleStart) || !std::isfinite(nextCheck)) return false;
+    if (pendingNotice && !schedule.isOneOff()) return false;
+    if (aiDestination) return notifyProviderValid(aiDestination->provider) && !target && !condition && priorEvidence.has_value();
+    return target && condition && notifyOperationValid(condition->operation) && condition->isValid() &&
+           (!condition->number || std::isfinite(*condition->number));
+}
+
+std::optional<NotifyCheckResult> NotifyMeTask::evaluation(const NotifySample& sample) const {
+    if (!condition || !target || !isValid()) return std::nullopt;
+    auto result = evaluateNotify(*condition, sample, previousDigest, wasMatching, schedule.isOneOff());
+    if (!result) return std::nullopt;
+    return NotifyCheckResult{result->notify, result->matching, sample.digest(), {}};
+}
+
 NotifyMeStore::NotifyMeStore() {
     filePath_ = BrowserSettingsStore::appSupportDir() + "/NotifyMe.json";
     load();
 }
 
 bool NotifyMeStore::load() {
-    tasks_.clear();
-    Json root;
-    if (!Json::loadFile(filePath_, root) || !root.isArray()) return false;
-    for (const auto& item : root.aval) {
-        if (!item.isObject()) continue;
-        NotifyMeTask t;
-        t.id = item.get("id").asString();
-        t.url = item.get("url").asString();
-        t.prompt = item.get("prompt").asString();
-        t.active = item.get("active").asBool(true);
-        t.createdAt = item.get("createdAt").asDouble();
-        if (!t.url.empty()) tasks_.push_back(std::move(t));
+    cancelCheck();
+    std::error_code ec;
+    if (!std::filesystem::exists(filePath_, ec) && !ec) {
+        tasks_.clear();
+        storageError_ = false;
+        return false;
     }
+    std::ifstream file(filePath_, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    Json root;
+    Json::Parser parser{bytes, 0};
+    if (!file || !parser.parseValue(root, 0) || !root.isArray()) {
+        storageError_ = true;
+        return false;
+    }
+    parser.skipWs();
+    if (parser.i != bytes.size()) { storageError_ = true; return false; }
+    std::set<std::string> seen;
+    std::vector<NotifyMeTask> loaded;
+    for (const auto& item : root.aval) {
+        NotifyMeTask task;
+        if (!decodeNotifyTask(item, task) || !seen.insert(task.id).second) {
+            storageError_ = true;
+            return false;
+        }
+        loaded.push_back(std::move(task));
+    }
+    tasks_ = std::move(loaded);
+    storageError_ = false;
     return true;
 }
 
-bool NotifyMeStore::save() const {
+bool NotifyMeStore::persist(const std::vector<NotifyMeTask>& tasks) const {
+    if (storageError_) return false;
+    namespace fs = std::filesystem;
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(filePath_).parent_path(), ec);
+    const fs::path destination(filePath_);
+    fs::create_directories(destination.parent_path(), ec);
+    if (ec) return false;
     Json arr = Json::array();
-    for (const auto& t : tasks_) {
-        Json obj = Json::object();
-        obj["id"] = Json(t.id);
-        obj["url"] = Json(t.url);
-        obj["prompt"] = Json(t.prompt);
-        obj["active"] = Json(t.active);
-        obj["createdAt"] = Json(t.createdAt);
-        arr.push(std::move(obj));
+    for (const auto& task : tasks) arr.push(encodeNotifyTask(task));
+    auto temporary = destination;
+    temporary += ".tmp-" + notifyUUID();
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+    file.imbue(std::locale::classic());
+    writeNotifyJson(file, arr);
+    file << '\n';
+    file.close();
+    if (!file) {
+        fs::remove(temporary, ec);
+        return false;
     }
-    return Json::saveFile(filePath_, arr, 2);
+#ifdef _WIN32
+    const bool success = MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    fs::rename(temporary, destination, ec);
+    const bool success = !ec;
+#endif
+    if (!success) fs::remove(temporary, ec);
+    return success;
+}
+
+bool NotifyMeStore::save() const {
+    return persist(tasks_);
+}
+
+std::vector<NotifyMeTask> NotifyMeStore::tasksForURL(const std::string& url) const {
+    std::vector<NotifyMeTask> result;
+    if (isNotifyPageURL(url))
+        for (const auto& task : tasks_) if (task.url == url) result.push_back(task);
+    return result;
 }
 
 void NotifyMeStore::addTask(const std::string& url, const std::string& prompt) {
-    NotifyMeTask t;
-    t.id = "nm_" + std::to_string(static_cast<long long>(nowUnix())) + "_" + std::to_string(tasks_.size());
-    t.url = url;
-    t.prompt = prompt;
-    t.active = true;
-    t.createdAt = nowUnix();
-    tasks_.push_back(std::move(t));
-    save();
+    if (url.empty()) return;
+    NotifyMeTask task;
+    task.id = notifyUUID();
+    task.url = url;
+    task.prompt = prompt;
+    task.createdAt = nowUnix();
+    auto updated = tasks_;
+    updated.push_back(std::move(task));
+    if (persist(updated)) tasks_ = std::move(updated);
+}
+
+std::optional<NotifyMeTask> NotifyMeStore::saveTask(NotifyMeTask task, double now) {
+    if (!std::isfinite(now)) return std::nullopt;
+    auto updated = tasks_;
+    auto current = std::find_if(updated.begin(), updated.end(), [&](const auto& entry) { return entry.id == task.id; });
+    const bool editing = !task.id.empty();
+    if (editing && current == updated.end()) return std::nullopt;
+
+    const bool samePrompt = editing && current->isValid() && current->prompt == task.prompt;
+    const bool sameSchedule = editing && current->isValid() && current->schedule == task.schedule;
+    if (task.schedule.onceAt && *task.schedule.onceAt <= now + 30 && !sameSchedule) return std::nullopt;
+    if (samePrompt) {
+        task.summary = current->summary;
+        task.target = current->target;
+        task.condition = current->condition;
+        task.previousDigest = current->previousDigest;
+        task.wasMatching = current->wasMatching;
+        if (!current->aiDestination || !task.aiDestination) task.aiDestination = current->aiDestination;
+        task.priorEvidence = current->priorEvidence;
+    }
+    task.pendingNotice.reset();
+    task.createdAt = editing ? current->createdAt : now;
+    task.scheduleStart = sameSchedule ? current->scheduleStart : now;
+    task.nextCheck = sameSchedule ? current->nextCheck : task.schedule.nextCheck(now, task.scheduleStart);
+    if (!task.isValid()) return std::nullopt;
+    if (editing) {
+        *current = task;
+    } else {
+        task.id = notifyUUID();
+        updated.push_back(task);
+    }
+    if (!persist(updated)) return std::nullopt;
+    tasks_ = std::move(updated);
+    if (inFlight_ && inFlight_->task.id == task.id) cancelCheck();
+    return task;
 }
 
 bool NotifyMeStore::removeTask(const std::string& id) {
-    auto old = tasks_.size();
-    tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(), [&](const NotifyMeTask& t) { return t.id == id; }), tasks_.end());
-    if (tasks_.size() != old) {
-        save();
-        return true;
+    auto updated = tasks_;
+    if (!std::erase_if(updated, [&](const NotifyMeTask& task) { return task.id == id; })) return false;
+    if (!persist(updated)) return false;
+    tasks_ = std::move(updated);
+    if (inFlight_ && inFlight_->task.id == id) cancelCheck();
+    return true;
+}
+
+std::optional<NotifyMeTask> NotifyMeStore::nextDue(double now) const {
+    const NotifyMeTask* earliest = nullptr;
+    if (!std::isfinite(now) || storageError_) return std::nullopt;
+    for (const auto& task : tasks_) {
+        if (!task.active || !task.isValid() || task.nextCheck > now) continue;
+        if (!earliest || task.nextCheck < earliest->nextCheck) earliest = &task;
     }
-    return false;
+    return earliest ? std::optional<NotifyMeTask>(*earliest) : std::nullopt;
+}
+
+std::optional<NotifyRun> NotifyMeStore::beginDueCheck(double now) {
+    if (inFlight_) return std::nullopt;
+    auto task = nextDue(now);
+    if (!task) return std::nullopt;
+    inFlight_ = NotifyRun{*task, nextToken_++};
+    return inFlight_;
+}
+
+bool NotifyMeStore::isCurrent(const NotifyRun& run) const {
+    return inFlight_ && inFlight_->token == run.token && inFlight_->task.id == run.task.id;
+}
+
+std::optional<NotifyCheckResult> NotifyMeStore::evaluate(const NotifyRun& run, const NotifySample& sample) const {
+    if (!isCurrent(run) || inFlight_->task.pendingNotice) return std::nullopt;
+    return inFlight_->task.evaluation(sample);
+}
+
+std::optional<std::string> NotifyMeStore::noticeFor(const NotifyRun& run, const std::optional<NotifyCheckResult>& result,
+                                                   double now) const {
+    if (!isCurrent(run)) return {};
+    const auto& task = inFlight_->task;
+    if (task.pendingNotice) return task.pendingNotice;
+    if (!result) return {};
+    if (result->notify) return task.summary;
+    if (task.schedule.isOneOff()) return notifyNotMetMessage(task, now);
+    return {};
+}
+
+bool NotifyMeStore::finishCheck(const NotifyRun& run, const std::optional<NotifyCheckResult>& result,
+                                bool deliverySucceeded, double now) {
+    if (!isCurrent(run) || !std::isfinite(now)) return false;
+    const auto task = inFlight_->task;
+    auto all = tasks_;
+    auto index = std::find_if(all.begin(), all.end(), [&](const auto& entry) { return entry.id == task.id; });
+    if (index == all.end()) { cancelCheck(); return false; }
+    auto& updated = *index;
+    const bool expired = task.schedule.onceAt && now > *task.schedule.onceAt + 6 * 3600;
+    if (task.pendingNotice) {
+        if (deliverySucceeded || expired || !task.schedule.isOneOff()) all.erase(index);
+        else updated.nextCheck = now + 60;
+    } else {
+        bool delivered = false;
+        if (result) {
+            const auto notice = noticeFor(run, result, now);
+            delivered = !notice || deliverySucceeded;
+            if (!delivered && task.schedule.isOneOff()) updated.pendingNotice = notice;
+            if (delivered) {
+                updated.wasMatching = result->matching;
+                if (result->digest) updated.previousDigest = *result->digest;
+                if (result->evidence) updated.priorEvidence = *result->evidence;
+            }
+        }
+        if (task.schedule.isOneOff()) {
+            if ((result && delivered) || expired) all.erase(index);
+            else updated.nextCheck = now + (result ? 60 : 300);
+        } else {
+            updated.nextCheck = task.schedule.nextCheck(now, task.scheduleStart);
+        }
+    }
+    const bool saved = persist(all);
+    // Match the service: retain completed run state in memory even if storage fails,
+    // so a failed write cannot immediately repeat a delivered notification.
+    tasks_ = std::move(all);
+    cancelCheck();
+    return saved;
+}
+
+void NotifyMeStore::cancelCheck() {
+    inFlight_.reset();
 }
 
 TabGroupStore::TabGroupStore() {
@@ -913,6 +2172,7 @@ void TabGroupStore::updateGroupTabs(int idx, const std::vector<TabGroupTab>& tab
 
 bool TabGroupStore::removeGroup(int idx) {
     if (idx <= 0 || idx >= (int)groups_.size() || groups_.size() <= 1) return false;
+    if (idx < activeIndex_) --activeIndex_;
     groups_.erase(groups_.begin() + idx);
     if (activeIndex_ >= (int)groups_.size()) activeIndex_ = (int)groups_.size() - 1;
     save();

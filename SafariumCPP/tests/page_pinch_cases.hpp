@@ -1,0 +1,177 @@
+#pragma once
+
+#include "page_pinch.hpp"
+#include <cmath>
+#include <stdexcept>
+
+inline void runPagePinchTests() {
+    using namespace safarium;
+    using namespace lg;
+    using Stage = OverviewPinchUpdate::Stage;
+    auto check = [](bool good, const char* message) {
+        if (!good) throw std::runtime_error(message);
+    };
+    auto near = [](float a, float b) { return std::abs(a - b) < .001f; };
+    auto matching = [&](Rect a, Rect b) { return near(a.x, b.x) && near(a.y, b.y) && near(a.w, b.w) && near(a.h, b.h); };
+    PagePinchCoordinator pinch;
+    PagePinchContext ctx;
+    ctx.mainPane = {0, 0, 1200, 800};
+    ctx.fullPage = {0, 52, 1200, 748};
+    ctx.card = {150, 128, 300, 235};
+    ctx.cardIndex = 2;
+    double now = 1;
+    auto step = [&](ScrollPhase phase, float mag, double dt = .008) {
+        InputEvent event = InputEvent::signal(InputEvent::Magnify);
+        event.phase = phase;
+        event.magnification = mag;
+        event.x = 420; event.y = 300;
+        now += dt;
+        return pinch.handle(event, ctx, now);
+    };
+
+    // WindowLayoutInvariantTests and StabilityRegressionTests: boundary, inverse and optical shape.
+    check(PagePinchCoordinator::rubberBand(0, 100) == 0 &&
+          near(PagePinchCoordinator::rubberBand(100, 100), 35.48387f), "Rubber-band resistance matches Swift");
+    for (float value : {.01f, .05f, .15f, .4f, 1.f, 2.5f}) {
+        const float offset = PagePinchCoordinator::rubberBand(value, PagePinchCoordinator::kOvershootDimension);
+        check(near(PagePinchCoordinator::inverseRubberBand(offset, PagePinchCoordinator::kOvershootDimension), value),
+              "Inverse rubber-band returns original displacement");
+        check(near(PagePinchCoordinator::overshootScale(-value), 1.f - offset), "Overshoot scale follows the resistance curve");
+    }
+    const float minimum = ctx.card.w / ctx.fullPage.w;
+    check(matching(PagePinchCoordinator::pinchFrame(1, 0, ctx.fullPage, ctx.card), ctx.fullPage) &&
+          matching(PagePinchCoordinator::pinchFrame(minimum, 1, ctx.fullPage, ctx.card), ctx.card),
+          "Pinch geometry lands exactly on page/card endpoints");
+    float lastTop = ctx.fullPage.y;
+    for (int i = 1; i <= 40; ++i) {
+        float t = i / 40.f;
+        auto frame = PagePinchCoordinator::pinchFrame(1.f - t * (1.f - minimum), t, ctx.fullPage, ctx.card);
+        check(frame.y >= lastTop && frame.y <= ctx.card.y + .001f, "Pinching keeps top edge between page and card");
+        lastTop = frame.y;
+    }
+    check(near(PagePinchCoordinator::unitVelocity(50, {0,0,100,100}, {0,0,200,100}, 4), .5f) &&
+          PagePinchCoordinator::unitVelocity(-1000, {0,0,100,100}, {0,0,200,100}, 4) == -6,
+          "Spring handoff normalizes width velocity and clamps reverse speed");
+
+    auto result = step(ScrollPhase::Began, 0);
+    check(result.forwardToPage && pinch.mode() == PagePinchMode::Undecided, "Fresh pinch primes Chromium until direction is known");
+    result = step(ScrollPhase::Changed, -.002f);
+    check(!result.forwardToPage && !result.overview && pinch.mode() == PagePinchMode::Undecided, "Sub-threshold magnification is swallowed");
+    result = step(ScrollPhase::Changed, -.05f);
+    check(result.overview && result.overview->stage == Stage::Begin && result.overview->opening &&
+          matching(result.overview->frame, ctx.fullPage), "Base-scale inward pinch begins Overview at exact page frame");
+    result = step(ScrollPhase::Changed, -.5f);
+    check(result.overview && result.overview->stage == Stage::Update && result.overview->backdrop > .5f &&
+          result.overview->frame.w < ctx.fullPage.w, "Overview follows continuous optical pinch");
+    result = step(ScrollPhase::Ended, 0, .080);
+    check(result.overview && result.overview->stage == Stage::Finish && result.overview->keepOpen &&
+          matching(result.overview->frame, ctx.card) && !pinch.active(), "Past-midpoint paused inward pinch commits to card");
+
+    step(ScrollPhase::Began, 0);
+    step(ScrollPhase::Changed, -.05f);
+    step(ScrollPhase::Changed, -.02f);
+    result = step(ScrollPhase::Ended, 0, .080);
+    check(result.overview && !result.overview->keepOpen && matching(result.overview->frame, ctx.fullPage),
+          "Short paused inward pinch cancels back to page");
+
+    ctx.overviewPresented = ctx.overviewOpenTarget = true;
+    result = step(ScrollPhase::Began, 0);
+    check(!result.forwardToPage, "Overview owns the gesture begin");
+    result = step(ScrollPhase::Changed, -.04f);
+    check(pinch.mode() == PagePinchMode::Swallow && !result.overview, "Inward pinch in Overview is swallowed");
+    step(ScrollPhase::Ended, 0);
+    step(ScrollPhase::Began, 0);
+    result = step(ScrollPhase::Changed, .04f);
+    check(result.overview && !result.overview->opening && result.overview->cardIndex == 2 &&
+          matching(result.overview->frame, ctx.card), "Outward overview pinch begins from the selected card");
+    step(ScrollPhase::Changed, .6f);
+    result = step(ScrollPhase::Ended, 0, .080);
+    check(result.overview && !result.overview->keepOpen && result.overview->cardIndex == 2,
+          "Outward Overview pinch commits the targeted tab");
+    ctx.overviewPresented = ctx.overviewOpenTarget = false;
+
+    // PinchAndScrollerRegressionTests: starting above 1x can never open Overview
+    // on the same gesture, even after reaching Chromium's scale floor.
+    ctx.pageScale = 1.4f;
+    step(ScrollPhase::Began, 0);
+    result = step(ScrollPhase::Changed, -.1f);
+    check(result.forwardToPage && pinch.mode() == PagePinchMode::ChromiumZoom, "Pinching out while zoomed stays in Chromium");
+    ctx.pageScale = 1;
+    result = step(ScrollPhase::Changed, -.05f);
+    check(result.overshootScale && *result.overshootScale < 1 && !result.overview && !result.forwardToPage,
+          "Crossing 1x in a zoomed gesture enters cursor-anchored overshoot");
+    result = step(ScrollPhase::Changed, .053f);
+    check(!result.forwardToPage && result.overshootScale && near(*result.overshootScale, 1),
+          "Overshoot reversal sits at 1x inside the hysteresis band");
+    result = step(ScrollPhase::Changed, .03f);
+    check(result.forwardToPage && pinch.mode() == PagePinchMode::ChromiumZoom && result.forwardMagnification > 0,
+          "Outward reversal beyond hysteresis hands zoom back to Chromium");
+    step(ScrollPhase::Ended, 0);
+    check(!pinch.active(), "Gesture release clears the zoom mode");
+
+    // Blink telemetry can lag the compositor by one or more ticks. Let the
+    // crossing tick pass once, then begin overshoot even while its report lags.
+    ctx.pageScale = 1.3f;
+    step(ScrollPhase::Began, 0);
+    step(ScrollPhase::Changed, -.04f);
+    ctx.pageScale = 1.15f;
+    step(ScrollPhase::Changed, -.1f);
+    result = step(ScrollPhase::Changed, -.2f);
+    check(result.forwardToPage && !result.overshootScale, "Estimated crossing tick is forwarded once to the compositor");
+    result = step(ScrollPhase::Changed, -.03f);
+    check(result.overshootScale && *result.overshootScale < 1.f, "Next inward tick enters overshoot despite plausible delayed telemetry");
+    result = step(ScrollPhase::Ended, 0);
+    check(result.resetPageScaleOnRelease, "Lagged scale is reset at overshoot release");
+    ctx.pageScale = 1;
+
+    ctx.currentOvershootScale = .92f;
+    result = step(ScrollPhase::Began, 0);
+    check(result.overshootScale && near(*result.overshootScale, .92f) && !result.overview,
+          "Beginning during spring catches the live overshoot scale without a jump");
+    result = step(ScrollPhase::Changed, -.05f);
+    check(result.overshootScale && *result.overshootScale < .92f, "Caught spring continues smoothly inward");
+    result = step(ScrollPhase::Ended, 0, .080);
+    check(result.overshootReleaseVelocity && near(*result.overshootReleaseVelocity, 0) && !pinch.active(),
+          "A paused overshoot release discards stale velocity");
+    ctx.currentOvershootScale = 1;
+    PageOvershootSpring spring;
+    spring.snap(.82f);
+    spring.release(20.f);
+    float current=spring.value;
+    for(int i=0;i<70;++i) {
+        spring.step(1.f/120);
+        check(spring.value>=current&&spring.value<=1,"Source return stays monotonic and cannot overshoot 1x");
+        current=spring.value;
+    }
+    check(near(spring.value,1),"Overshoot return must finish at identity");
+
+    // A native .ended while both physical fingers remain down must preserve the held overshoot.
+    ctx.currentOvershootScale=.91f;
+    auto contacts=[&](int count) {
+        auto event=InputEvent::signal(InputEvent::GestureContacts);
+        event.contactSource=GestureContactSource::PhysicalIndirect;event.contactCount=count;
+        return pinch.handle(event,ctx,now+=.008);
+    };
+    contacts(2);
+    step(ScrollPhase::Began,0);step(ScrollPhase::Changed,-.04f);
+    result=step(ScrollPhase::Ended,0);
+    check(pinch.mode()==PagePinchMode::PageOvershoot&&!result.overshootReleaseVelocity,
+          "A spurious magnify end must not return the page while the fingers remain down");
+    step(ScrollPhase::Began,0);
+    result=step(ScrollPhase::Changed,-.05f);
+    check(result.overshootScale&&*result.overshootScale<.91f,"Resumed physical pinch retains the held displacement");
+    step(ScrollPhase::Ended,0);
+    result=contacts(0);
+    check(result.overshootReleaseVelocity&&!pinch.active(),"Actual physical release springs to identity");
+    ctx.currentOvershootScale = 1;
+
+    ctx.pageConsumesPinchZoom = true;
+    step(ScrollPhase::Began, 0);
+    result = step(ScrollPhase::Changed, -.2f);
+    check(result.forwardToPage && pinch.mode() == PagePinchMode::ChromiumZoom && !result.overview,
+          "Web apps retaining pinch receive inward gestures at base scale");
+    result = step(ScrollPhase::Changed, -.2f);
+    check(result.forwardToPage && !result.overshootScale, "Page-owned gestures are never intercepted for overshoot");
+    pinch.reset();
+    check(!pinch.active(), "Reset cancels interrupted gesture classification");
+}

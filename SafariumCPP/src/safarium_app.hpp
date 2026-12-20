@@ -2,19 +2,47 @@
 
 #include "browser_settings.hpp"
 #include "browser_toolbar.hpp"
+#include "separate_strip.hpp"
+#include "vertical_rail.hpp"
 #include "browsing_stores.hpp"
+#include "bookmark_import.hpp"
 #include "privacy_engine.hpp"
+#include "page_failure.hpp"
+#include "notify_page.hpp"
+#include "notify_panel.hpp"
+#include "notify_banner.hpp"
+#include "site_data_cef.hpp"
+#include "distraction_dust.hpp"
+#include "fullscreen_controller.hpp"
+#include "fullscreen_zoom.hpp"
+#include "page_pinch.hpp"
+#include "described_extension.hpp"
+#include "ai_settings.hpp"
+#include "settings_ui_state.hpp"
+#include "ai_gate.hpp"
+#include "elastic_scroll.hpp"
+#include "pull_refresh.hpp"
+#include "swipe_navigation.hpp"
+#include "toolbar_customization.hpp"
+#include "customize_sheet.hpp"
+#include "touch_fetch.hpp"
 #include "safarium_metrics.hpp"
 #include "web_engine.hpp"
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace safarium {
+
+class ExtensionImportJob;
+class LocalExtensionInstall;
 
 struct FavoriteSite {
     std::string title;
@@ -23,6 +51,7 @@ struct FavoriteSite {
     std::string url;
     uint32_t brandColor = 0x007AFF;
     std::string monogram;
+    std::string fullTitle() const { return line2.empty() ? title : title + " " + line2; }
 };
 
 struct RecentVisit {
@@ -60,17 +89,34 @@ struct TabHistory {
 };
 
 struct WebTabSlot {
+    struct NavigationEntry { int id; std::string url, title; };
     uint64_t slotId = 0, openerId = 0;
     std::unique_ptr<WebTab> tab;
     lg::Image frame;
-    std::string url;
+    PageViewport viewport;
+    bool pinchMetricsPending = false;
+    lg::Vec4 pageBackground{};
+    float viewportScale = 1, scrollX = 0, maxScrollX = -1;
+    int entryId = 0, backEntryId = 0, forwardEntryId = 0;
+    std::vector<NavigationEntry> navigationEntries;
+    int navigationIndex = -1;
+    uint64_t navigationRevision = 0, metricsRequest = 0;
+    bool metricsRequestInFlight = false;
+    PageFailureState failure;
+    PagePrivacy navigationPrivacy;
+    std::string url, pageTitle;
+    double lastActive = notificationTime();
     bool isLoading = false;
+    float estimatedProgress = 1.f;
     bool canGoBack = false;
     bool canGoForward = false;
     bool muted = false;
     bool audible = false;
+    double bgSnapshotDueAt = 0.0;
+    bool bgSnapshotRequested = false;
     int findActive = 0;
     int findTotal = 0;
+    int lastResizeW = 0, lastResizeH = 0;
     bool readerMode = false;
     std::string pickerHost;
     std::vector<std::string> pendingSelectors;
@@ -114,23 +160,71 @@ struct TimedFloat {
     }
 };
 
+// Windows within one running browser share the same in-memory saved pages and preferences.
+class SafariumApp;
+struct BrowserProfile {
+    std::weak_ptr<SafariumApp> settingsWindow, privacyReportWindow;
+    std::string settingsCurrentPage;
+    std::vector<std::string> settingsOpenHosts;
+    BrowserProfile() { privacy.load(); }
+    BrowserSettingsStore settings;
+    PrivacyEngine privacy;
+    ExtensionRegistryStore extensions;
+    AIProviderStore aiProviders;
+    std::shared_ptr<AIGate> aiGate=std::make_shared<AIGate>();
+    bool aiGateSessionLocked=false, aiGateSleeping=false;
+    ToolbarCustomizationStore toolbar, privateToolbar{true};
+    uint64_t extensionsRevision = 0;
+    std::unordered_set<std::string> pendingExtensionChanges;
+    std::shared_ptr<LocalExtensionInstall> localExtensionInstall;
+    std::string extensionManagementError;
+    bool webSettingsApplied = false;
+    bool wallpapersLoaded = false;
+    std::vector<WallpaperEntry> wallpapers;
+    std::unordered_map<std::string, lg::Image> sharedImages;
+    std::unordered_set<std::string> sharedLightBackedIcons;
+    std::unordered_set<std::string> sharedMissingImages;
+    std::unordered_map<std::string, TouchArtwork> sharedTouchArtwork;
+    std::unordered_set<std::string> sharedMissingTouchArtwork;
+    NotifyService notifications;
+    bool nativeLifecycle = false;
+    std::vector<SafariumApp*> browserWindows;
+    SafariumApp* activeBrowserWindow = nullptr;
+    HistoryStore history;
+    SuggestionUsageStore suggestionUsage;
+    BookmarksStore bookmarks;
+    DistractionControlStore distractionControl;
+    TabGroupStore tabGroups;
+    DownloadsStore downloads;
+    uint64_t savedPagesRevision = 0;
+};
+
 class SafariumApp final : public lg::PlatformApp {
 public:
-    explicit SafariumApp(bool privateMode = false);
+    explicit SafariumApp(bool privateMode = false, std::shared_ptr<BrowserProfile> profile = {});
     ~SafariumApp() override;
-    void closeWebTabs();
-    void onWindowClosed() override { if (primaryWindow_) saveSession(); }
+    void closeWebTabs(bool stopNotifications = true);
+    void onWindowClosed() override;
+    lg::AppLifecycleConfig configureNativeApplication();
 
     const lg::WindowConfig& windowConfig() const override { return windowCfg_; }
     void setViewport(float widthPt, float heightPt) override;
     void setWindowActionCallback(std::function<void(int)> cb) override;
+    void onSystemPreferencesChanged(const lg::SystemPreferences& preferences) override;
+    void onSystemSessionEvent(lg::SystemSessionEvent event) override;
+    void onWindowFullscreenChanged(bool fullscreen) override;
+    uint32_t onDragEntered(const lg::DragEvent& ev, const lg::DragData& data) override;
+    uint32_t onDragUpdated(const lg::DragEvent& ev, const lg::DragData& data) override;
+    void onDragExited() override;
+    bool onDragPerformed(const lg::DragEvent& ev, const lg::DragData& data) override;
     void onInput(const lg::InputEvent& ev) override;
     void tick(float dt) override;
     void buildDrawList(lg::DrawList& out, lg::Renderer& renderer) override;
     bool isEmptyTitlebar(float x, float y) const override;
 
-    void openInitialTabs(bool restore);
-    void openDefaultPage(const std::string& choice);
+    void openInitialTabs(bool restore, std::string sourcePage = {});
+    void openDefaultPage(const std::string& choice, const std::string& sourcePage = {});
+    static std::string safariumHomeDir();
     bool loadTabGroup(int groupIdx);
     void saveSession();
     void setDarkMode(bool dark, bool snap = false);
@@ -154,6 +248,7 @@ public:
     HistoryStore& historyStore() { return historyStore_; }
     BookmarksStore& bookmarksStore() { return bookmarksStore_; }
     ExtensionRegistryStore& extensionStore() { return extensionStore_; }
+    AIProviderStore& aiProviderStore() { return profile_->aiProviders; }
     DownloadsStore& downloadsStore() { return downloadsStore_; }
     const std::vector<lg::SidebarItem>& sidebarItems() const { return sidebarItems_; }
     void syncDownloadsToUi();
@@ -175,14 +270,15 @@ public:
     const InstalledExtension* toolbarExtensionForSlot(int slot) const;
     void setExtensionPopoverIdx(int idx);
     int settingsTab() const { return settingsTab_; }
-    void setSettingsTab(int tab) { settingsTab_ = std::clamp(tab, 0, 5); }
-    lg::Rect settingsSheetFrame() const { return settingsSheet_.frame(); }
+    void setSettingsTab(int tab);
+    lg::Rect settingsSheetFrame() const { return settingsSurfaceRect(); }
     bool isSettingsSheetOpen() const { return settingsSheet_.isOpen(); }
     bool isClearHistorySheetOpen() const { return clearHistorySheet_.isOpen(); }
     bool isFindBarOpen() const { return findBarOpen_; }
     bool isSidebarOpen() const { return sidebarOpen_; }
     bool isTabOverviewOpen() const { return tabOverviewOpen_; }
     bool isPrivateMode() const { return privateMode_; }
+    bool isPrivateWindowLocked() const { return privateLocked_; }
     int zoomPercent() const { return zoomPercent_; }
     const std::string& bookmarkSearchQuery() const { return bookmarkSearchEdit_.text; }
     const std::string& historySearchQuery() const { return historySearchEdit_.text; }
@@ -205,11 +301,18 @@ public:
     bool isReaderModeActive() const;
     int contentBlockerHitsForHost(const std::string& host) const;
     void finishDistractionControl(bool commit);
+    void finishDistractionControlForTab(int index, bool commit);
+    void syncDistractionControls();
 
     void reorderTab(int from, int to);
     void togglePinTab(int idx);
     void toggleMuteTab(int idx);
     bool isTabMuted(int idx) const;
+    void openBackgroundTab(const std::string& url) {
+        syncWebTabsSize();
+        if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()))
+            openLinkInTab(webTabs_[bar_.selected].slotId, url, false);
+    }
     void setTabAudioPlaying(int idx, bool playing);
     bool isTabAudioPlaying(int idx) const;
     bool isWebFullscreen() const { return webFullscreen_; }
@@ -219,10 +322,11 @@ public:
     bool isWebContextMenuOpen() const { return webContextMenu_.isOpen(); }
     const WebContextMenuParams& lastWebContextMenuParams() const { return webContextParams_; }
     void triggerWebContextMenuAction(int actionId);
-    bool isJsDialogOpen() const { return jsDialogSheet_.isOpen(); }
+    bool isJsDialogOpen() const { return jsAlert_.isOpen(); }
+    bool isPermissionDialogOpen() const { return permissionAlert_.isOpen(); }
     const WebJsDialogRequest& activeJsDialog() const { return jsDialogReq_; }
     void answerJsDialog(bool ok, const std::string& promptInput = "");
-    bool isFileDialogOpen() const { return fileDialogSheet_.isOpen(); }
+    bool isFileDialogOpen() const { return nativeFileDialogPending_ || fileDialogSheet_.isOpen(); }
     const WebFileDialogRequest& activeFileDialog() const { return fileDialogReq_; }
     void answerFileDialog(const std::vector<std::string>& paths);
 
@@ -251,18 +355,103 @@ public:
 
 private:
     // Functional stores
-    BrowserSettingsStore settingsStore_{};
-    PrivacyEngine privacyEngine_{};
-    HistoryStore historyStore_{};
-    BookmarksStore bookmarksStore_{};
-    DistractionControlStore distractionStore_{};
-    ExtensionRegistryStore extensionStore_{};
-    NotifyMeStore notifyMeStore_{};
-    TabGroupStore tabGroupStore_{};
-    DownloadsStore downloadsStore_{};
+    std::shared_ptr<BrowserProfile> profile_;
+    void registerBrowserWindow();
+    void unregisterBrowserWindow();
+    uintptr_t tabWindowHandle_ = 0;
+    bool closeAfterTabDrop_ = false;
+    bool singleTabPopupReady_ = false;
+    bool singleTabGhosted_ = false;
+    SafariumApp* hoveredDropTarget_ = nullptr;
+    void syncSingleTabDrag();
+    void syncCrossWindowTabDrag();
+    void clearHoveredDropTarget(bool animateClose = true);
+    void restoreSingleTabWindow();
+    void dropSingleTab();
+    void dropDetachedTab(int index);
+    SafariumApp* findTabDropTarget(bool pinned, int& outIndex, lg::Vec2& outLocalPoint) const;
+    int singleTabDropIndex(lg::Vec2 point, bool pinned) const;
+    void setExternalTabDrop(int index, bool pinned);
+    void clearExternalTabDrop(bool animateClose = true);
+    lg::Rect externalTabDropSlotRect() const;
+    void transferTabToWindow(int index, SafariumApp& target, int targetIndex, lg::Vec2 localDropPoint);
+    void installApplicationMenu();
+    void openBookmarkFileDialog(bool importing);
+    void openBrowserProfileImport(const std::string& browser);
+    BrowserSettingsStore& settingsStore_;
+    uint64_t savedPagesRevision_ = 0;
+    PrivacyEngine& privacyEngine_;
+    HistoryStore& historyStore_;
+    BookmarksStore& bookmarksStore_;
+    DistractionControlStore& distractionStore_;
+    ExtensionRegistryStore& extensionStore_;
+    uint64_t extensionsRevision_ = 0;
+    CustomizeSheet customizeSheet_;
+    std::vector<std::string> toolbarExtIDs_;
+    ExtensionToolbarLayout& extensionLayout();
+    void setupCustomization();
+    void toolbarAction(ToolbarItem);
+    void stepZoom(bool zoomIn);
+    void printActivePage();
+    bool privacyPopoverOpen_ = false;
+    lg::Spring1D privacyPopoverAnim_{0.0f, 0.27f, 0.56f};
+    lg::Switch protectionSwitch_{};
+    lg::Vec2 privacyAnchor_{};
+    float privacyScroll_ = 0;
+    lg::Rect privacyPopup_{}, privacyPopupHit_{}, privacyTrackerList_{};
+    lg::GlassButton privacyReportButton_{}, privacyWebsiteButton_{};
+    void drawPrivacyPopover(const lg::ElementContext&, lg::DrawList&, const lg::ThemeColors&);
+    bool privacyPopoverInput(const lg::InputEvent&);
+    NotifyPanel notifyPanel_;
+    std::shared_ptr<NotifyAIRequest> notifyAIRequest_;
+    WebsiteDataSheet websiteData_;
+    DistractionDustOverlay dust_;
+    NotifyBanner notifyBanner_;
+    uint64_t notifySlot_ = 0;
+    float lastNotifyHeight_ = 0;
+    void showNotifyMe(const NotifyMeTask* task = nullptr);
+    void updateNotifications();
+    void configureNotifications();
+    lg::Rect notifyBounds() const;
+    TabGroupStore& tabGroupStore_;
+    DownloadsStore& downloadsStore_;
     bool primaryWindow_ = false;
     bool privateMode_ = false;
+    bool privateLocked_ = false, privatePasswordMode_ = false;
+    bool privateLockFocused_ = true, privateLockPasswordPressed_ = false, privateLockBadgePressed_ = false;
+    int privateLockTrafficPress_ = -1;
+    uint64_t privateAuthGeneration_ = 0;
+    std::optional<double> privateResignTime_;
+    lg::DeviceAuthCapabilities privateAuthCaps_;
+    std::optional<lg::DeviceAuthCapabilities> privatePreferenceCaps_;
+    lg::SecureTextField privatePassword_;
+    lg::AlertPresenter privatePreferenceAlert_;
+    lg::Rect privateLockBadge_, privateLockAction_;
+    TimedFloat privateLockEntrance_, privateLockExit_;
+    float privatePasswordShake_ = 0.f;
+    std::vector<lg::AccessibilityNode> privateSavedAccessibility_;
+    bool privateLockEnabled() const;
+    void lockPrivateWindow(bool animated);
+    void unlockPrivateWindow(bool animated);
+    void cancelPrivateAuthentication();
+    void authenticatePrivateWindow();
+    void switchPrivatePasswordMode(bool password);
+    void submitPrivatePassword(std::string password);
+    void tickPrivateLock(float dt);
+    bool privateLockInput(const lg::InputEvent&);
+    void drawPrivateLock(const lg::ElementContext&, lg::DrawList&, lg::Renderer&);
+    void togglePrivateLockPreference();
+    void disablePrivateLockAfterAuthentication();
 
+    enum class AuxiliaryWindow { None, Settings, PrivacyReport };
+    AuxiliaryWindow auxiliaryWindow_ = AuxiliaryWindow::None;
+    int auxiliaryTrafficPress_ = -1;
+    int displayedSettingsPane_ = -1;
+    TimedFloat settingsPaneOpacity_{};
+    void syncSettingsWindowPane();
+    void configureAuxiliaryWindow(AuxiliaryWindow window);
+    lg::Rect settingsSurfaceRect() const;
+    lg::Rect privacyReportSurfaceRect() const;
     lg::WindowConfig windowCfg_{};
     lg::SidebarConfig sidebarCfg_{};
     std::vector<lg::SidebarItem> sidebarItems_;
@@ -272,29 +461,78 @@ private:
     uint64_t sidebarMiddleDown_ = 0;
     int sidebarSelectedIdx_ = -1;
     lg::ScrollView startScroll_{};
-    lg::ScrollView historyScroll_{};
+    lg::OutlineView historyOutline_{};
+    lg::ContextMenu historyMenu_;
+    lg::Rect historySearchClear_{};
     lg::ModalSheet privacySheet_{};
     lg::ModalSheet settingsSheet_{};
+    lg::PreferenceToolbar settingsToolbar_;
     lg::ModalSheet clearHistorySheet_{};
-    lg::ModalSheet jsDialogSheet_{};
+    lg::AlertPresenter jsAlert_{};
+    lg::AlertPresenter permissionAlert_{};
+    struct SitePermissionPrompt {
+        uint64_t slot = 0, id = 0;
+        std::string headline, detail;
+        std::function<void(bool)> respond;
+    };
+    std::deque<SitePermissionPrompt> pendingPermissions_;
+    std::optional<SitePermissionPrompt> activePermission_;
+    void showNextPermission();
+    void dismissPermission(uint64_t slot, uint64_t id);
     lg::ModalSheet fileDialogSheet_{};
     lg::ContextMenu webContextMenu_{};
     lg::ContextMenu shareMenu_{};
     std::string lastSharedUrl_;
     WebContextMenuParams webContextParams_{};
     WebJsDialogRequest jsDialogReq_{};
-    int jsDialogTabIdx_ = -1;
-    lg::TextEditState jsDialogEdit_{};
-    bool jsDialogInputFocused_ = false;
+    uint64_t jsDialogSlotId_ = 0;
+    std::deque<std::pair<uint64_t, WebJsDialogRequest>> pendingJsDialogs_;
+    void showNextJsDialog();
+    void dismissJsDialog(uint64_t slotId);
+    void completeJsDialog(uint64_t slotId, bool ok, const std::string& input);
     WebFileDialogRequest fileDialogReq_{};
-    int fileDialogTabIdx_ = -1;
+    uint64_t fileDialogSlotId_ = 0;
+    bool nativeFileDialogPending_ = false;
+    void openNativeFileDialog(lg::FileDialogOptions options);
     lg::TextEditState fileDialogEdit_{};
     bool fileDialogInputFocused_ = false;
+#ifdef __APPLE__
+    lg::Image fullscreenExitFrame_;
+    uint64_t fullscreenExitSlot_ = 0;
+    float fullscreenExitDeadline_ = 0;
+#endif
     bool webFullscreen_ = false;
+    uint64_t fullscreenSlot_ = 0;
+    FullscreenZoom fullscreenZoom_;
+    std::unique_ptr<FullscreenHost> fullscreenHost_;
+    void ensureFullscreenHost();
     uint64_t nextTabSlotId_ = 1;
     std::unordered_map<std::string, lg::Image> images_;
+    std::set<std::string> lightBackedIcons_;
+    std::unordered_map<std::string, TouchArtwork> touchArtwork_;
+    std::set<std::string> requestedTouchIcons_;
+    std::set<std::string> requestedFavicons_;
+    void requestDomainFavicon(const std::string& url, const std::string& domain);
+    TouchFetcher touchFetcher_;
+    bool touchIconsDirty_ = true;
+    void loadFavoriteIcons();
+    void acceptFavoriteIcon(const std::string& domain, const std::vector<uint8_t>& png,
+                            const std::string& theme, bool fromTab);
+    bool cacheFavicon(const std::string& domain, const std::vector<uint8_t>& png);
     void buildSidebarModel(const lg::ElementContext& ctx, lg::Renderer& renderer);
     lg::BrowserToolbar bar_;
+    SeparateStrip separateStrip_;
+    VerticalRail verticalRail_;
+    float stripHeight_ = 0, railWidth_ = 0;
+    double nextPrune_ = 0;
+    int closeTabsPref_ = 0;
+    lg::PopUpButton openPagesPopup_{}, autoClosePopup_{};
+    void configureTabLayouts();
+    void layoutAlternateTabs();
+    void syncTabLayout();
+    void pruneInactiveTabs(double now);
+    void drawTabSettings(const lg::ElementContext&, lg::DrawList&, const lg::ThemeColors&, lg::Rect);
+    bool tabSettingsInput(const lg::InputEvent&, const lg::ElementContext&, lg::Rect);
     lg::Renderer* rendererRef_ = nullptr;
 
     float vpW_ = Metrics::kWindowDefaultW;
@@ -303,6 +541,7 @@ private:
     float scrollY_ = 0.0f;
     lg::Vec2 mouse_{0.0f, 0.0f};
     bool pointerDown_ = false;
+    uint64_t webHoverSlot_ = 0, webLeftPressSlot_ = 0, webMiddlePressSlot_ = 0;
 
     // Theme
     bool darkMode_ = false;
@@ -317,6 +556,41 @@ private:
     float sidebarAnimElapsed_ = 0.35f;
 
     // Tab Overview 120Hz GPU-camera zoom (0.165s open / 0.180s close, kExp=3.8)
+    PagePinchCoordinator pinch_;
+    PullRefreshController pullRefresh_;
+    ElasticScrollEngine elastic_;
+    lg::Vec2 glidePoint_{.5f,.5f};
+    float scrollRemainder_ = 0;
+    lg::Vec2 wheelRemainder_{};
+    void syncPageScroll(const WebTabSlot& slot, bool fresh);
+    void pageScroll(const lg::InputEvent&, int x, int y);
+    void startPageScroll(const lg::InputEvent&);
+    bool startKeyboardScroll(const lg::InputEvent&);
+    void stepScroll();
+    void loadingChanged(bool loading);
+    void webGlide(int direction, bool repeat, float x, float y, bool line);
+    SwipeNavigationController swipe_;
+    PageOvershootSpring overshoot_;
+    lg::Vec2 overshootAnchor_{};
+    bool interactiveOverview_ = false;
+    int pinchCard_ = -1;
+    uint64_t overviewSelectionSlot_ = 0;
+    float overviewSpringVelocity_ = 0, overviewSpringBounce_ = 0;
+    lg::Rect overviewPageRect() const;
+    void closeOverviewSelecting(int index, float velocity = 0);
+    void startOverviewTransition(bool open, bool snap, float velocity, float bounce);
+    struct PageSnapshot { uint64_t slot; int entry; lg::Image image; lg::Vec2 size; lg::Vec4 background{}; };
+    std::vector<PageSnapshot> snapshots_;
+    PageSnapshot swipeDestination_{};
+    lg::Image swipeShadowImage_;
+    void resetGestures(bool preserveRefresh = false);
+    void configureGestures();
+    void updatePageMetrics(WebTabSlot& slot);
+    void updateNavigationEntries(WebTabSlot& slot);
+    void rememberFrame(WebTabSlot& slot);
+    void pageMagnify(const lg::InputEvent&);
+    bool pageSwipe(const lg::InputEvent&);
+    bool drawSwipe(const lg::ElementContext&, lg::DrawList&, lg::Rect, const WebTabSlot&);
     bool tabOverviewOpen_ = false;
     bool overviewAnimating_ = false;
     float overviewElapsed_ = 1.0f;
@@ -331,6 +605,7 @@ private:
     lg::Rect overviewTargetRect_{};
     lg::Rect overviewZoomRect_{};
     lg::TextEditState overviewSearchEdit_{};
+    float overviewScrollY_ = 0;
     bool overviewSearchFocused_ = false;
     lg::Spring1D overviewSearchFocusAnim_{0.0f, 0.22f, 0.85f};
     lg::Rect overviewClearBtnRect_{};
@@ -354,21 +629,61 @@ private:
     std::vector<std::pair<int, lg::Rect>> sidebarCloseBtnRects_;
     lg::Rect sidebarBackBtnRect_{};
     lg::Rect sidebarMoreBtnRect_{};
+    int sidebarHeaderPress_ = 0;
     lg::ContextMenu sidebarMenu_{};
+    lg::ContextMenu favoritesMenu_{};
+    lg::Rect favoritesGrid_{}, favoritesOverflow_{};
+    std::vector<lg::Rect> favoriteButtons_;
+    enum class FavoriteTarget { None, Grid, Item, Overflow };
+    FavoriteTarget pressedFavorite_ = FavoriteTarget::None;
+    std::string pressedFavoriteURL_;
+    void bookmarkCurrentPage();
+    void savedPagesChanged();
+    void openFavorite(std::string url, bool newTab);
+    void drawFavoritesBar(const lg::ElementContext&, lg::DrawList&, lg::Renderer&);
+    bool handleFavoritesInput(const lg::InputEvent&);
     lg::PopUpButton wsZoomPopup_{};
+    std::array<lg::PopUpButton, 6> wsPolicyPopups_{};
+    std::string websiteSettingsHost_;
+    void layoutWebsiteSettingsPopups(lg::Rect box, const lg::PopoverTransform& transform = {});
+    lg::PopUpButton protectionLevel_{}, minFont_{}, trackingScope_{};
+    lg::PopUpButton settingsStartupPopup_{};
     lg::PopUpButton settingsSearchPopup_{};
+    lg::PopUpButton settingsPrivateSearchPopup_{};
     lg::PopUpButton settingsNewWinPopup_{};
     lg::PopUpButton settingsNewTabPopup_{};
     lg::PopUpButton settingsDownloadsPopup_{};
-    lg::TextEditState settingsHomepageEdit_{};
-    bool settingsHomepageFocused_ = false;
+    lg::TextField settingsHomepage_{};
+    SettingsUIState settingsUI_{};
+    float settingsPaneHeightFor(int pane) const;
+    float tabsSettingsContentHeight() const;
+    void tickSettingsAnimations(float dt);
+    void configureSettingsForms();
+    void layoutSettingsForms(lg::Rect sheet);
+    bool settingsFormsInput(const lg::InputEvent&, const lg::ElementContext&, lg::Rect sheet);
+    void drawSettingsForms(const lg::ElementContext&, lg::DrawList&, const lg::ThemeColors&, lg::Rect sheet);
+    size_t addressFavoriteCount() const;
     int activeExtensionPopoverIdx_ = -1;
+    struct ExtensionPopoverSnapshot {
+        lg::Rect box;
+        lg::Vec2 anchor;
+        std::string title, version;
+    };
+    std::optional<ExtensionPopoverSnapshot> closingExtensionPopover_;
     std::unique_ptr<WebTab> extensionPopupTab_;
     lg::Image extensionPopupFrame_;
     std::string extensionPopupUrl_;
     lg::Spring1D extensionPopoverAnim_{0.0f, 0.27f, 0.56f};
     bool startShowAll_ = false;
+    TimedFloat startFavoritesExpansion_{};
+    bool privacyReportInput(const lg::InputEvent&);
     int privacyTabMode_ = 0; // 0 = Websites, 1 = Trackers
+    lg::TextEditState reportFilter_;
+    lg::Rect reportClear_, reportList_, reportDetail_;
+    std::string selectedReportHost_[2];
+    bool reportFocused_ = false;
+    float reportListScroll_ = 0, reportDetailScroll_ = 0, reportListMax_ = 0, reportDetailMax_ = 0;
+    std::vector<std::pair<lg::Rect,std::string>> reportRows_;
     bool findBarFocused_ = false;
     lg::Spring1D findBarFocusAnim_{0.0f, 0.22f, 0.85f};
     lg::Rect findBarClearBtnRect_{};
@@ -378,22 +693,126 @@ private:
     bool historySearchFocused_ = false;
     lg::Rect historySearchRect_{};
     lg::Rect historyClearBtnRect_{};
-    std::vector<std::pair<std::string, lg::Rect>> historyRowRects_;
-    std::vector<std::pair<std::string, lg::Rect>> historyDeleteRects_;
+    uint64_t historyOutlineRevision_ = uint64_t(-1);
+    std::string historyOutlineQuery_, historyOutlineDay_;
+    std::string historyContextId_;
+    bool historyInitializedExpansion_ = false;
+    bool historyActivateNewTab_ = false, historyClearPressed_ = false;
+    float historyOutlineWidth_ = 0;
+    void configureHistoryPage();
+    void syncHistoryOutline();
+    bool historyPageInput(const lg::InputEvent&);
+    void openHistorySelection(const std::vector<std::string>& ids, bool newTab);
+    void removeHistorySelection(const std::vector<std::string>& ids);
+    void openHistoryContextMenu(const std::string& id, lg::Vec2 point);
     bool clearHistorySheetOpen_ = false;
-    int clearHistoryRangeIdx_ = 3; // 0=LastHour, 1=Today, 2=TodayAndYesterday, 3=AllHistory
+    int clearHistoryRangeIdx_ = 0;
+    lg::PopUpButton clearHistoryRangePopup_;
+    lg::AlertPresenter clearHistoryHelpAlert_;
+    int clearHistoryPressed_ = 0;
+    bool clearHistoryInput(const lg::InputEvent&);
+    void confirmClearHistory();
 
     // Settings Sheet (6 tabs: General, Search, Privacy, Websites, Extensions, Advanced)
     bool settingsSheetOpen_ = false;
     int settingsTab_ = 0;
-    int settingsWebsiteCatIdx_ = 0;
+    AISettingsPane aiSettingsPane_;
+    lg::AlertPresenter aiGateAlert_;
+    void tickAIGate();
+    int settingsWebsiteCatIdx_ = 1;
+    std::string settingsWebsiteSelection_;
+    lg::ScrollView settingsWebsiteScroll_;
+    lg::Rect settingsWebsiteRemove_;
+    lg::PopUpButton settingsWebsiteDefault_;
+    std::unordered_map<std::string, lg::PopUpButton> settingsWebsitePopups_;
+    std::vector<std::pair<std::string, lg::Rect>> settingsWebsiteRows_;
+    void drawWebsiteSettingsPane(const lg::ElementContext&, lg::DrawList&, const lg::ThemeColors&, lg::Rect);
+    bool websiteSettingsPaneInput(const lg::InputEvent&, const lg::ElementContext&, lg::Rect);
+    void applyWebsitePolicyChange(WebsitePolicy policy);
+    void resetWebsitePolicyControls();
     int settingsSelectedExtIdx_ = 0;
+    std::string settingsSelectedExtID_;
+    lg::ScrollView extensionSettingsScroll_, extensionDetailScroll_;
+    struct AIGenerationResult {
+        bool done=false;
+        std::string result,error;
+    };
+    struct DescribedPreview {
+        DescribedExtensionDraft draft;
+        std::optional<std::string> installedID;
+    };
+    lg::ModalSheet describeSheet_;
+    lg::TextArea describePrompt_,describedChange_;
+    std::array<lg::Rect,4> describeCategoryRects_,describeExampleRects_;
+    lg::Rect describeNext_,describeCancel_,describeBack_,describeSettingsButton_;
+    std::vector<std::string> describeExamples_;
+    int describeCategory_=-1;
+    bool describeSubmitted_=false,describedEditingPreview_=false;
+    std::shared_ptr<AICompletion> describedGeneration_;
+    std::shared_ptr<AIGenerationResult> describedResult_,describedInstallResult_;
+    std::optional<DescribedPreview> describedPreview_;
+    std::string describeError_,describedInstallError_;
+    bool describedGeneratingEdit_=false;
+    lg::Rect describedBannerSave_,describedBannerEdit_;
+    void openDescribePanel();
+    bool describePanelInput(const lg::InputEvent&);
+    void drawDescribePanel(const lg::ElementContext&,lg::DrawList&,lg::Renderer&);
+    void beginDescribedGeneration(std::string, bool edit);
+    void tickDescribedGeneration();
+    void openDescribedDraft(DescribedExtensionDraft,std::string,bool preview);
+    void previewDescribed(DescribedExtensionDraft,std::optional<std::string>);
+    void saveDescribedPreview();
+    bool describedBannerInput(const lg::InputEvent&);
+    void drawDescribedBanner(const lg::ElementContext&,lg::DrawList&,const lg::ThemeColors&);
+    lg::Rect describedBannerBounds() const;
+    lg::ModalSheet describedEditorSheet_;
+    std::optional<DescribedExtensionDraft> describedEditorDraft_;
+    std::string describedEditorID_;
+    lg::TextEditState describedName_;
+    bool describedNameFocused_ = false;
+    lg::Rect describedNameRect_, describedSaveRect_, describedCancelRect_, describedDeleteRect_, extensionEditRect_;
+    lg::ScrollView describedEditorScroll_;
+    std::vector<lg::PopUpButton> describedSiteControls_;
+    void openDescribedEditor(const InstalledExtension&);
+    bool describedEditorInput(const lg::InputEvent&);
+    void drawDescribedEditor(const lg::ElementContext&,lg::DrawList&,lg::Renderer&,const lg::ThemeColors&);
+    lg::ContextMenu addExtensionsMenu_;
+    lg::AlertPresenter extensionManagementAlert_;
+    lg::Rect extensionAddRow_, extensionUninstallRect_, extensionClearStorageRect_, extensionPrivateRect_;
+    std::vector<std::pair<std::string, lg::Rect>> extensionSettingsRows_;
+    bool extensionAddPressed_ = false;
+    void promptLocalExtension(bool archive);
+    void openChromeWebStore();
+    void tickExtensionInstall();
+    void confirmExtensionAction(const InstalledExtension&, bool clearStorage);
+    bool extensionSettingsInput(const lg::InputEvent&);
+    void drawExtensionSettingsPane(const lg::ElementContext&, lg::DrawList&, const lg::ThemeColors&, lg::Rect);
     bool extensionPopupLoading_ = false;
+
+    // Pointer-capture press targets (all push buttons / checkboxes / cards trigger on MouseUp inside bounds)
+    uint64_t webDragSlot_ = 0;
+    int uiPressKind_ = 0;      // Main-window button press target (FindBar, Sidebar, Overview, StartPage)
+    int uiPressIndex_ = -1;
+    int popoverPressKind_ = 0; // Transient popover press target (WebsiteSettings, ExtensionPopover, EditPopover)
+    int popoverPressIndex_ = -1;
+    bool extensionPopupPointerDown_ = false;
+    int fileDialogPressKind_ = 0;
+    int fileDialogPressIndex_ = -1;
+    int addressPressKind_ = 0;
+    int addressPressIndex_ = -1;
+    int favoriteDialogPress_ = 0;
+    int describeBannerPress_ = 0;
+    int describePanelPressKind_ = 0;
+    int describePanelPressIndex_ = -1;
+    bool historySearchClearPressed_ = false;
+    void clearUiPressState();
 
     // Popovers & Sheets on top of BrowserToolbar
     bool editPopoverOpen_ = false;
     bool privacySheetOpen_ = false;
     bool websiteSettingsOpen_ = false;
+    std::optional<lg::InputEvent::Type> popoverRelease_;
+    bool transientPopoverInput(const lg::InputEvent&);
     lg::Spring1D editPopoverAnim_{0.0f, 0.27f, 0.56f};
     lg::Spring1D privacySheetAnim_{0.0f, 0.28f, 0.72f};
     lg::Spring1D websiteSettingsAnim_{0.0f, 0.27f, 0.56f};
@@ -403,22 +822,92 @@ private:
     bool showRecentlyViewed_ = true;
     bool showPrivacyReport_ = true;
     bool choosingWallpaper_ = false;
+    enum class BookmarkFile { None, Import, Export };
+    BookmarkFile bookmarkFile_ = BookmarkFile::None;
+    std::string bookmarkFileError_;
+    std::vector<BrowserImportProfile> importProfiles_;
+    std::vector<BrowserImportProfile> selectedBrowserProfiles_;
+    lg::PopUpButton importProfilePopup_;
+    std::optional<BrowserImportScan> importScan_;
+    std::future<BrowserImportScan> importScanFuture_;
+    std::shared_ptr<ExtensionImportJob> importJob_;
+    bool importScanning_ = false;
+    bool importSelection_[4] = {};
+    void beginProfileImport(const std::filesystem::path& path);
+    void finishProfileImport();
+    size_t importItemCount(int index) const;
     bool showBackgroundImg_ = false;
     int selectedWallpaperIdx_ = 0;
+    float wallpaperOffset_ = 0;
+    struct StartLayout {
+        float x, width, top, favoritesY, recentY, privacyY;
+        int count;
+        bool recent, privacy;
+        lg::Rect tile(int index) const;
+        lg::Rect card(int index) const;
+    };
+    struct StartPress {
+        int source = -1, target = -1;
+        bool recent = false, middle = false, badge = false, dragging = false, pill = false;
+        lg::Vec2 down{}, grab{};
+        std::string url;
+    } startPress_;
+    struct TileMotion { TimedFloat x, y; };
+    std::vector<TileMotion> tileMotion_;
+    bool startOption_ = false;
+    lg::ContextMenu startMenu_;
+    lg::ModalSheet favoriteSheet_;
+    lg::TextEditState favoriteEdit_;
+    lg::Rect favoriteClear_{};
+    std::string menuUrl_, menuTitle_;
+    int menuIndex_ = -1;
+    bool editingAddress_ = false;
+    StartLayout startLayout(float offsetY) const;
+    float startPageVisualScrollY() const;
+    lg::Rect recentPill(lg::Rect card) const;
+    bool startInput(const lg::InputEvent&);
+    bool favoriteDialogInput(const lg::InputEvent&);
+    void drawFavoriteDialog(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const lg::ThemeColors&);
+    void drawStartTiles(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const StartLayout&, lg::Vec4 clip);
+    lg::Image startWallpaper() const;
+    struct AddressRow {
+        OmniboxSuggestion item;
+        std::string header;
+        float y, height;
+    };
+    std::vector<AddressRow> addressRows_;
+    int addressSelected_ = 0;
+    std::string addressQuery_;
+    lg::Vec2 addressLastPointer_{};
+    void updateAddressSuggestions(const std::string& text);
+    std::vector<ReadingItem> addressReadingList() const;
+    float addressFavoritesRows() const;
+    void updateAddressFavoritesHeight();
+    bool handleAddressKey(const lg::InputEvent& ev);
+    void commitAddressRow(int index);
     bool addressPopoverShowAll_ = false;
     TimedFloat addressPopoverExpand_{};
 
     // Website Settings & Zoom state
     int zoomPercent_ = 100;
     bool wsContentBlockers_ = true;
-    bool wsReaderAuto_ = false;
-    bool wsAllowPopups_ = false;
+    bool wsAdaptiveDark_ = false;
 
     // Per-tab navigation history & live CEF OSR web tabs (parallel to bar_.tabs)
     std::vector<TabHistory> histories_;
     std::vector<WebTabSlot> webTabs_;
+    struct ToolbarHistory {
+        uint64_t slot = 0, navigation = 0;
+        int width = 0, height = 0, offset = 0, available = 0;
+        float x = 0, scale = 1;
+        int zoomPercent = 100;
+        std::vector<uint8_t> rows;
+        lg::Image strip;
+        int fixedLeft = 0, fixedRight = 0;
+    } toolbarHistory_;
     std::mutex pendingNewTabMu_;
-    std::vector<std::pair<uint64_t, std::string>> pendingNewTabUrls_;
+    struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };
+    std::vector<PageOpen> pendingNewTabUrls_;
     std::unordered_map<uint32_t, int> cefDownloadIdx_;
 
     // Content datasets
@@ -434,9 +923,18 @@ private:
     void setupToolbar();
     void ensureAssetsLoaded(lg::Renderer& renderer);
     void syncNavState();
+    void syncActiveLoadingProgress();
+    void stepHistory(bool forward);
+    void stepShellHistory(bool forward);
+    void prepareHistoryMenu(bool forward, bool alternate, std::vector<lg::ContextMenu::Item>& items);
     void syncHistoriesSize();
     void syncWebTabsSize();
     bool reopenClosedTab(int index);
+    WebTabCallbacks callbacksForTab(uint64_t sid);
+    void moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor = false);
+    void removeTab(int idx, bool remember);
+    void openLinkInTab(uint64_t opener, const std::string& url, bool activate = true);
+    void reloadTabs(bool ignoreCache = false);
     int findTabIndexBySlotId(uint64_t slotId) const;
     void updateTabAudioIndicator(int idx);
     void openWebContextMenu(const WebContextMenuParams& params);
@@ -449,12 +947,20 @@ private:
     float currentSidebarProgress() const;
     float currentSidebarVisibleW() const;
     lg::Rect contentBounds() const;
+    float chromeBottom() const;
+    float pageTop() const;
+    lg::Rect webBounds() const;
+    lg::Rect pageBannerBounds() const;
+    float lastBannerHeight_ = 0;
+    void resizeWebTabs();
+    void updateFindQuery();
+    uint64_t findTabId_ = 0;
     lg::Rect startPageEditButtonRect() const;
     lg::Rect editPopoverBoxRect() const;
     lg::Rect websiteSettingsBoxRect() const;
+    lg::PopoverTransform websiteSettingsTransform(lg::Rect box) const;
     lg::Rect overviewSearchRect() const;
     lg::Rect findBarRect() const;
-    float privacyCardTop() const;
     lg::Rect privacyShowMoreRect() const;
 
     struct OverviewGridLayout {
@@ -472,6 +978,7 @@ private:
         }
     };
     OverviewGridLayout computeOverviewGrid(const lg::Rect& cb) const;
+    std::vector<int> overviewVisibleTabs() const;
 
     void dismissPopovers();
     void drawDomainIcon(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer,
@@ -488,12 +995,14 @@ private:
     void drawWebsiteSettingsPopover(const lg::ElementContext& ctx, lg::DrawList& out, const lg::ThemeColors& tc);
     void drawStartPageEditPopover(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
     void drawPrivacyReportSheet(const lg::ElementContext& ctx, lg::DrawList& out, const lg::ThemeColors& tc);
+    void syncSettingsToolbar(lg::Rect sheet);
     void drawSettingsSheet(const lg::ElementContext& ctx, lg::DrawList& out, const lg::ThemeColors& tc);
     void drawClearHistorySheet(const lg::ElementContext& ctx, lg::DrawList& out, const lg::ThemeColors& tc);
     void drawJsDialogSheet(const lg::ElementContext& ctx, lg::DrawList& out, const lg::ThemeColors& tc);
     void drawFileDialogSheet(const lg::ElementContext& ctx, lg::DrawList& out, const lg::ThemeColors& tc);
     void drawExtensionPopover(const lg::ElementContext& ctx, lg::DrawList& out, const lg::ThemeColors& tc);
     lg::Rect extensionPopoverBoxRect() const;
+    float extensionPopoverAnchorX() const;
     void drawAddressPanelContent(const lg::ElementContext& ctx, lg::DrawList& out, lg::Rect box);
     void handleAddressPanelInput(const lg::InputEvent& ev, lg::Rect box);
 };

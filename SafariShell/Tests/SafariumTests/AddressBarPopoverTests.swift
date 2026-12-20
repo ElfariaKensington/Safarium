@@ -1168,6 +1168,34 @@ final class AddressBarPopoverTests: HermeticTestCase {
         XCTAssertEqual(popover.selectedIndex, 0)
     }
 
+    func testVisibilitySuppressionSurvivesReopeningDuringDismissal() {
+        let savedMotion = MotionPreference.overrideForTesting
+        MotionPreference.overrideForTesting = false
+        defer { MotionPreference.overrideForTesting = savedMotion }
+        let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1000, height: 700),
+                           styleMask: [.titled], backing: .buffered, defer: false)
+        let anchor = NSView(frame: NSRect(x: 200, y: 630, width: 420, height: 32))
+        win.contentView?.addSubview(anchor)
+        let popover = AddressBarPopoverController()
+        var visibility: [Bool] = []
+        popover.onVisibilityChanged = { visibility.append($0) }
+        func show() {
+            popover.show(below: anchor, in: win, query: "example", isDark: false,
+                         isPrivate: true, recentGroups: [], openTabs: [], activeDomain: "")
+        }
+        defer { popover.close(animated: false) }
+
+        show()
+        XCTAssertEqual(visibility.last, true)
+        popover.close(animated: true)
+        show()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        XCTAssertTrue(popover.isShown)
+        XCTAssertEqual(visibility.last, true)
+        popover.close(animated: false)
+        XCTAssertEqual(visibility.last, false)
+    }
+
     func testPopoverHeightAdaptsDynamicallyToSuggestionCount() throws {
         seedHistory([
             (title: "Alpha One", url: "https://alpha1.example/one"),

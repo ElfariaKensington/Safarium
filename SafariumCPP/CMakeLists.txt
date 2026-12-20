@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(SafariumCPP LANGUAGES CXX)
 
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -39,20 +45,96 @@ set_source_files_properties("${BROWSER_CORE}/SXPrivacyEngine.mm" PROPERTIES LANG
 if(WIN32)
     # CEF 158's sandbox bootstrap loads the matching client DLL by basename.
     add_library(SafariumCPP SHARED)
-    set_target_properties(SafariumCPP PROPERTIES PREFIX "")
+    set_target_properties(SafariumCPP PROPERTIES PREFIX "" OUTPUT_NAME "Safarium")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/safarium.rc")
+        target_sources(SafariumCPP PRIVATE resources/safarium.rc)
+    endif()
 else()
     add_executable(SafariumCPP)
+    if(UNIX AND NOT APPLE)
+        set_target_properties(SafariumCPP PROPERTIES OUTPUT_NAME "Safarium")
+    endif()
 endif()
-target_sources(SafariumCPP PRIVATE
+# Local metadata client for the explicitly approved AI gate operations.
+add_executable(SafariumAIClient src/ai_gate_client.cpp src/ai_gate_transport.cpp)
+set_target_properties(SafariumAIClient PROPERTIES OUTPUT_NAME "safarium-ai")
+target_include_directories(SafariumAIClient PRIVATE src)
+find_package(Threads REQUIRED)
+target_link_libraries(SafariumAIClient PRIVATE Threads::Threads)
+if(WIN32)
+    target_compile_definitions(SafariumAIClient PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(SafariumAIClient PRIVATE advapi32 bcrypt)
+    if(MINGW)
+        target_link_options(SafariumAIClient PRIVATE -static)
+    endif()
+endif()
+add_dependencies(SafariumCPP SafariumAIClient)
+
+set(SAFARIUM_RUNTIME_SOURCES
     "${BROWSER_CORE}/SXPrivacyEngine.mm"
-    src/main.cpp
     src/browser_toolbar.cpp
+    src/separate_strip.cpp
+    src/vertical_rail.cpp
+    src/tab_layouts.cpp
     src/browser_settings.cpp
+    src/settings_forms.cpp
     src/browsing_stores.cpp
+    src/bookmark_import.cpp
+    src/extension_compatibility.cpp
+    src/extension_import_job.cpp
+    src/local_extension_install.cpp
+    src/extension_settings.cpp
+    src/ai_provider.cpp
+    src/cli_provider.cpp
+    src/ai_workflow.cpp
+    src/ai_settings.cpp
+    src/ai_gate.cpp
+    src/ai_gate_transport.cpp
+    src/ai_gate_integration.cpp
+    src/described_extension.cpp
+    src/described_extension_installation.cpp
+    src/trackpad_replay.cpp
+    src/notify_plan.cpp
+    src/notify_page.cpp
+    src/notify_panel.cpp
+    src/notify_banner.cpp
+    src/notify_actions.cpp
     src/privacy_engine.cpp
+    src/privacy_report.cpp
     src/web_engine_cef.cpp
+    src/mock_browser.cpp
+    src/site_data_cef.cpp
+    src/website_data.cpp
+    src/distraction_dust.cpp src/video_overlay.cpp
+    src/favorites_bar.cpp
+    src/start_page.cpp
+    src/touch_discovery.cpp
+    src/touch_fetch.cpp
+    src/touch_artwork.cpp
+    src/favorite_icons.cpp
+    src/page_pinch.cpp
+    src/pull_refresh.cpp
+    src/elastic_scroll.cpp
+    src/swipe_navigation.cpp
+    src/page_gestures.cpp
+    src/fullscreen_zoom.cpp
+    src/page_failure.cpp
+    src/customize_sheet.cpp
+    src/toolbar_customization.cpp
+    src/toolbar_actions.cpp
+    src/application_menu.cpp
+    src/website_settings_pane.cpp
+    src/private_lock.cpp
+    src/history_page.cpp
     src/safarium_app.cpp
 )
+if(APPLE)
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/cef_application_mac.mm src/tab_drop_window_mac.mm src/fullscreen_mac.mm)
+    set_source_files_properties(src/fullscreen_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+else()
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp)
+endif()
+target_sources(SafariumCPP PRIVATE src/main.cpp ${SAFARIUM_RUNTIME_SOURCES})
 
 target_include_directories(SafariumCPP PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${BROWSER_CORE}")
 target_link_libraries(SafariumCPP PRIVATE LiquidGlass)
@@ -73,14 +155,30 @@ else()
 endif()
 target_link_libraries(SafariumCPP PRIVATE SQLite3::SQLite3)
 if(WIN32)
-    target_link_libraries(SafariumCPP PRIVATE shlwapi bcrypt shell32)
+    target_link_libraries(SafariumCPP PRIVATE shlwapi bcrypt shell32 advapi32)
     target_compile_definitions(SafariumCPP PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     if(MINGW)
         target_link_options(SafariumCPP PRIVATE -static)
     endif()
+elseif(APPLE)
+    target_link_libraries(SafariumCPP PRIVATE
+        "-framework Security"
+        "-framework CoreImage"
+        "-framework ImageIO"
+        "-framework IOSurface"
+        "-weak_framework ScreenCaptureKit")
 elseif(UNIX AND NOT APPLE)
     find_package(Threads REQUIRED)
-    target_link_libraries(SafariumCPP PRIVATE Threads::Threads)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
+        if(LIBSECRET_FOUND)
+            target_compile_definitions(SafariumCPP PRIVATE SAFARIUM_HAVE_LIBSECRET=1)
+            target_link_libraries(SafariumCPP PRIVATE PkgConfig::LIBSECRET)
+        endif()
+    endif()
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(SafariumCPP PRIVATE Threads::Threads OpenSSL::Crypto)
 endif()
 
 # Cross-platform Chromium Embedded Framework (CEF) OSR engine integration (macOS, Windows, Linux)
@@ -200,7 +298,7 @@ if(SAFARIUM_CEF_ROOT AND EXISTS "${SAFARIUM_CEF_ROOT}/include/cef_app.h" AND _sa
         endif()
         add_custom_command(TARGET SafariumCPP POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${SAFARIUM_CEF_ROOT}/Release/bootstrap.exe" "$<TARGET_FILE_DIR:SafariumCPP>/SafariumCPP.exe")
+                "${SAFARIUM_CEF_ROOT}/Release/bootstrap.exe" "$<TARGET_FILE_DIR:SafariumCPP>/Safarium.exe")
         foreach(notice LICENSE.txt CREDITS.html)
             if(EXISTS "${SAFARIUM_CEF_ROOT}/${notice}")
                 add_custom_command(TARGET SafariumCPP POST_BUILD
@@ -268,6 +366,9 @@ add_custom_command(TARGET SafariumCPP POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/Assets/Components"
         "$<TARGET_FILE_DIR:SafariumCPP>/Assets/Components"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/AppIcon.icns"
+        "$<TARGET_FILE_DIR:SafariumCPP>/Assets/AppIcon.icns"
     COMMENT "Copying LiquidGlass shader and SafariShell components"
 )
 
@@ -275,9 +376,12 @@ if(APPLE)
     target_compile_definitions(SafariumCPP PRIVATE SAFARIUM_BUNDLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../build/Safarium.app")
 endif()
 include(cmake/DistractionScripts.cmake)
+include(cmake/FullscreenVideo.cmake)
+include(cmake/NotifyPage.cmake)
+include(cmake/WebElements.cmake)
 
 if(WIN32)
-    set(launch_path "$<TARGET_FILE_DIR:SafariumCPP>/SafariumCPP.exe")
+    set(launch_path "$<TARGET_FILE_DIR:SafariumCPP>/Safarium.exe")
 else()
     set(launch_path "$<TARGET_FILE:SafariumCPP>")
 endif()
@@ -289,7 +393,20 @@ add_custom_target(preview
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(SafariumStoreTests tests/stores.cpp src/browser_settings.cpp src/browsing_stores.cpp
+    add_executable(SafariumAIGateTests tests/ai_gate.cpp src/ai_gate.cpp src/ai_gate_transport.cpp)
+    target_include_directories(SafariumAIGateTests PRIVATE src)
+    target_link_libraries(SafariumAIGateTests PRIVATE Threads::Threads)
+    if(WIN32)
+        target_compile_definitions(SafariumAIGateTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(SafariumAIGateTests PRIVATE bcrypt advapi32)
+        if(MINGW)
+            target_link_options(SafariumAIGateTests PRIVATE -static)
+        endif()
+    endif()
+    add_test(NAME SafariumAIGateTests COMMAND SafariumAIGateTests)
+    set_tests_properties(SafariumAIGateTests PROPERTIES TIMEOUT 20)
+
+    add_executable(SafariumStoreTests tests/stores.cpp src/bookmark_import.cpp src/extension_compatibility.cpp src/described_extension.cpp src/notify_plan.cpp src/touch_discovery.cpp src/touch_artwork.cpp src/toolbar_customization.cpp src/browser_settings.cpp src/browsing_stores.cpp
         src/privacy_engine.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
     target_include_directories(SafariumStoreTests PRIVATE src "${BROWSER_CORE}")
     target_link_libraries(SafariumStoreTests PRIVATE SQLite3::SQLite3)
@@ -302,14 +419,41 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME SafariumStoreTests COMMAND SafariumStoreTests)
 
-    add_executable(SafariumTabTests tests/tabs.cpp src/browser_toolbar.cpp)
-    target_include_directories(SafariumTabTests PRIVATE src)
+    add_executable(SafariumTabTests tests/tabs.cpp src/trackpad_replay.cpp src/website_data.cpp src/distraction_dust.cpp src/video_overlay.cpp src/page_pinch.cpp src/pull_refresh.cpp src/elastic_scroll.cpp src/swipe_navigation.cpp src/browser_toolbar.cpp src/separate_strip.cpp src/vertical_rail.cpp src/toolbar_customization.cpp
+        src/browser_settings.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
+    target_include_directories(SafariumTabTests PRIVATE src "${BROWSER_CORE}")
     target_link_libraries(SafariumTabTests PRIVATE LiquidGlass)
     if(WIN32)
         target_compile_definitions(SafariumTabTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(SafariumTabTests PRIVATE bcrypt)
         if(MINGW)
             target_link_options(SafariumTabTests PRIVATE -static)
         endif()
     endif()
     add_test(NAME SafariumTabTests COMMAND SafariumTabTests)
+
+    if(APPLE)
+        option(SAFARIUM_TEST_CEF "Test live tabs with the local Safarium.app framework and helper" OFF)
+        if(SAFARIUM_TEST_CEF)
+            add_executable(SafariumLiveTabTests tests/live_tabs.cpp ${SAFARIUM_RUNTIME_SOURCES})
+            target_include_directories(SafariumLiveTabTests PRIVATE src "${BROWSER_CORE}"
+                "${SAFARIUM_CEF_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}")
+            target_compile_definitions(SafariumLiveTabTests PRIVATE
+                SAFARIUM_BUNDLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../build/Safarium.app")
+            target_link_libraries(SafariumLiveTabTests PRIVATE LiquidGlass SQLite3::SQLite3 "${_safarium_cef_wrapper_target}"
+                "-framework Security" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-weak_framework ScreenCaptureKit")
+            # Use Chromium's test mode so CTest owns the timeout on a busy build host.
+            add_test(NAME SafariumLiveTabTests COMMAND SafariumLiveTabTests --test-type)
+            find_package(Python3 COMPONENTS Interpreter QUIET)
+            if(Python3_Interpreter_FOUND)
+                add_test(NAME SafariumNotifyLiveTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
+                    "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+                set_tests_properties(SafariumNotifyLiveTests PROPERTIES TIMEOUT 60
+                    FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            endif()
+            set_tests_properties(SafariumLiveTabTests PROPERTIES TIMEOUT 60
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+        endif()
+    endif()
 endif()

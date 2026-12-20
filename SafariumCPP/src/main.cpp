@@ -1,3 +1,4 @@
+#include "fullscreen_controller.hpp"
 #include "safarium_app.hpp"
 #include "web_engine.hpp"
 
@@ -20,10 +21,15 @@ int main(int argc, char** argv) {
     safarium::SafariumApp app;
     if (!engine.initialize(argc, argv, sandbox, &app.privacyEngine(),
                            app.settingsStore().data().downloadsLocation)) {
-        return 1;
+        engine.enableMockFallback();
     }
+#ifdef __APPLE__
+    safarium::installBrowserFullscreenToolbarHandling();
+#endif
     app.openInitialTabs(true);
-    const int status = lg::runPlatformApp(app);
+    const int status = lg::runPlatformApp(app, app.configureNativeApplication());
+    lg::clearApplicationMenuBar();
+    lg::setNotificationActivationCallback({});
     app.closeWebTabs();
     engine.shutdown();
     return status;

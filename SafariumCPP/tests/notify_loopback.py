@@ -1,0 +1,85 @@
+"""Launch the live Notify Me test against a process-local HTTP fixture."""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from tempfile import TemporaryDirectory
+from threading import Thread
+import os
+import json
+import subprocess
+import sys
+
+
+PAGE = b'''<!doctype html>
+<html lang="en">
+<head><title>Local test</title></head>
+<body><main><h1>Store</h1><p id="price">Price: $79.00</p></main></body>
+</html>'''
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        if self.path != "/index.html":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(PAGE)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(PAGE)
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > 60000:
+            self.send_error(400)
+            return
+        request = json.loads(self.rfile.read(length))
+        messages = request.get("messages", [])
+        instruction = messages[0]["content"]
+        data = json.loads(messages[-1]["content"])
+        if "read-only website notification" in instruction:
+            elements = data["elements"]
+            result = {"mode": "review", "evidenceIDs": [elements[0]["id"]],
+                      "summary": "Notify when the local store listing is appealing."}
+        elif "Verify the user's alert" in instruction:
+            elements = data["elements"]
+            item = next(x for x in elements if "Price" in x["text"])
+            result = {"status": "met", "evidence": [{"id": item["id"], "quote": "Price"}]}
+        else:
+            result = {"name": "Reviewed fixture", "summary": "A local stylesheet.",
+                      "sites": ["example.test"],
+                      "files": {"manifest.json": json.dumps({"manifest_version": 3, "name": "Reviewed fixture",
+                          "version": "1.0", "action": {"default_popup": "popup.html"}}),
+                          "popup.html": "<!doctype html><title>Fixture</title><p>Fixture</p>"}}
+        payload = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def main(command):
+    if not command:
+        raise SystemExit("Usage: notify_loopback.py <live-test-command> [args...]")
+    with TemporaryDirectory(prefix="SafariumNotify-") as profile:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                env = dict(os.environ, SAFARIUM_PROFILE_DIR=profile,
+                           SAFARIUM_FIXTURE_URL=f"http://127.0.0.1:{server.server_port}/index.html")
+                return subprocess.run(command, env=env, check=False).returncode
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

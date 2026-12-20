@@ -1,8 +1,10 @@
 #include "browser_settings.hpp"
 #include "json_lite.hpp"
+#include "SXPrivacyEngine.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -83,6 +85,13 @@ std::string BrowserSettingsStore::appSupportDir() {
 #endif
 }
 
+std::string BrowserSettingsStore::iconCacheDir() {
+#if defined(__APPLE__)
+    if (!std::getenv("SAFARIUM_PROFILE_DIR")) return userHomeDir() + "/Library/Caches/Safarium";
+#endif
+    return appSupportDir() + "/Cache";
+}
+
 std::string BrowserSettingsStore::normalizeHost(const std::string& rawHost) {
     std::string h = extractHost(rawHost);
     if (h.rfind("www.", 0) == 0 && h.size() > 4) h = h.substr(4);
@@ -103,6 +112,8 @@ const std::vector<SearchEngineInfo>& BrowserSettingsStore::searchEngines() {
         {SearchEngineId::Bing,       "Bing",       "www.bing.com",       "/search?q="},
         {SearchEngineId::Yahoo,      "Yahoo",      "search.yahoo.com",   "/search?p="},
         {SearchEngineId::Ecosia,     "Ecosia",     "www.ecosia.org",     "/search?q="},
+        {SearchEngineId::Perplexity, "Perplexity", "www.perplexity.ai",  "/search?q="},
+        {SearchEngineId::Kagi,       "Kagi",       "kagi.com",           "/search?q="},
         {SearchEngineId::Startpage,  "Startpage",  "www.startpage.com",  "/do/search?q="},
         {SearchEngineId::Brave,      "Brave",      "search.brave.com",   "/search?q="},
     };
@@ -123,8 +134,6 @@ std::string BrowserSettingsStore::urlEncode(const std::string& text) {
     for (unsigned char c : text) {
         if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
             out.push_back(static_cast<char>(c));
-        } else if (c == ' ') {
-            out.push_back('+');
         } else {
             char buf[4];
             std::snprintf(buf, sizeof(buf), "%%%02X", c);
@@ -148,49 +157,176 @@ std::string BrowserSettingsStore::extractHost(const std::string& url) {
     auto at = s.rfind('@');
     if (at != std::string::npos) s = s.substr(at + 1);
     auto colon = s.rfind(':');
-    if (colon != std::string::npos) s = s.substr(0, colon);
+    if (colon != std::string::npos && (s.front() != '[' || s.find(']') < colon) &&
+        (s.front() == '[' || s.find(':') == colon)) s.resize(colon);
     return toLowerCopy(s);
 }
 
+// Split only the authority. A port or a dot in the path must not affect host classification.
+static bool validAuthority(std::string_view authority) {
+    if (authority.empty() || authority.find_first_of(" \t\r\n\\") != std::string_view::npos) return false;
+    if (auto at = authority.rfind('@'); at != std::string_view::npos) authority.remove_prefix(at + 1);
+    if (authority.empty()) return false;
+    if (authority.front() == '[') {
+        auto end = authority.find(']');
+        if (end == std::string_view::npos || authority.substr(1, end - 1).find(':') == std::string_view::npos)
+            return false;
+        authority.remove_prefix(end + 1);
+        if (authority.empty()) return true;
+        if (authority.front() != ':') return false;
+    } else {
+        auto colon = authority.find(':');
+        if (colon == 0 || authority.find_first_of("[]") != std::string_view::npos) return false;
+        if (colon == std::string_view::npos) return true;
+        authority.remove_prefix(colon);
+    }
+    authority.remove_prefix(1);
+    return !authority.empty() && authority.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+bool BrowserSettingsStore::isLocalHostInput(const std::string& input) {
+    auto authority = input.substr(0, input.find_first_of("/?#"));
+    return validAuthority(authority) && authority.find('@') == std::string::npos &&
+           sx::privacy::IsIPAddressOrLocalhost(extractHost(authority));
+}
+
 std::string BrowserSettingsStore::resolveInputToUrl(SearchEngineId id, const std::string& rawInput) {
-    std::string s = trimCopy(rawInput);
+    const auto s = trimCopy(rawInput);
     if (s.empty()) return "safarium://start";
-
-    std::string lower = toLowerCopy(s);
-    if (lower == "start" || lower == "start page" || lower == "safarium://start") {
-        return "safarium://start";
+    const auto scheme = sx::privacy::ExtractSchemeFromURL(s);
+    const bool explicitURL = !scheme.empty() && std::isalpha(static_cast<unsigned char>(s.front())) &&
+                             s.compare(scheme.size(), 3, "://") == 0;
+    if (s.find_first_of("\t\n\r") != std::string::npos || scheme == "javascript")
+        return buildSearchUrl(id, s);
+    if (scheme == "about" || scheme == "view-source" || scheme == "mailto" || scheme == "tel" ||
+        scheme == "sms" || scheme == "facetime" || scheme == "data") return s;
+    if (explicitURL) {
+        auto start = scheme.size() + 3;
+        auto authority = std::string_view(s).substr(start, s.find_first_of("/?#", start) - start);
+        if (authority.empty() ? scheme != "https" && scheme != "http" : validAuthority(authority)) return s;
+        return buildSearchUrl(id, s);
     }
-    if (lower == "history" || lower == "safarium://history") {
-        return "safarium://history";
-    }
-    if (lower.rfind("http:", 0) == 0 || lower.rfind("https:", 0) == 0 ||
-        lower.rfind("file:", 0) == 0 || lower.rfind("safarium:", 0) == 0 ||
-        lower.rfind("about:", 0) == 0 || lower.rfind("data:", 0) == 0) {
-        return s;
-    }
-
-    bool hasSpace = (s.find(' ') != std::string::npos);
-    bool looksLikeLocalhost = (lower == "localhost" || lower.rfind("localhost:", 0) == 0 ||
-                               lower.rfind("127.0.0.1", 0) == 0);
-    bool hasDot = (s.find('.') != std::string::npos && s.front() != '.' && s.back() != '.');
-    if (!hasSpace && (looksLikeLocalhost || hasDot)) {
-        return std::string(looksLikeLocalhost ? "http:" : "https:") + "//" + s;
+    if (s.find(' ') == std::string::npos) {
+        if (isLocalHostInput(s)) return "http://" + s;
+        auto authority = std::string_view(s).substr(0, s.find_first_of("/?#"));
+        if (authority.find('.') != std::string_view::npos && validAuthority(authority)) return "https://" + s;
     }
     return buildSearchUrl(id, s);
 }
 
-SiteSettings BrowserSettingsStore::siteSettingsForHost(const std::string& host) const {
-    std::string key = normalizeHost(host);
-    auto it = data_.perSite.find(key);
-    if (it != data_.perSite.end()) return it->second;
-    SiteSettings s;
-    s.pageZoom = data_.defaultPageZoom;
-    return s;
+namespace {
+constexpr int websiteZoomLevels[] = {50,75,85,100,115,125,150,175,200,250,300};
+int permissionIndex(const std::string& value) {
+    return value == "Allow" ? 2 : value == "Deny" ? 1 : 0;
+}
+const char* permissionValue(int index) {
+    constexpr const char* values[] = {"Ask", "Deny", "Allow"};
+    return values[std::clamp(index, 0, 2)];
+}
 }
 
+int SiteSettings::policyIndex(WebsitePolicy policy) const {
+    switch (policy) {
+        case WebsitePolicy::ContentBlockers: return contentBlockers ? 0 : 1;
+        case WebsitePolicy::AutoPlay: return autoplay == "Allow All Auto-Play" ? 0 : autoplay == "Never Auto-Play" ? 2 : 1;
+        case WebsitePolicy::PageZoom: {
+            int best = 0;
+            for (int i = 1; i < int(std::size(websiteZoomLevels)); ++i)
+                if (std::abs(websiteZoomLevels[i] - pageZoom * 100) < std::abs(websiteZoomLevels[best] - pageZoom * 100)) best = i;
+            return best;
+        }
+        case WebsitePolicy::Camera: return permissionIndex(camera);
+        case WebsitePolicy::Microphone: return permissionIndex(microphone);
+        case WebsitePolicy::ScreenSharing: return permissionIndex(screenSharing);
+        case WebsitePolicy::Location: return permissionIndex(location);
+        case WebsitePolicy::Downloads: return permissionIndex(downloads);
+        case WebsitePolicy::Popups: return !popUpBlocker ? 2 : notifyBlockedPopups ? 0 : 1;
+        case WebsitePolicy::Notifications: return permissionIndex(notifications);
+        case WebsitePolicy::Count: return 0;
+    }
+    return 0;
+}
+void SiteSettings::setPolicyIndex(WebsitePolicy policy, int index) {
+    switch (policy) {
+        case WebsitePolicy::ContentBlockers: contentBlockers = index == 0; break;
+        case WebsitePolicy::AutoPlay: {
+            constexpr const char* choices[] = {"Allow All Auto-Play", "Stop Media with Sound", "Never Auto-Play"};
+            autoplay = choices[std::clamp(index, 0, 2)]; break;
+        }
+        case WebsitePolicy::PageZoom: pageZoom = websiteZoomLevels[std::clamp(index, 0, int(std::size(websiteZoomLevels)) - 1)] / 100.f; break;
+        case WebsitePolicy::Camera: camera = permissionValue(index); break;
+        case WebsitePolicy::Microphone: microphone = permissionValue(index); break;
+        case WebsitePolicy::ScreenSharing: screenSharing = permissionValue(index); break;
+        case WebsitePolicy::Location: location = permissionValue(index); break;
+        case WebsitePolicy::Downloads: downloads = permissionValue(index); break;
+        case WebsitePolicy::Popups: popUpBlocker = index != 2; notifyBlockedPopups = index == 0; break;
+        case WebsitePolicy::Notifications: notifications = permissionValue(index); break;
+        case WebsitePolicy::Count: break;
+    }
+}
+void SiteSettings::copyPolicy(WebsitePolicy policy, const SiteSettings& other) {
+    if (policy == WebsitePolicy::PageZoom) pageZoom = other.pageZoom;
+    else setPolicyIndex(policy, other.policyIndex(policy));
+}
+SiteSettings BrowserSettingsData::defaultSiteSettings() const {
+    auto site = defaultSite;
+    site.pageZoom = defaultPageZoom;
+    return site;
+}
+SiteSettings BrowserSettingsData::siteSettingsForHost(const std::string& host) const {
+    auto result = defaultSiteSettings();
+    auto found = perSite.find(BrowserSettingsStore::normalizeHost(host));
+    if (found == perSite.end()) return result;
+    const auto& record = found->second;
+    result.readerAuto = record.readerAuto;
+    result.adaptiveDarkMode = record.adaptiveDarkMode;
+    result.configuredPolicies = record.configuredPolicies;
+    for (unsigned i = 0; i < static_cast<unsigned>(WebsitePolicy::Count); ++i) {
+        auto policy = static_cast<WebsitePolicy>(i);
+        if (record.configuredPolicies & websitePolicyBit(policy)) result.copyPolicy(policy, record);
+    }
+    return result;
+}
+SiteSettings BrowserSettingsStore::siteSettingsForHost(const std::string& host) const {
+    return data_.siteSettingsForHost(host);
+}
 void BrowserSettingsStore::setSiteSettingsForHost(const std::string& host, const SiteSettings& s) {
-    if (host.empty()) return;
-    data_.perSite[normalizeHost(host)] = s;
+    const auto key = normalizeHost(host);
+    if (key.empty()) return;
+    auto previous = data_.siteSettingsForHost(key);
+    auto& record = data_.perSite[key];
+    record.readerAuto = s.readerAuto;
+    record.adaptiveDarkMode = s.adaptiveDarkMode;
+    for (unsigned i = 0; i < static_cast<unsigned>(WebsitePolicy::Count); ++i) {
+        auto policy = static_cast<WebsitePolicy>(i);
+        bool changed = policy == WebsitePolicy::PageZoom ? previous.pageZoom != s.pageZoom :
+            previous.policyIndex(policy) != s.policyIndex(policy);
+        if (changed) {
+            record.copyPolicy(policy, s);
+            record.configuredPolicies |= websitePolicyBit(policy);
+        }
+    }
+    save();
+}
+void BrowserSettingsStore::setWebsitePolicy(const std::string& host, WebsitePolicy policy, int index) {
+    const auto key = normalizeHost(host);
+    if (key.empty() || policy == WebsitePolicy::Count) return;
+    auto& record = data_.perSite[key];
+    record.setPolicyIndex(policy, index);
+    record.configuredPolicies |= websitePolicyBit(policy);
+    save();
+}
+void BrowserSettingsStore::removeWebsitePolicy(const std::string& host, WebsitePolicy policy) {
+    auto it = data_.perSite.find(normalizeHost(host));
+    if (it == data_.perSite.end()) return;
+    it->second.configuredPolicies &= ~websitePolicyBit(policy);
+    if (!it->second.configuredPolicies && !it->second.readerAuto && !it->second.adaptiveDarkMode) data_.perSite.erase(it);
+    save();
+}
+void BrowserSettingsStore::setDefaultWebsitePolicy(WebsitePolicy policy, int index) {
+    data_.defaultSite.setPolicyIndex(policy, index);
+    data_.defaultSite.configuredPolicies |= websitePolicyBit(policy);
+    if (policy == WebsitePolicy::PageZoom) data_.defaultPageZoom = data_.defaultSite.pageZoom;
     save();
 }
 
@@ -214,14 +350,28 @@ bool BrowserSettingsStore::load() {
     readStr("downloadsLocation", data_.downloadsLocation);
     readBool("openSafeFiles", data_.openSafeFiles);
     readBool("restoreSessionOnLaunch", data_.restoreSessionOnLaunch);
-
-    if (root.has("searchEngine") && root.get("searchEngine").isNumber()) {
-        int idx = root.get("searchEngine").asInt();
-        if (idx >= 0 && idx <= static_cast<int>(SearchEngineId::Brave)) {
-            data_.searchEngine = static_cast<SearchEngineId>(idx);
-        }
+    if (root.has("opensWith")) {
+        data_.opensWith = std::clamp(root.get("opensWith").asInt(0), 0, 3);
+        data_.restoreSessionOnLaunch = (data_.opensWith == 0 || data_.opensWith == 1);
+    } else {
+        data_.opensWith = data_.restoreSessionOnLaunch ? 0 : 2;
     }
+    data_.removeHistoryItems = std::clamp(root.get("removeHistoryItems").asInt(4), 0, 5);
+    data_.removeDownloadItems = std::clamp(root.get("removeDownloadItems").asInt(0), 0, 3);
+    readBool("useStockSafariAppIcon", data_.useStockSafariAppIcon);
+    readBool("useSafariAppName", data_.useSafariAppName);
+
+    auto readEngine = [&](const char* key, SearchEngineId fallback) {
+        int idx = root.get(key).asInt(static_cast<int>(fallback));
+        // The first C++ profiles used 5 and 6 for Startpage and Brave.
+        if (!root.has("searchEngineVersion") && (idx == 5 || idx == 6)) idx += 2;
+        return idx >= 0 && idx < int(searchEngines().size()) ? static_cast<SearchEngineId>(idx) : fallback;
+    };
+    data_.searchEngine = readEngine("searchEngine", SearchEngineId::Google);
+    data_.privateSearchEngine = readEngine("privateSearchEngine", SearchEngineId::DuckDuckGo);
+    readBool("samePrivateSearch", data_.samePrivateSearch);
     readBool("includeSearchSuggestions", data_.includeSearchSuggestions);
+    readBool("showFavoritesInSearch", data_.showFavoritesInSearch);
     readBool("preloadTopHit", data_.preloadTopHit);
     readBool("quickWebsiteSearch", data_.quickWebsiteSearch);
 
@@ -232,7 +382,48 @@ bool BrowserSettingsStore::load() {
     readBool("blockAllCookies", data_.blockAllCookies);
     readBool("fraudulentWebsiteWarning", data_.fraudulentWebsiteWarning);
     readBool("enablePrivacyReport", data_.enablePrivacyReport);
+    readBool("referrerTrimming", data_.referrerTrimming);
+    readBool("warnHTTP", data_.warnHTTP);
+    readBool("minFontEnabled", data_.minFontEnabled);
+    readBool("advancedFingerprint", data_.advancedFingerprint);
+    readBool("globalPrivacyControl", data_.globalPrivacyControl);
+    readBool("autofillPasswords", data_.autofillPasswords);
+    readBool("autofillAddresses", data_.autofillAddresses);
+    readBool("autofillCards", data_.autofillCards);
+    readBool("tabHighlightsAll", data_.tabHighlightsAll);
+    readBool("devAllowUnsigned", data_.devAllowUnsigned);
+    readBool("devSeparateDevTools", data_.devSeparateDevTools);
+    readBool("devDisableCache", data_.devDisableCache);
+    data_.privacyProtectionLevel = std::clamp(root.get("privacyProtectionLevel").asInt(0), 0, 1);
+    data_.advancedFingerprintScope = std::clamp(root.get("advancedFingerprintScope").asInt(1), 0, 1);
+    data_.minFontSize = std::clamp(root.get("minFontSize").asInt(0), 0, 7);
+    readStr("customStyleSheetPath", data_.customStyleSheetPath);
+    data_.defaultEncoding = std::clamp(root.get("defaultEncoding").asInt(0), 0, 4);
+    readBool("aiAllowPrivate", data_.aiAllowPrivate);
+    readBool("aiAllowScripts", data_.aiAllowScripts);
 
+    auto readLayout = [&](const char* name, ExtensionToolbarLayout& layout) {
+        const auto& value = root.get(name);
+        layout = {};
+        for (const auto& id : value.get("order").aval) if (id.isString()) layout.order.push_back(id.sval);
+        for (const auto& id : value.get("hidden").aval) if (id.isString()) layout.hidden.push_back(id.sval);
+    };
+    readLayout("extensionToolbar", data_.extensionToolbar);
+    readLayout("privateExtensionToolbar", data_.privateExtensionToolbar);
+    readStr("tabLayout",data_.tabLayout);
+    if (data_.tabLayout != "separate" && data_.tabLayout != "vertical") data_.tabLayout = "compact";
+    data_.openPagesInTabs = root.get("openPagesInTabs").asInt();
+    if (data_.openPagesInTabs < 0 || data_.openPagesInTabs > 2) data_.openPagesInTabs = 0;
+    data_.autoCloseTabs = root.get("autoCloseTabs").asInt();
+    if (data_.autoCloseTabs < 0 || data_.autoCloseTabs > 3) data_.autoCloseTabs = 0;
+    readBool("activateNewTabs",data_.activateNewTabs);
+    readBool("cmdNumberSwitch",data_.cmdNumberSwitch);
+    readBool("alwaysShowTabTitles",data_.alwaysShowTabTitles);
+    readBool("refractiveGlassToolbar", data_.refractiveGlassToolbar);
+    readNum("refractiveGlassFrost", data_.refractiveGlassFrost);
+    data_.refractiveGlassFrost = std::clamp(data_.refractiveGlassFrost, 0.0f, 24.0f);
+    readBool("disableToolbarGlassHDR", data_.disableToolbarGlassHDR);
+    readBool("showFavoritesBar", data_.showFavoritesBar);
     readBool("showFullWebsiteAddress", data_.showFullWebsiteAddress);
     readBool("showColorInCompactTabBar", data_.showColorInCompactTabBar);
     readBool("showRecentlyViewed", data_.showRecentlyViewed);
@@ -246,22 +437,42 @@ bool BrowserSettingsStore::load() {
         data_.startPageWallpaperIndex = root.get("startPageWallpaperIndex").asInt();
     }
 
+    readBool("requireTouchIDForPrivate", data_.requireTouchIDForPrivate);
     readBool("showDevelopMenu", data_.showDevelopMenu);
     readBool("enableJavaScript", data_.enableJavaScript);
     readNum("defaultPageZoom", data_.defaultPageZoom);
+    const auto& defaults = root.get("websiteDefaults");
+    if (defaults.isObject()) {
+        for (unsigned i = 0; i < static_cast<unsigned>(WebsitePolicy::Count); ++i) {
+            auto key = std::to_string(i);
+            if (defaults.has(key)) {
+                auto policy = static_cast<WebsitePolicy>(i);
+                data_.defaultSite.setPolicyIndex(policy, defaults.get(key).asInt());
+                data_.defaultSite.configuredPolicies |= websitePolicyBit(policy);
+            }
+        }
+    }
 
     if (root.has("perSite") && root.get("perSite").isObject()) {
         data_.perSite.clear();
         for (const auto& [host, val] : root.get("perSite").oval) {
             if (!val.isObject()) continue;
             SiteSettings s;
+            // Legacy records persisted all site fields and always overrode defaults.
+            s.configuredPolicies = val.has("configuredPolicies") ?
+                uint16_t(val.get("configuredPolicies").asInt()) & allWebsitePolicies : allWebsitePolicies;
             if (val.has("pageZoom")) s.pageZoom = static_cast<float>(val.get("pageZoom").asDouble(1.0));
             if (val.has("contentBlockers")) s.contentBlockers = val.get("contentBlockers").asBool(true);
             s.readerAuto = val.get("readerAuto").asBool(false);
+            if (val.has("adaptiveDarkMode")) s.adaptiveDarkMode = val.get("adaptiveDarkMode").asBool(false);
+            if (val.has("notifyBlockedPopups")) s.notifyBlockedPopups = val.get("notifyBlockedPopups").asBool(true);
             if (val.has("popUpBlocker")) s.popUpBlocker = val.get("popUpBlocker").asBool(true);
             if (val.has("camera")) s.camera = val.get("camera").asString("Ask");
             if (val.has("microphone")) s.microphone = val.get("microphone").asString("Ask");
             if (val.has("location")) s.location = val.get("location").asString("Ask");
+            if (val.has("screenSharing")) s.screenSharing = val.get("screenSharing").asString("Ask");
+            if (val.has("notifications")) s.notifications = val.get("notifications").asString("Ask");
+            if (val.has("downloads")) s.downloads = val.get("downloads").asString("Allow");
             if (val.has("autoplay")) s.autoplay = val.get("autoplay").asString("Stop Media with Sound");
             data_.perSite[normalizeHost(host)] = s;
         }
@@ -280,9 +491,18 @@ bool BrowserSettingsStore::save() const {
     root["downloadsLocation"] = Json(data_.downloadsLocation);
     root["openSafeFiles"] = Json(data_.openSafeFiles);
     root["restoreSessionOnLaunch"] = Json(data_.restoreSessionOnLaunch);
+    root["opensWith"] = Json(data_.opensWith);
+    root["removeHistoryItems"] = Json(data_.removeHistoryItems);
+    root["removeDownloadItems"] = Json(data_.removeDownloadItems);
+    root["useStockSafariAppIcon"] = Json(data_.useStockSafariAppIcon);
+    root["useSafariAppName"] = Json(data_.useSafariAppName);
 
+    root["searchEngineVersion"] = Json(2);
+    root["samePrivateSearch"] = Json(data_.samePrivateSearch);
+    root["privateSearchEngine"] = Json(static_cast<int>(data_.privateSearchEngine));
     root["searchEngine"] = Json(static_cast<int>(data_.searchEngine));
     root["includeSearchSuggestions"] = Json(data_.includeSearchSuggestions);
+    root["showFavoritesInSearch"] = Json(data_.showFavoritesInSearch);
     root["preloadTopHit"] = Json(data_.preloadTopHit);
     root["quickWebsiteSearch"] = Json(data_.quickWebsiteSearch);
 
@@ -293,7 +513,46 @@ bool BrowserSettingsStore::save() const {
     root["blockAllCookies"] = Json(data_.blockAllCookies);
     root["fraudulentWebsiteWarning"] = Json(data_.fraudulentWebsiteWarning);
     root["enablePrivacyReport"] = Json(data_.enablePrivacyReport);
+    root["referrerTrimming"] = Json(data_.referrerTrimming);
+    root["warnHTTP"] = Json(data_.warnHTTP);
+    root["minFontEnabled"] = Json(data_.minFontEnabled);
+    root["advancedFingerprint"] = Json(data_.advancedFingerprint);
+    root["globalPrivacyControl"] = Json(data_.globalPrivacyControl);
+    root["autofillPasswords"] = Json(data_.autofillPasswords);
+    root["autofillAddresses"] = Json(data_.autofillAddresses);
+    root["autofillCards"] = Json(data_.autofillCards);
+    root["tabHighlightsAll"] = Json(data_.tabHighlightsAll);
+    root["devAllowUnsigned"] = Json(data_.devAllowUnsigned);
+    root["devSeparateDevTools"] = Json(data_.devSeparateDevTools);
+    root["devDisableCache"] = Json(data_.devDisableCache);
+    root["privacyProtectionLevel"] = Json(data_.privacyProtectionLevel);
+    root["advancedFingerprintScope"] = Json(data_.advancedFingerprintScope);
+    root["minFontSize"] = Json(data_.minFontSize);
+    root["customStyleSheetPath"] = Json(data_.customStyleSheetPath);
+    root["defaultEncoding"] = Json(data_.defaultEncoding);
+    root["aiAllowPrivate"] = Json(data_.aiAllowPrivate);
+    root["aiAllowScripts"] = Json(data_.aiAllowScripts);
 
+    auto writeLayout = [&](const char* name, const ExtensionToolbarLayout& layout) {
+        Json value = Json::object();
+        value["order"] = Json::array();
+        value["hidden"] = Json::array();
+        for (const auto& id : layout.order) value["order"].push(Json(id));
+        for (const auto& id : layout.hidden) value["hidden"].push(Json(id));
+        root[name] = std::move(value);
+    };
+    writeLayout("extensionToolbar", data_.extensionToolbar);
+    writeLayout("privateExtensionToolbar", data_.privateExtensionToolbar);
+    root["tabLayout"] = data_.tabLayout;
+    root["openPagesInTabs"] = data_.openPagesInTabs;
+    root["autoCloseTabs"] = data_.autoCloseTabs;
+    root["activateNewTabs"] = data_.activateNewTabs;
+    root["cmdNumberSwitch"] = data_.cmdNumberSwitch;
+    root["alwaysShowTabTitles"] = data_.alwaysShowTabTitles;
+    root["refractiveGlassToolbar"] = Json(data_.refractiveGlassToolbar);
+    root["refractiveGlassFrost"] = Json(static_cast<double>(data_.refractiveGlassFrost));
+    root["disableToolbarGlassHDR"] = Json(data_.disableToolbarGlassHDR);
+    root["showFavoritesBar"] = Json(data_.showFavoritesBar);
     root["showFullWebsiteAddress"] = Json(data_.showFullWebsiteAddress);
     root["showColorInCompactTabBar"] = Json(data_.showColorInCompactTabBar);
     root["showRecentlyViewed"] = Json(data_.showRecentlyViewed);
@@ -305,20 +564,34 @@ bool BrowserSettingsStore::save() const {
     root["showSuggestionsInStartPage"] = Json(data_.showSuggestionsInStartPage);
     root["startPageWallpaperIndex"] = Json(data_.startPageWallpaperIndex);
 
+    root["requireTouchIDForPrivate"] = Json(data_.requireTouchIDForPrivate);
     root["showDevelopMenu"] = Json(data_.showDevelopMenu);
     root["enableJavaScript"] = Json(data_.enableJavaScript);
     root["defaultPageZoom"] = Json(static_cast<double>(data_.defaultPageZoom));
+    Json defaults = Json::object();
+    for (unsigned i = 0; i < static_cast<unsigned>(WebsitePolicy::Count); ++i) {
+        auto policy = static_cast<WebsitePolicy>(i);
+        if (data_.defaultSite.configuredPolicies & websitePolicyBit(policy))
+            defaults[std::to_string(i)] = Json(data_.defaultSiteSettings().policyIndex(policy));
+    }
+    root["websiteDefaults"] = std::move(defaults);
 
     Json perSite = Json::object();
     for (const auto& [host, s] : data_.perSite) {
         Json obj = Json::object();
+        obj["configuredPolicies"] = Json(int(s.configuredPolicies));
         obj["pageZoom"] = Json(static_cast<double>(s.pageZoom));
         obj["contentBlockers"] = Json(s.contentBlockers);
         obj["readerAuto"] = Json(s.readerAuto);
+        obj["adaptiveDarkMode"] = Json(s.adaptiveDarkMode);
+        obj["notifyBlockedPopups"] = Json(s.notifyBlockedPopups);
         obj["popUpBlocker"] = Json(s.popUpBlocker);
         obj["camera"] = Json(s.camera);
         obj["microphone"] = Json(s.microphone);
         obj["location"] = Json(s.location);
+        obj["screenSharing"] = Json(s.screenSharing);
+        obj["notifications"] = Json(s.notifications);
+        obj["downloads"] = Json(s.downloads);
         obj["autoplay"] = Json(s.autoplay);
         perSite[host] = std::move(obj);
     }

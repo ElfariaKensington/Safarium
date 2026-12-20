@@ -1705,6 +1705,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self?.showWebsiteSettingsPopoverForActiveTab()
         }
 
+        addressBarPopover.onVisibilityChanged = { [weak self] visible in
+            guard let self else { return }
+            for capsule in [self.sidebarCapsule, self.backForwardCapsule, self.privacyShieldCapsule,
+                            self.leftCustomActionCapsule, self.rightActionCapsule] {
+                capsule.setTooltipsSuppressed(visible)
+            }
+        }
         addressBarPopover.onSelectURL = { [weak self] url in
             self?.tabAddressBar.endAddressEditing(restoreURL: false)
             self?.dismissAddressBarPopover()
@@ -6632,15 +6639,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         leftCustomActionCapsule.setTintColorOverride(tint, for: "privacyReport")
         rightActionCapsule.setTintColorOverride(tint, for: "privacyReport")
 
-        let shieldButtons = [
-            privacyShieldCapsule.button(for: "privacyShield"),
-            leftCustomActionCapsule.button(for: "privacyReport"),
-            rightActionCapsule.button(for: "privacyReport")
-        ].compactMap { $0 }
-
-        for btn in shieldButtons {
-            btn.toolTip = tooltip
-        }
+        privacyShieldCapsule.setTooltip(tooltip, for: "privacyShield")
+        leftCustomActionCapsule.setTooltip(tooltip, for: "privacyReport")
+        rightActionCapsule.setTooltip(tooltip, for: "privacyReport")
 
         if privacyPopover.isShown {
             privacyPopover.update(snapshot: snapshot, summary: isPrivate ? .empty : cachedPrivacySummary)

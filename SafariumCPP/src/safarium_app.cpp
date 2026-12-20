@@ -1,13 +1,22 @@
 #include "json_lite.hpp"
 #include "distraction_scripts.hpp"
 #include "safarium_app.hpp"
+#include "bookmark_import.hpp"
+#include "extension_import_job.hpp"
+#include "tab_drop_window.hpp"
+#include <fstream>
+#include <random>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <thread>
+#include <string_view>
+#include <utility>
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
@@ -20,10 +29,34 @@ using A = BrowserToolbar::Action;
 
 namespace {
 
+// The Swift application icon is an ICNS containing the original PNG artwork.
+// Decode its 128pt representation on every platform without a drawn substitute.
+Image loadAppIconArtwork() {
+    auto path = BrowserSettingsStore::componentsDir().parent_path() / "AppIcon.icns";
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    auto length = file.tellg();
+    if (length < 8 || length > 16 * 1024 * 1024) return {};
+    std::vector<uint8_t> bytes(size_t(length), 0);
+    if (!file.seekg(0).read(reinterpret_cast<char*>(bytes.data()), length) ||
+        std::string_view(reinterpret_cast<const char*>(bytes.data()), 4) != "icns") return {};
+    for (size_t offset = 8; offset + 8 <= bytes.size();) {
+        const auto type = std::string_view(reinterpret_cast<const char*>(bytes.data() + offset), 4);
+        size_t size = (size_t(bytes[offset+4]) << 24) | (size_t(bytes[offset+5]) << 16) |
+                      (size_t(bytes[offset+6]) << 8) | bytes[offset+7];
+        if (size < 8 || size > bytes.size() - offset) break;
+        if (type == "ic07") return loadImage(std::span(bytes).subspan(offset + 8, size - 8));
+        offset += size;
+    }
+    return {};
+}
+
 std::string selectorJson(const DistractionControlStore& store, const std::string& host) {
-    Json selectors = Json::array();
-    for (const auto& selector : store.selectorsForHost(host)) selectors.push(Json(selector));
-    return selectors.dump(0);
+    std::string selectors = "[";
+    for (const auto& selector : store.selectorsForHost(host)) {
+        if (selectors.size() > 1) selectors.push_back(',');
+        selectors += Json::escape(selector, true);
+    }
+    return selectors + "]";
 }
 
 float evalCubicBezier(float t, float x1, float y1, float x2, float y2) {
@@ -69,11 +102,55 @@ Vec4 lerpVec4(const Vec4& a, const Vec4& b, float t) {
     return {lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.z, b.z, t), lerpf(a.w, b.w, t)};
 }
 
+// Elastic displacement moves the page, but must not change the toolbar tint
+// or switch its controls between light and dark appearances.
+// Use the top edge's sampled color instead of stretching a pixel row into
+// the toolbar. Text touching the viewport edge must not become vertical bands.
+Vec4 webTopEdgeColor(const Image& frame, Vec4 background) {
+    if (!frame || frame.width() <= 0 || frame.height() <= 0) return background;
+    const auto pixels = frame.pixels();
+    const int width = frame.width();
+    const int height = std::min(frame.height(), 12);
+    if (pixels.size() < size_t(width) * size_t(height) * 4u) return background;
+    Vec4 sum{};
+    float chromaSquared = 0.f;
+    constexpr int columns = 64;
+    constexpr int rows = 4;
+    for (int y = 0; y < rows; ++y) {
+        const int row = std::min((2 * y + 1) * height / (2 * rows), height - 1);
+        for (int x = 0; x < columns; ++x) {
+            const int column = std::min((2 * x + 1) * width / (2 * columns), width - 1);
+            const size_t i = (size_t(row) * size_t(width) + size_t(column)) * 4u;
+            const float a = pixels[i + 3] / 255.f;
+            if (a <= .05f) continue;
+            const float red = clampf((pixels[i] / 255.f) / a, 0.f, 1.f);
+            const float green = clampf((pixels[i + 1] / 255.f) / a, 0.f, 1.f);
+            const float blue = clampf((pixels[i + 2] / 255.f) / a, 0.f, 1.f);
+            sum.x += red;
+            sum.y += green;
+            sum.z += blue;
+            chromaSquared += (red - green) * (red - green) + (green - blue) * (green - blue);
+            sum.w += 1.f;
+        }
+    }
+    if (sum.w < .5f) return background;
+    const Vec4 sampled{sum.x / sum.w, sum.y / sum.w, sum.z / sum.w, 1.f};
+    // A multicolored row (artwork crossing the seam) should contribute
+    // locally through blur, without recoloring the entire toolbar.
+    const float rg = sampled.x - sampled.y;
+    const float gb = sampled.y - sampled.z;
+    const float variance = chromaSquared / sum.w - rg * rg - gb * gb;
+    const float mixed = clampf(variance / .012f, 0.f, 1.f);
+    return lerpVec4(background, sampled, 1.f - mixed);
+}
+
 Rect lerpRect(const Rect& a, const Rect& b, float t) {
     return {lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.w, b.w, t), lerpf(a.h, b.h, t)};
 }
 
-static std::string safariumHomeDir() {
+} // namespace
+
+std::string SafariumApp::safariumHomeDir() {
 #ifdef _WIN32
     if (const char* u = std::getenv("USERPROFILE"); u && *u) return u;
     const char* d = std::getenv("HOMEDRIVE");
@@ -86,16 +163,10 @@ static std::string safariumHomeDir() {
 #endif
 }
 
+namespace {
+
 static std::string safariumCacheDir() {
-#ifdef _WIN32
-    if (const char* l = std::getenv("LOCALAPPDATA"); l && *l) return std::string(l) + "\\Safarium\\Cache";
-    return safariumHomeDir() + "\\AppData\\Local\\Safarium\\Cache";
-#elif defined(__APPLE__)
-    return safariumHomeDir() + "/Library/Caches/Safarium";
-#else
-    if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) return std::string(x) + "/safarium";
-    return safariumHomeDir() + "/.cache/safarium";
-#endif
+    return BrowserSettingsStore::iconCacheDir();
 }
 
 std::string ellipsizeLabel(const std::string& s, size_t maxChars) {
@@ -143,14 +214,7 @@ static float extensionDetailPrivateRowY(const std::string& desc, float paneTop) 
 } // namespace
 
 std::string SafariumApp::extractDomain(const std::string& url) {
-    if (url.empty()) return {};
-    size_t p = url.find("://");
-    size_t start = (p != std::string::npos) ? p + 3 : 0;
-    size_t end = url.find_first_of("/?#:", start);
-    std::string host = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
-    if (host.rfind("www.", 0) == 0) host.erase(0, 4);
-    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return host;
+    return BrowserSettingsStore::normalizeHost(url);
 }
 
 ToolbarArtwork SafariumApp::makeDomainArtwork(const std::string& domain) {
@@ -170,8 +234,14 @@ ToolbarArtwork SafariumApp::makeDomainArtwork(const std::string& domain) {
     };
 }
 
-SafariumApp::SafariumApp(bool privateMode) : privateMode_(privateMode) {
+SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profile)
+    : profile_(profile ? std::move(profile) : std::make_shared<BrowserProfile>()),
+      settingsStore_(profile_->settings), privacyEngine_(profile_->privacy), historyStore_(profile_->history),
+      bookmarksStore_(profile_->bookmarks), distractionStore_(profile_->distractionControl),
+      extensionStore_(profile_->extensions), tabGroupStore_(profile_->tabGroups),
+      downloadsStore_(profile_->downloads), privateMode_(privateMode) {
     windowCfg_.forwardCloseShortcut = true;
+    windowCfg_.animateWindowVisibility = false;
     windowCfg_.title = "Safarium";
     windowCfg_.showTitle = false;
     windowCfg_.titlebarHeight = Metrics::kToolbarHeight;
@@ -194,13 +264,16 @@ SafariumApp::SafariumApp(bool privateMode) : privateMode_(privateMode) {
     sidebarCfg_.selection.cornerRadius = 10.0f;
     startScroll_.vertical = true;
     startScroll_.horizontal = false;
-    startScroll_.elastic = true;
     startScroll_.showsIndicators = true;
     startScroll_.autoHide = true;
     startScroll_.tick(2.0f);
+    configureGestures();
+    configureWebsiteData(websiteData_);
+    configureNotifications();
 
-    privacySheet_.size = {580.0f, 440.0f};
-    privacySheet_.margin = 68.0f;
+    privacySheet_.size = {820, 580};
+    privacySheet_.margin = 24;
+    privacySheet_.onInput = [this](const InputEvent& event) { return privacyReportInput(event); };
     privacySheet_.dismissOnEscape = true;
     privacySheet_.dismissOnOutsideClick = true;
     privacySheet_.onDismiss = [this]() {
@@ -216,33 +289,32 @@ SafariumApp::SafariumApp(bool privateMode) : privateMode_(privateMode) {
     readingList_.clear();
     bookmarks_.clear();
 
-    // Load wallpapers dynamically from SafariShell/Resources/Assets/Components/wallpapers/manifest.json
-    {
+    // Load wallpapers once per BrowserProfile from SafariShell/Resources/Assets/Components/wallpapers/manifest.json
+    if (!profile_->wallpapersLoaded) {
+        profile_->wallpapersLoaded = true;
         std::error_code ec;
         const auto dir = (BrowserSettingsStore::componentsDir() / "wallpapers").string();
-        {
-            std::string manifestPath = std::string(dir) + "/manifest.json";
-            Json root;
-            if (std::filesystem::exists(manifestPath, ec) && Json::loadFile(manifestPath, root) && root.isObject()) {
-                const Json& arr = root.get("wallpapers");
-                if (arr.isArray()) {
-                    for (const auto& w : arr.aval) {
-                        if (!w.isObject()) continue;
-                        std::string id = w.get("id").asString();
-                        std::string name = w.get("name").asString(id);
-                        std::string file = w.get("file").asString();
-                        std::string thumb = w.get("thumbnail").asString();
-                        if (id.empty() || file.empty()) continue;
-                        std::string fullPath = std::string(dir) + "/" + file;
-                        std::string thumbPath = thumb.empty() ? fullPath : (std::string(dir) + "/" + thumb);
-                        wallpapers_.push_back({id, name, fullPath, thumbPath});
-                    }
+        std::string manifestPath = dir + "/manifest.json";
+        Json root;
+        if (std::filesystem::exists(manifestPath, ec) && Json::loadFile(manifestPath, root) && root.isObject()) {
+            const Json& arr = root.get("wallpapers");
+            if (arr.isArray()) {
+                for (const auto& w : arr.aval) {
+                    if (!w.isObject()) continue;
+                    std::string id = w.get("id").asString();
+                    std::string name = w.get("name").asString(id);
+                    std::string file = w.get("file").asString();
+                    std::string thumb = w.get("thumbnail").asString();
+                    if (id.empty() || file.empty()) continue;
+                    std::string fullPath = dir + "/" + file;
+                    std::string thumbPath = thumb.empty() ? fullPath : (dir + "/" + thumb);
+                    profile_->wallpapers.push_back({id, name, fullPath, thumbPath});
                 }
             }
         }
     }
+    wallpapers_ = profile_->wallpapers;
 
-    privacyEngine_.load();
     const auto& sd = settingsStore_.data();
     showRecentlyViewed_ = sd.showRecentlyViewed;
     showBackgroundImg_ = sd.showBackgroundImage;
@@ -254,101 +326,97 @@ SafariumApp::SafariumApp(bool privateMode) : privateMode_(privateMode) {
         setDarkMode(true, true);
     }
 
-    historyScroll_.vertical = true;
-    historyScroll_.horizontal = false;
-    historyScroll_.elastic = true;
-    historyScroll_.showsIndicators = true;
-    historyScroll_.autoHide = true;
-    historyScroll_.tick(2.0f);
+    configureHistoryPage();
 
-    settingsSheet_.size = {720.0f, 472.0f};
+    for (auto* popup : {&protectionLevel_,&minFont_,&trackingScope_}) {
+        popup->overlay = true;
+
+    }
+    protectionLevel_.addItem("Standard (Recommended)",1);
+    protectionLevel_.addItem("Strict",2);
+    trackingScope_.addItem("in Private Browsing",1);
+    trackingScope_.addItem("in all browsing",2);
+    for (int i=0;i<8;++i) minFont_.addItem(std::to_string(BrowserSettingsData::fontSizes[i]),i+1);
+    auto preferenceChange = [this](int BrowserSettingsData::*field) {
+        return [this,field](int id) {
+            auto& prefs = settingsStore_.data();
+            prefs.*field = id-1;
+            settingsStore_.save();
+            WebEngine::shared().applySettings(prefs);
+        };
+    };
+    protectionLevel_.onChange = preferenceChange(&BrowserSettingsData::privacyProtectionLevel);
+    minFont_.onChange = preferenceChange(&BrowserSettingsData::minFontSize);
+    trackingScope_.onChange = preferenceChange(&BrowserSettingsData::advancedFingerprintScope);
+    settingsSheet_.size = {820.0f, 472.0f};
     settingsSheet_.margin = 68.0f;
     settingsSheet_.dismissOnEscape = true;
     settingsSheet_.dismissOnOutsideClick = true;
     settingsSheet_.onDismiss = [this]() {
+        settingsToolbar_.resetInteraction();
+        protectionLevel_.close();
+        trackingScope_.close();
+        minFont_.close();
         settingsSheetOpen_ = false;
-        settingsHomepageFocused_ = false;
+        settingsHomepage_.blur();
     };
 
-    for (const auto& eng : BrowserSettingsStore::searchEngines()) {
-        settingsSearchPopup_.addItem(eng.name, static_cast<int>(eng.id) + 1);
-    }
-    settingsSearchPopup_.setValue(static_cast<int>(sd.searchEngine) + 1);
-    settingsSearchPopup_.overlay = true;
-    settingsSearchPopup_.config.height = 24.0f;
-    settingsSearchPopup_.onChange = [this](int val) {
-        settingsStore_.data().searchEngine = static_cast<SearchEngineId>(std::max(0, val - 1));
-        settingsStore_.save();
-    };
+    configureSettingsForms();
 
-    static const char* kOpenOpts[3] = {"Start Page", "Homepage", "Empty Page"};
-    for (int i = 0; i < 3; ++i) {
-        settingsNewWinPopup_.addItem(kOpenOpts[i], i + 1);
-        settingsNewTabPopup_.addItem(kOpenOpts[i], i + 1);
-    }
-    auto openOptVal = [](const std::string& v) {
-        if (v == "Homepage") return 2;
-        if (v == "Empty Page") return 3;
-        return 1;
-    };
-    settingsNewWinPopup_.setValue(openOptVal(sd.newWindowsOpenWith));
-    settingsNewWinPopup_.overlay = true;
-    settingsNewWinPopup_.config.height = 24.0f;
-    settingsNewWinPopup_.onChange = [this](int val) {
-        static const char* opts[3] = {"Start Page", "Homepage", "Empty Page"};
-        settingsStore_.data().newWindowsOpenWith = opts[std::clamp(val - 1, 0, 2)];
-        settingsStore_.save();
-    };
-
-    settingsNewTabPopup_.setValue(openOptVal(sd.newTabsOpenWith));
-    settingsNewTabPopup_.overlay = true;
-    settingsNewTabPopup_.config.height = 24.0f;
-    settingsNewTabPopup_.onChange = [this](int val) {
-        static const char* opts[3] = {"Start Page", "Homepage", "Empty Page"};
-        settingsStore_.data().newTabsOpenWith = opts[std::clamp(val - 1, 0, 2)];
-        settingsStore_.save();
-    };
-
-    settingsDownloadsPopup_.addItem("Downloads", 1);
-    settingsDownloadsPopup_.addItem("Desktop", 2);
-    settingsDownloadsPopup_.addItem("Ask for each download", 3);
-    auto dlLocVal = [](const std::string& p) {
-        if (p == "Ask" || p == "Ask for each download") return 3;
-        if (p.find("/Desktop") != std::string::npos || p == "Desktop") return 2;
-        return 1;
-    };
-    settingsDownloadsPopup_.setValue(dlLocVal(sd.downloadsLocation));
-    settingsDownloadsPopup_.overlay = true;
-    settingsDownloadsPopup_.config.height = 24.0f;
-    settingsDownloadsPopup_.onChange = [this](int val) {
-        std::string homeStr = safariumHomeDir(); const char* home = homeStr.c_str();
-        std::string h = home ? home : ".";
-        if (val == 2) settingsStore_.data().downloadsLocation = h + "/Desktop";
-        else if (val == 3) settingsStore_.data().downloadsLocation = "Ask for each download";
-        else settingsStore_.data().downloadsLocation = h + "/Downloads";
-        settingsStore_.save();
-        WebEngine::shared().setDownloadsDirectory(settingsStore_.data().downloadsLocation);
-    };
-
-    settingsHomepageEdit_.setText(sd.homepage);
-
-    clearHistorySheet_.size = {400.0f, 236.0f};
+    clearHistorySheet_.size = {458.0f, 182.0f};
     clearHistorySheet_.margin = 68.0f;
     clearHistorySheet_.dismissOnEscape = true;
-    clearHistorySheet_.dismissOnOutsideClick = true;
+    clearHistorySheet_.dismissOnOutsideClick = false;
     clearHistorySheet_.onDismiss = [this]() { clearHistorySheetOpen_ = false; };
+    configureSettingsPopup(clearHistoryRangePopup_);
+    clearHistoryRangePopup_.config.height = 24;
+    const char* ranges[] = {"Last Hour","Today","Today and Yesterday","All History"};
+    for (int i=0;i<4;++i) clearHistoryRangePopup_.addItem(ranges[i],i+1);
+    clearHistoryRangePopup_.onChange = [this](int index) { clearHistoryRangeIdx_=index-1; };
 
-    WebEngine::shared().applySettings(sd);
+    if (!profile_->webSettingsApplied) {
+        WebEngine::shared().applySettings(sd);
+        profile_->webSettingsApplied = true;
+    }
 
     syncStoresToUi();
+    bar_.favoritesBarVisible = sd.showFavoritesBar;
+    configureTabLayouts();
+    setupCustomization();
     setupToolbar();
+    registerBrowserWindow();
 }
 
 SafariumApp::~SafariumApp() {
-    closeWebTabs();
+    clearHoveredDropTarget(false);
+    if (profile_) {
+        for (auto* w : profile_->browserWindows) {
+            if (w && w->hoveredDropTarget_ == this) w->hoveredDropTarget_ = nullptr;
+        }
+    }
+    unregisterBrowserWindow();
+    closeWebTabs(false);
 }
 
-void SafariumApp::closeWebTabs() {
+void SafariumApp::closeWebTabs(bool stopNotifications) {
+    if (fullscreenHost_) fullscreenHost_->cancelImmediately();
+    aiSettingsPane_.close();
+    aiGateAlert_.dismiss();
+    if(primaryWindow_&&stopNotifications)profile_->aiGate->stop();
+    if(notifyAIRequest_&&notifyAIRequest_->completion)notifyAIRequest_->completion->cancel();
+    notifyAIRequest_.reset();
+    if (describedGeneration_) describedGeneration_->cancel();
+    describedGeneration_.reset();
+    cancelPrivateAuthentication();
+    privatePreferenceAlert_.dismiss();
+    if (primaryWindow_ && stopNotifications) profile_->notifications.stop();
+    if (nativeFileDialogPending_) cancelFileDialog();
+    pendingJsDialogs_.clear();
+    pendingPermissions_.clear();
+    activePermission_.reset();
+    permissionAlert_.dismiss();
+    if (jsAlert_.isOpen()) answerJsDialog(false);
+    touchFetcher_.cancelAll();
     bar_.downloads.entries.clear();
     if (extensionPopupTab_) {
         extensionPopupTab_->close();
@@ -362,19 +430,20 @@ void SafariumApp::closeWebTabs() {
     }
 }
 
-void SafariumApp::openDefaultPage(const std::string& choice) {
+void SafariumApp::openDefaultPage(const std::string& choice, const std::string& sourcePage) {
     if (choice == "Homepage") navigateActiveTab(settingsStore_.data().homepage);
     else if (choice == "Empty Page") navigateActiveTab("about:blank");
+    else if (choice == "Same Page" && !sourcePage.empty()) navigateActiveTab(sourcePage);
 }
 
-void SafariumApp::openInitialTabs(bool restore) {
+void SafariumApp::openInitialTabs(bool restore, std::string sourcePage) {
     primaryWindow_ = restore;
     int active = tabGroupStore_.activeIndex();
     if (restore && !privateMode_ && settingsStore_.data().restoreSessionOnLaunch &&
         !tabGroupStore_.groups()[active].tabs.empty()) {
         loadTabGroup(active);
     } else {
-        openDefaultPage(settingsStore_.data().newWindowsOpenWith);
+        openDefaultPage(settingsStore_.data().newWindowsOpenWith, sourcePage);
     }
 }
 
@@ -393,14 +462,23 @@ void SafariumApp::saveSession() {
 
 void SafariumApp::refreshExtensionButtons() {
     // 3. Extensions capsule built dynamically from real enabled extensions in extensionStore_
+    extensionsRevision_ = profile_->extensionsRevision;
     bar_.extensions.buttons.clear();
+    toolbarExtIDs_.clear();
     {
         std::vector<const InstalledExtension*> enabledExts;
         for (const auto& e : extensionStore_.extensions()) {
-            if (e.enabled && (!privateMode_ || e.allowInPrivate)) enabledExts.push_back(&e);
+            const auto& hidden = extensionLayout().hidden;
+            if (e.enabled && (!privateMode_ || e.allowInPrivate) &&
+                std::find(hidden.begin(), hidden.end(), e.id) == hidden.end()) enabledExts.push_back(&e);
         }
+        const auto& order = extensionLayout().order;
+        std::stable_sort(enabledExts.begin(), enabledExts.end(), [&](auto a, auto b) {
+            return std::find(order.begin(), order.end(), a->id) < std::find(order.begin(), order.end(), b->id);
+        });
         for (int i = 0; i < (int)enabledExts.size(); ++i) {
             std::string extId = enabledExts[i]->id;
+            toolbarExtIDs_.push_back(extId);
             ToolbarButton b;
             b.size = 16.0f;
             b.opticalOffset = {0.0f, 0.0f};
@@ -495,11 +573,39 @@ void SafariumApp::setupToolbar() {
 
     // Website Settings Page Zoom PopUpButton (WebsiteSettingsPopoverController.swift:62)
     {
-        static const int kZoomVals[] = {50, 75, 85, 100, 115, 125, 150, 175, 200, 250, 300};
-        for (int z : kZoomVals) wsZoomPopup_.addItem(std::to_string(z) + "%", z);
+        for (int z : Metrics::kPageZoomLevels) wsZoomPopup_.addItem(std::to_string(z) + "%", z);
         wsZoomPopup_.setValue(100);
-        wsZoomPopup_.overlay = true;
+        configureSettingsPopup(wsZoomPopup_);
         wsZoomPopup_.config.height = 24.0f;
+        const std::vector<std::string> options[] = {
+            {"Allow All Auto-Play","Stop Media with Sound","Never Auto-Play"},
+            {"Block and Notify","Block","Allow"},
+            {"Ask","Deny","Allow"}, {"Ask","Deny","Allow"},
+            {"Ask","Deny","Allow"}, {"Ask","Deny","Allow"}
+        };
+        for (size_t i = 0; i < wsPolicyPopups_.size(); ++i) {
+            auto& popup = wsPolicyPopups_[i];
+            configureSettingsPopup(popup);
+            popup.config.height = 24;
+            for (int j = 0; j < 3; ++j) popup.addItem(options[i][j], j + 1);
+            popup.onChange = [this, i](int choice) {
+                if (websiteSettingsHost_.empty()) return;
+                auto site = settingsStore_.siteSettingsForHost(websiteSettingsHost_);
+                const std::string permissions[] = {"Ask","Deny","Allow"};
+                const std::string autoplay[] = {"Allow All Auto-Play","Stop Media with Sound","Never Auto-Play"};
+                int index = std::clamp(choice - 1, 0, 2);
+                switch (i) {
+                    case 0: site.autoplay = autoplay[index]; break;
+                    case 1: site.popUpBlocker = index != 2; site.notifyBlockedPopups = index == 0; break;
+                    case 2: site.camera = permissions[index]; break;
+                    case 3: site.microphone = permissions[index]; break;
+                    case 4: site.screenSharing = permissions[index]; break;
+                    case 5: site.location = permissions[index]; break;
+                }
+                settingsStore_.setSiteSettingsForHost(websiteSettingsHost_, site);
+                WebEngine::shared().applySettings(settingsStore_.data());
+            };
+        }
         wsZoomPopup_.onChange = [this](int val) { applyZoomToActiveTab(val); };
     }
 
@@ -507,7 +613,8 @@ void SafariumApp::setupToolbar() {
 
     // 4. Page Menu items (exact PageMenuPopoverController.swift items via BrowserToolbar's native ContextMenu!)
     bar_.pageItems = {
-        {"Hide Distracting Items…", 1, true, {}, "sf:eye.slash", {}, false, 10.5f},
+        {"Hide Distracting Items…", 1, true, {}, "sf:eye.slash"},
+        {"Show Hidden Items", 12, true, {}, "sf:arrow.uturn.backward"},
         {"Describe Extension…",     2, true, {}, "sf:puzzlepiece.extension"},
         {"Notify Me…",              3, true, {}, "sf:bell"},
         {},
@@ -517,11 +624,8 @@ void SafariumApp::setupToolbar() {
          "sf:plus.magnifyingglass", "100%", true},
         {"Find on Page…",     7, true, {}, "sf:doc.text.magnifyingglass"},
         {"Reload Page",       8, true, {}, "sf:arrow.clockwise"},
-        {"Save Page as PDF…", 9, true, {}, "sf:printer"},
-        {"Mute / Unmute Tab", 11, true, {}, "sf:speaker.slash"},
         {},
-        {"Website Settings…", 10, true, {}, "sf:gearshape", {}, false, 11.5f},
-        {"Show Hidden Items", 12, true, {}, "sf:arrow.uturn.backward"},
+        {"Website Settings…", 10, true, {}, "sf:gearshape"},
         {"Cancel", 13},
 
     };
@@ -530,11 +634,58 @@ void SafariumApp::setupToolbar() {
         int idx = bar_.selected;
         bool live = idx >= 0 && idx < (int)webTabs_.size() && webTabs_[idx].tab;
         bool picking = live && !webTabs_[idx].pickerHost.empty();
+        const bool web = live && bar_.tabs[idx].isWebPage();
+        const size_t hiddenCount = web ? distractionStore_.hiddenCountForHost(extractDomain(bar_.tabs[idx].address)) : 0;
+        const bool canDescribe = !privateMode_ && WebEngine::shared().isAvailable();
+        const bool canNotify = !privateMode_ && WebEngine::shared().isAvailable() && web && isNotifyPageURL(bar_.tabs[idx].address);
+        for (auto& item : items) {
+            if (!item.symbol.empty()) item.symbolSize = 13.5f;
+            if (!item.isSeparator()) item.customContent = [](const ContextMenu::RowContext& row) {
+                const auto& c = row.context;
+                const auto& item = row.item;
+                const auto r = row.rect; // inset 6pt horizontally from the 244pt popover
+                const bool active = row.highlighted || (item.picker && row.transform.rect(r).contains(c.mouse));
+                const auto ink = active ? Vec4::hex(0xffffff) :
+                    c.darkMode ? Vec4::rgba(1,1,1,.92f) : Vec4::rgba(0,0,0,.86f);
+                const auto secondary = active ? Vec4::rgba(1,1,1,.85f) :
+                    c.darkMode ? Vec4::rgba(1,1,1,.55f) : Vec4::rgba(0,0,0,.45f);
+                if (active && item.picker)
+                    drawPopoverRect(c, row.drawList, row.transform, r.inset(0, 1), 11, themeFor(c).accentBlue, row.clip);
+                const float y = r.center().y;
+                // Exact PageMenuRowView geometry with 8pt popoverPadding: icon at 8+14=22pt, title at 8+30=38pt.
+                drawPopoverText(c, row.drawList, row.transform, item.symbol, r.x + 14, y, 13.5f,
+                                FontWeight::Regular, ink, 1, row.clip);
+                float right = r.right() - 6;
+                if (item.picker) {
+                    drawPopoverText(c, row.drawList, row.transform, "sf:chevron.up.chevron.down", r.right() - 10, y, 9.5f,
+                                    FontWeight::Semibold, secondary, 1, row.clip);
+                    right = r.right() - 19;
+                }
+                if (!item.detail.empty()) {
+                    drawPopoverText(c, row.drawList, row.transform, item.detail, right, y, 12.5f,
+                                    item.picker ? FontWeight::Medium : FontWeight::Regular,
+                                    item.picker ? ink : secondary, 2, row.clip);
+                    right -= item.picker ? 46 : 26;
+                }
+                auto title = row.transform.rect({r.x + 30, r.y, std::max(0.f, right - r.x - 30), r.h});
+                Vec4 clip{title.x, row.clip.y, title.w, row.clip.w};
+                drawPopoverText(c, row.drawList, row.transform, item.label, r.x + 30, y, 13,
+                                FontWeight::Regular, item.enabled ? ink : secondary, 0, clip);
+            };
+            if (item.id == 12) item.hidden = !hiddenCount || picking;
+            if (item.id == 2) item.hidden = !canDescribe;
+            if (item.id == 3) {
+                item.hidden = !canNotify;
+                item.label = notifyBanner_.dismissed() ? "Show Notify Me Banner" : "Notify Me…";
+            }
+            if (item.picker) item.detail = std::to_string(zoomPercent_) + "%";
+        }
         items.front().label = picking ? "Done" : "Hide Distracting Items…";
-        items.front().enabled = live && (!picking || !webTabs_[idx].pendingSelectors.empty());
+        items.front().detail = hiddenCount ? std::to_string(hiddenCount) : "";
+        items.front().hidden = !web;
+        items.front().enabled = web && (!picking || !webTabs_[idx].pendingSelectors.empty());
+        items[4].hidden = !web && !canDescribe && !canNotify;
         items.back().hidden = !picking;
-        items[items.size()-2].hidden = !live || picking ||
-            !distractionStore_.hiddenCountForHost(extractDomain(bar_.tabs[idx].address));
     };
     bar_.onPageItem = [this](int id) {
         if (id >= 50 && id <= 300) {
@@ -549,62 +700,114 @@ void SafariumApp::setupToolbar() {
             } else if (id == 12) {
                 slot.tab->executeJavaScript(distraction::showHiddenItemsScript(selectorJson(distractionStore_, host)));
                 if (!privateMode_) distractionStore_.clearHost(host);
+                syncDistractionControls();
             } else if (!host.empty()) {
+                dismissPopovers();
                 slot.pickerHost = host;
+                slot.pendingSelectors.clear();
                 slot.tab->executeJavaScript(distraction::enterPickerScript(selectorJson(distractionStore_, host)));
+                slot.tab->setFocus(true);
+                syncDistractionControls();
             }
         } else if (id == 2) {
-            setSettingsSheetOpen(true);
-            settingsTab_ = 4;
+            openDescribePanel();
         } else if (id == 3) {
-            if (bar_.selected >= 0 && bar_.selected < (int)bar_.tabs.size() && !bar_.tabs[bar_.selected].address.empty()) {
-                notifyMeStore_.addTask(bar_.tabs[bar_.selected].address, "Notify on page updates");
-            }
+            if (notifyBanner_.dismissed()) notifyBanner_.show();
+            else showNotifyMe();
         } else if (id == 7) {
-            setFindBarOpen(!findBarOpen_);
-            if (findBarOpen_) findBarFocused_ = true;
+            setFindBarOpen(true);
         } else if (id == 8) {
-            if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-                webTabs_[bar_.selected].tab->reload(false);
-            }
+            reloadTabs();
         } else if (id == 9) {
             saveActivePageAsPdf();
+        } else if (id == 14) {
+            toggleReaderMode();
         } else if (id == 11) {
             toggleMuteTab(bar_.selected);
         } else if (id == 10) {
             setWebsiteSettingsOpen(true);
         }
     };
+    bar_.onDistractionControlFinished = [this](bool commit) { finishDistractionControl(commit); };
 
     bar_.onTabDetach = [this](int index, Vec2) {
-        if (bar_.tabs.size() <= 1 || index < 0 || index >= (int)bar_.tabs.size()) return;
-        const auto& tab = bar_.tabs[index];
-        auto child = std::make_shared<SafariumApp>(privateMode_);
-        child->navigateActiveTab(tab.address, tab.title);
-        child->toolbar().tabs.front().pinned = tab.pinned;
-        if (openWindow(child, WindowKind::Independent)) closeTab(index);
+        dropDetachedTab(index);
     };
     bar_.prepareTabMenu = [this](int index, std::vector<ContextMenu::Item>& items) {
-        ContextMenu::Item groups{"Move to Tab Group"};
-        ContextMenu::Item create{"New Tab Group with This Tab"};
-        create.action = [this, index] { moveTabToGroup(index, tabGroupStore_.createGroup("")); };
-        groups.children.push_back(std::move(create));
-        const auto& all = tabGroupStore_.groups();
-        for (int i = 0; i < (int)all.size(); ++i) {
-            ContextMenu::Item group{all[i].name};
-            group.checked = i == tabGroupStore_.activeIndex();
-            group.enabled = !group.checked;
-            group.action = [this, index, i] { moveTabToGroup(index, i); };
-            groups.children.push_back(std::move(group));
+        if (bar_.multiSelection().contains(index)) {
+            const auto indices = bar_.multiSelection();
+            bool anyAudio = false, allMuted = true;
+            for (int i : indices) {
+                anyAudio |= isTabAudioPlaying(i) || isTabMuted(i);
+                if (isTabAudioPlaying(i) && !isTabMuted(i)) allMuted = false;
+            }
+            auto count = std::to_string(indices.size()) + " Tabs";
+            if (anyAudio) {
+                ContextMenu::Item mute{(allMuted ? "Unmute " : "Mute ") + count, 0, true, {},
+                                       allMuted ? "sf:speaker.wave.2" : "sf:speaker.slash"};
+                mute.action = [this, indices, allMuted] {
+                    for (int i : indices)
+                        if ((isTabAudioPlaying(i) || isTabMuted(i)) && isTabMuted(i) == allMuted) toggleMuteTab(i);
+                };
+                items.insert(items.begin() + 2, std::move(mute));
+            }
+            if (indices.size() < bar_.tabs.size()) {
+                ContextMenu::Item move{"Move " + count + " to New Window"};
+                move.action = [this, indices] { moveTabsToWindow(indices); };
+                items.insert(items.end() - 2, std::move(move));
+            }
+            return;
         }
-        ContextMenu::Item move{"Move Tab to New Window"};
-        move.enabled = bar_.tabs.size() > 1;
-        move.action = [this, index] { bar_.onTabDetach(index, {}); };
-        if (items.size() >= 2 && !privateMode_) items.insert(items.end() - 2, {move, groups});
+        if (index == bar_.selected) {
+            ContextMenu::Item copy{"Copy Link", 0, bar_.tabs[index].isWebPage(), {}, "sf:link"};
+            copy.action = [this] { copyActiveUrl(); };
+            auto text = getClipboardText();
+            auto start = text.find_first_not_of(" \t\r\n");
+            text = start == std::string::npos ? "" : text.substr(start, text.find_last_not_of(" \t\r\n") - start + 1);
+            bool url = text.starts_with("https://") || text.starts_with("http://");
+            ContextMenu::Item paste{url ? "Paste and Go" : "Paste and Search", 0, !text.empty(), {}, "sf:magnifyingglass"};
+            paste.action = [this, text] { navigateActiveTab(text); };
+            items.insert(items.begin(), {copy, paste, {}});
+        }
+        if (bar_.tabs[index].isWebPage() && (isTabAudioPlaying(index) || isTabMuted(index))) {
+            const bool muted = isTabMuted(index);
+            ContextMenu::Item mute{muted ? "Unmute Tab" : "Mute Tab", 0, true, {},
+                                   muted ? "sf:speaker.wave.2" : "sf:speaker.slash"};
+            mute.action = [this, index] { toggleMuteTab(index); };
+            items.insert(items.begin() + (index == bar_.selected ? 3 : 0), std::move(mute));
+        }
+        if (bar_.tabs.size() > 1) {
+            ContextMenu::Item move{"Move Tab to New Window"};
+            move.action = [this, index] { moveTabsToWindow({index}); };
+            items.insert(items.end() - 2, std::move(move));
+        }
+        if (!privateMode_) {
+            ContextMenu::Item groups{"Move to Tab Group"};
+            ContextMenu::Item create{"New Tab Group with This Tab"};
+            create.action = [this, index] { moveTabToGroup(index, tabGroupStore_.createGroup("")); };
+            groups.children.push_back(std::move(create));
+            const auto& all = tabGroupStore_.groups();
+            for (int i = 0; i < (int)all.size(); ++i) {
+                ContextMenu::Item group{all[i].name};
+                group.checked = i == tabGroupStore_.activeIndex();
+                group.enabled = !group.checked;
+                group.action = [this, index, i] { moveTabToGroup(index, i); };
+                groups.children.push_back(std::move(group));
+            }
+            items.insert(items.end() - 2, std::move(groups));
+        }
+        if (index == bar_.selected && bar_.tabs[index].isWebPage()) {
+            ContextMenu::Item settings{"Settings for " + extractDomain(bar_.tabs[index].address) + "…"};
+            settings.action = [this] { setWebsiteSettingsOpen(true); };
+            items.push_back({});
+            items.push_back(std::move(settings));
+        }
     };
 
     // 6. Address Bar Focus Panel (Safarium Favorites / Recently Viewed / Reading List inside BrowserToolbar's native panel!)
     bar_.addressPanelHeight = 460.0f;
+    bar_.onAddressEdited = [this](const std::string& text) { updateAddressSuggestions(text); };
+    bar_.addressKey = [this](const InputEvent& ev) { return handleAddressKey(ev); };
     bar_.drawAddressContent = [this](const ElementContext& ctx, DrawList& out, Rect b) {
         drawAddressPanelContent(ctx, out, b);
     };
@@ -612,6 +815,90 @@ void SafariumApp::setupToolbar() {
         handleAddressPanelInput(ev, b);
     };
 
+    bar_.drawHoverPreview = [this](const ElementContext& c, DrawList& out, int index, Rect b) {
+        if (index < 0 || index >= int(bar_.tabs.size())) return;
+        const auto& tab = bar_.tabs[index];
+        const Vec4 cardClip{b.x, b.y, b.w, b.h};
+        if (index < int(webTabs_.size()) && tab.isWebPage()) {
+            auto& slot = webTabs_[index];
+            if (!slot.tab && WebEngine::shared().canCreateTabs()) {
+                ensureWebTabFor(index, tab.address);
+            }
+            if (slot.tab) {
+                slot.tab->consumeFrame(slot.frame);
+                if (!slot.frame && !slot.isLoading && !slot.failure.error() && !slot.bgSnapshotRequested) {
+                    slot.bgSnapshotRequested = true;
+                    slot.tab->requestBackgroundSnapshot();
+                }
+            }
+            if (slot.frame && !slot.failure.error()) {
+                // Exact TabHoverPreviewController.swift TopAnchoredSnapshotView:
+                // aspect-fill top-anchored with zero vertical stretching; continue bottom row under footer.
+                const float iw = float(slot.frame.width()), ih = float(slot.frame.height());
+                const float visibleH = std::max(1.f, b.h - 60.f);
+                const float scale = std::max(b.w / iw, visibleH / ih);
+                const float drawH = ih * scale;
+                const float visDstH = std::min(b.h, drawH);
+                const float srcW = std::min(iw, b.w / scale);
+                const float srcX = (iw - srcW) * .5f;
+                ImageStyle st;
+                st.layer = ImageLayer::Overlay;
+                st.scale = ImageScale::Stretch;
+                st.radius = 18;
+                st.clipRect = cardClip;
+                st.source = {srcX, 0, srcW, std::min(ih, visDstH / scale)};
+                out.drawImage(slot.frame, {b.x, b.y, b.w, visDstH}, st);
+                if (visDstH < b.h) {
+                    ImageStyle ext = st;
+                    ext.radius = 18;
+                    ext.clipRect = {b.x, b.y + visDstH, b.w, b.h - visDstH};
+                    ext.source = {srcX, std::max(0.f, ih - 1.f), srcW, 1.f};
+                    out.drawImage(slot.frame, b, ext);
+                }
+                return;
+            }
+        }
+        // Start Page preview: show active wallpaper when enabled, else clean Swift placeholder.
+        if (tab.address.empty() && showBackgroundImg_) {
+            Image wp;
+            if (!settingsStore_.data().customWallpaperPath.empty()) {
+                auto it = images_.find("wp_custom");
+                if (it != images_.end()) wp = it->second;
+            } else if (selectedWallpaperIdx_ >= 0 && selectedWallpaperIdx_ < int(wallpapers_.size())) {
+                auto it = images_.find("wp_thumb:" + wallpapers_[selectedWallpaperIdx_].id);
+                if (it == images_.end() || !it->second) it = images_.find("wp_full:" + wallpapers_[selectedWallpaperIdx_].id);
+                if (it != images_.end()) wp = it->second;
+            }
+            if (wp) {
+                ImageStyle st;
+                st.layer = ImageLayer::Overlay;
+                st.scale = ImageScale::Fill;
+                st.radius = 18;
+                st.clipRect = cardClip;
+                out.drawImage(wp, b, st);
+                return;
+            }
+        }
+        out.uiOverlayRects.push_back(makeRectCmd(c, b, 18,
+            c.darkMode ? Vec4::rgba(.16f, .165f, .18f, .96f) : Vec4::rgba(.95f, .955f, .97f, .96f)));
+        const float iconY = b.center().y - 27.f;
+        if (tab.favicon && !tab.address.empty()) {
+            DrawList favDL;
+            tab.favicon(c, favDL, {b.center().x - 18.f, iconY - 18.f, 36.f, 36.f}, 1.f);
+            for (auto& img : favDL.images) {
+                img.style.layer = ImageLayer::Overlay;
+                img.style.clipRect = cardClip;
+                img.afterRects += out.uiOverlayRects.size();
+                out.images.push_back(std::move(img));
+            }
+            for (auto& rCmd : favDL.uiMainRects) { rCmd.clipRect = cardClip; out.uiOverlayRects.push_back(rCmd); }
+            for (auto& tCmd : favDL.texts) { tCmd.tier = 2; tCmd.clipRect = cardClip; out.texts.push_back(std::move(tCmd)); }
+        } else {
+            putTextCmd(c, out, tab.address.empty() ? "sf:safari" : "sf:globe", b.center().x, iconY,
+                       30, FontWeight::Regular,
+                       c.darkMode ? Vec4::rgba(1, 1, 1, .42f) : Vec4::rgba(0, 0, 0, .32f), 1, 2);
+        }
+    };
     bar_.drawDragPreview = [this](const ElementContext& c, DrawList& out, int index, Rect b) {
         if (index < 0 || index >= (int)bar_.tabs.size()) return;
         const auto& tab = bar_.tabs[index];
@@ -623,12 +910,12 @@ void SafariumApp::setupToolbar() {
                 ImageStyle st;
                 st.layer = ImageLayer::Overlay;
                 st.scale = ImageScale::Fill;
-                st.radius = 18;
+                st.radius = 0;
                 out.drawImage(slot.frame, b, st);
                 return;
             }
         }
-        out.uiOverlayRects.push_back(makeRectCmd(c, b, 18, Vec4::hex(c.darkMode ? 0x292A2E : 0xF2F4F7, .96f)));
+        out.uiOverlayRects.push_back(makeRectCmd(c, b, 0, Vec4::hex(c.darkMode ? 0x292A2E : 0xF2F4F7, .96f)));
         putTextCmd(c, out, start ? "sf:safari" : "sf:globe", b.center().x, b.center().y,
                    30, FontWeight::Regular, toolbarInk(c, c.darkMode ? .42f : .32f), 1, 2);
     };
@@ -646,6 +933,9 @@ void SafariumApp::setupToolbar() {
         }
         syncNavState();
     };
+    bar_.prepareHistoryMenu = [this](bool forward, bool alternate, auto& items) {
+        prepareHistoryMenu(forward, alternate, items);
+    };
     bar_.onAction = [this](A act, int idx) {
         syncHistoriesSize();
         switch (act) {
@@ -655,75 +945,17 @@ void SafariumApp::setupToolbar() {
         case A::Overview:
             setTabOverviewOpen(!tabOverviewOpen_);
             break;
-        case A::Back: {
-            syncWebTabsSize();
-            if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() &&
-                webTabs_[bar_.selected].tab && webTabs_[bar_.selected].canGoBack) {
-                webTabs_[bar_.selected].tab->goBack();
-                break;
-            }
-            if (bar_.selected >= 0 && bar_.selected < (int)histories_.size()) {
-                auto& h = histories_[bar_.selected];
-                if (h.cursor > 0) {
-                    h.cursor--;
-                    std::string target = h.stack[h.cursor];
-                    auto& t = bar_.tabs[bar_.selected];
-                    t.address = target;
-                    if (target.empty()) {
-                        t.title = "Start Page";
-                        t.favicon = {};
-                    } else if (target == "safarium://history") {
-                        t.title = "History";
-                        t.favicon = {};
-                    } else {
-                        std::string dom = extractDomain(target);
-                        t.title = dom;
-                        t.favicon = makeDomainArtwork(dom);
-                        ensureWebTabFor(bar_.selected, target);
-                    }
-                    syncNavState();
-                }
-            }
+        case A::Back:
+        case A::Forward:
+            stepHistory(act == A::Forward);
             break;
-        }
-        case A::Forward: {
-            syncWebTabsSize();
-            if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() &&
-                webTabs_[bar_.selected].tab && webTabs_[bar_.selected].canGoForward) {
-                webTabs_[bar_.selected].tab->goForward();
-                break;
-            }
-            if (bar_.selected >= 0 && bar_.selected < (int)histories_.size()) {
-                auto& h = histories_[bar_.selected];
-                if (h.cursor + 1 < (int)h.stack.size()) {
-                    h.cursor++;
-                    std::string target = h.stack[h.cursor];
-                    auto& t = bar_.tabs[bar_.selected];
-                    t.address = target;
-                    if (target.empty()) {
-                        t.title = "Start Page";
-                        t.favicon = {};
-                    } else if (target == "safarium://history") {
-                        t.title = "History";
-                        t.favicon = {};
-                    } else {
-                        std::string dom = extractDomain(target);
-                        t.title = dom;
-                        t.favicon = makeDomainArtwork(dom);
-                        ensureWebTabFor(bar_.selected, target);
-                    }
-                    syncNavState();
-                }
-            }
+        case A::Stop:
+            if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab)
+                webTabs_[bar_.selected].tab->stop();
             break;
-        }
-        case A::Reload: {
-            syncWebTabsSize();
-            if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-                webTabs_[bar_.selected].tab->reload(false);
-            }
+        case A::Reload:
+            reloadTabs();
             break;
-        }
         case A::Share: {
             openShareMenu();
             break;
@@ -736,8 +968,28 @@ void SafariumApp::setupToolbar() {
             break;
         }
         case A::Select:
+            resetGestures();
+            if (fullscreenHost_) {
+                uint64_t selSid = (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) ? webTabs_[bar_.selected].slotId : 0;
+                fullscreenHost_->onActiveTabChanged(selSid);
+            } else if (webFullscreen_ && findTabIndexBySlotId(fullscreenSlot_) != bar_.selected) {
+                setWebFullscreen(false);
+            }
+            startPress_ = {};
+            startMenu_.close();
+            historyMenu_.close();
+            historyOutline_.setFocused(false);
+            historySearchFocused_=false;
             syncWebTabsSize();
+            for (int i = 0; i < int(webTabs_.size()); ++i) {
+                if (i != bar_.selected && !webTabs_[i].pickerHost.empty()) finishDistractionControlForTab(i,false);
+                if (webTabs_[i].tab) webTabs_[i].tab->setTabActive(i == bar_.selected);
+            }
+            if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) webTabs_[bar_.selected].lastActive = notificationTime();
+            if (findBarOpen_ && findTabIndexBySlotId(findTabId_) != bar_.selected)
+                setFindBarOpen(false, true);
             setTabOverviewOpen(false);
+            startScroll_.scrollTo({});
             scrollY_ = 0.0f;
             syncNavState();
             if (bar_.selected >= 0 && bar_.selected < (int)bar_.tabs.size()) {
@@ -753,11 +1005,15 @@ void SafariumApp::setupToolbar() {
             syncHistoriesSize();
             syncWebTabsSize();
             syncStoresToUi();
-            openDefaultPage(settingsStore_.data().newTabsOpenWith);
+            openDefaultPage(settingsStore_.data().newTabsOpenWith,
+                            idx >= 0 && idx < int(bar_.tabs.size()) ? bar_.tabs[idx].address : std::string{});
             syncNavState();
             break;
         case A::Close:
             closeTab(idx);
+            break;
+        case A::Audio:
+            toggleMuteTab(idx);
             break;
         case A::Reopen:
             reopenClosedTab(idx);
@@ -766,12 +1022,32 @@ void SafariumApp::setupToolbar() {
             duplicateTab(idx);
             syncNavState();
             break;
+        case A::DuplicateSelection: {
+            auto indices = bar_.multiSelection();
+            bar_.clearSelection();
+            for (int i : indices) {
+                const auto& tab = bar_.tabs[i];
+                bar_.tabs.push_back({tab.title, tab.address, tab.favicon});
+            }
+            syncWebTabsSize();
+            syncHistoriesSize();
+            bar_.layout(vpW_, vpH_);
+            break;
+        }
         case A::Pin:
+            syncWebTabsSize();
             syncHistoriesSize();
             syncNavState();
             break;
         case A::Extension:
             setExtensionPopoverIdx((activeExtensionPopoverIdx_ == idx) ? -1 : idx);
+            break;
+        case A::CustomizeToolbar:
+            dismissPopovers();
+            bar_.dismissTabPreview();
+            bar_.customizing = true;
+            bar_.layout(vpW_, vpH_);
+            customizeSheet_.open();
             break;
         case A::ManageExtension:
             setExtensionPopoverIdx(-1);
@@ -799,6 +1075,122 @@ void SafariumApp::syncHistoriesSize() {
     }
 }
 
+void SafariumApp::stepHistory(bool forward) {
+    syncWebTabsSize();
+    const int idx = bar_.selected;
+    if (idx < 0 || idx >= int(histories_.size())) return;
+    auto& slot = webTabs_[idx];
+    const bool native = activeTabIsStartPage() || activeTabIsHistoryPage();
+    if (!native && slot.tab && (forward ? slot.canGoForward : slot.canGoBack)) {
+        slot.failure.clearError();
+        slot.failure.dismissBanner();
+        if (forward) slot.tab->goForward();
+        else slot.tab->goBack();
+        return;
+    }
+    stepShellHistory(forward);
+}
+
+void SafariumApp::stepShellHistory(bool forward) {
+    const int idx = bar_.selected;
+    if (idx < 0 || idx >= int(histories_.size()) || idx >= int(webTabs_.size())) return;
+    auto& slot = webTabs_[idx];
+    const bool native = activeTabIsStartPage() || activeTabIsHistoryPage();
+    auto& history = histories_[idx];
+    const int next = history.cursor + (forward ? 1 : -1);
+    if (next < 0 || next >= int(history.stack.size())) return;
+    history.cursor = next;
+    if (findBarOpen_) setFindBarOpen(false, true);
+    auto& tab = bar_.tabs[idx];
+    tab.address = history.stack[next];
+    if (tab.address.empty() || tab.address == "safarium://history") {
+        tab.title = tab.address.empty() ? "Start Page" : "History";
+        tab.favicon = {};
+        if (slot.tab) slot.tab->setFocus(false);
+    } else {
+        auto domain = extractDomain(tab.address);
+        tab.title = slot.url == tab.address && !slot.pageTitle.empty() ? slot.pageTitle : domain;
+        tab.favicon = makeDomainArtwork(domain);
+        ensureWebTabFor(idx, tab.address);
+        if (slot.tab) slot.tab->setFocus(true);
+        restoreZoomForActiveTab();
+        // Returning from a grid/History overlay reveals the same live document.
+        // The overlay is not another page in Chromium's forward list.
+        if (native && !forward) history.stack.resize(next + 1);
+    }
+    syncNavState();
+}
+
+void SafariumApp::prepareHistoryMenu(bool forward, bool alternate, std::vector<ContextMenu::Item>& items) {
+    const int idx = bar_.selected;
+    if (idx < 0 || idx >= int(webTabs_.size()) || idx >= int(histories_.size())) return;
+    auto& slot = webTabs_[idx];
+    const auto sid = slot.slotId;
+    const int delta = forward ? 1 : -1;
+    const bool native = activeTabIsStartPage() || activeTabIsHistoryPage();
+    if (!native && slot.tab) {
+        slot.tab->requestPageInfo("Safarium.getNavigationHistory", {}, [this, sid](Json response) {
+            int index = findTabIndexBySlotId(sid);
+            if (index < 0) return;
+            auto& current = webTabs_[index];
+            current.navigationEntries.clear();
+            current.navigationIndex = response.get("currentIndex").asInt(-1);
+            for (const auto& item : response.get("entries").aval)
+                current.navigationEntries.push_back({item.get("index").asInt(), item.get("url").sval, item.get("title").sval});
+        });
+    }
+    auto label = [alternate](std::string title, const std::string& url) {
+        if (alternate || title.empty()) title = url;
+        std::replace(title.begin(), title.end(), '\n', ' ');
+        std::replace(title.begin(), title.end(), '\r', ' ');
+        return ellipsizeLabel(title.empty() ? "Untitled" : title, alternate ? 72 : 60);
+    };
+    if (!native && slot.tab && slot.navigationIndex >= 0 && slot.navigationIndex < int(slot.navigationEntries.size())) {
+        for (int i = slot.navigationIndex + delta; i >= 0 && i < int(slot.navigationEntries.size()) && items.size() < 25; i += delta) {
+            auto& entry = slot.navigationEntries[i];
+            if (entry.url == "about:blank") continue;
+            ContextMenu::Item item{label(entry.title, entry.url)};
+            const int offset = entry.id - slot.navigationEntries[slot.navigationIndex].id;
+            item.action = [this, sid, offset, revision = slot.navigationRevision] {
+                int index = findTabIndexBySlotId(sid);
+                if (index < 0 || index != bar_.selected || webTabs_[index].navigationRevision != revision) return;
+                auto& current = webTabs_[index];
+                if (!current.tab || activeTabIsStartPage() || activeTabIsHistoryPage()) return;
+                current.failure.clearError();
+                current.failure.dismissBanner();
+                if (offset == -1) current.tab->goBack();
+                else if (offset == 1) current.tab->goForward();
+                else current.tab->executeJavaScript("window.history.go(" + std::to_string(offset) + ");");
+            };
+            items.push_back(std::move(item));
+        }
+    }
+    const auto& shell = histories_[idx];
+    const int target = shell.cursor + delta;
+    if (target >= 0 && target < int(shell.stack.size()) && items.size() < 25) {
+        const auto& url = shell.stack[target];
+        ContextMenu::Item item{url.empty() ? "Start Page" : url == "safarium://history" ? "History" : label(slot.url == url ? slot.pageTitle : "", url)};
+        item.action = [this, sid, cursor = shell.cursor, forward, url] {
+            int index = findTabIndexBySlotId(sid);
+            if (index < 0 || index != bar_.selected || histories_[index].cursor != cursor) return;
+            const auto& history = histories_[index];
+            int target = cursor + (forward ? 1 : -1);
+            if (target >= 0 && target < int(history.stack.size()) && history.stack[target] == url) stepShellHistory(forward);
+        };
+        items.push_back(std::move(item));
+    }
+}
+
+void SafariumApp::syncActiveLoadingProgress() {
+    if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size()) ||
+        activeTabIsStartPage() || activeTabIsHistoryPage()) {
+        bar_.updateLoadingProgress(0, 1.f, false, {});
+        return;
+    }
+    const auto& slot = webTabs_[bar_.selected];
+    bar_.updateLoadingProgress(slot.slotId, slot.estimatedProgress, slot.isLoading, bar_.tabs[bar_.selected].address);
+}
+
 void SafariumApp::syncNavState() {
     syncHistoriesSize();
     if (bar_.selected >= 0 && bar_.selected < (int)histories_.size()) {
@@ -814,6 +1206,17 @@ void SafariumApp::syncNavState() {
         bar_.canShare = false;
     }
     bar_.sidebarVisible = sidebarOpen_;
+    if (!privateMode_ && auxiliaryWindow_ == AuxiliaryWindow::None && bar_.selected >= 0 && bar_.selected < int(bar_.tabs.size()) &&
+        bar_.active() && (!profile_->nativeLifecycle || profile_->activeBrowserWindow == this)) {
+        profile_->settingsCurrentPage = bar_.tabs[bar_.selected].address;
+        profile_->settingsOpenHosts.clear();
+        for (const auto& tab : bar_.tabs) if (tab.isWebPage()) {
+            auto host = BrowserSettingsStore::normalizeHost(tab.address);
+            if (!host.empty()) profile_->settingsOpenHosts.push_back(std::move(host));
+        }
+    }
+    syncActiveLoadingProgress();
+    syncDistractionControls();
 }
 
 bool SafariumApp::activeTabIsStartPage() const {
@@ -848,13 +1251,17 @@ void SafariumApp::updateTabAudioIndicator(int idx) {
     bool audible = webTabs_[idx].audible;
     if (muted) {
         bar_.tabs[idx].pageIndicator = [](const ElementContext& c, DrawList& out, Rect r, float a) {
+            auto tint = themeFor(c).accentBlue;
+            tint.w *= a;
             putTextCmd(c, out, "sf:speaker.slash.fill", r.center().x, r.center().y,
-                       11.5f, FontWeight::Medium, Vec4::rgba(0.95f, 0.30f, 0.25f, a), 1, 1);
+                       11.5f, FontWeight::Medium, tint, 1, 1);
         };
     } else if (audible) {
         bar_.tabs[idx].pageIndicator = [](const ElementContext& c, DrawList& out, Rect r, float a) {
+            auto tint = themeFor(c).accentBlue;
+            tint.w *= a;
             putTextCmd(c, out, "sf:speaker.wave.2.fill", r.center().x, r.center().y,
-                       11.5f, FontWeight::Medium, Vec4::rgba(0.0f, 0.48f, 1.0f, a), 1, 1);
+                       11.5f, FontWeight::Medium, tint, 1, 1);
         };
     } else {
         bar_.tabs[idx].pageIndicator = {};
@@ -866,17 +1273,32 @@ void SafariumApp::reorderTab(int from, int to) {
 }
 
 void SafariumApp::togglePinTab(int idx) {
-    if (idx < 0 || idx >= (int)bar_.tabs.size()) return;
-    bool pin = bar_.tabs[idx].pinned = !bar_.tabs[idx].pinned;
-    int at = 0;
-    for (const auto& t : bar_.tabs) at += t.pinned ? 1 : 0;
-    at -= pin ? 1 : 0;
-    reorderTab(idx, std::clamp(at, 0, (int)bar_.tabs.size() - 1));
+    bar_.togglePin(idx);
+}
+
+void SafariumApp::reloadTabs(bool ignoreCache) {
+    syncWebTabsSize();
+    auto reload = [&](int i) {
+        const auto& url = bar_.tabs[i].address;
+        if (url.empty() || url.starts_with("safarium://")) return;
+        auto& slot = webTabs_[i];
+        if (i == bar_.selected) bar_.beginImmediateReloadFeedback(slot.slotId);
+        slot.navigationPrivacy = {};
+        if (slot.tab && slot.failure.error()) {
+            std::string target = slot.failure.error()->failedUrl;
+            slot.failure.beginRetry();
+            slot.tab->navigate(target.empty() ? url : target);
+        } else if (slot.tab) slot.tab->reload(ignoreCache);
+        else ensureWebTabFor(i, url);
+    };
+    if (ignoreCache || bar_.multiSelection().empty()) reload(bar_.selected);
+    else for (int i : bar_.multiSelection()) reload(i);
 }
 
 void SafariumApp::toggleMuteTab(int idx) {
     syncWebTabsSize();
-    if (idx < 0 || idx >= (int)webTabs_.size()) return;
+    if (idx < 0 || idx >= (int)webTabs_.size() || bar_.tabs[idx].address.empty() ||
+        bar_.tabs[idx].address.starts_with("safarium://")) return;
     webTabs_[idx].muted = !webTabs_[idx].muted;
     if (webTabs_[idx].tab) {
         webTabs_[idx].tab->setAudioMuted(webTabs_[idx].muted);
@@ -901,19 +1323,93 @@ bool SafariumApp::isTabAudioPlaying(int idx) const {
     return webTabs_[idx].audible;
 }
 
+void SafariumApp::ensureFullscreenHost() {
+    if (fullscreenHost_) return;
+    FullscreenHostCallbacks cbs;
+    cbs.webBounds = [this]() { return webBounds(); };
+    cbs.ownerWindowHandle = [this]() { return tabWindowHandle_; };
+    cbs.pageZoomFactor = [this]() {
+        return std::max(0.25f, float(zoomPercent_) / 100.0f);
+    };
+    cbs.onInWindowFullscreenChanged = [this](bool active) { setWebFullscreen(active); };
+    cbs.setWindowFullscreen = [this](bool fs) { setWindowFullscreen(fs); };
+    cbs.isWindowFullscreen = [this]() { return isWindowFullscreen(); };
+    cbs.onRestoreWindowedWebSize = [this]() {
+        for (auto& slot : webTabs_) {
+            slot.lastResizeW = 0;
+            slot.lastResizeH = 0;
+        }
+        resizeWebTabs();
+    };
+    cbs.onDidFinishExit = [this]() {
+        if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab)
+            webTabs_[bar_.selected].tab->setFocus(true);
+    };
+    cbs.onShowVideoMenuFallback = [this](double rate, bool showStats, float wx, float wy) {
+        std::vector<ContextMenu::Item> items;
+        items.push_back({"Playback Speed", 0, false});
+        constexpr double rates[5] = {0.5, 1.0, 1.25, 1.5, 2.0};
+        constexpr const char* labels[5] = {"0.5×", "1×", "1.25×", "1.5×", "2×"};
+        for (int i = 0; i < 5; ++i) {
+            items.push_back({labels[i], 201 + i, true, {}, std::abs(rate - rates[i]) < 0.01 ? "sf:checkmark" : ""});
+        }
+        items.push_back({});
+        items.push_back({showStats ? "Hide Media Statistics" : "Show Media Statistics", 206, true});
+        const Rect web = webBounds();
+        webContextMenu_.open({web.x + wx, web.y + wy}, std::move(items), vpW_, vpH_);
+    };
+    cbs.onRequestExitFullscreen = [this]() {
+        if (!fullscreenHost_) return;
+        int idx = findTabIndexBySlotId(fullscreenHost_->fullscreenTabSlotId());
+        if (idx < 0) idx = bar_.selected;
+        WebTab* tab = (idx >= 0 && idx < int(webTabs_.size())) ? webTabs_[idx].tab.get() : nullptr;
+        fullscreenHost_->requestUserExit(tab);
+    };
+    fullscreenHost_ = std::make_unique<FullscreenHost>(std::move(cbs));
+}
+
+void SafariumApp::onWindowFullscreenChanged(bool fullscreen) {
+#if !defined(__APPLE__)
+    if (!fullscreen && webFullscreen_ && fullscreenHost_ && fullscreenHost_->isFullscreenActive()) {
+        int idx = findTabIndexBySlotId(fullscreenHost_->fullscreenTabSlotId());
+        if (idx < 0) idx = bar_.selected;
+        WebTab* tab = (idx >= 0 && idx < int(webTabs_.size())) ? webTabs_[idx].tab.get() : nullptr;
+        fullscreenHost_->requestUserExit(tab);
+    }
+#else
+    (void)fullscreen;
+#endif
+}
+
 void SafariumApp::setWebFullscreen(bool fs) {
     if (webFullscreen_ == fs) return;
-    webFullscreen_ = fs;
-    if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-        if (fs) {
-            webTabs_[bar_.selected].tab->resize((int)std::round(vpW_), (int)std::round(vpH_), 2.0f);
-        } else {
-            Rect cb = contentBounds();
-            webTabs_[bar_.selected].tab->resize(
-                std::max(320, (int)std::round(cb.w)),
-                std::max(240, (int)std::round(vpH_ - Metrics::kToolbarHeight)), 2.0f);
-        }
+    resetGestures();
+    auto action = fullscreenZoom_.reset();
+    int old = findTabIndexBySlotId(fullscreenSlot_);
+    if (!action.script.empty() && old >= 0 && webTabs_[old].tab)
+        webTabs_[old].tab->executeJavaScriptInAllFrames(action.script);
+    fullscreenSlot_ = fs && bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) ?
+        webTabs_[bar_.selected].slotId : 0;
+#ifdef __APPLE__
+    fullscreenExitFrame_ = {};
+    if (!fs && old >= 0 && old == bar_.selected && webTabs_[old].tab && webTabs_[old].frame) {
+        // Keep the last video frame separate from the incoming CEF paints.
+        // YouTube lays out its player over several frames after Esc.
+        fullscreenExitFrame_ = std::move(webTabs_[old].frame);
+        fullscreenExitSlot_ = webTabs_[old].slotId;
+        fullscreenExitDeadline_ = time_ + 1.f;
     }
+#endif
+    webFullscreen_ = fs;
+    favoritesMenu_.close();
+    pressedFavorite_ = FavoriteTarget::None;
+    resizeWebTabs();
+#ifdef __APPLE__
+    if (fullscreenExitFrame_) {
+        const int width = int(std::round(webBounds().w / std::max(.25f, zoomPercent_ * .01f)));
+        webTabs_[old].tab->executeJavaScript("window.__sxFsNotifyPainted?.(" + std::to_string(width) + ");");
+    }
+#endif
 }
 
 void SafariumApp::saveActivePageAsPdf(const std::string& path,
@@ -956,13 +1452,36 @@ void SafariumApp::saveActivePageAsPdf(const std::string& path,
 void SafariumApp::openWebContextMenu(const WebContextMenuParams& params) {
     webContextParams_ = params;
     std::vector<ContextMenu::Item> items;
+    if (params.linkUrl.empty() && params.sourceUrl.empty() && params.selectionText.empty() && !params.isEditable) {
+        items.push_back({"Back", 103, params.canGoBack});
+        if (params.canGoForward) items.push_back({"Forward", 104});
+        items.push_back({"Reload Page", 105});
+        items.push_back({});
+        items.push_back({"Show Page Source", 111});
+        items.push_back({"Save Page As…", 112});
+        items.push_back({});
+        items.push_back({"Print Page…", 113});
+        items.push_back({});
+        items.push_back({"Inspect Element", 110});
+        const auto web = webBounds();
+        webContextMenu_.open({web.x + float(params.x), web.y + float(params.y)}, std::move(items), vpW_, vpH_);
+        return;
+    }
+    if (!params.selectionText.empty()) {
+        std::string label = params.selectionText;
+        for (char& ch : label) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+        if (label.size() > 36) label = label.substr(0, 35) + "…";
+        items.push_back({"Look Up “" + label + "”", 122, true, {}, "sf:book"});
+        items.push_back({});
+    }
     if (!params.linkUrl.empty()) {
         items.push_back({"Open Link in New Tab", 101, true, {}, "sf:plus.square.on.square"});
+        items.push_back({"Open Link in New Window", 121, true, {}, "sf:macwindow.badge.plus"});
         items.push_back({"Copy Link", 102, true, {}, "sf:link"});
         items.push_back({});
     }
-    items.push_back({"Back", 103, params.canGoBack, {}, "sf:chevron.left"});
-    items.push_back({"Forward", 104, params.canGoForward, {}, "sf:chevron.right"});
+    items.push_back({"Back", 103, bar_.canGoBack, {}, "sf:chevron.left"});
+    items.push_back({"Forward", 104, bar_.canGoForward, {}, "sf:chevron.right"});
     items.push_back({"Reload", 105, true, {}, "sf:arrow.clockwise"});
     items.push_back({});
     items.push_back({"Copy", 106, !params.selectionText.empty(), {}, "sf:doc.on.doc"});
@@ -973,9 +1492,9 @@ void SafariumApp::openWebContextMenu(const WebContextMenuParams& params) {
     items.push_back({"Save Page as PDF…", 109, true, {}, "sf:printer"});
     items.push_back({"Inspect Element", 110, true, {}, "sf:hammer"});
 
-    Rect cb = contentBounds();
-    float sx = (webFullscreen_ ? 0.0f : cb.x) + (float)params.x;
-    float sy = (webFullscreen_ ? 0.0f : Metrics::kToolbarHeight) + (float)params.y;
+    Rect web = webBounds();
+    float sx = web.x + (float)params.x;
+    float sy = web.y + (float)params.y;
     webContextMenu_.open({sx, sy}, std::move(items), vpW_, vpH_);
 }
 
@@ -984,14 +1503,22 @@ void SafariumApp::triggerWebContextMenuAction(int actionId) {
     if (actionId <= 0) return;
     switch (actionId) {
     case 101: // Open Link in New Tab
+        syncWebTabsSize();
+        openLinkInTab(webTabs_[bar_.selected].slotId, webContextParams_.linkUrl, settingsStore_.data().activateNewTabs);
+        break;
+    case 121: // Open Link in New Window
         if (!webContextParams_.linkUrl.empty()) {
-            std::string u = webContextParams_.linkUrl;
-            std::string dom = extractDomain(u);
-            bar_.tabs.push_back({dom.empty() ? "New Tab" : dom, u, makeDomainArtwork(dom)});
-            syncHistoriesSize();
-            syncWebTabsSize();
-            selectTab((int)bar_.tabs.size() - 1);
-            ensureWebTabFor(bar_.selected, u);
+            auto child = std::make_shared<SafariumApp>(privateMode_, profile_);
+            if (openWindow(child, WindowKind::Independent)) child->navigateActiveTab(webContextParams_.linkUrl);
+        }
+        break;
+    case 122: // Look Up
+        if (!webContextParams_.selectionText.empty()) {
+#ifdef __APPLE__
+            extern void showNativeLookUp(const std::string& text, float x, float y);
+            const Rect web = webBounds();
+            showNativeLookUp(webContextParams_.selectionText, web.x + float(webContextParams_.x), web.y + float(webContextParams_.y));
+#endif
         }
         break;
     case 102: // Copy Link
@@ -1010,6 +1537,20 @@ void SafariumApp::triggerWebContextMenuAction(int actionId) {
         if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab)
             webTabs_[bar_.selected].tab->copySelection();
         break;
+    case 201: case 202: case 203: case 204: case 205: {
+        constexpr double rates[5] = {0.5, 1.0, 1.25, 1.5, 2.0};
+        if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
+            char js[160];
+            std::snprintf(js, sizeof(js), "window.__sxActiveVideoMenu && window.__sxActiveVideoMenu.setRate(%.3f);",
+                          rates[actionId - 201]);
+            webTabs_[bar_.selected].tab->executeJavaScript(js);
+        }
+        break;
+    }
+    case 206:
+        if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab)
+            webTabs_[bar_.selected].tab->executeJavaScript("window.__sxActiveVideoMenu && window.__sxActiveVideoMenu.toggleStats();");
+        break;
     case 107:
         if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab)
             webTabs_[bar_.selected].tab->pasteClipboard();
@@ -1023,29 +1564,282 @@ void SafariumApp::triggerWebContextMenuAction(int actionId) {
     case 110:
         openDevToolsForActiveTab(webContextParams_.x, webContextParams_.y);
         break;
+    case 111:
+        if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab)
+            webTabs_[bar_.selected].tab->viewPageSource();
+        break;
+    case 112: {
+        const int index = bar_.selected;
+        if (index < 0 || index >= int(webTabs_.size()) || !webTabs_[index].tab || isFileDialogOpen()) break;
+        const auto sid = webTabs_[index].slotId;
+        auto title = bar_.tabs[index].title;
+        for (auto& ch : title) if (std::string_view("\\/:*?\"<>|").find(ch) != std::string_view::npos || static_cast<unsigned char>(ch) < 32) ch = '_';
+        if (title.empty()) title = "SafariumPage";
+        FileDialogOptions options;
+        options.mode = FileDialogMode::SaveFile;
+        options.title = "Save Page As";
+        options.suggestedName = title + ".html";
+        options.filters = {{"HTML", {"html", "htm"}}, {"PDF", {"pdf"}}};
+        nativeFileDialogPending_ = true;
+        if (!showFileDialog(std::move(options), [this, sid](FileDialogResult result) {
+            nativeFileDialogPending_ = false;
+            if (result.status != FileDialogStatus::Accepted || result.paths.empty()) return;
+            const int index = findTabIndexBySlotId(sid);
+            if (index < 0 || !webTabs_[index].tab) return;
+            auto path = result.paths.front();
+            std::filesystem::path destination{std::u8string(path.begin(), path.end())};
+            if (destination.extension() == ".pdf" || destination.extension() == ".PDF") {
+                webTabs_[index].tab->printToPdf(path, [](const std::string&, bool) {});
+                return;
+            }
+            if (!destination.has_extension()) destination += ".html";
+            webTabs_[index].tab->getPageSource([destination = std::move(destination)](std::string source) {
+                if (source.empty()) return;
+                std::ofstream file(destination, std::ios::binary | std::ios::trunc);
+                file.write(source.data(), static_cast<std::streamsize>(source.size()));
+            });
+        })) nativeFileDialogPending_ = false;
+        break;
+    }
+    case 113:
+        printActivePage();
+        break;
     default:
         break;
     }
 }
 
 void SafariumApp::answerJsDialog(bool ok, const std::string& promptInput) {
-    if (!jsDialogSheet_.isOpen()) return;
-    std::string reply = promptInput.empty() ? jsDialogEdit_.text : promptInput;
-    int idx = jsDialogTabIdx_;
-    jsDialogSheet_.dismiss();
-    jsDialogInputFocused_ = false;
-    jsDialogTabIdx_ = -1;
-    if (idx >= 0 && idx < (int)webTabs_.size() && webTabs_[idx].tab) {
-        webTabs_[idx].tab->respondToJsDialog(ok, reply);
+    if (!jsAlert_.isOpen()) return;
+    auto reply = promptInput.empty() ? jsAlert_.promptText() : promptInput;
+    auto sid = jsDialogSlotId_;
+    jsDialogSlotId_ = 0;
+    jsAlert_.dismiss();
+    completeJsDialog(sid, ok, reply);
+    showNextJsDialog();
+}
+
+void SafariumApp::completeJsDialog(uint64_t sid, bool ok, const std::string& input) {
+    int idx = findTabIndexBySlotId(sid);
+    if (idx < 0 || !webTabs_[idx].tab) return;
+    auto& slot = webTabs_[idx];
+    if (!ok && jsDialogReq_.type == WebJsDialogType::BeforeUnload && !jsDialogReq_.originUrl.empty()) {
+        auto& tab = bar_.tabs[idx];
+        slot.url = tab.address = jsDialogReq_.originUrl;
+        slot.pageTitle = tab.title = jsDialogReq_.pageTitle.empty() ? extractDomain(slot.url) : jsDialogReq_.pageTitle;
+        tab.favicon = makeDomainArtwork(extractDomain(slot.url));
+        auto& history = histories_[idx];
+        if (history.cursor >= 0 && history.cursor < int(history.stack.size())) history.stack[history.cursor] = slot.url;
+        if (idx == bar_.selected) { syncNavState(); restoreZoomForActiveTab(); }
+    }
+    slot.tab->respondToJsDialog(ok, input);
+}
+
+void SafariumApp::dismissJsDialog(uint64_t sid) {
+    std::erase_if(pendingJsDialogs_, [sid](const auto& pending) { return pending.first == sid; });
+    if (jsDialogSlotId_ != sid) return;
+    jsDialogSlotId_ = 0;
+    jsAlert_.dismiss();
+    showNextJsDialog();
+}
+
+void SafariumApp::showNextJsDialog() {
+    if (privateLocked_ || jsAlert_.isOpen() || permissionAlert_.isOpen()) return;
+    while (!pendingJsDialogs_.empty()) {
+        auto [sid, request] = std::move(pendingJsDialogs_.front());
+        pendingJsDialogs_.pop_front();
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0 || !webTabs_[idx].tab) continue;
+        jsDialogReq_ = std::move(request);
+        jsDialogSlotId_ = sid;
+        AlertOptions options;
+        if (!images_.count("appIcon")) images_["appIcon"] = loadAppIconArtwork();
+        options.iconImage = images_["appIcon"];
+        if (jsDialogReq_.type == WebJsDialogType::BeforeUnload) {
+            options.severity = AlertSeverity::Warning;
+            options.headline = jsDialogReq_.isReload ? "Are you sure you want to reload this page?" : "Are you sure you want to leave this page?";
+            options.informativeText = jsDialogReq_.message.empty() ? "Changes you made may not be saved." : jsDialogReq_.message;
+            options.actions.push_back({1, jsDialogReq_.isReload ? "Reload Page" : "Leave Page", AlertActionRole::Default});
+        } else {
+            auto host = BrowserSettingsStore::extractHost(jsDialogReq_.originUrl);
+            if (host.empty()) host = jsDialogReq_.originUrl.empty() ? "This page" : jsDialogReq_.originUrl;
+            options.headline = "From “" + host + "”:";
+            options.informativeText = jsDialogReq_.message;
+            options.actions.push_back({1, "OK", AlertActionRole::Default});
+            if (jsDialogReq_.type == WebJsDialogType::Prompt) options.prompt = AlertPrompt{jsDialogReq_.defaultPrompt, "", false};
+        }
+        if (jsDialogReq_.type != WebJsDialogType::Alert) options.actions.push_back({2, "Cancel", AlertActionRole::Cancel});
+        if (!jsAlert_.present(std::move(options), [this, sid](AlertResult result) {
+            if (jsDialogSlotId_ != sid) return;
+            jsDialogSlotId_ = 0;
+            completeJsDialog(sid, result.kind == AlertResultKind::Action && result.actionID == 1,
+                             result.promptText.value_or(""));
+            showNextJsDialog();
+        })) {
+            jsDialogSlotId_ = 0;
+            webTabs_[idx].tab->respondToJsDialog(false, "");
+            continue;
+        }
+        return;
     }
 }
 
+void SafariumApp::dismissPermission(uint64_t slot, uint64_t id) {
+    std::erase_if(pendingPermissions_, [&](const auto& item) { return item.slot == slot && item.id == id; });
+    if (!activePermission_ || activePermission_->slot != slot || activePermission_->id != id) return;
+    activePermission_.reset();
+    permissionAlert_.dismiss();
+}
+
+void SafariumApp::showNextPermission() {
+    if (privateLocked_ || permissionAlert_.isOpen() || jsAlert_.isOpen() || !bar_.active() || isFileDialogOpen() ||
+        settingsSheetOpen_ || privacySheetOpen_ || tabOverviewOpen_ || bar_.selected < 0 ||
+        bar_.selected >= static_cast<int>(webTabs_.size())) return;
+    std::erase_if(pendingPermissions_, [&](const auto& item) { return findTabIndexBySlotId(item.slot) < 0; });
+    const auto slot = webTabs_[bar_.selected].slotId;
+    auto item = std::find_if(pendingPermissions_.begin(), pendingPermissions_.end(), [&](const auto& request) {
+        return request.slot == slot;
+    });
+    if (item == pendingPermissions_.end()) return;
+    activePermission_ = std::move(*item);
+    pendingPermissions_.erase(item);
+    AlertOptions options;
+    if (!images_.count("appIcon")) images_["appIcon"] = loadAppIconArtwork();
+    options.iconImage = images_["appIcon"];
+    options.headline = activePermission_->headline;
+    options.informativeText = activePermission_->detail;
+    options.actions = {{1, "Allow", AlertActionRole::Default}, {2, "Don’t Allow", AlertActionRole::Cancel}};
+    permissionAlert_.present(std::move(options), [this](AlertResult result) {
+        if (!activePermission_) return;
+        auto prompt = std::exchange(activePermission_, std::nullopt);
+        if (prompt->respond) prompt->respond(result.kind == AlertResultKind::Action && result.actionID == 1);
+        showNextJsDialog();
+    });
+}
+
+size_t SafariumApp::importItemCount(int index) const {
+    if (!importScan_) return 0;
+    if (index == 1) return importScan_->history.size();
+    if (index == 3) return std::count_if(importScan_->extensions.begin(), importScan_->extensions.end(), [](const auto& extension) {
+        return !extension.isAlreadyInstalled && extension.compatibility.isImportable();
+    });
+    return std::count_if(importScan_->bookmarks.begin(), importScan_->bookmarks.end(), [index](const auto& item) {
+        return (item.folder == "Reading List") == (index == 2);
+    });
+}
+
+void SafariumApp::beginProfileImport(const std::filesystem::path& path) {
+    importScan_.emplace();
+    importScanning_ = true;
+    for (bool& selected : importSelection_) selected = false;
+    bookmarkFileError_ = selectedBrowserProfiles_.empty() ? "Checking profile…" :
+        "Checking " + selectedBrowserProfiles_.front().browser + "…";
+    std::packaged_task<BrowserImportScan()> scan([path, installed = extensionStore_.extensions()] {
+        return scanImportProfile(path, installed);
+    });
+    importScanFuture_ = scan.get_future();
+    std::thread(std::move(scan)).detach();
+    fileDialogInputFocused_ = false;
+}
+
+void SafariumApp::finishProfileImport() {
+    if (!importScan_ || importScanning_ || importJob_) return;
+    std::vector<BookmarkRecord> selected;
+    for (auto& item : importScan_->bookmarks)
+        if (importSelection_[item.folder == "Reading List" ? 2 : 0]) selected.push_back(item);
+    if (selected.empty() && !importSelection_[1] && !importSelection_[3]) return;
+    if (!selected.empty() && !bookmarksStore_.mergeImported(selected)) {
+        bookmarkFileError_ = "Could not save imported bookmarks. Try again.";
+        return;
+    }
+    if (importSelection_[1] && !historyStore_.mergeImported(importScan_->history)) {
+        savedPagesChanged();
+        bookmarkFileError_ = "Could not save imported history. Try again.";
+        return;
+    }
+    savedPagesChanged();
+    if (importSelection_[3]) {
+        std::vector<ImportedExtensionCandidate> extensions;
+        for (const auto& candidate : importScan_->extensions)
+            if (!candidate.isAlreadyInstalled && candidate.compatibility.isImportable()) extensions.push_back(candidate);
+        if (!extensions.empty()) {
+            auto registry = std::shared_ptr<ExtensionRegistryStore>(profile_, &profile_->extensions);
+            importJob_ = std::make_shared<ExtensionImportJob>(std::move(extensions), std::move(registry),
+                [profile = profile_] { ++profile->extensionsRevision; });
+            bookmarkFileError_ = selectedBrowserProfiles_.empty() ? "Importing…" :
+                "Importing from " + selectedBrowserProfiles_.front().browser + "…";
+            importJob_->advance();
+            return;
+        }
+    }
+    answerFileDialog({});
+}
+
+void SafariumApp::openNativeFileDialog(FileDialogOptions options) {
+    nativeFileDialogPending_ = true;
+    if (showFileDialog(std::move(options), [this](FileDialogResult result) {
+        answerFileDialog(result.status == FileDialogStatus::Accepted ? result.paths : std::vector<std::string>{});
+    })) return;
+    nativeFileDialogPending_ = false;
+    // The headless renderer has no native dialog backend. Retain the existing
+    // deterministic path-sheet entry point so its isolated fixtures can answer.
+    fileDialogSheet_.open();
+}
+
 void SafariumApp::answerFileDialog(const std::vector<std::string>& paths) {
-    if (!fileDialogSheet_.isOpen()) return;
-    int idx = fileDialogTabIdx_;
+    const bool native = nativeFileDialogPending_;
+    nativeFileDialogPending_ = false;
+    if (!fileDialogSheet_.isOpen() && !native) return;
+    if (bookmarkFile_ != BookmarkFile::None) {
+        bookmarkFileError_.clear();
+        if (!paths.empty()) {
+            const auto& utf8 = paths.front();
+            std::filesystem::path path{std::u8string(utf8.begin(),utf8.end())};
+            if (bookmarkFile_==BookmarkFile::Import) {
+                std::error_code ec;
+                if (std::filesystem::is_directory(path, ec)) {
+                    fileDialogSheet_.open();
+                    beginProfileImport(path);
+                    return;
+                }
+                auto imported = readImportedBookmarks(path);
+                if (imported.empty()) bookmarkFileError_="No supported bookmarks found in this file.";
+                else if (!bookmarksStore_.mergeImported(imported)) bookmarkFileError_="Could not save imported bookmarks.";
+                else savedPagesChanged();
+            } else {
+                if (!path.has_extension()) path += ".html";
+                std::error_code ec;
+                if (!native && std::filesystem::symlink_status(path,ec).type()!=std::filesystem::file_type::not_found)
+                    bookmarkFileError_="File already exists. Choose another name.";
+                else {
+                    auto temporary = path;
+                    temporary += ".tmp-" + std::to_string(std::random_device{}());
+                    std::ofstream output(temporary,std::ios::binary);
+                    output << bookmarksStore_.netscapeHTML();
+                    output.close();
+                    ec.clear();
+                    if (output) std::filesystem::rename(temporary, path, ec);
+                    if (!output || ec) {
+                        bookmarkFileError_="Could not save the bookmarks file.";
+                        std::error_code ignored;
+                        std::filesystem::remove(temporary, ignored);
+                    }
+                }
+            }
+            if (!bookmarkFileError_.empty() && !native) return;
+        }
+        bookmarkFile_ = BookmarkFile::None;
+        importScan_.reset();
+        importScanFuture_ = {};
+        importJob_.reset();
+        importScanning_ = false;
+        importProfilePopup_.close();
+        selectedBrowserProfiles_.clear();
+    }
+    int idx = findTabIndexBySlotId(fileDialogSlotId_);
     fileDialogSheet_.dismiss();
     fileDialogInputFocused_ = false;
-    fileDialogTabIdx_ = -1;
+    fileDialogSlotId_ = 0;
     if (choosingWallpaper_) {
         choosingWallpaper_ = false;
         if (!paths.empty()) {
@@ -1063,210 +1857,438 @@ void SafariumApp::answerFileDialog(const std::vector<std::string>& paths) {
     }
 }
 
+WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
+    WebTabCallbacks cbs;
+    cbs.privateMode = privateMode_;
+    cbs.initialDarkMode = darkMode_;
+    cbs.onLoadStart = [this, sid](const std::string&) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0) return;
+        auto& slot = webTabs_[idx];
+        rememberFrame(slot);
+        ++slot.navigationRevision;
+        slot.metricsRequestInFlight = false;
+        slot.viewportScale = 1;
+        slot.viewport = {};
+        slot.pinchMetricsPending = false;
+        slot.pageBackground = {};
+        slot.maxScrollX = -1;
+        slot.readerMode = false;
+        if (idx == bar_.selected) {
+            dust_.clearAll();
+            // Main-frame load confirmation also covers a reload requested
+            // while Chromium was already reporting a loading state.
+            loadingChanged(true);
+        }
+        slot.pickerHost.clear();
+        slot.pendingSelectors.clear();
+        if (idx == bar_.selected) syncDistractionControls();
+    };
+    cbs.onConsoleMessage = [this, sid](const std::string& message) {
+        constexpr std::string_view prefix = "__SX_DISTRACT__:";
+        if (!message.starts_with(prefix)) return;
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0 || idx != bar_.selected) return;
+        auto& slot = webTabs_[idx];
+        if (slot.pickerHost.empty() || slot.pickerHost != extractDomain(slot.url)) return;
+        Json event;
+        if (!Json::parse(message.substr(prefix.size()), event)) return;
+        const auto type = event.get("type").asString();
+        if (type == "escape") finishDistractionControl(false);
+        if (type == "hid") {
+            auto selector = event.get("selector").asString();
+            if (selector.empty() || selector.find_first_of("{}") != std::string::npos) return;
+            auto& pending = slot.pendingSelectors;
+            if (std::find(pending.begin(),pending.end(),selector)==pending.end())
+                pending.push_back(std::move(selector));
+            syncDistractionControls();
+            const auto& rect = event.get("rect");
+            if (rect.isObject() && rect.get("w").asDouble()>2 && rect.get("h").asDouble()>2) {
+                auto web = webBounds();
+                float zoom = std::max(.25f,zoomPercent_*.01f);
+                const float headroom = clampf(std::max(1.f,displayHeadroom()) * .92f,1.6f,2.4f);
+                dust_.spawnBurst({web.x+float(rect.get("x").asDouble())*zoom,web.y+float(rect.get("y").asDouble())*zoom,
+                                  float(rect.get("w").asDouble())*zoom,float(rect.get("h").asDouble())*zoom},time_,0,headroom);
+            }
+        }
+    };
+    cbs.onFavicon = [this](const std::string& rawHost, const std::vector<uint8_t>& png) {
+        auto host = BrowserSettingsStore::normalizeHost(rawHost);
+        if (host.empty() || host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string::npos) return;
+        if (!cacheFavicon(host, png)) return;
+        if (privateMode_) return;
+        auto dir = std::filesystem::path(safariumCacheDir()) / "Favicons";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (!ec) {
+            std::ofstream out(dir / (host + ".png"), std::ios::binary);
+            out.write(reinterpret_cast<const char*>(png.data()), png.size());
+        }
+    };
+    cbs.onLoadError = [this, sid](const WebPageLoadError& error) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0 || idx >= int(bar_.tabs.size())) return;
+        auto& slot = webTabs_[idx];
+        slot.frame = {};
+        slot.failure.fail(error);
+        // A previous document can still report its address while a new load fails before commit.
+        if (!error.failedUrl.empty() && !bar_.tabs[idx].address.empty() && !bar_.tabs[idx].address.starts_with("safarium://")) {
+            slot.url = bar_.tabs[idx].address = error.failedUrl;
+            if (idx < int(histories_.size())) {
+                auto& h = histories_[idx];
+                if (h.cursor >= 0 && h.cursor < int(h.stack.size())) h.stack[h.cursor] = slot.url;
+            }
+        }
+        slot.isLoading = false;
+        if (idx == bar_.selected) {
+            pullRefresh_.notifyRefreshTerminated();
+            syncNavState();
+        }
+    };
+    cbs.onRenderProcessTerminated = [this, sid](WebRenderTermination reason) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0) return;
+        auto& slot = webTabs_[idx];
+        slot.failure.rendererTerminated(reason, slot.url);
+        if (idx == bar_.selected) pullRefresh_.notifyRefreshTerminated();
+    };
+    cbs.onRenderProcessResponsivenessChanged = [this, sid](bool responsive) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx >= 0) webTabs_[idx].failure.setResponsive(responsive);
+    };
+    cbs.onLoadEnd = [this, sid](int status) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0 || idx >= (int)bar_.tabs.size()) return;
+        webTabs_[idx].failure.finishRetry();
+        if (status >= 400 || webTabs_[idx].failure.error()) return;
+        const auto& tab = bar_.tabs[idx];
+        if (!tab.address.starts_with("https://") && !tab.address.starts_with("http://")) return;
+        if (privateMode_) {
+            auto host = BrowserSettingsStore::normalizeHost(tab.address);
+            if (host.empty()) return;
+            std::erase_if(recents_, [&](const auto& item) { return item.domain == host; });
+            recents_.insert(recents_.begin(), RecentVisit{tab.address, host, tab.title, "Just now"});
+            if (recents_.size() > 4) recents_.resize(4);
+            return;
+        }
+        historyStore_.recordVisit(tab.address, tab.title);
+        profile_->suggestionUsage.recordPassiveVisit(tab.address, tab.title, privateMode_);
+        savedPagesChanged();
+    };
+    cbs.onTitleChange = [this, sid](const std::string& title) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0 || idx >= int(bar_.tabs.size()) || title.empty()) return;
+        webTabs_[idx].pageTitle = title;
+        auto& tab = bar_.tabs[idx];
+        if (tab.address.empty() || tab.address.starts_with("safarium://")) return;
+        tab.title = title;
+        if (tab.isWebPage()) profile_->suggestionUsage.updateStoredTitle(tab.address, title, privateMode_);
+        if (!privateMode_ && tab.isWebPage() && historyStore_.updateTitle(tab.address, title))
+            savedPagesChanged();
+    };
+    cbs.onAddressChange = [this, sid](const std::string& newUrl) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx >= 0 && idx < (int)bar_.tabs.size() && !newUrl.empty()) {
+            auto& slot = webTabs_[idx];
+            if (slot.failure.error() && !slot.failure.retrying() && slot.failure.error()->failedUrl != newUrl) return;
+            const auto old = slot.url;
+            if (old != newUrl) {
+                if (!slot.pickerHost.empty() && slot.pickerHost != extractDomain(newUrl))
+                    finishDistractionControlForTab(idx,false);
+                slot.navigationPrivacy = {};
+                if (slot.entryId) rememberFrame(slot);
+                ++slot.navigationRevision;
+                slot.metricsRequestInFlight = false;
+                updateNavigationEntries(slot);
+            }
+            slot.url = newUrl;
+            auto& address = bar_.tabs[idx].address;
+            const bool native = address.empty() || address.starts_with("safarium://");
+            // Redirects and in-page navigation can finish behind a native page.
+            if (idx < int(histories_.size())) {
+                auto& history = histories_[idx];
+                for (int i = history.cursor; i >= 0; --i) {
+                    auto& entry = history.stack[i];
+                    if (entry.empty() || entry.starts_with("safarium://")) continue;
+                    if (entry == old) entry = newUrl;
+                    break;
+                }
+            }
+            if (native) return;
+            address = newUrl;
+            if (idx == bar_.selected) syncDistractionControls();
+            std::string dom = extractDomain(newUrl);
+            if (!dom.empty()) {
+                bar_.tabs[idx].favicon = makeDomainArtwork(dom);
+                requestDomainFavicon(newUrl, dom);
+            }
+        }
+    };
+    cbs.onLoadingStateChange = [this, sid](bool loading, bool back, bool fwd) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx >= 0 && idx < (int)webTabs_.size()) {
+            auto& slot = webTabs_[idx];
+            if (loading && !slot.isLoading && slot.estimatedProgress >= .99f) slot.estimatedProgress = 0;
+            slot.isLoading = loading;
+            if (!loading) slot.estimatedProgress = 1.f;
+            if (idx == bar_.selected) loadingChanged(loading);
+            webTabs_[idx].canGoBack = back;
+            webTabs_[idx].canGoForward = fwd;
+            if (!loading && webTabs_[idx].tab) {
+                updateNavigationEntries(webTabs_[idx]);
+                updatePageMetrics(webTabs_[idx]);
+            }
+            if (idx == bar_.selected) syncNavState();
+            if (idx >= int(bar_.tabs.size()) || bar_.tabs[idx].address.empty() ||
+                bar_.tabs[idx].address.starts_with("safarium://")) return;
+            if (!loading && webTabs_[idx].tab && idx < (int)bar_.tabs.size()) {
+                std::string host = extractDomain(bar_.tabs[idx].address);
+                if (distractionStore_.hiddenCountForHost(host)) {
+                    webTabs_[idx].tab->executeJavaScript(distraction::applyRulesScript(selectorJson(distractionStore_, host)));
+                }
+                SiteSettings ss = settingsStore_.siteSettingsForHost(host);
+                if (ss.readerAuto && idx == bar_.selected && !webTabs_[idx].readerMode) toggleReaderMode();
+                webTabs_[idx].tab->setZoomFactor(ss.pageZoom);
+                webTabs_[idx].tab->setColorScheme(darkMode_);
+                if (webTabs_[idx].muted) webTabs_[idx].tab->setAudioMuted(true);
+                if (idx != bar_.selected && !webTabs_[idx].frame && !webTabs_[idx].failure.error()) {
+                    // Match SafariWindowController.swift: capture background tab thumbnail off-screen once settled.
+                    if (tabOverviewOpen_) {
+                        webTabs_[idx].bgSnapshotRequested = true;
+                        webTabs_[idx].tab->requestBackgroundSnapshot();
+                    } else if (webTabs_[idx].bgSnapshotDueAt <= 0.0) {
+                        webTabs_[idx].bgSnapshotDueAt = notificationTime() + 0.8;
+                    }
+                }
+            }
+        }
+    };
+    cbs.onLoadingProgress = [this, sid](float progress) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0 || idx >= int(webTabs_.size())) return;
+        webTabs_[idx].estimatedProgress = std::clamp(progress, 0.f, 1.f);
+        if (idx == bar_.selected) syncActiveLoadingProgress();
+    };
+    cbs.onFindResult = [this, sid](int activeMatch, int totalMatches) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx >= 0 && sid == findTabId_ && !findBarEdit_.text.empty()) {
+            webTabs_[idx].findActive = activeMatch;
+            webTabs_[idx].findTotal = totalMatches;
+        }
+    };
+    cbs.onContextMenu = [this](const WebContextMenuParams& params) {
+        openWebContextMenu(params);
+    };
+    cbs.onJsDialog = [this, sid](const WebJsDialogRequest& req) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0) return;
+        pendingJsDialogs_.emplace_back(sid, req);
+        showNextJsDialog();
+    };
+    cbs.onJsDialogReset = [this, sid] { dismissJsDialog(sid); };
+    cbs.onPermission = [this, sid](uint64_t id, std::string headline, std::string detail, std::function<void(bool)> respond) {
+        if (findTabIndexBySlotId(sid) < 0) { if (respond) respond(false); return; }
+        pendingPermissions_.push_back({sid, id, std::move(headline), std::move(detail), std::move(respond)});
+        showNextPermission();
+    };
+    cbs.onPermissionDismiss = [this, sid](uint64_t id) { dismissPermission(sid, id); };
+    cbs.onFileDialog = [this, sid](const WebFileDialogRequest& req) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0 || idx >= (int)webTabs_.size()) return;
+        if (privateLocked_ || isFileDialogOpen() || bookmarkFile_ != BookmarkFile::None || choosingWallpaper_) {
+            if (webTabs_[idx].tab) webTabs_[idx].tab->respondToFileDialog({});
+            return;
+        }
+        fileDialogReq_ = req;
+        fileDialogSlotId_ = sid;
+        fileDialogEdit_.setText(req.defaultFilePath);
+        fileDialogInputFocused_ = true;
+        FileDialogOptions options;
+        options.title = req.title;
+        options.multiple = req.multiple;
+        if (req.mode == WebFileDialogRequest::Mode::SaveFile) options.mode = FileDialogMode::SaveFile;
+        else if (req.mode == WebFileDialogRequest::Mode::OpenFolders) options.mode = FileDialogMode::OpenFolders;
+        for (const auto& [label, extensions] : req.filters) options.filters.push_back({label, extensions});
+        if (!req.defaultFilePath.empty()) {
+            auto path = std::filesystem::path(std::u8string(req.defaultFilePath.begin(), req.defaultFilePath.end()));
+            std::error_code ec;
+            if (std::filesystem::is_directory(path, ec)) options.initialDirectory = req.defaultFilePath;
+            else {
+                auto directory = path.parent_path().u8string();
+                options.initialDirectory.assign(directory.begin(), directory.end());
+                auto name = path.filename().u8string();
+                options.suggestedName.assign(name.begin(), name.end());
+            }
+        }
+        openNativeFileDialog(std::move(options));
+    };
+    cbs.onFullscreenChange = [this, sid](bool fs) {
+        if (privateLocked_) return;
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0 || !webTabs_[idx].tab) return;
+        if (fs && idx != bar_.selected) return;
+        ensureFullscreenHost();
+        fullscreenHost_->handleFullscreenModeChange(sid, webTabs_[idx].tab.get(), fs);
+    };
+    cbs.onNativeVideoEvent = [this, sid](const NativeVideoEvent& ev) {
+        if (privateLocked_) return;
+        int idx = findTabIndexBySlotId(sid);
+        if (idx < 0 || !webTabs_[idx].tab) return;
+        ensureFullscreenHost();
+#ifdef __APPLE__
+        if (fullscreenExitFrame_ && sid == fullscreenExitSlot_ &&
+            ev.id == "fullscreen-painted" && ev.srcUrl.empty()) {
+            // Blink reports settled DOM geometry before the last composited
+            // player and header frames reach the off-screen surface.
+            fullscreenExitDeadline_ = std::min(fullscreenExitDeadline_, time_ + .10f);
+        }
+#endif
+        fullscreenHost_->handleNativeVideoEvent(sid, webTabs_[idx].tab.get(), ev);
+    };
+    cbs.onSpaceScroll = [this,sid](int dir,bool repeat,float x,float y,bool line) {
+        if (findTabIndexBySlotId(sid) == bar_.selected) webGlide(dir,repeat,x,y,line);
+    };
+    cbs.onViewport = [this,sid](const PageViewport& view) {
+        int index = findTabIndexBySlotId(sid);
+        if (index < 0) return;
+        auto& slot = webTabs_[index];
+        slot.viewport = view;
+        slot.scrollX = view.x;
+        slot.viewportScale = view.scale <= 1.001f ? 1.f : view.scale;
+        slot.viewport.scale = slot.viewportScale;
+        if (index == bar_.selected) {
+            if (view.pinching && pinch_.active()) slot.pinchMetricsPending = true;
+            else {
+                slot.pinchMetricsPending = false;
+                syncPageScroll(slot,!view.pinching);
+            }
+        }
+    };
+    cbs.onScrollOffset = [this,sid](float x,float y) {
+        int index = findTabIndexBySlotId(sid);
+        if (index < 0 || webTabs_[index].viewport.hasInnerMetrics) return;
+        auto& slot = webTabs_[index];
+        slot.scrollX = slot.viewport.x = x;
+        slot.viewport.y = y;
+        if (index == bar_.selected) syncPageScroll(slot,true);
+    };
+    cbs.onPageBackground = [this,sid](float r,float g,float b) {
+        int index = findTabIndexBySlotId(sid);
+        if (index >= 0) webTabs_[index].pageBackground = Vec4::rgba(r,g,b,1);
+    };
+    cbs.onNavigationReady = [this,sid] {
+        if (findTabIndexBySlotId(sid) == bar_.selected) swipe_.finishTransitionRevealIfNeeded();
+    };
+    cbs.onAudioStateChange = [this, sid](bool audible) {
+        int idx = findTabIndexBySlotId(sid);
+        if (idx >= 0) setTabAudioPlaying(idx, audible);
+    };
+    cbs.onOpenNewTab = [this, sid](const std::string& newUrl, OpenDisposition where) {
+        if (privateLocked_) return;
+        std::lock_guard<std::mutex> lk(pendingNewTabMu_);
+        pendingNewTabUrls_.push_back({sid, newUrl, where});
+    };
+    cbs.onDownloadUpdated = [this](const WebDownloadUpdate& dl) {
+        auto fmtSize = [](int64_t b) -> std::string {
+            char buf[32];
+            if (b >= 1024 * 1024) std::snprintf(buf, sizeof(buf), "%.1f MB", b / (1024.0 * 1024.0));
+            else if (b >= 1024) std::snprintf(buf, sizeof(buf), "%.0f KB", b / 1024.0);
+            else std::snprintf(buf, sizeof(buf), "%lld B", (long long)b);
+            return buf;
+        };
+        std::string sub = dl.complete
+            ? fmtSize(dl.totalBytes > 0 ? dl.totalBytes : dl.receivedBytes)
+            : (dl.totalBytes > 0 ? (fmtSize(dl.receivedBytes) + " of " + fmtSize(dl.totalBytes))
+                                 : fmtSize(dl.receivedBytes));
+        float prog = dl.complete ? 1.0f : (dl.totalBytes > 0 ? std::clamp((float)dl.receivedBytes / (float)dl.totalBytes, 0.0f, 0.99f) : 0.0f);
+        auto it = cefDownloadIdx_.find(dl.id);
+        if (it == cefDownloadIdx_.end()) {
+            bar_.downloads.entries.insert(bar_.downloads.entries.begin(), {dl.filename, sub, prog});
+            for (auto& [k, v] : cefDownloadIdx_) if (v >= 0) ++v;
+            cefDownloadIdx_[dl.id] = 0;
+        } else if (it->second >= 0 && it->second < (int)bar_.downloads.entries.size()) {
+            if (!dl.filename.empty()) bar_.downloads.entries[it->second].name = dl.filename;
+            bar_.downloads.entries[it->second].detail = sub;
+            bar_.downloads.entries[it->second].progress = prog;
+        }
+        int row = cefDownloadIdx_.at(dl.id);
+        if (dl.canceled || dl.complete) cefDownloadIdx_.erase(dl.id);
+        if (row < 0) return;
+        auto& entry = bar_.downloads.entries[row];
+        entry.path = dl.fullPath;
+        entry.paused = dl.paused;
+        entry.setPaused = dl.setPaused;
+        if (dl.canceled) {
+            bar_.downloads.entries.erase(bar_.downloads.entries.begin() + row);
+            for (auto& [id, index] : cefDownloadIdx_) if (index > row) --index;
+            return;
+        }
+        if (dl.complete && !dl.fullPath.empty()) {
+            std::string nm = dl.filename;
+            if (nm.empty()) {
+                auto sl = dl.fullPath.find_last_of("/\\");
+                nm = (sl != std::string::npos) ? dl.fullPath.substr(sl + 1) : dl.fullPath;
+            }
+            if (!privateMode_) downloadsStore_.recordDownload(nm, sub, dl.fullPath, true);
+        }
+    };
+    cbs.onStartDragging = [this, sid](const DragData& data, uint32_t allowedOps,
+                                      const Image& dragImg, Vec2 hotspot, int x, int y) -> bool {
+        return startDragSession(data, allowedOps, dragImg ? &dragImg : nullptr, hotspot,
+            [this, sid, x, y](uint32_t performedOp) {
+                int idx = findTabIndexBySlotId(sid);
+                if (idx >= 0 && idx < int(webTabs_.size()) && webTabs_[idx].tab) {
+                    webTabs_[idx].tab->dragSourceEnded(x, y, performedOp);
+                    webTabs_[idx].tab->dragSourceSystemEnded();
+                }
+            });
+    };
+    return cbs;
+}
+
 void SafariumApp::ensureWebTabFor(int index, const std::string& url) {
     syncWebTabsSize();
     if (index < 0 || index >= (int)webTabs_.size()) return;
     if (url.empty() || url.rfind("safarium://", 0) == 0) return;
-    if (!WebEngine::shared().isAvailable()) return;
+    if (!WebEngine::shared().canCreateTabs()) return;
 
     auto& slot = webTabs_[index];
     if (slot.slotId == 0) slot.slotId = nextTabSlotId_++;
     uint64_t sid = slot.slotId;
-    Rect cb = contentBounds();
-    int w = std::max(320, (int)std::round(webFullscreen_ ? vpW_ : cb.w));
-    int h = std::max(240, (int)std::round(webFullscreen_ ? vpH_ : (vpH_ - Metrics::kToolbarHeight)));
+    Rect web = webBounds();
+    int w = int(std::round(web.w)), h = int(std::round(web.h));
 
     if (!slot.tab) {
-        WebTabCallbacks cbs;
-        cbs.privateMode = privateMode_;
-        cbs.initialDarkMode = darkMode_;
-        cbs.onLoadStart = [this, sid](const std::string&) {
-            int idx = findTabIndexBySlotId(sid);
-            if (idx < 0) return;
-            auto& slot = webTabs_[idx];
-            slot.readerMode = false;
-            slot.pickerHost.clear();
-            slot.pendingSelectors.clear();
-        };
-        cbs.onConsoleMessage = [this, sid](const std::string& message) {
-            constexpr std::string_view prefix = "__SX_DISTRACT__:";
-            if (!message.starts_with(prefix)) return;
-            int idx = findTabIndexBySlotId(sid);
-            if (idx < 0 || idx != bar_.selected) return;
-            auto& slot = webTabs_[idx];
-            if (slot.pickerHost.empty() || slot.pickerHost != extractDomain(slot.url)) return;
-            Json event;
-            if (!Json::parse(message.substr(prefix.size()), event)) return;
-            const auto type = event.get("type").asString();
-            if (type == "escape") finishDistractionControl(false);
-            if (type == "hid") {
-                auto selector = event.get("selector").asString();
-                if (!selector.empty() && selector.find_first_of("{}") == std::string::npos)
-                    slot.pendingSelectors.push_back(std::move(selector));
-            }
-        };
-        cbs.onFavicon = [this](const std::string& rawHost, const std::vector<uint8_t>& png) {
-            auto host = BrowserSettingsStore::normalizeHost(rawHost);
-            if (host.empty() || host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string::npos) return;
-            auto image = lg::loadImage(png);
-            if (!image) return;
-            images_["ico:" + host] = std::move(image);
-            if (privateMode_) return;
-            auto dir = std::filesystem::path(safariumCacheDir()) / "Favicons";
-            std::error_code ec;
-            std::filesystem::create_directories(dir, ec);
-            if (!ec) {
-                std::ofstream out(dir / (host + ".png"), std::ios::binary);
-                out.write(reinterpret_cast<const char*>(png.data()), png.size());
-            }
-        };
-        cbs.onLoadEnd = [this, sid](int status) {
-            int idx = findTabIndexBySlotId(sid);
-            if (privateMode_ || idx < 0 || idx >= (int)bar_.tabs.size() || status >= 400) return;
-            const auto& tab = bar_.tabs[idx];
-            if (!tab.address.starts_with("https://") && !tab.address.starts_with("http://")) return;
-            historyStore_.recordVisit(tab.address, tab.title);
-            syncStoresToUi();
-        };
-        cbs.onTitleChange = [this, sid](const std::string& title) {
-            int idx = findTabIndexBySlotId(sid);
-            if (idx >= 0 && idx < (int)bar_.tabs.size() && !title.empty()) {
-                bar_.tabs[idx].title = title;
-            }
-        };
-        cbs.onAddressChange = [this, sid](const std::string& newUrl) {
-            int idx = findTabIndexBySlotId(sid);
-            if (idx >= 0 && idx < (int)bar_.tabs.size() && !newUrl.empty()) {
-                bar_.tabs[idx].address = newUrl;
-                std::string dom = extractDomain(newUrl);
-                if (!dom.empty()) bar_.tabs[idx].favicon = makeDomainArtwork(dom);
-                if (idx < (int)webTabs_.size()) webTabs_[idx].url = newUrl;
-            }
-        };
-        cbs.onLoadingStateChange = [this, sid](bool loading, bool back, bool fwd) {
-            int idx = findTabIndexBySlotId(sid);
-            if (idx >= 0 && idx < (int)webTabs_.size()) {
-                webTabs_[idx].isLoading = loading;
-                webTabs_[idx].canGoBack = back;
-                webTabs_[idx].canGoForward = fwd;
-                if (idx == bar_.selected) {
-                    bar_.canGoBack = back || (idx < (int)histories_.size() && histories_[idx].cursor > 0);
-                    bar_.canGoForward = fwd || (idx < (int)histories_.size() && histories_[idx].cursor + 1 < (int)histories_[idx].stack.size());
-                }
-                if (!loading && webTabs_[idx].tab && idx < (int)bar_.tabs.size()) {
-                    std::string host = extractDomain(bar_.tabs[idx].address);
-                    if (distractionStore_.hiddenCountForHost(host)) {
-                        webTabs_[idx].tab->executeJavaScript(distraction::applyRulesScript(selectorJson(distractionStore_, host)));
-                    }
-                    SiteSettings ss = settingsStore_.siteSettingsForHost(host);
-                    if (ss.readerAuto && idx == bar_.selected && !webTabs_[idx].readerMode) toggleReaderMode();
-                    webTabs_[idx].tab->setZoomFactor(ss.pageZoom);
-                    webTabs_[idx].tab->setColorScheme(darkMode_);
-                    if (webTabs_[idx].muted) webTabs_[idx].tab->setAudioMuted(true);
-                }
-            }
-        };
-        cbs.onFindResult = [this, sid](int activeMatch, int totalMatches) {
-            int idx = findTabIndexBySlotId(sid);
-            if (idx >= 0 && idx < (int)webTabs_.size()) {
-                webTabs_[idx].findActive = activeMatch;
-                webTabs_[idx].findTotal = totalMatches;
-            }
-        };
-        cbs.onContextMenu = [this](const WebContextMenuParams& params) {
-            openWebContextMenu(params);
-        };
-        cbs.onJsDialog = [this, sid](const WebJsDialogRequest& req) {
-            int idx = findTabIndexBySlotId(sid);
-            jsDialogReq_ = req;
-            jsDialogTabIdx_ = idx;
-            jsDialogEdit_.setText(req.defaultPrompt);
-            jsDialogInputFocused_ = (req.type == WebJsDialogType::Prompt);
-            jsDialogSheet_.open();
-        };
-        cbs.onFileDialog = [this, sid](const WebFileDialogRequest& req) {
-            int idx = findTabIndexBySlotId(sid);
-            if (idx < 0 || idx >= (int)webTabs_.size()) return;
-            if (choosingWallpaper_) {
-                if (webTabs_[idx].tab) webTabs_[idx].tab->respondToFileDialog({});
-                return;
-            }
-            fileDialogReq_ = req;
-            fileDialogTabIdx_ = idx;
-            fileDialogEdit_.setText(req.defaultFilePath);
-            fileDialogInputFocused_ = true;
-            fileDialogSheet_.open();
-        };
-        cbs.onFullscreenChange = [this](bool fs) {
-            setWebFullscreen(fs);
-        };
-        cbs.onAudioStateChange = [this, sid](bool audible) {
-            int idx = findTabIndexBySlotId(sid);
-            if (idx >= 0) setTabAudioPlaying(idx, audible);
-        };
-        cbs.onOpenNewTab = [this, sid](const std::string& newUrl) {
-            std::lock_guard<std::mutex> lk(pendingNewTabMu_);
-            pendingNewTabUrls_.emplace_back(sid, newUrl);
-        };
-        cbs.onDownloadUpdated = [this](const WebDownloadUpdate& dl) {
-            auto fmtSize = [](int64_t b) -> std::string {
-                char buf[32];
-                if (b >= 1024 * 1024) std::snprintf(buf, sizeof(buf), "%.1f MB", b / (1024.0 * 1024.0));
-                else if (b >= 1024) std::snprintf(buf, sizeof(buf), "%.0f KB", b / 1024.0);
-                else std::snprintf(buf, sizeof(buf), "%lld B", (long long)b);
-                return buf;
-            };
-            std::string sub = dl.complete
-                ? fmtSize(dl.totalBytes > 0 ? dl.totalBytes : dl.receivedBytes)
-                : (dl.totalBytes > 0 ? (fmtSize(dl.receivedBytes) + " of " + fmtSize(dl.totalBytes))
-                                     : fmtSize(dl.receivedBytes));
-            float prog = dl.complete ? 1.0f : (dl.totalBytes > 0 ? std::clamp((float)dl.receivedBytes / (float)dl.totalBytes, 0.0f, 0.99f) : 0.0f);
-            auto it = cefDownloadIdx_.find(dl.id);
-            if (it == cefDownloadIdx_.end()) {
-                bar_.downloads.entries.insert(bar_.downloads.entries.begin(), {dl.filename, sub, prog});
-                for (auto& [k, v] : cefDownloadIdx_) if (v >= 0) ++v;
-                cefDownloadIdx_[dl.id] = 0;
-            } else if (it->second >= 0 && it->second < (int)bar_.downloads.entries.size()) {
-                if (!dl.filename.empty()) bar_.downloads.entries[it->second].name = dl.filename;
-                bar_.downloads.entries[it->second].detail = sub;
-                bar_.downloads.entries[it->second].progress = prog;
-            }
-            int row = cefDownloadIdx_.at(dl.id);
-            if (dl.canceled || dl.complete) cefDownloadIdx_.erase(dl.id);
-            if (row < 0) return;
-            auto& entry = bar_.downloads.entries[row];
-            entry.path = dl.fullPath;
-            entry.paused = dl.paused;
-            entry.setPaused = dl.setPaused;
-            if (dl.canceled) {
-                bar_.downloads.entries.erase(bar_.downloads.entries.begin() + row);
-                for (auto& [id, index] : cefDownloadIdx_) if (index > row) --index;
-                return;
-            }
-            if (dl.complete && !dl.fullPath.empty()) {
-                std::string nm = dl.filename;
-                if (nm.empty()) {
-                    auto sl = dl.fullPath.find_last_of("/\\");
-                    nm = (sl != std::string::npos) ? dl.fullPath.substr(sl + 1) : dl.fullPath;
-                }
-                if (!privateMode_) downloadsStore_.recordDownload(nm, sub, dl.fullPath, true);
-            }
-        };
+        auto cbs = callbacksForTab(sid);
+        cbs.startActive = (index == bar_.selected);
         slot.tab = WebEngine::shared().createTab(url, w, h, 2.0f, std::move(cbs));
         slot.url = url;
+        slot.bgSnapshotDueAt = 0.0;
+        slot.bgSnapshotRequested = false;
         if (slot.muted && slot.tab) slot.tab->setAudioMuted(true);
     } else if (slot.url != url) {
+        if (slot.failure.error()) slot.frame = {};
+        slot.failure.clearError();
+        slot.failure.dismissBanner();
+        slot.pageTitle.clear();
+        slot.bgSnapshotDueAt = 0.0;
+        slot.bgSnapshotRequested = false;
         slot.tab->navigate(url);
         slot.url = url;
     }
 }
 
 void SafariumApp::applyZoomToActiveTab(int percent) {
+    if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+        auto& slot = webTabs_[bar_.selected];
+        if (slot.tab && slot.viewportScale > 1) {
+            slot.tab->setPageScale(1);
+            slot.viewportScale = 1;
+        }
+    }
     zoomPercent_ = std::clamp(percent, 50, 300);
     wsZoomPopup_.setValue(zoomPercent_);
-    if (bar_.pageItems.size() > 4) {
-        bar_.pageItems[4].detail = std::to_string(zoomPercent_) + "%";
-    }
+    for (auto& item : bar_.pageItems) if (item.picker) item.detail = std::to_string(zoomPercent_) + "%";
     syncWebTabsSize();
     if (bar_.selected >= 0 && bar_.selected < (int)bar_.tabs.size()) {
         std::string host = extractDomain(bar_.tabs[bar_.selected].address);
@@ -1293,15 +2315,424 @@ void SafariumApp::restoreZoomForActiveTab() {
     }
     zoomPercent_ = std::clamp(pct, 50, 300);
     wsZoomPopup_.setValue(zoomPercent_);
-    if (bar_.pageItems.size() > 4) {
-        bar_.pageItems[4].detail = std::to_string(zoomPercent_) + "%";
-    }
+    for (auto& item : bar_.pageItems) if (item.picker) item.detail = std::to_string(zoomPercent_) + "%";
     if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
         webTabs_[bar_.selected].tab->setZoomFactor(zoomPercent_ / 100.0f);
     }
 }
 
+void SafariumApp::moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor) {
+    if (indices.empty() || *indices.begin() < 0 || *indices.rbegin() >= int(bar_.tabs.size()) ||
+        indices.size() >= bar_.tabs.size()) return;
+    auto child = std::make_shared<SafariumApp>(privateMode_, profile_);
+    child->setDarkMode(darkMode_, true);
+    // Match source window dimensions so the transferred CEF WebContents needs zero resize/re-layout.
+    if (vpW_ >= Metrics::kWindowMinW && vpH_ >= Metrics::kWindowMinH) {
+        child->windowCfg_.defaultWidth = vpW_;
+        child->windowCfg_.defaultHeight = vpH_;
+    }
+    child->windowCfg_.openAtCursor = placeAtCursor;
+    // Only relinquish ownership after the platform has accepted the window.
+    if (!openWindow(child, WindowKind::Independent)) return;
+    child->tabWindowHandle_ = focusedTabWindow();
+
+    syncHistoriesSize();
+    syncWebTabsSize();
+    const auto sourcePreCompact = bar_.captureVisualTabRects();
+    const auto sourcePreSeparate = separateStrip_.currentSlots();
+    const auto sourcePreVertical = verticalRail_.currentVisualY();
+    child->bar_.tabs.clear();
+    child->histories_.clear();
+    child->webTabs_.clear();
+    child->nextTabSlotId_ = nextTabSlotId_;
+    std::unordered_map<uint64_t, uint64_t> parents;
+    std::set<uint64_t> moving;
+    for (const auto& slot : webTabs_) parents[slot.slotId] = slot.openerId;
+    for (int i : indices) moving.insert(webTabs_[i].slotId);
+    auto opener = webTabs_[bar_.selected].openerId;
+    while (moving.contains(opener)) opener = parents.at(opener);
+    // Follow the opener chain to the nearest ancestor staying in the same window.
+    for (auto& slot : webTabs_) {
+        while (slot.openerId && moving.contains(slot.slotId) != moving.contains(slot.openerId))
+            slot.openerId = parents[slot.openerId];
+    }
+    const bool activeMoved = indices.contains(bar_.selected);
+    if (activeMoved && findBarOpen_) setFindBarOpen(false, true);
+    for (int i : indices) {
+        auto& tab = bar_.tabs[i];
+        // Favicon artwork looks up images on its owning app.
+        if (tab.favicon) {
+            auto domain = extractDomain(tab.address);
+            auto icon = images_.find("ico:" + domain);
+            if (icon != images_.end()) child->images_[icon->first] = icon->second;
+            if (lightBackedIcons_.contains(domain)) child->lightBackedIcons_.insert(domain);
+            tab.favicon = child->makeDomainArtwork(domain);
+        }
+        auto& slot = webTabs_[i];
+        slot.metricsRequestInFlight = false;
+        if (slot.tab) slot.tab->setCallbacks(child->callbacksForTab(slot.slotId));
+        child->bar_.tabs.push_back(std::move(tab));
+        child->histories_.push_back(std::move(histories_[i]));
+        child->webTabs_.push_back(std::move(slot));
+    }
+    bar_.clearSelection();
+    std::vector<Rect> remainingCompact, remainingSeparate;
+    std::vector<float> remainingVertical;
+    for (int i = 0; i < int(sourcePreCompact.size()); ++i)
+        if (!indices.contains(i)) remainingCompact.push_back(sourcePreCompact[i]);
+    for (int i = 0; i < int(sourcePreSeparate.size()); ++i)
+        if (!indices.contains(i)) remainingSeparate.push_back(sourcePreSeparate[i]);
+    for (int i = 0; i < int(sourcePreVertical.size()); ++i)
+        if (!indices.contains(i)) remainingVertical.push_back(sourcePreVertical[i]);
+    for (auto it = indices.rbegin(); it != indices.rend(); ++it) {
+        webTabs_.erase(webTabs_.begin() + *it);
+        histories_.erase(histories_.begin() + *it);
+        bar_.eraseTab(*it);
+    }
+    if (activeMoved) {
+        int parent = findTabIndexBySlotId(opener);
+        selectTab(parent >= 0 ? parent : bar_.selected);
+    } else {
+        syncNavState();
+        bar_.layout(vpW_, vpH_);
+    }
+    layoutAlternateTabs();
+    bar_.beginDropReflow(std::move(remainingCompact));
+    if (stripHeight_ > 0) separateStrip_.beginDropReflow(std::move(remainingSeparate));
+    if (railWidth_ > 0) verticalRail_.beginDropReflow(std::move(remainingVertical));
+    child->selectTab(0);
+    child->setViewport(child->vpW_, child->vpH_);
+    child->requestImmediateFrame();
+}
+
+int SafariumApp::singleTabDropIndex(Vec2 point, bool pinned) const {
+    if (privateLocked_ || webFullscreen_ || tabOverviewOpen_ || bar_.tabs.empty()) return -1;
+    const bool vertical = railWidth_ > 0;
+    Rect dropArea{};
+    if (vertical) {
+        dropArea = {currentSidebarVisibleW(), 0, railWidth_, vpH_};
+    } else if (stripHeight_ > 0) {
+        dropArea = {currentSidebarVisibleW(), Metrics::kToolbarHeight, vpW_ - currentSidebarVisibleW(), stripHeight_};
+    } else {
+        for (int i = 0; i < int(bar_.tabs.size()); ++i) {
+            const auto tab = bar_.tabRect(i);
+            if (tab.w <= 0) continue;
+            if (dropArea.w <= 0) dropArea = tab;
+            else dropArea.w = tab.right() - dropArea.x;
+        }
+        if (dropArea.w <= 0) return -1;
+        dropArea = dropArea.inset(-10, -10);
+    }
+    if (!dropArea.contains(point)) return -1;
+    const auto firstRegular = std::find_if_not(bar_.tabs.begin(), bar_.tabs.end(),
+                                             [](const auto& tab) { return tab.pinned; });
+    const int pinnedCount = int(firstRegular - bar_.tabs.begin());
+    const int first = pinned ? 0 : pinnedCount;
+    const int end = pinned ? pinnedCount : int(bar_.tabs.size());
+    for (int i = first; i < end; ++i) {
+        const Rect tab = vertical ? verticalRail_.tabRect(i) :
+                         stripHeight_ > 0 ? separateStrip_.tabRect(i) : bar_.tabRect(i);
+        if (tab.w > 0 && tab.h > 0 && (vertical ? point.y < tab.center().y : point.x < tab.center().x))
+            return i;
+    }
+    return end;
+}
+
+void SafariumApp::setExternalTabDrop(int index, bool pinned) {
+    if (railWidth_ > 0) {
+        verticalRail_.setExternalDrop(index);
+    } else if (stripHeight_ > 0) {
+        separateStrip_.setExternalDrop(index);
+    } else {
+        bar_.setExternalDrop(index, pinned);
+    }
+}
+
+void SafariumApp::clearExternalTabDrop(bool animateClose) {
+    verticalRail_.clearExternalDrop();
+    separateStrip_.clearExternalDrop();
+    bar_.clearExternalDrop(animateClose);
+}
+
+Rect SafariumApp::externalTabDropSlotRect() const {
+    if (railWidth_ > 0) return verticalRail_.externalDropSlotRect();
+    if (stripHeight_ > 0) return separateStrip_.externalDropSlotRect();
+    return bar_.externalDropSlotRect();
+}
+
+SafariumApp* SafariumApp::findTabDropTarget(bool pinned, int& outIndex, Vec2& outLocalPoint) const {
+    if (!profile_) return nullptr;
+    const auto& windows = profile_->browserWindows;
+    auto probe = [&](SafariumApp& target) -> SafariumApp* {
+        if (&target == this || target.privateMode_ != privateMode_ || !target.tabWindowHandle_ || target.closeAfterTabDrop_)
+            return nullptr;
+        const auto point = tabDropPointInWindow(target.tabWindowHandle_);
+        if (!point) return nullptr;
+        const int index = target.singleTabDropIndex(*point, pinned);
+        if (index < 0) return nullptr;
+        outIndex = index;
+        outLocalPoint = *point;
+        return &target;
+    };
+    const auto zOrder = orderedTabWindows();
+    if (!zOrder.empty()) {
+        for (const auto handle : zOrder) {
+            for (auto* w : windows) {
+                if (w && w->tabWindowHandle_ == handle) {
+                    if (auto* hit = probe(*w)) return hit;
+                    break;
+                }
+            }
+        }
+        return nullptr;
+    }
+    for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+        if (auto* hit = probe(**it)) return hit;
+    }
+    return nullptr;
+}
+
+void SafariumApp::clearHoveredDropTarget(bool animateClose) {
+    if (!hoveredDropTarget_) return;
+    hoveredDropTarget_->clearExternalTabDrop(animateClose);
+    hoveredDropTarget_ = nullptr;
+}
+
+void SafariumApp::syncCrossWindowTabDrag() {
+    int dragIndex = -1;
+    if (bar_.dragDetached()) dragIndex = bar_.draggedTab();
+    else if (separateStrip_.detached()) dragIndex = separateStrip_.draggedTab();
+    else if (verticalRail_.detached()) dragIndex = verticalRail_.draggedTab();
+
+    if (dragIndex < 0 || dragIndex >= int(bar_.tabs.size())) {
+        clearHoveredDropTarget(true);
+        bar_.setExternalDragHover(false);
+        return;
+    }
+    int targetIndex = -1;
+    Vec2 localPt{};
+    const bool pinned = bar_.tabs[dragIndex].pinned;
+    if (auto* target = findTabDropTarget(pinned, targetIndex, localPt)) {
+        if (hoveredDropTarget_ && hoveredDropTarget_ != target)
+            hoveredDropTarget_->clearExternalTabDrop(true);
+        hoveredDropTarget_ = target;
+        target->setExternalTabDrop(targetIndex, pinned);
+        const Rect slot = target->externalTabDropSlotRect();
+        bar_.setExternalDragHover(true, slot.w, slot.h > 0.f ? slot.h : 30.f);
+    } else {
+        clearHoveredDropTarget(true);
+        bar_.setExternalDragHover(false);
+    }
+}
+
+void SafariumApp::restoreSingleTabWindow() {
+    if (singleTabGhosted_) setTabWindowGhosted(tabWindowHandle_, false);
+    singleTabGhosted_ = false;
+    singleTabPopupReady_ = false;
+}
+
+void SafariumApp::syncSingleTabDrag() {
+    const bool dragging = bar_.tabs.size() == 1 &&
+        (bar_.dragging() || separateStrip_.dragging() || verticalRail_.dragging());
+    if (!dragging || !singleTabPopupReady_) {
+        restoreSingleTabWindow();
+        return;
+    }
+    // The popup must be rendered by the native host before fading its parent.
+    if (!singleTabGhosted_ && singleTabPopupReady_ && tabWindowHandle_)
+        singleTabGhosted_ = setTabWindowGhosted(tabWindowHandle_, true);
+}
+
+void SafariumApp::transferTabToWindow(int index, SafariumApp& target, int targetIndex, Vec2 localDropPoint) {
+    if (index < 0 || index >= int(bar_.tabs.size())) return;
+    syncHistoriesSize();
+    syncWebTabsSize();
+    target.syncHistoriesSize();
+    target.syncWebTabsSize();
+
+    // Capture target's current animated slot geometry (with the open gap) BEFORE mutating its tab list.
+    const auto targetPreCompact = target.bar_.captureVisualTabRects();
+    const auto targetPreSeparate = target.separateStrip_.currentSlots();
+    const auto targetPreVertical = target.verticalRail_.currentVisualY();
+    const Rect targetGapSlot = target.externalTabDropSlotRect();
+    const Rect sourcePreview = bar_.detachedPreviewAt(localDropPoint);
+    target.clearExternalTabDrop(false);
+    if (hoveredDropTarget_ == &target) hoveredDropTarget_ = nullptr;
+    bar_.setExternalDragHover(false);
+
+    const bool singleTab = bar_.tabs.size() == 1;
+    const auto sourcePreCompact = bar_.captureVisualTabRects();
+    const auto sourcePreSeparate = separateStrip_.currentSlots();
+    const auto sourcePreVertical = verticalRail_.currentVisualY();
+
+    BrowserTab tab = singleTab
+        ? std::exchange(bar_.tabs.front(), BrowserTab{"Start Page", {}, {}})
+        : std::move(bar_.tabs[index]);
+    if (tab.favicon) {
+        const auto domain = extractDomain(tab.address);
+        const auto icon = images_.find("ico:" + domain);
+        if (icon != images_.end()) target.images_[icon->first] = icon->second;
+        if (lightBackedIcons_.contains(domain)) target.lightBackedIcons_.insert(domain);
+        tab.favicon = target.makeDomainArtwork(domain);
+    }
+    auto slot = std::move(webTabs_[index]);
+    const uint64_t movedOpener = slot.openerId;
+    slot.slotId = target.nextTabSlotId_++;
+    slot.openerId = 0;
+    slot.metricsRequestInFlight = false;
+    if (slot.tab) slot.tab->setCallbacks(target.callbacksForTab(slot.slotId));
+
+    target.bar_.clearSelection();
+    if (target.bar_.selected >= targetIndex) ++target.bar_.selected;
+    target.bar_.tabs.insert(target.bar_.tabs.begin() + targetIndex, std::move(tab));
+    target.histories_.insert(target.histories_.begin() + targetIndex, std::move(histories_[index]));
+    target.webTabs_.insert(target.webTabs_.begin() + targetIndex, std::move(slot));
+
+    if (singleTab) {
+        if (primaryWindow_) {
+            primaryWindow_ = false;
+            target.primaryWindow_ = true;
+        }
+        closeAfterTabDrop_ = true;
+    } else {
+        const bool activeMoved = index == bar_.selected;
+        if (activeMoved && findBarOpen_) setFindBarOpen(false, true);
+        bar_.clearSelection();
+        webTabs_.erase(webTabs_.begin() + index);
+        histories_.erase(histories_.begin() + index);
+        bar_.eraseTab(index);
+        if (activeMoved) {
+            int parent = findTabIndexBySlotId(movedOpener);
+            selectTab(parent >= 0 ? parent : bar_.selected);
+        } else {
+            syncNavState();
+            bar_.layout(vpW_, vpH_);
+        }
+        layoutAlternateTabs();
+        std::vector<Rect> remCompact = sourcePreCompact, remSeparate = sourcePreSeparate;
+        std::vector<float> remVertical = sourcePreVertical;
+        if (index < int(remCompact.size())) remCompact.erase(remCompact.begin() + index);
+        if (index < int(remSeparate.size())) remSeparate.erase(remSeparate.begin() + index);
+        if (index < int(remVertical.size())) remVertical.erase(remVertical.begin() + index);
+        bar_.beginDropReflow(std::move(remCompact));
+        if (stripHeight_ > 0) separateStrip_.beginDropReflow(std::move(remSeparate));
+        if (railWidth_ > 0) verticalRail_.beginDropReflow(std::move(remVertical));
+    }
+
+    target.selectTab(targetIndex);
+    target.setViewport(target.vpW_, target.vpH_);
+    target.layoutAlternateTabs();
+
+    // Anchor the receiving animation to the visible drag preview. The
+    // selected compact pill is inset three points inside its layout slot.
+    const Rect finalCompact = target.bar_.tabRect(targetIndex);
+    const float startW = targetGapSlot.w > 0.f ? targetGapSlot.w : finalCompact.w;
+    const float startH = targetGapSlot.h > 0.f ? targetGapSlot.h : finalCompact.h;
+    const Rect dropRect{localDropPoint.x - startW * .5f, localDropPoint.y - startH * .5f, startW, startH};
+    const bool hasPreview = sourcePreview.w > 0.f && sourcePreview.h > 0.f;
+    if (target.railWidth_ > 0) {
+        const float incomingY = hasPreview ? sourcePreview.center().y - VerticalRail::rowSize * .5f
+                                          : localDropPoint.y - VerticalRail::rowSize * .5f;
+        target.verticalRail_.beginDropReflow(targetPreVertical, targetIndex, incomingY);
+    } else if (target.stripHeight_ > 0) {
+        const Rect finalSep = target.separateStrip_.tabRect(targetIndex);
+        const Rect incoming = hasPreview ? sourcePreview : Rect{dropRect.x, dropRect.y, dropRect.w, finalSep.h};
+        target.separateStrip_.beginDropReflow(targetPreSeparate, targetIndex, incoming);
+    } else {
+        target.bar_.beginDropReflow(targetPreCompact, targetIndex, hasPreview ? sourcePreview.inset(-3.f) : dropRect);
+    }
+    target.requestImmediateFrame({.waitForCompletion = true});
+    target.activateWindow();
+}
+
+void SafariumApp::dropSingleTab() {
+    dropDetachedTab(0);
+}
+
+void SafariumApp::dropDetachedTab(int index) {
+    if (index < 0 || index >= int(bar_.tabs.size())) {
+        clearHoveredDropTarget(true);
+        bar_.setExternalDragHover(false);
+        restoreSingleTabWindow();
+        return;
+    }
+    const bool singleTab = bar_.tabs.size() == 1;
+    int targetIndex = -1;
+    Vec2 localPt{};
+    if (auto* target = findTabDropTarget(bar_.tabs[index].pinned, targetIndex, localPt)) {
+        transferTabToWindow(index, *target, targetIndex, localPt);
+        return;
+    }
+    clearHoveredDropTarget(true);
+    bar_.setExternalDragHover(false);
+
+    if (singleTab) {
+        // No destination tab strip: retire the child preview before moving
+        // its parent window to the drop point.
+        if (singleTabGhosted_) requestImmediateFrame({.allowWhileHidden=true});
+        if (tabWindowHandle_) moveWindowToTabDrop(tabWindowHandle_);
+        restoreSingleTabWindow();
+        if (tabWindowHandle_ && focusedTabWindow() != tabWindowHandle_) activateWindow();
+    } else {
+        moveTabsToWindow({index}, true);
+    }
+}
+
+void SafariumApp::openLinkInTab(uint64_t opener, const std::string& url, bool activate) {
+    int parent = findTabIndexBySlotId(opener);
+    if (parent < 0 || url.empty()) return;
+    int at = parent + 1;
+    while (at < int(bar_.tabs.size()) && bar_.tabs[at].pinned) ++at;
+    bar_.tabs.insert(bar_.tabs.begin() + at, BrowserTab{"Start Page", {}});
+    webTabs_.insert(webTabs_.begin() + at, WebTabSlot{});
+    webTabs_[at].openerId = opener;
+    histories_.insert(histories_.begin() + at, TabHistory{});
+    if (at <= bar_.selected) ++bar_.selected;
+    if (activate) {
+        selectTab(at);
+        navigateActiveTab(url);
+        return;
+    }
+    // Background tab: resolve and create without activating so Swift's background media deferral
+    // (WasHidden + sx_defer_media + auto-mute) prevents videos from playing before first visit.
+    std::string resolved = BrowserSettingsStore::resolveInputToUrl(
+        settingsStore_.data().effectiveSearchEngine(privateMode_), url);
+    PagePrivacy navPrivacy;
+    auto scheme = resolved.find(':');
+    if (scheme != std::string::npos)
+        for (size_t i = 0; i < scheme; ++i) resolved[i] = char(std::tolower(static_cast<unsigned char>(resolved[i])));
+    if (resolved == "safarium://start") resolved.clear();
+    else if (resolved.rfind("http:", 0) == 0 || resolved.rfind("https:", 0) == 0) {
+        const auto& settings = settingsStore_.data();
+        if (settingsStore_.siteSettingsForHost(resolved).contentBlockers) {
+            resolved = privacyEngine_.sanitizeURL(resolved, settings.upgradeToHTTPS, settings.stripLinks(privateMode_),
+                                                  settings.enablePrivacyReport, privateMode_, &navPrivacy.upgraded, &navPrivacy.stripped);
+        }
+    }
+    auto& t = bar_.tabs[at];
+    t.address = resolved;
+    if (resolved.empty()) {
+        t.title = "Start Page";
+    } else if (resolved == "safarium://history") {
+        t.title = "History";
+    } else {
+        std::string dom = extractDomain(resolved);
+        t.title = dom;
+        t.favicon = makeDomainArtwork(dom);
+        requestDomainFavicon(resolved, dom);
+        ensureWebTabFor(at, resolved);
+        webTabs_[at].navigationPrivacy = std::move(navPrivacy);
+    }
+    histories_[at].stack.push_back(resolved);
+    histories_[at].cursor = 0;
+    syncTabLayout();
+}
+
 void SafariumApp::closeTab(int idx) {
+    removeTab(idx, true);
+}
+
+void SafariumApp::removeTab(int idx, bool remember) {
     if (idx < 0 || idx >= (int)bar_.tabs.size()) return;
     if (bar_.tabs.size() == 1) {
         if (bar_.windowAction) bar_.windowAction(0);
@@ -1312,26 +2743,29 @@ void SafariumApp::closeTab(int idx) {
     const bool active = idx == bar_.selected;
     const auto& tab = bar_.tabs[idx];
     const bool devTools = tab.address.starts_with("devtools://");
-    if (!privateMode_ && (tab.address.starts_with("https://") || tab.address.starts_with("http://"))) {
+    if (remember && !privateMode_ && tab.isWebPage()) {
         bar_.recentlyClosed.insert(bar_.recentlyClosed.begin(), ClosedTab{tab, idx});
         if (bar_.recentlyClosed.size() > 50) bar_.recentlyClosed.pop_back();
     }
     auto removed = std::move(webTabs_[idx]);
+    if (fullscreenHost_) fullscreenHost_->onTabClosing(removed.slotId);
+    std::erase_if(snapshots_, [&](const PageSnapshot& s) { return s.slot == removed.slotId; });
     webTabs_.erase(webTabs_.begin() + idx);
     histories_.erase(histories_.begin() + idx);
-    bar_.tabs.erase(bar_.tabs.begin() + idx);
+    bar_.eraseTab(idx);
+    for (auto& slot : webTabs_)
+        if (slot.openerId == removed.slotId) slot.openerId = removed.openerId;
     if (devTools) {
         for (auto& slot : webTabs_) if (slot.tab) slot.tab->clearDevToolsOverlay();
     }
     if (active) {
-        findBarOpen_ = findBarFocused_ = false;
+        if (findBarOpen_) setFindBarOpen(false, true);
         int parent = findTabIndexBySlotId(removed.openerId);
         int next = parent >= 0 ? parent : std::min(idx, int(bar_.tabs.size()) - 1);
         bool overview = tabOverviewOpen_;
         selectTab(next);
         if (overview) setTabOverviewOpen(true);
     } else {
-        if (idx < bar_.selected) --bar_.selected;
         syncNavState();
         bar_.layout(vpW_, vpH_);
     }
@@ -1363,55 +2797,31 @@ int SafariumApp::duplicateTab(int idx) {
     if (idx < 0 || idx >= (int)bar_.tabs.size()) return -1;
     syncHistoriesSize();
     syncWebTabsSize();
-    auto copy = bar_.tabs[idx];
-    int insertAt = idx + 1;
-    bar_.tabs.insert(bar_.tabs.begin() + insertAt, copy);
-    TabHistory h;
-    if (!copy.address.empty()) {
-        h.stack = {"", copy.address};
-        h.cursor = 1;
-    } else {
-        h.stack = {""};
-        h.cursor = 0;
-    }
-    histories_.insert(histories_.begin() + insertAt, std::move(h));
-    WebTabSlot emptySlot;
-    emptySlot.slotId = nextTabSlotId_++;
-    webTabs_.insert(webTabs_.begin() + insertAt, std::move(emptySlot));
-    selectTab(insertAt);
-    return insertAt;
+    const auto& tab = bar_.tabs[idx];
+    bar_.tabs.push_back({tab.title, tab.address, tab.favicon});
+    int at = int(bar_.tabs.size()) - 1;
+    selectTab(at);
+    return at;
 }
 
 bool SafariumApp::moveTabToGroup(int tabIdx, int targetGroupIdx) {
     const auto& groups = tabGroupStore_.groups();
     int curGrp = tabGroupStore_.activeIndex();
-    if (tabIdx < 0 || tabIdx >= (int)bar_.tabs.size()) return false;
+    if (privateMode_ || tabIdx < 0 || tabIdx >= (int)bar_.tabs.size()) return false;
     if (targetGroupIdx < 0 || targetGroupIdx >= (int)groups.size() || targetGroupIdx == curGrp) return false;
 
     const auto& moving = bar_.tabs[tabIdx];
-    std::vector<TabGroupTab> targetTabs = groups[targetGroupIdx].tabs;
-    targetTabs.push_back({moving.title, moving.address, moving.pinned});
-    tabGroupStore_.updateGroupTabs(targetGroupIdx, targetTabs, groups[targetGroupIdx].selectedIdx);
+    auto targetTabs = groups[targetGroupIdx].tabs;
+    int selected = groups[targetGroupIdx].selectedIdx;
+    auto at = moving.pinned ? std::find_if(targetTabs.begin(), targetTabs.end(),
+        [](const auto& t) { return !t.pinned; }) : targetTabs.end();
+    if (!targetTabs.empty() && at - targetTabs.begin() <= selected) ++selected;
+    targetTabs.insert(at, TabGroupTab{moving.title, moving.address, moving.pinned});
+    tabGroupStore_.updateGroupTabs(targetGroupIdx, targetTabs, selected);
 
-    if (bar_.tabs.size() == 1) {
-        syncWebTabsSize();
-        if (webTabs_[0].tab) { webTabs_[0].tab->close(); webTabs_[0].tab.reset(); }
-        bar_.tabs[0] = {"Start Page", "", {}};
-        histories_[0] = {{""}, 0};
-    } else {
-        syncWebTabsSize();
-        if (tabIdx < (int)webTabs_.size()) {
-            if (webTabs_[tabIdx].tab) webTabs_[tabIdx].tab->close();
-            webTabs_.erase(webTabs_.begin() + tabIdx);
-        }
-        bar_.tabs.erase(bar_.tabs.begin() + tabIdx);
-        if (tabIdx < (int)histories_.size()) histories_.erase(histories_.begin() + tabIdx);
-        selectTab(bar_.selected - (tabIdx < bar_.selected));
-    }
-
-    std::vector<TabGroupTab> curTabs;
-    for (const auto& t : bar_.tabs) curTabs.push_back({t.title, t.address, t.pinned});
-    tabGroupStore_.updateGroupTabs(curGrp, curTabs, bar_.selected);
+    if (bar_.tabs.size() == 1) bar_.tabs.push_back({"Start Page", {}});
+    removeTab(tabIdx, false);
+    saveSession();
     return true;
 }
 
@@ -1427,13 +2837,26 @@ void SafariumApp::copyActiveUrl() {
 
 void SafariumApp::openShareMenu() {
     if (bar_.selected < 0 || bar_.selected >= (int)bar_.tabs.size()) return;
-    bool hasUrl = !bar_.tabs[bar_.selected].address.empty();
+    const auto& url = bar_.tabs[bar_.selected].address;
+    if (url.empty()) return;
+    if (lg::queryShareCapabilities().supported) {
+        Rect anchor{mouse_.x - 18, mouse_.y - 18, 36, 36};
+        for (float x = 0; x < vpW_; x += 2) {
+            if (bar_.customizableItemAt({x,Metrics::kToolbarHeight*.5f}) == ToolbarItem::share) {
+                anchor = {x,8,36,36};
+                break;
+            }
+        }
+        if (showSharePicker({{{ShareItemKind::URL,url,{}}},anchor,SharePreferredEdge::MaxY})) return;
+    }
+    bool hasUrl = !url.empty();
+    bool web = bar_.tabs[bar_.selected].isWebPage();
     std::vector<ContextMenu::Item> items;
     items.push_back({"Copy URL", 301, hasUrl, {}, "sf:link"});
     items.push_back({"Copy Title & URL", 302, hasUrl, {}, "sf:doc.on.doc"});
     items.push_back({});
-    items.push_back({"Add to Reading List", 303, hasUrl, {}, "sf:eyeglasses"});
-    items.push_back({"Add Bookmark", 304, hasUrl, {}, "sf:book"});
+    items.push_back({"Add to Reading List", 303, web, {}, "sf:eyeglasses"});
+    items.push_back({"Add Bookmark", 304, web, {}, "sf:book"});
     items.push_back({"Save Page as PDF…", 305, hasUrl, {}, "sf:printer"});
     shareMenu_.open({std::max(12.0f, vpW_ - 220.0f), Metrics::kToolbarHeight + 6.0f}, std::move(items), vpW_, vpH_);
 }
@@ -1456,10 +2879,7 @@ void SafariumApp::triggerShareMenuAction(int actionId) {
         if (!t.address.empty()) addToReadingList(t.title, t.address);
         break;
     case 304:
-        if (!t.address.empty()) {
-            bookmarksStore_.addBookmark(t.title, t.address, "Favorites");
-            syncStoresToUi();
-        }
+        bookmarkCurrentPage();
         break;
     case 305:
         saveActivePageAsPdf();
@@ -1472,7 +2892,7 @@ void SafariumApp::triggerShareMenuAction(int actionId) {
 void SafariumApp::findNext(bool forward) {
     if (!findBarOpen_) {
         setFindBarOpen(true);
-        findBarFocused_ = true;
+        return;
     }
     syncWebTabsSize();
     if (!findBarEdit_.text.empty() &&
@@ -1578,15 +2998,33 @@ int SafariumApp::contentBlockerHitsForHost(const std::string& host) const {
 }
 
 void SafariumApp::finishDistractionControl(bool commit) {
-    if (bar_.selected < 0 || bar_.selected >= (int)webTabs_.size()) return;
-    auto& slot = webTabs_[bar_.selected];
-    if (!slot.tab || slot.pickerHost.empty()) return;
+    finishDistractionControlForTab(bar_.selected,commit);
+}
+
+void SafariumApp::finishDistractionControlForTab(int index, bool commit) {
+    if (index < 0 || index >= int(webTabs_.size())) return;
+    auto& slot = webTabs_[index];
+    if (slot.pickerHost.empty()) return;
     if (commit && !privateMode_ && slot.pickerHost == extractDomain(slot.url)) {
         for (const auto& selector : slot.pendingSelectors) distractionStore_.addSelector(slot.pickerHost, selector);
     }
     slot.pickerHost.clear();
     slot.pendingSelectors.clear();
-    slot.tab->executeJavaScript(distraction::exitPickerScript(commit ? "true" : "false"));
+    if (slot.tab) slot.tab->executeJavaScript(distraction::exitPickerScript(commit ? "true" : "false"));
+    if (index == bar_.selected) syncDistractionControls();
+}
+
+void SafariumApp::syncDistractionControls() {
+    if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size()) || bar_.selected >= int(bar_.tabs.size())) {
+        bar_.setDistractionControlMode(false);
+        bar_.setHiddenDistractingItemsCount(0);
+        return;
+    }
+    const auto& slot = webTabs_[bar_.selected];
+    const auto& tab = bar_.tabs[bar_.selected];
+    const bool picking = slot.tab && !slot.pickerHost.empty() && tab.isWebPage();
+    bar_.setDistractionControlMode(picking,slot.pendingSelectors.size());
+    bar_.setHiddenDistractingItemsCount(tab.isWebPage() ? distractionStore_.hiddenCountForHost(extractDomain(tab.address)) : 0);
 }
 
 void SafariumApp::syncDownloadsToUi() {
@@ -1599,9 +3037,15 @@ void SafariumApp::syncDownloadsToUi() {
     }
 }
 
+void SafariumApp::savedPagesChanged() {
+    ++profile_->savedPagesRevision;
+    syncStoresToUi();
+}
+
 void SafariumApp::syncStoresToUi() {
+    savedPagesRevision_ = profile_->savedPagesRevision;
     const auto& hist = historyStore_.entries();
-    recents_.clear();
+    if (!privateMode_) recents_.clear();
     if (!privateMode_ && !hist.empty()) {
         std::unordered_map<std::string, int> hostEntryCount;
         for (const auto& e : hist) {
@@ -1617,10 +3061,11 @@ void SafariumApp::syncStoresToUi() {
             seenHost[host] = true;
             int cnt = std::max(1, hostEntryCount[host]);
             recents_.push_back({e.url, host, e.title, HistoryStore::formatRelativeTime(e.lastVisitedUnix), cnt, 0x007AFF});
-            if (recents_.size() >= 3) break;
+            if (recents_.size() >= 4) break;
         }
     }
     // Sync Favorites, Reading List & Bookmarks strictly from BookmarksStore
+    touchIconsDirty_ = true;
     favorites_.clear();
     readingList_.clear();
     bookmarks_.clear();
@@ -1639,7 +3084,19 @@ void SafariumApp::syncStoresToUi() {
                         t1 = t1.substr(0, sp);
                     }
                 }
-                std::string mono = b.title.empty() ? (dom.empty() ? "?" : dom.substr(0, 1)) : b.title.substr(0, 1);
+                auto initial = [](const std::string& label) {
+                    size_t pos = 0;
+                    while (pos < label.size() && static_cast<unsigned char>(label[pos]) < 128 &&
+                           !std::isalnum(static_cast<unsigned char>(label[pos]))) ++pos;
+                    if (pos == label.size()) return std::string{};
+                    size_t end = pos + 1;
+                    while (end < label.size() && (label[end] & 0xc0) == 0x80) ++end;
+                    if (end == pos + 1) return std::string(1, char(std::toupper(static_cast<unsigned char>(label[pos]))));
+                    return label.substr(pos, end - pos);
+                };
+                auto mono = initial(b.title);
+                if (mono.empty()) mono = initial(dom);
+                if (mono.empty()) mono = "W";
                 favorites_.push_back({t1, t2, dom.empty() ? b.url : dom, b.url, b.colorHex, mono});
             }
         }
@@ -1648,8 +3105,9 @@ void SafariumApp::syncStoresToUi() {
 
 void SafariumApp::setSettingsSelectedExtIdx(int idx) {
     const auto& exts = extensionStore_.extensions();
-    if (exts.empty()) { settingsSelectedExtIdx_ = 0; return; }
+    if (exts.empty()) { settingsSelectedExtIdx_ = 0; settingsSelectedExtID_.clear(); return; }
     settingsSelectedExtIdx_ = std::clamp(idx, 0, (int)exts.size() - 1);
+    settingsSelectedExtID_ = exts[settingsSelectedExtIdx_].id;
 }
 
 SafariumApp::ExtDetailMetrics SafariumApp::measureExtensionDetailLayout(int extIdx) const {
@@ -1659,7 +3117,7 @@ SafariumApp::ExtDetailMetrics SafariumApp::measureExtensionDetailLayout(int extI
     int sel = std::clamp(extIdx, 0, (int)exts.size() - 1);
     const std::string& desc = exts[sel].description;
     auto lines = desc.empty() ? std::vector<std::string>{} : wrapTextLines(desc, 44, 3);
-    Rect sh = settingsSheet_.frame();
+    Rect sh = settingsSurfaceRect();
     if (sh.h <= 1.0f) sh = {0.0f, 68.0f, 700.0f, 460.0f};
     float paneTop = sh.y + 114.0f;
     float descStartY = paneTop + 104.0f;
@@ -1683,9 +3141,8 @@ bool SafariumApp::openDevToolsForActiveTab(int inspectX, int inspectY) {
     std::string srcTitle = (bar_.selected < (int)bar_.tabs.size() && !bar_.tabs[bar_.selected].title.empty())
                                ? bar_.tabs[bar_.selected].title
                                : "Page";
-    Rect cb = contentBounds();
-    int w = std::max(320, (int)std::round(cb.w));
-    int h = std::max(240, (int)std::round(vpH_ - Metrics::kToolbarHeight));
+    Rect web = webBounds();
+    int w = int(std::round(web.w)), h = int(std::round(web.h));
 
     uint64_t sid = nextTabSlotId_++;
     WebTabCallbacks cbs;
@@ -1707,29 +3164,33 @@ bool SafariumApp::openDevToolsForActiveTab(int inspectX, int inspectY) {
     slot.tab = std::move(devTab);
     slot.url = "devtools://inspector";
     webTabs_.push_back(std::move(slot));
-    bar_.selected = (int)bar_.tabs.size() - 1;
-    bar_.layout(vpW_, vpH_);
-    syncNavState();
+    selectTab((int)bar_.tabs.size() - 1);
+    if (settingsStore_.data().devSeparateDevTools) moveTabsToWindow({bar_.selected});
     return true;
 }
 
+void SafariumApp::bookmarkCurrentPage() {
+    if (bar_.selected < 0 || bar_.selected >= int(bar_.tabs.size())) return;
+    const auto& tab = bar_.tabs[bar_.selected];
+    if (!tab.isWebPage()) return;
+    bookmarksStore_.addBookmark(tab.title, tab.address, "Favorites");
+    savedPagesChanged();
+}
+
 void SafariumApp::addToReadingList(const std::string& title, const std::string& url) {
-    if (url.empty()) return;
-    bookmarksStore_.addBookmark(title.empty() ? extractDomain(url) : title, url, "Reading List");
-    syncStoresToUi();
+    if (!url.starts_with("http://") && !url.starts_with("https://")) return;
+    bookmarksStore_.addBookmark(title, url, "Reading List");
+    savedPagesChanged();
 }
 
 bool SafariumApp::removeFromReadingList(const std::string& url) {
-    if (url.empty()) return false;
     bool removed = bookmarksStore_.removeBookmark(url, "Reading List");
-    readingList_.erase(std::remove_if(readingList_.begin(), readingList_.end(),
-                                      [&](const ReadingItem& r) { return r.summary == url; }),
-                       readingList_.end());
-    syncStoresToUi();
+    if (removed) savedPagesChanged();
     return removed;
 }
 
 int SafariumApp::createTabGroup(const std::string& name) {
+    if (privateMode_) return -1;
     std::vector<TabGroupTab> init;
     init.push_back({"Start Page", "", false});
     return tabGroupStore_.createGroup(name, init);
@@ -1743,6 +3204,7 @@ bool SafariumApp::switchTabGroup(int groupIdx) {
 }
 
 bool SafariumApp::loadTabGroup(int groupIdx) {
+    if (privateMode_ || groupIdx < 0 || groupIdx >= int(tabGroupStore_.groups().size())) return false;
     // Close current live CEF webTabs cleanly
     for (auto& slot : webTabs_) {
         if (slot.tab) {
@@ -1774,7 +3236,7 @@ bool SafariumApp::loadTabGroup(int groupIdx) {
 }
 
 bool SafariumApp::deleteTabGroup(int groupIdx) {
-    if (groupIdx <= 0 || groupIdx >= (int)tabGroupStore_.groups().size()) return false;
+    if (privateMode_ || groupIdx <= 0 || groupIdx >= (int)tabGroupStore_.groups().size()) return false;
     if (groupIdx == tabGroupStore_.activeIndex()) {
         switchTabGroup(0);
     }
@@ -1787,6 +3249,16 @@ bool SafariumApp::activeTabIsHistoryPage() const {
 }
 
 void SafariumApp::openHistoryPage() {
+    for (int i=0;i<int(bar_.tabs.size());++i) {
+        if (bar_.tabs[i].address=="safarium://history") { selectTab(i); return; }
+    }
+    if (!activeTabIsStartPage()) {
+        syncWebTabsSize();
+        if (bar_.selected>=0 && bar_.selected<int(webTabs_.size())) {
+            openLinkInTab(webTabs_[bar_.selected].slotId,"safarium://history",true);
+            return;
+        }
+    }
     navigateActiveTab("safarium://history", "History");
 }
 
@@ -1796,6 +3268,7 @@ bool SafariumApp::hasActiveWebFrame() const {
 }
 
 bool SafariumApp::isActiveWebLoading() const {
+    if (activeTabIsStartPage() || activeTabIsHistoryPage()) return false;
     if (bar_.selected < 0 || bar_.selected >= (int)webTabs_.size()) return false;
     return webTabs_[bar_.selected].isLoading;
 }
@@ -1822,13 +3295,9 @@ bool SafariumApp::sampleActiveWebHeadingContrast(float& meanLum, float& maxLum, 
 
 const InstalledExtension* SafariumApp::toolbarExtensionForSlot(int slot) const {
     const auto& exts = extensionStore_.extensions();
-    if (exts.empty() || slot < 0) return nullptr;
-    int seen = 0;
-    for (const auto& e : exts) {
-        if (!e.enabled || (privateMode_ && !e.allowInPrivate)) continue;
-        if (seen == slot) return &e;
-        ++seen;
-    }
+    if (slot < 0 || slot >= int(toolbarExtIDs_.size())) return nullptr;
+    for (const auto& e : exts)
+        if (e.id == toolbarExtIDs_[slot] && e.enabled && (!privateMode_ || e.allowInPrivate)) return &e;
     return nullptr;
 }
 
@@ -1858,6 +3327,8 @@ std::vector<std::string> SafariumApp::settingsWebsiteHosts() const {
         }
         hosts.push_back(h);
     };
+    if (auxiliaryWindow_ == AuxiliaryWindow::Settings)
+        for (const auto& host : profile_->settingsOpenHosts) addUnique(host);
     for (const auto& t : bar_.tabs) {
         if (!t.address.empty() && t.address.rfind("safarium://", 0) != 0) {
             addUnique(BrowserSettingsStore::normalizeHost(t.address));
@@ -1881,6 +3352,7 @@ void SafariumApp::setExtensionPopoverIdx(int idx) {
             return;
         }
         activeExtensionPopoverIdx_ = idx;
+        closingExtensionPopover_.reset();
         extensionPopoverAnim_.target = 1.0f;
         if (ext && !ext->popupPath.empty() && std::filesystem::exists(ext->popupPath) &&
             WebEngine::shared().isAvailable()) {
@@ -1929,25 +3401,161 @@ void SafariumApp::setExtensionPopoverIdx(int idx) {
             extensionPopupLoading_ = false;
         }
     } else {
+        if (activeExtensionPopoverIdx_ < 0) return;
+        const auto box = extensionPopoverBoxRect();
+        const auto* extension = toolbarExtensionForSlot(activeExtensionPopoverIdx_);
+        closingExtensionPopover_ = ExtensionPopoverSnapshot{box, {extensionPopoverAnchorX(), box.y - 4.f},
+            extension ? extension->name : "Extension", extension && !extension->version.empty() ? "v" + extension->version : ""};
+        if (extensionPopupTab_) extensionPopupTab_->consumeFrame(extensionPopupFrame_);
         activeExtensionPopoverIdx_ = -1;
         extensionPopoverAnim_.target = 0.0f;
         extensionPopupTab_.reset();
-        extensionPopupFrame_ = {};
         extensionPopupUrl_.clear();
         extensionPopupLoading_ = false;
     }
 }
 
+namespace {
+const char* settingsPaneTitle(int pane) {
+    const char* titles[] = {"General","Search","Privacy","Websites","Extensions","Advanced","Tabs","Security","AutoFill","Developer","AI"};
+    return titles[std::clamp(pane, 0, 10)];
+}
+}
+
+float SafariumApp::settingsPaneHeightFor(int pane) const {
+    switch (std::clamp(pane, 0, 10)) {
+    case 0: return 542.f + 96.f;
+    case 1: return 318.f + 96.f;
+    case 2: return 414.f + 96.f;
+    case 3: return 456.f + 96.f;
+    case 4: return 520.f + 96.f;
+    case 5: return 492.f + 96.f;
+    case 6: return tabsSettingsContentHeight() + 96.f;
+    case 7: return 256.f + 96.f;
+    case 8: return 206.f + 96.f;
+    case 9: return 238.f + 96.f;
+    case 10: return aiSettingsPane_.preferredContentHeight(*profile_->aiGate) + 96.f;
+    default: return 542.f + 96.f;
+    }
+}
+
+void SafariumApp::setSettingsTab(int tab) {
+    if (settingsTab_ != tab) {
+        settingsHomepage_.blur();
+        settingsUI_.setHomepageBtn.blur();
+        settingsUI_.setDefaultBtn.blur();
+        settingsUI_.helpAlert.dismiss();
+        for (auto* popup : {&settingsStartupPopup_, &settingsNewWinPopup_, &settingsNewTabPopup_,
+                            &settingsDownloadsPopup_, &settingsSearchPopup_, &settingsPrivateSearchPopup_,
+                            &settingsUI_.removeHistoryPopup, &settingsUI_.removeDownloadsPopup,
+                            &settingsUI_.appIconPopup, &settingsUI_.appNamePopup,
+                            &settingsUI_.styleSheetPopup, &settingsUI_.defaultEncodingPopup,
+                            &protectionLevel_, &minFont_, &trackingScope_, &openPagesPopup_, &autoClosePopup_})
+            popup->blur();
+    }
+    if (settingsTab_ == 3 && tab != 3) {
+        settingsWebsiteDefault_.close();
+        for (auto& [host, popup] : settingsWebsitePopups_) popup.close();
+    }
+    if (settingsTab_ == 10 && tab != 10) aiSettingsPane_.close();
+    settingsTab_ = std::clamp(tab, 0, 10);
+    if (settingsTab_ == 10) aiSettingsPane_.reset(profile_->aiProviders, &settingsStore_.data());
+    syncSettingsWindowPane();
+}
+
+void SafariumApp::syncSettingsWindowPane() {
+    if (auxiliaryWindow_ != AuxiliaryWindow::Settings || displayedSettingsPane_ == settingsTab_) return;
+    displayedSettingsPane_ = settingsTab_;
+    windowCfg_.title = settingsPaneTitle(settingsTab_);
+    windowCfg_.defaultHeight = settingsPaneHeightFor(settingsTab_);
+    setWindowTitle(windowCfg_.title);
+    resizeWindowContent(820, windowCfg_.defaultHeight, !prefersReducedMotion(), true);
+    if (prefersReducedMotion()) settingsPaneOpacity_.snap(1);
+    else { settingsPaneOpacity_.snap(0); settingsPaneOpacity_.animateTo(1, .14f); }
+}
+
+Rect SafariumApp::settingsSurfaceRect() const {
+    if (auxiliaryWindow_ == AuxiliaryWindow::Settings) return {0, 0, vpW_, vpH_};
+    return settingsSheet_.frame();
+}
+Rect SafariumApp::privacyReportSurfaceRect() const {
+    if (auxiliaryWindow_ == AuxiliaryWindow::PrivacyReport) return {0, 0, vpW_, vpH_};
+    return privacySheet_.frame();
+}
+
+void SafariumApp::configureAuxiliaryWindow(AuxiliaryWindow window) {
+    unregisterBrowserWindow();
+    auxiliaryWindow_ = window;
+    windowCfg_.forwardCloseShortcut = false;
+    windowCfg_.showTitle = false;
+    windowCfg_.titlebarHeight = 34;
+    windowCfg_.titlebarBlur = false;
+    windowCfg_.defaultWidth = 820;
+    windowCfg_.minWidth = window == AuxiliaryWindow::Settings ? 820 : 680;
+    windowCfg_.trafficLights.offsetX = 9;
+    windowCfg_.trafficLights.offsetY = 9;
+    windowCfg_.trafficLights.showZoom = window != AuxiliaryWindow::Settings;
+    windowCfg_.resizable = window != AuxiliaryWindow::Settings;
+    windowCfg_.title = window == AuxiliaryWindow::Settings ? settingsPaneTitle(settingsTab_) : "Privacy Report";
+    if (window == AuxiliaryWindow::Settings) {
+        displayedSettingsPane_ = settingsTab_;
+        settingsPaneOpacity_.snap(1);
+    }
+    windowCfg_.defaultHeight = window == AuxiliaryWindow::Settings ? settingsPaneHeightFor(settingsTab_) : 580;
+    windowCfg_.minHeight = window == AuxiliaryWindow::Settings ? 0 : 460;
+    vpW_ = windowCfg_.defaultWidth;
+    vpH_ = windowCfg_.defaultHeight;
+    settingsSheet_.dismissOnOutsideClick = false;
+    privacySheet_.dismissOnOutsideClick = false;
+}
+
 void SafariumApp::setSettingsSheetOpen(bool open, bool snap) {
+    if (auxiliaryWindow_ == AuxiliaryWindow::Settings && !open) {
+        closeWindow();
+        return;
+    }
+    if (open && auxiliaryWindow_ != AuxiliaryWindow::Settings) {
+        if (auxiliaryWindow_ == AuxiliaryWindow::None) {
+            syncNavState();
+            if (!privateMode_) {
+                profile_->settingsOpenHosts.clear();
+                for (const auto& tab : bar_.tabs) if (tab.isWebPage()) {
+                    auto host = BrowserSettingsStore::normalizeHost(tab.address);
+                    if (!host.empty()) profile_->settingsOpenHosts.push_back(std::move(host));
+                }
+            }
+        }
+        if (auto existing = profile_->settingsWindow.lock()) {
+            existing->setSettingsTab(settingsTab_);
+            existing->activateWindow();
+            return;
+        }
+        auto currentPage = profile_->settingsCurrentPage;
+        auto openHosts = profile_->settingsOpenHosts;
+        auto child = std::make_shared<SafariumApp>(privateMode_, profile_);
+        // Child construction initializes its empty browser before configuring the auxiliary host.
+        profile_->settingsCurrentPage = std::move(currentPage);
+        profile_->settingsOpenHosts = std::move(openHosts);
+        child->setDarkMode(darkMode_, true);
+        child->setSettingsTab(settingsTab_);
+        child->configureAuxiliaryWindow(AuxiliaryWindow::Settings);
+        child->setSettingsSheetOpen(true, true);
+        if (openWindow(child, WindowKind::Independent)) {
+            profile_->settingsWindow = child;
+            dismissPopovers();
+            return;
+        }
+    }
     settingsSheetOpen_ = open;
     if (open) {
         dismissPopovers();
         const auto& sd = settingsStore_.data();
-        settingsHomepageEdit_.setText(sd.homepage);
-        settingsHomepageFocused_ = false;
+        settingsHomepage_.setValue(sd.homepage);
+        settingsHomepage_.blur();
         settingsSheet_.open();
     } else {
-        settingsHomepageFocused_ = false;
+        settingsHomepage_.blur();
+        websiteData_.dismiss();
         settingsSheet_.dismiss();
     }
     (void)snap;
@@ -1956,27 +3564,39 @@ void SafariumApp::setSettingsSheetOpen(bool open, bool snap) {
 void SafariumApp::setClearHistorySheetOpen(bool open, bool snap) {
     clearHistorySheetOpen_ = open;
     if (open) {
+        clearHistoryRangeIdx_=0;
+        clearHistoryPressed_=0;
+        clearHistoryRangePopup_.setValue(1);
         clearHistorySheet_.open();
     } else {
+        clearHistoryRangePopup_.close();
         clearHistorySheet_.dismiss();
+        clearHistoryHelpAlert_.dismiss();
     }
     (void)snap;
 }
 
 void SafariumApp::navigateActiveTab(const std::string& urlOrQuery, const std::string& titleHint) {
     if (bar_.tabs.empty() || bar_.selected < 0 || bar_.selected >= (int)bar_.tabs.size()) return;
+    finishDistractionControl(false);
     std::string url = urlOrQuery;
+    PagePrivacy navigationPrivacy;
     if (!url.empty()) {
-        url = BrowserSettingsStore::resolveInputToUrl(settingsStore_.data().searchEngine, url);
+        url = BrowserSettingsStore::resolveInputToUrl(settingsStore_.data().effectiveSearchEngine(privateMode_), url);
+        // Keep the normalizer lossless. Dispatch internal pages and privacy checks case-insensitively.
+        auto scheme = url.find(':');
+        if (scheme != std::string::npos)
+            for (size_t i = 0; i < scheme; ++i) url[i] = char(std::tolower(static_cast<unsigned char>(url[i])));
         if (url == "safarium://start") url.clear();
         else if (url.rfind("http:", 0) == 0 || url.rfind("https:", 0) == 0) {
             const auto& settings = settingsStore_.data();
             if (settingsStore_.siteSettingsForHost(url).contentBlockers) {
-                url = privacyEngine_.sanitizeURL(url, settings.upgradeToHTTPS, settings.stripTrackingParameters,
-                                                 settings.enablePrivacyReport, privateMode_);
+                url = privacyEngine_.sanitizeURL(url, settings.upgradeToHTTPS, settings.stripLinks(privateMode_),
+                                                 settings.enablePrivacyReport, privateMode_, &navigationPrivacy.upgraded, &navigationPrivacy.stripped);
             }
         }
     }
+    if (findBarOpen_ && (url.empty() || url == "safarium://history")) setFindBarOpen(false, true);
     auto& t = bar_.tabs[bar_.selected];
     t.address = url;
     if (url.empty()) {
@@ -1989,11 +3609,15 @@ void SafariumApp::navigateActiveTab(const std::string& urlOrQuery, const std::st
         std::string dom = extractDomain(url);
         t.title = titleHint.empty() ? dom : titleHint;
         t.favicon = makeDomainArtwork(dom);
+        requestDomainFavicon(url, dom);
         SiteSettings ss = settingsStore_.siteSettingsForHost(dom);
         zoomPercent_ = (int)std::round(ss.pageZoom * 100.0f);
         wsZoomPopup_.setValue(zoomPercent_);
-        if (bar_.pageItems.size() > 4) bar_.pageItems[4].detail = std::to_string(zoomPercent_) + "%";
-        ensureWebTabFor(bar_.selected, url);
+        for (auto& item : bar_.pageItems) if (item.picker) item.detail = std::to_string(zoomPercent_) + "%";
+        if (bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].url == url &&
+            webTabs_[bar_.selected].failure.error()) reloadTabs(true);
+        else ensureWebTabFor(bar_.selected, url);
+        webTabs_[bar_.selected].navigationPrivacy = std::move(navigationPrivacy);
     }
 
     syncHistoriesSize();
@@ -2001,7 +3625,14 @@ void SafariumApp::navigateActiveTab(const std::string& urlOrQuery, const std::st
     if (h.cursor + 1 < (int)h.stack.size()) {
         h.stack.resize((size_t)(h.cursor + 1));
     }
-    if (h.stack.empty() || h.stack.back() != url) {
+    // CEF owns consecutive web navigations, including redirects and in-page links.
+    // Keep one entry for that live document between the shell's native pages.
+    const bool live = bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab;
+    const bool native = url.empty() || url.starts_with("safarium://");
+    if (live && native) webTabs_[bar_.selected].tab->setFocus(false);
+    if (live && !native && !h.stack.empty() && !h.stack.back().empty() && !h.stack.back().starts_with("safarium://")) {
+        h.stack.back() = url;
+    } else if (h.stack.empty() || h.stack.back() != url) {
         h.stack.push_back(url);
         h.cursor = (int)h.stack.size() - 1;
     }
@@ -2012,6 +3643,7 @@ void SafariumApp::navigateActiveTab(const std::string& urlOrQuery, const std::st
         esc.keyCode = KeyCode::Escape;
         bar_.input(esc);
     }
+    startScroll_.scrollTo({});
     scrollY_ = 0.0f;
     setTabOverviewOpen(false);
     syncNavState();
@@ -2019,60 +3651,118 @@ void SafariumApp::navigateActiveTab(const std::string& urlOrQuery, const std::st
 }
 
 void SafariumApp::selectTab(int index) {
-    if (bar_.tabs.empty()) return;
-    int clamped = std::clamp(index, 0, (int)bar_.tabs.size() - 1);
-    bar_.select(clamped);
+    bar_.select(index);
+}
+
+bool SafariumApp::cacheFavicon(const std::string& domain, const std::vector<uint8_t>& png) {
+    bool backing = false;
+    auto image = WebEngine::shared().decodeFavicon(png, backing);
+    if (!image) return false;
+    if (backing) lightBackedIcons_.insert(domain);
+    else lightBackedIcons_.erase(domain);
+    images_["ico:" + domain] = std::move(image);
+    return true;
 }
 
 void SafariumApp::ensureAssetsLoaded(Renderer& renderer) {
     rendererRef_ = &renderer;
-    if (assetsLoaded_) return;
+    const bool auxPrivacy = auxiliaryWindow_ == AuxiliaryWindow::PrivacyReport;
+    const bool auxSettings = auxiliaryWindow_ == AuxiliaryWindow::Settings;
+    if (!auxPrivacy && !auxSettings && touchIconsDirty_ &&
+        (activeTabIsStartPage() || bar_.favoritesBarVisible || bar_.editing())) {
+        loadFavoriteIcons();
+    }
+    auto loadCachedImage = [&](const std::string& key, const std::string& path) {
+        if (images_.count(key) || profile_->sharedMissingImages.contains(key)) return;
+        if (auto it = profile_->sharedImages.find(key); it != profile_->sharedImages.end()) {
+            images_[key] = it->second;
+            return;
+        }
+        std::error_code ec;
+        if (!path.empty() && std::filesystem::exists(path, ec)) {
+            if (Image img = loadImageFile(path)) {
+                profile_->sharedImages[key] = img;
+                images_[key] = std::move(img);
+                return;
+            }
+        }
+        profile_->sharedMissingImages.insert(key);
+    };
+
+    if (assetsLoaded_) {
+        // Lazily load wallpaper thumbnails & active full wallpaper only when Start Page or Edit Popover needs them.
+        if (!auxPrivacy && !auxSettings && (activeTabIsStartPage() || editPopoverOpen_)) {
+            const auto& customPath = settingsStore_.data().customWallpaperPath;
+            if (!customPath.empty()) loadCachedImage("customWallpaper", customPath);
+            if (editPopoverOpen_) {
+                for (const auto& wp : wallpapers_) loadCachedImage("wp_thumb:" + wp.id, wp.thumb);
+            }
+            if (showBackgroundImg_ && selectedWallpaperIdx_ >= 0 && selectedWallpaperIdx_ < int(wallpapers_.size())) {
+                const auto& wp = wallpapers_[selectedWallpaperIdx_];
+                loadCachedImage("wp_full:" + wp.id, wp.file);
+            }
+        }
+        return;
+    }
     assetsLoaded_ = true;
+    if (auxPrivacy) return;
+
+    // Load icons for all installed extensions from ExtensionRegistryStore (shared across windows)
+    for (const auto& ext : extensionStore_.extensions()) {
+        if (!ext.iconPath.empty()) loadCachedImage("ext_ico:" + ext.id, ext.iconPath);
+    }
+    if (auxSettings) return;
 
     std::string cacheBase = safariumCacheDir();
-    std::string touchDir = cacheBase + "/TouchIcons/";
     std::string favDir   = cacheBase + "/Favicons/";
 
     auto tryLoadDomain = [&](const std::string& domain) {
-        if (domain.empty() || images_.count("ico:" + domain)) return;
-        std::vector<std::string> candidates = {favDir + domain + ".png", touchDir + domain + ".png"};
-        std::error_code ec;
+        const std::string key = "ico:" + domain;
+        if (domain.empty() || domain.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string::npos ||
+            images_.count(key) || profile_->sharedMissingImages.contains(key)) return;
+        if (auto it = profile_->sharedImages.find(key); it != profile_->sharedImages.end()) {
+            images_[key] = it->second;
+            if (profile_->sharedLightBackedIcons.contains(domain)) lightBackedIcons_.insert(domain);
+            return;
+        }
+        std::vector<std::string> candidates = {
+            favDir + domain + ".png",
+            cacheBase + "/TouchIcons/" + domain + ".png",
+            BrowserSettingsStore::appSupportDir() + "/Cache/Favicons/" + domain + ".png"
+        };
         for (const auto& p : candidates) {
-            if (std::filesystem::exists(p, ec)) {
-                if (Image img = loadImageFile(p)) {
-                    images_["ico:" + domain] = std::move(img);
-                    return;
-                }
+            std::ifstream input(p, std::ios::binary | std::ios::ate);
+            auto length = input.tellg();
+            if (length <= 0 || length > 128 * 1024 * 1024) continue;
+            std::vector<uint8_t> bytes(static_cast<size_t>(length));
+            if (input.seekg(0).read(reinterpret_cast<char*>(bytes.data()), length) &&
+                cacheFavicon(domain, bytes)) {
+                profile_->sharedImages[key] = images_[key];
+                if (lightBackedIcons_.contains(domain)) profile_->sharedLightBackedIcons.insert(domain);
+                return;
             }
         }
+        profile_->sharedMissingImages.insert(key);
     };
 
     for (const auto& f : favorites_) tryLoadDomain(f.domain);
     for (const auto& r : recents_)   tryLoadDomain(r.domain);
     for (const auto& rl : readingList_) tryLoadDomain(rl.domain);
     for (const auto& b : bookmarks_) tryLoadDomain(b.domain);
-    for (const auto& t : bar_.tabs) if (!t.address.empty()) tryLoadDomain(extractDomain(t.address));
-
-    std::error_code ec;
-    const auto& customPath = settingsStore_.data().customWallpaperPath;
-    if (!customPath.empty() && std::filesystem::is_regular_file(customPath, ec)) {
-        if (auto img = loadImageFile(customPath)) images_["customWallpaper"] = std::move(img);
-    }
-    for (const auto& wp : wallpapers_) {
-        if (std::filesystem::exists(wp.thumb, ec)) {
-            if (Image img = loadImageFile(wp.thumb)) images_["wp_thumb:" + wp.id] = std::move(img);
-        }
-        if (std::filesystem::exists(wp.file, ec)) {
-            if (Image img = loadImageFile(wp.file)) images_["wp_full:" + wp.id] = std::move(img);
-        }
+    for (const auto& t : bar_.tabs) if (!t.address.empty()) {
+        tryLoadDomain(extractDomain(t.address));
+        requestDomainFavicon(t.address, extractDomain(t.address));
     }
 
-    // Load icons for all installed extensions from ExtensionRegistryStore
-    for (const auto& ext : extensionStore_.extensions()) {
-        if (!ext.iconPath.empty() && std::filesystem::exists(ext.iconPath, ec)) {
-            if (Image img = loadImageFile(ext.iconPath)) {
-                images_["ext_ico:" + ext.id] = std::move(img);
-            }
+    if (activeTabIsStartPage() || editPopoverOpen_) {
+        const auto& customPath = settingsStore_.data().customWallpaperPath;
+        if (!customPath.empty()) loadCachedImage("customWallpaper", customPath);
+        if (editPopoverOpen_) {
+            for (const auto& wp : wallpapers_) loadCachedImage("wp_thumb:" + wp.id, wp.thumb);
+        }
+        if (showBackgroundImg_ && selectedWallpaperIdx_ >= 0 && selectedWallpaperIdx_ < int(wallpapers_.size())) {
+            const auto& wp = wallpapers_[selectedWallpaperIdx_];
+            loadCachedImage("wp_full:" + wp.id, wp.file);
         }
     }
 }
@@ -2086,7 +3776,9 @@ void SafariumApp::drawDomainIcon(const ElementContext& ctx, DrawList& out, Rende
     float shOffY = castShadow ? 2.0f : 0.0f;
     auto& rectVec = (tier == 0) ? out.backdropRects : (tier == 1 ? out.uiMainRects : out.uiOverlayRects);
 
-    auto it = images_.find("ico:" + domain);
+    auto it = images_.find((castShadow ? "touch:" : "ico:") + domain);
+    auto info = touchArtwork_.find(domain);
+    const auto* art = info != touchArtwork_.end() ? &info->second : nullptr;
     if (it != images_.end() && it->second) {
         Vec4 cardFill = Vec4::rgba(1, 1, 1, 0.96f * alpha);
         rectVec.push_back(makeRectCmd(ctx, r, radius, cardFill, {}, 0.0f, cardShadow, shBlur, shOffY, clip));
@@ -2096,29 +3788,89 @@ void SafariumApp::drawDomainIcon(const ElementContext& ctx, DrawList& out, Rende
         st.opacity = alpha;
         st.radius = radius;
         st.clipRect = clip;
-        out.drawImage(it->second, r, st);
+        Rect imageRect = r;
+        if (castShadow && art && !art->opaque) {
+            st.scale = ImageScale::Fit;
+            if (art->tight) {
+                imageRect = r.inset(std::round(r.w * .14f));
+                st.radius = 0;
+            }
+        }
+        out.drawImage(it->second, imageRect, st);
     } else {
         Vec4 bg = Vec4::hex(brandHex);
+        if (castShadow) {
+            if (art && art->accent) bg = Vec4::hex(*art->accent);
+            else bg = ctx.darkMode ? Vec4::rgba(.34f, .34f, .37f, 1) : Vec4::rgba(.847f, .847f, .859f, 1);
+        }
         bg.w *= alpha;
         rectVec.push_back(makeRectCmd(ctx, r, radius, bg, {}, 0.0f, cardShadow, shBlur, shOffY, clip));
         std::string mono = fallbackLabel.empty()
             ? (domain.empty() ? "?" : std::string(1, (char)std::toupper((unsigned char)domain[0])))
             : fallbackLabel;
         float fontSz = std::max(8.0f, r.w * (mono.size() > 1 ? 0.36f : 0.44f));
-        putTextCmd(ctx, out, mono, r.center().x, r.center().y, fontSz, FontWeight::Bold,
+        if (castShadow) fontSz = r.h * .56f;
+        putTextCmd(ctx, out, mono, r.center().x, r.center().y - (castShadow ? r.h * .015f : 0),
+                   fontSz, castShadow ? FontWeight::Regular : FontWeight::Bold,
                    Vec4::rgba(1, 1, 1, alpha), 1, tier, clip);
     }
 }
 
 void SafariumApp::setViewport(float widthPt, float heightPt) {
+    if (auxiliaryWindow_ != AuxiliaryWindow::None) {
+        vpW_ = std::max(1.f, widthPt);
+        vpH_ = std::max(1.f, heightPt);
+        return;
+    }
     vpW_ = std::max(Metrics::kWindowMinW, widthPt);
     vpH_ = std::max(Metrics::kWindowMinH, heightPt);
     bar_.layout(vpW_, vpH_);
-    Rect cb = contentBounds();
-    int w = std::max(320, (int)std::round(cb.w));
-    int h = std::max(240, (int)std::round(vpH_ - Metrics::kToolbarHeight));
+    resizeWebTabs();
+}
+
+float SafariumApp::chromeBottom() const {
+    return Metrics::kToolbarHeight + stripHeight_ + (bar_.favoritesBarVisible ? Metrics::kFavoritesBarHeight : 0.f);
+}
+
+float SafariumApp::pageTop() const {
+    return describedBannerBounds().bottom();
+}
+
+Rect SafariumApp::pageBannerBounds() const {
+    const Rect cb = webFullscreen_ ? Rect{0, 0, vpW_, vpH_} : contentBounds();
+    float height = 0;
+    if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && bar_.selected >= 0 && bar_.selected < int(webTabs_.size()))
+        height = webTabs_[bar_.selected].failure.bannerHeight();
+    return {cb.x, webFullscreen_ ? 0 : pageTop(), cb.w, height};
+}
+
+Rect SafariumApp::webBounds() const {
+    auto banner = pageBannerBounds();
+    const bool underlap = settingsStore_.data().refractiveGlassToolbar && !webFullscreen_ &&
+                          !bar_.favoritesBarVisible && stripHeight_ == 0 && banner.bottom() == chromeBottom();
+    const float top = banner.bottom() - (underlap ? toolbarGlassUnderlap : 0.f);
+    return {banner.x, top, banner.w, std::max(1.f, vpH_ - top)};
+}
+
+void SafariumApp::resizeWebTabs() {
+    bar_.favoritesBarVisible = settingsStore_.data().showFavoritesBar;
+    if (!bar_.favoritesBarVisible) {
+        pressedFavorite_ = FavoriteTarget::None;
+        favoritesMenu_.close();
+    }
+    const Rect web = webBounds();
+    const int rw = int(std::round(web.w));
+    const int rh = int(std::round(web.h));
+    const uint64_t dedicatedFsSlot = (fullscreenHost_ && fullscreenHost_->isDedicatedSpaceFullscreen())
+        ? fullscreenHost_->fullscreenTabSlotId() : 0;
+    if (fullscreenHost_) fullscreenHost_->onBrowserWindowResized();
     for (auto& slot : webTabs_) {
-        if (slot.tab) slot.tab->resize(w, h, 2.0f);
+        if (dedicatedFsSlot != 0 && slot.slotId == dedicatedFsSlot) continue;
+        if (slot.tab && (slot.lastResizeW != rw || slot.lastResizeH != rh)) {
+            slot.lastResizeW = rw;
+            slot.lastResizeH = rh;
+            slot.tab->resize(rw, rh, 2.f);
+        }
     }
 }
 
@@ -2127,10 +3879,31 @@ void SafariumApp::setWindowActionCallback(std::function<void(int)> cb) {
 }
 
 bool SafariumApp::isEmptyTitlebar(float x, float y) const {
-    return bar_.isEmptyTitlebar(x, y);
+    if (privateLocked_) return y < Metrics::kToolbarHeight && lg::hitTestTrafficLights({x,y},windowCfg_.trafficLights) < 0;
+    if (auxiliaryWindow_ != AuxiliaryWindow::None) return y < 34 && lg::hitTestTrafficLights({x,y}, 9, 9, &windowCfg_.trafficLights) < 0;
+    return y < webBounds().y && bar_.isEmptyTitlebar(x, y);
+}
+
+void SafariumApp::onSystemPreferencesChanged(const SystemPreferences& preferences) {
+    const bool reduced = preferences.reduceMotion.value_or(false);
+    bar_.setReducedMotion(reduced);
+    if (!reduced) return;
+    darkMix_.snap(darkMode_ ? 1.f : 0.f);
+    setSidebarOpen(sidebarOpen_, true);
+    if (overviewAnimating_) setTabOverviewOpen(tabOverviewOpen_, true);
+    editPopoverAnim_.snap(editPopoverOpen_ ? 1.f : 0.f);
+    privacySheetAnim_.snap(privacySheetOpen_ ? 1.f : 0.f);
+    websiteSettingsAnim_.snap(websiteSettingsOpen_ ? 1.f : 0.f);
+    extensionPopoverAnim_.snap(activeExtensionPopoverIdx_ >= 0 ? 1.f : 0.f);
+    findBarHiding_ = false;
+    findBarElapsed_ = 1.f;
+    findBarSlideY_ = findBarOpen_ ? 0.f : -Metrics::kFindBarH;
+    findBarAlpha_ = findBarOpen_ ? 1.f : 0.f;
+    resizeWebTabs();
 }
 
 void SafariumApp::setDarkMode(bool dark, bool snap) {
+    snap |= prefersReducedMotion();
     darkMode_ = dark;
     float tgt = dark ? 1.0f : 0.0f;
     if (snap) darkMix_.snap(tgt);
@@ -2173,6 +3946,7 @@ void SafariumApp::setDarkMode(bool dark, bool snap) {
 }
 
 void SafariumApp::setSidebarOpen(bool open, bool snap) {
+    snap |= prefersReducedMotion();
     if (!open) bookmarkSearchFocused_ = false;
     sidebarOpen_ = open;
     bar_.sidebarVisible = open;
@@ -2180,12 +3954,7 @@ void SafariumApp::setSidebarOpen(bool open, bool snap) {
     if (snap) {
         sidebarProgress_ = sidebarAnimStart_ = sidebarAnimTarget_ = tgt;
         sidebarAnimElapsed_ = 0.35f;
-        Rect cb = contentBounds();
-        int w = std::max(320, (int)std::round(cb.w));
-        int h = std::max(240, (int)std::round(vpH_ - Metrics::kToolbarHeight));
-        for (auto& slot : webTabs_) {
-            if (slot.tab) slot.tab->resize(w, h, 2.0f);
-        }
+        resizeWebTabs();
     } else {
         sidebarAnimStart_ = sidebarProgress_;
         sidebarAnimTarget_ = tgt;
@@ -2194,18 +3963,43 @@ void SafariumApp::setSidebarOpen(bool open, bool snap) {
 }
 
 void SafariumApp::setEditPopoverOpen(bool open, bool snap) {
+    snap |= prefersReducedMotion();
+    if (open && !editPopoverOpen_) wallpaperOffset_ = 0.0f;
     editPopoverOpen_ = open;
-    if (open) { websiteSettingsOpen_ = false; bar_.downloads.close(); }
+    if (open) { setWebsiteSettingsOpen(false); bar_.downloads.close(); }
     editPopoverAnim_.target = open ? 1.0f : 0.0f;
     if (snap) editPopoverAnim_.snap(editPopoverAnim_.target);
 }
 
 void SafariumApp::setPrivacySheetOpen(bool open, bool snap) {
+    snap |= prefersReducedMotion();
+    if (auxiliaryWindow_ == AuxiliaryWindow::PrivacyReport && !open) {
+        closeWindow();
+        return;
+    }
+    if (open && auxiliaryWindow_ != AuxiliaryWindow::PrivacyReport) {
+        if (auto existing = profile_->privacyReportWindow.lock()) {
+            existing->privacyEngine_.refreshSummaryAsync();
+            existing->activateWindow();
+            return;
+        }
+        auto child = std::make_shared<SafariumApp>(false, profile_);
+        child->setDarkMode(darkMode_, true);
+        child->configureAuxiliaryWindow(AuxiliaryWindow::PrivacyReport);
+        child->setPrivacySheetOpen(true, true);
+        if (openWindow(child, WindowKind::Independent)) {
+            profile_->privacyReportWindow = child;
+            dismissPopovers();
+            return;
+        }
+    }
     privacySheetOpen_ = open;
     if (open) {
         editPopoverOpen_ = false;
-        websiteSettingsOpen_ = false;
+        setWebsiteSettingsOpen(false);
         bar_.downloads.close();
+        reportFocused_ = false;
+        if (!privateMode_) privacyEngine_.refreshSummaryAsync();
         privacySheet_.open();
     } else {
         privacySheet_.dismiss();
@@ -2215,17 +4009,31 @@ void SafariumApp::setPrivacySheetOpen(bool open, bool snap) {
 }
 
 void SafariumApp::setWebsiteSettingsOpen(bool open, bool snap) {
-    websiteSettingsOpen_ = open;
+    snap |= prefersReducedMotion();
     if (open) {
+        if (bar_.selected < 0 || bar_.selected >= int(bar_.tabs.size()) || !bar_.tabs[bar_.selected].isWebPage()) {
+            setSettingsTab(3);
+            setSettingsSheetOpen(true);
+            return;
+        }
+        websiteSettingsHost_ = BrowserSettingsStore::normalizeHost(bar_.tabs[bar_.selected].address);
+        if (websiteSettingsHost_.empty()) return;
         editPopoverOpen_ = false;
         bar_.downloads.close();
-        if (bar_.selected >= 0 && bar_.selected < (int)bar_.tabs.size()) {
-            const auto site = settingsStore_.siteSettingsForHost(bar_.tabs[bar_.selected].address);
-            wsContentBlockers_ = site.contentBlockers;
-            wsReaderAuto_ = site.readerAuto;
-            wsAllowPopups_ = !site.popUpBlocker;
-        }
+        auto site = settingsStore_.siteSettingsForHost(websiteSettingsHost_);
+        wsContentBlockers_ = site.contentBlockers;
+        wsAdaptiveDark_ = site.adaptiveDarkMode;
+        wsZoomPopup_.setValue(zoomPercent_);
+        wsPolicyPopups_[0].setValue(site.autoplay == "Allow All Auto-Play" ? 1 : site.autoplay == "Never Auto-Play" ? 3 : 2);
+        wsPolicyPopups_[1].setValue(!site.popUpBlocker ? 3 : site.notifyBlockedPopups ? 1 : 2);
+        const std::string policies[] = {site.camera, site.microphone, site.screenSharing, site.location};
+        for (size_t i = 0; i < 4; ++i)
+            wsPolicyPopups_[i + 2].setValue(policies[i] == "Allow" ? 3 : policies[i] == "Deny" ? 2 : 1);
+    } else {
+        wsZoomPopup_.close();
+        for (auto& popup : wsPolicyPopups_) popup.close();
     }
+    websiteSettingsOpen_ = open;
     websiteSettingsAnim_.target = open ? 1.0f : 0.0f;
     if (snap) websiteSettingsAnim_.snap(websiteSettingsAnim_.target);
 }
@@ -2247,80 +4055,182 @@ void SafariumApp::setDownloadsPopoverOpen(bool open, bool snap) {
     }
 }
 
+std::vector<int> SafariumApp::overviewVisibleTabs() const {
+    auto fold = [](std::string s) {
+        for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
+    const auto query = fold(overviewSearchEdit_.text);
+    std::vector<int> tabs;
+    for (int i = 0; i < int(bar_.tabs.size()); ++i)
+        if (query.empty() || fold(bar_.tabs[i].title).find(query) != std::string::npos ||
+            fold(bar_.tabs[i].address).find(query) != std::string::npos) tabs.push_back(i);
+    return tabs;
+}
+
 SafariumApp::OverviewGridLayout SafariumApp::computeOverviewGrid(const Rect& cb) const {
     OverviewGridLayout g{};
-    int totalItems = (int)bar_.tabs.size() + 1;
-    g.cols = (totalItems <= 2) ? 2 : ((totalItems == 3 || cb.w < 900.0f) ? 3 : 4);
+    int totalItems = int(overviewVisibleTabs().size()) + (overviewSearchEdit_.text.empty() ? 1 : 0);
+    g.cols = (totalItems <= 2) ? 2 : ((totalItems == 3 || std::max(cb.w,640.f) < 900.0f) ? 3 : 4);
     float hMargin = (g.cols >= 4) ? 50.0f : ((g.cols == 3) ? 52.0f : 72.0f);
     g.colGap = (g.cols >= 4) ? 20.0f : ((g.cols == 3) ? 24.0f : 40.0f);
     g.rowGap = 45.0f;
-    g.topY = Metrics::kToolbarHeight + 63.0f;
+    g.topY = pageTop() + 63.0f;
     float usableW = std::max(320.0f, cb.w - hMargin * 2.0f - g.colGap * (g.cols - 1));
     float maxCardW = (g.cols == 2) ? 460.0f : ((g.cols == 3) ? 360.0f : 320.0f);
     g.cardW = std::floor(std::min(usableW / (float)g.cols, maxCardW));
-    float aspect = std::max(0.4f, std::min(4.0f, cb.w / std::max(1.0f, vpH_ - Metrics::kToolbarHeight)));
+    float aspect = std::max(0.4f, std::min(4.0f, cb.w / std::max(1.0f, vpH_ - pageTop())));
     g.cardH = std::round(g.cardW / aspect + Metrics::kOverviewCardHeaderH);
+    if (totalItems > 0) {
+        const float maxScroll = std::max(0.f, g.cardRect(totalItems - 1).bottom() + 60.f - vpH_);
+        g.topY -= clampf(overviewScrollY_, 0.f, maxScroll);
+    }
     float rowW = g.cols * g.cardW + (g.cols - 1) * g.colGap;
     g.startX = cb.x + std::floor((cb.w - rowW) * 0.5f);
     return g;
 }
 
+Rect SafariumApp::overviewPageRect() const {
+    const auto pane = contentBounds();
+    return {pane.x, pageTop(), pane.w, std::max(1.f,vpH_ - pageTop())};
+}
+
 void SafariumApp::setTabOverviewOpen(bool open, bool snap) {
+    overviewSelectionSlot_ = 0;
+    startOverviewTransition(open, snap, 0, 0);
+}
+
+void SafariumApp::closeOverviewSelecting(int index, float velocity) {
+    if (index < 0 || index >= int(bar_.tabs.size())) return;
+    syncWebTabsSize();
+    if (!overviewAnimating_) pinchCard_ = index;
+    overviewSelectionSlot_ = webTabs_[index].slotId;
+    const auto& address = bar_.tabs[index].address;
+    if (bar_.tabs[index].isWebPage()) ensureWebTabFor(index,address);
+    startOverviewTransition(false, false, velocity, 0);
+}
+
+void SafariumApp::startOverviewTransition(bool open, bool snap, float velocity, float bounce) {
+    snap |= prefersReducedMotion();
     if (tabOverviewOpen_ == open && !snap && !overviewAnimating_) return;
+    const bool transitioning = overviewAnimating_;
+    if (open && !tabOverviewOpen_ && !transitioning) {
+        overviewSearchEdit_.setText("");
+        overviewScrollY_ = 0;
+        syncWebTabsSize();
+        for (int i = 0; i < int(bar_.tabs.size()); ++i) {
+            if (!bar_.tabs[i].isWebPage()) continue;
+            auto& slot = webTabs_[i];
+            if (!slot.tab && WebEngine::shared().canCreateTabs()) {
+                ensureWebTabFor(i, bar_.tabs[i].address);
+            }
+            if (slot.tab) {
+                slot.tab->consumeFrame(slot.frame);
+                if (!slot.frame && !slot.isLoading && !slot.failure.error()) {
+                    slot.bgSnapshotRequested = true;
+                    slot.tab->requestBackgroundSnapshot();
+                }
+            }
+        }
+    }
+    if (!open) overviewSearchFocused_ = false;
     tabOverviewOpen_ = open;
+    if (!open) bar_.overviewActive = false;
     if (open) dismissPopovers();
 
-    Rect cb = contentBounds();
-    OverviewGridLayout g = computeOverviewGrid(cb);
-    int anchorIdx = std::clamp(bar_.selected, 0, std::max(0, (int)bar_.tabs.size() - 1));
-    Rect cardR = g.cardRect(anchorIdx);
-    Rect bodyDoc = {cardR.x, cardR.y + Metrics::kOverviewCardHeaderH,
-                    cardR.w, std::max(10.0f, cardR.h - Metrics::kOverviewCardHeaderH)};
-    Rect fullPage = {cb.x, Metrics::kToolbarHeight, cb.w, std::max(100.0f, vpH_ - Metrics::kToolbarHeight)};
-    float fullK = std::max(1.05f, fullPage.w / std::max(1.0f, bodyDoc.w));
-
-    overviewAnchorDoc_ = bodyDoc;
-    overviewFullK_ = fullK;
-
+    const Rect pane = contentBounds();
+    const Rect fullPage = overviewPageRect();
+    if (!transitioning) {
+        if (pinchCard_ < 0) pinchCard_ = bar_.selected;
+        auto visible = overviewVisibleTabs();
+        auto found = std::find(visible.begin(),visible.end(),pinchCard_);
+        if (found == visible.end()) {
+            // The Swift exit fallback rebuilds the unfiltered grid if the
+            // destination card was removed by a search.
+            overviewSearchEdit_.setText("");
+            overviewScrollY_ = 0;
+            visible = overviewVisibleTabs();
+            found = std::find(visible.begin(),visible.end(),pinchCard_);
+        }
+        if (found == visible.end() && !visible.empty()) pinchCard_ = visible.front();
+        auto grid = computeOverviewGrid(pane);
+        const int index = found == visible.end() ? 0 : int(found-visible.begin());
+        auto card = grid.cardRect(index);
+        overviewAnchorDoc_ = {card.x,card.y+Metrics::kOverviewCardHeaderH,card.w,
+                              std::max(1.f,card.h-Metrics::kOverviewCardHeaderH)};
+    }
+    overviewFullK_ = fullPage.w / std::max(1.f,overviewAnchorDoc_.w);
+    const Rect target = open ? overviewAnchorDoc_ : fullPage;
     if (snap) {
-        overviewAnimating_ = false;
-        overviewElapsed_ = 1.0f;
-        overviewDuration_ = open ? 0.165f : 0.180f;
-        overviewKStart_ = overviewKTarget_ = overviewKCur_ = open ? 1.0f : fullK;
-        overviewStartRect_ = overviewTargetRect_ = overviewZoomRect_ = open ? bodyDoc : fullPage;
-        overviewCardProgress_ = open ? 1.0f : 0.0f;
+        overviewAnimating_ = interactiveOverview_ = false;
+        overviewElapsed_ = overviewDuration_;
+        overviewKCur_ = open ? 1.f : overviewFullK_;
+        overviewStartRect_ = overviewTargetRect_ = overviewZoomRect_ = target;
+        overviewCardProgress_ = open ? 1.f : 0.f;
+        bar_.overviewActive = open;
+        pinchCard_ = -1;
+        auto selectedSlot = std::exchange(overviewSelectionSlot_,0);
+        if (!open && selectedSlot) {
+            const int index = findTabIndexBySlotId(selectedSlot);
+            if (index >= 0 && index != bar_.selected) selectTab(index);
+        }
         return;
     }
-
-    float curK = overviewAnimating_ ? overviewKCur_ : (open ? fullK : 1.0f);
-    Rect curRect = overviewAnimating_ ? overviewZoomRect_ : (open ? fullPage : bodyDoc);
-
-    overviewKStart_ = curK;
-    overviewKTarget_ = open ? 1.0f : fullK;
-    overviewKCur_ = curK;
-    overviewStartRect_ = curRect;
-    overviewTargetRect_ = open ? bodyDoc : fullPage;
-    overviewZoomRect_ = curRect;
-    overviewCardProgress_ = clampf((overviewFullK_ - curK) / std::max(0.001f, overviewFullK_ - 1.0f), 0.0f, 1.0f);
-    overviewDuration_ = open ? 0.165f : 0.180f;
-    overviewElapsed_ = 0.0f;
+    const Rect current = transitioning ? overviewZoomRect_ : open ? fullPage : overviewAnchorDoc_;
+    overviewStartRect_ = overviewZoomRect_ = current;
+    overviewTargetRect_ = target;
+    overviewKStart_ = overviewKCur_ = current.w / std::max(1.f,overviewAnchorDoc_.w);
+    overviewKTarget_ = target.w / std::max(1.f,overviewAnchorDoc_.w);
+    overviewCardProgress_ = clampf((overviewFullK_ - overviewKCur_) / std::max(.001f,overviewFullK_-1),0,1);
+    overviewDuration_ = open ? .165f : .180f;
+    overviewElapsed_ = 0;
+    overviewSpringVelocity_ = velocity;
+    overviewSpringBounce_ = bounce;
     overviewAnimating_ = true;
+    interactiveOverview_ = false;
+}
+
+void SafariumApp::updateFindQuery() {
+    const int idx = findTabIndexBySlotId(findTabId_);
+    if (idx < 0 || !webTabs_[idx].tab) return;
+    auto& slot = webTabs_[idx];
+    slot.findActive = slot.findTotal = 0;
+    if (findBarEdit_.text.empty()) slot.tab->stopFinding();
+    else slot.tab->find(findBarEdit_.text, true, false, false);
 }
 
 void SafariumApp::setFindBarOpen(bool open, bool snap) {
-    if (findBarOpen_ == open && !snap && !findBarHiding_) return;
-    findBarOpen_ = open;
-    if (!open) {
+    snap |= prefersReducedMotion();
+    if (open) {
+        if (activeTabIsStartPage()) return;
         syncWebTabsSize();
-        if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-            webTabs_[bar_.selected].tab->stopFinding();
+        if (bar_.editing()) {
+            auto escape = InputEvent::signal(InputEvent::KeyDown);
+            escape.keyCode = KeyCode::Escape;
+            bar_.input(escape);
         }
+        overviewSearchFocused_ = bookmarkSearchFocused_ = historySearchFocused_ = false;
+        findBarFocused_ = true;
+        findBarEdit_.selectAll(time_);
+        findTabId_ = webTabs_[bar_.selected].slotId;
+        if (!findBarEdit_.text.empty()) updateFindQuery();
+    } else {
+        findBarFocused_ = false;
+        int idx = findTabIndexBySlotId(findTabId_);
+        if (idx >= 0 && webTabs_[idx].tab) {
+            webTabs_[idx].tab->stopFinding();
+            if (idx == bar_.selected) webTabs_[idx].tab->setFocus(true);
+        }
+        findTabId_ = 0;
     }
+    if (findBarOpen_ == open && !snap) return;
+    findBarOpen_ = open;
     if (snap) {
         findBarHiding_ = false;
         findBarElapsed_ = 1.0f;
         findBarSlideY_ = open ? 0.0f : -Metrics::kFindBarH;
         findBarAlpha_ = open ? 1.0f : 0.0f;
+        resizeWebTabs();
         return;
     }
     if (open) {
@@ -2328,6 +4238,7 @@ void SafariumApp::setFindBarOpen(bool open, bool snap) {
         findBarElapsed_ = 0.0f;
         findBarSlideY_ = -Metrics::kFindBarH;
         findBarAlpha_ = 0.0f;
+        resizeWebTabs();
     } else {
         findBarHiding_ = true;
         findBarElapsed_ = 0.0f;
@@ -2335,15 +4246,11 @@ void SafariumApp::setFindBarOpen(bool open, bool snap) {
 }
 
 void SafariumApp::dismissPopovers() {
+    privacyPopoverOpen_ = false;
     editPopoverOpen_ = false;
     privacySheetOpen_ = false;
-    websiteSettingsOpen_ = false;
-    activeExtensionPopoverIdx_ = -1;
-    extensionPopoverAnim_.target = 0.0f;
-    extensionPopupTab_.reset();
-    extensionPopupFrame_ = {};
-    extensionPopupUrl_.clear();
-    extensionPopupLoading_ = false;
+    setWebsiteSettingsOpen(false);
+    setExtensionPopoverIdx(-1);
     bar_.downloads.close();
     bar_.input(InputEvent::signal(InputEvent::PointerLeave));
     if (bar_.editing()) {
@@ -2358,7 +4265,7 @@ float SafariumApp::currentSidebarProgress() const { return clampf(sidebarProgres
 float SafariumApp::currentSidebarVisibleW() const { return Metrics::kSidebarWidth * currentSidebarProgress(); }
 
 Rect SafariumApp::contentBounds() const {
-    float sbW = currentSidebarVisibleW();
+    float sbW = currentSidebarVisibleW() + railWidth_;
     return {sbW, 0.0f, std::max(200.0f, vpW_ - sbW), vpH_};
 }
 
@@ -2370,80 +4277,212 @@ Rect SafariumApp::startPageEditButtonRect() const {
 
 Rect SafariumApp::editPopoverBoxRect() const {
     Rect editBtn = startPageEditButtonRect();
-    float w = 286.0f, h = 368.0f;
+    float w = 278.0f, h = 198.0f;
+    if (!privateMode_ || !recents_.empty()) h += 26.0f;
+    if (!privateMode_) h += 26.0f;
     float x = clampf(editBtn.right() - w, 12.0f, vpW_ - w - 12.0f);
-    float y = std::max(Metrics::kToolbarHeight + 8.0f, editBtn.y - h - 10.0f);
+    float y = std::max(Metrics::kToolbarHeight + 8.0f, editBtn.y - h - 11.0f);
     return {x, y, w, h};
+}
+
+static Rect wallpaperGalleryRect(const Rect& box) {
+    return {box.x + 16.0f, box.bottom() - 94.0f, box.w - 32.0f, 68.0f};
+}
+
+static Rect wallpaperGalleryTile(const Rect& gallery, int slot, float offset) {
+    return {gallery.x + slot * 114.0f - offset, gallery.y, 104.0f, 64.0f};
 }
 
 Rect SafariumApp::websiteSettingsBoxRect() const {
     Rect activeR = bar_.tabRect(bar_.selected);
-    float anchorX = activeR.w > 1.0f ? (activeR.right() - 18.0f) : (vpW_ * 0.5f);
-    float w = 290.0f, h = 196.0f;
-    float x = clampf(anchorX - w * 0.5f, 12.0f, vpW_ - w - 12.0f);
-    float y = Metrics::kToolbarHeight + 10.0f;
-    return {x, y, w, h};
+    const float anchorX = activeR.w > 1 ? activeR.center().x : vpW_ * .5f;
+    const float w = 360, h = 350;
+    return {clampf(anchorX - w * .5f, 12, std::max(12.f, vpW_ - w - 12)),
+            (activeR.h > 1 ? activeR.bottom() : Metrics::kToolbarHeight) + 11, w, h};
+}
+
+PopoverTransform SafariumApp::websiteSettingsTransform(Rect box) const {
+    const Rect tab = bar_.tabRect(bar_.selected);
+    const float minBeakX = box.x + std::min(26.f, box.w * 0.5f);
+    const float maxBeakX = box.right() - std::min(26.f, box.w * 0.5f);
+    const float beakX = clampf(tab.w > 1 ? tab.center().x : box.center().x, minBeakX, maxBeakX);
+    const Vec2 beak{beakX, box.y - 11};
+    return makePopoverTransform(beak, clampf(websiteSettingsAnim_.value, 0.f, 1.1f), 0.f);
+}
+
+void SafariumApp::layoutWebsiteSettingsPopups(Rect box, const PopoverTransform& transform) {
+    wsZoomPopup_.frame = transform.rect({box.x + 146, box.y + 112, 196, 24});
+    constexpr float rows[] = {142, 172, 220, 250, 280, 310};
+    for (size_t i = 0; i < wsPolicyPopups_.size(); ++i)
+        wsPolicyPopups_[i].frame = transform.rect({box.x + 146, box.y + rows[i], 196, 24});
 }
 
 Rect SafariumApp::overviewSearchRect() const {
     return {vpW_ - 9.0f - Metrics::kOverviewSearchW,
-            Metrics::kToolbarHeight + 8.0f,
+            pageTop() + 8.0f,
             Metrics::kOverviewSearchW, Metrics::kOverviewSearchH};
 }
 
 Rect SafariumApp::findBarRect() const {
     Rect cb = contentBounds();
-    return {cb.x + 12.0f, Metrics::kToolbarHeight + 4.0f + findBarSlideY_, cb.w - 24.0f, Metrics::kFindBarH};
-}
-
-float SafariumApp::privacyCardTop() const {
-    float y = Metrics::kStartTopOffset;
-    if (showFavorites_) {
-        int count = startShowAll_ ? (int)favorites_.size() : std::min((int)favorites_.size(), 16);
-        int rows = std::max(1, (count + Metrics::kFavCols - 1) / Metrics::kFavCols);
-        y += 26 + 24 + rows * Metrics::kFavCellH + (rows - 1) * Metrics::kFavRowGap + 24;
-    }
-    if (showRecentlyViewed_ && !recents_.empty()) y += 26 + 24 + Metrics::kRecentCardH + 24;
-    return y + 26 + 24;
+    return {cb.x, chromeBottom() + findBarSlideY_, cb.w, 32.0f};
 }
 
 Rect SafariumApp::privacyShowMoreRect() const {
-    Rect cb = contentBounds();
-    float colW = std::min(Metrics::kStartColumnW, cb.w - 48.0f);
-    float colX = cb.x + (cb.w - colW) * 0.5f;
-    return {colX + 20, privacyCardTop() - scrollY_ + Metrics::kPrivacyCardH - 31, 84, 22};
+    const auto layout = startLayout(startPageVisualScrollY());
+    return {layout.x + 20, layout.privacyY + 50 + Metrics::kPrivacyCardH - 31, 84, 22};
 }
 
 void SafariumApp::tick(float dt) {
+    if (closeAfterTabDrop_) {
+        if (!closeWindow()) restoreSingleTabWindow();
+        return;
+    }
+    syncSingleTabDrag();
+    syncCrossWindowTabDrag();
+    if (privacyPopoverOpen_ || privacyPopoverAnim_.value > .02f) {
+        privacyReportButton_.tick(dt, prefersReducedMotion());
+        privacyWebsiteButton_.tick(dt, prefersReducedMotion());
+    }
+    if (privacySheet_.isOpen()) {
+        settingsUI_.reportSettingsBtn.tick(dt, prefersReducedMotion());
+        settingsUI_.reportClearBtn.tick(dt, prefersReducedMotion());
+    }
+    if (settingsSheet_.isOpen()) {
+        settingsToolbar_.tick(dt);
+        tickSettingsAnimations(dt);
+        if (settingsTab_ == 3) settingsWebsiteScroll_.tick(dt);
+        syncSettingsWindowPane();
+        settingsPaneOpacity_.step(dt, easeOut);
+    }
     dt = clampf(dt, 0.001f, 0.05f);
     time_ += dt;
+    tickPrivateLock(dt);
+    tickAIGate();
+    tickExtensionInstall();
+    tickDescribedGeneration();
+    if (settingsSheet_.isOpen() && settingsTab_ == 4) { extensionSettingsScroll_.tick(dt); extensionDetailScroll_.tick(dt); }
+    if (describedEditorSheet_.isOpen()) describedEditorScroll_.tick(dt);
+    if (privateLocked_) {
+        WebEngine::shared().pumpMessageLoop();
+        for (auto& slot : webTabs_) if (slot.tab) slot.tab->expirePageRequests();
+        return;
+    }
+    if (jsDialogSlotId_ && findTabIndexBySlotId(jsDialogSlotId_) < 0) dismissJsDialog(jsDialogSlotId_);
+    showNextJsDialog();
+    showNextPermission();
+    if (fileDialogSlotId_ && findTabIndexBySlotId(fileDialogSlotId_) < 0) {
+        if (nativeFileDialogPending_) cancelFileDialog();
+        if (isFileDialogOpen()) answerFileDialog({});
+    }
+    if (importScanning_ && importScanFuture_.valid() &&
+        importScanFuture_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try { importScan_ = importScanFuture_.get(); }
+        catch (const std::exception&) { importScan_.emplace(); importScan_->error = "Could not read browsing data."; }
+        importScanning_ = false;
+        for (int i = 0; i < 4; ++i) importSelection_[i] = importItemCount(i) > 0;
+        bookmarkFileError_ = importScan_->error;
+        if (!importSelection_[0] && !importSelection_[1] && !importSelection_[2] && !importSelection_[3] && bookmarkFileError_.empty())
+            bookmarkFileError_ = "No importable bookmarks, history, or extensions were found.";
+        else if (bookmarkFileError_.empty()) {
+            std::vector<std::string> incompatible;
+            for (const auto& candidate : importScan_->extensions) if (!candidate.compatibility.isImportable()) incompatible.push_back(candidate.name);
+            if (!incompatible.empty()) {
+                bookmarkFileError_ = "Incompatible extensions skipped: " + incompatible[0];
+                if (incompatible.size() > 1) bookmarkFileError_ += ", " + incompatible[1];
+                if (incompatible.size() > 2) bookmarkFileError_ += " +" + std::to_string(incompatible.size() - 2) + " more";
+                bookmarkFileError_ += ".";
+            }
+        }
+    }
+    if (importJob_) {
+        importJob_->advance();
+        if (importJob_->finished()) answerFileDialog({});
+        else if (!importJob_->status().empty()) bookmarkFileError_ = importJob_->status();
+    }
 
     WebEngine::shared().pumpMessageLoop();
+    for (auto& slot : webTabs_) if (slot.tab) slot.tab->expirePageRequests();
+    updateNotifications();
+    swipe_.tick(dt);
+    stepScroll();
+    dust_.tick(time_);
+    websiteData_.tick(dt);
+    if (!swipe_.visuals()) swipeDestination_ = {};
+    overshoot_.step(dt);
+    if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+        auto& slot = webTabs_[bar_.selected];
+        if (slot.tab && slot.failure.takeRecovery()) slot.tab->reloadAfterRenderProcessTermination(slot.url);
+    }
+    if (const float height = pageBannerBounds().h; lastBannerHeight_ != height) {
+        lastBannerHeight_ = height;
+        resizeWebTabs();
+    }
     {
         decltype(pendingNewTabUrls_) urls;
         {
             std::lock_guard<std::mutex> lk(pendingNewTabMu_);
             urls.swap(pendingNewTabUrls_);
         }
-        for (const auto& [opener, u] : urls) {
-            const int parent = findTabIndexBySlotId(opener);
-            if (parent < 0) continue;
-            int insertIdx = parent + 1;
-            std::string dom = extractDomain(u);
-            bar_.tabs.insert(bar_.tabs.begin() + insertIdx, {dom.empty() ? u : dom, u, makeDomainArtwork(dom)});
-            webTabs_.insert(webTabs_.begin() + insertIdx, WebTabSlot{});
-            histories_.insert(histories_.begin() + insertIdx, TabHistory{});
-            syncWebTabsSize();
-            webTabs_[insertIdx].openerId = opener;
-            selectTab(insertIdx);
-            navigateActiveTab(u);
+        for (const auto& [opener, u, where] : urls) {
+            if (findTabIndexBySlotId(opener) < 0) continue;
+            auto& settings = settingsStore_.data();
+            if (where == OpenDisposition::Window || where == OpenDisposition::PrivateWindow ||
+                (where == OpenDisposition::Default && settings.openPagesInTabs == 2)) {
+                auto child = std::make_shared<SafariumApp>(privateMode_ || where == OpenDisposition::PrivateWindow, profile_);
+                if (openWindow(child,WindowKind::Independent)) { child->navigateActiveTab(u); continue; }
+                if (where == OpenDisposition::PrivateWindow && !privateMode_) continue;
+            }
+            bool activate = where == OpenDisposition::Background ? settings.activateNewTabs :
+                            where == OpenDisposition::Foreground ? !settings.activateNewTabs : true;
+            openLinkInTab(opener,u,activate);
         }
     }
+    {
+        const double now = notificationTime();
+        for (int i = 0; i < int(webTabs_.size()); ++i) {
+            if (i == bar_.selected) continue;
+            auto& slot = webTabs_[i];
+            if (!slot.tab) continue;
+            if (slot.bgSnapshotDueAt > 0.0 && now >= slot.bgSnapshotDueAt) {
+                slot.bgSnapshotDueAt = 0.0;
+                if (!slot.frame && !slot.isLoading && !slot.failure.error()) {
+                    slot.bgSnapshotRequested = true;
+                    slot.tab->requestBackgroundSnapshot();
+                }
+            }
+            slot.tab->consumeFrame(slot.frame);
+        }
+    }
+    syncTabLayout();
+    layoutAlternateTabs();
+    separateStrip_.tick(dt);
+    verticalRail_.tick(dt);
     bar_.tick(dt);
     sidebarMenu_.tick(dt);
-    historyScroll_.tick(dt);
+    if (extensionsRevision_ != profile_->extensionsRevision) {
+        setExtensionPopoverIdx(-1);
+        refreshExtensionButtons();
+    }
+    favoritesMenu_.tick(dt);
+    startMenu_.tick(dt);
+    const float favoriteTarget = (startShowAll_ || startPress_.dragging) ? 1.f : 0.f;
+    if (!startFavoritesExpansion_.initialized) startFavoritesExpansion_.snap(0.f);
+    if (prefersReducedMotion()) startFavoritesExpansion_.snap(favoriteTarget);
+    else {
+        if (startFavoritesExpansion_.target != favoriteTarget) startFavoritesExpansion_.animateTo(favoriteTarget, .28f);
+        startFavoritesExpansion_.step(dt, [](float t) { return evalCubicBezier(t, .22f, 1.f, .36f, 1.f); });
+    }
+    for (auto& motion : tileMotion_) {
+        motion.x.step(dt, easeFocusRing);
+        motion.y.step(dt, easeFocusRing);
+    }
+    if (savedPagesRevision_ != profile_->savedPagesRevision) syncStoresToUi();
+
     darkMix_.step(dt, easeTint);
     addressPopoverExpand_.step(dt, easeFocusRing);
+    if (bar_.editing() && addressQuery_.find_first_not_of(" \t\r\n") == std::string::npos)
+        updateAddressFavoritesHeight();
 
     if (sidebarAnimElapsed_ < 0.35f) {
         sidebarAnimElapsed_ = std::min(0.35f, sidebarAnimElapsed_ + dt);
@@ -2451,16 +4490,29 @@ void SafariumApp::tick(float dt) {
         sidebarProgress_ = lerpf(sidebarAnimStart_, sidebarAnimTarget_, e);
         if (sidebarAnimElapsed_ >= 0.35f) {
             sidebarProgress_ = sidebarAnimTarget_;
-            setViewport(vpW_, vpH_);
         }
+        resizeWebTabs();
     } else {
         sidebarProgress_ = sidebarAnimTarget_;
     }
 
-    stepPopoverSpring(editPopoverAnim_, editPopoverOpen_, dt);
-    stepPopoverSpring(privacySheetAnim_, privacySheetOpen_, dt);
-    stepPopoverSpring(websiteSettingsAnim_, websiteSettingsOpen_, dt);
-    stepPopoverSpring(extensionPopoverAnim_, activeExtensionPopoverIdx_ >= 0, dt);
+    if (prefersReducedMotion()) {
+        editPopoverAnim_.snap(editPopoverOpen_ ? 1.f : 0.f);
+        privacySheetAnim_.snap(privacySheetOpen_ ? 1.f : 0.f);
+        websiteSettingsAnim_.snap(websiteSettingsOpen_ ? 1.f : 0.f);
+        privacyPopoverAnim_.snap(privacyPopoverOpen_ ? 1.f : 0.f);
+        extensionPopoverAnim_.snap(activeExtensionPopoverIdx_ >= 0 ? 1.f : 0.f);
+    } else {
+        stepPopoverSpring(editPopoverAnim_, editPopoverOpen_, dt);
+        stepPopoverSpring(privacySheetAnim_, privacySheetOpen_, dt);
+        stepPopoverSpring(websiteSettingsAnim_, websiteSettingsOpen_, dt);
+        stepPopoverSpring(privacyPopoverAnim_, privacyPopoverOpen_, dt);
+        stepPopoverSpring(extensionPopoverAnim_, activeExtensionPopoverIdx_ >= 0, dt);
+    }
+    if (activeExtensionPopoverIdx_ < 0 && extensionPopoverAnim_.value <= .02f) {
+        closingExtensionPopover_.reset();
+        extensionPopupFrame_ = {};
+    }
 
     overviewSearchFocusAnim_.target = overviewSearchFocused_ ? 1.0f : 0.0f;
     startScroll_.tick(dt);
@@ -2476,22 +4528,46 @@ void SafariumApp::tick(float dt) {
     findBarFocusAnim_.target = findBarFocused_ ? 1.0f : 0.0f;
     findBarFocusAnim_.step(dt);
 
-    if (overviewAnimating_) {
-        overviewElapsed_ = std::min(overviewDuration_, overviewElapsed_ + dt);
-        float u = overviewElapsed_ / std::max(0.001f, overviewDuration_);
-        float ff = easeOverviewExp(u);
-        float logStart = std::log(std::max(0.01f, overviewKStart_));
-        float logTarget = std::log(std::max(0.01f, overviewKTarget_));
-        overviewKCur_ = std::exp(logStart + (logTarget - logStart) * ff);
-        float denom = overviewKTarget_ - overviewKStart_;
-        float rectP = (std::fabs(denom) > 1e-5f) ? clampf((overviewKCur_ - overviewKStart_) / denom, 0.0f, 1.0f) : ff;
-        overviewZoomRect_ = lerpRect(overviewStartRect_, overviewTargetRect_, rectP);
-        overviewCardProgress_ = clampf((overviewFullK_ - overviewKCur_) / std::max(0.001f, overviewFullK_ - 1.0f), 0.0f, 1.0f);
-        if (u >= 1.0f) {
+    if (overviewAnimating_ && !interactiveOverview_) {
+        overviewElapsed_ += std::clamp(dt,.001f,1.f/30);
+        const float t = overviewElapsed_, duration = overviewDuration_;
+        bool done;
+        float f;
+        if (std::abs(overviewSpringVelocity_) > .05f) {
+            const float omega = 5 / duration;
+            const float zeta = 1 - overviewSpringBounce_;
+            float x;
+            if (zeta < .999f) {
+                float wd = omega * std::sqrt(1-zeta*zeta);
+                x = std::exp(-zeta*omega*t) * (std::cos(wd*t) +
+                    (zeta*omega-overviewSpringVelocity_)/wd*std::sin(wd*t));
+            } else {
+                x = std::exp(-omega*t) * (1+(omega-overviewSpringVelocity_)*t);
+            }
+            done = (t >= duration*.45f && std::abs(x)<.008f) || t>=duration*1.25f;
+            f = done ? 1.f : 1-x;
+        } else {
+            done = t >= duration;
+            f = done ? 1.f : easeOverviewExp(t/duration);
+        }
+        const float start = std::max(.2f,overviewKStart_), target = std::max(.2f,overviewKTarget_);
+        const float current = std::exp(std::log(start)+(std::log(target)-std::log(start))*f);
+        const float rectP = !done && std::abs(target-start)>.01f ? (current-start)/(target-start) : f;
+        overviewZoomRect_ = lerpRect(overviewStartRect_,overviewTargetRect_,rectP);
+        overviewKCur_ = overviewZoomRect_.w / std::max(1.f,overviewAnchorDoc_.w);
+        overviewCardProgress_ = clampf((overviewFullK_-overviewKCur_)/std::max(.001f,overviewFullK_-1),0,1);
+        if (done) {
             overviewAnimating_ = false;
+            pinchCard_ = -1;
             overviewKCur_ = overviewKTarget_;
             overviewZoomRect_ = overviewTargetRect_;
-            overviewCardProgress_ = tabOverviewOpen_ ? 1.0f : 0.0f;
+            overviewCardProgress_ = tabOverviewOpen_ ? 1.f : 0.f;
+            bar_.overviewActive = tabOverviewOpen_;
+            const auto selectedSlot = std::exchange(overviewSelectionSlot_,0);
+            if (!tabOverviewOpen_ && selectedSlot) {
+                const int index = findTabIndexBySlotId(selectedSlot);
+                if (index>=0 && index!=bar_.selected) selectTab(index);
+            }
         }
     }
 
@@ -2515,25 +4591,508 @@ void SafariumApp::tick(float dt) {
         if (findBarElapsed_ >= hideDur) {
             findBarHiding_ = false;
             findBarAlpha_ = 0.0f;
+            resizeWebTabs();
         }
     }
 }
 
+void SafariumApp::clearUiPressState() {
+    uiPressKind_ = 0; uiPressIndex_ = -1;
+    popoverPressKind_ = 0; popoverPressIndex_ = -1;
+    extensionPopupPointerDown_ = false;
+    fileDialogPressKind_ = 0; fileDialogPressIndex_ = -1;
+    addressPressKind_ = 0; addressPressIndex_ = -1;
+    favoriteDialogPress_ = 0;
+    describeBannerPress_ = 0;
+    describePanelPressKind_ = 0; describePanelPressIndex_ = -1;
+    historySearchClearPressed_ = false;
+}
+
+namespace {
+uint32_t cefDragModifiersFromEvent(const DragEvent& ev) {
+    return (ev.shift ? 2u : 0u) | (ev.ctrl ? 4u : 0u) | (ev.alt ? 8u : 0u) | (ev.cmd ? 128u : 0u);
+}
+std::string dropOpenUrlFromDragData(const DragData& data) {
+    if (!data.url.empty()) return data.url;
+    if (!data.filePaths.empty() && !data.filePaths.front().empty()) {
+        std::string encoded = "file://";
+        for (unsigned char c : data.filePaths.front()) {
+            if (std::isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' || c == ':') {
+                encoded.push_back(char(c));
+            } else {
+                char buf[4];
+                std::snprintf(buf, sizeof(buf), "%%%02X", unsigned(c));
+                encoded += buf;
+            }
+        }
+        return encoded;
+    }
+    return {};
+}
+} // namespace
+
+uint32_t SafariumApp::onDragEntered(const DragEvent& ev, const DragData& data) {
+    return onDragUpdated(ev, data);
+}
+
+uint32_t SafariumApp::onDragUpdated(const DragEvent& ev, const DragData& data) {
+    if (auxiliaryWindow_ != AuxiliaryWindow::None || privateLocked_) return DragOperation::None;
+    const Vec2 pointer{ev.x, ev.y};
+    const bool blocked = tabOverviewOpen_ || overviewAnimating_ || settingsSheetOpen_ || privacySheetOpen_ ||
+        customizeSheet_.isOpen() || websiteData_.isOpen() || notifyPanel_.isOpen() || isFileDialogOpen() ||
+        jsAlert_.isOpen() || permissionAlert_.isOpen() || clearHistorySheetOpen_ || describeSheet_.isOpen() ||
+        describedEditorSheet_.isOpen();
+    const bool liveWeb = !blocked && !activeTabIsStartPage() && !activeTabIsHistoryPage() &&
+        bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab;
+    const Rect web = webBounds();
+    if (liveWeb && web.contains(pointer)) {
+        auto& slot = webTabs_[bar_.selected];
+        const int webX = int(std::round(pointer.x - web.x));
+        const int webY = int(std::round(pointer.y - web.y));
+        const uint32_t mods = cefDragModifiersFromEvent(ev);
+        bool freshEnter = (webDragSlot_ != slot.slotId);
+        if (freshEnter) {
+            if (webDragSlot_ != 0) {
+                int prevIdx = findTabIndexBySlotId(webDragSlot_);
+                if (prevIdx >= 0 && prevIdx < int(webTabs_.size()) && webTabs_[prevIdx].tab) {
+                    webTabs_[prevIdx].tab->dragTargetLeave();
+                }
+            }
+            webDragSlot_ = slot.slotId;
+            slot.tab->dragTargetEnter(data, webX, webY, ev.allowedOps, mods);
+        } else {
+            slot.tab->dragTargetOver(webX, webY, ev.allowedOps, mods);
+        }
+        uint32_t op = slot.tab->currentDragOperation();
+        if (op == DragOperation::None && (freshEnter || data.isFile || data.isLink)) {
+            op = (ev.allowedOps & DragOperation::Copy) ? DragOperation::Copy : ev.allowedOps;
+        }
+        return op;
+    }
+    if (webDragSlot_ != 0) {
+        int prevIdx = findTabIndexBySlotId(webDragSlot_);
+        if (prevIdx >= 0 && prevIdx < int(webTabs_.size()) && webTabs_[prevIdx].tab) {
+            webTabs_[prevIdx].tab->dragTargetLeave();
+        }
+        webDragSlot_ = 0;
+    }
+    if (!blocked && (data.isFile || data.isLink) && !dropOpenUrlFromDragData(data).empty()) {
+        return (ev.allowedOps & DragOperation::Copy) ? DragOperation::Copy : ev.allowedOps;
+    }
+    return DragOperation::None;
+}
+
+void SafariumApp::onDragExited() {
+    if (webDragSlot_ != 0) {
+        int prevIdx = findTabIndexBySlotId(webDragSlot_);
+        if (prevIdx >= 0 && prevIdx < int(webTabs_.size()) && webTabs_[prevIdx].tab) {
+            webTabs_[prevIdx].tab->dragTargetLeave();
+        }
+        webDragSlot_ = 0;
+    }
+}
+
+bool SafariumApp::onDragPerformed(const DragEvent& ev, const DragData& data) {
+    if (auxiliaryWindow_ != AuxiliaryWindow::None || privateLocked_) return false;
+    const Vec2 pointer{ev.x, ev.y};
+    const Rect web = webBounds();
+    if (webDragSlot_ != 0) {
+        int idx = findTabIndexBySlotId(webDragSlot_);
+        webDragSlot_ = 0;
+        if (idx >= 0 && idx == bar_.selected && idx < int(webTabs_.size()) && webTabs_[idx].tab && web.contains(pointer)) {
+            const int webX = int(std::round(pointer.x - web.x));
+            const int webY = int(std::round(pointer.y - web.y));
+            webTabs_[idx].tab->dragTargetDrop(webX, webY, cefDragModifiersFromEvent(ev));
+            return true;
+        }
+        if (idx >= 0 && idx < int(webTabs_.size()) && webTabs_[idx].tab) {
+            webTabs_[idx].tab->dragTargetLeave();
+        }
+    }
+    std::string targetUrl = dropOpenUrlFromDragData(data);
+    if (!targetUrl.empty()) {
+        if (ev.cmd || ev.ctrl) {
+            uint64_t opener = (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) ? webTabs_[bar_.selected].slotId : 0;
+            openLinkInTab(opener, targetUrl, true);
+        } else {
+            navigateActiveTab(targetUrl);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool SafariumApp::transientPopoverInput(const InputEvent& ev) {
+    using E = InputEvent;
+    if (!websiteSettingsOpen_ && !editPopoverOpen_ && activeExtensionPopoverIdx_ < 0) return false;
+    const bool press = ev.type == E::MouseDown || ev.type == E::MiddleMouseDown || ev.type == E::ContextMenu;
+    const bool release = ev.type == E::MouseUp || ev.type == E::MiddleMouseUp;
+    const bool escape = ev.type == E::KeyDown && ev.keyCode == KeyCode::Escape;
+    if (escape || ev.type == E::FocusLost || ev.type == E::Cancel) {
+        popoverPressKind_ = 0; popoverPressIndex_ = -1; extensionPopupPointerDown_ = false;
+        if (websiteSettingsOpen_) setWebsiteSettingsOpen(false);
+        if (editPopoverOpen_) setEditPopoverOpen(false);
+        if (activeExtensionPopoverIdx_ >= 0) setExtensionPopoverIdx(-1);
+        return escape;
+    }
+    if (ev.type == E::MouseDown) popoverRelease_ = E::MouseUp;
+    else if (ev.type == E::MiddleMouseDown) popoverRelease_ = E::MiddleMouseUp;
+    const Vec2 point{ev.x, ev.y};
+
+    if (websiteSettingsOpen_) {
+        const auto box = websiteSettingsBoxRect();
+        const auto xf = websiteSettingsTransform(box);
+        const bool inside = xf.rect(box).contains(point);
+        layoutWebsiteSettingsPopups(box, xf);
+        PopUpButton* openPopup = wsZoomPopup_.isOpen() ? &wsZoomPopup_ : nullptr;
+        for (auto& popup : wsPolicyPopups_) if (popup.isOpen()) openPopup = &popup;
+        const bool insideMenu = openPopup && openPopup->contextMenu.bounds().contains(point);
+        if (press && !inside && !insideMenu) {
+            popoverPressKind_ = 0; popoverPressIndex_ = -1;
+            setWebsiteSettingsOpen(false);
+            return true;
+        }
+        ElementContext pctx{};
+        pctx.vpW = vpW_; pctx.vpH = vpH_; pctx.time = time_; pctx.mouse = mouse_;
+        pctx.darkMode = (darkMix_.value >= 0.5f); pctx.pointerDown = pointerDown_; pctx.windowActive = bar_.active();
+        if (openPopup && openPopup->input(ev, pctx)) return true;
+        auto inputPopup = [&](PopUpButton& popup) {
+            if (!popup.input(ev, pctx)) return false;
+            if (popup.isOpen()) websiteSettingsAnim_.snap(1.f);
+            return true;
+        };
+        if (inside || ev.type == E::KeyDown || ev.type == E::PointerLeave || ev.type == E::MouseMove) {
+            if (inputPopup(wsZoomPopup_)) return true;
+            for (auto& popup : wsPolicyPopups_) if (inputPopup(popup)) return true;
+        }
+        if (inside && ev.type == E::MouseDown && websiteSettingsAnim_.value > .2f) {
+            popoverPressKind_ = 0; popoverPressIndex_ = -1;
+            for (int i = 0; i < 2; ++i) {
+                const auto row = xf.rect({box.x + 92, box.y + 42 + i * 25.0f, box.w - 110, 20});
+                if (row.contains(mouse_) && !websiteSettingsHost_.empty()) {
+                    popoverPressKind_ = 1; popoverPressIndex_ = i;
+                    return true;
+                }
+            }
+        }
+        if (ev.type == E::MouseUp && popoverPressKind_ == 1) {
+            int idx = std::exchange(popoverPressIndex_, -1);
+            popoverPressKind_ = 0;
+            if (inside && idx >= 0 && idx < 2 && !websiteSettingsHost_.empty()) {
+                const auto row = xf.rect({box.x + 92, box.y + 42 + idx * 25.0f, box.w - 110, 20});
+                if (row.contains(mouse_)) {
+                    auto site = settingsStore_.siteSettingsForHost(websiteSettingsHost_);
+                    if (idx == 0) site.contentBlockers = wsContentBlockers_ = !wsContentBlockers_;
+                    else site.adaptiveDarkMode = wsAdaptiveDark_ = !wsAdaptiveDark_;
+                    settingsStore_.setSiteSettingsForHost(websiteSettingsHost_, site);
+                    WebEngine::shared().applySettings(settingsStore_.data());
+                    if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab) {
+                        if (idx == 0) webTabs_[bar_.selected].tab->reload();
+                        else executeActiveTabJs(wsAdaptiveDark_
+                            ? "(function(){if(!document.getElementById('sx-adaptive-dark')){var s=document.createElement('style');s.id='sx-adaptive-dark';s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#111!important;}img,video,picture,canvas,svg{filter:invert(1) hue-rotate(180deg)!important;}';(document.head||document.documentElement).appendChild(s);}})();"
+                            : "(function(){var el=document.getElementById('sx-adaptive-dark');if(el)el.remove();})();");
+                    }
+                }
+            }
+            return true;
+        }
+        return press || release || inside || popoverRelease_ || ev.type == E::KeyDown;
+    }
+
+    if (activeExtensionPopoverIdx_ >= 0) {
+        const auto box = extensionPopoverBoxRect();
+        const auto xf = makePopoverTransform({extensionPopoverAnchorX(), box.y - 4.f}, extensionPopoverAnim_.value, 0.f);
+        const bool inside = xf.rect(box).contains(point);
+        if (press && !inside) {
+            popoverPressKind_ = 0; popoverPressIndex_ = -1; extensionPopupPointerDown_ = false;
+            setExtensionPopoverIdx(-1);
+            return true;
+        }
+        if (extensionPopoverAnim_.value > .2f) {
+            const Vec2 local = xf.anchor + (point - xf.anchor) * (1.f / xf.scale);
+            const Rect manageR{box.right() - 80.f, box.y + 8.f, 68.f, 22.f};
+            const Rect webR{box.x + 8.f, box.y + 42.f, box.w - 16.f, box.h - 50.f};
+            if (inside && ev.type == E::MouseDown && manageR.contains(local)) {
+                popoverPressKind_ = 2; popoverPressIndex_ = 0;
+                return true;
+            }
+            if (ev.type == E::MouseUp && popoverPressKind_ == 2) {
+                popoverPressKind_ = 0; popoverPressIndex_ = -1;
+                if (inside && manageR.contains(local)) {
+                    setExtensionPopoverIdx(-1);
+                    settingsTab_ = 4;
+                    setSettingsSheetOpen(true);
+                }
+                return true;
+            }
+            if (extensionPopupTab_) {
+                const int lx = int(std::round(local.x - webR.x));
+                const int ly = int(std::round(local.y - webR.y));
+                if (inside && webR.contains(local) && ev.type == E::MouseDown) {
+                    extensionPopupPointerDown_ = true;
+                    extensionPopupTab_->setFocus(true);
+                    extensionPopupTab_->sendMouseClick(lx, ly, 0, false, std::max(1, ev.clickCount));
+                } else if (ev.type == E::MouseUp && extensionPopupPointerDown_) {
+                    extensionPopupPointerDown_ = false;
+                    extensionPopupTab_->sendMouseClick(lx, ly, 0, true, std::max(1, ev.clickCount));
+                } else if (inside && webR.contains(local) && ev.type == E::MouseMove) {
+                    extensionPopupTab_->sendMouseMove(lx, ly, false);
+                } else if (inside && webR.contains(local) && ev.type == E::Scroll) {
+                    const float scale = ev.precise ? 1.f : 40.f;
+                    extensionPopupTab_->sendMouseWheel(lx, ly, int(std::round(ev.dx * scale)), int(std::round(ev.dy * scale)));
+                }
+            }
+        }
+        return press || release || inside || popoverRelease_ || ev.type == E::KeyDown;
+    }
+
+    const auto box = editPopoverBoxRect();
+    const float minBeakX = box.x + std::min(26.f, box.w * 0.5f);
+    const float maxBeakX = box.right() - std::min(26.f, box.w * 0.5f);
+    const float beakX = clampf(startPageEditButtonRect().center().x, minBeakX, maxBeakX);
+    const auto xf = makePopoverTransform({beakX, box.bottom() + 11.f}, clampf(editPopoverAnim_.value, 0.f, 1.1f), 0.f);
+    const bool inside = xf.rect(box).contains(point);
+    if (press && !inside) {
+        popoverPressKind_ = 0; popoverPressIndex_ = -1;
+        setEditPopoverOpen(false);
+        return true;
+    }
+    if (inside && ev.type == E::Scroll && editPopoverAnim_.value > .2f) {
+        const Rect gallery = wallpaperGalleryRect(box);
+        const Vec2 local = xf.anchor + (point - xf.anchor) * (1.f / xf.scale);
+        if (gallery.contains(local)) {
+            const float delta = std::abs(ev.dx) > .001f ? ev.dx : ev.dy;
+            const float maxOffset = std::max(0.f, 104.f + wallpapers_.size() * 114.f - gallery.w);
+            wallpaperOffset_ = clampf(wallpaperOffset_ - delta * (ev.precise ? 1.f : 40.f), 0.f, maxOffset);
+        }
+        return true;
+    }
+    if (editPopoverAnim_.value > .2f) {
+        const Vec2 local = xf.anchor + (point - xf.anchor) * (1.f / xf.scale);
+        bool showRecent = !privateMode_ || !recents_.empty();
+        float ys[4] = {36.0f, 62.0f, 36.0f + (showRecent ? 52.0f : 26.0f), box.h - 124.0f};
+        bool visible[4] = {true, showRecent, !privateMode_, true};
+        bool* flags[4] = {&showFavorites_, &showRecentlyViewed_, &showPrivacyReport_, &showBackgroundImg_};
+        Rect gallery = wallpaperGalleryRect(box);
+        if (inside && ev.type == E::MouseDown) {
+            popoverPressKind_ = 0; popoverPressIndex_ = -1;
+            for (int i = 0; i < 4; ++i) {
+                if (!visible[i]) continue;
+                Rect row = {box.x + 14.0f, box.y + ys[i], box.w - 28.0f, 22.0f};
+                if (row.contains(local)) { popoverPressKind_ = 3; popoverPressIndex_ = i; return true; }
+            }
+            if (gallery.contains(local)) {
+                Rect addTile = wallpaperGalleryTile(gallery, 0, wallpaperOffset_);
+                if (addTile.contains(local)) { popoverPressKind_ = 4; popoverPressIndex_ = 0; return true; }
+                for (int i = 0; i < (int)wallpapers_.size(); ++i) {
+                    if (wallpaperGalleryTile(gallery, i + 1, wallpaperOffset_).contains(local)) {
+                        popoverPressKind_ = 5; popoverPressIndex_ = i;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (ev.type == E::MouseUp && popoverPressKind_ >= 3) {
+            int kind = std::exchange(popoverPressKind_, 0);
+            int idx = std::exchange(popoverPressIndex_, -1);
+            if (inside) {
+                if (kind == 3 && idx >= 0 && idx < 4 && visible[idx]) {
+                    Rect row = {box.x + 14.0f, box.y + ys[idx], box.w - 28.0f, 22.0f};
+                    if (row.contains(local)) {
+                        *flags[idx] = !(*flags[idx]);
+                        settingsStore_.data().showRecentlyViewed = showRecentlyViewed_;
+                        settingsStore_.data().showBackgroundImage = showBackgroundImg_;
+                        settingsStore_.data().showFavoritesInStartPage = showFavorites_;
+                        settingsStore_.data().showPrivacyReportInStartPage = showPrivacyReport_;
+                        settingsStore_.save();
+                    }
+                } else if (kind == 4 && gallery.contains(local) && wallpaperGalleryTile(gallery, 0, wallpaperOffset_).contains(local)) {
+                    if (!isFileDialogOpen()) {
+                        setEditPopoverOpen(false);
+                        choosingWallpaper_ = true;
+                        fileDialogSlotId_ = 0;
+                        fileDialogReq_ = {"Choose Start Page Background", "", false};
+                        fileDialogEdit_.setText(settingsStore_.data().customWallpaperPath);
+                        fileDialogInputFocused_ = true;
+                        FileDialogOptions options;
+                        options.title = "Choose Start Page Background";
+                        options.filters = {{"Image Files", {"png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic"}}};
+                        openNativeFileDialog(std::move(options));
+                    }
+                } else if (kind == 5 && idx >= 0 && idx < int(wallpapers_.size()) &&
+                           gallery.contains(local) && wallpaperGalleryTile(gallery, idx + 1, wallpaperOffset_).contains(local)) {
+                    selectedWallpaperIdx_ = idx;
+                    showBackgroundImg_ = true;
+                    images_.erase("customWallpaper");
+                    settingsStore_.data().customWallpaperPath.clear();
+                    settingsStore_.data().showBackgroundImage = true;
+                    settingsStore_.data().startPageWallpaperIndex = selectedWallpaperIdx_;
+                    settingsStore_.save();
+                }
+            }
+            return true;
+        }
+    }
+    return press || release || inside || popoverRelease_ || ev.type == E::KeyDown;
+}
+
 void SafariumApp::onInput(const InputEvent& ev) {
+    using E = InputEvent;
+    if (singleTabGhosted_ && !closeAfterTabDrop_ && (ev.type == E::Cancel || ev.type == E::FocusLost ||
+                             (ev.type == E::KeyDown && ev.keyCode == KeyCode::Escape))) {
+        const auto cancel = InputEvent::signal(E::Cancel);
+        bar_.input(cancel);
+        separateStrip_.input(cancel, bar_);
+        verticalRail_.input(cancel, bar_);
+        restoreSingleTabWindow();
+        if (ev.type != E::FocusLost) return;
+    }
+    if (ev.type == InputEvent::FocusGained && profile_->nativeLifecycle && auxiliaryWindow_ == AuxiliaryWindow::None)
+        profile_->activeBrowserWindow = this;
+    if (profile_->nativeLifecycle && auxiliaryWindow_ == AuxiliaryWindow::None &&
+        (ev.type == E::FocusGained || ev.type == E::MouseDown)) {
+        if (const auto window = focusedTabWindow()) tabWindowHandle_ = window;
+    }
+    const bool toolbarPopupOpen = bar_.menuOpen() || bar_.downloads.isOpen();
+    const bool blocksWebPointer = toolbarPopupOpen || sidebarMenu_.isOpen() || favoritesMenu_.isOpen() ||
+        historyMenu_.isOpen() || startMenu_.isOpen() || webContextMenu_.isOpen() || shareMenu_.isOpen() ||
+        privacyPopoverOpen_ || websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 || notifyPanel_.isOpen() ||
+        settingsSheet_.isOpen() || privacySheet_.isOpen() || clearHistorySheet_.isOpen() ||
+        fileDialogSheet_.isOpen() || customizeSheet_.isOpen() || websiteData_.isOpen() ||
+        jsAlert_.isOpen() || permissionAlert_.isOpen() || tabOverviewOpen_;
+    if (webHoverSlot_ && (ev.type == E::PointerLeave || ev.type == E::FocusLost ||
+        ev.type == E::Cancel || (ev.type == E::MouseMove && (blocksWebPointer || !webBounds().contains({ev.x, ev.y}))))) {
+        const int index = findTabIndexBySlotId(std::exchange(webHoverSlot_, 0));
+        if (index >= 0 && webTabs_[index].tab) webTabs_[index].tab->sendMouseMove(0, 0, true);
+    }
+    if (ev.type == E::MouseDown || ev.type == E::FocusLost || ev.type == E::Cancel) webLeftPressSlot_ = 0;
+    if (ev.type == E::MiddleMouseDown || ev.type == E::FocusLost || ev.type == E::Cancel) webMiddlePressSlot_ = 0;
+    const uint64_t releasedLeft = ev.type == E::MouseUp ? std::exchange(webLeftPressSlot_, 0) : 0;
+    const uint64_t releasedMiddle = ev.type == E::MiddleMouseUp ? std::exchange(webMiddlePressSlot_, 0) : 0;
+    if (privateLockInput(ev)) return;
+    if (aiGateAlert_.isOpen()) { aiGateAlert_.input(ev,time_); return; }
+    if (privatePreferenceAlert_.isOpen()) { privatePreferenceAlert_.input(ev, time_); return; }
+    if (ev.type == InputEvent::PointerLeave) mouse_ = {-100, -100};
+    if (ev.type == E::ContextMenu || ev.type == E::MiddleMouseDown || ev.type == E::MiddleMouseUp)
+        mouse_ = {ev.x, ev.y};
     if (ev.type == InputEvent::MouseMove) {
         mouse_ = {ev.x, ev.y};
-        if (ev.y > Metrics::kToolbarHeight && !bar_.downloads.isOpen() && !bar_.editing()) {
+        if (ev.y > Metrics::kToolbarHeight && !toolbarPopupOpen && !bar_.capturesPointer() && !bar_.editing()) {
             bar_.input(InputEvent::signal(InputEvent::PointerLeave));
         }
     }
     if (ev.type == InputEvent::MouseDown) {
         mouse_ = {ev.x, ev.y};
+        sidebarHeaderPress_ = 0;
         pointerDown_ = true;
-        if (ev.y > Metrics::kToolbarHeight && !bar_.downloads.isOpen() && !bar_.editing()) {
+        if (ev.y > Metrics::kToolbarHeight && !toolbarPopupOpen && !bar_.editing()) {
             bar_.input(InputEvent::signal(InputEvent::PointerLeave));
         }
     }
-    if (ev.type == InputEvent::MouseUp)   { pointerDown_ = false; }
+    if (ev.type == InputEvent::MouseUp) { pointerDown_ = false; mouse_ = {ev.x, ev.y}; }
+    if (popoverRelease_) {
+        const bool released = ev.type == *popoverRelease_;
+        const bool open = websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0;
+        if (released || ev.type == E::Cancel || ev.type == E::FocusLost ||
+            ev.type == E::MouseDown || ev.type == E::MiddleMouseDown) popoverRelease_.reset();
+        if (!open && (released || (popoverRelease_ && ev.type == E::MouseMove))) return;
+    }
+    if (auxiliaryWindow_ != AuxiliaryWindow::None) {
+        if (ev.type == InputEvent::FocusLost || ev.type == InputEvent::FocusGained) {
+            auxiliaryTrafficPress_ = -1;
+            bar_.input(ev);
+            if (ev.type == InputEvent::FocusLost) {
+                if (auxiliaryWindow_ == AuxiliaryWindow::PrivacyReport) {
+                    privacyReportInput(ev);
+                } else {
+                    settingsHomepage_.input(ev, time_);
+                    settingsUI_.setHomepageBtn.input(ev);
+                    settingsUI_.setDefaultBtn.input(ev);
+                    settingsToolbar_.input(ev);
+                }
+            }
+            return;
+        }
+        int light = lg::hitTestTrafficLights(mouse_, 9, 9, &windowCfg_.trafficLights);
+        if (ev.type == InputEvent::MouseDown && light >= 0) {
+            auxiliaryTrafficPress_ = light;
+            return;
+        }
+        if (ev.type == InputEvent::MouseUp && auxiliaryTrafficPress_ >= 0) {
+            if (light == auxiliaryTrafficPress_ && bar_.windowAction) bar_.windowAction(light);
+            auxiliaryTrafficPress_ = -1;
+            return;
+        }
+        if (extensionManagementAlert_.isOpen()) { extensionManagementAlert_.input(ev,time_); return; }
+        if (describeSheet_.isOpen() && describePanelInput(ev)) return;
+        if (describedEditorSheet_.isOpen() && describedEditorInput(ev)) return;
+        if (addExtensionsMenu_.isOpen()) { extensionSettingsInput(ev); return; }
+        if (permissionAlert_.isOpen()) { permissionAlert_.input(ev, time_); return; }
+        if (clearHistoryHelpAlert_.isOpen()) { clearHistoryHelpAlert_.input(ev,time_); return; }
+        if (clearHistorySheet_.isOpen()) { clearHistoryInput(ev); return; }
+        if (auxiliaryWindow_ == AuxiliaryWindow::PrivacyReport) {
+            if (ev.type == InputEvent::KeyDown && ev.keyCode == KeyCode::Escape && !reportFocused_) { closeWindow(); return; }
+            privacyReportInput(ev);
+            return;
+        }
+        if (ev.type == InputEvent::KeyDown && !settingsHomepage_.state().focused) {
+            std::vector<int> order{0,6,8,1,7,2,10,3,4,5};
+            if (settingsStore_.data().showDevelopMenu) order.push_back(9);
+            if (ev.ctrl && !ev.cmd && ev.keyCode == KeyCode::Tab) {
+                auto at = std::find(order.begin(),order.end(),settingsTab_);
+                int i = int(at-order.begin()) + (ev.shift ? -1 : 1);
+                setSettingsTab(order[(i+int(order.size()))%int(order.size())]);
+                return;
+            }
+            if (ev.cmd && ev.ch >= '1' && ev.ch <= '9' && size_t(ev.ch-'1') < order.size()) {
+                setSettingsTab(order[ev.ch-'1']); return;
+            }
+        }
+    }
+
+    if (ev.type == InputEvent::FocusLost || ev.type == InputEvent::Cancel) {
+        sidebarHeaderPress_ = 0;
+        clearUiPressState();
+        resetGestures(true);
+        startPress_ = {};
+        startOption_ = false;
+        startMenu_.close();
+        pressedFavorite_ = FavoriteTarget::None;
+        pointerDown_ = false;
+        favoritesMenu_.close();
+    }
+    if (ev.type == InputEvent::MouseMove || ev.type == InputEvent::KeyDown ||
+        ev.type == InputEvent::MouseDown || ev.type == InputEvent::MouseUp) startOption_ = ev.alt;
+    if (webFullscreen_ && (ev.type == InputEvent::FocusLost || ev.type == InputEvent::Cancel ||
+         ev.type == InputEvent::Magnify || ev.type == InputEvent::Scroll) && !isFileDialogOpen() &&
+         !jsAlert_.isOpen() && !permissionAlert_.isOpen() && !webContextMenu_.isOpen()) {
+        int idx = findTabIndexBySlotId(fullscreenSlot_);
+        if (idx >= 0 && idx == bar_.selected && webTabs_[idx].tab) {
+            auto action = fullscreenZoom_.input(ev, vpW_, vpH_);
+            if (!action.script.empty()) webTabs_[idx].tab->executeJavaScriptInAllFrames(action.script);
+            if (action.consumed) return;
+        }
+    }
+    if (extensionManagementAlert_.isOpen()) { extensionManagementAlert_.input(ev,time_); return; }
+    if (describeSheet_.isOpen() && describePanelInput(ev)) return;
+    if (describedEditorSheet_.isOpen() && describedEditorInput(ev)) return;
+    if (addExtensionsMenu_.isOpen()) { extensionSettingsInput(ev); return; }
+    if (permissionAlert_.isOpen()) { permissionAlert_.input(ev, time_); return; }
+    if (websiteData_.isOpen()) { websiteData_.input(ev); return; }
+    if (notifyPanel_.isOpen() && notifyPanel_.input(ev,notificationTime())) return;
+    if (customizeSheet_.isOpen()) {
+        customizeSheet_.input(ev, bar_);
+        bar_.customizing = customizeSheet_.isOpen();
+        bar_.layout(vpW_, vpH_);
+        return;
+    }
+    if (privacyPopoverOpen_ && privacyPopoverInput(ev)) return;
+    if (favoriteDialogInput(ev)) return;
+    if (favoritesMenu_.isOpen()) {
+        int id = favoritesMenu_.input(ev);
+        if (id > 0 && id <= int(favorites_.size())) openFavorite(favorites_[id - 1].url, ev.cmd || ev.ctrl);
+        return;
+    }
 
     // 00. Web right-click context menu intercepts input when open
     if (webContextMenu_.isOpen()) {
@@ -2547,44 +5106,55 @@ void SafariumApp::onInput(const InputEvent& ev) {
         return;
     }
 
-    // 00a. JavaScript alert/confirm/prompt ModalSheet intercepts input
-    if (jsDialogSheet_.isOpen()) {
-        if (ev.type == InputEvent::KeyDown) {
-            if (ev.keyCode == KeyCode::Escape) { answerJsDialog(false); return; }
-            if (jsDialogReq_.type == WebJsDialogType::Prompt && jsDialogInputFocused_) {
-                auto act = jsDialogEdit_.handleKey(ev, time_);
-                if (act == TextEditAction::Submitted) { answerJsDialog(true, jsDialogEdit_.text); return; }
-                if (act == TextEditAction::Cancelled) { answerJsDialog(false); return; }
-                return;
-            }
-            if (ev.keyCode == KeyCode::Return) { answerJsDialog(true, jsDialogEdit_.text); return; }
-            return;
-        }
-        if (ev.type == InputEvent::MouseDown) {
-            Rect sh = jsDialogSheet_.frame();
-            if (jsDialogReq_.type == WebJsDialogType::Prompt) {
-                Rect inpR = {sh.x + 24.0f, sh.y + 94.0f, sh.w - 48.0f, 28.0f};
-                if (inpR.contains(mouse_)) {
-                    jsDialogInputFocused_ = true;
-                    jsDialogEdit_.handleMouseDown(mouse_.x, ev.clickCount, ev.shift, time_);
-                    return;
-                }
-            }
-            Rect okR = {sh.right() - 96.0f, sh.bottom() - 38.0f, 76.0f, 26.0f};
-            if (okR.contains(mouse_)) { answerJsDialog(true, jsDialogEdit_.text); return; }
-            if (jsDialogReq_.type != WebJsDialogType::Alert) {
-                Rect cancelR = {sh.right() - 180.0f, sh.bottom() - 38.0f, 76.0f, 26.0f};
-                if (cancelR.contains(mouse_)) { answerJsDialog(false); return; }
-            }
-        }
-        if (jsDialogSheet_.input(ev)) return;
+    if (jsAlert_.isOpen()) {
+        jsAlert_.input(ev, time_);
         return;
     }
 
     // 00b. File Upload Chooser ModalSheet intercepts input
     if (fileDialogSheet_.isOpen()) {
+        if (ev.type == InputEvent::Cancel || ev.type == InputEvent::FocusLost) {
+            fileDialogPressKind_ = 0; fileDialogPressIndex_ = -1;
+            fileDialogEdit_.handleMouseUp();
+        }
+        if (importScan_) {
+            if (importJob_) return;
+            ElementContext context{};
+            context.vpW = vpW_; context.vpH = vpH_; context.darkMode = darkMode_;
+            if (selectedBrowserProfiles_.size() > 1 && importProfilePopup_.input(ev, context)) return;
+            auto sh = fileDialogSheet_.frame();
+            const float firstRow = sh.y + 45 + (selectedBrowserProfiles_.size() > 1 ? 24 : 0);
+            Rect choose{sh.right() - 98, sh.bottom() - 44, 78, 26};
+            Rect cancel{sh.right() - 186, sh.bottom() - 44, 78, 26};
+            if (ev.type == InputEvent::KeyDown && ev.keyCode == KeyCode::Escape) { fileDialogPressKind_ = 0; answerFileDialog({}); }
+            else if (ev.type == InputEvent::KeyDown && ev.keyCode == KeyCode::Return) { fileDialogPressKind_ = 0; finishProfileImport(); }
+            else if (ev.type == InputEvent::MouseDown) {
+                fileDialogPressKind_ = 0; fileDialogPressIndex_ = -1;
+                int rowIndex = 0;
+                for (int i = 0; i < 4; ++i) {
+                    if (i >= 2 && !importItemCount(i)) continue;
+                    Rect row{sh.x + 98, firstRow + rowIndex++ * 24.f, sh.w - 120, 24};
+                    if (row.contains(mouse_) && importItemCount(i)) { fileDialogPressKind_ = 1; fileDialogPressIndex_ = i; break; }
+                }
+                if (cancel.contains(mouse_)) fileDialogPressKind_ = 2;
+                else if (choose.contains(mouse_)) fileDialogPressKind_ = 3;
+            } else if (ev.type == InputEvent::MouseUp && fileDialogPressKind_ != 0) {
+                int kind = std::exchange(fileDialogPressKind_, 0);
+                int idx = std::exchange(fileDialogPressIndex_, -1);
+                if (kind == 1 && idx >= 0 && idx < 4 && importItemCount(idx)) {
+                    int rowIndex = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        if (i >= 2 && !importItemCount(i)) continue;
+                        Rect row{sh.x + 98, firstRow + rowIndex++ * 24.f, sh.w - 120, 24};
+                        if (i == idx && row.contains(mouse_)) { importSelection_[i] = !importSelection_[i]; break; }
+                    }
+                } else if (kind == 2 && cancel.contains(mouse_)) answerFileDialog({});
+                else if (kind == 3 && choose.contains(mouse_)) finishProfileImport();
+            }
+            return;
+        }
         if (ev.type == InputEvent::KeyDown) {
-            if (ev.keyCode == KeyCode::Escape) { answerFileDialog({}); return; }
+            if (ev.keyCode == KeyCode::Escape) { fileDialogPressKind_ = 0; answerFileDialog({}); return; }
             if (fileDialogInputFocused_) {
                 auto act = fileDialogEdit_.handleKey(ev, time_);
                 if (act == TextEditAction::Submitted) {
@@ -2597,322 +5167,138 @@ void SafariumApp::onInput(const InputEvent& ev) {
             }
             return;
         }
+        Rect sh = fileDialogSheet_.frame();
+        Rect chooseR = {sh.right() - 104.0f, sh.bottom() - 38.0f, 84.0f, 26.0f};
+        Rect cancelR = {sh.right() - 190.0f, sh.bottom() - 38.0f, 78.0f, 26.0f};
         if (ev.type == InputEvent::MouseDown) {
-            Rect sh = fileDialogSheet_.frame();
+            fileDialogPressKind_ = 0; fileDialogPressIndex_ = -1;
             Rect inpR = {sh.x + 24.0f, sh.y + 88.0f, sh.w - 48.0f, 28.0f};
             if (inpR.contains(mouse_)) {
                 fileDialogInputFocused_ = true;
                 fileDialogEdit_.handleMouseDown(mouse_.x, ev.clickCount, ev.shift, time_);
                 return;
             }
-            Rect chooseR = {sh.right() - 104.0f, sh.bottom() - 38.0f, 84.0f, 26.0f};
-            Rect cancelR = {sh.right() - 190.0f, sh.bottom() - 38.0f, 78.0f, 26.0f};
-            if (chooseR.contains(mouse_)) {
+            if (chooseR.contains(mouse_)) { fileDialogPressKind_ = 4; return; }
+            if (cancelR.contains(mouse_)) { fileDialogPressKind_ = 5; return; }
+        }
+        if (ev.type == InputEvent::MouseMove && fileDialogEdit_.mouseSelecting) {
+            fileDialogEdit_.handleMouseDrag(ev.x, time_);
+            return;
+        }
+        if (ev.type == InputEvent::MouseUp) {
+            fileDialogEdit_.handleMouseUp();
+            int kind = std::exchange(fileDialogPressKind_, 0);
+            if (kind == 4 && chooseR.contains(mouse_)) {
                 if (!fileDialogEdit_.text.empty()) answerFileDialog({fileDialogEdit_.text});
                 else answerFileDialog({});
                 return;
             }
-            if (cancelR.contains(mouse_)) { answerFileDialog({}); return; }
+            if (kind == 5 && cancelR.contains(mouse_)) { answerFileDialog({}); return; }
         }
         if (fileDialogSheet_.input(ev)) return;
         return;
     }
 
-    // 00c. Right-click on live CEF web content -> forward to CEF ContextMenuHandler
-    if (ev.type == InputEvent::ContextMenu &&
-        !activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
-        bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-        Rect cb = contentBounds();
-        float ox = webFullscreen_ ? 0.0f : cb.x;
-        float oy = webFullscreen_ ? 0.0f : Metrics::kToolbarHeight;
-        if (ev.x >= ox && ev.y >= oy) {
-            int lx = (int)std::round(ev.x - ox);
-            int ly = (int)std::round(ev.y - oy);
-            webTabs_[bar_.selected].tab->setFocus(true);
-            webTabs_[bar_.selected].tab->sendMouseMove(lx, ly, false);
-            webTabs_[bar_.selected].tab->sendMouseClick(lx, ly, 1, false, 1);
-            webTabs_[bar_.selected].tab->sendMouseClick(lx, ly, 1, true, 1);
-            return;
-        }
+    if (!tabOverviewOpen_ && !bar_.editing() && !bar_.menuOpen() && !privacySheetOpen_ && !settingsSheetOpen_ &&
+        !activeTabIsStartPage() && !activeTabIsHistoryPage() && bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+        auto& slot = webTabs_[bar_.selected];
+        auto action = slot.failure.bannerInput(ev, pageBannerBounds());
+        if (action == PageBannerAction::Reload && slot.tab && !slot.tab->terminateUnresponsiveRenderer()) slot.tab->reload();
+        if (action != PageBannerAction::None) return;
+        if (slot.failure.error() && ev.type != InputEvent::KeyDown && webBounds().contains({ev.x, ev.y})) return;
     }
 
     // 0. Sidebar context menu intercepts input when open
     if (sidebarMenu_.isOpen()) {
         int id = sidebarMenu_.input(ev);
         if (id == 1) sidebarMode_ = SidebarMode::FavoritesFolder;
-        else if (id == 2 && bar_.selected >= 0 && bar_.selected < (int)bar_.tabs.size()) {
-            const auto& t = bar_.tabs[bar_.selected];
-            if (!t.address.empty()) bookmarks_.insert(bookmarks_.begin(), {t.title, extractDomain(t.address), t.address});
+        else if (id == 2) {
+            bookmarkCurrentPage();
         } else if (id == 3) {
             bookmarkSearchEdit_.setText("");
+        } else if (id==4 || id==5 || (id >= 100 && id - 100 < int(importProfiles_.size()))) {
+            if (id >= 100) openBrowserProfileImport(importProfiles_[id - 100].browser);
+            else openBookmarkFileDialog(id == 4);
         }
         return;
     }
 
-    // 0a. Clear History ModalSheet intercepts input while open
-    if (clearHistorySheet_.isOpen()) {
-        if (ev.type == InputEvent::MouseDown) {
-            Rect sh = clearHistorySheet_.frame();
-            for (int i = 0; i < 4; ++i) {
-                Rect r = {sh.x + 24.0f, sh.y + 62.0f + i * 28.0f, sh.w - 48.0f, 24.0f};
-                if (r.contains(mouse_)) { clearHistoryRangeIdx_ = i; return; }
-            }
-            Rect cancelR = {sh.right() - 186.0f, sh.bottom() - 38.0f, 74.0f, 24.0f};
-            Rect clearR  = {sh.right() - 104.0f, sh.bottom() - 38.0f, 84.0f, 24.0f};
-            if (cancelR.contains(mouse_)) { setClearHistorySheetOpen(false); return; }
-            if (clearR.contains(mouse_)) {
-                auto cutoff = HistoryStore::cutoffForRange(static_cast<ClearHistoryRange>(clearHistoryRangeIdx_));
-                historyStore_.clearSince(cutoff);
-                privacyEngine_.clearReport(cutoff);
-                syncStoresToUi();
-                setClearHistorySheetOpen(false);
-                return;
-            }
+    if (clearHistoryHelpAlert_.isOpen()) { clearHistoryHelpAlert_.input(ev,time_); return; }
+    if (clearHistorySheet_.isOpen()) { clearHistoryInput(ev); return; }
+    if (toolbarPopupOpen && bar_.input(ev)) return;
+    auto cefMods = [](const InputEvent& e) -> uint32_t {
+        uint32_t m = 0;
+        if (e.shift) m |= (1u << 1);
+        if (e.ctrl)  m |= (1u << 2);
+        if (e.alt)   m |= (1u << 3);
+        if (e.cmd)   m |= (1u << 7);
+        return m;
+    };
+    if (!blocksWebPointer && (releasedLeft || releasedMiddle || (ev.type == E::MouseMove && webLeftPressSlot_))) {
+        const uint64_t slot = releasedLeft ? releasedLeft : releasedMiddle ? releasedMiddle : webLeftPressSlot_;
+        const int index = findTabIndexBySlotId(slot);
+        if (index >= 0 && webTabs_[index].tab) {
+            const auto bounds = webBounds();
+            const int x = int(std::round(ev.x - bounds.x));
+            const int y = int(std::round(ev.y - bounds.y));
+            auto& tab = webTabs_[index].tab;
+            if (ev.type == E::MouseMove) tab->sendMouseMove(x, y, false, 16u | cefMods(ev));
+            else tab->sendMouseClick(x, y, releasedMiddle ? 2 : 0, true, std::max(1, ev.clickCount), cefMods(ev));
+            return;
         }
-        if (clearHistorySheet_.input(ev)) return;
     }
 
     // 0b. Settings ModalSheet intercepts input while open
     if (settingsSheet_.isOpen()) {
+        if (settingsUI_.helpAlert.isOpen()) {
+            settingsUI_.helpAlert.input(ev, time_);
+            return;
+        }
         if (ev.type == InputEvent::KeyDown && (ev.cmd || ev.ctrl)) {
             char sc = (ev.ch >= 1 && ev.ch <= 26)
                 ? static_cast<char>('a' + ev.ch - 1)
                 : static_cast<char>(std::tolower(static_cast<unsigned char>(ev.ch)));
             if (sc == ',' || sc == 'w') { setSettingsSheetOpen(false); return; }
         }
-        Rect sh = settingsSheet_.frame();
-        const float ctrlX = sh.x + 248.0f;
+        Rect sh = settingsSurfaceRect();
         ElementContext pctx{};
         pctx.vpW = vpW_; pctx.vpH = vpH_; pctx.time = time_; pctx.mouse = mouse_;
         pctx.darkMode = (darkMix_.value >= 0.5f); pctx.pointerDown = pointerDown_; pctx.windowActive = bar_.active();
 
-        if (settingsTab_ == 0) {
-            settingsNewWinPopup_.frame    = {ctrlX, sh.y + 114.0f, 210.0f, 24.0f};
-            settingsNewTabPopup_.frame    = {ctrlX, sh.y + 148.0f, 210.0f, 24.0f};
-            settingsDownloadsPopup_.frame = {ctrlX, sh.y + 258.0f, 210.0f, 24.0f};
-            if (settingsNewWinPopup_.input(ev, pctx)) return;
-            if (settingsNewTabPopup_.input(ev, pctx)) return;
-            if (settingsDownloadsPopup_.input(ev, pctx)) return;
+        syncSettingsToolbar(sh);
+        if (ev.type != InputEvent::MouseDown && settingsToolbar_.input(ev)) return;
 
-            if (settingsHomepageFocused_) {
-                if (ev.type == InputEvent::KeyDown) {
-                    auto act = settingsHomepageEdit_.handleKey(ev, time_);
-                    settingsStore_.data().homepage = settingsHomepageEdit_.text;
-                    settingsStore_.save();
-                    if (act == TextEditAction::Submitted || act == TextEditAction::Cancelled) {
-                        settingsHomepageFocused_ = false;
-                    }
-                    return;
-                }
-            }
-        } else if (settingsTab_ == 1) {
-            settingsSearchPopup_.frame = {ctrlX, sh.y + 116.0f, 210.0f, 24.0f};
-            if (settingsSearchPopup_.input(ev, pctx)) return;
+        if (settingsTab_ == 10 && aiSettingsPane_.input(ev, pctx, profile_->aiProviders, *profile_->aiGate, settingsStore_)) return;
+        if (settingsTab_ == 4 && extensionSettingsInput(ev)) return;
+        if (settingsTab_ == 3 && websiteSettingsPaneInput(ev, pctx, sh)) return;
+        if (settingsTab_ == 6 && tabSettingsInput(ev, pctx, sh)) return;
+        if (settingsFormsInput(ev, pctx, sh)) return;
+        if (auxiliaryWindow_ == AuxiliaryWindow::Settings &&
+            ev.type == InputEvent::KeyDown && ev.keyCode == KeyCode::Escape) {
+            closeWindow();
+            return;
         }
 
-        if (ev.type == InputEvent::MouseDown) {
-            if (settingsHomepageFocused_) {
-                settingsStore_.data().homepage = settingsHomepageEdit_.text;
-                settingsStore_.save();
-                settingsHomepageFocused_ = false;
-            }
-            float tabW = (sh.w - 48.0f) / 6.0f;
-            for (int i = 0; i < 6; ++i) {
-                Rect tr = {sh.x + 24.0f + i * tabW, sh.y + 44.0f, tabW - 4.0f, 44.0f};
-                if (tr.contains(mouse_)) { settingsTab_ = i; return; }
-            }
-            Rect doneR = {sh.right() - 84.0f, sh.bottom() - 38.0f, 64.0f, 26.0f};
-            if (doneR.contains(mouse_)) { setSettingsSheetOpen(false); return; }
-
-            auto& sd = settingsStore_.data();
-            if (settingsTab_ == 0) {
-                Rect hpR = {ctrlX, sh.y + 184.0f, 340.0f, 26.0f};
-                if (hpR.contains(mouse_)) {
-                    settingsHomepageFocused_ = true;
-                    settingsHomepageEdit_.handleMouseDown(mouse_.x, ev.clickCount, ev.shift, time_);
-                    return;
-                }
-                Rect setCurR = {ctrlX, sh.y + 218.0f, 156.0f, 24.0f};
-                if (setCurR.contains(mouse_)) {
-                    std::string cur = (bar_.selected >= 0 && bar_.selected < (int)bar_.tabs.size() && !bar_.tabs[bar_.selected].address.empty())
-                                          ? bar_.tabs[bar_.selected].address
-                                          : "safarium://start";
-                    sd.homepage = cur;
-                    settingsHomepageEdit_.setText(cur);
-                    settingsStore_.save();
-                    return;
-                }
-                Rect c1 = {ctrlX, sh.y + 298.0f, sh.right() - ctrlX - 24.0f, 24.0f};
-                Rect c2 = {ctrlX, sh.y + 328.0f, sh.right() - ctrlX - 24.0f, 24.0f};
-                Rect c3 = {ctrlX, sh.y + 358.0f, sh.right() - ctrlX - 24.0f, 24.0f};
-                if (c1.contains(mouse_)) { sd.restoreSessionOnLaunch = !sd.restoreSessionOnLaunch; settingsStore_.save(); return; }
-                if (c2.contains(mouse_)) { sd.openSafeFiles = !sd.openSafeFiles; settingsStore_.save(); return; }
-                if (c3.contains(mouse_)) { sd.showColorInCompactTabBar = !sd.showColorInCompactTabBar; settingsStore_.save(); return; }
-            } else if (settingsTab_ == 1) {
-                Rect r1 = {ctrlX, sh.y + 158.0f, sh.right() - ctrlX - 24.0f, 24.0f};
-                Rect r2 = {ctrlX, sh.y + 190.0f, sh.right() - ctrlX - 24.0f, 24.0f};
-                Rect r3 = {ctrlX, sh.y + 222.0f, sh.right() - ctrlX - 24.0f, 24.0f};
-                if (r1.contains(mouse_)) { sd.includeSearchSuggestions = !sd.includeSearchSuggestions; settingsStore_.save(); return; }
-                if (r2.contains(mouse_)) { sd.preloadTopHit = !sd.preloadTopHit; settingsStore_.save(); return; }
-                if (r3.contains(mouse_)) { sd.quickWebsiteSearch = !sd.quickWebsiteSearch; settingsStore_.save(); return; }
-            } else if (settingsTab_ == 2) {
-                bool* pf[5] = {&sd.preventCrossSiteTracking, &sd.hideIPAddressFromTrackers, &sd.upgradeToHTTPS, &sd.stripTrackingParameters, &sd.blockAllCookies};
-                for (int i = 0; i < 5; ++i) {
-                    Rect r = {ctrlX, sh.y + 118.0f + i * 32.0f, sh.right() - ctrlX - 24.0f, 24.0f};
-                    if (r.contains(mouse_)) {
-                        *pf[i] = !(*pf[i]);
-                        settingsStore_.save();
-                        WebEngine::shared().applySettings(sd);
-                        return;
-                    }
-                }
-            } else if (settingsTab_ == 3) {
-                float splitX = sh.x + 216.0f;
-                // Left category list (8 categories)
-                for (int i = 0; i < 8; ++i) {
-                    Rect catR = {sh.x + 20.0f, sh.y + 110.0f + i * 32.0f, 184.0f, 28.0f};
-                    if (catR.contains(mouse_)) { settingsWebsiteCatIdx_ = i; return; }
-                }
-                // Right pane: Currently Open / Configured websites rows
-                auto hosts = settingsWebsiteHosts();
-                float rightX = splitX + 14.0f;
-                float rightW = sh.right() - rightX - 24.0f;
-                for (size_t i = 0; i < hosts.size() && i < 6; ++i) {
-                    float ry = sh.y + 162.0f + (float)i * 34.0f;
-                    const std::string& h = hosts[i];
-                    if (settingsWebsiteCatIdx_ == 0) {
-                        Rect minusR = {rightX + rightW - 104.0f, ry + 3.0f, 24.0f, 22.0f};
-                        Rect plusR  = {rightX + rightW - 26.0f,  ry + 3.0f, 24.0f, 22.0f};
-                        if (minusR.contains(mouse_)) {
-                            auto& ps = sd.perSite[h];
-                            ps.pageZoom = std::max(0.5f, ps.pageZoom - 0.1f);
-                            settingsStore_.save();
-                            return;
-                        }
-                        if (plusR.contains(mouse_)) {
-                            auto& ps = sd.perSite[h];
-                            ps.pageZoom = std::min(3.0f, ps.pageZoom + 0.1f);
-                            settingsStore_.save();
-                            return;
-                        }
-                    } else {
-                        Rect pillR = {rightX + rightW - 118.0f, ry + 3.0f, 116.0f, 22.0f};
-                        if (pillR.contains(mouse_)) {
-                            auto& ps = sd.perSite[h];
-                            auto cycleAsk = [](std::string& v) {
-                                if (v == "Ask") v = "Allow";
-                                else if (v == "Allow") v = "Deny";
-                                else v = "Ask";
-                            };
-                            if (settingsWebsiteCatIdx_ == 1) {
-                                if (ps.autoplay == "Stop Media with Sound") ps.autoplay = "Allow All Auto-Play";
-                                else if (ps.autoplay == "Allow All Auto-Play") ps.autoplay = "Never Auto-Play";
-                                else ps.autoplay = "Stop Media with Sound";
-                            }
-                            else if (settingsWebsiteCatIdx_ == 2) ps.popUpBlocker = !ps.popUpBlocker;
-                            else if (settingsWebsiteCatIdx_ == 3) ps.contentBlockers = !ps.contentBlockers;
-                            else if (settingsWebsiteCatIdx_ == 4) cycleAsk(ps.camera);
-                            else if (settingsWebsiteCatIdx_ == 5) cycleAsk(ps.microphone);
-                            else if (settingsWebsiteCatIdx_ == 6) cycleAsk(ps.location);
-                            else cycleAsk(ps.location);
-                            settingsStore_.save();
-                            WebEngine::shared().applySettings(sd);
-                            return;
-                        }
-                    }
-                }
-                // Footer default zoom controls
-                Rect defMinusR = {rightX + rightW - 104.0f, sh.bottom() - 82.0f, 24.0f, 22.0f};
-                Rect defPlusR  = {rightX + rightW - 26.0f,  sh.bottom() - 82.0f, 24.0f, 22.0f};
-                if (defMinusR.contains(mouse_)) { sd.defaultPageZoom = std::max(0.5f, sd.defaultPageZoom - 0.1f); settingsStore_.save(); return; }
-                if (defPlusR.contains(mouse_))  { sd.defaultPageZoom = std::min(3.0f, sd.defaultPageZoom + 0.1f); settingsStore_.save(); return; }
-            } else if (settingsTab_ == 4) {
-                const auto& exts = extensionStore_.extensions();
-                float listW = 224.0f;
-                for (size_t i = 0; i < exts.size() && i < 8; ++i) {
-                    Rect rowR = {sh.x + 20.0f, sh.y + 110.0f + (float)i * 34.0f, listW, 30.0f};
-                    if (rowR.contains(mouse_)) {
-                        Rect chkR = {rowR.x + 6.0f, rowR.y + 5.0f, 22.0f, 20.0f};
-                        if (chkR.contains(mouse_)) {
-                            extensionStore_.setEnabled(exts[i].id, !exts[i].enabled);
-                            refreshExtensionButtons();
-                        }
-                        settingsSelectedExtIdx_ = (int)i;
-                        return;
-                    }
-                }
-                if (!exts.empty()) {
-                    int sel = std::clamp(settingsSelectedExtIdx_, 0, (int)exts.size() - 1);
-                    const auto& ext = exts[sel];
-                    float detailX = sh.x + 260.0f;
-                    float privY = extensionDetailPrivateRowY(ext.description, sh.y + 114.0f);
-                    Rect privChkR = {detailX, privY, 240.0f, 24.0f};
-                    if (privChkR.contains(mouse_)) {
-                        extensionStore_.setAllowInPrivate(ext.id, !ext.allowInPrivate);
-                        refreshExtensionButtons();
-                        return;
-                    }
-                    Rect openPopR = {detailX, sh.bottom() - 78.0f, 114.0f, 26.0f};
-                    if (ext.enabled && (!privateMode_ || ext.allowInPrivate) && !ext.popupPath.empty() && openPopR.contains(mouse_)) {
-                        setSettingsSheetOpen(false);
-                        for (int slot = 0; slot < (int)bar_.extensions.buttons.size(); ++slot) {
-                            const auto* te = toolbarExtensionForSlot(slot);
-                            if (te && te->id == ext.id) { setExtensionPopoverIdx(slot); return; }
-                        }
-                        return;
-                    }
-                }
-            } else if (settingsTab_ == 5) {
-                bool* af[3] = {&sd.showFullWebsiteAddress, &sd.enableJavaScript, &sd.showDevelopMenu};
-                for (int i = 0; i < 3; ++i) {
-                    Rect r = {ctrlX, sh.y + 118.0f + i * 32.0f, sh.right() - ctrlX - 24.0f, 24.0f};
-                    if (r.contains(mouse_)) { *af[i] = !(*af[i]); settingsStore_.save(); WebEngine::shared().applySettings(sd); return; }
-                }
-                Rect clearBtn = {ctrlX, sh.y + 230.0f, 184.0f, 26.0f};
-                if (clearBtn.contains(mouse_)) {
-                    setSettingsSheetOpen(false);
-                    setClearHistorySheetOpen(true);
-                    return;
-                }
-            }
-        }
+        if (ev.type == InputEvent::MouseDown && settingsToolbar_.input(ev)) return;
         if (settingsSheet_.input(ev)) return;
     }
 
-    // 1. Privacy Report ModalSheet intercepts all input while open
-    if (privacySheet_.isOpen()) {
-        if (ev.type == InputEvent::MouseDown) {
-            Rect sheet = privacySheet_.frame();
-            Rect segW = {sheet.x + 24.0f, sheet.y + 78.0f, 96.0f, 24.0f};
-            Rect segT = {sheet.x + 124.0f, sheet.y + 78.0f, 96.0f, 24.0f};
-            Rect clearR = {sheet.x + 24.0f, sheet.bottom() - 38.0f, 96.0f, 24.0f};
-            Rect closeR = {sheet.right() - 78.0f, sheet.bottom() - 38.0f, 62.0f, 24.0f};
-            if (segW.contains(mouse_))   { privacyTabMode_ = 0; return; }
-            if (segT.contains(mouse_))   { privacyTabMode_ = 1; return; }
-            if (clearR.contains(mouse_)) { privacyEngine_.clearReport(); return; }
-            if (closeR.contains(mouse_)) { setPrivacySheetOpen(false); return; }
-        }
-        if (privacySheet_.input(ev)) return;
-    }
-
-    // 1b. Website Settings Zoom PopUpButton intercepts input while website settings is open
-    if (websiteSettingsOpen_ && websiteSettingsAnim_.value > 0.2f) {
-        ElementContext pctx{};
-        pctx.vpW = vpW_; pctx.vpH = vpH_; pctx.time = time_; pctx.mouse = mouse_;
-        pctx.darkMode = (darkMix_.value >= 0.5f); pctx.pointerDown = pointerDown_; pctx.windowActive = bar_.active();
-        Rect box = websiteSettingsBoxRect();
-        wsZoomPopup_.frame = {box.x + 112.0f, box.bottom() - 34.0f, box.w - 128.0f, 24.0f};
-        if (wsZoomPopup_.input(ev, pctx)) return;
-    }
+    if (privacySheet_.input(ev)) return;
+    if (transientPopoverInput(ev)) return;
+    if (!webFullscreen_ && !tabOverviewOpen_ && describedBannerInput(ev)) return;
+    if (!webFullscreen_ && !tabOverviewOpen_ && notifyBanner_.input(ev)) return;
 
     // Handle window focus changes cleanly (CEF focus sync + forward to toolbar to clear hover tooltips)
     if (ev.type == InputEvent::FocusLost || ev.type == InputEvent::FocusGained) {
+        if(ev.type==InputEvent::FocusLost) { historyMenu_.close(); historyOutline_.input(ev); }
         bool gained = (ev.type == InputEvent::FocusGained);
         if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
             bool webFocused = gained && !bar_.editing() && !findBarFocused_ && !overviewSearchFocused_ &&
                               !bookmarkSearchFocused_ && !historySearchFocused_ && !settingsSheetOpen_;
             webTabs_[bar_.selected].tab->setFocus(webFocused);
         }
+        separateStrip_.input(ev,bar_);
+        verticalRail_.input(ev,bar_);
         bar_.input(ev);
         return;
     }
@@ -2928,6 +5314,46 @@ void SafariumApp::onInput(const InputEvent& ev) {
         return 0;
     };
 
+    if (ev.type == InputEvent::KeyDown && (ev.cmd || ev.ctrl) && !bar_.menuOpen()) {
+        char key = normShortcutChar(ev);
+        if (key == 'h' && ev.shift && !ev.alt) { toolbarAction(ToolbarItem::home); return; }
+        if (key == 'b' && ev.shift && !ev.alt) {
+            auto& enabled = settingsStore_.data().showFavoritesBar;
+            enabled = !enabled;
+            settingsStore_.save();
+            resizeWebTabs();
+            return;
+        }
+        if ((key == 'b' && ev.alt && !ev.shift) ||
+            (ev.cmd && ev.ctrl && (key == '1' || key == '2'))) {
+            sidebarMode_ = key == '2' ? SidebarMode::ReadingList : SidebarMode::Bookmarks;
+            bookmarkSearchFocused_ = false;
+            sidebarScroll_ = 0;
+            if (!sidebarOpen_) setSidebarOpen(true);
+            return;
+        }
+        if (key == 'd' && !ev.alt) {
+            if (!ev.shift) bookmarkCurrentPage();
+            else if (bar_.selected >= 0 && bar_.selected < int(bar_.tabs.size())) {
+                const auto& tab = bar_.tabs[bar_.selected];
+                addToReadingList(tab.title, tab.address);
+            }
+            return;
+        }
+        if (key == 'f' && !ev.shift && !ev.alt) {
+            setFindBarOpen(true);
+            return;
+        }
+        if (key == 'w') {
+            auto close = ev;
+            close.ch = key;
+            bar_.input(close);
+            return;
+        }
+        if (key == 'r') { reloadTabs(ev.shift); return; }
+        if (key == 't' && ev.shift) { reopenLastClosedTab(); return; }
+    }
+
     // 1b. Intercept Cmd/Ctrl+Shift+L before BrowserToolbar (BrowserToolbar binds bare Cmd+L without checking !shift)
     if (ev.type == InputEvent::KeyDown && (ev.cmd || ev.ctrl) && ev.shift && normShortcutChar(ev) == 'l') {
         setSidebarOpen(!sidebarOpen_);
@@ -2936,52 +5362,107 @@ void SafariumApp::onInput(const InputEvent& ev) {
 
     // 1b. Pre-toolbar global shortcuts that BrowserToolbar would otherwise consume (e.g. Cmd/Ctrl+Shift+T vs Cmd/Ctrl+T)
     if (ev.type == InputEvent::KeyDown && (ev.cmd || ev.ctrl) && !bar_.editing() &&
-        !findBarFocused_ && !historySearchFocused_ && !bookmarkSearchFocused_ && !settingsHomepageFocused_) {
+        !findBarFocused_ && !historySearchFocused_ && !bookmarkSearchFocused_ && !settingsHomepage_.state().focused) {
         char kc = normShortcutChar(ev);
-        if (ev.shift && kc == 't') { reopenLastClosedTab(); return; }
         if (ev.shift && kc == 'k') { duplicateTab(bar_.selected); return; }
         if (ev.shift && kc == 'c') { copyActiveUrl(); return; }
-        if (ev.shift && kc == 'r') { toggleReaderMode(); return; }
         if (kc == 'g') { findNext(!ev.shift); return; }
     }
 
-    // 2. Forward to BrowserToolbar FIRST (handles traffic lights, tabs, drag-reorder, menus, address bar, downloads!)
-    if (bar_.input(ev)) {
-        if (ev.type == InputEvent::MouseDown) {
-            overviewSearchFocused_ = false;
-            findBarFocused_ = false;
+    if ((startPress_.source != -1 || ev.type == InputEvent::ContextMenu ||
+         ev.type == InputEvent::MiddleMouseDown) && startInput(ev)) return;
+
+    if (sidebarHeaderPress_) {
+        if (ev.type == InputEvent::MouseMove) return;
+        if (ev.type == InputEvent::MouseUp) {
+            const int pressed = sidebarHeaderPress_;
+            sidebarHeaderPress_ = 0;
+            if (!sidebarOpen_ || sidebarMode_ == SidebarMode::Tabs) return;
+            if (pressed == 1 && sidebarBackBtnRect_.contains(mouse_)) {
+                bookmarkSearchFocused_ = false;
+                bookmarkSearchEdit_.setText("");
+                sidebarMode_ = sidebarMode_ == SidebarMode::FavoritesFolder ? SidebarMode::Bookmarks : SidebarMode::Tabs;
+            } else if (pressed == 2 && sidebarMode_ == SidebarMode::Bookmarks && sidebarMoreBtnRect_.contains(mouse_)) {
+                std::vector<ContextMenu::Item> items = {
+                    {"Show Favorites", 1},
+                    {"Add Current Page to Bookmarks", 2, bar_.tabs[bar_.selected].isWebPage()},
+                    {}, {"Clear Search", 3}, {},
+                    {"Import Browsing Data from File or Folder…", 4},
+                    {"Export Bookmarks to HTML…", 5},
+                };
+                importProfiles_ = discoverImportProfiles();
+                ContextMenu::Item importBrowser{"Import from Browser"};
+                for (int i = 0; i < int(importProfiles_.size()); ++i) {
+                    const auto& profile = importProfiles_[i];
+                    if (i == 0 || importProfiles_[i - 1].browser != profile.browser)
+                        importBrowser.children.push_back({profile.browser, 100 + i});
+                }
+                if (!importBrowser.children.empty()) items.insert(items.end() - 2, std::move(importBrowser));
+                sidebarMenu_.open({sidebarMoreBtnRect_.x, sidebarMoreBtnRect_.bottom() + 4.0f}, std::move(items), vpW_, vpH_, false);
+            }
+            return;
+        }
+    }
+
+    if (ev.type == InputEvent::MouseMove || ev.type == InputEvent::MouseUp ||
+        ev.type == InputEvent::PointerLeave || ev.type == InputEvent::Cancel ||
+        (ev.type == InputEvent::KeyDown && ev.keyCode == KeyCode::Escape)) {
+        if (bar_.capturesPointer() && bar_.input(ev)) return;
+        if (separateStrip_.capturesPointer() && separateStrip_.input(ev, bar_)) return;
+        if (verticalRail_.capturesPointer() && verticalRail_.input(ev, bar_)) return;
+    }
+    if (historyMenu_.isOpen()) { historyPageInput(ev); return; }
+    if (activeTabIsHistoryPage() && !tabOverviewOpen_ && (!bar_.editing() || ev.type == E::Scroll) &&
+        !bar_.menuOpen() && ev.type != InputEvent::KeyDown && historyPageInput(ev)) return;
+
+    if (uiPressKind_ != 0 && ev.type == InputEvent::MouseMove) return;
+    if (uiPressKind_ == 0) {
+        // 2. Forward to BrowserToolbar FIRST (handles traffic lights, tabs, drag-reorder, menus, address bar, downloads!)
+        if ((!webFullscreen_ || ev.type == InputEvent::KeyDown) && bar_.input(ev)) {
+            if (ev.type == InputEvent::MouseDown) {
+                overviewSearchFocused_ = false;
+                findBarFocused_ = false;
+            }
+            return;
+        }
+
+        if (!webFullscreen_ && !bar_.menuOpen()) {
+            if (stripHeight_ && separateStrip_.input(ev,bar_)) return;
+            if (railWidth_ && verticalRail_.input(ev,bar_)) return;
+        }
+        if (bar_.favoritesBarVisible && !webFullscreen_ && handleFavoritesInput(ev)) return;
+    }
+    if (activeTabIsHistoryPage() && !tabOverviewOpen_ && ev.type==InputEvent::KeyDown && historyPageInput(ev)) return;
+    const auto web = webBounds();
+    const Vec2 pointer{ev.x, ev.y};
+    const bool liveWeb = !activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
+        bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab;
+    auto* webTab = liveWeb ? webTabs_[bar_.selected].tab.get() : nullptr;
+    const uint64_t webSlot = liveWeb ? webTabs_[bar_.selected].slotId : 0;
+    const int webX = int(std::round(pointer.x - web.x));
+    const int webY = int(std::round(pointer.y - web.y));
+    if (ev.type == E::ContextMenu) {
+        if (webTab && !blocksWebPointer && web.contains(pointer)) {
+            webTab->setFocus(true);
+            webTab->sendMouseMove(webX, webY, false);
+            webHoverSlot_ = webSlot;
+            webTab->sendMouseClick(webX, webY, 1, false, 1);
+            webTab->sendMouseClick(webX, webY, 1, true, 1);
         }
         return;
     }
 
-    auto webOriginX = [&]() -> float { return webFullscreen_ ? 0.0f : contentBounds().x; };
-    auto webOriginY = [&]() -> float { return webFullscreen_ ? 0.0f : Metrics::kToolbarHeight; };
-
     if (ev.type == InputEvent::MouseMove && pointerDown_) {
-        bool handledTextDrag = false;
-        if (overviewSearchFocused_ && overviewSearchEdit_.mouseSelecting) { overviewSearchEdit_.handleMouseDrag(ev.x, time_); handledTextDrag = true; }
-        if (findBarFocused_ && findBarEdit_.mouseSelecting) { findBarEdit_.handleMouseDrag(ev.x, time_); handledTextDrag = true; }
-        if (bookmarkSearchFocused_ && bookmarkSearchEdit_.mouseSelecting) { bookmarkSearchEdit_.handleMouseDrag(ev.x, time_); handledTextDrag = true; }
-        if (historySearchFocused_ && historySearchEdit_.mouseSelecting) { historySearchEdit_.handleMouseDrag(ev.x, time_); handledTextDrag = true; }
-        if (!handledTextDrag && !activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
-            bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-            float ox = webOriginX(), oy = webOriginY();
-            // Forward drag with EVENTFLAG_LEFT_MOUSE_BUTTON (1 << 4 = 16) for text selection, scrubbing & scrollbars
-            webTabs_[bar_.selected].tab->sendMouseMove(
-                (int)std::round(mouse_.x - ox),
-                (int)std::round(mouse_.y - oy), false, 16u);
-        }
+        if (overviewSearchFocused_ && overviewSearchEdit_.mouseSelecting) overviewSearchEdit_.handleMouseDrag(ev.x, time_);
+        if (findBarFocused_ && findBarEdit_.mouseSelecting) findBarEdit_.handleMouseDrag(ev.x, time_);
+        if (bookmarkSearchFocused_ && bookmarkSearchEdit_.mouseSelecting) bookmarkSearchEdit_.handleMouseDrag(ev.x, time_);
+        if (historySearchFocused_ && historySearchEdit_.mouseSelecting) historySearchEdit_.handleMouseDrag(ev.x, time_);
         return;
     }
     if (ev.type == InputEvent::MouseMove && !pointerDown_) {
-        if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
-            bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-            float ox = webOriginX(), oy = webOriginY();
-            if (mouse_.x >= ox && mouse_.y >= oy) {
-                webTabs_[bar_.selected].tab->sendMouseMove(
-                    (int)std::round(mouse_.x - ox),
-                    (int)std::round(mouse_.y - oy), false, 0u);
-            }
+        if (webTab && !blocksWebPointer && web.contains(pointer)) {
+            webTab->sendMouseMove(webX, webY, false);
+            webHoverSlot_ = webSlot;
         }
     }
     if (ev.type == InputEvent::MouseUp) {
@@ -2989,13 +5470,109 @@ void SafariumApp::onInput(const InputEvent& ev) {
         findBarEdit_.handleMouseUp();
         bookmarkSearchEdit_.handleMouseUp();
         historySearchEdit_.handleMouseUp();
-        if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
-            bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-            float ox = webOriginX(), oy = webOriginY();
-            if (mouse_.x >= ox && mouse_.y >= oy) {
-                webTabs_[bar_.selected].tab->sendMouseClick(
-                    (int)std::round(mouse_.x - ox),
-                    (int)std::round(mouse_.y - oy), 0, true, 1);
+        int kind = std::exchange(uiPressKind_, 0);
+        int idx = std::exchange(uiPressIndex_, -1);
+        if (kind == 0) return;
+        // Find-on-Page bar buttons (1..4)
+        if (!webFullscreen_ && findBarOpen_ && !findBarHiding_ && kind >= 1 && kind <= 4) {
+            Rect fb = findBarRect();
+            const float matchW = 102.f, navW = 40.f, doneW = 54.f;
+            const float searchW = clampf(fb.w - 32.f - matchW - 6.f - 8.f - navW - 6.f - doneW, 180.f, 482.f);
+            const float rowW = matchW + 6.f + searchW + 8.f + navW + 6.f + doneW;
+            const float x0 = std::round(fb.center().x - rowW * .5f);
+            const float cy = fb.center().y;
+            Rect prevR = {x0 + matchW + 6.f + searchW + 8.f, cy - 11.f, 20.f, 22.f};
+            Rect nextR = {prevR.right(), cy - 11.f, 20.f, 22.f};
+            Rect doneR = {nextR.right() + 6.f, cy - 11.f, doneW, 22.f};
+            if (kind == 1 && prevR.contains(mouse_)) {
+                if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab && !findBarEdit_.text.empty())
+                    webTabs_[bar_.selected].tab->find(findBarEdit_.text, false, false, true);
+            } else if (kind == 2 && nextR.contains(mouse_)) {
+                if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab && !findBarEdit_.text.empty())
+                    webTabs_[bar_.selected].tab->find(findBarEdit_.text, true, false, true);
+            } else if (kind == 3 && doneR.contains(mouse_)) {
+                setFindBarOpen(false);
+            } else if (kind == 4 && findBarClearBtnRect_.w > 0 && findBarClearBtnRect_.inset(-3.0f).contains(mouse_)) {
+                findBarEdit_.setText("");
+                findBarFocused_ = true;
+                updateFindQuery();
+            }
+            return;
+        }
+        // Sidebar buttons/items (10..13)
+        if (!webFullscreen_ && currentSidebarProgress() > 0.5f && sidebarLayout_.viewport.contains(mouse_)) {
+            if (kind == 10 && sidebarMode_ == SidebarMode::Tabs) {
+                for (const auto& [tabIdx, cr] : sidebarCloseBtnRects_) {
+                    if (tabIdx == idx && cr.inset(-3.0f).contains(mouse_) && tabIdx >= 0 && tabIdx < (int)bar_.tabs.size()) {
+                        bar_.closeTab(tabIdx);
+                        syncHistoriesSize();
+                        syncNavState();
+                        break;
+                    }
+                }
+                return;
+            }
+            if (kind == 11 && sidebarMode_ == SidebarMode::Bookmarks && idx >= 0 && idx < 2 &&
+                bookmarkTopicRects_[idx].w > 0 && !bookmarkTopicUrls_[idx].empty() && bookmarkTopicRects_[idx].contains(mouse_)) {
+                navigateActiveTab(bookmarkTopicUrls_[idx], bookmarkTopicTitles_[idx]);
+                return;
+            }
+            if (kind == 12 && sidebarMode_ == SidebarMode::Bookmarks && idx >= 0 && idx < 2 &&
+                bookmarkRecentRects_[idx].w > 0 && !bookmarkRecentUrls_[idx].empty() && bookmarkRecentRects_[idx].contains(mouse_)) {
+                navigateActiveTab(bookmarkRecentUrls_[idx], bookmarkRecentTitles_[idx]);
+                return;
+            }
+            if (kind == 13) {
+                int hitIdx = sidebarLayout_.hitTest(mouse_, sidebarItems_);
+                if (hitIdx == idx && hitIdx >= 0 && hitIdx < (int)sidebarItems_.size()) {
+                    activateSidebarItem(sidebarItems_[hitIdx]);
+                }
+                return;
+            }
+        }
+        // Tab Overview buttons/cards (20..23)
+        if (tabOverviewOpen_ && !overviewAnimating_ && kind >= 20 && kind <= 23) {
+            if (kind == 20 && overviewClearBtnRect_.w > 0 && overviewClearBtnRect_.inset(-3.0f).contains(mouse_)) {
+                overviewSearchEdit_.setText("");
+                overviewScrollY_ = 0;
+                return;
+            }
+            auto visTabs = overviewVisibleTabs();
+            OverviewGridLayout g = computeOverviewGrid(contentBounds());
+            if (kind == 21 || kind == 22) {
+                for (int slot = 0; slot < (int)visTabs.size(); ++slot) {
+                    int i = visTabs[slot];
+                    if (i != idx) continue;
+                    Rect cardR = g.cardRect(slot);
+                    Rect closeR = {cardR.x + 6.0f, cardR.y + 4.5f, 16.0f, 16.0f};
+                    if (kind == 21 && bar_.tabs.size() > 1 && closeR.inset(-4.0f).contains(mouse_)) {
+                        bar_.closeTab(i);
+                        syncHistoriesSize();
+                        syncNavState();
+                    } else if (kind == 22 && cardR.contains(mouse_) && !(bar_.tabs.size() > 1 && closeR.inset(-4.0f).contains(mouse_))) {
+                        closeOverviewSelecting(i);
+                    }
+                    break;
+                }
+                return;
+            }
+            if (kind == 23 && overviewSearchEdit_.text.empty() && g.cardRect((int)visTabs.size()).contains(mouse_)) {
+                bar_.newTab();
+                setTabOverviewOpen(false);
+                syncHistoriesSize();
+                syncNavState();
+                return;
+            }
+        }
+        // Start Page Edit & Privacy Show More buttons (30..31)
+        if (activeTabIsStartPage()) {
+            if (kind == 30 && startPageEditButtonRect().contains(mouse_)) {
+                setEditPopoverOpen(!editPopoverOpen_);
+                return;
+            }
+            if (kind == 31 && !privateMode_ && showPrivacyReport_ && privacyShowMoreRect().contains(mouse_)) {
+                setPrivacySheetOpen(true);
+                return;
             }
         }
         return;
@@ -3003,7 +5580,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
     if (ev.type == InputEvent::MiddleMouseDown || ev.type == InputEvent::MiddleMouseUp) {
         const Vec2 point{ev.x, ev.y};
         const int row = sidebarLayout_.hitTest(point, sidebarItems_);
-        if (sidebarMode_ == SidebarMode::Tabs && row > 0 && row <= int(webTabs_.size()) &&
+        if (!webFullscreen_ && sidebarMode_ == SidebarMode::Tabs && row > 0 && row <= int(webTabs_.size()) &&
             sidebarItems_[row].id.starts_with("tab:")) {
             const auto id = webTabs_[row - 1].slotId;
             if (ev.type == InputEvent::MiddleMouseDown) sidebarMiddleDown_ = id;
@@ -3014,32 +5591,15 @@ void SafariumApp::onInput(const InputEvent& ev) {
             return;
         }
         if (sidebarMiddleDown_) { sidebarMiddleDown_ = 0; return; }
-        if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
-            bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-            float ox = webOriginX(), oy = webOriginY();
-            if (mouse_.x >= ox && mouse_.y >= oy) {
-                bool isUp = (ev.type == InputEvent::MiddleMouseUp);
-                webTabs_[bar_.selected].tab->sendMouseClick(
-                    (int)std::round(mouse_.x - ox),
-                    (int)std::round(mouse_.y - oy), 2, isUp, 1);
-            }
+        if (ev.type == E::MiddleMouseDown && webTab && !blocksWebPointer && web.contains(pointer)) {
+            webMiddlePressSlot_ = webSlot;
+            webTab->setFocus(true);
+            webTab->sendMouseClick(webX, webY, 2, false, 1, cefMods(ev));
         }
         return;
     }
-    if (ev.type == InputEvent::Magnify) {
-        if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
-            bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-            if (ev.magnification > 0.02f) {
-                applyZoomToActiveTab(zoomPercent_ + std::max(5, (int)std::round(ev.magnification * 100.0f)));
-                return;
-            }
-            if (ev.magnification < -0.02f && zoomPercent_ > 100) {
-                applyZoomToActiveTab(std::max(100, zoomPercent_ + (int)std::round(ev.magnification * 100.0f)));
-                return;
-            }
-        }
-        if (ev.magnification < -0.04f && !tabOverviewOpen_) setTabOverviewOpen(true);
-        else if (ev.magnification > 0.04f && tabOverviewOpen_) setTabOverviewOpen(false);
+    if (ev.type == InputEvent::Magnify || ev.type == InputEvent::GestureContacts) {
+        if (!webFullscreen_) pageMagnify(ev);
         return;
     }
     if (ev.type == InputEvent::Swipe) {
@@ -3048,24 +5608,42 @@ void SafariumApp::onInput(const InputEvent& ev) {
         return;
     }
     if (ev.type == InputEvent::Scroll) {
-        if (sidebarLayout_.bounds.contains({ev.x, ev.y}) && sidebarOpen_) {
+        if (tabOverviewOpen_ || overviewAnimating_) {
+            if (!overviewAnimating_) {
+                const auto grid = computeOverviewGrid(contentBounds());
+                const int count = int(overviewVisibleTabs().size()) + (overviewSearchEdit_.text.empty() ? 1 : 0);
+                const float current = pageTop() + 63.f - grid.topY;
+                const float maxScroll = count ? std::max(0.f, grid.cardRect(count - 1).bottom() + current + 60.f - vpH_) : 0.f;
+                overviewScrollY_ = clampf(current - ev.dy * (ev.precise ? 1.f : 40.f), 0.f, maxScroll);
+            }
+            return;
+        }
+        if (!webFullscreen_ && !elastic_.isOverscrolling() && !pullRefresh_.isActive() && sidebarLayout_.bounds.contains({ev.x, ev.y}) && sidebarOpen_) {
             sidebarScroll_ = clampf(sidebarScroll_ - ev.dy * (ev.precise ? 1.f : Metrics::kSidebarRowH),
                                     0, sidebarLayout_.maxScroll);
             return;
         }
-        if (!tabOverviewOpen_ && !bar_.editing()) {
-            if (activeTabIsStartPage()) {
-                startScroll_.input(ev);
-                scrollY_ = startScroll_.offset().y;
-            } else if (activeTabIsHistoryPage()) {
-                historyScroll_.input(ev);
-            } else if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-                float ox = webOriginX(), oy = webOriginY();
-                int lx = (int)std::round(ev.x - ox);
-                int ly = (int)std::round(ev.y - oy);
-                float scale = ev.precise ? 2.5f : 40.0f;
-                webTabs_[bar_.selected].tab->sendMouseWheel(lx, ly, (int)std::round(ev.dx * scale), (int)std::round(ev.dy * scale));
-            }
+        auto pageEvent = ev;
+        // A wheel over the focused address field still scrolls the active
+        // page. Give the renderer a point inside its viewport.
+        if (bar_.editing() && !web.contains(pointer) &&
+            (bar_.tabRect(bar_.selected).contains(pointer) || bar_.addressPanel().contains(pointer))) {
+            pageEvent.x = clampf(ev.x, web.x, web.right() - 1.f);
+            pageEvent.y = web.center().y;
+        }
+        if (!bar_.editing() && !webFullscreen_ && !pinch_.active() &&
+            !elastic_.isOverscrolling() && !pullRefresh_.isOwningGesture() && pageSwipe(pageEvent)) return;
+        if (activeTabIsStartPage()) {
+            startPageScroll(pageEvent);
+        } else if (activeTabIsHistoryPage()) {
+            // Ordinary content wheel events were handled by the outline.
+            if (bar_.editing() && !web.contains(pointer)) historyPageInput(pageEvent);
+        } else if (webTab) {
+            if (!web.contains({pageEvent.x, pageEvent.y}) && !elastic_.isElasticInteractionActive() &&
+                !pullRefresh_.isActive()) return;
+            const int lx = int(std::round(pageEvent.x - web.x));
+            const int ly = int(std::round(pageEvent.y - web.y));
+            pageScroll(pageEvent, lx, ly);
         }
         return;
     }
@@ -3073,32 +5651,21 @@ void SafariumApp::onInput(const InputEvent& ev) {
     if (ev.type == InputEvent::KeyDown) {
         bool mod = ev.cmd || ev.ctrl;
         if (overviewSearchFocused_) {
+            const auto query = overviewSearchEdit_.text;
             auto act = overviewSearchEdit_.handleKey(ev, time_);
+            if (query != overviewSearchEdit_.text) overviewScrollY_ = 0;
             if (act == TextEditAction::Submitted || act == TextEditAction::Cancelled) overviewSearchFocused_ = false;
             return;
         }
         if (findBarFocused_) {
             char fc = normShortcutChar(ev);
             if (mod && fc == 'g') { findNext(!ev.shift); return; }
-            if (mod && fc == 'f') { setFindBarOpen(false); findBarFocused_ = false; return; }
             if (mod && fc == 'l') { findBarFocused_ = false; bar_.focusAddress(); return; }
-            if (mod && fc == 'w') { closeTab(bar_.selected); return; }
             std::string prevQuery = findBarEdit_.text;
             auto act = findBarEdit_.handleKey(ev, time_);
             if (act == TextEditAction::Cancelled) { findBarFocused_ = false; setFindBarOpen(false); }
             else if (act == TextEditAction::Submitted) { findNext(!ev.shift); }
-            else if (findBarEdit_.text != prevQuery) {
-                syncWebTabsSize();
-                if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-                    if (findBarEdit_.text.empty()) {
-                        webTabs_[bar_.selected].findActive = 0;
-                        webTabs_[bar_.selected].findTotal = 0;
-                        webTabs_[bar_.selected].tab->stopFinding();
-                    } else {
-                        webTabs_[bar_.selected].tab->find(findBarEdit_.text, true, false, false);
-                    }
-                }
-            }
+            else if (findBarEdit_.text != prevQuery) updateFindQuery();
             return;
         }
         if (bookmarkSearchFocused_) {
@@ -3116,78 +5683,51 @@ void SafariumApp::onInput(const InputEvent& ev) {
                 finishDistractionControl(false);
                 return;
             }
-            if (webFullscreen_) {
-                setWebFullscreen(false);
-                if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-                    webTabs_[bar_.selected].tab->executeJavaScript("if(document.fullscreenElement){document.exitFullscreen().catch(()=>{});}");
+            if ((fullscreenHost_ && fullscreenHost_->isFullscreenActive()) || webFullscreen_) {
+                WebTab* activeTab = (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size())
+                    ? webTabs_[bar_.selected].tab.get() : nullptr;
+                if (fullscreenHost_ && fullscreenHost_->isFullscreenActive()) {
+                    fullscreenHost_->requestUserExit(activeTab);
+                } else {
+                    setWebFullscreen(false);
+                    if (activeTab) activeTab->exitHTMLFullscreen();
                 }
                 return;
             }
-            if (editPopoverOpen_ || websiteSettingsOpen_ || activeExtensionPopoverIdx_ >= 0) { dismissPopovers(); return; }
             if (findBarOpen_) {
                 setFindBarOpen(false);
-                if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-                    webTabs_[bar_.selected].tab->stopFinding();
-                }
                 return;
             }
             if (tabOverviewOpen_) { setTabOverviewOpen(false); return; }
             // Otherwise fall through so Escape is delivered to the live web page (modals, menus, autocomplete)
         }
+        if (!bar_.editing() && !tabOverviewOpen_ && activeTabIsStartPage() && startKeyboardScroll(ev)) return;
         char c = normShortcutChar(ev);
         if (mod && ev.shift && c == 'l')  { setSidebarOpen(!sidebarOpen_); return; }
         if (mod && ev.shift && c == '\\') { setTabOverviewOpen(!tabOverviewOpen_); return; }
         if (mod && c == 'n') {
-            auto child = std::make_shared<SafariumApp>(ev.shift);
-            child->openInitialTabs(false);
+            auto child = std::make_shared<SafariumApp>(ev.shift, profile_);
+            const bool canUsePage = ev.shift == privateMode_ && bar_.selected >= 0 && bar_.selected < int(bar_.tabs.size());
+            child->openInitialTabs(false, canUsePage ? bar_.tabs[bar_.selected].address : std::string{});
             openWindow(child, WindowKind::Independent);
             return;
         }
         if (mod && c == 'y') { openHistoryPage(); return; }
         if (mod && c == ',') { setSettingsSheetOpen(!settingsSheetOpen_); return; }
-        if (mod && c == 'f') { setFindBarOpen(!findBarOpen_); if (findBarOpen_) findBarFocused_ = true; return; }
-        if (mod && ev.shift && c == 't') { reopenLastClosedTab(); return; }
         if (mod && !ev.shift && c == 't') { bar_.newTab(); return; }
         if (mod && ev.shift && c == 'k') { duplicateTab(bar_.selected); return; }
         if (mod && ev.shift && c == 'c') { copyActiveUrl(); return; }
         if (mod && c == 'g') { findNext(!ev.shift); return; }
-        if (mod && c == 'w') {
-            closeTab(bar_.selected);
-            return;
-        }
         if (mod && c == 'l') { bar_.focusAddress(); return; }
-        if (mod && c == 'p') { saveActivePageAsPdf(); return; }
+        if (mod && c == 'p') { printActivePage(); return; }
         if (mod && c == 'm') { toggleMuteTab(bar_.selected); return; }
-        if (mod && ev.shift && c == 'r') { toggleReaderMode(); return; }
-        if (mod && !ev.shift && c == 'r') {
-            syncWebTabsSize();
-            if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-                webTabs_[bar_.selected].tab->reload(false);
-            }
-            return;
-        }
         if (mod && c == '[') { if (bar_.onAction) bar_.onAction(BrowserToolbar::Action::Back, bar_.selected); return; }
         if (mod && c == ']') { if (bar_.onAction) bar_.onAction(BrowserToolbar::Action::Forward, bar_.selected); return; }
-        if (mod && (c == '=' || c == '+')) { applyZoomToActiveTab(zoomPercent_ + 15); return; }
-        if (mod && c == '-') { applyZoomToActiveTab(zoomPercent_ - 15); return; }
+        if (mod && (c == '=' || c == '+')) { stepZoom(true); return; }
+        if (mod && c == '-') { stepZoom(false); return; }
         if (mod && c == '0') { applyZoomToActiveTab(100); return; }
         if (mod && ev.alt && c == 'i') { openDevToolsForActiveTab(); return; }
-        if (mod && ev.shift && c == 'd') {
-            if (bar_.selected >= 0 && bar_.selected < (int)bar_.tabs.size() && !bar_.tabs[bar_.selected].address.empty()) {
-                const auto& t = bar_.tabs[bar_.selected];
-                addToReadingList(t.title, t.address);
-            }
-            return;
-        }
-        if (mod && !ev.shift && c == 'd') {
-            if (bar_.selected >= 0 && bar_.selected < (int)bar_.tabs.size() && !bar_.tabs[bar_.selected].address.empty()) {
-                const auto& t = bar_.tabs[bar_.selected];
-                bookmarksStore_.addBookmark(t.title, t.address, "Favorites");
-                bookmarks_.insert(bookmarks_.begin(), {t.title, extractDomain(t.address), t.address});
-            }
-            return;
-        }
-        if (mod && c >= '1' && c <= '9') {
+        if (mod && settingsStore_.data().cmdNumberSwitch && c >= '1' && c <= '9') {
             int idx = (c == '9') ? ((int)bar_.tabs.size() - 1) : (c - '1');
             if (idx >= 0 && idx < (int)bar_.tabs.size()) selectTab(idx);
             return;
@@ -3252,6 +5792,37 @@ void SafariumApp::onInput(const InputEvent& ev) {
                 return static_cast<uint32_t>(static_cast<unsigned char>(ch));
             };
             uint32_t keyChar = specialKeyChar(ev.keyCode, ev.ch);
+#ifdef __APPLE__
+            auto macEditCommand = [&]() -> const char* {
+                if (ev.cmd && !ev.ctrl && !ev.alt) {
+                    if (ev.keyCode == KeyCode::Backspace)     return "DeleteToBeginningOfLine";
+                    if (ev.keyCode == KeyCode::ForwardDelete) return "DeleteToEndOfLine";
+                    if (ev.keyCode == KeyCode::LeftArrow)     return ev.shift ? "MoveToBeginningOfLineAndModifySelection" : "MoveToBeginningOfLine";
+                    if (ev.keyCode == KeyCode::RightArrow)    return ev.shift ? "MoveToEndOfLineAndModifySelection" : "MoveToEndOfLine";
+                    if (ev.keyCode == KeyCode::UpArrow)       return ev.shift ? "MoveToBeginningOfDocumentAndModifySelection" : "MoveToBeginningOfDocument";
+                    if (ev.keyCode == KeyCode::DownArrow)     return ev.shift ? "MoveToEndOfDocumentAndModifySelection" : "MoveToEndOfDocument";
+                    if (c == 'z')                             return ev.shift ? "Redo" : "Undo";
+                } else if (ev.alt && !ev.cmd && !ev.ctrl) {
+                    if (ev.keyCode == KeyCode::Backspace)     return "DeleteWordBackward";
+                    if (ev.keyCode == KeyCode::ForwardDelete) return "DeleteWordForward";
+                    if (ev.keyCode == KeyCode::LeftArrow)     return ev.shift ? "MoveWordLeftAndModifySelection" : "MoveWordLeft";
+                    if (ev.keyCode == KeyCode::RightArrow)    return ev.shift ? "MoveWordRightAndModifySelection" : "MoveWordRight";
+                    if (ev.keyCode == KeyCode::UpArrow)       return ev.shift ? "MoveToBeginningOfParagraphAndModifySelection" : "MoveToBeginningOfParagraph";
+                    if (ev.keyCode == KeyCode::DownArrow)     return ev.shift ? "MoveToEndOfParagraphAndModifySelection" : "MoveToEndOfParagraph";
+                } else if (ev.ctrl && !ev.cmd && !ev.alt) {
+                    if (c == 'a') return ev.shift ? "MoveToBeginningOfParagraphAndModifySelection" : "MoveToBeginningOfParagraph";
+                    if (c == 'e') return ev.shift ? "MoveToEndOfParagraphAndModifySelection" : "MoveToEndOfParagraph";
+                    if (c == 'k') return "DeleteToEndOfParagraph";
+                    if (c == 'h') return "DeleteBackward";
+                    if (c == 'd') return "DeleteForward";
+                }
+                return nullptr;
+            };
+            if (const char* cmd = macEditCommand()) {
+                tab->sendKeyEventWithCommand(vk, keyChar, cefMods, cmd, (int)ev.keyCode);
+                return;
+            }
+#endif
             tab->sendKeyEvent(vk, keyChar, true, cefMods, (int)ev.keyCode);
             if (!mod) {
                 if (vk == 0x0D) {
@@ -3282,136 +5853,31 @@ void SafariumApp::onInput(const InputEvent& ev) {
     }
 
     if (ev.type == InputEvent::MouseDown) {
+        uiPressKind_ = 0; uiPressIndex_ = -1;
         overviewSearchFocused_ = false;
         findBarFocused_ = false;
         bookmarkSearchFocused_ = false;
-
-        // Individual Extension Popover (header Manage… + live CEF OSR popup HTML interaction)
-        if (activeExtensionPopoverIdx_ >= 0 && extensionPopoverAnim_.value > 0.2f) {
-            Rect box = extensionPopoverBoxRect();
-            if (box.contains(mouse_)) {
-                Rect manageR = {box.right() - 80.0f, box.y + 8.0f, 68.0f, 22.0f};
-                if (manageR.contains(mouse_)) {
-                    setExtensionPopoverIdx(-1);
-                    settingsTab_ = 4;
-                    setSettingsSheetOpen(true);
-                    return;
-                }
-                Rect webR = {box.x + 8.0f, box.y + 42.0f, box.w - 16.0f, box.h - 50.0f};
-                if (webR.contains(mouse_) && extensionPopupTab_) {
-                    int lx = (int)std::round(mouse_.x - webR.x);
-                    int ly = (int)std::round(mouse_.y - webR.y);
-                    extensionPopupTab_->setFocus(true);
-                    extensionPopupTab_->sendMouseClick(lx, ly, 0, false, std::max(1, ev.clickCount));
-                    extensionPopupTab_->sendMouseClick(lx, ly, 0, true, std::max(1, ev.clickCount));
-                }
-                return;
-            }
-            setExtensionPopoverIdx(-1);
-        }
-
-        // Website Settings popover
-        if (websiteSettingsOpen_ && websiteSettingsAnim_.value > 0.2f) {
-            Rect box = websiteSettingsBoxRect();
-            if (box.contains(mouse_)) {
-                bool* flags[3] = {&wsContentBlockers_, &wsReaderAuto_, &wsAllowPopups_};
-                for (int i = 0; i < 3; ++i) {
-                    Rect row = {box.x + 14.0f, box.y + 58.0f + i * 32.0f, box.w - 28.0f, 24.0f};
-                    if (row.contains(mouse_) && bar_.selected >= 0 && bar_.selected < (int)bar_.tabs.size()) {
-                        auto host = BrowserSettingsStore::normalizeHost(bar_.tabs[bar_.selected].address);
-                        if (host.empty()) return;
-                        *flags[i] = !(*flags[i]);
-                        auto site = settingsStore_.siteSettingsForHost(host);
-                        site.contentBlockers = wsContentBlockers_;
-                        site.readerAuto = wsReaderAuto_;
-                        site.popUpBlocker = !wsAllowPopups_;
-                        settingsStore_.setSiteSettingsForHost(host, site);
-                        WebEngine::shared().applySettings(settingsStore_.data());
-                        return;
-                    }
-                }
-                return;
-            }
-            websiteSettingsOpen_ = false;
-        }
-
-        // Start Page Edit popover (all 8 SafariShell wallpapers + section toggles persisted)
-        if (editPopoverOpen_ && editPopoverAnim_.value > 0.2f) {
-            Rect box = editPopoverBoxRect();
-            if (box.contains(mouse_)) {
-                float ys[4] = {36.0f, 62.0f, 88.0f, 126.0f};
-                bool* flags[4] = {&showFavorites_, &showRecentlyViewed_, &showPrivacyReport_, &showBackgroundImg_};
-                for (int i = 0; i < 4; ++i) {
-                    Rect row = {box.x + 14.0f, box.y + ys[i], box.w - 28.0f, 22.0f};
-                    if (row.contains(mouse_)) {
-                        *flags[i] = !(*flags[i]);
-                        settingsStore_.data().showRecentlyViewed = showRecentlyViewed_;
-                        settingsStore_.data().showBackgroundImage = showBackgroundImg_;
-                        settingsStore_.data().showFavoritesInStartPage = showFavorites_;
-                        settingsStore_.data().showPrivacyReportInStartPage = showPrivacyReport_;
-                        settingsStore_.save();
-                        return;
-                    }
-                }
-                constexpr float tileW = 78.0f, tileH = 58.0f, tileGap = 8.0f;
-                float gridY = box.y + 158.0f;
-                Rect addTile = {box.x + 16.0f, gridY, tileW, tileH};
-                if (addTile.contains(mouse_)) {
-                    editPopoverOpen_ = false;
-                    choosingWallpaper_ = true;
-                    fileDialogTabIdx_ = -1;
-                    fileDialogReq_ = {"Background Image", "", false};
-                    fileDialogEdit_.setText(settingsStore_.data().customWallpaperPath);
-                    fileDialogInputFocused_ = true;
-                    fileDialogSheet_.open();
-                    return;
-                }
-                int maxTiles = std::min((int)wallpapers_.size(), 8);
-                for (int i = 0; i < maxTiles; ++i) {
-                    int slot = i + 1;
-                    int r = slot / 3, c = slot % 3;
-                    Rect wpR = {box.x + 16.0f + c * (tileW + tileGap), gridY + r * (tileH + tileGap), tileW, tileH};
-                    if (wpR.contains(mouse_)) {
-                        selectedWallpaperIdx_ = i;
-                        showBackgroundImg_ = true;
-                        images_.erase("customWallpaper");
-                        settingsStore_.data().customWallpaperPath.clear();
-                        settingsStore_.data().showBackgroundImage = true;
-                        settingsStore_.data().startPageWallpaperIndex = selectedWallpaperIdx_;
-                        settingsStore_.save();
-                        return;
-                    }
-                }
-                return;
-            }
-            editPopoverOpen_ = false;
-            if (startPageEditButtonRect().contains(mouse_)) return;
-        }
+        historySearchFocused_ = false;
 
         // Find-on-Page bar
-        if (findBarOpen_ && !findBarHiding_) {
+        if (!webFullscreen_ && findBarOpen_ && !findBarHiding_) {
             Rect fb = findBarRect();
             if (fb.contains(mouse_)) {
-                Rect prevR = {fb.right() - 128.0f, fb.y + 7.0f, 28.0f, 24.0f};
-                Rect nextR = {fb.right() - 96.0f,  fb.y + 7.0f, 28.0f, 24.0f};
-                Rect doneR = {fb.right() - 62.0f,  fb.y + 7.0f, 52.0f, 24.0f};
-                if (prevR.contains(mouse_)) {
-                    if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab && !findBarEdit_.text.empty()) {
-                        webTabs_[bar_.selected].tab->find(findBarEdit_.text, false, false, true);
-                    }
-                    return;
-                }
-                if (nextR.contains(mouse_)) {
-                    if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab && !findBarEdit_.text.empty()) {
-                        webTabs_[bar_.selected].tab->find(findBarEdit_.text, true, false, true);
-                    }
-                    return;
-                }
-                if (doneR.contains(mouse_)) { setFindBarOpen(false); return; }
-                Rect searchR = {fb.x + 10.0f, fb.y + 5.0f, std::min(280.0f, fb.w * 0.42f), 28.0f};
+                const float matchW = 102.f, navW = 40.f, doneW = 54.f;
+                const float searchW = clampf(fb.w - 32.f - matchW - 6.f - 8.f - navW - 6.f - doneW, 180.f, 482.f);
+                const float rowW = matchW + 6.f + searchW + 8.f + navW + 6.f + doneW;
+                const float x0 = std::round(fb.center().x - rowW * .5f);
+                const float cy = fb.center().y;
+                Rect searchR = {x0 + matchW + 6.f, cy - 11.f, searchW, 22.f};
+                Rect prevR = {searchR.right() + 8.f, cy - 11.f, 20.f, 22.f};
+                Rect nextR = {prevR.right(), cy - 11.f, 20.f, 22.f};
+                Rect doneR = {nextR.right() + 6.f, cy - 11.f, doneW, 22.f};
+                if (prevR.contains(mouse_)) { uiPressKind_ = 1; return; }
+                if (nextR.contains(mouse_)) { uiPressKind_ = 2; return; }
+                if (doneR.contains(mouse_)) { uiPressKind_ = 3; return; }
                 if (searchR.contains(mouse_)) {
                     if (findBarClearBtnRect_.w > 0 && findBarClearBtnRect_.inset(-3.0f).contains(mouse_)) {
-                        findBarEdit_.setText("");
+                        uiPressKind_ = 4;
                     } else {
                         findBarFocused_ = true;
                         findBarEdit_.handleMouseDown(mouse_.x, ev.clickCount, ev.shift, time_);
@@ -3423,14 +5889,12 @@ void SafariumApp::onInput(const InputEvent& ev) {
         }
 
         // Sidebar clicks via LiquidGlassCPP SidebarLayout::hitTest + activateSidebarItem
-        if (currentSidebarProgress() > 0.5f && sidebarLayout_.viewport.contains(mouse_)) {
+        if (!webFullscreen_ && currentSidebarProgress() > 0.5f && sidebarLayout_.viewport.contains(mouse_)) {
             // Check hover close buttons on live tab rows first
             if (sidebarMode_ == SidebarMode::Tabs) {
                 for (const auto& [tabIdx, cr] : sidebarCloseBtnRects_) {
                     if (cr.inset(-3.0f).contains(mouse_) && tabIdx >= 0 && tabIdx < (int)bar_.tabs.size()) {
-                        bar_.closeTab(tabIdx);
-                        syncHistoriesSize();
-                        syncNavState();
+                        uiPressKind_ = 10; uiPressIndex_ = tabIdx;
                         return;
                     }
                 }
@@ -3438,20 +5902,11 @@ void SafariumApp::onInput(const InputEvent& ev) {
             // Separate < Back and ... More buttons in Bookmarks / FavoritesFolder / ReadingList
             if (sidebarMode_ != SidebarMode::Tabs) {
                 if (sidebarBackBtnRect_.w > 0 && sidebarBackBtnRect_.contains(mouse_)) {
-                    bookmarkSearchFocused_ = false;
-                    bookmarkSearchEdit_.setText("");
-                    sidebarMode_ = (sidebarMode_ == SidebarMode::FavoritesFolder) ? SidebarMode::Bookmarks : SidebarMode::Tabs;
+                    sidebarHeaderPress_ = 1;
                     return;
                 }
                 if (sidebarMode_ == SidebarMode::Bookmarks && sidebarMoreBtnRect_.w > 0 && sidebarMoreBtnRect_.contains(mouse_)) {
-                    std::vector<ContextMenu::Item> items = {
-                        {"Show Favorites", 1},
-                        {"Add Current Page to Bookmarks", 2},
-                        {},
-                        {"Clear Search", 3},
-                    };
-
-                    sidebarMenu_.open({sidebarMoreBtnRect_.x, sidebarMoreBtnRect_.bottom() + 4.0f}, std::move(items), vpW_, vpH_, false);
+                    sidebarHeaderPress_ = 2;
                     return;
                 }
             }
@@ -3464,46 +5919,37 @@ void SafariumApp::onInput(const InputEvent& ev) {
                 }
                 for (int i = 0; i < 2; ++i) {
                     if (bookmarkTopicRects_[i].w > 0 && !bookmarkTopicUrls_[i].empty() && bookmarkTopicRects_[i].contains(mouse_)) {
-                        navigateActiveTab(bookmarkTopicUrls_[i], bookmarkTopicTitles_[i]);
+                        uiPressKind_ = 11; uiPressIndex_ = i;
                         return;
                     }
                 }
                 for (int i = 0; i < 2; ++i) {
                     if (bookmarkRecentRects_[i].w > 0 && !bookmarkRecentUrls_[i].empty() && bookmarkRecentRects_[i].contains(mouse_)) {
-                        navigateActiveTab(bookmarkRecentUrls_[i], bookmarkRecentTitles_[i]);
+                        uiPressKind_ = 12; uiPressIndex_ = i;
                         return;
                     }
                 }
             }
             int hitIdx = sidebarLayout_.hitTest(mouse_, sidebarItems_);
             if (hitIdx >= 0 && hitIdx < (int)sidebarItems_.size()) {
-                activateSidebarItem(sidebarItems_[hitIdx]);
+                uiPressKind_ = 13; uiPressIndex_ = hitIdx;
             }
             return;
         }
 
         // Tab Overview clicks
-        if (tabOverviewOpen_ && overviewCardProgress_ > 0.8f) {
+        if (tabOverviewOpen_ && !overviewAnimating_) {
             Rect sr = overviewSearchRect();
             if (sr.contains(mouse_)) {
                 if (overviewClearBtnRect_.w > 0 && overviewClearBtnRect_.inset(-3.0f).contains(mouse_)) {
-                    overviewSearchEdit_.setText("");
+                    uiPressKind_ = 20;
                 } else {
                     overviewSearchFocused_ = true;
                     overviewSearchEdit_.handleMouseDown(mouse_.x, ev.clickCount, ev.shift, time_);
                 }
                 return;
             }
-            std::vector<int> visTabs;
-            std::string ovQ = overviewSearchEdit_.text;
-            for (char& ch : ovQ) ch = (char)std::tolower((unsigned char)ch);
-            for (int i = 0; i < (int)bar_.tabs.size(); ++i) {
-                if (ovQ.empty()) { visTabs.push_back(i); continue; }
-                std::string tl = bar_.tabs[i].title, al = bar_.tabs[i].address;
-                for (char& ch : tl) ch = (char)std::tolower((unsigned char)ch);
-                for (char& ch : al) ch = (char)std::tolower((unsigned char)ch);
-                if (tl.find(ovQ) != std::string::npos || al.find(ovQ) != std::string::npos) visTabs.push_back(i);
-            }
+            auto visTabs = overviewVisibleTabs();
             OverviewGridLayout g = computeOverviewGrid(contentBounds());
             for (int slot = 0; slot < (int)visTabs.size(); ++slot) {
                 int i = visTabs[slot];
@@ -3511,22 +5957,16 @@ void SafariumApp::onInput(const InputEvent& ev) {
                 if (cardR.contains(mouse_)) {
                     Rect closeR = {cardR.x + 6.0f, cardR.y + 4.5f, 16.0f, 16.0f};
                     if (bar_.tabs.size() > 1 && closeR.inset(-4.0f).contains(mouse_)) {
-                        bar_.closeTab(i);
-                        syncHistoriesSize();
-                        syncNavState();
+                        uiPressKind_ = 21; uiPressIndex_ = i;
                     } else {
-                        selectTab(i);
-                        setTabOverviewOpen(false);
+                        uiPressKind_ = 22; uiPressIndex_ = i;
                     }
                     return;
                 }
             }
             Rect plusR = g.cardRect((int)visTabs.size());
-            if (plusR.contains(mouse_)) {
-                bar_.newTab();
-                setTabOverviewOpen(false);
-                syncHistoriesSize();
-                syncNavState();
+            if (overviewSearchEdit_.text.empty() && plusR.contains(mouse_)) {
+                uiPressKind_ = 23;
                 return;
             }
             return;
@@ -3535,89 +5975,127 @@ void SafariumApp::onInput(const InputEvent& ev) {
         // Start Page clicks (Favorites, Recently Viewed, Privacy Show More, Edit)
         if (activeTabIsStartPage()) {
             if (startPageEditButtonRect().contains(mouse_)) {
-                setEditPopoverOpen(!editPopoverOpen_);
+                uiPressKind_ = 30;
                 return;
             }
-            if (showPrivacyReport_ && privacyShowMoreRect().contains(mouse_)) {
-                setPrivacySheetOpen(true);
+            if (!privateMode_ && showPrivacyReport_ && privacyShowMoreRect().contains(mouse_)) {
+                uiPressKind_ = 31;
                 return;
             }
-            Rect cb = contentBounds();
-            float colW = std::min(Metrics::kStartColumnW, cb.w - 48.0f);
-            float colX = cb.x + (cb.w - colW) * 0.5f;
-            float y = Metrics::kStartTopOffset - scrollY_;
-            if (showFavorites_) {
-                if (favorites_.size() > 16) {
-                    Rect showAllR = {colX + colW - 84.0f, y, 84.0f, 26.0f};
-                    if (showAllR.contains(mouse_)) {
-                        startShowAll_ = !startShowAll_;
-                        return;
-                    }
-                }
-                y += 26.0f + 24.0f;
-                float tileScale = colW / Metrics::kStartColumnW;
-                float cellW = Metrics::kFavCellW * tileScale;
-                float colGap = Metrics::kFavColGap * tileScale;
-                float iconSz = Metrics::kFavIconSize * tileScale;
-                int count = startShowAll_ ? (int)favorites_.size() : std::min((int)favorites_.size(), 16);
-                for (int i = 0; i < count; ++i) {
-                    int row = i / Metrics::kFavCols, col = i % Metrics::kFavCols;
-                    Rect iconRect = {colX + col * (cellW + colGap) + (cellW - iconSz) * 0.5f,
-                                     y + row * (Metrics::kFavCellH + Metrics::kFavRowGap), iconSz, iconSz};
-                    if (iconRect.contains(mouse_)) {
-                        std::string targetUrl = favorites_[i].url.empty() ? ("https://www." + favorites_[i].domain) : favorites_[i].url;
-                        navigateActiveTab(targetUrl, favorites_[i].title);
-                        return;
-                    }
-                }
-                int favRows = std::max(1, (count + Metrics::kFavCols - 1) / Metrics::kFavCols);
-                y += favRows * Metrics::kFavCellH + std::max(0, favRows - 1) * Metrics::kFavRowGap + 24.0f;
-            }
-            if (showRecentlyViewed_ && !recents_.empty()) {
-                y += 26.0f + 24.0f;
-                float cardW = (colW - Metrics::kRecentCardGap * 2.0f) / 3.0f;
-                for (int i = 0; i < (int)recents_.size() && i < 3; ++i) {
-                    Rect cardR = {colX + i * (cardW + Metrics::kRecentCardGap), y, cardW, Metrics::kRecentCardH};
-                    if (cardR.contains(mouse_)) {
-                        navigateActiveTab(recents_[i].url, recents_[i].title);
-                        return;
-                    }
-                }
-            }
-        } else if (activeTabIsHistoryPage() && !tabOverviewOpen_) {
-            if (historySearchRect_.contains(mouse_)) {
-                historySearchFocused_ = true;
-                historySearchEdit_.handleMouseDown(mouse_.x, ev.clickCount, ev.shift, time_);
-                return;
-            }
-            if (historyClearBtnRect_.contains(mouse_)) {
-                setClearHistorySheetOpen(true);
-                return;
-            }
-            for (const auto& [url, dr] : historyDeleteRects_) {
-                if (dr.contains(mouse_)) {
-                    historyStore_.removeUrl(url);
-                    syncStoresToUi();
-                    return;
-                }
-            }
-            for (const auto& [url, rr] : historyRowRects_) {
-                if (rr.contains(mouse_)) {
-                    navigateActiveTab(url);
-                    return;
-                }
-            }
-        } else if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
-                   bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-            float ox = webOriginX(), oy = webOriginY();
-            if (mouse_.x >= ox && mouse_.y >= oy) {
-                int lx = (int)std::round(mouse_.x - ox);
-                int ly = (int)std::round(mouse_.y - oy);
-                webTabs_[bar_.selected].tab->setFocus(true);
-                webTabs_[bar_.selected].tab->sendMouseClick(lx, ly, 0, false, std::max(1, ev.clickCount));
-                return;
-            }
+            if (startInput(ev)) return;
+        } else if (webTab && !blocksWebPointer && web.contains(pointer)) {
+            webLeftPressSlot_ = webSlot;
+            webTab->setFocus(true);
+            webTab->sendMouseClick(webX, webY, 0, false, std::max(1, ev.clickCount), cefMods(ev));
         }
+    }
+}
+
+std::vector<ReadingItem> SafariumApp::addressReadingList() const {
+    if (!readingList_.empty() || privateMode_) return readingList_;
+    return {{"MacBook Pro - Apple", "apple.com", "https://www.apple.com/macbook-pro/"},
+            {"GitHub — Build and ship software", "github.com", "https://github.com/"},
+            {"WebKit — Open Source Browser Engine", "webkit.org", "https://webkit.org/"}};
+}
+
+size_t SafariumApp::addressFavoriteCount() const {
+    return settingsStore_.data().showFavoritesInSearch ? favorites_.size() : 0;
+}
+
+float SafariumApp::addressFavoritesRows() const {
+    const float rows = float((addressFavoriteCount() + 5) / 6);
+    const float collapsed = std::min(2.f, rows);
+    return collapsed + (rows - collapsed) * addressPopoverExpand_.value;
+}
+
+void SafariumApp::updateAddressFavoritesHeight() {
+    if (activeTabIsStartPage()) {
+        bar_.addressPanelHeight = 0;
+        return;
+    }
+    const float contentW = std::max(120.f, bar_.addressPanel().w - 76.f);
+    const float rowStep = std::min(66.f, (contentW - 40.f) / 6.f) + 36.f;
+    float height = addressFavoriteCount() == 0 ? 22.f : 64.f + addressFavoritesRows() * rowStep;
+    if (!recents_.empty()) height += 206.f;
+    const auto reading = addressReadingList();
+    height += reading.empty() ? 14.f : 38.f + 68.f * std::min<size_t>(2, reading.size()) + 16.f;
+    bar_.addressPanelHeight = height;
+}
+
+void SafariumApp::updateAddressSuggestions(const std::string& text) {
+    addressQuery_ = text;
+    addressRows_.clear();
+    addressSelected_ = 0;
+    addressLastPointer_ = mouse_;
+    if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
+        updateAddressFavoritesHeight();
+        return;
+    }
+    syncWebTabsSize();
+    std::vector<OpenTabSuggestion> open;
+    for (int i = 0; i < int(bar_.tabs.size()); ++i) {
+        const auto& tab = bar_.tabs[i];
+        if (tab.isWebPage()) open.push_back({webTabs_[i].slotId, tab.title, tab.address, i == bar_.selected});
+    }
+    auto engine = settingsStore_.data().effectiveSearchEngine(privateMode_);
+    auto results = SuggestionEngine::suggest(text, historyStore_, bookmarksStore_, engine, 9, privateMode_, open, &profile_->suggestionUsage);
+
+    // AddressBarPopoverView: each section shares a header. Use these same
+    // row positions for drawing, pointer hits, and the panel's fitted height.
+    float y = 8;
+    std::string section;
+    for (auto& item : results) {
+        if (item.kind == SuggestionKind::Search && !settingsStore_.data().includeSearchSuggestions) continue;
+        std::string header;
+        float height = 40;
+        switch (item.kind) {
+            case SuggestionKind::TopHit: height = item.subtitle.empty() ? 34 : 44; break;
+            case SuggestionKind::SwitchToTab: header = "Switch to Tab"; break;
+            case SuggestionKind::Search: header = item.subtitle + " Suggestions"; height = 26; break;
+            case SuggestionKind::History:
+            case SuggestionKind::Bookmark: header = "Bookmarks and History"; break;
+        }
+        if (header == section) header.clear();
+        else section = header;
+        float top = y + (header.empty() ? 0 : addressRows_.empty() ? 19 : 28);
+        if (top + height + 8 > vpH_ - 57) break;
+        addressRows_.push_back({std::move(item), std::move(header), top, height});
+        y = top + height;
+    }
+    bar_.addressPanelHeight = addressRows_.empty() ? 0 : y + 8;
+}
+
+bool SafariumApp::handleAddressKey(const InputEvent& ev) {
+    int count = int(addressRows_.size());
+    if (!count) return false;
+    if (ev.keyCode == KeyCode::DownArrow || ev.keyCode == KeyCode::UpArrow) {
+        addressSelected_ = (addressSelected_ + (ev.keyCode == KeyCode::DownArrow ? 1 : -1) + count) % count;
+        addressLastPointer_ = mouse_;
+        return true;
+    }
+    if (ev.keyCode == KeyCode::Return || ev.keyCode == KeyCode::KeypadEnter) {
+        commitAddressRow(addressSelected_);
+        return true;
+    }
+    return false;
+}
+
+void SafariumApp::commitAddressRow(int index) {
+    if (index < 0 || index >= int(addressRows_.size())) return;
+    const auto item = addressRows_[index].item;
+    if (item.kind == SuggestionKind::Search)
+        profile_->suggestionUsage.recordSearchSelection(addressQuery_, item.title, privateMode_);
+    else
+        profile_->suggestionUsage.recordURLSelection(addressQuery_, item.url, item.title, privateMode_);
+    if (item.kind == SuggestionKind::SwitchToTab) {
+        const int target = findTabIndexBySlotId(item.slotId);
+        if (target >= 0) selectTab(target);
+        else navigateActiveTab(item.url);
+    } else if (item.kind == SuggestionKind::Search && index == 0) {
+        // Bare localhost, about:blank, etc. have no separate domain row.
+        navigateActiveTab(item.title);
+    } else {
+        navigateActiveTab(item.url);
     }
 }
 
@@ -3627,29 +6105,60 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
     ThemeColors tc = makeThemeColors(dm >= 0.5f);
     Vec4 boxClip = {box.x + 4.0f, box.y + 4.0f, std::max(0.0f, box.w - 8.0f), std::max(0.0f, box.h - 8.0f)};
 
-    float sidePad = 32.0f;
+    if (!addressRows_.empty()) {
+        for (int i = 0; i < int(addressRows_.size()); ++i) {
+            const auto& row = addressRows_[i];
+            const auto& item = row.item;
+            Rect r{box.x + 8, box.y + row.y, box.w - 16, row.height};
+            if (!row.header.empty())
+                putTextCmd(ctx, out, row.header, box.x + 20, r.y - 11, 12, FontWeight::Semibold, tc.textSecondary, 0, 2, boxClip);
+            bool selected = i == addressSelected_;
+            bool search = item.kind == SuggestionKind::Search;
+            bool top = item.kind == SuggestionKind::TopHit;
+            if (selected)
+                out.uiOverlayRects.push_back(makeRectCmd(ctx, r, top ? 14 : search ? 10 : 12, tc.accentBlue,
+                                                         {}, 0, {}, 0, 0, boxClip));
+            auto primary = selected ? Vec4::hex(0xffffff) : tc.textPrimary;
+            auto secondary = selected ? Vec4::hex(0xffffff, .82f) : tc.textSecondary;
+            auto symbol = search ? "sf:magnifyingglass" :
+                          item.kind == SuggestionKind::SwitchToTab ? "sf:square.on.square" :
+                          item.kind == SuggestionKind::Bookmark ? "sf:book" :
+                          item.kind == SuggestionKind::History ? "sf:clock" : "sf:globe";
+            putTextCmd(ctx, out, symbol, r.x + 20, r.center().y, search ? 13 : 16, FontWeight::Regular, primary, 1, 2, boxClip);
+            auto title = fitToolbarLabel(*rendererRef_, item.title, r.w - 54);
+            putTextCmd(ctx, out, title, r.x + 40, r.center().y - (search ? 0 : 8), 13,
+                       top ? FontWeight::Medium : FontWeight::Regular, primary, 0, 2, boxClip);
+            if (!search)
+                putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, item.subtitle, r.w - 54), r.x + 40,
+                           r.center().y + 8, 11.5f, FontWeight::Regular, secondary, 0, 2, boxClip);
+        }
+        return;
+    }
+
+    float sidePad = 38.0f;
     float contentW = std::max(120.0f, box.w - sidePad * 2.0f);
     float y = box.y + 22.0f;
+    const Vec4 headerInk = lerpVec4(Vec4::hex(0x383D42), Vec4::rgba(1, 1, 1, .92f), dm);
 
-    putTextCmd(ctx, out, "Favorites", box.x + sidePad, y + 11.0f, 20.0f, FontWeight::Bold, tc.textPrimary, 0, 2, boxClip);
-    putTextCmd(ctx, out, addressPopoverShowAll_ ? "Show Less  ‹" : "Show All  ›",
+    if (addressFavoriteCount() != 0) putTextCmd(ctx, out, "Favorites", box.x + sidePad, y + 11.0f, 20.0f, FontWeight::Bold, headerInk, 0, 2, boxClip);
+    if (addressFavoriteCount() > 12) putTextCmd(ctx, out, addressPopoverShowAll_ ? "Show Less  ‹" : "Show All  ›",
                box.right() - sidePad, y + 12.0f, 13.0f, FontWeight::Regular, tc.accentBlue, 2, 2, boxClip);
     y += 32.0f;
 
     int cols = 6;
-    float iconSz = std::min(62.0f, (contentW - 40.0f) / (float)cols);
+    float iconSz = std::min(66.0f, (contentW - 40.0f) / (float)cols);
     float iconR = iconSz * 0.22f;
     float colStep = (cols > 1) ? (contentW - iconSz) / (float)(cols - 1) : 0.0f;
-    float rowStep = iconSz + 38.0f;
+    float rowStep = iconSz + 36.0f;
     float expT = addressPopoverExpand_.value;
-    int visibleCount = (expT > 0.02f) ? (int)favorites_.size() : std::min(12, (int)favorites_.size());
+    int visibleCount = (expT > 0.02f) ? (int)addressFavoriteCount() : std::min(12, (int)addressFavoriteCount());
     for (int i = 0; i < visibleCount; ++i) {
         int row = i / cols, col = i % cols;
         float rowAlpha = (row >= 2) ? expT : 1.0f;
         if (rowAlpha <= 0.01f) continue;
         Rect icoR = {box.x + sidePad + col * colStep, y + row * rowStep, iconSz, iconSz};
         drawDomainIcon(ctx, out, *rendererRef_, favorites_[i].domain, favorites_[i].monogram,
-                       favorites_[i].brandColor, icoR, iconR, 2, boxClip, rowAlpha);
+                       favorites_[i].brandColor, icoR, iconR, 2, boxClip, rowAlpha, true);
         Vec4 lblInk = tc.textPrimary; lblInk.w *= rowAlpha;
         putTextCmd(ctx, out, favorites_[i].title, icoR.center().x, icoR.bottom() + 13.0f,
                    11.5f, FontWeight::Regular, lblInk, 1, 2, boxClip);
@@ -3658,65 +6167,135 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
                        11.5f, FontWeight::Regular, lblInk, 1, 2, boxClip);
         }
     }
-    y += (2.0f + expT) * rowStep + 10.0f;
+    y = addressFavoriteCount() == 0 ? box.y + 22.f : y + addressFavoritesRows() * rowStep + 10.f;
 
-    if (y + 120.0f < box.bottom()) {
-        putTextCmd(ctx, out, "Recently Viewed", box.x + sidePad, y + 11.0f, 18.0f, FontWeight::Bold, tc.textPrimary, 0, 2, boxClip);
-        y += 30.0f;
-        float cardGap = 12.0f;
+    if (!recents_.empty()) {
+        putTextCmd(ctx, out, "Recently Viewed", box.x + sidePad, y + 11.0f, 20.0f, FontWeight::Bold, headerInk, 0, 2, boxClip);
+        y += 32.0f;
+        float cardGap = 14.0f;
         float cardW = (contentW - cardGap) * 0.5f;
-        float cardH = 92.0f;
-        Vec4 cardFill = lerpVec4(Vec4::rgba(1.0f, 1.0f, 1.0f, 0.78f), Vec4::rgba(1.0f, 1.0f, 1.0f, 0.10f), dm);
-        Vec4 cardBorder = lerpVec4(Vec4::rgba(0.0f, 0.0f, 0.0f, 0.06f), Vec4::rgba(1.0f, 1.0f, 1.0f, 0.12f), dm);
+        float cardH = 156.0f;
+        Vec4 cardFill = lerpVec4(Vec4::rgba(1.0f, 1.0f, 1.0f, 0.80f), Vec4::rgba(1.0f, 1.0f, 1.0f, 0.10f), dm);
+        Vec4 cardBorder = lerpVec4(Vec4::rgba(0.0f, 0.0f, 0.0f, 0.07f), Vec4::rgba(1.0f, 1.0f, 1.0f, 0.12f), dm);
+        Vec4 pillFill = lerpVec4(Vec4::rgba(0.0f, 0.0f, 0.0f, 0.055f), Vec4::rgba(1.0f, 1.0f, 1.0f, 0.11f), dm);
         for (int i = 0; i < 2 && i < (int)recents_.size(); ++i) {
             Rect cr = {box.x + sidePad + i * (cardW + cardGap), y, cardW, cardH};
-            out.uiOverlayRects.push_back(makeRectCmd(ctx, cr, 12.0f, cardFill, cardBorder, 0.5f, {}, 0.0f, 0.0f, boxClip));
-            Rect icoR = {cr.x + 12.0f, cr.y + 12.0f, 28.0f, 28.0f};
-            drawDomainIcon(ctx, out, *rendererRef_, recents_[i].domain, "", recents_[i].brandColor, icoR, 7.0f, 2, boxClip, 1.0f);
-            putTextCmd(ctx, out, recents_[i].domain, cr.x + 12.0f, cr.y + 54.0f, 13.0f, FontWeight::Semibold, tc.textPrimary, 0, 2, boxClip);
-            putTextCmd(ctx, out, recents_[i].timeAgo, cr.x + 12.0f, cr.y + 72.0f, 11.0f, FontWeight::Regular, tc.textSecondary, 0, 2, boxClip);
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, cr, 16.0f, cardFill, cardBorder, 0.5f, {}, 0.0f, 0.0f, boxClip));
+            Rect icoR = {cr.x + 14.0f, cr.y + 14.0f, 34.0f, 34.0f};
+            drawDomainIcon(ctx, out, *rendererRef_, recents_[i].domain, "", recents_[i].brandColor, icoR, 8.5f, 2, boxClip, 1.0f);
+            putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, recents_[i].title.empty() ? recents_[i].domain : recents_[i].title, cr.w - 28.f),
+                       cr.x + 14.0f, cr.y + 66.0f, 13.5f, FontWeight::Semibold, tc.textPrimary, 0, 2, boxClip);
+            putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, recents_[i].domain, cr.w - 28.f),
+                       cr.x + 14.0f, cr.y + 84.0f, 12.0f, FontWeight::Regular, tc.textSecondary, 0, 2, boxClip);
+            putTextCmd(ctx, out, "sf:clock", cr.x + 20.0f, cr.bottom() - 22.0f, 11.0f, FontWeight::Regular, tc.textSecondary, 1, 2, boxClip);
+            putTextCmd(ctx, out, recents_[i].timeAgo, cr.x + 30.0f, cr.bottom() - 22.0f, 11.5f, FontWeight::Regular, tc.textSecondary, 0, 2, boxClip);
+            Rect pill{cr.right() - 74.f, cr.bottom() - 32.f, 60.f, 20.f};
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, pill, 10.f, pillFill, {}, 0, {}, 0, 0, boxClip));
+            putTextCmd(ctx, out, "1 Tab ›", pill.center().x, pill.center().y, 11.f, FontWeight::Medium, tc.textSecondary, 1, 2, boxClip);
+        }
+        y += cardH + 18.f;
+    }
+    const auto reading = addressReadingList();
+    if (!reading.empty()) {
+        putTextCmd(ctx, out, "Reading List", box.x + sidePad, y + 11.f, 20.f, FontWeight::Bold, headerInk, 0, 2, boxClip);
+        y += 38.f;
+        const auto fill = lerpVec4(Vec4::rgba(1,1,1,.78f), Vec4::rgba(1,1,1,.10f), dm);
+        for (size_t i = 0; i < std::min<size_t>(2, reading.size()); ++i) {
+            const auto& entry = reading[i];
+            Rect row{box.x + sidePad, y, contentW, 58.f};
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, row, 14.f, fill, {}, 0, {}, 0, 0, boxClip));
+            Rect icon{row.x + 14.f, row.y + 15.f, 28.f, 28.f};
+            drawDomainIcon(ctx, out, *rendererRef_, entry.domain, "", entry.brandColor, icon, 7.f, 2, boxClip, 1.f);
+            putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, entry.title, row.w - 68.f), row.x + 54.f, row.y + 19.f, 12.5f, FontWeight::Semibold, tc.textPrimary, 0, 2, boxClip);
+            putTextCmd(ctx, out, entry.domain, row.x + 54.f, row.y + 38.f, 10.5f, FontWeight::Regular, tc.textSecondary, 0, 2, boxClip);
+            y += 68.f;
         }
     }
 }
 
 void SafariumApp::handleAddressPanelInput(const InputEvent& ev, Rect box) {
-    if (ev.type != InputEvent::MouseDown) return;
-    Vec2 p{ev.x, ev.y};
-    Rect showAllR = {box.right() - 120.0f, box.y + 18.0f, 92.0f, 26.0f};
-    if (showAllR.contains(p)) {
-        addressPopoverShowAll_ = !addressPopoverShowAll_;
-        addressPopoverExpand_.animateTo(addressPopoverShowAll_ ? 1.0f : 0.0f, 0.28f);
-        bar_.addressPanelHeight = addressPopoverShowAll_ ? 556.0f : 460.0f;
+    if (ev.type == InputEvent::Cancel || ev.type == InputEvent::FocusLost) {
+        addressPressKind_ = 0; addressPressIndex_ = -1;
         return;
     }
-    float sidePad = 32.0f;
+    Vec2 p{ev.x, ev.y};
+    if (!addressRows_.empty()) {
+        if (ev.type == InputEvent::MouseMove && (p - addressLastPointer_).lenSq() < 4) return;
+        if (ev.type != InputEvent::MouseMove && ev.type != InputEvent::MouseDown && ev.type != InputEvent::MouseUp) return;
+        addressLastPointer_ = p;
+        for (int i = 0; i < int(addressRows_.size()); ++i) {
+            const auto& row = addressRows_[i];
+            if (!Rect{box.x + 8, box.y + row.y, box.w - 16, row.height}.contains(p)) continue;
+            addressSelected_ = i;
+            if (ev.type == InputEvent::MouseDown) { addressPressKind_ = 1; addressPressIndex_ = i; }
+            else if (ev.type == InputEvent::MouseUp && addressPressKind_ == 1 && addressPressIndex_ == i) {
+                addressPressKind_ = 0; addressPressIndex_ = -1;
+                commitAddressRow(i);
+            }
+            return;
+        }
+        if (ev.type == InputEvent::MouseUp) { addressPressKind_ = 0; addressPressIndex_ = -1; }
+        return;
+    }
+    if (ev.type != InputEvent::MouseDown && ev.type != InputEvent::MouseUp) return;
+    Rect showAllR = {box.right() - 120.0f, box.y + 18.0f, 92.0f, 26.0f};
+    float sidePad = 38.0f;
     float contentW = std::max(120.0f, box.w - sidePad * 2.0f);
     float y = box.y + 22.0f + 32.0f;
     int cols = 6;
-    float iconSz = std::min(62.0f, (contentW - 40.0f) / (float)cols);
+    float iconSz = std::min(66.0f, (contentW - 40.0f) / (float)cols);
     float colStep = (cols > 1) ? (contentW - iconSz) / (float)(cols - 1) : 0.0f;
-    float rowStep = iconSz + 32.0f;
-    int visibleCount = addressPopoverShowAll_ ? (int)favorites_.size() : std::min(12, (int)favorites_.size());
-    for (int i = 0; i < visibleCount; ++i) {
-        int row = i / cols, col = i % cols;
-        Rect icoR = {box.x + sidePad + col * colStep, y + row * rowStep, iconSz, iconSz};
-        if (icoR.contains(p)) {
-            bar_.input(InputEvent::signal(InputEvent::Cancel));
-            std::string targetUrl = favorites_[i].url.empty() ? ("https://www." + favorites_[i].domain) : favorites_[i].url;
-            navigateActiveTab(targetUrl, favorites_[i].title);
-            return;
-        }
-    }
-    float ry = y + (2.0f + addressPopoverExpand_.value) * rowStep + 10.0f + 30.0f;
-    float cardGap = 12.0f;
+    float rowStep = iconSz + 36.0f;
+    int visibleCount = addressPopoverShowAll_ ? (int)addressFavoriteCount() : std::min(12, (int)addressFavoriteCount());
+    float below = addressFavoriteCount() == 0 ? box.y + 22.f : y + addressFavoritesRows() * rowStep + 10.f;
+    float ry = below + 32.f;
+    float cardGap = 14.0f;
     float cardW = (contentW - cardGap) * 0.5f;
-    for (int i = 0; i < 2 && i < (int)recents_.size(); ++i) {
-        Rect cr = {box.x + sidePad + i * (cardW + cardGap), ry, cardW, 92.0f};
-        if (cr.contains(p)) {
-            bar_.input(InputEvent::signal(InputEvent::Cancel));
-            navigateActiveTab(recents_[i].url, recents_[i].title);
-            return;
+    const auto reading = addressReadingList();
+    float readingY = below + (recents_.empty() ? 0.f : 206.f) + 38.f;
+
+    auto hitTarget = [&]() -> std::pair<int, int> {
+        if (addressFavoriteCount() > 12 && showAllR.contains(p)) return {2, 0};
+        for (int i = 0; i < visibleCount; ++i) {
+            int row = i / cols, col = i % cols;
+            Rect icoR = {box.x + sidePad + col * colStep, y + row * rowStep, iconSz, iconSz};
+            if (icoR.contains(p)) return {3, i};
         }
+        for (int i = 0; i < 2 && i < (int)recents_.size(); ++i) {
+            Rect cr = {box.x + sidePad + i * (cardW + cardGap), ry, cardW, 156.0f};
+            if (cr.contains(p)) return {4, i};
+        }
+        for (size_t i = 0; i < std::min<size_t>(2, reading.size()); ++i) {
+            Rect row{box.x + sidePad, readingY + float(i) * 68.f, contentW, 58.f};
+            if (row.contains(p)) return {5, int(i)};
+        }
+        return {0, -1};
+    };
+
+    if (ev.type == InputEvent::MouseDown) {
+        auto [k, idx] = hitTarget();
+        addressPressKind_ = k;
+        addressPressIndex_ = idx;
+        return;
+    }
+    int kind = std::exchange(addressPressKind_, 0);
+    int idx = std::exchange(addressPressIndex_, -1);
+    auto [curKind, curIdx] = hitTarget();
+    if (kind == 0 || kind != curKind || idx != curIdx) return;
+    if (kind == 2) {
+        addressPopoverShowAll_ = !addressPopoverShowAll_;
+        addressPopoverExpand_.animateTo(addressPopoverShowAll_ ? 1.0f : 0.0f, 0.28f);
+        updateAddressFavoritesHeight();
+    } else if (kind == 3 && idx >= 0 && idx < int(favorites_.size())) {
+        bar_.input(InputEvent::signal(InputEvent::Cancel));
+        std::string targetUrl = favorites_[idx].url.empty() ? ("https://www." + favorites_[idx].domain) : favorites_[idx].url;
+        navigateActiveTab(targetUrl, favorites_[idx].title);
+    } else if (kind == 4 && idx >= 0 && idx < int(recents_.size())) {
+        bar_.input(InputEvent::signal(InputEvent::Cancel));
+        navigateActiveTab(recents_[idx].url, recents_[idx].title);
+    } else if (kind == 5 && idx >= 0 && idx < int(reading.size())) {
+        bar_.input(InputEvent::signal(InputEvent::Cancel));
+        navigateActiveTab(reading[idx].summary, reading[idx].title);
     }
 }
 
@@ -3734,21 +6313,15 @@ void SafariumApp::drawBackdrop(const ElementContext& ctx, DrawList& out, Rendere
     Vec4 darkBg = Vec4::hex(0x1C1C1E);
     out.backdropRects.push_back(makeRectCmd(ctx, {0.0f, 0.0f, vpW_, vpH_}, 0.0f, lerpVec4(lightBg, darkBg, dm)));
 
+
     (void)renderer;
-    if (showBackgroundImg_ && activeTabIsStartPage() &&
-        selectedWallpaperIdx_ >= 0 && selectedWallpaperIdx_ < (int)wallpapers_.size()) {
-        const auto& wp = wallpapers_[selectedWallpaperIdx_];
-        auto it = images_.find("customWallpaper");
-        if (it == images_.end()) it = images_.find("wp_full:" + wp.id);
-        if (it == images_.end() || !it->second) it = images_.find("wp_thumb:" + wp.id);
-        if (it != images_.end() && it->second) {
+    if (activeTabIsStartPage()) {
+        if (auto wallpaper = startWallpaper()) {
             ImageStyle st;
             st.layer = ImageLayer::Backdrop;
             st.scale = ImageScale::Fill;
-            st.opacity = 1.0f;
-            out.drawImage(it->second, {0.0f, 0.0f, vpW_, vpH_}, st);
-            Vec4 scrim = lerpVec4(Vec4::rgba(1, 1, 1, 0.10f), Vec4::rgba(0, 0, 0, 0.18f), dm);
-            out.backdropRects.push_back(makeRectCmd(ctx, {0.0f, 0.0f, vpW_, vpH_}, 0.0f, scrim));
+            out.drawImage(wallpaper, {0, 0, vpW_, vpH_}, st);
+            out.backdropRects.push_back(makeRectCmd(ctx, {0, 0, vpW_, vpH_}, 0, Vec4::rgba(0, 0, 0, .14f)));
         }
     }
 }
@@ -3756,14 +6329,19 @@ void SafariumApp::drawBackdrop(const ElementContext& ctx, DrawList& out, Rendere
 void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors& tc) {
     float dm = darkMix_.value;
     Rect cb = contentBounds();
-    float colW = std::min(Metrics::kStartColumnW, cb.w - 48.0f);
-    float colX = cb.x + (cb.w - colW) * 0.5f;
-    startScroll_.frame = {cb.x, Metrics::kToolbarHeight, cb.w, std::max(1.0f, vpH_ - Metrics::kToolbarHeight)};
-    float bottom = privacyCardTop() + (showPrivacyReport_ ? Metrics::kPrivacyCardH : -50.0f);
-    startScroll_.contentSize = {cb.w, std::max(startScroll_.frame.h, bottom + 42 - Metrics::kToolbarHeight)};
+    startScroll_.frame = {cb.x, pageTop(), cb.w, std::max(1.0f, vpH_ - pageTop())};
+    const auto unscrolled = startLayout(0);
+    const float bottom = unscrolled.privacyY + (unscrolled.privacy ? 50 + Metrics::kPrivacyCardH : -24);
+    startScroll_.contentSize = {cb.w, std::max(startScroll_.frame.h, bottom + 64 - pageTop())};
+    startScroll_.tick(0);
     scrollY_ = startScroll_.offset().y;
-    float y = Metrics::kStartTopOffset - scrollY_;
-    Vec4 pageClip = {cb.x, Metrics::kToolbarHeight, cb.w, vpH_ - Metrics::kToolbarHeight};
+    const auto layout = startLayout(startPageVisualScrollY());
+    float colW = layout.width, colX = layout.x;
+    float y = layout.favoritesY;
+    Vec4 pageClip = {cb.x, 0.0f, cb.w, vpH_};
+    const size_t startRectBegin = out.uiMainRects.size();
+    const size_t startImgBegin = out.images.size();
+    const size_t startTextBegin = out.texts.size();
 
     Vec4 hdrInk = lerpVec4(Vec4::rgba(0.220f, 0.239f, 0.259f, 1.0f), Vec4::rgba(1, 1, 1, 0.94f), dm);
     Vec4 primaryInk = lerpVec4(Vec4::rgba(0.133f, 0.133f, 0.133f, 1.0f), Vec4::rgba(1, 1, 1, 0.94f), dm);
@@ -3772,59 +6350,51 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
     Vec4 cardBorder = lerpVec4(Vec4::rgba(0, 0, 0, 0.06f), Vec4::rgba(1, 1, 1, 0.11f), dm);
     Vec4 tileBg = lerpVec4(Vec4::rgba(0, 0, 0, 0.035f), Vec4::rgba(1, 1, 1, 0.07f), dm);
 
+    if (privateMode_) {
+        Rect banner{colX, layout.top, colW, 140};
+        out.uiMainRects.push_back(makeRectCmd(ctx, banner, 18, Vec4::rgba(.133f, .133f, .137f, .96f), {}, 0, {}, 0, 0, pageClip));
+        putTextCmd(ctx, out, "Private Browsing", banner.center().x, banner.y + 34, 20, FontWeight::Bold,
+                   Vec4::rgba(1, 1, 1, .95f), 1, 1, pageClip);
+        std::string body = "Safarium is designed with privacy in mind by preventing tracking by default. Private Browsing adds "
+            "additional privacy protections for all tabs in this window. After you close this window, Safarium won’t "
+            "remember the pages you visited, your search history, or your AutoFill information.";
+        for (int line = 0; line < 4 && !body.empty(); ++line) {
+            auto end = body.size();
+            while (renderer.measureTextWidth(body.substr(0, end), 12.5f, FontWeight::Regular) > std::min(560.f, colW - 80)) {
+                auto last = body.rfind(' ', end - 1);
+                if (last == std::string::npos) break;
+                end = last;
+            }
+            putTextCmd(ctx, out, body.substr(0, end), banner.center().x, banner.y + 63 + line * 15, 12.5f,
+                       FontWeight::Regular, Vec4::rgba(1, 1, 1, .70f), 1, 1, pageClip);
+            body.erase(0, end + 1);
+        }
+    }
     if (showFavorites_) {
-        putTextCmd(ctx, out, "Favorites", colX, y + 13.0f, 20.0f, FontWeight::Bold, hdrInk, 0, 1, pageClip);
+        putTextCmd(ctx, out, "Favorites", colX, y + 13, 20, FontWeight::Bold, hdrInk, 0, 1, pageClip);
         if (favorites_.size() > 16) {
-            putTextCmd(ctx, out, startShowAll_ ? "Show Less  ‹" : "Show All  ›", colX + colW, y + 13.0f, 13.0f, FontWeight::Regular, tc.accentBlue, 2, 1, pageClip);
+            bool expanded = startShowAll_ || startPress_.dragging;
+            const auto tint = startWallpaper() ? Vec4::rgba(1,1,1,.88f) : Vec4::hex(0x007aff);
+            putTextCmd(ctx, out, expanded ? "Show Less" : "Show All", colX + colW - 13, y + 13, 13, FontWeight::Regular, tint, 2, 1, pageClip);
+            putTextCmd(ctx, out, expanded ? "sf:chevron.up" : "sf:chevron.right", colX + colW - 4, y + 13, 10, FontWeight::Semibold, tint, 1, 1, pageClip);
         }
-        y += 26.0f + 24.0f;
-
-        float tileScale = colW / Metrics::kStartColumnW;
-        float cellW = Metrics::kFavCellW * tileScale;
-        float colGap = Metrics::kFavColGap * tileScale;
-        float iconSz = Metrics::kFavIconSize * tileScale;
-        float iconR = Metrics::kFavIconRadius * tileScale;
-
-        int count = startShowAll_ ? (int)favorites_.size() : std::min((int)favorites_.size(), 16);
-        for (int i = 0; i < count; ++i) {
-            int row = i / Metrics::kFavCols;
-            int col = i % Metrics::kFavCols;
-            float cx = colX + col * (cellW + colGap);
-            float cy = y + row * (Metrics::kFavCellH + Metrics::kFavRowGap);
-            Rect iconRect = {cx + (cellW - iconSz) * 0.5f, cy, iconSz, iconSz};
-
-            bool hov = iconRect.contains(mouse_);
-            if (hov && pointerDown_) iconRect = iconRect.inset(1.5f);
-
-            drawDomainIcon(ctx, out, renderer, favorites_[i].domain, favorites_[i].monogram,
-                           favorites_[i].brandColor, iconRect, iconR, 1, pageClip, 1.0f, true);
-            if (hov) {
-                Vec4 hovOverlay = Vec4::rgba(0, 0, 0, pointerDown_ ? 0.14f : 0.05f);
-                out.uiMainRects.push_back(makeRectCmd(ctx, iconRect, iconR, hovOverlay, {}, 0.0f, {}, 0.0f, 0.0f, pageClip));
-            }
-
-            putTextCmd(ctx, out, favorites_[i].title, cx + cellW * 0.5f, cy + iconSz + 14.0f,
-                       11.5f, FontWeight::Regular, primaryInk, 1, 1, pageClip);
-            if (!favorites_[i].line2.empty()) {
-                putTextCmd(ctx, out, favorites_[i].line2, cx + cellW * 0.5f, cy + iconSz + 27.0f,
-                           11.5f, FontWeight::Regular, primaryInk, 1, 1, pageClip);
-            }
-        }
-        int favRows = std::max(1, (count + Metrics::kFavCols - 1) / Metrics::kFavCols);
-        y += favRows * Metrics::kFavCellH + std::max(0, favRows - 1) * Metrics::kFavRowGap + 24.0f;
+        drawStartTiles(ctx, out, renderer, layout, pageClip);
     }
 
-    if (showRecentlyViewed_ && !recents_.empty()) {
+    if (layout.recent) {
+        y = layout.recentY;
         putTextCmd(ctx, out, "Recently Viewed", colX, y + 13.0f, 20.0f, FontWeight::Bold, hdrInk, 0, 1, pageClip);
-        y += 26.0f + 24.0f;
-
-        float cardGap = Metrics::kRecentCardGap;
-        float cardW = (colW - cardGap * 2.0f) / 3.0f;
         for (int i = 0; i < (int)recents_.size() && i < 3; ++i) {
-            Rect cardR = {colX + i * (cardW + cardGap), y, cardW, Metrics::kRecentCardH};
-            out.uiMainRects.push_back(makeRectCmd(ctx, cardR, Metrics::kRecentCardRadius, cardBg, cardBorder, 0.5f,
-                                                  {}, 0.0f, 0.0f, pageClip));
-
+            auto cardR = layout.card(i);
+            auto pillR = recentPill(cardR);
+            bool pressed = startPress_.recent && startPress_.source == i && cardR.contains(mouse_);
+            bool pill = pressed && startPress_.pill && pillR.contains(mouse_);
+            out.uiMainRects.push_back(makeRectCmd(ctx, cardR, Metrics::kRecentCardRadius,
+                Vec4::rgba(1, 1, 1, ctx.darkMode ? .10f : .78f), {}, 0, {}, 0, 0, pageClip));
+            if (pressed) {
+                auto overlay = ctx.darkMode ? Vec4::rgba(1, 1, 1, pill ? .04f : .10f) : Vec4::rgba(0, 0, 0, pill ? .03f : .08f);
+                out.uiMainRects.push_back(makeRectCmd(ctx, cardR, Metrics::kRecentCardRadius, overlay, {}, 0, {}, 0, 0, pageClip));
+            }
             Rect icoR = {cardR.x + 14.5f, cardR.y + 15.0f, Metrics::kRecentIconSize, Metrics::kRecentIconSize};
             drawDomainIcon(ctx, out, renderer, recents_[i].domain, "", recents_[i].brandColor,
                            icoR, 8.0f, 1, pageClip);
@@ -3833,34 +6403,31 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
                        13.0f, FontWeight::Semibold, primaryInk, 0, 1, pageClip);
             putTextCmd(ctx, out, "sf:clock", cardR.x + 20.0f, cardR.y + 98.0f,
                        10.5f, FontWeight::Regular, secondaryInk, 1, 1, pageClip);
-            putTextCmd(ctx, out, recents_[i].timeAgo, cardR.x + 30.0f, cardR.y + 98.0f,
+            putTextCmd(ctx, out, "Just now", cardR.x + 30.0f, cardR.y + 98.0f,
                        10.5f, FontWeight::Regular, secondaryInk, 0, 1, pageClip);
 
-            std::string pillTxt = std::to_string(recents_[i].tabCount) + (recents_[i].tabCount == 1 ? " Tab ›" : " Tabs ›");
-            float pillW = std::min(cardR.w - 29.0f, std::max(60.0f, (float)pillTxt.size() * 6.5f + 16.0f));
-            Rect pillR = {cardR.x + 14.5f, cardR.bottom() - 34.0f, pillW, 22.0f};
-            Vec4 pillBg = lerpVec4(Vec4::rgba(0, 0, 0, 0.055f), Vec4::rgba(1, 1, 1, 0.10f), dm);
-            out.uiMainRects.push_back(makeRectCmd(ctx, pillR, 11.0f, pillBg, {}, 0.0f, {}, 0.0f, 0.0f, pageClip));
-            putTextCmd(ctx, out, pillTxt, pillR.center().x, pillR.center().y,
-                       11.0f, FontWeight::Medium, primaryInk, 1, 1, pageClip);
+            auto pillBg = ctx.darkMode ? Vec4::rgba(1, 1, 1, pill ? .22f : .12f) : Vec4::rgba(0, 0, 0, pill ? .12f : .045f);
+            out.uiMainRects.push_back(makeRectCmd(ctx, pillR, 11, pillBg, {}, 0, {}, 0, 0, pageClip));
+            putTextCmd(ctx, out, "1 Tab", pillR.x + 9, pillR.center().y, 10.5f, FontWeight::Semibold, primaryInk, 0, 1, pageClip);
+            putTextCmd(ctx, out, "sf:chevron.right", pillR.right() - 11, pillR.center().y, 8.5f, FontWeight::Semibold, primaryInk, 1, 1, pageClip);
         }
-        y += Metrics::kRecentCardH + 24.0f;
     }
-
-    if (showPrivacyReport_) {
+    if (layout.privacy) {
+        y = layout.privacyY;
         putTextCmd(ctx, out, "Privacy Report", colX, y + 12.0f, 20.0f, FontWeight::Bold, hdrInk, 0, 1, pageClip);
-        y = privacyCardTop() - scrollY_;
+        y = layout.privacyY + 50;
 
         Rect privR = {colX, y, colW, Metrics::kPrivacyCardH};
         out.uiMainRects.push_back(makeRectCmd(ctx, privR, Metrics::kPrivacyCardRadius, cardBg, cardBorder, 0.5f,
                                               {}, 0.0f, 0.0f, pageClip));
 
+        bool tracking = settingsStore_.data().preventCrossSiteTracking;
         putTextCmd(ctx, out, "sf:shield.lefthalf.filled", privR.x + 40.0f, privR.y + 34.0f,
-                   28.0f, FontWeight::Regular, Vec4::rgba(0.20f, 0.78f, 0.35f, 1.0f), 1, 1, pageClip);
+                   28.0f, FontWeight::Regular, tracking ? Vec4::rgba(0.20f, 0.78f, 0.35f, 1.0f) : secondaryInk, 1, 1, pageClip);
 
-        putTextCmd(ctx, out, "Safarium prevents trackers from", privR.x + 24.0f, privR.y + 76.0f,
+        putTextCmd(ctx, out, tracking ? "Safarium prevents trackers from" : "Cross-site tracking prevention", privR.x + 24.0f, privR.y + 76.0f,
                    13.0f, FontWeight::Medium, primaryInk, 0, 1, pageClip);
-        putTextCmd(ctx, out, "profiling you.", privR.x + 24.0f, privR.y + 93.0f,
+        putTextCmd(ctx, out, tracking ? "profiling you." : "is turned off.", privR.x + 24.0f, privR.y + 93.0f,
                    13.0f, FontWeight::Medium, primaryInk, 0, 1, pageClip);
 
         putTextCmd(ctx, out, "Show More", privR.x + 24.0f, privR.bottom() - 20.0f,
@@ -3880,7 +6447,8 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
 
         putTextCmd(ctx, out, "Trackers prevented from", stat1.x + 12.0f, stat1.y + 17.0f, 11.5f, FontWeight::Regular, secondaryInk, 0, 1, pageClip);
         putTextCmd(ctx, out, "profiling you", stat1.x + 12.0f, stat1.y + 31.0f, 11.5f, FontWeight::Regular, secondaryInk, 0, 1, pageClip);
-        const auto& ps = privacyEngine_.summary();
+        const auto report = privacyEngine_.snapshot();
+        const auto& ps = *report;
         std::string preventedStr = std::to_string(ps.trackersPrevented);
         std::string pctStr = std::to_string(ps.websitesVisited > 0 ? ps.websitesPercent : 0) + "%";
 
@@ -3893,12 +6461,37 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
         Rect mostBox = {rx, stat1.bottom() + 8.0f, rw, 60.0f};
         out.uiMainRects.push_back(makeRectCmd(ctx, mostBox, 12.0f, tileBg, {}, 0.0f, {}, 0.0f, 0.0f, pageClip));
         putTextCmd(ctx, out, "Most contacted tracker", mostBox.x + 12.0f, mostBox.y + 14.0f, 11.0f, FontWeight::Regular, secondaryInk, 0, 1, pageClip);
-        if (!ps.mostContactedTracker.empty() && ps.mostContactedWebsites > 0) {
-            putTextCmd(ctx, out, ps.mostContactedTracker + " was prevented from profiling you across", mostBox.x + 12.0f, mostBox.y + 32.0f, 12.5f, FontWeight::Bold, primaryInk, 0, 1, pageClip);
-            putTextCmd(ctx, out, std::to_string(ps.mostContactedWebsites) + " websites", mostBox.x + 12.0f, mostBox.y + 47.0f, 12.5f, FontWeight::Bold, primaryInk, 0, 1, pageClip);
+        if (!ps.mostContactedTracker.empty()) {
+            int n = ps.mostContactedWebsites;
+            int blocked = ps.topTrackers.empty() ? 0 : ps.topTrackers.front().secondaryCount;
+            std::string detail = n ? std::to_string(n) + (n == 1 ? " website" : " websites") :
+                "(" + std::to_string(blocked) + (blocked == 1 ? " blocked request)" : " blocked requests)");
+            putTextCmd(ctx, out, ps.mostContactedTracker + " was prevented from profiling you" + (n ? " across" : ""), mostBox.x + 12.0f, mostBox.y + 32.0f, 12.5f, FontWeight::Bold, primaryInk, 0, 1, pageClip);
+            putTextCmd(ctx, out, detail, mostBox.x + 12.0f, mostBox.y + 47.0f, 12.5f, FontWeight::Bold, primaryInk, 0, 1, pageClip);
         } else {
-            putTextCmd(ctx, out, "No trackers encountered yet", mostBox.x + 12.0f, mostBox.y + 32.0f, 12.5f, FontWeight::Bold, primaryInk, 0, 1, pageClip);
-            putTextCmd(ctx, out, "Browse websites to populate your Privacy Report.", mostBox.x + 12.0f, mostBox.y + 47.0f, 11.5f, FontWeight::Regular, secondaryInk, 0, 1, pageClip);
+            putTextCmd(ctx, out, "No trackers prevented in the last 30 days", mostBox.x + 12, mostBox.y + 35, 12.5f, FontWeight::Bold, primaryInk, 0, 1, pageClip);
+        }
+    }
+
+    // Promote Start Page scrollable content to Backdrop tier (Pass 1) so scrolled tiles and cards
+    // genuinely flow under and blur behind drawScrollEdgeEffect and the floating toolbar pills.
+    const size_t baseBackdropRects = out.backdropRects.size();
+    for (size_t i = startImgBegin; i < out.images.size(); ++i) {
+        if (out.images[i].style.layer == ImageLayer::Main) {
+            out.images[i].style.layer = ImageLayer::Backdrop;
+            out.images[i].afterRects = baseBackdropRects +
+                (out.images[i].afterRects >= startRectBegin ? out.images[i].afterRects - startRectBegin : 0);
+        }
+    }
+    if (out.uiMainRects.size() > startRectBegin) {
+        out.backdropRects.insert(out.backdropRects.end(),
+                                 out.uiMainRects.begin() + startRectBegin, out.uiMainRects.end());
+        out.uiMainRects.resize(startRectBegin);
+    }
+    for (size_t i = startTextBegin; i < out.texts.size(); ++i) {
+        if (out.texts[i].tier == 1) {
+            out.texts[i].tier = 0;
+            out.texts[i].snapToPixels = false;
         }
     }
 
@@ -3912,107 +6505,241 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
 }
 
 void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, const ThemeColors&) {
-    Rect cb = contentBounds();
-    float findExtra = (findBarOpen_ || findBarHiding_) ? std::max(0.0f, Metrics::kFindBarH + 6.0f + findBarSlideY_) : 0.0f;
-    float topY = Metrics::kToolbarHeight + findExtra;
-    Rect webR = webFullscreen_
-        ? Rect{0.0f, 0.0f, vpW_, vpH_}
-        : Rect{cb.x, topY, cb.w, std::max(1.0f, vpH_ - topY)};
+    const Rect webR = webBounds();
 
     syncWebTabsSize();
     if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size()) {
         auto& slot = webTabs_[bar_.selected];
-        if (!slot.tab && WebEngine::shared().isAvailable() &&
+        if (rendererRef_) {
+            if (slot.failure.bannerHeight()) slot.failure.drawBanner(ctx, out, *rendererRef_, pageBannerBounds());
+            if (slot.failure.error()) {
+                slot.failure.drawError(ctx, out, *rendererRef_, webR);
+                return;
+            }
+        }
+        if (!slot.tab && WebEngine::shared().canCreateTabs() &&
             bar_.selected < (int)bar_.tabs.size()) {
             const auto& u = bar_.tabs[bar_.selected].address;
             if (!u.empty() && u.rfind("safarium://", 0) != 0) {
                 ensureWebTabFor(bar_.selected, u);
             }
         }
-        if (slot.tab) {
-            slot.tab->consumeFrame(slot.frame);
+        if (slot.tab && rendererRef_ && slot.tab->drawNativePage(ctx,out,*rendererRef_,webR)) return;
+        if (slot.tab && slot.tab->consumeFrame(slot.frame) && !slot.isLoading && swipe_.isHoldingCommittedSnapshot())
+            swipe_.finishTransitionRevealIfNeeded();
+        if (drawSwipe(ctx, out, webR, slot)) {
+            if (!webFullscreen_ && webR.y > 0.f) {
+                const auto background = slot.pageBackground.w > 0 ? slot.pageBackground :
+                    Vec4::hex(ctx.darkMode ? 0x161618 : 0xffffff);
+                out.backdropRects.push_back(makeRectCmd(ctx, {webR.x, 0.f, webR.w, webR.y}, 0.f,
+                                                        webTopEdgeColor(slot.frame, background)));
+            }
+            return;
         }
         if (slot.frame) {
             ImageStyle st;
-            st.layer = ImageLayer::Main;
+            st.layer = ImageLayer::Backdrop;
             st.scale = ImageScale::Stretch;
             st.opacity = 1.0f;
-            out.drawImage(slot.frame, webR, st);
+            const float scale = webFullscreen_ ? 1 : std::min(1.f,overshoot_.value);
+            const auto pageBg = slot.pageBackground.w > 0 ? slot.pageBackground :
+                Vec4::hex(ctx.darkMode ? 0x161618 : 0xffffff);
+            const float frameWidth = slot.frame.width() / 2.f;
+            const float frameHeight = slot.frame.height() / 2.f;
+            const float shiftY = webFullscreen_ ? 0 : pullRefresh_.overscrollOffset() + elastic_.overscrollY();
+            if (!webFullscreen_) {
+                // Fill full height behind toolbar with page background so scroll-under-toolbar blur
+                // carries the page's color seamlessly.
+                out.backdropRects.push_back(makeRectCmd(ctx, {webR.x, 0.f, webR.w, vpH_}, 0.f, pageBg));
+            } else {
+                // Cinema-black backdrop eliminates white bars/flashes in fullscreen mode.
+                out.backdropRects.push_back(makeRectCmd(ctx, webR, 0.f, Vec4::rgba(0.f, 0.f, 0.f, 1.f)));
+            }
+            if (!webFullscreen_ && webR.y > 1.f && scale >= 0.99f) {
+                const Vec4 chromeColor = webTopEdgeColor(slot.frame, pageBg);
+                out.backdropRects.push_back(makeRectCmd(ctx, {webR.x, 0.f, webR.w, webR.y}, 0.f, chromeColor));
+            }
+            // CEF clips each paint at its viewport. Keep the rows that just
+            // scrolled out so either material can sample behind the toolbar.
+            auto& history = toolbarHistory_;
+            const int depth = int(std::round(webR.y * 2));
+            const float underlap = settingsStore_.data().refractiveGlassToolbar ? toolbarGlassUnderlap : 0.f;
+            const bool underToolbar = !webFullscreen_ && webR.y == Metrics::kToolbarHeight - underlap;
+            const bool zooming = pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching;
+            if (underToolbar && depth > 0 && !zooming &&
+                slot.frame.height() >= depth && scale == 1 && !slot.failure.error()) {
+                const int width = slot.frame.width();
+                const int height = slot.frame.height();
+                // A single CEF paint can combine several wheel events. Cover
+                // a 230-point jump plus enough overlap for motion matching.
+                const int capacity = depth * 6;
+                const int ahead = std::min(height, capacity);
+                const size_t stride = size_t(width) * 4;
+                const auto pixels = slot.frame.pixels();
+                const float vpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
+                const float ratio = slot.viewport.height > 0 ? height * vpScale / slot.viewport.height : 2.f;
+                const int offset = int(std::round(slot.viewport.y * ratio));
+                const bool scaleChanged = std::abs(history.scale - ratio) > .01f;
+                const int dxPx = history.width == width ? int(std::round((slot.viewport.x - history.x) * ratio)) : 0;
+                if (history.slot != slot.slotId || history.navigation != slot.navigationRevision ||
+                    history.width != width || history.height != height || history.rows.size() != stride * (capacity + ahead) ||
+                    scaleChanged || std::abs(dxPx) >= width / 2 || history.zoomPercent != zoomPercent_) {
+                    history = {slot.slotId, slot.navigationRevision, width, height, offset, 0,
+                               slot.viewport.x, ratio, zoomPercent_, {}, {}};
+                    history.rows.resize(stride * (capacity + ahead));
+                } else if (dxPx != 0) {
+                    // Horizontal pan while zoomed in: shift cached rows horizontally instead of wiping them.
+                    auto* rows = history.rows.data();
+                    const int totalRows = capacity + ahead;
+                    const int shift = std::abs(dxPx);
+                    const size_t copyBytes = size_t(width - shift) * 4;
+                    for (int y = 0; y < totalRows; ++y) {
+                        auto* row = rows + size_t(y) * stride;
+                        if (dxPx > 0) {
+                            std::memmove(row, row + size_t(shift) * 4, copyBytes);
+                            const uint8_t* edge = row + copyBytes - 4;
+                            for (int x = width - shift; x < width; ++x) std::memcpy(row + size_t(x) * 4, edge, 4);
+                        } else {
+                            std::memmove(row + size_t(shift) * 4, row, copyBytes);
+                            const uint8_t* edge = row + size_t(shift) * 4;
+                            for (int x = 0; x < shift; ++x) std::memcpy(row + size_t(x) * 4, edge, 4);
+                        }
+                    }
+                    history.x = slot.viewport.x;
+                    if (history.available) {
+                        auto data = std::span<const uint8_t>(rows + (capacity - depth) * stride, depth * stride);
+                        if (!history.strip.update(data, PixelFormat::PremultipliedRGBA8))
+                            history.strip = Image::fromPixels(width, depth, data, PixelFormat::PremultipliedRGBA8);
+                    }
+                }
+                auto* rows = history.rows.data();
+                // CEF reports the scroll position and paints asynchronously.
+                // Align overlapping scanlines before advancing the cached strip.
+                const auto* previous = rows + capacity * stride;
+                int delta = offset - history.offset;
+                const bool changed = std::memcmp(previous, pixels.data(), ahead * stride) != 0;
+                // A fixed sidebar stays in screen coordinates. Exclude unchanged
+                // edge columns from motion matching and extend only their top
+                // background into the newly exposed rows, never their icons.
+                auto fixedEdge = [&](bool right) {
+                    int span = width / 4;
+                    for (int y = 0; y < ahead && span; ++y) {
+                        while (span) {
+                            const size_t at = y * stride + (right ? width - span : 0) * 4;
+                            if (std::memcmp(previous + at, pixels.data() + at, span * 4) == 0) break;
+                            span = std::max(0, span - 8);
+                        }
+                    }
+                    return span;
+                };
+                if (changed && offset > 0) {
+                    history.fixedLeft = fixedEdge(false);
+                    history.fixedRight = fixedEdge(true);
+                }
+                const int left = history.fixedLeft, right = history.fixedRight;
+                if (offset <= 0) {
+                    // A repaint or navigation at the top can resemble a scroll.
+                    // Seed the next comparison with this frame, without keeping
+                    // any pixels from above the document origin.
+                    history.available = 0;
+                    history.fixedLeft = history.fixedRight = 0;
+                    history.offset = offset;
+                    delta = 0;
+                } else if (!changed) {
+                    // A solid stretch of page can keep producing identical
+                    // frames long after a colored edge has left the viewport.
+                    // Move those rows by the reported scroll distance. With
+                    // visible detail, wait for the corresponding CEF paint.
+                    const auto* center = previous + left * 4;
+                    for (int y = 1; delta && y < ahead; ++y)
+                        if (std::memcmp(center, center + y * stride, (width - left - right) * 4) != 0)
+                            delta = 0;
+                } else if (ahead >= 64 && std::abs(delta) <= ahead && dxPx == 0) {
+                    // Bound motion matching around the reported scroll delta so flat white
+                    // regions cannot hallucinate a jump from far down the page.
+                    const int lo = std::max(-depth, delta - depth);
+                    const int hi = std::min(ahead - 48, delta + depth);
+                    int best = delta;
+                    int bestError = 1 << 29;
+                    const int samples = 8;
+                    for (int dy = lo; dy <= hi; ++dy) {
+                        const int start = std::max(0, -dy);
+                        const int overlap = ahead - std::abs(dy);
+                        if (overlap < 32) continue;
+                        int error = std::abs(dy - delta) * 2;
+                        for (int i = 0; i < samples && error < bestError; ++i) {
+                            int y = start + (2*i+1) * overlap / (2*samples);
+                            auto* a = previous + (y + dy) * stride;
+                            auto* b = pixels.data() + y * stride;
+                            for (int x = width / 96; x < width - right; x += std::max(1, width / 48)) {
+                                if (x < left) continue;
+                                for (int c = 0; c < 3; ++c)
+                                    error += std::abs(a[4*x+c] - b[4*x+c]);
+                            }
+                        }
+                        if (error < bestError) { best = dy; bestError = error; }
+                    }
+                    if (bestError < 48 * samples * 3 * 6) delta = best;
+                }
+                // Keep the offset paired with the stored rows when the
+                // scroll notification arrives before its matching paint.
+                if (changed || delta != 0) history.offset = offset;
+                if (delta != 0) {
+                    if (delta > ahead || delta <= -history.available) {
+                        history.available = 0;
+                    } else if (delta > 0) {
+                        std::memmove(rows, rows + delta * stride, capacity * stride);
+                        for (int y = capacity - delta; y < capacity && (left || right); ++y) {
+                            auto* row = rows + y * stride;
+                            if (left) std::memcpy(row, pixels.data(), left * 4);
+                            if (right) std::memcpy(row + stride - right * 4, pixels.data() + stride - right * 4, right * 4);
+                        }
+                        history.available = std::min(capacity, history.available + delta);
+                    } else {
+                        std::memmove(rows - delta * std::ptrdiff_t(stride), rows, (capacity + delta) * stride);
+                        history.available += delta;
+                    }
+                    if (history.available) {
+                        auto data = std::span<const uint8_t>(previous - depth * stride, depth * stride);
+                        if (!history.strip.update(data, PixelFormat::PremultipliedRGBA8))
+                            history.strip = Image::fromPixels(width, depth, data, PixelFormat::PremultipliedRGBA8);
+                    }
+                }
+                if (changed) std::memcpy(rows + capacity * stride, pixels.data(), ahead * stride);
+                // Translate the retained rows and live page together. During a
+                // bottom bounce the live frame can cover the entire toolbar.
+                const float seam = webR.y + shiftY;
+                if (history.available && shiftY <= 0 && seam > 0) {
+                    auto glass = st;
+                    const float visible = std::min(seam, history.available * .5f);
+                    glass.clipRect = {webR.x, seam - visible, webR.w, visible};
+                    out.drawImage(history.strip, {webR.x, shiftY, frameWidth, webR.y}, glass);
+                }
+            } else if (history.width) {
+                history = {};
+            }
+            const float clipTop = underToolbar ? 0.f : webR.y;
+            st.clipRect = {webR.x, clipTop, webR.w, webR.bottom() - clipTop};
+            out.drawImage(slot.frame, {webR.x + (overshootAnchor_.x-webR.x)*(1-scale),
+                                       webR.y + shiftY
+                                           + (overshootAnchor_.y-webR.y)*(1-scale),
+                                       frameWidth*scale, frameHeight*scale}, st);
+            if (!webFullscreen_ && shiftY > .05f) {
+                out.backdropRects.push_back(makeRectCmd(ctx,
+                    {webR.x, webR.y, webR.w, std::min(webR.h, shiftY)}, 0.f, pageBg));
+            }
+            if (!webFullscreen_ && pullRefresh_.isActive()) {
+                pullRefresh_.draw(ctx, out, webR, pageBg, false);
+            }
+            if (dust_.active()) dust_.draw(ctx,out,webR,time_);
             return;
         }
     }
 
     // Clean native page backdrop while CEF paints its first frame
     Vec4 pageBg = ctx.darkMode ? Vec4::hex(0x161618) : Vec4::hex(0xFFFFFF);
-    out.uiMainRects.push_back(makeRectCmd(ctx, webR, 0.0f, pageBg));
-}
-
-void SafariumApp::drawHistoryPage(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors& tc) {
-    Rect cb = contentBounds();
-    float padX = std::max(36.0f, (cb.w - 780.0f) * 0.5f);
-    float colW = std::min(780.0f, cb.w - 72.0f);
-    float colX = cb.x + padX;
-    Vec4 clip = {cb.x, Metrics::kToolbarHeight, cb.w, vpH_ - Metrics::kToolbarHeight};
-
-    float topY = Metrics::kToolbarHeight + 28.0f;
-    putTextCmd(ctx, out, "History", colX, topY + 14.0f, 26.0f, FontWeight::Bold, tc.textPrimary, 0, 1, clip);
-    std::string countStr = std::to_string(historyStore_.entries().size()) + " items";
-    putTextCmd(ctx, out, countStr, colX + 108.0f, topY + 16.0f, 13.0f, FontWeight::Regular, tc.textSecondary, 0, 1, clip);
-
-    historyClearBtnRect_ = {colX + colW - 118.0f, topY, 118.0f, 28.0f};
-    drawPushButton(ctx, out, historyClearBtnRect_, "Clear History…",
-                   historyClearBtnRect_.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle,
-                   tc.textPrimary, clip, false, 7.0f);
-
-    historySearchRect_ = {colX, topY + 42.0f, colW, 32.0f};
-    Vec4 searchBg = ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.08f) : Vec4::rgba(0, 0, 0, 0.055f);
-    out.uiMainRects.push_back(makeRectCmd(ctx, historySearchRect_, 10.0f, searchBg, tc.separator, 0.5f, {}, 0.0f, 0.0f, clip));
-    putTextCmd(ctx, out, "sf:magnifyingglass", historySearchRect_.x + 16.0f, historySearchRect_.center().y, 13.0f, FontWeight::Regular, tc.textSecondary, 1, 1, clip);
-    std::string hq = historySearchEdit_.text;
-    putTextCmd(ctx, out, hq.empty() ? "Search History" : hq, historySearchRect_.x + 32.0f, historySearchRect_.center().y,
-               13.0f, FontWeight::Regular, hq.empty() ? tc.textSecondary : tc.textPrimary, 0, 1, clip);
-
-    auto results = historyStore_.search(hq, 120);
-    float listTop = historySearchRect_.bottom() + 14.0f;
-    float rowH = 44.0f;
-    Rect listView = {colX, listTop, colW, std::max(80.0f, vpH_ - listTop - 16.0f)};
-    historyScroll_.frame = listView;
-    historyScroll_.contentSize = {colW, (float)results.size() * rowH + 16.0f};
-    float sy = historyScroll_.offset().y;
-    Vec4 listClip = {listView.x, listView.y, listView.w, listView.h};
-
-    historyRowRects_.clear();
-    historyDeleteRects_.clear();
-    for (size_t i = 0; i < results.size(); ++i) {
-        Rect rr = {colX, listTop + (float)i * rowH - sy, colW, rowH - 4.0f};
-        if (rr.bottom() < listView.y - 40.0f || rr.y > listView.bottom() + 40.0f) continue;
-        bool hov = rr.contains(mouse_);
-        out.uiMainRects.push_back(makeRectCmd(ctx, rr, 10.0f,
-            hov ? (ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.09f) : Vec4::rgba(0, 0, 0, 0.055f))
-                : (ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.03f) : Vec4::rgba(0, 0, 0, 0.02f)),
-            {}, 0.0f, {}, 0.0f, 0.0f, listClip));
-
-        std::string host = BrowserSettingsStore::normalizeHost(results[i].url);
-        Rect icoR = {rr.x + 10.0f, rr.center().y - 11.0f, 22.0f, 22.0f};
-        drawDomainIcon(ctx, out, renderer, host, host.empty() ? "W" : host.substr(0, 1), 0x007AFF, icoR, 5.0f, 1, listClip);
-
-        std::string title = results[i].title;
-        if (title.size() > 62) title = title.substr(0, 59) + "…";
-        putTextCmd(ctx, out, title, rr.x + 42.0f, rr.y + 14.0f, 13.0f, FontWeight::Medium, tc.textPrimary, 0, 1, listClip);
-        std::string sub = host + "  •  " + std::to_string(results[i].visitCount) + (results[i].visitCount == 1 ? " visit" : " visits");
-        putTextCmd(ctx, out, sub, rr.x + 42.0f, rr.y + 30.0f, 11.0f, FontWeight::Regular, tc.textSecondary, 0, 1, listClip);
-
-        std::string ts = HistoryStore::formatRelativeTime(results[i].lastVisitedUnix);
-        putTextCmd(ctx, out, ts, rr.right() - 40.0f, rr.center().y, 11.5f, FontWeight::Regular, tc.textSecondary, 2, 1, listClip);
-
-        Rect delR = {rr.right() - 28.0f, rr.center().y - 10.0f, 20.0f, 20.0f};
-        if (hov) {
-            putTextCmd(ctx, out, "sf:xmark", delR.center().x, delR.center().y, 10.0f, FontWeight::Medium, tc.textSecondary, 1, 1, listClip);
-        }
-        historyRowRects_.push_back({results[i].url, rr});
-        historyDeleteRects_.push_back({results[i].url, delR});
-    }
-    historyScroll_.draw(ctx, out);
+    out.backdropRects.push_back(makeRectCmd(ctx, {webR.x, 0.f, webR.w, vpH_}, 0.0f, pageBg));
+    if (!webFullscreen_ && pullRefresh_.isActive()) pullRefresh_.draw(ctx, out, webR, pageBg);
 }
 
 void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& renderer) {
@@ -4068,7 +6795,7 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
         back.customLeading = [this, &ctx, navBtnBg, navBtnHov, primaryInk](const SidebarCustomContext& sc) {
             Rect br = {sc.rect.x, sc.rect.center().y - 13.0f, 26.0f, 26.0f};
             sidebarBackBtnRect_ = br;
-            sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, br, 13.0f, br.contains(mouse_) ? navBtnHov : navBtnBg, {}, 0.0f, {}, 0.0f, 0.0f, sc.clip));
+            sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, br, 13.0f, sidebarHeaderPress_ == 1 && br.contains(mouse_) ? navBtnHov : navBtnBg, {}, 0.0f, {}, 0.0f, 0.0f, sc.clip));
             putTextCmd(ctx, sc.drawList, "sf:chevron.backward", br.center().x - 0.5f, br.center().y,
                        12.5f, FontWeight::Semibold, primaryInk, 1, sc.tier, sc.clip);
         };
@@ -4076,7 +6803,7 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
             back.customTrailing = [this, &ctx, navBtnBg, navBtnHov, primaryInk](const SidebarCustomContext& sc) {
                 Rect mr = {sc.rect.right() - 26.0f, sc.rect.center().y - 13.0f, 26.0f, 26.0f};
                 sidebarMoreBtnRect_ = mr;
-                sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, mr, 13.0f, mr.contains(mouse_) ? navBtnHov : navBtnBg, {}, 0.0f, {}, 0.0f, 0.0f, sc.clip));
+                sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, mr, 13.0f, (sidebarHeaderPress_ == 2 && mr.contains(mouse_)) || sidebarMenu_.isOpen() ? navBtnHov : navBtnBg, {}, 0.0f, {}, 0.0f, 0.0f, sc.clip));
                 putTextCmd(ctx, sc.drawList, "sf:ellipsis", mr.center().x, mr.center().y,
                            13.0f, FontWeight::Medium, primaryInk, 1, sc.tier, sc.clip);
             };
@@ -4185,7 +6912,7 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
 
         // 4. `Tab Groups` section (shown when multiple tab groups exist)
         const auto& groups = tabGroupStore_.groups();
-        if (groups.size() > 1) {
+        if (!privateMode_ && groups.size() > 1) {
             SidebarItem grpHdr = SidebarItem::sectionHeader("Tab Groups");
             grpHdr.style.height = 30.0f;
             grpHdr.style.padLeft = 7.0f;
@@ -4477,7 +7204,10 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
     float bgAlpha = clampf(p * 30.0f, 0.0f, 1.0f);
     Vec4 ovBg = lerpVec4(Vec4::rgba(0.894f, 0.894f, 0.894f, bgAlpha),
                          Vec4::rgba(0.110f, 0.110f, 0.118f, bgAlpha), dm);
-    out.uiMainRects.push_back(makeRectCmd(ctx, {cb.x, 0.0f, cb.w, vpH_}, 0.0f, ovBg));
+    // The Swift overview has a separate toolbar backdrop. Painting it in
+    // the main UI layer covers the glass surfaces while leaving their icons.
+    out.backdropRects.push_back(makeRectCmd(ctx, {cb.x, 0.f, cb.w, pageTop()}, 0.f, ovBg));
+    out.uiMainRects.push_back(makeRectCmd(ctx, {cb.x, pageTop(), cb.w, vpH_ - pageTop()}, 0.f, ovBg));
 
     float kCur = overviewAnimating_ ? overviewKCur_ : 1.0f;
     Rect anchorDoc = overviewAnimating_ ? overviewAnchorDoc_ : Rect{0, 0, 1, 1};
@@ -4489,32 +7219,84 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
                 r.w * kCur, r.h * kCur};
     };
 
-    Vec4 ovClip = {cb.x, Metrics::kToolbarHeight, cb.w, vpH_ - Metrics::kToolbarHeight};
+    Vec4 ovClip = {cb.x, pageTop(), cb.w, vpH_ - pageTop()};
     float headerAlpha = clampf((p - 0.58f) / 0.42f, 0.0f, 1.0f);
     float cardRadius = 11.0f * p;
 
-    std::vector<int> visTabs;
-    std::string ovQ = overviewSearchEdit_.text;
-    for (char& ch : ovQ) ch = (char)std::tolower((unsigned char)ch);
-    for (int i = 0; i < (int)bar_.tabs.size(); ++i) {
-        if (ovQ.empty()) { visTabs.push_back(i); continue; }
-        std::string tl = bar_.tabs[i].title, al = bar_.tabs[i].address;
-        for (char& ch : tl) ch = (char)std::tolower((unsigned char)ch);
-        for (char& ch : al) ch = (char)std::tolower((unsigned char)ch);
-        if (tl.find(ovQ) != std::string::npos || al.find(ovQ) != std::string::npos) visTabs.push_back(i);
-    }
-    for (int slot = 0; slot < (int)visTabs.size(); ++slot) {
-        int i = visTabs[slot];
-        bool isZoomCard = overviewAnimating_ && (i == bar_.selected);
-        Rect cardR = xform(g.cardRect(slot));
-        float hh = Metrics::kOverviewCardHeaderH * kCur;
-        Rect bodyR = {cardR.x, cardR.y + hh, cardR.w, std::max(4.0f, cardR.h - hh)};
-        if (isZoomCard) {
-            bodyR = overviewZoomRect_;
-            cardR = {bodyR.x, bodyR.y - hh, bodyR.w, hh + bodyR.h};
+    // Reuse the real native page drawing commands for the thumbnail. Transform their
+    // coordinates and clips uniformly around the same page surface as Chromium.
+    std::optional<DrawList> startPage, historyPage;
+    auto appendPage = [&](const DrawList& page,Rect body,Vec4 bodyClip,float opacity) {
+        const Rect full = overviewPageRect();
+        const float scale = body.w / std::max(1.f,full.w);
+        auto transform = [&](Rect r) {
+            return Rect{body.x+(r.x-full.x)*scale,body.y+(r.y-full.y)*scale,r.w*scale,r.h*scale};
+        };
+        auto clip = [&](Vec4 c) {
+            Rect r = c.z>0 && c.w>0 ? transform({c.x,c.y,c.z,c.w}) :
+                Rect{bodyClip.x,bodyClip.y,bodyClip.z,bodyClip.w};
+            float x=std::max(r.x,bodyClip.x), y=std::max(r.y,bodyClip.y);
+            return Vec4{x,y,std::max(0.f,std::min(r.right(),bodyClip.x+bodyClip.z)-x),
+                        std::max(0.f,std::min(r.bottom(),bodyClip.y+bodyClip.w)-y)};
+        };
+        auto appendRects = [&](const std::vector<UIRectCmdGPU>& rects,ImageLayer layer) {
+            const auto offset = out.uiMainRects.size();
+            // Preserve the library's image/rectangle ordering on the thumbnail surface.
+            std::vector<size_t> indices{offset};
+            for (auto r : rects) {
+                auto c=clip(r.clipRect);
+                if(c.z>0 && c.w>0) {
+                    auto screen=transform({r.x,r.y,r.w,r.h});
+                    r.x=screen.x;r.y=screen.y;r.w=screen.w;r.h=screen.h;
+                    r.radius*=scale;r.borderWidth*=scale;r.shadowBlur*=scale;r.shadowOffsetY*=scale;
+                    r.fillColor.w*=opacity;r.borderColor.w*=opacity;r.shadowColor.w*=opacity;
+                    r.clipRect=c;
+                    out.uiMainRects.push_back(r);
+                }
+                indices.push_back(out.uiMainRects.size());
+            }
+            for(auto image:page.images) if(image.style.layer==layer) {
+                auto c=clip(image.style.clipRect);
+                if(c.z<=0||c.w<=0)continue;
+                image.frame=transform(image.frame);image.style.clipRect=c;
+                image.style.radius*=scale;image.style.opacity*=opacity;image.style.layer=ImageLayer::Main;
+                image.afterRects=indices[std::min(image.afterRects,indices.size()-1)];
+                out.images.push_back(std::move(image));
+            }
+        };
+        appendRects(page.backdropRects,ImageLayer::Backdrop);
+        appendRects(page.uiMainRects,ImageLayer::Main);
+        appendRects(page.uiOverlayRects,ImageLayer::Overlay);
+        for(auto label:page.texts) {
+            auto c=clip(label.clipRect);
+            if(c.z<=0||c.w<=0)continue;
+            label.x=body.x+(label.x-full.x)*scale;
+            label.y=body.y+(label.y-full.y)*scale;
+            label.drawScale*=scale;label.color.w*=opacity;label.clipRect=c;label.tier=1;
+            out.texts.push_back(std::move(label));
         }
+    };
+    auto visTabs = overviewVisibleTabs();
+    std::vector<int> order(visTabs.size());
+    for(int i=0;i<int(order.size());++i)order[i]=i;
+    if(overviewAnimating_) {
+        auto target=std::find(visTabs.begin(),visTabs.end(),pinchCard_);
+        if(target!=visTabs.end()) {
+            const int pos=int(target-visTabs.begin());
+            std::erase(order,pos);order.push_back(pos);
+        }
+    }
+    for (int slot : order) {
+        int i = visTabs[slot];
+        bool isZoomCard = overviewAnimating_ && (i == (pinchCard_ >= 0 ? pinchCard_ : bar_.selected));
+        Rect cardR = xform(g.cardRect(slot));
+        const float hh = Metrics::kOverviewCardHeaderH * kCur;
+        Rect bodyR = {cardR.x, cardR.y + hh, cardR.w, std::max(4.0f, cardR.h - hh)};
+        if (isZoomCard) bodyR = overviewZoomRect_;
+        const float visibleHeader = hh * headerAlpha;
+        cardR = {bodyR.x,bodyR.y-visibleHeader,bodyR.w,bodyR.h+visibleHeader};
         if (cardR.right() < cb.x - 40.0f || cardR.x > vpW_ + 40.0f ||
-            cardR.bottom() < Metrics::kToolbarHeight - 40.0f || cardR.y > vpH_ + 40.0f) {
+            cardR.bottom() < pageTop() - 40.0f || cardR.y > vpH_ + 40.0f) {
             continue;
         }
         bool hov = (!overviewAnimating_ && p > 0.95f) && cardR.contains(mouse_);
@@ -4522,18 +7304,20 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
 
         Vec4 cardBg = lerpVec4(Vec4::rgba(1.0f, 1.0f, 1.0f, cardA),
                                Vec4::rgba(0.173f, 0.173f, 0.180f, cardA), dm);
-        Vec4 shadowCol = Vec4::rgba(0, 0, 0, (hov ? 0.07f : 0.025f) * p);
-        out.uiMainRects.push_back(makeRectCmd(ctx, cardR, cardRadius, cardBg, {}, 0.0f, shadowCol,
-                                              hov ? 8.0f : 4.0f, 1.0f, ovClip));
+        Vec4 shadowCol = Vec4::rgba(0, 0, 0, 0.05f * p);
+        out.uiMainRects.push_back(makeRectCmd(ctx, cardR, cardRadius*kCur, cardBg, {}, 0.0f, shadowCol,
+                                              4.0f, 1.0f, ovClip));
 
         if (headerAlpha > 0.01f) {
             Vec4 titleCol = lerpVec4(Vec4::rgba(0.15f, 0.15f, 0.17f, headerAlpha),
                                      Vec4::rgba(1, 1, 1, 0.92f * headerAlpha), dm);
-            putTextCmd(ctx, out, bar_.tabs[i].title, cardR.center().x, cardR.y + hh * 0.5f,
-                       12.0f, FontWeight::Semibold, titleCol, 1, 1, ovClip, kCur);
+            Vec4 titleClip{cardR.x + 26.f * kCur, cardR.y,
+                           std::max(0.f, cardR.w - 52.f * kCur), hh};
+            putTextCmd(ctx, out, bar_.tabs[i].title, cardR.center().x, bodyR.y - hh * 0.5f,
+                       12.0f, FontWeight::Semibold, titleCol, 1, 1, titleClip, kCur);
 
             if (bar_.tabs.size() > 1) {
-                Rect closeR = {cardR.x + 6.0f * kCur, cardR.y + (hh - 16.0f * kCur) * 0.5f, 16.0f * kCur, 16.0f * kCur};
+                Rect closeR = {cardR.x + 6.0f * kCur, bodyR.y - (hh + 16.f*kCur)*.5f, 16.0f * kCur, 16.0f * kCur};
                 Vec4 xCol = lerpVec4(Vec4::rgba(0, 0, 0, (hov ? 1.0f : 0.62f) * headerAlpha),
                                      Vec4::rgba(1, 1, 1, (hov ? 1.0f : 0.76f) * headerAlpha), dm);
                 putTextCmd(ctx, out, "sf:xmark", closeR.center().x, closeR.center().y,
@@ -4544,34 +7328,68 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
         Vec4 bodyClip = {std::max(ovClip.x, bodyR.x), std::max(ovClip.y, bodyR.y),
                          std::max(0.0f, std::min(ovClip.x + ovClip.z, bodyR.right()) - std::max(ovClip.x, bodyR.x)),
                          std::max(0.0f, std::min(ovClip.y + ovClip.w, bodyR.bottom()) - std::max(ovClip.y, bodyR.y))};
-        if (bar_.tabs[i].address.empty()) {
-            Vec4 pageBg = lerpVec4(Vec4::rgba(0.875f, 0.875f, 0.882f, cardA),
-                                   Vec4::rgba(0.110f, 0.110f, 0.118f, cardA), dm);
-            out.uiMainRects.push_back(makeRectCmd(ctx, bodyR, 0.0f, pageBg, {}, 0.0f, {}, 0.0f, 0.0f, ovClip));
-            float s = bodyR.w / std::max(320.0f, cb.w);
-            float colW = std::min(Metrics::kStartColumnW, cb.w - 48.0f) * s;
-            float colX = bodyR.x + (bodyR.w - colW) * 0.5f;
-            float topY = bodyR.y + 42.0f * s;
-            float favY = topY + 34.0f * s;
-            float iconSz = Metrics::kFavIconSize * s;
-            float colStep = (colW - iconSz) / 7.0f;
-            float rowStep = (Metrics::kFavCellH + Metrics::kFavRowGap) * s;
-            for (int fi = 0; fi < 16 && fi < (int)favorites_.size(); ++fi) {
-                int fr = fi / 8, fc = fi % 8;
-                Rect mr = {colX + fc * colStep, favY + fr * rowStep, iconSz, iconSz};
-                drawDomainIcon(ctx, out, renderer, favorites_[fi].domain, favorites_[fi].monogram,
-                               favorites_[fi].brandColor, mr, Metrics::kFavIconRadius * s, 1, bodyClip, cardA);
+        if (bodyClip.z <= 0 || bodyClip.w <= 0) continue;
+        if (bar_.tabs[i].address.empty() || bar_.tabs[i].address == "safarium://history") {
+            const bool start=bar_.tabs[i].address.empty();
+            auto& cached=start?startPage:historyPage;
+            if (!cached) {
+                cached.emplace();
+                auto neutral=ctx;
+                neutral.mouse={-1000,-1000};neutral.pointerDown=false;
+                if(start) {
+                    const auto full=overviewPageRect();
+                    auto bg=lerpVec4(Vec4::hex(0xDFDFE1),Vec4::hex(0x1C1C1E),dm);
+                    cached->backdropRects.push_back(makeRectCmd(neutral,full,0,bg));
+                    if(auto wallpaper=startWallpaper()) {
+                        ImageStyle style; style.layer=ImageLayer::Backdrop;style.scale=ImageScale::Fill;
+                        cached->drawImage(wallpaper,full,style);
+                        cached->backdropRects.push_back(makeRectCmd(neutral,full,0,Vec4::rgba(0,0,0,.14f)));
+                    }
+                    drawStartPage(neutral,*cached,renderer,tc);
+                } else drawHistoryPage(neutral,*cached,renderer,tc);
             }
+            appendPage(*cached,bodyR,bodyClip,cardA);
         } else {
-            Vec4 pageBg = lerpVec4(Vec4::rgba(0.98f, 0.98f, 0.99f, cardA),
-                                   Vec4::rgba(0.11f, 0.11f, 0.12f, cardA), dm);
-            out.uiMainRects.push_back(makeRectCmd(ctx, bodyR, 0.0f, pageBg, {}, 0.0f, {}, 0.0f, 0.0f, ovClip));
+            if(i<int(webTabs_.size())&&webTabs_[i].tab){
+                DrawList native;
+                if(webTabs_[i].tab->drawNativePage(ctx,native,renderer,overviewPageRect())){
+                    appendPage(native,bodyR,bodyClip,cardA);continue;
+                }
+            }
+            Vec4 pageBg = lerpVec4(Vec4::rgba(0.96f, 0.96f, 0.97f, cardA),
+                                   Vec4::rgba(0.14f, 0.14f, 0.15f, cardA), dm);
+            out.uiMainRects.push_back(makeRectCmd(ctx, cardR, cardRadius, pageBg, {}, 0.0f, {}, 0.0f, 0.0f, bodyClip));
+            if (i < int(webTabs_.size()) && webTabs_[i].tab) {
+                webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
+                if (!webTabs_[i].frame && !webTabs_[i].isLoading && !webTabs_[i].failure.error() &&
+                    !webTabs_[i].bgSnapshotRequested) {
+                    webTabs_[i].bgSnapshotRequested = true;
+                    webTabs_[i].tab->requestBackgroundSnapshot();
+                }
+            }
             if (i < (int)webTabs_.size() && webTabs_[i].frame) {
+                const auto& image = webTabs_[i].frame;
                 ImageStyle st;
                 st.layer = ImageLayer::Main;
-                st.scale = ImageScale::Fill;
+                st.scale = ImageScale::Stretch;
                 st.opacity = cardA;
-                out.drawImage(webTabs_[i].frame, bodyR, st);
+                // The page is already cropped to the web viewport. Match the
+                // Swift thumbnail's uniform aspect fill with top-aligned content.
+                const float scale = bodyR.w / image.width();
+                const float sourceW = float(image.width());
+                const float sourceH = std::min(float(image.height()), bodyR.h / scale);
+                st.source = {(image.width() - sourceW) * .5f, 0, sourceW, sourceH};
+                st.clipRect = bodyClip;
+                st.radius = cardRadius*kCur;
+                Rect imageFrame{bodyR.x,bodyR.y,bodyR.w,sourceH*scale};
+                out.drawImage(image, imageFrame, st);
+                // Only the outer card corners are rounded. Fill the square
+                // thumbnail/header seam without covering its rounded bottom.
+                if (cardRadius > 0 && hh >= cardRadius) {
+                    st.radius = 0;
+                    st.clipRect.w = std::max(0.f, std::min(bodyClip.y + bodyClip.w, bodyR.y + cardRadius) - bodyClip.y);
+                    if (st.clipRect.w > 0) out.drawImage(image, imageFrame, st);
+                }
             } else {
                 std::string dom = extractDomain(bar_.tabs[i].address);
                 float iconSz = std::clamp(bodyR.w * 0.18f, 22.0f, 44.0f);
@@ -4584,575 +7402,345 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
         }
     }
 
-    {
+    if (overviewSearchEdit_.text.empty()) {
         Rect plusR = xform(g.cardRect((int)visTabs.size()));
         Vec4 plusBg = lerpVec4(Vec4::rgba(0.808f, 0.808f, 0.808f, bgAlpha),
                                Vec4::rgba(0.173f, 0.173f, 0.180f, bgAlpha), dm);
         Vec4 plusInk = lerpVec4(Vec4::rgba(0.365f, 0.365f, 0.380f, bgAlpha),
                                 Vec4::rgba(0.596f, 0.596f, 0.616f, bgAlpha), dm);
         out.uiMainRects.push_back(makeRectCmd(ctx, plusR, cardRadius, plusBg, {}, 0.0f, {}, 0.0f, 0.0f, ovClip));
-        putTextCmd(ctx, out, "sf:plus", plusR.center().x, plusR.center().y, 32.0f,
+        putTextCmd(ctx, out, "sf:plus", plusR.center().x, plusR.center().y, 34.0f,
                    FontWeight::Regular, plusInk, 1, 1, ovClip, std::min(1.5f, kCur));
     }
 
     float searchAlpha = clampf((p - 0.82f) / 0.18f, 0.0f, 1.0f);
     if (searchAlpha > 0.02f) {
         Rect sr = overviewSearchRect();
-        SearchBarConfig scfg{};
-        scfg.placeholder = "Search Tabs";
-        scfg.fontSize = 12.0f;
-        overviewClearBtnRect_ = drawGlassSearchBar(
-            ctx, out, renderer, tc, sr, overviewSearchEdit_,
-            overviewSearchFocused_, overviewSearchFocusAnim_.value,
-            scfg.placeholder, true, &scfg);
+        const auto fill = lerpVec4(Vec4::rgba(.988f, .988f, .988f, searchAlpha), Vec4::rgba(1, 1, 1, .14f * searchAlpha), dm);
+        const auto border = lerpVec4(Vec4::rgba(0, 0, 0, .14f * searchAlpha), Vec4::rgba(1, 1, 1, .18f * searchAlpha), dm);
+        const auto icon = lerpVec4(Vec4::rgba(0, 0, 0, .45f * searchAlpha), Vec4::rgba(1, 1, 1, .75f * searchAlpha), dm);
+        const auto ink = lerpVec4(Vec4::rgba(0, 0, 0, searchAlpha), Vec4::rgba(1, 1, 1, searchAlpha), dm);
+        const auto placeholder = lerpVec4(Vec4::rgba(0, 0, 0, .45f * searchAlpha), Vec4::rgba(1, 1, 1, .62f * searchAlpha), dm);
+        out.uiOverlayRects.push_back(makeRectCmd(ctx, sr, 13, fill, border, .5f));
+        putTextCmd(ctx, out, "sf:magnifyingglass", sr.x + 14, sr.center().y, 11.5f, FontWeight::Medium, icon, 1, 2);
+        overviewClearBtnRect_ = overviewSearchEdit_.text.empty() ? Rect{} : Rect{sr.right() - 23, sr.center().y - 8, 16, 16};
+        const float right = overviewClearBtnRect_.w > 0 ? overviewClearBtnRect_.x : sr.right() - 8;
+        const Vec4 clip{sr.x + 26, sr.y, std::max(0.f, right - sr.x - 26), sr.h};
+        drawEditableTextContent(ctx, out, renderer, tc, sr, overviewSearchEdit_, "Search Tabs", overviewSearchFocused_,
+                                sr.x + 26, 12, FontWeight::Regular, ink, placeholder, clip, 2, true);
+        if (overviewClearBtnRect_.w > 0)
+            putTextCmd(ctx, out, "sf:xmark.circle.fill", overviewClearBtnRect_.center().x, sr.center().y, 11.5f,
+                       FontWeight::Regular, icon, 1, 2);
     }
 }
 
 void SafariumApp::drawFindBar(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors& tc) {
     if ((!findBarOpen_ && !findBarHiding_) || findBarAlpha_ <= 0.01f) return;
-    Rect fb = findBarRect();
-    float a = findBarAlpha_;
-    GlassCmdGPU glass = makeGlassCmd(ctx, fb, 12.0f, GlassVariant::Menu);
-    glass.fillColor.w *= a;
-    glass.shadowAlpha *= a;
-    out.glassOverlay.push_back(glass);
+    // Exact PageFindBarView from SafariWindowController.swift:
+    // Flush 32pt header banner with centered [Contains 102x22] + [Search 180..482x22] + [<|> 40x22] + [Done 54x22].
+    const Rect fb = findBarRect();
+    const float a = findBarAlpha_;
+    const bool dark = ctx.darkMode;
+    const Vec4 bgTint = dark ? Vec4::rgba(0.145f, 0.145f, 0.155f, 0.92f * a)
+                             : Vec4::rgba(0.990f, 0.992f, 0.996f, 0.95f * a);
+    const Vec4 topLine = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.10f * a)
+                              : Vec4::rgba(0.f, 0.f, 0.f, 0.08f * a);
+    const Vec4 botLine = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.14f * a)
+                              : Vec4::rgba(0.f, 0.f, 0.f, 0.12f * a);
+    out.uiOverlayRects.push_back(makeRectCmd(ctx, fb, 0.f, bgTint));
+    out.uiOverlayRects.push_back(makeRectCmd(ctx, {fb.x, fb.y, fb.w, 0.5f}, 0.f, topLine));
+    out.uiOverlayRects.push_back(makeRectCmd(ctx, {fb.x, fb.bottom() - 0.5f, fb.w, 0.5f}, 0.f, botLine));
 
-    Rect searchR = {fb.x + 10.0f, fb.y + 5.0f, std::min(280.0f, fb.w * 0.42f), 28.0f};
+    const float matchW = 102.f, navW = 40.f, doneW = 54.f;
+    const float searchW = clampf(fb.w - 32.f - matchW - 6.f - 8.f - navW - 6.f - doneW, 180.f, 482.f);
+    const float rowW = matchW + 6.f + searchW + 8.f + navW + 6.f + doneW;
+    const float x0 = std::round(fb.center().x - rowW * .5f);
+    const float cy = fb.center().y;
+
+    const Rect matchR = {x0, cy - 11.f, matchW, 22.f};
+    const Rect searchR = {matchR.right() + 6.f, cy - 11.f, searchW, 22.f};
+    const Rect navR = {searchR.right() + 8.f, cy - 11.f, navW, 22.f};
+    const Rect prevR = {navR.x, navR.y, 20.f, 22.f};
+    const Rect nextR = {navR.x + 20.f, navR.y, 20.f, 22.f};
+    const Rect doneR = {navR.right() + 6.f, cy - 11.f, doneW, 22.f};
+
+    Vec4 btnBg = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.11f * a) : Vec4::rgba(1.f, 1.f, 1.f, 0.96f * a);
+    Vec4 btnAct = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.18f * a) : Vec4::rgba(0.f, 0.f, 0.f, 0.08f * a);
+    Vec4 btnBorder = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.14f * a) : Vec4::rgba(0.f, 0.f, 0.f, 0.14f * a);
+    Vec4 btnInk = tc.textPrimary; btnInk.w *= a;
+    Vec4 secInk = tc.textSecondary; secInk.w *= a;
+
+    // [Contains v] small popup bezel
+    out.uiOverlayRects.push_back(makeRectCmd(ctx, matchR, 5.5f, btnBg, btnBorder, 0.5f));
+    putTextCmd(ctx, out, "Contains", matchR.x + 10.f, cy, 12.f, FontWeight::Regular, btnInk, 0, 2);
+    putTextCmd(ctx, out, "sf:chevron.up.chevron.down", matchR.right() - 12.f, cy, 9.5f, FontWeight::Semibold, secInk, 1, 2);
+
+    // [Search] small rounded search field
     SearchBarConfig fcfg{};
-    fcfg.placeholder = "Find on Page";
+    fcfg.placeholder = "Search";
     fcfg.fontSize = 12.5f;
     findBarClearBtnRect_ = drawGlassSearchBar(
         ctx, out, renderer, tc, searchR, findBarEdit_,
         findBarFocused_, findBarFocusAnim_.value, fcfg.placeholder, true, &fcfg);
-
-    Vec4 secCol = tc.textSecondary; secCol.w *= a;
-    std::string matchStr = "0 of 0";
     if (!findBarEdit_.text.empty() && bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
-        int tot = webTabs_[bar_.selected].findTotal;
-        int act = webTabs_[bar_.selected].findActive;
-        if (tot > 0) {
-            if (act <= 0) act = 1;
-            matchStr = std::to_string(act) + " of " + std::to_string(tot);
-        }
+        const int tot = webTabs_[bar_.selected].findTotal;
+        const int act = tot > 0 ? std::max(1, webTabs_[bar_.selected].findActive) : 0;
+        const std::string matchStr = std::to_string(act) + " of " + std::to_string(tot);
+        const float countRight = findBarClearBtnRect_.w > 0 ? (findBarClearBtnRect_.x - 6.f) : (searchR.right() - 8.f);
+        putTextCmd(ctx, out, matchStr, countRight, cy, 11.5f, FontWeight::Regular, secInk, 2, 2);
     }
-    putTextCmd(ctx, out, matchStr, searchR.right() + 14.0f, fb.center().y, 12.0f, FontWeight::Regular, secCol, 0, 2);
 
-    Rect prevR = {fb.right() - 128.0f, fb.y + 7.0f, 28.0f, 24.0f};
-    Rect nextR = {fb.right() - 96.0f,  fb.y + 7.0f, 28.0f, 24.0f};
-    Rect doneR = {fb.right() - 62.0f,  fb.y + 7.0f, 52.0f, 24.0f};
-    Vec4 btnBg = tc.borderedIdle; btnBg.w *= a;
-    Vec4 btnAct = tc.borderedClicked; btnAct.w *= a;
-    Vec4 btnInk = tc.textPrimary; btnInk.w *= a;
-    drawPushButton(ctx, out, prevR, "‹", prevR.contains(mouse_) ? btnAct : btnBg, btnInk, {}, true, 6.0f);
-    drawPushButton(ctx, out, nextR, "›", nextR.contains(mouse_) ? btnAct : btnBg, btnInk, {}, true, 6.0f);
-    drawPushButton(ctx, out, doneR, "Done", doneR.contains(mouse_) ? btnAct : btnBg, btnInk, {}, true, 6.0f);
+    // Joined [< | >] segmented control
+    out.uiOverlayRects.push_back(makeRectCmd(ctx, navR, 5.5f, btnBg, btnBorder, 0.5f));
+    if (prevR.contains(mouse_))
+        out.uiOverlayRects.push_back(makeRectCmd(ctx, prevR.inset(1.f), 4.5f, btnAct));
+    if (nextR.contains(mouse_))
+        out.uiOverlayRects.push_back(makeRectCmd(ctx, nextR.inset(1.f), 4.5f, btnAct));
+    out.uiOverlayRects.push_back(makeRectCmd(ctx, {navR.x + 19.75f, navR.y + 4.f, 0.5f, navR.h - 8.f}, 0.f, btnBorder));
+    putTextCmd(ctx, out, "sf:chevron.left", prevR.center().x, cy, 10.5f, FontWeight::Semibold, btnInk, 1, 2);
+    putTextCmd(ctx, out, "sf:chevron.right", nextR.center().x, cy, 10.5f, FontWeight::Semibold, btnInk, 1, 2);
+
+    // [Done] small rounded push button
+    out.uiOverlayRects.push_back(makeRectCmd(ctx, doneR, 5.5f, doneR.contains(mouse_) ? btnAct : btnBg, btnBorder, 0.5f));
+    putTextCmd(ctx, out, "Done", doneR.center().x, cy, 12.f, FontWeight::Medium, btnInk, 1, 2);
 }
 
 void SafariumApp::drawWebsiteSettingsPopover(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
-    if (websiteSettingsAnim_.value <= 0.02f) return;
-    Rect box = websiteSettingsBoxRect();
-    Vec2 beak = {box.center().x, box.y - 10.0f};
-    PopoverTransform xf = drawFloatingPopover(ctx, out, box, beak, websiteSettingsAnim_.value);
-    Vec4 txt = xf.fade(tc.textPrimary);
-    Vec4 sec = xf.fade(tc.textSecondary);
-
-    std::string host = activeTabIsStartPage() ? "This Website" : extractDomain(bar_.tabs[bar_.selected].address);
-    drawPopoverText(ctx, out, xf, "Settings for " + host, box.x + 16.0f, box.y + 22.0f, 13.5f, FontWeight::Semibold, txt, 0);
-    drawPopoverRect(ctx, out, xf, {box.x + 12.0f, box.y + 42.0f, box.w - 24.0f, 0.5f}, 0.0f, xf.fade(tc.separator));
-
-    if (websiteSettingsAnim_.value > 0.85f) {
-        const char* labels[3] = {"Enable content blockers", "Use Reader when available", "Allow pop-up windows"};
-        bool vals[3] = {wsContentBlockers_, wsReaderAuto_, wsAllowPopups_};
-        for (int i = 0; i < 3; ++i) {
-            float cy = box.y + 60.0f + i * 32.0f;
-            drawCheckbox(ctx, out, tc, box.x + 16.0f, cy, vals[i], labels[i], {}, nullptr, {}, false, /*overlay=*/true);
-        }
-        putTextCmd(ctx, out, "Page Zoom:", box.x + 16.0f, box.bottom() - 22.0f,
-                   12.5f, FontWeight::Regular, sec, 0, 2);
-        wsZoomPopup_.frame = {box.x + 112.0f, box.bottom() - 34.0f, box.w - 128.0f, 24.0f};
-        wsZoomPopup_.setValue(zoomPercent_);
-        wsZoomPopup_.draw(ctx, out);
+    if (websiteSettingsAnim_.value <= .02f) return;
+    const auto box = websiteSettingsBoxRect();
+    const auto beak = websiteSettingsTransform(box).anchor;
+    const auto xf = drawFloatingPopover(ctx, out, box, beak, websiteSettingsAnim_.value);
+    const ScopedPopoverTransform content(out, xf, box);
+    putTextCmd(ctx, out, "When visiting " + websiteSettingsHost_ + ":", box.center().x, box.y + 23,
+               13, FontWeight::Semibold, tc.textPrimary, 1, 2);
+    for (float y : {100.f, 208.f})
+        out.uiOverlayRects.push_back(makeRectCmd(ctx, {box.x + 16, box.y + y, 328, .5f}, 0, tc.separator));
+    const char* labels[] = {"Page Zoom:","Auto-Play:","Pop-up Windows:","Camera:","Microphone:","Screen Sharing:","Location:"};
+    const float rows[] = {112,142,172,220,250,280,310};
+    for (int i = 0; i < 7; ++i)
+        putTextCmd(ctx, out, labels[i], box.x + 136, box.y + rows[i] + 12, 13, FontWeight::Regular,
+                   tc.textSecondary, 2, 2);
+    layoutWebsiteSettingsPopups(box);
+    const char* checks[] = {"Enable content blockers", "Adaptive Dark Mode"};
+    bool values[] = {wsContentBlockers_, wsAdaptiveDark_};
+    for (int i = 0; i < 2; ++i) {
+        drawCheckbox(ctx, out, tc, box.x + 92, box.y + 44 + i * 25.f, values[i], checks[i],
+                     {}, nullptr, {}, false, true);
     }
+    if (!wsZoomPopup_.isOpen()) wsZoomPopup_.draw(ctx, out, rendererRef_);
+    for (auto& popup : wsPolicyPopups_) if (!popup.isOpen()) popup.draw(ctx, out, rendererRef_);
+    if (wsZoomPopup_.isOpen()) wsZoomPopup_.draw(ctx, out, rendererRef_);
+    for (auto& popup : wsPolicyPopups_) if (popup.isOpen()) popup.draw(ctx, out, rendererRef_);
 }
 
 void SafariumApp::drawStartPageEditPopover(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors& tc) {
     if (editPopoverAnim_.value <= 0.02f) return;
     Rect box = editPopoverBoxRect();
-    Vec2 anchor = {startPageEditButtonRect().center().x, box.bottom() + 6.0f};
+    Vec2 anchor = {startPageEditButtonRect().center().x, box.bottom() + 11.0f};
     PopoverTransform xf = drawFloatingPopover(ctx, out, box, anchor, editPopoverAnim_.value);
-    if (!out.glassOverlay.empty() && out.glassOverlay.back().shapeCount >= 2) {
-        // LiquidGlassCPP's radius=-1 primitive is sdUpArrow (points upward only).
-        // Build a true downward-pointing Liquid Glass beak via 4 smin-merged tapering capsules!
-        auto& g = out.glassOverlay.back();
-        float sc = xf.scale;
-        g.shapeCount = 5;
-        g.mergeSmoothness = 4.0f * sc;
-        Vec2 p1 = xf.pt(anchor.x, box.bottom() + 0.5f);
-        Vec2 p2 = xf.pt(anchor.x, box.bottom() + 3.2f);
-        Vec2 p3 = xf.pt(anchor.x, box.bottom() + 6.0f);
-        Vec2 p4 = xf.pt(anchor.x, box.bottom() + 8.4f);
-        g.shapes[1] = {p1.x, p1.y, 9.5f * sc, 2.8f * sc, 2.8f * sc, 1.0f, 1.0f, 1.0f};
-        g.shapes[2] = {p2.x, p2.y, 6.4f * sc, 2.5f * sc, 2.5f * sc, 1.0f, 1.0f, 1.0f};
-        g.shapes[3] = {p3.x, p3.y, 3.6f * sc, 2.2f * sc, 2.2f * sc, 1.0f, 1.0f, 1.0f};
-        g.shapes[4] = {p4.x, p4.y, 1.5f * sc, 1.5f * sc, 1.5f * sc, 1.0f, 1.0f, 1.0f};
+
+    const ScopedPopoverTransform content(out, xf, box);
+    const Vec4 txt = tc.textPrimary;
+    const Vec4 sec = tc.textSecondary;
+    const Vec4 iconInk = ctx.darkMode ? Vec4::rgba(1, 1, 1, .84f) : Vec4::rgba(0, 0, 0, .84f);
+    const Vec4 sep = ctx.darkMode ? Vec4::rgba(1, 1, 1, .14f) : Vec4::rgba(0, 0, 0, .09f);
+    putTextCmd(ctx, out, "Sections", box.x + 16.0f, box.y + 20.0f, 12.0f, FontWeight::Semibold, sec, 0, 2);
+
+    bool showRecent = !privateMode_ || !recents_.empty();
+    struct RowDef { const char* title; const char* sym; bool val; float y; bool visible; };
+    RowDef rows[4] = {
+        {"Favorites",        "sf:star",                   showFavorites_,      36.0f, true},
+        {"Recently Viewed",  "sf:rectangle.stack",        showRecentlyViewed_, 62.0f, showRecent},
+        {"Privacy Report",   "sf:shield.lefthalf.filled", showPrivacyReport_,  36.0f + (showRecent ? 52.0f : 26.0f), !privateMode_},
+        {"Background Image", "sf:photo",                  showBackgroundImg_,  box.h - 124.0f, true},
+    };
+    for (int i = 0; i < 4; ++i) {
+        if (!rows[i].visible) continue;
+        if (i == 3) {
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, {box.x + 16.0f, box.y + rows[i].y - 10.0f, box.w - 32.0f, 1.0f}, 0.0f, sep));
+        }
+        float cy = box.y + rows[i].y + 1.0f;
+        drawCheckbox(ctx, out, tc, box.x + 16.0f, cy, rows[i].val, "", {}, nullptr, {}, false, /*overlay=*/true);
+        putTextCmd(ctx, out, rows[i].sym, box.x + 48.0f, cy + 8.0f, 13.0f, FontWeight::Regular, iconInk, 1, 2);
+        putTextCmd(ctx, out, rows[i].title, box.x + 63.0f, cy + 8.0f, 13.0f, FontWeight::Regular, txt, 0, 2);
     }
 
-    Vec4 txt = xf.fade(tc.textPrimary);
-    Vec4 sec = xf.fade(tc.textSecondary);
-    Vec4 sep = xf.fade(tc.separator);
+    Rect gallery = wallpaperGalleryRect(box);
+    Vec4 clip = {gallery.x, gallery.y, gallery.w, gallery.h};
+    bool customSelected = showBackgroundImg_ && !settingsStore_.data().customWallpaperPath.empty();
+    Rect addTile = wallpaperGalleryTile(gallery, 0, wallpaperOffset_);
+    if (addTile.right() > gallery.x) {
+        const Vec4 addFill = ctx.darkMode ? Vec4::rgba(1, 1, 1, .10f) : Vec4::rgba(0, 0, 0, .08f);
+        const Vec4 addBorder = customSelected ? tc.accentBlue : (ctx.darkMode ? Vec4::rgba(1, 1, 1, .14f) : Vec4::rgba(0, 0, 0, .10f));
+        const Vec4 addPlus = ctx.darkMode ? Vec4::rgba(1, 1, 1, .70f) : Vec4::rgba(0, 0, 0, .70f);
+        out.uiOverlayRects.push_back(makeRectCmd(ctx, addTile, 11.0f, addFill,
+            addBorder, customSelected ? 2.5f : 1.0f, {}, 0.0f, 0.0f, clip));
+        putTextCmd(ctx, out, "sf:plus", addTile.center().x, addTile.center().y,
+                   18.0f, FontWeight::Medium, addPlus, 1, 2, clip);
+    }
 
-    drawPopoverText(ctx, out, xf, "Sections", box.x + 16.0f, box.y + 20.0f, 12.0f, FontWeight::Semibold, sec, 0);
-
-    if (editPopoverAnim_.value > 0.85f) {
-        struct RowDef { const char* title; const char* sym; bool val; float y; };
-        RowDef rows[4] = {
-            {"Favorites",        "sf:star",                   showFavorites_,      36.0f},
-            {"Recently Viewed",  "sf:rectangle.stack",        showRecentlyViewed_, 62.0f},
-            {"Privacy Report",   "sf:shield.lefthalf.filled", showPrivacyReport_,  88.0f},
-            {"Background Image", "sf:photo",                  showBackgroundImg_,  126.0f},
-        };
-        for (int i = 0; i < 4; ++i) {
-            if (i == 3) {
-                out.uiOverlayRects.push_back(makeRectCmd(ctx, {box.x + 16.0f, box.y + 116.0f, box.w - 32.0f, 0.5f}, 0.0f, sep));
-            }
-            float cy = box.y + rows[i].y + 1.0f;
-            drawCheckbox(ctx, out, tc, box.x + 16.0f, cy, rows[i].val, "", {}, nullptr, {}, false, /*overlay=*/true);
-            putTextCmd(ctx, out, rows[i].sym, box.x + 48.0f, cy + 8.0f, 12.5f, FontWeight::Regular, sec, 1, 2);
-            putTextCmd(ctx, out, rows[i].title, box.x + 63.0f, cy + 8.0f, 13.0f, FontWeight::Regular, txt, 0, 2);
+    for (int i = 0; i < (int)wallpapers_.size(); ++i) {
+        Rect wpR = wallpaperGalleryTile(gallery, i + 1, wallpaperOffset_);
+        if (wpR.right() <= gallery.x || wpR.x >= gallery.right()) continue;
+        (void)renderer;
+        auto wit = images_.find("wp_thumb:" + wallpapers_[i].id);
+        if (wit == images_.end() || !wit->second) wit = images_.find("wp_full:" + wallpapers_[i].id);
+        if (wit != images_.end() && wit->second) {
+            ImageStyle st;
+            st.layer = ImageLayer::Overlay;
+            st.scale = ImageScale::Fill;
+            st.radius = 11.0f;
+            st.clipRect = clip;
+            out.drawImage(wit->second, wpR, st);
+        } else {
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, wpR, 11.0f, tc.borderedIdle, {},
+                0.0f, {}, 0.0f, 0.0f, clip));
         }
-
-        constexpr float tileW = 78.0f, tileH = 58.0f, tileGap = 8.0f;
-        float gridY = box.y + 158.0f;
-        Rect addTile = {box.x + 16.0f, gridY, tileW, tileH};
-        out.uiOverlayRects.push_back(makeRectCmd(ctx, addTile, 10.0f, tc.borderedIdle));
-        putTextCmd(ctx, out, "sf:plus", addTile.center().x, addTile.center().y, 18.0f, FontWeight::Regular, sec, 1, 2);
-
-        int maxTiles = std::min((int)wallpapers_.size(), 8);
-        for (int i = 0; i < maxTiles; ++i) {
-            int slot = i + 1;
-            int r = slot / 3, c = slot % 3;
-            Rect wpR = {box.x + 16.0f + c * (tileW + tileGap), gridY + r * (tileH + tileGap), tileW, tileH};
-            (void)renderer;
-            auto wit = images_.find("wp_thumb:" + wallpapers_[i].id);
-            if (wit == images_.end() || !wit->second) wit = images_.find("wp_full:" + wallpapers_[i].id);
-            if (wit != images_.end() && wit->second) {
-                ImageStyle st;
-                st.layer = ImageLayer::Overlay;
-                st.scale = ImageScale::Fill;
-                st.radius = 10.0f;
-                out.drawImage(wit->second, wpR, st);
-            } else {
-                out.uiOverlayRects.push_back(makeRectCmd(ctx, wpR, 10.0f, tc.borderedIdle));
-            }
-            if (showBackgroundImg_ && !images_.count("customWallpaper") && selectedWallpaperIdx_ == i) {
-                out.uiOverlayRects.push_back(makeRectCmd(ctx, wpR.inset(-1.5f), 11.5f, Vec4::rgba(0, 0, 0, 0), tc.accentBlue, 2.5f));
-            }
+        if (showBackgroundImg_ && !customSelected && selectedWallpaperIdx_ == i) {
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, wpR, 11.0f, Vec4::rgba(0, 0, 0, 0),
+                tc.accentBlue, 2.5f, {}, 0.0f, 0.0f, clip));
         }
     }
 }
 
-void SafariumApp::drawPrivacyReportSheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
-    if (!privacySheet_.isOpen()) return;
-    privacySheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect sheet, ControlState) {
-        const auto& ps = privacyEngine_.summary();
-        putTextCmd(c, dl, "Privacy Report", sheet.x + 24.0f, sheet.y + 28.0f, 18.0f, FontWeight::Bold, tc.textPrimary, 0, 2);
-        std::string sub = (ps.trackersPrevented == 0)
-            ? "Last 30 days  •  0 trackers prevented"
-            : ("Last 30 days  •  " + std::to_string(ps.trackersPrevented) + " trackers prevented across " + std::to_string(ps.websitesWithTrackers) + " websites  •  " + std::to_string(ps.httpsUpgrades) + " HTTPS upgrades");
-        putTextCmd(c, dl, sub, sheet.x + 24.0f, sheet.y + 52.0f, 12.0f, FontWeight::Regular, tc.textSecondary, 0, 2);
-        dl.uiOverlayRects.push_back(makeRectCmd(c, {sheet.x + 20.0f, sheet.y + 68.0f, sheet.w - 40.0f, 0.5f}, 0.0f, tc.separator));
-
-        Rect segW = {sheet.x + 24.0f, sheet.y + 78.0f, 96.0f, 24.0f};
-        Rect segT = {sheet.x + 124.0f, sheet.y + 78.0f, 96.0f, 24.0f};
-        drawPushButton(c, dl, segW, "Websites", privacyTabMode_ == 0 ? tc.accentBlue : (segW.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle),
-                       privacyTabMode_ == 0 ? Vec4::rgba(1, 1, 1, 1) : tc.textPrimary, {}, true, 6.0f);
-        drawPushButton(c, dl, segT, "Trackers", privacyTabMode_ == 1 ? tc.accentBlue : (segT.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle),
-                       privacyTabMode_ == 1 ? Vec4::rgba(1, 1, 1, 1) : tc.textPrimary, {}, true, 6.0f);
-
-        const auto& list = (privacyTabMode_ == 0) ? ps.topWebsites : ps.topTrackers;
-        if (list.empty()) {
-            putTextCmd(c, dl, "No Trackers Prevented Yet", sheet.center().x, sheet.center().y + 10.0f, 14.0f, FontWeight::Medium, tc.textSecondary, 1, 2);
-        } else {
-            for (size_t i = 0; i < list.size() && i < 6; ++i) {
-                Rect row = {sheet.x + 24.0f, sheet.y + 112.0f + (float)i * 42.0f, sheet.w - 48.0f, 34.0f};
-                dl.uiOverlayRects.push_back(makeRectCmd(c, row, 9.0f, row.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle));
-                putTextCmd(c, dl, privacyTabMode_ == 0 ? "sf:globe" : "sf:shield.lefthalf.filled",
-                           row.x + 16.0f, row.center().y, 13.0f, FontWeight::Regular,
-                           privacyTabMode_ == 0 ? tc.accentBlue : Vec4::rgba(0.20f, 0.78f, 0.35f, 1.0f), 1, 2);
-                std::string label = list[i].host + " (" + std::to_string(list[i].count) +
-                                    (privacyTabMode_ == 0 ? " trackers)" : " blocks)");
-                putTextCmd(c, dl, label, row.x + 34.0f, row.center().y, 13.0f, FontWeight::Medium, tc.textPrimary, 0, 2);
-            }
+void SafariumApp::syncSettingsToolbar(Rect sheet) {
+    if (settingsToolbar_.model.items().empty()) {
+        settingsToolbar_.model.identifier = "com.safarium.settings.preference.toolbar";
+        settingsToolbar_.model.config.height = 48;
+        settingsToolbar_.style.labelSize = 12;
+        struct Pane { int tag; const char* label; const char* symbol; };
+        constexpr Pane panes[] = {
+            {0,"General","sf:gearshape"}, {6,"Tabs","sf:square.on.square"},
+            {8,"AutoFill","sf:rectangle.and.pencil.and.ellipsis"}, {1,"Search","sf:magnifyingglass"},
+            {7,"Security","sf:lock"}, {2,"Privacy","sf:hand.raised"}, {10,"AI","sf:sparkles"},
+            {3,"Websites","sf:globe"}, {4,"Extensions","sf:puzzlepiece.extension"},
+            {5,"Advanced","sf:gearshape.2"}, {9,"Developer","sf:wrench.and.screwdriver"}
+        };
+        for (const auto& pane : panes) {
+            lg::ToolbarItem item;
+            item.id = std::string("com.safarium.settings.") + pane.label;
+            item.label = item.paletteLabel = item.toolTip = item.accessibilityLabel = pane.label;
+            item.icon.symbol = pane.symbol;
+            item.icon.size = 19;
+            item.icon.weight = FontWeight::Regular;
+            item.icon.opacity = 1;
+            item.tag = pane.tag;
+            item.selectable = true;
+            item.movable = false;
+            item.action = [this, tag = pane.tag]() {
+                if (settingsTab_ == tag) return;
+                setSettingsTab(tag);
+            };
+            settingsToolbar_.model.append(std::move(item));
         }
-
-        Rect clearR = {sheet.x + 24.0f, sheet.bottom() - 38.0f, 96.0f, 24.0f};
-        drawPushButton(c, dl, clearR, "Clear Report", clearR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, {}, true, 6.0f);
-        Rect closeR = {sheet.right() - 78.0f, sheet.bottom() - 38.0f, 62.0f, 24.0f};
-        drawPushButton(c, dl, closeR, "Done", tc.accentBlue, Vec4::rgba(1, 1, 1, 1), {}, true, 6.0f);
-    };
-    privacySheet_.draw(ctx, out);
+    }
+    const bool developer = settingsStore_.data().showDevelopMenu;
+    settingsToolbar_.setItemVisible("com.safarium.settings.Developer", developer);
+    if (!developer && settingsTab_ == 9) setSettingsTab(5);
+    for (const auto& item : settingsToolbar_.model.items()) {
+        if (item.tag == settingsTab_) { settingsToolbar_.model.select(item.id); break; }
+    }
+    settingsToolbar_.frame = {sheet.x + 16, sheet.y + 42, std::max(0.f,sheet.w - 32), 48};
 }
 
 void SafariumApp::drawSettingsSheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
     if (!settingsSheet_.isOpen()) return;
     settingsSheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
-        const float spineX = sh.x + 236.0f;
-        const float ctrlX  = sh.x + 248.0f;
-        const bool dm = (darkMix_.value >= 0.5f);
-
-        // Title
-        putTextCmd(c, dl, "Safarium Settings", sh.center().x, sh.y + 22.0f, 14.5f, FontWeight::Semibold, tc.textPrimary, 1, 2);
-
-        // Safari macOS 27 Preference Toolbar (icon + label tabs with subtle glass pill selection)
-        const char* tabNames[6]   = {"General", "Search", "Privacy", "Websites", "Extensions", "Advanced"};
-        const char* tabSymbols[6] = {"sf:gearshape", "sf:magnifyingglass", "sf:hand.raised", "sf:globe", "sf:puzzlepiece.extension", "sf:gearshape.2"};
-        float tabW = (sh.w - 48.0f) / 6.0f;
-        for (int i = 0; i < 6; ++i) {
-            Rect tr = {sh.x + 24.0f + i * tabW, sh.y + 44.0f, tabW - 4.0f, 44.0f};
-            bool active = (settingsTab_ == i);
-            bool hovered = tr.contains(mouse_);
-            if (active || hovered) {
-                Vec4 pillFill = active
-                    ? (dm ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.14f) : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.075f))
-                    : (dm ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.06f) : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.035f));
-                dl.uiOverlayRects.push_back(makeRectCmd(c, tr, 9.0f, pillFill));
-            }
-            Vec4 tint = active ? tc.accentBlue : tc.textSecondary;
-            putTextCmd(c, dl, tabSymbols[i], tr.center().x, tr.y + 17.0f, 16.5f, FontWeight::Regular, tint, 1, 2);
-            putTextCmd(c, dl, tabNames[i], tr.center().x, tr.y + 34.0f, 10.5f,
-                       active ? FontWeight::Semibold : FontWeight::Medium,
-                       active ? tc.textPrimary : tc.textSecondary, 1, 2);
+        syncSettingsToolbar(sh);
+        if (auto selected = settingsToolbar_.model.selectedItemIdentifier()) {
+            if (const auto* item = settingsToolbar_.model.find(*selected))
+                putTextCmd(c, dl, item->label, sh.center().x, sh.y + 22.0f, 14.5f,
+                           FontWeight::Semibold, tc.textPrimary, 1, 2);
         }
+        settingsToolbar_.draw(c, dl, rendererRef_);
         dl.uiOverlayRects.push_back(makeRectCmd(c, {sh.x + 16.0f, sh.y + 96.0f, sh.w - 32.0f, 0.5f}, 0.0f, tc.separator));
+        const size_t textStart = dl.texts.size(), imageStart = dl.images.size();
+        const size_t mainStart = dl.uiMainRects.size(), overlayStart = dl.uiOverlayRects.size();
+        const size_t glassStart = dl.glassMain.size(), overlayGlassStart = dl.glassOverlay.size();
 
-        // Refined Safari macOS 27 checkbox helper (crisp 14x14 rounded box, subtle glass border when off)
-        auto drawSafariCheck = [&](float x, float y, const std::string& label, bool checked) {
-            Rect box = {x, y + 4.0f, 14.0f, 14.0f};
-            if (checked) {
-                dl.uiOverlayRects.push_back(makeRectCmd(c, box, 4.0f, tc.accentBlue));
-                putTextCmd(c, dl, "sf:checkmark", box.center().x, box.center().y + 0.5f, 9.0f,
-                           FontWeight::Bold, Vec4::rgba(1, 1, 1, 1), 1, 2);
-            } else {
-                Vec4 fill = dm ? Vec4::rgba(1, 1, 1, 0.06f) : Vec4::rgba(1, 1, 1, 0.85f);
-                Vec4 bdr  = dm ? Vec4::rgba(1, 1, 1, 0.24f) : Vec4::rgba(0, 0, 0, 0.22f);
-                dl.uiOverlayRects.push_back(makeRectCmd(c, box, 4.0f, fill, bdr, 0.75f));
-            }
-            putTextCmd(c, dl, label, x + 22.0f, y + 11.0f, 13.0f, FontWeight::Regular, tc.textPrimary, 0, 2);
-        };
-
-        auto drawLabel = [&](float y, const std::string& text) {
-            putTextCmd(c, dl, text, spineX, y, 13.0f, FontWeight::Regular, tc.textPrimary, 2, 2);
-        };
-
-        const auto& sd = settingsStore_.data();
-        if (settingsTab_ == 0) {
-            // Two-column Safari General pane matching SafariSettingsWindowController.swift
-            drawLabel(sh.y + 126.0f, "New windows open with:");
-            settingsNewWinPopup_.frame = {ctrlX, sh.y + 114.0f, 210.0f, 24.0f};
-            settingsNewWinPopup_.draw(c, dl);
-
-            drawLabel(sh.y + 160.0f, "New tabs open with:");
-            settingsNewTabPopup_.frame = {ctrlX, sh.y + 148.0f, 210.0f, 24.0f};
-            settingsNewTabPopup_.draw(c, dl);
-
-            drawLabel(sh.y + 197.0f, "Homepage:");
-            Rect hpR = {ctrlX, sh.y + 184.0f, 340.0f, 26.0f};
-            Vec4 fieldBg = dm ? Vec4::rgba(0.12f, 0.12f, 0.14f, 0.9f) : Vec4::rgba(1.0f, 1.0f, 1.0f, 0.92f);
-            Vec4 fieldBdr = settingsHomepageFocused_
-                ? Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, 0.85f)
-                : (dm ? Vec4::rgba(1, 1, 1, 0.18f) : Vec4::rgba(0, 0, 0, 0.16f));
-            dl.uiOverlayRects.push_back(makeRectCmd(c, hpR, 6.0f, fieldBg, fieldBdr, settingsHomepageFocused_ ? 1.5f : 0.75f));
-            Vec4 hpClip = {hpR.x + 8.0f, hpR.y, hpR.w - 16.0f, hpR.h};
-            std::string hpText = settingsHomepageEdit_.text;
-            if (hpText.empty() && !settingsHomepageFocused_) {
-                putTextCmd(c, dl, "https://example.com", hpR.x + 10.0f, hpR.center().y, 12.5f, FontWeight::Regular, tc.textTertiary, 0, 2, hpClip);
-            } else {
-                putTextCmd(c, dl, hpText, hpR.x + 10.0f, hpR.center().y, 12.5f, FontWeight::Regular, tc.textPrimary, 0, 2, hpClip);
-                if (settingsHomepageFocused_) {
-                    float cx = hpR.x + 10.0f + std::min(hpR.w - 22.0f, (float)hpText.size() * 6.8f);
-                    dl.uiOverlayRects.push_back(makeRectCmd(c, {cx, hpR.y + 5.0f, 1.5f, hpR.h - 10.0f}, 0.75f, tc.accentBlue));
-                }
-            }
-
-            Rect setCurR = {ctrlX, sh.y + 218.0f, 156.0f, 24.0f};
-            drawPushButton(c, dl, setCurR, "Set to Current Page",
-                           setCurR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle,
-                           tc.textPrimary, {}, true, 6.0f);
-
-            drawLabel(sh.y + 270.0f, "File download location:");
-            settingsDownloadsPopup_.frame = {ctrlX, sh.y + 258.0f, 210.0f, 24.0f};
-            settingsDownloadsPopup_.draw(c, dl);
-
-            drawLabel(sh.y + 309.0f, "Session & Tabs:");
-            drawSafariCheck(ctrlX, sh.y + 298.0f, "Restore windows and tabs from last session", sd.restoreSessionOnLaunch);
-            drawSafariCheck(ctrlX, sh.y + 328.0f, "Open “safe” files after downloading", sd.openSafeFiles);
-            drawSafariCheck(ctrlX, sh.y + 358.0f, "Show color in compact tab bar", sd.showColorInCompactTabBar);
-        } else if (settingsTab_ == 1) {
-            drawLabel(sh.y + 128.0f, "Search engine:");
-            settingsSearchPopup_.frame = {ctrlX, sh.y + 116.0f, 210.0f, 24.0f};
-            settingsSearchPopup_.draw(c, dl);
-            drawLabel(sh.y + 169.0f, "Smart Search Field:");
-            drawSafariCheck(ctrlX, sh.y + 158.0f, "Include search engine suggestions", sd.includeSearchSuggestions);
-            drawSafariCheck(ctrlX, sh.y + 190.0f, "Preload Top Hit in the background", sd.preloadTopHit);
-            drawSafariCheck(ctrlX, sh.y + 222.0f, "Enable Quick Website Search", sd.quickWebsiteSearch);
-        } else if (settingsTab_ == 2) {
-            drawLabel(sh.y + 129.0f, "Website tracking:");
-            drawSafariCheck(ctrlX, sh.y + 118.0f, "Prevent cross-site tracking", sd.preventCrossSiteTracking);
-            drawSafariCheck(ctrlX, sh.y + 150.0f, "Hide IP address from trackers", sd.hideIPAddressFromTrackers);
-            drawLabel(sh.y + 193.0f, "Connections:");
-            drawSafariCheck(ctrlX, sh.y + 182.0f, "Always upgrade connections to HTTPS", sd.upgradeToHTTPS);
-            drawSafariCheck(ctrlX, sh.y + 214.0f, "Strip tracking query parameters", sd.stripTrackingParameters);
-            drawLabel(sh.y + 257.0f, "Cookies and website data:");
-            drawSafariCheck(ctrlX, sh.y + 246.0f, "Block all cookies", sd.blockAllCookies);
+        if (settingsTab_ == 6) {
+            layoutSettingsForms(sh);
+            drawTabSettings(c, dl, tc, sh);
+        } else if (settingsTab_ == 10 && rendererRef_) {
+            layoutSettingsForms(sh);
+            aiSettingsPane_.draw(c, dl, *rendererRef_, tc, sh, profile_->aiProviders, *profile_->aiGate, settingsStore_);
         } else if (settingsTab_ == 3) {
-            struct WebCat { const char* name; const char* sym; uint32_t color; const char* subtitle; };
-            static const WebCat kCats[8] = {
-                {"Page Zoom",        "sf:magnifyingglass",    0x007AFF, "Configure page zoom for the websites below:"},
-                {"Auto-Play",        "sf:play.circle.fill",   0xFF9500, "Configure media auto-play for the websites below:"},
-                {"Pop-up Windows",   "sf:macwindow",          0xEB5761, "Configure pop-up windows for the websites below:"},
-                {"Content Blockers", "sf:shield.fill",        0x34C759, "Configure content blockers for the websites below:"},
-                {"Camera",           "sf:video.fill",         0x30B0C7, "Allow websites below to use your camera:"},
-                {"Microphone",       "sf:mic.fill",           0xFF3B30, "Allow websites below to use your microphone:"},
-                {"Location",         "sf:location.fill",      0x0A84FF, "Allow websites below to access your location:"},
-                {"Notifications",    "sf:bell.fill",          0xAF52DE, "Allow websites below to send notifications:"},
-            };
-            float splitX = sh.x + 216.0f;
-            float paneTop = sh.y + 106.0f;
-            float paneH = sh.bottom() - 52.0f - paneTop;
-            // Left sidebar card
-            Rect leftCard = {sh.x + 16.0f, paneTop, 194.0f, paneH};
-            dl.uiOverlayRects.push_back(makeRectCmd(c, leftCard, 10.0f,
-                c.darkMode ? Vec4::rgba(1,1,1,0.05f) : Vec4::rgba(0,0,0,0.03f), tc.separator, 0.5f));
-            for (int i = 0; i < 8; ++i) {
-                Rect catR = {sh.x + 20.0f, sh.y + 110.0f + i * 32.0f, 184.0f, 28.0f};
-                bool sel = (settingsWebsiteCatIdx_ == i);
-                if (sel) {
-                    dl.uiOverlayRects.push_back(makeRectCmd(c, catR, 7.0f, tc.accentBlue));
-                } else if (catR.contains(mouse_)) {
-                    dl.uiOverlayRects.push_back(makeRectCmd(c, catR, 7.0f, tc.borderedIdle));
-                }
-                Rect badgeR = {catR.x + 6.0f, catR.y + 5.0f, 18.0f, 18.0f};
-                dl.uiOverlayRects.push_back(makeRectCmd(c, badgeR, 5.0f,
-                    sel ? Vec4::rgba(1,1,1,0.22f) : Vec4::hex(kCats[i].color)));
-                putTextCmd(c, dl, kCats[i].sym, badgeR.center().x, badgeR.center().y,
-                           10.0f, FontWeight::Semibold, Vec4::rgba(1,1,1,1), 1, 2);
-                putTextCmd(c, dl, kCats[i].name, badgeR.right() + 8.0f, catR.center().y,
-                           12.5f, sel ? FontWeight::Semibold : FontWeight::Regular,
-                           sel ? Vec4::rgba(1,1,1,1) : tc.textPrimary, 0, 2);
-            }
-
-            // Right detail pane
-            float rightX = splitX + 14.0f;
-            float rightW = sh.right() - rightX - 24.0f;
-            int cat = std::clamp(settingsWebsiteCatIdx_, 0, 7);
-            putTextCmd(c, dl, kCats[cat].subtitle, rightX, sh.y + 120.0f, 12.5f, FontWeight::Semibold, tc.textPrimary, 0, 2);
-
-            auto hosts = settingsWebsiteHosts();
-            putTextCmd(c, dl, "Currently Open & Configured Websites (" + std::to_string(hosts.size()) + ")",
-                       rightX, sh.y + 146.0f, 11.5f, FontWeight::Semibold, tc.textSecondary, 0, 2);
-
-            Rect listBox = {rightX, sh.y + 158.0f, rightW, std::max(80.0f, sh.bottom() - 94.0f - (sh.y + 158.0f))};
-            dl.uiOverlayRects.push_back(makeRectCmd(c, listBox, 10.0f,
-                c.darkMode ? Vec4::rgba(1,1,1,0.04f) : Vec4::rgba(1,1,1,0.68f), tc.separator, 0.5f));
-            for (size_t i = 0; i < hosts.size() && i < 6; ++i) {
-                float ry = sh.y + 162.0f + (float)i * 34.0f;
-                const std::string& h = hosts[i];
-                if (i > 0) {
-                    dl.uiOverlayRects.push_back(makeRectCmd(c, {rightX + 10.0f, ry - 2.0f, rightW - 20.0f, 0.5f}, 0.0f, tc.separator));
-                }
-                if (rendererRef_) {
-                    drawDomainIcon(c, dl, *rendererRef_, h, "", 0x007AFF, {rightX + 10.0f, ry + 4.0f, 20.0f, 20.0f}, 5.0f, 2, {}, 1.0f, false);
-                }
-                putTextCmd(c, dl, h, rightX + 38.0f, ry + 14.0f, 12.5f, FontWeight::Medium, tc.textPrimary, 0, 2);
-                auto it = sd.perSite.find(h);
-                SiteSettings ps = (it != sd.perSite.end()) ? it->second : SiteSettings{};
-                if (cat == 0) {
-                    Rect minusR = {rightX + rightW - 104.0f, ry + 3.0f, 24.0f, 22.0f};
-                    Rect plusR  = {rightX + rightW - 26.0f,  ry + 3.0f, 24.0f, 22.0f};
-                    drawPushButton(c, dl, minusR, "-", minusR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, {}, true, 5.0f);
-                    putTextCmd(c, dl, std::to_string((int)std::round(ps.pageZoom * 100.0f)) + "%",
-                               rightX + rightW - 53.0f, ry + 14.0f, 12.0f, FontWeight::Semibold, tc.textPrimary, 1, 2);
-                    drawPushButton(c, dl, plusR, "+", plusR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, {}, true, 5.0f);
-                } else {
-                    std::string val = "Ask";
-                    if (cat == 1) { val = (ps.autoplay == "Stop Media with Sound") ? "Stop Media" : (ps.autoplay == "Allow All Auto-Play" ? "Allow All" : "Never"); }
-                    else if (cat == 2) { val = ps.popUpBlocker ? "Block & Notify" : "Allow"; }
-                    else if (cat == 3) { val = ps.contentBlockers ? "On" : "Off"; }
-                    else if (cat == 4) { val = ps.camera; }
-                    else if (cat == 5) { val = ps.microphone; }
-                    else { val = ps.location; }
-                    Rect pillR = {rightX + rightW - 118.0f, ry + 3.0f, 116.0f, 22.0f};
-                    drawPushButton(c, dl, pillR, val, pillR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, {}, true, 6.0f);
-                }
-            }
-
-            // Bottom default bar
-            putTextCmd(c, dl, "When visiting other websites:", rightX, sh.bottom() - 71.0f, 12.0f, FontWeight::Regular, tc.textSecondary, 0, 2);
-            Rect defMinusR = {rightX + rightW - 104.0f, sh.bottom() - 82.0f, 24.0f, 22.0f};
-            Rect defPlusR  = {rightX + rightW - 26.0f,  sh.bottom() - 82.0f, 24.0f, 22.0f};
-            drawPushButton(c, dl, defMinusR, "-", defMinusR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, {}, true, 5.0f);
-            putTextCmd(c, dl, std::to_string((int)std::round(sd.defaultPageZoom * 100.0f)) + "%",
-                       rightX + rightW - 53.0f, sh.bottom() - 71.0f, 12.0f, FontWeight::Semibold, tc.textPrimary, 1, 2);
-            drawPushButton(c, dl, defPlusR, "+", defPlusR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, {}, true, 5.0f);
+            layoutSettingsForms(sh);
+            drawWebsiteSettingsPane(c, dl, tc, sh);
         } else if (settingsTab_ == 4) {
-            const auto& exts = extensionStore_.extensions();
-            if (exts.empty()) {
-                putTextCmd(c, dl, "No extensions installed in Safarium Profile.", sh.x + 32.0f, sh.y + 132.0f, 13.0f, FontWeight::Regular, tc.textSecondary, 0, 2);
-            } else {
-                float paneTop = sh.y + 106.0f;
-                float paneH = sh.bottom() - 52.0f - paneTop;
-                float listW = 224.0f;
-                Rect leftCard = {sh.x + 16.0f, paneTop, listW + 8.0f, paneH};
-                dl.uiOverlayRects.push_back(makeRectCmd(c, leftCard, 10.0f,
-                    c.darkMode ? Vec4::rgba(1,1,1,0.05f) : Vec4::rgba(0,0,0,0.03f), tc.separator, 0.5f));
-
-                int selIdx = std::clamp(settingsSelectedExtIdx_, 0, (int)exts.size() - 1);
-                for (size_t i = 0; i < exts.size() && i < 8; ++i) {
-                    Rect rowR = {sh.x + 20.0f, sh.y + 110.0f + (float)i * 34.0f, listW, 30.0f};
-                    bool sel = ((int)i == selIdx);
-                    if (sel) {
-                        dl.uiOverlayRects.push_back(makeRectCmd(c, rowR, 7.0f, tc.accentBlue));
-                    } else if (rowR.contains(mouse_)) {
-                        dl.uiOverlayRects.push_back(makeRectCmd(c, rowR, 7.0f, tc.borderedIdle));
-                    }
-                    // Checkbox
-                    Rect boxR = {rowR.x + 8.0f, rowR.y + 8.0f, 14.0f, 14.0f};
-                    Vec4 chkBg = exts[i].enabled
-                        ? (sel ? Vec4::rgba(1,1,1,0.92f) : tc.accentBlue)
-                        : (c.darkMode ? Vec4::rgba(1,1,1,0.12f) : Vec4::rgba(1,1,1,0.88f));
-                    dl.uiOverlayRects.push_back(makeRectCmd(c, boxR, 4.0f, chkBg,
-                        exts[i].enabled ? Vec4{} : tc.separator, exts[i].enabled ? 0.0f : 1.0f));
-                    if (exts[i].enabled) {
-                        putTextCmd(c, dl, "sf:checkmark", boxR.center().x, boxR.center().y,
-                                   9.0f, FontWeight::Bold, sel ? tc.accentBlue : Vec4::rgba(1,1,1,1), 1, 2);
-                    }
-                    // Real extension icon
-                    Rect icoR = {boxR.right() + 7.0f, rowR.y + 5.0f, 20.0f, 20.0f};
-                    auto icoIt = images_.find("ext_ico:" + exts[i].id);
-                    if (icoIt != images_.end() && icoIt->second) {
-                        ImageStyle ist; ist.layer = ImageLayer::Overlay; ist.scale = ImageScale::Fit; ist.radius = 4.0f;
-                        dl.drawImage(icoIt->second, icoR, ist);
-                    } else {
-                        dl.uiOverlayRects.push_back(makeRectCmd(c, icoR, 5.0f,
-                            sel ? Vec4::rgba(1,1,1,0.22f) : Vec4::hex(0x5856D6)));
-                        putTextCmd(c, dl, "sf:puzzlepiece.extension.fill", icoR.center().x, icoR.center().y,
-                                   10.0f, FontWeight::Medium, Vec4::rgba(1,1,1,1), 1, 2);
-                    }
-                    // Name cleanly ellipsized to row width
-                    std::string dispName = ellipsizeLabel(exts[i].name, 20);
-                    putTextCmd(c, dl, dispName, icoR.right() + 7.0f, rowR.center().y,
-                               12.0f, sel ? FontWeight::Semibold : FontWeight::Regular,
-                               sel ? Vec4::rgba(1,1,1,1) : tc.textPrimary, 0, 2);
-                }
-
-                // Right details & permissions pane
-                const auto& ext = exts[selIdx];
-                float detailX = sh.x + 260.0f;
-                float detailW = sh.right() - detailX - 24.0f;
-                Rect detailCard = {detailX - 10.0f, paneTop, detailW + 14.0f, paneH};
-                dl.uiOverlayRects.push_back(makeRectCmd(c, detailCard, 10.0f,
-                    c.darkMode ? Vec4::rgba(1,1,1,0.04f) : Vec4::rgba(1,1,1,0.68f), tc.separator, 0.5f));
-
-                Rect bigIco = {detailX + 4.0f, paneTop + 14.0f, 44.0f, 44.0f};
-                auto bigIt = images_.find("ext_ico:" + ext.id);
-                if (bigIt != images_.end() && bigIt->second) {
-                    ImageStyle ist; ist.layer = ImageLayer::Overlay; ist.scale = ImageScale::Fit; ist.radius = 10.0f;
-                    dl.drawImage(bigIt->second, bigIco, ist);
-                } else {
-                    dl.uiOverlayRects.push_back(makeRectCmd(c, bigIco, 10.0f, Vec4::hex(0x5856D6)));
-                    putTextCmd(c, dl, "sf:puzzlepiece.extension.fill", bigIco.center().x, bigIco.center().y,
-                               20.0f, FontWeight::Medium, Vec4::rgba(1,1,1,1), 1, 2);
-                }
-                putTextCmd(c, dl, ext.name, bigIco.right() + 12.0f, paneTop + 28.0f,
-                           15.0f, FontWeight::Bold, tc.textPrimary, 0, 2);
-                std::string subMeta = (ext.author.empty() ? std::string() : ("by " + ext.author + "  •  "))
-                                      + (ext.version.empty() ? "" : ("Version " + ext.version + "  •  "))
-                                      + (ext.enabled ? "Enabled" : "Disabled");
-                putTextCmd(c, dl, subMeta, bigIco.right() + 12.0f, paneTop + 48.0f,
-                           11.5f, FontWeight::Regular, ext.enabled ? tc.accentBlue : tc.textSecondary, 0, 2);
-
-                dl.uiOverlayRects.push_back(makeRectCmd(c, {detailX + 4.0f, paneTop + 70.0f, detailW - 8.0f, 0.5f}, 0.0f, tc.separator));
-
-                putTextCmd(c, dl, "Extension ID: " + ext.id, detailX + 4.0f, paneTop + 88.0f,
-                           11.0f, FontWeight::Regular, tc.textSecondary, 0, 2);
-                const std::string& desc = ext.description;
-                if (!desc.empty()) {
-                    auto descLines = wrapTextLines(desc, 44, 3);
-                    float descStartY = paneTop + 104.0f;
-                    for (size_t li = 0; li < descLines.size(); ++li) {
-                        putTextCmd(c, dl, descLines[li], detailX + 4.0f, descStartY + li * 16.0f,
-                                   12.0f, FontWeight::Regular, tc.textPrimary, 0, 2);
-                    }
-                }
-
-                float privY = extensionDetailPrivateRowY(desc, paneTop);
-                bool privAllow = ext.allowInPrivate;
-                drawSafariCheck(detailX + 4.0f, privY, "Allow in Private Browsing", privAllow);
-
-                float permTitleY = privY + 28.0f;
-                putTextCmd(c, dl, "Permissions:", detailX + 4.0f, permTitleY,
-                           12.0f, FontWeight::Semibold, tc.textSecondary, 0, 2);
-                float permLineY = permTitleY + 15.0f;
-                for (const auto& hl : wrapTextLines(ext.permissionHeadline, 54, 2)) {
-                    putTextCmd(c, dl, hl, detailX + 4.0f, permLineY, 11.0f, FontWeight::Regular, tc.textPrimary, 0, 2);
-                    permLineY += 13.0f;
-                }
-                for (const auto& dlLine : wrapTextLines(ext.permissionDetail, 56, 2)) {
-                    putTextCmd(c, dl, dlLine, detailX + 4.0f, permLineY, 10.5f, FontWeight::Regular, tc.textSecondary, 0, 2);
-                    permLineY += 13.0f;
-                }
-
-                if (ext.enabled && (!privateMode_ || ext.allowInPrivate) && !ext.popupPath.empty()) {
-                    Rect openPopR = {detailX + 4.0f, sh.bottom() - 78.0f, 114.0f, 26.0f};
-                    drawPushButton(c, dl, openPopR, "Open Popup",
-                                   openPopR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle,
-                                   tc.textPrimary, {}, true, 7.0f);
-                }
-            }
-        } else if (settingsTab_ == 5) {
-            drawLabel(sh.y + 129.0f, "Smart Search Field:");
-            drawSafariCheck(ctrlX, sh.y + 118.0f, "Show full website address", sd.showFullWebsiteAddress);
-            drawLabel(sh.y + 161.0f, "Security & Scripts:");
-            drawSafariCheck(ctrlX, sh.y + 150.0f, "Enable JavaScript", sd.enableJavaScript);
-            drawSafariCheck(ctrlX, sh.y + 182.0f, "Show features for web developers", sd.showDevelopMenu);
-            drawLabel(sh.y + 243.0f, "Browsing Data:");
-            Rect clearBtn = {ctrlX, sh.y + 230.0f, 184.0f, 26.0f};
-            drawPushButton(c, dl, clearBtn, "Clear History & Data…", clearBtn.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, {}, true, 7.0f);
+            layoutSettingsForms(sh);
+            drawExtensionSettingsPane(c, dl, tc, sh);
+        } else {
+            drawSettingsForms(c, dl, tc, sh);
         }
 
-        Rect doneR = {sh.right() - 84.0f, sh.bottom() - 38.0f, 64.0f, 26.0f};
-        drawPushButton(c, dl, doneR, "Done", tc.accentBlue, Vec4::rgba(1, 1, 1, 1), {}, true, 7.0f);
+        if (settingsUI_.helpBtn.frame.w > 0) settingsUI_.helpBtn.draw(c, dl);
+        if (auxiliaryWindow_ == AuxiliaryWindow::None && settingsUI_.doneBtn.frame.w > 0)
+            settingsUI_.doneBtn.draw(c, dl);
+        if (auxiliaryWindow_ == AuxiliaryWindow::Settings && settingsPaneOpacity_.initialized && settingsPaneOpacity_.value < 1.f) {
+            const float alpha = settingsPaneOpacity_.value;
+            for (size_t i=textStart; i<dl.texts.size(); ++i) dl.texts[i].color.w *= alpha;
+            for (size_t i=imageStart; i<dl.images.size(); ++i) dl.images[i].style.opacity *= alpha;
+            const auto fadeRects = [alpha](auto& rects, size_t start) {
+                for (size_t i=start; i<rects.size(); ++i) {
+                    rects[i].fillColor.w *= alpha;
+                    rects[i].borderColor.w *= alpha;
+                    rects[i].shadowColor.w *= alpha;
+                }
+            };
+            const auto fadeGlass = [alpha](auto& glass, size_t start) {
+                for (size_t i=start; i<glass.size(); ++i) {
+                    glass[i].transparency = 1.f - (1.f - glass[i].transparency) * alpha;
+                }
+            };
+            fadeRects(dl.uiMainRects,mainStart); fadeRects(dl.uiOverlayRects,overlayStart);
+            fadeGlass(dl.glassMain,glassStart); fadeGlass(dl.glassOverlay,overlayGlassStart);
+        }
     };
+    if (auxiliaryWindow_ == AuxiliaryWindow::Settings) {
+        settingsSheet_.content(ctx, out, settingsSurfaceRect(), {});
+        if (rendererRef_) settingsToolbar_.drawToolTip(ctx, out, *rendererRef_);
+        return;
+    }
+    settingsSheet_.margin = std::clamp((vpH_-settingsSheet_.size.y)*.5f, 12.f, 68.f);
     settingsSheet_.draw(ctx, out);
+    if (rendererRef_) settingsToolbar_.drawToolTip(ctx, out, *rendererRef_);
 }
 
-Rect SafariumApp::extensionPopoverBoxRect() const {
-    float w = 360.0f, h = 446.0f;
+float SafariumApp::extensionPopoverAnchorX() const {
     float anchorX = bar_.extensions.frame.x + 20.0f;
     if (bar_.extensions.frame.w > 0 && !bar_.extensions.buttons.empty() && activeExtensionPopoverIdx_ >= 0) {
         float step = bar_.extensions.frame.w / (float)bar_.extensions.buttons.size();
         anchorX = bar_.extensions.frame.x + (activeExtensionPopoverIdx_ + 0.5f) * step;
     }
+    return anchorX;
+}
+
+Rect SafariumApp::extensionPopoverBoxRect() const {
+    float w = 360.0f, h = 446.0f;
+    const float anchorX = extensionPopoverAnchorX();
     float x = clampf(anchorX - w * 0.5f, 12.0f, std::max(12.0f, vpW_ - w - 12.0f));
     return {x, Metrics::kToolbarHeight + 8.0f, w, h};
 }
 
 void SafariumApp::drawExtensionPopover(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
     float a = extensionPopoverAnim_.value;
-    if (activeExtensionPopoverIdx_ < 0 && a <= 0.01f) return;
-    int idx = std::max(0, activeExtensionPopoverIdx_);
-    Rect box = extensionPopoverBoxRect();
-    float anchorX = bar_.extensions.frame.x + 20.0f;
-    if (bar_.extensions.frame.w > 0 && !bar_.extensions.buttons.empty()) {
-        float step = bar_.extensions.frame.w / (float)bar_.extensions.buttons.size();
-        anchorX = bar_.extensions.frame.x + (idx + 0.5f) * step;
+    if (a <= .02f || (activeExtensionPopoverIdx_ < 0 && !closingExtensionPopover_)) return;
+    ExtensionPopoverSnapshot visual;
+    if (activeExtensionPopoverIdx_ >= 0) {
+        visual.box = extensionPopoverBoxRect();
+        visual.anchor = {extensionPopoverAnchorX(), visual.box.y - 4.f};
+        const auto* extension = toolbarExtensionForSlot(activeExtensionPopoverIdx_);
+        visual.title = extension ? extension->name : "Extension";
+        if (extension && !extension->version.empty()) visual.version = "v" + extension->version;
+    } else {
+        visual = *closingExtensionPopover_;
     }
-    Vec2 anchor = {anchorX, box.y - 4.0f};
-    drawFloatingPopover(ctx, out, box, anchor, std::max(a, 0.99f));
-
-    const InstalledExtension* ext = toolbarExtensionForSlot(idx);
-    std::string title = ext ? ext->name : "Extension";
-    std::string ver   = (ext && !ext->version.empty()) ? ("v" + ext->version) : "";
+    const Rect box = visual.box;
+    const auto xf = drawFloatingPopover(ctx, out, box, visual.anchor, a);
+    const ScopedPopoverTransform content(out, xf, box);
+    const auto& title = visual.title;
+    const auto& ver = visual.version;
 
     // Compact native header bar ("Manage" button + clean ellipsis on long extension names)
     Rect manageR = {box.right() - 80.0f, box.y + 8.0f, 68.0f, 22.0f};
@@ -5166,7 +7754,7 @@ void SafariumApp::drawExtensionPopover(const ElementContext& ctx, DrawList& out,
         putTextCmd(ctx, out, ver, verRight, box.y + 20.0f, 10.5f, FontWeight::Regular, tc.textSecondary, 2, 2);
     }
     drawPushButton(ctx, out, manageR, "Manage",
-                   manageR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle,
+                   activeExtensionPopoverIdx_ >= 0 && xf.rect(manageR).contains(mouse_) ? tc.borderedClicked : tc.borderedIdle,
                    tc.textPrimary, {}, true, 6.0f);
     out.uiOverlayRects.push_back(makeRectCmd(ctx, {box.x + 8.0f, box.y + 38.0f, box.w - 16.0f, 0.5f}, 0.0f, tc.separator));
 
@@ -5193,65 +7781,104 @@ void SafariumApp::drawExtensionPopover(const ElementContext& ctx, DrawList& out,
 void SafariumApp::drawClearHistorySheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
     if (!clearHistorySheet_.isOpen()) return;
     clearHistorySheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
-        putTextCmd(c, dl, "Clear History", sh.x + 24.0f, sh.y + 28.0f, 17.0f, FontWeight::Bold, tc.textPrimary, 0, 2);
-        const char* opts[4] = {"The last hour", "Today", "Today and yesterday", "All history"};
-        for (int i = 0; i < 4; ++i) {
-            Rect r = {sh.x + 24.0f, sh.y + 62.0f + i * 28.0f, sh.w - 48.0f, 24.0f};
-            bool sel = (clearHistoryRangeIdx_ == i);
-            dl.uiOverlayRects.push_back(makeRectCmd(c, r, 7.0f, sel ? tc.accentBlue : (r.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle)));
-            putTextCmd(c, dl, opts[i], r.x + 12.0f, r.center().y, 12.5f, FontWeight::Medium, sel ? Vec4::rgba(1, 1, 1, 1) : tc.textPrimary, 0, 2);
+        if (!images_.count("appIcon")) images_["appIcon"] = loadAppIconArtwork();
+        if (images_["appIcon"]) {
+            ImageStyle style;
+            style.layer=ImageLayer::Overlay;
+            style.scale=ImageScale::Fit;
+            dl.drawImage(images_["appIcon"],{sh.x+22,sh.y+22,56,56},style);
         }
-        Rect cancelR = {sh.right() - 186.0f, sh.bottom() - 38.0f, 74.0f, 24.0f};
-        Rect clearR  = {sh.right() - 104.0f, sh.bottom() - 38.0f, 84.0f, 24.0f};
-        drawPushButton(c, dl, cancelR, "Cancel", cancelR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, {}, true, 6.0f);
-        drawPushButton(c, dl, clearR, "Clear", Vec4::rgba(0.92f, 0.24f, 0.24f, 1.0f), Vec4::rgba(1, 1, 1, 1), {}, true, 6.0f);
+        const float x=sh.x+96, width=sh.right()-22-x;
+        auto text=[&](const char* value,float y,float font,FontWeight weight,Vec4 color) {
+            putTextCmd(c,dl,value,x,sh.y+y,font,weight,color,0,2,{x,sh.y,width,sh.h});
+        };
+        text("Clearing history will remove related cookies",27,13,FontWeight::Bold,tc.textPrimary);
+        text("and other website data.",43,13,FontWeight::Bold,tc.textPrimary);
+        text("Visited pages, cookies, and cached website data for",63,11.5f,FontWeight::Regular,tc.textSecondary);
+        text("the selected time range will be removed.",77,11.5f,FontWeight::Regular,tc.textSecondary);
+        text("Clear:",108,13,FontWeight::Regular,tc.textPrimary);
+        clearHistoryRangePopup_.frame={x+43,sh.y+96,190,24};
+        const Rect help{sh.x+20,sh.bottom()-40,24,24};
+        const Rect clear{sh.right()-128,sh.bottom()-40,108,24};
+        const Rect cancel{clear.x-88,clear.y,78,24};
+        drawPushButton(c,dl,help,"?",clearHistoryPressed_==1&&help.contains(mouse_)?tc.borderedClicked:tc.borderedIdle,tc.textPrimary,{},true,12);
+        drawPushButton(c,dl,cancel,"Cancel",clearHistoryPressed_==2&&cancel.contains(mouse_)?tc.borderedClicked:tc.borderedIdle,tc.textPrimary,{},true,7);
+        auto clearColor=tc.accentBlue;
+        if(clearHistoryPressed_==3&&clear.contains(mouse_)) {clearColor.x*=.85f;clearColor.y*=.85f;clearColor.z*=.85f;}
+        drawPushButton(c,dl,clear,"Clear History",clearColor,Vec4::hex(0xffffff),{},true,7);
+        clearHistoryRangePopup_.draw(c,dl,rendererRef_);
     };
     clearHistorySheet_.draw(ctx, out);
+    if (clearHistoryHelpAlert_.isOpen()) clearHistoryHelpAlert_.draw(ctx,out,*rendererRef_);
 }
 
-void SafariumApp::drawJsDialogSheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
-    if (!jsDialogSheet_.isOpen()) return;
-    jsDialogSheet_.size = {420.0f, (jsDialogReq_.type == WebJsDialogType::Prompt) ? 186.0f : 154.0f};
-    jsDialogSheet_.margin = 68.0f;
-    jsDialogSheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
-        std::string host = extractDomain(jsDialogReq_.originUrl);
-        std::string title = host.empty() ? "Page Dialog" : ("Message from " + host);
-        putTextCmd(c, dl, title, sh.x + 24.0f, sh.y + 28.0f, 14.5f, FontWeight::Bold, tc.textPrimary, 0, 2);
-        auto msgLines = wrapTextLines(jsDialogReq_.message, 52, 2);
-        for (size_t i = 0; i < msgLines.size(); ++i) {
-            putTextCmd(c, dl, msgLines[i], sh.x + 24.0f, sh.y + 56.0f + i * 16.0f,
-                       12.5f, FontWeight::Regular, tc.textSecondary, 0, 2);
-        }
-        if (jsDialogReq_.type == WebJsDialogType::Prompt) {
-            Rect inpR = {sh.x + 24.0f, sh.y + 94.0f, sh.w - 48.0f, 28.0f};
-            dl.uiOverlayRects.push_back(makeRectCmd(c, inpR, 6.0f,
-                c.darkMode ? Vec4::rgba(0,0,0,0.35f) : Vec4::rgba(1,1,1,0.94f),
-                jsDialogInputFocused_ ? tc.accentBlue : tc.separator,
-                jsDialogInputFocused_ ? 1.5f : 0.75f));
-            putTextCmd(c, dl, jsDialogEdit_.text, inpR.x + 8.0f, inpR.center().y,
-                       12.5f, FontWeight::Regular, tc.textPrimary, 0, 2,
-                       Vec4{inpR.x + 4.0f, inpR.y, inpR.w - 8.0f, inpR.h});
-        }
-        if (jsDialogReq_.type != WebJsDialogType::Alert) {
-            Rect cancelR = {sh.right() - 180.0f, sh.bottom() - 38.0f, 76.0f, 26.0f};
-            drawPushButton(c, dl, cancelR, "Cancel",
-                           cancelR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle,
-                           tc.textPrimary, {}, true, 7.0f);
-        }
-        Rect okR = {sh.right() - 96.0f, sh.bottom() - 38.0f, 76.0f, 26.0f};
-        drawPushButton(c, dl, okR, "OK", tc.accentBlue, Vec4::rgba(1, 1, 1, 1), {}, true, 7.0f);
-    };
-    jsDialogSheet_.draw(ctx, out);
+void SafariumApp::drawJsDialogSheet(const ElementContext& ctx, DrawList& out, const ThemeColors&) {
+    if (jsAlert_.isOpen() && rendererRef_) jsAlert_.draw(ctx, out, *rendererRef_);
 }
 
 void SafariumApp::drawFileDialogSheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
     if (!fileDialogSheet_.isOpen()) return;
+    if (importScan_) {
+        const bool hasData = importItemCount(0) || importItemCount(1) || importItemCount(2) || importItemCount(3);
+        const float profileHeight = selectedBrowserProfiles_.size() > 1 ? 24 : 0;
+        const float rows = hasData ? (48.f + (importItemCount(2) ? 24.f : 0.f) + (importItemCount(3) ? 24.f : 0.f)) : 0.f;
+        const float detail = (bookmarkFileError_.empty() ? 0.f : 32.f) + (importJob_ ? 14.f : 0.f);
+        fileDialogSheet_.size = {424, std::max(156.f, std::max(80.f, 45 + profileHeight + rows + detail) + 62)};
+        fileDialogSheet_.margin = 68;
+        fileDialogSheet_.content = [this, tc, hasData, profileHeight, rows](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
+            // ImportDataWindowController.swift uses a 58pt app icon with a globe fallback.
+            putTextCmd(c, dl, "sf:globe", sh.x + 51, sh.y + 51, 58 * .72f, FontWeight::Regular,
+                       tc.textSecondary, 1, 2);
+            const auto x = sh.x + 98;
+            putTextCmd(c, dl, importScanning_ || hasData ? "Select the items to import:" : "No Data Found",
+                       x, sh.y + 28, 13.5f, FontWeight::Bold, tc.textPrimary, 0, 2);
+            if (profileHeight) {
+                putTextCmd(c, dl, "Profile:", x, sh.y + 55, 12.5f, FontWeight::Regular, tc.textSecondary, 0, 2);
+                importProfilePopup_.frame = {x + 44, sh.y + 44, sh.w - 164, 22};
+                importProfilePopup_.setEnabled(!importJob_);
+                importProfilePopup_.draw(c, dl, rendererRef_);
+            }
+            const char* labels[] = {"Bookmarks", "History", "Reading List", "Extensions"};
+            CheckboxRadioConfig checkbox;
+            checkbox.labelFontSize = 13;
+            int rowIndex = 0;
+            if (hasData) for (int i = 0; i < 4; ++i) {
+                auto count = importItemCount(i);
+                if (i >= 2 && !count) continue;
+                const float y = sh.y + 45 + profileHeight + rowIndex++ * 24;
+                ControlState state; state.enabled = count > 0 && !importJob_;
+                const auto label = std::string(labels[i]) + " (" + (count ? std::to_string(count) : "None") + ")";
+                drawCheckbox(c, dl, tc, x, y + 4, importSelection_[i], label, {}, &checkbox, state, false, true);
+            }
+            auto lines = wrapTextLines(bookmarkFileError_, 43, 2);
+            for (size_t i = 0; i < lines.size(); ++i)
+                putTextCmd(c, dl, lines[i], x, sh.y + 50 + profileHeight + rows + i * 15, 12,
+                           FontWeight::Regular, tc.textSecondary, 0, 2);
+            if (importJob_) {
+                drawProgressTrack(c, dl, {x, sh.y + 77 + profileHeight + rows, sh.w - 120, 5},
+                                  std::max(.08f, importJob_->progress()));
+            }
+            Rect cancel{sh.right() - 186, sh.bottom() - 44, 78, 26};
+            Rect choose{sh.right() - 98, sh.bottom() - 44, 78, 26};
+            drawGlassButton(c, dl, cancel, "Cancel", {}, GlassVariant::ControlPill, {}, importJob_ ? tc.textSecondary : tc.textPrimary, {}, true,
+                            !importJob_ && cancel.contains(mouse_) ? 1.f : 0.f);
+            const bool enabled = !importJob_ && (importSelection_[0] || importSelection_[1] || importSelection_[2] || importSelection_[3]);
+            drawGlassButton(c, dl, choose, "Import", {}, enabled ? GlassVariant::Tinted : GlassVariant::ControlPill,
+                            enabled ? tc.accentBlue : Vec4{}, enabled ? Vec4::hex(0xffffff) : tc.textSecondary,
+                            {}, true, enabled && choose.contains(mouse_) ? 1.f : 0.f);
+        };
+        fileDialogSheet_.draw(ctx, out);
+        return;
+    }
     fileDialogSheet_.size = {460.0f, 178.0f};
     fileDialogSheet_.margin = 68.0f;
     fileDialogSheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
         std::string title = fileDialogReq_.title.empty() ? "Choose File to Upload" : fileDialogReq_.title;
         putTextCmd(c, dl, title, sh.x + 24.0f, sh.y + 28.0f, 14.5f, FontWeight::Bold, tc.textPrimary, 0, 2);
-        putTextCmd(c, dl, choosingWallpaper_ ? "Enter the image file path:" : "Enter a file path to upload to the webpage:",
+        const char* hint = choosingWallpaper_ ? "Enter the image file path:" : "Enter a file path to upload to the webpage:";
+        if (bookmarkFile_==BookmarkFile::Import) hint="Enter a bookmarks file or browser profile folder path.";
+        if (bookmarkFile_==BookmarkFile::Export) hint="Enter a new HTML file path for your favorites.";
+        putTextCmd(c, dl, bookmarkFileError_.empty() ? hint : bookmarkFileError_,
                    sh.x + 24.0f, sh.y + 56.0f, 12.0f, FontWeight::Regular, tc.textSecondary, 0, 2);
         Rect inpR = {sh.x + 24.0f, sh.y + 88.0f, sh.w - 48.0f, 28.0f};
         dl.uiOverlayRects.push_back(makeRectCmd(c, inpR, 6.0f,
@@ -5267,14 +7894,18 @@ void SafariumApp::drawFileDialogSheet(const ElementContext& ctx, DrawList& out, 
                        cancelR.contains(mouse_) ? tc.borderedClicked : tc.borderedIdle,
                        tc.textPrimary, {}, true, 7.0f);
         Rect chooseR = {sh.right() - 104.0f, sh.bottom() - 38.0f, 84.0f, 26.0f};
-        drawPushButton(c, dl, chooseR, "Choose", tc.accentBlue, Vec4::rgba(1, 1, 1, 1), {}, true, 7.0f);
+        auto label = bookmarkFile_==BookmarkFile::Import ? "Import" : bookmarkFile_==BookmarkFile::Export ? "Save" : "Choose";
+        drawPushButton(c, dl, chooseR, label, tc.accentBlue, Vec4::rgba(1, 1, 1, 1), {}, true, 7.0f);
     };
     fileDialogSheet_.draw(ctx, out);
 }
 
 void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
+    singleTabPopupReady_ = false;
     ensureAssetsLoaded(renderer);
     out.clear();
+    out.backdrop.viewportW = vpW_;
+    out.backdrop.viewportH = vpH_;
 
     ThemeColors tc = makeThemeColors(darkMix_.value >= 0.5f);
     ElementContext ctx{};
@@ -5284,19 +7915,64 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     ctx.mouse = mouse_;
     ctx.darkMode = (darkMix_.value >= 0.5f);
     ctx.pointerDown = pointerDown_;
+    ctx.showButtonFocusRings = false;
     ctx.windowActive = bar_.active();
+    ctx.displayHeadroom = displayHeadroom();
+    if (privateLocked_) {
+        drawPrivateLock(ctx,out,renderer);
+        return;
+    }
+    if (auxiliaryWindow_ != AuxiliaryWindow::None) {
+        out.backdropRects.push_back(makeRectCmd(ctx, {0,0,vpW_,vpH_}, 0,
+            ctx.darkMode ? Vec4::hex(0x242424) : Vec4::hex(0xfdfdfd)));
+        if (auxiliaryWindow_ == AuxiliaryWindow::Settings) {
+            drawSettingsSheet(ctx, out, tc);
+            websiteData_.draw(ctx, out, renderer, tc);
+            drawClearHistorySheet(ctx, out, tc);
+        } else drawPrivacyReportSheet(ctx, out, tc);
+        if (permissionAlert_.isOpen()) permissionAlert_.draw(ctx, out, renderer);
+        drawDescribePanel(ctx,out,renderer);
+        drawDescribedEditor(ctx,out,renderer,tc);
+        if (addExtensionsMenu_.isOpen()) addExtensionsMenu_.draw(ctx,out,&renderer);
+        if (extensionManagementAlert_.isOpen()) extensionManagementAlert_.draw(ctx,out,renderer);
+        if (privatePreferenceAlert_.isOpen()) privatePreferenceAlert_.draw(ctx, out, renderer);
+        if (settingsUI_.helpAlert.isOpen()) settingsUI_.helpAlert.draw(ctx, out, renderer);
+        drawTrafficLights(ctx, out, windowCfg_.trafficLights, mouse_.x < 80 && mouse_.y < 34, auxiliaryTrafficPress_);
+        return;
+    }
 
+#ifdef __APPLE__
+    constexpr float chromeRestoreDuration = .20f;
+    const float restoreElapsed = time_ - fullscreenExitDeadline_;
+    if (fullscreenExitFrame_) {
+        const int idx = findTabIndexBySlotId(fullscreenExitSlot_);
+        if (idx < 0 || idx != bar_.selected || !webTabs_[idx].tab || webTabs_[idx].failure.error() ||
+            tabOverviewOpen_ || restoreElapsed >= chromeRestoreDuration) {
+            fullscreenExitFrame_ = {};
+        } else if (restoreElapsed < 0.f) {
+            auto& slot = webTabs_[idx];
+            slot.tab->consumeFrame(slot.frame);
+            ImageStyle style;
+            style.layer = ImageLayer::Backdrop;
+            style.scale = ImageScale::Stretch;
+            out.drawImage(fullscreenExitFrame_, {0, 0, vpW_, vpH_}, style);
+            return;
+        }
+    }
+#endif
     if (webFullscreen_ && !activeTabIsStartPage() && !activeTabIsHistoryPage()) {
+        bar_.dismissTabPreview();
         drawWebView(ctx, out, tc);
         drawJsDialogSheet(ctx, out, tc);
         drawFileDialogSheet(ctx, out, tc);
         if (webContextMenu_.isOpen()) webContextMenu_.draw(ctx, out, &renderer);
+        if (permissionAlert_.isOpen()) permissionAlert_.draw(ctx, out, renderer);
         return;
     }
 
     drawBackdrop(ctx, out, renderer);
 
-    if (overviewCardProgress_ < 0.06f || (!tabOverviewOpen_ && !overviewAnimating_)) {
+    if (!tabOverviewOpen_ && !overviewAnimating_) {
         if (activeTabIsStartPage()) {
             drawStartPage(ctx, out, renderer, tc);
         } else if (activeTabIsHistoryPage()) {
@@ -5314,22 +7990,134 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     bar_.sidebarVisible = (currentSidebarProgress() > 0.005f);
     bar_.sidebarInset = currentSidebarVisibleW();
     bar_.layout(vpW_, vpH_);
-    bar_.showTabPreviews = !tabOverviewOpen_;
-    bar_.draw(ctx, out, renderer);
+    bar_.showFullWebsiteAddress = settingsStore_.data().showFullWebsiteAddress;
+    bar_.showTabPreviews = !notifyPanel_.isOpen() && !customizeSheet_.isOpen() && !privacyPopoverOpen_ && !tabOverviewOpen_ && !settingsSheetOpen_ && !privacySheetOpen_ &&
+        !favoriteSheet_.isOpen() && !isFileDialogOpen() && !jsAlert_.isOpen() && !permissionAlert_.isOpen() &&
+        !clearHistorySheetOpen_ && !startMenu_.isOpen() && !editPopoverOpen_ && !websiteSettingsOpen_;
+    if (!bar_.showTabPreviews) bar_.dismissTabPreview();
+    layoutAlternateTabs();
+    verticalRail_.setPreviewEnabled(bar_.showTabPreviews);
+    // Soft scroll-under-toolbar edge blur (macOS 26/27 NSScrollEdgeEffect / ToolbarGlassView parity).
+    // Sample live top-edge page luminance so dark website navbars (e.g. YouTube #0F0F0F in Light mode)
+    // automatically adapt toolbar ink & glass contrast instead of rendering black-on-charcoal.
+    ElementContext toolbarCtx = ctx;
+    const auto& toolbarPrefs = settingsStore_.data();
+    const bool refractiveGlass = toolbarPrefs.refractiveGlassToolbar;
+    toolbarCtx.frostedToolbar = !refractiveGlass;
+    const float frost = toolbarPrefs.refractiveGlassFrost;
+    if (toolbarPrefs.disableToolbarGlassHDR) {
+        toolbarCtx.enableHoverHdrShine = false;
+        toolbarCtx.enablePressHdrShine = false;
+        toolbarCtx.hdrMaxHeadroom = 1.0f;
+        toolbarCtx.displayHeadroom = 1.0f;
+        toolbarCtx.hdrRestingExposure = 1.0f;
+        toolbarCtx.hdrRestingRimStrength = 0.0f;
+        toolbarCtx.hdrRestingSheenOpacity = 0.0f;
+    }
+    if (!tabOverviewOpen_ && !overviewAnimating_ && !webFullscreen_) {
+        const Rect cb = contentBounds();
+        const float topBarH = chromeBottom();
+        if (!activeTabIsStartPage() && !activeTabIsHistoryPage()) {
+            Vec4 topColor = ctx.darkMode ? Vec4::hex(0x1c1c1e) : Vec4::hex(0xffffff);
+            bool sampledTop = false;
+            if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+                const auto& slot = webTabs_[bar_.selected];
+                if (slot.pageBackground.w > 0.f) {
+                    topColor = slot.pageBackground;
+                    sampledTop = true;
+                }
+                if (slot.frame) {
+                    topColor = webTopEdgeColor(slot.frame, topColor);
+                    sampledTop = true;
+                }
+            }
+            if (sampledTop) toolbarCtx.adaptToBackdrop(topColor);
+            Vec4 tint;
+            if (refractiveGlass) {
+                tint = toolbarCtx.darkMode ? Vec4::hex(0x1c1c1e, .10f) : Vec4::hex(0xededf0, .06f);
+            } else if (toolbarCtx.darkMode) {
+                // Keep the dark frost legible over alternating thumbnails and empty tiles.
+                tint = lerpVec4(topColor, Vec4::hex(0x363437), .5f);
+                tint.w = .82f;
+            } else {
+                tint = lerpVec4(topColor, Vec4::hex(0xf8f8fa), .35f);
+                tint.w = .66f;
+            }
+            drawToolbarBackdrop(toolbarCtx, out, {cb.x, 0.f, cb.w, topBarH}, refractiveGlass, frost, tint);
+        } else if (activeTabIsStartPage()) {
+            // Content can flow under chrome during elastic displacement even
+            // when the entire Start Page fits and its bounded offset is zero.
+            const float fade = clampf(startPageVisualScrollY() / 24.f, 0.f, 1.f);
+            const bool wallpaper = bool(startWallpaper());
+            const float alpha = refractiveGlass ? .08f : (wallpaper ? .24f : .65f);
+            Vec4 tint = ctx.darkMode ? Vec4::hex(0x1c1c1e, alpha) : Vec4::hex(0xdfdfe1, alpha);
+            drawToolbarBackdrop(toolbarCtx, out, {cb.x, 0.f, cb.w, topBarH}, refractiveGlass, frost, tint, fade);
+        }
+    }
+    if (stripHeight_) separateStrip_.draw(toolbarCtx,out,renderer,bar_);
+    if (bar_.favoritesBarVisible) drawFavoritesBar(toolbarCtx, out, renderer);
+    bar_.draw(toolbarCtx, out, renderer);
+    if (railWidth_) verticalRail_.draw(ctx,out,renderer,bar_);
+
+#ifdef __APPLE__
+    if (fullscreenExitFrame_ && !prefersReducedMotion()) {
+        // Swift restoreHTMLFullscreenChrome uses cubic-bezier(.22, 1, .36, 1).
+        // Fade from the cinema backdrop without carrying fullscreen player
+        // controls over the returning toolbar and sidebar.
+        const float progress = restoreElapsed / chromeRestoreDuration;
+        float lo = 0.f, hi = 1.f;
+        for (int i = 0; i < 12; ++i) {
+            const float t = (lo + hi) * .5f;
+            const float u = 1.f - t;
+            const float x = 3.f * u * t * (.22f * u + .36f * t) + t * t * t;
+            if (x < progress) lo = t;
+            else hi = t;
+        }
+        const float remaining = 1.f - (lo + hi) * .5f;
+        DrawList::ScopedOverlayGroup group(out, DrawList::OverlayLayer::Panel);
+        const Vec4 backdrop = Vec4::rgba(0, 0, 0, remaining * remaining * remaining);
+        const float top = chromeBottom();
+        out.uiOverlayRects.push_back(makeRectCmd(ctx, {0, 0, vpW_, top}, 0, backdrop));
+        const float left = contentBounds().x;
+        if (left > 0.f)
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, {0, top, left, vpH_ - top}, 0, backdrop));
+    }
+#endif
 
     // Secondary Safarium overlays
+    if (customizeSheet_.isOpen()) customizeSheet_.draw(ctx, out, renderer, bar_, contentBounds());
     drawFindBar(ctx, out, renderer, tc);
+    if (!tabOverviewOpen_ && !webFullscreen_ && notifyBanner_.height() > 0)
+        notifyBanner_.draw(ctx,out,renderer,tc,notifyBounds());
+    if (!tabOverviewOpen_ && !overviewAnimating_ && !webFullscreen_) drawDescribedBanner(ctx,out,tc);
+    if (privacyPopoverAnim_.value > .02f) drawPrivacyPopover(ctx, out, tc);
     drawExtensionPopover(ctx, out, tc);
     drawWebsiteSettingsPopover(ctx, out, tc);
     drawStartPageEditPopover(ctx, out, renderer, tc);
     drawPrivacyReportSheet(ctx, out, tc);
+    notifyPanel_.draw(ctx,out,renderer,tc);
     drawSettingsSheet(ctx, out, tc);
+    if (settingsUI_.helpAlert.isOpen()) settingsUI_.helpAlert.draw(ctx, out, renderer);
+    websiteData_.draw(ctx,out,renderer,tc);
     drawClearHistorySheet(ctx, out, tc);
     drawJsDialogSheet(ctx, out, tc);
     drawFileDialogSheet(ctx, out, tc);
+    drawFavoriteDialog(ctx, out, renderer, tc);
+    if (favoritesMenu_.isOpen()) favoritesMenu_.draw(ctx, out, &renderer);
     if (sidebarMenu_.isOpen()) sidebarMenu_.draw(ctx, out, &renderer);
+    if (historyMenu_.isOpen()) historyMenu_.draw(ctx,out,&renderer);
     if (webContextMenu_.isOpen()) webContextMenu_.draw(ctx, out, &renderer);
+    if (addExtensionsMenu_.isOpen()) addExtensionsMenu_.draw(ctx,out,&renderer);
+    drawDescribePanel(ctx,out,renderer);
+    drawDescribedEditor(ctx,out,renderer,tc);
+    if (extensionManagementAlert_.isOpen()) extensionManagementAlert_.draw(ctx,out,renderer);
     if (shareMenu_.isOpen()) shareMenu_.draw(ctx, out, &renderer);
+    if (permissionAlert_.isOpen()) permissionAlert_.draw(ctx, out, renderer);
+    if (privatePreferenceAlert_.isOpen()) privatePreferenceAlert_.draw(ctx, out, renderer);
+    if (aiGateAlert_.isOpen()) aiGateAlert_.draw(ctx,out,renderer);
+    if (privateLockExit_.value > .001f) drawPrivateLock(ctx,out,renderer);
+    singleTabPopupReady_ = out.popupTarget && out.popupTarget->popupIgnoresMouse &&
+        out.popupTarget->popupFrame.w > 0.f;
 }
 
 } // namespace safarium

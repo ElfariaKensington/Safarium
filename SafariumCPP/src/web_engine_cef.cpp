@@ -1,16 +1,29 @@
 #include "web_engine.hpp"
+#include "mock_browser.hpp"
+#include "site_storage.hpp"
+#include "SXDevToolsTheme.h"
 #include "SXPrivacyEngine.h"
 #include "browser_settings.hpp"
 #include "json_lite.hpp"
+#if !defined(__APPLE__)
+#include "web_elements_scripts.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <deque>
 #include <mutex>
+#include <tuple>
+#include <utility>
+#include <thread>
+#include <set>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -22,23 +35,270 @@
 #include "include/cef_client.h"
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_dialog_handler.h"
+#include "include/cef_devtools_message_observer.h"
 #include "include/cef_display_handler.h"
 #include "include/cef_download_handler.h"
+#include "include/cef_drag_data.h"
+#include "include/cef_image.h"
 #include "include/cef_jsdialog_handler.h"
+#include "include/cef_permission_handler.h"
 #include "include/cef_find_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_render_handler.h"
+#if !defined(__APPLE__)
+#include "include/cef_render_process_handler.h"
+#include "include/cef_v8.h"
+#endif
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_handler.h"
 #include "include/cef_resource_request_handler.h"
 #ifdef __APPLE__
 #include "include/wrapper/cef_library_loader.h"
+#include <CoreFoundation/CoreFoundation.h>
 #endif
 
 namespace safarium {
+#ifdef __APPLE__
+void installCefApplicationProtocolHooks();
+#endif
 
 namespace {
+
+// Include pending CreateBrowser and ShowDevTools requests. Waiting only for
+// browsers already delivered to OnAfterCreated can race a close at startup.
+std::atomic<int> outstandingBrowsers{0};
+std::atomic<bool> immediatePumpPending{false};
+
+// Chromium's extension manager is a Chrome-runtime WebUI, as used by
+// SXLiveExtensionLoader in BrowserCore. Only host-requested operations reach it.
+class ExtensionAdminClient final : public CefClient, public CefDialogHandler,
+                                    public CefDisplayHandler, public CefLoadHandler,
+                                    public CefLifeSpanHandler {
+public:
+    enum class Operation { Load, Enable, PrivateAccess, Uninstall };
+    using Clock = std::chrono::steady_clock;
+    struct Task {
+        int request;
+        Operation operation;
+        std::string argument;
+        bool value;
+        WebEngine::ExtensionCompletion done;
+        Clock::time_point deadline;
+    };
+
+    CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
+    CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+    CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+    CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+
+    void enqueue(Operation operation, std::string argument, bool value, WebEngine::ExtensionCompletion done) {
+        if (shuttingDown_) { if (done) done(false, "Extension manager is closing."); return; }
+        queue_.push_back({++nextRequest_, operation, std::move(argument), value, std::move(done), Clock::now() + std::chrono::seconds(15)});
+        advance();
+    }
+
+    void advance() {
+        if (shuttingDown_) return;
+        auto now = Clock::now();
+        if (active_ && now >= active_->deadline) {
+            closeBrowser();
+            complete(false, "Extension operation timed out.");
+        }
+        while (!queue_.empty() && now >= queue_.front().deadline) {
+            auto expired = std::move(queue_.front().done); queue_.pop_front();
+            if (expired) expired(false, "Extension manager did not become ready.");
+        }
+        if (queue_.empty()) {
+            if (browser_ && !active_ && now - idleSince_ >= std::chrono::seconds(2)) closeBrowser();
+            return;
+        }
+        if (!browser_ && !creating_) createBrowser();
+        if (!browser_ || !ready_ || closing_ || active_) return;
+        active_ = std::move(queue_.front()); queue_.pop_front();
+        active_->deadline = now + std::chrono::seconds(8);
+        runActive();
+    }
+
+    void shutdown() {
+        shuttingDown_ = true;
+        if (active_) complete(false, "Extension manager is closing.");
+        while (!queue_.empty()) {
+            auto done = std::move(queue_.front().done); queue_.pop_front();
+            if (done) done(false, "Extension manager is closing.");
+        }
+        closeBrowser();
+    }
+
+    bool OnFileDialog(CefRefPtr<CefBrowser> browser, FileDialogMode, const CefString&,
+                      const CefString&, const std::vector<CefString>&, const std::vector<CefString>&,
+                      const std::vector<CefString>&, CefRefPtr<CefFileDialogCallback> callback) override {
+        if (!callback) return true;
+        if (browser_ && browser->IsSame(browser_) && active_ && active_->operation == Operation::Load &&
+            !pendingFolder_.empty()) {
+            std::vector<CefString> paths{CefString(pendingFolder_)};
+            pendingFolder_.clear();
+            callback->Continue(paths);
+        } else callback->Cancel();
+        return true;
+    }
+
+    void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+        if (!browser) return;
+        if (creating_ && !browser_) {
+            creating_ = false;
+            browser_ = browser;
+            if (shuttingDown_ || queue_.empty()) closeBrowser();
+            return;
+        }
+        ++outstandingBrowsers;
+        browser->GetHost()->CloseBrowser(true);
+    }
+
+    void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+        --outstandingBrowsers;
+        if (!browser_ || !browser->IsSame(browser_)) return;
+        browser_ = nullptr;
+        ready_ = closing_ = false;
+        if (active_) complete(false, "Extension manager closed unexpectedly.");
+    }
+
+    void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int) override {
+        if (!browser_ || !browser->IsSame(browser_) || !frame || !frame->IsMain() ||
+            !frame->GetURL().ToString().starts_with("chrome://extensions/")) return;
+        ready_ = true;
+        advance();
+    }
+
+    bool OnConsoleMessage(CefRefPtr<CefBrowser> browser, cef_log_severity_t, const CefString& message,
+                          const CefString&, int) override {
+        if (!browser_ || !browser->IsSame(browser_) || !active_ || !browser_->GetMainFrame() ||
+            !browser_->GetMainFrame()->GetURL().ToString().starts_with("chrome://extensions/")) return false;
+        const std::string prefix = "__SX_LIVE_EXT__:";
+        auto text = message.ToString();
+        if (!text.starts_with(prefix)) return false;
+        Json result;
+        if (!Json::parse(text.substr(prefix.size()), result) || result.get("reqId").asInt() != active_->request) return true;
+        if (!result.get("ok").asBool()) {
+            const auto& error = result.get("err");
+            auto description = error.isString() ? error.sval : error.get("error").sval;
+            complete(false, description.empty() ? "Chromium could not complete the extension operation." : description);
+        } else if (active_->operation == Operation::Load) {
+            std::string matched;
+            bool enabled = false;
+            const auto target = comparablePath(active_->argument);
+            for (const auto& item : result.get("items").aval) {
+                auto id = item.get("id").sval;
+                if (!target.empty() && comparablePath(item.get("path").sval) == target &&
+                    validID(id)) { matched = std::move(id); enabled = item.get("state").sval == "ENABLED"; break; }
+            }
+            if (!matched.empty() && !enabled) {
+                // Source BrowserCore enables the matching package again after a reload.
+                active_->operation = Operation::Enable;
+                active_->argument = std::move(matched);
+                active_->value = true;
+                pendingFolder_.clear();
+                runActive();
+                return true;
+            }
+            const bool success = !matched.empty();
+            complete(success, success ? std::move(matched) : "Chromium did not report the selected extension as enabled.");
+        } else complete(true, active_->argument);
+        return true;
+    }
+
+    static bool validID(const std::string& id) {
+        return id.size() == 32 && std::all_of(id.begin(), id.end(), [](char c) { return c >= 'a' && c <= 'p'; });
+    }
+
+private:
+    CefRefPtr<CefBrowser> browser_;
+    std::deque<Task> queue_;
+    std::optional<Task> active_;
+    std::string pendingFolder_;
+    int nextRequest_ = 0;
+    bool ready_ = false, creating_ = false, closing_ = false, shuttingDown_ = false;
+    Clock::time_point idleSince_ = Clock::now();
+
+    static std::string comparablePath(const std::string& raw) {
+        if (raw.empty()) return {};
+        std::error_code ec;
+        auto path = std::filesystem::weakly_canonical(std::filesystem::path(std::u8string(raw.begin(), raw.end())), ec);
+        if (ec) return {};
+        auto utf = path.generic_u8string();
+        std::string result(utf.begin(), utf.end());
+#ifdef _WIN32
+        std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+#endif
+        return result;
+    }
+
+    void createBrowser() {
+        if (auto ctx = CefRequestContext::GetGlobalContext()) {
+            auto value = CefValue::Create(); value->SetBool(true);
+            CefString error;
+            ctx->SetPreference("extensions.ui.developer_mode", value, error);
+        }
+        CefWindowInfo window;
+#if defined(_WIN32)
+        window.SetAsPopup(nullptr, "Safarium Extensions");
+        window.style &= ~WS_VISIBLE;
+#elif defined(__APPLE__)
+        window.hidden = true;
+#endif
+        window.bounds = CefRect(-30000, -30000, 100, 100);
+        window.runtime_style = CEF_RUNTIME_STYLE_CHROME;
+        CefBrowserSettings settings;
+        creating_ = true;
+        ++outstandingBrowsers;
+        if (!CefBrowserHost::CreateBrowser(window, this, "chrome://extensions/", settings, nullptr, nullptr)) {
+            --outstandingBrowsers;
+            creating_ = false;
+            auto done = std::move(queue_.front().done); queue_.pop_front();
+            if (done) done(false, "Could not open Chromium extension manager.");
+        }
+    }
+
+    void closeBrowser() {
+        if (browser_ && !closing_) { closing_ = true; browser_->GetHost()->CloseBrowser(true); }
+    }
+
+    void complete(bool success, std::string detail) {
+        if (!active_) return;
+        auto done = std::move(active_->done);
+        active_.reset();
+        pendingFolder_.clear();
+        idleSince_ = Clock::now();
+        if (done) done(success, std::move(detail));
+    }
+
+    void runActive() {
+        auto& task = *active_;
+        std::string body;
+        if (task.operation == Operation::Load) {
+            pendingFolder_ = task.argument;
+            // The folder was selected by the host's import consent flow.
+            body = "try { await chrome.developerPrivate.updateProfileConfiguration({inDeveloperMode:true}); } catch (_) {}"
+                   "const err=await chrome.developerPrivate.loadUnpacked({failQuietly:true,populateError:true});"
+                   "const list=await chrome.developerPrivate.getExtensionsInfo({includeDisabled:true});"
+                   "report({ok:!err,err:err||null,items:(list||[]).map(x=>({id:x.id,path:x.path,state:x.state}))});";
+        } else {
+            const auto id = Json::escape(task.argument, true);
+            const std::string value = task.value ? "true" : "false";
+            if (task.operation == Operation::Enable) body = "await chrome.management.setEnabled(" + id + "," + value + ");";
+            else if (task.operation == Operation::PrivateAccess)
+                body = "await chrome.developerPrivate.updateExtensionConfiguration({extensionId:" + id + ",incognitoAccess:" + value + "});";
+            else body = "await chrome.management.uninstall(" + id + ",{showConfirmDialog:false});";
+            body += "report({ok:true});";
+        }
+        auto js = "(async()=>{const report=(result)=>console.log('__SX_LIVE_EXT__:'+JSON.stringify({reqId:" +
+            std::to_string(task.request) + ",...result}));try{" + body + "}catch(e){report({ok:false,err:String(e)});}})();";
+        browser_->GetMainFrame()->ExecuteJavaScript(js, "chrome://extensions/", 0);
+    }
+    IMPLEMENT_REFCOUNTING(ExtensionAdminClient);
+};
+
+CefRefPtr<ExtensionAdminClient> extensionAdmin;
 
 // A tab can be closed while asynchronous CreateBrowser is still pending.
 // Let Chromium finish OnAfterCreated before tearing down the new browser.
@@ -65,9 +325,65 @@ EnginePrivacyConfig& engineConfig() {
     return cfg;
 }
 
+namespace {
+using PermissionKey = std::tuple<bool, bool, std::string, uint32_t>;
+std::map<PermissionKey, bool> sessionPermissions;
+
+SiteSettings permissionSettings(const std::string& host) {
+    auto& cfg = engineConfig();
+    std::lock_guard lock(cfg.mu);
+    return cfg.settings.siteSettingsForHost(host);
+}
+
+std::string permissionQuestion(uint32_t mask, const std::string& host, bool media) {
+    const auto name = host.empty() ? std::string("This page") : host;
+    if (!media && mask == CEF_PERMISSION_TYPE_NOTIFICATIONS)
+        return "“" + name + "” wants to send you notifications.";
+    std::vector<std::string> phrases;
+    const bool camera = mask & (media ? uint32_t(CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE) : uint32_t(CEF_PERMISSION_TYPE_CAMERA_STREAM));
+    const bool microphone = mask & (media ? uint32_t(CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE) : uint32_t(CEF_PERMISSION_TYPE_MIC_STREAM));
+    if (camera && microphone) phrases.push_back("use your camera and microphone");
+    else if (camera) phrases.push_back("use your camera");
+    else if (microphone) phrases.push_back("use your microphone");
+    if (media) {
+        if (mask & (CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE | CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE))
+            phrases.push_back("see your screen");
+    } else {
+        const std::pair<uint32_t, const char*> descriptions[] = {
+            {CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM, "move your camera"},
+            {CEF_PERMISSION_TYPE_GEOLOCATION, "use your current location"},
+            {CEF_PERMISSION_TYPE_NOTIFICATIONS, "send you notifications"},
+            {CEF_PERMISSION_TYPE_MIDI_SYSEX, "control and reprogram your MIDI devices"},
+            {CEF_PERMISSION_TYPE_IDLE_DETECTION, "know when you’re actively using this computer"},
+            {CEF_PERMISSION_TYPE_LOCAL_FONTS, "use the fonts installed on this computer"},
+            {CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT, "manage windows on all your displays"},
+            {CEF_PERMISSION_TYPE_CLIPBOARD, "see text and images you copy"},
+            {CEF_PERMISSION_TYPE_STORAGE_ACCESS | CEF_PERMISSION_TYPE_TOP_LEVEL_STORAGE_ACCESS, "use cookies and website data while you browse this page"},
+            {CEF_PERMISSION_TYPE_FILE_SYSTEM_ACCESS, "edit the files and folders you choose"},
+            {CEF_PERMISSION_TYPE_REGISTER_PROTOCOL_HANDLER, "open links of this type"},
+            {CEF_PERMISSION_TYPE_SENSORS, "use your device’s motion sensors"},
+            {CEF_PERMISSION_TYPE_LOCAL_NETWORK | CEF_PERMISSION_TYPE_LOOPBACK_NETWORK, "connect to devices on your local network"},
+            {CEF_PERMISSION_TYPE_AR_SESSION | CEF_PERMISSION_TYPE_VR_SESSION | CEF_PERMISSION_TYPE_HAND_TRACKING, "use augmented or virtual reality"},
+            {CEF_PERMISSION_TYPE_CAPTURED_SURFACE_CONTROL, "scroll and zoom the content you share"},
+            {CEF_PERMISSION_TYPE_WEB_APP_INSTALLATION, "install a web app"},
+            {CEF_PERMISSION_TYPE_IDENTITY_PROVIDER | CEF_PERMISSION_TYPE_AMBIENT_LOGIN, "use your accounts to sign you in"},
+        };
+        for (auto [bits, text] : descriptions) if (mask & bits) phrases.emplace_back(text);
+    }
+    if (phrases.empty()) phrases.emplace_back("use this feature");
+    std::string joined = phrases.front();
+    for (size_t i = 1; i < phrases.size(); ++i) joined += (i + 1 == phrases.size() ? " and " : ", ") + phrases[i];
+    return "Allow “" + name + "” to " + joined + "?";
+}
+} // namespace
+
 class SafariumCefApp : public CefApp, public CefBrowserProcessHandler {
 public:
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
+
+    void OnScheduleMessagePumpWork(int64_t delayMs) override {
+        if (delayMs <= 0) immediatePumpPending.store(true, std::memory_order_release);
+    }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type,
                                        CefRefPtr<CefCommandLine> command_line) override {
@@ -79,6 +395,8 @@ public:
             command_line->AppendSwitch("no-default-browser-check");
             command_line->AppendSwitch("disable-component-update");
             command_line->AppendSwitch("disable-domain-reliability");
+            command_line->AppendSwitch("disable-backgrounding-occluded-windows");
+            command_line->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
             command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,InterestFeedContentSuggestions,FedCm");
             command_line->AppendSwitchWithValue("disable-blink-features", "FedCm,WebShare,DocumentPictureInPictureAPI");
             // Load persisted MV3 extensions so chrome-extension://<id>/ popups get full chrome.* APIs
@@ -163,10 +481,17 @@ class SXSurrogateJSResourceHandler : public CefResourceHandler {
   IMPLEMENT_REFCOUNTING(SXSurrogateJSResourceHandler);
 };
 
+// Each main request starts a new in-memory snapshot. Late subresources keep
+// their old snapshot and cannot update a different document after navigation.
+struct RequestPrivacy {
+    mutable std::mutex mutex;
+    PagePrivacy page;
+};
+
 class SafariumResourceRequestHandler : public CefResourceRequestHandler {
 public:
-    SafariumResourceRequestHandler(std::string pageHost, bool isPrivate)
-        : pageHost_(std::move(pageHost)), private_(isPrivate) {}
+    SafariumResourceRequestHandler(std::string pageHost, bool isPrivate, std::shared_ptr<RequestPrivacy> snapshot)
+        : pageHost_(std::move(pageHost)), private_(isPrivate), snapshot_(std::move(snapshot)) {}
 
     CefRefPtr<CefResourceHandler> GetResourceHandler(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                                      CefRefPtr<CefRequest> request) override {
@@ -195,20 +520,59 @@ public:
             std::lock_guard lock(cfg.mu);
             pe = cfg.privacy;
             const auto& settings = cfg.settings;
-            auto site = settings.perSite.find(page);
-            if (!pe || (site != settings.perSite.end() && !site->second.contentBlockers)) return RV_CONTINUE;
+            if (!pe || !settings.siteSettingsForHost(page).contentBlockers) return RV_CONTINUE;
             policy.prevent_cross_site_tracking = settings.preventCrossSiteTracking;
             policy.https_only_mode = settings.upgradeToHTTPS;
-            policy.strip_tracking_params = settings.stripTrackingParameters;
+            policy.strip_tracking_params = settings.stripLinks(private_);
+            policy.protection_level = settings.privacyProtectionLevel;
+            policy.referrer_trimming = settings.referrerTrimming;
+            policy.global_privacy_control = settings.globalPrivacyControl;
+            policy.advanced_fingerprint = settings.advancedFingerprint;
+            policy.advanced_fingerprint_scope = settings.advancedFingerprintScope;
+            policy.warn_http = settings.warnHTTP;
             report = !private_ && settings.enablePrivacyReport;
         }
         auto& engine = SXPrivacyEngine::Shared();
-        if (main) {
+        if (policy.global_privacy_control) request->SetHeaderByName("Sec-GPC","1",true);
+        if (policy.referrer_trimming && policy.prevent_cross_site_tracking) {
+            const auto ref = request->GetReferrerURL().ToString();
+            if (!ref.empty() && !IsSameOriginURL(ref,url)) {
+                const auto match = engine.ClassifyTrackerHost(host,policy.protection_level,false);
+                const auto current = request->GetReferrerPolicy();
+                if ((ExtractSchemeFromURL(ref)=="https" && scheme=="http") ||
+                    (match.matched && !engine.IsSameEntity(page,host,match.entity_domain)) ||
+                    current == REFERRER_POLICY_NO_REFERRER ||
+                    current == REFERRER_POLICY_CLEAR_REFERRER_ON_TRANSITION_CROSS_ORIGIN) {
+                    request->SetReferrer("",REFERRER_POLICY_NO_REFERRER);
+                } else if (auto origin = ExtractOriginFromURL(ref); !origin.empty()) {
+                    request->SetReferrer(origin,REFERRER_POLICY_ORIGIN_CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE);
+                }
+            }
+        }
+        const auto method = request->GetMethod().ToString();
+        if (main && (method=="GET" || method=="HEAD") && !request->GetPostData()) {
             auto cleaned = pe->sanitizeURL(url, policy.https_only_mode, policy.strip_tracking_params, report, private_);
-            if (cleaned != url) request->SetURL(cleaned);
-        } else if (policy.prevent_cross_site_tracking && !page.empty()) {
+            if (cleaned != url) {
+                request->SetURL(cleaned);
+                std::lock_guard lock(snapshot_->mutex);
+                snapshot_->page.upgraded = scheme == "http" && cleaned.starts_with("https:");
+                if (policy.strip_tracking_params)
+                    snapshot_->page.stripped = int(engine.StripTrackingParamsFromURL(url).stripped_params.size());
+            }
+        } else if (!main && policy.prevent_cross_site_tracking && !page.empty()) {
             auto match = engine.EvaluateSubresourceBlock(url, host, page, policy);
             if (match.matched) {
+                {
+                    std::lock_guard lock(snapshot_->mutex);
+                    auto& snapshot = snapshot_->page;
+                    auto entity = match.entity_domain.empty() ? RegistrableDomain(host) : match.entity_domain;
+                    auto row = std::find_if(snapshot.trackers.begin(), snapshot.trackers.end(),
+                        [&](const auto& t) { return t.entity == entity; });
+                    if (row == snapshot.trackers.end())
+                        snapshot.trackers.push_back({entity, match.owner_name, match.category, 1});
+                    else ++row->count;
+                    ++snapshot.blocked;
+                }
                 if (report) pe->recordEvent("trackerBlocked", page, host, match.category, match.matched_domain);
                 if (!match.is_surrogate_eligible) return RV_CANCEL;
                 surrogate_ = engine.SurrogateScriptBody(engine.DetectSurrogateKind(url));
@@ -236,6 +600,7 @@ public:
 private:
     std::string pageHost_;
     bool private_;
+    std::shared_ptr<RequestPrivacy> snapshot_;
     const char* surrogate_ = nullptr;
     std::string surrogateUrl_;
     IMPLEMENT_REFCOUNTING(SafariumResourceRequestHandler);
@@ -292,14 +657,24 @@ class SafariumCefClient : public CefClient,
                           public CefRequestHandler,
                           public CefContextMenuHandler,
                           public CefJSDialogHandler,
+                          public CefPermissionHandler,
                           public CefDialogHandler {
 public:
     SafariumCefClient(int widthPt, int heightPt, float scaleFactor, WebTabCallbacks cbs)
-        : widthPt_(std::max(100, widthPt)),
-          heightPt_(std::max(100, heightPt)),
+        : widthPt_(std::max(1, widthPt)),
+          heightPt_(std::max(1, heightPt)),
           scaleFactor_(std::max(1.0f, scaleFactor)),
           darkMode_(cbs.initialDarkMode),
-          private_(cbs.privateMode), callbacks_(std::move(cbs)) {}
+          tabActive_(cbs.startActive),
+          hasEverBeenActivated_(cbs.startActive),
+          private_(cbs.privateMode), callbacks_(std::move(cbs)) {
+        ++outstandingBrowsers;
+    }
+
+    ~SafariumCefClient() override {
+        // A rejected creation request never receives OnBeforeClose.
+        if (!closed_) --outstandingBrowsers;
+    }
 
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
     CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
@@ -310,6 +685,7 @@ public:
     CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
     CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
     CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
+    CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
     CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
 
     void applyColorScheme(CefRefPtr<CefBrowser> b, bool dark) {
@@ -361,17 +737,22 @@ public:
         return browser_;
     }
 
-    void setViewport(int w, int h, float scale) {
+    bool setViewport(int w, int h, float scale) {
+        w = std::max(1, w);
+        h = std::max(1, h);
+        scale = std::max(1.0f, scale);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            widthPt_ = std::max(100, w);
-            heightPt_ = std::max(100, h);
-            scaleFactor_ = std::max(1.0f, scale);
+            if (widthPt_ == w && heightPt_ == h && scaleFactor_ == scale) return false;
+            widthPt_ = w;
+            heightPt_ = h;
+            scaleFactor_ = scale;
         }
         if (auto b = browser()) {
             b->GetHost()->NotifyScreenInfoChanged();
             b->GetHost()->WasResized();
         }
+        return true;
     }
 
     float frameStdDev() const {
@@ -386,6 +767,35 @@ public:
         maxLum = headingBandMaxLum_;
         minLum = headingBandMinLum_;
         return true;
+    }
+
+    void setPinchInteractionActive(bool active) { pinchInteractionActive_.store(active); }
+
+    void setRawFrameObserver(WebTab::RawFrameObserver observer) {
+        std::lock_guard<std::mutex> lk(mu_);
+        rawFrameObserver_ = std::move(observer);
+    }
+
+    bool copyCurrentFrameBGRA(std::vector<uint8_t>& outBgra, int& outWidthPx, int& outHeightPx) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t expected = (pendingW_ > 0 && pendingH_ > 0)
+            ? static_cast<size_t>(pendingW_) * static_cast<size_t>(pendingH_) * 4
+            : 0;
+        if (expected == 0 || pendingPixels_.size() < expected) {
+            outBgra.clear();
+            outWidthPx = outHeightPx = 0;
+            return false;
+        }
+        outBgra.assign(pendingPixels_.begin(), pendingPixels_.begin() + static_cast<std::ptrdiff_t>(expected));
+        outWidthPx = pendingW_;
+        outHeightPx = pendingH_;
+        return true;
+    }
+
+    void getDisplayedFrameSize(int& outWidthPx, int& outHeightPx) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        outWidthPx = pendingW_;
+        outHeightPx = pendingH_;
     }
 
     bool consumeFrame(lg::Image& outImage) {
@@ -405,16 +815,40 @@ public:
         } else {
             outImage.update(local, lg::PixelFormat::PremultipliedBGRA8);
         }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!frameDirty_) pendingPixels_.swap(local);
+        }
         return static_cast<bool>(outImage);
+    }
+
+    void setCallbacks(WebTabCallbacks callbacks) {
+        cancelPermissionRequests();
+        CefRefPtr<CefJSDialogCallback> jsCb;
+        CefRefPtr<CefFileDialogCallback> fileCb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            jsCb.swap(pendingJsDialog_);
+            fileCb.swap(pendingFileDialog_);
+        }
+        if (jsCb) {
+            if (callbacks_.onJsDialogReset) callbacks_.onJsDialogReset();
+            jsCb->Continue(false, "");
+        }
+        if (fileCb) fileCb->Cancel();
+        callbacks_ = std::move(callbacks);
     }
 
     void detachCallbacks() {
         detached_.store(true, std::memory_order_release);
+        cancelPermissionRequests();
         CefRefPtr<CefJSDialogCallback> jsCb;
         CefRefPtr<CefFileDialogCallback> fileCb;
         {
             std::lock_guard<std::mutex> lk(mu_);
             callbacks_ = {};
+            rawFrameObserver_ = {};
+            unresponsiveCallback_ = nullptr;
             jsCb.swap(pendingJsDialog_);
             fileCb.swap(pendingFileDialog_);
         }
@@ -444,11 +878,22 @@ public:
     }
 
     // CefLifeSpanHandler
+    // The inspector client owns the cache preference until its actual
+    // browser closes, including when its tab moves to a different window.
+    void inspectWithoutCache(CefRefPtr<CefBrowser> page) { inspectedPage_ = page; }
+    void setInspectedCacheDisabled(bool disabled) {
+        if (!inspectedPage_ || !inspectedPage_->IsValid()) return;
+        auto params = CefDictionaryValue::Create();
+        params->SetBool("cacheDisabled",disabled);
+        inspectedPage_->GetHost()->ExecuteDevToolsMethod(0,"Network.setCacheDisabled",params);
+    }
+
     void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
         if (detached_.load()) {
             CefPostTask(TID_UI, new CloseCreatedBrowser(browser));
             return;
         }
+        setInspectedCacheDisabled(true);
         std::string pending;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -460,6 +905,34 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             dark = darkMode_;
         }
+        if (browser && callbacks_.backgroundCheck) {
+            browser->GetHost()->SetAudioMuted(true);
+        } else if (browser) {
+            bool active = true, everActive = true, uMuted = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                active = tabActive_;
+                everActive = hasEverBeenActivated_;
+                uMuted = userMuted_;
+                if (!active && !everActive) {
+                    if (!uMuted) autoMutedForBackgroundLoad_ = true;
+                } else {
+                    hasEverBeenActivated_ = true;
+                    autoMutedForBackgroundLoad_ = false;
+                }
+            }
+            if (!active && !everActive) {
+                browser->GetHost()->SetFocus(false);
+                browser->GetHost()->WasHidden(true);
+                if (!uMuted && !browser->GetHost()->IsAudioMuted()) {
+                    browser->GetHost()->SetAudioMuted(true);
+                }
+            } else {
+                browser->GetHost()->WasHidden(false);
+                if (uMuted) browser->GetHost()->SetAudioMuted(true);
+            }
+            pushBackgroundMediaGate(browser);
+        }
         if (browser) applyColorScheme(browser, dark);
         if (browser && !pending.empty()) {
             if (auto f = browser->GetMainFrame()) f->LoadURL(pending);
@@ -467,8 +940,16 @@ public:
     }
 
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+        setInspectedCacheDisabled(false);
+        cancelPermissionRequests();
+        inspectedPage_ = nullptr;
         std::lock_guard<std::mutex> lk(mu_);
         if (browser_ && browser_->IsSame(browser)) browser_ = nullptr;
+        unresponsiveCallback_ = nullptr;
+        if (!closed_) {
+            closed_ = true;
+            --outstandingBrowsers;
+        }
     }
 
     bool OnBeforePopup(CefRefPtr<CefBrowser> browser,
@@ -489,14 +970,22 @@ public:
         if (!allowed) {
             auto& cfg = engineConfig();
             std::lock_guard lock(cfg.mu);
-            auto site = cfg.settings.perSite.find(BrowserSettingsStore::normalizeHost(currentHost_));
-            allowed = site != cfg.settings.perSite.end() && !site->second.popUpBlocker;
+            const auto origin = frame ? frame->GetURL().ToString() : currentHost_;
+            allowed = !cfg.settings.siteSettingsForHost(origin).popUpBlocker;
         }
         if (allowed && browser && !target_url.empty()) {
             std::string u = target_url.ToString();
             if (isSafeNavigableUrl(u) && (u.rfind("https://", 0) == 0 || u.rfind("http://", 0) == 0)) {
                 if (!detached_.load(std::memory_order_acquire) && callbacks_.onOpenNewTab) {
-                    callbacks_.onOpenNewTab(u);
+                    auto where = OpenDisposition::Default;
+                    switch (target_disposition) {
+                    case CEF_WOD_NEW_BACKGROUND_TAB: where = OpenDisposition::Background; break;
+                    case CEF_WOD_NEW_POPUP:
+                    case CEF_WOD_NEW_WINDOW: where = OpenDisposition::Window; break;
+                    case CEF_WOD_OFF_THE_RECORD: where = OpenDisposition::PrivateWindow; break;
+                    default: break;
+                    }
+                    callbacks_.onOpenNewTab(u,where);
                 } else if (auto f = browser->GetMainFrame()) {
                     f->LoadURL(u);
                 }
@@ -506,6 +995,93 @@ public:
     }
 
     // CefRenderHandler
+    static uint32_t fromCefDragOps(CefRenderHandler::DragOperationsMask ops) {
+        if (ops == DRAG_OPERATION_EVERY) return lg::DragOperation::Every;
+        uint32_t out = lg::DragOperation::None;
+        if (ops & DRAG_OPERATION_COPY)    out |= lg::DragOperation::Copy;
+        if (ops & DRAG_OPERATION_LINK)    out |= lg::DragOperation::Link;
+        if (ops & DRAG_OPERATION_GENERIC) out |= lg::DragOperation::Generic;
+        if (ops & DRAG_OPERATION_PRIVATE) out |= lg::DragOperation::Private;
+        if (ops & DRAG_OPERATION_MOVE)    out |= lg::DragOperation::Move;
+        if (ops & DRAG_OPERATION_DELETE)  out |= lg::DragOperation::Delete;
+        return out;
+    }
+
+    static CefRenderHandler::DragOperationsMask toCefDragOps(uint32_t ops) {
+        if (ops == lg::DragOperation::Every) return DRAG_OPERATION_EVERY;
+        uint32_t out = DRAG_OPERATION_NONE;
+        if (ops & lg::DragOperation::Copy)    out |= DRAG_OPERATION_COPY;
+        if (ops & lg::DragOperation::Link)    out |= DRAG_OPERATION_LINK;
+        if (ops & lg::DragOperation::Generic) out |= DRAG_OPERATION_GENERIC;
+        if (ops & lg::DragOperation::Private) out |= DRAG_OPERATION_PRIVATE;
+        if (ops & lg::DragOperation::Move)    out |= DRAG_OPERATION_MOVE;
+        if (ops & lg::DragOperation::Delete)  out |= DRAG_OPERATION_DELETE;
+        return static_cast<CefRenderHandler::DragOperationsMask>(out);
+    }
+
+    bool StartDragging(CefRefPtr<CefBrowser> browser,
+                       CefRefPtr<CefDragData> drag_data,
+                       CefRenderHandler::DragOperationsMask allowed_ops,
+                       int x, int y) override {
+        (void)browser;
+        if (detached_.load() || !drag_data || !callbacks_.onStartDragging) return false;
+        lg::DragData data;
+        data.isFile = drag_data->IsFile();
+        data.isLink = drag_data->IsLink();
+        data.isFragment = drag_data->IsFragment();
+        if (data.isFile) {
+            std::vector<CefString> paths;
+            if (drag_data->GetFilePaths(paths)) {
+                for (const auto& p : paths) {
+                    auto s = p.ToString();
+                    if (!s.empty()) data.filePaths.push_back(std::move(s));
+                }
+            }
+        }
+        data.url = drag_data->GetLinkURL().ToString();
+        data.urlTitle = drag_data->GetLinkTitle().ToString();
+        data.text = drag_data->GetFragmentText().ToString();
+        data.html = drag_data->GetFragmentHtml().ToString();
+        data.htmlBaseUrl = drag_data->GetFragmentBaseURL().ToString();
+
+        lg::Image dragImg;
+        lg::Vec2 hotspot{};
+        if (drag_data->HasImage()) {
+            CefRefPtr<CefImage> cefImg = drag_data->GetImage();
+            CefPoint hs = drag_data->GetImageHotspot();
+            hotspot = {float(hs.x), float(hs.y)};
+            if (cefImg) {
+                int pw = 0, ph = 0;
+                float scale = 2.0f;
+                { std::lock_guard<std::mutex> lk(mu_); scale = scaleFactor_; }
+                CefRefPtr<CefBinaryValue> bin = cefImg->GetAsBitmap(
+                    scale, CEF_COLOR_TYPE_RGBA_8888, CEF_ALPHA_TYPE_PREMULTIPLIED, pw, ph);
+                if (bin && pw > 0 && ph > 0) {
+                    size_t n = bin->GetSize();
+                    if (n >= size_t(pw) * size_t(ph) * 4) {
+                        std::vector<uint8_t> rgba(n);
+                        bin->GetData(rgba.data(), n, 0);
+                        dragImg = lg::Image::fromPixels(pw, ph, rgba, lg::PixelFormat::PremultipliedRGBA8);
+                    }
+                }
+            }
+        }
+        return callbacks_.onStartDragging(data, fromCefDragOps(allowed_ops), dragImg, hotspot, x, y);
+    }
+
+    void UpdateDragCursor(CefRefPtr<CefBrowser> browser,
+                          CefRenderHandler::DragOperation operation) override {
+        (void)browser;
+        uint32_t op = fromCefDragOps(operation);
+        currentDragOp_.store(op);
+        if (!detached_.load() && callbacks_.onDragCursorChange) {
+            callbacks_.onDragCursorChange(op);
+        }
+    }
+
+    uint32_t currentDragOperation() const { return currentDragOp_.load(); }
+    void setCurrentDragOperation(uint32_t op) { currentDragOp_.store(op); }
+
     void GetViewRect(CefRefPtr<CefBrowser> browser, CefRect& rect) override {
         std::lock_guard<std::mutex> lk(mu_);
         rect.Set(0, 0, widthPt_, heightPt_);
@@ -522,63 +1098,158 @@ public:
         return true;
     }
 
+    // The original renderer sends the same portable CEF messages for nested
+    // scrollers, gesture ownership and frame audio. Stock CEF still supplies
+    // scroll offsets and Page.getLayoutMetrics without renderer integration.
+    void OnScrollOffsetChanged(CefRefPtr<CefBrowser>, double x, double y) override {
+        if (!detached_.load() && callbacks_.onScrollOffset && std::isfinite(x) && std::isfinite(y))
+            callbacks_.onScrollOffset(float(x),float(y));
+    }
+    bool OnProcessMessageReceived(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
+                                  CefProcessId origin, CefRefPtr<CefProcessMessage> message) override {
+        if (origin != PID_RENDERER || !frame || !message || detached_.load()) return false;
+        auto args = message->GetArgumentList();
+        if (!args) return false;
+        const auto name = message->GetName().ToString();
+        if (name == "sx.audible" && args->GetSize() >= 1) {
+            const auto id = frame->GetIdentifier().ToString();
+            if (args->GetBool(0)) audibleFrames_.insert(id);
+            else audibleFrames_.erase(id);
+            if (callbacks_.onAudioStateChange) callbacks_.onAudioStateChange(!audibleFrames_.empty());
+            return true;
+        }
+        if (name == "sx.native_video" && args->GetSize() >= 8) {
+            if (callbacks_.onNativeVideoEvent) {
+                NativeVideoEvent ev;
+                ev.id = args->GetString(0).ToString();
+                ev.srcUrl = args->GetString(1).ToString();
+                ev.x = static_cast<float>(args->GetDouble(2));
+                ev.y = static_cast<float>(args->GetDouble(3));
+                ev.w = static_cast<float>(args->GetDouble(4));
+                ev.h = static_cast<float>(args->GetDouble(5));
+                ev.visible = args->GetBool(6);
+                ev.autoplay = args->GetBool(7);
+                callbacks_.onNativeVideoEvent(ev);
+            }
+            return true;
+        }
+        if (!frame->IsMain()) return false;
+        if (name == "sx.space_scroll" && args->GetSize() >= 1) {
+            if (callbacks_.onSpaceScroll)
+                callbacks_.onSpaceScroll(args->GetInt(0), args->GetSize()>1 && args->GetBool(1),
+                    args->GetSize()>2 ? args->GetDouble(2) : -1, args->GetSize()>3 ? args->GetDouble(3) : -1,
+                    args->GetSize()>4 && args->GetBool(4));
+            return true;
+        }
+        if (name == "sx.telemetry" && args->GetSize() >= 5) {
+            PageViewport v;
+            v.y = args->GetDouble(0);
+            v.contentHeight = args->GetDouble(1);
+            v.scale = args->GetDouble(2);
+            v.pinching = args->GetBool(3);
+            v.height = args->GetDouble(4);
+            if (args->GetSize() >= 9) {
+                v.hasInnerMetrics = true;
+                v.innerUp = args->GetBool(5);
+                v.innerDown = args->GetBool(6);
+                v.left = args->GetBool(7);
+                v.right = args->GetBool(8);
+            }
+            if (args->GetSize() >= 10) v.consumesPinch = args->GetBool(9);
+            if (args->GetSize() >= 11) v.x = args->GetDouble(10);
+            if (callbacks_.onViewport && std::isfinite(v.x) && std::isfinite(v.y) &&
+                std::isfinite(v.scale) && v.scale > 0 && std::isfinite(v.height) && v.height > 0 &&
+                std::isfinite(v.contentHeight)) callbacks_.onViewport(v);
+            return true;
+        }
+        if (name == "sx.nav_ready") {
+            if (callbacks_.onNavigationReady) callbacks_.onNavigationReady();
+            return true;
+        }
+        if (name == "sx.page_bg" && args->GetSize() >= 3) {
+            auto channel = [&](int index) { return float(std::clamp(args->GetDouble(index),0.,1.)); };
+            if (callbacks_.onPageBackground) callbacks_.onPageBackground(channel(0),channel(1),channel(2));
+            return true;
+        }
+        return false;
+    }
+
     void OnPaint(CefRefPtr<CefBrowser> browser,
                  PaintElementType type,
                  const RectList& dirtyRects,
                  const void* buffer,
                  int width,
                  int height) override {
-        if (type != PET_VIEW || !buffer || width <= 0 || height <= 0) return;
+        if (mainLoadFailed_ || type != PET_VIEW || !buffer || width <= 0 || height <= 0) return;
         size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+        WebTab::RawFrameObserver frameObserver;
+        bool rehideAfterSnapshot = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            frameObserver = rawFrameObserver_;
             pendingPixels_.resize(bytes);
             std::memcpy(pendingPixels_.data(), buffer, bytes);
             pendingW_ = width;
             pendingH_ = height;
             frameDirty_ = true;
-            const uint8_t* px = static_cast<const uint8_t*>(buffer);
-            int stepX = std::max(1, width / 48);
-            int stepY = std::max(1, height / 48);
-            double sum = 0.0, sumSq = 0.0;
-            int cnt = 0;
-            for (int y = 0; y < height; y += stepY) {
-                for (int x = 0; x < width; x += stepX) {
-                    size_t off = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4;
-                    double luma = 0.114 * px[off + 0] + 0.587 * px[off + 1] + 0.299 * px[off + 2];
-                    sum += luma;
-                    sumSq += luma * luma;
-                    ++cnt;
+            if (!pinchInteractionActive_.load() || !hasHeadingBandSample_) {
+                const uint8_t* px = static_cast<const uint8_t*>(buffer);
+                int stepX = std::max(1, width / 48);
+                int stepY = std::max(1, height / 48);
+                double sum = 0.0, sumSq = 0.0;
+                int cnt = 0;
+                for (int y = 0; y < height; y += stepY) {
+                    for (int x = 0; x < width; x += stepX) {
+                        size_t off = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4;
+                        double luma = 0.114 * px[off + 0] + 0.587 * px[off + 1] + 0.299 * px[off + 2];
+                        sum += luma;
+                        sumSq += luma * luma;
+                        ++cnt;
+                    }
+                }
+                if (cnt > 0) {
+                    double mean = sum / cnt;
+                    double var = std::max(0.0, (sumSq / cnt) - (mean * mean));
+                    lastFrameStdDev_ = static_cast<float>(std::sqrt(var));
+                }
+                int hy0 = std::max(0, static_cast<int>(height * 0.06));
+                int hy1 = std::min(height, static_cast<int>(height * 0.16));
+                int hx0 = std::max(0, static_cast<int>(width * 0.20));
+                int hx1 = std::min(width, static_cast<int>(width * 0.80));
+                double hSum = 0.0;
+                float hMax = 0.0f, hMin = 255.0f;
+                int hCnt = 0;
+                for (int y = hy0; y < hy1; y += 2) {
+                    for (int x = hx0; x < hx1; x += 2) {
+                        const uint8_t* px = pendingPixels_.data() + (static_cast<size_t>(y) * width + x) * 4;
+                        float lum = 0.114f * px[0] + 0.587f * px[1] + 0.299f * px[2];
+                        hSum += lum;
+                        if (lum > hMax) hMax = lum;
+                        if (lum < hMin) hMin = lum;
+                        ++hCnt;
+                    }
+                }
+                if (hCnt > 0) {
+                    headingBandMeanLum_ = static_cast<float>(hSum / hCnt);
+                    headingBandMaxLum_ = hMax;
+                    headingBandMinLum_ = hMin;
+                    hasHeadingBandSample_ = true;
                 }
             }
-            if (cnt > 0) {
-                double mean = sum / cnt;
-                double var = std::max(0.0, (sumSq / cnt) - (mean * mean));
-                lastFrameStdDev_ = static_cast<float>(std::sqrt(var));
-            }
-            int hy0 = std::max(0, static_cast<int>(height * 0.06));
-            int hy1 = std::min(height, static_cast<int>(height * 0.16));
-            int hx0 = std::max(0, static_cast<int>(width * 0.20));
-            int hx1 = std::min(width, static_cast<int>(width * 0.80));
-            double hSum = 0.0;
-            float hMax = 0.0f, hMin = 255.0f;
-            int hCnt = 0;
-            for (int y = hy0; y < hy1; y += 2) {
-                for (int x = hx0; x < hx1; x += 2) {
-                    const uint8_t* px = pendingPixels_.data() + (static_cast<size_t>(y) * width + x) * 4;
-                    float lum = 0.114f * px[0] + 0.587f * px[1] + 0.299f * px[2];
-                    hSum += lum;
-                    if (lum > hMax) hMax = lum;
-                    if (lum < hMin) hMin = lum;
-                    ++hCnt;
+            if (tempUnhiddenForSnapshot_ && !tabActive_) {
+                ++tempSnapshotPaints_;
+                if (lastFrameStdDev_ > 1.5f || tempSnapshotPaints_ >= 3) {
+                    tempUnhiddenForSnapshot_ = false;
+                    tempSnapshotPaints_ = 0;
+                    rehideAfterSnapshot = true;
                 }
             }
-            if (hCnt > 0) {
-                headingBandMeanLum_ = static_cast<float>(hSum / hCnt);
-                headingBandMaxLum_ = hMax;
-                headingBandMinLum_ = hMin;
-                hasHeadingBandSample_ = true;
-            }
+        }
+        if (rehideAfterSnapshot && browser && browser->GetHost()) {
+            browser->GetHost()->WasHidden(true);
+        }
+        if (frameObserver && !detached_.load(std::memory_order_acquire)) {
+            frameObserver(static_cast<const uint8_t*>(buffer), width, height);
         }
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onFrameReady) callbacks_.onFrameReady();
     }
@@ -637,11 +1308,21 @@ public:
         download->next();
     }
 
+    bool terminateUnresponsiveRenderer() {
+        if (detached_.load(std::memory_order_acquire) || !unresponsiveCallback_) return false;
+        auto callback = unresponsiveCallback_;
+        unresponsiveCallback_ = nullptr;
+        userTerminatedRenderer_ = true;
+        callback->Terminate();
+        return true;
+    }
+
     void OnAddressChange(CefRefPtr<CefBrowser> browser,
                          CefRefPtr<CefFrame> frame,
                          const CefString& url) override {
         if (!frame || !frame->IsMain()) return;
         std::string u = url.ToString();
+        if (u.starts_with("chrome-error:")) return;
         {
             std::lock_guard<std::mutex> lk(mu_);
             ++faviconGeneration_;
@@ -716,10 +1397,13 @@ public:
             if (callback) callback->Continue(false, "");
             return true;
         }
+        bool occupied;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            pendingJsDialog_ = callback;
+            occupied = bool(pendingJsDialog_);
+            if (!occupied) pendingJsDialog_ = callback;
         }
+        if (occupied) { if (callback) callback->Continue(false, ""); return true; }
         WebJsDialogRequest req;
         req.type = (dialog_type == JSDIALOGTYPE_CONFIRM)
                        ? WebJsDialogType::Confirm
@@ -729,6 +1413,106 @@ public:
         req.defaultPrompt = default_prompt_text.ToString();
         callbacks_.onJsDialog(req);
         return true;
+    }
+
+    bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser, const CefString& message,
+                              bool isReload, CefRefPtr<CefJSDialogCallback> callback) override {
+        if (detached_.load(std::memory_order_acquire) || !callbacks_.onJsDialog) {
+            if (callback) callback->Continue(false, "");
+            return true;
+        }
+        bool occupied;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            occupied = bool(pendingJsDialog_);
+            if (!occupied) pendingJsDialog_ = callback;
+        }
+        if (occupied) { if (callback) callback->Continue(false, ""); return true; }
+        WebJsDialogRequest request;
+        request.type = WebJsDialogType::BeforeUnload;
+        request.message = message.ToString();
+        request.isReload = isReload;
+        if (auto frame = browser->GetMainFrame()) request.originUrl = frame->GetURL().ToString();
+        if (auto entry = browser->GetHost()->GetVisibleNavigationEntry()) request.pageTitle = entry->GetTitle().ToString();
+        callbacks_.onJsDialog(request);
+        return true;
+    }
+
+    void OnResetDialogState(CefRefPtr<CefBrowser>) override {
+        CefRefPtr<CefJSDialogCallback> pending;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending.swap(pendingJsDialog_);
+        }
+        if (pending) {
+            if (callbacks_.onJsDialogReset) callbacks_.onJsDialogReset();
+            pending->Continue(false, "");
+        }
+    }
+
+    bool OnRequestMediaAccessPermission(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString& origin,
+                                        uint32_t requested, CefRefPtr<CefMediaAccessCallback> callback) override {
+        if (!callback) return false;
+        if (detached_.load() || callbacks_.backgroundCheck) { callback->Cancel(); return true; }
+        const auto host = BrowserSettingsStore::normalizeHost(BrowserSettingsStore::extractHost(origin.ToString()));
+        const auto settings = permissionSettings(host);
+        uint32_t allowed = 0, ask = 0;
+        const auto check = [&](uint32_t bit, const std::string& policy) {
+            if (!(requested & bit)) return;
+            if (policy == "Allow") allowed |= bit;
+            else if (policy != "Deny") ask |= bit;
+        };
+        check(CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE, settings.camera);
+        check(CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE, settings.microphone);
+        check(CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE, settings.screenSharing);
+        check(CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE, settings.screenSharing);
+        auto reply = [callback, allowed, ask](bool accepted) {
+            const auto grant = allowed | (accepted ? ask : 0);
+            if (grant) callback->Continue(grant); else callback->Cancel();
+        };
+        if (!ask) { reply(false); return true; }
+        requestPermission(true, std::nullopt, host, ask, std::move(reply));
+        return true;
+    }
+
+    bool OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t prompt, const CefString& origin,
+                                uint32_t requested, CefRefPtr<CefPermissionPromptCallback> callback) override {
+        if (!callback) return false;
+        if (detached_.load() || callbacks_.backgroundCheck) { callback->Continue(CEF_PERMISSION_RESULT_DENY); return true; }
+        const auto host = BrowserSettingsStore::normalizeHost(BrowserSettingsStore::extractHost(origin.ToString()));
+        const auto settings = permissionSettings(host);
+        constexpr uint32_t automatic = CEF_PERMISSION_TYPE_DISK_QUOTA | CEF_PERMISSION_TYPE_POINTER_LOCK |
+            CEF_PERMISSION_TYPE_KEYBOARD_LOCK | CEF_PERMISSION_TYPE_PROTECTED_MEDIA_IDENTIFIER;
+        bool denied = false;
+        uint32_t ask = requested & ~automatic;
+        const auto check = [&](uint32_t bit, const std::string& policy) {
+            if (!(requested & bit)) return;
+            if (policy == "Deny") denied = true;
+            else if (policy == "Allow") ask &= ~bit;
+        };
+        check(CEF_PERMISSION_TYPE_CAMERA_STREAM, settings.camera);
+        check(CEF_PERMISSION_TYPE_MIC_STREAM, settings.microphone);
+        check(CEF_PERMISSION_TYPE_GEOLOCATION, settings.location);
+        check(CEF_PERMISSION_TYPE_NOTIFICATIONS, settings.notifications);
+        check(CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS, settings.downloads);
+        auto reply = [callback](bool accepted) {
+            callback->Continue(accepted ? CEF_PERMISSION_RESULT_ACCEPT : CEF_PERMISSION_RESULT_DENY);
+        };
+        if (denied || !ask) { reply(!denied); return true; }
+        requestPermission(false, prompt, host, requested & ~automatic, std::move(reply));
+        return true;
+    }
+
+    void OnDismissPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t prompt,
+                                   cef_permission_request_result_t) override {
+        auto found = std::find_if(permissionRequests_.begin(), permissionRequests_.end(), [&](const auto& pair) {
+            return pair.second.prompt == prompt;
+        });
+        if (found == permissionRequests_.end()) return;
+        const auto id = found->first;
+        *found->second.respond = {};
+        permissionRequests_.erase(found);
+        if (callbacks_.onPermissionDismiss) callbacks_.onPermissionDismiss(id);
     }
 
     // CefDialogHandler
@@ -744,14 +1528,37 @@ public:
             if (callback) callback->Cancel();
             return true;
         }
+        bool occupied;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            pendingFileDialog_ = callback;
+            occupied = bool(pendingFileDialog_);
+            if (!occupied) pendingFileDialog_ = callback;
         }
+        if (occupied) { if (callback) callback->Cancel(); return true; }
         WebFileDialogRequest req;
         req.title = title.ToString();
         req.defaultFilePath = default_file_path.ToString();
         req.multiple = (mode == FILE_DIALOG_OPEN_MULTIPLE);
+        if (mode == FILE_DIALOG_OPEN_FOLDER) req.mode = WebFileDialogRequest::Mode::OpenFolders;
+        else if (mode == FILE_DIALOG_SAVE) req.mode = WebFileDialogRequest::Mode::SaveFile;
+        for (size_t i = 0; i < accept_filters.size(); ++i) {
+            auto text = i < accept_extensions.size() ? accept_extensions[i].ToString() : std::string{};
+            if (text.empty() && accept_filters[i].ToString().starts_with('.')) text = accept_filters[i].ToString();
+            std::vector<std::string> extensions;
+            for (size_t start = 0; start < text.size();) {
+                auto end = text.find(';', start);
+                auto ext = text.substr(start, end - start);
+                if (ext.starts_with('.')) ext.erase(0, 1);
+                if (!ext.empty() && ext.find_first_of("*/\\?") == std::string::npos) extensions.push_back(std::move(ext));
+                if (end == std::string::npos) break;
+                start = end + 1;
+            }
+            if (!extensions.empty()) {
+                auto label = i < accept_descriptions.size() ? accept_descriptions[i].ToString() : "";
+                if (label.empty()) label = accept_filters[i].ToString();
+                req.filters.emplace_back(std::move(label), std::move(extensions));
+            }
+        }
         callbacks_.onFileDialog(req);
         return true;
     }
@@ -760,7 +1567,38 @@ public:
     void OnLoadStart(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame> frame,
                      TransitionType transition_type) override {
-        if (!frame || !frame->IsMain()) return;
+        if (!frame) return;
+        if (browser) {
+            bool deferMedia = shouldDeferBackgroundMedia();
+            auto mediaMsg = CefProcessMessage::Create("sx.bg_media_gate");
+            mediaMsg->GetArgumentList()->SetBool(0, deferMedia);
+            frame->SendProcessMessage(PID_RENDERER, mediaMsg);
+        }
+#ifdef __APPLE__
+        // A fullscreen-only HUD must not become the containing block of an
+        // absolutely positioned player when the helper measures or restores it.
+        frame->ExecuteJavaScript(R"JS((() => {
+            const sheet = new CSSStyleSheet();
+            sheet.replaceSync(`
+                .sx-vp-host.sx-vp-fs-only[data-sx-vp-host]:not(:fullscreen) {
+                    display: contents !important;
+                }
+                .sx-vp-host.sx-vp-fs-only[data-sx-vp-host]:fullscreen > video[data-sx-vp] {
+                    inset: 0 !important;
+                }
+            `);
+            document.adoptedStyleSheets.push(sheet);
+        })())JS", frame->GetURL(), 0);
+#endif
+        if (!frame->IsMain()) return;
+        cancelPermissionRequests();
+        const auto url = frame->GetURL().ToString();
+        if (url.starts_with("chrome-error:")) return;
+        mainLoadFailed_ = false;
+        if (!audibleFrames_.empty()) {
+            audibleFrames_.clear();
+            if (!detached_.load() && callbacks_.onAudioStateChange) callbacks_.onAudioStateChange(false);
+        }
         bool dark = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -768,17 +1606,74 @@ public:
         }
         if (browser) applyColorScheme(browser, dark);
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadStart) {
-            callbacks_.onLoadStart(frame->GetURL().ToString());
+            callbacks_.onLoadStart(url);
         }
     }
 
     void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                    CefRefPtr<CefFrame> frame,
                    int httpStatusCode) override {
-        if (!frame || !frame->IsMain()) return;
+        if (!frame || !frame->IsMain() || mainLoadFailed_ || frame->GetURL().ToString().starts_with("chrome-error:")) return;
+        const auto url = frame->GetURL().ToString();
+        if (url.starts_with("devtools://")) {
+            // Apply Safari Web Inspector theme (verbatim from BrowserCore/src/SXDevToolsTheme.h).
+            frame->ExecuteJavaScript(kSXDevToolsThemeJS, frame->GetURL(), 0);
+        } else if (url.starts_with("http://") || url.starts_with("https://")) {
+            SiteSettings site;
+            bool explicitPolicy;
+            bool tabHighlightsAll = false;
+            {
+                auto& cfg = engineConfig();
+                std::lock_guard lock(cfg.mu);
+                site = cfg.settings.siteSettingsForHost(url);
+                explicitPolicy = (site.configuredPolicies | cfg.settings.defaultSite.configuredPolicies) &
+                    websitePolicyBit(WebsitePolicy::AutoPlay);
+                tabHighlightsAll = cfg.settings.tabHighlightsAll;
+            }
+            int policy = site.policyIndex(WebsitePolicy::AutoPlay);
+            std::string js;
+            // BrowserCore's source playback policy only pauses media before user activation.
+            if (policy == 2 || (policy == 1 && explicitPolicy)) {
+                js += "(function(){try{"
+                    "const ct=(document.contentType||'').toLowerCase();"
+                    "if(ct.indexOf('video/')===0||ct.indexOf('audio/')===0)return;"
+                    "const mode=" + std::to_string(policy) + ";"
+                    "let interacted=!!(navigator.userActivation&&navigator.userActivation.hasBeenActive);"
+                    "const mark=()=>{interacted=true;};"
+                    "['pointerdown','keydown','click'].forEach(e=>window.addEventListener(e,mark,{capture:true,once:true,passive:true}));"
+                    "const enforce=(m)=>{if(!m||interacted||(navigator.userActivation&&navigator.userActivation.hasBeenActive))return;"
+                    "if(mode===2){if(!m.paused)try{m.pause();}catch(_){}}"
+                    "else if(mode===1){if(!m.muted&&!m.paused)try{m.pause();}catch(_){}}};"
+                    "document.querySelectorAll('video,audio').forEach(enforce);"
+                    "window.addEventListener('play',e=>enforce(e.target),true);"
+                    "}catch(_){}})();";
+            }
+            if (tabHighlightsAll) {
+                js += "(function(){try{document.querySelectorAll('a[href],button,input,select,textarea,summary,[role=\"button\"],[role=\"link\"]').forEach(el=>{if(!el.hasAttribute('tabindex'))el.setAttribute('tabindex','0');});}catch(_){}})();";
+            }
+            // Scriptless documents (standalone MP4/WebM MediaDocuments, ImageDocuments, static HTML)
+            // defer V8 context creation until JS runs; force context init so OnContextCreated installs
+            // native Safari form controls, Liquid Glass <video> HUD, and fullscreen hooks.
+            frame->ExecuteJavaScript(js.empty() ? std::string("void 0;") : js, frame->GetURL(), 0);
+        } else if (url.starts_with("file://") || url.starts_with("blob:") || url.starts_with("data:")) {
+            frame->ExecuteJavaScript("void 0;", frame->GetURL(), 0);
+        }
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadEnd) {
             callbacks_.onLoadEnd(httpStatusCode);
         }
+    }
+
+    void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode,
+                     const CefString& errorText, const CefString& failedUrl) override {
+        if (!frame || !frame->IsMain() || errorCode == ERR_ABORTED || detached_.load(std::memory_order_acquire)) return;
+        mainLoadFailed_ = true;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            frameDirty_ = false;
+            pendingPixels_.clear();
+        }
+        if (callbacks_.onLoadError)
+            callbacks_.onLoadError({failedUrl.ToString(), static_cast<int>(errorCode), errorText.ToString()});
     }
 
     void OnLoadingStateChange(CefRefPtr<CefBrowser> browser,
@@ -788,6 +1683,48 @@ public:
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadingStateChange) {
             callbacks_.onLoadingStateChange(isLoading, canGoBack, canGoForward);
         }
+    }
+
+    // CefRequestHandler: all renderer lifecycle callbacks run on the browser UI thread.
+    bool OnRenderProcessUnresponsive(CefRefPtr<CefBrowser> browser,
+                                     CefRefPtr<CefUnresponsiveProcessCallback> callback) override {
+        if (detached_.load(std::memory_order_acquire) || !callback || !callbacks_.onRenderProcessResponsivenessChanged)
+            return false;
+        unresponsiveCallback_ = callback;
+        callbacks_.onRenderProcessResponsivenessChanged(false);
+        return true;
+    }
+
+    void OnRenderProcessResponsive(CefRefPtr<CefBrowser> browser) override {
+        unresponsiveCallback_ = nullptr;
+        if (!detached_.load(std::memory_order_acquire) && callbacks_.onRenderProcessResponsivenessChanged)
+            callbacks_.onRenderProcessResponsivenessChanged(true);
+    }
+
+    void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
+                                   int errorCode, const CefString& errorString) override {
+        unresponsiveCallback_ = nullptr;
+        WebRenderTermination reason = WebRenderTermination::Abnormal;
+        switch (status) {
+        case TS_PROCESS_CRASHED: reason = WebRenderTermination::Crashed; break;
+        case TS_PROCESS_WAS_KILLED: reason = WebRenderTermination::Killed; break;
+        case TS_PROCESS_OOM: reason = WebRenderTermination::OutOfMemory; break;
+        case TS_LAUNCH_FAILED: reason = WebRenderTermination::LaunchFailed; break;
+#if CEF_API_ADDED(15800)
+        case TS_EVICTED_FOR_MEMORY: reason = WebRenderTermination::EvictedForMemory; break;
+#endif
+        default: break;
+        }
+        if (userTerminatedRenderer_) reason = WebRenderTermination::EvictedForMemory;
+        userTerminatedRenderer_ = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pendingPixels_.clear();
+            frameDirty_ = false;
+            hasHeadingBandSample_ = false;
+        }
+        if (!detached_.load(std::memory_order_acquire) && callbacks_.onRenderProcessTerminated)
+            callbacks_.onRenderProcessTerminated(reason);
     }
 
     // CefFindHandler
@@ -807,6 +1744,13 @@ public:
                           CefRefPtr<CefDownloadItem> download_item,
                           const CefString& suggested_name,
                           CefRefPtr<CefBeforeDownloadCallback> callback) override {
+        if (callbacks_.backgroundCheck) return true;
+        std::string host;
+        if (browser && browser->GetMainFrame())
+            host = BrowserSettingsStore::normalizeHost(browser->GetMainFrame()->GetURL().ToString());
+        if (host.empty() && download_item)
+            host = BrowserSettingsStore::normalizeHost(download_item->GetURL().ToString());
+        if (permissionSettings(host).downloads == "Deny") return true;
         std::string dir;
         {
             auto& cfg = engineConfig();
@@ -858,6 +1802,40 @@ public:
     }
 
     // CefRequestHandler
+    bool OnOpenURLFromTab(CefRefPtr<CefBrowser> browser,
+                          CefRefPtr<CefFrame> frame,
+                          const CefString& target_url,
+                          CefRequestHandler::WindowOpenDisposition target_disposition,
+                          bool user_gesture) override {
+        (void)browser;
+        (void)frame;
+        (void)user_gesture;
+        OpenDisposition where = OpenDisposition::Default;
+        switch (target_disposition) {
+        case CEF_WOD_NEW_BACKGROUND_TAB:
+            where = OpenDisposition::Background;
+            break;
+        case CEF_WOD_NEW_FOREGROUND_TAB:
+            where = OpenDisposition::Foreground;
+            break;
+        case CEF_WOD_NEW_WINDOW:
+        case CEF_WOD_NEW_POPUP:
+            where = OpenDisposition::Window;
+            break;
+        case CEF_WOD_OFF_THE_RECORD:
+            where = OpenDisposition::PrivateWindow;
+            break;
+        default:
+            return false;
+        }
+        std::string u = target_url.ToString();
+        if (!u.empty() && isSafeNavigableUrl(u) &&
+            !detached_.load(std::memory_order_acquire) && callbacks_.onOpenNewTab) {
+            callbacks_.onOpenNewTab(u, where);
+        }
+        return true;
+    }
+
     CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
         CefRefPtr<CefBrowser> browser,
         CefRefPtr<CefFrame> frame,
@@ -866,15 +1844,185 @@ public:
         bool is_download,
         const CefString& request_initiator,
         bool& disable_default_handling) override {
-        std::string host;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            host = currentHost_;
-        }
-        return new SafariumResourceRequestHandler(host, private_);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (request && request->GetResourceType() == RT_MAIN_FRAME)
+            snapshot_ = std::make_shared<RequestPrivacy>();
+        return new SafariumResourceRequestHandler(currentHost_, private_, snapshot_);
+    }
+
+    PagePrivacy pagePrivacy() const {
+        std::lock_guard lock(mu_);
+        std::lock_guard snapshotLock(snapshot_->mutex);
+        return snapshot_->page;
     }
 
 private:
+    friend class CefWebTab;
+    struct PendingPermission {
+        std::optional<uint64_t> prompt;
+        std::shared_ptr<std::function<void(bool)>> respond;
+    };
+    uint64_t nextPermission_ = 0;
+    std::map<uint64_t, PendingPermission> permissionRequests_;
+
+    void requestPermission(bool media, std::optional<uint64_t> prompt, const std::string& host,
+                           uint32_t mask, std::function<void(bool)> reply) {
+        if (detached_.load(std::memory_order_acquire) || !callbacks_.onPermission || callbacks_.backgroundCheck) {
+            reply(false);
+            return;
+        }
+        const PermissionKey key{media, private_, host, mask};
+        if (!host.empty()) {
+            auto remembered = sessionPermissions.find(key);
+            if (remembered != sessionPermissions.end()) { reply(remembered->second); return; }
+        }
+        std::erase_if(permissionRequests_, [](const auto& pair) { return !*pair.second.respond; });
+        auto shared = std::make_shared<std::function<void(bool)>>(std::move(reply));
+        const auto id = ++nextPermission_;
+        permissionRequests_.emplace(id, PendingPermission{prompt, shared});
+        auto detail = !media && mask == CEF_PERMISSION_TYPE_NOTIFICATIONS ? "Notifications appear in Notification Center." : "";
+        callbacks_.onPermission(id, permissionQuestion(mask, host, media), detail, [shared, key, host](bool allow) {
+            auto done = std::exchange(*shared, {});
+            if (!done) return;
+            if (!host.empty()) sessionPermissions[key] = allow;
+            done(allow);
+        });
+    }
+
+    void cancelPermissionRequests() {
+        auto current = std::exchange(permissionRequests_, {});
+        for (auto& [id, request] : current) {
+            if (callbacks_.onPermissionDismiss) callbacks_.onPermissionDismiss(id);
+            if (auto done = std::exchange(*request.respond, {})) done(false);
+        }
+    }
+    bool shouldDeferBackgroundMedia() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return !tabActive_ && !hasEverBeenActivated_;
+    }
+
+    bool hasEverBeenActivated() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return hasEverBeenActivated_;
+    }
+
+    void pushBackgroundMediaGate(CefRefPtr<CefBrowser> b) {
+        if (!b) return;
+        const bool deferMedia = shouldDeferBackgroundMedia();
+        std::vector<CefString> frameIds;
+        b->GetFrameIdentifiers(frameIds);
+        if (frameIds.empty()) {
+            if (auto main = b->GetMainFrame(); main && main->IsValid()) {
+                auto msg = CefProcessMessage::Create("sx.bg_media_gate");
+                msg->GetArgumentList()->SetBool(0, deferMedia);
+                main->SendProcessMessage(PID_RENDERER, msg);
+            }
+            return;
+        }
+        for (const auto& fid : frameIds) {
+            if (auto f = b->GetFrameByIdentifier(fid); f && f->IsValid()) {
+                auto msg = CefProcessMessage::Create("sx.bg_media_gate");
+                msg->GetArgumentList()->SetBool(0, deferMedia);
+                f->SendProcessMessage(PID_RENDERER, msg);
+            }
+        }
+    }
+
+    void setTabActive(bool active) {
+        CefRefPtr<CefBrowser> b;
+        bool shouldUnmuteAuto = false;
+        bool shouldAutoMute = false;
+        bool shouldHide = false;
+        bool shouldUnhide = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            b = browser_;
+            if (active) {
+                tabActive_ = true;
+                hasEverBeenActivated_ = true;
+                tempUnhiddenForSnapshot_ = false;
+                tempSnapshotPaints_ = 0;
+                if (autoMutedForBackgroundLoad_) {
+                    autoMutedForBackgroundLoad_ = false;
+                    shouldUnmuteAuto = !userMuted_;
+                }
+                shouldUnhide = true;
+            } else {
+                tabActive_ = false;
+                if (!hasEverBeenActivated_) {
+                    shouldHide = true;
+                    if (!userMuted_) {
+                        autoMutedForBackgroundLoad_ = true;
+                        shouldAutoMute = true;
+                    }
+                }
+            }
+        }
+        if (b && b->GetHost()) {
+            if (shouldUnmuteAuto) b->GetHost()->SetAudioMuted(false);
+            if (shouldUnhide) {
+                b->GetHost()->WasHidden(false);
+                b->GetHost()->Invalidate(PET_VIEW);
+            }
+            if (shouldHide) {
+                b->GetHost()->WasHidden(true);
+                if (shouldAutoMute && !b->GetHost()->IsAudioMuted()) {
+                    b->GetHost()->SetAudioMuted(true);
+                }
+            }
+            pushBackgroundMediaGate(b);
+        }
+    }
+
+    void setAudioMuted(bool muted) {
+        CefRefPtr<CefBrowser> b;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            userMuted_ = muted;
+            autoMutedForBackgroundLoad_ = false;
+            b = browser_;
+        }
+        if (b && b->GetHost()) {
+            b->GetHost()->SetAudioMuted(muted);
+        }
+    }
+
+    bool isAudioMuted() const {
+        CefRefPtr<CefBrowser> b;
+        bool autoMuted = false;
+        bool uMuted = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            autoMuted = autoMutedForBackgroundLoad_;
+            uMuted = userMuted_;
+            b = browser_;
+        }
+        if (autoMuted) return false;
+        if (b && b->GetHost()) return b->GetHost()->IsAudioMuted();
+        return uMuted;
+    }
+
+    void requestBackgroundSnapshot() {
+        CefRefPtr<CefBrowser> b;
+        bool unhide = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            b = browser_;
+            if (!b) return;
+            if (!tabActive_) {
+                if (!tempUnhiddenForSnapshot_) {
+                    tempUnhiddenForSnapshot_ = true;
+                    tempSnapshotPaints_ = 0;
+                    unhide = true;
+                }
+            }
+        }
+        if (b && b->GetHost()) {
+            if (unhide) b->GetHost()->WasHidden(false);
+            b->GetHost()->Invalidate(PET_VIEW);
+        }
+    }
+
     mutable std::mutex mu_;
     CefRefPtr<CefBrowser> browser_;
     int widthPt_ = 1280;
@@ -882,17 +2030,33 @@ private:
     float scaleFactor_ = 2.0f;
     uint64_t faviconGeneration_ = 0;
     std::string currentHost_;
+    std::shared_ptr<RequestPrivacy> snapshot_ = std::make_shared<RequestPrivacy>();
     std::string pendingUrl_;
     bool darkMode_ = false;
+    bool tabActive_ = true;
+    bool hasEverBeenActivated_ = true;
+    bool autoMutedForBackgroundLoad_ = false;
+    bool userMuted_ = false;
+    bool tempUnhiddenForSnapshot_ = false;
+    int tempSnapshotPaints_ = 0;
     CefRefPtr<CefJSDialogCallback> pendingJsDialog_;
     CefRefPtr<CefFileDialogCallback> pendingFileDialog_;
+    CefRefPtr<CefUnresponsiveProcessCallback> unresponsiveCallback_;
+    bool userTerminatedRenderer_ = false;
+    bool mainLoadFailed_ = false;
+    std::set<std::string> audibleFrames_;
     std::atomic<bool> detached_{false};
+    std::atomic<uint32_t> currentDragOp_{lg::DragOperation::None};
+    bool closed_ = false;
     const bool private_;
     WebTabCallbacks callbacks_;
+    WebTab::RawFrameObserver rawFrameObserver_;
+    CefRefPtr<CefBrowser> inspectedPage_;
     std::vector<uint8_t> pendingPixels_;
     int pendingW_ = 0;
     int pendingH_ = 0;
     bool frameDirty_ = false;
+    std::atomic<bool> pinchInteractionActive_{false};
     float lastFrameStdDev_ = 0.0f;
     float headingBandMeanLum_ = 0.0f;
     float headingBandMaxLum_ = 0.0f;
@@ -902,11 +2066,64 @@ private:
     IMPLEMENT_REFCOUNTING(SafariumCefClient);
 };
 
+// Only tab-owned browser operations can register a reply. Detaching a tab drops
+// all pending callbacks, including requests queued for a previous window.
+class PageReplies final : public CefDevToolsMessageObserver {
+    using Clock = std::chrono::steady_clock;
+    struct Pending { Clock::time_point deadline; std::function<void(Json)> done; };
+    std::map<int, Pending> requests_;
+public:
+    void add(int id, std::function<void(Json)> done) {
+        requests_[id] = {Clock::now()+std::chrono::seconds(2),std::move(done)};
+    }
+    void expire() {
+        auto now = Clock::now();
+        std::vector<std::function<void(Json)>> timedOut;
+        for (auto it = requests_.begin(); it != requests_.end();) {
+            if (it->second.deadline > now) { ++it; continue; }
+            timedOut.push_back(std::move(it->second.done));
+            it = requests_.erase(it);
+        }
+        for (auto& done : timedOut) done({});
+    }
+    void clear() { requests_.clear(); }
+    void OnDevToolsMethodResult(CefRefPtr<CefBrowser>, int id, bool ok, const void* bytes, size_t size) override {
+        auto req = requests_.extract(id);
+        if (req.empty()) return;
+        Json value;
+        if (ok && bytes && size && !Json::parse(std::string(static_cast<const char*>(bytes), size), value)) value = {};
+        req.mapped().done(std::move(value));
+    }
+    IMPLEMENT_REFCOUNTING(PageReplies);
+};
+
+class HistorySnapshotVisitor final : public CefNavigationEntryVisitor {
+public:
+    Json entries = Json::array();
+    int currentIndex = -1;
+    bool Visit(CefRefPtr<CefNavigationEntry> entry, bool current, int index, int) override {
+        if (!entry || !entry->IsValid()) return true;
+        Json item = Json::object();
+        item["index"] = Json(index);
+        item["url"] = Json(entry->GetURL().ToString());
+        item["title"] = Json(entry->GetTitle().ToString());
+        if (current) currentIndex = int(entries.aval.size());
+        entries.push(std::move(item));
+        return true;
+    }
+    IMPLEMENT_REFCOUNTING(HistorySnapshotVisitor);
+};
+
 class CefWebTab final : public WebTab {
 public:
     CefWebTab(CefRefPtr<SafariumCefClient> client) : client_(std::move(client)) {}
 
     ~CefWebTab() override { close(); }
+
+    void setCallbacks(WebTabCallbacks callbacks) override {
+        if (replies_) replies_->clear();
+        client_->setCallbacks(std::move(callbacks));
+    }
 
     void navigate(const std::string& url) override {
         client_->queueOrNavigate(url);
@@ -924,11 +2141,26 @@ public:
         }
     }
 
-    void reload(bool ignoreCache) override {
+    bool reload(bool ignoreCache) override {
         if (auto b = client_->browser()) {
             if (ignoreCache) b->ReloadIgnoreCache();
             else b->Reload();
+            return true;
         }
+        return false;
+    }
+
+    void reloadAfterRenderProcessTermination(const std::string& fallbackUrl) override {
+        if (auto b = client_->browser()) {
+            auto host = b->GetHost();
+            auto entry = host ? host->GetVisibleNavigationEntry() : nullptr;
+            if (entry && entry->IsValid() && !entry->GetURL().empty()) b->Reload();
+            else if (!fallbackUrl.empty()) client_->queueOrNavigate(fallbackUrl);
+        }
+    }
+
+    bool terminateUnresponsiveRenderer() override {
+        return client_->terminateUnresponsiveRenderer();
     }
 
     void stop() override {
@@ -936,7 +2168,7 @@ public:
     }
 
     void resize(int widthPt, int heightPt, float scaleFactor) override {
-        client_->setViewport(widthPt, heightPt, scaleFactor);
+        if (!client_->setViewport(widthPt, heightPt, scaleFactor)) return;
         if (suppressViewportOverlay_) {
             if (auto b = client_->browser()) {
                 if (auto host = b->GetHost()) {
@@ -953,6 +2185,15 @@ public:
 
     bool consumeFrame(lg::Image& outImage) override {
         return client_->consumeFrame(outImage);
+    }
+    void setRawFrameObserver(RawFrameObserver observer) override {
+        client_->setRawFrameObserver(std::move(observer));
+    }
+    bool copyCurrentFrameBGRA(std::vector<uint8_t>& outBgra, int& outWidthPx, int& outHeightPx) const override {
+        return client_->copyCurrentFrameBGRA(outBgra, outWidthPx, outHeightPx);
+    }
+    void getDisplayedFrameSize(int& outWidthPx, int& outHeightPx) const override {
+        client_->getDisplayedFrameSize(outWidthPx, outHeightPx);
     }
     float framePixelStdDev() const override {
         return client_->frameStdDev();
@@ -971,15 +2212,20 @@ public:
         }
     }
 
-    void sendMouseClick(int x, int y, int button, bool mouseUp, int clickCount) override {
+    void sendMouseClick(int x, int y, int button, bool mouseUp, int clickCount, uint32_t modifiers = 0) override {
         if (auto b = client_->browser()) {
             CefMouseEvent ev;
             ev.x = x;
             ev.y = y;
-            ev.modifiers = 0;
+            ev.modifiers = modifiers;
             CefBrowserHost::MouseButtonType btn = MBT_LEFT;
             if (button == 1) btn = MBT_RIGHT;
             else if (button == 2) btn = MBT_MIDDLE;
+            if (!mouseUp) {
+                if (btn == MBT_LEFT) ev.modifiers |= EVENTFLAG_LEFT_MOUSE_BUTTON;
+                else if (btn == MBT_MIDDLE) ev.modifiers |= EVENTFLAG_MIDDLE_MOUSE_BUTTON;
+                else if (btn == MBT_RIGHT) ev.modifiers |= EVENTFLAG_RIGHT_MOUSE_BUTTON;
+            }
             b->GetHost()->SendMouseClickEvent(ev, btn, mouseUp, std::max(1, clickCount));
         }
     }
@@ -991,6 +2237,17 @@ public:
             ev.y = y;
             ev.modifiers = 0;
             b->GetHost()->SendMouseWheelEvent(ev, deltaX, deltaY);
+        }
+    }
+
+    void probeScrollState(int x, int y) override {
+        if (auto b = client_->browser()) {
+            auto frame = b->GetMainFrame();
+            if (!frame || !frame->IsValid()) return;
+            auto msg = CefProcessMessage::Create("sx.probe_point");
+            msg->GetArgumentList()->SetInt(0, x);
+            msg->GetArgumentList()->SetInt(1, y);
+            frame->SendProcessMessage(PID_RENDERER, msg);
         }
     }
 
@@ -1007,6 +2264,48 @@ public:
         }
     }
 
+    void sendKeyEventWithCommand(int keyCode, uint32_t charCode, uint32_t modifiers,
+                                 const char* editCommand, int nativeKeyCode = 0) override {
+        auto b = client_->browser();
+        if (!b || !b->GetHost()) return;
+        if (!editCommand || !*editCommand) {
+            sendKeyEvent(keyCode, charCode, true, modifiers, nativeKeyCode);
+            sendKeyEvent(keyCode, charCode, false, modifiers, nativeKeyCode);
+            return;
+        }
+        // Convert CEF modifier bitmask to CDP Input.dispatchKeyEvent modifier bitmask:
+        // Alt=1, Ctrl=2, Meta/Cmd=4, Shift=8.
+        int cdpMods = 0;
+        if (modifiers & EVENTFLAG_ALT_DOWN)     cdpMods |= 1;
+        if (modifiers & EVENTFLAG_CONTROL_DOWN) cdpMods |= 2;
+        if (modifiers & EVENTFLAG_COMMAND_DOWN) cdpMods |= 4;
+        if (modifiers & EVENTFLAG_SHIFT_DOWN)   cdpMods |= 8;
+
+        auto down = CefDictionaryValue::Create();
+        down->SetString("type", "rawKeyDown");
+        down->SetInt("modifiers", cdpMods);
+        down->SetInt("windowsVirtualKeyCode", keyCode);
+        down->SetInt("nativeVirtualKeyCode", (nativeKeyCode != 0) ? nativeKeyCode : keyCode);
+        if (keyCode == 0x08)      { down->SetString("key", "Backspace");  down->SetString("code", "Backspace"); }
+        else if (keyCode == 0x2E) { down->SetString("key", "Delete");     down->SetString("code", "Delete"); }
+        else if (keyCode == 0x25) { down->SetString("key", "ArrowLeft");  down->SetString("code", "ArrowLeft"); }
+        else if (keyCode == 0x27) { down->SetString("key", "ArrowRight"); down->SetString("code", "ArrowRight"); }
+        else if (keyCode == 0x26) { down->SetString("key", "ArrowUp");    down->SetString("code", "ArrowUp"); }
+        else if (keyCode == 0x28) { down->SetString("key", "ArrowDown");  down->SetString("code", "ArrowDown"); }
+        auto cmds = CefListValue::Create();
+        cmds->SetString(0, editCommand);
+        down->SetList("commands", cmds);
+        int id = b->GetHost()->ExecuteDevToolsMethod(0, "Input.dispatchKeyEvent", down);
+        (void)id;
+
+        auto up = CefDictionaryValue::Create();
+        up->SetString("type", "keyUp");
+        up->SetInt("modifiers", cdpMods);
+        up->SetInt("windowsVirtualKeyCode", keyCode);
+        up->SetInt("nativeVirtualKeyCode", (nativeKeyCode != 0) ? nativeKeyCode : keyCode);
+        b->GetHost()->ExecuteDevToolsMethod(0, "Input.dispatchKeyEvent", up);
+    }
+
     void sendCharEvent(uint32_t charCode, uint32_t modifiers) override {
         if (auto b = client_->browser()) {
             CefKeyEvent ev;
@@ -1017,6 +2316,163 @@ public:
             ev.unmodified_character = static_cast<char16_t>(charCode);
             ev.modifiers = modifiers;
             b->GetHost()->SendKeyEvent(ev);
+        }
+    }
+
+    void dragTargetEnter(const lg::DragData& data, int x, int y, uint32_t allowedOps, uint32_t modifiers) override {
+        auto b = client_->browser();
+        if (!b || !b->GetHost()) return;
+        CefRefPtr<CefDragData> dd = CefDragData::Create();
+        if (!dd) return;
+        for (const auto& path : data.filePaths) {
+            if (path.empty()) continue;
+            std::string displayName = std::filesystem::path(path).filename().string();
+            dd->AddFile(path, displayName);
+        }
+        if (!data.url.empty() && !data.isFile) {
+            dd->SetLinkURL(data.url);
+            if (!data.urlTitle.empty()) dd->SetLinkTitle(data.urlTitle);
+        }
+        if (!data.text.empty()) dd->SetFragmentText(data.text);
+        if (!data.html.empty()) {
+            dd->SetFragmentHtml(data.html);
+            if (!data.htmlBaseUrl.empty()) dd->SetFragmentBaseURL(data.htmlBaseUrl);
+        }
+        dd->ResetFileContents();
+        CefMouseEvent ev;
+        ev.x = x;
+        ev.y = y;
+        ev.modifiers = modifiers;
+        client_->setCurrentDragOperation(allowedOps & lg::DragOperation::Copy ? lg::DragOperation::Copy : allowedOps);
+        b->GetHost()->DragTargetDragEnter(dd, ev, SafariumCefClient::toCefDragOps(allowedOps));
+    }
+
+    void dragTargetOver(int x, int y, uint32_t allowedOps, uint32_t modifiers) override {
+        auto b = client_->browser();
+        if (!b || !b->GetHost()) return;
+        CefMouseEvent ev;
+        ev.x = x;
+        ev.y = y;
+        ev.modifiers = modifiers;
+        b->GetHost()->DragTargetDragOver(ev, SafariumCefClient::toCefDragOps(allowedOps));
+    }
+
+    void dragTargetLeave() override {
+        client_->setCurrentDragOperation(lg::DragOperation::None);
+        if (auto b = client_->browser(); b && b->GetHost()) {
+            b->GetHost()->DragTargetDragLeave();
+        }
+    }
+
+    void dragTargetDrop(int x, int y, uint32_t modifiers) override {
+        auto b = client_->browser();
+        if (!b || !b->GetHost()) return;
+        CefMouseEvent ev;
+        ev.x = x;
+        ev.y = y;
+        ev.modifiers = modifiers;
+        b->GetHost()->DragTargetDrop(ev);
+        client_->setCurrentDragOperation(lg::DragOperation::None);
+    }
+
+    uint32_t currentDragOperation() const override {
+        return client_->currentDragOperation();
+    }
+
+    void dragSourceEnded(int x, int y, uint32_t performedOp) override {
+        if (auto b = client_->browser(); b && b->GetHost()) {
+            b->GetHost()->DragSourceEndedAt(x, y, SafariumCefClient::toCefDragOps(performedOp));
+        }
+    }
+
+    void dragSourceSystemEnded() override {
+        if (auto b = client_->browser(); b && b->GetHost()) {
+            b->GetHost()->DragSourceSystemDragEnded();
+        }
+    }
+
+    void requestPageInfo(const std::string& method, const Json& args, std::function<void(Json)> done) override {
+        auto b = client_->browser();
+        if (!b || closed_) { done({}); return; }
+        auto host = b->GetHost();
+        if (method == "Safarium.getNavigationHistory") {
+            CefRefPtr<HistorySnapshotVisitor> visitor = new HistorySnapshotVisitor();
+            host->GetNavigationEntries(visitor, false);
+            Json result = Json::object();
+            result["entries"] = std::move(visitor->entries);
+            result["currentIndex"] = Json(visitor->currentIndex);
+            done(std::move(result));
+            return;
+        }
+        if (!replies_) {
+            replies_ = new PageReplies();
+            registration_ = host->AddDevToolsMessageObserver(replies_);
+        }
+        auto params = CefDictionaryValue::Create();
+        for (const auto& [key,value] : args.oval) {
+            if (value.isBool()) params->SetBool(key,value.bval);
+            else if (value.isNumber()) params->SetInt(key,value.asInt());
+            else if (value.isString()) params->SetString(key,value.sval);
+            else { done({}); return; }
+        }
+        int id = registration_ ? host->ExecuteDevToolsMethod(0,method,params) : 0;
+        if (id > 0) replies_->add(id,std::move(done));
+        else done({});
+    }
+    void expirePageRequests() override { if (replies_) replies_->expire(); }
+
+    void setPageScale(float scale) override {
+        if (auto b = client_->browser()) {
+            auto params = CefDictionaryValue::Create();
+            params->SetDouble("pageScaleFactor",std::clamp(scale,1.f,5.f));
+            b->GetHost()->ExecuteDevToolsMethod(0, scale <= 1 ? "Emulation.resetPageScaleFactor" : "Emulation.setPageScaleFactor",
+                                              scale <= 1 ? nullptr : params);
+        }
+    }
+
+    void sendPinch(WebPinchPhase phase, float x, float y, float factor, bool bypassZoomThreshold) override {
+        auto browser = client_->browser();
+        if (!browser || closed_) return;
+        auto host = browser->GetHost();
+        auto send = [&](cef_gesture_input_event_type_t type, float scale) {
+            CefGestureInputEvent event;
+            event.size = sizeof(cef_gesture_input_event_t);
+            event.type = type;
+            event.x = event.screen_x = x;
+            event.y = event.screen_y = y;
+            event.source_device = CEF_GESTURE_DEVICE_TOUCHPAD;
+            event.primary_pointer_type = CEF_POINTER_TYPE_UNKNOWN;
+            event.needs_wheel_event = 1;
+            if (type == CEF_GESTURE_EVENT_PINCH_UPDATE) {
+                event.scale = scale;
+                event.zoom_disabled = !pinchReachedZoomThreshold_;
+            }
+            host->SendGestureEvent(event);
+        };
+        if (phase == WebPinchPhase::End) {
+            if (pinchActive_) {
+                send(CEF_GESTURE_EVENT_PINCH_END, 1);
+                pinchActive_ = false;
+                client_->setPinchInteractionActive(false);
+            }
+            return;
+        }
+        if (!pinchActive_) {
+            client_->setPinchInteractionActive(true);
+            // RenderWidgetHostViewMac::PinchEvent applies this native
+            // threshold unless the begin was injected by the Swift shell.
+            pinchReachedZoomThreshold_ = bypassZoomThreshold;
+            pinchUnusedAmount_ = 1.f;
+            send(CEF_GESTURE_EVENT_PINCH_BEGIN, 1);
+            pinchActive_ = true;
+        }
+        if (phase == WebPinchPhase::Update && factor > 0 && factor != 1) {
+            if (!pinchReachedZoomThreshold_) {
+                pinchUnusedAmount_ *= factor;
+                if (pinchUnusedAmount_ < .667f || pinchUnusedAmount_ > 1.5f)
+                    pinchReachedZoomThreshold_ = true;
+            }
+            send(CEF_GESTURE_EVENT_PINCH_UPDATE, factor);
         }
     }
 
@@ -1049,17 +2505,52 @@ public:
     }
 
     void setAudioMuted(bool muted) override {
-        muted_ = muted;
-        if (auto b = client_->browser()) {
-            b->GetHost()->SetAudioMuted(muted);
-        }
+        client_->setAudioMuted(muted);
     }
 
     bool isAudioMuted() const override {
-        if (auto b = client_->browser()) {
-            return b->GetHost()->IsAudioMuted();
+        return client_->isAudioMuted();
+    }
+
+    void setTabActive(bool active) override {
+        client_->setTabActive(active);
+    }
+
+    bool hasEverBeenActivated() const override {
+        return client_->hasEverBeenActivated();
+    }
+
+    void requestBackgroundSnapshot() override {
+        client_->requestBackgroundSnapshot();
+    }
+
+    PagePrivacy pagePrivacy() const override { return client_->pagePrivacy(); }
+
+    void printPage() override {
+        if (auto b = client_->browser()) b->GetHost()->Print();
+    }
+
+    void viewPageSource() override {
+        if (auto browser = client_->browser())
+            if (auto frame = browser->GetMainFrame()) frame->ViewSource();
+    }
+
+    void getPageSource(std::function<void(std::string)> completion) override {
+        class SourceVisitor final : public CefStringVisitor {
+        public:
+            explicit SourceVisitor(std::function<void(std::string)> callback) : callback_(std::move(callback)) {}
+            void Visit(const CefString& source) override { if (callback_) callback_(source.ToString()); }
+        private:
+            std::function<void(std::string)> callback_;
+            IMPLEMENT_REFCOUNTING(SourceVisitor);
+        };
+        if (auto browser = client_->browser()) {
+            if (auto frame = browser->GetMainFrame()) {
+                frame->GetSource(new SourceVisitor(std::move(completion)));
+                return;
+            }
         }
-        return muted_;
+        if (completion) completion({});
     }
 
     void printToPdf(const std::string& path,
@@ -1108,6 +2599,11 @@ public:
         }
         CefRefPtr<SafariumCefClient> devClient =
             new SafariumCefClient(widthPt, heightPt, scaleFactor, std::move(callbacks));
+        {
+            auto& cfg = engineConfig();
+            std::lock_guard lock(cfg.mu);
+            if (cfg.settings.devDisableCache) devClient->inspectWithoutCache(browser);
+        }
         host->ShowDevTools(window, devClient, settings, point);
         return std::make_unique<CefWebTab>(devClient);
     }
@@ -1130,6 +2626,17 @@ public:
         }
     }
 
+    void executeJavaScriptInAllFrames(const std::string& code) override {
+        if (auto b = client_->browser()) {
+            std::vector<CefString> identifiers;
+            b->GetFrameIdentifiers(identifiers);
+            for (const auto& id : identifiers) {
+                auto frame = b->GetFrameByIdentifier(id);
+                if (frame && frame->IsValid()) frame->ExecuteJavaScript(code, frame->GetURL(), 0);
+            }
+        }
+    }
+
     void startDownload(const std::string& url) override {
         if (auto b = client_->browser()) {
             if (auto h = b->GetHost()) h->StartDownload(url);
@@ -1145,6 +2652,8 @@ public:
     void close() override {
         if (closed_) return;
         closed_ = true;
+        if (replies_) replies_->clear();
+        registration_ = nullptr;
         client_->detachCallbacks();
         if (auto b = client_->browser()) {
             if (auto f = b->GetMainFrame()) {
@@ -1155,30 +2664,323 @@ public:
                 }
             }
             if (auto h = b->GetHost()) h->CloseBrowser(true);
-            for (int i = 0; i < 8; ++i) CefDoMessageLoopWork();
         }
     }
 
 private:
     CefRefPtr<SafariumCefClient> client_;
+    CefRefPtr<PageReplies> replies_;
+    CefRefPtr<CefRegistration> registration_;
     bool closed_ = false;
     bool muted_ = false;
     bool suppressViewportOverlay_ = false;
+    bool pinchActive_ = false;
+    bool pinchReachedZoomThreshold_ = false;
+    float pinchUnusedAmount_ = 1.f;
 };
+
+#if !defined(__APPLE__)
+// Cross-platform CEF renderer-process hooks for Windows & Linux so web pages get
+// byte-for-byte identical native Safari form controls, Liquid Glass <video controls>
+// Shadow DOM HUD, fullscreen hooks, and tab audio detection as macOS (SXHelperMain.mm).
+class SafariumRenderV8Handler final : public CefV8Handler {
+public:
+    explicit SafariumRenderV8Handler(CefRefPtr<CefFrame> frame) : frame_(std::move(frame)) {}
+
+    bool Execute(const CefString& name,
+                 CefRefPtr<CefV8Value>,
+                 const CefV8ValueList& arguments,
+                 CefRefPtr<CefV8Value>&,
+                 CefString&) override {
+        if (!frame_ || !frame_->IsValid()) return false;
+        if (name == "reportAudible" && arguments.size() >= 1) {
+            auto msg = CefProcessMessage::Create("sx.audible");
+            msg->GetArgumentList()->SetBool(0, arguments[0]->GetBoolValue());
+            frame_->SendProcessMessage(PID_BROWSER, msg);
+            return true;
+        }
+        if (name == "reportNativeVideo" && arguments.size() >= 8) {
+            auto msg = CefProcessMessage::Create("sx.native_video");
+            auto args = msg->GetArgumentList();
+            args->SetString(0, arguments[0]->GetStringValue());
+            args->SetString(1, arguments[1]->GetStringValue());
+            args->SetDouble(2, arguments[2]->GetDoubleValue());
+            args->SetDouble(3, arguments[3]->GetDoubleValue());
+            args->SetDouble(4, arguments[4]->GetDoubleValue());
+            args->SetDouble(5, arguments[5]->GetDoubleValue());
+            args->SetBool(6, arguments[6]->GetBoolValue());
+            args->SetBool(7, arguments[7]->GetBoolValue());
+            frame_->SendProcessMessage(PID_BROWSER, msg);
+            return true;
+        }
+        return false;
+    }
+
+private:
+    CefRefPtr<CefFrame> frame_;
+    IMPLEMENT_REFCOUNTING(SafariumRenderV8Handler);
+};
+
+class SafariumRenderApp final : public CefApp, public CefRenderProcessHandler {
+public:
+    CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
+
+    void OnBrowserCreated(CefRefPtr<CefBrowser> browser,
+                          CefRefPtr<CefDictionaryValue> extra_info) override {
+        if (!browser) return;
+        bool deferMedia = false;
+        if (extra_info && extra_info->HasKey("sx_defer_media")) {
+            deferMedia = extra_info->GetBool("sx_defer_media");
+        }
+        deferMediaByBrowser_[browser->GetIdentifier()] = deferMedia;
+    }
+
+    void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override {
+        if (!browser) return;
+        deferMediaByBrowser_.erase(browser->GetIdentifier());
+    }
+
+    bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
+                                  CefRefPtr<CefFrame> frame,
+                                  CefProcessId,
+                                  CefRefPtr<CefProcessMessage> message) override {
+        if (!browser || !message) return false;
+        if (message->GetName() == "sx.bg_media_gate") {
+            auto args = message->GetArgumentList();
+            bool deferMedia = args && args->GetSize() >= 1 ? args->GetBool(0) : false;
+            deferMediaByBrowser_[browser->GetIdentifier()] = deferMedia;
+            const std::string code = std::string("if(typeof window.__sxSetDeferMedia==='function')window.__sxSetDeferMedia(") +
+                                     (deferMedia ? "true" : "false") + ");";
+            if (frame && frame->IsValid()) {
+                frame->ExecuteJavaScript(code, frame->GetURL(), 0);
+            } else {
+                std::vector<CefString> ids;
+                browser->GetFrameIdentifiers(ids);
+                for (const auto& fid : ids) {
+                    if (auto f = browser->GetFrameByIdentifier(fid); f && f->IsValid()) {
+                        f->ExecuteJavaScript(code, f->GetURL(), 0);
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void OnContextCreated(CefRefPtr<CefBrowser> browser,
+                          CefRefPtr<CefFrame> frame,
+                          CefRefPtr<CefV8Context> context) override {
+        if (!browser || !frame || !context) return;
+        CefRefPtr<CefV8Context> mainCtx = frame->GetV8Context();
+        if (!mainCtx || !mainCtx->IsSame(context)) return;
+        const std::string url = frame->GetURL().ToString();
+        if (url.starts_with("chrome-extension://") || url.starts_with("devtools://") ||
+            url.starts_with("chrome://")) return;
+        if (!context->Enter()) return;
+
+        static const char* kMediaGateJS = R"JS(
+          (function(initialDeferMedia) {
+            if (window.__sxMediaGateInstalled) {
+              if (typeof window.__sxSetDeferMedia === 'function') window.__sxSetDeferMedia(!!initialDeferMedia);
+              return;
+            }
+            window.__sxMediaGateInstalled = true;
+            let sxDeferMedia = !!initialDeferMedia;
+            const deferredMedia = new Set(), deferredAutoplay = new Set(), pendingPlayResolvers = new Map();
+            const origPlay = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.play === 'function') ? HTMLMediaElement.prototype.play : null;
+            const origPause = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.pause === 'function') ? HTMLMediaElement.prototype.pause : null;
+            const origAutoplayDesc = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype) ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'autoplay') : null;
+            const origSetAttr = (typeof Element !== 'undefined' && Element.prototype) ? Element.prototype.setAttribute : null;
+            function isMediaEl(el) { return !!(el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')); }
+            function suppressMedia(el, forceRecord) {
+              if (!isMediaEl(el)) return;
+              let hadAutoplay = false;
+              try { if (el.hasAttribute && el.hasAttribute('autoplay')) { hadAutoplay = true; el.removeAttribute('autoplay'); } } catch (_) {}
+              try { if (origAutoplayDesc && origAutoplayDesc.get && origAutoplayDesc.get.call(el)) { hadAutoplay = true; if (origAutoplayDesc.set) origAutoplayDesc.set.call(el, false); } } catch (_) {}
+              if (hadAutoplay) { try { deferredAutoplay.add(el); } catch (_) {} }
+              let wasPlaying = false;
+              try { wasPlaying = !el.paused; } catch (_) {}
+              if (forceRecord || hadAutoplay || wasPlaying) { try { deferredMedia.add(el); } catch (_) {} }
+              if (wasPlaying || forceRecord || hadAutoplay) { try { if (origPause) origPause.call(el); else el.pause(); } catch (_) {} }
+            }
+            function scanDocumentMedia() {
+              if (!sxDeferMedia || typeof document === 'undefined' || !document.querySelectorAll) return;
+              try { const list = document.querySelectorAll('video, audio'); for (let i = 0; i < list.length; i++) suppressMedia(list[i], false); } catch (_) {}
+            }
+            if (origPlay) {
+              const gatedPlay = function() {
+                if (sxDeferMedia) {
+                  suppressMedia(this, true);
+                  const selfEl = this;
+                  return new Promise(function(resolve, reject) {
+                    let list = pendingPlayResolvers.get(selfEl);
+                    if (!list) { list = []; pendingPlayResolvers.set(selfEl, list); }
+                    list.push([resolve, reject]);
+                  });
+                }
+                return origPlay.apply(this, arguments);
+              };
+              try { Object.defineProperty(HTMLMediaElement.prototype, 'play', { value: gatedPlay, configurable: true, writable: true }); }
+              catch (_) { HTMLMediaElement.prototype.play = gatedPlay; }
+            }
+            if (origAutoplayDesc && origAutoplayDesc.set && origAutoplayDesc.get) {
+              try {
+                Object.defineProperty(HTMLMediaElement.prototype, 'autoplay', {
+                  configurable: true, enumerable: origAutoplayDesc.enumerable,
+                  get: function() { if (sxDeferMedia && deferredAutoplay.has(this)) return true; return origAutoplayDesc.get.call(this); },
+                  set: function(v) { if (sxDeferMedia && v) { try { deferredAutoplay.add(this); deferredMedia.add(this); } catch (_) {} return origAutoplayDesc.set.call(this, false); } return origAutoplayDesc.set.call(this, v); }
+                });
+              } catch (_) {}
+            }
+            if (origSetAttr) {
+              try {
+                Element.prototype.setAttribute = function(name, value) {
+                  if (sxDeferMedia && isMediaEl(this) && String(name).toLowerCase() === 'autoplay') {
+                    try { deferredAutoplay.add(this); deferredMedia.add(this); } catch (_) {}
+                    return;
+                  }
+                  return origSetAttr.apply(this, arguments);
+                };
+              } catch (_) {}
+            }
+            const onMediaEvent = function(ev) { if (!sxDeferMedia) return; const t = ev && ev.target; if (!isMediaEl(t)) return; suppressMedia(t, ev.type === 'play' || ev.type === 'playing'); };
+            ['play', 'playing', 'loadedmetadata', 'canplay'].forEach(ev => document.addEventListener(ev, onMediaEvent, true));
+            let observer = null;
+            function syncObserver() {
+              if (sxDeferMedia) {
+                if (!observer && typeof MutationObserver !== 'undefined' && document) {
+                  try {
+                    observer = new MutationObserver(function(mutations) {
+                      if (!sxDeferMedia) return;
+                      for (let i = 0; i < mutations.length; i++) {
+                        const m = mutations[i];
+                        if (m.type === 'attributes') { suppressMedia(m.target, false); continue; }
+                        const added = m.addedNodes;
+                        if (!added) continue;
+                        for (let j = 0; j < added.length; j++) {
+                          const n = added[j];
+                          if (!n || n.nodeType !== 1) continue;
+                          if (isMediaEl(n)) suppressMedia(n, false);
+                          if (n.querySelectorAll) { const sub = n.querySelectorAll('video, audio'); for (let k = 0; k < sub.length; k++) suppressMedia(sub[k], false); }
+                        }
+                      }
+                    });
+                    observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['autoplay'] });
+                  } catch (_) {}
+                }
+                scanDocumentMedia();
+              } else if (observer) { try { observer.disconnect(); } catch (_) {} observer = null; }
+            }
+            syncObserver();
+            window.__sxSetDeferMedia = function(defer) {
+              const next = !!defer;
+              if (sxDeferMedia === next) { if (sxDeferMedia) scanDocumentMedia(); return; }
+              sxDeferMedia = next;
+              syncObserver();
+              if (!sxDeferMedia) {
+                const autoList = Array.from(deferredAutoplay); deferredAutoplay.clear();
+                for (let i = 0; i < autoList.length; i++) { const el = autoList[i]; if (!el || !el.isConnected) continue; try { if (origAutoplayDesc && origAutoplayDesc.set) origAutoplayDesc.set.call(el, true); } catch (_) {} }
+                const list = Array.from(deferredMedia); deferredMedia.clear();
+                for (let i = 0; i < list.length; i++) {
+                  const el = list[i], waiters = pendingPlayResolvers.get(el); pendingPlayResolvers.delete(el);
+                  if (!el || !el.isConnected) { if (waiters) waiters.forEach(w => { try { w[0](); } catch (_) {} }); continue; }
+                  try {
+                    const p = origPlay ? origPlay.call(el) : el.play();
+                    if (p && typeof p.then === 'function') p.then(v => { if (waiters) waiters.forEach(w => { try { w[0](v); } catch (_) {} }); }, e => { if (waiters) waiters.forEach(w => { try { w[1](e); } catch (_) {} }); });
+                    else if (waiters) waiters.forEach(w => { try { w[0](p); } catch (_) {} });
+                  } catch (err) { if (waiters) waiters.forEach(w => { try { w[1](err); } catch (_) {} }); }
+                }
+                pendingPlayResolvers.forEach(waiters => waiters.forEach(w => { try { w[0](); } catch (_) {} }));
+                pendingPlayResolvers.clear();
+              }
+            };
+          })
+        )JS";
+        {
+            CefRefPtr<CefV8Value> installer;
+            CefRefPtr<CefV8Exception> ex;
+            bool deferMedia = false;
+            if (auto it = deferMediaByBrowser_.find(browser->GetIdentifier()); it != deferMediaByBrowser_.end())
+                deferMedia = it->second;
+            if (context->Eval(kMediaGateJS, CefString(), 0, installer, ex) && installer && installer->IsFunction()) {
+                CefV8ValueList args;
+                args.push_back(CefV8Value::CreateBool(deferMedia));
+                installer->ExecuteFunction(nullptr, args);
+            }
+        }
+
+        auto invokeWithFn = [&](const std::string& script, const char* fnName) {
+            CefRefPtr<CefV8Value> installer;
+            CefRefPtr<CefV8Exception> ex;
+            if (context->Eval(script, CefString(), 0, installer, ex) && installer && installer->IsFunction()) {
+                CefV8ValueList args;
+                args.push_back(CefV8Value::CreateFunction(fnName, new SafariumRenderV8Handler(frame)));
+                installer->ExecuteFunction(nullptr, args);
+            }
+        };
+
+        invokeWithFn(audibleTrackerScript(), "reportAudible");
+        invokeWithFn(fullscreenHooksScript(), "reportNativeVideo");
+        if (frame->IsMain()) {
+            invokeWithFn(webElementsScript(), "reportNativeVideo");
+        }
+        context->Exit();
+    }
+
+private:
+    std::unordered_map<int, bool> deferMediaByBrowser_;
+    IMPLEMENT_REFCOUNTING(SafariumRenderApp);
+};
+#endif
 
 } // namespace
 
 int WebEngine::executeSubprocess(int argc, char** argv, void* sandbox) {
 #if defined(_WIN32)
     CefMainArgs mainArgs(GetModuleHandle(nullptr));
-    return CefExecuteProcess(mainArgs, nullptr, sandbox);
+    CefRefPtr<CefApp> app = new SafariumRenderApp();
+    return CefExecuteProcess(mainArgs, app, sandbox);
 #elif !defined(__APPLE__)
     CefMainArgs mainArgs(argc, argv);
-    return CefExecuteProcess(mainArgs, nullptr, sandbox);
+    CefRefPtr<CefApp> app = new SafariumRenderApp();
+    return CefExecuteProcess(mainArgs, app, sandbox);
 #else
     (void)argc; (void)argv;
     return -1;
 #endif
+}
+
+lg::Image WebEngine::decodeFavicon(const std::vector<uint8_t>& png, bool& needsLightBacking, TouchArtwork* artwork) const {
+    needsLightBacking = false;
+    if (!isAvailable()) return lg::loadImage(png);
+    auto image = CefImage::CreateImage();
+    if (!image || !image->AddPNG(1.f, png.data(), png.size())) return {};
+    int w = 0, h = 0;
+    auto bitmap = image->GetAsBitmap(1.f, CEF_COLOR_TYPE_RGBA_8888, CEF_ALPHA_TYPE_PREMULTIPLIED, w, h);
+    if (!bitmap || w <= 0 || h <= 0 || bitmap->GetSize() != size_t(w) * h * 4) return {};
+    std::vector<uint8_t> pixels(bitmap->GetSize());
+    if (bitmap->GetData(pixels.data(), pixels.size(), 0) != pixels.size()) return {};
+
+    if (artwork) *artwork = analyzeTouchArtwork(pixels, w, h);
+    // FavoritesBarItemButton.iconNeedsLightBacking samples up to 16 x 16 pixels.
+    const int cols = std::min(16, w), rows = std::min(16, h);
+    if (cols >= 4 && rows >= 4) {
+        int transparent = 0, opaque = 0, dark = 0;
+        for (int y = 0; y < rows; ++y) {
+            const int sy = (2 * y + 1) * h / (2 * rows);
+            for (int x = 0; x < cols; ++x) {
+                const int sx = (2 * x + 1) * w / (2 * cols);
+                const auto* p = pixels.data() + (size_t(sy) * w + sx) * 4;
+                if (p[3] < 20) ++transparent;
+                if (p[3] <= 120) continue;
+                ++opaque;
+                const int luma = (p[0] + p[1] + p[2]) / 3;
+                if (luma < 75 && std::max({p[0],p[1],p[2]}) - std::min({p[0],p[1],p[2]}) < 28) ++dark;
+            }
+        }
+        needsLightBacking = transparent > rows * cols / 4 && opaque && dark > .65 * opaque;
+    }
+    return lg::Image::fromPixels(w, h, pixels, lg::PixelFormat::PremultipliedRGBA8);
 }
 
 WebEngine& WebEngine::shared() {
@@ -1230,6 +3032,7 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
         return false;
     }
     libraryLoaded_ = true;
+    installCefApplicationProtocolHooks();
     CefString(&settings.main_bundle_path).FromString(bundleDir);
     CefString(&settings.framework_dir_path).FromString(frameworkDir);
     CefString(&settings.browser_subprocess_path).FromString(helperBin);
@@ -1238,6 +3041,8 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
     std::string profileDir = BrowserSettingsStore::appSupportDir() + "/ProfileCPP";
     std::error_code ec;
     std::filesystem::create_directories(profileDir, ec);
+    if (!site_storage::resume(profileDir))
+        std::fprintf(stderr, "[SafariumCPP] Site storage removal is pending. Close other windows and restart to retry.\n");
 
     CefString(&settings.root_cache_path).FromString(profileDir);
     CefString(&settings.cache_path).FromString(profileDir);
@@ -1255,9 +3060,29 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
 
 void WebEngine::shutdown() {
     if (!initialized_) return;
+    sessionPermissions.clear();
+    if (extensionAdmin) extensionAdmin->shutdown();
     engineConfig().privateContext = nullptr;
-    CefShutdown();
+    // SafariumEngineBridge: finish asynchronous closes before calling CefShutdown.
+    // Pump here instead of re-entering the browser loop during a tab mutation.
+    auto drain = [](int milliseconds) {
+        CefDoMessageLoopWork();
+#ifdef __APPLE__
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, milliseconds / 1000.0, false);
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+#endif
+    };
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (outstandingBrowsers > 0 && std::chrono::steady_clock::now() < deadline) drain(10);
+    for (int i = 0; i < 5; ++i) drain(5);
     initialized_ = false;
+    if (int remaining = outstandingBrowsers.load(); remaining > 0) {
+        std::fprintf(stderr, "[SafariumCPP] Skipping CefShutdown with %d browser(s) still closing.\n", remaining);
+        return;
+    }
+    extensionAdmin = nullptr;
+    CefShutdown();
 #if defined(__APPLE__)
     if (libraryLoaded_) {
         cef_unload_library();
@@ -1268,7 +3093,53 @@ void WebEngine::shutdown() {
 
 void WebEngine::pumpMessageLoop() {
     if (!initialized_) return;
-    CefDoMessageLoopWork();
+    static bool pumping = false;
+    if (pumping) {
+        immediatePumpPending.store(true, std::memory_order_release);
+        return;
+    }
+    pumping = true;
+    // Drain chained compositor IPC in the source runtime's 4 ms / 6 slice
+    // budget. Delayed work is serviced by the platform's display-link tick.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+    int slices = 0;
+    do {
+        immediatePumpPending.store(false, std::memory_order_release);
+        CefDoMessageLoopWork();
+        ++slices;
+    } while (immediatePumpPending.load(std::memory_order_acquire) && slices < 6 &&
+             std::chrono::steady_clock::now() < deadline);
+    pumping = false;
+    if (extensionAdmin) extensionAdmin->advance();
+}
+
+void WebEngine::loadUnpackedExtension(const std::string& directory, ExtensionCompletion done) {
+    std::error_code ec;
+    auto path = std::filesystem::path(std::u8string(directory.begin(), directory.end()));
+    if (!initialized_ || !std::filesystem::is_regular_file(path / "manifest.json", ec)) {
+        if (done) done(false, "Selected folder does not contain manifest.json");
+        return;
+    }
+    if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
+    extensionAdmin->enqueue(ExtensionAdminClient::Operation::Load, directory, true, std::move(done));
+}
+
+void WebEngine::setExtensionEnabled(const std::string& id, bool enabled, ExtensionCompletion done) {
+    if (!initialized_ || !ExtensionAdminClient::validID(id)) { if (done) done(false, "Invalid extension ID."); return; }
+    if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
+    extensionAdmin->enqueue(ExtensionAdminClient::Operation::Enable, id, enabled, std::move(done));
+}
+
+void WebEngine::setExtensionPrivateAccess(const std::string& id, bool enabled, ExtensionCompletion done) {
+    if (!initialized_ || !ExtensionAdminClient::validID(id)) { if (done) done(false, "Invalid extension ID."); return; }
+    if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
+    extensionAdmin->enqueue(ExtensionAdminClient::Operation::PrivateAccess, id, enabled, std::move(done));
+}
+
+void WebEngine::uninstallExtension(const std::string& id, ExtensionCompletion done) {
+    if (!initialized_ || !ExtensionAdminClient::validID(id)) { if (done) done(false, "Invalid extension ID."); return; }
+    if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
+    extensionAdmin->enqueue(ExtensionAdminClient::Operation::Uninstall, id, false, std::move(done));
 }
 
 static void SXDisableChromiumAutofillInContext(CefRefPtr<CefRequestContext> ctx) {
@@ -1316,7 +3187,10 @@ static void applyPreferences(CefRefPtr<CefRequestContext> context, const Browser
     set("privacy_sandbox.m1.topics_enabled", false);
     set("privacy_sandbox.m1.fledge_enabled", false);
     set("privacy_sandbox.m1.ad_measurement_enabled", false);
+    set("extensions.ui.developer_mode", s.devAllowUnsigned);
     set("safebrowsing.enabled", s.fraudulentWebsiteWarning);
+    set("webkit.webprefs.minimum_font_size", s.minFontEnabled ? BrowserSettingsData::fontSizes[s.minFontSize] : 0);
+    set("webkit.webprefs.tabs_to_links", s.tabHighlightsAll);
     set("enable_do_not_track", s.preventCrossSiteTracking);
     set("webkit.webprefs.javascript_enabled", s.enableJavaScript);
     set("profile.default_content_setting_values.javascript", s.enableJavaScript ? 1 : 2);
@@ -1345,7 +3219,7 @@ void WebEngine::setDownloadsDirectory(const std::string& dir) {
 std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
                                              int widthPt, int heightPt, float scaleFactor,
                                              WebTabCallbacks callbacks) {
-    if (!initialized_) return nullptr;
+    if (!initialized_) return mockFallback_ ? createMockBrowserTab(initialUrl,widthPt,heightPt,std::move(callbacks)) : nullptr;
 
     CefRefPtr<CefRequestContext> context;
     if (callbacks.privateMode) {
@@ -1365,10 +3239,18 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
     windowInfo.SetAsWindowless(nullptr);
 
     CefBrowserSettings browserSettings;
-    browserSettings.windowless_frame_rate = 60;
+    browserSettings.windowless_frame_rate = 120;
+    {
+        auto& cfg = engineConfig();
+        std::lock_guard lock(cfg.mu);
+        if (cfg.settings.minFontEnabled)
+            browserSettings.minimum_font_size = BrowserSettingsData::fontSizes[cfg.settings.minFontSize];
+    }
     browserSettings.background_color = CefColorSetARGB(255, 255, 255, 255);
 
-    if (!CefBrowserHost::CreateBrowser(windowInfo, client, initialUrl, browserSettings, nullptr, context)) return nullptr;
+    CefRefPtr<CefDictionaryValue> extraInfo = CefDictionaryValue::Create();
+    extraInfo->SetBool("sx_defer_media", !callbacks.startActive);
+    if (!CefBrowserHost::CreateBrowser(windowInfo, client, initialUrl, browserSettings, extraInfo, context)) return nullptr;
     return std::make_unique<CefWebTab>(std::move(client));
 }
 

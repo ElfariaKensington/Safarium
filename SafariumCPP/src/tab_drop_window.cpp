@@ -1,0 +1,151 @@
+#include "tab_drop_window.hpp"
+
+#ifdef _WIN32
+#include <windows.h>
+#elif defined(__linux__)
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <string>
+#endif
+
+namespace safarium {
+
+TabWindowHandle focusedTabWindow() {
+#ifdef _WIN32
+    return reinterpret_cast<TabWindowHandle>(GetActiveWindow());
+#elif defined(__linux__)
+    Display* display = XOpenDisplay(nullptr);
+    if (!display) return 0;
+    Window window = None;
+    int revert = 0;
+    XGetInputFocus(display, &window, &revert);
+    XCloseDisplay(display);
+    return window != PointerRoot ? window : 0;
+#else
+    return 0;
+#endif
+}
+
+std::vector<TabWindowHandle> orderedTabWindows() {
+    std::vector<TabWindowHandle> result;
+#ifdef _WIN32
+    EnumWindows([](HWND hwnd, LPARAM lparam) -> BOOL {
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+        auto* list = reinterpret_cast<std::vector<TabWindowHandle>*>(lparam);
+        list->push_back(reinterpret_cast<TabWindowHandle>(hwnd));
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&result));
+#endif
+    return result;
+}
+
+std::optional<lg::Vec2> tabDropPointInWindow(TabWindowHandle handle) {
+    if (!handle) return {};
+    std::optional<lg::Vec2> point;
+#ifdef _WIN32
+    const HWND window = reinterpret_cast<HWND>(handle);
+    POINT cursor{};
+    RECT client{};
+    if (IsWindowVisible(window) && !IsIconic(window) && GetCursorPos(&cursor) &&
+        ScreenToClient(window, &cursor) && GetClientRect(window, &client) && PtInRect(&client, cursor)) {
+        const float scale = GetDpiForWindow(window) / 96.f;
+        point = lg::Vec2{cursor.x / scale, cursor.y / scale};
+    }
+#elif defined(__linux__)
+    Display* display = XOpenDisplay(nullptr);
+    if (!display) return {};
+    XWindowAttributes frame{};
+    Window root{}, child{};
+    int x{}, y{}, localX{}, localY{};
+    unsigned int mask{};
+    if (XGetWindowAttributes(display, handle, &frame) && frame.map_state == IsViewable &&
+        XQueryPointer(display, handle, &root, &child, &x, &y, &localX, &localY, &mask) &&
+        localX >= 0 && localY >= 0 && localX < frame.width && localY < frame.height)
+        point = lg::Vec2{float(localX), float(localY)};
+    XCloseDisplay(display);
+#endif
+    return point;
+}
+
+bool setTabWindowGhosted(TabWindowHandle handle, bool ghosted) {
+    if (!handle) return false;
+#ifdef _WIN32
+    const HWND window = reinterpret_cast<HWND>(handle);
+    if (!IsWindow(window)) return false;
+    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (ghosted) {
+        if (!(style & WS_EX_LAYERED)) {
+            SetLastError(0);
+            if (!SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED) && GetLastError()) return false;
+            SetPropW(window, L"SafariumTabDragAddedLayered", reinterpret_cast<HANDLE>(1));
+        }
+        if (SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA)) return true;
+        setTabWindowGhosted(handle, false);
+        return false;
+    }
+    SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
+    if (RemovePropW(window, L"SafariumTabDragAddedLayered"))
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+    return true;
+#elif defined(__linux__)
+    Display* display = XOpenDisplay(nullptr);
+    if (!display) return false;
+    XWindowAttributes attributes{};
+    if (!XGetWindowAttributes(display, handle, &attributes)) { XCloseDisplay(display); return false; }
+    const auto managerName = "_NET_WM_CM_S" + std::to_string(XScreenNumberOfScreen(attributes.screen));
+    const Atom manager = XInternAtom(display, managerName.c_str(), False);
+    const Atom opacity = XInternAtom(display, "_NET_WM_WINDOW_OPACITY", False);
+    const bool composited = XGetSelectionOwner(display, manager) != None;
+    if (ghosted && composited) {
+        unsigned long transparent = 0;
+        XChangeProperty(display, handle, opacity, XA_CARDINAL, 32, PropModeReplace,
+                        reinterpret_cast<unsigned char*>(&transparent), 1);
+    } else if (!ghosted) XDeleteProperty(display, handle, opacity);
+    XCloseDisplay(display);
+    return !ghosted || composited;
+#else
+    return false;
+#endif
+}
+
+void moveWindowToTabDrop(TabWindowHandle handle) {
+    if (!handle) return;
+#ifdef _WIN32
+    const HWND window = reinterpret_cast<HWND>(handle);
+    POINT pointer{};
+    RECT frame{};
+    if (!window || !GetCursorPos(&pointer) || !GetWindowRect(window, &frame)) return;
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    const auto targetMonitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(targetMonitor, &monitor)) return;
+    const auto& work = monitor.rcWork;
+    const float scale = GetDpiForWindow(window) / 96.f;
+    const auto target = tabDropWindowFrame({float(pointer.x), float(pointer.y)},
+        {float(frame.right - frame.left), float(frame.bottom - frame.top)},
+        {float(work.left), float(work.top), float(work.right - work.left), float(work.bottom - work.top)},
+        12 * scale, 26 * scale);
+    if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
+    SetWindowPos(window, nullptr, int(std::lround(target.x)), int(std::lround(target.y)),
+                 int(std::lround(target.w)), int(std::lround(target.h)), SWP_NOZORDER | SWP_NOACTIVATE);
+#elif defined(__linux__)
+    Display* display = XOpenDisplay(nullptr);
+    if (!display) return;
+    const Window window = handle;
+    XWindowAttributes frame{};
+    if (window != None && window != PointerRoot && XGetWindowAttributes(display, window, &frame)) {
+        Window root{}, child{};
+        int x{}, y{}, localX{}, localY{};
+        unsigned int mask{};
+        if (XQueryPointer(display, frame.root, &root, &child, &x, &y, &localX, &localY, &mask)) {
+            const auto target = tabDropWindowFrame({float(x), float(y)}, {float(frame.width), float(frame.height)},
+                {0, 0, float(WidthOfScreen(frame.screen)), float(HeightOfScreen(frame.screen))}, 12, 26);
+            XMoveResizeWindow(display, window, int(std::lround(target.x)), int(std::lround(target.y)),
+                              unsigned(std::lround(target.w)), unsigned(std::lround(target.h)));
+        }
+    }
+    XCloseDisplay(display);
+#endif
+}
+
+} // namespace safarium

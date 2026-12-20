@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Safarium
+GenericName=Web Browser
+Comment=Browse the web with Liquid Glass chrome
+Exec=Safarium %U
+Icon=safarium
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=Safarium
+StartupNotify=true

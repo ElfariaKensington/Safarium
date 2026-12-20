@@ -87,6 +87,7 @@ final class AddressBarPopoverController: NSObject {
     var onSelectSearch: ((String) -> Void)?
     var onSwitchToTab: ((String) -> Void)?
     var onDismissRequested: (() -> Void)?
+    var onVisibilityChanged: ((Bool) -> Void)?
     /// Fired when the highlighted suggestion changes (keyboard navigation, hover, or query refresh).
     /// `isExplicitSelection` is true for keyboard Up/Down or row hover, and false for automatic Top Hit selection.
     var onHighlightedSuggestionChanged: ((_ completionText: String?, _ isExplicitSelection: Bool) -> Void)?
@@ -271,6 +272,7 @@ final class AddressBarPopoverController: NSObject {
             panel.alphaValue = 1.0
             panel.orderFront(nil)
         }
+        onVisibilityChanged?(true)
     }
 
     func update(
@@ -417,7 +419,10 @@ final class AddressBarPopoverController: NSObject {
         hasExplicitSelection = false
         hoverSuppressedAtMouseLocation = nil
         isFavoritesManuallyExpanded = false
-        guard let panel else { return }
+        guard let panel else {
+            onVisibilityChanged?(false)
+            return
+        }
         if !animated || !panel.isVisible || MotionPreference.reduced {
             transitionToken += 1
             panelFrameRevision &+= 1
@@ -429,6 +434,7 @@ final class AddressBarPopoverController: NSObject {
             panel.level = .floating
             panel.orderOut(nil)
             panel.alphaValue = 1.0
+            onVisibilityChanged?(false)
             return
         }
 
@@ -458,6 +464,7 @@ final class AddressBarPopoverController: NSObject {
             panel.level = .floating
             panel.orderOut(nil)
             panel.alphaValue = 1.0
+            self.onVisibilityChanged?(false)
         })
     }
 

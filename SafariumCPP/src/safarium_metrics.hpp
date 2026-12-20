@@ -16,6 +16,7 @@ inline constexpr float kWindowCornerRadius  = 26.0f;
 
 // Unified Toolbar (52pt tall, controls centered at y=8..44)
 inline constexpr float kToolbarHeight       = 52.0f;
+inline constexpr float kFavoritesBarHeight = 28.0f;
 inline constexpr float kControlHeight       = 36.0f;
 inline constexpr float kControlTopY         = 8.0f;
 inline constexpr float kControlRadius       = 18.0f;
@@ -42,6 +43,7 @@ inline constexpr float kRightGroupW         = 148.0f;
 inline constexpr float kActivePillInset     = 3.0f;
 inline constexpr float kActivePillHeight    = 30.0f;
 inline constexpr float kActivePillRadius    = 15.0f;
+inline constexpr float kCrossWindowTabDropDuration = .38f;
 inline constexpr float kTabInterGap         = 1.0f;
 inline constexpr float kTabPinnedGroupGap   = 4.0f;
 inline constexpr float kProgressBarH        = 2.5f;
@@ -61,9 +63,11 @@ inline constexpr float kSidebarHeaderCapW   = 72.0f;
 inline constexpr float kSidebarHeaderPadR   = 4.5f;
 inline constexpr float kSidebarRowH         = 32.0f;
 
+inline constexpr int kPageZoomLevels[] = {50, 75, 85, 100, 115, 125, 150, 175, 200, 250, 300};
+
 // Start Page
 inline constexpr float kStartColumnW        = 738.0f;
-inline constexpr float kStartTopOffset      = kToolbarHeight + 42.0f;
+inline constexpr float kStartTopPadding     = 42.0f;
 inline constexpr int   kFavCols             = 8;
 inline constexpr float kFavIconSize         = 72.0f;
 inline constexpr float kFavIconRadius       = 16.0f;
@@ -107,6 +111,24 @@ inline constexpr float kDownloadsHeaderH    = 46.0f;
 inline constexpr float kDownloadsRowH       = 52.0f;
 inline constexpr float kDownloadsBottomPad  = 12.0f;
 inline constexpr int   kDownloadsMaxRows    = 8;
+
+inline float activeTabLinearExposure(float rawHeadroom) {
+    float headroom = std::max(1.0f, rawHeadroom);
+    if (headroom <= 1.02f) return 1.0f;
+    return std::min(1.07f, 1.0f + .042f * std::min(headroom - 1.0f, 1.6f));
+}
+
+inline float accentLinearExposure(float rawHeadroom) {
+    float headroom = std::max(1.0f, rawHeadroom);
+    if (headroom <= 1.02f) return 1.0f;
+    return std::min(1.10f, 1.0f + .06f * std::min(headroom - 1.0f, 1.5f));
+}
+
+inline float popoverTextLinearExposure(float rawHeadroom) {
+    float headroom = std::max(1.0f, rawHeadroom);
+    if (headroom <= 1.02f) return 1.0f;
+    return std::min(1.45f, 1.0f + .27f * std::min(headroom - 1.0f, 1.67f));
+}
 
 } // namespace Metrics
 } // namespace safarium

@@ -313,6 +313,7 @@ final class GlassActionCapsule: NSView {
     private let sdrOutlineView = PassthroughSDROutlineView(cornerRadius: SafariMetrics.glassButtonCornerRadius)
     private let stackView = NSStackView()
     private var buttons: [String: NSButton] = [:]
+    private var suppressedTooltips: [String: String]?
     private var actions: [String: () -> Void] = [:]
     private var buttonWidthConstraints: [String: NSLayoutConstraint] = [:]
     private var enabledState: [String: Bool] = [:]
@@ -512,6 +513,30 @@ final class GlassActionCapsule: NSView {
 
     func button(for id: String) -> NSButton? {
         buttons[id]
+    }
+
+    func setTooltip(_ tooltip: String, for id: String) {
+        guard let button = buttons[id] else { return }
+        if suppressedTooltips != nil {
+            suppressedTooltips?[id] = tooltip
+        } else {
+            button.toolTip = tooltip
+        }
+    }
+
+    func setTooltipsSuppressed(_ suppressed: Bool) {
+        if suppressed {
+            guard suppressedTooltips == nil else { return }
+            suppressedTooltips = buttons.compactMapValues(\.toolTip)
+            for button in buttons.values {
+                button.toolTip = nil
+            }
+        } else if let saved = suppressedTooltips {
+            suppressedTooltips = nil
+            for (id, tooltip) in saved where buttons[id]?.toolTip == nil {
+                buttons[id]?.toolTip = tooltip
+            }
+        }
     }
 
     func presentMenu(_ menu: NSMenu, anchoredToButton id: String) {

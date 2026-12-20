@@ -1,0 +1,78 @@
+#pragma once
+
+#include "platform.hpp"
+#include <functional>
+#include <optional>
+
+namespace safarium {
+
+enum class SwipeDirection { back, forward };
+
+struct SwipeVisuals {
+    SwipeDirection direction = SwipeDirection::back;
+    float progress = 0;
+    float currentX = 0;
+    float destinationX = 0;
+    float veilOpacity = 0;
+    float shadowX = 0;
+    float shadowOpacity = 0;
+    bool destinationAboveCurrent = false;
+    bool committed = false;
+    float opacity = 1;
+};
+
+class SwipeNavigationController {
+public:
+    using Direction = SwipeDirection;
+
+    static constexpr float horizontalStartThreshold = 10;
+    static constexpr float horizontalDominanceRatio = 2.2f;
+    static constexpr float verticalLockDistance = 4;
+    static constexpr float verticalHardLockDistance = 10;
+    static constexpr float commitProgressThreshold = .35f;
+    static constexpr float flickCommitVelocity = 680;
+    static constexpr float flickCommitMinProgress = .10f;
+    static constexpr float parallaxFraction = .22f;
+    static constexpr float maximumVeilOpacity = .14f;
+    static constexpr float edgeShadowWidth = 24;
+
+    std::function<bool()> canGoBack;
+    std::function<bool()> canGoForward;
+    std::function<bool(Direction)> canScrollHorizontally;
+    std::function<void(Direction)> onBeginSwipe;
+    std::function<void(Direction)> onCommitNavigation;
+    bool useCompositorOverscrollStart = false;
+
+    void setStageWidth(float width);
+    bool input(const lg::InputEvent&, double timestamp);
+    void handleCompositorHorizontalOverscroll(float accumulatedX, float deltaX, double timestamp);
+    void tick(float dt);
+    bool isTrackingOrAnimating() const;
+    bool isHoldingCommittedSnapshot() const;
+    std::optional<SwipeVisuals> visuals() const;
+    void cancelImmediately();
+    void finishTransitionRevealIfNeeded();
+
+private:
+    enum class State { idle, tracking, animating };
+    State state_ = State::idle;
+    Direction direction_ = Direction::back;
+    float width_ = 0;
+    float rawOffsetX_ = 0, velocityX_ = 0;
+    double lastEventTime_ = 0;
+    bool gestureBlocked_ = false, directTouchActive_ = false;
+    float accumulatedX_ = 0, accumulatedAbsY_ = 0;
+    bool committing_ = false;
+    float animationElapsed_ = 0, animationDuration_ = 0, animationStart_ = 0;
+    std::optional<Direction> committedDirection_;
+    float holdRemaining_ = 0, fadeRemaining_ = 0;
+
+    bool canNavigate(Direction direction) const;
+    bool beginSwipe(Direction direction, float initialDelta, double timestamp);
+    void endSwipe();
+    void finalizeCommit();
+    void clearTouch();
+    float directedProgress() const;
+};
+
+} // namespace safarium

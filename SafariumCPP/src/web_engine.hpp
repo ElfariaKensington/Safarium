@@ -1,15 +1,23 @@
 #pragma once
 
 #include "image.hpp"
+#include "platform.hpp"
+#include "renderer.hpp"
+namespace lg { struct ElementContext; }
 #include "browser_settings.hpp"
 #include "privacy_engine.hpp"
+#include "touch_artwork.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace safarium {
+
+struct Json;
+enum class WebPinchPhase { Begin, Update, End };
 
 struct WebDownloadUpdate {
     uint32_t id = 0;
@@ -40,7 +48,8 @@ struct WebContextMenuParams {
 enum class WebJsDialogType {
     Alert = 0,
     Confirm = 1,
-    Prompt = 2
+    Prompt = 2,
+    BeforeUnload = 3
 };
 
 struct WebJsDialogRequest {
@@ -48,15 +57,57 @@ struct WebJsDialogRequest {
     std::string originUrl;
     std::string message;
     std::string defaultPrompt;
+    bool isReload = false;
+    std::string pageTitle;
 };
 
 struct WebFileDialogRequest {
     std::string title;
     std::string defaultFilePath;
     bool multiple = false;
+    enum class Mode { OpenFiles, OpenFolders, SaveFile };
+    Mode mode = Mode::OpenFiles;
+    std::vector<std::pair<std::string, std::vector<std::string>>> filters;
+};
+
+struct PagePrivacy {
+    struct Tracker { std::string entity, owner, category; int count = 0; };
+    std::vector<Tracker> trackers;
+    int blocked = 0;
+    int stripped = 0;
+    bool upgraded = false;
+};
+
+struct WebPageLoadError {
+    std::string failedUrl;
+    int errorCode = 0;
+    std::string errorText;
+};
+
+enum class WebRenderTermination { Crashed, Killed, OutOfMemory, LaunchFailed, EvictedForMemory, Abnormal };
+
+enum class OpenDisposition { Default, Background, Foreground, Window, PrivateWindow };
+
+struct PageViewport {
+    float x = 0, y = 0, contentHeight = 0, height = 0, scale = 1;
+    bool innerUp = false, innerDown = false, left = false, right = false;
+    bool consumesPinch = false, pinching = false, hasInnerMetrics = false;
+};
+
+struct NativeVideoEvent {
+    std::string id;
+    std::string srcUrl;
+    float x = 0, y = 0, w = 0, h = 0;
+    bool visible = false;
+    bool autoplay = false;
 };
 
 struct WebTabCallbacks {
+    std::function<void(const PageViewport&)> onViewport;
+    std::function<void(float,float)> onScrollOffset;
+    std::function<void(float,float,float)> onPageBackground;
+    std::function<void()> onNavigationReady;
+    std::function<void(int,bool,float,float,bool)> onSpaceScroll;
     std::function<void(const std::string& title)> onTitleChange;
     std::function<void(const std::string&, const std::vector<uint8_t>&)> onFavicon;
     std::function<void(const std::string& url)> onAddressChange;
@@ -67,44 +118,103 @@ struct WebTabCallbacks {
     std::function<void()> onFrameReady;
     std::function<void(const std::string& url)> onLoadStart;
     std::function<void(int httpStatus)> onLoadEnd;
+    std::function<void(const WebPageLoadError&)> onLoadError;
+    std::function<void(WebRenderTermination)> onRenderProcessTerminated;
+    std::function<void(bool)> onRenderProcessResponsivenessChanged;
     std::function<void(const std::string& msg)> onConsoleMessage;
     std::function<void(const WebContextMenuParams& params)> onContextMenu;
     std::function<void(const WebJsDialogRequest& req)> onJsDialog;
+    std::function<void()> onJsDialogReset;
+    std::function<void(uint64_t id, std::string headline, std::string detail, std::function<void(bool)> respond)> onPermission;
+    std::function<void(uint64_t id)> onPermissionDismiss;
     std::function<void(const WebFileDialogRequest& req)> onFileDialog;
     std::function<void(bool fullscreen)> onFullscreenChange;
+    std::function<void(const NativeVideoEvent& ev)> onNativeVideoEvent;
     std::function<void(bool audible)> onAudioStateChange;
-    std::function<void(const std::string& url)> onOpenNewTab;
+    std::function<void(const std::string& url, OpenDisposition)> onOpenNewTab;
+    std::function<void(uint32_t dragOp)> onDragCursorChange;
+    std::function<bool(const lg::DragData& data, uint32_t allowedOps,
+                       const lg::Image& dragImage, lg::Vec2 hotspot, int x, int y)> onStartDragging;
     bool privateMode = false;
+    bool backgroundCheck = false;
     bool initialDarkMode = false;
+    bool startActive = true;
 };
 
 class WebTab {
 public:
     virtual ~WebTab() = default;
 
+    // Rebind notifications on the UI thread when a live tab changes windows.
+    virtual void setCallbacks(WebTabCallbacks callbacks) = 0;
     virtual void navigate(const std::string& url) = 0;
     virtual void goBack() = 0;
     virtual void goForward() = 0;
-    virtual void reload(bool ignoreCache = false) = 0;
+    virtual bool reload(bool ignoreCache = false) = 0;
+    virtual void reloadAfterRenderProcessTermination(const std::string& fallbackUrl) { reload(); }
+    virtual bool terminateUnresponsiveRenderer() { return false; }
     virtual void stop() = 0;
 
     virtual void resize(int widthPt, int heightPt, float scaleFactor) = 0;
     virtual bool consumeFrame(lg::Image& outImage) = 0;
+    using RawFrameObserver = std::function<void(const uint8_t* bgra, int widthPx, int heightPx)>;
+    virtual void setRawFrameObserver(RawFrameObserver) {}
+    virtual bool copyCurrentFrameBGRA(std::vector<uint8_t>& outBgra, int& outWidthPx, int& outHeightPx) const {
+        outBgra.clear(); outWidthPx = outHeightPx = 0; return false;
+    }
+    virtual void getDisplayedFrameSize(int& outWidthPx, int& outHeightPx) const {
+        outWidthPx = outHeightPx = 0;
+    }
+    virtual void exitHTMLFullscreen() {
+        executeJavaScriptInAllFrames(
+            "if(document.fullscreenElement||document.webkitFullscreenElement){"
+            "var fn=document.exitFullscreen||document.webkitExitFullscreen||document.webkitCancelFullScreen;"
+            "if(typeof fn==='function'){var p=fn.call(document);if(p&&p.catch)p.catch(function(){});}}");
+    }
+    virtual bool drawNativePage(const lg::ElementContext&,lg::DrawList&,lg::Renderer&,lg::Rect) { return false; }
     virtual float framePixelStdDev() const = 0;
     virtual bool sampleHeadingBandContrast(float& meanLum, float& maxLum, float& minLum) const {
         meanLum = maxLum = minLum = 0.0f; return false;
     }
 
     virtual void sendMouseMove(int x, int y, bool mouseLeave, uint32_t modifiers = 0) = 0;
-    virtual void sendMouseClick(int x, int y, int button, bool mouseUp, int clickCount) = 0;
+    virtual void sendMouseClick(int x, int y, int button, bool mouseUp, int clickCount, uint32_t modifiers = 0) = 0;
     virtual void sendMouseWheel(int x, int y, int deltaX, int deltaY) = 0;
+    virtual void probeScrollState(int x, int y) {}
     virtual void sendKeyEvent(int keyCode, uint32_t charCode, bool isDown, uint32_t modifiers, int nativeKeyCode = 0) = 0;
+    virtual void sendKeyEventWithCommand(int keyCode, uint32_t charCode, uint32_t modifiers,
+                                         const char* editCommand, int nativeKeyCode = 0) {
+        (void)editCommand;
+        sendKeyEvent(keyCode, charCode, true, modifiers, nativeKeyCode);
+        sendKeyEvent(keyCode, charCode, false, modifiers, nativeKeyCode);
+    }
     virtual void sendCharEvent(uint32_t charCode, uint32_t modifiers) = 0;
 
+    // Off-screen browser drag-and-drop forwarding (inbound DragTarget* + outbound DragSource* completion).
+    virtual void dragTargetEnter(const lg::DragData&, int, int, uint32_t, uint32_t) {}
+    virtual void dragTargetOver(int, int, uint32_t, uint32_t) {}
+    virtual void dragTargetLeave() {}
+    virtual void dragTargetDrop(int, int, uint32_t) {}
+    virtual uint32_t currentDragOperation() const { return lg::DragOperation::None; }
+    virtual void dragSourceEnded(int, int, uint32_t) {}
+    virtual void dragSourceSystemEnded() {}
+
     virtual void setZoomFactor(float zoomFactor) = 0;
+    virtual void setPageScale(float scale) = 0;
+    virtual void sendPinch(WebPinchPhase phase, float x, float y, float factor = 1.f,
+                           bool bypassZoomThreshold = true) = 0;
+    virtual void requestPageInfo(const std::string& method, const Json& args, std::function<void(Json)> done) = 0;
+    virtual void expirePageRequests() = 0;
     virtual void setColorScheme(bool dark) = 0;
     virtual void setAudioMuted(bool muted) = 0;
     virtual bool isAudioMuted() const = 0;
+    virtual void setTabActive(bool active) { (void)active; }
+    virtual bool hasEverBeenActivated() const { return true; }
+    virtual void requestBackgroundSnapshot() {}
+    virtual PagePrivacy pagePrivacy() const = 0;
+    virtual void printPage() = 0;
+    virtual void viewPageSource() = 0;
+    virtual void getPageSource(std::function<void(std::string)> completion) = 0;
     virtual void printToPdf(const std::string& path,
                             std::function<void(const std::string& path, bool ok)> onDone) = 0;
     virtual void respondToJsDialog(bool ok, const std::string& promptInput = "") = 0;
@@ -119,6 +229,7 @@ public:
     virtual void find(const std::string& text, bool forward, bool matchCase, bool findNext) = 0;
     virtual void stopFinding() = 0;
     virtual void executeJavaScript(const std::string& code) = 0;
+    virtual void executeJavaScriptInAllFrames(const std::string& code) = 0;
     virtual void startDownload(const std::string& url) = 0;
     virtual void setFocus(bool focused) = 0;
     virtual void close() = 0;
@@ -135,10 +246,18 @@ public:
     void shutdown();
 
     bool isAvailable() const { return initialized_; }
+    bool canCreateTabs() const { return initialized_ || mockFallback_; }
+    void enableMockFallback() { mockFallback_ = true; }
     void pumpMessageLoop();
+    lg::Image decodeFavicon(const std::vector<uint8_t>& png, bool& needsLightBacking, TouchArtwork* artwork = nullptr) const;
 
     void applySettings(const BrowserSettingsData& settings);
     void setDownloadsDirectory(const std::string& dir);
+    using ExtensionCompletion = std::function<void(bool, std::string)>;
+    void loadUnpackedExtension(const std::string& directory, ExtensionCompletion done);
+    void setExtensionEnabled(const std::string& id, bool enabled, ExtensionCompletion done);
+    void setExtensionPrivateAccess(const std::string& id, bool enabled, ExtensionCompletion done);
+    void uninstallExtension(const std::string& id, ExtensionCompletion done);
 
     std::unique_ptr<WebTab> createTab(const std::string& initialUrl,
                                       int widthPt, int heightPt, float scaleFactor,
@@ -147,6 +266,7 @@ public:
 private:
     WebEngine() = default;
     bool initialized_ = false;
+    bool mockFallback_ = false;
 #ifdef __APPLE__
     bool libraryLoaded_ = false;
 #endif

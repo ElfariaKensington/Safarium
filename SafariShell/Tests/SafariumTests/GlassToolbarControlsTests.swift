@@ -124,6 +124,19 @@ final class GlassToolbarControlsTests: HermeticTestCase {
         XCTAssertNil(capsule.button(for: "missing"))
     }
 
+    func testSuppressedTooltipsRestoreLatestTitlesWithoutDisablingButtons() {
+        let capsule = GlassActionCapsule(specs: [spec("newTab", width: 35), spec("privacy", width: 30)])
+        capsule.setTooltipsSuppressed(true)
+        capsule.setTooltipsSuppressed(true)
+        XCTAssertNil(capsule.button(for: "newTab")?.toolTip)
+        XCTAssertTrue(capsule.button(for: "newTab")?.isEnabled == true)
+        capsule.setTooltip("Updated report", for: "privacy")
+        XCTAssertNil(capsule.button(for: "privacy")?.toolTip)
+        capsule.setTooltipsSuppressed(false)
+        XCTAssertEqual(capsule.button(for: "newTab")?.toolTip, "newTab")
+        XCTAssertEqual(capsule.button(for: "privacy")?.toolTip, "Updated report")
+    }
+
     func testOrderedSlotTokensStartInDeclaredOrder() {
         let capsule = GlassActionCapsule(specs: [spec("a", width: 30), spec("b", width: 30), spec("c", width: 30)])
         XCTAssertEqual(capsule.orderedSlotTokens(), ["native:a", "native:b", "native:c"])

@@ -64,7 +64,7 @@ class DownloadPopover {
         switch (ev.type) {
         case InputEvent::MouseMove:
             hovered_ = hit(point);
-            return inside;
+            return true;
         case InputEvent::PointerLeave:
             hovered_ = -1;
             return true;
@@ -86,6 +86,11 @@ class DownloadPopover {
             }
             return true;
         }
+        case InputEvent::MiddleMouseDown:
+            if (!inside) close();
+            return true;
+        case InputEvent::MiddleMouseUp:
+            return true;
         case InputEvent::MouseDown:
             if (!inside) {
                 close();
@@ -112,7 +117,7 @@ class DownloadPopover {
                 scroll_ = clampf(scroll_ - ev.dy, 0.0f, maxScroll());
                 hovered_ = -1;
             }
-            return inside;
+            return true;
         case InputEvent::KeyDown:
             return keyInput(ev.keyCode);
         default:

@@ -1,0 +1,41 @@
+#pragma once
+
+#include "browsing_stores.hpp"
+#include "extension_compatibility.hpp"
+#include <filesystem>
+#include <vector>
+
+namespace safarium {
+
+// Reads only the explicitly selected export file. Supports Netscape HTML and
+// Chromium Bookmarks JSON, including nested Reading List folders.
+std::vector<BookmarkRecord> readImportedBookmarks(const std::filesystem::path& file);
+
+struct BrowserImportProfile {
+    std::string browser, name;
+    std::filesystem::path directory;
+};
+struct ImportedExtensionCandidate {
+    std::string id, name, version, storeID;
+    std::filesystem::path localDirectory, iconPath;
+    bool hasManifestKey = false, isAlreadyInstalled = false;
+    int manifestVersion = 3;
+    ExtensionCompatibility compatibility;
+    bool manualInstall = false;
+    std::string packagePrefix = "unpacked-";
+    std::filesystem::path replaceDirectory;
+};
+struct BrowserImportScan {
+    std::vector<BookmarkRecord> bookmarks;
+    std::vector<HistoryEntry> history;
+    std::vector<ImportedExtensionCandidate> extensions;
+    std::string error;
+};
+
+// Discover profile directories without opening browsing data. The selected
+// profile is scanned only after the user chooses it.
+std::vector<BrowserImportProfile> discoverImportProfiles();
+BrowserImportScan scanImportProfile(const std::filesystem::path& directory,
+    const std::vector<InstalledExtension>& installed = {});
+
+} // namespace safarium
