@@ -1083,14 +1083,16 @@ void SafariumApp::setupToolbar() {
                 const auto& item = row.item;
                 const auto r = row.rect; // inset 6pt horizontally from the 244pt popover
                 const bool active = row.highlighted || (item.picker && row.transform.rect(r).contains(c.mouse));
-                const auto ink = active || c.darkMode ? Vec4::hex(0xffffff) : Vec4::rgba(0,0,0,.86f);
+                const auto ink = active ? Vec4::hex(0xffffff) :
+                    c.darkMode ? Vec4::hex(0xffffff, .925f) : Vec4::rgba(0,0,0,.86f);
                 const auto secondary = active ? Vec4::rgba(1,1,1,.85f) :
                     c.darkMode ? Vec4::rgba(1,1,1,.55f) : Vec4::rgba(0,0,0,.45f);
                 if (active && item.picker)
                     drawPopoverRect(c, row.drawList, row.transform, r.inset(0, 1), 11, themeFor(c).accentBlue, row.clip);
-                const float y = r.center().y;
-                // Exact PageMenuRowView geometry with 8pt popoverPadding: icon at 8+14=22pt, title at 8+30=38pt.
-                drawPopoverText(c, row.drawList, row.transform, item.symbol, r.x + 14, y, 13.5f,
+                const float y = r.center().y - (c.darkMode ? .5f : 0.f);
+                const float labelX = r.x + 30.f;
+                const float symbolSize = c.darkMode && item.symbol == "sf:eye.slash" ? 10.5f : 13.5f;
+                drawPopoverText(c, row.drawList, row.transform, item.symbol, r.x + (c.darkMode ? 15.5f : 14.f), y, symbolSize,
                                 FontWeight::Regular, ink, 1, row.clip);
                 float right = r.right() - 6;
                 if (item.picker) {
@@ -1104,9 +1106,9 @@ void SafariumApp::setupToolbar() {
                                     item.picker ? ink : secondary, 2, row.clip);
                     right -= item.picker ? 46 : 26;
                 }
-                auto title = row.transform.rect({r.x + 30, r.y, std::max(0.f, right - r.x - 30), r.h});
+                auto title = row.transform.rect({labelX, r.y, std::max(0.f, right - labelX), r.h});
                 Vec4 clip{title.x, row.clip.y, title.w, row.clip.w};
-                drawPopoverText(c, row.drawList, row.transform, item.label, r.x + 30, y, 13,
+                drawPopoverText(c, row.drawList, row.transform, item.label, labelX, y, 13,
                                 FontWeight::Regular, item.enabled ? ink : secondary, 0, clip);
             };
             if (item.id == 12) item.hidden = !hiddenCount || picking;
@@ -1920,6 +1922,8 @@ void SafariumApp::saveActivePageAsPdf(const std::string& path,
 void SafariumApp::openWebContextMenu(const WebContextMenuParams& params) {
     webContextParams_ = params;
     std::vector<ContextMenu::Item> items;
+    const auto web = webBounds();
+    const Vec2 point{web.x + float(params.x), web.y + float(params.y)};
     if (params.linkUrl.empty() && params.sourceUrl.empty() && params.selectionText.empty() && !params.isEditable) {
         items.push_back({"Back", 103, params.canGoBack});
         if (params.canGoForward) items.push_back({"Forward", 104});
@@ -1931,8 +1935,7 @@ void SafariumApp::openWebContextMenu(const WebContextMenuParams& params) {
         items.push_back({"Print Page…", 113});
         items.push_back({});
         items.push_back({"Inspect Element", 110});
-        const auto web = webBounds();
-        webContextMenu_.open({web.x + float(params.x), web.y + float(params.y)}, std::move(items), vpW_, vpH_);
+        openWebMenu(webContextMenu_, std::move(items), point, {vpW_, vpH_}, darkMode_ || profile_->darkMenus, rendererRef_);
         return;
     }
     if (!params.selectionText.empty()) {
@@ -1960,10 +1963,7 @@ void SafariumApp::openWebContextMenu(const WebContextMenuParams& params) {
     items.push_back({"Save Page as PDF…", 109, true});
     items.push_back({"Inspect Element", 110, true});
 
-    Rect web = webBounds();
-    float sx = web.x + (float)params.x;
-    float sy = web.y + (float)params.y;
-    webContextMenu_.open({sx, sy}, std::move(items), vpW_, vpH_);
+    openWebMenu(webContextMenu_, std::move(items), point, {vpW_, vpH_}, darkMode_ || profile_->darkMenus, rendererRef_);
 }
 
 void SafariumApp::triggerWebContextMenuAction(int actionId) {
@@ -2679,9 +2679,6 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
     cbs.onPageBackground = [this,sid](float r,float g,float b) {
         int index = findTabIndexBySlotId(sid);
         if (index >= 0) webTabs_[index].pageBackground = Vec4::rgba(r,g,b,1);
-    };
-    cbs.onNavigationReady = [this,sid] {
-        if (findTabIndexBySlotId(sid) == bar_.selected) swipe_.finishTransitionRevealIfNeeded();
     };
     cbs.onAudioStateChange = [this, sid](bool audible) {
         int idx = findTabIndexBySlotId(sid);
@@ -5558,6 +5555,10 @@ void SafariumApp::tick(float dt) {
             if (!slot.tab) continue;
             const bool consumed = slot.tab->consumeFrame(slot.frame);
             const bool meaningful = slot.frame && isMeaningfulThumbnailFrame(slot.frame);
+            if (consumed && slot.frame && i == bar_.selected && !slot.isLoading &&
+                swipe_.isHoldingCommittedSnapshot() && slot.slotId == swipeDestination_.slot &&
+                (!swipeDestination_.entry || slot.entryId == swipeDestination_.entry))
+                swipe_.revealCommittedSnapshot();
             if (consumed && meaningful) {
                 slot.bgSnapshotDueAt = 0.0;
                 slot.bgSnapshotRetryAt = 0.0;
@@ -6265,6 +6266,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
     }
     if (ev.type == InputEvent::FocusGained && profile_->nativeLifecycle) {
         profile_->activeKeyWindow = this;
+        refreshMenuAppearance();
         if (auxiliaryWindow_ == AuxiliaryWindow::None) profile_->activeBrowserWindow = this;
     }
     if (profile_->nativeLifecycle && auxiliaryWindow_ == AuxiliaryWindow::None &&
@@ -6969,8 +6971,10 @@ void SafariumApp::onInput(const InputEvent& ev) {
         return;
     }
     if (ev.type == InputEvent::Swipe) {
-        if (ev.dx > 0.5f && bar_.canGoBack && bar_.onAction) bar_.onAction(BrowserToolbar::Action::Back, bar_.selected);
-        else if (ev.dx < -0.5f && bar_.canGoForward && bar_.onAction) bar_.onAction(BrowserToolbar::Action::Forward, bar_.selected);
+        if (!bar_.editing() && !webFullscreen_ && !pinch_.active() &&
+            !tabOverviewOpen_ && !overviewAnimating_ && !elastic_.isOverscrolling() &&
+            !pullRefresh_.isOwningGesture())
+            pageSwipe(ev);
         return;
     }
     if (ev.type == InputEvent::Scroll) {
@@ -7349,8 +7353,7 @@ static constexpr float showAllPressedOpacity = .52f;
 
 void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& out, Rect box) {
     if (!rendererRef_) return;
-    // Popover appearance follows the toolbar's adaptive dark/light mode (matching
-    // SafariWindowController.swift `chromeController.currentTheme.prefersLightInk`).
+    // The toolbar resolves the window appearance and page tint before drawing.
     const bool dark = ctx.darkMode;
     Vec4 boxClip = {box.x + 1.0f, box.y + 1.0f, std::max(0.0f, box.w - 2.0f), std::max(0.0f, box.h - 2.0f)};
 
@@ -8066,8 +8069,10 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             }
         }
         if (slot.tab && rendererRef_ && slot.tab->drawNativePage(ctx,out,*rendererRef_,webR)) return;
-        if (slot.tab && slot.tab->consumeFrame(slot.frame) && !slot.isLoading && swipe_.isHoldingCommittedSnapshot())
-            swipe_.finishTransitionRevealIfNeeded();
+        if (slot.tab && slot.tab->consumeFrame(slot.frame) && slot.frame && !slot.isLoading &&
+            swipe_.isHoldingCommittedSnapshot() && slot.slotId == swipeDestination_.slot &&
+            (!swipeDestination_.entry || slot.entryId == swipeDestination_.entry))
+            swipe_.revealCommittedSnapshot();
         if (drawSwipe(ctx, out, webR, slot)) {
             if (!webFullscreen_ && webR.y > 0.f) {
                 const auto background = slot.pageBackground.w > 0 ? slot.pageBackground :
@@ -9100,16 +9105,15 @@ void SafariumApp::drawFindBar(const ElementContext& ctx, DrawList& out, Renderer
 
 void SafariumApp::drawWebsiteSettingsPopover(const ElementContext& toolbar, DrawList& out, const ThemeColors& theme) {
     auto ctx = toolbar;
-    GlassStyleOverride glass;
-    applyToolbarMenuStyle(ctx, glass);
     auto tc = theme;
     if (ctx.darkMode) {
-        tc.textPrimary = themeFor(ctx).textPrimary;
+        tc.textPrimary = Vec4::hex(0xffffff, .96f);
         tc.textSecondary = Vec4::hex(0xffffff, .78f);
+        tc.separator = Vec4::hex(0xffffff, .16f);
     }
     const auto box = websiteSettingsBoxRect();
     const auto beak = websiteSettingsTransform(box).anchor;
-    const auto xf = drawFloatingPopover(ctx, out, box, beak, websiteSettingsAnim_.value, glass);
+    const auto xf = drawToolbarPopover(ctx, out, box, beak, websiteSettingsAnim_.value);
     const ScopedPopoverTransform content(out, xf, box);
     putTextCmd(ctx, out, "When visiting " + websiteSettingsHost_ + ":", box.center().x, box.y + 23,
                13, FontWeight::Semibold, tc.textPrimary, 1, 2);
@@ -9121,6 +9125,8 @@ void SafariumApp::drawWebsiteSettingsPopover(const ElementContext& toolbar, Draw
         putTextCmd(ctx, out, labels[i], box.x + 136, box.y + rows[i] + 12, 13, FontWeight::Regular,
                    tc.textSecondary, 2, 2);
     layoutWebsiteSettingsPopups(box);
+    GlassStyleOverride glass;
+    applyDarkOverlayGlass(ctx, glass, OverlayMaterial::Menu);
     wsZoomPopup_.contextMenu.glassStyle = glass;
     for (auto& popup : wsPolicyPopups_) popup.contextMenu.glassStyle = glass;
     const char* checks[] = {"Enable content blockers", "Adaptive Dark Mode"};
@@ -9139,10 +9145,7 @@ void SafariumApp::drawStartPageEditPopover(const ElementContext& ctx, DrawList& 
     if (editPopoverAnim_.value <= 0.02f) return;
     Rect box = editPopoverBoxRect();
     Vec2 anchor = {startPageEditButtonRect().center().x, box.bottom() + 11.0f};
-    GlassStyleOverride popGlass;
-    auto popCtx = ctx;
-    applyToolbarMenuStyle(popCtx, popGlass);
-    PopoverTransform xf = drawFloatingPopover(popCtx, out, box, anchor, editPopoverAnim_.value, popGlass);
+    PopoverTransform xf = drawToolbarPopover(ctx, out, box, anchor, editPopoverAnim_.value);
 
     const ScopedPopoverTransform content(out, xf, box);
     const Vec4 txt = tc.textPrimary;
@@ -9337,10 +9340,7 @@ void SafariumApp::drawExtensionPopover(const ElementContext& ctx, DrawList& out,
         visual = *closingExtensionPopover_;
     }
     const Rect box = visual.box;
-    GlassStyleOverride popGlass;
-    auto popCtx = ctx;
-    applyToolbarMenuStyle(popCtx, popGlass);
-    const auto xf = drawFloatingPopover(popCtx, out, box, visual.anchor, a, popGlass);
+    const auto xf = drawToolbarPopover(ctx, out, box, visual.anchor, a);
     const ScopedPopoverTransform content(out, xf, box);
     const Rect webR = box;
     if (extensionPopupTab_) {
@@ -9552,6 +9552,9 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         ctx.windowActive = extensions::ownsActivePanel(this);
 #endif
     ctx.displayHeadroom = displayHeadroom();
+    auto popoverCtx = ctx;
+    popoverCtx.darkMode = ctx.darkMode || profile_->darkMenus;
+    const auto menuCtx = contextMenuAppearance(popoverCtx);
     if (privateLocked_) {
         drawPrivateLock(ctx,out,renderer);
         return;
@@ -9567,11 +9570,12 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         if (permissionAlert_.isRendered()) permissionAlert_.draw(ctx, out, renderer);
         drawDescribePanel(ctx,out,renderer);
         drawDescribedEditor(ctx,out,renderer,tc);
-        if (addExtensionsMenu_.isOpen()) addExtensionsMenu_.draw(ctx,out,&renderer);
+        if (addExtensionsMenu_.isOpen()) addExtensionsMenu_.draw(menuCtx,out,&renderer);
         if (extensionManagementAlert_.isRendered()) extensionManagementAlert_.draw(ctx,out,renderer);
         if (privatePreferenceAlert_.isRendered()) privatePreferenceAlert_.draw(ctx, out, renderer);
         if (settingsUI_.helpAlert.isRendered()) settingsUI_.helpAlert.draw(ctx, out, renderer);
         drawTrafficLights(ctx, out, windowCfg_.trafficLights, mouse_.x < 80 && mouse_.y < 34, auxiliaryTrafficPress_);
+        finishMenuOverlays(popoverCtx, out);
         return;
     }
 
@@ -9600,8 +9604,9 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         drawWebView(ctx, out, webChromeColor);
         drawJsDialogSheet(ctx, out, tc);
         drawFileDialogSheet(ctx, out, tc);
-        if (webContextMenu_.isOpen()) webContextMenu_.draw(ctx, out, &renderer);
+        if (webContextMenu_.isOpen()) webContextMenu_.draw(menuCtx, out, &renderer);
         if (isPermissionDialogOpen()) permissionAlert_.draw(ctx, out, renderer);
+        finishMenuOverlays(popoverCtx, out);
         return;
     }
 
@@ -9769,7 +9774,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (stripHeight_) separateStrip_.draw(toolbarCtx,out,renderer,bar_);
     if (bar_.favoritesBarVisible) drawFavoritesBar(toolbarCtx, out, renderer);
     const auto firstControl = out.glassMain.size();
-    bar_.draw(toolbarCtx, out, renderer, &sidebarCtx);
+    bar_.draw(toolbarCtx, out, renderer, &sidebarCtx, popoverCtx.darkMode);
     if (lightGlass > 0)
         for (size_t i = firstControl; i < out.glassMain.size(); ++i)
             balanceLightToolbar(out.glassMain[i], lightGlass);
@@ -9802,15 +9807,18 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 
     // Secondary Safarium overlays
     if (customizeSheet_.isOpen()) customizeSheet_.draw(ctx, out, renderer, bar_, contentBounds());
-    drawFindBar(toolbarCtx, out, renderer, themeFor(toolbarCtx));
+    auto overlayCtx = toolbarCtx;
+    overlayCtx.darkMode = popoverCtx.darkMode || toolbarCtx.darkMode;
+    drawFindBar(overlayCtx, out, renderer, themeFor(overlayCtx));
     if (!tabOverviewOpen_ && !webFullscreen_ && notifyBanner_.height() > 0)
         notifyBanner_.draw(ctx,out,renderer,tc,notifyBounds());
     if (!tabOverviewOpen_ && !overviewAnimating_ && !webFullscreen_) drawDescribedBanner(ctx,out,tc);
-    if (privacyPopoverAnim_.value > .02f) drawPrivacyPopover(ctx, out, tc);
-    drawExtensionPopover(ctx, out, tc);
+    const auto popoverTheme = themeFor(popoverCtx);
+    if (privacyPopoverAnim_.value > .02f) drawPrivacyPopover(popoverCtx, out, popoverTheme);
+    drawExtensionPopover(popoverCtx, out, popoverTheme);
     if (websiteSettingsAnim_.value > .02f)
-        drawWebsiteSettingsPopover(toolbarCtx, out, themeFor(toolbarCtx));
-    drawStartPageEditPopover(ctx, out, renderer, tc);
+        drawWebsiteSettingsPopover(overlayCtx, out, themeFor(overlayCtx));
+    drawStartPageEditPopover(popoverCtx, out, renderer, popoverTheme);
     drawPrivacyReportSheet(ctx, out, tc);
     notifyPanel_.draw(ctx,out,renderer,tc);
     drawSettingsSheet(ctx, out, tc);
@@ -9820,15 +9828,16 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     drawJsDialogSheet(ctx, out, tc);
     drawFileDialogSheet(ctx, out, tc);
     drawFavoriteDialog(ctx, out, renderer, tc);
-    if (favoritesMenu_.isOpen()) favoritesMenu_.draw(ctx, out, &renderer);
-    if (sidebarMenu_.isOpen()) sidebarMenu_.draw(ctx, out, &renderer);
-    if (historyMenu_.isOpen()) historyMenu_.draw(ctx,out,&renderer);
-    if (webContextMenu_.isOpen()) webContextMenu_.draw(ctx, out, &renderer);
-    if (addExtensionsMenu_.isOpen()) addExtensionsMenu_.draw(ctx,out,&renderer);
+    if (startMenu_.isOpen()) startMenu_.draw(menuCtx, out, &renderer);
+    if (favoritesMenu_.isOpen()) favoritesMenu_.draw(menuCtx, out, &renderer);
+    if (sidebarMenu_.isOpen()) sidebarMenu_.draw(menuCtx, out, &renderer);
+    if (historyMenu_.isOpen()) historyMenu_.draw(menuCtx,out,&renderer);
+    if (webContextMenu_.isOpen()) webContextMenu_.draw(menuCtx, out, &renderer);
+    if (addExtensionsMenu_.isOpen()) addExtensionsMenu_.draw(menuCtx,out,&renderer);
     drawDescribePanel(ctx,out,renderer);
     drawDescribedEditor(ctx,out,renderer,tc);
     if (extensionManagementAlert_.isRendered()) extensionManagementAlert_.draw(ctx,out,renderer);
-    if (shareMenu_.isOpen()) shareMenu_.draw(ctx, out, &renderer);
+    if (shareMenu_.isOpen()) shareMenu_.draw(menuCtx, out, &renderer);
     if (permissionAlert_.isRendered()) permissionAlert_.draw(ctx, out, renderer);
     if (privatePreferenceAlert_.isRendered()) privatePreferenceAlert_.draw(ctx, out, renderer);
     if (aiGateAlert_.isRendered()) aiGateAlert_.draw(ctx,out,renderer);
@@ -9842,6 +9851,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 #endif
     singleTabPopupReady_ = out.popupTarget && out.popupTarget->popupIgnoresMouse &&
         out.popupTarget->popupFrame.w > 0.f;
+    finishMenuOverlays(popoverCtx, out);
 }
 
 } // namespace safarium

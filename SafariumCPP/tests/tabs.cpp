@@ -10,6 +10,7 @@
 #include "distraction_dust_cases.hpp"
 #include "website_data_cases.hpp"
 #include "browser_toolbar.hpp"
+#include "toolbar_menu_style.hpp"
 #include "tab_thumbnail_cache.hpp"
 #include "separate_strip.hpp"
 #include "vertical_rail.hpp"
@@ -1067,6 +1068,53 @@ int main() {
             x = tb.tabLayout == "compact" ? tabControls(tab).page : tab.x + 20;
             check(!pressed(InputEvent::MouseDown, x) && tb.menuOpen() && !pressed(InputEvent::MouseUp, x),
                   "Page menu opens without a circular background behind the three lines");
+            for (int i = 0; i < 60; ++i) tb.tick(1.f / 60);
+            DrawList page;
+            tb.draw(ctx, page, renderer, nullptr, true);
+            const auto surface = std::find_if(page.glassOverlay.begin(), page.glassOverlay.end(),
+                [](const auto& g) { return g.menuSurface && g.shapeCount == 2; });
+            check(surface != page.glassOverlay.end() && surface->darkMode && surface->shapes[0].hx == 122 &&
+                  surface->blurMix == 1 && surface->maxLuma > .4f,
+                  "A dark window keeps the fully frosted page menu on a light toolbar");
+        }
+
+        {
+            ElementContext dark{};
+            dark.vpW = 800; dark.vpH = 600; dark.darkMode = true;
+            Renderer renderer;
+            DownloadPopover downloads;
+            downloads.entries.resize(5);
+            downloads.entries[0].name = "Archive.zip";
+            downloads.entries[1].name = "Extension.crx";
+            downloads.toggle();
+            downloads.layout({440, 40}, dark.vpW, dark.vpH);
+            for (int i = 0; i < 60; ++i) downloads.tick(1.f / 60);
+            DrawList panel;
+            downloads.draw(dark, panel, renderer);
+            check(!panel.glassOverlay.empty() && panel.glassOverlay.front().shapes[0].hx == 246 &&
+                  panel.glassOverlay.front().shapes[0].hy == 159 && panel.glassOverlay.front().maxLuma < .3f &&
+                  panel.images.size() >= 5, "Downloads uses the deeper panel and five 52-point rows");
+            downloads.layout({150, 40}, 300, 600);
+            DrawList narrow;
+            downloads.draw(dark, narrow, renderer);
+            check(!narrow.glassOverlay.empty() && narrow.glassOverlay.front().shapes[0].hx <= 144,
+                  "A narrow window constrains the expanded Downloads panel");
+            ContextMenu menu;
+            safarium::openWebMenu(menu, {{"Back", 1, false}, {"Reload Page", 2}, {}, {"Print Page…", 3}},
+                                  {100, 100}, {800, 600}, true, &renderer);
+            DrawList web;
+            menu.draw(safarium::contextMenuAppearance(dark), web, &renderer);
+            check(menu.bounds().w == 178 && menu.bounds().h == 93 && web.texts.size() == 3 &&
+                  web.texts[0].color.w == .24f && web.texts[1].color.w == .85f &&
+                  !web.glassOverlay.empty() && web.glassOverlay[0].maxLuma > .4f,
+                  "Web menu preserves compact rows and separates disabled and active ink");
+            ElementContext light = dark;
+            light.darkMode = false;
+            DrawList plain;
+            safarium::openWebMenu(menu, {{"Back", 1, false}}, {100, 100}, {800, 600}, false, &renderer);
+            menu.draw(safarium::contextMenuAppearance(light), plain, &renderer);
+            check(menu.bounds().w == 220 && !plain.texts.empty() && plain.texts.front().color.x == 0,
+                  "Reopening in light mode restores the original menu style");
         }
 
         // The frosted toolbar uses the full button bounds with a one-point vertical lift.
@@ -1419,6 +1467,26 @@ int main() {
             check(panelOpacity() > .4f && panelOpacity() < .6f, "Address entry matches exit timing");
             popBar.setReducedMotion(true);
             check(panelOpacity() == 1.f, "Reduced motion skips the remaining address slide");
+            popBar.input(escape);
+            popBar.tick(.16f);
+            Vec2 blankTitlebar{-1, -1};
+            for (float x = 5; x < 1200; x += 5) {
+                if (popBar.isEmptyTitlebar(x, 5)) {
+                    blankTitlebar = {x, 5};
+                    break;
+                }
+            }
+            check(blankTitlebar.x >= 0, "Unoccupied toolbar surface can drag a closed window");
+            popBar.focusAddress();
+            check(!popBar.isEmptyTitlebar(blankTitlebar.x, blankTitlebar.y),
+                  "Address popover receives an empty toolbar press before native window dragging");
+            auto dismiss = InputEvent::signal(InputEvent::MouseDown);
+            dismiss.x = blankTitlebar.x;
+            dismiss.y = blankTitlebar.y;
+            check(popBar.input(dismiss) && !popBar.editing(),
+                  "Clicking empty toolbar space closes the address popover");
+            check(popBar.isEmptyTitlebar(blankTitlebar.x, blankTitlebar.y),
+                  "Toolbar window dragging resumes after dismissal");
         }
 
         // Regression: Tab thumbnail meaningfulness, downscaling, disk PNG persistence, and Overview card title fitting.

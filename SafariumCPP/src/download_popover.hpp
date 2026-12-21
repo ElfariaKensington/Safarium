@@ -1,5 +1,6 @@
 #pragma once
-#include "context_menu.hpp"
+#include "toolbar_menu_style.hpp"
+#include <cctype>
 #include <functional>
 #include <unordered_map>
 
@@ -277,10 +278,10 @@ class DownloadPopover {
         // Reuse the same geometry for hit testing and drawing, including when
         // the window moves to a display with less room beside the anchor.
         rightRoom_ = parent.popupTarget ? std::max(0.f, parent.popupRoom) : 0.f;
+        preferredWidth_ = ctx.darkMode ? 492.f : 320.f;
         float progress = clampf(reveal_.value, 0.0f, 1.1f);
         if (std::abs(progress - 1.f) < .001f) progress = 1;
         if (progress <= 0.02f || viewport_.x <= 0.0f || viewport_.y <= 0.0f) return;
-        DrawList local;
         Rect box = frame();
         bool detached = rightRoom_ > 0 && box.right() > viewport_.x - 13;
         DrawList &out = detached ? *parent.popupTarget : parent;
@@ -297,17 +298,20 @@ class DownloadPopover {
             out.popupFrame = {std::floor(area.x), std::floor(area.y), std::ceil(area.w), std::ceil(area.h)};
         }
         Vec2 beak{clampf(anchor_.x, box.x + 22.0f, std::max(box.x + 22.0f, box.right() - 22.0f)), anchor_.y};
-        auto xf = drawFloatingPopover(ctx, local, box, beak, progress, glassStyle);
+        // Composite the complete popover before its context menu, including
+        // document icons, even when hosted in the detached popup window.
+        const DrawList::ScopedOverlayGroup popover(out, DrawList::OverlayLayer::Popover);
+        auto xf = safarium::drawToolbarPopover(ctx, out, box, beak, progress, glassStyle);
         ThemeColors theme = makeThemeColors(ctx.darkMode);
         Vec4 titleInk = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .96f) : theme.textPrimary;
-        drawPopoverText(ctx, local, xf, "Downloads", box.center().x, box.y + 21.0f, 13.0f, FontWeight::Regular,
+        drawPopoverText(ctx, out, xf, "Downloads", box.center().x, box.y + (ctx.darkMode ? 19.5f : 21.f), 13.0f, FontWeight::Regular,
                         titleInk, 1);
         Rect clear = clearRect();
         bool canClear = std::any_of(entries.begin(), entries.end(), complete);
         if (clear.w > 0 && progress > .05f) {
             float hover = canClear && hovered_ == ClearHit ? 1.f : 0.f;
             float press = canClear ? clampf(clearPress_.value, 0, 1) : 0;
-            drawGlassCloseButton(ctx, local, clear, canClear, hover > 0, press, xf);
+            drawGlassCloseButton(ctx, out, clear, canClear, hover > 0, press, xf);
         }
         Rect body = bodyRect();
         Rect scaledBody = xf.rect(body);
@@ -315,11 +319,14 @@ class DownloadPopover {
         if (body.h > 0.0f && body.w > 0.0f) {
             if (entries.empty()) {
                 Vec4 emptyInk = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .76f) : theme.textSecondary;
-                drawPopoverText(ctx, local, xf, "No Recent Downloads", box.center().x, body.y + kRowHeight * 0.5f + 1.0f,
+                drawPopoverText(ctx, out, xf, "No Recent Downloads", box.center().x, body.y + kRowHeight * 0.5f + 1.0f,
                                 13.0f, FontWeight::Regular, emptyInk, 1, bodyClip);
             }
             const Vec4 accent = Vec4::hex(ctx.darkMode ? 0x0a84ff : 0x007aff);
             const Vec4 sepColor = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .16f) : Vec4::rgba(0.f, 0.f, 0.f, .09f);
+            const float textX = box.x + kTextX - (ctx.darkMode ? 2.f : 0.f);
+            const float nameY = ctx.darkMode ? 19.75f : 20.75f;
+            const float detailY = ctx.darkMode ? 35.5f : 36.5f;
             // Render fading removed rows without squishing internal text baselines.
             for (const auto &ex : exiting_) {
                 if (ex.opacity <= 0.02f) continue;
@@ -328,20 +335,14 @@ class DownloadPopover {
                 const float fade = clampf(ex.opacity, 0.f, 1.f);
                 PopoverTransform exf = xf;
                 exf.opacity *= fade;
-                if (ex.entry.symbol == "lg:file.sheet") {
-                    drawFileIcon(ctx, local, {box.x + 36.0f, exRow.y + kButtonCenterY}, exf, bodyClip);
-                } else {
-                    drawPopoverText(ctx, local, exf, ex.entry.symbol, box.x + 36.0f, exRow.y + kButtonCenterY, 26.0f,
-                                    FontWeight::Regular, Vec4::hex(0x2866C4), 1, bodyClip);
-                }
-                float textX = box.x + kTextX;
+                drawEntryIcon(ctx, out, ex.entry, {box.x + 36.f, exRow.y + kButtonCenterY}, exf, bodyClip);
                 float textW = std::max(20.f, (exRow.right() - kRevealButtonRightInset - kButtonPointSize * 0.5f - kTextToButtonGap) - textX);
                 Vec4 nameCol = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .96f) : theme.textPrimary;
                 Vec4 subCol = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .78f) : theme.textSecondary;
-                drawPopoverText(ctx, local, exf, truncateMiddle(renderer, ex.entry.name, textW, 13.f, FontWeight::Regular),
-                                textX, exRow.y + 20.75f, 13.0f, FontWeight::Regular, nameCol, 0, bodyClip);
-                drawPopoverText(ctx, local, exf, truncateTail(renderer, ex.entry.detail, textW, 11.f, FontWeight::Regular),
-                                textX, exRow.y + 36.5f, 11.0f, FontWeight::Regular, subCol, 0, bodyClip);
+                drawPopoverText(ctx, out, exf, truncateMiddle(renderer, ex.entry.name, textW, 13.f, FontWeight::Regular),
+                                textX, exRow.y + nameY, 13.0f, FontWeight::Regular, nameCol, 0, bodyClip);
+                drawPopoverText(ctx, out, exf, truncateTail(renderer, ex.entry.detail, textW, 11.f, FontWeight::Regular),
+                                textX, exRow.y + detailY, 11.0f, FontWeight::Regular, subCol, 0, bodyClip);
             }
             for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
                 const auto &entry = entries[i];
@@ -353,24 +354,18 @@ class DownloadPopover {
                 bool active = inProgress(entry);
                 bool showPrimary = hasPrimaryButton(entry);
                 if (selected)
-                    drawPopoverRect(ctx, local, xf, row.inset(kSelectionInsetX, 0.0f), kSelectionRadius, accent, bodyClip);
+                    drawPopoverRect(ctx, out, xf, row.inset(kSelectionInsetX, 0.0f), kSelectionRadius, accent, bodyClip);
                 if (i > 0 && selected_ != i - 1 && selected_ != i) {
                     float sepX = box.x + kSeparatorX;
                     float sepW = std::max(0.0f, box.w - kSeparatorX - kSeparatorRightInset);
-                    drawPopoverRect(ctx, local, xf, {sepX, row.y + 0.1f, sepW, 1.0f}, 0, sepColor, bodyClip);
+                    drawPopoverRect(ctx, out, xf, {sepX, row.y + 0.1f, sepW, 1.0f}, 0, sepColor, bodyClip);
                 }
-                if (entry.symbol == "lg:file.sheet") {
-                    drawFileIcon(ctx, local, {box.x + 36.0f, row.y + kButtonCenterY}, xf, bodyClip);
-                } else {
-                    drawPopoverText(ctx, local, xf, entry.symbol, box.x + 36.0f, row.y + kButtonCenterY, 26.0f,
-                                    FontWeight::Regular, Vec4::hex(0x2866C4), 1, bodyClip);
-                }
+                drawEntryIcon(ctx, out, entry, {box.x + 36.f, row.y + kButtonCenterY}, xf, bodyClip);
                 Rect primaryBtn = primaryButtonRect(i, row);
                 Rect revealBtn = revealButtonRect(i, row);
                 float primaryX = primaryBtn.center().x;
                 float revealX = revealBtn.center().x;
                 float rightLimit = (showPrimary ? primaryX : revealX) - kButtonPointSize * 0.5f - kTextToButtonGap;
-                float textX = box.x + kTextX;
                 if (rightLimit > textX) {
                     float textW = rightLimit - textX;
                     Rect labelBounds = xf.rect({textX, body.y, textW, body.h});
@@ -388,7 +383,7 @@ class DownloadPopover {
                     std::string displayName = truncateMiddle(renderer, entry.name, textW, 13.0f, FontWeight::Regular);
                     std::string displaySub = truncateTail(renderer, subText, textW, 11.0f, FontWeight::Regular);
                     if (active) {
-                        drawPopoverText(ctx, local, xf, displayName, textX, row.y + 13.5f, 13.0f,
+                        drawPopoverText(ctx, out, xf, displayName, textX, row.y + 13.5f, 13.0f,
                                         FontWeight::Regular, nameColor, 0, labelClip);
                         float barRight = primaryX - kButtonPointSize * 0.5f - 9.0f;
                         float barW = std::max(40.0f, barRight - textX);
@@ -397,7 +392,7 @@ class DownloadPopover {
                             : (ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .22f) : Vec4::rgba(0.f, 0.f, 0.f, .085f));
                         Vec4 trackRim = selected ? Vec4::rgba(0.f, 0.f, 0.f, .05f)
                             : (ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .06f) : Vec4::rgba(0.f, 0.f, 0.f, .05f));
-                        local.uiOverlayRects.push_back(
+                        out.uiOverlayRects.push_back(
                             makeRectCmd(ctx, xf.rect(bar), bar.h * 0.5f * xf.scale, xf.fade(trackFill),
                                         xf.fade(trackRim), 0.5f * xf.scale, {}, 0.f, 0.f, bodyClip));
                         float targetFrac = entry.totalBytes > 0
@@ -408,14 +403,14 @@ class DownloadPopover {
                         float frac = (pit != shownProgress_.end()) ? clampf(pit->second, 0.f, 1.f) : targetFrac;
                         Rect inner = bar.inset(0.5f, 0.5f);
                         float fillW = std::max(inner.h, inner.w * frac);
-                        drawPopoverRect(ctx, local, xf, {inner.x, inner.y, fillW, inner.h}, inner.h * 0.5f,
+                        drawPopoverRect(ctx, out, xf, {inner.x, inner.y, fillW, inner.h}, inner.h * 0.5f,
                                         selected ? Vec4::hex(0xffffff) : accent, bodyClip);
-                        drawPopoverText(ctx, local, xf, displaySub, textX, row.y + 41.0f, 11.0f,
+                        drawPopoverText(ctx, out, xf, displaySub, textX, row.y + 41.0f, 11.0f,
                                         FontWeight::Regular, statusColor, 0, labelClip);
                     } else {
-                        drawPopoverText(ctx, local, xf, displayName, textX, row.y + 20.75f, 13.0f,
+                        drawPopoverText(ctx, out, xf, displayName, textX, row.y + nameY, 13.0f,
                                         FontWeight::Regular, nameColor, 0, labelClip);
-                        drawPopoverText(ctx, local, xf, displaySub, textX, row.y + 36.5f, 11.0f,
+                        drawPopoverText(ctx, out, xf, displaySub, textX, row.y + detailY, 11.0f,
                                         FontWeight::Regular, statusColor, 0, labelClip);
                     }
                 }
@@ -424,30 +419,18 @@ class DownloadPopover {
                     bool resumeStyle = entry.paused;
                     float hov = (lastHoverId_ == PrimaryBase + i) ? hoverLerp_ : 0.f;
                     float prs = (lastPressId_ == PrimaryBase + i) ? pressLerp_ : 0.f;
-                    drawCircleAction(ctx, local, primaryBtn.center(), primarySymbol, resumeStyle, selT, hov, prs,
+                    drawCircleAction(ctx, out, primaryBtn.center(), primarySymbol, resumeStyle, selT, hov, prs,
                                      accent, xf, bodyClip);
                 }
                 {
                     float hov = (lastHoverId_ == RevealBase + i) ? hoverLerp_ : 0.f;
                     float prs = (lastPressId_ == RevealBase + i) ? pressLerp_ : 0.f;
-                    drawCircleAction(ctx, local, revealBtn.center(), "sf:magnifyingglass", false, selT, hov, prs,
+                    drawCircleAction(ctx, out, revealBtn.center(), "sf:magnifyingglass", false, selT, hov, prs,
                                      accent, xf, bodyClip);
                 }
             }
         }
-        // A menu must sample the popover, including its labels, in the underlying main tier.
-        if (menu_.isOpen()) {
-            out.glassMain.insert(out.glassMain.end(), local.glassOverlay.begin(), local.glassOverlay.end());
-            out.uiMainRects.insert(out.uiMainRects.end(), local.uiOverlayRects.begin(), local.uiOverlayRects.end());
-            for (auto &t : local.texts)
-                t.tier = 1;
-        } else {
-            out.glassOverlay.insert(out.glassOverlay.end(), local.glassOverlay.begin(), local.glassOverlay.end());
-            out.uiOverlayRects.insert(out.uiOverlayRects.end(), local.uiOverlayRects.begin(),
-                                      local.uiOverlayRects.end());
-        }
-        out.texts.insert(out.texts.end(), local.texts.begin(), local.texts.end());
-        menu_.draw(ctx, out);
+        if (menu_.isOpen()) menu_.draw(safarium::contextMenuAppearance(ctx), out);
         if (detached)
             for (auto &text : out.texts)
                 text.toolbarCoverage = true;
@@ -486,6 +469,7 @@ class DownloadPopover {
     Spring1D reveal_{0.0f, 0.27f, 0.56f};
     Spring1D animHeight_{kHeaderHeight + kBottomPadding + kRowHeight, .24f, .86f};
     Vec2 anchor_, viewport_;
+    float preferredWidth_ = 320.f;
     int selected_ = -1, hovered_ = -1, pressed_ = -1, menuRow_ = -1;
     int lastHoverId_ = -1, lastPressId_ = -1;
     float hoverLerp_ = 0.0f, pressLerp_ = 0.0f;
@@ -494,6 +478,65 @@ class DownloadPopover {
     std::unordered_map<uint32_t, float> rowVisualY_;
     std::unordered_map<uint32_t, float> shownProgress_;
     ContextMenu menu_;
+
+    enum class Document { Generic, Archive, Extension };
+
+    // Cache the folded paper and its badge at 4x. All platforms use the
+    // same artwork without looking up a file that may still be downloading.
+    static Image documentIcon(Document kind) {
+        constexpr int w = 21 * 4, h = 27 * 4;
+        std::vector<uint8_t> pixels(w * h * 4);
+        for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
+            const float x = (i + .5f) / 4 - 10.5f, y = (j + .5f) / 4 - 13.5f;
+            const float ax = std::abs(x);
+            if (x - y > 16 || std::hypot(std::max(0.f, ax - 9), std::max(0.f, std::abs(y) - 12)) > 1.5f)
+                continue;
+            const bool fold = x > 2.5f && y < -5.5f;
+            int paper = fold ? 255 : int(245 - std::max(0.f, x - y) * 1.4f);
+            if (kind == Document::Archive) {
+                if (ax < 1.5f && y > -12.5f && y < -6.f)
+                    paper = ax < .65f && y > -11.f && y < -7.f ? 235 : 180;
+                if (y > -5.f && y < 1.f && ax < 1.65f && (int(y + 5) % 2 == (x > 0)))
+                    paper = 177;
+            } else if (kind == Document::Generic) {
+                if (ax < 6 && y > -4 && y < 7.5f) paper = ax > 5.5f || y > 6.f ? 202 : 229;
+                if ((ax < 1 && y > -3.5f && y < 0) || (y >= 0 && ax + y < 3)) paper = 175;
+            }
+            unsigned rgb = paper * 0x010101u;
+            if (kind == Document::Extension && x*x + y*y < 64.f) {
+                const float r = x*x + y*y;
+                if (r < 3.3f * 3.3f) rgb = 0x1a73e8;
+                else if (r < 16.f) rgb = 0xffffff;
+                else if (y < -4 || (x < 0 && y < 2 && y < x * 1.732f + 8)) rgb = 0xde392e;
+                else rgb = x > 0 && (y < 2 || y > 8 - 1.732f * x) ? 0xfbbf0d : 0x299b48;
+            }
+            auto* p = pixels.data() + 4 * (j * w + i);
+            p[0] = uint8_t(rgb >> 16); p[1] = uint8_t(rgb >> 8); p[2] = uint8_t(rgb); p[3] = 255;
+        }
+        return Image::fromPixels(w, h, pixels, PixelFormat::PremultipliedRGBA8);
+    }
+
+    static void drawEntryIcon(const ElementContext& ctx, DrawList& out, const Entry& entry, Vec2 center,
+                              const PopoverTransform& xf, Vec4 clip) {
+        if (entry.symbol != "lg:file.sheet") {
+            drawPopoverText(ctx, out, xf, entry.symbol, center.x, center.y, 26, FontWeight::Regular,
+                            Vec4::hex(0x2866c4), 1, clip);
+        } else if (!ctx.darkMode) {
+            drawFileIcon(ctx, out, center, xf, clip);
+        } else {
+            static const Image generic = documentIcon(Document::Generic);
+            static const Image archive = documentIcon(Document::Archive);
+            static const Image extension = documentIcon(Document::Extension);
+            auto suffix = entry.name.substr(entry.name.size() > 4 ? entry.name.size() - 4 : 0);
+            for (char& ch : suffix) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+            ImageStyle style;
+            style.layer = ImageLayer::Overlay;
+            style.clipRect = clip;
+            style.opacity = xf.opacity;
+            out.drawImage(suffix == ".zip" ? archive : suffix == ".crx" ? extension : generic,
+                          xf.rect({center.x - 10.5f, center.y - 13.5f, 21.f, 27.f}), style);
+        }
+    }
 
     static std::vector<size_t> utf8Offsets(const std::string &s) {
         std::vector<size_t> off;
@@ -558,7 +601,7 @@ class DownloadPopover {
             const Vec4 dark = Vec4::hex(0xbf7000);
             unselDisc = lc(base, dark, pressed);
         } else if (ctx.darkMode) {
-            const float a = lerpf(lerpf(0.58f, 0.80f, hovered), 0.90f, pressed);
+            const float a = lerpf(lerpf(0.60f, 0.80f, hovered), 0.90f, pressed);
             unselDisc = Vec4::rgba(1.f, 1.f, 1.f, a);
         } else {
             const float a = lerpf(lerpf(0.36f, 0.62f, hovered), 0.75f, pressed);
@@ -570,7 +613,7 @@ class DownloadPopover {
                         {center.x - kButtonPointSize * 0.5f, center.y - kButtonPointSize * 0.5f, kButtonPointSize,
                          kButtonPointSize},
                         kButtonPointSize * 0.5f, disc, clip);
-        Vec4 unselGlyph = ctx.darkMode ? Vec4::hex(0x28282a) : Vec4::rgba(1.f, 1.f, 1.f, .96f);
+        Vec4 unselGlyph = ctx.darkMode ? Vec4::hex(0x4c4d52) : Vec4::rgba(1.f, 1.f, 1.f, .96f);
         drawPopoverText(ctx, out, xf, symbol, center.x, center.y, 7.6f, FontWeight::Bold,
                         lc(unselGlyph, accent, selT), 1, clip);
     }
@@ -597,7 +640,7 @@ class DownloadPopover {
                         std::max(0.0f, viewport_.y - y - 8.0f));
     }
     Rect frame() const {
-        float width = std::min(320.0f, std::max(0.0f, viewport_.x - 12.0f));
+        float width = std::min(preferredWidth_, std::max(0.0f, viewport_.x - 12.0f));
         float y = clampf(anchor_.y + 11.0f, 0.0f, viewport_.y);
         float maxH = std::max(0.0f, viewport_.y - y - 8.0f);
         float height = animHeightInitialized_ ? clampf(animHeight_.value, kHeaderHeight + kBottomPadding, maxH)

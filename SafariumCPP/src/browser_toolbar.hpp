@@ -169,7 +169,8 @@ class BrowserToolbar {
     void beginDropReflow(std::vector<Rect> fromSlots, int insertedIndex = -1, Rect incomingStart = {});
     bool isDropReflowActive() const { return !dropFromSlots_.empty(); }
     void tick(float dt);
-    void draw(ElementContext, DrawList &, Renderer &, const ElementContext* sidebarContext = nullptr);
+    void draw(ElementContext, DrawList &, Renderer &, const ElementContext* sidebarContext = nullptr,
+              bool darkWindow = false);
     bool isEmptyTitlebar(float x, float y) const;
     bool active() const { return active_; }
     bool editing() const { return editing_; }

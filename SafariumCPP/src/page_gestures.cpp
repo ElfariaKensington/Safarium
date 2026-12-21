@@ -272,12 +272,12 @@ void SafariumApp::configureGestures() {
     swipe_.onBeginSwipe = [this](SwipeDirection direction) {
         auto& slot = webTabs_[bar_.selected];
         int entry = direction == SwipeDirection::back ? slot.backEntryId : slot.forwardEntryId;
-        swipeDestination_ = {};
+        swipeDestination_ = {slot.slotId, entry, {}, {}, slot.pageBackground};
         for (auto& s : snapshots_) if (s.slot == slot.slotId && s.entry == entry) swipeDestination_ = s;
     };
     swipe_.onCommitNavigation = [this](SwipeDirection direction) {
         stepHistory(direction == SwipeDirection::forward);
-        if (activeTabIsStartPage() || activeTabIsHistoryPage() || !swipeDestination_.image)
+        if (activeTabIsStartPage() || activeTabIsHistoryPage())
             swipe_.finishTransitionRevealIfNeeded();
     };
 }
@@ -305,7 +305,7 @@ void SafariumApp::resetGestures(bool preserveRefresh) {
 bool SafariumApp::pageSwipe(const InputEvent& ev) {
     if (!ev.precise || bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return false;
     auto pane = webBounds();
-    if (!swipe_.isTrackingOrAnimating() && !pane.contains({ev.x,ev.y})) return false;
+    if (!swipe_.isTrackingOrAnimating() && !swipe_.visuals() && !pane.contains({ev.x,ev.y})) return false;
     swipe_.setStageWidth(pane.w);
     auto& slot = webTabs_[bar_.selected];
     if (ev.phase == ScrollPhase::Began || ev.phase == ScrollPhase::Ended || ev.phase == ScrollPhase::MomentumEnded)
@@ -366,18 +366,11 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
 
     auto drawDestination = [&]() {
         const Rect destBox{pane.x + v->destinationX, pane.y, pane.w, pane.h};
-        drawRectBackdrop(destBox, {fallbackBg.x, fallbackBg.y, fallbackBg.z, fallbackBg.w * v->opacity});
         if (swipeDestination_.image) {
-            Rect imgRect = destBox;
-            if (swipeDestination_.size.x >= 32.f && swipeDestination_.size.y >= 32.f) {
-                const float dw = std::abs(pane.w - swipeDestination_.size.x);
-                const float dh = std::abs(pane.h - swipeDestination_.size.y);
-                if (dw > 2.f || dh > 2.f) {
-                    imgRect = {destBox.x, destBox.y, swipeDestination_.size.x, swipeDestination_.size.y};
-                }
-            }
-            drawImageBackdrop(swipeDestination_.image, imgRect, destBox, v->opacity);
-        }
+            if (!v->committed) drawRectBackdrop(destBox, fallbackBg);
+            drawImageBackdrop(swipeDestination_.image, destBox, destBox, v->opacity);
+        } else
+            drawRectBackdrop(destBox, {fallbackBg.x, fallbackBg.y, fallbackBg.z, fallbackBg.w * v->opacity});
     };
     auto drawCurrent = [&]() {
         const Rect curBox{pane.x + v->currentX, pane.y, pane.w, pane.h};

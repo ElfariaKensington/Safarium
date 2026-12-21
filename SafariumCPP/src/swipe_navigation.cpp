@@ -52,15 +52,20 @@ void SwipeNavigationController::cancelImmediately() {
     state_ = State::idle;
     committing_ = false;
     rawOffsetX_ = velocityX_ = 0;
-    animationElapsed_ = animationDuration_ = animationStart_ = 0;
+    animationElapsed_ = animationDuration_ = animationStart_ = animationSlope_ = 0;
     committedDirection_.reset();
     holdRemaining_ = fadeRemaining_ = 0;
+    swipeOwnsMomentum_ = false;
     clearTouch();
 }
 
 void SwipeNavigationController::finishTransitionRevealIfNeeded() {
     committedDirection_.reset();
     holdRemaining_ = fadeRemaining_ = 0;
+}
+
+void SwipeNavigationController::revealCommittedSnapshot() {
+    if (committedDirection_) holdRemaining_ = 0;
 }
 
 bool SwipeNavigationController::canNavigate(Direction direction) const {
@@ -72,6 +77,7 @@ bool SwipeNavigationController::beginSwipe(Direction direction, float initialDel
     if (width_ <= 0) return false;
     finishTransitionRevealIfNeeded();
     state_ = State::tracking;
+    swipeOwnsMomentum_ = true;
     direction_ = direction;
     rawOffsetX_ = initialDelta;
     velocityX_ = 0;
@@ -82,7 +88,8 @@ bool SwipeNavigationController::beginSwipe(Direction direction, float initialDel
 }
 
 bool SwipeNavigationController::input(const lg::InputEvent& event, double timestamp) {
-    if (event.type != lg::InputEvent::Scroll || !event.precise) return false;
+    const bool recognizedSwipe = event.type == lg::InputEvent::Swipe;
+    if ((!recognizedSwipe && event.type != lg::InputEvent::Scroll) || !event.precise) return false;
     const auto phase = event.phase;
     const bool isMomentum = momentum(phase);
     const bool touchStarted = phase == Phase::Began || phase == Phase::MayBegin;
@@ -90,23 +97,26 @@ bool SwipeNavigationController::input(const lg::InputEvent& event, double timest
     if (touchStarted) {
         clearTouch();
         directTouchActive_ = true;
+        swipeOwnsMomentum_ = false;
     }
     if (state_ == State::animating) {
-        if (!isMomentum && phase == Phase::Began) {
-            if (committing_) finalizeCommit();
-            else cancelImmediately();
-            finishTransitionRevealIfNeeded();
-            clearTouch();
-            directTouchActive_ = true;
-        } else {
-            if (touchEnded || isMomentum) clearTouch();
-            return isMomentum || phase != Phase::Unspecified;
-        }
+        if (touchStarted) gestureBlocked_ = true;
+        if (touchEnded) clearTouch();
+        return true;
+    }
+    if (committedDirection_) {
+        if (touchStarted) gestureBlocked_ = true;
+        const bool consumed = recognizedSwipe || swipeOwnsMomentum_ ||
+            std::abs(event.dx) > std::abs(event.dy);
+        if (phase == Phase::MomentumEnded) swipeOwnsMomentum_ = false;
+        if (touchEnded) clearTouch();
+        return consumed;
     }
 
     if (state_ == State::tracking) {
         if (isMomentum || touchEnded) {
-            endSwipe();
+            if (timestamp - lastEventTime_ > .08) velocityX_ = 0;
+            endSwipe(phase == Phase::Cancelled);
             clearTouch();
             return true;
         }
@@ -117,9 +127,22 @@ bool SwipeNavigationController::input(const lg::InputEvent& event, double timest
         return true;
     }
 
+    // Platforms may deliver an already-recognized native swipe as a single
+    // event. Route it through the same visual transition as a tracked swipe.
+    if (recognizedSwipe && !directTouchActive_ &&
+        (phase == Phase::Unspecified || phase == Phase::Ended)) {
+        if (std::abs(event.dx) <= .5f || std::abs(event.dy) > std::abs(event.dx)) return false;
+        const auto direction = event.dx > 0 ? Direction::back : Direction::forward;
+        if (!canNavigate(direction) || !beginSwipe(direction, 0, timestamp)) return false;
+        endSwipe(false, true);
+        return true;
+    }
+
     if (isMomentum || touchEnded) {
+        const bool consumed = isMomentum && swipeOwnsMomentum_;
+        if (phase == Phase::MomentumEnded) swipeOwnsMomentum_ = false;
         clearTouch();
-        return false;
+        return consumed;
     }
 
     if (gestureBlocked_ || (phase != Phase::Began && phase != Phase::Changed)) return false;
@@ -136,7 +159,7 @@ bool SwipeNavigationController::input(const lg::InputEvent& event, double timest
     if (std::abs(accumulatedX_) < horizontalStartThreshold ||
         std::abs(accumulatedX_) <= accumulatedAbsY_ * horizontalDominanceRatio ||
         std::abs(dx) < std::abs(dy)) return false;
-    if (useCompositorOverscrollStart) return false;
+    if (useCompositorOverscrollStart && !recognizedSwipe) return false;
 
     const auto direction = accumulatedX_ > 0 ? Direction::back : Direction::forward;
     if ((canScrollHorizontally && canScrollHorizontally(direction)) || !canNavigate(direction)) {
@@ -167,17 +190,21 @@ float SwipeNavigationController::directedProgress() const {
     return std::max(0.f, direction_ == Direction::back ? rawOffsetX_ : -rawOffsetX_) / width_;
 }
 
-void SwipeNavigationController::endSwipe() {
+void SwipeNavigationController::endSwipe(bool cancelled, bool recognized) {
     const float progress = directedProgress();
     const float directedVelocity = direction_ == Direction::back ? velocityX_ : -velocityX_;
-    committing_ = progress >= commitProgressThreshold ||
-        (directedVelocity >= flickCommitVelocity && progress >= flickCommitMinProgress);
+    committing_ = !cancelled && (recognized || progress >= commitProgressThreshold ||
+        (directedVelocity >= flickCommitVelocity && progress >= flickCommitMinProgress));
     state_ = State::animating;
     animationStart_ = std::clamp(progress, 0.f, 1.f);
     animationElapsed_ = 0;
-    animationDuration_ = committing_
+    animationDuration_ = recognized ? .24f : committing_
         ? std::clamp((1 - progress) * .18f, .09f, .16f)
         : std::clamp(progress * .20f, .10f, .18f);
+    const float distance = (committing_ ? 1.f : 0.f) - animationStart_;
+    animationSlope_ = std::abs(distance) > .001f
+        ? std::clamp((directedVelocity / width_) * animationDuration_ / distance, 0.f, 3.f)
+        : 0.f;
 }
 
 void SwipeNavigationController::finalizeCommit() {
@@ -185,8 +212,8 @@ void SwipeNavigationController::finalizeCommit() {
     committing_ = false;
     rawOffsetX_ = velocityX_ = 0;
     committedDirection_ = direction_;
-    holdRemaining_ = .90f;
-    fadeRemaining_ = .08f;
+    holdRemaining_ = 2.5f;
+    fadeRemaining_ = .18f;
     if (onCommitNavigation) onCommitNavigation(direction_);
 }
 
@@ -220,19 +247,21 @@ std::optional<SwipeVisuals> SwipeNavigationController::visuals() const {
         result.progress = 1;
         result.destinationAboveCurrent = true;
         result.committed = true;
-        if (holdRemaining_ <= 0) result.opacity = 1 - timingEase(1 - fadeRemaining_ / .08f, 0, 0, .58f, 1);
+        if (holdRemaining_ <= 0) result.opacity = 1 - timingEase(1 - fadeRemaining_ / .18f, 0, 0, .58f, 1);
         return result;
     }
 
     SwipeVisuals result;
     result.direction = direction_;
     float progress = std::clamp(directedProgress(), 0.f, 1.f);
-    float shadow = progress > .005f ? 1.f : 0.f;
+    float shadow = std::clamp(progress / .03f, 0.f, 1.f);
     if (state_ == State::animating) {
-        const float t = timingEase(animationElapsed_ / animationDuration_, .22f, 1, .36f, 1);
+        const float u = std::clamp(animationElapsed_ / animationDuration_, 0.f, 1.f);
+        const float t = u * u * (3.f - 2.f * u) + animationSlope_ * u * (1.f - u) * (1.f - u);
         const float target = committing_ ? 1.f : 0.f;
         progress = animationStart_ + (target - animationStart_) * t;
-        if (!committing_) shadow = animationStart_ > .005f ? 1 - t : 0;
+        if (!committing_) shadow = std::clamp(animationStart_ / .03f, 0.f, 1.f) * (1 - t);
+        else shadow = std::clamp(progress / .03f, 0.f, 1.f);
     }
     result.progress = progress;
     result.shadowOpacity = shadow;

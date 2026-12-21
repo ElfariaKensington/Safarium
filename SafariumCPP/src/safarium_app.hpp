@@ -204,6 +204,7 @@ struct BrowserProfile {
     std::unordered_set<std::string> sharedMissingTouchArtwork;
     NotifyService notifications;
     bool nativeLifecycle = false;
+    bool darkMenus = false;
     std::vector<SafariumApp*> browserWindows;
     SafariumApp* activeBrowserWindow = nullptr;
     SafariumApp* activeKeyWindow = nullptr;
@@ -395,6 +396,7 @@ private:
     lg::Rect externalTabDropSlotRect() const;
     void transferTabToWindow(int index, SafariumApp& target, int targetIndex, lg::Vec2 localDropPoint);
     void installApplicationMenu();
+    void refreshMenuAppearance();
     void applyAppAppearance();
     lg::Image currentAppIcon();
     void openBookmarkFileDialog(bool importing);

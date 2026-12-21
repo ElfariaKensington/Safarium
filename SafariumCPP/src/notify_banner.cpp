@@ -1,4 +1,5 @@
 #include "notify_banner.hpp"
+#include "toolbar_menu_style.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -251,7 +252,7 @@ void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& rend
 
     if (menu_.isOpen()) {
         menu_.tick(std::clamp(ctx.time - lastDrawTime_, 0.f, .05f));
-        menu_.draw(ctx, out, &renderer);
+        menu_.draw(contextMenuAppearance(ctx), out, &renderer);
     }
     lastDrawTime_ = ctx.time;
 }

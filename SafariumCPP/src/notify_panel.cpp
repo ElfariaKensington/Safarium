@@ -1,4 +1,5 @@
 #include "notify_panel.hpp"
+#include "toolbar_menu_style.hpp"
 #include <algorithm>
 #include <cmath>
 #include <ctime>
@@ -587,7 +588,7 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
     };
     sheet_.draw(light, out);
     sheet_.content = {};
-    if (unitMenu_.isOpen()) unitMenu_.draw(light, out, &renderer);
+    if (unitMenu_.isOpen()) unitMenu_.draw(contextMenuAppearance(ctx), out, &renderer);
 }
 
 } // namespace safarium

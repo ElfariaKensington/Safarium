@@ -60,19 +60,22 @@ GlassCmdGPU addressPopoverGlass(const ElementContext &c, Rect box, const GlassSt
     glass.refractionAmount = 15.f * c.optRefract;
     glass.refractionHeight = 9.f * c.optBevel;
     glass.bleedAmount = .22f * c.optRefract;
-    glass.saturation = (c.darkMode ? 1.34f : 1.22f) * c.optSaturation;
-    glass.faceBlack = c.darkMode ? .08f : .32f;
-    glass.faceWhite = c.darkMode ? .69f : 1.f;
-    glass.maxLuma = c.darkMode ? .34f : 1.f;
-    glass.fillColor = c.darkMode ? Vec4::rgba(.13f, .135f, .15f, .32f)
-                                 : Vec4::rgba(.985f, .985f, 1.f, .42f);
-    glass.fillColor.w = clampf(glass.fillColor.w * c.optFillAlpha, 0.f, .95f);
+    if (c.darkMode) {
+        GlassStyleOverride panel;
+        safarium::applyDarkOverlayGlass(c, panel, safarium::OverlayMaterial::Panel);
+        applyGlassOverride(glass, panel);
+    } else {
+        glass.saturation = 1.22f * c.optSaturation;
+        glass.faceBlack = .32f;
+        glass.faceWhite = glass.maxLuma = 1.f;
+        glass.fillColor = Vec4::rgba(.985f, .985f, 1.f, clampf(.42f * c.optFillAlpha, 0.f, .95f));
+        glass.rimHighlightAmount = .56f * c.optRim;
+    }
 
     // The glass shader owns the rim and the shadow, both on the same rounded silhouette.
-    glass.rimHighlightAmount = (c.darkMode ? .54f : .56f) * c.optRim;
     glass.shadowOffsetY = 12.f;
     glass.shadowBlur = 40.f;
-    glass.shadowAlpha = clampf((c.darkMode ? .42f : .22f) * c.optShadow, 0.f, 1.f);
+    glass.shadowAlpha = clampf((c.darkMode ? .27f : .22f) * c.optShadow, 0.f, 1.f);
     applyGlassOverride(glass, style);
     glass.transparency = 1.f - opacity * (1.f - glass.transparency);
     return glass;
@@ -1139,7 +1142,7 @@ void BrowserToolbar::placeCustomItem(CustomToolbarItem item, Vec2 point) {
 }
 
 bool BrowserToolbar::isEmptyTitlebar(float x, float y) const {
-    return y < 52 && !menu_.isOpen() && !downloads.isOpen() && hit({x, y}).part == Part::Empty &&
+    return y < 52 && !editing_ && !menu_.isOpen() && !downloads.isOpen() && hit({x, y}).part == Part::Empty &&
            !tools_.frame.contains({x, y}) && !leftTools_.frame.contains({x, y}) &&
            !privacy_.frame.contains({x, y}) && !nav_.frame.contains({x, y});
 }
@@ -1914,6 +1917,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         return true;
     }
     if (e.type == E::MouseDown) {
+        const bool dismissingAddress = editing_ && h.part != Part::Editor;
         cancel();
         if (!standaloneAddress() && h.part == Part::Tab && tabs.size() > 1) {
             if (e.shift) gesture_ = SelectionGesture::Range;
@@ -1937,7 +1941,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
             tabShine_.update(h.i == selected ? selectionRect() : visualTabRect(h.i).inset(2.5f, 3.f), mouse_);
         hover_ = h;
         updateButtonTracking(0);
-        return h.part != Part::Empty;
+        return h.part != Part::Empty || (dismissingAddress && mouse_.y < safarium::Metrics::kToolbarHeight);
     }
     if (e.type == E::MouseMove) {
         if (down_.part == Part::Editor) edit_.handleMouseDrag(e.x, time_);
@@ -3131,7 +3135,8 @@ void BrowserToolbar::drawWindowLights(const ElementContext& c, DrawList& out) co
     if (lightGlyphs_ > 0) draw(true, lightGlyphs_);
 }
 
-void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, const ElementContext* sidebarContext) {
+void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, const ElementContext* sidebarContext,
+                          bool darkWindow) {
     updateButtonTracking(0);
     const auto firstText = out.texts.size();
     if (editing_ && active_ && (hover_.part == Part::Editor || down_.part == Part::Editor)) out.textCursor = true;
@@ -3150,6 +3155,10 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
     if (addressVisible()) drawTabs(c, out, renderer);
     for (auto i = firstText; i < out.texts.size(); ++i)
         out.texts[i].toolbarCoverage = c.windowActive || out.texts[i].color.w < .999f;
+    // The toolbar follows the page tint. A bright page must not turn a
+    // dark window's popovers light.
+    auto overlay = c;
+    overlay.darkMode = darkWindow || c.darkMode;
     if (addressVisible() && active_ && addressSlide_.elapsed > .005f && drawAddressContent && !menu_.isOpen() && !downloads.isOpen()) {
         Rect box = addressPanel();
         if (box.w > 0 && box.h > 0) {
@@ -3157,37 +3166,41 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
             const float ease = raw * raw * (3.f - 2.f * raw);
             box.y -= (1.f - ease) * 6.f;
             const DrawList::ScopedOverlayGroup popover(out, DrawList::OverlayLayer::Popover);
-            out.glassOverlay.push_back(addressPopoverGlass(c, box, panelStyle, ease));
+            out.glassOverlay.push_back(addressPopoverGlass(overlay, box, panelStyle, ease));
             // Clip only the contents so the elevation can extend past the panel.
             const PopoverTransform xf{{box.center().x, box.y}, 1.f, ease};
             const ScopedPopoverTransform panelFade(out, xf, box);
-            drawAddressContent(c, out, box);
+            drawAddressContent(overlay, out, box);
         }
     }
     const auto overlayTextStart = out.texts.size();
     drawDownloadsProgressRing(c, out);
-    auto dlContext = c;
-    const auto savedDlGlass = downloads.glassStyle;
-    safarium::applyToolbarMenuStyle(dlContext, downloads.glassStyle);
-    downloads.draw(dlContext, out, renderer);
-    downloads.glassStyle = savedDlGlass;
+    downloads.draw(overlay, out, renderer);
     popupRoom_ = out.popupTarget ? std::max(0.f, out.popupRoom) : 0;
-    // Give dark toolbar menus a darker luminance range without changing
-    // the glass opacity, refraction, rim or reveal animation.
-    auto menuContext = c;
+    auto menuContext = overlay;
     const auto savedGlass = menu_.glassStyle;
-    if (menu_.isOpen()) safarium::applyToolbarMenuStyle(menuContext, menu_.glassStyle);
+    if (menu_.anchored() || menu_.isAnimatingClose())
+        safarium::applyToolbarMenuStyle(menuContext, menu_.glassStyle, safarium::OverlayMaterial::Menu);
+    else if (menu_.isOpen())
+        menuContext = safarium::contextMenuAppearance(overlay);
     if (recentMenu_ && menu_.isOpen() && out.popupTarget && menu_.bounds().right() > width_ - 1) {
         DrawList &popup = *out.popupTarget;
         popup.popupFrame = menu_.bounds().inset(-52);
         menu_.draw(menuContext, popup, &renderer);
         for (auto &t : popup.texts)
             t.toolbarCoverage = true;
-    } else
+    } else {
+        const auto first = out.glassOverlay.size();
         menu_.draw(menuContext, out, &renderer);
+        if (menu_.anchored() || menu_.isAnimatingClose()) {
+            const DrawList::ScopedOverlayGroup group(out, DrawList::OverlayLayer::Menu);
+            safarium::finishDarkPopover(menuContext, out, first);
+        }
+    }
     menu_.glassStyle = savedGlass;
-    drawTabPreview(c, out, renderer);
-    drawToolTip(c, out, renderer);
+    if (darkWindow) overlay.blackBackdrop = false;
+    drawTabPreview(overlay, out, renderer);
+    drawToolTip(overlay, out, renderer);
     for (auto i = overlayTextStart; i < out.texts.size(); ++i)
         out.texts[i].toolbarCoverage = c.windowActive || out.texts[i].color.w < .999f;
 }

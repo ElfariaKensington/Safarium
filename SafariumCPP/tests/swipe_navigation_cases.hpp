@@ -97,6 +97,12 @@ inline void runSwipeNavigationTests() {
     check(commits == std::vector<Direction>{Direction::back} &&
           !swipe.isTrackingOrAnimating() && swipe.isHoldingCommittedSnapshot(),
           "Commit exactly once and hold snapshot for destination paint");
+    check(scroll(20, 0, 1.3, Phase::MomentumChanged), "Residual momentum stays owned after commit");
+    swipe.revealCommittedSnapshot();
+    check(swipe.visuals() && near(swipe.visuals()->opacity, 1), "Reveal starts without an opacity jump");
+    swipe.tick(.09f);
+    check(swipe.visuals() && swipe.visuals()->opacity > 0 && swipe.visuals()->opacity < 1,
+          "Destination paint crossfades the held snapshot");
     swipe.finishTransitionRevealIfNeeded();
     check(!swipe.visuals() && !swipe.isHoldingCommittedSnapshot(), "Reveal removes committed overlay");
     reset();
@@ -110,10 +116,10 @@ inline void runSwipeNavigationTests() {
     scroll(0, 0, 1.2, Phase::Ended);
     swipe.tick(.12f);
     check(commits == std::vector<Direction>{Direction::forward}, "Forward navigation commits once");
-    swipe.tick(.90f);
+    swipe.tick(2.5f);
     check(!swipe.isHoldingCommittedSnapshot() && swipe.visuals() && swipe.visuals()->opacity < 1,
           "Unpainted destination times out and fades");
-    swipe.tick(.08f);
+    swipe.tick(.18f);
     check(!swipe.visuals(), "Timed-out snapshot removed");
     reset();
 
@@ -149,9 +155,41 @@ inline void runSwipeNavigationTests() {
     scroll(10, 0, 1, Phase::Began);
     scroll(300, 0, 1.1, Phase::Changed);
     scroll(0, 0, 1.2, Phase::Ended);
-    check(scroll(30, 0, 1.22, Phase::Began) && commits == std::vector<Direction>{Direction::back} &&
-          swipe.isTrackingOrAnimating() && !swipe.isHoldingCommittedSnapshot(),
-          "New touch finalizes prior committed animation and starts fresh");
+    check(scroll(30, 0, 1.22, Phase::Began) && commits.empty() &&
+          swipe.isTrackingOrAnimating(), "New touch does not interrupt the settling animation");
+    swipe.tick(.3f);
+    check(commits == std::vector<Direction>{Direction::back}, "Settling navigation commits once");
+    check(scroll(40, 0, 1.5, Phase::Changed) && commits.size() == 1,
+          "An interrupted touch cannot start another navigation while the snapshot is held");
+    reset();
+
+    scroll(10, 0, 1, Phase::Began);
+    scroll(400, 0, 1.1, Phase::Changed);
+    scroll(0, 0, 1.2, Phase::Cancelled);
+    swipe.tick(.3f);
+    check(commits.empty() && !swipe.visuals(), "Cancelled native swipe always returns to the current page");
+    reset();
+
+    auto native = InputEvent::signal(InputEvent::Swipe);
+    native.precise = true;
+    native.dx = -1;
+    native.phase = Phase::Unspecified;
+    check(swipe.input(native, 1) && commits.empty() && swipe.isTrackingOrAnimating(),
+          "Recognized native swipe uses the same animation");
+    swipe.tick(.3f);
+    check(commits == std::vector<Direction>{Direction::forward}, "Native swipe commits once");
+    reset();
+    native.phase = Phase::Began;
+    native.dx = 15;
+    check(swipe.input(native, 1), "Phased native swipe starts tracking");
+    native.phase = Phase::Changed;
+    native.dx = 360;
+    check(swipe.input(native, 1.1) && commits.empty(), "Native swipe updates without navigating early");
+    native.phase = Phase::Ended;
+    native.dx = 0;
+    check(swipe.input(native, 1.2) && commits.empty(), "Native swipe releases into animation");
+    swipe.tick(.3f);
+    check(commits == std::vector<Direction>{Direction::back}, "Phased native swipe commits once");
     swipe.cancelImmediately();
     check(!swipe.isTrackingOrAnimating() && !swipe.visuals(), "Cancellation clears all overlays");
     swipe.setStageWidth(0);

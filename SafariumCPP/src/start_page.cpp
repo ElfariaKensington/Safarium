@@ -248,7 +248,6 @@ bool SafariumApp::favoriteDialogInput(const InputEvent& ev) {
 }
 
 void SafariumApp::drawFavoriteDialog(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors& tc) {
-    if (startMenu_.isOpen()) startMenu_.draw(ctx, out, &renderer);
     if (!favoriteSheet_.isRendered()) return;
     favoriteSheet_.content = [this, &renderer, tc](const ElementContext& c, DrawList& dl, Rect r, ControlState) {
         putTextCmd(c, dl, editingAddress_ ? "Edit Address" : "Rename Favorite", r.x + 24, r.y + 27,

@@ -52,6 +52,7 @@ public:
     std::optional<SwipeVisuals> visuals() const;
     void cancelImmediately();
     void finishTransitionRevealIfNeeded();
+    void revealCommittedSnapshot();
 
 private:
     enum class State { idle, tracking, animating };
@@ -61,15 +62,16 @@ private:
     float rawOffsetX_ = 0, velocityX_ = 0;
     double lastEventTime_ = 0;
     bool gestureBlocked_ = false, directTouchActive_ = false;
+    bool swipeOwnsMomentum_ = false;
     float accumulatedX_ = 0, accumulatedAbsY_ = 0;
     bool committing_ = false;
-    float animationElapsed_ = 0, animationDuration_ = 0, animationStart_ = 0;
+    float animationElapsed_ = 0, animationDuration_ = 0, animationStart_ = 0, animationSlope_ = 0;
     std::optional<Direction> committedDirection_;
     float holdRemaining_ = 0, fadeRemaining_ = 0;
 
     bool canNavigate(Direction direction) const;
     bool beginSwipe(Direction direction, float initialDelta, double timestamp);
-    void endSwipe();
+    void endSwipe(bool cancelled = false, bool recognized = false);
     void finalizeCommit();
     void clearTouch();
     float directedProgress() const;
