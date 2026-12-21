@@ -8,6 +8,8 @@ extern "C" void SafariumStartFirstLaunchPermissions();
 
 #ifdef _WIN32
 #include "include/cef_sandbox_win.h"
+#include <ole2.h>
+#include <cstdio>
 
 extern "C" __declspec(dllexport) int RunWinMain(HINSTANCE instance, LPWSTR, int,
                                                void* sandbox, cef_version_info_t*) {
@@ -22,6 +24,12 @@ int main(int argc, char** argv) {
     const int result = engine.executeSubprocess(argc, argv, sandbox);
     if (result >= 0) return result;
 
+#ifdef _WIN32
+    // The windowed browser/UI thread owns native OLE drag sessions.
+    const HRESULT oleStatus = OleInitialize(nullptr);
+    struct OleLifetime { bool initialized; ~OleLifetime() { if (initialized) OleUninitialize(); } } ole{SUCCEEDED(oleStatus)};
+    if (FAILED(oleStatus)) std::fprintf(stderr, "[SafariumCPP] OLE initialization failed: 0x%08lx\n", static_cast<unsigned long>(oleStatus));
+#endif
     safarium::SafariumApp app;
     if (!engine.initialize(argc, argv, sandbox, &app.privacyEngine(),
                            app.settingsStore().data().downloadsLocation)) {

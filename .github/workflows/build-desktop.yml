@@ -67,7 +67,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: 3d2fa185e0fc2b94b309d8835f2991f72b76759e
+          ref: 7f1b0545b24a8f4f44a5f78447823c0ea71c9ee9
           path: LiquidGlassCPP
 
       - name: Cache patched macOS CEF
@@ -153,7 +153,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: 3d2fa185e0fc2b94b309d8835f2991f72b76759e
+          ref: 7f1b0545b24a8f4f44a5f78447823c0ea71c9ee9
           path: LiquidGlassCPP
 
       - name: Cache Windows CEF
@@ -179,18 +179,19 @@ jobs:
             -DVCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             -DSAFARIUM_LIQUIDGLASS_DIR="$PWD/LiquidGlassCPP" `
+            -DLG_BUILD_TESTS=ON `
             -DSAFARIUM_CEF_ROOT="$PWD/build/ci-cef"
 
       - name: Build Safarium (Release)
         shell: pwsh
         run: |
           $env:CL = "/MP2"
-          cmake --build build-win --config Release --target SafariumCPP SafariumTabTests SafariumStoreTests SafariumAIGateTests --parallel 2
+          cmake --build build-win --config Release --target SafariumCPP SafariumTabTests SafariumStoreTests SafariumAIGateTests images toolbar_model scroll_view --parallel 2
 
       - name: Run unit tests
         shell: pwsh
         run: |
-          ctest --test-dir build-win -C Release -R "SafariumAIGateTests|SafariumStoreTests|SafariumTabTests" --output-on-failure
+          ctest --test-dir build-win -C Release -R "SafariumAIGateTests|SafariumStoreTests|SafariumTabTests|^images$|^toolbar_model$|^scroll_view$" --output-on-failure
 
       - name: Test packaged Windows page rendering
         shell: pwsh
@@ -280,7 +281,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: 3d2fa185e0fc2b94b309d8835f2991f72b76759e
+          ref: 7f1b0545b24a8f4f44a5f78447823c0ea71c9ee9
           path: LiquidGlassCPP
 
       - name: Install Linux build dependencies

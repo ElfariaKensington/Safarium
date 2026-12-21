@@ -120,7 +120,7 @@ Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f) {
     const int height = std::min(frame.height(), 12);
     static thread_local std::vector<uint8_t> topRows;
     std::span<const uint8_t> pixels;
-    if (frame.hasNativeSurface()) {
+    if (frame.hasNativeSurface() || frame.hasNativeBGRAStorage()) {
         if (!frame.readTopRowsRGBA(height, topRows)) return background;
         pixels = topRows;
     } else {
@@ -8108,7 +8108,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 static thread_local std::vector<uint8_t> toolbarTopRows;
                 std::span<const uint8_t> pixels;
                 int pixelHeight = height;
-                if (slot.frame.hasNativeSurface()) {
+                if (slot.frame.hasNativeSurface() || slot.frame.hasNativeBGRAStorage()) {
                     pixelHeight = ahead;
                     if (!slot.frame.readTopRowsRGBA(ahead, toolbarTopRows))
                         pixels = {};
