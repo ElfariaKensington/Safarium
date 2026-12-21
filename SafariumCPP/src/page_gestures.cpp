@@ -1,5 +1,8 @@
 #include "safarium_app.hpp"
 #include "json_lite.hpp"
+#ifdef __APPLE__
+#include "web_scroller_mac.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 
@@ -109,6 +112,36 @@ void SafariumApp::stepScroll() {
     }
     pullRefresh_.step(now);
     elastic_.stepAnimation(now);
+#ifdef __APPLE__
+    if (profile_->nativeLifecycle) {
+        const bool validTab = bar_.selected >= 0 && bar_.selected < int(webTabs_.size());
+        const bool eligible = validTab && tabWindowHandle_ && !activeTabIsStartPage() && !activeTabIsHistoryPage() &&
+            auxiliaryWindow_ == AuxiliaryWindow::None && !webFullscreen_ && !privateLocked_ &&
+            !tabOverviewOpen_ && !overviewAnimating_ && !settingsSheetOpen_ && !privacySheetOpen_ &&
+            !jsAlert_.isOpen() && !isPermissionDialogOpen() && !isFileDialogOpen();
+        if (eligible) {
+            const auto& slot = webTabs_[bar_.selected];
+            const auto& v = slot.viewport;
+            const auto web = webBounds();
+            const float top = std::max(web.y, chromeBottom());
+            const float zoom = std::max(.25f, zoomPercent_ * .01f);
+            const auto bg = slot.pageBackground;
+            const bool dark = bg.w > .5f ? (.2126f * bg.x + .7152f * bg.y + .0722f * bg.z) < .5f : darkMode_;
+            SafariumUpdateWebScroller(this, tabWindowHandle_, slot.slotId, web.right(), top, web.bottom(),
+                v.y, v.contentHeight, v.height > 1 ? v.height : web.h / zoom, (top - web.y) / zoom, v.scale,
+                pullRefresh_.overscrollOffset() + elastic_.overscrollY(), dark, bool(slot.tab) && !slot.failure.error(),
+                +[](void* owner, uint64_t id, double y) {
+                    auto& app = *static_cast<SafariumApp*>(owner);
+                    if (app.bar_.selected < 0 || app.bar_.selected >= int(app.webTabs_.size())) return;
+                    auto& active = app.webTabs_[app.bar_.selected];
+                    if (active.slotId != id || !active.tab || !std::isfinite(y)) return;
+                    active.tab->scrollToY(float(y));
+                });
+        } else {
+            SafariumRemoveWebScroller(this);
+        }
+    }
+#endif
 }
 
 float SafariumApp::startPageVisualScrollY() const {

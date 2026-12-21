@@ -5,6 +5,8 @@
 #import <objc/runtime.h>
 #include "extension_runtime_mac.hpp"
 #include <deque>
+#include <filesystem>
+#include <stdexcept>
 #include "image.hpp"
 #include "web_engine.hpp"
 #include "json_lite.hpp"
@@ -190,6 +192,34 @@ static NSImage *currentSnapshot() {
 }
 
 namespace safarium::extensions {
+// Use the same CRX parser, ditto/unzip fallback and nested-package handling as
+// the Swift shell. ExtensionImportJob still owns conversion and rollback.
+std::string unpackLocalArchive(const std::vector<uint8_t>& bytes, const std::string& destination,
+                               std::vector<uint8_t>& key, void (*validate)(const uint8_t*, size_t)) {
+    @autoreleasepool {
+        NSData* raw = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(bytes.data()) length:bytes.size() freeWhenDone:NO];
+        NSError* error = nil;
+        NSData* publicKey = nil;
+        NSData* zip = SXExtractZipFromCRXData(raw, nil, &publicKey, &error);
+        auto validatePayload = ^(NSData* payload) {
+            validate(static_cast<const uint8_t*>(payload.bytes), payload.length);
+        };
+        auto validateTree = ^(NSString* root) {
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(root.fileSystemRepresentation))
+                if (entry.is_symlink()) throw std::runtime_error("Extension archives cannot contain symbolic links.");
+        };
+        NSData* nestedKey = nil;
+        if (!zip || !SXUnpackZipDataToDirectory(zip, @(destination.c_str()), &error, validatePayload, validateTree, &nestedKey))
+            throw std::runtime_error(error.localizedDescription.UTF8String ?: "Could not unpack extension archive.");
+        if (!publicKey.length) publicKey = nestedKey;
+        if (publicKey.length) {
+            const auto* first = static_cast<const uint8_t*>(publicKey.bytes);
+            key.assign(first, first + publicKey.length);
+        }
+        return (publicKey.length ? SXChromiumIDFromBytes(publicKey.bytes, publicKey.length)
+                                 : SXChromiumIDFromBytes(zip.bytes, MIN(zip.length, (NSUInteger)4096))).UTF8String;
+    }
+}
 static SXExtensionManager *manager() { return [SXExtensionManager sharedManager]; }
 extern "C" bool SafariumShowNativePanel(const void*, intptr_t, double, double, double, double,
     const char*, const char*, const char*, const char*, bool, bool,

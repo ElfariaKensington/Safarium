@@ -24,9 +24,11 @@ public:
     std::function<void(ToolbarItem, std::optional<lg::Vec2>)> previewNativeDrop;
     std::function<void(const std::string&, std::optional<lg::Vec2>)> previewExtensionDrop;
 
-    void open();
-    void dismiss();
-    bool isOpen() const { return open_; }
+    void open(bool reduced = false);
+    void dismiss(bool immediate = false);
+    void tick(float dt, bool reduced);
+    bool isOpen() const { return open_ || reveal_.running(); }
+    bool presented() const { return open_; }
     bool input(const lg::InputEvent&, lg::BrowserToolbar&);
     void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::BrowserToolbar&, lg::Rect pane);
 
@@ -45,7 +47,8 @@ private:
         bool dragging = false;
     };
 
-    bool open_ = false;
+    bool open_ = false, reduced_ = false;
+    lg::Animated<float> reveal_{0.f};
     lg::Rect card_, palette_, defaultStrip_, done_, toolbar_;
     lg::Vec2 pointer_;
     std::vector<Tile> tiles_;

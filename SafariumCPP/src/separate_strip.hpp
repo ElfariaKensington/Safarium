@@ -32,6 +32,7 @@ public:
     int externalDropIndex() const { return externalDropIndex_; }
     lg::Rect externalDropSlotRect() const;
     std::vector<lg::Rect> currentSlots() const { return slots_; }
+    void finishReflow() { dropOrigins_.clear(); slots_ = targets_; }
     void beginDropReflow(std::vector<lg::Rect> fromSlots, int insertedIndex = -1, lg::Rect incomingStart = {});
 
 private:
@@ -41,6 +42,7 @@ private:
     std::vector<int> order_;
     lg::Vec2 pointer_{-100, -100}, pressOrigin_;
     lg::Rect dragOrigin_;
+    lg::GlassShineAnchor shine_;
     int pressed_ = -1, hovered_ = -1, closePressed_ = -1;
     int externalDropIndex_ = -1;
     int audioPressed_ = -1;

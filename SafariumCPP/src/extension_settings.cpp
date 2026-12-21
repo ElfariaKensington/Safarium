@@ -52,7 +52,7 @@ void SafariumApp::promptLocalExtension(bool archive) {
     if (privateLocked_ || fileDialogPending() || profile_->localExtensionInstall) return;
     FileDialogOptions options;
     options.mode = archive ? FileDialogMode::OpenFiles : FileDialogMode::OpenFolders;
-    options.title = archive ? "Install Chrome Extension (.crx / .zip)" : "Load Unpacked MV3 Extension";
+    options.title = archive ? "Install Chrome Extension (.crx / .zip)" : "Load Unpacked Extension";
     if (archive) options.filters = {{"Chrome Extension", {"crx", "zip"}}};
     std::weak_ptr<BrowserProfile> weak = profile_;
     if (!showFileDialog(std::move(options), [weak, archive](FileDialogResult result) {
@@ -103,18 +103,17 @@ void SafariumApp::tickExtensionInstall() {
 }
 
 void SafariumApp::confirmExtensionAction(const InstalledExtension& ext, bool clearStorage) {
-    if (profile_->pendingExtensionChanges.contains(ext.id)) return;
-    AlertOptions options;
-    options.severity = clearStorage ? AlertSeverity::Informational : AlertSeverity::Warning;
-    options.headline = std::string(clearStorage ? "Clear Storage for “" : "Uninstall “") + ext.name + "”?";
-    const std::string appName = settingsStore_.data().effectiveAppName();
-    options.informativeText = clearStorage
+    if (isPermissionDialogOpen() || profile_->pendingExtensionChanges.contains(ext.id)) return;
+    const std::string action = clearStorage ? "Clear Storage" : "Uninstall";
+    const auto question = action + (clearStorage ? " for “" : " “") + ext.name + "”?";
+    const std::string detail = clearStorage
         ? "All locally stored preferences, cached data, and IndexedDB storage for this extension will be removed."
-        : ("This will remove the extension and its local files from " + appName + ".");
-    options.actions = {{1, clearStorage ? "Clear Storage" : "Uninstall", AlertActionRole::Default},
-                       {2, "Cancel", AlertActionRole::Cancel}};
-    auto profile = profile_;
-    extensionManagementAlert_.present(std::move(options), [profile, ext, clearStorage](AlertResult result) {
+        : ("This will remove the extension and its local files from " + settingsStore_.data().effectiveAppName() + ".");
+    AlertOptions options;
+    options.headline = question;
+    options.informativeText = detail;
+    options.actions = {{1, action, AlertActionRole::Destructive}, {2, "Cancel", AlertActionRole::Cancel}};
+    extensionManagementAlert_.present(std::move(options), [profile = profile_, ext, clearStorage](AlertResult result) {
         if (result.kind != AlertResultKind::Action || result.actionID != 1 ||
             !profile->pendingExtensionChanges.insert(ext.id).second) return;
         auto done = [profile, id = ext.id](bool ok, std::string error) {
@@ -420,7 +419,7 @@ void SafariumApp::drawExtensionSettingsPane(const ElementContext& ctx, DrawList&
         return lines;
     };
 
-    std::string desc = ext.description.empty() ? "Installed Manifest V3 Chromium extension." : ext.description;
+    std::string desc = ext.description.empty() ? "Installed browser extension." : ext.description;
     auto descLines = wrap(desc, textW, 12.5f, FontWeight::Regular);
     if (descLines.size() > 3) descLines.resize(3);
     float y = right.y + 42.f;

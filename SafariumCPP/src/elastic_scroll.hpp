@@ -49,7 +49,7 @@ public:
     bool isAnimatingKeyboardScroll() const { return keyboard_.has_value(); }
     bool isElasticInteractionActive() const;
 
-    static constexpr float kHyperbolicCoefficient = .55f;
+    static constexpr float kHyperbolicCoefficient = .48f;
     static float hyperbolicElasticDelta(float force, float viewport, float coefficient = kHyperbolicCoefficient);
     static float hyperbolicReboundDelta(float stretch, float viewport, float coefficient = kHyperbolicCoefficient);
     static float elasticDelta(float initialPosition, float initialVelocity, double elapsedTime);

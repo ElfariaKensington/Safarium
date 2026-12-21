@@ -5,6 +5,7 @@ cef=$2
 helper=$3
 client=$4
 shader=$5
+source_framework=$6
 root=$(cd "$(dirname "$0")/../.." && pwd)
 source "$root/scripts/macos-signing.sh"
 sign_id=$(safarium_signing_identity)
@@ -17,16 +18,17 @@ ditto "$root/SafariShell/Resources/Assets/Components" "$resources/Assets/Compone
 cp "$root/SafariShell/Resources/AppIcon.icns" "$shader" "$resources/"
 ln -sfn ../AppIcon.icns "$resources/Assets/AppIcon.icns"
 mkdir -p "$resources/en.lproj"
-if [[ ! -f "$resources/en.lproj/InfoPlist.strings" ]]; then
-    printf '%s\n' '"CFBundleDisplayName" = "Safarium";' '"CFBundleName" = "Safarium";' > "$resources/en.lproj/InfoPlist.strings"
-fi
+label=$(/bin/bash "$root/SafariumCPP/cmake/mac-branding.sh" "$app/Contents/Info.plist" "$resources")
+printf '"CFBundleName" = "%s";\n' "$label" > "$resources/InfoPlist.strings"
+cp "$resources/InfoPlist.strings" "$resources/en.lproj/InfoPlist.strings"
 cp "$client" "$app/Contents/MacOS/safarium-ai"
 for notice in LICENSE.txt CREDITS.html; do
     if [[ -f "$cef/$notice" ]]; then cp "$cef/$notice" "$resources/CEF-$notice"; fi
 done
 
 # Preserve framework symlinks and sign only the copies in this product.
-ditto "$cef/Release/Chromium Embedded Framework.framework" "$framework"
+# Mirror the selected layout when switching between flat and versioned frameworks.
+rsync -a --delete "$source_framework/" "$framework/"
 "$core/scripts/make-helper-bundles.sh" "$helper" "$frameworks"
 for lib in "$framework"/Libraries/*.dylib; do
     safarium_codesign --force --sign "$sign_id" "$lib"

@@ -865,7 +865,7 @@ void SafariumApp::drawSettingsForms(const ElementContext& ctx, DrawList& out, co
 
         settingsUI_.devAllowUnsignedCheck.draw(ctx, out);
         drawWrappedCaption(ctx, out, rendererRef_, colors, ctrlX + 24.f, sheet.y + 148.f, capMaxW,
-                           "Enables Chromium developer mode for local MV3 extension folders.");
+                           "Allows loading extensions from local folders.");
         settingsUI_.devSeparateDevToolsCheck.draw(ctx, out);
         settingsUI_.devDisableCacheCheck.draw(ctx, out);
         settingsUI_.devInspectBtn.draw(ctx, out);

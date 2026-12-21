@@ -50,15 +50,24 @@ void dashedBox(const ElementContext& c, DrawList& out, Rect r, Vec4 stroke, Vec4
 
 } // namespace
 
-void CustomizeSheet::open() {
+void CustomizeSheet::open(bool reduced) {
     clearPress();
     paletteOffset_ = 0;
     open_ = true;
+    reduced_ = reduced;
+    reveal_.animateTo(1.f, {.36f, Animation::timingCurve(.22f, 1, .36f, 1)}, reduced_);
 }
 
-void CustomizeSheet::dismiss() {
+void CustomizeSheet::dismiss(bool immediate) {
     clearPress();
     open_ = false;
+    reveal_.animateTo(0.f, {.24f, Animation::timingCurve(.40f, 0, 1, 1)}, immediate || reduced_);
+}
+
+void CustomizeSheet::tick(float dt, bool reduced) {
+    reduced_ = reduced;
+    if (reduced) reveal_.snap(open_ ? 1.f : 0.f);
+    else reveal_.tick(dt);
 }
 
 void CustomizeSheet::clearPress() {
@@ -301,9 +310,18 @@ void CustomizeSheet::drawDefault(const ElementContext& c, DrawList& out, Rendere
 
 void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& renderer,
                           BrowserToolbar& toolbar, Rect pane) {
-    if (!open_) return;
+    if (!isOpen()) return;
     layout(c, pane);
     if (card_.w <= 0 || card_.h <= 0) return;
+
+    // A pivot 12 / .025 points above the top combines the Swift sheet's
+    // 12-point slide and top-centered scale in a single transform.
+    const float progress = reveal_.value();
+    const float scale = lerpf(.975f, 1.f, progress);
+    const PopoverTransform xf{{card_.center().x, card_.y - 12.f / .025f}, scale, progress};
+    Rect clip = card_;
+    clip.y += 12.f * (1.f - progress) / scale;
+    const ScopedPopoverTransform transition(out, xf, reveal_.running() ? clip : Rect{});
 
     // Square joining edge at the toolbar and continuous lower sheet corners.
     Rect glassBox = {card_.x, card_.y - 22, card_.w, card_.h + 22};

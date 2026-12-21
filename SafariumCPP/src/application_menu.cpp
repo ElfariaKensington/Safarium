@@ -439,7 +439,7 @@ void SafariumApp::installApplicationMenu() {
     auto fullscreen = role("Enter Full Screen", MenuBarRole::ToggleFullScreen, key("f", false, false, true));
 #endif
     menu.menus.push_back({"view", "View", MenuBarRole::None, {
-        item("Customize Toolbar…", [](SafariumApp& app) { app.customizeSheet_.open(); }), separator,
+        item("Customize Toolbar…", [](SafariumApp& app) { app.bar_.onAction(BrowserToolbar::Action::CustomizeToolbar, -1); }), separator,
         submenu("Tab Layout", std::move(layouts)), favorites, separator,
         sidebar, item("Show Bookmarks Sidebar", bookmarksSidebar, key("1", false, false, true)),
         item("Show Reading List Sidebar", readingSidebar, key("2", false, false, true)), separator,

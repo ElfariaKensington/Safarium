@@ -18,6 +18,36 @@ using namespace safarium;
 using namespace lg;
 namespace fs = std::filesystem;
 
+static bool exerciseBackgroundInsertion(bool reduceMotion) {
+    SafariumApp app(true);
+    lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = reduceMotion});
+    app.settingsStore().data().tabLayout = "compact";
+    app.setViewport(1200, 800);
+    auto& bar = app.toolbar();
+    app.navigateActiveTab("safarium://history");
+    bar.layout(1200, 800);
+    const auto original = bar.tabRect(0);
+    app.openBackgroundTab("safarium://start");
+    if (bar.tabs.size() != 2 || bar.selected != 0) return false;
+    const auto start = bar.captureVisualTabRects();
+    const float target = bar.tabRect(1).w;
+    if (reduceMotion) return start[1].w == target && start[0].x == bar.tabRect(0).x;
+    if (start[1].w >= target || std::abs(start[0].x - original.x) > .1f) return false;
+    bar.tick(.045f);
+    const auto mid = bar.captureVisualTabRects();
+    if (mid[1].w <= start[1].w || mid[1].w >= target) return false;
+    app.openBackgroundTab("safarium://start");
+    if (bar.tabs.size() != 3 || bar.selected != 0) return false;
+    const auto resumed = bar.captureVisualTabRects();
+    if (std::abs(resumed[2].x - mid[1].x) > .1f || std::abs(resumed[2].w - mid[1].w) > .1f)
+        return false;
+    bar.tick(.4f);
+    const auto end = bar.captureVisualTabRects();
+    for (int i = 0; i < 3; ++i)
+        if (end[i].x != bar.tabRect(i).x || end[i].w != bar.tabRect(i).w) return false;
+    return bar.selected == 0 && bar.tabs[0].address == "safarium://history";
+}
+
 // Check key and pointer dispatch before starting Chromium so these synthetic URLs
 // never result in network requests.
 static bool exerciseAddressBar() {
@@ -255,6 +285,29 @@ static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& 
     if (!until([&] { return described->completed; }) || !described->success || fs::exists(packagePath) ||
         std::any_of(registry->extensions().begin(), registry->extensions().end(), [&](const auto& item) { return item.id == describedID; }))
         return fail("Described-extension removal did not clear its managed package and registry");
+    // Manual installation must reach the same converter as profile imports.
+    const auto legacy = page.parent_path() / "legacy-local-fixture";
+    fs::create_directory(legacy);
+    std::ofstream(legacy / "manifest.json") << R"({
+      "manifest_version":2,"name":"Legacy local fixture","version":"1.0",
+      "browser_action":{"default_title":"Legacy"},
+      "background":{"scripts":["legacy.js"],"persistent":false}
+    })";
+    std::ofstream(legacy / "legacy.js") << "chrome.runtime.onInstalled.addListener(() => {});";
+    auto legacyJob = std::make_shared<LocalExtensionInstall>(legacy,false,registry,[] {});
+    if (!until([&] { legacyJob->advance(); return legacyJob->finished(); }) || !legacyJob->error().empty()) {
+        std::cerr << legacyJob->error() << '\n';
+        return fail("Manual MV2 installation failed");
+    }
+    auto converted = std::find_if(registry->extensions().begin(),registry->extensions().end(),
+        [](const auto& ext) { return ext.name == "Legacy local fixture"; });
+    Json original, staged;
+    if (converted == registry->extensions().end() ||
+        !Json::loadFile((legacy/"manifest.json").string(),original) || original.get("manifest_version").asInt()!=2 ||
+        !Json::loadFile((fs::path(converted->path)/"manifest.json").string(),staged) ||
+        staged.get("manifest_version").asInt()!=3 || !staged.has("action") ||
+        staged.get("background").get("service_worker").asString().empty())
+        return fail("Manual MV2 conversion did not preserve the source and stage a working MV3 manifest");
     auto localFolder = page.parent_path() / "managed-extension-fixture";
     fs::create_directory(localFolder);
     std::ofstream(localFolder / "manifest.json") << R"({
@@ -854,8 +907,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             hdr.tick(.016f);
             frame.clear(); hdr.draw(context, frame, renderer);
             pill = selected();
-            if (!pill || pill->pressAmount > 0.f || pill->hdrPressShine > 0.f)
-                return fail("Tab/address capsule must have zero HDR press shine on mouse-down");
+            if (!pill || pill->pressAmount <= 0.f || pill->hdrPressShine <= 0.f)
+                return fail("Tab/address capsule must show HDR press shine on mouse-down");
             hdr.input(InputEvent::signal(InputEvent::Cancel));
             hdr.tick(.016f);
             frame.clear(); hdr.draw(context, frame, renderer);
@@ -3141,6 +3194,11 @@ static int exerciseDropProbe(SafariumApp& app, Renderer& renderer, const std::st
 int main(int argc, char** argv) {
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
+    if (!exerciseBackgroundInsertion(false) || !exerciseBackgroundInsertion(true)) {
+        std::cerr << "Background tab insertion failed\n";
+        fs::remove_all(dir);
+        return 1;
+    }
     if (!exerciseAddressBar()) {
         std::cerr << "Address bar dispatch failed\n";
         fs::remove_all(dir);

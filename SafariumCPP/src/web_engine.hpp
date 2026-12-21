@@ -193,6 +193,9 @@ public:
     virtual void sendMouseClick(int x, int y, int button, bool mouseUp, int clickCount, uint32_t modifiers = 0) = 0;
     virtual void sendMouseWheel(int x, int y, int deltaX, int deltaY) = 0;
     virtual void probeScrollState(int x, int y) {}
+    virtual void scrollToY(float y) {
+        executeJavaScript("window.scrollTo({top:" + std::to_string(y) + ",behavior:'instant'})");
+    }
     virtual void sendKeyEvent(int keyCode, uint32_t charCode, bool isDown, uint32_t modifiers, int nativeKeyCode = 0) = 0;
     virtual void sendKeyEventWithCommand(int keyCode, uint32_t charCode, uint32_t modifiers,
                                          const char* editCommand, int nativeKeyCode = 0) {

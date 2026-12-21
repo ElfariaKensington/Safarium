@@ -16,6 +16,10 @@ bool momentum(Scroll phase) {
     return phase == Scroll::MomentumBegan || phase == Scroll::MomentumChanged || phase == Scroll::MomentumEnded;
 }
 
+constexpr float momentumScale = .55f;
+// Absorb part of the impact before the velocity clamp, so fast flicks
+// no longer all produce the same maximum bounce.
+constexpr float edgeImpactTransfer = .70f;
 constexpr double pi = std::numbers::pi_v<double>;
 }
 
@@ -398,7 +402,7 @@ PullRefreshController::ScrollResult PullRefreshController::handleMomentum(float 
 
     if (sawMomentumBegan_ && !ended && dy > .5f && atTop && liveY <= 1) {
         const double dt = std::clamp(momentumInterval_, minEventInterval, maxEventInterval);
-        const float velocity = std::min(maxMidScrollMomentumVelocity, float(dy / dt));
+        const float velocity = momentumScale * std::min(maxMidScrollMomentumVelocity, edgeImpactTransfer * float(dy / dt));
         momentumBounceConsumed_ = true;
         sawMomentumBegan_ = false;
         const float maxOffset = holdOffsetY + std::max(minViewportLength, viewportHeight_) * maxExcessFraction;

@@ -3,6 +3,7 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -66,20 +67,31 @@ static bool setRunningDisplayName(NSString* name) {
     return asn && setInfo && key && *key && setInfo(-2, asn, *key, (CFStringRef)name, nullptr) == noErr;
 }
 
-// The Dock resolves the localized bundle name when it creates the tile.
-// Only update the dedicated resource in our writable, ad-hoc development app.
-static bool isAdHocBrowser(NSBundle* bundle) {
-    if (![bundle.bundleIdentifier isEqualToString:@"com.safarium.browser.cpp"]) return false;
+// Only update a local development build signed with the pinned identity.
+// Never downgrade a certificate-signed app to an ad-hoc signature.
+static NSString* brandingIdentity(NSBundle* bundle) {
+    if (![bundle.bundleIdentifier isEqualToString:@"com.safarium.browser.cpp"]) return nil;
     SecStaticCodeRef code = nullptr;
     if (SecStaticCodeCreateWithPath((CFURLRef)bundle.bundleURL, kSecCSDefaultFlags, &code) != errSecSuccess)
-        return false;
+        return nil;
     CFDictionaryRef info = nullptr;
     const auto status = SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info);
     CFRelease(code);
-    if (status != errSecSuccess) return false;
-    const auto flags = [((NSDictionary*)info)[(NSString*)kSecCodeInfoFlags] unsignedIntValue];
-    CFRelease(info);
-    return flags & kSecCodeSignatureAdhoc;
+    if (status != errSecSuccess) return nil;
+    NSDictionary* signing = [(NSDictionary*)info autorelease];
+    if ([signing[(NSString*)kSecCodeInfoFlags] unsignedIntValue] & kSecCodeSignatureAdhoc) return @"-";
+    NSArray* certificates = signing[(NSString*)kSecCodeInfoCertificates];
+    if (!certificates.count) return nil;
+    NSString* file = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/SafariumBuild/signing-identity"];
+    NSString* pin = [[NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (pin.length != 40) return nil;
+    NSData* leaf = [(NSData*)SecCertificateCopyData((SecCertificateRef)certificates.firstObject) autorelease];
+    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(leaf.bytes, (CC_LONG)leaf.length, digest);
+    NSMutableString* selector = [NSMutableString string];
+    for (auto byte : digest) [selector appendFormat:@"%02X", byte];
+    return [selector caseInsensitiveCompare:pin] == NSOrderedSame ? selector : nil;
 }
 
 static bool runSigningTool(NSArray<NSString*>* arguments) {
@@ -191,7 +203,8 @@ static bool updateDockPersistentLabel(NSString* bundleID, NSString* desiredLabel
 
 static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, NSImage* liveIcon) {
     NSBundle* bundle = NSBundle.mainBundle;
-    if (!isAdHocBrowser(bundle)) return;
+    NSString* identity = brandingIdentity(bundle);
+    if (!identity) return;
     NSFileManager* fm = NSFileManager.defaultManager;
     NSString* bundlePath = bundle.bundlePath;
     NSURL* contentsURL = [bundle.bundleURL URLByAppendingPathComponent:@"Contents" isDirectory:YES];
@@ -201,6 +214,7 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
     NSURL* stockIconURL = [resourcesURL URLByAppendingPathComponent:@"SafariAppIcon.icns"];
     NSURL* infoPlistURL = [contentsURL URLByAppendingPathComponent:@"Info.plist"];
 
+    if (!runSigningTool(@[@"--verify", @"--strict", bundlePath])) return;
     bool changed = false;
 
     // 1. Update both Resources/InfoPlist.strings and en.lproj/InfoPlist.strings with CFBundleName only.
@@ -213,7 +227,7 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
         if ([desiredStrings writeToURL:rootStringsURL atomically:YES]) changed = true;
     }
     NSData* prevStrings = [NSData dataWithContentsOfURL:infoStringsURL];
-    if (prevStrings && ![desiredStrings isEqual:prevStrings]) {
+    if (![desiredStrings isEqual:prevStrings]) {
         if ([desiredStrings writeToURL:infoStringsURL atomically:YES]) changed = true;
     }
 
@@ -276,7 +290,7 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
 
     if (changed) {
         NSArray* verify = @[@"--verify", @"--strict", bundlePath];
-        NSArray* sign = @[@"--force", @"--sign", @"-", @"--preserve-metadata=entitlements,flags", bundlePath];
+        NSArray* sign = @[@"--force", @"--sign", identity, @"--preserve-metadata=entitlements,flags,requirements", bundlePath];
         if (!runSigningTool(sign) || !runSigningTool(verify)) {
             if (prevRootStrings) [prevRootStrings writeToURL:rootStringsURL atomically:YES];
             if (prevStrings) [prevStrings writeToURL:infoStringsURL atomically:YES];
@@ -411,6 +425,13 @@ void applyMacAppAppearance(const std::string& name, bool stockIcon) {
             NSApp.dockTile.contentView = nil;
             NSApp.applicationIconImage = nil;
             [NSApp.dockTile display];
+        }
+        // Isolated profiles can style their own running instance, but must not
+        // re-sign the shared bundle or rename the user's pinned Dock tile.
+        const char* profileDir = std::getenv("SAFARIUM_PROFILE_DIR");
+        if (profileDir && *profileDir) {
+            [displayName release];
+            return;
         }
         NSData* stockICNS = (stockIcon && icon) ? [makeICNSData(icon) retain] : nil;
         NSImage* retainedIcon = [icon retain];

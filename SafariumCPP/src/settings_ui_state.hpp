@@ -1,5 +1,6 @@
 #pragma once
 #include "elements.hpp"
+#include "browser_alert.hpp"
 #include <string>
 #include <unordered_map>
 
@@ -121,7 +122,7 @@ struct SettingsUIState {
     // Shared Settings chrome
     lg::GlassButton helpBtn{};
     lg::GlassButton doneBtn{};
-    lg::AlertPresenter helpAlert{};
+    BrowserAlert helpAlert{};
 
     // Privacy Report window
     lg::GlassButton reportSettingsBtn{};

@@ -3,6 +3,12 @@
 set(shell "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell")
 set(core "${CMAKE_CURRENT_SOURCE_DIR}/../BrowserCore")
 set(framework "${SAFARIUM_CEF_ROOT}/Release/Chromium Embedded Framework.framework")
+# Use the same codec-enabled runtime as the Swift shell for the bundled SDK.
+set(custom_framework "${core}/third_party/custom-chromium/Chromium Embedded Framework.framework")
+if("${SAFARIUM_CEF_ROOT}" STREQUAL "${core}/third_party/cef" AND EXISTS "${custom_framework}/Chromium Embedded Framework")
+    set(framework "${custom_framework}")
+endif()
+message(STATUS "Safarium macOS runtime: ${framework}")
 if(NOT EXISTS "${framework}/Chromium Embedded Framework")
     message(FATAL_ERROR "Missing macOS CEF framework: ${framework}")
 endif()
@@ -10,7 +16,13 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shell}/Info.pl
 file(READ "${shell}/Info.plist" plist)
 string(REPLACE "<string>com.safarium.browser</string>" "<string>com.safarium.browser.cpp</string>" plist "${plist}")
 set(bundle_plist "${CMAKE_CURRENT_BINARY_DIR}/SafariumCPP-Info.plist.in")
-file(CONFIGURE OUTPUT "${bundle_plist}" CONTENT "${plist}" @ONLY)
+set(branding_script "${CMAKE_CURRENT_LIST_DIR}/mac-branding.sh")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${branding_script}")
+file(CONFIGURE OUTPUT "${bundle_plist}.tmp" CONTENT "${plist}" @ONLY)
+execute_process(COMMAND /bin/bash "${branding_script}" "${bundle_plist}.tmp"
+    "${CMAKE_CURRENT_BINARY_DIR}/Safarium.app/Contents/Resources"
+    OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+configure_file("${bundle_plist}.tmp" "${bundle_plist}" COPYONLY)
 set_target_properties(SafariumCPP PROPERTIES
     MACOSX_BUNDLE TRUE OUTPUT_NAME Safarium
     MACOSX_BUNDLE_INFO_PLIST "${bundle_plist}"
@@ -34,7 +46,7 @@ endif()
 
 set(package_script "${CMAKE_CURRENT_LIST_DIR}/package-macos.sh")
 set_property(TARGET SafariumCPP APPEND PROPERTY LINK_DEPENDS
-    "${package_script}" "${core}/scripts/make-helper-bundles.sh"
+    "${package_script}" "${branding_script}" "${core}/scripts/make-helper-bundles.sh"
     "${core}/../scripts/macos-signing.sh"
     "${framework}/Chromium Embedded Framework" "${SAFARIUM_SHADER_FILE}"
     "${bundle_plist}" "${shell}/Resources/AppIcon.icns" "${core}/Safarium.entitlements"
@@ -42,6 +54,6 @@ set_property(TARGET SafariumCPP APPEND PROPERTY LINK_DEPENDS
 add_custom_command(TARGET SafariumCPP POST_BUILD
     COMMAND /bin/bash "${package_script}" "$<TARGET_BUNDLE_DIR:SafariumCPP>"
         "${SAFARIUM_CEF_ROOT}" "$<TARGET_FILE:SafariumCPPHelper>"
-        "$<TARGET_FILE:SafariumAIClient>" "${SAFARIUM_SHADER_FILE}"
+        "$<TARGET_FILE:SafariumAIClient>" "${SAFARIUM_SHADER_FILE}" "${framework}"
     COMMENT "Bundling and signing Safarium.app" VERBATIM)
 install(TARGETS SafariumCPP BUNDLE DESTINATION .)

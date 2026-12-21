@@ -792,6 +792,16 @@ int main() {
         sendPtr(InputEvent::MouseDown, tab2Center);
         sendPtr(InputEvent::MouseMove, {tab2Center.x, tab2Center.y + 80.f});
         for (int f = 0; f < 20; ++f) srcBar.tick(0.016f);
+        {
+            ElementContext c{};
+            Renderer renderer;
+            DrawList frame;
+            srcBar.draw(c, frame, renderer);
+            const auto sourcePills = std::count_if(frame.glassMain.begin(), frame.glassMain.end(),
+                [](const auto& glass) { return glass.tabContact > 0.f; });
+            check(srcBar.dragDetached() && sourcePills == 1,
+                  "A detached inactive tab leaves only the selected pill in the source track");
+        }
         sendPtr(InputEvent::MouseUp, {tab2Center.x, tab2Center.y + 80.f});
         check(detachedCalled && capturedWidth0 == initialWidth0,
               "Detach reflow starts from the original tab width");
@@ -1108,12 +1118,25 @@ int main() {
             check(hasCircle(actionDown) && std::abs(actionDown.uiMainRects.front().fillColor.w -
                   pressedFrame.uiMainRects.front().fillColor.w) < .0001f,
                   "Action and sidebar circles transmit the same press shine");
+            const Rect cell = actions.cell(0);
             const auto away = actions.cell(int(actions.buttons.size()) - 1).center();
             const auto dragged = actionFrame(-1, 0, away);
-            const auto settling = actionFrame(-1, -1, away);
-            check(!hasCircle(dragged) && dragged.glassMain.at(0).pointerX == target.x &&
-                  settling.glassMain.at(0).pointerX == target.x && settling.glassMain.at(0).pressAmount > 0,
-                  "Wide group shine stays on the captured cell through drag-out and release");
+            const Vec2 below{target.x, cell.bottom() + 60};
+            const auto moved = actionFrame(-1, 0, below);
+            auto pinned = [&](const DrawList& frame) {
+                const auto& g = frame.glassMain.at(0);
+                return std::abs(g.pointerX - cell.right()) < .001f && std::abs(g.pointerY - target.y) < .001f;
+            };
+            check(!hasCircle(dragged) && pinned(dragged) && pinned(moved) &&
+                  moved.glassMain.at(0).shapes[0].cy > cell.center().y,
+                  "Shine stays at the first exit while the toolbar follows the drag");
+            const Vec2 inside{target.x + 2, target.y};
+            const auto back = actionFrame(0, 0, inside);
+            check(back.glassMain.at(0).pointerX == inside.x, "Shine resumes tracking on re-entry");
+            actionFrame(-1, 0, away);
+            const auto settling = actionFrame(-1, -1, below);
+            check(pinned(settling) && settling.glassMain.at(0).pressAmount > 0,
+                  "Wide group shine fades at the exit point after release");
             group.tick(.016f, 0, -1, c.mouse);
             DrawList released;
             group.draw(c, released);
@@ -1162,26 +1185,84 @@ int main() {
             check(drawButton().toolbarSurface != 2, "Refractive controls retain their own material");
         }
 
-        // Regression: BrowserToolbar tabs emit zero HDR press shine on mouse-down (standalone & compact).
-        auto checkNoTabPressShine = [&](BrowserToolbar& tb, const char* label) {
+        auto checkTabPressShine = [&](BrowserToolbar& tb, bool editor) {
             tb.layout(1200, 800);
-            Rect r = tb.tabRect(0);
-            auto mv = InputEvent::signal(InputEvent::MouseMove); mv.x = r.center().x; mv.y = r.center().y; tb.input(mv);
-            auto md = InputEvent::signal(InputEvent::MouseDown); md.x = r.center().x; md.y = r.center().y; tb.input(md);
-            ElementContext c{}; c.vpW = 1200; c.vpH = 800; c.windowActive = true; c.displayHeadroom = 2.0f;
-            DrawList dl; Renderer dummy;
-            tb.draw(c, dl, dummy);
-            bool anyPress = false;
-            for (const auto& g : dl.glassMain)
-                if (g.pressAmount > 0.001f && g.hdrPressShine > 0.001f) anyPress = true;
-            check(!anyPress, label);
+            if (editor) tb.focusAddress();
+            const auto p = tb.tabRect(0).center();
+            ElementContext c{};
+            c.vpW = 1200; c.vpH = 800; c.windowActive = true; c.displayHeadroom = 2.f;
+            Renderer dummy;
+            auto send = [&](InputEvent::Type type, float x, float y) {
+                auto event = InputEvent::signal(type);
+                event.x = x; event.y = y;
+                c.mouse = {x, y};
+                tb.input(event);
+                tb.tick(.016f);
+                DrawList dl;
+                tb.draw(c, dl, dummy);
+                for (auto list : {&dl.glassMain, &dl.glassOverlay})
+                    for (const auto& g : *list)
+                        if (g.pressAmount > 0 && g.hdrPressShine > 0) return g;
+                return GlassCmdGPU{};
+            };
+            send(InputEvent::MouseMove, p.x, p.y);
+            auto down = send(InputEvent::MouseDown, p.x, p.y);
+            check(down.pressAmount > 0, "Press lights the tab or address field");
+            auto edge = send(InputEvent::MouseMove, p.x, p.y + 28);
+            auto far = send(InputEvent::MouseMove, p.x + 36, p.y + 44);
+            for (const auto& g : {edge, far}) {
+                if (tb.dragging()) {
+                    check(g.pressAmount == 0, "Dragging a browser tab emits no HDR press shine");
+                } else {
+                    auto shape = g.shapes[0];
+                    check(g.pressAmount > 0 && std::abs(g.pointerY - shape.cy - shape.hy) < .01f &&
+                          std::abs(g.pointerX - shape.cx) < .01f, "Held address field shine stays at its local exit");
+                }
+            }
+            check(send(InputEvent::Cancel, p.x, p.y).pressAmount == 0, "Cancelling clears the held light");
         };
-        BrowserToolbar singleBar;
-        singleBar.tabs = {{"GitHub", "https://github.com"}};
-        checkNoTabPressShine(singleBar, "Standalone tab mouse-down has zero HDR press shine");
-        BrowserToolbar multiBar;
-        multiBar.tabs = {{"GitHub", "https://github.com"}, {"Apple", "https://apple.com"}};
-        checkNoTabPressShine(multiBar, "Compact multi-tab mouse-down has zero HDR press shine");
+        for (auto layout : {"compact", "separate"}) {
+            BrowserToolbar bar;
+            bar.tabLayout = layout;
+            bar.tabs = {{"GitHub", "https://github.com"}, {"Apple", "https://apple.com"}};
+            checkTabPressShine(bar, false);
+            checkTabPressShine(bar, true);
+        }
+
+        auto checkDragWithoutShine = [&](auto& strip, BrowserToolbar& toolbar, Vec2 delta) {
+            const auto start = strip.tabRect(1).center();
+            auto down = InputEvent::signal(InputEvent::MouseDown);
+            down.x = start.x; down.y = start.y;
+            strip.input(down, toolbar);
+            auto move = InputEvent::signal(InputEvent::MouseMove);
+            move.x = start.x + delta.x; move.y = start.y + delta.y;
+            strip.input(move, toolbar);
+            strip.tick(.016f);
+            check(strip.dragging(), "Tab reorder entered its drag state");
+            ElementContext c{};
+            c.displayHeadroom = 2.f;
+            c.mouse = {move.x, move.y};
+            Renderer renderer;
+            DrawList frame;
+            strip.draw(c, frame, renderer, toolbar);
+            bool shine = false;
+            for (auto list : {&frame.glassMain, &frame.glassOverlay})
+                for (const auto& g : *list)
+                    shine |= (g.pressAmount > 0 && g.hdrPressShine > 0) ||
+                             (g.hoverAmount > 0 && g.hdrHoverShine > 0);
+            check(!shine, "Reordering tab strips never emits HDR pointer shine");
+            strip.input(InputEvent::signal(InputEvent::Cancel), toolbar);
+        };
+        BrowserToolbar stripBar;
+        stripBar.tabs = {{"One", "https://one.example"}, {"Two", "https://two.example"},
+                         {"Three", "https://three.example"}};
+        stripBar.layout(1200, 800);
+        safarium::SeparateStrip strip;
+        strip.layout({0, 52, 1200, safarium::SeparateStrip::kHeight}, stripBar);
+        checkDragWithoutShine(strip, stripBar, {20.f, 0.f});
+        safarium::VerticalRail rail;
+        rail.layout({0, 0, safarium::VerticalRail::width, 800}, stripBar);
+        checkDragWithoutShine(rail, stripBar, {0.f, 20.f});
 
         // Regression: ModalSheet plays symmetric close animation while isRendered() remains true.
         ModalSheet sheet;

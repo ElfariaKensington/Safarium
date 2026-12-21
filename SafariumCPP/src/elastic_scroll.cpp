@@ -34,7 +34,7 @@ float ElasticScrollEngine::hyperbolicReboundDelta(float stretch, float viewport,
 }
 float ElasticScrollEngine::elasticDelta(float initialPosition, float initialVelocity, double elapsedTime) {
     const double t = std::max(0., elapsedTime);
-    return float((initialPosition - .31 * initialVelocity * t) * std::exp(-12.5 * t));
+    return float((initialPosition - .27 * initialVelocity * t) * std::exp(-12.5 * t));
 }
 bool ElasticScrollEngine::isOverscrolling() const { return std::abs(stretch_) > .01f; }
 bool ElasticScrollEngine::isElasticInteractionActive() const { return isOverscrolling() || animation_ || keyboard_; }

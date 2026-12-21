@@ -318,7 +318,11 @@ static BOOL SXRunUnzipTool(NSString *zipPath, NSString *destDir, NSError **outEr
   return NO;
 }
 
-static BOOL SXUnpackZipDataToDirectory(NSData *zipData, NSString *destDir, NSError **outError) {
+static BOOL SXUnpackZipDataToDirectory(NSData *zipData, NSString *destDir, NSError **outError,
+                                       void (^validateZip)(NSData *) = nil,
+                                       void (^validateTree)(NSString *) = nil,
+                                       NSData **nestedPublicKey = nil) {
+  if (validateZip) validateZip(zipData);
   NSFileManager *fm = [NSFileManager defaultManager];
   NSString *tmpZip = [NSTemporaryDirectory()
       stringByAppendingPathComponent:
@@ -341,6 +345,8 @@ static BOOL SXUnpackZipDataToDirectory(NSData *zipData, NSString *destDir, NSErr
     [fm removeItemAtPath:destDir error:nil];
     return NO;
   }
+
+  if (validateTree) validateTree(destDir);
 
   // Unwrap up to 3 levels of nested wrapper folders or nested .zip/.crx archives
   // (e.g. a .crx that is a ZIP containing an inner extension .zip or subfolder).
@@ -384,7 +390,10 @@ static BOOL SXUnpackZipDataToDirectory(NSData *zipData, NSString *destDir, NSErr
     if ([ext isEqualToString:@"zip"] || [ext isEqualToString:@"crx"]) {
       NSData *nestedRaw = [NSData dataWithContentsOfFile:innerPath];
       if (!nestedRaw) break;
-      NSData *nestedZip = SXExtractZipFromCRXData(nestedRaw, nil, nil, nil);
+      NSData *innerKey = nil;
+      NSData *nestedZip = SXExtractZipFromCRXData(nestedRaw, nil, &innerKey, nil);
+      if (nestedPublicKey && !*nestedPublicKey && innerKey) *nestedPublicKey = innerKey;
+      if (nestedZip && validateZip) validateZip(nestedZip);
       if (!nestedZip) break;
       NSString *nestedTmp = [NSTemporaryDirectory()
           stringByAppendingPathComponent:
@@ -395,6 +404,7 @@ static BOOL SXUnpackZipDataToDirectory(NSData *zipData, NSString *destDir, NSErr
       [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
       BOOL nestedOK = SXRunUnzipTool(nestedTmp, destDir, outError);
       [fm removeItemAtPath:nestedTmp error:nil];
+      if (nestedOK && validateTree) validateTree(destDir);
       if (!nestedOK) {
         [fm removeItemAtPath:destDir error:nil];
         return NO;

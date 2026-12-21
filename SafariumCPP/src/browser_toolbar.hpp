@@ -23,7 +23,8 @@ class ToolbarGroup {
     Rect cell(int i) const;
     int hit(Vec2 p) const;
     void tick(float dt, int hovered, int pressed, std::optional<Vec2> pointer = {}, bool reducedMotion = false);
-    void draw(const ElementContext &, DrawList &) const;
+    void draw(const ElementContext &, DrawList &, float wiggleTime = -1.f,
+              int extensionStart = -1, float extensionTime = -1.f) const;
 
   private:
     friend class BrowserToolbar;
@@ -262,6 +263,8 @@ class BrowserToolbar {
     void drawWindowLights(const ElementContext&, DrawList&) const;
     bool recentMenu_ = false;
     bool reducedMotion_ = false;
+    float customizeTime_ = 0;
+    float wiggleTime(float phase) const { return customizing && !reducedMotion_ ? customizeTime_ + phase : -1.f; }
     bool standaloneDragCancelled_ = false;
     float popupRoom_ = 0;
     float downloadBounceElapsed_ = 1.f;
@@ -290,6 +293,7 @@ class BrowserToolbar {
     std::vector<Rect> previousSlots_;
     void beginSwitch(int i);
     TabDrag drag_;
+    lg::GlassShineAnchor tabShine_;
     std::vector<Rect> dragSlots_;
     std::vector<Rect> detachSlots_;
     Rect dragHomeRect_{};

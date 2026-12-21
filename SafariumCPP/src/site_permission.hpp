@@ -6,46 +6,105 @@ namespace safarium {
 // Portable counterpart to the AppKit site permission sheet.
 class SitePermissionDialog {
     std::string question_, detail_;
+    std::vector<lg::AlertAction> actions_;
+    std::unique_ptr<lg::TextField> field_;
+    std::optional<lg::AlertSuppression> suppression_;
+    lg::Rect check_{};
+    bool pendingFocus_ = false, selectAll_ = false;
     lg::Image icon_;
-    std::function<void(bool)> reply_;
+    lg::AlertCompletion reply_;
     lg::Rect buttons_[2]{}, body_{};
     int down_ = -1, focus_ = -1;
     float offset_ = 0, limit_ = 0;
 
-    void finish(bool allow) {
+    void finish(bool confirmed) {
         auto reply = std::move(reply_);
+        lg::AlertResult result;
+        const size_t index = confirmed ? 0 : 1;
+        if (index < actions_.size()) result.actionID = actions_[index].id;
+        if (confirmed) {
+            result.kind = lg::AlertResultKind::Action;
+            if (field_) result.promptText = field_->value();
+            result.suppressionChecked = suppression_ && suppression_->checked;
+        }
         dismiss();
-        if (reply) reply(allow);
+        if (reply) reply(std::move(result));
     }
 
 public:
     bool isRendered() const { return bool(reply_); }
+    std::string promptText() const { return field_ ? field_->value() : std::string{}; }
     void dismiss() { *this = {}; }
     void present(lg::Image icon, std::string question, std::string detail, std::function<void(bool)> reply) {
+        lg::AlertOptions options;
+        options.headline = std::move(question);
+        options.informativeText = std::move(detail);
+        options.actions = {{1, "Allow", lg::AlertActionRole::Default}, {2, "Don’t Allow", lg::AlertActionRole::Cancel}};
+        presentAlert(std::move(icon), options, [reply = std::move(reply)](lg::AlertResult result) {
+            reply(result.kind == lg::AlertResultKind::Action);
+        });
+    }
+    void presentAlert(lg::Image icon, const lg::AlertOptions& options, lg::AlertCompletion reply) {
         dismiss();
+        actions_ = options.actions;
         icon_ = std::move(icon);
-        question_ = std::move(question);
-        detail_ = std::move(detail);
+        question_ = options.headline;
+        detail_ = options.informativeText;
+        suppression_ = options.suppression;
+        if (options.prompt) {
+            field_ = std::make_unique<lg::TextField>();
+            field_->overlay = true;
+            field_->config.showClearButton = false;
+            if (options.prompt->secure) field_->enableSecureEntry();
+            field_->setValue(options.prompt->initialText);
+            field_->placeholder = options.prompt->placeholder;
+            pendingFocus_ = true;
+            selectAll_ = options.prompt->selectOnOpen;
+        }
         reply_ = std::move(reply);
     }
 
-    void input(const lg::InputEvent& e) {
+    void input(const lg::InputEvent& e, float seconds = 0) {
         using namespace lg;
         if (!reply_) return;
         using E = InputEvent;
         Vec2 point{e.x, e.y};
         int hit = buttons_[0].w > 0 && buttons_[0].contains(point) ? 0 :
                   buttons_[1].w > 0 && buttons_[1].contains(point) ? 1 : -1;
+        if (suppression_ && check_.contains(point) && e.type == E::MouseDown) {
+            suppression_->checked = !suppression_->checked;
+            return;
+        }
         if (e.type == E::FocusLost || e.type == E::Cancel) down_ = -1;
         if (e.type == E::MouseDown) down_ = hit;
         if (e.type == E::MouseUp && std::exchange(down_, -1) == hit && hit >= 0) finish(hit == 1);
         if (e.type == E::Scroll && body_.contains(point))
             offset_ = clampf(offset_ - e.dy * (e.precise ? 1.f : 30.f), 0, limit_);
+        if (field_ && (e.type != E::KeyDown ||
+            (e.keyCode != KeyCode::Escape && e.keyCode != KeyCode::Return && e.keyCode != KeyCode::KeypadEnter &&
+             e.keyCode != KeyCode::Tab))) {
+            if (e.type == E::MouseDown && field_->frame.contains(point)) focus_ = -1;
+            if (focus_ < 0) field_->input(e,seconds);
+        }
         if (e.type != E::KeyDown) return;
         if (e.keyCode == KeyCode::Escape) return finish(false);
         if (e.cmd || e.ctrl || e.alt) return;
-        if (e.keyCode == KeyCode::Tab) focus_ = focus_ < 0 ? int(e.shift) : 1 - focus_;
-        if (e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter) return finish(focus_ != 0);
+        if (e.keyCode == KeyCode::Tab) {
+            const int count = int(actions_.size()) + int(bool(field_ || suppression_));
+            const int start = actions_.size() == 1 ? 1 : 0;
+            if (focus_ < start) focus_ = e.shift ? start + count - 1 : start;
+            else focus_ = start + (focus_ - start + (e.shift ? count - 1 : 1)) % count;
+            if (field_) {
+                if (focus_ == 2) { focus_ = -1; field_->focus(); }
+                else field_->blur();
+            }
+            return;
+        }
+        if (focus_ == 2 && suppression_ && e.ch == ' ') {
+            suppression_->checked = !suppression_->checked;
+            return;
+        }
+        if (e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter) return finish(focus_ == 1 || (focus_ < 0 && actions_.front().role != AlertActionRole::Destructive));
         if (e.ch == ' ' && focus_ >= 0) finish(focus_ == 1);
     }
 
@@ -76,8 +135,10 @@ public:
         auto title = wrap(question_, 13, FontWeight::Semibold);
         auto detail = wrap(detail_, 12, FontWeight::Regular);
         float height = 80 + 16 * title.size() + (detail.empty() ? 0 : 8 + 15 * detail.size());
-        bool stack = inner < 190;
-        float footer = stack ? 96 : 62;
+        const bool single = actions_.size() == 1;
+        bool stack = !single && inner < 190;
+        float accessory = field_ || suppression_ ? 36.f : 0.f;
+        float footer = (stack ? 96 : 62) + accessory;
         float h = std::min(height + footer + 18, c.vpH - 16);
         lg::Rect box{std::round((c.vpW-width)/2), std::round((c.vpH-h)/2), width, h};
         body_ = {box.x+16,box.y+18,inner,std::max(0.f,h-footer-18)};
@@ -103,17 +164,34 @@ public:
             putTextCmd(c,out,line,x,y+7,12,FontWeight::Regular,theme.textSecondary,0,2,clip);
             y += 15;
         }
-        float w = stack ? inner : (inner-8)/2;
-        for (int i=0;i<2;++i) {
+        if (field_) {
+            field_->frame = {body_.x,body_.bottom()+4,inner,28};
+            if (pendingFocus_) {
+                field_->focus();
+                if (selectAll_) field_->editor.selectAll(c.time);
+                pendingFocus_ = false;
+            }
+            field_->draw(c,out,renderer);
+        }
+        if (suppression_) {
+            check_ = {body_.x,body_.bottom()+8,inner,20};
+            ControlState state;
+            state.focused = focus_ == 2;
+            drawCheckbox(c,out,theme,check_.x,check_.y,suppression_->checked,suppression_->title,
+                         {check_.x,check_.y,check_.w,check_.h},nullptr,state,false,true);
+        }
+        float w = stack || single ? inner : (inner-8)/2;
+        for (int i=single ? 1 : 0;i<2;++i) {
             auto& r = buttons_[i];
-            r = {body_.x+(stack ? 0 : i*(w+8)),box.bottom()-44-(stack && !i ? 34 : 0),w,28};
+            r = {body_.x+(stack || single ? 0 : i*(w+8)),box.bottom()-44-(stack && !i ? 34 : 0),w,28};
             ControlState state;
             state.focused = focus_ == i && c.windowActive;
             state.hovered = r.contains(c.mouse) && c.windowActive;
             state.pressed = state.hovered && down_ == i;
             auto bg = i ? (state.pressed ? theme.accentBlueClicked : theme.accentBlue)
                         : (state.pressed ? theme.borderedClicked : theme.borderedIdle);
-            drawPushButton(c,out,r,i ? "Allow" : "Don’t Allow",bg,i ? Vec4::hex(0xffffff) : theme.textPrimary,
+            const auto& label = actions_[1-i].title;
+            drawPushButton(c,out,r,label,bg,i ? Vec4::hex(0xffffff) : theme.textPrimary,
                            {box.x,box.y,width,h},true,14,nullptr,state);
         }
     }

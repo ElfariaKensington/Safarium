@@ -109,15 +109,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: d4f0e59b2e77be1b73a6e37b1e3213408be7146e
+          ref: f7cb43504573e66f65e8d02c0479772a8b2560f0
           path: LiquidGlassCPP
-
-      - name: Apply Safarium glass rendering changes
-        shell: bash
-        run: |
-          set -euo pipefail
-          git show HEAD:SafariumCPP/cmake/liquid-glass-rendering.patch | git -C LiquidGlassCPP apply --cached --unidiff-zero -
-          git -C LiquidGlassCPP checkout-index --all --force
 
       - name: Cache Windows CEF
         id: cache-cef
@@ -222,15 +215,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: d4f0e59b2e77be1b73a6e37b1e3213408be7146e
+          ref: f7cb43504573e66f65e8d02c0479772a8b2560f0
           path: LiquidGlassCPP
-
-      - name: Apply Safarium glass rendering changes
-        shell: bash
-        run: |
-          set -euo pipefail
-          git show HEAD:SafariumCPP/cmake/liquid-glass-rendering.patch | git -C LiquidGlassCPP apply --cached --unidiff-zero -
-          git -C LiquidGlassCPP checkout-index --all --force
 
       - name: Install Linux build dependencies
         run: |

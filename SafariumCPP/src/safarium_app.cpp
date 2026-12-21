@@ -7,6 +7,7 @@
 #ifdef __APPLE__
 #include "extension_runtime_mac.hpp"
 #include "site_permission_mac.hpp"
+#include "web_scroller_mac.hpp"
 extern "C" void SafariumExtensionPopupSize(const char*, int*, int*, bool);
 #endif
 #include "tab_drop_window.hpp"
@@ -514,6 +515,17 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
       bookmarksStore_(profile_->bookmarks), distractionStore_(profile_->distractionControl),
       extensionStore_(profile_->extensions), tabGroupStore_(profile_->tabGroups),
       downloadsStore_(profile_->downloads), privateMode_(privateMode) {
+    for (auto* alert : {&extensionManagementAlert_, &settingsUI_.helpAlert, &clearHistoryHelpAlert_,
+                        &jsAlert_, &aiGateAlert_, &privatePreferenceAlert_}) {
+        alert->icon = [this] { return currentAppIcon(); };
+#ifdef __APPLE__
+        alert->nativeWindow = [this]() -> std::optional<intptr_t> {
+            if (!profile_->nativeLifecycle) return std::nullopt;
+            if (privateLocked_ || profile_->activeKeyWindow != this) return 0;
+            return focusedTabWindow();
+        };
+#endif
+    }
     windowCfg_.forwardCloseShortcut = true;
     windowCfg_.animateWindowVisibility = false;
     windowCfg_.title = settingsStore_.data().effectiveAppName();
@@ -679,6 +691,7 @@ SafariumApp::~SafariumApp() {
 void SafariumApp::closeWebTabs(bool stopNotifications) {
 #ifdef __APPLE__
     extensions::closePanel(this);
+    SafariumRemoveWebScroller(this);
 #endif
     if (fullscreenHost_) fullscreenHost_->cancelImmediately();
     aiSettingsPane_.close();
@@ -757,10 +770,11 @@ void SafariumApp::saveSession() {
 static void appendExtensionMenu(std::vector<ContextMenu::Item>& out, const std::string& id,
                                 const std::vector<extensions::MenuItem>& items) {
     for (const auto& item : items) {
-        ContextMenu::Item row{item.separator ? "-" : item.title, 0, item.enabled};
+        if (item.separator) { out.emplace_back(); continue; }
+        ContextMenu::Item row{item.title, 0, item.enabled};
         row.checked = item.checked;
         if (!item.children.empty()) appendExtensionMenu(row.children, id, item.children);
-        else if (!item.separator) row.action = [id, key=item.id] { extensions::click(id, key); };
+        else row.action = [id, key=item.id] { extensions::click(id, key); };
         out.push_back(std::move(row));
     }
 }
@@ -827,17 +841,17 @@ void SafariumApp::refreshExtensionButtons() {
         if (submenu.children.empty()) {
             submenu.children.push_back({"Open " + ext->name});
             submenu.children.back().action = [this, index] { setExtensionPopoverIdx(index); };
-            submenu.children.push_back({"-"});
+            submenu.addSeparator();
             submenu.children.push_back({"Version " + ext->version, 0, false});
         }
         rows.push_back(std::move(submenu));
-        rows.push_back({"-"});
+        rows.emplace_back();
         if (!privateMode_ && std::filesystem::exists(std::filesystem::path(ext->path) / "safarium-described-extension.json")) {
             rows.push_back({"Edit Extension…"});
             rows.back().action = [this, index] { if (auto* e = toolbarExtensionForSlot(index)) openDescribedEditor(*e); };
         }
         rows.push_back(std::move(manage));
-        rows.push_back({"-"});
+        rows.emplace_back();
         rows.push_back({"Customize Toolbar…"});
         rows.back().action = [this] { bar_.onAction(BrowserToolbar::Action::CustomizeToolbar, 0); };
     };
@@ -1478,11 +1492,15 @@ void SafariumApp::setupToolbar() {
             setExtensionPopoverIdx((activeExtensionPopoverIdx_ == idx) ? -1 : idx);
             break;
         case A::CustomizeToolbar:
+            if (customizeSheet_.presented()) {
+                customizeSheet_.dismiss();
+                break;
+            }
             dismissPopovers();
             bar_.dismissTabPreview();
             bar_.customizing = true;
             bar_.layout(vpW_, vpH_);
-            customizeSheet_.open();
+            customizeSheet_.open(prefersReducedMotion());
             break;
         case A::ManageExtension:
             if (auto* ext = toolbarExtensionForSlot(idx))
@@ -3482,10 +3500,77 @@ void SafariumApp::dropDetachedTab(int index) {
 }
 
 void SafariumApp::openLinkInTab(uint64_t opener, const std::string& url, bool activate) {
+    if (!activate) return openBackgroundLinks(opener, {&url, 1});
     int parent = findTabIndexBySlotId(opener);
     if (parent < 0 || url.empty()) return;
     int at = parent + 1;
     while (at < int(bar_.tabs.size()) && bar_.tabs[at].pinned) ++at;
+    insertLinkTab(opener, at, url, true);
+}
+
+void SafariumApp::openBackgroundLinks(uint64_t opener, std::span<const std::string> urls,
+                                      std::optional<Vec2> drop) {
+    const int parent = findTabIndexBySlotId(opener);
+    if (parent < 0 || urls.empty()) return;
+    const int count = int(bar_.tabs.size());
+    int at = parent + 1;
+    while (at < count && bar_.tabs[at].pinned) ++at;
+
+    // Capture presentation positions so a second click continues the current reflow.
+    const bool animate = !prefersReducedMotion() && !webFullscreen_;
+    std::vector<Rect> slots;
+    std::vector<float> rows;
+    if (animate) {
+        if (railWidth_ > 0) rows = verticalRail_.currentVisualY();
+        else if (stripHeight_ > 0) slots = separateStrip_.currentSlots();
+        else if (bar_.tabLayout == "compact") slots = bar_.captureVisualTabRects();
+    }
+    for (auto it = urls.rbegin(); it != urls.rend(); ++it)
+        if (!it->empty()) insertLinkTab(opener, at, *it, false);
+    const int added = int(bar_.tabs.size()) - count;
+    if (added <= 0) return;
+    syncTabLayout();
+    bar_.layout(vpW_, vpH_);
+    layoutAlternateTabs();
+    // Read final strip geometry even when layout just created a zero-width slot.
+    // With Reduce Motion this is also the frame that stays on screen.
+    if (stripHeight_ > 0) separateStrip_.finishReflow();
+    requestImmediateFrame();
+    if (!animate) return;
+
+    if (railWidth_ > 0) {
+        // The rail and separate strip are hidden until the second tab opens.
+        if (rows.empty() && count == 1) rows.push_back(verticalRail_.tabRect(0).y);
+        if (int(rows.size()) != count) return;
+        const float y = drop ? drop->y - VerticalRail::rowSize * .5f
+                             : verticalRail_.tabRect(at).y - VerticalRail::rowSize * .5f;
+        if (drop && added == 1) verticalRail_.beginDropReflow(std::move(rows), at, y);
+        else {
+            rows.insert(rows.begin() + at, added, y);
+            verticalRail_.beginDropReflow(std::move(rows));
+        }
+        return;
+    }
+    const bool separate = stripHeight_ > 0;
+    if (separate && slots.empty() && count == 1) slots.push_back(separateStrip_.tabRect(0));
+    if (int(slots.size()) != count) return;
+    const Rect target = separate ? separateStrip_.tabRect(at) : bar_.tabRect(at);
+    if (target.w <= 0) return;
+    const float width = std::clamp(target.w * .25f, 12.f, 28.f);
+    const Rect previous = slots[at - 1];
+    const float edge = previous.w > 0 ? previous.right() : target.x;
+    const float center = drop ? (separate ? drop->x : target.center().x) : edge;
+    const Rect incoming{center - width * .5f, target.y, width, target.h};
+    if (separate && drop && added == 1) {
+        separateStrip_.beginDropReflow(std::move(slots), at, incoming);
+        return;
+    }
+    slots.insert(slots.begin() + at, added, incoming);
+    if (separate) separateStrip_.beginDropReflow(std::move(slots));
+    else bar_.beginDropReflow(std::move(slots));
+}
+
+void SafariumApp::insertLinkTab(uint64_t opener, int at, const std::string& url, bool activate) {
     bar_.tabs.insert(bar_.tabs.begin() + at, BrowserTab{"Start Page", {}});
     webTabs_.insert(webTabs_.begin() + at, WebTabSlot{});
     webTabs_[at].openerId = opener;
@@ -3554,7 +3639,6 @@ void SafariumApp::openLinkInTab(uint64_t opener, const std::string& url, bool ac
     }
     histories_[at].stack.push_back(resolved);
     histories_[at].cursor = 0;
-    syncTabLayout();
 }
 
 void SafariumApp::closeTab(int idx) {
@@ -4717,21 +4801,18 @@ void SafariumApp::ensureAssetsLoaded(Renderer& renderer) {
 
 void SafariumApp::drawDomainIcon(const ElementContext& ctx, DrawList& out, Renderer& renderer,
                                  const std::string& domain, const std::string& fallbackLabel, uint32_t brandHex,
-                                 const Rect& r, float radius, int tier, Vec4 clip, float alpha, bool castShadow) {
+                                 const Rect& r, float radius, int tier, Vec4 clip, float alpha, bool useTouchArtwork) {
     (void)renderer;
-    Vec4 cardShadow = castShadow ? Vec4::rgba(0.0f, 0.0f, 0.0f, 0.04f * alpha) : Vec4{};
-    float shBlur = castShadow ? 6.0f : 0.0f;
-    float shOffY = castShadow ? 2.0f : 0.0f;
     auto& rectVec = (tier == 0) ? out.backdropRects : (tier == 1 ? out.uiMainRects : out.uiOverlayRects);
 
-    auto it = images_.find((castShadow ? "touch:" : "ico:") + domain);
+    auto it = images_.find((useTouchArtwork ? "touch:" : "ico:") + domain);
     auto info = touchArtwork_.find(domain);
     const auto* art = info != touchArtwork_.end() ? &info->second : nullptr;
     if (it != images_.end() && it->second) {
-        const bool opaqueArt = castShadow && art && art->opaque;
+        const bool opaqueArt = useTouchArtwork && art && art->opaque;
         Vec4 cardFill = opaqueArt ? Vec4{} : Vec4::rgba(1, 1, 1, 0.96f * alpha);
-        if (!opaqueArt || castShadow)
-            rectVec.push_back(makeRectCmd(ctx, r, radius, cardFill, {}, 0.0f, cardShadow, shBlur, shOffY, clip));
+        if (!opaqueArt)
+            rectVec.push_back(makeRectCmd(ctx, r, radius, cardFill, {}, 0.0f, {}, 0, 0, clip));
         ImageStyle st;
         st.layer = (tier == 0) ? ImageLayer::Backdrop : (tier == 1 ? ImageLayer::Main : ImageLayer::Overlay);
         st.scale = ImageScale::Fill;
@@ -4739,7 +4820,7 @@ void SafariumApp::drawDomainIcon(const ElementContext& ctx, DrawList& out, Rende
         st.radius = radius;
         st.clipRect = clip;
         Rect imageRect = r;
-        if (castShadow && art && !art->opaque) {
+        if (useTouchArtwork && art && !art->opaque) {
             st.scale = ImageScale::Fit;
             if (art->tight) {
                 imageRect = r.inset(std::round(r.w * .14f));
@@ -4749,19 +4830,19 @@ void SafariumApp::drawDomainIcon(const ElementContext& ctx, DrawList& out, Rende
         out.drawImage(it->second, imageRect, st);
     } else {
         Vec4 bg = Vec4::hex(brandHex);
-        if (castShadow) {
+        if (useTouchArtwork) {
             if (art && art->accent) bg = Vec4::hex(*art->accent);
             else bg = ctx.darkMode ? Vec4::rgba(.34f, .34f, .37f, 1) : Vec4::rgba(.847f, .847f, .859f, 1);
         }
         bg.w *= alpha;
-        rectVec.push_back(makeRectCmd(ctx, r, radius, bg, {}, 0.0f, cardShadow, shBlur, shOffY, clip));
+        rectVec.push_back(makeRectCmd(ctx, r, radius, bg, {}, 0.0f, {}, 0, 0, clip));
         std::string mono = fallbackLabel.empty()
             ? (domain.empty() ? "?" : std::string(1, (char)std::toupper((unsigned char)domain[0])))
             : fallbackLabel;
         float fontSz = std::max(8.0f, r.w * (mono.size() > 1 ? 0.36f : 0.44f));
-        if (castShadow) fontSz = r.h * .56f;
-        putTextCmd(ctx, out, mono, r.center().x, r.center().y - (castShadow ? r.h * .015f : 0),
-                   fontSz, castShadow ? FontWeight::Regular : FontWeight::Bold,
+        if (useTouchArtwork) fontSz = r.h * .56f;
+        putTextCmd(ctx, out, mono, r.center().x, r.center().y - (useTouchArtwork ? r.h * .015f : 0),
+                   fontSz, useTouchArtwork ? FontWeight::Regular : FontWeight::Bold,
                    Vec4::rgba(1, 1, 1, alpha), 1, tier, clip);
     }
 }
@@ -5327,7 +5408,7 @@ void SafariumApp::tick(float dt) {
         settingsUI_.reportClearBtn.tick(dt, prefersReducedMotion());
     }
     if (settingsSheet_.isOpen()) {
-        settingsToolbar_.tick(dt);
+        settingsToolbar_.tick(dt, prefersReducedMotion());
         tickSettingsAnimations(dt);
         if (settingsTab_ == 3) settingsWebsiteScroll_.tick(dt);
         syncSettingsWindowPane();
@@ -5337,6 +5418,8 @@ void SafariumApp::tick(float dt) {
     time_ += dt;
     tickPrivateLock(dt);
     tickAIGate();
+    for (auto* alert : {&extensionManagementAlert_, &settingsUI_.helpAlert, &clearHistoryHelpAlert_,
+                        &jsAlert_, &aiGateAlert_, &privatePreferenceAlert_}) alert->tryPresent();
     tickExtensionInstall();
     tickDescribedGeneration();
     if (settingsSheet_.isOpen() && settingsTab_ == 4) { extensionSettingsScroll_.tick(dt); extensionDetailScroll_.tick(dt); }
@@ -5461,6 +5544,13 @@ void SafariumApp::tick(float dt) {
     layoutAlternateTabs();
     separateStrip_.tick(dt);
     verticalRail_.tick(dt);
+    if (customizeSheet_.isOpen() || bar_.customizing) {
+        customizeSheet_.tick(dt, prefersReducedMotion());
+        if (!customizeSheet_.isOpen()) {
+            bar_.customizing = false;
+            bar_.layout(vpW_, vpH_);
+        }
+    }
     bar_.tick(dt);
     sidebarMenu_.tick(dt);
     if (extensionsRevision_ != profile_->extensionsRevision) {
@@ -5783,48 +5873,7 @@ bool SafariumApp::onDragPerformed(const DragEvent& ev, const DragData& data) {
         const uint64_t opener = webTabs_[sel].slotId;
         // Dropping on the toolbar/chrome always opens every item in a new background tab without switching.
         if (droppedOnToolbarOrChrome || ev.cmd || ev.ctrl) {
-            const auto preCompact = bar_.captureVisualTabRects();
-            const auto preSeparate = (stripHeight_ > 0) ? separateStrip_.currentSlots() : std::vector<Rect>{};
-            const auto preVertical = (railWidth_ > 0) ? verticalRail_.currentVisualY() : std::vector<float>{};
-            const int preCount = int(bar_.tabs.size());
-            int insertAt = sel + 1;
-            while (insertAt < int(bar_.tabs.size()) && bar_.tabs[insertAt].pinned) ++insertAt;
-            for (auto it = urls.rbegin(); it != urls.rend(); ++it) openLinkInTab(opener, *it, false);
-            const int added = int(bar_.tabs.size()) - preCount;
-            if (added > 0 && !prefersReducedMotion()) {
-                syncTabLayout();
-                bar_.layout(vpW_, vpH_);
-                layoutAlternateTabs();
-                if (railWidth_ > 0 && int(preVertical.size()) + added == int(bar_.tabs.size())) {
-                    std::vector<float> fromY(bar_.tabs.size(), pointer.y - VerticalRail::rowSize * .5f);
-                    for (int i = 0; i < int(preVertical.size()); ++i)
-                        fromY[i < insertAt ? i : i + added] = preVertical[i];
-                    if (added == 1)
-                        verticalRail_.beginDropReflow(preVertical, insertAt, pointer.y - VerticalRail::rowSize * .5f);
-                    else
-                        verticalRail_.beginDropReflow(std::move(fromY));
-                } else if (stripHeight_ > 0 && int(preSeparate.size()) + added == int(bar_.tabs.size())) {
-                    const Rect finalSep = separateStrip_.tabRect(std::clamp(insertAt, 0, int(bar_.tabs.size()) - 1));
-                    const Rect incoming{pointer.x - 14.f, finalSep.y, 28.f, finalSep.h};
-                    if (added == 1) {
-                        separateStrip_.beginDropReflow(preSeparate, insertAt, incoming);
-                    } else {
-                        std::vector<Rect> fromSep(bar_.tabs.size(), incoming);
-                        for (int i = 0; i < int(preSeparate.size()); ++i)
-                            fromSep[i < insertAt ? i : i + added] = preSeparate[i];
-                        separateStrip_.beginDropReflow(std::move(fromSep));
-                    }
-                } else if (int(preCompact.size()) + added == int(bar_.tabs.size())) {
-                    const Rect finalRect = bar_.tabRect(std::clamp(insertAt, 0, int(bar_.tabs.size()) - 1));
-                    const float startW = std::min(28.f, std::max(12.f, finalRect.w * 0.25f));
-                    const Rect incoming{finalRect.center().x - startW * .5f, finalRect.y, startW, finalRect.h};
-                    std::vector<Rect> fromCompact(bar_.tabs.size(), incoming);
-                    for (int i = 0; i < int(preCompact.size()); ++i)
-                        fromCompact[i < insertAt ? i : i + added] = preCompact[i];
-                    bar_.beginDropReflow(std::move(fromCompact));
-                }
-                requestImmediateFrame();
-            }
+            openBackgroundLinks(opener, urls, pointer);
         } else {
             navigateActiveTab(urls.front());
             for (size_t i = urls.size(); i > 1; --i) openLinkInTab(opener, urls[i - 1], false);
@@ -7508,7 +7557,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
                 Rect badge{icoR.x - 6.f, icoR.y - 6.f, 20, 20};
                 auto fill = dark ? Vec4::rgba(.94f, .94f, .96f, .96f) : Vec4::rgba(.2f, .2f, .22f, .9f);
                 out.uiOverlayRects.push_back(makeRectCmd(ctx, badge, 10, fill, {}, 0,
-                    Vec4::rgba(0, 0, 0, .28f), 2.5f, 1, boxClip));
+                    {}, 0, 0, boxClip));
                 putTextCmd(ctx, out, "sf:xmark", badge.center().x, badge.center().y, 9, FontWeight::Bold,
                            dark ? Vec4::rgba(.14f, .14f, .16f, .95f) : Vec4::rgba(1, 1, 1, .96f), 1, 2, boxClip);
             }

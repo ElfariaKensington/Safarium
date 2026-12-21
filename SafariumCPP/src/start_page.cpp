@@ -338,7 +338,7 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
         if (startOption_ && i != dragged) {
             Rect badge{cell.x, cell.y, 20, 20};
             auto fill = dark ? Vec4::rgba(.94f, .94f, .96f, .96f) : Vec4::rgba(.2f, .2f, .22f, .9f);
-            out.uiOverlayRects.push_back(makeRectCmd(ctx, badge, 10, fill, {}, 0, Vec4::rgba(0, 0, 0, .28f), 2.5f, 1, clip));
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, badge, 10, fill, {}, 0, {}, 0, 0, clip));
             putTextCmd(ctx, out, "sf:xmark", badge.center().x, badge.center().y, 9, FontWeight::Bold,
                        dark ? Vec4::rgba(.14f, .14f, .16f, .95f) : Vec4::rgba(1, 1, 1, .96f), 1, 2, clip);
         }

@@ -491,7 +491,7 @@ final class StartPageView: NSView {
 
     /// Pure GPU 120Hz sidebar slide transform - keeps Favorites/Recents/Privacy smoothly centered,
     /// wallpaper centered, and the Edit pill & overlay scrollbar pinned to the right edge of the window
-    /// with ZERO per-frame Auto Layout solver passes or favorite tile shadowPath rebuilds.
+    /// with ZERO per-frame Auto Layout solver passess.
     func applySidebarSlideTransform(paneShrinkWidth shrink: CGFloat) {
         let d = max(0.0, shrink)
         let fullW = bounds.width
@@ -1957,8 +1957,7 @@ final class FavoritesReorderGridView: NSView {
     }
 }
 
-/// Exact 1:1 macOS 27 Safari `72×72 pt` uniform continuous rounded-square Favorites tile (`cornerRadius = 16 pt`,
-/// `layer.cornerCurve = .continuous`, uniform elevation shadow, zero circles or inconsistent silhouettes!).
+/// A flat Favorites tile with continuous rounded corners.
 final class FavoriteTileView: NSView {
     private var title: String
     private var urlString: String
@@ -2012,16 +2011,6 @@ final class FavoriteTileView: NSView {
         shadowHost.layer?.cornerRadius = cornerRadius
         shadowHost.layer?.cornerCurve = .continuous
         shadowHost.layer?.backgroundColor = NSColor.clear.cgColor
-        shadowHost.layer?.shadowColor = NSColor.black.cgColor
-        shadowHost.layer?.shadowOpacity = 0.08
-        shadowHost.layer?.shadowRadius = 6.0
-        shadowHost.layer?.shadowOffset = CGSize(width: 0, height: -2)
-        shadowHost.layer?.shadowPath = CGPath(
-            roundedRect: CGRect(x: 0, y: 0, width: size, height: size),
-            cornerWidth: cornerRadius,
-            cornerHeight: cornerRadius,
-            transform: nil
-        )
         jiggleHost.addSubview(shadowHost)
 
         squircleArtworkView.translatesAutoresizingMaskIntoConstraints = false
@@ -2054,10 +2043,6 @@ final class FavoriteTileView: NSView {
         deleteBadgeView.layer?.borderColor = (isDarkBackdrop
             ? NSColor.black.withAlphaComponent(0.18)
             : NSColor.white.withAlphaComponent(0.22)).cgColor
-        deleteBadgeView.layer?.shadowColor = NSColor.black.cgColor
-        deleteBadgeView.layer?.shadowOpacity = 0.28
-        deleteBadgeView.layer?.shadowRadius = 2.5
-        deleteBadgeView.layer?.shadowOffset = CGSize(width: 0, height: -1)
         deleteBadgeView.alphaValue = 0.0
         deleteBadgeView.isHidden = true
         jiggleHost.addSubview(deleteBadgeView)
@@ -2259,42 +2244,18 @@ final class FavoriteTileView: NSView {
         }
     }
 
-    override func layout() {
-        super.layout()
-        let cornerRadius: CGFloat = round(tileSize * (16.0 / 72.0))
-        if shadowHost.bounds.width > 0 && shadowHost.bounds.height > 0 {
-            shadowHost.layer?.shadowPath = CGPath(
-                roundedRect: shadowHost.bounds,
-                cornerWidth: cornerRadius,
-                cornerHeight: cornerRadius,
-                transform: nil
-            )
-        }
-    }
-
     func setDragElevated(_ elevated: Bool, animated: Bool) {
         wantsLayer = true
         layer?.masksToBounds = false
         shadowHost.layer?.masksToBounds = false
 
         let targetScale: CGFloat = elevated ? 1.06 : 1.0
-        let targetShadowOpacity: Float = elevated ? 0.36 : 0.08
-        let targetShadowRadius: CGFloat = elevated ? 18.0 : 6.0
-        let targetShadowOffset = elevated ? CGSize(width: 0, height: -9) : CGSize(width: 0, height: -2)
         let targetAlpha: CGFloat = elevated ? 0.96 : 1.0
 
         CATransaction.begin()
         CATransaction.setAnimationDuration(animated ? 0.16 : 0.0)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
         if let l = shadowHost.layer {
-            let cornerRadius: CGFloat = round(tileSize * (16.0 / 72.0))
-            if l.bounds.width > 0 && l.bounds.height > 0 {
-                l.shadowPath = CGPath(roundedRect: l.bounds, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
-            }
-            l.shadowColor = NSColor.black.cgColor
-            l.shadowOpacity = targetShadowOpacity
-            l.shadowRadius = targetShadowRadius
-            l.shadowOffset = targetShadowOffset
             let cx = l.bounds.midX
             let cy = l.bounds.midY
             var t = CATransform3DIdentity

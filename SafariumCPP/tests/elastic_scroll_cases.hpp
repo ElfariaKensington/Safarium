@@ -37,7 +37,8 @@ inline void runElasticScrollTests() {
         const float stretch = ElasticScrollEngine::hyperbolicElasticDelta(force, 800);
         check(near(ElasticScrollEngine::hyperbolicReboundDelta(stretch, 800), force, .02f), "Hyperbolic elasticity round-trips signed force");
     }
-    check(near(ElasticScrollEngine::hyperbolicElasticDelta(100, 100), 35.48387f), "WebKit hyperbolic coefficient");
+    check(near(ElasticScrollEngine::hyperbolicElasticDelta(100, 100, .55f), 35.48387f), "WebKit hyperbolic coefficient");
+    check(near(ElasticScrollEngine::hyperbolicElasticDelta(100, 100), 32.43243f), "Reduced browser edge stretch");
     const float peak = ElasticScrollEngine::elasticDelta(0, 1600, .08);
     check(peak < -10 && std::abs(ElasticScrollEngine::elasticDelta(0, 1600, .8)) < .1f,
           "Time-domain bounce is signed and fades to zero");

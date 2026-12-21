@@ -8,6 +8,8 @@ class CefFrame;
 namespace lg { class Image; }
 namespace safarium { class WebTab; }
 namespace safarium::extensions {
+std::string unpackLocalArchive(const std::vector<uint8_t>& bytes, const std::string& destination,
+                               std::vector<uint8_t>& key, void (*validate)(const uint8_t*, size_t));
 bool showPanel(const void* owner, intptr_t window, double x, double y, double w, double h,
                const std::string& identifier, bool dark, bool incognito, WebTab* page, std::function<void()> remove);
 bool ownsActivePanel(const void* owner);

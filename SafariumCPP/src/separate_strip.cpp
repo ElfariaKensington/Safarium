@@ -252,6 +252,7 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
                 toolbar.dismissTabPreview();
             }
             if (dragging_) updateDrag(toolbar);
+            shine_.update(tabRect(pressed_).inset(2.5f, 3.f), pointer_);
             return true;
         }
         updateHover(index);
@@ -298,6 +299,8 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
         pressed_ = index;
         pressOrigin_ = pointer_;
         dragOrigin_ = tabRect(index);
+        shine_ = {};
+        shine_.update(dragOrigin_.inset(2.5f, 3.f), pointer_);
         shift_ = e.shift;
         command_ = e.cmd || e.ctrl;
         return true;
@@ -449,19 +452,21 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
         const float y = track_.y + std::floor((track_.h - 14)*.5f);
         out.uiMainRects.push_back(makeRectCmd(ctx,{x,y,1,14},0,toolbarInk(ctx,dark ? .16f : .12f),{},0,{},0,0,clip(track_)));
     }
-    auto pill = [&](Rect r, bool raised) {
+    auto pill = [&](int index, Rect r, bool raised) {
         if (!valid(r)) return;
-        const bool hovered = hovered_ == toolbar.selected;
-        drawTabSurface(ctx, out, r.inset(2.5f, 3.f), hovered, false, false,
-                       toolbar.tabs[toolbar.selected].address.empty(), {}, false, raised, clip(track_));
+        const bool pressed = !dragging_ && captured_ && pressed_ == index;
+        drawTabSurface(ctx, out, r.inset(2.5f, 3.f), !dragging_ && hovered_ == index, false, false,
+                       toolbar.tabs[index].address.empty(), {}, pressed, raised, clip(track_), &shine_);
     };
-    if (!dragging_ || pressed_ != toolbar.selected) pill(active,false);
+    if (!dragging_ || pressed_ != toolbar.selected) pill(toolbar.selected, active, false);
+    if (captured_ && pressed_ >= 0 && pressed_ != toolbar.selected && !dragging_)
+        pill(pressed_, tabRect(pressed_), false);
     for (auto index : order_) if (!dragging_ || index != pressed_) drawSlot(ctx,out,renderer,toolbar,index,false);
     if (dragging_ && pressed_ >= 0 && pressed_ < int(slots_.size())) {
         if (outside_) {
             toolbar.drawSingleTabDragPreview(ctx, out, renderer, pressed_, pointer_);
         } else {
-            if (pressed_ == toolbar.selected) pill(tabRect(pressed_),true);
+            pill(pressed_, tabRect(pressed_), true);
             drawSlot(ctx,out,renderer,toolbar,pressed_,true);
         }
     }

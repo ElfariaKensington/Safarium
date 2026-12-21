@@ -832,6 +832,16 @@ final class AddressBarPopoverTests: HermeticTestCase {
         return grid
     }
 
+    func testFavoriteGridHasNoItemShadows() {
+        let grid = gridWith(count: 2)
+        XCTAssertFalse(grid.subviews.isEmpty)
+        func checkLayers(_ view: NSView) {
+            XCTAssertEqual(view.layer?.shadowOpacity ?? 0, 0)
+            view.subviews.forEach { checkLayers($0) }
+        }
+        checkLayers(grid)
+    }
+
     func testGridHeightClampsToOneRow() {
         XCTAssertEqual(PopoverFavoritesReorderGridView.height(forVisibleRows: 0), 104)
         XCTAssertEqual(PopoverFavoritesReorderGridView.height(forVisibleRows: -2), 104)

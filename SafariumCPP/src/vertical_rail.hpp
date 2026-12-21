@@ -50,6 +50,7 @@ private:
     bool previewEnabled_ = true, previewAllowed_ = false;
     float scroll_ = 0, maxScroll_ = 0, rowAnimation_ = .16f, rowAnimationDuration_ = .16f;
     float dragStartY_ = 0, dragY_ = 0;
+    lg::GlassShineAnchor shine_;
     float pendingTime_ = 0, exitTime_ = 0, glideTime_ = .15f;
     float windowWidth_ = 1200, windowHeight_ = 800;
 

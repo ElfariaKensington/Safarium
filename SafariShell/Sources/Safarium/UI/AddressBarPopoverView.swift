@@ -3159,16 +3159,6 @@ private final class PopoverFavoriteSquircleButton: NSView {
         shadowHost.layer?.masksToBounds = false
         shadowHost.layer?.cornerRadius = cr
         shadowHost.layer?.cornerCurve = .continuous
-        shadowHost.layer?.shadowColor = NSColor.black.cgColor
-        shadowHost.layer?.shadowOpacity = 0.0
-        shadowHost.layer?.shadowRadius = 6.0
-        shadowHost.layer?.shadowOffset = CGSize(width: 0, height: -2)
-        shadowHost.layer?.shadowPath = CGPath(
-            roundedRect: shadowHost.bounds,
-            cornerWidth: cr,
-            cornerHeight: cr,
-            transform: nil
-        )
         jiggleHost.addSubview(shadowHost)
 
         squircleCanvas.frame = shadowHost.bounds
@@ -3203,10 +3193,6 @@ private final class PopoverFavoriteSquircleButton: NSView {
         deleteBadgeView.layer?.borderColor = (isDark
             ? NSColor.black.withAlphaComponent(0.18)
             : NSColor.white.withAlphaComponent(0.22)).cgColor
-        deleteBadgeView.layer?.shadowColor = NSColor.black.cgColor
-        deleteBadgeView.layer?.shadowOpacity = 0.28
-        deleteBadgeView.layer?.shadowRadius = 2.5
-        deleteBadgeView.layer?.shadowOffset = CGSize(width: 0, height: -1)
         deleteBadgeView.alphaValue = 0.0
         deleteBadgeView.isHidden = true
         jiggleHost.addSubview(deleteBadgeView)
@@ -3341,23 +3327,12 @@ private final class PopoverFavoriteSquircleButton: NSView {
         shadowHost.layer?.masksToBounds = false
 
         let targetScale: CGFloat = elevated ? 1.06 : 1.0
-        let targetShadowOpacity: Float = elevated ? 0.36 : 0.0
-        let targetShadowRadius: CGFloat = elevated ? 18.0 : 6.0
-        let targetShadowOffset = elevated ? CGSize(width: 0, height: -9) : CGSize(width: 0, height: -2)
         let targetAlpha: CGFloat = elevated ? 0.96 : 1.0
 
         CATransaction.begin()
         CATransaction.setAnimationDuration(animated ? 0.16 : 0.0)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
         if let l = shadowHost.layer {
-            let cr = tileSize * 0.22
-            if l.bounds.width > 0 && l.bounds.height > 0 {
-                l.shadowPath = CGPath(roundedRect: l.bounds, cornerWidth: cr, cornerHeight: cr, transform: nil)
-            }
-            l.shadowColor = NSColor.black.cgColor
-            l.shadowOpacity = targetShadowOpacity
-            l.shadowRadius = targetShadowRadius
-            l.shadowOffset = targetShadowOffset
             let cx = l.bounds.midX
             let cy = l.bounds.midY
             var t = CATransform3DIdentity

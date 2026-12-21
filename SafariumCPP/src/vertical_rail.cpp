@@ -271,6 +271,11 @@ void VerticalRail::tick(float dt) {
     updatePreview(dt);
 }
 
+static Rect railTabSurface(Rect row) {
+    const float w = std::min(row.w, 30.f);
+    return {row.center().x - w / 2, row.center().y - 15, w, 30};
+}
+
 void VerticalRail::updateDrag(BrowserToolbar& toolbar) {
     if (pressed_ < 0 || pressed_ >= count_) return;
     const bool outside = pointer_.x < bounds_.x - 22 || pointer_.x > bounds_.right() + 26 ||
@@ -370,6 +375,8 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
         pressed_ = row;
         pressOrigin_ = pointer_;
         dragStartY_ = dragY_ = rows_[row].y;
+        shine_ = {};
+        shine_.update(railTabSurface(rows_[row]), pointer_);
         range_ = event.shift;
         modified_ = range_ || event.cmd || event.ctrl;
         return true;
@@ -384,6 +391,9 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
                 std::iota(dragOrder_.begin(), dragOrder_.end(), 0);
             }
             if (dragging_) updateDrag(toolbar);
+            auto surface = rows_[pressed_];
+            if (dragging_) surface.y = dragY_;
+            shine_.update(railTabSurface(surface), pointer_);
             return true;
         }
         if (capture_ != Capture::none) return true;
@@ -440,7 +450,7 @@ void VerticalRail::drawRow(const ElementContext& c, DrawList& out, const Browser
                            int index, Rect row, bool elevated) const {
     if (index < 0 || index >= int(toolbar.tabs.size()) || row.bottom() <= viewport_.y || row.y >= viewport_.bottom()) return;
     const auto& tab = toolbar.tabs[index];
-    Rect circle{row.center().x - std::min(row.w, 30.f) / 2, row.center().y - 15, std::min(row.w, 30.f), 30};
+    const Rect circle = railTabSurface(row);
     Vec4 fill{}, border{};
     float stroke = 0;
     if (elevated) fill = toolbarInk(c, c.darkMode ? .24f : .14f);
@@ -451,9 +461,10 @@ void VerticalRail::drawRow(const ElementContext& c, DrawList& out, const Browser
     } else if (index == hovered_) fill = toolbarInk(c, c.darkMode ? .08f : .045f);
 
     const Vec4 clip = clipRect(viewport_);
-    if (index == toolbar.selected && !toolbar.multiSelection().contains(index)) {
-        drawTabSurface(c, out, circle, index == hovered_, false, false,
-                       isStart(tab), {}, false, false, clip);
+    const bool pressed = capture_ == Capture::row && index == pressed_;
+    if (pressed || (index == toolbar.selected && !toolbar.multiSelection().contains(index))) {
+        drawTabSurface(c, out, circle, !dragging_ && index == hovered_, false, false,
+                       isStart(tab), {}, !dragging_ && pressed, false, clip, &shine_);
     } else {
         out.uiMainRects.push_back(makeRectCmd(c, circle, 15, fill, border, stroke, {}, 0, 0, clip));
     }

@@ -138,7 +138,8 @@ void SafariumApp::lockPrivateWindow(bool animated) {
     favoritesMenu_.close();
     startMenu_.close();
     historyMenu_.close();
-    customizeSheet_.dismiss();
+    customizeSheet_.dismiss(true);
+    bar_.customizing = false;
     if (fileDialogPending()) cancelFileDialog();
     addExtensionsMenu_.close();
     if (isFileDialogOpen() && !nativeFileDialogPending_) answerFileDialog({});

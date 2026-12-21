@@ -20,6 +20,7 @@
 #include <bcrypt.h>
 #elif defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
+#include "extension_runtime_mac.hpp"
 #else
 #include <openssl/sha.h>
 #endif
@@ -67,6 +68,7 @@ Bytes readBytes(const fs::path& path) {
         throw std::runtime_error("Could not read extension archive.");
     return data;
 }
+#ifndef __APPLE__
 uint32_t little32(std::span<const uint8_t> data,size_t at) {
     if(at>data.size()||data.size()-at<4) throw std::runtime_error("Invalid CRX header.");
     return uint32_t(data[at])|(uint32_t(data[at+1])<<8)|(uint32_t(data[at+2])<<16)|(uint32_t(data[at+3])<<24);
@@ -136,6 +138,7 @@ Archive readArchive(Bytes& bytes) {
     if(offset>=data.size())throw std::runtime_error("Missing extension ZIP payload.");
     return {data.subspan(offset),std::move(key)};
 }
+#endif
 fs::path safeEntry(std::string name) {
     std::replace(name.begin(),name.end(),'\\','/');
     if(name.empty()||name.front()=='/'||name.find(':')!=std::string::npos||name.find('\0')!=std::string::npos)
@@ -160,10 +163,11 @@ void unpack(std::span<uint8_t> data,const fs::path& root) {
         std::transform(identity.begin(),identity.end(),identity.begin(),[](unsigned char c){return std::tolower(c);});
 #endif
         if(++count>50000||!paths.insert(identity).second)throw std::runtime_error("Invalid extension archive entries.");
-        if(!name.empty()&&(name.back()=='/'||name.back()=='\\')) {fs::create_directories(target);continue;}
+        if(!name.empty()&&(name.back()=='/'||name.back()=='\\')) {if (!root.empty()) fs::create_directories(target);continue;}
         auto size=zip->GetFileSize();
         if(size<0||uint64_t(size)>1024ull*1024*1024-total)throw std::runtime_error("Extension archive is too large.");
         total+=uint64_t(size);
+        if (root.empty()) continue; // Preflight before BrowserCore extracts each ZIP.
         fs::create_directories(target.parent_path());
         if(!zip->OpenFile({}))throw std::runtime_error("Could not open ZIP entry.");
         std::ofstream file(target,std::ios::binary);
@@ -182,8 +186,10 @@ void unpack(std::span<uint8_t> data,const fs::path& root) {
 }
 Json manifest(const fs::path& path) {
     Json data;
-    if(!Json::loadFile(pathText(path/"manifest.json"),data)||!data.isObject()||data.get("manifest_version").asInt()!=3)
-        throw std::runtime_error("Selected package does not contain a Manifest V3 extension.");
+    if(!fs::is_regular_file(path/"manifest.json"))
+        throw std::runtime_error("Selected folder does not contain manifest.json.");
+    if(!Json::loadFile(pathText(path/"manifest.json"),data)||!data.isObject())
+        throw std::runtime_error("Could not parse the extension manifest.json.");
     return data;
 }
 Bytes manifestKey(const Json& manifest) {
@@ -218,12 +224,20 @@ std::shared_ptr<LocalExtensionInstall::Prepared> LocalExtensionInstall::prepare(
     fs::path package=fs::canonical(source);
     Bytes key;
     if(archive) {
-        auto bytes=readBytes(package);auto data=readArchive(bytes);
-        key=std::move(data.key);
+        auto bytes=readBytes(package);
         auto root=extensionRoot();fs::create_directories(root);
         result->temporary=root/(".archive-"+std::to_string(std::random_device{}())+"-"+std::to_string(std::random_device{}()));
         if(!fs::create_directory(result->temporary))throw std::runtime_error("Could not stage extension archive.");
-        package=result->temporary/"package";fs::create_directory(package);unpack(data.zip,package);
+        package=result->temporary/"package";
+#ifdef __APPLE__
+        candidate.id=extensions::unpackLocalArchive(bytes,pathText(package),key,[](const uint8_t* data,size_t size) {
+            unpack({const_cast<uint8_t*>(data),size},{});
+        });
+#else
+        auto data=readArchive(bytes);
+        key=std::move(data.key);
+        fs::create_directory(package);
+        unpack(data.zip,package);
         for(int depth=0;depth<3&&!fs::is_regular_file(package/"manifest.json");++depth) {
             std::vector<fs::path> entries;
             for(const auto& entry:fs::directory_iterator(package)) {
@@ -240,6 +254,7 @@ std::shared_ptr<LocalExtensionInstall::Prepared> LocalExtensionInstall::prepare(
             } else break;
         }
         candidate.id=chromiumID(key.empty()?std::span<const uint8_t>(data.zip.first(std::min<size_t>(4096,data.zip.size()))):std::span<const uint8_t>(key));
+#endif
         candidate.packagePrefix="crx-";
     } else {
         if(!fs::is_directory(package))throw std::runtime_error("Select an unpacked extension folder.");
@@ -254,10 +269,13 @@ std::shared_ptr<LocalExtensionInstall::Prepared> LocalExtensionInstall::prepare(
         provided=key;
     }
     candidate.localDirectory=package;
+    candidate.manifestVersion=data.get("manifest_version").asInt();
     candidate.name=data.get("name").asString();
     candidate.version=data.get("version").asString();
     candidate.manualInstall=true;
+    // Use the same compatibility gate and staging conversion as profile imports.
     candidate.compatibility=ExtensionCompatibilityConverter::analyze(package,false);
+    if (!candidate.compatibility.isImportable()) throw std::runtime_error(candidate.compatibility.detailTooltip());
     auto signedID=provided.empty()?std::string{}:chromiumID(provided);
     for(const auto& old:installed) {
         fs::path directory(std::u8string(old.path.begin(),old.path.end()));

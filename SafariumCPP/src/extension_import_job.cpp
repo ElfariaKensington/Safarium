@@ -143,7 +143,12 @@ void ExtensionImportJob::advance() {
         if (preparation_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
         std::shared_ptr<Package> package;
         try { package = preparation_.get(); }
-        catch (const std::exception&) { completed(false); return; }
+        catch (const std::exception& error) {
+            const bool manual = candidates_[next_].manualInstall;
+            completed(false);
+            if (manual) status_ += std::string(". ") + error.what();
+            return;
+        }
         awaiting_ = true;
         auto self = shared_from_this();
         auto path = utf8Path(package->path);

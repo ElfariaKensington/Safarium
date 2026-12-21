@@ -1,4 +1,5 @@
 #pragma once
+#include <span>
 
 #include "browser_settings.hpp"
 #include "site_permission.hpp"
@@ -447,7 +448,7 @@ private:
     lg::DeviceAuthCapabilities privateAuthCaps_;
     std::optional<lg::DeviceAuthCapabilities> privatePreferenceCaps_;
     lg::SecureTextField privatePassword_;
-    lg::AlertPresenter privatePreferenceAlert_;
+    BrowserAlert privatePreferenceAlert_;
     lg::Rect privateLockBadge_, privateLockAction_;
     TimedFloat privateLockEntrance_, privateLockExit_;
     float privatePasswordShake_ = 0.f;
@@ -490,7 +491,7 @@ private:
     lg::ModalSheet settingsSheet_{};
     lg::PreferenceToolbar settingsToolbar_;
     lg::ModalSheet clearHistorySheet_{};
-    lg::AlertPresenter jsAlert_{};
+    BrowserAlert jsAlert_{};
     SitePermissionDialog permissionAlert_{};
     struct SitePermissionPrompt {
         uint64_t slot = 0, id = 0;
@@ -732,7 +733,7 @@ private:
     bool clearHistorySheetOpen_ = false;
     int clearHistoryRangeIdx_ = 0;
     lg::PopUpButton clearHistoryRangePopup_;
-    lg::AlertPresenter clearHistoryHelpAlert_;
+    BrowserAlert clearHistoryHelpAlert_;
     int clearHistoryPressed_ = 0;
     bool clearHistoryInput(const lg::InputEvent&);
     void confirmClearHistory();
@@ -741,7 +742,7 @@ private:
     bool settingsSheetOpen_ = false;
     int settingsTab_ = 0;
     AISettingsPane aiSettingsPane_;
-    lg::AlertPresenter aiGateAlert_;
+    BrowserAlert aiGateAlert_;
     void tickAIGate();
     int settingsWebsiteCatIdx_ = 1;
     std::string settingsWebsiteSelection_;
@@ -801,7 +802,7 @@ private:
     bool describedEditorInput(const lg::InputEvent&);
     void drawDescribedEditor(const lg::ElementContext&,lg::DrawList&,lg::Renderer&,const lg::ThemeColors&);
     lg::ContextMenu addExtensionsMenu_;
-    lg::AlertPresenter extensionManagementAlert_;
+    BrowserAlert extensionManagementAlert_;
     lg::Rect extensionAddRow_, extensionUninstallRect_, extensionClearStorageRect_, extensionPrivateRect_;
     std::vector<std::pair<std::string, lg::Rect>> extensionSettingsRows_;
     bool extensionAddPressed_ = false;
@@ -996,6 +997,9 @@ private:
     WebTabCallbacks callbacksForTab(uint64_t sid);
     void moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor = false);
     void removeTab(int idx, bool remember);
+    void openBackgroundLinks(uint64_t opener, std::span<const std::string> urls,
+                             std::optional<lg::Vec2> drop = {});
+    void insertLinkTab(uint64_t opener, int at, const std::string& url, bool activate);
     void openLinkInTab(uint64_t opener, const std::string& url, bool activate = true);
     void reloadTabs(bool ignoreCache = false);
     int findTabIndexBySlotId(uint64_t slotId) const;
@@ -1052,7 +1056,7 @@ private:
     void drawDomainIcon(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer,
                         const std::string& domain, const std::string& fallbackLabel, uint32_t brandHex,
                         const lg::Rect& r, float radius, int tier = 1, lg::Vec4 clip = {},
-                        float alpha = 1.0f, bool castShadow = false);
+                        float alpha = 1.0f, bool useTouchArtwork = false);
     void drawBackdrop(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer);
     void drawStartPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
     void drawHistoryPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
