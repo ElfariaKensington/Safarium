@@ -113,7 +113,9 @@ jobs:
           path: LiquidGlassCPP
 
       - name: Apply Safarium glass rendering changes
-        run: git -C LiquidGlassCPP apply --index --unidiff-zero ../SafariumCPP/cmake/liquid-glass-rendering.patch
+        run: |
+          git -C LiquidGlassCPP apply --cached --unidiff-zero ../SafariumCPP/cmake/liquid-glass-rendering.patch
+          git -C LiquidGlassCPP checkout-index --all --force
 
       - name: Cache Windows CEF
         id: cache-cef
@@ -222,7 +224,9 @@ jobs:
           path: LiquidGlassCPP
 
       - name: Apply Safarium glass rendering changes
-        run: git -C LiquidGlassCPP apply --index --unidiff-zero ../SafariumCPP/cmake/liquid-glass-rendering.patch
+        run: |
+          git -C LiquidGlassCPP apply --cached --unidiff-zero ../SafariumCPP/cmake/liquid-glass-rendering.patch
+          git -C LiquidGlassCPP checkout-index --all --force
 
       - name: Install Linux build dependencies
         run: |
