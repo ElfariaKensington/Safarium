@@ -47,6 +47,9 @@ endfunction()
 _sx_extract_between("${_sx_helper_text}" "const char* kAudibleJS = R\"JS(\n" "    )JS\";" FALSE _js_audible)
 _sx_extract_between("${_sx_helper_text}" "const char* kFullscreenHookJS = R\"JS(\n" "    )JS\";" FALSE _js_fullscreen)
 _sx_extract_between("${_sx_helper_text}" "        (function installRootScrollbarAndOverscrollStyle() {" "        // Read-only detector:" TRUE _js_scrollbar)
+# The Swift overlay replaces Chromium's scrollbar on macOS. Other platforms
+# retain Chromium's own root scrollbar and the shared overscroll rules.
+string(REPLACE "html{scrollbar-width:none !important;}" "" _js_scrollbar "${_js_scrollbar}")
 _sx_extract_between("${_sx_helper_text}" "        (function installNativeMacWebElements() {" "        let lastPtrX = -1, lastPtrY = -1;" TRUE _js_web_elements)
 
 string(CONCAT _js_web_ui_wrapper
