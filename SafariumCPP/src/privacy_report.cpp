@@ -169,8 +169,15 @@ void SafariumApp::drawPrivacyReportSheet(const ElementContext& ctx, DrawList& ou
         text("sf:shield.lefthalf.filled",r.x+36,headerCenter,28,true,green,1);
         text("Privacy Report",r.x+62,headerCenter-8,20,true,tc.textPrimary);
         text("Last 30 Days",r.x+62,headerCenter+13,12,false,tc.textSecondary);
+        TextFieldConfig filterCfg;
+        filterCfg.useGlassSurface = true;
+        filterCfg.cornerRadius = 12.f;
+        filterCfg.showFocusRing = false;
+        filterCfg.fontSize = 12.5f;
+        filterCfg.fontWeight = FontWeight::Regular;
+        filterCfg.padX = 10.f;
         reportClear_ = drawTextField(c,dl,*rendererRef_,tc,layout.query,reportFilter_,"Filter websites or trackers",
-                                     reportFocused_,{},-1,12,-1,-1,1,true);
+                                     reportFocused_,{},-1,12,-1,-1,1,true,"sf:magnifyingglass",&filterCfg);
         configureGlassCapsuleButton(settingsUI_.reportSettingsBtn, "Privacy Settings…");
         settingsUI_.reportSettingsBtn.frame = layout.settings;
         settingsUI_.reportSettingsBtn.draw(c, dl);

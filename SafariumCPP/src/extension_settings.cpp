@@ -649,7 +649,6 @@ bool SafariumApp::describedEditorInput(const InputEvent& ev) {
 
     auto dismiss = [&] {
         describedEditorSheet_.dismiss();
-        describedEditorDraft_.reset();
         describedSiteControls_.clear();
     };
     auto save = [&] {
@@ -729,7 +728,11 @@ bool SafariumApp::describedEditorInput(const InputEvent& ev) {
 }
 
 void SafariumApp::drawDescribedEditor(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors& tc) {
-    if (!describedEditorSheet_.isRendered() || !describedEditorDraft_) return;
+    if (!describedEditorSheet_.isRendered()) {
+        if (!describedEditorSheet_.isOpen() && describedEditorDraft_) describedEditorDraft_.reset();
+        return;
+    }
+    if (!describedEditorDraft_) return;
     describedEditorSheet_.content = [&](const ElementContext& c, DrawList& dl, Rect r, ControlState) {
         float x = r.x + 24.f, w = r.w - 48.f;
         const Rect icon{r.center().x - 38.f, r.y + 24.f, 76.f, 76.f};

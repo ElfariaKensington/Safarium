@@ -754,5 +754,66 @@ int main() {
         check(audioClicked == 1, "SeparateStrip trailing speaker click emits Action::Audio");
         check(audioBar.selected == 0, "SeparateStrip speaker click does not switch tabs");
     }
+    {
+        // Regression: word-manipulating keyboard shortcuts work in TextField, TextArea, and BrowserToolbar editing.
+        TextField field;
+        field.frame = {10, 10, 260, 26};
+        field.setValue("https://www.apple.com/store");
+        field.focus();
+        field.editor.caret = field.editor.selAnchor = field.value().size();
+        auto send = [&](TextField& f, uint32_t code, char ch, bool alt, bool ctrl, bool cmd, bool shift) {
+            auto ev = InputEvent::signal(InputEvent::KeyDown);
+            ev.keyCode = code; ev.ch = ch; ev.alt = alt; ev.ctrl = ctrl; ev.cmd = cmd; ev.shift = shift;
+            f.input(ev, 0.f);
+        };
+        send(field, KeyCode::Backspace, 0, true, false, false, false);
+        check(field.value() == "https://www.apple.com/", "Option+Backspace deletes previous word");
+        send(field, KeyCode::Backspace, 0, false, true, false, false);
+        check(field.value() == "https://www.apple.", "Ctrl+Backspace deletes previous word");
+        send(field, 0, 'w', false, true, false, false);
+        check(field.value() == "https://www.", "Ctrl+W deletes previous word");
+        send(field, KeyCode::LeftArrow, 0, true, false, false, true);
+        check(field.editor.selectedText() == "www.", "Option+Shift+Left selects previous word");
+        send(field, KeyCode::ForwardDelete, 0, true, false, false, false);
+        check(field.value() == "https://", "Option+ForwardDelete deletes selection");
+
+        // Regression: BrowserToolbar tabs emit zero HDR press shine on mouse-down (standalone & compact).
+        auto checkNoTabPressShine = [&](BrowserToolbar& tb, const char* label) {
+            tb.layout(1200, 800);
+            Rect r = tb.tabRect(0);
+            auto mv = InputEvent::signal(InputEvent::MouseMove); mv.x = r.center().x; mv.y = r.center().y; tb.input(mv);
+            auto md = InputEvent::signal(InputEvent::MouseDown); md.x = r.center().x; md.y = r.center().y; tb.input(md);
+            ElementContext c{}; c.vpW = 1200; c.vpH = 800; c.windowActive = true; c.displayHeadroom = 2.0f;
+            DrawList dl; Renderer dummy;
+            tb.draw(c, dl, dummy);
+            bool anyPress = false;
+            for (const auto& g : dl.glassMain)
+                if (g.pressAmount > 0.001f && g.hdrPressShine > 0.001f) anyPress = true;
+            check(!anyPress, label);
+        };
+        BrowserToolbar singleBar;
+        singleBar.tabs = {{"GitHub", "https://github.com"}};
+        checkNoTabPressShine(singleBar, "Standalone tab mouse-down has zero HDR press shine");
+        BrowserToolbar multiBar;
+        multiBar.tabs = {{"GitHub", "https://github.com"}, {"Apple", "https://apple.com"}};
+        checkNoTabPressShine(multiBar, "Compact multi-tab mouse-down has zero HDR press shine");
+
+        // Regression: ModalSheet plays symmetric close animation while isRendered() remains true.
+        ModalSheet sheet;
+        sheet.open();
+        ElementContext mc{}; mc.vpW = 1200; mc.vpH = 800; mc.time = 1.0f;
+        DrawList dl1, dl2, dl3;
+        sheet.draw(mc, dl1);
+        mc.time = 1.30f;
+        sheet.draw(mc, dl1);
+        sheet.dismiss();
+        check(!sheet.isOpen() && sheet.isRendered(), "Dismissed ModalSheet stays rendered for close animation");
+        mc.time = 1.40f;
+        sheet.draw(mc, dl2);
+        check(sheet.isRendered() && !dl2.uiOverlayRects.empty(), "Mid-close ModalSheet emits faded frames");
+        mc.time = 1.65f;
+        sheet.draw(mc, dl3);
+        check(!sheet.isRendered(), "Completed ModalSheet close animation stops rendering");
+    }
     return failures != 0;
 }

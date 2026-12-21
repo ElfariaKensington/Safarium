@@ -15,8 +15,12 @@ void SafariumApp::setupCustomization() {
     bar_.customization = privateMode_ ? &profile_->privateToolbar : &profile_->toolbar;
     bar_.onCustomAction = [this](ToolbarItem item) { toolbarAction(item); };
     bar_.privacyPopoverOpen = [this] { return privacyPopoverOpen_; };
-    configureGlassCapsuleButton(privacyReportButton_, "Privacy Report…", false, 26.f);
-    configureGlassCapsuleButton(privacyWebsiteButton_, "Website Settings…", false, 26.f);
+    configureGlassCapsuleButton(privacyReportButton_, "Privacy Report…", false, 28.f);
+    configureGlassCapsuleButton(privacyWebsiteButton_, "Website Settings…", false, 28.f);
+    privacyReportButton_.config.fontSize = 13.f;
+    privacyReportButton_.config.fontWeight = FontWeight::Medium;
+    privacyWebsiteButton_.config.fontSize = 13.f;
+    privacyWebsiteButton_.config.fontWeight = FontWeight::Medium;
     privacyReportButton_.config.onClick = [this] {
         privacyPopoverOpen_ = false;
         setPrivacySheetOpen(true);
@@ -207,12 +211,14 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
     const bool hasChips = !statChips.empty();
     const float rows = enabled ? stats.trackers.size() * 46.f : 0.f;
     const float listH = std::min(184.f, rows);
-    const float h = 198.f + (web ? 38.f : 0.f) + (privateMode_ ? 34.f : 0.f) + (hasChips ? 30.f : 0.f) + listH;
+    const float h = 196.f + (web ? 38.f : 0.f) + (privateMode_ ? 34.f : 0.f) + (hasChips ? 30.f : 0.f) + listH;
     privacyPopup_ = {clampf(privacyAnchor_.x - 168.f, 10.f, std::max(10.f, vpW_ - 346.f)),
                      privacyAnchor_.y + 11.f, 336.f, h};
     const auto b = privacyPopup_;
     GlassStyleOverride popStyle{};
     popStyle.cornerRadius = 24.f;
+    popStyle.fillColor = c.darkMode ? Vec4::hex(0x202024, .52f)
+                                    : Vec4::hex(0xfafafc, .54f);
     auto xf = drawFloatingPopover(c, out, b, privacyAnchor_, progress, popStyle);
     privacyPopupHit_ = xf.rect(b);
     const ScopedPopoverTransform content(out, xf, b);
@@ -225,12 +231,12 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
     const auto symbol = certificateError ? "sf:exclamationmark.shield.fill" : http ? "sf:exclamationmark.triangle.fill" :
                         enabled ? "sf:shield.lefthalf.filled" : "sf:shield.slash.fill";
     const auto tint = certificateError ? Vec4::hex(0xff3b30) : http ? orange : enabled ? green : tc.textSecondary;
-    putTextCmd(c, out, symbol, b.x + 30, b.y + 33, 24, FontWeight::Semibold, tint, 1, 2);
-    const Vec4 hostClip{b.x + 54, b.y + 12, 266, 44};
-    label(host.empty() ? (privateMode_ ? "Private Window" : "Start Page") : host, 54, 24, 15, FontWeight::Semibold, tc.textPrimary, hostClip);
+    putTextCmd(c, out, symbol, b.x + 30, b.y + 32, 24, FontWeight::Semibold, tint, 1, 2);
+    const Vec4 hostClip{b.x + 51, b.y + 10, 270, 46};
+    label(host.empty() ? (privateMode_ ? "Private Window" : "Start Page") : host, 54, 23, 14.5f, FontWeight::Semibold, tc.textPrimary, hostClip);
     label(!web ? "Safarium Page" : certificateError ? "Certificate Warning" : http ? "Not Secure (HTTP)" :
           stats.upgraded ? "Automatically Upgraded to HTTPS" : "Connection is Secure (HTTPS)",
-          54, 42, 12.f, FontWeight::Regular, tc.textSecondary, hostClip);
+          54, 41, 12.f, FontWeight::Regular, tc.textSecondary, hostClip);
     float y = 62.f;
     if (privateMode_) {
         fill({b.x + 16, b.y + y, 304, 24}, 8, Vec4::rgba(purple.x, purple.y, purple.z, 0.14f));
@@ -240,6 +246,7 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
     protectionSwitch_.frame = {};
     if (web) {
         label("Privacy Protections", 16, y + 14, 13.5f, FontWeight::Medium, tc.textPrimary);
+        protectionSwitch_.overlay = true;
         protectionSwitch_.frame = {b.right() - 62, b.y + y + 3, 46, 22};
         protectionSwitch_.config.trackWidth = 46;
         protectionSwitch_.config.trackHeight = 22;
@@ -261,17 +268,11 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
                 webTabs_[bar_.selected].tab->reload();
             privacyScroll_ = 0;
         };
-        DrawList control;
-        protectionSwitch_.draw(c, control);
-        for (auto& part : control.uiMainRects) out.uiOverlayRects.push_back(part);
-        for (auto& part : control.uiOverlayRects) out.uiOverlayRects.push_back(part);
-        for (auto& part : control.glassMain) out.glassOverlay.push_back(part);
-        for (auto& part : control.glassOverlay) out.glassOverlay.push_back(part);
-        for (auto& part : control.glassTopLens) out.glassTopLens.push_back(part);
+        protectionSwitch_.draw(c, out);
         y += 38.f;
     }
-    const Vec4 hairline = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, 0.10f) : Vec4::rgba(0.f, 0.f, 0.f, 0.08f);
-    fill({b.x + 16, b.y + y, 304, 1}, 0, hairline);
+    const Vec4 hairline = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, 0.11f) : Vec4::rgba(0.f, 0.f, 0.f, 0.085f);
+    fill({b.x + 16, b.y + y, 304, 0.75f}, 0, hairline);
     std::string summary = "No known trackers found on this webpage";
     if (!enabled) summary = "Protections paused for this website";
     else if (stats.blocked) summary = std::to_string(stats.blocked) +
@@ -309,7 +310,7 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
         if (top + 42 > b.y + y) {
             fill({b.x + 16, top, 304, 42}, 10.f, cardFill, clip);
             Vec4 shortClip = clip;
-            shortClip.z = 172;
+            shortClip.z = 170;
             putTextCmd(c, out, t.entity, b.x + 26, top + 13, 13.f, FontWeight::Semibold, tc.textPrimary, 0, 2, shortClip);
             putTextCmd(c, out, t.owner, b.x + 26, top + 29, 11.5f, FontWeight::Regular, tc.textSecondary, 0, 2, shortClip);
             auto category = t.category;
@@ -321,14 +322,14 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
             Rect pill{b.right() - 44.f - pillW, top + 11, pillW, 20};
             fill(pill, 10.f, Vec4::rgba(color.x, color.y, color.z, 0.14f), clip);
             putTextCmd(c, out, t.category, pill.center().x, pill.center().y, 11.f, FontWeight::Semibold, color, 1, 2, clip);
-            putTextCmd(c, out, std::to_string(t.count), b.right() - 26, top + 21, 12.5f, FontWeight::Medium, tc.textSecondary, 2, 2, clip);
+            putTextCmd(c, out, std::to_string(t.count), b.right() - 26, top + 21, 12.5f, FontWeight::Semibold, tc.textSecondary, 2, 2, clip);
         }
         top += 46.f;
     }
     if (!privateMode_) {
         const auto report = privacyEngine_.snapshot();
         const auto& ps = *report;
-        fill({b.x + 16, b.bottom() - 88, 304, 1}, 0, hairline);
+        fill({b.x + 16, b.bottom() - 88, 304, 0.75f}, 0, hairline);
         std::string total = "30-Day Total: " + std::to_string(ps.trackersPrevented) + " trackers prevented across " +
               std::to_string(ps.websitesPercent) + "% of sites";
         size_t split = total.size();

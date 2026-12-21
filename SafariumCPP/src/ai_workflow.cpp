@@ -68,25 +68,31 @@ void SafariumApp::openDescribePanel() {
     describeCategory_=-1;describeSubmitted_=false;describeError_.clear();describeExamples_.clear();
     describePrompt_.setValue("");
     describePrompt_.overlay=true;
-    describePrompt_.config.useGlassSurface=true;
+    describePrompt_.config.useGlassSurface=false;
     describePrompt_.config.cornerRadius=-1.f;
     describePrompt_.config.fontSize=13.5f;
+    describePrompt_.config.lineHeight=19.f;
     describePrompt_.config.padX=15.f;
-    describePrompt_.config.borderColor=Vec4::rgba(0.f,0.f,0.f,0.12f);
-    describePrompt_.config.focusBorderColor=Vec4::rgba(0.08f,0.48f,0.96f,0.85f);
-    describePrompt_.config.focusBorderWidth=1.5f;
-    describePrompt_.config.focusHaloWidth=2.5f;
-    describePrompt_.config.focusHaloColor=Vec4::rgba(0.18f,0.56f,0.98f,0.32f);
+    describePrompt_.config.padY=8.5f;
+    describePrompt_.config.fillColor=Vec4::rgba(0.f,0.f,0.f,0.045f);
+    describePrompt_.config.borderColor=Vec4{};
+    describePrompt_.config.borderWidth=0.f;
+    describePrompt_.config.focusBorderColor=Vec4::rgba(0.24f,0.55f,0.96f,0.58f);
+    describePrompt_.config.focusBorderWidth=0.9f;
+    describePrompt_.config.focusHaloWidth=3.0f;
+    describePrompt_.config.focusHaloColor=Vec4::rgba(0.35f,0.64f,0.98f,0.55f);
     describePrompt_.config.showFocusRing=true;
     describePrompt_.config.textColor=Vec4::hex(0x1a1a1a);
     describePrompt_.config.placeholderColor=Vec4::hex(0x808080);
     describePrompt_.placeholder="Describe something else…";
     describeSheet_.size={382,590};
-    describeSheet_.style.cornerRadius=26.f;
+    describeSheet_.drawGlassBacking=false;
+    describeSheet_.verticalAlignment=0.50f;
+    describeSheet_.style.cornerRadius=24.f;
     describeSheet_.style.fillColor=Vec4::hex(0xfbfbfb);
     describeSheet_.style.shadowAlpha=.14f;
-    describeSheet_.style.shadowBlur=26.f;
-    describeSheet_.style.shadowOffsetY=8.f;
+    describeSheet_.style.shadowBlur=18.f;
+    describeSheet_.style.shadowOffsetY=6.f;
     describeSheet_.dismissOnOutsideClick=false;
     describeSheet_.open();
 }
@@ -130,7 +136,7 @@ void SafariumApp::tickDescribedGeneration() {
         DescribedExtensionDraft draft(std::move(*plan),describedGeneratingEdit_&&describedEditorDraft_?&*describedEditorDraft_:nullptr);
         auto installed=describedGeneratingEdit_&&!describedEditorID_.empty()?std::optional<std::string>(describedEditorID_):std::nullopt;
         previewDescribed(std::move(draft),std::move(installed));
-        describeSheet_.dismiss();describedEditorSheet_.dismiss();describedEditorDraft_.reset();
+        describeSheet_.dismiss();describedEditorSheet_.dismiss();
         describePrompt_.blur();describedChange_.blur();describedSiteControls_.clear();
     }
     if(describedInstallResult_&&describedInstallResult_->done){
@@ -295,8 +301,10 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
         auto drawFocusCapsule=[&](Rect outer,float radius,bool focused){
             if(focused) fill(outer,radius,{},Vec4::rgba(.35f,.64f,.98f,.55f),3.f);
         };
-        // Exact DescribeExtensionView.swift card fill, border, and footer hairline divider.
-        fill(r,24.f,Vec4::hex(0xfbfbfb),Vec4::rgba(0,0,0,.10f),.75f);
+        // Exact DescribeExtensionView.swift card fill, border, clean sheet elevation shadow, and footer hairline.
+        dl.uiOverlayRects.push_back(makeRectCmd(
+            c, r, 24.f, Vec4::hex(0xfbfbfb), Vec4::rgba(0,0,0,.10f), .75f,
+            Vec4::rgba(0,0,0,.14f), 18.f, 6.f));
         describeCategoryRects_={};describeExampleRects_={};describeBack_=describeSettingsButton_={};
         const float footerTop=r.bottom()-60.75f;
         fill({r.x,footerTop,r.w,.75f},0,Vec4::rgba(0,0,0,.08f));
@@ -312,6 +320,16 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
         if(describeSubmitted_){
             text("Describe an Extension",r.center().x,r.y+34.f,13.5f,FontWeight::Semibold,ink,1);
             Rect fieldBox{r.x+22.f,r.y+72.f,r.w-44.f,104.f};
+            describePrompt_.config.useGlassSurface=false;
+            describePrompt_.config.cornerRadius=17.5f;
+            describePrompt_.config.padX=13.f;
+            describePrompt_.config.padY=9.f;
+            describePrompt_.config.fillColor=Vec4::rgba(0.f,0.f,0.f,0.035f);
+            describePrompt_.config.borderColor=Vec4::rgba(0.f,0.f,0.f,0.11f);
+            describePrompt_.config.borderWidth=1.f;
+            describePrompt_.config.focusBorderColor=Vec4::rgba(0.f,0.48f,1.f,0.55f);
+            describePrompt_.config.focusBorderWidth=2.f;
+            describePrompt_.config.focusHaloWidth=0.f;
             describePrompt_.frame=fieldBox;
             describePrompt_.placeholder="Description";
             describePrompt_.draw(c,dl,renderer);
@@ -343,6 +361,17 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 y+=84.f;
             }
             Rect outer{r.x+25.5f,y+8.f,r.w-51.f,41.f};
+            describePrompt_.config.useGlassSurface=false;
+            describePrompt_.config.cornerRadius=-1.f;
+            describePrompt_.config.padX=15.f;
+            describePrompt_.config.padY=8.5f;
+            describePrompt_.config.fillColor=Vec4::rgba(0.f,0.f,0.f,0.045f);
+            describePrompt_.config.borderColor=Vec4{};
+            describePrompt_.config.borderWidth=0.f;
+            describePrompt_.config.focusBorderColor=Vec4::rgba(0.24f,0.55f,0.96f,0.58f);
+            describePrompt_.config.focusBorderWidth=0.9f;
+            describePrompt_.config.focusHaloWidth=3.0f;
+            describePrompt_.config.focusHaloColor=Vec4::rgba(0.35f,0.64f,0.98f,0.55f);
             describePrompt_.frame=outer.inset(2.5f);
             describePrompt_.placeholder="Describe something else…";
             describePrompt_.draw(c,dl,renderer);
@@ -372,6 +401,17 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 y+=height+6.f;
             }
             Rect outer{r.x+25.5f,std::min(y+12.f,footerTop-54.f),r.w-51.f,41.f};
+            describePrompt_.config.useGlassSurface=false;
+            describePrompt_.config.cornerRadius=-1.f;
+            describePrompt_.config.padX=15.f;
+            describePrompt_.config.padY=8.5f;
+            describePrompt_.config.fillColor=Vec4::rgba(0.f,0.f,0.f,0.045f);
+            describePrompt_.config.borderColor=Vec4{};
+            describePrompt_.config.borderWidth=0.f;
+            describePrompt_.config.focusBorderColor=Vec4::rgba(0.24f,0.55f,0.96f,0.58f);
+            describePrompt_.config.focusBorderWidth=0.9f;
+            describePrompt_.config.focusHaloWidth=3.0f;
+            describePrompt_.config.focusHaloColor=Vec4::rgba(0.35f,0.64f,0.98f,0.55f);
             describePrompt_.frame=outer.inset(2.5f);
             describePrompt_.placeholder="Describe something else…";
             describePrompt_.draw(c,dl,renderer);

@@ -4947,8 +4947,10 @@ void SafariumApp::onInput(const InputEvent& ev) {
         restoreSingleTabWindow();
         if (ev.type != E::FocusLost) return;
     }
-    if (ev.type == InputEvent::FocusGained && profile_->nativeLifecycle && auxiliaryWindow_ == AuxiliaryWindow::None)
-        profile_->activeBrowserWindow = this;
+    if (ev.type == InputEvent::FocusGained && profile_->nativeLifecycle) {
+        profile_->activeKeyWindow = this;
+        if (auxiliaryWindow_ == AuxiliaryWindow::None) profile_->activeBrowserWindow = this;
+    }
     if (profile_->nativeLifecycle && auxiliaryWindow_ == AuxiliaryWindow::None &&
         (ev.type == E::FocusGained || ev.type == E::MouseDown)) {
         if (const auto window = focusedTabWindow()) tabWindowHandle_ = window;
@@ -5254,7 +5256,12 @@ void SafariumApp::onInput(const InputEvent& ev) {
             settingsUI_.helpAlert.input(ev, time_);
             return;
         }
-        if (ev.type == InputEvent::KeyDown && (ev.cmd || ev.ctrl)) {
+#ifdef __APPLE__
+        const bool settingsPrimary = settingsHomepage_.state().focused ? (ev.cmd && !ev.ctrl) : (ev.cmd || ev.ctrl);
+#else
+        const bool settingsPrimary = ev.cmd || ev.ctrl;
+#endif
+        if (ev.type == InputEvent::KeyDown && settingsPrimary) {
             char sc = (ev.ch >= 1 && ev.ch <= 26)
                 ? static_cast<char>('a' + ev.ch - 1)
                 : static_cast<char>(std::tolower(static_cast<unsigned char>(ev.ch)));
@@ -5315,7 +5322,24 @@ void SafariumApp::onInput(const InputEvent& ev) {
         return 0;
     };
 
-    if (ev.type == InputEvent::KeyDown && (ev.cmd || ev.ctrl) && !bar_.menuOpen()) {
+    const bool anyTextFocused = bar_.editing() || findBarFocused_ || overviewSearchFocused_ ||
+        bookmarkSearchFocused_ || historySearchFocused_ || settingsHomepage_.state().focused;
+#ifdef __APPLE__
+    const bool primaryMod = anyTextFocused ? (ev.cmd && !ev.ctrl) : (ev.cmd || ev.ctrl);
+#else
+    const bool primaryMod = ev.cmd || ev.ctrl;
+#endif
+    if (ev.type == InputEvent::KeyDown && ev.cmd && ev.ctrl && !bar_.menuOpen()) {
+        char key = normShortcutChar(ev);
+        if (key == '1' || key == '2') {
+            sidebarMode_ = key == '2' ? SidebarMode::ReadingList : SidebarMode::Bookmarks;
+            bookmarkSearchFocused_ = false;
+            sidebarScroll_ = 0;
+            if (!sidebarOpen_) setSidebarOpen(true);
+            return;
+        }
+    }
+    if (ev.type == InputEvent::KeyDown && primaryMod && !bar_.menuOpen()) {
         char key = normShortcutChar(ev);
         if (key == 'h' && ev.shift && !ev.alt) { toolbarAction(ToolbarItem::home); return; }
         if (key == 'b' && ev.shift && !ev.alt) {
@@ -5325,9 +5349,8 @@ void SafariumApp::onInput(const InputEvent& ev) {
             resizeWebTabs();
             return;
         }
-        if ((key == 'b' && ev.alt && !ev.shift) ||
-            (ev.cmd && ev.ctrl && (key == '1' || key == '2'))) {
-            sidebarMode_ = key == '2' ? SidebarMode::ReadingList : SidebarMode::Bookmarks;
+        if (key == 'b' && ev.alt && !ev.shift) {
+            sidebarMode_ = SidebarMode::Bookmarks;
             bookmarkSearchFocused_ = false;
             sidebarScroll_ = 0;
             if (!sidebarOpen_) setSidebarOpen(true);
@@ -5356,13 +5379,13 @@ void SafariumApp::onInput(const InputEvent& ev) {
     }
 
     // 1b. Intercept Cmd/Ctrl+Shift+L before BrowserToolbar (BrowserToolbar binds bare Cmd+L without checking !shift)
-    if (ev.type == InputEvent::KeyDown && (ev.cmd || ev.ctrl) && ev.shift && normShortcutChar(ev) == 'l') {
+    if (ev.type == InputEvent::KeyDown && primaryMod && ev.shift && normShortcutChar(ev) == 'l') {
         setSidebarOpen(!sidebarOpen_);
         return;
     }
 
     // 1b. Pre-toolbar global shortcuts that BrowserToolbar would otherwise consume (e.g. Cmd/Ctrl+Shift+T vs Cmd/Ctrl+T)
-    if (ev.type == InputEvent::KeyDown && (ev.cmd || ev.ctrl) && !bar_.editing() &&
+    if (ev.type == InputEvent::KeyDown && primaryMod && !bar_.editing() &&
         !findBarFocused_ && !historySearchFocused_ && !bookmarkSearchFocused_ && !settingsHomepage_.state().focused) {
         char kc = normShortcutChar(ev);
         if (ev.shift && kc == 'k') { duplicateTab(bar_.selected); return; }
@@ -6050,11 +6073,11 @@ void SafariumApp::updateAddressSuggestions(const std::string& text) {
         std::string header;
         float height = 40;
         switch (item.kind) {
-            case SuggestionKind::TopHit: height = item.subtitle.empty() ? 34 : 44; break;
-            case SuggestionKind::SwitchToTab: header = "Switch to Tab"; break;
-            case SuggestionKind::Search: header = item.subtitle + " Suggestions"; height = 26; break;
+            case SuggestionKind::TopHit: height = item.subtitle.empty() ? 36 : 48; break;
+            case SuggestionKind::SwitchToTab: header = "Switch to Tab"; height = 42; break;
+            case SuggestionKind::Search: header = item.subtitle + " Suggestions"; height = 28; break;
             case SuggestionKind::History:
-            case SuggestionKind::Bookmark: header = "Bookmarks and History"; break;
+            case SuggestionKind::Bookmark: header = "Bookmarks and History"; height = 42; break;
         }
         if (header == section) header.clear();
         else section = header;
@@ -6107,77 +6130,150 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
     Vec4 boxClip = {box.x + 4.0f, box.y + 4.0f, std::max(0.0f, box.w - 8.0f), std::max(0.0f, box.h - 8.0f)};
 
     if (!addressRows_.empty()) {
-        std::string needle;
+        std::vector<std::string> tokens;
+        {
+            std::string trimmed;
+            size_t a = addressQuery_.find_first_not_of(" \t\r\n");
+            size_t b = addressQuery_.find_last_not_of(" \t\r\n");
+            if (a != std::string::npos && b >= a) trimmed = addressQuery_.substr(a, b - a + 1);
+            size_t i = 0;
+            while (i < trimmed.size()) {
+                while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i]))) ++i;
+                size_t j = i;
+                while (j < trimmed.size() && !std::isspace(static_cast<unsigned char>(trimmed[j]))) ++j;
+                if (j > i) {
+                    std::string tok = trimmed.substr(i, j - i);
+                    for (char& ch : tok) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    tokens.push_back(std::move(tok));
+                }
+                i = j;
+            }
+        }
+        std::string fullQueryLower;
         {
             size_t a = addressQuery_.find_first_not_of(" \t\r\n");
             size_t b = addressQuery_.find_last_not_of(" \t\r\n");
             if (a != std::string::npos && b >= a) {
-                needle = addressQuery_.substr(a, b - a + 1);
-                for (char& ch : needle) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                fullQueryLower = addressQuery_.substr(a, b - a + 1);
+                for (char& ch : fullQueryLower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             }
         }
-        auto drawMatchedTitle = [&](const std::string& text, float x, float y, float size,
-                                    FontWeight baseWeight, Vec4 color) {
-            if (needle.empty() || text.empty() || baseWeight == FontWeight::Bold) {
+        auto drawHighlightedRuns = [&](const std::string& text, float x, float y, float size,
+                                       FontWeight baseWeight, FontWeight hiWeight, Vec4 color,
+                                       bool prefixOnly) {
+            if (text.empty() || tokens.empty() || baseWeight == hiWeight) {
                 putTextCmd(ctx, out, text, x, y, size, baseWeight, color, 0, 2, boxClip);
                 return;
             }
             std::string lower = text;
             for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            size_t pos = 0;
+            std::vector<bool> boldMask(text.size(), false);
+            if (prefixOnly) {
+                if (!fullQueryLower.empty() && lower.rfind(fullQueryLower, 0) == 0) {
+                    for (size_t k = 0; k < std::min(text.size(), fullQueryLower.size()); ++k) boldMask[k] = true;
+                } else {
+                    for (const auto& tok : tokens) {
+                        size_t hit = lower.find(tok);
+                        if (hit != std::string::npos)
+                            for (size_t k = hit; k < std::min(text.size(), hit + tok.size()); ++k) boldMask[k] = true;
+                    }
+                }
+            } else {
+                for (const auto& tok : tokens) {
+                    size_t pos = 0;
+                    while ((pos = lower.find(tok, pos)) != std::string::npos) {
+                        for (size_t k = pos; k < std::min(text.size(), pos + tok.size()); ++k) boldMask[k] = true;
+                        pos += tok.size();
+                    }
+                }
+            }
             float curX = x;
-            while (pos < text.size()) {
-                size_t hit = lower.find(needle, pos);
-                if (hit == std::string::npos) {
-                    std::string tail = text.substr(pos);
-                    putTextCmd(ctx, out, tail, curX, y, size, baseWeight, color, 0, 2, boxClip);
-                    break;
-                }
-                if (hit > pos) {
-                    std::string pre = text.substr(pos, hit - pos);
-                    putTextCmd(ctx, out, pre, curX, y, size, baseWeight, color, 0, 2, boxClip);
-                    curX += rendererRef_->measureTextWidth(pre, size, baseWeight);
-                }
-                std::string match = text.substr(hit, needle.size());
-                putTextCmd(ctx, out, match, curX, y, size, FontWeight::Bold, color, 0, 2, boxClip);
-                curX += rendererRef_->measureTextWidth(match, size, FontWeight::Bold);
-                pos = hit + needle.size();
+            size_t i = 0;
+            while (i < text.size()) {
+                bool hi = boldMask[i];
+                size_t j = i + 1;
+                while (j < text.size() && boldMask[j] == hi) ++j;
+                std::string run = text.substr(i, j - i);
+                FontWeight w = hi ? hiWeight : baseWeight;
+                putTextCmd(ctx, out, run, curX, y, size, w, color, 0, 2, boxClip);
+                curX += rendererRef_->measureTextWidth(run, size, w);
+                i = j;
             }
         };
-        const float hdrWhite = (ctx.windowActive && ctx.displayHeadroom > 1.02f)
-            ? std::min(ctx.displayHeadroom, 1.45f) : 1.0f;
+        const bool hdrAllowed = !settingsStore_.data().disableToolbarGlassHDR && ctx.windowActive && ctx.displayHeadroom > 1.02f;
+        const float topHitExp = hdrAllowed ? std::min(ctx.displayHeadroom, 1.65f) : 1.0f;
+        const float hdrWhite = hdrAllowed ? (1.055f * std::pow(topHitExp, 1.0f / 2.4f) - 0.055f) : 1.0f;
+        const Vec4 selBlue = Vec4::rgba(0.13f, 0.48f, 1.00f, 1.0f);
         for (int i = 0; i < int(addressRows_.size()); ++i) {
             const auto& row = addressRows_[i];
             const auto& item = row.item;
             Rect r{box.x + 8, box.y + row.y, box.w - 16, row.height};
             if (!row.header.empty())
-                putTextCmd(ctx, out, row.header, box.x + 20, r.y - 11, 12, FontWeight::Semibold, tc.textSecondary, 0, 2, boxClip);
+                putTextCmd(ctx, out, row.header, box.x + 18, r.y - 10, 12.f, FontWeight::Semibold,
+                           ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.56f) : Vec4::rgba(0, 0, 0, 0.48f), 0, 2, boxClip);
             bool selected = i == addressSelected_;
             bool search = item.kind == SuggestionKind::Search;
             bool top = item.kind == SuggestionKind::TopHit;
+            bool twoLine = !search && !item.subtitle.empty();
             if (selected)
-                out.uiOverlayRects.push_back(makeRectCmd(ctx, r, top ? 14.f : search ? 10.f : 12.f, tc.accentBlue,
+                out.uiOverlayRects.push_back(makeRectCmd(ctx, r, top ? 14.f : search ? 10.f : 12.f, selBlue,
                                                          {}, 0, {}, 0, 0, boxClip));
             const Vec4 primary = selected
                 ? Vec4{hdrWhite, hdrWhite, hdrWhite, 1.0f}
-                : tc.textPrimary;
+                : (ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.92f) : Vec4::rgba(0, 0, 0, 0.88f));
             const Vec4 secondary = selected
                 ? Vec4{hdrWhite, hdrWhite, hdrWhite, 0.84f}
-                : tc.textSecondary;
-            auto symbol = search ? "sf:magnifyingglass" :
-                          item.kind == SuggestionKind::SwitchToTab ? "sf:square.on.square" :
-                          item.kind == SuggestionKind::Bookmark ? "sf:book" :
-                          item.kind == SuggestionKind::History ? "sf:clock" : "sf:globe";
-            putTextCmd(ctx, out, symbol, r.x + 20, r.center().y, search ? 13 : 16, FontWeight::Regular, primary, 1, 2, boxClip);
-            const float trailingPad = selected ? 72.f : 54.f;
-            auto title = fitToolbarLabel(*rendererRef_, item.title, r.w - trailingPad);
-            drawMatchedTitle(title, r.x + 40, r.center().y - (search ? 0 : 8), top ? 13.5f : 13.f,
-                             top ? FontWeight::Semibold : FontWeight::Regular, primary);
-            if (!search)
-                putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, item.subtitle, r.w - trailingPad), r.x + 40,
-                           r.center().y + 8, 11.5f, FontWeight::Regular, secondary, 0, 2, boxClip);
+                : (ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.56f) : Vec4::rgba(0, 0, 0, 0.46f));
+            const Vec4 iconInk = selected
+                ? Vec4{hdrWhite, hdrWhite, hdrWhite, 1.0f}
+                : (ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.72f) : Vec4::rgba(0, 0, 0, 0.55f));
+            const float iconSize = twoLine ? 18.f : 14.f;
+            const Rect iconRect{r.x + 12.f + (20.f - iconSize) * 0.5f, r.center().y - iconSize * 0.5f, iconSize, iconSize};
+            bool drewFavicon = false;
+            if (!search && !item.url.empty()) {
+                const std::string host = BrowserSettingsStore::normalizeHost(item.url);
+                if (!host.empty()) {
+                    auto it = images_.find("ico:" + host);
+                    if (it != images_.end() && it->second) {
+                        const float badgeR = top ? 5.5f : 5.0f;
+                        if (selected || ctx.darkMode) {
+                            out.uiOverlayRects.push_back(makeRectCmd(
+                                ctx, iconRect, badgeR,
+                                selected ? Vec4{hdrWhite, hdrWhite, hdrWhite, 0.96f} : Vec4::rgba(1, 1, 1, 0.92f),
+                                {}, 0, {}, 0, 0, boxClip));
+                        }
+                        ImageStyle st;
+                        st.layer = ImageLayer::Overlay;
+                        st.scale = ImageScale::Fit;
+                        st.radius = badgeR;
+                        st.clipRect = boxClip;
+                        out.drawImage(it->second, (selected || ctx.darkMode) ? iconRect.inset(1.5f) : iconRect, st);
+                        drewFavicon = true;
+                    }
+                }
+            }
+            if (!drewFavicon) {
+                auto symbol = search ? "sf:magnifyingglass" :
+                              item.kind == SuggestionKind::SwitchToTab ? "sf:globe" :
+                              item.kind == SuggestionKind::Bookmark ? "sf:book" :
+                              item.kind == SuggestionKind::History ? "sf:clock" : "sf:globe";
+                putTextCmd(ctx, out, symbol, r.x + 22.f, r.center().y, twoLine ? 15.f : 12.5f,
+                           FontWeight::Regular, iconInk, 1, 2, boxClip);
+            }
+            const float textX = r.x + 41.f;
+            const float trailingPad = selected ? 36.f : 16.f;
+            const float textW = std::max(40.f, r.right() - textX - trailingPad);
+            const float titleSize = top ? 13.0f : 12.5f;
+            auto title = fitToolbarLabel(*rendererRef_, item.title, textW);
+            drawHighlightedRuns(title, textX, r.center().y - (twoLine ? 8.f : 0.f), titleSize,
+                                top ? FontWeight::Semibold : FontWeight::Regular, FontWeight::Bold, primary, search);
+            if (twoLine) {
+                auto sub = fitToolbarLabel(*rendererRef_, item.subtitle, textW);
+                drawHighlightedRuns(sub, textX, r.center().y + 8.5f, 11.0f,
+                                    FontWeight::Regular, FontWeight::Semibold, secondary, false);
+            }
             if (selected)
-                putTextCmd(ctx, out, "sf:return", r.right() - 18.f, r.center().y, 11.5f, FontWeight::Medium,
+                putTextCmd(ctx, out, "sf:return", r.right() - 18.f, r.center().y, 11.0f, FontWeight::Medium,
                            Vec4{hdrWhite, hdrWhite, hdrWhite, 0.90f}, 1, 2, boxClip);
         }
         return;
@@ -7017,19 +7113,21 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
             Vec4 pillBg = dark ? Vec4::rgba(1, 1, 1, 0.10f) : Vec4::rgba(0, 0, 0, 0.06f);
             Rect searchPill = {r.x + 2.0f, y, r.w - 4.0f, 27.0f};
             bookmarkSearchRect_ = searchPill;
-            Vec4 searchBorder = bookmarkSearchFocused_ ? tc.accentBlue : Vec4{};
+            Vec4 searchBorder = dark ? Vec4::rgba(1, 1, 1, 0.10f) : Vec4::rgba(0, 0, 0, 0.08f);
             sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, searchPill, 13.5f, pillBg, searchBorder,
-                                                             bookmarkSearchFocused_ ? 1.0f : 0.0f, {}, 0.0f, 0.0f, sc.clip));
+                                                             0.5f, {}, 0.0f, 0.0f, sc.clip));
             putTextCmd(ctx, sc.drawList, "sf:magnifyingglass", searchPill.x + 14.0f, searchPill.center().y,
                        11.5f, FontWeight::Regular, secondaryInk, 1, sc.tier, sc.clip);
-            std::string q = bookmarkSearchEdit_.text;
-            if (q.empty()) {
-                putTextCmd(ctx, sc.drawList, "Search Bookmarks", searchPill.x + 26.0f, searchPill.center().y,
-                           12.5f, FontWeight::Regular, secondaryInk, 0, sc.tier, sc.clip);
-            } else {
-                putTextCmd(ctx, sc.drawList, q, searchPill.x + 26.0f, searchPill.center().y,
-                           12.5f, FontWeight::Regular, primaryInk, 0, sc.tier, sc.clip);
+            Vec4 editClip{searchPill.x + 25.0f, searchPill.y, std::max(4.0f, searchPill.w - 32.0f), searchPill.h};
+            if (sc.clip.z > 0.f && sc.clip.w > 0.f) {
+                float cx0 = std::max(editClip.x, sc.clip.x), cy0 = std::max(editClip.y, sc.clip.y);
+                float cx1 = std::min(editClip.x + editClip.z, sc.clip.x + sc.clip.z);
+                float cy1 = std::min(editClip.y + editClip.w, sc.clip.y + sc.clip.w);
+                editClip = {cx0, cy0, std::max(1.f, cx1 - cx0), std::max(1.f, cy1 - cy0)};
             }
+            drawEditableTextContent(ctx, sc.drawList, renderer, tc, searchPill, bookmarkSearchEdit_,
+                                    "Search Bookmarks", bookmarkSearchFocused_, searchPill.x + 26.0f,
+                                    12.5f, FontWeight::Regular, primaryInk, secondaryInk, editClip, sc.tier, true);
             y += 36.0f;
 
             putTextCmd(ctx, sc.drawList, "Topics  ›", r.x + 4.0f, y + 6.0f, 12.0f, FontWeight::Semibold, secondaryInk, 0, sc.tier, sc.clip);
@@ -7523,7 +7621,7 @@ void SafariumApp::drawFindBar(const ElementContext& ctx, DrawList& out, Renderer
     putTextCmd(ctx, out, "Contains", matchR.x + 10.f, cy, 12.f, FontWeight::Regular, btnInk, 0, 2);
     putTextCmd(ctx, out, "sf:chevron.up.chevron.down", matchR.right() - 12.f, cy, 9.5f, FontWeight::Semibold, secInk, 1, 2);
 
-    // [Search] small rounded search field
+    // [Search] small rounded search field (clean hairline border, zero shadow, zero focus ring)
     SearchBarConfig fcfg{};
     fcfg.placeholder = "Search";
     fcfg.fontSize = 12.5f;
@@ -7531,6 +7629,7 @@ void SafariumApp::drawFindBar(const ElementContext& ctx, DrawList& out, Renderer
     findBarClearBtnRect_ = drawGlassSearchBar(
         ctx, out, renderer, tc, searchR, findBarEdit_,
         findBarFocused_, findBarFocusAnim_.value, fcfg.placeholder, true, &fcfg);
+    out.uiOverlayRects.push_back(makeRectCmd(ctx, searchR, searchR.h * 0.5f, {}, btnBorder, 0.5f));
     if (!findBarEdit_.text.empty() && bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
         const int tot = webTabs_[bar_.selected].findTotal;
         const int act = tot > 0 ? std::max(1, webTabs_[bar_.selected].findActive) : 0;
@@ -7862,7 +7961,7 @@ void SafariumApp::drawClearHistorySheet(const ElementContext& ctx, DrawList& out
 }
 
 void SafariumApp::drawJsDialogSheet(const ElementContext& ctx, DrawList& out, const ThemeColors&) {
-    if (jsAlert_.isOpen() && rendererRef_) jsAlert_.draw(ctx, out, *rendererRef_);
+    if (jsAlert_.isRendered() && rendererRef_) jsAlert_.draw(ctx, out, *rendererRef_);
 }
 
 void SafariumApp::drawFileDialogSheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
@@ -7979,13 +8078,13 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
             websiteData_.draw(ctx, out, renderer, tc);
             drawClearHistorySheet(ctx, out, tc);
         } else drawPrivacyReportSheet(ctx, out, tc);
-        if (permissionAlert_.isOpen()) permissionAlert_.draw(ctx, out, renderer);
+        if (permissionAlert_.isRendered()) permissionAlert_.draw(ctx, out, renderer);
         drawDescribePanel(ctx,out,renderer);
         drawDescribedEditor(ctx,out,renderer,tc);
         if (addExtensionsMenu_.isOpen()) addExtensionsMenu_.draw(ctx,out,&renderer);
-        if (extensionManagementAlert_.isOpen()) extensionManagementAlert_.draw(ctx,out,renderer);
-        if (privatePreferenceAlert_.isOpen()) privatePreferenceAlert_.draw(ctx, out, renderer);
-        if (settingsUI_.helpAlert.isOpen()) settingsUI_.helpAlert.draw(ctx, out, renderer);
+        if (extensionManagementAlert_.isRendered()) extensionManagementAlert_.draw(ctx,out,renderer);
+        if (privatePreferenceAlert_.isRendered()) privatePreferenceAlert_.draw(ctx, out, renderer);
+        if (settingsUI_.helpAlert.isRendered()) settingsUI_.helpAlert.draw(ctx, out, renderer);
         drawTrafficLights(ctx, out, windowCfg_.trafficLights, mouse_.x < 80 && mouse_.y < 34, auxiliaryTrafficPress_);
         return;
     }
@@ -8021,6 +8120,32 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 
     drawBackdrop(ctx, out, renderer);
 
+    const float overviewBlend = (tabOverviewOpen_ && !overviewAnimating_)
+        ? 1.0f
+        : (overviewAnimating_ || overviewCardProgress_ > 0.002f)
+            ? clampf(overviewCardProgress_ * 3.0f, 0.0f, 1.0f)
+            : 0.0f;
+    const Vec4 ovBase = lerpVec4(Vec4::rgba(0.894f, 0.894f, 0.894f, 1.0f),
+                                 Vec4::rgba(0.110f, 0.110f, 0.118f, 1.0f), darkMix_.value);
+    const int sampleIdx = (overviewAnimating_ && pinchCard_ >= 0 && pinchCard_ < int(bar_.tabs.size()))
+        ? pinchCard_ : bar_.selected;
+    const bool sampleIsStart = sampleIdx >= 0 && sampleIdx < int(bar_.tabs.size()) && bar_.tabs[sampleIdx].address.empty();
+    const bool sampleIsHistory = sampleIdx >= 0 && sampleIdx < int(bar_.tabs.size()) && bar_.tabs[sampleIdx].address == "safarium://history";
+    const bool sampleIsWeb = sampleIdx >= 0 && sampleIdx < int(bar_.tabs.size()) && !sampleIsStart && !sampleIsHistory;
+    Vec4 rawPageTop = ctx.darkMode ? Vec4::hex(0x1c1c1e) : Vec4::hex(0xffffff);
+    bool sampledTop = false;
+    if (!webFullscreen_ && sampleIsWeb && sampleIdx < int(webTabs_.size())) {
+        const auto& slot = webTabs_[sampleIdx];
+        if (slot.pageBackground.w > 0.f) {
+            rawPageTop = slot.pageBackground;
+            sampledTop = true;
+        }
+        if (slot.frame) {
+            rawPageTop = webTopEdgeColor(slot.frame, rawPageTop);
+            sampledTop = true;
+        }
+    }
+
     if (!tabOverviewOpen_ && !overviewAnimating_) {
         if (activeTabIsStartPage()) {
             drawStartPage(ctx, out, renderer, tc);
@@ -8031,6 +8156,14 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         }
     }
     if (tabOverviewOpen_ || overviewAnimating_ || overviewCardProgress_ > 0.002f) {
+        // Always paint the target tab's top-edge color solidly behind the toolbar before
+        // drawTabOverview blends ovBg over it (alpha = clamp(p * 3, 0, 1)). Without this,
+        // when p is near 0 during pinch transitions or interactive exit overshoot, the light
+        // window backdrop leaks through behind the frosted dark toolbar as a gray flash.
+        if (!webFullscreen_ && sampledTop) {
+            const Rect cb = contentBounds();
+            out.backdropRects.push_back(makeRectCmd(ctx, {cb.x, 0.f, cb.w, pageTop()}, 0.f, rawPageTop));
+        }
         drawTabOverview(ctx, out, renderer, tc);
     }
 
@@ -8053,45 +8186,45 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         toolbarCtx.hdrRestingSheenOpacity = 0.0f;
     }
 
-    const float overviewBlend = (tabOverviewOpen_ && !overviewAnimating_)
-        ? 1.0f
-        : (overviewAnimating_ || overviewCardProgress_ > 0.002f)
-            ? clampf(overviewCardProgress_ * 3.0f, 0.0f, 1.0f)
-            : 0.0f;
-    const Vec4 ovBase = lerpVec4(Vec4::rgba(0.894f, 0.894f, 0.894f, 1.0f),
-                                 Vec4::rgba(0.110f, 0.110f, 0.118f, 1.0f), darkMix_.value);
-    Vec4 topColor = ctx.darkMode ? Vec4::hex(0x1c1c1e) : Vec4::hex(0xffffff);
-    bool sampledTop = false;
-    if (!webFullscreen_ && !activeTabIsStartPage() && !activeTabIsHistoryPage()) {
-        if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
-            const auto& slot = webTabs_[bar_.selected];
-            if (slot.pageBackground.w > 0.f) {
-                topColor = slot.pageBackground;
-                sampledTop = true;
-            }
-            if (slot.frame) {
-                topColor = webTopEdgeColor(slot.frame, topColor);
-                sampledTop = true;
-            }
+    Vec4 topColor = rawPageTop;
+    if (!webFullscreen_ && sampledTop) {
+        Vec4 effectiveTop = overviewBlend > 0.001f ? lerpVec4(rawPageTop, ovBase, overviewBlend) : rawPageTop;
+        toolbarCtx.adaptToBackdrop(effectiveTop);
+        topColor = effectiveTop;
+    } else if (!webFullscreen_ && overviewBlend > 0.001f) {
+        Vec4 effectiveTop = lerpVec4(rawPageTop, ovBase, overviewBlend);
+        toolbarCtx.adaptToBackdrop(effectiveTop);
+        topColor = effectiveTop;
+    }
+
+    // Compute the exact blended toolbar backdrop surface color so the sidebar matches
+    // the toolbar cleanly across dark-header websites, light websites, and Tab Overview.
+    Vec4 toolbarSurfaceColor = topColor;
+    if (overviewBlend >= 0.995f) {
+        toolbarSurfaceColor = ovBase;
+    } else if (sampledTop || overviewBlend > 0.001f) {
+        const float barFade = 1.0f - overviewBlend;
+        Vec4 tint;
+        if (refractiveGlass) {
+            tint = toolbarCtx.darkMode ? Vec4::hex(0x1c1c1e, .10f) : Vec4::hex(0xededf0, .06f);
+        } else if (toolbarCtx.darkMode) {
+            tint = lerpVec4(topColor, Vec4::hex(0x363437), .5f);
+            tint.w = .82f;
+        } else {
+            tint = lerpVec4(topColor, Vec4::hex(0xf8f8fa), .35f);
+            tint.w = .66f;
         }
-        if (sampledTop) {
-            Vec4 effectiveTop = overviewBlend > 0.001f ? lerpVec4(topColor, ovBase, overviewBlend) : topColor;
-            toolbarCtx.adaptToBackdrop(effectiveTop);
-            topColor = effectiveTop;
+        toolbarSurfaceColor = lerpVec4(topColor, Vec4{tint.x, tint.y, tint.z, 1.f}, tint.w * barFade);
+        if (overviewBlend > 0.001f) {
+            toolbarSurfaceColor = lerpVec4(toolbarSurfaceColor, ovBase, overviewBlend);
         }
     }
 
     ElementContext sidebarCtx = ctx;
     sidebarCtx.darkMode = toolbarCtx.darkMode;
     ThemeColors sidebarTc = makeThemeColors(sidebarCtx.darkMode);
-    if (sampledTop) {
-        Vec4 matchedBg = toolbarCtx.darkMode
-            ? lerpVec4(topColor, Vec4::hex(0x232326), 0.42f)
-            : lerpVec4(topColor, sidebarTc.sidebarBg, 0.45f);
-        matchedBg.w = 1.0f;
-        sidebarTc.sidebarBg = matchedBg;
-    } else if (overviewBlend > 0.001f) {
-        Vec4 matchedBg = lerpVec4(sidebarTc.sidebarBg, ovBase, overviewBlend * 0.65f);
+    if (sampledTop || overviewBlend > 0.001f) {
+        Vec4 matchedBg = toolbarSurfaceColor;
         matchedBg.w = 1.0f;
         sidebarTc.sidebarBg = matchedBg;
     }
@@ -8111,7 +8244,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         const Rect cb = contentBounds();
         const float topBarH = chromeBottom();
         const float barFade = 1.0f - overviewBlend;
-        if (!activeTabIsStartPage() && !activeTabIsHistoryPage()) {
+        if (sampleIsWeb) {
             Vec4 tint;
             if (refractiveGlass) {
                 tint = toolbarCtx.darkMode ? Vec4::hex(0x1c1c1e, .10f) : Vec4::hex(0xededf0, .06f);
@@ -8124,7 +8257,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
                 tint.w = .66f;
             }
             drawToolbarBackdrop(toolbarCtx, out, {cb.x, 0.f, cb.w, topBarH}, refractiveGlass, frost, tint, barFade);
-        } else if (activeTabIsStartPage()) {
+        } else if (sampleIsStart) {
             // Content can flow under chrome during elastic displacement even
             // when the entire Start Page fits and its bounded offset is zero.
             const float fade = clampf(startPageVisualScrollY() / 24.f, 0.f, 1.f) * barFade;
@@ -8177,7 +8310,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     drawPrivacyReportSheet(ctx, out, tc);
     notifyPanel_.draw(ctx,out,renderer,tc);
     drawSettingsSheet(ctx, out, tc);
-    if (settingsUI_.helpAlert.isOpen()) settingsUI_.helpAlert.draw(ctx, out, renderer);
+    if (settingsUI_.helpAlert.isRendered()) settingsUI_.helpAlert.draw(ctx, out, renderer);
     websiteData_.draw(ctx,out,renderer,tc);
     drawClearHistorySheet(ctx, out, tc);
     drawJsDialogSheet(ctx, out, tc);
@@ -8190,11 +8323,11 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (addExtensionsMenu_.isOpen()) addExtensionsMenu_.draw(ctx,out,&renderer);
     drawDescribePanel(ctx,out,renderer);
     drawDescribedEditor(ctx,out,renderer,tc);
-    if (extensionManagementAlert_.isOpen()) extensionManagementAlert_.draw(ctx,out,renderer);
+    if (extensionManagementAlert_.isRendered()) extensionManagementAlert_.draw(ctx,out,renderer);
     if (shareMenu_.isOpen()) shareMenu_.draw(ctx, out, &renderer);
-    if (permissionAlert_.isOpen()) permissionAlert_.draw(ctx, out, renderer);
-    if (privatePreferenceAlert_.isOpen()) privatePreferenceAlert_.draw(ctx, out, renderer);
-    if (aiGateAlert_.isOpen()) aiGateAlert_.draw(ctx,out,renderer);
+    if (permissionAlert_.isRendered()) permissionAlert_.draw(ctx, out, renderer);
+    if (privatePreferenceAlert_.isRendered()) privatePreferenceAlert_.draw(ctx, out, renderer);
+    if (aiGateAlert_.isRendered()) aiGateAlert_.draw(ctx,out,renderer);
     if (privateLockExit_.value > .001f) drawPrivateLock(ctx,out,renderer);
     singleTabPopupReady_ = out.popupTarget && out.popupTarget->popupIgnoresMouse &&
         out.popupTarget->popupFrame.w > 0.f;

@@ -400,7 +400,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
 }
 
 void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors&) {
-    if (!isOpen()) return;
+    if (!sheet_.isRendered()) return;
     width_ = ctx.vpW; height_ = ctx.vpH;
     // NotifyMeView explicitly uses its light appearance, even in dark chrome.
     ElementContext light = ctx;

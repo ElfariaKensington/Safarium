@@ -190,6 +190,7 @@ struct BrowserProfile {
     bool nativeLifecycle = false;
     std::vector<SafariumApp*> browserWindows;
     SafariumApp* activeBrowserWindow = nullptr;
+    SafariumApp* activeKeyWindow = nullptr;
     HistoryStore history;
     SuggestionUsageStore suggestionUsage;
     BookmarksStore bookmarks;

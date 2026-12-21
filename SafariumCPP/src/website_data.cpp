@@ -325,7 +325,7 @@ bool WebsiteDataSheet::input(const InputEvent& e) {
 }
 
 void WebsiteDataSheet::draw(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors& tc) {
-    if (!isOpen()) return;
+    if (!sheet_.isRendered()) return;
     sheet_.margin = std::max(8.f,std::min(68.f,(ctx.vpH-440.f)*.5f));
     if (search_.text != searchQuery()) search_.setText(searchQuery());
     sheet_.content = [&](const ElementContext& c, DrawList& dl, Rect r, ControlState) {

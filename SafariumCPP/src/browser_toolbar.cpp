@@ -20,9 +20,10 @@ void animate(Spring1D &s, float target, float dt) {
     s.step(dt);
 }
 ElementContext selectedAddressContext(ElementContext context, bool focused) {
+    // Tabs and address pills must never emit mouse-down HDR shine flashes.
+    context.enablePressHdrShine = false;
     if (focused) {
         context.enableHoverHdrShine = false;
-        context.enablePressHdrShine = false;
         context.hdrMaxHeadroom = context.displayHeadroom = context.hdrRestingExposure = 1.f;
         context.hdrRestingSheenOpacity = context.hdrRestingRimStrength = 0.f;
     }
@@ -1493,10 +1494,19 @@ bool BrowserToolbar::input(const InputEvent &e) {
             cancel();
             return used;
         }
-        if (e.cmd || e.ctrl) {
-            if (e.keyCode == KeyCode::Tab ||
-                (e.shift && (e.ch == '[' || e.ch == ']' || e.ch == '{' || e.ch == '}'))) {
-                bool back = e.keyCode == KeyCode::Tab ? e.shift : (e.ch == '[' || e.ch == '{');
+#ifdef __APPLE__
+        const bool primaryShortcut = editing_ ? (e.cmd && !e.ctrl) : (e.cmd || e.ctrl);
+#else
+        const bool primaryShortcut = e.cmd || e.ctrl;
+#endif
+        if ((e.cmd || e.ctrl) && e.keyCode == KeyCode::Tab) {
+            int count = int(tabs.size());
+            if (count > 1) select(nextTabIndex(selected, count, e.shift));
+            return true;
+        }
+        if (primaryShortcut) {
+            if (e.shift && (e.ch == '[' || e.ch == ']' || e.ch == '{' || e.ch == '}')) {
+                bool back = (e.ch == '[' || e.ch == '{');
                 int count = int(tabs.size());
                 if (count > 1) select(nextTabIndex(selected, count, back));
                 return true;
@@ -2123,9 +2133,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     const float hover = hoveredTab_ == selected && !editor ? 1.f : 0.f;
     // Standalone mode has a full-height interactive glass capsule, no recessed track.
     auto addressContext = selectedAddressContext(c, editor);
-    const bool held = !editor && down_.part == Part::Tab && down_.i == selected &&
-                      hover_ == down_ && !standaloneDragCancelled_;
-    drawToolbarSurface(addressContext, out, r, hover > 0, held ? 1.f : 0.f);
+    drawToolbarSurface(addressContext, out, r, hover > 0, 0.f);
     drawLoadingProgress(c, out, r);
     if (selection_.contains(selected))
         out.uiMainRects.push_back(makeRectCmd(c, r, 18, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
@@ -2234,10 +2242,8 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         Rect pill = dragging_ ? dragSlots_[selected - first_].inset(3, 3) : selectionRect();
         const bool compactHover = actionsVisible_ && !editing_ && pill.w < 170;
         auto addressContext = selectedAddressContext(c, editing_);
-        const bool pressed = !dragging_ && down_.part == Part::Tab &&
-                             down_.i == selected && hover_ == down_;
         drawTabSurface(addressContext, out, pill, departing_ < 0 && actionsVisible_, editing_, compactHover,
-                       (overviewActive || tabs[selected].address.empty()), {}, pressed);
+                       (overviewActive || tabs[selected].address.empty()), {}, false);
         if (selection_.contains(selected))
             out.uiMainRects.push_back(makeRectCmd(c, pill, 15, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
         drawFocusRing(c, out, pill, focus_.value);
@@ -2509,25 +2515,33 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer) {
             const float ease = 1.f - (1.f - raw) * (1.f - raw) * (1.f - raw);
             box.y -= (1.f - ease) * 6.f;
             auto style = panelStyle;
-            if (!style.variant) style.variant = GlassVariant::Regular;
+            if (!style.variant) style.variant = GlassVariant::Menu;
             if (!style.cornerRadius) style.cornerRadius = 22.f;
             const auto glassBefore = out.glassOverlay.size();
             drawFloatingPanel(c, out, box, style);
             if (out.glassOverlay.size() > glassBefore) {
                 auto &g = out.glassOverlay.back();
+                g.menuSurface = 1u;
                 g.shapes[0].radius = std::min(22.f, std::min(g.shapes[0].hx, g.shapes[0].hy));
                 g.blurMix = clampf(0.96f * c.optBlur, 0.f, 1.f);
                 g.refractionAmount = 18.f * c.optRefract;
-                g.rimHighlightAmount = (c.darkMode ? 0.50f : 0.74f) * c.optRim;
-                g.fillColor = c.darkMode ? Vec4::rgba(0.16f, 0.17f, 0.20f, 0.56f)
-                                         : Vec4::rgba(0.98f, 0.98f, 0.99f, 0.54f);
-                g.shadowOffsetY = 6.f;
-                g.shadowBlur = 22.f;
-                g.shadowAlpha = (c.darkMode ? 0.24f : 0.11f) * c.optShadow * ease;
+                g.rimHighlightAmount = (c.darkMode ? 0.50f : 0.72f) * c.optRim;
+                g.fillColor = c.darkMode ? Vec4::rgba(0.16f, 0.17f, 0.20f, 0.54f)
+                                         : Vec4::rgba(0.99f, 0.99f, 1.00f, 0.56f);
+                g.shadowOffsetY = 5.f;
+                g.shadowBlur = 16.f;
+                g.shadowAlpha = (c.darkMode ? 0.22f : 0.085f) * c.optShadow * ease;
                 g.transparency = 1.f - ease;
             }
             const PopoverTransform xf{{box.center().x, box.y}, 1.f, ease};
             const ScopedPopoverTransform panelFade(out, xf, box);
+            // AddressBarPopoverView.swift PopoverGlassOverlayView specular inner bevel + outer hairline.
+            out.uiOverlayRects.push_back(makeRectCmd(
+                c, box.inset(0.75f), 21.25f, {},
+                c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, 0.22f) : Vec4::rgba(1.f, 1.f, 1.f, 0.84f), 1.25f));
+            out.uiOverlayRects.push_back(makeRectCmd(
+                c, box.inset(0.25f), 21.75f, {},
+                c.darkMode ? Vec4::rgba(0.f, 0.f, 0.f, 0.32f) : Vec4::rgba(0.f, 0.f, 0.f, 0.12f), 0.5f));
             drawAddressContent(c, out, box);
         }
     }

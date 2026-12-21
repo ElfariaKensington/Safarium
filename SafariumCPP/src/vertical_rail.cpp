@@ -453,7 +453,7 @@ void VerticalRail::drawRow(const ElementContext& c, DrawList& out, const Browser
     const Vec4 clip = clipRect(viewport_);
     if (index == toolbar.selected && !toolbar.multiSelection().contains(index)) {
         drawTabSurface(c, out, circle, index == hovered_, false, false,
-                       isStart(tab), {}, pressed_ == index && index == hovered_, false, clip);
+                       isStart(tab), {}, false, false, clip);
     } else {
         out.uiMainRects.push_back(makeRectCmd(c, circle, 15, fill, border, stroke, {}, 0, 0, clip));
     }

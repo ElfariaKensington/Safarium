@@ -448,9 +448,8 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
     auto pill = [&](Rect r, bool raised) {
         if (!valid(r)) return;
         const bool hovered = hovered_ == toolbar.selected;
-        const bool pressed = captured_ && pressed_ == toolbar.selected && hovered;
         drawTabSurface(ctx, out, r.inset(2.5f, 3.f), hovered, false, false,
-                       toolbar.tabs[toolbar.selected].address.empty(), {}, pressed, raised, clip(track_));
+                       toolbar.tabs[toolbar.selected].address.empty(), {}, false, raised, clip(track_));
     };
     if (!dragging_ || pressed_ != toolbar.selected) pill(active,false);
     for (auto index : order_) if (!dragging_ || index != pressed_) drawSlot(ctx,out,renderer,toolbar,index,false);

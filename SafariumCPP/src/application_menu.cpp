@@ -17,6 +17,8 @@ void SafariumApp::unregisterBrowserWindow() {
     std::erase(windows, this);
     if (profile_->activeBrowserWindow == this)
         profile_->activeBrowserWindow = windows.empty() ? nullptr : windows.back();
+    if (profile_->activeKeyWindow == this)
+        profile_->activeKeyWindow = profile_->activeBrowserWindow;
 }
 
 void SafariumApp::onWindowClosed() {
@@ -271,19 +273,32 @@ void SafariumApp::installApplicationMenu() {
         browserImport, separator,
         item("Print…", [](SafariumApp& app) { app.printActivePage(); }, key("p"), "printer")
     }});
-    auto edit = [item, key](std::string title, char ch, bool shift = false) {
-        return item(std::move(title), [ch, shift](SafariumApp& app) {
-            InputEvent ev{};
-            ev.type = InputEvent::KeyDown;
-            ev.ch = ch;
-            ev.shift = shift;
+    auto activeKey = [weak, active]() -> SafariumApp* {
+        auto profile = weak.lock();
+        if (profile && profile->activeKeyWindow && !profile->activeKeyWindow->privateLocked_)
+            return profile->activeKeyWindow;
+        return active();
+    };
+    auto edit = [activeKey, key](std::string title, char ch, bool shift = false) {
+        AppMenuItem result;
+        result.title = std::move(title);
+        result.shortcut = key(std::string(1, ch), shift);
+        result.onAction = [activeKey, ch, shift] {
+            if (auto* app = activeKey()) {
+                InputEvent ev{};
+                ev.type = InputEvent::KeyDown;
+                ev.ch = ch;
+                ev.shift = shift;
 #ifdef __APPLE__
-            ev.cmd = true;
+                ev.cmd = true;
 #else
-            ev.ctrl = true;
+                ev.ctrl = true;
 #endif
-            app.onInput(ev);
-        }, key(std::string(1, ch), shift));
+                app->onInput(ev);
+            }
+        };
+        result.onValidate = [activeKey](AppMenuItemState& state) { state.enabled = activeKey() != nullptr; };
+        return result;
     };
     menu.menus.push_back({"edit", "Edit", MenuBarRole::None, {
         edit("Undo", 'z'), edit("Redo", 'z', true), separator,
