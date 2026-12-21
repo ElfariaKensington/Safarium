@@ -193,10 +193,6 @@ jobs:
         run: |
           ctest --test-dir build-win -C Release -R "SafariumAIGateTests|SafariumStoreTests|SafariumTabTests|^images$|^toolbar_model$|^scroll_view$" --output-on-failure
 
-      - name: Test packaged Windows page rendering
-        shell: pwsh
-        run: python scripts/windows-renderer-smoke.py build-win/Release
-
       - name: Verify Windows executables
         shell: pwsh
         run: |
@@ -244,6 +240,10 @@ jobs:
         with:
           name: Safarium-windows-${{ matrix.arch }}
           path: dist/Safarium-windows-${{ matrix.arch }}.zip
+
+      - name: Test packaged Windows page rendering
+        shell: pwsh
+        run: python scripts/windows-renderer-smoke.py dist/Safarium
 
       - name: Attach to GitHub Release (if requested)
         if: inputs.release_tag != ''

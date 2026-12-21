@@ -28,12 +28,19 @@ FULLSCREEN_EXIT_TITLE = "Safarium video fullscreen exited"
 class SmokePage(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         body = b'''<!doctype html><title>Pending</title>
-        <body style="min-height:2400px">Renderer smoke test
+        <body tabindex="-1" style="min-height:2400px">Renderer smoke test
         <video id="video" muted playsinline style="width:64px;height:36px;position:fixed;bottom:0;left:0"></video>
         <script>
         let fullscreenSeen = false;
         addEventListener("scroll", () => { if (scrollY > 0 && !fullscreenSeen) document.title = "Safarium scroll ready"; });
-        document.body.addEventListener("click", () => document.getElementById("video").requestFullscreen());
+        document.body.focus({preventScroll: true});
+        document.addEventListener("keydown", event => {
+            if (event.key.toLowerCase() === "f") {
+                document.getElementById("video").requestFullscreen().catch(error => {
+                    document.title = "Safarium fullscreen failed: " + error.name;
+                });
+            }
+        });
         document.addEventListener("fullscreenchange", () => {
             fullscreenSeen = true;
             document.title = document.fullscreenElement ? "Safarium video fullscreen" : "Safarium video fullscreen exited";
@@ -55,6 +62,7 @@ class SmokePage(http.server.BaseHTTPRequestHandler):
 def wait_for_renderer(profile: pathlib.Path, url: str, process: subprocess.Popen, title: str = READY_TITLE) -> None:
     deadline = time.monotonic() + 90
     port_file = profile / "ProfileCPP/DevToolsActivePort"
+    observed_title = ""
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"Browser exited with code {process.returncode}")
@@ -62,12 +70,17 @@ def wait_for_renderer(profile: pathlib.Path, url: str, process: subprocess.Popen
             port = int(port_file.read_text().splitlines()[0])
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as response:
                 pages = json.load(response)
-            if any(page.get("url") == url and page.get("title") == title for page in pages):
-                return
+            for page in pages:
+                if page.get("url") == url:
+                    observed_title = page.get("title", "")
+                    if observed_title == title:
+                        return
+                    if observed_title.startswith("Safarium fullscreen failed:"):
+                        raise RuntimeError(observed_title)
         except (OSError, ValueError, IndexError, urllib.error.URLError):
             pass
         time.sleep(1)
-    raise RuntimeError(f"The browser did not reach {title} within 90 seconds")
+    raise RuntimeError(f"The browser did not reach {title} within 90 seconds (last title: {observed_title})")
 
 
 def find_native_window(process: subprocess.Popen):
@@ -113,15 +126,14 @@ def test_wheel(user32, window) -> None:
 
 
 def test_fullscreen(user32, window, profile: pathlib.Path, url: str, process: subprocess.Popen) -> None:
-    rect = wintypes.RECT()
-    user32.GetClientRect(window, ctypes.byref(rect))
     original = wintypes.RECT()
     if not user32.GetWindowRect(window, ctypes.byref(original)):
         raise RuntimeError("Failed to read the initial browser window geometry")
-    position = (rect.right // 2 & 0xffff) | ((rect.bottom // 2 & 0xffff) << 16)
-    for message, modifier in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
-        if not user32.PostMessageW(window, message, modifier, position):
-            raise RuntimeError("Failed to click the video fullscreen test page")
+    # The windowless renderer receives keyboard input without requiring the
+    # CI window to claim foreground mouse capture.
+    if not user32.PostMessageW(window, 0x0100, 0x46, 0x00210001):
+        raise RuntimeError("Failed to send F to the video fullscreen test page")
+    user32.PostMessageW(window, 0x0101, 0x46, 0xc0210001)
     wait_for_renderer(profile, url, process, FULLSCREEN_TITLE)
     if not user32.PostMessageW(window, 0x0100, 0x1b, 1):
         raise RuntimeError("Failed to send Escape to the fullscreen window")
