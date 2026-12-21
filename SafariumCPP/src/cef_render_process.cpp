@@ -27,6 +27,15 @@ public:
                  CefRefPtr<CefV8Value>&,
                  CefString&) override {
         if (!frame_ || !frame_->IsValid()) return false;
+        if (name == "reportMetrics" && arguments.size() >= 11) {
+            auto msg = CefProcessMessage::Create("sx.telemetry");
+            auto args = msg->GetArgumentList();
+            args->SetSize(11);
+            for (int i : {0, 1, 2, 4, 10}) args->SetDouble(i, arguments[i]->GetDoubleValue());
+            for (int i : {3, 5, 6, 7, 8, 9}) args->SetBool(i, arguments[i]->GetBoolValue());
+            frame_->SendProcessMessage(PID_BROWSER, msg);
+            return true;
+        }
         if (name == "reportAudible" && arguments.size() >= 1) {
             auto msg = CefProcessMessage::Create("sx.audible");
             msg->GetArgumentList()->SetBool(0, arguments[0]->GetBoolValue());
@@ -79,6 +88,19 @@ public:
                                   CefProcessId,
                                   CefRefPtr<CefProcessMessage> message) override {
         if (!browser || !message) return false;
+        const auto name = message->GetName();
+        if (name == "sx.probe_point" || name == "sx.scroll_to") {
+            auto it = frame ? scrollHooks_.find(frame->GetIdentifier().ToString()) : scrollHooks_.end();
+            if (it == scrollHooks_.end() || !it->second.context->Enter()) return true;
+            auto args = message->GetArgumentList();
+            if (name == "sx.probe_point" && args->GetSize() >= 2) {
+                it->second.probe->ExecuteFunction(nullptr, {CefV8Value::CreateInt(args->GetInt(0)), CefV8Value::CreateInt(args->GetInt(1))});
+            } else if (name == "sx.scroll_to" && args->GetSize() >= 1) {
+                it->second.scrollTo->ExecuteFunction(nullptr, {CefV8Value::CreateDouble(args->GetDouble(0))});
+            }
+            it->second.context->Exit();
+            return true;
+        }
         if (message->GetName() == "sx.bg_media_gate") {
             auto args = message->GetArgumentList();
             bool deferMedia = args && args->GetSize() >= 1 ? args->GetBool(0) : false;
@@ -99,6 +121,13 @@ public:
             return true;
         }
         return false;
+    }
+
+    void OnContextReleased(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
+                           CefRefPtr<CefV8Context> context) override {
+        if (!frame || !context) return;
+        const auto it = scrollHooks_.find(frame->GetIdentifier().ToString());
+        if (it != scrollHooks_.end() && it->second.context->IsSame(context)) scrollHooks_.erase(it);
     }
 
     void OnContextCreated(CefRefPtr<CefBrowser> browser,
@@ -257,11 +286,89 @@ public:
         invokeWithFn(fullscreenHooksScript(), "reportNativeVideo");
         if (frame->IsMain()) {
             invokeWithFn(webElementsScript(), "reportNativeVideo");
+            constexpr auto scrollTelemetry = R"JS((function(report) {
+              let target = null, pending = false, previous = '', inner = [];
+              const documentRoot = () => document.scrollingElement || document.documentElement;
+              function setTarget(node) {
+                if (node === target) return;
+                target = node;
+                inner = [];
+                const root = documentRoot();
+                for (let el = node; el instanceof Element && el !== root && el !== document.body; el = el.parentElement || (el.getRootNode().host || null)) {
+                  if (!el.isConnected) break;
+                  const style = getComputedStyle(el);
+                  const scrollY = /auto|scroll|overlay/.test(style.overflowY);
+                  const scrollX = /auto|scroll|overlay/.test(style.overflowX);
+                  if (scrollY || scrollX) inner.push({el,scrollY,scrollX});
+                }
+              }
+              function probe(x, y) {
+                let node = document.elementFromPoint(x,y);
+                while (node && node.shadowRoot) {
+                  const nested = node.shadowRoot.elementFromPoint(x,y);
+                  if (!nested || nested === node) break;
+                  node = nested;
+                }
+                setTarget(node);
+                emit();
+              }
+              function emit() {
+                pending = false;
+                const root = documentRoot();
+                if (!root) return;
+                const vv = window.visualViewport;
+                const scale = vv ? vv.scale : 1;
+                const y = Math.max(0, root.scrollTop + (vv && scale > 1 ? vv.offsetTop : 0));
+                const x = Math.max(0, root.scrollLeft + (vv && scale > 1 ? vv.offsetLeft : 0));
+                let up = false, down = false, left = x > 1;
+                let right = root.scrollLeft + root.clientWidth < root.scrollWidth - 1;
+                for (const {el,scrollY,scrollX} of inner) {
+                  if (!el.isConnected) continue;
+                  if (scrollY && el.scrollHeight > el.clientHeight + 1) {
+                    up = up || el.scrollTop > 1;
+                    down = down || el.scrollTop + el.clientHeight < el.scrollHeight - 1;
+                  }
+                  if (scrollX && el.scrollWidth > el.clientWidth + 1) {
+                    left = left || el.scrollLeft > 1;
+                    right = right || el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+                  }
+                }
+                const metrics = [y, Math.max(root.scrollHeight, innerHeight), scale, false, innerHeight, up, down, left, right, false, x];
+                const key = metrics.join(',');
+                if (key !== previous) { previous = key; report(...metrics); }
+              }
+              function schedule() { if (!pending) { pending = true; requestAnimationFrame(emit); } }
+              addEventListener('scroll', schedule, {passive:true,capture:true});
+              addEventListener('resize', schedule, {passive:true});
+              addEventListener('pointerover', e => { setTarget(e.composedPath()[0]); schedule(); }, {passive:true,capture:true});
+              if (visualViewport) { visualViewport.addEventListener('resize',schedule); visualViewport.addEventListener('scroll',schedule); }
+              const observer = new ResizeObserver(schedule);
+              if (document.documentElement) observer.observe(document.documentElement);
+              if (document.body) observer.observe(document.body);
+              else document.addEventListener('DOMContentLoaded', () => { if (document.body) observer.observe(document.body); schedule(); }, {once:true});
+              addEventListener('load', schedule, {once:true});
+              schedule();
+              return [probe, y => { window.scrollTo({top:Math.max(0,y),behavior:'instant'}); schedule(); }];
+            }))JS";
+            CefRefPtr<CefV8Value> installer;
+            CefRefPtr<CefV8Exception> ex;
+            if (context->Eval(scrollTelemetry, CefString(), 0, installer, ex) && installer && installer->IsFunction()) {
+                auto hooks = installer->ExecuteFunction(nullptr, {CefV8Value::CreateFunction("reportMetrics", new SafariumRenderV8Handler(frame))});
+                if (hooks && hooks->IsArray() && hooks->GetArrayLength() == 2) {
+                    scrollHooks_[frame->GetIdentifier().ToString()] = {context, hooks->GetValue(0), hooks->GetValue(1)};
+                }
+            }
         }
         context->Exit();
     }
 
 private:
+    struct ScrollHooks {
+        CefRefPtr<CefV8Context> context;
+        CefRefPtr<CefV8Value> probe;
+        CefRefPtr<CefV8Value> scrollTo;
+    };
+    std::unordered_map<std::string, ScrollHooks> scrollHooks_;
     std::unordered_map<int, bool> deferMediaByBrowser_;
     IMPLEMENT_REFCOUNTING(SafariumRenderApp);
 };

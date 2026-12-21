@@ -2934,7 +2934,6 @@ public:
     }
 
     void scrollToY(float y) override {
-#ifdef __APPLE__
         if (auto b = client_->browser()) {
             auto frame = b->GetMainFrame();
             if (!frame || !frame->IsValid()) return;
@@ -2942,9 +2941,6 @@ public:
             msg->GetArgumentList()->SetDouble(0, std::max(0.f, y));
             frame->SendProcessMessage(PID_RENDERER, msg);
         }
-#else
-        WebTab::scrollToY(y);
-#endif
     }
 
     void sendKeyEvent(int keyCode, uint32_t charCode, bool isDown, uint32_t modifiers, int nativeKeyCode = 0) override {
