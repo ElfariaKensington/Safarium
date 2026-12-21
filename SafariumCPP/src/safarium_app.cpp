@@ -3780,8 +3780,10 @@ void SafariumApp::drawDomainIcon(const ElementContext& ctx, DrawList& out, Rende
     auto info = touchArtwork_.find(domain);
     const auto* art = info != touchArtwork_.end() ? &info->second : nullptr;
     if (it != images_.end() && it->second) {
-        Vec4 cardFill = Vec4::rgba(1, 1, 1, 0.96f * alpha);
-        rectVec.push_back(makeRectCmd(ctx, r, radius, cardFill, {}, 0.0f, cardShadow, shBlur, shOffY, clip));
+        const bool opaqueArt = castShadow && art && art->opaque;
+        Vec4 cardFill = opaqueArt ? Vec4{} : Vec4::rgba(1, 1, 1, 0.96f * alpha);
+        if (!opaqueArt || castShadow)
+            rectVec.push_back(makeRectCmd(ctx, r, radius, cardFill, {}, 0.0f, cardShadow, shBlur, shOffY, clip));
         ImageStyle st;
         st.layer = (tier == 0) ? ImageLayer::Backdrop : (tier == 1 ? ImageLayer::Main : ImageLayer::Overlay);
         st.scale = ImageScale::Fill;
@@ -6035,14 +6037,16 @@ float SafariumApp::addressFavoritesRows() const {
 void SafariumApp::updateAddressFavoritesHeight() {
     if (activeTabIsStartPage()) {
         bar_.addressPanelHeight = 0;
+        addressPanelScroll_ = 0.f;
         return;
     }
     const float contentW = std::max(120.f, bar_.addressPanel().w - 76.f);
-    const float rowStep = std::min(66.f, (contentW - 40.f) / 6.f) + 36.f;
-    float height = addressFavoriteCount() == 0 ? 22.f : 64.f + addressFavoritesRows() * rowStep;
-    if (!recents_.empty()) height += 206.f;
+    const float iconSz = std::min(66.f, (contentW - 40.f) / 6.f);
+    const float rowStep = iconSz + 38.f;
+    float height = addressFavoriteCount() == 0 ? 30.f : 70.f + addressFavoritesRows() * rowStep + 10.f;
+    if (!recents_.empty()) height += 216.f;
     const auto reading = addressReadingList();
-    height += reading.empty() ? 14.f : 38.f + 68.f * std::min<size_t>(2, reading.size()) + 16.f;
+    height += reading.empty() ? 14.f : 38.f + 68.f * std::min<size_t>(2, reading.size()) + 14.f;
     bar_.addressPanelHeight = height;
 }
 
@@ -6050,6 +6054,7 @@ void SafariumApp::updateAddressSuggestions(const std::string& text) {
     addressQuery_ = text;
     addressRows_.clear();
     addressSelected_ = 0;
+    addressPanelScroll_ = 0.f;
     addressLastPointer_ = mouse_;
     if (text.find_first_not_of(" \t\r\n") == std::string::npos) {
         updateAddressFavoritesHeight();
@@ -6066,7 +6071,7 @@ void SafariumApp::updateAddressSuggestions(const std::string& text) {
 
     // AddressBarPopoverView: each section shares a header. Use these same
     // row positions for drawing, pointer hits, and the panel's fitted height.
-    float y = 8;
+    float y = 6;
     std::string section;
     for (auto& item : results) {
         if (item.kind == SuggestionKind::Search && !settingsStore_.data().includeSearchSuggestions) continue;
@@ -6125,9 +6130,10 @@ void SafariumApp::commitAddressRow(int index) {
 
 void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& out, Rect box) {
     if (!rendererRef_) return;
-    float dm = darkMix_.value;
-    ThemeColors tc = makeThemeColors(dm >= 0.5f);
-    Vec4 boxClip = {box.x + 4.0f, box.y + 4.0f, std::max(0.0f, box.w - 8.0f), std::max(0.0f, box.h - 8.0f)};
+    // Popover appearance follows the toolbar's adaptive dark/light mode (matching
+    // SafariWindowController.swift `chromeController.currentTheme.prefersLightInk`).
+    const bool dark = ctx.darkMode;
+    Vec4 boxClip = {box.x + 1.0f, box.y + 1.0f, std::max(0.0f, box.w - 2.0f), std::max(0.0f, box.h - 2.0f)};
 
     if (!addressRows_.empty()) {
         std::vector<std::string> tokens;
@@ -6203,51 +6209,59 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
         const bool hdrAllowed = !settingsStore_.data().disableToolbarGlassHDR && ctx.windowActive && ctx.displayHeadroom > 1.02f;
         const float topHitExp = hdrAllowed ? std::min(ctx.displayHeadroom, 1.65f) : 1.0f;
         const float hdrWhite = hdrAllowed ? (1.055f * std::pow(topHitExp, 1.0f / 2.4f) - 0.055f) : 1.0f;
-        const Vec4 selBlue = Vec4::rgba(0.13f, 0.48f, 1.00f, 1.0f);
+        const Vec4 selBlue = Vec4::rgba(0.11f, 0.45f, 0.96f, 0.96f);
         for (int i = 0; i < int(addressRows_.size()); ++i) {
             const auto& row = addressRows_[i];
             const auto& item = row.item;
-            Rect r{box.x + 8, box.y + row.y, box.w - 16, row.height};
-            if (!row.header.empty())
-                putTextCmd(ctx, out, row.header, box.x + 18, r.y - 10, 12.f, FontWeight::Semibold,
-                           ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.56f) : Vec4::rgba(0, 0, 0, 0.48f), 0, 2, boxClip);
             bool selected = i == addressSelected_;
             bool search = item.kind == SuggestionKind::Search;
             bool top = item.kind == SuggestionKind::TopHit;
             bool twoLine = !search && !item.subtitle.empty();
+            const float padX = top ? 6.f : 8.f;
+            Rect r{box.x + padX, box.y + row.y, box.w - padX * 2.f, row.height};
+            if (!row.header.empty())
+                putTextCmd(ctx, out, row.header, box.x + 18, r.y - 10, 11.5f, FontWeight::Medium,
+                           dark ? Vec4::rgba(1, 1, 1, 0.60f) : Vec4::rgba(0, 0, 0, 0.44f), 0, 2, boxClip);
             if (selected)
-                out.uiOverlayRects.push_back(makeRectCmd(ctx, r, top ? 14.f : search ? 10.f : 12.f, selBlue,
+                out.uiOverlayRects.push_back(makeRectCmd(ctx, r, top ? 16.f : search ? 10.f : 12.f, selBlue,
                                                          {}, 0, {}, 0, 0, boxClip));
             const Vec4 primary = selected
                 ? Vec4{hdrWhite, hdrWhite, hdrWhite, 1.0f}
-                : (ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.92f) : Vec4::rgba(0, 0, 0, 0.88f));
+                : (dark ? Vec4::rgba(1, 1, 1, 0.94f) : Vec4::rgba(0, 0, 0, 0.88f));
             const Vec4 secondary = selected
                 ? Vec4{hdrWhite, hdrWhite, hdrWhite, 0.84f}
-                : (ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.56f) : Vec4::rgba(0, 0, 0, 0.46f));
+                : (dark ? Vec4::rgba(1, 1, 1, 0.64f) : Vec4::rgba(0, 0, 0, 0.46f));
             const Vec4 iconInk = selected
                 ? Vec4{hdrWhite, hdrWhite, hdrWhite, 1.0f}
-                : (ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.72f) : Vec4::rgba(0, 0, 0, 0.55f));
-            const float iconSize = twoLine ? 18.f : 14.f;
-            const Rect iconRect{r.x + 12.f + (20.f - iconSize) * 0.5f, r.center().y - iconSize * 0.5f, iconSize, iconSize};
+                : (dark ? Vec4::rgba(1, 1, 1, 0.72f) : Vec4::rgba(0, 0, 0, 0.55f));
+            const float iconSize = top ? 20.f : (twoLine ? 18.f : 14.f);
+            const Rect iconRect{r.x + (top ? 14.f : 12.f) + (20.f - iconSize) * 0.5f, r.center().y - iconSize * 0.5f, iconSize, iconSize};
             bool drewFavicon = false;
             if (!search && !item.url.empty()) {
                 const std::string host = BrowserSettingsStore::normalizeHost(item.url);
                 if (!host.empty()) {
                     auto it = images_.find("ico:" + host);
                     if (it != images_.end() && it->second) {
-                        const float badgeR = top ? 5.5f : 5.0f;
-                        if (selected || ctx.darkMode) {
+                        const float badgeR = top ? 6.0f : 5.0f;
+                        const bool needsPlate = lightBackedIcons_.contains(host);
+                        if (needsPlate) {
                             out.uiOverlayRects.push_back(makeRectCmd(
                                 ctx, iconRect, badgeR,
-                                selected ? Vec4{hdrWhite, hdrWhite, hdrWhite, 0.96f} : Vec4::rgba(1, 1, 1, 0.92f),
+                                Vec4::rgba(1.f, 1.f, 1.f, selected ? 0.92f : (dark ? 0.90f : 0.95f)),
                                 {}, 0, {}, 0, 0, boxClip));
                         }
                         ImageStyle st;
                         st.layer = ImageLayer::Overlay;
-                        st.scale = ImageScale::Fit;
+                        st.scale = needsPlate ? ImageScale::Fit : ImageScale::Fill;
                         st.radius = badgeR;
                         st.clipRect = boxClip;
-                        out.drawImage(it->second, (selected || ctx.darkMode) ? iconRect.inset(1.5f) : iconRect, st);
+                        out.drawImage(it->second, needsPlate ? iconRect.inset(1.5f) : iconRect, st);
+                        if (!selected) {
+                            out.uiOverlayRects.push_back(makeRectCmd(
+                                ctx, iconRect, badgeR, {},
+                                dark ? Vec4::rgba(1, 1, 1, 0.12f) : Vec4::rgba(0, 0, 0, 0.08f), 0.5f,
+                                {}, 0, 0, boxClip));
+                        }
                         drewFavicon = true;
                     }
                 }
@@ -6257,10 +6271,10 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
                               item.kind == SuggestionKind::SwitchToTab ? "sf:globe" :
                               item.kind == SuggestionKind::Bookmark ? "sf:book" :
                               item.kind == SuggestionKind::History ? "sf:clock" : "sf:globe";
-                putTextCmd(ctx, out, symbol, r.x + 22.f, r.center().y, twoLine ? 15.f : 12.5f,
+                putTextCmd(ctx, out, symbol, r.x + (top ? 24.f : 22.f), r.center().y, twoLine ? 15.f : 12.5f,
                            FontWeight::Regular, iconInk, 1, 2, boxClip);
             }
-            const float textX = r.x + 41.f;
+            const float textX = r.x + (top ? 43.f : 41.f);
             const float trailingPad = selected ? 36.f : 16.f;
             const float textW = std::max(40.f, r.right() - textX - trailingPad);
             const float titleSize = top ? 13.0f : 12.5f;
@@ -6279,79 +6293,136 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
         return;
     }
 
-    float sidePad = 38.0f;
-    float contentW = std::max(120.0f, box.w - sidePad * 2.0f);
-    float y = box.y + 22.0f;
-    const Vec4 headerInk = lerpVec4(Vec4::hex(0x383D42), Vec4::rgba(1, 1, 1, .92f), dm);
+    const float sidePad = 38.0f;
+    const float contentW = std::max(120.0f, box.w - sidePad * 2.0f);
+    const int cols = 6;
+    const float iconSz = std::min(66.0f, (contentW - 40.0f) / (float)cols);
+    const float iconR = iconSz * 0.22f;
+    const float colStep = (cols > 1) ? (contentW - iconSz) / (float)(cols - 1) : 0.0f;
+    const float rowStep = iconSz + 38.0f;
+    const auto reading = addressReadingList();
+    const float totalContentH =
+        (addressFavoriteCount() == 0 ? 30.f : 70.f + addressFavoritesRows() * rowStep + 10.f) +
+        (recents_.empty() ? 0.f : 216.f) +
+        (reading.empty() ? 14.f : 38.f + 68.f * std::min<size_t>(2, reading.size()) + 14.f);
+    const float maxScroll = std::max(0.f, totalContentH - box.h);
+    addressPanelScroll_ = clampf(addressPanelScroll_, 0.f, maxScroll);
 
-    if (addressFavoriteCount() != 0) putTextCmd(ctx, out, "Favorites", box.x + sidePad, y + 11.0f, 20.0f, FontWeight::Bold, headerInk, 0, 2, boxClip);
-    if (addressFavoriteCount() > 12) putTextCmd(ctx, out, addressPopoverShowAll_ ? "Show Less  ‹" : "Show All  ›",
-               box.right() - sidePad, y + 12.0f, 13.0f, FontWeight::Regular, tc.accentBlue, 2, 2, boxClip);
-    y += 32.0f;
+    float y = box.y + 30.0f - addressPanelScroll_;
+    const Vec4 headerInk = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.92f) : Vec4::hex(0x24262B);
+    const Vec4 labelInk = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.92f) : Vec4::hex(0x242426);
+    const Vec4 cardTitleInk = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.94f) : Vec4::hex(0x222222);
+    const Vec4 cardSubInk = dark ? Vec4::rgba(1.f, 1.f, 1.f, 0.64f) : Vec4::hex(0x7A7D82);
+    const Vec4 showAllBlue = dark ? Vec4::rgba(0.25f, 0.61f, 1.0f, 0.96f) : Vec4::hex(0x007AFF);
 
-    int cols = 6;
-    float iconSz = std::min(66.0f, (contentW - 40.0f) / (float)cols);
-    float iconR = iconSz * 0.22f;
-    float colStep = (cols > 1) ? (contentW - iconSz) / (float)(cols - 1) : 0.0f;
-    float rowStep = iconSz + 36.0f;
-    float expT = addressPopoverExpand_.value;
-    int visibleCount = (expT > 0.02f) ? (int)addressFavoriteCount() : std::min(12, (int)addressFavoriteCount());
-    for (int i = 0; i < visibleCount; ++i) {
-        int row = i / cols, col = i % cols;
-        float rowAlpha = (row >= 2) ? expT : 1.0f;
-        if (rowAlpha <= 0.01f) continue;
-        Rect icoR = {box.x + sidePad + col * colStep, y + row * rowStep, iconSz, iconSz};
-        drawDomainIcon(ctx, out, *rendererRef_, favorites_[i].domain, favorites_[i].monogram,
-                       favorites_[i].brandColor, icoR, iconR, 2, boxClip, rowAlpha, true);
-        Vec4 lblInk = tc.textPrimary; lblInk.w *= rowAlpha;
-        putTextCmd(ctx, out, favorites_[i].title, icoR.center().x, icoR.bottom() + 13.0f,
-                   11.5f, FontWeight::Regular, lblInk, 1, 2, boxClip);
-        if (!favorites_[i].line2.empty()) {
-            putTextCmd(ctx, out, favorites_[i].line2, icoR.center().x, icoR.bottom() + 26.0f,
-                       11.5f, FontWeight::Regular, lblInk, 1, 2, boxClip);
+    auto fitLabelAt = [&](const std::string& text, float maxW, float size, FontWeight weight) -> std::string {
+        if (text.empty() || rendererRef_->measureTextWidth(text, size, weight) <= maxW) return text;
+        const std::string ell = "…";
+        const float ellW = rendererRef_->measureTextWidth(ell, size, weight);
+        size_t cut = text.size();
+        while (cut > 0) {
+            --cut;
+            while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) --cut;
+            if (rendererRef_->measureTextWidth(text.substr(0, cut), size, weight) + ellW <= maxW)
+                return text.substr(0, cut) + ell;
         }
+        return ell;
+    };
+
+    if (addressFavoriteCount() != 0) {
+        putTextCmd(ctx, out, "Favorites", box.x + sidePad, y + 11.0f, 21.5f, FontWeight::Bold, headerInk, 0, 2, boxClip);
+        if (addressFavoriteCount() > 12) {
+            const std::string toggleTxt = addressPopoverShowAll_ ? "Show Less" : "Show All";
+            const char* chevSym = addressPopoverShowAll_ ? "sf:chevron.up" : "sf:chevron.right";
+            putTextCmd(ctx, out, chevSym, box.right() - sidePad - 4.0f, y + 12.0f, 10.0f, FontWeight::Semibold, showAllBlue, 1, 2, boxClip);
+            putTextCmd(ctx, out, toggleTxt, box.right() - sidePad - 13.0f, y + 12.0f, 12.5f, FontWeight::Regular, showAllBlue, 2, 2, boxClip);
+        }
+        y += 40.0f;
+
+        const float expT = addressPopoverExpand_.value;
+        const int visibleCount = (expT > 0.02f) ? (int)addressFavoriteCount() : std::min(12, (int)addressFavoriteCount());
+        const float maxLabelW = iconSz + 10.0f;
+        for (int i = 0; i < visibleCount; ++i) {
+            int row = i / cols, col = i % cols;
+            float rowAlpha = (row >= 2) ? expT : 1.0f;
+            if (rowAlpha <= 0.01f) continue;
+            Rect icoR = {box.x + sidePad + col * colStep, y + row * rowStep, iconSz, iconSz};
+            drawDomainIcon(ctx, out, *rendererRef_, favorites_[i].domain, favorites_[i].monogram,
+                           favorites_[i].brandColor, icoR, iconR, 2, boxClip, rowAlpha, true);
+            Vec4 ink = labelInk;
+            ink.w *= rowAlpha;
+            const std::string full = favorites_[i].fullTitle();
+            if (rendererRef_->measureTextWidth(full, 11.5f, FontWeight::Medium) <= maxLabelW) {
+                putTextCmd(ctx, out, full, icoR.center().x, icoR.bottom() + 13.5f,
+                           11.5f, FontWeight::Medium, ink, 1, 2, boxClip);
+            } else {
+                // Split into up to 2 balanced wrapped lines with tail ellipsis on line 2.
+                size_t bestSpace = std::string::npos;
+                for (size_t sp = full.find(' '); sp != std::string::npos; sp = full.find(' ', sp + 1)) {
+                    if (rendererRef_->measureTextWidth(full.substr(0, sp), 11.5f, FontWeight::Medium) <= maxLabelW)
+                        bestSpace = sp;
+                    else break;
+                }
+                if (bestSpace != std::string::npos) {
+                    std::string l1 = full.substr(0, bestSpace);
+                    std::string l2 = fitLabelAt(full.substr(bestSpace + 1), maxLabelW, 11.5f, FontWeight::Medium);
+                    putTextCmd(ctx, out, l1, icoR.center().x, icoR.bottom() + 13.5f, 11.5f, FontWeight::Medium, ink, 1, 2, boxClip);
+                    putTextCmd(ctx, out, l2, icoR.center().x, icoR.bottom() + 27.5f, 11.5f, FontWeight::Medium, ink, 1, 2, boxClip);
+                } else {
+                    std::string l1 = fitLabelAt(full, maxLabelW, 11.5f, FontWeight::Medium);
+                    putTextCmd(ctx, out, l1, icoR.center().x, icoR.bottom() + 13.5f, 11.5f, FontWeight::Medium, ink, 1, 2, boxClip);
+                }
+            }
+        }
+        y += addressFavoritesRows() * rowStep + 10.f;
     }
-    y = addressFavoriteCount() == 0 ? box.y + 22.f : y + addressFavoritesRows() * rowStep + 10.f;
 
     if (!recents_.empty()) {
-        putTextCmd(ctx, out, "Recently Viewed", box.x + sidePad, y + 11.0f, 20.0f, FontWeight::Bold, headerInk, 0, 2, boxClip);
-        y += 32.0f;
-        float cardGap = 14.0f;
-        float cardW = (contentW - cardGap) * 0.5f;
-        float cardH = 156.0f;
-        Vec4 cardFill = lerpVec4(Vec4::rgba(1.0f, 1.0f, 1.0f, 0.80f), Vec4::rgba(1.0f, 1.0f, 1.0f, 0.10f), dm);
-        Vec4 cardBorder = lerpVec4(Vec4::rgba(0.0f, 0.0f, 0.0f, 0.07f), Vec4::rgba(1.0f, 1.0f, 1.0f, 0.12f), dm);
-        Vec4 pillFill = lerpVec4(Vec4::rgba(0.0f, 0.0f, 0.0f, 0.055f), Vec4::rgba(1.0f, 1.0f, 1.0f, 0.11f), dm);
+        putTextCmd(ctx, out, "Recently Viewed", box.x + sidePad, y + 11.0f, 21.5f, FontWeight::Bold, headerInk, 0, 2, boxClip);
+        y += 38.0f;
+        const float cardGap = 14.0f;
+        const float cardW = std::min(226.0f, (contentW - cardGap) * 0.5f);
+        const float cardH = 156.0f;
+        const Vec4 cardFill = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.085f) : Vec4::rgba(1.0f, 1.0f, 1.0f, 0.78f);
+        const Vec4 cardBorder = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.07f) : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.05f);
+        const Vec4 pillFill = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.12f) : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.05f);
+        const Vec4 pillInk = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.88f) : Vec4::hex(0x333333);
         for (int i = 0; i < 2 && i < (int)recents_.size(); ++i) {
             Rect cr = {box.x + sidePad + i * (cardW + cardGap), y, cardW, cardH};
-            out.uiOverlayRects.push_back(makeRectCmd(ctx, cr, 16.0f, cardFill, cardBorder, 0.5f, {}, 0.0f, 0.0f, boxClip));
-            Rect icoR = {cr.x + 14.0f, cr.y + 14.0f, 34.0f, 34.0f};
-            drawDomainIcon(ctx, out, *rendererRef_, recents_[i].domain, "", recents_[i].brandColor, icoR, 8.5f, 2, boxClip, 1.0f);
-            putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, recents_[i].title.empty() ? recents_[i].domain : recents_[i].title, cr.w - 28.f),
-                       cr.x + 14.0f, cr.y + 66.0f, 13.5f, FontWeight::Semibold, tc.textPrimary, 0, 2, boxClip);
-            putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, recents_[i].domain, cr.w - 28.f),
-                       cr.x + 14.0f, cr.y + 84.0f, 12.0f, FontWeight::Regular, tc.textSecondary, 0, 2, boxClip);
-            putTextCmd(ctx, out, "sf:clock", cr.x + 20.0f, cr.bottom() - 22.0f, 11.0f, FontWeight::Regular, tc.textSecondary, 1, 2, boxClip);
-            putTextCmd(ctx, out, recents_[i].timeAgo, cr.x + 30.0f, cr.bottom() - 22.0f, 11.5f, FontWeight::Regular, tc.textSecondary, 0, 2, boxClip);
-            Rect pill{cr.right() - 74.f, cr.bottom() - 32.f, 60.f, 20.f};
-            out.uiOverlayRects.push_back(makeRectCmd(ctx, pill, 10.f, pillFill, {}, 0, {}, 0, 0, boxClip));
-            putTextCmd(ctx, out, "1 Tab ›", pill.center().x, pill.center().y, 11.f, FontWeight::Medium, tc.textSecondary, 1, 2, boxClip);
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, cr, 14.0f, cardFill, cardBorder, 0.5f, {}, 0.0f, 0.0f, boxClip));
+            Rect icoR = {cr.x + 14.5f, cr.y + 14.5f, 33.0f, 33.0f};
+            drawDomainIcon(ctx, out, *rendererRef_, recents_[i].domain, "", recents_[i].brandColor, icoR, 8.0f, 2, boxClip, 1.0f);
+            const std::string dom = recents_[i].domain.empty() ? recents_[i].title : recents_[i].domain;
+            putTextCmd(ctx, out, fitLabelAt(dom, cr.w - 29.f, 13.0f, FontWeight::Semibold),
+                       cr.x + 14.5f, cr.y + 65.5f, 13.0f, FontWeight::Semibold, cardTitleInk, 0, 2, boxClip);
+            putTextCmd(ctx, out, "sf:clock", cr.x + 20.5f, cr.y + 102.0f, 11.0f, FontWeight::Regular, cardSubInk, 1, 2, boxClip);
+            putTextCmd(ctx, out, recents_[i].timeAgo.empty() ? "Just now" : recents_[i].timeAgo,
+                       cr.x + 30.5f, cr.y + 102.0f, 10.5f, FontWeight::Regular, cardSubInk, 0, 2, boxClip);
+            const int cnt = std::max(1, recents_[i].tabCount);
+            const std::string pillText = std::to_string(cnt) + (cnt == 1 ? " Tab" : " Tabs");
+            const float tw = rendererRef_->measureTextWidth(pillText, 10.5f, FontWeight::Semibold);
+            const float pillW = std::min(cr.w - 29.f, tw + 26.5f);
+            Rect pill{cr.x + 14.5f, cr.bottom() - 12.f - 22.f, pillW, 22.f};
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, pill, 11.f, pillFill, {}, 0, {}, 0, 0, boxClip));
+            putTextCmd(ctx, out, pillText, pill.x + 9.0f, pill.center().y, 10.5f, FontWeight::Semibold, pillInk, 0, 2, boxClip);
+            putTextCmd(ctx, out, "sf:chevron.right", pill.right() - 11.0f, pill.center().y, 8.5f, FontWeight::Semibold, pillInk, 1, 2, boxClip);
         }
-        y += cardH + 18.f;
+        y += cardH + 22.f;
     }
-    const auto reading = addressReadingList();
     if (!reading.empty()) {
-        putTextCmd(ctx, out, "Reading List", box.x + sidePad, y + 11.f, 20.f, FontWeight::Bold, headerInk, 0, 2, boxClip);
+        putTextCmd(ctx, out, "Reading List", box.x + sidePad, y + 11.f, 21.5f, FontWeight::Bold, headerInk, 0, 2, boxClip);
         y += 38.f;
-        const auto fill = lerpVec4(Vec4::rgba(1,1,1,.78f), Vec4::rgba(1,1,1,.10f), dm);
+        const Vec4 rowFill = dark ? Vec4::rgba(1, 1, 1, 0.085f) : Vec4::rgba(1, 1, 1, 0.78f);
+        const Vec4 rowBorder = dark ? Vec4::rgba(1, 1, 1, 0.06f) : Vec4::rgba(0, 0, 0, 0.04f);
         for (size_t i = 0; i < std::min<size_t>(2, reading.size()); ++i) {
             const auto& entry = reading[i];
             Rect row{box.x + sidePad, y, contentW, 58.f};
-            out.uiOverlayRects.push_back(makeRectCmd(ctx, row, 14.f, fill, {}, 0, {}, 0, 0, boxClip));
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, row, 14.f, rowFill, rowBorder, 0.5f, {}, 0, 0, boxClip));
             Rect icon{row.x + 14.f, row.y + 15.f, 28.f, 28.f};
             drawDomainIcon(ctx, out, *rendererRef_, entry.domain, "", entry.brandColor, icon, 7.f, 2, boxClip, 1.f);
-            putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, entry.title, row.w - 68.f), row.x + 54.f, row.y + 19.f, 12.5f, FontWeight::Semibold, tc.textPrimary, 0, 2, boxClip);
-            putTextCmd(ctx, out, entry.domain, row.x + 54.f, row.y + 38.f, 10.5f, FontWeight::Regular, tc.textSecondary, 0, 2, boxClip);
+            putTextCmd(ctx, out, fitLabelAt(entry.title, row.w - 68.f, 12.5f, FontWeight::Semibold),
+                       row.x + 54.f, row.y + 20.f, 12.5f, FontWeight::Semibold, cardTitleInk, 0, 2, boxClip);
+            putTextCmd(ctx, out, entry.domain, row.x + 54.f, row.y + 39.f, 10.5f, FontWeight::Regular, cardSubInk, 0, 2, boxClip);
             y += 68.f;
         }
     }
@@ -6360,6 +6431,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
 void SafariumApp::handleAddressPanelInput(const InputEvent& ev, Rect box) {
     if (ev.type == InputEvent::Cancel || ev.type == InputEvent::FocusLost) {
         addressPressKind_ = 0; addressPressIndex_ = -1;
+        addressPanelScroll_ = 0.f;
         return;
     }
     Vec2 p{ev.x, ev.y};
@@ -6369,7 +6441,8 @@ void SafariumApp::handleAddressPanelInput(const InputEvent& ev, Rect box) {
         addressLastPointer_ = p;
         for (int i = 0; i < int(addressRows_.size()); ++i) {
             const auto& row = addressRows_[i];
-            if (!Rect{box.x + 8, box.y + row.y, box.w - 16, row.height}.contains(p)) continue;
+            const float padX = row.item.kind == SuggestionKind::TopHit ? 6.f : 8.f;
+            if (!Rect{box.x + padX, box.y + row.y, box.w - padX * 2.f, row.height}.contains(p)) continue;
             addressSelected_ = i;
             if (ev.type == InputEvent::MouseDown) { addressPressKind_ = 1; addressPressIndex_ = i; }
             else if (ev.type == InputEvent::MouseUp && addressPressKind_ == 1 && addressPressIndex_ == i) {
@@ -6381,28 +6454,39 @@ void SafariumApp::handleAddressPanelInput(const InputEvent& ev, Rect box) {
         if (ev.type == InputEvent::MouseUp) { addressPressKind_ = 0; addressPressIndex_ = -1; }
         return;
     }
-    if (ev.type != InputEvent::MouseDown && ev.type != InputEvent::MouseUp) return;
-    Rect showAllR = {box.right() - 120.0f, box.y + 18.0f, 92.0f, 26.0f};
-    float sidePad = 38.0f;
-    float contentW = std::max(120.0f, box.w - sidePad * 2.0f);
-    float y = box.y + 22.0f + 32.0f;
-    int cols = 6;
-    float iconSz = std::min(66.0f, (contentW - 40.0f) / (float)cols);
-    float colStep = (cols > 1) ? (contentW - iconSz) / (float)(cols - 1) : 0.0f;
-    float rowStep = iconSz + 36.0f;
-    int visibleCount = addressPopoverShowAll_ ? (int)addressFavoriteCount() : std::min(12, (int)addressFavoriteCount());
-    float below = addressFavoriteCount() == 0 ? box.y + 22.f : y + addressFavoritesRows() * rowStep + 10.f;
-    float ry = below + 32.f;
-    float cardGap = 14.0f;
-    float cardW = (contentW - cardGap) * 0.5f;
+    const float sidePad = 38.0f;
+    const float contentW = std::max(120.0f, box.w - sidePad * 2.0f);
+    const int cols = 6;
+    const float iconSz = std::min(66.0f, (contentW - 40.0f) / (float)cols);
+    const float colStep = (cols > 1) ? (contentW - iconSz) / (float)(cols - 1) : 0.0f;
+    const float rowStep = iconSz + 38.0f;
     const auto reading = addressReadingList();
-    float readingY = below + (recents_.empty() ? 0.f : 206.f) + 38.f;
+    const float totalContentH =
+        (addressFavoriteCount() == 0 ? 30.f : 70.f + addressFavoritesRows() * rowStep + 10.f) +
+        (recents_.empty() ? 0.f : 216.f) +
+        (reading.empty() ? 14.f : 38.f + 68.f * std::min<size_t>(2, reading.size()) + 14.f);
+    if (ev.type == InputEvent::Scroll) {
+        const float maxScroll = std::max(0.f, totalContentH - box.h);
+        if (maxScroll > 0.f)
+            addressPanelScroll_ = clampf(addressPanelScroll_ - ev.dy * (ev.precise ? 1.f : 40.f), 0.f, maxScroll);
+        return;
+    }
+    if (ev.type != InputEvent::MouseDown && ev.type != InputEvent::MouseUp) return;
+    const float topY = box.y + 30.0f - addressPanelScroll_;
+    Rect showAllR = {box.right() - sidePad - 96.0f, topY - 2.0f, 96.0f, 26.0f};
+    const float gridY = topY + 40.0f;
+    const int visibleCount = addressPopoverShowAll_ ? (int)addressFavoriteCount() : std::min(12, (int)addressFavoriteCount());
+    const float below = addressFavoriteCount() == 0 ? topY : gridY + addressFavoritesRows() * rowStep + 10.f;
+    const float ry = below + 38.f;
+    const float cardGap = 14.0f;
+    const float cardW = std::min(226.0f, (contentW - cardGap) * 0.5f);
+    const float readingY = below + (recents_.empty() ? 0.f : 216.f) + 38.f;
 
     auto hitTarget = [&]() -> std::pair<int, int> {
         if (addressFavoriteCount() > 12 && showAllR.contains(p)) return {2, 0};
         for (int i = 0; i < visibleCount; ++i) {
             int row = i / cols, col = i % cols;
-            Rect icoR = {box.x + sidePad + col * colStep, y + row * rowStep, iconSz, iconSz};
+            Rect icoR = {box.x + sidePad + col * colStep, gridY + row * rowStep, iconSz, iconSz + 28.f};
             if (icoR.contains(p)) return {3, i};
         }
         for (int i = 0; i < 2 && i < (int)recents_.size(); ++i) {

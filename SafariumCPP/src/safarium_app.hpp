@@ -888,6 +888,7 @@ private:
     void commitAddressRow(int index);
     bool addressPopoverShowAll_ = false;
     TimedFloat addressPopoverExpand_{};
+    float addressPanelScroll_ = 0.f;
 
     // Website Settings & Zoom state
     int zoomPercent_ = 100;

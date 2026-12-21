@@ -1568,10 +1568,8 @@ bool BrowserToolbar::input(const InputEvent &e) {
         updateButtonTracking(0);
         return true;
     }
-    // The address panel has no independent wheel scrolling. Let the page
-    // receive wheel events without ending the address edit.
     if (editing_ && active_ && drawAddressContent && addressPanel().contains(mouse_) &&
-        e.type != E::KeyDown && e.type != E::Scroll && down_.part != Part::Editor) {
+        e.type != E::KeyDown && down_.part != Part::Editor) {
         if (addressInput) addressInput(e, addressPanel());
         return true;
     }
@@ -2508,6 +2506,8 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer) {
     tools_.draw(c, out);
     privacy_.draw(c, out);
     if (addressVisible()) drawTabs(c, out, renderer);
+    for (auto i = firstText; i < out.texts.size(); ++i)
+        out.texts[i].toolbarCoverage = active_ || out.texts[i].color.w < .999f;
     if (addressVisible() && active_ && addressSlide_.elapsed > .005f && drawAddressContent && !menu_.isOpen() && !downloads.isOpen()) {
         Rect box = addressPanel();
         if (box.w > 0 && box.h > 0) {
@@ -2523,28 +2523,31 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer) {
                 auto &g = out.glassOverlay.back();
                 g.menuSurface = 1u;
                 g.shapes[0].radius = std::min(22.f, std::min(g.shapes[0].hx, g.shapes[0].hy));
-                g.blurMix = clampf(0.96f * c.optBlur, 0.f, 1.f);
-                g.refractionAmount = 18.f * c.optRefract;
-                g.rimHighlightAmount = (c.darkMode ? 0.50f : 0.72f) * c.optRim;
-                g.fillColor = c.darkMode ? Vec4::rgba(0.16f, 0.17f, 0.20f, 0.54f)
-                                         : Vec4::rgba(0.99f, 0.99f, 1.00f, 0.56f);
-                g.shadowOffsetY = 5.f;
-                g.shadowBlur = 16.f;
-                g.shadowAlpha = (c.darkMode ? 0.22f : 0.085f) * c.optShadow * ease;
+                g.blurMix = clampf(0.94f * c.optBlur, 0.f, 1.f);
+                g.refractionAmount = 22.f * c.optRefract;
+                g.saturation = c.darkMode ? 1.42f : 1.24f;
+                g.faceWhite = c.darkMode ? 0.96f : 1.00f;
+                g.faceBlack = c.darkMode ? 0.03f : 0.16f;
+                g.maxLuma = c.darkMode ? 0.48f : 0.99f;
+                g.bleedAmount = (c.darkMode ? 0.16f : 0.14f) * c.optRefract;
+                g.rimHighlightAmount = (c.darkMode ? 0.60f : 0.78f) * c.optRim;
+                g.fillColor = c.darkMode ? Vec4::rgba(0.125f, 0.130f, 0.150f, 0.38f)
+                                         : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.34f);
+                g.shadowOffsetY = 6.f;
+                g.shadowBlur = 18.f;
+                g.shadowAlpha = (c.darkMode ? 0.28f : 0.10f) * c.optShadow * ease;
                 g.transparency = 1.f - ease;
             }
             const PopoverTransform xf{{box.center().x, box.y}, 1.f, ease};
             const ScopedPopoverTransform panelFade(out, xf, box);
-            // AddressBarPopoverView.swift PopoverGlassOverlayView specular inner bevel + outer hairline.
-            out.uiOverlayRects.push_back(makeRectCmd(
-                c, box.inset(0.75f), 21.25f, {},
-                c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, 0.22f) : Vec4::rgba(1.f, 1.f, 1.f, 0.84f), 1.25f));
-            out.uiOverlayRects.push_back(makeRectCmd(
-                c, box.inset(0.25f), 21.75f, {},
-                c.darkMode ? Vec4::rgba(0.f, 0.f, 0.f, 0.32f) : Vec4::rgba(0.f, 0.f, 0.f, 0.12f), 0.5f));
+            if (c.darkMode) {
+                out.uiOverlayRects.push_back(makeRectCmd(
+                    c, box.inset(0.25f), 21.75f, {}, Vec4::rgba(0.f, 0.f, 0.f, 0.30f), 0.5f));
+            }
             drawAddressContent(c, out, box);
         }
     }
+    const auto overlayTextStart = out.texts.size();
     downloads.draw(c, out, renderer);
     popupRoom_ = out.popupTarget ? std::max(0.f, out.popupRoom) : 0;
     if (recentMenu_ && menu_.isOpen() && out.popupTarget && menu_.bounds().right() > width_ - 1) {
@@ -2557,7 +2560,7 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer) {
         menu_.draw(c, out, &renderer);
     drawTabPreview(c, out, renderer);
     drawToolTip(c, out, renderer);
-    for (auto i = firstText; i < out.texts.size(); ++i)
+    for (auto i = overlayTextStart; i < out.texts.size(); ++i)
         out.texts[i].toolbarCoverage = active_ || out.texts[i].color.w < .999f;
 }
 

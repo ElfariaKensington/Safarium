@@ -814,6 +814,36 @@ int main() {
         mc.time = 1.65f;
         sheet.draw(mc, dl3);
         check(!sheet.isRendered(), "Completed ModalSheet close animation stops rendering");
+
+        // Regression: Address bar panel passes dark toolbar context, translucent Liquid Glass, and wheel scroll to content.
+        BrowserToolbar popBar;
+        popBar.tabs = {{"GitHub", "https://github.com"}};
+        popBar.layout(1200, 800);
+        bool callbackSawDark = false;
+        bool callbackSawScroll = false;
+        popBar.drawAddressContent = [&](const ElementContext& ec, DrawList&, Rect) {
+            callbackSawDark = ec.darkMode;
+        };
+        popBar.addressInput = [&](const InputEvent& ev, Rect) {
+            if (ev.type == InputEvent::Scroll) callbackSawScroll = true;
+        };
+        popBar.focusAddress();
+        popBar.tick(0.30f);
+        {
+            ElementContext dc{}; dc.vpW = 1200; dc.vpH = 800; dc.windowActive = true; dc.darkMode = true;
+            DrawList dl; Renderer dummy;
+            popBar.draw(dc, dl, dummy);
+            check(callbackSawDark, "Address bar panel forwards toolbar darkMode to content callback");
+            check(!dl.glassOverlay.empty() && dl.glassOverlay.back().menuSurface == 1u &&
+                  dl.glassOverlay.back().fillColor.w < 0.45f,
+                  "Address bar panel uses translucent Liquid Glass menu surface");
+            Rect panel = popBar.addressPanel();
+            auto mv = InputEvent::signal(InputEvent::MouseMove); mv.x = panel.center().x; mv.y = panel.center().y;
+            popBar.input(mv);
+            auto sc = InputEvent::signal(InputEvent::Scroll); sc.x = panel.center().x; sc.y = panel.center().y; sc.dy = -24.f;
+            popBar.input(sc);
+            check(callbackSawScroll, "Address bar panel delivers wheel scroll to content callback");
+        }
     }
     return failures != 0;
 }
