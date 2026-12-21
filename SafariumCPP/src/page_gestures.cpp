@@ -65,7 +65,10 @@ void SafariumApp::rememberFrame(WebTabSlot& slot) {
     if (isMeaningfulThumbnailFrame(slot.frame)) slot.thumbnail = slot.frame;
     // Move the image out of CEF's reusable surface so future paints cannot change it.
     std::erase_if(snapshots_, [&](auto& s) { return s.slot == slot.slotId && s.entry == slot.entryId; });
-    snapshots_.push_back({slot.slotId,slot.entryId,std::move(slot.frame),{bounds.w,bounds.h},slot.pageBackground});
+    Image snapshotImage = slot.frame.hasNativeSurface()
+        ? Image::fromPixels(slot.frame.width(), slot.frame.height(), slot.frame.pixels(), PixelFormat::PremultipliedRGBA8)
+        : std::move(slot.frame);
+    snapshots_.push_back({slot.slotId,slot.entryId,std::move(snapshotImage),{bounds.w,bounds.h},slot.pageBackground});
     slot.entryId = 0;
     size_t bytes = 0;
     for (auto& s : snapshots_) bytes += size_t(s.image.width())*s.image.height()*4;

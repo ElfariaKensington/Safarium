@@ -1,4 +1,5 @@
 #include "safarium_app.hpp"
+#include "toolbar_menu_style.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cctype>
@@ -220,7 +221,9 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
     const auto b = privacyPopup_;
     GlassStyleOverride popStyle{};
     popStyle.cornerRadius = 24.f;
-    auto xf = drawFloatingPopover(c, out, b, privacyAnchor_, progress, popStyle);
+    auto popCtx = c;
+    applyToolbarMenuStyle(popCtx, popStyle);
+    auto xf = drawFloatingPopover(popCtx, out, b, privacyAnchor_, progress, popStyle);
     privacyPopupHit_ = xf.rect(b);
     const ScopedPopoverTransform content(out, xf, b);
     auto label = [&](const std::string& text, float x, float y, float size, FontWeight weight, Vec4 ink, Vec4 clip = {}) {

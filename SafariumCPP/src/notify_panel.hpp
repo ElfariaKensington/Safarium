@@ -36,7 +36,8 @@ private:
     } layout_;
     lg::ModalSheet sheet_;
     lg::ContextMenu unitMenu_;
-    lg::TextEditState prompt_, interval_;
+    lg::TextArea promptArea_;
+    lg::TextEditState interval_;
     lg::DatePicker date_{lg::DatePickerElements::YearMonthDay};
     lg::DatePicker timeField_{lg::DatePickerElements::HourMinute};
     NotifyMeStore* store_ = nullptr;

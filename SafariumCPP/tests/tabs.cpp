@@ -948,7 +948,7 @@ int main() {
             tb.layout(1200, 800);
             for (auto group : {&tb.sidebarGroup(), &tb.navigationGroup(), &tb.actionGroup()})
                 for (auto& button : group->buttons)
-                    check(button.pressedTint > button.hoverTint, "Toolbar presses are stronger than hover");
+                    check(button.pressedTint == button.hoverTint, "Toolbar presses match hover");
             const auto tab = tb.tabRect(0);
             float x = tb.tabLayout == "compact" ? tabControls(tab).reload : tab.right() - 20;
             ElementContext ctx{}; ctx.vpW = 1200; ctx.vpH = 800; ctx.windowActive = true;
@@ -964,14 +964,14 @@ int main() {
                     if (r.w == 20 && r.h == 20 && std::abs(r.x + 10 - x) < .1f) return true;
                 return false;
             };
-            check(!pressed(InputEvent::MouseMove, x) && pressed(InputEvent::MouseDown, x),
-                  "Reload shows a local press on mouse down");
-            check(!pressed(InputEvent::MouseMove, x - 60) && pressed(InputEvent::MouseMove, x),
-                  "Reload disarms and rearms on drag");
+            check(!pressed(InputEvent::MouseMove, x) && !pressed(InputEvent::MouseDown, x),
+                  "Reload shows no circular gray press background on mouse down");
+            check(!pressed(InputEvent::MouseMove, x - 60) && !pressed(InputEvent::MouseMove, x),
+                  "Reload stays free of circular press background on drag");
             check(!pressed(InputEvent::MouseUp, x), "Reload clears on release");
             tb.pageLoading = true;
-            check(pressed(InputEvent::MouseDown, x) && !pressed(InputEvent::Cancel, x),
-                  "Stop clears on cancellation");
+            check(!pressed(InputEvent::MouseDown, x) && !pressed(InputEvent::Cancel, x),
+                  "Stop shows no circular gray press background");
             tb.pageLoading = false;
             tb.pageItems = {{"Reload Page", 1}};
             x = tb.tabLayout == "compact" ? tabControls(tab).page : tab.x + 20;

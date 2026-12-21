@@ -29,6 +29,7 @@
 #include "customize_sheet.hpp"
 #include "touch_fetch.hpp"
 #include "safarium_metrics.hpp"
+#include "download_flight.hpp"
 #include "web_engine.hpp"
 #include "tab_thumbnail_cache.hpp"
 #include <cstdint>
@@ -125,6 +126,7 @@ struct WebTabSlot {
     int findTotal = 0;
     int lastResizeW = 0, lastResizeH = 0;
     bool readerMode = false;
+    lg::CursorShape cursorShape = lg::CursorShape::Arrow;
     std::string pickerHost;
     std::vector<std::string> pendingSelectors;
 };
@@ -852,6 +854,11 @@ private:
     bool importSelection_[4] = {};
     void beginProfileImport(const std::filesystem::path& path);
     void finishProfileImport();
+    void openImportAccessSettings();
+    void refreshImportProfiles(std::string browser, std::filesystem::path previous = {});
+    std::filesystem::path importDirectory_;
+    bool importNeedsAccess() const;
+    bool hasImportData() const;
     size_t importItemCount(int index) const;
     bool showBackgroundImg_ = false;
     int selectedWallpaperIdx_ = 0;
@@ -904,6 +911,13 @@ private:
     void commitAddressRow(int index);
     bool addressPopoverShowAll_ = false;
     TimedFloat addressPopoverExpand_{};
+    struct AddressFavPress {
+        int source = -1, target = -1;
+        bool middle = false, badge = false, dragging = false;
+        lg::Vec2 down{}, grab{};
+        std::string url;
+    } addressFavPress_;
+    std::vector<TileMotion> addressTileMotion_;
 
     // Website Settings & Zoom state
     int zoomPercent_ = 100;
@@ -936,6 +950,20 @@ private:
     struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };
     std::vector<PageOpen> pendingNewTabUrls_;
     std::unordered_map<uint32_t, int> cefDownloadIdx_;
+    struct DownloadTrack {
+        int64_t lastBytes = 0;
+        double lastSampleTime = 0.0;
+        double speedBps = 0.0;
+        double resumeWatchdogAt = 0.0;
+        int64_t resumeBaselineBytes = 0;
+        bool confirmed = false;
+        bool recorded = false;
+        bool suppressed = false;
+    };
+    std::unordered_map<uint32_t, DownloadTrack> cefDownloadTracks_;
+    std::deque<std::pair<std::string, uint32_t>> cefPendingRetries_;
+    DownloadButtonFlight downloadFlight_;
+    lg::Vec2 lastDownloadClickOrigin_{-1.f, -1.f};
 
     // Content datasets
     std::vector<FavoriteSite> favorites_;

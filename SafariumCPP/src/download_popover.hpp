@@ -1,6 +1,7 @@
 #pragma once
 #include "context_menu.hpp"
 #include <functional>
+#include <unordered_map>
 
 namespace lg {
 
@@ -13,7 +14,31 @@ class DownloadPopover {
         std::string symbol = "lg:file.sheet";
         std::string path;
         std::function<void(bool)> setPaused;
+        uint32_t id = 0;
+        std::string url;
+        int64_t receivedBytes = 0;
+        int64_t totalBytes = 0;
+        int percentComplete = -1;
+        bool canceled = false;
+        std::function<void()> cancel;
+        std::function<void()> retry;
+        std::function<void()> onResumeAttempt;
     };
+
+    float activeProgress(bool &outUnknownSize) const {
+        outUnknownSize = false;
+        int active = 0;
+        float sum = 0.f;
+        for (const auto &e : entries) {
+            if (complete(e) || e.paused || e.canceled) continue;
+            ++active;
+            if (e.totalBytes <= 0 && e.percentComplete < 0) outUnknownSize = true;
+            if (e.totalBytes > 0) sum += clampf(float(e.receivedBytes) / float(e.totalBytes), 0.f, 1.f);
+            else if (e.percentComplete >= 0) sum += clampf(float(e.percentComplete) / 100.f, 0.f, 1.f);
+            else sum += clampf(e.progress, 0.f, 1.f);
+        }
+        return active > 0 ? clampf(sum / float(active), 0.f, 1.f) : -1.f;
+    }
 
     GlassStyleOverride glassStyle;
     std::vector<Entry> entries;
@@ -27,7 +52,12 @@ class DownloadPopover {
             open_ = true;
             selected_ = -1;
             hovered_ = -1;
-            scroll_ = 0.0f;
+            scroll_ = scrollTarget_ = 0.0f;
+            exiting_.clear();
+            animHeightInitialized_ = false;
+            shownProgress_.clear();
+            hoverLerp_ = pressLerp_ = 0.f;
+            lastHoverId_ = lastPressId_ = -1;
         }
     }
     void close() {
@@ -44,7 +74,12 @@ class DownloadPopover {
         }
         anchor_ = anchor;
         viewport_ = {std::max(0.0f, vpW), std::max(0.0f, vpH)};
+        scrollTarget_ = clampf(scrollTarget_, 0.0f, maxScroll());
         scroll_ = clampf(scroll_, 0.0f, maxScroll());
+        if (!animHeightInitialized_ || !open_) {
+            animHeight_.snap(targetHeight());
+            animHeightInitialized_ = true;
+        }
     }
 
     bool input(const InputEvent &ev) {
@@ -78,10 +113,27 @@ class DownloadPopover {
                 selected_ = menuRow_ = index;
                 const auto &e = entries[index];
                 std::vector<ContextMenu::Item> items;
-                if (complete(e))
-                    items = {{"Show in Folder", Reveal}, {"Open", Open}, {"", 0}, {"Remove From List", Remove}};
-                else
-                    items = {{e.paused ? "Resume" : "Pause", TogglePause}, {"", 0}, {"Remove From List", Remove}};
+                if (complete(e)) items.push_back({"Open", Open});
+#if defined(__APPLE__)
+                items.push_back({"Show in Finder", Reveal});
+#else
+                items.push_back({"Show in Folder", Reveal});
+#endif
+                if (inProgress(e)) {
+                    items.push_back({"Pause", TogglePause});
+                    items.push_back({"Stop", Cancel});
+                } else if (e.paused) {
+                    items.push_back({"Resume", TogglePause});
+                    items.push_back({"Stop", Cancel});
+                } else if (e.canceled && e.retry) {
+                    items.push_back({"Retry Download", Retry});
+                }
+                if (e.retry) items.push_back({"Restart", Retry});
+                if (!e.url.empty()) items.push_back({"Copy Address", CopyAddress});
+                if (!inProgress(e)) {
+                    items.push_back({"", 0});
+                    items.push_back({"Remove From List", Remove});
+                }
                 menu_.open(point, std::move(items), viewport_.x, viewport_.y);
             }
             return true;
@@ -104,9 +156,16 @@ class DownloadPopover {
             if (target == pressed_) {
                 if (target == ClearHit)
                     clearCompleted();
-                else if (target >= ButtonBase)
-                    perform(target - ButtonBase, complete(entries[target - ButtonBase]) ? Reveal : TogglePause);
-                else if (valid(target) && ev.clickCount >= 2 && complete(entries[target]))
+                else if (target >= RevealBase) {
+                    perform(target - RevealBase, Reveal);
+                } else if (target >= PrimaryBase) {
+                    int rowIdx = target - PrimaryBase;
+                    if (valid(rowIdx)) {
+                        const auto &ent = entries[rowIdx];
+                        if (inProgress(ent) || ent.paused)
+                            perform(rowIdx, TogglePause);
+                    }
+                } else if (valid(target) && ev.clickCount >= 2 && complete(entries[target]))
                     perform(target, Open);
             }
             pressed_ = -1;
@@ -114,11 +173,12 @@ class DownloadPopover {
         }
         case InputEvent::Scroll:
             if (inside) {
-                scroll_ = clampf(scroll_ - ev.dy, 0.0f, maxScroll());
+                scrollTarget_ = clampf(scrollTarget_ - ev.dy, 0.0f, maxScroll());
                 hovered_ = -1;
             }
             return true;
         case InputEvent::KeyDown:
+            if (ev.text == " " || ev.keyCode == 49) return keyInput(49);
             return keyInput(ev.keyCode);
         default:
             return false;
@@ -137,10 +197,83 @@ class DownloadPopover {
             reveal_.step(dt / steps);
         clearPress_.target = open_ && hovered_ == ClearHit && pressed_ == ClearHit ? 1.f : 0.f;
         clearPress_.step(dt);
+
+        // Smooth popover height resize on add/remove/clear.
+        const float th = targetHeight();
+        if (!animHeightInitialized_ || !open_) {
+            animHeight_.snap(th);
+            animHeightInitialized_ = (viewport_.y > 0.f);
+        } else {
+            animHeight_.target = th;
+            for (int i = 0; i < steps; ++i)
+                animHeight_.step(dt / steps);
+        }
+
+        // Smooth scroll easing.
+        scrollTarget_ = clampf(scrollTarget_, 0.0f, maxScroll());
+        const float scrollEase = 1.0f - std::exp(-dt * 18.0f);
+        scroll_ += (scrollTarget_ - scroll_) * scrollEase;
+        if (std::abs(scrollTarget_ - scroll_) < 0.05f) scroll_ = scrollTarget_;
+
+        // Smooth hover/press transitions on active button targets.
+        const float btnEase = 1.0f - std::exp(-dt * 22.0f);
+        if (hovered_ >= PrimaryBase) {
+            if (lastHoverId_ != hovered_) { lastHoverId_ = hovered_; hoverLerp_ = 0.f; }
+            hoverLerp_ += (1.f - hoverLerp_) * btnEase;
+        } else {
+            hoverLerp_ *= (1.f - btnEase);
+            if (hoverLerp_ < 0.01f) { hoverLerp_ = 0.f; lastHoverId_ = -1; }
+        }
+        if (pressed_ >= PrimaryBase && pressed_ == hovered_) {
+            if (lastPressId_ != pressed_) { lastPressId_ = pressed_; pressLerp_ = 0.f; }
+            pressLerp_ += (1.f - pressLerp_) * btnEase;
+        } else {
+            pressLerp_ *= (1.f - btnEase);
+            if (pressLerp_ < 0.01f) { pressLerp_ = 0.f; lastPressId_ = -1; }
+        }
+
+        // Smooth progress bar fill interpolation (snaps down on in-place Retry).
+        const float progEase = 1.0f - std::exp(-dt * 10.0f);
+        for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+            const auto &e = entries[i];
+            const uint32_t key = e.id != 0 ? e.id : (0x80000000u + uint32_t(i));
+            const float targetFrac = e.totalBytes > 0
+                ? clampf(float(e.receivedBytes) / float(e.totalBytes), 0.f, 1.f)
+                : (e.percentComplete >= 0 ? clampf(float(e.percentComplete) / 100.f, 0.f, 1.f)
+                                          : clampf(e.progress, 0.f, 1.f));
+            auto [it, inserted] = shownProgress_.emplace(key, targetFrac);
+            if (!inserted) {
+                if (targetFrac < it->second - 0.15f) it->second = targetFrac;
+                else it->second += (targetFrac - it->second) * progEase;
+            }
+        }
+
+        // Decay removed rows smoothly.
+        const float fadeDecay = std::exp(-dt * 16.0f);
+        const float heightDecay = std::exp(-dt * 12.0f);
+        for (auto it = exiting_.begin(); it != exiting_.end();) {
+            it->opacity *= fadeDecay;
+            it->height *= heightDecay;
+            if (it->opacity < 0.02f) it = exiting_.erase(it);
+            else ++it;
+        }
+
+        // Smooth row vertical reflow when items above are removed or inserted.
+        const float rowEase = 1.0f - std::exp(-dt * 18.0f);
+        for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+            const uint32_t key = entries[i].id != 0 ? entries[i].id : (0x80000000u + uint32_t(i));
+            const float targetOff = kRowHeight * i;
+            auto [it, inserted] = rowVisualY_.emplace(key, targetOff);
+            if (!inserted) {
+                it->second += (targetOff - it->second) * rowEase;
+                if (std::abs(targetOff - it->second) < 0.1f) it->second = targetOff;
+            }
+        }
+
         menu_.tick(dt);
     }
 
-    void draw(const ElementContext &ctx, DrawList &parent, Renderer &) {
+    void draw(const ElementContext &ctx, DrawList &parent, Renderer &renderer) {
         // Reuse the same geometry for hit testing and drawing, including when
         // the window moves to a display with less room beside the anchor.
         rightRoom_ = parent.popupTarget ? std::max(0.f, parent.popupRoom) : 0.f;
@@ -166,9 +299,9 @@ class DownloadPopover {
         Vec2 beak{clampf(anchor_.x, box.x + 22.0f, std::max(box.x + 22.0f, box.right() - 22.0f)), anchor_.y};
         auto xf = drawFloatingPopover(ctx, local, box, beak, progress, glassStyle);
         ThemeColors theme = makeThemeColors(ctx.darkMode);
-        theme.textPrimary.w = .72f;
-        drawPopoverText(ctx, local, xf, "Downloads", box.center().x, box.y + 20.0f, 13.0f, FontWeight::Regular,
-                        theme.textPrimary, 1);
+        Vec4 titleInk = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .96f) : theme.textPrimary;
+        drawPopoverText(ctx, local, xf, "Downloads", box.center().x, box.y + 21.0f, 13.0f, FontWeight::Regular,
+                        titleInk, 1);
         Rect clear = clearRect();
         bool canClear = std::any_of(entries.begin(), entries.end(), complete);
         if (clear.w > 0 && progress > .05f) {
@@ -180,48 +313,126 @@ class DownloadPopover {
         Rect scaledBody = xf.rect(body);
         Vec4 bodyClip{scaledBody.x, scaledBody.y, scaledBody.w, scaledBody.h};
         if (body.h > 0.0f && body.w > 0.0f) {
-            if (entries.empty())
-                drawPopoverText(ctx, local, xf, "No Downloads", box.center().x, box.y + 72.0f, 13.0f,
-                                FontWeight::Regular, theme.textSecondary, 1, bodyClip);
-            for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
-                Rect row = rowRect(i);
-                if (row.bottom() <= body.y || row.y >= body.bottom()) continue;
-                const auto &entry = entries[i];
-                bool selected = selected_ == i;
-                if (selected)
-                    drawPopoverRect(ctx, local, xf, row.inset(6.0f, 2.0f), 8.0f,
-                                    Vec4::hex(ctx.darkMode ? 0x0a84ff : 0x007aff), bodyClip);
-                if (i > 0)
-                    drawPopoverRect(ctx, local, xf, {box.x + 68.0f, row.y, std::max(0.0f, box.w - 92.0f), 0.5f}, 0,
-                                    theme.separator, bodyClip);
-                if (entry.symbol == "lg:file.sheet") {
-                    drawFileIcon(ctx, local, {box.x + 44, row.center().y + .5f}, xf, bodyClip);
+            if (entries.empty()) {
+                Vec4 emptyInk = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .76f) : theme.textSecondary;
+                drawPopoverText(ctx, local, xf, "No Recent Downloads", box.center().x, body.y + kRowHeight * 0.5f + 1.0f,
+                                13.0f, FontWeight::Regular, emptyInk, 1, bodyClip);
+            }
+            const Vec4 accent = Vec4::hex(ctx.darkMode ? 0x0a84ff : 0x007aff);
+            const Vec4 sepColor = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .16f) : Vec4::rgba(0.f, 0.f, 0.f, .09f);
+            // Render fading removed rows without squishing internal text baselines.
+            for (const auto &ex : exiting_) {
+                if (ex.opacity <= 0.02f) continue;
+                Rect exRow{body.x, body.y + ex.yOffset - scroll_, body.w, kRowHeight};
+                if (exRow.bottom() <= body.y || exRow.y >= body.bottom()) continue;
+                const float fade = clampf(ex.opacity, 0.f, 1.f);
+                PopoverTransform exf = xf;
+                exf.opacity *= fade;
+                if (ex.entry.symbol == "lg:file.sheet") {
+                    drawFileIcon(ctx, local, {box.x + 36.0f, exRow.y + kButtonCenterY}, exf, bodyClip);
                 } else {
-                    drawPopoverText(ctx, local, xf, entry.symbol, box.x + 44.0f, row.center().y, 26.0f,
+                    drawPopoverText(ctx, local, exf, ex.entry.symbol, box.x + 36.0f, exRow.y + kButtonCenterY, 26.0f,
                                     FontWeight::Regular, Vec4::hex(0x2866C4), 1, bodyClip);
                 }
-                float start = box.x + 68.0f;
-                float end = buttonRect(i).x - 9.0f;
-                if (end > start) {
-                    Rect labelBounds = xf.rect({start, body.y, end - start, body.h});
+                float textX = box.x + kTextX;
+                float textW = std::max(20.f, (exRow.right() - kRevealButtonRightInset - kButtonPointSize * 0.5f - kTextToButtonGap) - textX);
+                Vec4 nameCol = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .96f) : theme.textPrimary;
+                Vec4 subCol = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .78f) : theme.textSecondary;
+                drawPopoverText(ctx, local, exf, truncateMiddle(renderer, ex.entry.name, textW, 13.f, FontWeight::Regular),
+                                textX, exRow.y + 20.75f, 13.0f, FontWeight::Regular, nameCol, 0, bodyClip);
+                drawPopoverText(ctx, local, exf, truncateTail(renderer, ex.entry.detail, textW, 11.f, FontWeight::Regular),
+                                textX, exRow.y + 36.5f, 11.0f, FontWeight::Regular, subCol, 0, bodyClip);
+            }
+            for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+                const auto &entry = entries[i];
+                const uint32_t key = entry.id != 0 ? entry.id : (0x80000000u + uint32_t(i));
+                Rect row = visualRowRect(i, key);
+                if (row.bottom() <= body.y || row.y >= body.bottom()) continue;
+                bool selected = selected_ == i;
+                float selT = selected ? 1.f : 0.f;
+                bool active = inProgress(entry);
+                bool showPrimary = hasPrimaryButton(entry);
+                if (selected)
+                    drawPopoverRect(ctx, local, xf, row.inset(kSelectionInsetX, 0.0f), kSelectionRadius, accent, bodyClip);
+                if (i > 0 && selected_ != i - 1 && selected_ != i) {
+                    float sepX = box.x + kSeparatorX;
+                    float sepW = std::max(0.0f, box.w - kSeparatorX - kSeparatorRightInset);
+                    drawPopoverRect(ctx, local, xf, {sepX, row.y + 0.1f, sepW, 1.0f}, 0, sepColor, bodyClip);
+                }
+                if (entry.symbol == "lg:file.sheet") {
+                    drawFileIcon(ctx, local, {box.x + 36.0f, row.y + kButtonCenterY}, xf, bodyClip);
+                } else {
+                    drawPopoverText(ctx, local, xf, entry.symbol, box.x + 36.0f, row.y + kButtonCenterY, 26.0f,
+                                    FontWeight::Regular, Vec4::hex(0x2866C4), 1, bodyClip);
+                }
+                Rect primaryBtn = primaryButtonRect(i, row);
+                Rect revealBtn = revealButtonRect(i, row);
+                float primaryX = primaryBtn.center().x;
+                float revealX = revealBtn.center().x;
+                float rightLimit = (showPrimary ? primaryX : revealX) - kButtonPointSize * 0.5f - kTextToButtonGap;
+                float textX = box.x + kTextX;
+                if (rightLimit > textX) {
+                    float textW = rightLimit - textX;
+                    Rect labelBounds = xf.rect({textX, body.y, textW, body.h});
                     Vec4 labelClip{labelBounds.x, labelBounds.y, labelBounds.w, labelBounds.h};
-                    drawPopoverText(ctx, local, xf, entry.name, start - 2, row.center().y - 7.0f, 13.0f,
-                                    FontWeight::Regular, selected ? Vec4::hex(0xffffff) : theme.textPrimary, 0,
-                                    labelClip);
-                    drawPopoverText(ctx, local, xf, entry.paused && !complete(entry) ? "Paused" : entry.detail,
-                                    start - 2, row.center().y + 8.5f, 11.0f, FontWeight::Medium,
-                                    selected ? Vec4::hex(0xffffff, .84f) : theme.textSecondary, 0, labelClip);
-                    if (!complete(entry)) {
-                        drawProgressTrack(ctx, local, {start, row.center().y + 19, end - start, 2}, entry.progress,
-                                          selected, xf, bodyClip);
+                    Vec4 nameColor = selected ? Vec4::hex(0xffffff)
+                        : (ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .96f) : theme.textPrimary);
+                    Vec4 statusColor = selected ? Vec4::rgba(1.f, 1.f, 1.f, .92f)
+                        : (ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .78f) : theme.textSecondary);
+                    std::string subText = hoverStatusForRow(i);
+                    if (subText.empty()) {
+                        subText = complete(entry) ? entry.detail
+                            : (entry.canceled ? (entry.detail.empty() ? "Stopped" : entry.detail)
+                               : (entry.paused ? (entry.detail.empty() ? "Paused" : entry.detail) : entry.detail));
+                    }
+                    std::string displayName = truncateMiddle(renderer, entry.name, textW, 13.0f, FontWeight::Regular);
+                    std::string displaySub = truncateTail(renderer, subText, textW, 11.0f, FontWeight::Regular);
+                    if (active) {
+                        drawPopoverText(ctx, local, xf, displayName, textX, row.y + 13.5f, 13.0f,
+                                        FontWeight::Regular, nameColor, 0, labelClip);
+                        float barRight = primaryX - kButtonPointSize * 0.5f - 9.0f;
+                        float barW = std::max(40.0f, barRight - textX);
+                        Rect bar{textX, row.y + kProgressBarCenter - kBarHeight * 0.5f, barW, kBarHeight};
+                        Vec4 trackFill = selected ? Vec4::rgba(0.f, 0.f, 0.f, .09f)
+                            : (ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .22f) : Vec4::rgba(0.f, 0.f, 0.f, .085f));
+                        Vec4 trackRim = selected ? Vec4::rgba(0.f, 0.f, 0.f, .05f)
+                            : (ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .06f) : Vec4::rgba(0.f, 0.f, 0.f, .05f));
+                        local.uiOverlayRects.push_back(
+                            makeRectCmd(ctx, xf.rect(bar), bar.h * 0.5f * xf.scale, xf.fade(trackFill),
+                                        xf.fade(trackRim), 0.5f * xf.scale, {}, 0.f, 0.f, bodyClip));
+                        float targetFrac = entry.totalBytes > 0
+                            ? clampf(float(entry.receivedBytes) / float(entry.totalBytes), 0.f, 1.f)
+                            : (entry.percentComplete >= 0 ? clampf(float(entry.percentComplete) / 100.f, 0.f, 1.f)
+                                                          : clampf(entry.progress, 0.f, 1.f));
+                        auto pit = shownProgress_.find(key);
+                        float frac = (pit != shownProgress_.end()) ? clampf(pit->second, 0.f, 1.f) : targetFrac;
+                        Rect inner = bar.inset(0.5f, 0.5f);
+                        float fillW = std::max(inner.h, inner.w * frac);
+                        drawPopoverRect(ctx, local, xf, {inner.x, inner.y, fillW, inner.h}, inner.h * 0.5f,
+                                        selected ? Vec4::hex(0xffffff) : accent, bodyClip);
+                        drawPopoverText(ctx, local, xf, displaySub, textX, row.y + 41.0f, 11.0f,
+                                        FontWeight::Regular, statusColor, 0, labelClip);
+                    } else {
+                        drawPopoverText(ctx, local, xf, displayName, textX, row.y + 20.75f, 13.0f,
+                                        FontWeight::Regular, nameColor, 0, labelClip);
+                        drawPopoverText(ctx, local, xf, displaySub, textX, row.y + 36.5f, 11.0f,
+                                        FontWeight::Regular, statusColor, 0, labelClip);
                     }
                 }
-                Rect button = buttonRect(i);
-                Vec2 center = button.center() + Vec2{.25f, .5f};
-                const char *symbol =
-                    complete(entry) ? "sf:magnifyingglass" : (entry.paused ? "sf:play.fill" : "sf:pause.fill");
-                drawRoundAction(ctx, local, center, symbol, selected,
-                                pressed_ == ButtonBase + i && pressed_ == hovered_, xf, bodyClip);
+                if (showPrimary) {
+                    const char *primarySymbol = active ? "sf:pause.fill" : "sf:play.fill";
+                    bool resumeStyle = entry.paused;
+                    float hov = (lastHoverId_ == PrimaryBase + i) ? hoverLerp_ : 0.f;
+                    float prs = (lastPressId_ == PrimaryBase + i) ? pressLerp_ : 0.f;
+                    drawCircleAction(ctx, local, primaryBtn.center(), primarySymbol, resumeStyle, selT, hov, prs,
+                                     accent, xf, bodyClip);
+                }
+                {
+                    float hov = (lastHoverId_ == RevealBase + i) ? hoverLerp_ : 0.f;
+                    float prs = (lastPressId_ == RevealBase + i) ? pressLerp_ : 0.f;
+                    drawCircleAction(ctx, local, revealBtn.center(), "sf:magnifyingglass", false, selT, hov, prs,
+                                     accent, xf, bodyClip);
+                }
             }
         }
         // A menu must sample the popover, including its labels, in the underlying main tier.
@@ -243,49 +454,193 @@ class DownloadPopover {
     }
 
   private:
-    enum Action { Reveal = 1, TogglePause, Remove, Open };
+    enum Action { Reveal = 1, TogglePause, Remove, Open, Cancel, Retry, CopyAddress };
     static constexpr int ClearHit = -2;
-    static constexpr int ButtonBase = 1000000;
+    static constexpr int PrimaryBase = 1000000;
+    static constexpr int RevealBase = 2000000;
+    static constexpr float kHeaderHeight = 46.0f;
+    static constexpr float kRowHeight = 52.0f;
+    static constexpr float kBottomPadding = 12.0f;
+    static constexpr float kSelectionInsetX = 10.0f;
+    static constexpr float kSelectionRadius = 7.0f;
+    static constexpr float kTextX = 60.5f;
+    static constexpr float kSeparatorX = 60.5f;
+    static constexpr float kSeparatorRightInset = 17.0f;
+    static constexpr float kPrimaryButtonRightInset = 68.5f;
+    static constexpr float kRevealButtonRightInset = 45.5f;
+    static constexpr float kButtonCenterY = 26.0f;
+    static constexpr float kButtonPointSize = 14.5f;
+    static constexpr float kButtonHitSize = 20.0f;
+    static constexpr float kTextToButtonGap = 10.0f;
+    static constexpr float kBarHeight = 6.0f;
+    static constexpr float kProgressBarCenter = 27.75f;
+    struct ExitingRow {
+        Entry entry;
+        float yOffset = 0.0f;
+        float height = kRowHeight;
+        float opacity = 1.0f;
+    };
     bool open_ = false;
+    bool animHeightInitialized_ = false;
     Spring1D clearPress_{0, .15f, .78f};
     Spring1D reveal_{0.0f, 0.27f, 0.56f};
+    Spring1D animHeight_{kHeaderHeight + kBottomPadding + kRowHeight, .24f, .86f};
     Vec2 anchor_, viewport_;
     int selected_ = -1, hovered_ = -1, pressed_ = -1, menuRow_ = -1;
-    float scroll_ = 0.0f, rightRoom_ = 0;
+    int lastHoverId_ = -1, lastPressId_ = -1;
+    float hoverLerp_ = 0.0f, pressLerp_ = 0.0f;
+    float scroll_ = 0.0f, scrollTarget_ = 0.0f, rightRoom_ = 0;
+    std::vector<ExitingRow> exiting_;
+    std::unordered_map<uint32_t, float> rowVisualY_;
+    std::unordered_map<uint32_t, float> shownProgress_;
     ContextMenu menu_;
 
-    static bool complete(const Entry &entry) { return entry.progress >= 1.0f; }
+    static std::vector<size_t> utf8Offsets(const std::string &s) {
+        std::vector<size_t> off;
+        for (size_t i = 0; i < s.size();) {
+            off.push_back(i);
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            i += (c < 0x80) ? 1 : (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
+            if (i > s.size()) i = s.size();
+        }
+        off.push_back(s.size());
+        return off;
+    }
+    static std::string truncateTail(Renderer &r, const std::string &s, float maxW, float size, FontWeight w) {
+        if (s.empty() || maxW <= 0.f || r.measureTextWidth(s, size, w) <= maxW) return s;
+        const std::string ell = "\xe2\x80\xa6";
+        auto off = utf8Offsets(s);
+        size_t lo = 0, hi = off.size() - 1;
+        while (lo + 1 < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (r.measureTextWidth(s.substr(0, off[mid]) + ell, size, w) <= maxW) lo = mid;
+            else hi = mid;
+        }
+        return lo == 0 ? ell : (s.substr(0, off[lo]) + ell);
+    }
+    static std::string truncateMiddle(Renderer &r, const std::string &s, float maxW, float size, FontWeight w) {
+        if (s.empty() || maxW <= 0.f || r.measureTextWidth(s, size, w) <= maxW) return s;
+        const std::string ell = "\xe2\x80\xa6";
+        auto off = utf8Offsets(s);
+        const size_t n = off.size() - 1;
+        if (n <= 2) return truncateTail(r, s, maxW, size, w);
+        size_t lo = 0, hi = n - 1;
+        while (lo + 1 < hi) {
+            size_t mid = (lo + hi) / 2;
+            size_t head = (mid + 1) / 2;
+            size_t tail = mid - head;
+            std::string cand = s.substr(0, off[head]) + ell + s.substr(off[n - tail]);
+            if (r.measureTextWidth(cand, size, w) <= maxW) lo = mid;
+            else hi = mid;
+        }
+        if (lo == 0) return ell;
+        size_t head = (lo + 1) / 2;
+        size_t tail = lo - head;
+        return s.substr(0, off[head]) + ell + s.substr(off[n - tail]);
+    }
+    static bool complete(const Entry &entry) { return !entry.canceled && entry.progress >= 1.0f; }
+    static bool inProgress(const Entry &entry) { return !complete(entry) && !entry.paused && !entry.canceled; }
+    static bool hasPrimaryButton(const Entry &entry) {
+        return inProgress(entry) || entry.paused;
+    }
+    static void drawCircleAction(const ElementContext &ctx, DrawList &out, Vec2 center, const char *symbol,
+                                 bool resumeStyle, float selT, float hovered, float pressed, Vec4 accent,
+                                 const PopoverTransform &xf, Vec4 clip) {
+        selT = clampf(selT, 0.f, 1.f);
+        hovered = clampf(hovered, 0.f, 1.f);
+        pressed = clampf(pressed, 0.f, 1.f);
+        auto lc = [](Vec4 a, Vec4 b, float t) -> Vec4 {
+            return {lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.z, b.z, t), lerpf(a.w, b.w, t)};
+        };
+        Vec4 unselDisc;
+        if (resumeStyle) {
+            const Vec4 base = Vec4::hex(0xff9500);
+            const Vec4 dark = Vec4::hex(0xbf7000);
+            unselDisc = lc(base, dark, pressed);
+        } else if (ctx.darkMode) {
+            const float a = lerpf(lerpf(0.58f, 0.80f, hovered), 0.90f, pressed);
+            unselDisc = Vec4::rgba(1.f, 1.f, 1.f, a);
+        } else {
+            const float a = lerpf(lerpf(0.36f, 0.62f, hovered), 0.75f, pressed);
+            unselDisc = Vec4::rgba(0.f, 0.f, 0.f, a);
+        }
+        Vec4 selDisc = Vec4::rgba(1.f, 1.f, 1.f, lerpf(1.0f, 0.70f, pressed));
+        Vec4 disc = lc(unselDisc, selDisc, selT);
+        drawPopoverRect(ctx, out, xf,
+                        {center.x - kButtonPointSize * 0.5f, center.y - kButtonPointSize * 0.5f, kButtonPointSize,
+                         kButtonPointSize},
+                        kButtonPointSize * 0.5f, disc, clip);
+        Vec4 unselGlyph = ctx.darkMode ? Vec4::hex(0x28282a) : Vec4::rgba(1.f, 1.f, 1.f, .96f);
+        drawPopoverText(ctx, out, xf, symbol, center.x, center.y, 7.6f, FontWeight::Bold,
+                        lc(unselGlyph, accent, selT), 1, clip);
+    }
+    std::string hoverStatusForRow(int index) const {
+        if (!valid(index)) return {};
+        const auto &e = entries[index];
+        if (hovered_ == PrimaryBase + index && hasPrimaryButton(e)) {
+            if (inProgress(e)) return "Pause";
+            if (e.paused) return "Resume";
+        }
+        if (hovered_ == RevealBase + index) {
+#if defined(__APPLE__)
+            return "Show in Finder";
+#else
+            return "Show in Folder";
+#endif
+        }
+        return {};
+    }
     bool valid(int index) const { return index >= 0 && index < static_cast<int>(entries.size()); }
+    float targetHeight() const {
+        float y = clampf(anchor_.y + 11.0f, 0.0f, viewport_.y);
+        return std::min(kHeaderHeight + kBottomPadding + kRowHeight * std::max<size_t>(1, entries.size()),
+                        std::max(0.0f, viewport_.y - y - 8.0f));
+    }
     Rect frame() const {
         float width = std::min(320.0f, std::max(0.0f, viewport_.x - 12.0f));
         float y = clampf(anchor_.y + 11.0f, 0.0f, viewport_.y);
-        float height =
-            std::min(55.0f + 54.0f * std::max<size_t>(1, entries.size()), std::max(0.0f, viewport_.y - y - 8.0f));
+        float maxH = std::max(0.0f, viewport_.y - y - 8.0f);
+        float height = animHeightInitialized_ ? clampf(animHeight_.value, kHeaderHeight + kBottomPadding, maxH)
+                                              : targetHeight();
         float right = clampf(anchor_.x + width * 0.5f, width, std::max(width, viewport_.x + rightRoom_ - 13.0f));
         return {right - width, y, width, height};
     }
     Rect clearRect() const {
         Rect box = frame();
         if (box.w < 112 || box.h < 35) return {};
-        return {box.right() - 35, box.y + 11, 24, 24};
+        return {box.right() - 34.0f, box.y + 11.0f, 24.0f, 24.0f};
     }
     Rect bodyRect() const {
         Rect box = frame();
-        return {box.x, box.y + 45.0f, box.w, std::max(0.0f, box.h - 55.0f)};
+        return {box.x, box.y + kHeaderHeight, box.w, std::max(0.0f, box.h - kHeaderHeight - kBottomPadding)};
     }
     Rect rowRect(int index) const {
         Rect body = bodyRect();
-        return {body.x, body.y + 54.0f * index - scroll_, body.w, 54.0f};
+        return {body.x, body.y + kRowHeight * index - scroll_, body.w, kRowHeight};
     }
-    Rect buttonRect(int index) const {
-        Rect row = rowRect(index);
-        return {row.right() - 57.0f, row.center().y - 12.0f, 24.0f, 24.0f};
+    Rect visualRowRect(int index, uint32_t key) const {
+        Rect body = bodyRect();
+        auto it = rowVisualY_.find(key);
+        float off = (it != rowVisualY_.end()) ? it->second : (kRowHeight * index);
+        return {body.x, body.y + off - scroll_, body.w, kRowHeight};
     }
-    float maxScroll() const { return std::max(0.0f, 54.0f * entries.size() - bodyRect().h); }
+    Rect primaryButtonRect(int index) const { return primaryButtonRect(index, rowRect(index)); }
+    Rect primaryButtonRect(int, Rect row) const {
+        float cx = row.right() - kPrimaryButtonRightInset;
+        return {cx - kButtonHitSize * 0.5f, row.y + kButtonCenterY - kButtonHitSize * 0.5f, kButtonHitSize,
+                kButtonHitSize};
+    }
+    Rect revealButtonRect(int index) const { return revealButtonRect(index, rowRect(index)); }
+    Rect revealButtonRect(int, Rect row) const {
+        float cx = row.right() - kRevealButtonRightInset;
+        return {cx - kButtonHitSize * 0.5f, row.y + kButtonCenterY - kButtonHitSize * 0.5f, kButtonHitSize,
+                kButtonHitSize};
+    }
+    float maxScroll() const { return std::max(0.0f, kRowHeight * entries.size() - bodyRect().h); }
     int rowAt(Vec2 p) const {
         Rect body = bodyRect();
         if (!body.contains(p)) return -1;
-        int index = static_cast<int>((p.y - body.y + scroll_) / 54.0f);
+        int index = static_cast<int>((p.y - body.y + scroll_) / kRowHeight);
         return valid(index) ? index : -1;
     }
     int hit(Vec2 point) const {
@@ -294,7 +649,11 @@ class DownloadPopover {
             std::any_of(entries.begin(), entries.end(), complete))
             return ClearHit;
         int index = rowAt(point);
-        if (valid(index) && buttonRect(index).contains(point)) return ButtonBase + index;
+        if (valid(index)) {
+            if (revealButtonRect(index).contains(point)) return RevealBase + index;
+            if (hasPrimaryButton(entries[index]) && primaryButtonRect(index).contains(point))
+                return PrimaryBase + index;
+        }
         return index;
     }
     void notify(int index, const std::string &action) {
@@ -309,36 +668,105 @@ class DownloadPopover {
         case Open:
             notify(index, "open");
             break;
+        case CopyAddress:
+            notify(index, "copy_address");
+            break;
         case TogglePause:
-            if (!complete(entries[index])) {
-                auto control = entries[index].setPaused;
-                if (control) control(!entries[index].paused);
+            if (!complete(entries[index]) && !entries[index].canceled) {
+                auto &ent = entries[index];
+                const bool wantPause = !ent.paused;
+                if (!wantPause && ent.onResumeAttempt) ent.onResumeAttempt();
+                if (ent.setPaused) {
+                    ent.setPaused(wantPause);
+                    ent.paused = wantPause;
+                    if (wantPause) {
+                        auto pos = ent.detail.find(" — ");
+                        if (pos != std::string::npos) ent.detail = ent.detail.substr(0, pos);
+                        auto paren = ent.detail.find(" (");
+                        if (paren != std::string::npos) ent.detail = ent.detail.substr(0, paren);
+                        if (ent.detail.empty()) ent.detail = "Paused";
+                        else ent.detail += " — paused";
+                    } else {
+                        auto pos = ent.detail.find(" — paused");
+                        if (pos != std::string::npos) ent.detail = ent.detail.substr(0, pos) + " — resuming…";
+                    }
+                } else if (!wantPause && ent.retry) {
+                    auto retryFn = ent.retry;
+                    retryFn();
+                }
             }
             break;
-        case Remove:
+        case Retry:
+            if (entries[index].retry) {
+                auto &ent = entries[index];
+                auto retryFn = ent.retry;
+                ent.canceled = false;
+                ent.paused = false;
+                ent.progress = 0.0f;
+                ent.receivedBytes = 0;
+                ent.totalBytes = 0;
+                ent.percentComplete = -1;
+                ent.detail = "Starting…";
+                const uint32_t key = ent.id != 0 ? ent.id : (0x80000000u + uint32_t(index));
+                shownProgress_[key] = 0.0f;
+                retryFn();
+            }
+            break;
+        case Cancel:
+            if (!complete(entries[index]) && !entries[index].canceled) {
+                auto cancelFn = entries[index].cancel;
+                entries[index].canceled = true;
+                entries[index].paused = false;
+                if (cancelFn) cancelFn();
+            }
+            break;
+        case Remove: {
+            if (!complete(entries[index]) && !entries[index].canceled && entries[index].cancel) {
+                auto cancelFn = entries[index].cancel;
+                cancelFn();
+            }
+            const uint32_t remKey = entries[index].id != 0 ? entries[index].id : (0x80000000u + uint32_t(index));
+            auto yit = rowVisualY_.find(remKey);
+            const float yOff = (yit != rowVisualY_.end()) ? yit->second : (kRowHeight * index);
+            if (open_) {
+                exiting_.push_back({entries[index], yOff, kRowHeight, 1.0f});
+            }
+            rowVisualY_.erase(remKey);
+            shownProgress_.erase(remKey);
             notify(index, "remove");
             entries.erase(entries.begin() + index);
             selected_ = hovered_ = -1;
             break;
         }
+        }
+        scrollTarget_ = clampf(scrollTarget_, 0.0f, maxScroll());
         scroll_ = clampf(scroll_, 0.0f, maxScroll());
+        if (!animHeightInitialized_ || !open_) {
+            animHeight_.snap(targetHeight());
+            animHeightInitialized_ = true;
+        }
     }
     void clearCompleted() {
         for (int i = static_cast<int>(entries.size()) - 1; i >= 0; --i) {
             if (complete(entries[i])) perform(i, Remove);
         }
         selected_ = hovered_ = -1;
+        scrollTarget_ = clampf(scrollTarget_, 0.0f, maxScroll());
         scroll_ = clampf(scroll_, 0.0f, maxScroll());
+        if (!animHeightInitialized_ || !open_) {
+            animHeight_.snap(targetHeight());
+            animHeightInitialized_ = true;
+        }
     }
     void select(int index) {
         if (!valid(index)) return;
         selected_ = index;
-        float top = 54.0f * index;
-        if (top < scroll_)
-            scroll_ = top;
-        else if (top + 54.0f > scroll_ + bodyRect().h)
-            scroll_ = top + 54.0f - bodyRect().h;
-        scroll_ = clampf(scroll_, 0.0f, maxScroll());
+        float top = kRowHeight * index;
+        if (top < scrollTarget_)
+            scrollTarget_ = top;
+        else if (top + kRowHeight > scrollTarget_ + bodyRect().h)
+            scrollTarget_ = top + kRowHeight - bodyRect().h;
+        scrollTarget_ = clampf(scrollTarget_, 0.0f, maxScroll());
     }
     bool keyInput(uint32_t code) {
         int count = static_cast<int>(entries.size());
@@ -360,7 +788,20 @@ class DownloadPopover {
             return true;
         case KeyCode::Return:
         case KeyCode::KeypadEnter:
-            if (valid(selected_)) perform(selected_, complete(entries[selected_]) ? Reveal : TogglePause);
+            if (valid(selected_)) {
+                const auto &ent = entries[selected_];
+                if (complete(ent)) perform(selected_, Open);
+                else if (ent.canceled) perform(selected_, Retry);
+                else perform(selected_, TogglePause);
+            }
+            return true;
+        case 49: // Space
+            if (valid(selected_)) {
+                const auto &ent = entries[selected_];
+                if (complete(ent)) perform(selected_, Open);
+                else if (ent.canceled) perform(selected_, Retry);
+                else perform(selected_, TogglePause);
+            }
             return true;
         case KeyCode::Backspace:
         case KeyCode::ForwardDelete:

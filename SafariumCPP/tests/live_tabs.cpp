@@ -2801,6 +2801,173 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     return 0;
 }
 
+static int exerciseDropProbe(SafariumApp& app, Renderer& renderer, const std::string& probeDir) {
+    auto& bar = app.toolbar();
+    auto pump = [&](int ms) {
+        auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < end) {
+            app.tick(1.f / 60.f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    };
+    auto draw = [&]() {
+        DrawList dl;
+        app.buildDrawList(dl, renderer);
+        return dl;
+    };
+
+    // 1. Toolbar drop on Start Page (check whether it opens in a background tab without switching!)
+    std::string startFile = probeDir + "/test.png";
+    DragData d1;
+    d1.isFile = true;
+    d1.filePaths = {startFile};
+    d1.url = "file://" + startFile;
+    DragEvent evToolbar{};
+    evToolbar.x = 400;
+    evToolbar.y = 20;
+    evToolbar.allowedOps = DragOperation::Copy;
+    uint32_t op1 = app.onDragEntered(evToolbar, d1);
+    bool perf1 = app.onDragPerformed(evToolbar, d1);
+    pump(150);
+    std::cout << "[PROBE] toolbar drop on StartPage: op=" << op1 << " perf=" << perf1
+              << " tabs=" << bar.tabs.size() << " selected=" << bar.selected
+              << " tab0=" << (bar.tabs.empty() ? "" : bar.tabs[0].address)
+              << " tab1=" << (bar.tabs.size() > 1 ? bar.tabs[1].address : "")
+              << " dl=" << bar.downloads.entries.size() << "\n";
+
+    // 2. Navigate tab 0 to local HTML, then drop single file onto toolbar WITHOUT cmd
+    app.navigateActiveTab("file://" + probeDir + "/test.html");
+    pump(600);
+    size_t tabsBefore = bar.tabs.size();
+    int selBefore = bar.selected;
+    std::string addrBefore = bar.tabs[selBefore].address;
+    DragData d2;
+    d2.isFile = true;
+    d2.filePaths = {probeDir + "/test.txt"};
+    d2.url = "file://" + probeDir + "/test.txt";
+    app.onDragEntered(evToolbar, d2);
+    app.onDragPerformed(evToolbar, d2);
+    pump(200);
+    std::cout << "[PROBE] toolbar drop on web tab: tabs " << tabsBefore << "->" << bar.tabs.size()
+              << " sel " << selBefore << "->" << bar.selected
+              << " activeAddrChanged=" << (bar.tabs[bar.selected].address != addrBefore)
+              << " newTitle='" << (bar.tabs.size() > tabsBefore ? bar.tabs[selBefore + 1].title : "") << "'\n";
+
+    // 3. Test dropping multiple files onto toolbar
+    tabsBefore = bar.tabs.size();
+    DragData dMulti;
+    dMulti.isFile = true;
+    dMulti.filePaths = {probeDir + "/test.png", probeDir + "/test.pdf"};
+    dMulti.url = "file://" + probeDir + "/test.png";
+    app.onDragEntered(evToolbar, dMulti);
+    app.onDragPerformed(evToolbar, dMulti);
+    pump(200);
+    std::cout << "[PROBE] multi toolbar drop (2 files): tabs " << tabsBefore << "->" << bar.tabs.size() << "\n";
+
+    // 4. Test dropping each image/video/document onto the webpage itself (webBounds)
+    app.navigateActiveTab("file://" + probeDir + "/test.html");
+    pump(400);
+    std::vector<std::string> files = {
+        "test.png", "test.jpg", "test.gif", "test.bmp", "test.svg", "test.tiff", "test.heic",
+        "test.mp4", "test.mov", "test.m4v", "test.webm", "test.mkv",
+        "test.pdf", "test.txt", "test.md", "test.html", "test.xml", "test.json", "test.csv"
+    };
+    for (const auto& name : files) {
+        std::string full = probeDir + "/" + name;
+        size_t dlBefore = bar.downloads.entries.size();
+        std::string url = "file://" + full;
+        app.navigateActiveTab("file://" + probeDir + "/test.html");
+        pump(250);
+        app.navigateActiveTab(url);
+        pump(700);
+        draw();
+        size_t dlAfter = bar.downloads.entries.size();
+        bool loaded = (bar.tabs[bar.selected].address == url);
+        std::cout << "[FILE] " << name
+                  << " downloaded=" << (dlAfter > dlBefore ? 1 : 0)
+                  << " hasFrame=" << app.hasActiveWebFrame()
+                  << " stdDev=" << app.activeWebFrameStdDev()
+                  << " loadedAddr=" << loaded
+                  << " addr='" << bar.tabs[bar.selected].address << "'"
+                  << " title='" << bar.tabs[bar.selected].title << "'\n";
+    }
+
+    // 5. Verify NotifyPanel textbox, Day dropdown pill, and close animation completes (never stuck!)
+    NotifyMeStore nStore;
+    NotifyPanel nPanel;
+    double now = 100.0;
+    nPanel.open("https://example.com/product", nStore, now);
+    auto makeCtx = [&](float t) {
+        ElementContext ctx;
+        ctx.vpW = 1200; ctx.vpH = 800; ctx.time = t; ctx.windowActive = true; ctx.darkMode = false;
+        return ctx;
+    };
+    DrawList dlOpen;
+    nPanel.draw(makeCtx(1.0f), dlOpen, renderer, makeThemeColors(false));
+    // Click Edit to expand Frequency / Day dropdown
+    auto click = [&](float x, float y) {
+        InputEvent md = InputEvent::signal(InputEvent::MouseDown); md.x = x; md.y = y; nPanel.input(md, now);
+        InputEvent mu = InputEvent::signal(InputEvent::MouseUp); mu.x = x; mu.y = y; nPanel.input(mu, now);
+    };
+    float editX = 0, editY = 0;
+    for (const auto& t : dlOpen.texts) if (t.text == "Edit") { editX = t.x + 12; editY = t.y; }
+    if (editX > 0) click(editX, editY);
+    DrawList dlExpanded;
+    nPanel.draw(makeCtx(1.3f), dlExpanded, renderer, makeThemeColors(false));
+    bool foundDayPill = false;
+    for (const auto& t : dlExpanded.texts) {
+        if (t.text == "Day") {
+            for (const auto& rc : dlExpanded.uiOverlayRects) {
+                if (rc.x <= t.x && rc.x + rc.w >= t.x && rc.y <= t.y && rc.y + rc.h >= t.y &&
+                    rc.w >= 40 && rc.w <= 120 && rc.h >= 20 && rc.h <= 32 &&
+                    rc.radius >= 6.f && rc.fillColor.w > 0.04f && rc.fillColor.x < 0.5f) {
+                    foundDayPill = true;
+                }
+            }
+        }
+    }
+    if (const char* capPath = std::getenv("SAFARIUM_NOTIFY_PANEL_CAPTURE"); capPath && *capPath) {
+        renderer.captureNextFrameToPNG(capPath);
+        renderer.renderImmediate(dlExpanded, true);
+    }
+    nPanel.dismiss();
+    DrawList dlMidClose, dlAfterClose;
+    nPanel.draw(makeCtx(1.40f), dlMidClose, renderer, makeThemeColors(false));
+    nPanel.draw(makeCtx(1.65f), dlAfterClose, renderer, makeThemeColors(false));
+    std::cout << "[NOTIFY] expanded=" << (editX > 0 ? 1 : 0)
+              << " dayPillVisible=" << foundDayPill
+              << " midCloseRects=" << dlMidClose.uiOverlayRects.size()
+              << " afterCloseRects=" << dlAfterClose.uiOverlayRects.size() << "\n";
+
+    // 6. Verify TextArea focus ring contraction animation matches SafariFocusRingOverlayView
+    TextArea ta;
+    ta.overlay = true;
+    ta.frame = {100, 100, 260, 36};
+    ta.config.cornerRadius = -1.f;
+    ta.config.borderWidth = 0.f;
+    ta.config.focusBorderWidth = 0.9f;
+    ta.config.focusHaloWidth = 3.0f;
+    ta.config.focusHaloColor = Vec4::rgba(0.35f, 0.64f, 0.98f, 0.55f);
+    ta.config.fillColor = Vec4::rgba(0.f, 0.f, 0.f, 0.045f);
+    ta.blur();
+    DrawList ta0, ta1, ta2, ta3;
+    ta.draw(makeCtx(1.00f), ta0, renderer);
+    ta.focus();
+    ta.draw(makeCtx(1.03f), ta1, renderer);
+    ta.draw(makeCtx(1.20f), ta2, renderer);
+    ta.blur();
+    ta.draw(makeCtx(1.36f), ta3, renderer);
+    float wAt30ms = ta1.uiOverlayRects.size() >= 2 ? ta1.uiOverlayRects[0].w : -1.f;
+    float wAt200ms = ta2.uiOverlayRects.size() >= 2 ? ta2.uiOverlayRects[0].w : -1.f;
+    float alphaAt30ms = ta1.uiOverlayRects.size() >= 2 ? ta1.uiOverlayRects[0].borderColor.w : -1.f;
+    float alphaAt200ms = ta2.uiOverlayRects.size() >= 2 ? ta2.uiOverlayRects[0].borderColor.w : -1.f;
+    std::cout << "[TEXTAREA_ANIM] w30ms=" << wAt30ms << " w200ms=" << wAt200ms
+              << " a30ms=" << alphaAt30ms << " a200ms=" << alphaAt200ms
+              << " afterBlurRects=" << ta3.uiOverlayRects.size()
+              << " contract=" << (wAt30ms > wAt200ms && alphaAt30ms > 0.f && alphaAt30ms < alphaAt200ms && ta3.uiOverlayRects.size() == 1) << "\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
@@ -2828,6 +2995,8 @@ int main(int argc, char** argv) {
             lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL"))
                 return exerciseNotifyLive(app, renderer, url);
+            if (const char* probeDir = std::getenv("SAFARIUM_DROP_PROBE_DIR"))
+                return exerciseDropProbe(app, renderer, probeDir);
             return exerciseTabs(app, page, renderer);
         });
         app.closeWebTabs();

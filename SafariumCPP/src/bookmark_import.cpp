@@ -3,17 +3,28 @@
 #include "utf8.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <set>
 #include <string_view>
 #include <sqlite3.h>
+#ifndef _WIN32
+#include <pwd.h>
+#include <unistd.h>
+#endif
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <CommonCrypto/CommonDigest.h>
+#endif
 
 namespace safarium {
 namespace {
@@ -305,12 +316,72 @@ bool profileFile(const fs::path& path) {
     return fs::is_regular_file(path, ec);
 }
 
+bool isReadableFile(const fs::path& path) {
+    if (!profileFile(path)) return false;
+#ifdef _WIN32
+    std::ifstream in(path, std::ios::binary);
+    return static_cast<bool>(in);
+#else
+    return ::access(pathText(path).c_str(), R_OK) == 0;
+#endif
+}
+
+bool isSafariProfile(const fs::path& directory) {
+    return profileFile(directory / "Bookmarks.plist") || profileFile(directory / "History.db");
+}
+
 bool isProfile(const fs::path& directory) {
     std::error_code ec;
     return profileFile(directory / "Bookmarks") || profileFile(directory / "AccountBookmarks") ||
            profileFile(directory / "History") || profileFile(directory / "places.sqlite") ||
+           isSafariProfile(directory) ||
            fs::is_directory(directory / "Extensions", ec);
 }
+
+#ifndef _WIN32
+std::string userHomeDir() {
+    if (const char* env = std::getenv("HOME"); env && *env) return env;
+    if (struct passwd* pw = ::getpwuid(::getuid()); pw && pw->pw_dir && *pw->pw_dir) return pw->pw_dir;
+    return {};
+}
+#endif
+
+#ifdef __APPLE__
+bool accessDenied(const fs::path& path) {
+    return ::access(path.c_str(), R_OK) != 0 && (errno == EACCES || errno == EPERM);
+}
+
+bool isMacBrowserAppInstalled(const std::string& browser, const fs::path& home) {
+    auto exists = [&](const fs::path& path) {
+        std::error_code ec;
+        return fs::exists(path, ec);
+    };
+    auto checkApp = [&](std::initializer_list<const char*> appNames) {
+        for (const char* appName : appNames) {
+            if (exists(fs::path("/Applications") / appName)) return true;
+            if (!home.empty() && exists(home / "Applications" / appName)) return true;
+        }
+        return false;
+    };
+    if (browser == "Safari") {
+        return exists("/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app") ||
+               exists("/Applications/Safari.app");
+    }
+    if (browser == "Chrome") return checkApp({"Google Chrome.app"});
+    if (browser == "Chrome Beta") return checkApp({"Google Chrome Beta.app"});
+    if (browser == "Chrome Canary") return checkApp({"Google Chrome Canary.app"});
+    if (browser == "Brave") return checkApp({"Brave Browser.app"});
+    if (browser == "Edge") return checkApp({"Microsoft Edge.app"});
+    if (browser == "Arc") return checkApp({"Arc.app"});
+    if (browser == "Vivaldi") return checkApp({"Vivaldi.app"});
+    if (browser == "Opera") return checkApp({"Opera.app"});
+    if (browser == "Opera GX") return checkApp({"Opera GX.app"});
+    if (browser == "Orion") return checkApp({"Orion.app"});
+    if (browser == "Firefox") return checkApp({"Firefox.app"});
+    if (browser == "Zen") return checkApp({"Zen.app", "Zen Browser.app"});
+    return false;
+}
+#endif
 
 Json readProfileJSON(const fs::path& path) {
     Json result;
@@ -370,6 +441,45 @@ std::string localizedManifestName(std::string name, const fs::path& directory, c
     return name;
 }
 
+std::optional<ImportedExtensionCandidate> extensionCandidate(const std::string& id, const fs::path& dir,
+    const std::vector<InstalledExtension>& installed, bool safari) {
+    const auto manifest = readProfileJSON(dir / "manifest.json");
+    if (!manifest.isObject() || manifest.has("theme")) return std::nullopt;
+    ImportedExtensionCandidate candidate;
+    candidate.id = id;
+    candidate.name = localizedManifestName(manifest.get("name").asString(id), dir, manifest);
+    if (candidate.name.empty()) candidate.name = id;
+    candidate.version = manifest.get("version").asString("1.0");
+    candidate.fromSafariBundle = safari;
+    candidate.localDirectory = dir;
+    candidate.hasManifestKey = !manifest.get("key").sval.empty();
+    candidate.manifestVersion = manifest.get("manifest_version").asInt(3);
+    candidate.compatibility = ExtensionCompatibilityConverter::analyze(dir, safari);
+    candidate.isAlreadyInstalled = std::any_of(installed.begin(), installed.end(), [&](const auto& entry) {
+        return lower(entry.id) == id || lower(trim(entry.name)) == lower(trim(candidate.name));
+    });
+    auto icon = [](const Json& raw) {
+        if (raw.isString()) return raw.sval;
+        for (auto key : {"64", "48", "128", "38", "32", "96", "19", "16"})
+            if (!raw.get(key).sval.empty()) return raw.get(key).sval;
+        for (const auto& [key, value] : raw.oval) if (value.isString() && !value.sval.empty()) return value.sval;
+        return std::string{};
+    };
+    const auto& action = manifest.has("action") ? manifest.get("action") : manifest.get("browser_action");
+    auto iconName = icon(action.get("default_icon"));
+    if (iconName.empty()) iconName = icon(manifest.get("icons"));
+    if (!iconName.empty()) {
+        std::error_code ec;
+        const auto root = fs::weakly_canonical(dir, ec);
+        if (!ec) {
+            auto path = fs::weakly_canonical(dir / fs::path(std::u8string(iconName.begin(), iconName.end())).relative_path(), ec);
+            auto relative = path.lexically_relative(root);
+            if (!ec && !relative.empty() && *relative.begin() != ".." && profileFile(path)) candidate.iconPath = path;
+        }
+    }
+    return candidate;
+}
+
 std::vector<ImportedExtensionCandidate> scanChromiumExtensions(const fs::path& directory,
     const std::vector<InstalledExtension>& installed) {
     std::vector<ImportedExtensionCandidate> candidates;
@@ -377,42 +487,11 @@ std::vector<ImportedExtensionCandidate> scanChromiumExtensions(const fs::path& d
     const auto extRoot = directory / "Extensions";
     auto add = [&](const std::string& id, const fs::path& dir, bool store) {
         if (!validExtensionID(id) || ignoredComponent(id) || seen.contains(id)) return;
-        const auto manifest = readProfileJSON(dir / "manifest.json");
-        if (!manifest.isObject() || manifest.has("theme")) return;
-        ImportedExtensionCandidate candidate;
-        candidate.id = id;
-        candidate.name = localizedManifestName(manifest.get("name").asString(id), dir, manifest);
-        if (candidate.name.empty()) candidate.name = id;
-        candidate.version = manifest.get("version").asString("1.0");
-        candidate.storeID = store ? id : "";
-        candidate.localDirectory = dir;
-        candidate.hasManifestKey = !manifest.get("key").sval.empty();
-        candidate.manifestVersion = manifest.get("manifest_version").asInt(3);
-        candidate.compatibility = ExtensionCompatibilityConverter::analyze(dir, false);
-        candidate.isAlreadyInstalled = std::any_of(installed.begin(), installed.end(), [&](const auto& entry) {
-            return lower(entry.id) == id || lower(trim(entry.name)) == lower(trim(candidate.name));
-        });
-        auto icon = [](const Json& raw) {
-            if (raw.isString()) return raw.sval;
-            for (auto key : {"64", "48", "128", "38", "32", "96", "19", "16"})
-                if (!raw.get(key).sval.empty()) return raw.get(key).sval;
-            for (const auto& [key, value] : raw.oval) if (value.isString() && !value.sval.empty()) return value.sval;
-            return std::string{};
-        };
-        const auto& action = manifest.has("action") ? manifest.get("action") : manifest.get("browser_action");
-        auto iconName = icon(action.get("default_icon"));
-        if (iconName.empty()) iconName = icon(manifest.get("icons"));
-        if (!iconName.empty()) {
-            std::error_code ec;
-            const auto root = fs::weakly_canonical(dir, ec);
-            if (!ec) {
-                auto path = fs::weakly_canonical(dir / fs::path(std::u8string(iconName.begin(), iconName.end())).relative_path(), ec);
-                auto relative = path.lexically_relative(root);
-                if (!ec && !relative.empty() && *relative.begin() != ".." && profileFile(path)) candidate.iconPath = path;
-            }
-        }
+        auto candidate = extensionCandidate(id, dir, installed, false);
+        if (!candidate) return;
+        if (store) candidate->storeID = id;
         seen.insert(id);
-        candidates.push_back(std::move(candidate));
+        candidates.push_back(std::move(*candidate));
     };
     std::error_code ec;
     for (fs::directory_iterator it(extRoot, ec), end; !ec && it != end; it.increment(ec)) {
@@ -446,6 +525,16 @@ class ProfileDatabase {
 public:
     explicit ProfileDatabase(const fs::path& source) {
         std::error_code ec;
+        // Pin a consistent read transaction, including live WAL records, without
+        // needing enough temporary space for a second copy of the entire history.
+        if (sqlite3_open_v2(pathText(source).c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+            sqlite3_busy_timeout(db_, 200);
+            if (sqlite3_exec(db_, "PRAGMA temp_store=MEMORY; BEGIN; SELECT count(*) FROM sqlite_master;",
+                             nullptr, nullptr, nullptr) == SQLITE_OK) return;
+        }
+        if (db_) sqlite3_close(db_);
+        db_ = nullptr;
+        // An exclusively locked browser database may only be readable as a snapshot.
         const auto root = fs::temp_directory_path(ec);
         if (ec) return;
         auto candidate = root / ("safarium-import-" + std::to_string(std::random_device{}()) +
@@ -458,11 +547,10 @@ public:
 #endif
         const auto target = directory_ / "copy.sqlite";
         if (!fs::copy_file(source, target, ec)) return;
-        for (const char* suffix : {"-wal", "-shm"}) {
-            auto sidecar = source; sidecar += suffix;
-            auto copy = target; copy += suffix;
-            if (profileFile(sidecar) && !fs::copy_file(sidecar, copy, ec)) return;
-        }
+        // SQLite rebuilds its transient shared-memory index from the copied WAL.
+        auto wal = source; wal += "-wal";
+        auto copiedWAL = target; copiedWAL += "-wal";
+        if (profileFile(wal) && !fs::copy_file(wal, copiedWAL, ec)) return;
         if (sqlite3_open_v2(pathText(target).c_str(), &db_, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
             if (db_) sqlite3_close(db_);
             db_ = nullptr;
@@ -512,19 +600,178 @@ bool readHistory(const ProfileDatabase& db, bool gecko, std::vector<HistoryEntry
     if (success) history = std::move(rows);
     return success;
 }
+
+#ifdef __APPLE__
+std::string cfStringToUTF8(CFStringRef str) {
+    if (!str) return {};
+    CFIndex len = CFStringGetLength(str);
+    CFIndex maxBytes = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
+    std::string out(static_cast<size_t>(std::max<CFIndex>(1, maxBytes)), '\0');
+    if (CFStringGetCString(str, out.data(), maxBytes, kCFStringEncodingUTF8)) {
+        out.resize(std::strlen(out.c_str()));
+        return out;
+    }
+    return {};
+}
+
+bool parseSafariBookmarksPlist(const fs::path& file, ImportCollector& collector) {
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    if (!in || in.tellg() <= 0 || in.tellg() > 64 * 1024 * 1024) return false;
+    const auto size = static_cast<size_t>(in.tellg());
+    std::vector<UInt8> bytes(size);
+    if (!in.seekg(0).read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))) return false;
+    CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes.data(), static_cast<CFIndex>(size), kCFAllocatorNull);
+    if (!data) return false;
+    CFPropertyListRef plist = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, nullptr, nullptr);
+    CFRelease(data);
+    if (!plist || CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+        if (plist) CFRelease(plist);
+        return false;
+    }
+    auto getStr = [](CFDictionaryRef dict, CFStringRef key) -> std::string {
+        CFTypeRef val = CFDictionaryGetValue(dict, key);
+        if (val && CFGetTypeID(val) == CFStringGetTypeID()) return cfStringToUTF8(static_cast<CFStringRef>(val));
+        return {};
+    };
+    std::function<void(CFDictionaryRef, bool, int)> walk = [&](CFDictionaryRef node, bool inReadingList, int depth) {
+        if (!node || depth > 64) return;
+        const std::string type = getStr(node, CFSTR("WebBookmarkType"));
+        const std::string folderTitle = getStr(node, CFSTR("Title"));
+        if (type == "WebBookmarkTypeLeaf") {
+            std::string url = trim(getStr(node, CFSTR("URLString")));
+            if (url.empty()) return;
+            std::string title;
+            CFTypeRef uriVal = CFDictionaryGetValue(node, CFSTR("URIDictionary"));
+            if (uriVal && CFGetTypeID(uriVal) == CFDictionaryGetTypeID())
+                title = trim(getStr(static_cast<CFDictionaryRef>(uriVal), CFSTR("title")));
+            collector.add(title, url, inReadingList);
+            return;
+        }
+        CFTypeRef childrenVal = CFDictionaryGetValue(node, CFSTR("Children"));
+        if (childrenVal && CFGetTypeID(childrenVal) == CFArrayGetTypeID()) {
+            CFArrayRef children = static_cast<CFArrayRef>(childrenVal);
+            const bool nextRL = inReadingList || folderTitle == "com.apple.ReadingList";
+            const CFIndex count = CFArrayGetCount(children);
+            for (CFIndex i = 0; i < count; ++i) {
+                CFTypeRef item = CFArrayGetValueAtIndex(children, i);
+                if (item && CFGetTypeID(item) == CFDictionaryGetTypeID())
+                    walk(static_cast<CFDictionaryRef>(item), nextRL, depth + 1);
+            }
+        }
+    };
+    walk(static_cast<CFDictionaryRef>(plist), false, 0);
+    CFRelease(plist);
+    return true;
+}
+
+bool readSafariHistory(const ProfileDatabase& db, std::vector<HistoryEntry>& history) {
+    const char* sql =
+        "SELECT hi.url, "
+        "COALESCE((SELECT title FROM history_visits hv WHERE hv.history_item = hi.id AND hv.title IS NOT NULL AND hv.title != '' ORDER BY hv.visit_time DESC LIMIT 1), ''), "
+        "hi.visit_count, "
+        "COALESCE((SELECT MAX(visit_time) FROM history_visits hv WHERE hv.history_item = hi.id), 0) "
+        "FROM history_items hi WHERE hi.url LIKE 'http%' ORDER BY 4 DESC LIMIT 600";
+    std::vector<HistoryEntry> rows;
+    bool success = db.query(sql, [&](sqlite3_stmt* row) {
+        auto url = trim(columnText(row, 0));
+        auto parsed = parseWebURL(url);
+        if (parsed.host.empty()) return;
+        auto title = trim(columnText(row, 1));
+        const double cocoaTime = sqlite3_column_double(row, 3);
+        double date = cocoaTime > 0 ? cocoaTime + 978307200.0 :
+            std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        rows.push_back({std::move(url), title.empty() ? parsed.host : std::move(title),
+                        std::max(1, sqlite3_column_int(row, 2)), date});
+    });
+    if (success) history = std::move(rows);
+    return success;
+}
+#endif
 } // namespace
+
+#ifdef __APPLE__
+std::vector<ImportedExtensionCandidate> scanSafariWebExtensions(
+    const std::vector<fs::path>& applicationRoots, const std::vector<InstalledExtension>& installed) {
+    std::vector<ImportedExtensionCandidate> result;
+    std::set<std::string> names;
+    for (const auto& root : applicationRoots) {
+        std::error_code ec;
+        for (fs::directory_iterator app(root, ec), end; !ec && app != end; app.increment(ec)) {
+            if (app->path().extension() != ".app" || app->path().filename().string().starts_with('.')) continue;
+            std::error_code error;
+            for (fs::directory_iterator plugin(app->path() / "Contents/PlugIns", error);
+                 !error && plugin != end; plugin.increment(error)) {
+                if (plugin->path().extension() != ".appex") continue;
+                const auto resources = plugin->path() / "Contents/Resources";
+                if (!profileFile(resources / "manifest.json")) continue;
+                // Use the unpacked installer's path-based package key. Chromium assigns
+                // the runtime ID when it loads the managed copy.
+                const auto path = pathText(resources);
+                unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256(path.data(), static_cast<CC_LONG>(path.size()), digest);
+                std::string id;
+                for (int i = 0; i < 16; ++i) {
+                    id += 'a' + (digest[i] >> 4);
+                    id += 'a' + (digest[i] & 15);
+                }
+                auto candidate = extensionCandidate(id, resources, installed, true);
+                if (candidate && names.insert(lower(trim(candidate->name))).second)
+                    result.push_back(std::move(*candidate));
+            }
+        }
+    }
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return lower(a.name) < lower(b.name); });
+    return result;
+}
+#endif
 
 BrowserImportScan scanImportProfile(const fs::path& directory, const std::vector<InstalledExtension>& installed) {
     BrowserImportScan scan;
-    if (!isProfile(directory)) {
-        scan.error = "Choose a Chromium or Firefox profile folder containing browsing data.";
-        return scan;
-    }
-    ImportCollector collector;
     auto failed = [&](std::string name) {
         if (!scan.error.empty()) scan.error += "; ";
         scan.error += "Could not read " + name;
     };
+#ifdef __APPLE__
+    const bool looksSafari = directory.filename() == "Safari" || isSafariProfile(directory);
+    if (looksSafari) {
+        std::vector<fs::path> roots{"/Applications"};
+        if (auto home = userHomeDir(); !home.empty()) roots.push_back(fs::path(home) / "Applications");
+        scan.extensions = scanSafariWebExtensions(roots, installed);
+        const auto bookmarksPath = directory / "Bookmarks.plist";
+        const auto historyPath = directory / "History.db";
+        const bool canReadBookmarks = isReadableFile(bookmarksPath);
+        const bool canReadHistory = isReadableFile(historyPath);
+        scan.accessBlocked = accessDenied(directory) || accessDenied(bookmarksPath) || accessDenied(historyPath);
+        ImportCollector collector;
+        if (canReadBookmarks && !parseSafariBookmarksPlist(bookmarksPath, collector))
+            failed("Safari bookmarks");
+        if (canReadHistory) {
+            ProfileDatabase db(historyPath);
+            if (!readSafariHistory(db, scan.history)) failed("Safari history");
+        }
+        scan.bookmarks = std::move(collector.result);
+        return scan;
+    }
+#endif
+    if (!isProfile(directory)) {
+        std::error_code ec;
+        fs::directory_iterator it(directory, ec);
+        if (ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted) {
+#ifdef __APPLE__
+            scan.accessBlocked = true;
+#endif
+            scan.error = "Access denied. Grant permission or choose the profile folder.";
+            return scan;
+        }
+        scan.error = "Choose a Chromium, Safari, or Firefox profile folder.";
+        return scan;
+    }
+#ifdef __APPLE__
+    scan.accessBlocked = accessDenied(directory) || accessDenied(directory / "Bookmarks") ||
+        accessDenied(directory / "History") || accessDenied(directory / "Extensions") ||
+        accessDenied(directory / "places.sqlite");
+#endif
+    ImportCollector collector;
     for (auto file : {"Bookmarks", "AccountBookmarks"}) {
         auto path = directory / file;
         if (!profileFile(path)) continue;
@@ -552,10 +799,16 @@ BrowserImportScan scanImportProfile(const fs::path& directory, const std::vector
 
 std::vector<BrowserImportProfile> discoverImportProfiles() {
     std::vector<BrowserImportProfile> profiles;
+#ifdef __APPLE__
+    const fs::path homeDir(userHomeDir());
+#endif
     auto discover = [&](const std::string& browser, const fs::path& root, bool gecko = false) {
+#ifdef __APPLE__
+        if (!isMacBrowserAppInstalled(browser, homeDir)) return;
+#endif
         std::error_code ec;
         if (isProfile(root)) {
-            profiles.push_back({browser, pathText(root.filename()), root});
+            profiles.push_back({browser, pathText(root.filename()), root, false});
             return;
         }
         std::map<std::string, std::string> displayNames;
@@ -574,7 +827,7 @@ std::vector<BrowserImportProfile> discoverImportProfiles() {
             if (!gecko && folder != "Default" && !folder.starts_with("Profile ")) continue;
             if (it->is_directory(ec) && isProfile(it->path())) {
                 auto name = displayNames.find(folder);
-                found.push_back({browser, name == displayNames.end() ? folder : name->second, it->path()});
+                found.push_back({browser, name == displayNames.end() ? folder : name->second, it->path(), false});
             }
         }
         std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
@@ -582,6 +835,13 @@ std::vector<BrowserImportProfile> discoverImportProfiles() {
             if (defaultA != defaultB) return defaultA;
             return lower(a.name) < lower(b.name);
         });
+#ifdef __APPLE__
+        if (found.empty()) {
+            const bool blocked = ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted ||
+                accessDenied(root) || accessDenied(root / "Default") || accessDenied(root / "Default/History");
+            found.push_back({browser, "Default", root, blocked});
+        }
+#endif
         profiles.insert(profiles.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
     };
 #ifdef _WIN32
@@ -604,8 +864,32 @@ std::vector<BrowserImportProfile> discoverImportProfiles() {
         discover("Opera GX", root / "Opera Software/Opera GX Stable");
     }
 #else
-    const auto* home = std::getenv("HOME");
-    if (home && *home) {
+    const std::string home = userHomeDir();
+#ifdef __APPLE__
+    const fs::path library = home.empty() ? fs::path{} : fs::path(home) / "Library";
+    const fs::path root = library.empty() ? fs::path{} : library / "Application Support";
+    {
+        const fs::path safariRoot = library.empty() ? fs::path{} : library / "Safari";
+        if (isMacBrowserAppInstalled("Safari", homeDir)) {
+            const bool blocked = accessDenied(safariRoot) || accessDenied(safariRoot / "Bookmarks.plist") ||
+                accessDenied(safariRoot / "History.db");
+            profiles.push_back({"Safari", "Default", safariRoot, blocked});
+        }
+    }
+    discover("Chrome", root / "Google/Chrome");
+    discover("Chrome Beta", root / "Google/Chrome Beta");
+    discover("Chrome Canary", root / "Google/Chrome Canary");
+    discover("Edge", root / "Microsoft Edge");
+    discover("Brave", root / "BraveSoftware/Brave-Browser");
+    discover("Arc", root / "Arc/User Data");
+    discover("Vivaldi", root / "Vivaldi");
+    discover("Opera", root / "com.operasoftware.Opera");
+    discover("Opera GX", root / "com.operasoftware.OperaGX");
+    discover("Orion", root / "Orion/Defaults");
+    discover("Firefox", root / "Firefox/Profiles", true);
+    discover("Zen", root / "zen/Profiles", true);
+#else
+    if (!home.empty()) {
         fs::path root = fs::path(home) / "Library/Application Support";
         discover("Chrome", root / "Google/Chrome");
         discover("Chrome Beta", root / "Google/Chrome Beta");
@@ -619,6 +903,7 @@ std::vector<BrowserImportProfile> discoverImportProfiles() {
         discover("Firefox", root / "Firefox/Profiles", true);
         discover("Zen", root / "zen/Profiles", true);
     }
+#endif
 #endif
     return profiles;
 }

@@ -56,8 +56,10 @@ void appendPngChunk(std::vector<uint8_t>& out, const char type[4], std::span<con
 bool isMeaningfulThumbnailFrame(const lg::Image& image) {
     const int w = image.width();
     const int h = image.height();
+    if (!image || w < 4 || h < 4) return false;
+    if (image.hasNativeSurface()) return image.sampleMeaningful();
     const auto px = image.pixels();
-    if (!image || w < 4 || h < 4 || px.size() < size_t(w) * size_t(h) * 4u) return false;
+    if (px.size() < size_t(w) * size_t(h) * 4u) return false;
     const int stepX = std::max(1, w / 28);
     const int stepY = std::max(1, h / 28);
     double sum = 0.0, sumSq = 0.0;

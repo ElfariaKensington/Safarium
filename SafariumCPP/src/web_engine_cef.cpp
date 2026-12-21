@@ -5,6 +5,9 @@
 #include "SXPrivacyEngine.h"
 #include "browser_settings.hpp"
 #include "json_lite.hpp"
+#if defined(__APPLE__)
+#include "cef_surface_mac.hpp"
+#endif
 #if !defined(__APPLE__)
 #include "web_elements_scripts.hpp"
 #endif
@@ -18,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <deque>
 #include <mutex>
 #include <tuple>
@@ -62,6 +66,7 @@
 namespace safarium {
 #ifdef __APPLE__
 void installCefApplicationProtocolHooks();
+bool transcodeMacImageFileToPNG(const std::string& path, std::vector<uint8_t>& outPng);
 #endif
 
 namespace {
@@ -70,6 +75,11 @@ namespace {
 // browsers already delivered to OnAfterCreated can race a close at startup.
 std::atomic<int> outstandingBrowsers{0};
 std::atomic<bool> immediatePumpPending{false};
+std::mutex activeClientsMu;
+class SafariumCefClient;
+std::vector<SafariumCefClient*> activeClients;
+std::chrono::steady_clock::time_point lastExternalBeginFrame{};
+
 
 // Chromium's extension manager is a Chrome-runtime WebUI, as used by
 // SXLiveExtensionLoader in BrowserCore. Only host-requested operations reach it.
@@ -482,6 +492,201 @@ class SXSurrogateJSResourceHandler : public CefResourceHandler {
   IMPLEMENT_REFCOUNTING(SXSurrogateJSResourceHandler);
 };
 
+static std::string decodeLocalFileUrlPath(const std::string& url) {
+  if (url.rfind("file://", 0) != 0) return {};
+  size_t start = 7;
+  if (url.compare(start, 9, "localhost") == 0 && start + 9 < url.size() && url[start + 9] == '/') {
+    start += 9;
+  }
+  size_t end = url.find_first_of("?#", start);
+  std::string raw = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
+  std::string out;
+  out.reserve(raw.size());
+  auto hexVal = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '%' && i + 2 < raw.size()) {
+      int hi = hexVal(raw[i + 1]), lo = hexVal(raw[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(raw[i]);
+  }
+#if defined(_WIN32)
+  if (out.size() >= 3 && out[0] == '/' && std::isalpha(static_cast<unsigned char>(out[1])) && out[2] == ':') {
+    out.erase(out.begin());
+  }
+#endif
+  return out;
+}
+
+static std::string lowerFileExtension(const std::string& path) {
+  auto slash = path.find_last_of("/\\");
+  auto dot = path.find_last_of('.');
+  if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return {};
+  std::string ext = path.substr(dot + 1);
+  for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return ext;
+}
+
+class SXInlineBytesResourceHandler : public CefResourceHandler {
+ public:
+  SXInlineBytesResourceHandler(std::vector<uint8_t> bytes, std::string mimeType)
+      : bytes_(std::move(bytes)), mimeType_(std::move(mimeType)) {}
+
+  bool Open(CefRefPtr<CefRequest>, bool& handle_request, CefRefPtr<CefCallback>) override {
+    handle_request = true;
+    return true;
+  }
+
+  void GetResponseHeaders(CefRefPtr<CefResponse> response,
+                          int64_t& response_length,
+                          CefString&) override {
+    response->SetMimeType(mimeType_);
+    response->SetStatus(200);
+    response->SetHeaderByName("Content-Disposition", "inline", true);
+    response->SetHeaderByName("X-Content-Type-Options", "nosniff", true);
+    response_length = static_cast<int64_t>(bytes_.size());
+  }
+
+  bool Read(void* data_out,
+            int bytes_to_read,
+            int& bytes_read,
+            CefRefPtr<CefResourceReadCallback>) override {
+    if (offset_ >= bytes_.size()) {
+      bytes_read = 0;
+      return false;
+    }
+    const size_t remaining = bytes_.size() - offset_;
+    const size_t to_copy = std::min(static_cast<size_t>(bytes_to_read), remaining);
+    std::memcpy(data_out, bytes_.data() + offset_, to_copy);
+    offset_ += to_copy;
+    bytes_read = static_cast<int>(to_copy);
+    return true;
+  }
+
+  void Cancel() override {}
+
+ private:
+  std::vector<uint8_t> bytes_;
+  std::string mimeType_;
+  size_t offset_ = 0;
+  IMPLEMENT_REFCOUNTING(SXInlineBytesResourceHandler);
+};
+
+class SXInlineFileRangeResourceHandler : public CefResourceHandler {
+ public:
+  SXInlineFileRangeResourceHandler(std::string path, std::string mimeType)
+      : path_(std::move(path)), mimeType_(std::move(mimeType)) {}
+
+  bool Open(CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback>) override {
+    handle_request = true;
+    std::error_code ec;
+    totalSize_ = std::filesystem::file_size(path_, ec);
+    if (ec) return false;
+    stream_.open(path_, std::ios::binary);
+    if (!stream_.is_open()) return false;
+    rangeStart_ = 0;
+    rangeEnd_ = totalSize_ > 0 ? totalSize_ - 1 : 0;
+    isPartial_ = false;
+    if (request) {
+      std::string range = request->GetHeaderByName("Range").ToString();
+      if (range.rfind("bytes=", 0) == 0 && totalSize_ > 0) {
+        std::string spec = range.substr(6);
+        auto dash = spec.find('-');
+        if (dash != std::string::npos) {
+          std::string a = spec.substr(0, dash);
+          std::string b = spec.substr(dash + 1);
+          auto comma = b.find(',');
+          if (comma != std::string::npos) b.resize(comma);
+          try {
+            if (!a.empty()) {
+              uint64_t s = std::stoull(a);
+              uint64_t e = b.empty() ? (totalSize_ - 1) : std::min<uint64_t>(std::stoull(b), totalSize_ - 1);
+              if (s <= e && s < totalSize_) {
+                rangeStart_ = s;
+                rangeEnd_ = e;
+                isPartial_ = true;
+              }
+            } else if (!b.empty()) {
+              uint64_t suffix = std::stoull(b);
+              if (suffix > 0) {
+                rangeStart_ = suffix >= totalSize_ ? 0 : (totalSize_ - suffix);
+                rangeEnd_ = totalSize_ - 1;
+                isPartial_ = true;
+              }
+            }
+          } catch (...) {
+          }
+        }
+      }
+    }
+    remaining_ = totalSize_ > 0 ? (rangeEnd_ - rangeStart_ + 1) : 0;
+    stream_.seekg(static_cast<std::streamoff>(rangeStart_), std::ios::beg);
+    return stream_.good();
+  }
+
+  void GetResponseHeaders(CefRefPtr<CefResponse> response,
+                          int64_t& response_length,
+                          CefString&) override {
+    response->SetMimeType(mimeType_);
+    response->SetHeaderByName("Accept-Ranges", "bytes", true);
+    response->SetHeaderByName("Content-Disposition", "inline", true);
+    if (isPartial_) {
+      response->SetStatus(206);
+      response->SetHeaderByName(
+          "Content-Range",
+          "bytes " + std::to_string(rangeStart_) + "-" + std::to_string(rangeEnd_) + "/" + std::to_string(totalSize_),
+          true);
+    } else {
+      response->SetStatus(200);
+    }
+    response_length = static_cast<int64_t>(remaining_);
+  }
+
+  bool Read(void* data_out,
+            int bytes_to_read,
+            int& bytes_read,
+            CefRefPtr<CefResourceReadCallback>) override {
+    if (remaining_ == 0 || bytes_to_read <= 0) {
+      bytes_read = 0;
+      return false;
+    }
+    const uint64_t want = std::min<uint64_t>(static_cast<uint64_t>(bytes_to_read), remaining_);
+    stream_.read(static_cast<char*>(data_out), static_cast<std::streamsize>(want));
+    const std::streamsize got = stream_.gcount();
+    if (got <= 0) {
+      bytes_read = 0;
+      return false;
+    }
+    remaining_ -= static_cast<uint64_t>(got);
+    bytes_read = static_cast<int>(got);
+    return true;
+  }
+
+  void Cancel() override {
+    stream_.close();
+  }
+
+ private:
+  std::string path_;
+  std::string mimeType_;
+  std::ifstream stream_;
+  uint64_t totalSize_ = 0;
+  uint64_t rangeStart_ = 0;
+  uint64_t rangeEnd_ = 0;
+  uint64_t remaining_ = 0;
+  bool isPartial_ = false;
+  IMPLEMENT_REFCOUNTING(SXInlineFileRangeResourceHandler);
+};
+
 // Each main request starts a new in-memory snapshot. Late subresources keep
 // their old snapshot and cannot update a different document after navigation.
 struct RequestPrivacy {
@@ -498,6 +703,39 @@ public:
                                                      CefRefPtr<CefRequest> request) override {
         if (surrogate_ && request && request->GetURL().ToString() == surrogateUrl_)
             return new SXSurrogateJSResourceHandler(surrogate_);
+        if (request) {
+            const auto url = request->GetURL().ToString();
+            const auto rtype = request->GetResourceType();
+            if (url.rfind("file://", 0) == 0 &&
+                (rtype == RT_MAIN_FRAME || rtype == RT_MEDIA || rtype == RT_IMAGE)) {
+                const std::string path = decodeLocalFileUrlPath(url);
+                const std::string ext = lowerFileExtension(path);
+                std::error_code ec;
+                if (!path.empty() && std::filesystem::is_regular_file(path, ec)) {
+                    if ((rtype == RT_MAIN_FRAME || rtype == RT_MEDIA) &&
+                        (ext == "mov" || ext == "qt" || ext == "3gp" || ext == "ts")) {
+                        return new SXInlineFileRangeResourceHandler(path, "video/mp4");
+                    }
+                    if (rtype == RT_MAIN_FRAME && ext == "csv") {
+                        std::ifstream in(path, std::ios::binary);
+                        if (in.is_open()) {
+                            std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)),
+                                                      std::istreambuf_iterator<char>());
+                            return new SXInlineBytesResourceHandler(std::move(data), "text/plain; charset=utf-8");
+                        }
+                    }
+#if defined(__APPLE__)
+                    if ((rtype == RT_MAIN_FRAME || rtype == RT_IMAGE) &&
+                        (ext == "heic" || ext == "heif" || ext == "tiff" || ext == "tif")) {
+                        std::vector<uint8_t> png;
+                        if (transcodeMacImageFileToPNG(path, png)) {
+                            return new SXInlineBytesResourceHandler(std::move(png), "image/png");
+                        }
+                    }
+#endif
+                }
+            }
+        }
         return nullptr;
     }
 
@@ -778,18 +1016,42 @@ public:
     }
 
     bool copyCurrentFrameBGRA(std::vector<uint8_t>& outBgra, int& outWidthPx, int& outHeightPx) const {
-        std::lock_guard<std::mutex> lk(mu_);
-        const size_t expected = (pendingW_ > 0 && pendingH_ > 0)
-            ? static_cast<size_t>(pendingW_) * static_cast<size_t>(pendingH_) * 4
-            : 0;
-        if (expected == 0 || pendingPixels_.size() < expected) {
+        std::shared_ptr<lg::NativeImageSurface> surf;
+        int w = 0, h = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (pendingSurface_ && pendingW_ > 0 && pendingH_ > 0) {
+                surf = pendingSurface_;
+                w = pendingW_;
+                h = pendingH_;
+            } else {
+                const size_t expected = (pendingW_ > 0 && pendingH_ > 0)
+                    ? static_cast<size_t>(pendingW_) * static_cast<size_t>(pendingH_) * 4
+                    : 0;
+                if (expected == 0 || pendingPixels_.size() < expected) {
+                    outBgra.clear();
+                    outWidthPx = outHeightPx = 0;
+                    return false;
+                }
+                outBgra.assign(pendingPixels_.begin(), pendingPixels_.begin() + static_cast<std::ptrdiff_t>(expected));
+                outWidthPx = pendingW_;
+                outHeightPx = pendingH_;
+                return true;
+            }
+        }
+        if (!surf->readPixelsRGBA(outBgra)) {
             outBgra.clear();
             outWidthPx = outHeightPx = 0;
             return false;
         }
-        outBgra.assign(pendingPixels_.begin(), pendingPixels_.begin() + static_cast<std::ptrdiff_t>(expected));
-        outWidthPx = pendingW_;
-        outHeightPx = pendingH_;
+        auto* p32 = reinterpret_cast<uint32_t*>(outBgra.data());
+        const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t v = p32[i];
+            p32[i] = (v & 0xFF00FF00u) | ((v & 0x00FF0000u) >> 16) | ((v & 0x000000FFu) << 16);
+        }
+        outWidthPx = w;
+        outHeightPx = h;
         return true;
     }
 
@@ -800,18 +1062,30 @@ public:
     }
 
     bool consumeFrame(lg::Image& outImage) {
+        std::shared_ptr<lg::NativeImageSurface> surf;
         std::vector<uint8_t> local;
         int w = 0, h = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
             const bool needsHydrate = !outImage;
-            if ((!frameDirty_ && !needsHydrate) || pendingPixels_.empty()) return false;
-            local.swap(pendingPixels_);
-            w = pendingW_;
-            h = pendingH_;
-            frameDirty_ = false;
+            if (pendingSurface_) {
+                if (!frameDirty_ && !needsHydrate) return false;
+                surf = pendingSurface_;
+                w = pendingW_;
+                h = pendingH_;
+                frameDirty_ = false;
+            } else {
+                if ((!frameDirty_ && !needsHydrate) || pendingPixels_.empty()) return false;
+                local.swap(pendingPixels_);
+                w = pendingW_;
+                h = pendingH_;
+                frameDirty_ = false;
+            }
         }
         if (w <= 0 || h <= 0) return false;
+        if (surf) {
+            return outImage.updateNativeSurface(w, h, std::move(surf));
+        }
         if (!outImage || outImage.width() != w || outImage.height() != h) {
             outImage = lg::Image::fromPixels(w, h, local, lg::PixelFormat::PremultipliedBGRA8);
         } else {
@@ -819,7 +1093,7 @@ public:
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!frameDirty_) pendingPixels_.swap(local);
+            if (!frameDirty_ && !pendingSurface_) pendingPixels_.swap(local);
         }
         return static_cast<bool>(outImage);
     }
@@ -889,10 +1163,11 @@ public:
 
     void armNavigationPaintHold() {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!pendingPixels_.empty() && lastFrameStdDev_ > 1.8f) {
+        if ((!pendingPixels_.empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
             navigationPendingCommit_ = true;
             paintHoldStartedAt_ = std::chrono::steady_clock::now();
             deferredBlankPixels_.clear();
+            deferredBlankSurface_.reset();
             deferredBlankW_ = 0;
             deferredBlankH_ = 0;
         }
@@ -905,8 +1180,18 @@ public:
             navigationPendingCommit_ = false;
             if (holdDepartingFrame_) {
                 holdDepartingFrame_ = false;
-                if (!mainLoadFailed_ && !deferredBlankPixels_.empty() &&
+                if (!mainLoadFailed_ && deferredBlankSurface_ &&
                     deferredBlankW_ > 0 && deferredBlankH_ > 0) {
+                    pendingSurface_ = std::move(deferredBlankSurface_);
+                    pendingPixels_.clear();
+                    pendingW_ = deferredBlankW_;
+                    pendingH_ = deferredBlankH_;
+                    lastFrameStdDev_ = deferredBlankStdDev_;
+                    frameDirty_ = true;
+                    notify = true;
+                } else if (!mainLoadFailed_ && !deferredBlankPixels_.empty() &&
+                    deferredBlankW_ > 0 && deferredBlankH_ > 0) {
+                    pendingSurface_.reset();
                     pendingPixels_.swap(deferredBlankPixels_);
                     pendingW_ = deferredBlankW_;
                     pendingH_ = deferredBlankH_;
@@ -915,8 +1200,10 @@ public:
                     notify = true;
                 }
                 deferredBlankPixels_.clear();
+                deferredBlankSurface_.reset();
                 deferredBlankW_ = 0;
                 deferredBlankH_ = 0;
+                deferredBlankStdDev_ = 0.0f;
             }
         }
         if (notify && !detached_.load(std::memory_order_acquire) && callbacks_.onFrameReady) {
@@ -967,13 +1254,20 @@ public:
             dark = darkMode_;
             hasCapturedBackgroundFrame_ = false;
             navigationPendingCommit_ = false;
-            if (!pendingPixels_.empty() && lastFrameStdDev_ > 1.8f) {
+            if ((!pendingPixels_.empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
                 holdDepartingFrame_ = true;
                 paintHoldStartedAt_ = std::chrono::steady_clock::now();
                 deferredBlankPixels_.clear();
+                deferredBlankSurface_.reset();
                 deferredBlankW_ = 0;
                 deferredBlankH_ = 0;
+                deferredBlankStdDev_ = 0.0f;
             }
+        }
+        {
+            std::lock_guard<std::mutex> lk(activeClientsMu);
+            if (std::find(activeClients.begin(), activeClients.end(), this) == activeClients.end())
+                activeClients.push_back(this);
         }
         if (browser && callbacks_.backgroundCheck) {
             browser->GetHost()->SetAudioMuted(true);
@@ -1010,6 +1304,10 @@ public:
     }
 
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+        {
+            std::lock_guard<std::mutex> lk(activeClientsMu);
+            std::erase(activeClients, this);
+        }
         setInspectedCacheDisabled(false);
         cancelPermissionRequests();
         inspectedPage_ = nullptr;
@@ -1334,7 +1632,149 @@ public:
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onFrameReady) callbacks_.onFrameReady();
     }
 
+#if defined(__APPLE__)
+    void OnAcceleratedPaint(CefRefPtr<CefBrowser> browser,
+                            PaintElementType type,
+                            const RectList& dirtyRects,
+                            const CefAcceleratedPaintInfo& info) override {
+        (void)dirtyRects;
+        if (mainLoadFailed_ || type != PET_VIEW || !info.shared_texture_io_surface) return;
+        {
+            const auto& cr = info.extra.content_rect;
+            const auto& vr = info.extra.visible_rect;
+            const auto& ss = info.extra.source_size;
+            const bool hasExtra = (info.extra.size >= sizeof(cef_accelerated_paint_info_common_t) &&
+                                   vr.width > 0 && vr.height > 0);
+            const bool letterboxed = hasExtra && (
+                (cr.width > 0 && cr.height > 0 &&
+                 (cr.x > 0 || cr.y > 0 || cr.width < vr.width || cr.height < vr.height)) ||
+                (ss.width > 0 && ss.height > 0 &&
+                 (std::abs(ss.width - vr.width) > 2 || std::abs(ss.height - vr.height) > 2)));
+            if (letterboxed) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (pendingSurface_ || !pendingPixels_.empty()) return;
+            }
+        }
+        const bool sampleBand = !pinchInteractionActive_.load() || !hasHeadingBandSample_;
+        CefSurfaceStats stats{};
+        auto surface = surfacePool_.copyFromIOSurface(info.shared_texture_io_surface, sampleBand, stats);
+        if (!surface || stats.width <= 0 || stats.height <= 0) return;
+        WebTab::RawFrameObserver frameObserver;
+        bool rehideAfterSnapshot = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if ((navigationPendingCommit_ || holdDepartingFrame_) && (!pendingPixels_.empty() || pendingSurface_)) {
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - paintHoldStartedAt_).count();
+                if (stats.stdDev <= 1.8f && elapsedMs < 2500) {
+                    deferredBlankSurface_ = std::move(surface);
+                    deferredBlankPixels_.clear();
+                    deferredBlankW_ = stats.width;
+                    deferredBlankH_ = stats.height;
+                    deferredBlankStdDev_ = stats.stdDev;
+                    return;
+                }
+                if (holdDepartingFrame_ || elapsedMs >= 2500) {
+                    holdDepartingFrame_ = false;
+                    navigationPendingCommit_ = false;
+                    deferredBlankPixels_.clear();
+                    deferredBlankSurface_.reset();
+                    deferredBlankW_ = 0;
+                    deferredBlankH_ = 0;
+                    deferredBlankStdDev_ = 0.0f;
+                }
+            }
+            frameObserver = rawFrameObserver_;
+            pendingSurface_ = surface;
+            pendingPixels_.clear();
+            pendingW_ = stats.width;
+            pendingH_ = stats.height;
+            frameDirty_ = true;
+            if (sampleBand) {
+                lastFrameStdDev_ = stats.stdDev;
+                if (stats.hasBand) {
+                    headingBandMeanLum_ = stats.bandMean;
+                    headingBandMaxLum_ = stats.bandMax;
+                    headingBandMinLum_ = stats.bandMin;
+                    hasHeadingBandSample_ = true;
+                }
+            }
+            if (tempUnhiddenForSnapshot_ && !tabActive_) {
+                ++tempSnapshotPaints_;
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - tempSnapshotStartedAt_).count();
+                if (lastFrameStdDev_ > 2.0f) {
+                    hasCapturedBackgroundFrame_ = true;
+                    tempUnhiddenForSnapshot_ = false;
+                    tempSnapshotPaints_ = 0;
+                    rehideAfterSnapshot = true;
+                } else if (tempSnapshotPaints_ >= 12 || elapsedMs >= 2500) {
+                    tempUnhiddenForSnapshot_ = false;
+                    tempSnapshotPaints_ = 0;
+                    rehideAfterSnapshot = true;
+                }
+            } else if (tabActive_ && lastFrameStdDev_ > 2.0f) {
+                hasCapturedBackgroundFrame_ = true;
+            }
+        }
+        if (rehideAfterSnapshot && browser && browser->GetHost()) {
+            browser->GetHost()->WasHidden(true);
+        }
+        if (frameObserver && !detached_.load(std::memory_order_acquire)) {
+            std::vector<uint8_t> rgba;
+            if (surface->readPixelsRGBA(rgba) && !rgba.empty()) {
+                auto* p32 = reinterpret_cast<uint32_t*>(rgba.data());
+                const size_t count = static_cast<size_t>(stats.width) * static_cast<size_t>(stats.height);
+                for (size_t i = 0; i < count; ++i) {
+                    const uint32_t v = p32[i];
+                    p32[i] = (v & 0xFF00FF00u) | ((v & 0x00FF0000u) >> 16) | ((v & 0x000000FFu) << 16);
+                }
+                frameObserver(rgba.data(), stats.width, stats.height);
+            }
+        }
+        if (!detached_.load(std::memory_order_acquire) && callbacks_.onFrameReady) callbacks_.onFrameReady();
+    }
+#endif
+
+    CefRefPtr<CefBrowser> visibleBrowserForBeginFrame() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (detached_.load(std::memory_order_acquire) || !browser_) return nullptr;
+        if (!tabActive_ && !tempUnhiddenForSnapshot_) return nullptr;
+        return browser_;
+    }
+
     // CefDisplayHandler
+    bool OnCursorChange(CefRefPtr<CefBrowser> browser,
+                        CefCursorHandle cursor,
+                        cef_cursor_type_t type,
+                        const CefCursorInfo& custom_cursor_info) override {
+        (void)browser; (void)cursor; (void)custom_cursor_info;
+        if (detached_.load(std::memory_order_acquire) || !callbacks_.onCursorChange) return false;
+        using CS = lg::CursorShape;
+        CS shape = CS::Arrow;
+        switch (type) {
+            case CT_HAND:                                                   shape = CS::PointingHand; break;
+            case CT_IBEAM:
+            case CT_VERTICALTEXT:                                           shape = CS::IBeam; break;
+            case CT_CROSS:                                                  shape = CS::Crosshair; break;
+            case CT_GRAB:                                                   shape = CS::OpenHand; break;
+            case CT_GRABBING:                                               shape = CS::ClosedHand; break;
+            case CT_EASTRESIZE:
+            case CT_WESTRESIZE:
+            case CT_EASTWESTRESIZE:
+            case CT_COLUMNRESIZE:                                           shape = CS::ResizeLeftRight; break;
+            case CT_NORTHRESIZE:
+            case CT_SOUTHRESIZE:
+            case CT_NORTHSOUTHRESIZE:
+            case CT_ROWRESIZE:                                              shape = CS::ResizeUpDown; break;
+            case CT_NOTALLOWED:
+            case CT_NODROP:                                                 shape = CS::NotAllowed; break;
+            default:                                                        shape = CS::Arrow; break;
+        }
+        callbacks_.onCursorChange(shape);
+        return true;
+    }
+
     void OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString& title) override {
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onTitleChange) callbacks_.onTitleChange(title.ToString());
     }
@@ -1685,13 +2125,20 @@ public:
             dark = darkMode_;
             hasCapturedBackgroundFrame_ = false;
             navigationPendingCommit_ = false;
-            if (!pendingPixels_.empty() && lastFrameStdDev_ > 1.8f) {
+            if ((!pendingPixels_.empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
                 holdDepartingFrame_ = true;
                 paintHoldStartedAt_ = std::chrono::steady_clock::now();
                 deferredBlankPixels_.clear();
+                deferredBlankSurface_.reset();
                 deferredBlankW_ = 0;
                 deferredBlankH_ = 0;
+                deferredBlankStdDev_ = 0.0f;
             }
+        }
+        {
+            std::lock_guard<std::mutex> lk(activeClientsMu);
+            if (std::find(activeClients.begin(), activeClients.end(), this) == activeClients.end())
+                activeClients.push_back(this);
         }
         if (browser) applyColorScheme(browser, dark);
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadStart) {
@@ -1774,11 +2221,14 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             frameDirty_ = false;
             pendingPixels_.clear();
+            pendingSurface_.reset();
             navigationPendingCommit_ = false;
             holdDepartingFrame_ = false;
             deferredBlankPixels_.clear();
+            deferredBlankSurface_.reset();
             deferredBlankW_ = 0;
             deferredBlankH_ = 0;
+            deferredBlankStdDev_ = 0.0f;
         }
         if (callbacks_.onLoadError)
             callbacks_.onLoadError({failedUrl.ToString(), static_cast<int>(errorCode), errorText.ToString()});
@@ -1829,13 +2279,16 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             pendingPixels_.clear();
+            pendingSurface_.reset();
             frameDirty_ = false;
             hasHeadingBandSample_ = false;
             navigationPendingCommit_ = false;
             holdDepartingFrame_ = false;
             deferredBlankPixels_.clear();
+            deferredBlankSurface_.reset();
             deferredBlankW_ = 0;
             deferredBlankH_ = 0;
+            deferredBlankStdDev_ = 0.0f;
         }
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onRenderProcessTerminated)
             callbacks_.onRenderProcessTerminated(reason);
@@ -1906,10 +2359,13 @@ public:
         u.complete = download_item->IsComplete();
         u.canceled = download_item->IsCanceled() || download_item->IsInterrupted();
         u.paused = download_item->IsPaused();
-        if (callback && u.inProgress) {
+        if (callback && (u.inProgress || u.paused)) {
             u.setPaused = [callback](bool paused) {
                 if (paused) callback->Pause();
                 else callback->Resume();
+            };
+            u.cancel = [callback]() {
+                callback->Cancel();
             };
         }
         callbacks_.onDownloadUpdated(u);
@@ -2180,6 +2636,7 @@ private:
     WebTab::RawFrameObserver rawFrameObserver_;
     CefRefPtr<CefBrowser> inspectedPage_;
     std::vector<uint8_t> pendingPixels_;
+    std::shared_ptr<lg::NativeImageSurface> pendingSurface_;
     int pendingW_ = 0;
     int pendingH_ = 0;
     bool frameDirty_ = false;
@@ -2187,8 +2644,13 @@ private:
     bool holdDepartingFrame_ = false;
     std::chrono::steady_clock::time_point paintHoldStartedAt_{};
     std::vector<uint8_t> deferredBlankPixels_;
+    std::shared_ptr<lg::NativeImageSurface> deferredBlankSurface_;
     int deferredBlankW_ = 0;
     int deferredBlankH_ = 0;
+    float deferredBlankStdDev_ = 0.0f;
+#if defined(__APPLE__)
+    CefMacSurfacePool surfacePool_;
+#endif
     std::atomic<bool> pinchInteractionActive_{false};
     float lastFrameStdDev_ = 0.0f;
     float headingBandMeanLum_ = 0.0f;
@@ -2734,8 +3196,12 @@ public:
         auto host = browser->GetHost();
         CefWindowInfo window;
         window.SetAsWindowless(kNullWindowHandle);
+        window.external_begin_frame_enabled = true;
+#if defined(__APPLE__)
+        window.shared_texture_enabled = useMacAcceleratedPaint();
+#endif
         CefBrowserSettings settings;
-        settings.windowless_frame_rate = 60;
+        settings.windowless_frame_rate = 120;
         CefPoint point(inspectX, inspectY);
         if (host->HasDevTools()) {
             host->ShowDevTools(window, nullptr, settings, point);
@@ -3250,6 +3716,23 @@ void WebEngine::pumpMessageLoop() {
         return;
     }
     pumping = true;
+    const auto pumpNow = std::chrono::steady_clock::now();
+    if (lastExternalBeginFrame.time_since_epoch().count() == 0 ||
+        std::chrono::duration_cast<std::chrono::microseconds>(pumpNow - lastExternalBeginFrame).count() >= 3000) {
+        lastExternalBeginFrame = pumpNow;
+        std::vector<CefRefPtr<CefBrowser>> toTick;
+        {
+            std::lock_guard<std::mutex> lk(activeClientsMu);
+            for (SafariumCefClient* c : activeClients) {
+                if (c) {
+                    if (auto b = c->visibleBrowserForBeginFrame()) toTick.push_back(std::move(b));
+                }
+            }
+        }
+        for (auto& b : toTick) {
+            if (auto h = b->GetHost()) h->SendExternalBeginFrame();
+        }
+    }
     // Drain chained compositor IPC in the source runtime's 4 ms / 6 slice
     // budget. Delayed work is serviced by the platform's display-link tick.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
@@ -3388,6 +3871,10 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
 
     CefWindowInfo windowInfo;
     windowInfo.SetAsWindowless(kNullWindowHandle);
+    windowInfo.external_begin_frame_enabled = true;
+#if defined(__APPLE__)
+    windowInfo.shared_texture_enabled = useMacAcceleratedPaint();
+#endif
 
     CefBrowserSettings browserSettings;
     browserSettings.windowless_frame_rate = 120;

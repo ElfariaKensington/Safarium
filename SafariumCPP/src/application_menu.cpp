@@ -1,4 +1,5 @@
 #include "safarium_app.hpp"
+#include "download_dock.hpp"
 #include <algorithm>
 #include <set>
 
@@ -22,6 +23,7 @@ void SafariumApp::unregisterBrowserWindow() {
 }
 
 void SafariumApp::onWindowClosed() {
+    unpublishAllDownloadDockProgress();
     if (primaryWindow_) saveSession();
     unregisterBrowserWindow();
     if (profile_->nativeLifecycle) closeWebTabs(false);
@@ -102,6 +104,18 @@ void SafariumApp::openBookmarkFileDialog(bool importing) {
 
 void SafariumApp::openBrowserProfileImport(const std::string& browser) {
     if (isFileDialogOpen()) return;
+    bookmarkFile_ = BookmarkFile::Import;
+    bookmarkFileError_.clear();
+    fileDialogSlotId_ = 0;
+    fileDialogReq_ = {"Import Browsing Data", "", false};
+    fileDialogEdit_.setText("");
+    fileDialogSheet_.open();
+    refreshImportProfiles(browser);
+}
+
+void SafariumApp::refreshImportProfiles(std::string browser, std::filesystem::path previous) {
+    importProfilePopup_.close();
+    importProfilePopup_.onChange = {};
     selectedBrowserProfiles_.clear();
     importProfilePopup_.contextMenu.items.clear();
     for (const auto& profile : discoverImportProfiles()) {
@@ -109,20 +123,20 @@ void SafariumApp::openBrowserProfileImport(const std::string& browser) {
         selectedBrowserProfiles_.push_back(profile);
         importProfilePopup_.addItem(profile.name, int(selectedBrowserProfiles_.size()));
     }
-    if (selectedBrowserProfiles_.empty()) return;
-    bookmarkFile_ = BookmarkFile::Import;
-    bookmarkFileError_.clear();
-    fileDialogSlotId_ = 0;
-    fileDialogReq_ = {"Import Browsing Data", "", false};
-    fileDialogEdit_.setText("");
-    fileDialogSheet_.open();
+    if (selectedBrowserProfiles_.empty()) {
+        answerFileDialog({});
+        return;
+    }
+    int selected = 1;
+    for (size_t i = 0; i < selectedBrowserProfiles_.size(); ++i)
+        if (selectedBrowserProfiles_[i].directory == previous) selected = int(i + 1);
     configureSettingsPopup(importProfilePopup_);
-    importProfilePopup_.setValue(1);
+    importProfilePopup_.setValue(selected);
     importProfilePopup_.onChange = [this](int id) {
         if (id > 0 && id <= int(selectedBrowserProfiles_.size()))
             beginProfileImport(selectedBrowserProfiles_[id - 1].directory);
     };
-    beginProfileImport(selectedBrowserProfiles_.front().directory);
+    beginProfileImport(selectedBrowserProfiles_[selected - 1].directory);
 }
 
 #ifdef __APPLE__
@@ -270,20 +284,43 @@ void SafariumApp::installApplicationMenu() {
             children.push_back(std::move(empty));
         }
     };
+    auto activeKey = [weak, active]() -> SafariumApp* {
+        auto profile = weak.lock();
+        if (profile && profile->activeKeyWindow && !profile->activeKeyWindow->privateLocked_)
+            return profile->activeKeyWindow;
+        return active();
+    };
+    AppMenuItem closeTab;
+    closeTab.title = "Close Tab";
+    closeTab.shortcut = key("w");
+    closeTab.onAction = [activeKey] {
+        if (auto* app = activeKey()) {
+            if (app->auxiliaryWindow_ != AuxiliaryWindow::None) app->closeWindow();
+            else app->closeTab(app->bar_.selected);
+        }
+    };
+    closeTab.onValidate = [activeKey](AppMenuItemState& state) {
+        state.enabled = activeKey() != nullptr;
+    };
     AppMenuItem closeWindow = role("Close Window", MenuBarRole::CloseWindow, key("w", true));
-    closeWindow.onAction = [weak] {
-        if (auto profile = weak.lock(); profile && profile->activeBrowserWindow) profile->activeBrowserWindow->closeWindow();
+    closeWindow.onAction = [activeKey] {
+        if (auto* app = activeKey()) app->closeWindow();
+    };
+    closeWindow.onValidate = [activeKey](AppMenuItemState& state) {
+        state.enabled = activeKey() != nullptr;
     };
     menu.menus.push_back({"file", "File", MenuBarRole::None, {
         windowItem(false), windowItem(true),
         item("New Tab", [](SafariumApp& app) { app.bar_.newTab(); }, key("t")), reopen,
         item("Open Location…", [](SafariumApp& app) { app.bar_.focusAddress(); }, key("l")), separator,
-        item("Close Tab", [](SafariumApp& app) { app.closeTab(app.bar_.selected); }, key("w")),
+        closeTab,
         closeWindow,
         item("Close All Windows", [weak](SafariumApp&) {
             if (auto profile = weak.lock()) {
                 auto windows = profile->browserWindows;
                 for (auto* window : windows) window->closeWindow();
+                if (auto w = profile->settingsWindow.lock()) w->closeWindow();
+                if (auto w = profile->privacyReportWindow.lock()) w->closeWindow();
             }
         }, key("w", true, true)), separator,
         item("Share…", [](SafariumApp& app) { app.openShareMenu(); }, {}, "square.and.arrow.up"),
@@ -293,12 +330,6 @@ void SafariumApp::installApplicationMenu() {
         browserImport, separator,
         item("Print…", [](SafariumApp& app) { app.printActivePage(); }, key("p"), "printer")
     }});
-    auto activeKey = [weak, active]() -> SafariumApp* {
-        auto profile = weak.lock();
-        if (profile && profile->activeKeyWindow && !profile->activeKeyWindow->privateLocked_)
-            return profile->activeKeyWindow;
-        return active();
-    };
     auto edit = [activeKey, key](std::string title, char ch, bool shift = false) {
         AppMenuItem result;
         result.title = std::move(title);

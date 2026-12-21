@@ -82,7 +82,26 @@ void NotifyPanel::open(std::string url, NotifyMeStore& store, double now) {
     expanded_ = oneOff_ = false;
     editing_.reset();
     error_.clear(); submittedPrompt_.clear();
-    prompt_ = TextEditState{};
+    promptArea_ = TextArea{};
+    promptArea_.overlay = true;
+    promptArea_.placeholder = "Describe a change…";
+    promptArea_.config.useGlassSurface = false;
+    promptArea_.config.cornerRadius = -1.f;
+    promptArea_.config.fontSize = 13.5f;
+    promptArea_.config.lineHeight = 19.f;
+    promptArea_.config.padX = 15.f;
+    promptArea_.config.padY = 8.5f;
+    promptArea_.config.fillColor = Vec4::rgba(0.f, 0.f, 0.f, 0.045f);
+    promptArea_.config.borderColor = Vec4{};
+    promptArea_.config.borderWidth = 0.f;
+    promptArea_.config.focusBorderColor = Vec4::rgba(0.24f, 0.55f, 0.96f, 0.58f);
+    promptArea_.config.focusBorderWidth = 0.9f;
+    promptArea_.config.focusHaloWidth = 3.0f;
+    promptArea_.config.focusHaloColor = Vec4::rgba(0.35f, 0.64f, 0.98f, 0.55f);
+    promptArea_.config.showFocusRing = true;
+    promptArea_.config.textColor = Vec4::hex(0x1a1a1a);
+    promptArea_.config.placeholderColor = Vec4::hex(0x808080);
+    promptArea_.onChange = [this](std::string) { error_.clear(); };
     interval_ = TextEditState{};
     interval_.alignment = TextEditState::Alignment::Center;
     interval_.maximumCharacters = 3;
@@ -124,7 +143,7 @@ void NotifyPanel::openEditing(const NotifyMeTask& task, NotifyMeStore& store, do
     open(task.url, store, now);
     if (!isOpen()) return;
     editing_ = task;
-    prompt_.setText(task.prompt);
+    promptArea_.setValue(task.prompt);
     schedule_ = task.schedule;
     frequencyUnit_ = task.schedule.unit;
     oneOff_ = task.schedule.isOneOff();
@@ -151,7 +170,7 @@ void NotifyPanel::tick(double now) {
 float NotifyPanel::editTime() const { return float(std::max(0., now_ - openedAt_)); }
 TextEditState* NotifyPanel::focusedField() {
     switch (focus_) {
-    case Focus::Prompt: return &prompt_;
+    case Focus::Prompt: return &promptArea_.editor;
     case Focus::Interval: return &interval_;
     default: return nullptr;
     }
@@ -160,7 +179,9 @@ TextEditState* NotifyPanel::focusedField() {
 void NotifyPanel::setFocus(Focus focus, bool selectAll) {
     if (focus_ == Focus::Interval && focus != focus_) interval_.setText(std::to_string(std::clamp(integer(interval_.text).value_or(1), 1, 999)));
     if (auto* field = focusedField()) field->handleMouseUp();
+    if (focus != Focus::Prompt) promptArea_.blur();
     focus_ = focus;
+    if (focus == Focus::Prompt) promptArea_.focus();
     date_.setFocused(focus == Focus::Date);
     timeField_.setFocused(focus == Focus::Time);
     if (auto* field = focusedField(); field && selectAll) field->selectAll(editTime());
@@ -225,7 +246,7 @@ void NotifyPanel::openUnitMenu() {
 
 void NotifyPanel::submit() {
     if (stage_ != Stage::Edit || !store_) return;
-    auto prompt = trim(prompt_.text);
+    auto prompt = trim(promptArea_.value());
     if (prompt.empty()) return;
     error_.clear();
     setFocus(Focus::None);
@@ -339,6 +360,10 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
         if (focus_ == Focus::Interval && (e.keyCode == KeyCode::UpArrow || e.keyCode == KeyCode::DownArrow)) {
             int value = integer(interval_.text).value_or(1) + (e.keyCode == KeyCode::UpArrow ? 1 : -1);
             interval_.setText(std::to_string(std::clamp(value, 1, 999)));
+        } else if (focus_ == Focus::Prompt) {
+            auto old = promptArea_.value();
+            promptArea_.input(e, editTime());
+            if (promptArea_.value() != old) error_.clear();
         } else if (auto* field = focusedField()) {
             auto old = field->text;
             field->handleKey(e, editTime());
@@ -348,11 +373,13 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     }
     if (e.type == E::MouseMove) {
         date_.input(e); timeField_.input(e);
-        if (auto* field = focusedField(); field && field->mouseSelecting) field->handleMouseDrag(e.x, editTime());
+        if (focus_ == Focus::Prompt) promptArea_.input(e, editTime());
+        else if (auto* field = focusedField(); field && field->mouseSelecting) field->handleMouseDrag(e.x, editTime());
         return true;
     }
     if (e.type == E::MouseUp || e.type == E::Scroll) {
         if (e.type == E::MouseUp) {
+            if (focus_ == Focus::Prompt) promptArea_.input(e, editTime());
             if (auto* field = focusedField()) field->handleMouseUp();
             const Vec2 mouse{e.x, e.y};
             auto target = std::exchange(pressed_, PressTarget::None);
@@ -363,6 +390,8 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
                 if (target == PressTarget::At && layout_.at.w && layout_.at.contains(mouse)) { chooseOneOff(true); return true; }
                 if (target == PressTarget::Every && layout_.every.w && layout_.every.contains(mouse)) { chooseOneOff(false); return true; }
             }
+        } else if (focus_ == Focus::Prompt) {
+            promptArea_.input(e, editTime());
         }
         if (focus_ == Focus::Date) date_.input(e);
         if (focus_ == Focus::Time) timeField_.input(e);
@@ -374,13 +403,18 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     if (layout_.cancel.w && layout_.cancel.contains(mouse)) { pressed_ = PressTarget::Cancel; return true; }
     if (layout_.done.w && layout_.done.contains(mouse)) { pressed_ = PressTarget::Done; return true; }
     if (stage_ != Stage::Edit) return true;
+    if (layout_.prompt.w && layout_.prompt.contains(mouse)) {
+        setFocus(Focus::Prompt);
+        promptArea_.input(e, editTime());
+        return true;
+    }
     auto fieldHit = [&](Rect r, Focus focus) {
         if (!r.w || !r.contains(mouse)) return false;
         setFocus(focus);
         if (auto* edit = focusedField()) edit->handleMouseDown(e.x, e.clickCount, e.shift, editTime());
         return true;
     };
-    if (fieldHit(layout_.prompt, Focus::Prompt) || fieldHit(layout_.interval, Focus::Interval)) return true;
+    if (fieldHit(layout_.interval, Focus::Interval)) return true;
     if (layout_.date.w && layout_.date.contains(mouse)) {
         setFocus(Focus::Date);
         date_.input(e);
@@ -405,7 +439,8 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
     // NotifyMeView explicitly uses its light appearance, even in dark chrome.
     ElementContext light = ctx;
     light.darkMode = false;
-    light.time = editTime();
+    // Use the live app clock so ModalSheet's close animation continues advancing after dismiss().
+    light.time = ctx.time;
     const auto tc = makeThemeColors(false);
     const float textWidth = std::max(120.f, std::min(kPanelWidth, ctx.vpW - 16) - 64);
     const auto description = wrap(renderer, "Safari can let you know when a website updates the content you’re interested in.", textWidth, 15.5f, FontWeight::Medium);
@@ -453,16 +488,14 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
         lines(description, y, 15.5f, 20, FontWeight::Medium, Vec4::hex(0x6d6d6d));
         y += 22;
         text("What should Safari look for?", x, y+9, 15, FontWeight::Semibold, muted); y += 32;
-        layout_.prompt = {x, y, available, 43};
+        layout_.prompt = {x, y, available, 41};
         const bool promptFocused = focus_ == Focus::Prompt && stage_ == Stage::Edit;
         Rect innerPrompt = layout_.prompt.inset(2.5f);
-        TextFieldConfig field;
-        field.useGlassSurface = true; field.showClearButton = false;
-        field.fontSize = 14; field.fontWeight = FontWeight::Regular; field.padX = 16;
-        field.textColor = ink; field.placeholderColor = Vec4::hex(0x737373);
-        if (stage_ == Stage::Analyzing) field.trailingInset = 26;
-        drawTextField(c, dl, renderer, tc, innerPrompt, prompt_, "Describe a change…", promptFocused,
-                      clip(r), -1, 19.f, -1, -1, 1, true, "", &field);
+        promptArea_.frame = innerPrompt;
+        promptArea_.setEnabled(stage_ == Stage::Edit);
+        if (promptFocused) promptArea_.focus();
+        else promptArea_.blur();
+        promptArea_.draw(c, dl, renderer);
         if (stage_ == Stage::Analyzing) {
             const float cx = innerPrompt.right() - 18, cy = innerPrompt.center().y;
             for (int i = 0; i < 8; ++i) {
@@ -470,11 +503,13 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
                 rect({cx + std::cos(angle)*6-1, cy + std::sin(angle)*6-1, 2, 2}, 1, Vec4::rgba(.25f,.25f,.25f,.25f+i*.09f));
             }
         }
-        y += 43;
+        y += 41;
         if (!errors.empty()) { y += 8; lines(errors, y, 13, 17, FontWeight::Regular, tc.destructiveRed); }
         y += 18;
-        TextFieldConfig pill = field;
-        pill.padX = 4; pill.fontSize = 13.5f;
+        TextFieldConfig pill;
+        pill.useGlassSurface = true; pill.showClearButton = false;
+        pill.padX = 4; pill.fontSize = 13.5f; pill.fontWeight = FontWeight::Regular;
+        pill.textColor = ink; pill.placeholderColor = Vec4::hex(0x737373);
         auto drawPicker = [&](DatePicker& picker, Rect frame) {
             rect(frame, 7, Vec4::rgba(0,0,0,.055f));
             picker.draw(c, dl, renderer, frame, true);
@@ -498,13 +533,26 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
                 layout_.unit = {layout_.interval.right()+6, y, right-(layout_.interval.right()+6), kControlHeight};
                 drawTextField(c, dl, renderer, tc, layout_.interval, interval_, "1", focus_ == Focus::Interval, clip(r), -1, 7, -1, -1, 1, true, "", &pill);
                 const char* label = integer(interval_.text).value_or(1) == 1 ? kUnitsSingular[int(frequencyUnit_)] : kUnitsPlural[int(frequencyUnit_)];
-                drawPopUpButton(c, dl, tc, layout_.unit, label, false, clip(r), nullptr, {},
+                PushButtonConfig unitCfg;
+                unitCfg.cornerRadius = 7.f;
+                unitCfg.padX = 8.f;
+                unitCfg.fontSize = 13.5f;
+                unitCfg.fontWeight = FontWeight::Medium;
+                unitCfg.textColor = ink;
+                unitCfg.idleColor = Vec4::rgba(0, 0, 0, .055f);
+                unitCfg.hoverColor = Vec4::rgba(0, 0, 0, .085f);
+                unitCfg.pressedColor = Vec4::rgba(0, 0, 0, .12f);
+                ControlState unitState;
+                unitState.enabled = true;
+                unitState.hovered = layout_.unit.contains(c.mouse);
+                unitState.pressed = unitMenu_.isOpen();
+                drawPopUpButton(c, dl, tc, layout_.unit, label, unitMenu_.isOpen(), clip(r), &unitCfg, unitState,
                                 "sf:chevron.up.chevron.down", true);
             }
             y += 40;
             if (showsTime) {
                 text("Time", x, y+13, 14, FontWeight::Regular, ink);
-                float pickerWidth = std::max(90.f, timeField_.measureIntrinsicSize(renderer).x);
+                float pickerWidth = timeField_.measureIntrinsicSize(renderer).x;
                 layout_.time = {right-pickerWidth, y, pickerWidth, kControlHeight};
                 drawPicker(timeField_, layout_.time);
                 y += 40;
@@ -527,7 +575,7 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
         } else {
             layout_.done = {r.right()-94, footerY, 72, 28};
             layout_.cancel = {layout_.done.x-80, footerY, 72, 28};
-            const bool enabled = stage_ == Stage::Edit && !trim(prompt_.text).empty();
+            const bool enabled = stage_ == Stage::Edit && !trim(promptArea_.value()).empty();
             const bool cancelPressed = pressed_ == PressTarget::Cancel && layout_.cancel.contains(c.mouse);
             const bool donePressed = enabled && pressed_ == PressTarget::Done && layout_.done.contains(c.mouse);
             rect(layout_.cancel, 14, cancelPressed ? Vec4::rgba(0,0,0,.17f) : layout_.cancel.contains(c.mouse) ? Vec4::rgba(0,0,0,.11f) : Vec4::rgba(0,0,0,.075f));

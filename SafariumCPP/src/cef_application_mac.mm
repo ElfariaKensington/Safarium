@@ -1,8 +1,17 @@
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
 #import <Security/Security.h>
 #import <objc/runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <dlfcn.h>
+#include <mutex>
 #include <string>
+#include <vector>
+#include "cef_surface_mac.hpp"
 #include "include/cef_application_mac.h"
 
 namespace safarium {
@@ -82,51 +91,338 @@ static bool runSigningTool(NSArray<NSString*>* arguments) {
     return task.terminationStatus == 0;
 }
 
-static void syncDockName(NSString* name) {
-    NSBundle* bundle = NSBundle.mainBundle;
-    NSURL* file = [bundle.resourceURL URLByAppendingPathComponent:@"en.lproj/InfoPlist.strings"];
-    NSData* previous = [NSData dataWithContentsOfURL:file];
-    if (!previous) return;
-    NSString* text = [NSString stringWithFormat:@"\"CFBundleDisplayName\" = \"%@\";\n\"CFBundleName\" = \"%@\";\n", name, name];
-    NSData* desired = [text dataUsingEncoding:NSUTF8StringEncoding];
-    if ([desired isEqual:previous] || !isAdHocBrowser(bundle)) return;
-    NSString* path = bundle.bundlePath;
-    NSArray* verify = @[@"--verify", @"--strict", path];
-    NSArray* sign = @[@"--force", @"--sign", @"-", @"--preserve-metadata=entitlements,flags", path];
-    if (!runSigningTool(verify) || ![desired writeToURL:file atomically:YES]) return;
-    if (!runSigningTool(sign) || !runSigningTool(verify)) {
-        [previous writeToURL:file atomically:YES];
-        if (!runSigningTool(verify)) runSigningTool(sign);
-        NSLog(@"Could not apply the localized Dock name");
-        return;
+static NSData* makeICNSData(NSImage* source) {
+    if (!source || !source.isValid) return nil;
+    struct Entry { const char* tag; NSInteger px; };
+    static const Entry kEntries[] = {
+        {"ic07", 128},
+        {"ic08", 256},
+        {"ic09", 512},
+        {"ic10", 1024},
+    };
+    NSMutableData* body = [NSMutableData data];
+    for (const auto& e : kEntries) {
+        NSBitmapImageRep* rep = [[[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:nullptr
+                          pixelsWide:e.px
+                          pixelsHigh:e.px
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSDeviceRGBColorSpace
+                         bytesPerRow:0
+                        bitsPerPixel:0] autorelease];
+        if (!rep) return nil;
+        const CGFloat pt = (CGFloat)e.px;
+        rep.size = NSMakeSize(pt, pt);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext* ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        if (ctx) {
+            [NSGraphicsContext setCurrentContext:ctx];
+            ctx.imageInterpolation = NSImageInterpolationHigh;
+            [source drawInRect:NSMakeRect(0, 0, pt, pt)
+                      fromRect:NSZeroRect
+                     operation:NSCompositingOperationCopy
+                      fraction:1.0];
+            [ctx flushGraphics];
+        }
+        [NSGraphicsContext restoreGraphicsState];
+        NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!png) return nil;
+        [body appendBytes:e.tag length:4];
+        uint32_t chunkLen = CFSwapInt32HostToBig((uint32_t)(8 + png.length));
+        [body appendBytes:&chunkLen length:4];
+        [body appendData:png];
     }
-    [NSFileManager.defaultManager setAttributes:@{NSFileModificationDate: NSDate.date} ofItemAtPath:path error:nil];
-    [NSWorkspace.sharedWorkspace noteFileSystemChanged:path];
+    NSMutableData* out = [NSMutableData dataWithBytes:"icns" length:4];
+    uint32_t totalLen = CFSwapInt32HostToBig((uint32_t)(8 + body.length));
+    [out appendBytes:&totalLen length:4];
+    [out appendData:body];
+    return out;
+}
+
+static bool runTool(NSString* launchPath, NSArray<NSString*>* arguments) {
+    NSTask* task = [[[NSTask alloc] init] autorelease];
+    task.executableURL = [NSURL fileURLWithPath:launchPath];
+    task.arguments = arguments;
+    task.standardOutput = [NSPipe pipe];
+    task.standardError = [NSPipe pipe];
+    if (![task launchAndReturnError:nil]) return false;
+    [task waitUntilExit];
+    return task.terminationStatus == 0;
+}
+
+static bool updateDockPersistentLabel(NSString* bundleID, NSString* desiredLabel) {
+    CFStringRef domain = CFSTR("com.apple.dock");
+    CFStringRef key = CFSTR("persistent-apps");
+    CFPreferencesAppSynchronize(domain);
+    CFPropertyListRef raw = CFPreferencesCopyAppValue(key, domain);
+    if (!raw || CFGetTypeID(raw) != CFArrayGetTypeID()) {
+        if (raw) CFRelease(raw);
+        return false;
+    }
+    NSArray* array = (NSArray*)raw;
+    NSMutableArray* updated = [NSMutableArray arrayWithCapacity:array.count];
+    bool changed = false;
+    for (id item in array) {
+        if (![item isKindOfClass:NSDictionary.class]) {
+            [updated addObject:item];
+            continue;
+        }
+        NSMutableDictionary* entry = [NSMutableDictionary dictionaryWithDictionary:(NSDictionary*)item];
+        NSDictionary* tdRaw = entry[@"tile-data"];
+        if ([tdRaw isKindOfClass:NSDictionary.class] &&
+            [tdRaw[@"bundle-identifier"] isEqualToString:bundleID] &&
+            ![tdRaw[@"file-label"] isEqualToString:desiredLabel]) {
+            NSMutableDictionary* td = [NSMutableDictionary dictionaryWithDictionary:tdRaw];
+            td[@"file-label"] = desiredLabel;
+            entry[@"tile-data"] = td;
+            changed = true;
+        }
+        [updated addObject:entry];
+    }
+    CFRelease(raw);
+    if (!changed) return false;
+    CFPreferencesSetAppValue(key, (CFPropertyListRef)updated, domain);
+    CFPreferencesAppSynchronize(domain);
+    return true;
+}
+
+static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, NSImage* liveIcon) {
+    NSBundle* bundle = NSBundle.mainBundle;
+    if (!isAdHocBrowser(bundle)) return;
+    NSFileManager* fm = NSFileManager.defaultManager;
+    NSString* bundlePath = bundle.bundlePath;
+    NSURL* contentsURL = [bundle.bundleURL URLByAppendingPathComponent:@"Contents" isDirectory:YES];
+    NSURL* resourcesURL = [contentsURL URLByAppendingPathComponent:@"Resources" isDirectory:YES];
+    NSURL* rootStringsURL = [resourcesURL URLByAppendingPathComponent:@"InfoPlist.strings"];
+    NSURL* infoStringsURL = [resourcesURL URLByAppendingPathComponent:@"en.lproj/InfoPlist.strings"];
+    NSURL* stockIconURL = [resourcesURL URLByAppendingPathComponent:@"SafariAppIcon.icns"];
+    NSURL* infoPlistURL = [contentsURL URLByAppendingPathComponent:@"Info.plist"];
+
+    bool changed = false;
+
+    // 1. Update both Resources/InfoPlist.strings and en.lproj/InfoPlist.strings with CFBundleName only.
+    //    On macOS 27, unpinned Dock tiles resolve localizedShortNames from InfoPlist.strings
+    //    only when CFBundleDisplayName and CFBundleDevelopmentRegion are omitted from Info.plist.
+    NSString* desiredStr = [NSString stringWithFormat:@"\"CFBundleName\" = \"%@\";\n", name];
+    NSData* desiredStrings = [desiredStr dataUsingEncoding:NSUTF8StringEncoding];
+    NSData* prevRootStrings = [NSData dataWithContentsOfURL:rootStringsURL];
+    if (!prevRootStrings || ![desiredStrings isEqual:prevRootStrings]) {
+        if ([desiredStrings writeToURL:rootStringsURL atomically:YES]) changed = true;
+    }
+    NSData* prevStrings = [NSData dataWithContentsOfURL:infoStringsURL];
+    if (prevStrings && ![desiredStrings isEqual:prevStrings]) {
+        if ([desiredStrings writeToURL:infoStringsURL atomically:YES]) changed = true;
+    }
+
+    // 2. Write SafariAppIcon.icns when stock Safari icon is selected (distinct filename defeats IconServices cache).
+    NSString* desiredIconFile = stockIcon ? @"SafariAppIcon" : @"AppIcon";
+    if (stockIcon && stockICNS.length > 0) {
+        NSData* existingICNS = [NSData dataWithContentsOfURL:stockIconURL];
+        if (!existingICNS || ![existingICNS isEqual:stockICNS]) {
+            if ([stockICNS writeToURL:stockIconURL atomically:YES]) changed = true;
+        }
+    }
+
+    // 3. Sync CFBundleIconFile, CFBundleName, LSHasLocalizedDisplayName, and CFBundleLocalizations.
+    //    Remove CFBundleDisplayName and CFBundleDevelopmentRegion so LaunchServices populates
+    //    localizedShortNames["en"] and Dock displays the chosen name for unpinned running tiles.
+    NSData* prevPlist = [NSData dataWithContentsOfURL:infoPlistURL];
+    if (prevPlist) {
+        NSMutableDictionary* plist = [NSPropertyListSerialization
+            propertyListWithData:prevPlist
+                         options:NSPropertyListMutableContainersAndLeaves
+                          format:nullptr
+                           error:nil];
+        if (plist) {
+            NSString* curIcon = plist[@"CFBundleIconFile"];
+            NSString* curName = plist[@"CFBundleName"];
+            NSString* curDisplay = plist[@"CFBundleDisplayName"];
+            NSString* curDevRegion = plist[@"CFBundleDevelopmentRegion"];
+            NSNumber* curLocalized = plist[@"LSHasLocalizedDisplayName"];
+            NSArray* curLocs = plist[@"CFBundleLocalizations"];
+            const bool hasEnLoc = [curLocs isKindOfClass:NSArray.class] && [curLocs containsObject:@"en"];
+            if (![curIcon isEqualToString:desiredIconFile] ||
+                ![curName isEqualToString:@"Safarium"] ||
+                curDisplay != nil ||
+                curDevRegion != nil ||
+                !curLocalized.boolValue ||
+                !hasEnLoc) {
+                plist[@"CFBundleIconFile"] = desiredIconFile;
+                plist[@"CFBundleName"] = @"Safarium";
+                [plist removeObjectForKey:@"CFBundleDisplayName"];
+                [plist removeObjectForKey:@"CFBundleDevelopmentRegion"];
+                plist[@"LSHasLocalizedDisplayName"] = @YES;
+                plist[@"CFBundleLocalizations"] = @[@"en"];
+                NSData* outPlist = [NSPropertyListSerialization
+                    dataWithPropertyList:plist
+                                  format:NSPropertyListXMLFormat_v1_0
+                                 options:0
+                                   error:nil];
+                if (outPlist && [outPlist writeToURL:infoPlistURL atomically:YES]) changed = true;
+            }
+        }
+    }
+
+    // 4. Remove any legacy Icon\r custom icon detritus.
+    NSURL* legacyIconURL = [bundle.bundleURL URLByAppendingPathComponent:@"Icon\r"];
+    if ([fm fileExistsAtPath:legacyIconURL.path]) {
+        [fm removeItemAtURL:legacyIconURL error:nil];
+        runTool(@"/usr/bin/xattr", @[@"-d", @"com.apple.FinderInfo", bundlePath]);
+        changed = true;
+    }
+
+    if (changed) {
+        NSArray* verify = @[@"--verify", @"--strict", bundlePath];
+        NSArray* sign = @[@"--force", @"--sign", @"-", @"--preserve-metadata=entitlements,flags", bundlePath];
+        if (!runSigningTool(sign) || !runSigningTool(verify)) {
+            if (prevRootStrings) [prevRootStrings writeToURL:rootStringsURL atomically:YES];
+            if (prevStrings) [prevStrings writeToURL:infoStringsURL atomically:YES];
+            if (prevPlist) [prevPlist writeToURL:infoPlistURL atomically:YES];
+            runSigningTool(sign);
+            NSLog(@"Could not re-sign bundle after updating Dock branding");
+            return;
+        }
+        [fm setAttributes:@{NSFileModificationDate: NSDate.date} ofItemAtPath:bundlePath error:nil];
+        runTool(@"/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                @[@"-f", bundlePath]);
+    }
+
+    // 5. Sync pinned Dock tile label if pinned (matching Swift AppIconManager).
+    const bool dockLabelChanged = updateDockPersistentLabel(bundle.bundleIdentifier ?: @"com.safarium.browser.cpp", name);
+    if (!changed && !dockLabelChanged) return;
+
+    if (changed) {
+        char cacheBuf[PATH_MAX];
+        if (confstr(_CS_DARWIN_USER_CACHE_DIR, cacheBuf, sizeof(cacheBuf)) > 0) {
+            NSString* cachePath = [[NSString stringWithUTF8String:cacheBuf]
+                stringByAppendingPathComponent:@"com.apple.dock.iconcache"];
+            [fm removeItemAtPath:cachePath error:nil];
+        }
+    }
+
+    NSImage* retainedIcon = [liveIcon retain];
+    NSString* retainedName = [name retain];
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular) return;
-        BOOL active = NSApp.active;
-        if (![NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-            if (active) [NSApp activate];
-        });
+        [NSWorkspace.sharedWorkspace noteFileSystemChanged:bundlePath];
+        [NSProcessInfo processInfo].processName = retainedName;
+        setRunningDisplayName(retainedName);
+        if (retainedIcon) NSApp.applicationIconImage = retainedIcon;
+        [NSApp.dockTile display];
+        [retainedIcon release];
+        [retainedName release];
     });
+    runTool(@"/usr/bin/killall", @[@"Dock"]);
+}
+
+static NSImage* rasterizeAppIcon(NSImage* source, NSAppearance* appearance) {
+    if (!source || !source.isValid) return nil;
+    const NSInteger pixelSize = 1024;
+    const CGFloat pointSize = 512.0;
+    NSBitmapImageRep* rep = [[[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:nullptr
+                      pixelsWide:pixelSize
+                      pixelsHigh:pixelSize
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSDeviceRGBColorSpace
+                     bytesPerRow:0
+                    bitsPerPixel:0] autorelease];
+    if (!rep) return nil;
+    rep.size = NSMakeSize(pointSize, pointSize);
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext* ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    if (ctx) {
+        [NSGraphicsContext setCurrentContext:ctx];
+        ctx.imageInterpolation = NSImageInterpolationHigh;
+        void (^drawBlock)(void) = ^{
+            [source drawInRect:NSMakeRect(0, 0, pointSize, pointSize)
+                      fromRect:NSZeroRect
+                     operation:NSCompositingOperationCopy
+                      fraction:1.0];
+        };
+        if (appearance) {
+            [appearance performAsCurrentDrawingAppearance:drawBlock];
+        } else {
+            drawBlock();
+        }
+        [ctx flushGraphics];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+    NSImage* rendered = [[[NSImage alloc] initWithSize:NSMakeSize(pointSize, pointSize)] autorelease];
+    [rendered addRepresentation:rep];
+    return rendered;
+}
+
+static NSImage* resolveStockSafariIcon() {
+    NSWorkspace* workspace = [NSWorkspace sharedWorkspace];
+    NSMutableArray<NSURL*>* candidates = [NSMutableArray array];
+    if (NSURL* byId = [workspace URLForApplicationWithBundleIdentifier:@"com.apple.Safari"])
+        [candidates addObject:byId];
+    [candidates addObject:[NSURL fileURLWithPath:@"/System/Cryptexes/App/System/Applications/Safari.app"]];
+    [candidates addObject:[NSURL fileURLWithPath:@"/Applications/Safari.app"]];
+    NSFileManager* fm = NSFileManager.defaultManager;
+    for (NSURL* rawUrl in candidates) {
+        // Resolve symlinks first (/Applications/Safari.app points to the Cryptex bundle);
+        // otherwise NSWorkspace.iconForFile: may return a degraded or alias-badged icon.
+        NSURL* resolved = [rawUrl URLByResolvingSymlinksInPath];
+        NSString* resolvedPath = resolved.path;
+        if (!resolvedPath.length || ![fm fileExistsAtPath:resolvedPath]) continue;
+        NSImage* icon = [workspace iconForFile:resolvedPath];
+        if (!icon || !icon.isValid) continue;
+        if (NSImage* rasterized = rasterizeAppIcon(icon, NSApp.effectiveAppearance))
+            return rasterized;
+        NSImage* copy = [[icon copy] autorelease];
+        copy.size = NSMakeSize(512, 512);
+        return copy;
+    }
+    return nil;
 }
 
 void applyMacAppAppearance(const std::string& name, bool stockIcon) {
     @autoreleasepool {
-        NSString* displayName = [NSString stringWithUTF8String:name.c_str()];
+        NSString* displayName = [[NSString stringWithUTF8String:name.c_str()] retain];
         [NSProcessInfo processInfo].processName = displayName;
         if (!setRunningDisplayName(displayName))
             NSLog(@"LaunchServices could not update the running application name");
+        // nil restores the signed bundle's original icon (matches Swift AppIconManager.applyCurrentPreference).
+        NSImage* icon = stockIcon ? resolveStockSafariIcon() : nil;
+        if (stockIcon && icon) {
+            NSApp.applicationIconImage = icon;
+            const NSSize tileSize = NSApp.dockTile.size;
+            NSImageView* imageView = [NSApp.dockTile.contentView isKindOfClass:NSImageView.class]
+                ? (NSImageView*)NSApp.dockTile.contentView
+                : nil;
+            if (imageView) {
+                imageView.frame = NSMakeRect(0, 0, tileSize.width, tileSize.height);
+            } else {
+                imageView = [[[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, tileSize.width, tileSize.height)] autorelease];
+                imageView.imageScaling = NSImageScaleProportionallyUpOrDown;
+                imageView.imageAlignment = NSImageAlignCenter;
+                NSApp.dockTile.contentView = imageView;
+            }
+            imageView.image = icon;
+            [NSApp.dockTile display];
+        } else {
+            NSApp.dockTile.contentView = nil;
+            NSApp.applicationIconImage = nil;
+            [NSApp.dockTile display];
+        }
+        NSData* stockICNS = (stockIcon && icon) ? [makeICNSData(icon) retain] : nil;
+        NSImage* retainedIcon = [icon retain];
         static dispatch_queue_t queue = dispatch_queue_create("browser.dock-name", DISPATCH_QUEUE_SERIAL);
-        dispatch_async(queue, ^{ @autoreleasepool { syncDockName(displayName); } });
-        NSWorkspace* workspace = [NSWorkspace sharedWorkspace];
-        NSURL* safari = stockIcon ? [workspace URLForApplicationWithBundleIdentifier:@"com.apple.Safari"] : nil;
-        // nil restores the signed bundle's original icon.
-        NSImage* icon = safari ? [workspace iconForFile:safari.path] : nil;
-        icon.size = NSMakeSize(128, 128);
-        NSApp.applicationIconImage = icon;
+        dispatch_async(queue, ^{
+            @autoreleasepool {
+                syncDockBranding(displayName, stockIcon, stockICNS, retainedIcon);
+            }
+            [displayName release];
+            [stockICNS release];
+            [retainedIcon release];
+        });
     }
 }
 
@@ -141,5 +437,366 @@ void showNativeLookUp(const std::string& text, float x, float y) {
     NSAttributedString* attr = [[[NSAttributedString alloc] initWithString:str attributes:attrs] autorelease];
     NSPoint pt = view.isFlipped ? NSMakePoint(x, y) : NSMakePoint(x, view.bounds.size.height - y);
     [view showDefinitionForAttributedString:attr atPoint:pt];
+}
+
+bool transcodeMacImageFileToPNG(const std::string& path, std::vector<uint8_t>& outPng) {
+    outPng.clear();
+    if (path.empty()) return false;
+    @autoreleasepool {
+        NSString* nsPath = [NSString stringWithUTF8String:path.c_str()];
+        if (!nsPath.length) return false;
+        NSURL* fileURL = [NSURL fileURLWithPath:nsPath];
+        CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL, nullptr);
+        if (!source) return false;
+        CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, nullptr);
+        CFRelease(source);
+        if (!image) return false;
+        NSMutableData* data = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)data, CFSTR("public.png"), 1, nullptr);
+        if (!dest) {
+            CGImageRelease(image);
+            return false;
+        }
+        CGImageDestinationAddImage(dest, image, nullptr);
+        const BOOL ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+        CGImageRelease(image);
+        if (!ok || data.length == 0) return false;
+        const auto* bytes = static_cast<const uint8_t*>(data.bytes);
+        outPng.assign(bytes, bytes + data.length);
+        return true;
+    }
+}
+
+namespace {
+id<MTLDevice> sharedCefMetalDevice() {
+    static id<MTLDevice> device = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        device = MTLCreateSystemDefaultDevice();
+    });
+    return device;
+}
+
+id<MTLCommandQueue> sharedCefMetalQueue() {
+    static id<MTLCommandQueue> queue = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (id<MTLDevice> dev = sharedCefMetalDevice())
+            queue = [dev newCommandQueue];
+    });
+    return queue;
+}
+
+static inline void swapBgraRowToRgba(const uint8_t* src, uint8_t* dst, int width) {
+    const auto* s32 = reinterpret_cast<const uint32_t*>(src);
+    auto* d32 = reinterpret_cast<uint32_t*>(dst);
+    for (int x = 0; x < width; ++x) {
+        const uint32_t v = s32[x];
+        d32[x] = (v & 0xFF00FF00u) | ((v & 0x00FF0000u) >> 16) | ((v & 0x000000FFu) << 16);
+    }
+}
+
+class MacIOSurfaceFrame final : public lg::NativeImageSurface {
+public:
+    IOSurfaceRef surface = nullptr;
+    id<MTLTexture> texture = nil;
+    mutable std::mutex blitMu;
+    mutable id<MTLCommandBuffer> pendingBlit = nil;
+    int width = 0;
+    int height = 0;
+    size_t bytesPerRow = 0;
+
+    MacIOSurfaceFrame(IOSurfaceRef s, id<MTLTexture> t, int w, int h, size_t bpr)
+        : surface(s), texture(t), width(w), height(h), bytesPerRow(bpr) {
+        if (surface) CFRetain(surface);
+        if (texture) [texture retain];
+    }
+    ~MacIOSurfaceFrame() override {
+        waitReady();
+        if (texture) { [texture release]; texture = nil; }
+        if (surface) { CFRelease(surface); surface = nullptr; }
+    }
+
+    void setPendingBlit(id<MTLCommandBuffer> cb) {
+        std::lock_guard<std::mutex> lk(blitMu);
+        if (pendingBlit) {
+            if (pendingBlit.status < MTLCommandBufferStatusCompleted)
+                [pendingBlit waitUntilCompleted];
+            [pendingBlit release];
+            pendingBlit = nil;
+        }
+        if (cb) pendingBlit = [cb retain];
+    }
+
+    void waitReady() const override {
+        id<MTLCommandBuffer> cb = nil;
+        {
+            std::lock_guard<std::mutex> lk(blitMu);
+            if (!pendingBlit) return;
+            cb = pendingBlit;
+            pendingBlit = nil;
+        }
+        if (cb.status < MTLCommandBufferStatusCompleted)
+            [cb waitUntilCompleted];
+        [cb release];
+    }
+
+    void* metalTexture() const override { return (void*)texture; }
+    void* nativeHandle() const override { return (void*)surface; }
+
+    bool readTopRowsRGBA(int maxRows, std::vector<uint8_t>& outRgba) const override {
+        if (!surface || width <= 0 || height <= 0 || maxRows <= 0) return false;
+        waitReady();
+        const int rows = std::min(maxRows, height);
+        const size_t dstRow = size_t(width) * 4u;
+        outRgba.resize(dstRow * size_t(rows));
+        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+            return false;
+        const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
+        const size_t srcStride = IOSurfaceGetBytesPerRow(surface);
+        if (base && srcStride >= dstRow) {
+            for (int y = 0; y < rows; ++y)
+                swapBgraRowToRgba(base + size_t(y) * srcStride, outRgba.data() + size_t(y) * dstRow, width);
+        }
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+        return base != nullptr && srcStride >= dstRow;
+    }
+
+    bool readPixelsRGBA(std::vector<uint8_t>& outRgba) const override {
+        return readTopRowsRGBA(height, outRgba);
+    }
+
+    bool sampleMeaningful() const override {
+        if (!surface || width < 4 || height < 4) return false;
+        waitReady();
+        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+            return false;
+        const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
+        const size_t srcStride = IOSurfaceGetBytesPerRow(surface);
+        double sum = 0.0, sumSq = 0.0;
+        int count = 0;
+        if (base && srcStride >= size_t(width) * 4u) {
+            const int stepX = std::max(1, width / 28);
+            const int stepY = std::max(1, height / 28);
+            for (int y = 0; y < height; y += stepY) {
+                const uint8_t* row = base + size_t(y) * srcStride;
+                for (int x = 0; x < width; x += stepX) {
+                    const uint8_t* px = row + size_t(x) * 4u;
+                    const double luma = 0.114 * px[0] + 0.587 * px[1] + 0.299 * px[2];
+                    sum += luma;
+                    sumSq += luma * luma;
+                    ++count;
+                }
+            }
+        }
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+        if (count < 4) return false;
+        const double mean = sum / count;
+        const double var = std::max(0.0, (sumSq / count) - (mean * mean));
+        return std::sqrt(var) > 1.8;
+    }
+};
+} // namespace
+
+struct CefMacSurfacePool::Impl {
+    std::mutex mu;
+    std::vector<std::shared_ptr<MacIOSurfaceFrame>> slots;
+    int width = 0;
+    int height = 0;
+    size_t bytesPerRow = 0;
+};
+
+CefMacSurfacePool::CefMacSurfacePool() : impl_(std::make_unique<Impl>()) {}
+CefMacSurfacePool::~CefMacSurfacePool() = default;
+
+void CefMacSurfacePool::clear() {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->slots.clear();
+    impl_->width = 0;
+    impl_->height = 0;
+    impl_->bytesPerRow = 0;
+}
+
+std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
+    void* srcHandle, bool sampleBand, CefSurfaceStats& outStats) {
+    outStats = {};
+    if (!srcHandle) return nullptr;
+    @autoreleasepool {
+        IOSurfaceRef src = static_cast<IOSurfaceRef>(srcHandle);
+        const int sw = static_cast<int>(IOSurfaceGetWidth(src));
+        const int sh = static_cast<int>(IOSurfaceGetHeight(src));
+        const OSType fmt = IOSurfaceGetPixelFormat(src);
+        const size_t bpr = IOSurfaceGetBytesPerRow(src);
+        if (sw <= 0 || sh <= 0 || bpr < size_t(sw) * 4u || fmt != 'BGRA')
+            return nullptr;
+        outStats.width = sw;
+        outStats.height = sh;
+
+        if (IOSurfaceLock(src, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+            const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(src));
+            if (base) {
+                const int stepX = std::max(1, sw / 48);
+                const int stepY = std::max(1, sh / 48);
+                double sum = 0.0, sumSq = 0.0;
+                int cnt = 0;
+                for (int y = 0; y < sh; y += stepY) {
+                    const uint8_t* row = base + size_t(y) * bpr;
+                    for (int x = 0; x < sw; x += stepX) {
+                        const uint8_t* px = row + size_t(x) * 4u;
+                        const double luma = 0.114 * px[0] + 0.587 * px[1] + 0.299 * px[2];
+                        sum += luma;
+                        sumSq += luma * luma;
+                        ++cnt;
+                    }
+                }
+                if (cnt > 0) {
+                    const double mean = sum / cnt;
+                    outStats.stdDev = static_cast<float>(std::sqrt(std::max(0.0, (sumSq / cnt) - mean * mean)));
+                }
+                if (sampleBand) {
+                    const int hy0 = std::max(0, static_cast<int>(sh * 0.06));
+                    const int hy1 = std::min(sh, static_cast<int>(sh * 0.16));
+                    const int hx0 = std::max(0, static_cast<int>(sw * 0.20));
+                    const int hx1 = std::min(sw, static_cast<int>(sw * 0.80));
+                    double hSum = 0.0;
+                    float hMax = 0.0f, hMin = 255.0f;
+                    int hCnt = 0;
+                    for (int y = hy0; y < hy1; y += 12) {
+                        const uint8_t* row = base + size_t(y) * bpr;
+                        for (int x = hx0; x < hx1; x += 12) {
+                            const uint8_t* px = row + size_t(x) * 4u;
+                            const float lum = 0.114f * px[0] + 0.587f * px[1] + 0.299f * px[2];
+                            hSum += lum;
+                            if (lum > hMax) hMax = lum;
+                            if (lum < hMin) hMin = lum;
+                            ++hCnt;
+                        }
+                    }
+                    if (hCnt > 0) {
+                        outStats.bandMean = static_cast<float>(hSum / hCnt);
+                        outStats.bandMax = hMax;
+                        outStats.bandMin = hMin;
+                        outStats.hasBand = true;
+                    }
+                }
+            }
+            IOSurfaceUnlock(src, kIOSurfaceLockReadOnly, nullptr);
+        }
+
+        id<MTLDevice> dev = sharedCefMetalDevice();
+        id<MTLCommandQueue> queue = sharedCefMetalQueue();
+        if (!dev || !queue) return nullptr;
+
+        std::shared_ptr<MacIOSurfaceFrame> dst;
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            if (impl_->width != sw || impl_->height != sh || impl_->bytesPerRow != bpr) {
+                impl_->slots.clear();
+                impl_->width = sw;
+                impl_->height = sh;
+                impl_->bytesPerRow = bpr;
+            }
+            for (auto& slot : impl_->slots) {
+                if (slot && slot.use_count() == 1) {
+                    dst = slot;
+                    break;
+                }
+            }
+            if (!dst) {
+                NSDictionary* props = @{
+                    (id)kIOSurfaceWidth: @(sw),
+                    (id)kIOSurfaceHeight: @(sh),
+                    (id)kIOSurfaceBytesPerElement: @4,
+                    (id)kIOSurfaceBytesPerRow: @(bpr),
+                    (id)kIOSurfacePixelFormat: @(fmt)
+                };
+                IOSurfaceRef owned = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+                if (!owned) return nullptr;
+                MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                              width:static_cast<NSUInteger>(sw)
+                                                                                             height:static_cast<NSUInteger>(sh)
+                                                                                          mipmapped:NO];
+                dd.usage = MTLTextureUsageShaderRead;
+                id<MTLTexture> dstTex = [dev newTextureWithDescriptor:dd iosurface:owned plane:0];
+                if (!dstTex) {
+                    CFRelease(owned);
+                    return nullptr;
+                }
+                dst = std::make_shared<MacIOSurfaceFrame>(owned, dstTex, sw, sh, bpr);
+                [dstTex release];
+                CFRelease(owned);
+                if (impl_->slots.size() < 4) impl_->slots.push_back(dst);
+            }
+        }
+
+        MTLTextureDescriptor* sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:static_cast<NSUInteger>(sw)
+                                                                                     height:static_cast<NSUInteger>(sh)
+                                                                                  mipmapped:NO];
+        sd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> srcTex = [dev newTextureWithDescriptor:sd iosurface:src plane:0];
+        if (!srcTex) return nullptr;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) {
+            [srcTex release];
+            return nullptr;
+        }
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:srcTex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(static_cast<NSUInteger>(sw), static_cast<NSUInteger>(sh), 1)
+                    toTexture:dst->texture
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+
+        static const bool syncMode = [] {
+            const char* env = std::getenv("SAFARIUM_SYNC_IOSURFACE");
+            return env && env[0] == '1';
+        }();
+        if (syncMode) {
+            [cb commit];
+            [cb waitUntilCompleted];
+        } else {
+            CFRetain(src);
+            IOSurfaceIncrementUseCount(src);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                IOSurfaceDecrementUseCount(src);
+                CFRelease(src);
+            }];
+            dst->setPendingBlit(cb);
+            [cb commit];
+        }
+        [srcTex release];
+        return dst;
+    }
+}
+
+bool useMacAcceleratedPaint() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SAFARIUM_DISABLE_ACCEL_PAINT");
+        return !(env && env[0] == '1');
+    }();
+    return enabled;
+}
+
+int macMaxDisplayRefreshRate() {
+    int maxFps = 120;
+    @autoreleasepool {
+        NSArray<NSScreen*>* screens = [NSScreen screens];
+        if (screens.count > 0) {
+            NSInteger highest = 60;
+            for (NSScreen* screen in screens) {
+                highest = std::max(highest, screen.maximumFramesPerSecond);
+            }
+            maxFps = static_cast<int>(highest);
+        }
+    }
+    return std::clamp(maxFps, 60, 240);
 }
 } // namespace safarium

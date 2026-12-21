@@ -133,10 +133,10 @@ set(SAFARIUM_RUNTIME_SOURCES
     src/safarium_app.cpp
 )
 if(APPLE)
-    list(APPEND SAFARIUM_RUNTIME_SOURCES src/cef_application_mac.mm src/tab_drop_window_mac.mm src/fullscreen_mac.mm)
-    set_source_files_properties(src/fullscreen_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/cef_application_mac.mm src/tab_drop_window_mac.mm src/fullscreen_mac.mm src/download_dock_mac.mm)
+    set_source_files_properties(src/fullscreen_mac.mm src/download_dock_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
-    list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp)
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp src/download_dock_stub.cpp)
 endif()
 target_sources(SafariumCPP PRIVATE src/main.cpp ${SAFARIUM_RUNTIME_SOURCES})
 
@@ -173,6 +173,7 @@ elseif(APPLE)
         "-framework CoreImage"
         "-framework ImageIO"
         "-framework IOSurface"
+        "-framework ApplicationServices"
         "-weak_framework ScreenCaptureKit")
 elseif(UNIX AND NOT APPLE)
     find_package(Threads REQUIRED)
@@ -417,6 +418,9 @@ if(BUILD_TESTING)
         src/privacy_engine.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
     target_include_directories(SafariumStoreTests PRIVATE src "${BROWSER_CORE}")
     target_link_libraries(SafariumStoreTests PRIVATE SQLite3::SQLite3)
+    if(APPLE)
+        target_link_libraries(SafariumStoreTests PRIVATE "-framework CoreFoundation")
+    endif()
     if(WIN32)
         target_compile_definitions(SafariumStoreTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         target_link_libraries(SafariumStoreTests PRIVATE bcrypt)
@@ -451,7 +455,7 @@ if(BUILD_TESTING)
                     "$<TARGET_FILE_DIR:SafariumLiveTabTests>/"
                 VERBATIM)
             target_link_libraries(SafariumLiveTabTests PRIVATE LiquidGlass SQLite3::SQLite3 "${_safarium_cef_wrapper_target}"
-                "-framework Security" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-weak_framework ScreenCaptureKit")
+                "-framework Security" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-framework ApplicationServices" "-weak_framework ScreenCaptureKit")
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumLiveTabTests COMMAND SafariumLiveTabTests --test-type)
             find_package(Python3 COMPONENTS Interpreter QUIET)

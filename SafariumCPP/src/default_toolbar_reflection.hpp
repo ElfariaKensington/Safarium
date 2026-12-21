@@ -38,7 +38,7 @@ class DefaultToolbarReflection {
 
 public:
     static Color tint(Color top, bool dark) {
-        auto result = dark ? lg::lerp4(top, Color::hex(0x363437), .5f)
+        auto result = dark ? lg::lerp4(top, Color::hex(0x1b1b1d), .5f)
                            : lg::lerp4(top, Color::hex(0xf8f8fa), .35f);
         result.w = dark ? .82f : .66f;
         return result;
@@ -86,9 +86,11 @@ public:
                     for (int k = 0; k < 4; ++k) {
                         const int sx = ((8*x + 2*k + 1) * w) / (8*cols);
                         const auto* p = src.data() + (sy*w + sx)*4;
-                        target.x += p[0] / 16.f;
-                        target.y += p[1] / 16.f;
-                        target.z += p[2] / 16.f;
+                        const float a = p[3] / 255.f;
+                        const float inv = 1.f - a;
+                        target.x += (p[0] + top.x * 255.f * inv) / 16.f;
+                        target.y += (p[1] + top.y * 255.f * inv) / 16.f;
+                        target.z += (p[2] + top.z * 255.f * inv) / 16.f;
                     }
                 }
                 auto& s = samples_[i];

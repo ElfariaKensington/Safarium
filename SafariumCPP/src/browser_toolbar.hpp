@@ -8,7 +8,7 @@
 namespace lg {
 
 struct ToolbarButton : ToolbarIcon {
-    ToolbarButton() { pressedTint = .125f; }
+    ToolbarButton() { pressedTint = hoverTint; }
     std::string toolTip;
     std::string badge;
     Vec4 badgeColor = Vec4::hex(0x344D5D);
@@ -94,6 +94,7 @@ class BrowserToolbar {
     MenuBuilder prepareTabMenu, prepareExtensionMenu;
     std::function<void(bool, bool, std::vector<ContextMenu::Item>&)> prepareHistoryMenu;
     bool sidebarVisible = false;
+    bool privateMode = false;
     // Set to the right edge of the docked sidebar in window coordinates.
     // Keep the window lights and sidebar controls in the leading region.
     float sidebarInset = 0;
@@ -138,6 +139,7 @@ class BrowserToolbar {
     GlassStyleOverride panelStyle;
     float toolTipDelay = .65f;
     DownloadPopover downloads;
+    void triggerDownloadBounce();
     bool canGoBack = true, canGoForward = false, canShare = true;
     bool showDownloads = true;
     TrafficLightsConfig lights;
@@ -204,6 +206,7 @@ class BrowserToolbar {
     void togglePinnedSelection();
     void closeIndices(std::vector<int> indices);
     bool sidebarHeader_ = false;
+    bool sidebarPrivateLabel_ = false;
     bool distractionControlActive_ = false;
     size_t distractionHiddenSessionCount_ = 0, hiddenDistractingItemsCount_ = 0;
     std::string previousTabLayout_ = "compact";
@@ -249,6 +252,13 @@ class BrowserToolbar {
     bool reducedMotion_ = false;
     bool standaloneDragCancelled_ = false;
     float popupRoom_ = 0;
+    float downloadBounceElapsed_ = 1.f;
+    float downloadSpinAngle_ = 0.f;
+    float downloadRingOpacity_ = 0.f;
+    float downloadRingProgress_ = 0.f;
+    bool downloadUnknownSize_ = false;
+    bool downloadWasActive_ = false;
+    void drawDownloadsProgressRing(const ElementContext &c, DrawList &out) const;
     void openRecent();
     bool openHistory(Hit hit, bool alternate, bool openingPress);
     int target_ = -1, menuTab_ = -1, first_ = 0, visible_ = 0;
