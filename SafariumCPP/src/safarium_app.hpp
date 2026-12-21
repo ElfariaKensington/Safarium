@@ -28,6 +28,7 @@
 #include "touch_fetch.hpp"
 #include "safarium_metrics.hpp"
 #include "web_engine.hpp"
+#include "tab_thumbnail_cache.hpp"
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -93,6 +94,8 @@ struct WebTabSlot {
     uint64_t slotId = 0, openerId = 0;
     std::unique_ptr<WebTab> tab;
     lg::Image frame;
+    lg::Image thumbnail;
+    std::string persistedThumbnailUrl;
     PageViewport viewport;
     bool pinchMetricsPending = false;
     lg::Vec4 pageBackground{};
@@ -113,6 +116,8 @@ struct WebTabSlot {
     bool muted = false;
     bool audible = false;
     double bgSnapshotDueAt = 0.0;
+    double bgSnapshotRetryAt = 0.0;
+    int bgSnapshotRetries = 0;
     bool bgSnapshotRequested = false;
     int findActive = 0;
     int findTotal = 0;
@@ -166,7 +171,11 @@ struct BrowserProfile {
     std::weak_ptr<SafariumApp> settingsWindow, privacyReportWindow;
     std::string settingsCurrentPage;
     std::vector<std::string> settingsOpenHosts;
-    BrowserProfile() { privacy.load(); }
+    BrowserProfile() {
+        privacy.load();
+        thumbnailCache.setCacheDirectory(BrowserSettingsStore::iconCacheDir() + "/TabThumbnails");
+    }
+    TabThumbnailCache thumbnailCache;
     BrowserSettingsStore settings;
     PrivacyEngine privacy;
     ExtensionRegistryStore extensions;
@@ -228,6 +237,8 @@ public:
     static std::string safariumHomeDir();
     bool loadTabGroup(int groupIdx);
     void saveSession();
+    bool hasTabThumbnail(int index) const { return static_cast<bool>(tabThumbnailImage(index)); }
+    void clearThumbnailMemoryCache() { profile_->thumbnailCache.clearMemory(); }
     void setDarkMode(bool dark, bool snap = false);
     void setSidebarOpen(bool open, bool snap = false);
     void setSidebarMode(SidebarMode mode) { sidebarMode_ = mode; }
@@ -941,6 +952,11 @@ private:
     void updateTabAudioIndicator(int idx);
     void openWebContextMenu(const WebContextMenuParams& params);
     void ensureWebTabFor(int index, const std::string& url);
+    const lg::Image& tabThumbnailImage(int index) const;
+    void hydrateThumbnailFromCache(int index);
+    void updateAndPersistThumbnail(int index, bool forceDisk = false);
+    void requestSlotBackgroundSnapshot(int index, bool force = false);
+    void ensureOverviewThumbnailsReady();
     lg::ToolbarArtwork makeDomainArtwork(const std::string& domain);
     static std::string extractDomain(const std::string& url);
     bool activeTabIsStartPage() const;

@@ -7,6 +7,7 @@
 #include "distraction_dust_cases.hpp"
 #include "website_data_cases.hpp"
 #include "browser_toolbar.hpp"
+#include "tab_thumbnail_cache.hpp"
 #include "separate_strip.hpp"
 #include "vertical_rail.hpp"
 #include "safarium_metrics.hpp"
@@ -843,6 +844,87 @@ int main() {
             auto sc = InputEvent::signal(InputEvent::Scroll); sc.x = panel.center().x; sc.y = panel.center().y; sc.dy = -24.f;
             popBar.input(sc);
             check(callbackSawScroll, "Address bar panel delivers wheel scroll to content callback");
+        }
+
+        // Regression: Tab thumbnail meaningfulness, downscaling, disk PNG persistence, and Overview card title fitting.
+        {
+            std::vector<uint8_t> solid(64 * 40 * 4, 255);
+            lg::Image blankImg = lg::Image::fromPixels(64, 40, solid, lg::PixelFormat::PremultipliedRGBA8);
+            check(!safarium::isMeaningfulThumbnailFrame(blankImg),
+                  "Solid white blank frame is rejected as a thumbnail");
+
+            const int rw = 1120, rh = 700;
+            std::vector<uint8_t> rich(size_t(rw) * size_t(rh) * 4u, 255);
+            for (int y = 0; y < rh; ++y) {
+                for (int x = 0; x < rw; ++x) {
+                    size_t off = (size_t(y) * size_t(rw) + size_t(x)) * 4u;
+                    bool header = y < 90;
+                    bool card = x > 140 && x < 980 && y > 180 && y < 560;
+                    rich[off + 0] = header ? 24 : (card ? 48 : 242);
+                    rich[off + 1] = header ? 29 : (card ? 118 : 244);
+                    rich[off + 2] = header ? 36 : (card ? 228 : 248);
+                    rich[off + 3] = 255;
+                }
+            }
+            lg::Image pageImg = lg::Image::fromPixels(rw, rh, rich, lg::PixelFormat::PremultipliedRGBA8);
+            check(safarium::isMeaningfulThumbnailFrame(pageImg),
+                  "Rendered webpage frame is accepted as a meaningful thumbnail");
+
+            lg::Image thumb = safarium::downscaleThumbnail(pageImg, 560);
+            check(thumb && thumb.width() == 560 && thumb.height() == 350,
+                  "Downscaled thumbnail caps width at 560 while preserving aspect ratio");
+            // Mutating source in-place must NOT mutate detached thumbnail.
+            std::vector<uint8_t> wiped(size_t(rw) * size_t(rh) * 4u, 0);
+            pageImg.update(wiped, lg::PixelFormat::PremultipliedRGBA8);
+            check(safarium::isMeaningfulThumbnailFrame(thumb),
+                  "Detached thumbnail remains immutable when source frame is overwritten");
+
+            check(safarium::thumbnailUrlCacheKey("https://GitHub.com/org/repo#top") ==
+                  safarium::thumbnailUrlCacheKey("https://github.com/org/repo"),
+                  "Thumbnail URL key normalizes host case and ignores fragment");
+            check(safarium::thumbnailUrlCacheKey("https://github.com/org/repo/actions/1") !=
+                  safarium::thumbnailUrlCacheKey("https://github.com/org/repo/actions/2"),
+                  "Distinct paths on the same host map to distinct thumbnail cache keys");
+
+            namespace fs = std::filesystem;
+            const fs::path tmpDir = fs::temp_directory_path() / "safarium_thumb_cache_test";
+            std::error_code ec;
+            fs::remove_all(tmpDir, ec);
+            {
+                safarium::TabThumbnailCache writer(tmpDir.string());
+                lg::Image freshPage = lg::Image::fromPixels(rw, rh, rich, lg::PixelFormat::PremultipliedRGBA8);
+                auto saved = writer.put("https://github.com/org/repo/actions", freshPage, true);
+                check(bool(saved), "TabThumbnailCache::put stores valid thumbnail");
+                // Attempt to overwrite with blank frame must fail and keep valid cached thumbnail intact.
+                check(!writer.put("https://github.com/org/repo/actions", blankImg, true),
+                      "TabThumbnailCache::put rejects blank frame overwrite");
+            }
+            {
+                // Fresh cache simulates app restart / session restore from disk.
+                safarium::TabThumbnailCache reader(tmpDir.string());
+                auto restored = reader.get("https://github.com/org/repo/actions");
+                check(restored && restored.width() == 560 && restored.height() == 350 &&
+                      safarium::isMeaningfulThumbnailFrame(restored),
+                      "Session-restored TabThumbnailCache reloads valid PNG thumbnail from disk");
+                // Duplicate tab with same URL hits cache cleanly.
+                auto dupRestored = reader.get("https://github.com/org/repo/actions#section");
+                check(dupRestored && dupRestored.width() == 560,
+                      "Duplicate URL tab resolves cached thumbnail immediately");
+            }
+            fs::remove_all(tmpDir, ec);
+
+            Renderer dummy;
+            const std::string longTitle = "Build Desktop Apps (macOS, Windows & Linux) - Workflow Runs";
+            const float maxW = 180.f;
+            const std::string fitted = safarium::fitOverviewCardTitle(dummy, longTitle, maxW);
+            check(!fitted.empty() && fitted.size() < longTitle.size(),
+                  "Long Overview card title is truncated");
+            check(fitted.size() >= 3 && fitted.substr(fitted.size() - 3) == "\xE2\x80\xA6",
+                  "Truncated Overview card title ends with UTF-8 ellipsis");
+            check(dummy.measureTextWidth(fitted, 12.0f, FontWeight::Semibold) <= maxW + 0.5f,
+                  "Truncated Overview card title fits strictly inside safe header width");
+            check(safarium::fitOverviewCardTitle(dummy, "GitHub", 180.f) == "GitHub",
+                  "Short Overview card title is preserved unchanged");
         }
     }
     return failures != 0;

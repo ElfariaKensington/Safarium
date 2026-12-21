@@ -129,6 +129,7 @@ set(SAFARIUM_RUNTIME_SOURCES
     src/website_settings_pane.cpp
     src/private_lock.cpp
     src/history_page.cpp
+    src/tab_thumbnail_cache.cpp
     src/safarium_app.cpp
 )
 if(APPLE)
@@ -425,7 +426,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME SafariumStoreTests COMMAND SafariumStoreTests)
 
-    add_executable(SafariumTabTests tests/tabs.cpp src/trackpad_replay.cpp src/website_data.cpp src/distraction_dust.cpp src/video_overlay.cpp src/page_pinch.cpp src/pull_refresh.cpp src/elastic_scroll.cpp src/swipe_navigation.cpp src/browser_toolbar.cpp src/separate_strip.cpp src/vertical_rail.cpp src/toolbar_customization.cpp
+    add_executable(SafariumTabTests tests/tabs.cpp src/trackpad_replay.cpp src/website_data.cpp src/distraction_dust.cpp src/video_overlay.cpp src/page_pinch.cpp src/pull_refresh.cpp src/elastic_scroll.cpp src/swipe_navigation.cpp src/browser_toolbar.cpp src/separate_strip.cpp src/vertical_rail.cpp src/toolbar_customization.cpp src/tab_thumbnail_cache.cpp
         src/browser_settings.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
     target_include_directories(SafariumTabTests PRIVATE src "${BROWSER_CORE}")
     target_link_libraries(SafariumTabTests PRIVATE LiquidGlass)

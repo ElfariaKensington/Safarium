@@ -803,7 +803,8 @@ public:
         int w = 0, h = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!frameDirty_ || pendingPixels_.empty()) return false;
+            const bool needsHydrate = !outImage;
+            if ((!frameDirty_ && !needsHydrate) || pendingPixels_.empty()) return false;
             local.swap(pendingPixels_);
             w = pendingW_;
             h = pendingH_;
@@ -904,6 +905,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             dark = darkMode_;
+            hasCapturedBackgroundFrame_ = false;
         }
         if (browser && callbacks_.backgroundCheck) {
             browser->GetHost()->SetAudioMuted(true);
@@ -1238,11 +1240,20 @@ public:
             }
             if (tempUnhiddenForSnapshot_ && !tabActive_) {
                 ++tempSnapshotPaints_;
-                if (lastFrameStdDev_ > 1.5f || tempSnapshotPaints_ >= 3) {
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - tempSnapshotStartedAt_).count();
+                if (lastFrameStdDev_ > 2.0f) {
+                    hasCapturedBackgroundFrame_ = true;
+                    tempUnhiddenForSnapshot_ = false;
+                    tempSnapshotPaints_ = 0;
+                    rehideAfterSnapshot = true;
+                } else if (tempSnapshotPaints_ >= 12 || elapsedMs >= 2500) {
                     tempUnhiddenForSnapshot_ = false;
                     tempSnapshotPaints_ = 0;
                     rehideAfterSnapshot = true;
                 }
+            } else if (tabActive_ && lastFrameStdDev_ > 2.0f) {
+                hasCapturedBackgroundFrame_ = true;
             }
         }
         if (rehideAfterSnapshot && browser && browser->GetHost()) {
@@ -1603,6 +1614,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             dark = darkMode_;
+            hasCapturedBackgroundFrame_ = false;
         }
         if (browser) applyColorScheme(browser, dark);
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadStart) {
@@ -1660,6 +1672,19 @@ public:
         }
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadEnd) {
             callbacks_.onLoadEnd(httpStatusCode);
+        }
+        // Background tabs start WasHidden(true) so media never autoplays before visit.
+        // Once the main document finishes loading, capture one real painted frame off-screen
+        // so Tab Overview and Hover Previews never stall on a blank favicon placeholder.
+        if (!url.empty() && url != "about:blank") {
+            bool shouldCaptureBg = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!tabActive_ && (pendingBackgroundSnapshot_ || !hasCapturedBackgroundFrame_)) {
+                    shouldCaptureBg = true;
+                }
+            }
+            if (shouldCaptureBg) requestBackgroundSnapshot();
         }
     }
 
@@ -1941,6 +1966,7 @@ private:
                 tabActive_ = true;
                 hasEverBeenActivated_ = true;
                 tempUnhiddenForSnapshot_ = false;
+                pendingBackgroundSnapshot_ = false;
                 tempSnapshotPaints_ = 0;
                 if (autoMutedForBackgroundLoad_) {
                     autoMutedForBackgroundLoad_ = false;
@@ -2004,21 +2030,30 @@ private:
 
     void requestBackgroundSnapshot() {
         CefRefPtr<CefBrowser> b;
-        bool unhide = false;
+        bool active = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             b = browser_;
-            if (!b) return;
-            if (!tabActive_) {
-                if (!tempUnhiddenForSnapshot_) {
-                    tempUnhiddenForSnapshot_ = true;
-                    tempSnapshotPaints_ = 0;
-                    unhide = true;
-                }
+            active = tabActive_;
+            if (!b) {
+                pendingBackgroundSnapshot_ = true;
+                return;
+            }
+            if (!active) {
+                pendingBackgroundSnapshot_ = false;
+                tempUnhiddenForSnapshot_ = true;
+                tempSnapshotPaints_ = 0;
+                tempSnapshotStartedAt_ = std::chrono::steady_clock::now();
             }
         }
         if (b && b->GetHost()) {
-            if (unhide) b->GetHost()->WasHidden(false);
+            if (!active) {
+                // Force Chromium's OSR RenderWidgetHostView to allocate a real surface
+                // and schedule a compositor BeginMainFrame even if hidden since creation.
+                b->GetHost()->WasHidden(false);
+                b->GetHost()->WasResized();
+                b->GetHost()->NotifyScreenInfoChanged();
+            }
             b->GetHost()->Invalidate(PET_VIEW);
         }
     }
@@ -2038,7 +2073,10 @@ private:
     bool autoMutedForBackgroundLoad_ = false;
     bool userMuted_ = false;
     bool tempUnhiddenForSnapshot_ = false;
+    bool pendingBackgroundSnapshot_ = false;
+    bool hasCapturedBackgroundFrame_ = false;
     int tempSnapshotPaints_ = 0;
+    std::chrono::steady_clock::time_point tempSnapshotStartedAt_{};
     CefRefPtr<CefJSDialogCallback> pendingJsDialog_;
     CefRefPtr<CefFileDialogCallback> pendingFileDialog_;
     CefRefPtr<CefUnresponsiveProcessCallback> unresponsiveCallback_;
@@ -2518,6 +2556,10 @@ public:
 
     bool hasEverBeenActivated() const override {
         return client_->hasEverBeenActivated();
+    }
+
+    bool isBrowserReady() const override {
+        return client_->browser() != nullptr;
     }
 
     void requestBackgroundSnapshot() override {

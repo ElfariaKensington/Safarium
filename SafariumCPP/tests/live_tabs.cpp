@@ -502,8 +502,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             hdr.tick(.016f);
             frame.clear(); hdr.draw(context, frame, renderer);
             pill = selected();
-            if (!pill || pill->pressAmount <= 0.f || pill->hdrPressShine <= 0.f)
-                return fail("Unfocused address capsule must respond to a held pointer");
+            if (!pill || pill->pressAmount > 0.f || pill->hdrPressShine > 0.f)
+                return fail("Tab/address capsule must have zero HDR press shine on mouse-down");
             hdr.input(InputEvent::signal(InputEvent::Cancel));
             hdr.tick(.016f);
             frame.clear(); hdr.draw(context, frame, renderer);
@@ -2181,6 +2181,66 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             }
         }
 #endif
+    }
+    // Live Chromium background tab thumbnail capture + duplicate tab + session restore persistence test.
+    {
+        auto bgPage = page.parent_path() / "bg_thumbnail_test.html";
+        std::ofstream(bgPage)
+            << "<!doctype html><html><head><title>Build Desktop Apps (macOS, Windows &amp; Linux) - Background</title>"
+            << "<style>body{margin:0;background:#f6f8fa;font-family:sans-serif}"
+            << ".hd{height:72px;background:#161b22;color:#fff;padding:20px;font-size:24px;font-weight:700}"
+            << ".card{margin:28px;padding:28px;border-radius:16px;background:#0969da;color:#fff;font-size:22px}"
+            << "</style></head><body><div class='hd'>GitHub Actions</div>"
+            << "<div class='card'>Build Desktop Apps (macOS, Windows &amp; Linux)</div></body></html>";
+        const std::string bgUrl = "file://" + bgPage.string();
+        app.selectTab(0);
+        app.executeActiveTabJs(
+            "document.body.innerHTML='<a id=\"bgLink\" href=\"" + bgUrl +
+            "\" style=\"position:fixed;left:40px;top:40px;width:260px;height:80px;display:block;background:#0969da;color:#fff\">Open BG</a>';"
+            "document.title='BGLinkReady';");
+        if (!until([&] { return bar.tabs[0].title == "BGLinkReady"; }))
+            return fail("Background thumbnail link fixture did not load");
+        const size_t tabsBefore = bar.tabs.size();
+        // Cmd+Click link to open in a REAL background CEF tab (startActive=false, WasHidden(true) from creation).
+        auto cmdDown = InputEvent::signal(InputEvent::MouseDown);
+        cmdDown.x = 120; cmdDown.y = 110; cmdDown.cmd = true;
+        app.onInput(cmdDown);
+        auto cmdUp = InputEvent::signal(InputEvent::MouseUp);
+        cmdUp.x = 120; cmdUp.y = 110; cmdUp.cmd = true;
+        app.onInput(cmdUp);
+        if (!until([&] { return bar.tabs.size() == tabsBefore + 1; }))
+            return fail("Cmd+click did not open background tab");
+        const int bgIdx = 1;
+        if (bar.selected == bgIdx)
+            return fail("Cmd+click unexpectedly activated background tab");
+        // Never activate bgIdx — verify real Chromium OSR captures a meaningful off-screen thumbnail!
+        app.setTabOverviewOpen(true, true);
+        if (!until([&] {
+            draw();
+            return app.hasTabThumbnail(bgIdx);
+        })) return fail("Background CEF tab never captured a real thumbnail in Tab Overview");
+        // Duplicate the background tab while in Overview and persist session to disk.
+        app.setTabOverviewOpen(false, true);
+        const int dupIdx = app.duplicateTab(bgIdx);
+        if (dupIdx < 0 || !app.hasTabThumbnail(dupIdx))
+            return fail("Duplicated tab lost thumbnail immediately after duplication");
+        app.selectTab(0);
+        app.saveSession();
+        // Simulate cold restart: clear in-memory thumbnail LRU and reload the tab group so inactive tabs are lazy.
+        app.clearThumbnailMemoryCache();
+        if (!app.loadTabGroup(0))
+            return fail("loadTabGroup failed during session-restore thumbnail check");
+        app.setTabOverviewOpen(true, true);
+        const auto restoredFrame = draw();
+        for (int i = 0; i < int(bar.tabs.size()); ++i) {
+            if (bar.tabs[i].address == bgUrl && !app.hasTabThumbnail(i))
+                return fail("Session-restored tab missed its disk-persisted thumbnail on frame 0");
+        }
+        if (const char* capPath = std::getenv("SAFARIUM_LIVE_OVERVIEW_CAPTURE"); capPath && *capPath) {
+            renderer.captureNextFrameToPNG(capPath);
+            renderer.renderImmediate(restoredFrame, true);
+        }
+        app.setTabOverviewOpen(false, true);
     }
     return 0;
 }

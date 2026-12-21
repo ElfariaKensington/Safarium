@@ -422,10 +422,16 @@ void SafariumApp::closeWebTabs(bool stopNotifications) {
         extensionPopupTab_->close();
         extensionPopupTab_.reset();
     }
-    for (auto& slot : webTabs_) {
-        if (slot.tab) {
-            slot.tab->close();
-            slot.tab.reset();
+    for (int i = 0; i < int(webTabs_.size()); ++i) {
+        if (!privateMode_ && i < int(bar_.tabs.size()) &&
+            !bar_.tabs[i].address.empty() && !bar_.tabs[i].address.starts_with("safarium://") &&
+            !bar_.tabs[i].address.starts_with("devtools:") && !bar_.tabs[i].address.starts_with("data:")) {
+            if (webTabs_[i].tab) webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
+            updateAndPersistThumbnail(i, true);
+        }
+        if (webTabs_[i].tab) {
+            webTabs_[i].tab->close();
+            webTabs_[i].tab.reset();
         }
     }
 }
@@ -449,11 +455,16 @@ void SafariumApp::openInitialTabs(bool restore, std::string sourcePage) {
 
 void SafariumApp::saveSession() {
     if (privateMode_) return;
+    syncWebTabsSize();
     std::vector<TabGroupTab> tabs;
     int selected = 0;
     for (int i = 0; i < (int)bar_.tabs.size(); ++i) {
         const auto& tab = bar_.tabs[i];
         if (tab.address.starts_with("devtools:") || tab.address.starts_with("data:")) continue;
+        if (!tab.address.empty() && !tab.address.starts_with("safarium://") && i < int(webTabs_.size())) {
+            if (webTabs_[i].tab) webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
+            updateAndPersistThumbnail(i, true);
+        }
         if (i == bar_.selected) selected = (int)tabs.size();
         tabs.push_back({tab.title, tab.address, tab.pinned});
     }
@@ -819,22 +830,23 @@ void SafariumApp::setupToolbar() {
         if (index < 0 || index >= int(bar_.tabs.size())) return;
         const auto& tab = bar_.tabs[index];
         const Vec4 cardClip{b.x, b.y, b.w, b.h};
-        if (index < int(webTabs_.size()) && tab.isWebPage()) {
+        if (index < int(webTabs_.size()) && !tab.address.empty() && !tab.address.starts_with("safarium://")) {
             auto& slot = webTabs_[index];
-            if (!slot.tab && WebEngine::shared().canCreateTabs()) {
+            hydrateThumbnailFromCache(index);
+            if (!slot.tab && !slot.thumbnail && WebEngine::shared().canCreateTabs()) {
                 ensureWebTabFor(index, tab.address);
             }
             if (slot.tab) {
-                slot.tab->consumeFrame(slot.frame);
-                if (!slot.frame && !slot.isLoading && !slot.failure.error() && !slot.bgSnapshotRequested) {
-                    slot.bgSnapshotRequested = true;
-                    slot.tab->requestBackgroundSnapshot();
-                }
+                if (slot.tab->consumeFrame(slot.frame) && isMeaningfulThumbnailFrame(slot.frame))
+                    updateAndPersistThumbnail(index, false);
+                if ((!slot.frame || !isMeaningfulThumbnailFrame(slot.frame)) && !slot.failure.error())
+                    requestSlotBackgroundSnapshot(index, false);
             }
-            if (slot.frame && !slot.failure.error()) {
+            const Image& previewImg = tabThumbnailImage(index);
+            if (previewImg && !slot.failure.error()) {
                 // Exact TabHoverPreviewController.swift TopAnchoredSnapshotView:
                 // aspect-fill top-anchored with zero vertical stretching; continue bottom row under footer.
-                const float iw = float(slot.frame.width()), ih = float(slot.frame.height());
+                const float iw = float(previewImg.width()), ih = float(previewImg.height());
                 const float visibleH = std::max(1.f, b.h - 60.f);
                 const float scale = std::max(b.w / iw, visibleH / ih);
                 const float drawH = ih * scale;
@@ -847,13 +859,13 @@ void SafariumApp::setupToolbar() {
                 st.radius = 18;
                 st.clipRect = cardClip;
                 st.source = {srcX, 0, srcW, std::min(ih, visDstH / scale)};
-                out.drawImage(slot.frame, {b.x, b.y, b.w, visDstH}, st);
+                out.drawImage(previewImg, {b.x, b.y, b.w, visDstH}, st);
                 if (visDstH < b.h) {
                     ImageStyle ext = st;
                     ext.radius = 18;
                     ext.clipRect = {b.x, b.y + visDstH, b.w, b.h - visDstH};
                     ext.source = {srcX, std::max(0.f, ih - 1.f), srcW, 1.f};
-                    out.drawImage(slot.frame, b, ext);
+                    out.drawImage(previewImg, b, ext);
                 }
                 return;
             }
@@ -983,6 +995,10 @@ void SafariumApp::setupToolbar() {
             syncWebTabsSize();
             for (int i = 0; i < int(webTabs_.size()); ++i) {
                 if (i != bar_.selected && !webTabs_[i].pickerHost.empty()) finishDistractionControlForTab(i,false);
+                if (i != bar_.selected && webTabs_[i].tab && webTabs_[i].frame) {
+                    webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
+                    updateAndPersistThumbnail(i, true);
+                }
                 if (webTabs_[i].tab) webTabs_[i].tab->setTabActive(i == bar_.selected);
             }
             if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) webTabs_[bar_.selected].lastActive = notificationTime();
@@ -1025,12 +1041,26 @@ void SafariumApp::setupToolbar() {
         case A::DuplicateSelection: {
             auto indices = bar_.multiSelection();
             bar_.clearSelection();
-            for (int i : indices) {
-                const auto& tab = bar_.tabs[i];
-                bar_.tabs.push_back({tab.title, tab.address, tab.favicon});
-            }
             syncWebTabsSize();
             syncHistoriesSize();
+            for (int i : indices) {
+                if (i < 0 || i >= int(bar_.tabs.size())) continue;
+                const auto tab = bar_.tabs[i];
+                lg::Image seedThumb;
+                if (i < int(webTabs_.size())) {
+                    if (webTabs_[i].frame && isMeaningfulThumbnailFrame(webTabs_[i].frame))
+                        seedThumb = downscaleThumbnail(webTabs_[i].frame, 560);
+                    else
+                        seedThumb = webTabs_[i].thumbnail;
+                }
+                bar_.tabs.push_back({tab.title, tab.address, tab.favicon});
+                syncWebTabsSize();
+                syncHistoriesSize();
+                const int at = int(bar_.tabs.size()) - 1;
+                if (seedThumb) webTabs_[at].thumbnail = std::move(seedThumb);
+                else hydrateThumbnailFromCache(at);
+                if (tab.isWebPage()) ensureWebTabFor(at, tab.address);
+            }
             bar_.layout(vpW_, vpH_);
             break;
         }
@@ -1395,6 +1425,7 @@ void SafariumApp::setWebFullscreen(bool fs) {
     if (!fs && old >= 0 && old == bar_.selected && webTabs_[old].tab && webTabs_[old].frame) {
         // Keep the last video frame separate from the incoming CEF paints.
         // YouTube lays out its player over several frames after Esc.
+        if (isMeaningfulThumbnailFrame(webTabs_[old].frame)) webTabs_[old].thumbnail = webTabs_[old].frame;
         fullscreenExitFrame_ = std::move(webTabs_[old].frame);
         fullscreenExitSlot_ = webTabs_[old].slotId;
         fullscreenExitDeadline_ = time_ + 1.f;
@@ -2051,13 +2082,15 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
                 webTabs_[idx].tab->setZoomFactor(ss.pageZoom);
                 webTabs_[idx].tab->setColorScheme(darkMode_);
                 if (webTabs_[idx].muted) webTabs_[idx].tab->setAudioMuted(true);
-                if (idx != bar_.selected && !webTabs_[idx].frame && !webTabs_[idx].failure.error()) {
+                webTabs_[idx].tab->consumeFrame(webTabs_[idx].frame);
+                if (webTabs_[idx].frame && isMeaningfulThumbnailFrame(webTabs_[idx].frame)) {
+                    updateAndPersistThumbnail(idx, true);
+                } else if (idx != bar_.selected && !webTabs_[idx].failure.error()) {
                     // Match SafariWindowController.swift: capture background tab thumbnail off-screen once settled.
-                    if (tabOverviewOpen_) {
-                        webTabs_[idx].bgSnapshotRequested = true;
-                        webTabs_[idx].tab->requestBackgroundSnapshot();
+                    if (tabOverviewOpen_ || overviewAnimating_) {
+                        requestSlotBackgroundSnapshot(idx, true);
                     } else if (webTabs_[idx].bgSnapshotDueAt <= 0.0) {
-                        webTabs_[idx].bgSnapshotDueAt = notificationTime() + 0.8;
+                        webTabs_[idx].bgSnapshotDueAt = notificationTime() + 0.4;
                     }
                 }
             }
@@ -2250,6 +2283,7 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url) {
     syncWebTabsSize();
     if (index < 0 || index >= (int)webTabs_.size()) return;
     if (url.empty() || url.rfind("safarium://", 0) == 0) return;
+    hydrateThumbnailFromCache(index);
     if (!WebEngine::shared().canCreateTabs()) return;
 
     auto& slot = webTabs_[index];
@@ -2264,6 +2298,8 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url) {
         slot.tab = WebEngine::shared().createTab(url, w, h, 2.0f, std::move(cbs));
         slot.url = url;
         slot.bgSnapshotDueAt = 0.0;
+        slot.bgSnapshotRetryAt = 0.0;
+        slot.bgSnapshotRetries = 0;
         slot.bgSnapshotRequested = false;
         if (slot.muted && slot.tab) slot.tab->setAudioMuted(true);
     } else if (slot.url != url) {
@@ -2272,9 +2308,95 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url) {
         slot.failure.dismissBanner();
         slot.pageTitle.clear();
         slot.bgSnapshotDueAt = 0.0;
+        slot.bgSnapshotRetryAt = 0.0;
+        slot.bgSnapshotRetries = 0;
         slot.bgSnapshotRequested = false;
+        slot.persistedThumbnailUrl.clear();
         slot.tab->navigate(url);
         slot.url = url;
+    }
+}
+
+const lg::Image& SafariumApp::tabThumbnailImage(int index) const {
+    static const lg::Image kEmpty{};
+    if (index < 0 || index >= int(webTabs_.size())) return kEmpty;
+    const auto& slot = webTabs_[index];
+    if (slot.frame && isMeaningfulThumbnailFrame(slot.frame)) return slot.frame;
+    if (slot.thumbnail) return slot.thumbnail;
+    if (slot.frame && !slot.isLoading) return slot.frame;
+    return kEmpty;
+}
+
+static bool isThumbnailableTabUrl(const std::string& url) {
+    return !url.empty() && !url.starts_with("safarium://") &&
+           !url.starts_with("devtools:") && !url.starts_with("data:");
+}
+
+void SafariumApp::hydrateThumbnailFromCache(int index) {
+    if (privateMode_ || index < 0 || index >= int(bar_.tabs.size()) || index >= int(webTabs_.size())) return;
+    if (!isThumbnailableTabUrl(bar_.tabs[index].address)) return;
+    auto& slot = webTabs_[index];
+    if (slot.thumbnail || (slot.frame && isMeaningfulThumbnailFrame(slot.frame))) return;
+    if (auto cached = profile_->thumbnailCache.get(bar_.tabs[index].address)) {
+        slot.thumbnail = std::move(cached);
+    }
+}
+
+void SafariumApp::updateAndPersistThumbnail(int index, bool forceDisk) {
+    if (index < 0 || index >= int(bar_.tabs.size()) || index >= int(webTabs_.size())) return;
+    if (!isThumbnailableTabUrl(bar_.tabs[index].address)) return;
+    auto& slot = webTabs_[index];
+    if (!slot.frame || slot.failure.error() || !isMeaningfulThumbnailFrame(slot.frame)) return;
+    const std::string& url = bar_.tabs[index].address;
+    if (!forceDisk && slot.thumbnail && slot.persistedThumbnailUrl == url) return;
+    if (privateMode_) {
+        slot.thumbnail = downscaleThumbnail(slot.frame, 560);
+        slot.persistedThumbnailUrl = url;
+        return;
+    }
+    if (auto stored = profile_->thumbnailCache.put(url, slot.frame, true)) {
+        slot.thumbnail = std::move(stored);
+        slot.persistedThumbnailUrl = url;
+    }
+}
+
+void SafariumApp::requestSlotBackgroundSnapshot(int index, bool force) {
+    if (index < 0 || index >= int(webTabs_.size()) || index == bar_.selected) return;
+    auto& slot = webTabs_[index];
+    if (!slot.tab || slot.failure.error()) return;
+    if (!force && slot.bgSnapshotRequested) return;
+    slot.tab->requestBackgroundSnapshot();
+    if (slot.tab->isBrowserReady()) {
+        slot.bgSnapshotRequested = true;
+        slot.bgSnapshotRetryAt = notificationTime() + 1.5;
+    } else {
+        // Browser creation is asynchronous; keep retry active until OnAfterCreated/OnLoadEnd runs.
+        slot.bgSnapshotRequested = false;
+        slot.bgSnapshotRetryAt = notificationTime() + 0.8;
+    }
+}
+
+void SafariumApp::ensureOverviewThumbnailsReady() {
+    syncWebTabsSize();
+    if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+        auto& activeSlot = webTabs_[bar_.selected];
+        if (activeSlot.tab) activeSlot.tab->consumeFrame(activeSlot.frame);
+        updateAndPersistThumbnail(bar_.selected, true);
+    }
+    for (int i = 0; i < int(bar_.tabs.size()); ++i) {
+        if (!isThumbnailableTabUrl(bar_.tabs[i].address)) continue;
+        auto& slot = webTabs_[i];
+        hydrateThumbnailFromCache(i);
+        if (!slot.tab && !slot.thumbnail && WebEngine::shared().canCreateTabs()) {
+            ensureWebTabFor(i, bar_.tabs[i].address);
+        }
+        if (slot.tab) {
+            if (slot.tab->consumeFrame(slot.frame) && isMeaningfulThumbnailFrame(slot.frame))
+                updateAndPersistThumbnail(i, false);
+            if (i != bar_.selected && (!slot.frame || !isMeaningfulThumbnailFrame(slot.frame)) && !slot.failure.error()) {
+                requestSlotBackgroundSnapshot(i, false);
+            }
+        }
     }
 }
 
@@ -2789,6 +2911,7 @@ bool SafariumApp::reopenClosedTab(int index) {
     webTabs_.insert(webTabs_.begin() + at, WebTabSlot{});
     tab.pageIndicator = {};
     bar_.tabs.insert(bar_.tabs.begin() + at, std::move(tab));
+    hydrateThumbnailFromCache(at);
     selectTab(at);
     return true;
 }
@@ -2797,9 +2920,20 @@ int SafariumApp::duplicateTab(int idx) {
     if (idx < 0 || idx >= (int)bar_.tabs.size()) return -1;
     syncHistoriesSize();
     syncWebTabsSize();
-    const auto& tab = bar_.tabs[idx];
+    const auto tab = bar_.tabs[idx];
+    lg::Image seedThumb;
+    if (idx < int(webTabs_.size())) {
+        if (webTabs_[idx].frame && isMeaningfulThumbnailFrame(webTabs_[idx].frame))
+            seedThumb = downscaleThumbnail(webTabs_[idx].frame, 560);
+        else
+            seedThumb = webTabs_[idx].thumbnail;
+    }
     bar_.tabs.push_back({tab.title, tab.address, tab.favicon});
+    syncWebTabsSize();
+    syncHistoriesSize();
     int at = int(bar_.tabs.size()) - 1;
+    if (seedThumb) webTabs_[at].thumbnail = std::move(seedThumb);
+    else hydrateThumbnailFromCache(at);
     selectTab(at);
     return at;
 }
@@ -3205,11 +3339,18 @@ bool SafariumApp::switchTabGroup(int groupIdx) {
 
 bool SafariumApp::loadTabGroup(int groupIdx) {
     if (privateMode_ || groupIdx < 0 || groupIdx >= int(tabGroupStore_.groups().size())) return false;
-    // Close current live CEF webTabs cleanly
-    for (auto& slot : webTabs_) {
-        if (slot.tab) {
-            slot.tab->close();
-            slot.tab.reset();
+    // Persist current live thumbnails and close current live CEF webTabs cleanly
+    syncWebTabsSize();
+    for (int i = 0; i < int(webTabs_.size()); ++i) {
+        if (!privateMode_ && i < int(bar_.tabs.size()) &&
+            !bar_.tabs[i].address.empty() && !bar_.tabs[i].address.starts_with("safarium://") &&
+            !bar_.tabs[i].address.starts_with("devtools:") && !bar_.tabs[i].address.starts_with("data:")) {
+            if (webTabs_[i].tab) webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
+            updateAndPersistThumbnail(i, true);
+        }
+        if (webTabs_[i].tab) {
+            webTabs_[i].tab->close();
+            webTabs_[i].tab.reset();
         }
     }
     webTabs_.clear();
@@ -3229,6 +3370,7 @@ bool SafariumApp::loadTabGroup(int groupIdx) {
     }
     syncWebTabsSize();
     syncHistoriesSize();
+    for (int i = 0; i < int(bar_.tabs.size()); ++i) hydrateThumbnailFromCache(i);
     int sel = std::clamp(grp.selectedIdx, 0, (int)bar_.tabs.size() - 1);
     selectTab(sel);
     bar_.layout(vpW_, vpH_);
@@ -4119,21 +4261,7 @@ void SafariumApp::startOverviewTransition(bool open, bool snap, float velocity, 
     if (open && !tabOverviewOpen_ && !transitioning) {
         overviewSearchEdit_.setText("");
         overviewScrollY_ = 0;
-        syncWebTabsSize();
-        for (int i = 0; i < int(bar_.tabs.size()); ++i) {
-            if (!bar_.tabs[i].isWebPage()) continue;
-            auto& slot = webTabs_[i];
-            if (!slot.tab && WebEngine::shared().canCreateTabs()) {
-                ensureWebTabFor(i, bar_.tabs[i].address);
-            }
-            if (slot.tab) {
-                slot.tab->consumeFrame(slot.frame);
-                if (!slot.frame && !slot.isLoading && !slot.failure.error()) {
-                    slot.bgSnapshotRequested = true;
-                    slot.tab->requestBackgroundSnapshot();
-                }
-            }
-        }
+        ensureOverviewThumbnailsReady();
     }
     if (!open) overviewSearchFocused_ = false;
     tabOverviewOpen_ = open;
@@ -4443,17 +4571,28 @@ void SafariumApp::tick(float dt) {
     {
         const double now = notificationTime();
         for (int i = 0; i < int(webTabs_.size()); ++i) {
-            if (i == bar_.selected) continue;
             auto& slot = webTabs_[i];
             if (!slot.tab) continue;
+            const bool consumed = slot.tab->consumeFrame(slot.frame);
+            const bool meaningful = slot.frame && isMeaningfulThumbnailFrame(slot.frame);
+            if (consumed && meaningful) {
+                slot.bgSnapshotDueAt = 0.0;
+                slot.bgSnapshotRetryAt = 0.0;
+                if (!slot.isLoading || !slot.thumbnail)
+                    updateAndPersistThumbnail(i, false);
+            }
+            if (i == bar_.selected) continue;
             if (slot.bgSnapshotDueAt > 0.0 && now >= slot.bgSnapshotDueAt) {
                 slot.bgSnapshotDueAt = 0.0;
-                if (!slot.frame && !slot.isLoading && !slot.failure.error()) {
-                    slot.bgSnapshotRequested = true;
-                    slot.tab->requestBackgroundSnapshot();
+                if (!meaningful && !slot.failure.error())
+                    requestSlotBackgroundSnapshot(i, true);
+            } else if (slot.bgSnapshotRetryAt > 0.0 && now >= slot.bgSnapshotRetryAt) {
+                slot.bgSnapshotRetryAt = 0.0;
+                if (!meaningful && !slot.failure.error() && slot.bgSnapshotRetries < 3) {
+                    ++slot.bgSnapshotRetries;
+                    requestSlotBackgroundSnapshot(i, true);
                 }
             }
-            slot.tab->consumeFrame(slot.frame);
         }
     }
     syncTabLayout();
@@ -7541,9 +7680,14 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
         if (headerAlpha > 0.01f) {
             Vec4 titleCol = lerpVec4(Vec4::rgba(0.15f, 0.15f, 0.17f, headerAlpha),
                                      Vec4::rgba(1, 1, 1, 0.92f * headerAlpha), dm);
-            Vec4 titleClip{cardR.x + 26.f * kCur, cardR.y,
-                           std::max(0.f, cardR.w - 52.f * kCur), hh};
-            putTextCmd(ctx, out, bar_.tabs[i].title, cardR.center().x, bodyR.y - hh * 0.5f,
+            const float sidePad = (bar_.tabs.size() > 1 ? 26.f : 10.f);
+            const float invScale = 1.f / std::max(0.01f, kCur);
+            const float maxTitleW = std::max(16.f, cardR.w * invScale - sidePad * 2.f - 4.f);
+            const std::string rawTitle = bar_.tabs[i].title.empty() ? extractDomain(bar_.tabs[i].address) : bar_.tabs[i].title;
+            const std::string fittedTitle = fitOverviewCardTitle(renderer, rawTitle, maxTitleW);
+            Vec4 titleClip{cardR.x + sidePad * kCur, cardR.y,
+                           std::max(0.f, cardR.w - sidePad * 2.f * kCur), hh};
+            putTextCmd(ctx, out, fittedTitle, cardR.center().x, bodyR.y - hh * 0.5f,
                        12.0f, FontWeight::Semibold, titleCol, 1, 1, titleClip, kCur);
 
             if (bar_.tabs.size() > 1) {
@@ -7589,16 +7733,19 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
             Vec4 pageBg = lerpVec4(Vec4::rgba(0.96f, 0.96f, 0.97f, cardA),
                                    Vec4::rgba(0.14f, 0.14f, 0.15f, cardA), dm);
             out.uiMainRects.push_back(makeRectCmd(ctx, cardR, cardRadius, pageBg, {}, 0.0f, {}, 0.0f, 0.0f, bodyClip));
-            if (i < int(webTabs_.size()) && webTabs_[i].tab) {
-                webTabs_[i].tab->consumeFrame(webTabs_[i].frame);
-                if (!webTabs_[i].frame && !webTabs_[i].isLoading && !webTabs_[i].failure.error() &&
-                    !webTabs_[i].bgSnapshotRequested) {
-                    webTabs_[i].bgSnapshotRequested = true;
-                    webTabs_[i].tab->requestBackgroundSnapshot();
+            if (i < int(webTabs_.size())) {
+                hydrateThumbnailFromCache(i);
+                if (!webTabs_[i].tab && WebEngine::shared().canCreateTabs())
+                    ensureWebTabFor(i, bar_.tabs[i].address);
+                if (webTabs_[i].tab) {
+                    if (webTabs_[i].tab->consumeFrame(webTabs_[i].frame) && isMeaningfulThumbnailFrame(webTabs_[i].frame))
+                        updateAndPersistThumbnail(i, false);
+                    if (!webTabs_[i].frame && !webTabs_[i].failure.error())
+                        requestSlotBackgroundSnapshot(i, false);
                 }
             }
-            if (i < (int)webTabs_.size() && webTabs_[i].frame) {
-                const auto& image = webTabs_[i].frame;
+            const auto& image = tabThumbnailImage(i);
+            if (image) {
                 ImageStyle st;
                 st.layer = ImageLayer::Main;
                 st.scale = ImageScale::Stretch;

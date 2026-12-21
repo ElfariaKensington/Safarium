@@ -210,6 +210,7 @@ public:
     virtual bool isAudioMuted() const = 0;
     virtual void setTabActive(bool active) { (void)active; }
     virtual bool hasEverBeenActivated() const { return true; }
+    virtual bool isBrowserReady() const { return true; }
     virtual void requestBackgroundSnapshot() {}
     virtual PagePrivacy pagePrivacy() const = 0;
     virtual void printPage() = 0;

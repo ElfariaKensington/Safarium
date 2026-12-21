@@ -1,0 +1,333 @@
+#include "tab_thumbnail_cache.hpp"
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+
+namespace safarium {
+namespace {
+namespace fs = std::filesystem;
+
+uint32_t crc32Bytes(std::span<const uint8_t> data) {
+    static const std::array<uint32_t, 256> table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t c = 0xFFFFFFFFu;
+    for (uint8_t b : data) c = table[(c ^ b) & 0xFFu] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+uint32_t adler32Bytes(std::span<const uint8_t> data) {
+    uint32_t s1 = 1u, s2 = 0u;
+    for (uint8_t b : data) {
+        s1 = (s1 + b) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    return (s2 << 16) | s1;
+}
+
+void appendBE32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(uint8_t((v >> 24) & 0xFFu));
+    out.push_back(uint8_t((v >> 16) & 0xFFu));
+    out.push_back(uint8_t((v >> 8) & 0xFFu));
+    out.push_back(uint8_t(v & 0xFFu));
+}
+
+void appendPngChunk(std::vector<uint8_t>& out, const char type[4], std::span<const uint8_t> payload) {
+    appendBE32(out, uint32_t(payload.size()));
+    const size_t typeStart = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), payload.begin(), payload.end());
+    const uint32_t crc = crc32Bytes(std::span<const uint8_t>(out.data() + typeStart, 4 + payload.size()));
+    appendBE32(out, crc);
+}
+} // namespace
+
+bool isMeaningfulThumbnailFrame(const lg::Image& image) {
+    const int w = image.width();
+    const int h = image.height();
+    const auto px = image.pixels();
+    if (!image || w < 4 || h < 4 || px.size() < size_t(w) * size_t(h) * 4u) return false;
+    const int stepX = std::max(1, w / 28);
+    const int stepY = std::max(1, h / 28);
+    double sum = 0.0, sumSq = 0.0;
+    int count = 0;
+    for (int y = 0; y < h; y += stepY) {
+        for (int x = 0; x < w; x += stepX) {
+            const size_t off = (size_t(y) * size_t(w) + size_t(x)) * 4u;
+            const double luma = 0.299 * px[off + 0] + 0.587 * px[off + 1] + 0.114 * px[off + 2];
+            sum += luma;
+            sumSq += luma * luma;
+            ++count;
+        }
+    }
+    if (count < 4) return false;
+    const double mean = sum / count;
+    const double var = std::max(0.0, (sumSq / count) - (mean * mean));
+    return std::sqrt(var) > 1.8;
+}
+
+lg::Image downscaleThumbnail(const lg::Image& source, int maxWidth) {
+    const int sw = source.width();
+    const int sh = source.height();
+    const auto src = source.pixels();
+    if (!source || sw <= 0 || sh <= 0 || src.size() < size_t(sw) * size_t(sh) * 4u) return {};
+    maxWidth = std::max(32, maxWidth);
+    if (sw <= maxWidth) {
+        // Return a detached immutable copy so future CEF outImage.update() calls never mutate it.
+        return lg::Image::fromPixels(sw, sh, src, lg::PixelFormat::PremultipliedRGBA8);
+    }
+    const int dw = maxWidth;
+    const int dh = std::max(1, int(std::lround(double(sh) * double(dw) / double(sw))));
+    std::vector<uint8_t> dst(size_t(dw) * size_t(dh) * 4u, 255);
+    const double scaleX = double(sw) / double(dw);
+    const double scaleY = double(sh) / double(dh);
+    for (int y = 0; y < dh; ++y) {
+        const int y0 = std::clamp(int(std::floor(y * scaleY)), 0, sh - 1);
+        const int y1 = std::clamp(std::max(y0 + 1, int(std::ceil((y + 1) * scaleY))), 1, sh);
+        for (int x = 0; x < dw; ++x) {
+            const int x0 = std::clamp(int(std::floor(x * scaleX)), 0, sw - 1);
+            const int x1 = std::clamp(std::max(x0 + 1, int(std::ceil((x + 1) * scaleX))), 1, sw);
+            uint32_t r = 0, g = 0, b = 0, a = 0, n = 0;
+            for (int sy = y0; sy < y1; ++sy) {
+                const uint8_t* row = src.data() + size_t(sy) * size_t(sw) * 4u;
+                for (int sx = x0; sx < x1; ++sx) {
+                    const uint8_t* p = row + size_t(sx) * 4u;
+                    r += p[0]; g += p[1]; b += p[2]; a += p[3];
+                    ++n;
+                }
+            }
+            const size_t di = (size_t(y) * size_t(dw) + size_t(x)) * 4u;
+            dst[di + 0] = uint8_t(r / n);
+            dst[di + 1] = uint8_t(g / n);
+            dst[di + 2] = uint8_t(b / n);
+            dst[di + 3] = uint8_t(a / n);
+        }
+    }
+    return lg::Image::fromPixels(dw, dh, dst, lg::PixelFormat::PremultipliedRGBA8);
+}
+
+std::string thumbnailUrlCacheKey(const std::string& url) {
+    if (url.empty()) return {};
+    // Strip fragment and lowercase scheme + authority while preserving exact path & query.
+    std::string norm = url;
+    if (size_t hash = norm.find('#'); hash != std::string::npos) norm.resize(hash);
+    if (norm.empty()) return {};
+    if (size_t schemeEnd = norm.find("://"); schemeEnd != std::string::npos) {
+        size_t hostEnd = norm.find_first_of("/?", schemeEnd + 3);
+        if (hostEnd == std::string::npos) hostEnd = norm.size();
+        for (size_t i = 0; i < hostEnd; ++i)
+            norm[i] = char(std::tolower(static_cast<unsigned char>(norm[i])));
+        // Strip trailing slash on root URL ("https://example.com/" == "https://example.com").
+        if (hostEnd + 1 == norm.size() && norm.back() == '/') norm.pop_back();
+    }
+    uint64_t h1 = 14695981039346656037ull;
+    uint64_t h2 = 1099511628211ull ^ 0x9E3779B97F4A7C15ull;
+    for (unsigned char ch : norm) {
+        h1 ^= ch;
+        h1 *= 1099511628211ull;
+        h2 = (h2 * 1315423911ull) ^ (ch + (h2 >> 17));
+    }
+    char buf[33];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                  static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2));
+    return std::string(buf);
+}
+
+std::vector<uint8_t> encodeThumbnailPng(const lg::Image& image) {
+    const int w = image.width();
+    const int h = image.height();
+    const auto px = image.pixels();
+    if (!image || w <= 0 || h <= 0 || px.size() < size_t(w) * size_t(h) * 4u) return {};
+
+    // Build raw filtered RGB24 scanlines (filter type 0 = None).
+    const size_t stride = 1u + size_t(w) * 3u;
+    std::vector<uint8_t> raw(stride * size_t(h));
+    for (int y = 0; y < h; ++y) {
+        uint8_t* dst = raw.data() + size_t(y) * stride;
+        dst[0] = 0u;
+        const uint8_t* src = px.data() + size_t(y) * size_t(w) * 4u;
+        for (int x = 0; x < w; ++x) {
+            // Unpremultiply safely onto opaque RGB (tab pages are opaque).
+            const uint8_t a = src[x * 4 + 3];
+            if (a == 255 || a == 0) {
+                dst[1 + x * 3 + 0] = src[x * 4 + 0];
+                dst[1 + x * 3 + 1] = src[x * 4 + 1];
+                dst[1 + x * 3 + 2] = src[x * 4 + 2];
+            } else {
+                dst[1 + x * 3 + 0] = uint8_t(std::min<int>(255, int(src[x * 4 + 0]) * 255 / a));
+                dst[1 + x * 3 + 1] = uint8_t(std::min<int>(255, int(src[x * 4 + 1]) * 255 / a));
+                dst[1 + x * 3 + 2] = uint8_t(std::min<int>(255, int(src[x * 4 + 2]) * 255 / a));
+            }
+        }
+    }
+
+    // Wrap raw scanlines in a valid zlib stream using uncompressed stored blocks (<= 65535 bytes each).
+    std::vector<uint8_t> zstream;
+    zstream.reserve(raw.size() + (raw.size() / 65535u + 2u) * 5u + 8u);
+    zstream.push_back(0x78u);
+    zstream.push_back(0x01u);
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t chunk = std::min<size_t>(65535u, raw.size() - pos);
+        const bool last = (pos + chunk >= raw.size());
+        zstream.push_back(last ? 0x01u : 0x00u);
+        const uint16_t len = uint16_t(chunk);
+        const uint16_t nlen = uint16_t(~len);
+        zstream.push_back(uint8_t(len & 0xFFu));
+        zstream.push_back(uint8_t((len >> 8) & 0xFFu));
+        zstream.push_back(uint8_t(nlen & 0xFFu));
+        zstream.push_back(uint8_t((nlen >> 8) & 0xFFu));
+        zstream.insert(zstream.end(), raw.begin() + std::ptrdiff_t(pos), raw.begin() + std::ptrdiff_t(pos + chunk));
+        pos += chunk;
+    }
+    appendBE32(zstream, adler32Bytes(raw));
+
+    std::vector<uint8_t> png;
+    png.reserve(zstream.size() + 64u);
+    static constexpr uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    png.insert(png.end(), kSig, kSig + 8);
+
+    std::vector<uint8_t> ihdr;
+    appendBE32(ihdr, uint32_t(w));
+    appendBE32(ihdr, uint32_t(h));
+    ihdr.push_back(8u); // bit depth
+    ihdr.push_back(2u); // RGB24
+    ihdr.push_back(0u); // deflate
+    ihdr.push_back(0u); // adaptive filter
+    ihdr.push_back(0u); // no interlace
+    appendPngChunk(png, "IHDR", ihdr);
+    appendPngChunk(png, "IDAT", zstream);
+    appendPngChunk(png, "IEND", {});
+    return png;
+}
+
+std::string fitOverviewCardTitle(lg::Renderer& renderer, const std::string& title, float maxWidthPt) {
+    if (title.empty() || maxWidthPt <= 0.f) return {};
+    constexpr float kSize = 12.0f;
+    constexpr lg::FontWeight kWeight = lg::FontWeight::Semibold;
+    if (renderer.measureTextWidth(title, kSize, kWeight) <= maxWidthPt) return title;
+    const std::string ell = "\xE2\x80\xA6"; // U+2026 ellipsis
+    const float ellW = renderer.measureTextWidth(ell, kSize, kWeight);
+    if (ellW >= maxWidthPt) return ell;
+    // Binary search on UTF-8 codepoint boundaries for fast exact fitting.
+    std::vector<size_t> cuts;
+    cuts.reserve(title.size() + 1);
+    for (size_t i = 0; i < title.size(); ++i) {
+        if ((static_cast<unsigned char>(title[i]) & 0xC0u) != 0x80u) cuts.push_back(i);
+    }
+    cuts.push_back(title.size());
+    size_t lo = 0, hi = cuts.size() - 1;
+    while (lo + 1 < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (renderer.measureTextWidth(title.substr(0, cuts[mid]), kSize, kWeight) + ellW <= maxWidthPt)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    size_t end = cuts[lo];
+    while (end > 0 && std::isspace(static_cast<unsigned char>(title[end - 1]))) --end;
+    return title.substr(0, end) + ell;
+}
+
+TabThumbnailCache::TabThumbnailCache(std::string cacheDir, size_t maxMemoryEntries, size_t maxDiskEntries)
+    : cacheDir_(std::move(cacheDir)),
+      maxMemoryEntries_(std::max<size_t>(4, maxMemoryEntries)),
+      maxDiskEntries_(std::max<size_t>(8, maxDiskEntries)) {}
+
+void TabThumbnailCache::setCacheDirectory(std::string cacheDir) {
+    cacheDir_ = std::move(cacheDir);
+}
+
+void TabThumbnailCache::touchLru(const std::string& key) {
+    std::erase(lru_, key);
+    lru_.push_back(key);
+    while (lru_.size() > maxMemoryEntries_) {
+        memory_.erase(lru_.front());
+        lru_.pop_front();
+    }
+}
+
+lg::Image TabThumbnailCache::get(const std::string& url) {
+    const std::string key = thumbnailUrlCacheKey(url);
+    if (key.empty()) return {};
+    if (auto it = memory_.find(key); it != memory_.end() && it->second) {
+        touchLru(key);
+        return it->second;
+    }
+    if (cacheDir_.empty()) return {};
+    std::error_code ec;
+    const fs::path path = fs::path(cacheDir_) / (key + ".png");
+    if (!fs::exists(path, ec)) return {};
+    lg::Image loaded = lg::loadImageFile(path);
+    if (!loaded) return {};
+    memory_[key] = loaded;
+    touchLru(key);
+    return loaded;
+}
+
+lg::Image TabThumbnailCache::put(const std::string& url, const lg::Image& frame, bool persistToDisk) {
+    const std::string key = thumbnailUrlCacheKey(url);
+    if (key.empty() || !isMeaningfulThumbnailFrame(frame)) return {};
+    lg::Image thumb = downscaleThumbnail(frame, 560);
+    if (!thumb) return {};
+    memory_[key] = thumb;
+    touchLru(key);
+    if (persistToDisk && !cacheDir_.empty()) {
+        const auto png = encodeThumbnailPng(thumb);
+        if (!png.empty()) {
+            std::error_code ec;
+            fs::create_directories(cacheDir_, ec);
+            if (!ec) {
+                const fs::path target = fs::path(cacheDir_) / (key + ".png");
+                const fs::path tmp = fs::path(cacheDir_) / (key + ".png.tmp");
+                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(png.data()), std::streamsize(png.size()));
+                out.close();
+                if (out) {
+                    fs::rename(tmp, target, ec);
+                    if (ec) fs::remove(tmp, ec);
+                    else pruneDiskIfNeeded();
+                } else {
+                    fs::remove(tmp, ec);
+                }
+            }
+        }
+    }
+    return thumb;
+}
+
+void TabThumbnailCache::clearMemory() {
+    memory_.clear();
+    lru_.clear();
+}
+
+void TabThumbnailCache::pruneDiskIfNeeded() {
+    if (cacheDir_.empty() || ++writesSincePrune_ < 16) return;
+    writesSincePrune_ = 0;
+    std::error_code ec;
+    struct Entry { fs::path path; fs::file_time_type mtime; };
+    std::vector<Entry> files;
+    for (const auto& de : fs::directory_iterator(cacheDir_, ec)) {
+        if (ec) break;
+        if (!de.is_regular_file(ec) || de.path().extension() != ".png") continue;
+        files.push_back({de.path(), de.last_write_time(ec)});
+    }
+    if (files.size() <= maxDiskEntries_) return;
+    std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });
+    const size_t removeCount = files.size() - maxDiskEntries_;
+    for (size_t i = 0; i < removeCount; ++i) fs::remove(files[i].path, ec);
+}
+
+} // namespace safarium

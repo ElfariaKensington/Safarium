@@ -60,6 +60,9 @@ void SafariumApp::updateNavigationEntries(WebTabSlot& slot) {
 void SafariumApp::rememberFrame(WebTabSlot& slot) {
     if (!slot.entryId || !slot.frame || slot.failure.error()) return;
     auto bounds = webBounds();
+    // Preserve an immutable reference in slot.thumbnail before moving slot.frame out of CEF's
+    // reusable surface so Tab Overview and Hover Previews never fall back to a placeholder mid-navigation.
+    if (isMeaningfulThumbnailFrame(slot.frame)) slot.thumbnail = slot.frame;
     // Move the image out of CEF's reusable surface so future paints cannot change it.
     std::erase_if(snapshots_, [&](auto& s) { return s.slot == slot.slotId && s.entry == slot.entryId; });
     snapshots_.push_back({slot.slotId,slot.entryId,std::move(slot.frame),{bounds.w,bounds.h},slot.pageBackground});
@@ -493,7 +496,7 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         overviewFullK_ = ctx.fullPage.w / std::max(1.f,ctx.card.w);
         if (update.opening) {
             tabOverviewOpen_ = true;
-            for (auto& tab : webTabs_) if (tab.tab) tab.tab->consumeFrame(tab.frame);
+            ensureOverviewThumbnailsReady();
         } else if (pinchCard_ >= 0 && pinchCard_ < int(bar_.tabs.size()) && bar_.tabs[pinchCard_].isWebPage()) {
             ensureWebTabFor(pinchCard_,bar_.tabs[pinchCard_].address);
         }
