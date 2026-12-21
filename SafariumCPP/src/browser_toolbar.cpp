@@ -2523,27 +2523,30 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer) {
                 auto &g = out.glassOverlay.back();
                 g.menuSurface = 1u;
                 g.shapes[0].radius = std::min(22.f, std::min(g.shapes[0].hx, g.shapes[0].hy));
-                g.blurMix = clampf(0.94f * c.optBlur, 0.f, 1.f);
+                g.blurMix = clampf(1.00f * c.optBlur, 0.f, 1.f);
                 g.refractionAmount = 22.f * c.optRefract;
-                g.saturation = c.darkMode ? 1.42f : 1.24f;
-                g.faceWhite = c.darkMode ? 0.96f : 1.00f;
-                g.faceBlack = c.darkMode ? 0.03f : 0.16f;
-                g.maxLuma = c.darkMode ? 0.48f : 0.99f;
-                g.bleedAmount = (c.darkMode ? 0.16f : 0.14f) * c.optRefract;
-                g.rimHighlightAmount = (c.darkMode ? 0.60f : 0.78f) * c.optRim;
-                g.fillColor = c.darkMode ? Vec4::rgba(0.125f, 0.130f, 0.150f, 0.38f)
-                                         : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.34f);
-                g.shadowOffsetY = 6.f;
-                g.shadowBlur = 18.f;
-                g.shadowAlpha = (c.darkMode ? 0.28f : 0.10f) * c.optShadow * ease;
+                g.saturation = 1.24f;
+                g.faceWhite = c.darkMode ? 0.78f : 1.00f;
+                g.faceBlack = c.darkMode ? 0.22f : 0.18f;
+                g.maxLuma = c.darkMode ? 0.44f : 0.99f;
+                g.bleedAmount = 0.14f * c.optRefract;
+                g.rimHighlightAmount = (c.darkMode ? 0.72f : 0.80f) * c.optRim;
+                g.fillColor = c.darkMode ? Vec4::rgba(0.24f, 0.245f, 0.265f, 0.34f)
+                                         : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.35f);
+                g.shadowOffsetY = 10.f;
+                g.shadowBlur = 30.f;
+                g.shadowAlpha = (c.darkMode ? 0.34f : 0.13f) * c.optShadow * ease;
                 g.transparency = 1.f - ease;
             }
             const PopoverTransform xf{{box.center().x, box.y}, 1.f, ease};
             const ScopedPopoverTransform panelFade(out, xf, box);
-            if (c.darkMode) {
-                out.uiOverlayRects.push_back(makeRectCmd(
-                    c, box.inset(0.25f), 21.75f, {}, Vec4::rgba(0.f, 0.f, 0.f, 0.30f), 0.5f));
-            }
+            // AddressBarPopoverView.swift PopoverGlassOverlayView 1.25pt specular inner bevel + 0.5pt outer hairline.
+            out.uiOverlayRects.push_back(makeRectCmd(
+                c, box.inset(0.75f), 21.25f, {},
+                c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, 0.24f) : Vec4::rgba(1.f, 1.f, 1.f, 0.80f), 1.25f));
+            out.uiOverlayRects.push_back(makeRectCmd(
+                c, box.inset(0.25f), 21.75f, {},
+                c.darkMode ? Vec4::rgba(0.f, 0.f, 0.f, 0.38f) : Vec4::rgba(0.f, 0.f, 0.f, 0.14f), 0.5f));
             drawAddressContent(c, out, box);
         }
     }

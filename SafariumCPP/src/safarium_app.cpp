@@ -6384,8 +6384,8 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
         const float cardW = std::min(226.0f, (contentW - cardGap) * 0.5f);
         const float cardH = 156.0f;
         const Vec4 cardFill = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.085f) : Vec4::rgba(1.0f, 1.0f, 1.0f, 0.78f);
-        const Vec4 cardBorder = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.07f) : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.05f);
-        const Vec4 pillFill = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.12f) : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.05f);
+        const Vec4 cardBorder = dark ? Vec4{} : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.05f);
+        const Vec4 pillFill = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.11f) : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.05f);
         const Vec4 pillInk = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.88f) : Vec4::hex(0x333333);
         for (int i = 0; i < 2 && i < (int)recents_.size(); ++i) {
             Rect cr = {box.x + sidePad + i * (cardW + cardGap), y, cardW, cardH};
@@ -6413,7 +6413,7 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
         putTextCmd(ctx, out, "Reading List", box.x + sidePad, y + 11.f, 21.5f, FontWeight::Bold, headerInk, 0, 2, boxClip);
         y += 38.f;
         const Vec4 rowFill = dark ? Vec4::rgba(1, 1, 1, 0.085f) : Vec4::rgba(1, 1, 1, 0.78f);
-        const Vec4 rowBorder = dark ? Vec4::rgba(1, 1, 1, 0.06f) : Vec4::rgba(0, 0, 0, 0.04f);
+        const Vec4 rowBorder = dark ? Vec4{} : Vec4::rgba(0, 0, 0, 0.04f);
         for (size_t i = 0; i < std::min<size_t>(2, reading.size()); ++i) {
             const auto& entry = reading[i];
             Rect row{box.x + sidePad, y, contentW, 58.f};
