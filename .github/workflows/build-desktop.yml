@@ -64,6 +64,7 @@ jobs:
         with:
           path: build/ci-cef
           key: patched-cef-macosarm64-${{ hashFiles('scripts/fetch-ci-cef.py') }}
+          restore-keys: patched-cef-macosarm64-
 
       - name: Fetch patched macOS CEF
         run: python3 scripts/fetch-ci-cef.py macosarm64
@@ -158,6 +159,7 @@ jobs:
         with:
           path: build/ci-cef
           key: cef-${{ matrix.cef }}-${{ hashFiles('scripts/fetch-ci-cef.py') }}
+          restore-keys: cef-${{ matrix.cef }}-
 
       - name: Fetch Windows CEF
         shell: pwsh
@@ -291,6 +293,7 @@ jobs:
         with:
           path: build/ci-cef
           key: cef-${{ matrix.cef }}-${{ hashFiles('scripts/fetch-ci-cef.py') }}
+          restore-keys: cef-${{ matrix.cef }}-
 
       - name: Fetch Linux CEF
         run: python3 scripts/fetch-ci-cef.py ${{ matrix.cef }}
