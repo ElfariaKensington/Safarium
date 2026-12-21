@@ -80,14 +80,7 @@ void SafariumApp::drawFavoritesBar(const ElementContext& ctx, DrawList& out, Ren
         Rect icon{x + 7.5f, y + 4, 16, 16};
         auto it = images_.find("ico:" + site.domain);
         if (it != images_.end() && it->second) {
-            ImageStyle style;
-            style.radius = 3.5f;
-            if (lightBackedIcons_.contains(site.domain)) {
-                fill(icon, 8, Vec4::rgba(1, 1, 1, .96f));
-                icon = icon.inset(2);
-                style.radius = 0;
-            }
-            out.drawImage(it->second, icon, style);
+            makeDomainArtwork(site.domain)(ctx, out, icon, 1.f);
         } else {
             putTextCmd(ctx, out, "sf:globe", icon.center().x, icon.center().y, 13, weight, color, 1, 1);
         }

@@ -177,16 +177,14 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
     const bool begins = ev.phase == ScrollPhase::MayBegin || ev.phase == ScrollPhase::Began;
     const bool ends = ev.phase == ScrollPhase::Ended || ev.phase == ScrollPhase::Cancelled || ev.phase == ScrollPhase::MomentumEnded;
     if (begins || ev.phase == ScrollPhase::Unspecified) syncPageScroll(slot, false);
-    if (begins) {
-        wheelRemainder_ = {};
-        const float zoom = std::max(.25f,zoomPercent_*.01f);
-        slot.tab->probeScrollState(int(std::round(x/zoom)),int(std::round(y/zoom)));
-    }
+    if (begins) wheelRemainder_ = {};
     elastic_.reducedMotion = prefersReducedMotion();
     float dy = ev.dy;
     if (!webFullscreen_ && !pinch_.active()) {
         using Kind = PullRefreshResult::Kind;
-        const auto pull = pullRefresh_.input(ev,{v.y<=1 && !v.innerUp,v.y,v.innerUp,true,webBounds().h},now);
+        const bool hasScrollMetrics = v.height > 1 && v.contentHeight > 0;
+        const auto pull = pullRefresh_.input(ev,{hasScrollMetrics && v.y<=1 && !v.innerUp,
+            v.y,v.innerUp,hasScrollMetrics,webBounds().h},now);
         if (pull.kind != Kind::passThrough) {
             if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
             if (pull.snapToTop) slot.tab->executeJavaScript("window.scrollTo({top:0,behavior:'instant'})");
@@ -310,13 +308,6 @@ bool SafariumApp::pageSwipe(const InputEvent& ev) {
     if (!swipe_.isTrackingOrAnimating() && !pane.contains({ev.x,ev.y})) return false;
     swipe_.setStageWidth(pane.w);
     auto& slot = webTabs_[bar_.selected];
-    if (ev.phase == ScrollPhase::MayBegin || ev.phase == ScrollPhase::Began) {
-        if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && slot.tab && pane.contains({ev.x, ev.y})) {
-            const float zoom = std::max(.25f, zoomPercent_ * .01f);
-            slot.tab->probeScrollState(int(std::round((ev.x - pane.x) / zoom)),
-                                       int(std::round((ev.y - pane.y) / zoom)));
-        }
-    }
     if (ev.phase == ScrollPhase::Began || ev.phase == ScrollPhase::Ended || ev.phase == ScrollPhase::MomentumEnded)
         updatePageMetrics(slot);
     return swipe_.input(ev,gestureTime());

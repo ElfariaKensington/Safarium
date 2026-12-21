@@ -2420,8 +2420,6 @@ void BrowserToolbar::updateButtonTracking(float dt) {
             else value += clampf(target - value, -step, step);
         };
         approach(lightGlyphs_, inside);
-        for (int i = 0; i < 3; ++i)
-            approach(lightGrowth_[i], inside && hover_ == Hit{Part::Light, i} && down_.part == Part::Empty);
     }
     const auto* pressedGroup = actionGroupFor(down_.part);
     const bool tracksMenu = down_.part == Part::Nav || actionItem(down_) == CustomToolbarItem::newTab;
@@ -3124,18 +3122,9 @@ void BrowserToolbar::drawWindowLights(const ElementContext& c, DrawList& out) co
         const auto first = out.uiMainRects.size();
         drawTrafficLights(c, out, lights.offsetX, lights.offsetY, glyphs, &lights, active_, pressed, false);
         if (lights.drawLight) return;
-        // Grow only the hovered disc around its center. The hit targets stay fixed.
-        for (auto j = first; j < out.uiMainRects.size(); ++j) {
-            auto& disc = out.uiMainRects[j];
-            const int i = std::clamp(int(std::round((disc.x - lights.offsetX) / std::max(1.f, lights.spacing))), 0, 2);
-            const float grow = lightGrowth_[i];
-            disc.x -= grow;
-            disc.y -= grow;
-            disc.w += 2 * grow;
-            disc.h += 2 * grow;
-            disc.radius += grow;
-            disc.fillColor.w *= opacity;
-        }
+        // Keep the control diameter stable when the group's glyphs fade in.
+        for (auto j = first; j < out.uiMainRects.size(); ++j)
+            out.uiMainRects[j].fillColor.w *= opacity;
     };
     if (lights.drawLight) return draw(lightGlyphs_ > 0, 1);
     if (lightGlyphs_ < 1) draw(false, 1);

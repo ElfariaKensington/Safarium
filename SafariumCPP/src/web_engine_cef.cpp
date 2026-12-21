@@ -1646,8 +1646,10 @@ public:
                 double hSum = 0.0;
                 float hMax = 0.0f, hMin = 255.0f;
                 int hCnt = 0;
-                for (int y = hy0; y < hy1; y += 2) {
-                    for (int x = hx0; x < hx1; x += 2) {
+                const int stepY = std::max(2, (hy1 - hy0) / 72);
+                const int stepX = std::max(2, (hx1 - hx0) / 192);
+                for (int y = hy0; y < hy1; y += stepY) {
+                    for (int x = hx0; x < hx1; x += stepX) {
                         const uint8_t* px = pendingPixels_.data() + (static_cast<size_t>(y) * width + x) * 4;
                         float lum = 0.114f * px[0] + 0.587f * px[1] + 0.299f * px[2];
                         hSum += lum;
@@ -2864,6 +2866,14 @@ public:
             }
         }
     }
+
+#ifndef __APPLE__
+    void exitHTMLFullscreen() override {
+        if (auto browser = client_->browser()) {
+            if (auto host = browser->GetHost()) host->ExitFullscreen(true);
+        }
+    }
+#endif
 
     bool consumeFrame(lg::Image& outImage) override {
         return client_->consumeFrame(outImage);

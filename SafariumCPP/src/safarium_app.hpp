@@ -127,6 +127,7 @@ struct WebTabSlot {
     int findActive = 0;
     int findTotal = 0;
     int lastResizeW = 0, lastResizeH = 0;
+    float lastResizeScale = 0.f;
     bool readerMode = false;
     lg::CursorShape cursorShape = lg::CursorShape::Arrow;
     std::string pickerHost;
@@ -1024,6 +1025,7 @@ private:
     lg::Rect webBounds(bool targetLayout = false) const;
     lg::Rect pageBannerBounds() const;
     float lastBannerHeight_ = 0;
+    float webDeviceScale() const;
     void resizeWebTabs();
     void updateFindQuery();
     uint64_t findTabId_ = 0;

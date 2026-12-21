@@ -1402,6 +1402,14 @@ void SafariumApp::setupToolbar() {
             resetGestures();
             if (fullscreenHost_) {
                 uint64_t selSid = (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) ? webTabs_[bar_.selected].slotId : 0;
+#ifndef __APPLE__
+                const auto fullscreenSid = fullscreenHost_->fullscreenTabSlotId();
+                if (fullscreenSid && fullscreenSid != selSid) {
+                    const int previous = findTabIndexBySlotId(fullscreenSid);
+                    if (previous >= 0 && webTabs_[previous].tab)
+                        fullscreenHost_->requestUserExit(webTabs_[previous].tab.get());
+                }
+#endif
                 fullscreenHost_->onActiveTabChanged(selSid);
             } else if (webFullscreen_ && findTabIndexBySlotId(fullscreenSlot_) != bar_.selected) {
                 setWebFullscreen(false);
@@ -2966,11 +2974,30 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
     };
     cbs.onStartDragging = [this, sid](const DragData& data, uint32_t allowedOps,
                                       const Image& dragImg, Vec2 hotspot, int x, int y) -> bool {
+        const auto sourceWindow = tabWindowHandle_ ? tabWindowHandle_ : focusedTabWindow();
+        const auto sourceWebBounds = webBounds();
         return startDragSession(data, allowedOps, dragImg ? &dragImg : nullptr, hotspot,
-            [this, sid, x, y](uint32_t performedOp) {
+            [this, sid, x, y, sourceWindow, sourceWebBounds](uint32_t performedOp) {
                 int idx = findTabIndexBySlotId(sid);
                 if (idx >= 0 && idx < int(webTabs_.size()) && webTabs_[idx].tab) {
-                    webTabs_[idx].tab->dragSourceEnded(x, y, performedOp);
+                    int endX = x, endY = y;
+#ifdef _WIN32
+                    auto window = reinterpret_cast<HWND>(sourceWindow);
+                    POINT cursor{};
+                    if (window && GetCursorPos(&cursor) && ScreenToClient(window, &cursor)) {
+                        const float scale = GetDpiForWindow(window) / 96.f;
+                        if (scale > 0) {
+                            endX = int(std::round(cursor.x / scale - sourceWebBounds.x));
+                            endY = int(std::round(cursor.y / scale - sourceWebBounds.y));
+                        }
+                    }
+#else
+                    if (auto point = tabDropPointInWindow(sourceWindow)) {
+                        endX = int(std::round(point->x - sourceWebBounds.x));
+                        endY = int(std::round(point->y - sourceWebBounds.y));
+                    }
+#endif
+                    webTabs_[idx].tab->dragSourceEnded(endX, endY, performedOp);
                     webTabs_[idx].tab->dragSourceSystemEnded();
                 }
             });
@@ -2994,7 +3021,7 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url) {
     if (!slot.tab) {
         auto cbs = callbacksForTab(sid);
         cbs.startActive = (index == bar_.selected);
-        slot.tab = WebEngine::shared().createTab(url, w, h, 2.0f, std::move(cbs));
+        slot.tab = WebEngine::shared().createTab(url, w, h, webDeviceScale(), std::move(cbs));
         slot.url = url;
         slot.bgSnapshotDueAt = 0.0;
         slot.bgSnapshotRetryAt = 0.0;
@@ -4099,7 +4126,7 @@ bool SafariumApp::openDevToolsForActiveTab(int inspectX, int inspectY) {
             bar_.tabs[idx].title = "DevTools — " + title;
         }
     };
-    auto devTab = webTabs_[bar_.selected].tab->createDevToolsTab(w, h, 2.0f, std::move(cbs), inspectX, inspectY);
+    auto devTab = webTabs_[bar_.selected].tab->createDevToolsTab(w, h, webDeviceScale(), std::move(cbs), inspectX, inspectY);
     if (!devTab) return false;
 
     bar_.tabs.push_back({"DevTools — " + srcTitle, "devtools://inspector", {}});
@@ -4891,6 +4918,15 @@ Rect SafariumApp::webBounds(bool targetLayout) const {
     return {banner.x, top, banner.w, std::max(1.f, vpH_ - top)};
 }
 
+float SafariumApp::webDeviceScale() const {
+#ifdef _WIN32
+    const auto window = reinterpret_cast<HWND>(tabWindowHandle_);
+    const UINT dpi = window ? GetDpiForWindow(window) : GetDpiForSystem();
+    if (dpi) return std::max(1.f, float(dpi) / 96.f);
+#endif
+    return 2.f;
+}
+
 void SafariumApp::resizeWebTabs() {
     bar_.favoritesBarVisible = settingsStore_.data().showFavoritesBar;
     if (!bar_.favoritesBarVisible) {
@@ -4903,15 +4939,17 @@ void SafariumApp::resizeWebTabs() {
     const bool sliding = !webFullscreen_ && sidebarAnimElapsed_ < .35f;
     const int rw = int(std::round(sliding ? std::max(200.f, vpW_ - railWidth_) : web.w));
     const int rh = int(std::round(web.h));
+    const float scale = webDeviceScale();
     const uint64_t dedicatedFsSlot = (fullscreenHost_ && fullscreenHost_->isDedicatedSpaceFullscreen())
         ? fullscreenHost_->fullscreenTabSlotId() : 0;
     if (fullscreenHost_) fullscreenHost_->onBrowserWindowResized();
     for (auto& slot : webTabs_) {
         if (dedicatedFsSlot != 0 && slot.slotId == dedicatedFsSlot) continue;
-        if (slot.tab && (slot.lastResizeW != rw || slot.lastResizeH != rh)) {
+        if (slot.tab && (slot.lastResizeW != rw || slot.lastResizeH != rh || slot.lastResizeScale != scale)) {
             slot.lastResizeW = rw;
             slot.lastResizeH = rh;
-            slot.tab->resize(rw, rh, 2.f);
+            slot.lastResizeScale = scale;
+            slot.tab->resize(rw, rh, scale);
         }
     }
 }
@@ -6958,6 +6996,12 @@ void SafariumApp::onInput(const InputEvent& ev) {
             bar_.tabRect(bar_.selected).contains(pointer)) {
             pageEvent.x = clampf(ev.x, web.x, web.right() - 1.f);
             pageEvent.y = web.center().y;
+        }
+        if (webTab && web.contains({pageEvent.x, pageEvent.y}) &&
+            (ev.phase == ScrollPhase::MayBegin || ev.phase == ScrollPhase::Began)) {
+            const float zoom = std::max(.25f, zoomPercent_ * .01f);
+            webTab->probeScrollState(int(std::round((pageEvent.x - web.x) / zoom)),
+                                     int(std::round((pageEvent.y - web.y) / zoom)));
         }
         if (!bar_.editing() && !webFullscreen_ && !pinch_.active() &&
             !elastic_.isOverscrolling() && !pullRefresh_.isOwningGesture() && pageSwipe(pageEvent)) return;

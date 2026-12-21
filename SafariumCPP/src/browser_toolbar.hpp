@@ -259,7 +259,6 @@ class BrowserToolbar {
     Hit down_, hover_, menuTrigger_;
     bool active_ = true, editing_ = false, dragging_ = false;
     float lightGlyphs_ = 0;
-    float lightGrowth_[3]{};
     void drawWindowLights(const ElementContext&, DrawList&) const;
     bool recentMenu_ = false;
     bool reducedMotion_ = false;

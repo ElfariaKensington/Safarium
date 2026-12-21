@@ -21,13 +21,23 @@ import uuid
 
 READY_TITLE = "Safarium renderer ready"
 SCROLL_TITLE = "Safarium scroll ready"
+FULLSCREEN_TITLE = "Safarium video fullscreen"
+FULLSCREEN_EXIT_TITLE = "Safarium video fullscreen exited"
 
 
 class SmokePage(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         body = b'''<!doctype html><title>Pending</title>
-        <body style="min-height:2400px">Renderer smoke test<script>
-        addEventListener("scroll", () => { if (scrollY > 0) document.title = "Safarium scroll ready"; });
+        <body style="min-height:2400px">Renderer smoke test
+        <video id="video" muted playsinline style="width:64px;height:36px;position:fixed;bottom:0;left:0"></video>
+        <script>
+        let fullscreenSeen = false;
+        addEventListener("scroll", () => { if (scrollY > 0 && !fullscreenSeen) document.title = "Safarium scroll ready"; });
+        document.body.addEventListener("click", () => document.getElementById("video").requestFullscreen());
+        document.addEventListener("fullscreenchange", () => {
+            fullscreenSeen = true;
+            document.title = document.fullscreenElement ? "Safarium video fullscreen" : "Safarium video fullscreen exited";
+        });
         requestAnimationFrame(() => requestAnimationFrame(() => {
             document.title = 'Safarium renderer ready';
         }));
@@ -60,7 +70,7 @@ def wait_for_renderer(profile: pathlib.Path, url: str, process: subprocess.Popen
     raise RuntimeError(f"The browser did not reach {title} within 90 seconds")
 
 
-def test_wheel(process: subprocess.Popen) -> None:
+def find_native_window(process: subprocess.Popen):
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     windows = []
@@ -77,6 +87,7 @@ def test_wheel(process: subprocess.Popen) -> None:
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     deadline = time.monotonic() + 10
@@ -86,7 +97,10 @@ def test_wheel(process: subprocess.Popen) -> None:
             time.sleep(.2)
     if not windows:
         raise RuntimeError("The browser window did not become available for the scroll test")
-    window = windows[0]
+    return user32, windows[0]
+
+
+def test_wheel(user32, window) -> None:
     rect = wintypes.RECT()
     user32.GetClientRect(window, ctypes.byref(rect))
     center = wintypes.POINT(rect.right // 2, rect.bottom // 2)
@@ -96,6 +110,32 @@ def test_wheel(process: subprocess.Popen) -> None:
         if not user32.PostMessageW(window, 0x020a, (-30 & 0xffff) << 16, position):
             raise RuntimeError("Failed to send a fractional wheel event")
         time.sleep(.025)
+
+
+def test_fullscreen(user32, window, profile: pathlib.Path, url: str, process: subprocess.Popen) -> None:
+    rect = wintypes.RECT()
+    user32.GetClientRect(window, ctypes.byref(rect))
+    original = wintypes.RECT()
+    if not user32.GetWindowRect(window, ctypes.byref(original)):
+        raise RuntimeError("Failed to read the initial browser window geometry")
+    position = (rect.right // 2 & 0xffff) | ((rect.bottom // 2 & 0xffff) << 16)
+    for message, modifier in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
+        if not user32.PostMessageW(window, message, modifier, position):
+            raise RuntimeError("Failed to click the video fullscreen test page")
+    wait_for_renderer(profile, url, process, FULLSCREEN_TITLE)
+    if not user32.PostMessageW(window, 0x0100, 0x1b, 1):
+        raise RuntimeError("Failed to send Escape to the fullscreen window")
+    user32.PostMessageW(window, 0x0101, 0x1b, 0xc0000001)
+    wait_for_renderer(profile, url, process, FULLSCREEN_EXIT_TITLE)
+    deadline = time.monotonic() + 10
+    restored = wintypes.RECT()
+    while time.monotonic() < deadline:
+        if user32.GetWindowRect(window, ctypes.byref(restored)):
+            if all(abs(getattr(restored, edge) - getattr(original, edge)) <= 2
+                   for edge in ("left", "top", "right", "bottom")):
+                return
+        time.sleep(0.1)
+    raise RuntimeError("The browser document exited fullscreen but the native window did not restore")
 
 
 @contextlib.contextmanager
@@ -139,9 +179,12 @@ def main() -> None:
             try:
                 wait_for_renderer(profile, url, process)
                 print("The native browser loaded the loopback page and executed JavaScript.")
-                test_wheel(process)
+                user32, window = find_native_window(process)
+                test_wheel(user32, window)
                 wait_for_renderer(profile, url, process, SCROLL_TITLE)
                 print("The native window forwarded fractional wheel events to web content.")
+                test_fullscreen(user32, window, profile, url, process)
+                print("The native window entered video fullscreen and restored the document on Escape.")
             except RuntimeError:
                 with contextlib.suppress(OSError):
                     for line in log.read_text(errors="replace").splitlines():
