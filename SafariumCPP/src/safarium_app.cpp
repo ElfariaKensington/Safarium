@@ -113,6 +113,14 @@ Vec4 lerpVec4(const Vec4& a, const Vec4& b, float t) {
 // from the header sample over the first 24 points of displacement. Derive
 // the mix from position so reversing a gesture retraces the same colors.
 constexpr float toolbarRevealDistance = 24.f;
+uint64_t paintRevision(const Image& frame) {
+#ifdef LG_HAS_IMAGE_REVISION
+    return frame.revision();
+#else
+    return 0; // Older LiquidGlass builds must always read the current pixels.
+#endif
+}
+
 Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f) {
     if (pull >= toolbarRevealDistance) return background;
     if (!frame || frame.width() <= 0 || frame.height() <= 0) return background;
@@ -121,7 +129,13 @@ Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f) {
     static thread_local std::vector<uint8_t> topRows;
     std::span<const uint8_t> pixels;
     if (frame.hasNativeSurface() || frame.hasNativeBGRAStorage()) {
-        if (!frame.readTopRowsRGBA(height, topRows)) return background;
+        static thread_local uint64_t sampledRevision = 0;
+        const auto revision = paintRevision(frame);
+        if (!revision || revision != sampledRevision) {
+            sampledRevision = 0;
+            if (!frame.readTopRowsRGBA(height, topRows)) return background;
+            sampledRevision = revision;
+        }
         pixels = topRows;
     } else {
         pixels = frame.pixels();
@@ -3108,10 +3122,11 @@ void SafariumApp::updateAndPersistThumbnail(int index, bool forceDisk) {
     if (index < 0 || index >= int(bar_.tabs.size()) || index >= int(webTabs_.size())) return;
     if (!isThumbnailableTabUrl(bar_.tabs[index].address)) return;
     auto& slot = webTabs_[index];
-    if (!slot.frame || slot.failure.error() || !isMeaningfulThumbnailFrame(slot.frame)) return;
+    if (!slot.frame || slot.failure.error()) return;
     const std::string& url = bar_.tabs[index].address;
     if (!forceDisk && slot.thumbnail && slot.persistedThumbnailUrl == url) return;
     if (privateMode_) {
+        if (!isMeaningfulThumbnailFrame(slot.frame)) return;
         slot.thumbnail = downscaleThumbnail(slot.frame, 560);
         slot.persistedThumbnailUrl = url;
         return;
@@ -5707,7 +5722,10 @@ void SafariumApp::tick(float dt) {
             auto& slot = webTabs_[i];
             if (!slot.tab) continue;
             const bool consumed = slot.tab->consumeFrame(slot.frame);
-            const bool meaningful = slot.frame && isMeaningfulThumbnailFrame(slot.frame);
+            const bool snapshotDue = i != bar_.selected &&
+                ((slot.bgSnapshotDueAt > 0 && now >= slot.bgSnapshotDueAt) ||
+                 (slot.bgSnapshotRetryAt > 0 && now >= slot.bgSnapshotRetryAt));
+            const bool meaningful = (consumed || snapshotDue) && slot.frame && isMeaningfulThumbnailFrame(slot.frame);
             if (consumed && slot.frame && i == bar_.selected && !slot.isLoading &&
                 swipe_.isHoldingCommittedSnapshot() && slot.slotId == swipeDestination_.slot &&
                 (!swipeDestination_.entry || slot.entryId == swipeDestination_.entry))
@@ -8281,7 +8299,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             // the spinner gap. A separate fill starting at webR.y splits
             // the lower rim of the glass when the header differs from the canvas.
             const float pull = std::clamp(shiftY, 0.f, webR.h);
-            Vec4 chromeColor = webTopEdgeColor(slot.frame, pageBg, pull);
+            Vec4 chromeColor = webFullscreen_ ? pageBg : webTopEdgeColor(slot.frame, pageBg, pull);
             const size_t chromeIndex = out.backdropRects.size();
             const bool drawChrome = !webFullscreen_ && webR.y > 1.f && scale >= 0.99f;
             if (drawChrome)
@@ -8323,12 +8341,32 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 const int toolbarDepth = int(2 * (Metrics::kToolbarHeight - underlap));
                 const int ahead = std::min(height, 6 * toolbarDepth);
                 const size_t stride = size_t(width) * 4;
+                const float vpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
+                const float ratio = slot.viewport.height > 0 ? height * vpScale / slot.viewport.height : 2.f;
+                const int offset = int(std::round(slot.viewport.y * ratio));
+                const bool scaleChanged = std::abs(history.scale - ratio) > .01f;
+                const int dxPx = history.width == width ? int(std::round((slot.viewport.x - history.x) * ratio)) : 0;
+                if (history.slot != slot.slotId || history.navigation != slot.navigationRevision ||
+                    history.width != width || history.height != height || history.rows.size() != stride * depth ||
+                    history.previousPaint.size() != stride * ahead ||
+                    scaleChanged || std::abs(dxPx) >= width / 2 || history.zoomPercent != zoomPercent_) {
+                    history = {slot.slotId, slot.navigationRevision, width, height, offset, 0,
+                               slot.viewport.x, ratio, zoomPercent_, {}, {}};
+                    history.rows.resize(stride * depth);
+                    history.previousPaint.resize(stride * ahead);
+                }
+                // Telemetry and recoil can advance between paints. Reuse the
+                // exact scanlines but keep processing the live viewport below.
                 static thread_local std::vector<uint8_t> toolbarTopRows;
                 std::span<const uint8_t> pixels;
+                const auto revision = paintRevision(slot.frame);
+                const bool samePaint = revision && history.paintRevision == revision;
                 int pixelHeight = height;
                 if (slot.frame.hasNativeSurface() || slot.frame.hasNativeBGRAStorage()) {
                     pixelHeight = ahead;
-                    if (!slot.frame.readTopRowsRGBA(ahead, toolbarTopRows))
+                    if (samePaint)
+                        pixels = history.previousPaint;
+                    else if (!slot.frame.readTopRowsRGBA(ahead, toolbarTopRows))
                         pixels = {};
                     else
                         pixels = toolbarTopRows;
@@ -8336,27 +8374,15 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     pixels = slot.frame.pixels();
                 }
                 if (pixels.size() >= size_t(ahead) * stride) {
-                const float vpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
-                const float ratio = slot.viewport.height > 0 ? height * vpScale / slot.viewport.height : 2.f;
-                const int offset = int(std::round(slot.viewport.y * ratio));
-                const bool scaleChanged = std::abs(history.scale - ratio) > .01f;
-                const int dxPx = history.width == width ? int(std::round((slot.viewport.x - history.x) * ratio)) : 0;
-                if (history.slot != slot.slotId || history.navigation != slot.navigationRevision ||
-                    history.width != width || history.height != height || history.rows.size() != stride * (depth + ahead) ||
-                    scaleChanged || std::abs(dxPx) >= width / 2 || history.zoomPercent != zoomPercent_) {
-                    history = {slot.slotId, slot.navigationRevision, width, height, offset, 0,
-                               slot.viewport.x, ratio, zoomPercent_, {}, {}};
-                    history.rows.resize(stride * (depth + ahead));
-                }
                 const int x = int(std::round(slot.viewport.x * ratio));
                 const int previousX = int(std::round(history.x * ratio));
                 history.x = slot.viewport.x;
                 auto* rows = history.rows.data();
                 // CEF reports the scroll position and paints asynchronously.
                 // Align overlapping scanlines before advancing the cached strip.
-                auto* previous = rows + depth * stride;
+                auto* previous = history.previousPaint.data();
                 int delta = offset - history.offset;
-                const bool changed = std::memcmp(previous, pixels.data(), ahead * stride) != 0;
+                const bool changed = !samePaint && std::memcmp(previous, pixels.data(), ahead * stride) != 0;
                 bool matched = false;
                 // A fixed sidebar stays in screen coordinates. Exclude unchanged
                 // edge columns from motion matching and extend only their top
@@ -8364,11 +8390,20 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 auto fixedEdge = [&](bool right) {
                     int span = width / 4;
                     for (int y = 0; y < ahead && span; ++y) {
-                        while (span) {
-                            const size_t at = y * stride + (right ? width - span : 0) * 4;
-                            if (std::memcmp(previous + at, pixels.data() + at, span * 4) == 0) break;
-                            span = std::max(0, span - 8);
+                        auto agrees = [&](int n) {
+                            const size_t at = y * stride + (right ? width - n : 0) * 4;
+                            return std::memcmp(previous + at, pixels.data() + at, n * 4) == 0;
+                        };
+                        if (agrees(span)) continue;
+                        // Prefix/suffix equality is monotonic. Find the same
+                        // eight-pixel decrement without rescanning every size.
+                        int lo = 0, hi = (span + 7) / 8;
+                        while (hi - lo > 1) {
+                            const int mid = (lo + hi) / 2;
+                            if (agrees(span - mid * 8)) hi = mid;
+                            else lo = mid;
                         }
+                        span = std::max(0, span - 8 * hi);
                     }
                     return span;
                 };
@@ -8431,7 +8466,13 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     if (!settingsStore_.data().refractiveGlassToolbar)
                         history.defaultReflection.stripChanged();
                 }
-                if (changed) std::memcpy(previous, pixels.data(), ahead * stride);
+                if (changed) {
+                    if (pixels.data() == toolbarTopRows.data())
+                        history.previousPaint.swap(toolbarTopRows);
+                    else
+                        std::memcpy(previous, pixels.data(), ahead * stride);
+                }
+                history.paintRevision = revision;
                 // Translate the retained rows and live page together. During a
                 // bottom bounce the live frame can cover the entire toolbar.
                 const float seam = webR.y + shiftY;

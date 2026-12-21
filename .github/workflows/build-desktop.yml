@@ -153,7 +153,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: 566810ef8133b0f9d9547784fa1430051194c825
+          ref: d004a968f74e767a98350c8335e6cae8832aa611
           path: LiquidGlassCPP
 
       - name: Cache Windows CEF

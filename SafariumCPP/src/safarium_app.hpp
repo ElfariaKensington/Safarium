@@ -955,6 +955,8 @@ private:
         ToolbarRows retained;
         lg::Image headerColors;
         DefaultToolbarReflection defaultReflection;
+        std::vector<uint8_t> previousPaint;
+        uint64_t paintRevision = 0;
     } toolbarHistory_;
     // A pinch can move content above the CEF viewport without a scroll paint.
     struct ToolbarZoomSource {

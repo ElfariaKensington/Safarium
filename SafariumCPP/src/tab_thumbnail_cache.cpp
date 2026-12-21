@@ -58,7 +58,15 @@ bool isMeaningfulThumbnailFrame(const lg::Image& image) {
     const int h = image.height();
     if (!image || w < 4 || h < 4) return false;
     if (image.hasNativeSurface()) return image.sampleMeaningful();
+    // CEF supplies premultiplied BGRA on Windows. Sample the original
+    // channels directly instead of materializing an RGBA viewport.
+#ifdef LG_HAS_IMAGE_REVISION
+    const bool bgra = image.hasNativeBGRAStorage();
+    const auto px = bgra ? image.bgraPixels() : image.pixels();
+#else
+    constexpr bool bgra = false;
     const auto px = image.pixels();
+#endif
     if (px.size() < size_t(w) * size_t(h) * 4u) return false;
     const int stepX = std::max(1, w / 28);
     const int stepY = std::max(1, h / 28);
@@ -67,7 +75,8 @@ bool isMeaningfulThumbnailFrame(const lg::Image& image) {
     for (int y = 0; y < h; y += stepY) {
         for (int x = 0; x < w; x += stepX) {
             const size_t off = (size_t(y) * size_t(w) + size_t(x)) * 4u;
-            const double luma = 0.299 * px[off + 0] + 0.587 * px[off + 1] + 0.114 * px[off + 2];
+            const double luma = 0.299 * px[off + (bgra ? 2 : 0)] + 0.587 * px[off + 1] +
+                                0.114 * px[off + (bgra ? 0 : 2)];
             sum += luma;
             sumSq += luma * luma;
             ++count;
@@ -82,12 +91,19 @@ bool isMeaningfulThumbnailFrame(const lg::Image& image) {
 lg::Image downscaleThumbnail(const lg::Image& source, int maxWidth) {
     const int sw = source.width();
     const int sh = source.height();
+#ifdef LG_HAS_IMAGE_REVISION
+    const bool bgra = source.hasNativeBGRAStorage();
+    const auto src = bgra ? source.bgraPixels() : source.pixels();
+#else
+    constexpr bool bgra = false;
     const auto src = source.pixels();
+#endif
+    const auto format = bgra ? lg::PixelFormat::PremultipliedBGRA8 : lg::PixelFormat::PremultipliedRGBA8;
     if (!source || sw <= 0 || sh <= 0 || src.size() < size_t(sw) * size_t(sh) * 4u) return {};
     maxWidth = std::max(32, maxWidth);
     if (sw <= maxWidth) {
         // Return a detached immutable copy so future CEF outImage.update() calls never mutate it.
-        return lg::Image::fromPixels(sw, sh, src, lg::PixelFormat::PremultipliedRGBA8);
+        return lg::Image::fromPixels(sw, sh, src, format);
     }
     const int dw = maxWidth;
     const int dh = std::max(1, int(std::lround(double(sh) * double(dw) / double(sw))));
@@ -116,7 +132,7 @@ lg::Image downscaleThumbnail(const lg::Image& source, int maxWidth) {
             dst[di + 3] = uint8_t(a / n);
         }
     }
-    return lg::Image::fromPixels(dw, dh, dst, lg::PixelFormat::PremultipliedRGBA8);
+    return lg::Image::fromPixels(dw, dh, dst, format);
 }
 
 std::string thumbnailUrlCacheKey(const std::string& url) {

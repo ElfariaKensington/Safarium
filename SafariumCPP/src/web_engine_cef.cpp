@@ -1038,6 +1038,15 @@ public:
         rawFrameObserver_ = std::move(observer);
     }
 
+    // Under mu_, a consumed Windows paint belongs to the displayed image.
+    // pendingPixels_ is then spare capacity, never the source of a snapshot.
+    std::span<const uint8_t> currentPixelsLocked() const {
+#if defined(_WIN32) && defined(LG_HAS_IMAGE_REVISION)
+        if (!frameDirty_) return displayedFrame_.bgraPixels();
+#endif
+        return pendingPixels_;
+    }
+
     bool copyCurrentFrameBGRA(std::vector<uint8_t>& outBgra, int& outWidthPx, int& outHeightPx) const {
         std::shared_ptr<lg::NativeImageSurface> surf;
         int w = 0, h = 0;
@@ -1051,12 +1060,13 @@ public:
                 const size_t expected = (pendingW_ > 0 && pendingH_ > 0)
                     ? static_cast<size_t>(pendingW_) * static_cast<size_t>(pendingH_) * 4
                     : 0;
-                if (expected == 0 || pendingPixels_.size() < expected) {
+                const auto pixels = currentPixelsLocked();
+                if (expected == 0 || pixels.size() < expected) {
                     outBgra.clear();
                     outWidthPx = outHeightPx = 0;
                     return false;
                 }
-                outBgra.assign(pendingPixels_.begin(), pendingPixels_.begin() + static_cast<std::ptrdiff_t>(expected));
+                outBgra.assign(pixels.begin(), pixels.begin() + static_cast<std::ptrdiff_t>(expected));
                 outWidthPx = pendingW_;
                 outHeightPx = pendingH_;
                 return true;
@@ -1098,11 +1108,23 @@ public:
                 h = pendingH_;
                 frameDirty_ = false;
             } else {
+#if defined(_WIN32) && defined(LG_HAS_IMAGE_REVISION)
+                if (!frameDirty_) {
+                    if (!needsHydrate || !displayedFrame_) return false;
+                    outImage = displayedFrame_;
+                    return true;
+                }
+                if (!outImage.exchangeBGRA(pendingW_, pendingH_, pendingPixels_)) return false;
+                displayedFrame_ = outImage;
+                frameDirty_ = false;
+                return true;
+#else
                 if ((!frameDirty_ && !needsHydrate) || pendingPixels_.empty()) return false;
                 local.swap(pendingPixels_);
                 w = pendingW_;
                 h = pendingH_;
                 frameDirty_ = false;
+#endif
             }
         }
         if (w <= 0 || h <= 0) return false;
@@ -1186,7 +1208,7 @@ public:
 
     void armNavigationPaintHold() {
         std::lock_guard<std::mutex> lk(mu_);
-        if ((!pendingPixels_.empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
+        if ((!currentPixelsLocked().empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
             navigationPendingCommit_ = true;
             paintHoldStartedAt_ = std::chrono::steady_clock::now();
             deferredBlankPixels_.clear();
@@ -1293,7 +1315,7 @@ public:
             dark = darkMode_;
             hasCapturedBackgroundFrame_ = false;
             navigationPendingCommit_ = false;
-            if ((!pendingPixels_.empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
+            if ((!currentPixelsLocked().empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
                 holdDepartingFrame_ = true;
                 paintHoldStartedAt_ = std::chrono::steady_clock::now();
                 deferredBlankPixels_.clear();
@@ -1628,7 +1650,7 @@ public:
         bool rehideAfterSnapshot = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if ((navigationPendingCommit_ || holdDepartingFrame_) && !pendingPixels_.empty()) {
+            if ((navigationPendingCommit_ || holdDepartingFrame_) && !currentPixelsLocked().empty()) {
                 const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - paintHoldStartedAt_).count();
                 if (incomingStdDev <= 1.8f && elapsedMs < 2500) {
@@ -1727,7 +1749,7 @@ public:
                  (std::abs(ss.width - vr.width) > 2 || std::abs(ss.height - vr.height) > 2)));
             if (letterboxed) {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (pendingSurface_ || !pendingPixels_.empty()) return;
+                if (pendingSurface_ || !currentPixelsLocked().empty()) return;
             }
         }
         const bool sampleBand = !pinchInteractionActive_.load() || !hasHeadingBandSample_;
@@ -1738,7 +1760,7 @@ public:
         bool rehideAfterSnapshot = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if ((navigationPendingCommit_ || holdDepartingFrame_) && (!pendingPixels_.empty() || pendingSurface_)) {
+            if ((navigationPendingCommit_ || holdDepartingFrame_) && (!currentPixelsLocked().empty() || pendingSurface_)) {
                 const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - paintHoldStartedAt_).count();
                 if (stats.stdDev <= 1.8f && elapsedMs < 2500) {
@@ -2200,7 +2222,7 @@ public:
             dark = darkMode_;
             hasCapturedBackgroundFrame_ = false;
             navigationPendingCommit_ = false;
-            if ((!pendingPixels_.empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
+            if ((!currentPixelsLocked().empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
                 holdDepartingFrame_ = true;
                 paintHoldStartedAt_ = std::chrono::steady_clock::now();
                 deferredBlankPixels_.clear();
@@ -2296,6 +2318,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             frameDirty_ = false;
             pendingPixels_.clear();
+            displayedFrame_ = {};
             pendingSurface_.reset();
             navigationPendingCommit_ = false;
             holdDepartingFrame_ = false;
@@ -2356,6 +2379,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             pendingPixels_.clear();
+            displayedFrame_ = {};
             pendingSurface_.reset();
             frameDirty_ = false;
             hasHeadingBandSample_ = false;
@@ -2729,6 +2753,7 @@ private:
     WebTab::RawFrameObserver rawFrameObserver_;
     CefRefPtr<CefBrowser> inspectedPage_;
     std::vector<uint8_t> pendingPixels_;
+    lg::Image displayedFrame_;
     std::shared_ptr<lg::NativeImageSurface> pendingSurface_;
     int pendingW_ = 0;
     int pendingH_ = 0;

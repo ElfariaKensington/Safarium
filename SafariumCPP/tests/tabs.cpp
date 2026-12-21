@@ -1503,6 +1503,18 @@ int main() {
             check(!safarium::isMeaningfulThumbnailFrame(blankImg),
                   "Solid white blank frame is rejected as a thumbnail");
 
+            // At this contrast only red crosses the luminance threshold.
+            // Swapping BGRA and RGBA would invert both results.
+            std::vector<uint8_t> bands(64 * 40 * 4, 255);
+            for (size_t i = 0; i < bands.size() / 2; i += 4) bands[i + 2] = 235;
+            auto bgra = lg::Image::fromPixels(64, 40, bands, lg::PixelFormat::PremultipliedBGRA8);
+            check(safarium::isMeaningfulThumbnailFrame(bgra), "BGRA red contrast survives sparse sampling");
+            auto small = safarium::downscaleThumbnail(bgra, 32);
+            check(small.pixels()[0] == 235 && small.pixels()[2] == 255, "BGRA downscale preserves channels");
+            for (size_t i = 0; i < bands.size(); i += 4) std::swap(bands[i], bands[i + 2]);
+            bgra.update(bands, lg::PixelFormat::PremultipliedBGRA8);
+            check(!safarium::isMeaningfulThumbnailFrame(bgra), "BGRA blue contrast stays below threshold");
+
             const int rw = 1120, rh = 700;
             std::vector<uint8_t> rich(size_t(rw) * size_t(rh) * 4u, 255);
             for (int y = 0; y < rh; ++y) {
