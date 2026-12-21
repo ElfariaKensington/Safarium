@@ -219,9 +219,18 @@ std::string fitOverviewCardTitle(lg::Renderer& renderer, const std::string& titl
     if (title.empty() || maxWidthPt <= 0.f) return {};
     constexpr float kSize = 12.0f;
     constexpr lg::FontWeight kWeight = lg::FontWeight::Semibold;
-    if (renderer.measureTextWidth(title, kSize, kWeight) <= maxWidthPt) return title;
+    auto measure = [&](const std::string& value) {
+        const float width = renderer.measureTextWidth(value, kSize, kWeight);
+        if (width > 0.f || value.empty()) return width;
+        // A renderer without initialized fonts can report zero in headless builds.
+        const auto count = std::count_if(value.begin(), value.end(), [](unsigned char ch) {
+            return (ch & 0xC0u) != 0x80u;
+        });
+        return static_cast<float>(count) * kSize * .52f;
+    };
+    if (measure(title) <= maxWidthPt) return title;
     const std::string ell = "\xE2\x80\xA6"; // U+2026 ellipsis
-    const float ellW = renderer.measureTextWidth(ell, kSize, kWeight);
+    const float ellW = measure(ell);
     if (ellW >= maxWidthPt) return ell;
     // Binary search on UTF-8 codepoint boundaries for fast exact fitting.
     std::vector<size_t> cuts;
@@ -233,7 +242,7 @@ std::string fitOverviewCardTitle(lg::Renderer& renderer, const std::string& titl
     size_t lo = 0, hi = cuts.size() - 1;
     while (lo + 1 < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (renderer.measureTextWidth(title.substr(0, cuts[mid]), kSize, kWeight) + ellW <= maxWidthPt)
+        if (measure(title.substr(0, cuts[mid])) + ellW <= maxWidthPt)
             lo = mid;
         else
             hi = mid;

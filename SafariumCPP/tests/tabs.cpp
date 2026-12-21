@@ -972,8 +972,13 @@ int main() {
         check(field.value() == "https://www.apple.com/", "Option+Backspace deletes previous word");
         send(field, KeyCode::Backspace, 0, false, true, false, false);
         check(field.value() == "https://www.apple.", "Ctrl+Backspace deletes previous word");
+#ifdef __APPLE__
         send(field, 0, 'w', false, true, false, false);
         check(field.value() == "https://www.", "Ctrl+W deletes previous word");
+#else
+        send(field, KeyCode::Backspace, 0, false, true, false, false);
+        check(field.value() == "https://www.", "Ctrl+Backspace deletes the next previous word");
+#endif
         send(field, KeyCode::LeftArrow, 0, true, false, false, true);
         check(field.editor.selectedText() == "www.", "Option+Shift+Left selects previous word");
         send(field, KeyCode::ForwardDelete, 0, true, false, false, false);

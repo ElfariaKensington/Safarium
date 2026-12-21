@@ -29,6 +29,8 @@ jobs:
     name: macOS arm64 (Safarium)
     runs-on: xcode-27
     timeout-minutes: 45
+    env:
+      SAFARIUM_CI_ADHOC_SIGNING: "1"
 
     steps:
       - name: Checkout Safarium
@@ -93,7 +95,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
+          ref: d4f0e59b2e77be1b73a6e37b1e3213408be7146e
           path: LiquidGlassCPP
+
+      - name: Apply Safarium glass rendering changes
+        run: git -C LiquidGlassCPP apply --index --unidiff-zero ../SafariumCPP/cmake/liquid-glass-rendering.patch
 
       - name: Cache Windows CEF
         id: cache-cef
@@ -198,7 +204,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
+          ref: d4f0e59b2e77be1b73a6e37b1e3213408be7146e
           path: LiquidGlassCPP
+
+      - name: Apply Safarium glass rendering changes
+        run: git -C LiquidGlassCPP apply --index --unidiff-zero ../SafariumCPP/cmake/liquid-glass-rendering.patch
 
       - name: Install Linux build dependencies
         run: |

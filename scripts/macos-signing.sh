@@ -2,6 +2,11 @@
 # Keep the certificate selector local. Never silently change the designated
 # requirement when a keychain is locked or a certificate needs renewal.
 safarium_signing_identity() {
+    # Hosted CI builds have no local development certificate.
+    if [[ "${SAFARIUM_CI_ADHOC_SIGNING:-0}" == 1 ]]; then
+        printf '%s\n' '-'
+        return 0
+    fi
     local dir="$HOME/Library/Application Support/SafariumBuild"
     local pin="$dir/signing-identity" available identity
     available=$(/usr/bin/security find-identity -v -p codesigning |
