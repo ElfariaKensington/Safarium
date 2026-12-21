@@ -60,8 +60,14 @@ void SafariumApp::setupCustomization() {
     };
     auto persist = [this] {
         settingsStore_.save();
-        ++profile_->extensionsRevision;
-        refreshExtensionButtons();
+        // A layout change does not change the installed extension registry.
+        // Keep popovers and in-progress drags in the other mode untouched.
+        layoutExtensionButtons(extensionLayout());
+        for (auto* window : profile_->browserWindows) {
+            if (window == this || window->privateMode_ != privateMode_) continue;
+            window->setExtensionPopoverIdx(-1);
+            window->layoutExtensionButtons(extensionLayout());
+        }
     };
     customizeSheet_.extensionAt = [this](Vec2 point) -> std::optional<std::string> {
         auto* ext = toolbarExtensionForSlot(bar_.extensions.hit(point));
@@ -73,22 +79,46 @@ void SafariumApp::setupCustomization() {
         if (!visible) hidden.push_back(id);
         persist();
     };
-    customizeSheet_.placeExtension = [this, persist](const std::string& id, Vec2 point) {
-        auto& layout = extensionLayout();
+    customizeSheet_.dragNative = [this](std::optional<ToolbarItem> item, std::optional<Vec2> destination) {
+        bar_.draggedItem = item;
+        bar_.dragDestination = destination;
+    };
+    // Logical slots may interleave several visual groups. Only compare centers
+    // in the destination group, keeping the other groups in their own order.
+    auto placement = [this](const std::string& id, Vec2 point) {
+        auto layout = extensionLayout();
         std::erase(layout.hidden, id);
         auto& zone = layout.zones[id];
+        auto current = std::find(toolbarExtIDs_.begin(), toolbarExtIDs_.end(), id);
+        if (current != toolbarExtIDs_.end()) zone = bar_.extensionZones[current - toolbarExtIDs_.begin()];
         zone = bar_.extensionDropZone(point.x, zone);
         layout.order.clear();
         bool inserted = false;
         for (int i = 0; i < int(toolbarExtIDs_.size()); ++i) {
             if (toolbarExtIDs_[i] == id) continue;
-            if (!inserted && point.x < bar_.extensions.cell(i).center().x) {
+            if (!inserted && bar_.extensionZones[i] == zone && point.x < bar_.extensions.cell(i).center().x) {
                 layout.order.push_back(id);
                 inserted = true;
             }
             layout.order.push_back(toolbarExtIDs_[i]);
         }
         if (!inserted) layout.order.push_back(id);
+        return layout;
+    };
+    customizeSheet_.previewExtensionDrop = [this, placement](const std::string& id, std::optional<Vec2> point) {
+        auto preview = point ? placement(id, *point) : extensionLayout();
+        if (!point) preview.hidden.push_back(id);
+        layoutExtensionButtons(preview, id);
+    };
+    customizeSheet_.endExtensionPreview = [this](const std::string& id, Vec2 from) {
+        layoutExtensionButtons(extensionLayout());
+        auto it = std::find(toolbarExtIDs_.begin(), toolbarExtIDs_.end(), id);
+        if (it == toolbarExtIDs_.end() || prefersReducedMotion()) return;
+        auto slot = it - toolbarExtIDs_.begin();
+        bar_.extensions.buttons[slot].movement.start(from - bar_.extensions.cell(slot).center());
+    };
+    customizeSheet_.placeExtension = [this, placement, persist](const std::string& id, Vec2 point) {
+        extensionLayout() = placement(id, point);
         persist();
     };
     customizeSheet_.resetExtensions = [this, persist] { extensionLayout() = {}; persist(); };

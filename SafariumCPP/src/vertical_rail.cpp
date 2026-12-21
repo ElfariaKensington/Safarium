@@ -375,8 +375,6 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
         pressed_ = row;
         pressOrigin_ = pointer_;
         dragStartY_ = dragY_ = rows_[row].y;
-        shine_ = {};
-        shine_.update(railTabSurface(rows_[row]), pointer_);
         range_ = event.shift;
         modified_ = range_ || event.cmd || event.ctrl;
         return true;
@@ -391,9 +389,6 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
                 std::iota(dragOrder_.begin(), dragOrder_.end(), 0);
             }
             if (dragging_) updateDrag(toolbar);
-            auto surface = rows_[pressed_];
-            if (dragging_) surface.y = dragY_;
-            shine_.update(railTabSurface(surface), pointer_);
             return true;
         }
         if (capture_ != Capture::none) return true;
@@ -464,7 +459,7 @@ void VerticalRail::drawRow(const ElementContext& c, DrawList& out, const Browser
     const bool pressed = capture_ == Capture::row && index == pressed_;
     if (pressed || (index == toolbar.selected && !toolbar.multiSelection().contains(index))) {
         drawTabSurface(c, out, circle, !dragging_ && index == hovered_, false, false,
-                       isStart(tab), {}, !dragging_ && pressed, false, clip, &shine_);
+                       isStart(tab), {}, false, false, clip);
     } else {
         out.uiMainRects.push_back(makeRectCmd(c, circle, 15, fill, border, stroke, {}, 0, 0, clip));
     }

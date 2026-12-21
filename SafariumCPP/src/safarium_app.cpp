@@ -865,30 +865,44 @@ void SafariumApp::refreshExtensionButtons() {
             if (auto image = loadImageFile(ext.iconPath)) images_[key] = std::move(image);
         }
     }
+    layoutExtensionButtons(extensionLayout());
+}
+
+void SafariumApp::layoutExtensionButtons(const ExtensionToolbarLayout& layout, const std::string& placeholder) {
+    std::vector<Rect> oldCells;
+    for (int i = 0; i < int(toolbarExtIDs_.size()); ++i) oldCells.push_back(bar_.extensions.cell(i));
+    auto oldButtons = std::move(bar_.extensions.buttons);
+    auto oldIDs = std::move(toolbarExtIDs_);
     bar_.extensions.buttons.clear();
     bar_.extensionZones.clear();
     toolbarExtIDs_.clear();
     {
         std::vector<const InstalledExtension*> enabledExts;
         for (const auto& e : extensionStore_.extensions()) {
-            const auto& hidden = extensionLayout().hidden;
+            const auto& hidden = layout.hidden;
             if (e.enabled && (!privateMode_ || e.allowInPrivate) &&
                 std::find(hidden.begin(), hidden.end(), e.id) == hidden.end()) enabledExts.push_back(&e);
         }
-        const auto& order = extensionLayout().order;
+        const auto& order = layout.order;
         std::stable_sort(enabledExts.begin(), enabledExts.end(), [&](auto a, auto b) {
             return std::find(order.begin(), order.end(), a->id) < std::find(order.begin(), order.end(), b->id);
         });
         for (int i = 0; i < (int)enabledExts.size(); ++i) {
             std::string extId = enabledExts[i]->id;
             toolbarExtIDs_.push_back(extId);
-            auto& zones = extensionLayout().zones;
+            auto& zones = layout.zones;
             auto zone = zones.find(extId);
             bar_.extensionZones.push_back(zone == zones.end() ? "leftOfAddressBar" : zone->second);
             ToolbarButton b;
+            b.placeholder = extId == placeholder;
             b.size = 16.0f;
             b.opticalOffset = {0.0f, 0.0f};
-            b.badge = "";
+            auto previous = std::find(oldIDs.begin(), oldIDs.end(), extId);
+            if (previous != oldIDs.end()) {
+                const auto& old = oldButtons[previous - oldIDs.begin()];
+                b.badge = old.badge;
+                b.badgeColor = old.badgeColor;
+            }
             b.toolTip = enabledExts[i]->name;
             b.artwork = [this, extId](const ElementContext& c, DrawList& out, Rect r, float a) {
                 auto it = images_.find("ext_ico:" + extId);
@@ -908,6 +922,18 @@ void SafariumApp::refreshExtensionButtons() {
         }
     }
     bar_.layout(vpW_, vpH_);
+    if (prefersReducedMotion()) return;
+    for (int i = 0; i < int(toolbarExtIDs_.size()); ++i) {
+        auto previous = std::find(oldIDs.begin(), oldIDs.end(), toolbarExtIDs_[i]);
+        if (previous == oldIDs.end()) continue;
+        auto j = previous - oldIDs.begin();
+        auto cell = bar_.extensions.cell(i);
+        if (oldCells[j].w <= 0 || cell.w <= 0) continue;
+        auto& motion = bar_.extensions.buttons[i].movement;
+        motion = oldButtons[j].movement;
+        auto delta = oldCells[j].center() - cell.center();
+        if (delta.lenSq() > .01f) motion.start(delta + motion.offset());
+    }
 }
 
 void SafariumApp::setupToolbar() {
@@ -1935,7 +1961,7 @@ void SafariumApp::openWebContextMenu(const WebContextMenuParams& params) {
         items.push_back({"Print Page…", 113});
         items.push_back({});
         items.push_back({"Inspect Element", 110});
-        openWebMenu(webContextMenu_, std::move(items), point, {vpW_, vpH_}, darkMode_ || profile_->darkMenus, rendererRef_);
+        openWebMenu(webContextMenu_, std::move(items), point, {vpW_, vpH_}, darkMode_, rendererRef_);
         return;
     }
     if (!params.selectionText.empty()) {
@@ -1963,7 +1989,7 @@ void SafariumApp::openWebContextMenu(const WebContextMenuParams& params) {
     items.push_back({"Save Page as PDF…", 109, true});
     items.push_back({"Inspect Element", 110, true});
 
-    openWebMenu(webContextMenu_, std::move(items), point, {vpW_, vpH_}, darkMode_ || profile_->darkMenus, rendererRef_);
+    openWebMenu(webContextMenu_, std::move(items), point, {vpW_, vpH_}, darkMode_, rendererRef_);
 }
 
 void SafariumApp::triggerWebContextMenuAction(int actionId) {
@@ -2419,6 +2445,10 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         if (host.empty() || host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string::npos) return;
         if (!cacheFavicon(host, png)) return;
         if (privateMode_) return;
+        const auto& favicon = images_.at("ico:" + host);
+        if (isTouchArtworkSize(favicon.width(), favicon.height()) &&
+            !images_.contains("touch:" + host) && !profile_->sharedImages.contains("touch:" + host))
+            acceptFavoriteIcon(host, png, {}, true);
         auto dir = std::filesystem::path(safariumCacheDir()) / "Favicons";
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -4834,7 +4864,7 @@ void SafariumApp::drawDomainIcon(const ElementContext& ctx, DrawList& out, Rende
     const auto* art = info != touchArtwork_.end() ? &info->second : nullptr;
     if (it != images_.end() && it->second) {
         const bool opaqueArt = useTouchArtwork && art && art->opaque;
-        Vec4 cardFill = opaqueArt ? Vec4{} : Vec4::rgba(1, 1, 1, 0.96f * alpha);
+        Vec4 cardFill = opaqueArt ? Vec4{} : Vec4::rgba(1, 1, 1, (useTouchArtwork ? 1.f : .96f) * alpha);
         if (!opaqueArt)
             rectVec.push_back(makeRectCmd(ctx, r, radius, cardFill, {}, 0.0f, {}, 0, 0, clip));
         ImageStyle st;
@@ -4987,6 +5017,7 @@ void SafariumApp::onSystemPreferencesChanged(const SystemPreferences& preference
 void SafariumApp::setDarkMode(bool dark, bool snap) {
     snap |= prefersReducedMotion();
     darkMode_ = dark;
+    refreshMenuAppearance();
     float tgt = dark ? 1.0f : 0.0f;
     if (snap) darkMix_.snap(tgt);
     else darkMix_.animateTo(tgt, 0.22f);
@@ -5583,12 +5614,11 @@ void SafariumApp::tick(float dt) {
     layoutAlternateTabs();
     separateStrip_.tick(dt);
     verticalRail_.tick(dt);
-    if (customizeSheet_.isOpen() || bar_.customizing) {
+    if (customizeSheet_.isOpen() || bar_.customizing || customizeSheet_.animatingDrag())
         customizeSheet_.tick(dt, prefersReducedMotion());
-        if (!customizeSheet_.isOpen()) {
-            bar_.customizing = false;
-            bar_.layout(vpW_, vpH_);
-        }
+    if (bar_.customizing && !customizeSheet_.isOpen()) {
+        bar_.customizing = false;
+        bar_.layout(vpW_, vpH_);
     }
     bar_.tick(dt);
     sidebarMenu_.tick(dt);
@@ -6313,6 +6343,9 @@ void SafariumApp::onInput(const InputEvent& ev) {
         }
     }
     if (ev.type == InputEvent::MouseUp) { pointerDown_ = false; mouse_ = {ev.x, ev.y}; }
+    if (customizeSheet_.commandActive()) {
+        if (customizeSheet_.input(ev, bar_)) return;
+    }
     if (popoverRelease_) {
         const bool released = ev.type == *popoverRelease_;
         const bool open = websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0;
@@ -6799,6 +6832,11 @@ void SafariumApp::onInput(const InputEvent& ev) {
     if (uiPressKind_ != 0 && ev.type == InputEvent::MouseMove) return;
     if (uiPressKind_ == 0) {
         // 2. Forward to BrowserToolbar FIRST (handles traffic lights, tabs, drag-reorder, menus, address bar, downloads!)
+        if (!webFullscreen_ && ev.type == E::MouseDown && ev.cmd &&
+            customizeSheet_.beginCommandDrag(ev, bar_, vpW_)) {
+            bar_.input(InputEvent::signal(E::Cancel));
+            return;
+        }
         if ((!webFullscreen_ || ev.type == InputEvent::KeyDown) && bar_.input(ev)) {
             if (ev.type == InputEvent::MouseDown) {
                 overviewSearchFocused_ = false;
@@ -9552,8 +9590,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         ctx.windowActive = extensions::ownsActivePanel(this);
 #endif
     ctx.displayHeadroom = displayHeadroom();
-    auto popoverCtx = ctx;
-    popoverCtx.darkMode = ctx.darkMode || profile_->darkMenus;
+    const auto& popoverCtx = ctx;
     const auto menuCtx = contextMenuAppearance(popoverCtx);
     if (privateLocked_) {
         drawPrivateLock(ctx,out,renderer);
@@ -9807,8 +9844,8 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 
     // Secondary Safarium overlays
     if (customizeSheet_.isOpen()) customizeSheet_.draw(ctx, out, renderer, bar_, contentBounds());
-    auto overlayCtx = toolbarCtx;
-    overlayCtx.darkMode = popoverCtx.darkMode || toolbarCtx.darkMode;
+    customizeSheet_.drawDrag(ctx, out, renderer);
+    const auto& overlayCtx = popoverCtx;
     drawFindBar(overlayCtx, out, renderer, themeFor(overlayCtx));
     if (!tabOverviewOpen_ && !webFullscreen_ && notifyBanner_.height() > 0)
         notifyBanner_.draw(ctx,out,renderer,tc,notifyBounds());

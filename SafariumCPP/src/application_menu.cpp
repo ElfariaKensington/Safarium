@@ -2,54 +2,14 @@
 #include "download_dock.hpp"
 #include <algorithm>
 #include <set>
-#include <string_view>
-#ifdef __APPLE__
-#include <CoreFoundation/CoreFoundation.h>
-#elif defined(_WIN32)
-#include <windows.h>
-#elif defined(__linux__)
-#include <gio/gio.h>
-#endif
 
 namespace safarium {
 using namespace lg;
 
-static bool desktopPrefersDarkMenus() {
-#ifdef __APPLE__
-    auto value = CFPreferencesCopyAppValue(CFSTR("AppleInterfaceStyle"), kCFPreferencesCurrentApplication);
-    const bool dark = value && CFEqual(value, CFSTR("Dark"));
-    if (value) CFRelease(value);
-    return dark;
-#elif defined(_WIN32)
-    DWORD light = 1, bytes = sizeof(light);
-    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes) == ERROR_SUCCESS && !light;
-#elif defined(__linux__)
-    if (const char* theme = g_getenv("GTK_THEME"))
-        return std::string_view(theme).find("dark") != std::string_view::npos;
-    auto* source = g_settings_schema_source_get_default();
-    auto* schema = source ? g_settings_schema_source_lookup(source, "org.gnome.desktop.interface", TRUE) : nullptr;
-    if (!schema) return false;
-    bool dark = false;
-    if (g_settings_schema_has_key(schema, "color-scheme")) {
-        auto* settings = g_settings_new_full(schema, nullptr, nullptr);
-        auto* scheme = g_settings_get_string(settings, "color-scheme");
-        dark = g_str_equal(scheme, "prefer-dark");
-        g_free(scheme);
-        g_object_unref(settings);
-    }
-    g_settings_schema_unref(schema);
-    return dark;
-#else
-    return false;
-#endif
-}
-
 void SafariumApp::refreshMenuAppearance() {
-    profile_->darkMenus = desktopPrefersDarkMenus();
     MenuBarStyleConfig style;
     style.preferGlobalMenuOnLinux = true;
-    if (darkMode_ || profile_->darkMenus) {
+    if (darkMode_) {
         // The in-window menu bar composites a second fill above the glass.
         style.dropdownBackground = Vec4::hex(0x303035, .55f);
         style.dropdownBorder = Vec4::hex(0, .38f);

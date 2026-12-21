@@ -1076,6 +1076,12 @@ int main() {
             check(surface != page.glassOverlay.end() && surface->darkMode && surface->shapes[0].hx == 122 &&
                   surface->blurMix == 1 && surface->maxLuma > .4f,
                   "A dark window keeps the fully frosted page menu on a light toolbar");
+            ctx.darkMode = true;
+            DrawList light;
+            tb.draw(ctx, light, renderer, nullptr, false);
+            check(std::any_of(light.glassOverlay.begin(), light.glassOverlay.end(),
+                  [](const auto& g) { return g.menuSurface && !g.darkMode; }),
+                  "A dark page cannot force dark menus in a light window");
         }
 
         {
@@ -1256,18 +1262,10 @@ int main() {
             };
             send(InputEvent::MouseMove, p.x, p.y);
             auto down = send(InputEvent::MouseDown, p.x, p.y);
-            check(down.pressAmount > 0, "Press lights the tab or address field");
-            auto edge = send(InputEvent::MouseMove, p.x, p.y + 28);
-            auto far = send(InputEvent::MouseMove, p.x + 36, p.y + 44);
-            for (const auto& g : {edge, far}) {
-                if (tb.dragging()) {
-                    check(g.pressAmount == 0, "Dragging a browser tab emits no HDR press shine");
-                } else {
-                    auto shape = g.shapes[0];
-                    check(g.pressAmount > 0 && std::abs(g.pointerY - shape.cy - shape.hy) < .01f &&
-                          std::abs(g.pointerX - shape.cx) < .01f, "Held address field shine stays at its local exit");
-                }
-            }
+            check(down.pressAmount == 0, "Tab and address mouse-down must never light HDR press shine");
+            check(send(InputEvent::MouseMove, p.x, p.y + 28).pressAmount == 0 &&
+                  send(InputEvent::MouseMove, p.x + 36, p.y + 44).pressAmount == 0,
+                  "Holding or dragging a tab must not produce HDR press shine");
             check(send(InputEvent::Cancel, p.x, p.y).pressAmount == 0, "Cancelling clears the held light");
         };
         for (auto layout : {"compact", "separate"}) {
@@ -1283,6 +1281,15 @@ int main() {
             auto down = InputEvent::signal(InputEvent::MouseDown);
             down.x = start.x; down.y = start.y;
             strip.input(down, toolbar);
+            ElementContext pressedContext{};
+            pressedContext.windowActive = true;
+            pressedContext.displayHeadroom = 2.f;
+            pressedContext.mouse = start;
+            Renderer pressedRenderer;
+            DrawList pressedFrame;
+            strip.draw(pressedContext, pressedFrame, pressedRenderer, toolbar);
+            for (const auto& glass : pressedFrame.glassMain)
+                check(glass.pressAmount == 0 || glass.hdrPressShine == 0, "No HDR shine on tab mouse-down");
             auto move = InputEvent::signal(InputEvent::MouseMove);
             move.x = start.x + delta.x; move.y = start.y + delta.y;
             strip.input(move, toolbar);

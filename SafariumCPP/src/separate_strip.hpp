@@ -42,7 +42,6 @@ private:
     std::vector<int> order_;
     lg::Vec2 pointer_{-100, -100}, pressOrigin_;
     lg::Rect dragOrigin_;
-    lg::GlassShineAnchor shine_;
     int pressed_ = -1, hovered_ = -1, closePressed_ = -1;
     int externalDropIndex_ = -1;
     int audioPressed_ = -1;

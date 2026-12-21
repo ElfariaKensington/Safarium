@@ -3,11 +3,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 
 namespace safarium {
 using namespace lg;
 namespace {
 using Item = ToolbarItem;
+
+double dragTime() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+constexpr double removalDelay = .22;
 
 constexpr Item firstItems[] = {
     Item::sidebar, Item::backForward, Item::share, Item::newTab, Item::tabOverview,
@@ -68,17 +74,49 @@ void CustomizeSheet::tick(float dt, bool reduced) {
     reduced_ = reduced;
     if (reduced) reveal_.snap(open_ ? 1.f : 0.f);
     else reveal_.tick(dt);
+    if (press_.dragging && press_.tile.extension) {
+        resistance_.tick(reduced ? 1.f : dt);
+        const bool marked = press_.fromToolbar && press_.outsideSince &&
+                            dragTime() - *press_.outsideSince >= removalDelay;
+        if (marked != marked_) {
+            marked_ = marked;
+            cue_.animateTo(marked ? 1.f : 0.f, {.14f, Animation::timingCurve(0, 0, .58f, 1)}, reduced);
+        }
+        lift_.tick(dt);
+        cue_.tick(dt);
+    }
+    if (removal_.running()) {
+        if (reduced) removal_.snap(1.f);
+        else removal_.tick(dt);
+        if (!removal_.running()) removed_ = {};
+    }
+}
+
+Vec2 CustomizeSheet::dragCenter() const {
+    if (!press_.fromToolbar || !press_.tile.extension) return pointer_;
+    const auto start = press_.origin - press_.offset;
+    const Rect home{start.x - 18, start.y - 18, 36, 36};
+    auto center = resistance_.frame(home, toolbar_, press_.origin, pointer_).center();
+    center.x = clampf(center.x, 20, toolbar_.w - 20);
+    return center;
 }
 
 void CustomizeSheet::clearPress() {
     if (press_.dragging) {
-        if (press_.tile.native && previewNativeDrop) previewNativeDrop(*press_.tile.native, std::nullopt);
-        if (press_.tile.extension && previewExtensionDrop) previewExtensionDrop(press_.tile.extension->id, std::nullopt);
+        if (press_.tile.native && dragNative) dragNative({}, {});
+        if (press_.tile.extension && endExtensionPreview) endExtensionPreview(press_.tile.extension->id, dragCenter());
     }
     press_ = {};
+    resistance_ = {};
+    resistance_.detachPadX = resistance_.detachPadY = 28.f;
+    marked_ = false;
+    cue_.snap(0.f);
+    lift_.snap(0.f);
 }
 
 bool CustomizeSheet::overToolbar(Vec2 point) const {
+    if (press_.fromToolbar)
+        return (press_.tile.extension ? toolbar_.inset(-28, -28) : toolbar_.inset(-24, -26)).contains(point);
     return toolbar_.inset(-16, -24).contains(point);
 }
 
@@ -124,17 +162,46 @@ void CustomizeSheet::applyReset(BrowserToolbar& toolbar) {
     if (onChanged) onChanged();
 }
 
+bool CustomizeSheet::pressExtension(BrowserToolbar& toolbar) {
+    if (!extensionAt) return false;
+    auto id = extensionAt(pointer_);
+    if (!id) return false;
+    auto entry = std::find_if(extensions_.begin(), extensions_.end(),
+        [&](const Extension& ext) { return ext.id == *id; });
+    if (entry == extensions_.end()) return false;
+    press_.target = Target::tile;
+    press_.tile.extension = *entry;
+    press_.fromToolbar = true;
+    press_.offset = pointer_ - toolbar.extensions.cell(toolbar.extensions.hit(pointer_)).center();
+    return true;
+}
+
+bool CustomizeSheet::beginCommandDrag(const InputEvent& event, BrowserToolbar& toolbar, float width) {
+    if (isOpen() || !event.cmd || event.type != InputEvent::MouseDown ||
+        toolbar.extensions.hit({event.x, event.y}) < 0 || !extensions) return false;
+    clearPress();
+    toolbar_ = {0, 0, width, Metrics::kToolbarHeight};
+    pointer_ = press_.origin = {event.x, event.y};
+    extensions_ = extensions();
+    return pressExtension(toolbar);
+}
+
 bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
-    if (!open_) return false;
+    if (!open_ && !commandActive()) return false;
     using E = InputEvent;
-    if (event.type == E::FocusLost || event.type == E::Cancel || event.type == E::PointerLeave) {
+    if (event.type == E::FocusLost || event.type == E::Cancel) {
         clearPress();
         return false;
     }
     if (event.type == E::KeyDown) {
-        if (event.keyCode == KeyCode::Escape) dismiss();
+        if (event.keyCode == KeyCode::Escape) {
+            if (press_.target != Target::none) clearPress();
+            else dismiss();
+        }
         return true;
     }
+    if (event.type == E::PointerLeave) return true;
+    if (commandActive() && event.type != E::MouseMove && event.type != E::MouseUp) return true;
     pointer_ = {event.x, event.y};
     if (event.type == E::Scroll) {
         if (palette_.contains(pointer_)) {
@@ -158,20 +225,11 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
                 }
             }
         } else if (toolbar_.contains(pointer_)) {
+            if (pressExtension(toolbar)) return true;
             if (auto item = toolbar.customizableItemAt(pointer_)) {
                 press_.target = Target::tile;
                 press_.tile.native = item;
                 press_.fromToolbar = true;
-            } else if (extensionAt) {
-                if (auto id = extensionAt(pointer_)) {
-                    auto entry = std::find_if(extensions_.begin(), extensions_.end(),
-                        [&](const Extension& ext) { return ext.id == *id; });
-                    if (entry != extensions_.end()) {
-                        press_.target = Target::tile;
-                        press_.tile.extension = *entry;
-                        press_.fromToolbar = true;
-                    }
-                }
             }
         } else if (!card_.contains(pointer_)) {
             press_.target = Target::backdrop;
@@ -181,12 +239,18 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
 
     if (event.type == E::MouseMove) {
         if ((press_.target == Target::tile || press_.target == Target::defaultSet) &&
-            (pointer_ - press_.origin).len() > 5) {
+            (pointer_ - press_.origin).len() > (press_.tile.extension ? 4 : 5)) {
+            if (!press_.dragging && press_.tile.extension)
+                lift_.animateTo(1.f, {.14f, Animation::timingCurve(0, 0, .58f, 1)}, reduced_);
             press_.dragging = true;
         }
         if (press_.dragging) {
+            if (press_.fromToolbar && press_.tile.extension) resistance_.update(toolbar_, pointer_);
             auto drop = overToolbar(pointer_) ? std::optional<Vec2>{pointer_} : std::nullopt;
-            if (press_.tile.native && previewNativeDrop) previewNativeDrop(*press_.tile.native, drop);
+            if (press_.tile.native && dragNative)
+                dragNative(press_.fromToolbar || drop ? press_.tile.native : std::nullopt, drop);
+            if (drop) press_.outsideSince.reset();
+            else if (!press_.outsideSince) press_.outsideSince = dragTime();
             if (press_.tile.extension && previewExtensionDrop) previewExtensionDrop(press_.tile.extension->id, drop);
         }
         return true;
@@ -194,6 +258,13 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
 
     if (event.type == E::MouseUp) {
         const auto pressed = press_;
+        if (commandActive() && !pressed.dragging) {
+            const int slot = toolbar.extensions.hit(pointer_);
+            clearPress();
+            if (slot >= 0 && extensionAt && extensionAt(pointer_) == pressed.tile.extension->id && toolbar.onAction)
+                toolbar.onAction(BrowserToolbar::Action::Extension, slot);
+            return true;
+        }
         if (pressed.target == Target::done && done_.contains(pointer_)) dismiss();
         else if (pressed.target == Target::backdrop && !card_.contains(pointer_) && !toolbar_.contains(pointer_)) dismiss();
         else if (pressed.target == Target::defaultSet &&
@@ -201,12 +272,15 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
             applyReset(toolbar);
         } else if (pressed.target == Target::tile) {
             const bool drop = pressed.dragging && overToolbar(pointer_);
-            const bool removal = pressed.dragging && pressed.fromToolbar && !drop;
+            const bool removal = pressed.dragging && pressed.fromToolbar && !drop &&
+                (!pressed.tile.extension || (pressed.outsideSince && dragTime() - *pressed.outsideSince >= removalDelay));
             const bool toggle = !pressed.dragging && !pressed.fromToolbar &&
                                 palette_.contains(pointer_) && pressed.tile.frame.contains(pointer_);
             if (pressed.tile.native && toolbar.customization) {
                 auto item = *pressed.tile.native;
-                if (drop) toolbar.placeCustomItem(item, pointer_);
+                if (isSpacer(item) && pressed.fromToolbar && pressed.dragging)
+                    toolbar.moveSpacer(pressed.origin, drop ? std::optional<Vec2>(pointer_) : std::nullopt);
+                else if (drop) toolbar.placeCustomItem(item, pointer_);
                 else if (removal) toolbar.customization->setVisible(false, item);
                 else if (toggle) toolbar.customization->toggle(item);
                 if ((drop || removal || toggle) && onChanged) onChanged();
@@ -214,7 +288,16 @@ bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
                 const auto& ext = *pressed.tile.extension;
                 if (drop && placeExtension) placeExtension(ext.id, pointer_);
                 else if (drop && setExtensionVisible) setExtensionVisible(ext.id, true);
-                else if (removal && setExtensionVisible) setExtensionVisible(ext.id, false);
+                else if (removal && setExtensionVisible) {
+                    if (!reduced_) {
+                        removed_ = pressed.tile;
+                        auto center = dragCenter();
+                        removed_.frame = {center.x - 18, center.y - 18, 36, 36};
+                        removal_.snap(0.f);
+                        removal_.animateTo(1.f, {.16f, Animation::timingCurve(.42f, 0, 1, 1)});
+                    }
+                    setExtensionVisible(ext.id, false);
+                }
                 else if (toggle && setExtensionVisible) setExtensionVisible(ext.id, !ext.visible);
                 if ((drop || removal || toggle) && onChanged) onChanged();
             }
@@ -340,6 +423,9 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
         bool visible = tile.native
             ? toolbar.customization && toolbar.customization->isVisibleInToolbar(*tile.native)
             : tile.extension->visible;
+        if (press_.dragging && !press_.fromToolbar && press_.target == Target::tile &&
+            tile.native == press_.tile.native && (tile.native || tile.extension->id == press_.tile.extension->id))
+            continue;
         drawTile(c, out, renderer, tile, visible, clipOf(palette_));
     }
     if (paletteContentHeight_ > palette_.h && palette_.h > 1) {
@@ -354,16 +440,54 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
     out.uiOverlayRects.push_back(makeRectCmd(c, done_, 14, doneFill));
     putTextCmd(c, out, "Done", done_.center().x, done_.center().y, 13, FontWeight::Semibold, Vec4::hex(0xFFFFFF), 1, 2);
 
-    if (press_.dragging) {
-        if (press_.target == Target::defaultSet) {
-            const float w = std::min(680.0f, defaultStrip_.w);
-            drawDefault(c, out, renderer, {pointer_.x - w / 2, pointer_.y - 31, w, 62});
-        } else {
-            Tile ghost = press_.tile;
-            const float w = ghost.native ? itemWidth(*ghost.native) : 82;
-            ghost.frame = {pointer_.x - w / 2, pointer_.y - 18, w, 36};
-            drawTile(c, out, renderer, ghost, false, clipOf({0, 0, c.vpW, c.vpH}), false);
+}
+
+void CustomizeSheet::drawDrag(const ElementContext& c, DrawList& out, Renderer& renderer) const {
+    if (!animatingDrag()) return;
+    const DrawList::ScopedOverlayGroup layer(out, DrawList::OverlayLayer::Popover);
+    if (removal_.running()) {
+        const float progress = removal_.value();
+        const ScopedPopoverTransform poof(out, {removed_.frame.center(), lerpf(.90f, .25f, progress), .62f * (1 - progress)});
+        drawTile(c, out, renderer, removed_, false, clipOf({0, 0, c.vpW, c.vpH}), false, true);
+    }
+    if (!press_.dragging) return;
+    if (press_.target == Target::defaultSet) {
+        const float w = std::min(680.0f, defaultStrip_.w);
+        drawDefault(c, out, renderer, {pointer_.x - w / 2, pointer_.y - 31, w, 62});
+        return;
+    }
+    Tile ghost = press_.tile;
+    const Vec4 clip = clipOf({0, 0, c.vpW, c.vpH});
+    if (!press_.fromToolbar || (ghost.native && isSpacer(*ghost.native))) {
+        const float w = ghost.native ? itemWidth(*ghost.native) : 82;
+        ghost.frame = {pointer_.x - w / 2, pointer_.y - 18, w, 36};
+        drawTile(c, out, renderer, ghost, false, clip, false);
+        return;
+    }
+    if (ghost.extension) {
+        auto pos = dragCenter();
+        pos.y = clampf(pos.y, 20, c.vpH - 20);
+        ghost.frame = {pos.x - 18, pos.y - 18, 36, 36};
+        {
+            const float scale = lerpf(1.f + .12f * lift_.value(), .90f, cue_.value());
+            const ScopedPopoverTransform lift(out, {pos, scale, 1.f - .38f * cue_.value()});
+            drawTile(c, out, renderer, ghost, false, clip, false, true);
         }
+        if (marked_) {
+            out.uiOverlayRects.push_back(makeRectCmd(c, {pos.x + 3, pos.y - 16, 14, 14}, 7, Vec4::hex(0x666666)));
+            putTextCmd(c, out, "×", pos.x + 10, pos.y - 9, 12, FontWeight::Medium, Vec4::hex(0xffffff), 1, 2);
+        }
+        return;
+    }
+    const float alpha = overToolbar(pointer_) ? .95f : .55f;
+    if (ghost.native == Item::addressBar) {
+        out.uiOverlayRects.push_back(makeRectCmd(c, {pointer_.x - 110, pointer_.y - 16, 220, 32}, 16,
+            ink(c.darkMode, alpha * (c.darkMode ? .18f : .10f))));
+        putTextCmd(c, out, toolbarItemLabel(*ghost.native), pointer_.x, pointer_.y, 11.5f,
+            FontWeight::Medium, ink(c.darkMode, alpha), 1, 2);
+    } else {
+        putTextCmd(c, out, "sf:" + toolbarItemSymbol(*ghost.native), pointer_.x, pointer_.y, 18,
+            FontWeight::Medium, ink(c.darkMode, alpha), 1, 2);
     }
 }
 

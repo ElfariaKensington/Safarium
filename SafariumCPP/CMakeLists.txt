@@ -474,6 +474,7 @@ if(BUILD_TESTING)
             target_link_libraries(SafariumLiveTabTests PRIVATE LiquidGlass SQLite3::SQLite3 "${_safarium_cef_wrapper_target}"
                 "-framework Security" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-framework ApplicationServices" "-weak_framework ScreenCaptureKit")
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
+            add_test(NAME SafariumToolbarDragTests COMMAND SafariumLiveTabTests --toolbar-drags)
             add_test(NAME SafariumLiveTabTests COMMAND SafariumLiveTabTests --test-type)
             find_package(Python3 COMPONENTS Interpreter QUIET)
             if(Python3_Interpreter_FOUND)

@@ -252,7 +252,6 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
                 toolbar.dismissTabPreview();
             }
             if (dragging_) updateDrag(toolbar);
-            shine_.update(tabRect(pressed_).inset(2.5f, 3.f), pointer_);
             return true;
         }
         updateHover(index);
@@ -299,8 +298,6 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
         pressed_ = index;
         pressOrigin_ = pointer_;
         dragOrigin_ = tabRect(index);
-        shine_ = {};
-        shine_.update(dragOrigin_.inset(2.5f, 3.f), pointer_);
         shift_ = e.shift;
         command_ = e.cmd || e.ctrl;
         return true;
@@ -454,9 +451,8 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
     }
     auto pill = [&](int index, Rect r, bool raised) {
         if (!valid(r)) return;
-        const bool pressed = !dragging_ && captured_ && pressed_ == index;
         drawTabSurface(ctx, out, r.inset(2.5f, 3.f), !dragging_ && hovered_ == index, false, false,
-                       toolbar.tabs[index].address.empty(), {}, pressed, raised, clip(track_), &shine_);
+                       toolbar.tabs[index].address.empty(), {}, false, raised, clip(track_));
     };
     if (!dragging_ || pressed_ != toolbar.selected) pill(toolbar.selected, active, false);
     if (captured_ && pressed_ >= 0 && pressed_ != toolbar.selected && !dragging_)

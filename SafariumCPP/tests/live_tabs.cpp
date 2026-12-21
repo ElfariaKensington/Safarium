@@ -907,8 +907,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             hdr.tick(.016f);
             frame.clear(); hdr.draw(context, frame, renderer);
             pill = selected();
-            if (!pill || pill->pressAmount <= 0.f || pill->hdrPressShine <= 0.f)
-                return fail("Tab/address capsule must show HDR press shine on mouse-down");
+            if (!pill || (pill->pressAmount > 0.f && pill->hdrPressShine > 0.f))
+                return fail("Tab/address capsule must not show HDR press shine on mouse-down");
             hdr.input(InputEvent::signal(InputEvent::Cancel));
             hdr.tick(.016f);
             frame.clear(); hdr.draw(context, frame, renderer);
@@ -2438,14 +2438,24 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     };
     using Item = safarium::ToolbarItem;
     bar.onAction(BrowserToolbar::Action::CustomizeToolbar, -1);
+    for (int i = 0; i < 48; ++i) app.tick(1.f / 120);
     auto home = labelPoint("Home");
     if (home.x < 0 || !bar.customizing) return fail("Customize Toolbar sheet did not open");
     hit(home.x, home.y);
     if (!ToolbarCustomizationStore().isVisibleInToolbar(Item::home) || ToolbarCustomizationStore(true).isVisibleInToolbar(Item::home))
         return fail("Regular toolbar edits must persist independently of private toolbars");
+    auto origin = bar.actionButtonFrame(Item::home).center();
+    pointer(InputEvent::MouseDown, origin.x, origin.y);
+    pointer(InputEvent::MouseMove, 290, 26);
+    if (bar.draggedItem != Item::home || bar.actionButtonFrame(Item::home).center().x >= 600 ||
+        !ToolbarCustomizationStore().leftActionOrder.empty())
+        return fail("Dragging Home should preview a left slot without persisting");
+    pointer(InputEvent::MouseUp, 290, 26);
+    if (bar.draggedItem || ToolbarCustomizationStore().leftActionOrder != std::vector<Item>{Item::home})
+        return fail("Dragging Home must move the original action exactly once");
     auto done = labelPoint("Done");
     hit(done.x, done.y);
-    if (bar.customizing || itemPoint(Item::home).x < 0) return fail("Done did not expose the new Home item");
+    if (!until([&] { return !bar.customizing; }) || itemPoint(Item::home).x < 0) return fail("Done did not expose the new Home item");
     app.settingsStore().data().homepage = "file://" + page.string();
     auto homeBtn = itemPoint(Item::home);
     hit(homeBtn.x, homeBtn.y);
@@ -2469,10 +2479,11 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (app.zoomPercent() != 115) return fail("Zoom out skipped a level");
     key('0');
     bar.onAction(BrowserToolbar::Action::CustomizeToolbar, -1);
+    for (int i = 0; i < 48; ++i) app.tick(1.f / 120);
     auto reset = labelPoint("… or drag the default set into the toolbar.");
     hit(reset.x + 70, reset.y + 55);
     special(KeyCode::Escape);
-    if (bar.customizing || ToolbarCustomizationStore().isVisibleInToolbar(Item::home))
+    if (!until([&] { return !bar.customizing; }) || ToolbarCustomizationStore().isVisibleInToolbar(Item::home))
         return fail("Reset or Escape left toolbar customizations applied");
     app.navigateActiveTab("");
     draw();
@@ -3191,9 +3202,68 @@ static int exerciseDropProbe(SafariumApp& app, Renderer& renderer, const std::st
     return 0;
 }
 
+static bool exerciseToolbarDrags(const fs::path& dir) {
+    auto profile = std::make_shared<BrowserProfile>();
+    for (std::string id : {"first", "second"}) {
+        fs::create_directory(dir / id);
+        std::ofstream(dir / id / "manifest.json") << R"({"manifest_version":3,"name":"Fixture","version":"1.0","action":{}})";
+        if (!profile->extensions.registerInstalled(id, (dir / id).string()) ||
+            !profile->extensions.setAllowInPrivate(id, true)) return false;
+    }
+    SafariumApp normal(false, profile), incognito(true, profile);
+    normal.setViewport(1200, 800);
+    incognito.setViewport(1200, 800);
+    auto& bar = normal.toolbar();
+    auto& other = incognito.toolbar();
+    if (bar.extensions.buttons.size() != 2 || other.extensions.buttons.size() != 2 ||
+        bar.customization == other.customization) return false;
+    auto pointer = [&](InputEvent::Type type, Vec2 pos) {
+        auto event = InputEvent::signal(type);
+        event.x = pos.x;
+        event.y = pos.y;
+        event.cmd = type == InputEvent::MouseDown;
+        normal.onInput(event);
+    };
+    const auto start = bar.extensions.cell(0).center();
+    const auto end = bar.extensions.cell(1).center() + Vec2{6, 0};
+    const auto id = normal.toolbarExtensionForSlot(0)->id;
+    pointer(InputEvent::MouseDown, start);
+    pointer(InputEvent::MouseMove, end);
+    if (!bar.extensions.buttons[1].placeholder || !profile->settings.data().extensionToolbar.order.empty()) return false;
+    const float displacement = bar.extensions.buttons[0].movement.offset().x;
+    bar.tick(.09f);
+    if (displacement <= 0 || bar.extensions.buttons[0].movement.offset().x >= displacement ||
+        bar.extensions.buttons[0].movement.offset().x <= 0) return false;
+    normal.onInput(InputEvent::signal(InputEvent::Cancel));
+    if (bar.extensions.buttons[1].placeholder || normal.toolbarExtensionForSlot(0)->id != id) return false;
+    pointer(InputEvent::MouseDown, start);
+    pointer(InputEvent::MouseMove, end);
+    pointer(InputEvent::MouseUp, end);
+    if (normal.toolbarExtensionForSlot(1)->id != id || incognito.toolbarExtensionForSlot(0)->id != id) return false;
+    bar.tick(.20f);
+    if (bar.extensions.buttons[1].movement.offset().lenSq() > .01f) return false;
+    pointer(InputEvent::MouseDown, bar.extensions.cell(1).center());
+    pointer(InputEvent::MouseMove, {800, 26});
+    pointer(InputEvent::MouseUp, {800, 26});
+    if (profile->settings.data().extensionToolbar.zones[id] != "rightOfAddressBar") return false;
+    pointer(InputEvent::MouseDown, bar.extensions.cell(1).center());
+    pointer(InputEvent::MouseMove, {800, 200});
+    std::this_thread::sleep_for(std::chrono::milliseconds(240));
+    pointer(InputEvent::MouseUp, {800, 200});
+    BrowserSettingsStore saved;
+    return bar.extensions.buttons.size() == 1 && other.extensions.buttons.size() == 2 &&
+           saved.data().extensionToolbar.hidden == std::vector<std::string>{id} &&
+           saved.data().privateExtensionToolbar.hidden.empty() && saved.data().privateExtensionToolbar.order.empty();
+}
+
 int main(int argc, char** argv) {
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
+    if (argc == 2 && std::string_view(argv[1]) == "--toolbar-drags") {
+        const bool ok = exerciseToolbarDrags(dir);
+        fs::remove_all(dir);
+        return ok ? 0 : 1;
+    }
     if (!exerciseBackgroundInsertion(false) || !exerciseBackgroundInsertion(true)) {
         std::cerr << "Background tab insertion failed\n";
         fs::remove_all(dir);

@@ -21,7 +21,12 @@ public:
     std::function<std::optional<std::string>(lg::Vec2)> extensionAt;
     std::function<void()> resetExtensions;
     std::function<void()> onChanged;
-    std::function<void(ToolbarItem, std::optional<lg::Vec2>)> previewNativeDrop;
+    std::function<void(std::optional<ToolbarItem>, std::optional<lg::Vec2>)> dragNative;
+    std::function<void(const std::string&, lg::Vec2)> endExtensionPreview;
+    bool animatingDrag() const { return press_.dragging || removal_.running(); }
+    bool commandActive() const { return !open_ && press_.fromToolbar; }
+    bool beginCommandDrag(const lg::InputEvent&, lg::BrowserToolbar&, float width);
+    void drawDrag(const lg::ElementContext&, lg::DrawList&, lg::Renderer&) const;
     std::function<void(const std::string&, std::optional<lg::Vec2>)> previewExtensionDrop;
 
     void open(bool reduced = false);
@@ -45,6 +50,8 @@ private:
         lg::Vec2 origin;
         bool fromToolbar = false;
         bool dragging = false;
+        lg::Vec2 offset{};
+        std::optional<double> outsideSince;
     };
 
     bool open_ = false, reduced_ = false;
@@ -54,10 +61,16 @@ private:
     std::vector<Tile> tiles_;
     std::vector<Extension> extensions_;
     Press press_;
+    lg::TabDrag resistance_;
+    lg::Animated<float> lift_{0.f}, cue_{0.f}, removal_{1.f};
+    Tile removed_;
+    bool marked_ = false;
+    lg::Vec2 dragCenter() const;
     float paletteOffset_ = 0, paletteContentHeight_ = 0;
 
     void layout(const lg::ElementContext&, lg::Rect);
     bool overToolbar(lg::Vec2) const;
+    bool pressExtension(lg::BrowserToolbar&);
     void clearPress();
     void applyReset(lg::BrowserToolbar&);
     void drawTile(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const Tile&,

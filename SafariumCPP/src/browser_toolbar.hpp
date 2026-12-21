@@ -9,6 +9,14 @@ namespace lg {
 
 struct ToolbarButton : ToolbarIcon {
     ToolbarButton() { pressedTint = hoverTint; }
+    bool placeholder = false;
+    // Keep hit testing at the destination while drawing the remaining travel.
+    struct Movement {
+        Vec2 delta{};
+        float remaining = 0;
+        Vec2 offset() const { return delta * (remaining * remaining); }
+        void start(Vec2 distance) { delta = distance; remaining = 1; }
+    } movement;
     std::string toolTip;
     std::string badge;
     Vec4 badgeColor = Vec4::hex(0x344D5D);
@@ -72,6 +80,9 @@ class BrowserToolbar {
     std::function<void(Action, int)> onAction;
     safarium::ToolbarCustomizationStore* customization = nullptr;
     bool customizing = false;
+    std::optional<safarium::ToolbarItem> draggedItem;
+    std::optional<Vec2> dragDestination;
+    void moveSpacer(Vec2 source, std::optional<Vec2> destination);
     std::function<void(safarium::ToolbarItem)> onCustomAction;
     std::optional<safarium::ToolbarItem> customizableItemAt(Vec2 point) const;
     void placeCustomItem(safarium::ToolbarItem, Vec2 point);
@@ -170,7 +181,7 @@ class BrowserToolbar {
     bool isDropReflowActive() const { return !dropFromSlots_.empty(); }
     void tick(float dt);
     void draw(ElementContext, DrawList &, Renderer &, const ElementContext* sidebarContext = nullptr,
-              bool darkWindow = false);
+              std::optional<bool> darkWindow = {});
     bool isEmptyTitlebar(float x, float y) const;
     bool active() const { return active_; }
     bool editing() const { return editing_; }
@@ -293,7 +304,6 @@ class BrowserToolbar {
     std::vector<Rect> previousSlots_;
     void beginSwitch(int i);
     TabDrag drag_;
-    lg::GlassShineAnchor tabShine_;
     std::vector<Rect> dragSlots_;
     std::vector<Rect> detachSlots_;
     Rect dragHomeRect_{};

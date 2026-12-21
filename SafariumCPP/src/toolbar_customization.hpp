@@ -41,6 +41,7 @@ public:
     void placeAction(ToolbarItem item, ToolbarSide side, std::optional<int> index);
     void splitClusters(const std::set<ToolbarItem>& movingToRight);
     void addSpacer(ToolbarItem item, ToolbarSide side);
+    void moveSpacer(size_t index, std::optional<ToolbarSide> destination);
     void resetToDefaults();
 
 private:

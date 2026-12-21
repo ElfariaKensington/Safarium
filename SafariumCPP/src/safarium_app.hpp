@@ -204,7 +204,6 @@ struct BrowserProfile {
     std::unordered_set<std::string> sharedMissingTouchArtwork;
     NotifyService notifications;
     bool nativeLifecycle = false;
-    bool darkMenus = false;
     std::vector<SafariumApp*> browserWindows;
     SafariumApp* activeBrowserWindow = nullptr;
     SafariumApp* activeKeyWindow = nullptr;
@@ -987,6 +986,7 @@ private:
 
     // Helpers
     void refreshExtensionButtons();
+    void layoutExtensionButtons(const ExtensionToolbarLayout&, const std::string& placeholder = {});
     void setupToolbar();
     void ensureAssetsLoaded(lg::Renderer& renderer);
     void syncNavState();

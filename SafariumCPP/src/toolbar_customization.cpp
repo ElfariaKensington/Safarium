@@ -172,6 +172,19 @@ void ToolbarCustomizationStore::addSpacer(ToolbarItem item, ToolbarSide side) {
     persist();
 }
 
+void ToolbarCustomizationStore::moveSpacer(size_t index, std::optional<ToolbarSide> destination) {
+    auto& source = index < leftSpacers_.size() ? leftSpacers_ : rightSpacers_;
+    if (&source == &rightSpacers_) index -= leftSpacers_.size();
+    if (index >= source.size()) return;
+    if (destination) {
+        auto& target = *destination == ToolbarSide::left ? leftSpacers_ : rightSpacers_;
+        if (&source == &target || target.size() >= 3) return;
+        target.push_back(source[index]);
+    }
+    source.erase(source.begin() + index);
+    persist();
+}
+
 void ToolbarCustomizationStore::setVisible(bool visible, ToolbarItem item) {
     if (!info(item)) return;
     if (item == Item::privacyReport && visible) {
