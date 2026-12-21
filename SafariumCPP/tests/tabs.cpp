@@ -1015,8 +1015,9 @@ int main() {
             controls.input(move);
             auto hot = lights(.15f);
             check(hot.size() == 3 && hot[0].isCircleOrSoft == 5 && hot[1].isCircleOrSoft == 6 &&
-                  hot[2].isCircleOrSoft == 7 && hot[0].w == 14 && hot[1].w == 14 && hot[2].w == 16 &&
-                  hot[2].x + hot[2].w / 2 == 72, "Window symbols appear together and only the hovered light grows");
+                  hot[2].isCircleOrSoft == 7 && hot[0].w == 14 && hot[1].w == 14 && hot[2].w == 14 &&
+                  hot[0].x + hot[0].w / 2 == 26 && hot[1].x + hot[1].w / 2 == 49 &&
+                  hot[2].x + hot[2].w / 2 == 72, "Window symbols appear together without changing control geometry");
             move.y = 72;
             controls.input(move);
             auto fading = lights(.05f);
