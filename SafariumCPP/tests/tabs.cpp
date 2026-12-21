@@ -1,3 +1,4 @@
+#include "site_permission.hpp"
 #include "trackpad_replay_cases.hpp"
 #include "toolbar_rows_cases.hpp"
 #include "default_toolbar_reflection.hpp"
@@ -35,6 +36,51 @@ int main() {
     auto check = [&](bool good, const char* what) {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
+    {
+        safarium::SitePermissionDialog sheet;
+        Renderer renderer;
+        int replies = 0;
+        bool allowed = false;
+        auto reply = [&](bool grant) { ++replies; allowed = grant; };
+        for (bool narrow : {false, true}) {
+            ElementContext ctx{};
+            ctx.vpW = narrow ? 214 : 900;
+            ctx.vpH = narrow ? 220 : 640;
+            ctx.windowActive = true;
+            DrawList frame;
+            std::string host = (narrow ? std::string(60, 'a') : "site") + std::string(".example.com");
+            sheet.present({}, "Allow “" + host + "” to use your microphone?", "", reply);
+            sheet.draw(ctx, frame, renderer);
+            Vec2 yes{}, no{};
+            std::string displayed;
+            for (const auto& text : frame.texts) {
+                if (text.text == "Allow") yes = {text.x,text.y};
+                else if (text.text == "Don’t Allow") no = {text.x,text.y};
+                else displayed += text.text;
+            }
+            check(displayed.find(host) != std::string::npos, "Permission prompt preserves the full hostname");
+            check(yes.y > 0 && yes.y < ctx.vpH && no.y > 0 && (narrow ? yes.y > no.y : yes.x > no.x),
+                  "Permission buttons fit the viewport and follow the sheet layout");
+            auto event = InputEvent::signal(InputEvent::MouseDown);
+            auto target = narrow ? no : yes;
+            event.x = target.x; event.y = target.y;
+            sheet.input(event);
+            event.type = InputEvent::MouseUp;
+            sheet.input(event);
+            sheet.input(event);
+            check(!sheet.isRendered() && allowed == !narrow && replies == (narrow ? 2 : 1),
+                  "Each permission click resolves exactly once");
+        }
+        sheet.present({}, "Allow access?", "", reply);
+        auto escape = InputEvent::signal(InputEvent::KeyDown);
+        escape.keyCode = KeyCode::Escape;
+        sheet.input(escape);
+        check(!allowed && replies == 3 && !sheet.isRendered(), "Escape denies a site permission");
+        sheet.present({}, "Allow access?", "", reply);
+        sheet.dismiss();
+        sheet.input(escape);
+        check(replies == 3, "A dismissed site permission cannot reply to a stale request");
+    }
     {
         using safarium::DefaultToolbarReflection;
         // Swap the two halves without changing the strip's average color.
@@ -547,6 +593,28 @@ int main() {
         check(group.frame.w == 74 && group.hit(group.cell(0).center()) == -1 &&
               group.hit(group.cell(1).center()) == 1, "Reduced motion snaps to the correct enabled arrows");
     }
+    {
+        BrowserToolbar toolbar;
+        safarium::ToolbarCustomizationStore store(false, false);
+        toolbar.customization = &store;
+        toolbar.setReducedMotion(true);
+        toolbar.canGoBack = true;
+        toolbar.extensionZones = {"inSidebarGroup", "afterSidebar", "inBackForwardGroup", "leftOfAddressBar",
+                                  "rightOfAddressBar", "inRightActionsGroup", "trailing"};
+        auto& buttons = toolbar.extensions;
+        buttons.buttons.resize(toolbar.extensionZones.size());
+        toolbar.layout(1500, 800);
+        for (int i = 0; i < int(buttons.buttons.size()); ++i) {
+            auto cell = buttons.cell(i);
+            check(cell.w > 0 && buttons.hit(cell.center()) == i, "Extension slot keeps its hit target");
+            if (i) check(buttons.cell(i-1).right() <= cell.x, "Extension zones stay separate");
+            check(toolbar.extensionDropZone(cell.center().x, toolbar.extensionZones[i]) == toolbar.extensionZones[i],
+                  "Dropping a toolbar extension in place preserves its zone");
+        }
+        check(buttons.hit(toolbar.tabRect(0).center()) == -1, "Extension groups leave the address field accessible");
+        toolbar.layout(440, 800);
+        check(buttons.cell(0).w == 0, "Hidden extension groups cannot retain a hit target");
+    }
     // Swift CustomizeToolbarSheetView: action capsules keep the store's order and use the same hit targets.
     using Item = safarium::ToolbarItem;
     safarium::ToolbarCustomizationStore customization(false, false);
@@ -611,6 +679,7 @@ int main() {
         safarium::ToolbarCustomizationStore defaultCust(false, false);
         hoverBar.customization = &defaultCust;
         hoverBar.showDownloads = true;
+        hoverBar.privacyShieldTint = [] { return Vec4::hex(0x33c759); };
         hoverBar.layout(1200, 800);
         const Rect dlBtn = hoverBar.downloadButton();
         const Rect privBtn = hoverBar.actionButtonFrame(Item::privacyReport);
@@ -620,6 +689,11 @@ int main() {
         Renderer dummyRenderer;
         DrawList idleOut, hoverOut;
         hoverBar.draw(hc, idleOut, dummyRenderer);
+        check(privBtn.w == 40 && std::any_of(idleOut.texts.begin(), idleOut.texts.end(), [](const auto& text) {
+            return text.text == "sf:shield.lefthalf.filled" && std::abs(text.color.x - .2f) < .001f &&
+                   std::abs(text.color.y - .78f) < .003f &&
+                   std::abs(text.color.z - .35f) < .003f && text.color.w == 1.f;
+        }), "Standalone shield keeps its active page tint and full width");
         auto moveEv = InputEvent::signal(InputEvent::MouseMove);
         moveEv.x = dlBtn.center().x; moveEv.y = dlBtn.center().y;
         hoverBar.input(moveEv);
@@ -977,6 +1051,110 @@ int main() {
             x = tb.tabLayout == "compact" ? tabControls(tab).page : tab.x + 20;
             check(!pressed(InputEvent::MouseDown, x) && tb.menuOpen() && !pressed(InputEvent::MouseUp, x),
                   "Page menu opens without a circular background behind the three lines");
+        }
+
+        // The frosted toolbar uses the full button bounds with a one-point vertical lift.
+        {
+            BrowserToolbar toolbar;
+            toolbar.layout(1200, 800);
+            auto& group = toolbar.sidebarGroup();
+            ElementContext c{};
+            c.frostedToolbar = true;
+            c.displayHeadroom = 2.f;
+            c.mouse = group.cell(0).center();
+            auto drawButton = [&] {
+                DrawList frame;
+                group.draw(c, frame);
+                return frame.glassMain.at(0);
+            };
+            for (bool dark : {false, true}) {
+                c.darkMode = dark;
+                group.tick(.016f, 0, 0, c.mouse);
+                auto pressed = drawButton();
+                const auto& shape = pressed.shapes[0];
+                check(pressed.toolbarSurface == 2 && shape.hx * 2 == group.frame.w &&
+                      std::abs(shape.hy * 2 * shape.stretchY - group.frame.h - 1) < .01f &&
+                      pressed.hdrRestingExposure >= 1.33f && pressed.hdrMaxHeadroom >= 1.14f &&
+                      pressed.hdrPressShine > 0,
+                      "Frosted controls keep the reference silhouette and press shine");
+            }
+            c.darkMode = false;
+            const auto held = drawButton();
+            DrawList pressedFrame;
+            group.draw(c, pressedFrame);
+            auto hasCircle = [](const DrawList& frame) {
+                if (frame.uiMainRects.size() != 1) return false;
+                const auto& circle = frame.uiMainRects.front();
+                return circle.fillColor.w > 0 && circle.radius > 0 && circle.w == circle.h &&
+                       std::abs(circle.radius * 2 - circle.w) < .001f;
+            };
+            check(hasCircle(pressedFrame), "Pressed toolbar icon retains its hover circle");
+            auto& actions = toolbar.actionGroup();
+            const auto target = actions.cell(0).center();
+            auto actionFrame = [&](int hover, int press, Vec2 mouse) {
+                actions.tick(.016f, hover, press, mouse);
+                auto ctx = c;
+                ctx.mouse = mouse;
+                DrawList frame;
+                actions.draw(ctx, frame);
+                return frame;
+            };
+            auto actionDown = actionFrame(0, 0, target);
+            check(hasCircle(actionDown) && std::abs(actionDown.uiMainRects.front().fillColor.w -
+                  pressedFrame.uiMainRects.front().fillColor.w) < .0001f,
+                  "Action and sidebar circles transmit the same press shine");
+            const auto away = actions.cell(int(actions.buttons.size()) - 1).center();
+            const auto dragged = actionFrame(-1, 0, away);
+            const auto settling = actionFrame(-1, -1, away);
+            check(!hasCircle(dragged) && dragged.glassMain.at(0).pointerX == target.x &&
+                  settling.glassMain.at(0).pointerX == target.x && settling.glassMain.at(0).pressAmount > 0,
+                  "Wide group shine stays on the captured cell through drag-out and release");
+            group.tick(.016f, 0, -1, c.mouse);
+            DrawList released;
+            group.draw(c, released);
+            check(hasCircle(released), "Circle stays visible while the glass settles");
+            group.tick(.016f, 0, 0, c.mouse);
+            for (bool dark : {false, true}) {
+                c.darkMode = dark;
+                const auto reference = drawButton();
+                auto matches = [&](const GlassCmdGPU& other) {
+                    return other.hdrHoverShine == reference.hdrHoverShine &&
+                           other.hdrPressShine == reference.hdrPressShine &&
+                           other.hdrRestingExposure == reference.hdrRestingExposure &&
+                           other.hdrRestingRimStrength == reference.hdrRestingRimStrength &&
+                           other.hdrMaxHeadroom == reference.hdrMaxHeadroom;
+                };
+                DrawList controls;
+                drawGlassCloseButton(c, controls, {0,0,24,24}, true, true, 1.f);
+                drawNativeGlassCapsuleBezel(c, controls, {0,0,64,24}, {});
+                check(matches(controls.glassOverlay.at(0)) && matches(controls.glassOverlay.at(1)) &&
+                      matches(makeGlassCmd(c, group.frame, 18, GlassVariant::Tinted)),
+                      "Glass controls use the toolbar shine defaults in both appearances");
+            }
+            c.darkMode = false;
+            auto custom = c;
+            custom.hdrHoverShine = 0.f;
+            custom.hdrPressShine = .13f;
+            const auto overridden = makeGlassCmd(custom, group.frame, 18, GlassVariant::ControlPill);
+            check(overridden.hdrHoverShine == 0.f && overridden.hdrPressShine == .13f,
+                  "Explicit shine overrides take precedence");
+            check(held.pressAmount == 1.f && held.hdrMaxHeadroom > toolbarGlassCeiling(held, held.hdrRestingExposure) &&
+                  std::abs(held.hdrMaxHeadroom - toolbarGlassCeiling(held, 1.45f)) < .0001f,
+                  "Pressed toolbar glass has EDR room above the resting rim");
+            c.displayHeadroom = 1.08f;
+            const auto limited = drawButton();
+            check(std::abs(limited.hdrMaxHeadroom - toolbarGlassCeiling(held, 1.08f)) < .0001f,
+                  "Press shine follows the display headroom");
+            c.displayHeadroom = 2.f;
+            c.hdrMaxHeadroom = 1.05f;
+            check(drawButton().hdrMaxHeadroom == 1.05f, "Press shine respects the host limit");
+            c.enableHoverHdrShine = c.enablePressHdrShine = false;
+            c.hdrMaxHeadroom = c.displayHeadroom = 1.f;
+            auto flat = drawButton();
+            check(flat.hdrPressShine == 0 && flat.hdrHoverShine == 0 && flat.hdrRestingExposure == 1 &&
+                  flat.hdrMaxHeadroom == 1, "Frosted controls respect disabled HDR");
+            c.frostedToolbar = false;
+            check(drawButton().toolbarSurface != 2, "Refractive controls retain their own material");
         }
 
         // Regression: BrowserToolbar tabs emit zero HDR press shine on mouse-down (standalone & compact).

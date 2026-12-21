@@ -1,3 +1,4 @@
+#import "SXPermissionAlert.h"
 // SXBrowserClient.mm
 // Per-tab CefClient implementation for Safarium BrowserCore.
 
@@ -235,14 +236,7 @@ static void SXPresentPermissionSheetWhenVisible(NSAlert* alert, __weak SXBrowser
 
 static NSAlert* SXPresentPermissionAlert(SXBrowserTab* tab, NSString* question, NSString* detail,
                                          void (^completion)(BOOL allow)) {
-  NSAlert* alert = [[NSAlert alloc] init];
-  alert.alertStyle = NSAlertStyleInformational;
-  alert.icon = NSApp.applicationIconImage;
-  alert.messageText = question;
-  alert.informativeText = detail ?: @"";
-  [alert addButtonWithTitle:@"Allow"];
-  [alert addButtonWithTitle:@"Don’t Allow"];
-  alert.buttons[1].keyEquivalent = @"\033";
+  NSAlert* alert = SXMakePermissionAlert(question, detail);
   __block BOOL finished = NO;
   void (^finish)(NSModalResponse) = ^(NSModalResponse resp) {
     if (finished) return;

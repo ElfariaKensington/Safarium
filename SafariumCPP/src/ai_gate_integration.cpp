@@ -54,7 +54,7 @@ void SafariumApp::tickAIGate() {
     };
     auto prompt=[host](const AIGate::Consent& consent,AIGate::Decide decide) {
         if(host->aiGateAlert_.isOpen()||host->privateLocked_||host->privateMode_||host->webFullscreen_||
-           host->permissionAlert_.isOpen()||host->jsAlert_.isOpen()||host->extensionManagementAlert_.isOpen())return false;
+           host->isPermissionDialogOpen()||host->jsAlert_.isOpen()||host->extensionManagementAlert_.isOpen())return false;
         AlertOptions options;
         options.severity=AlertSeverity::Warning;
         options.headline="“"+consent.name+"” wants to view Safarium tabs";

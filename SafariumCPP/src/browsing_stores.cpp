@@ -1358,6 +1358,7 @@ bool ExtensionRegistryStore::load() {
     for (const auto& item : root.aval) {
         if (!item.isObject()) continue;
         InstalledExtension ext;
+        ext.storeID = item.get("storeID").asString();
         ext.path = item.get("path").asString();
         ext.id = item.get("extensionID").asString();
         ext.enabled = item.get("enabled").asBool(true);
@@ -1515,6 +1516,7 @@ bool ExtensionRegistryStore::save() const {
         Json obj = Json::object();
         obj["path"] = Json(e.path);
         obj["extensionID"] = Json(e.id);
+        if (!e.storeID.empty()) obj["storeID"] = Json(e.storeID);
         obj["enabled"] = Json(e.enabled);
         obj["allowInPrivate"] = Json(e.allowInPrivate);
         obj["installedAt"] = Json(e.installedAt);
@@ -1542,14 +1544,14 @@ std::vector<InstalledExtension> ExtensionRegistryStore::enabledExtensions() cons
     return out;
 }
 
-bool ExtensionRegistryStore::registerInstalled(const std::string& id, const std::string& path) {
+bool ExtensionRegistryStore::registerInstalled(const std::string& id, const std::string& path, const std::string& storeID) {
     if (id.empty() || path.empty()) return false;
     auto previous = extensions_;
     auto it = std::find_if(extensions_.begin(), extensions_.end(), [&](const auto& entry) { return entry.id == id; });
     if (it == extensions_.end()) {
-        InstalledExtension record; record.id = id; record.path = path; record.installedAt = nowUnix();
+        InstalledExtension record; record.id = id; record.storeID = storeID; record.path = path; record.installedAt = nowUnix();
         extensions_.push_back(std::move(record));
-    } else { it->path = path; it->enabled = true; }
+    } else { it->path = path; it->enabled = true; if (!storeID.empty()) it->storeID = storeID; }
     if (!save()) { extensions_ = std::move(previous); return false; }
     load();
     return true;

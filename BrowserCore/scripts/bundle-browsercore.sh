@@ -11,6 +11,8 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BROWSERCORE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "$BROWSERCORE_DIR/../scripts/macos-signing.sh"
+sign_id=$(safarium_signing_identity)
 BUILD_DIR="${BROWSERCORE_DIR}/build"
 APP_BUNDLE="$1"
 FRAMEWORKS_DIR="${APP_BUNDLE}/Contents/Frameworks"
@@ -74,11 +76,15 @@ for helper_src in "${BUILD_DIR}/helpers/"*.app; do
   fi
 done
 
-# 4. Ad-hoc sign frameworks, helpers, and dylib with Safarium entitlements
-codesign --force --sign - "${FRAMEWORKS_DIR}/Chromium Embedded Framework.framework" >/dev/null
-codesign --force --sign - "${FRAMEWORKS_DIR}/libSafariumBrowserCore.dylib" >/dev/null 2>&1 || true
+# Sign the embedded copies from the inside out with the host identity.
+for lib in "$FRAMEWORKS_DIR/Chromium Embedded Framework.framework/Libraries/"*.dylib; do
+  [[ -f "$lib" ]] || continue
+  codesign --force --sign "$sign_id" "$lib"
+done
+codesign --force --sign "$sign_id" "${FRAMEWORKS_DIR}/Chromium Embedded Framework.framework" >/dev/null
+codesign --force --sign "$sign_id" "${FRAMEWORKS_DIR}/libSafariumBrowserCore.dylib" >/dev/null
 for helper_app in "${FRAMEWORKS_DIR}/"*Helper*.app; do
-  codesign --force --sign - --entitlements "${ENTITLEMENTS}" "${helper_app}" >/dev/null 2>&1 || true
+  codesign --force --sign "$sign_id" --entitlements "${ENTITLEMENTS}" "${helper_app}" >/dev/null
 done
 
 echo "Bundled BrowserCore + Chromium framework + Helpers into ${APP_BUNDLE}"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "browser_settings.hpp"
+#include "site_permission.hpp"
 #include "browser_toolbar.hpp"
 #include "toolbar_rows.hpp"
 #include "default_toolbar_reflection.hpp"
@@ -339,7 +340,7 @@ public:
     const WebContextMenuParams& lastWebContextMenuParams() const { return webContextParams_; }
     void triggerWebContextMenuAction(int actionId);
     bool isJsDialogOpen() const { return jsAlert_.isOpen(); }
-    bool isPermissionDialogOpen() const { return permissionAlert_.isOpen(); }
+    bool isPermissionDialogOpen() const { return activePermission_.has_value(); }
     const WebJsDialogRequest& activeJsDialog() const { return jsDialogReq_; }
     void answerJsDialog(bool ok, const std::string& promptInput = "");
     bool isFileDialogOpen() const { return nativeFileDialogPending_ || fileDialogSheet_.isOpen(); }
@@ -404,6 +405,9 @@ private:
     DistractionControlStore& distractionStore_;
     ExtensionRegistryStore& extensionStore_;
     uint64_t extensionsRevision_ = 0;
+    uint64_t extensionActionRevision_ = 0;
+    bool extensionIconsDirty_ = true;
+    void syncExtensionActions();
     CustomizeSheet customizeSheet_;
     std::vector<std::string> toolbarExtIDs_;
     ExtensionToolbarLayout& extensionLayout();
@@ -487,7 +491,7 @@ private:
     lg::PreferenceToolbar settingsToolbar_;
     lg::ModalSheet clearHistorySheet_{};
     lg::AlertPresenter jsAlert_{};
-    lg::AlertPresenter permissionAlert_{};
+    SitePermissionDialog permissionAlert_{};
     struct SitePermissionPrompt {
         uint64_t slot = 0, id = 0;
         std::string headline, detail;
@@ -495,6 +499,7 @@ private:
     };
     std::deque<SitePermissionPrompt> pendingPermissions_;
     std::optional<SitePermissionPrompt> activePermission_;
+    std::function<void()> cancelPermissionSheet_;
     void showNextPermission();
     void dismissPermission(uint64_t slot, uint64_t id);
     lg::ModalSheet fileDialogSheet_{};
@@ -807,6 +812,9 @@ private:
     bool extensionSettingsInput(const lg::InputEvent&);
     void drawExtensionSettingsPane(const lg::ElementContext&, lg::DrawList&, const lg::ThemeColors&, lg::Rect);
     bool extensionPopupLoading_ = false;
+    bool closeExtensionRequested_ = false;
+    int popupWidth_ = 344, popupHeight_ = 396;
+    void sendBrowserKey(WebTab* tab, const lg::InputEvent& ev);
 
     // Pointer-capture press targets (all push buttons / checkboxes / cards trigger on MouseUp inside bounds)
     uint64_t webDragSlot_ = 0;

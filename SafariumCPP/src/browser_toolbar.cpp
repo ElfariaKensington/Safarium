@@ -17,6 +17,18 @@ ToolbarButton symbol(std::string name, float size = 16) {
     b.size = size;
     return b;
 }
+std::vector<ToolbarButton> sidebarButtons() {
+    std::vector<ToolbarButton> buttons = {symbol("sidebar.left", 16.8f), symbol("chevron.down", 10.5f)};
+    buttons[0].opticalOffset = {3, -.5f};
+    buttons[0].weight = FontWeight::Medium;
+    buttons[0].opacity = 1;
+    buttons[0].highlightDiameter = 34;
+    buttons[1].highlightDiameter = 34;
+    buttons[1].hoverTint = buttons[1].pressedTint = .045f;
+    buttons[1].weight = FontWeight::Semibold;
+    buttons[1].opticalOffset = {-2, 0};
+    return buttons;
+}
 void animate(Spring1D &s, float target, float dt) {
     s.target = target;
     s.step(dt);
@@ -85,6 +97,7 @@ enum Command {
 
 Rect ToolbarGroup::cell(int i) const {
     if (i < 0 || i >= int(buttons.size()) || frame.w <= 0) return {};
+    if (customCells_.size() == buttons.size()) return customCells_[i];
     if (leadingWidth_ > 0 && buttons.size() == 2)
         return i == 0 ? Rect{frame.x, frame.y, leadingWidth_, frame.h}
                       : Rect{frame.x + leadingWidth_, frame.y, frame.w - leadingWidth_, frame.h};
@@ -101,6 +114,8 @@ void ToolbarGroup::tick(float dt, int hovered, int pressed, std::optional<Vec2> 
     // Retain physical capture across drag-out. Only the local tint disarms.
     bool held = pressed >= 0 && pressed < int(buttons.size());
     press_.tick(dt, held);
+    if (held) shineCell_ = pressed;
+    else if (press_.lift.value <= .001f) shineCell_ = -1;
     hovered_ = held ? -1 : hovered;
     pressed_ = held && pressed == hovered ? pressed : -1;
     if (held && pointer) {
@@ -120,40 +135,43 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out) const {
     const auto surface = out.glassMain.size();
     const auto rects = out.uiMainRects.size();
     auto material = glassStyle;
-    const bool darkPill = c.windowActive && c.darkMode && c.frostedToolbar && !c.custom && !material.variant;
-    if (darkPill) {
-        // Lift the face above the page tint while keeping the reflection visible.
-        if (!material.fillColor) material.fillColor = Vec4::hex(0xffffff, .09f);
-        if (!material.rimHighlightAmount) material.rimHighlightAmount = .22f * c.optRim;
-        if (c.displayHeadroom > 1.02f && !material.hdrRestingRimStrength)
-            material.hdrRestingRimStrength = .46f;
-    }
-    const bool lightPill = c.windowActive && !c.darkMode && !c.custom && !material.variant;
-    if (lightPill) {
+    const bool standardPill = c.windowActive && !c.custom && !material.variant;
+    const bool frostedPill = standardPill && c.frostedToolbar;
+    const bool lightPill = standardPill && !c.darkMode;
+    if (frostedPill) {
+        // Keep the face close to the backdrop. The lip supplies the contrast.
+        if (!material.fillColor) material.fillColor = Vec4::hex(0xffffff, c.darkMode ? .045f : 0.f);
+        if (!material.rimHighlightAmount) material.rimHighlightAmount = (c.darkMode ? .18f : .095f) * c.optRim;
+        if (!c.darkMode) {
+            if (!material.faceBlack) material.faceBlack = .07f;
+            if (!material.shadowAlpha) material.shadowAlpha = .012f * c.optShadow;
+        }
+    } else if (lightPill) {
         // Lift the light face without adding an opaque white layer over the page.
         // The small cast shadow is separate from the contact line.
         if (!material.faceWhite) material.faceWhite = 1.05f;
         if (!material.shadowAlpha) material.shadowAlpha = .012f * c.optShadow;
-        // The standard pill bevel already directs the reflection downwards.
-        // Leave the hover and press response under host control.
-        if (c.displayHeadroom > 1.02f && c.hdrRestingExposure <= 1.f &&
-            !material.hdrRestingExposure && !material.hdrRestingRimStrength && !material.hdrMaxHeadroom) {
-            material.hdrRestingExposure = 1.6f;
-            material.hdrMaxHeadroom = std::min(c.hdrMaxHeadroom, 1.225f);
-        }
     }
     auto transform = drawToolbarSurface(c, out, {frame.x + offset.x, frame.y + offset.y, frame.w, frame.h},
                                         hovered_ >= 0, press_.lift.value, material);
     if (out.glassMain.size() > surface) {
-        // Use the capsule's half-point contact line at the curved ends.
-        if (darkPill && !material.suppressOutline.value_or(false)) out.glassMain.back().tabContact = .62f;
-        auto& shape = out.glassMain.back().shapes[0];
-        // Share the hairline across adjacent samples, leaving layout and hit areas intact.
-        if (lightPill && !material.suppressOutline.value_or(false)) shape.hy += .08f;
+        auto& glass = out.glassMain.back();
+        auto& shape = glass.shapes[0];
+        if (frostedPill) {
+            // Metal uses the continuous toolbar lip only for these button groups.
+            glass.toolbarSurface = 2;
+            // Keep the shine on the captured button through drag-out and release.
+            if (!c.darkMode && shineCell_ >= 0 && shineCell_ < int(buttons.size()))
+                glass.pointerX = cell(shineCell_).center().x + offset.x;
+            shape.hx += .5f;
+            shape.stretchY = 1.f + glass.pressAmount / frame.h;
+            if (c.darkMode && !material.suppressOutline.value_or(false)) glass.tabContact = .68f;
+        } else if (lightPill && !material.suppressOutline.value_or(false)) {
+            shape.hy += .08f;
+        }
         shape.stretchX *= stretch.x;
         shape.stretchY *= stretch.y;
         if (surfaceOpacity_ < 1) {
-            auto& glass = out.glassMain.back();
             glass.transparency = 1 - surfaceOpacity_ * (1 - glass.transparency);
             glass.shadowAlpha *= surfaceOpacity_;
         }
@@ -178,7 +196,17 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out) const {
             ink.w *= b.opacity * (b.enabled ? 1.f : .32f);
             putTextCmd(c, out, label, pt.x, pt.y, b.size, b.weight, ink, 1, 1, {}, transform.scale);
         } else {
-            auto center = drawToolbarIcon(c, out, r, b, i == hovered_, i == pressed_, transform);
+            const bool hot = i == hovered_, down = i == pressed_;
+            Vec2 center;
+            if (frostedPill && !c.darkMode && (hot || down) && !b.highlightColor) {
+                ToolbarIcon icon = b;
+                // The icon circle stays visible independently of the glass press animation.
+                icon.hoverTint = std::min(icon.hoverTint * 1.55f, .062f);
+                icon.pressedTint = std::min(icon.pressedTint * 1.25f, .05f);
+                center = drawToolbarIcon(c, out, r, icon, hot, down, transform);
+            } else {
+                center = drawToolbarIcon(c, out, r, b, hot, down, transform);
+            }
             float emphasis = transform.interactive && b.enabled && (i == hovered_ || i == pressed_) ? 1.f : 0.f;
             drawToolbarBadge(c, out, center, b.badge, b.badgeColor, emphasis, b.enabled ? 1.f : .32f);
         }
@@ -194,14 +222,7 @@ BrowserToolbar::BrowserToolbar() {
         const float x = wt * clampf(u, 0.f, 1.f);
         return clampf((1.f - (1.f + x) * std::exp(-x)) / denom, 0.f, 1.f);
     };
-    side_.buttons = {symbol("sidebar.left", 17), symbol("chevron.down", 12)};
-    side_.buttons[0].opticalOffset = {3, -.5f};
-    side_.buttons[0].opacity = 1;
-    side_.buttons[0].highlightDiameter = 34;
-    side_.buttons[1].highlightDiameter = 34;
-    side_.buttons[1].hoverTint = side_.buttons[1].pressedTint = .045f;
-    side_.buttons[1].weight = FontWeight::Medium;
-    side_.buttons[1].opticalOffset = {-2, 0};
+    side_.buttons = sidebarButtons();
     tabs.push_back({"Start Page", {}, {}});
 }
 bool BrowserToolbar::addressVisible() const {
@@ -295,6 +316,149 @@ float BrowserToolbar::buildActions(ToolbarGroup& group, const std::vector<Custom
     return group.buttons.empty() ? 0 : group.buttons.size() * 36.f + 4;
 }
 
+// Same placement names and hysteresis as ExtensionsToolbarCoordinator.
+std::string BrowserToolbar::extensionDropZone(float x, const std::string& previous) const {
+    auto bounds = [&](Part part, Rect fallback) {
+        for (const auto& cluster : extensionClusters_) if (cluster.merged == part) return cluster.frame;
+        return fallback;
+    };
+    auto actions = bounds(Part::Tools, tools_.frame);
+    auto side = bounds(Part::Side, side_.frame);
+    auto arrows = bounds(Part::Nav, nav_.frame);
+    if (actions.w > 1 && x >= actions.x - (previous == "inRightActionsGroup" ? 8 : 2))
+        return x > actions.right() ? "trailing" : "inRightActionsGroup";
+    if (side.w > 1 && x <= side.right() + (previous == "inSidebarGroup" ? 8 : -2)) return "inSidebarGroup";
+    if (arrows.w > 1) {
+        float pad = previous == "inBackForwardGroup" ? 8 : -2;
+        if (x < arrows.x - pad) return "afterSidebar";
+        if (x <= arrows.right() + pad) return "inBackForwardGroup";
+    }
+    bool fromRight = previous == "rightOfAddressBar" || previous == "inRightActionsGroup" || previous == "trailing";
+    return x < addressPanel().center().x + (fromRight ? -6 : 6) ? "leftOfAddressBar" : "rightOfAddressBar";
+}
+
+void BrowserToolbar::layoutExtensionClusters(float& left, float& right, float defaultWidth, float gap) {
+    extensionClusters_.clear();
+    extensions.customCells_.clear();
+    extensions.frame = {};
+    if (extensions.buttons.empty() || right - left - defaultWidth < 172) return;
+    auto single = [&] {
+        extensions.frame = {left, 8, defaultWidth, 36};
+        left += defaultWidth + gap;
+    };
+    if (extensionZones.size() != extensions.buttons.size() ||
+        std::all_of(extensionZones.begin(), extensionZones.end(), [](const auto& z) { return z == "leftOfAddressBar"; }))
+        return single();
+
+    std::vector<int> sidebar, after, arrows, beforeAddress, afterAddress, actions, trailing;
+    for (int i = 0; i < int(extensionZones.size()); ++i) {
+        const auto& zone = extensionZones[i];
+        if (zone == "inSidebarGroup" && side_.frame.w > 1 && !sidebarHeader_ && side_.frame.right() <= left)
+            sidebar.push_back(i);
+        else if (zone == "afterSidebar" && nav_.frame.w > 1 && nav_.frame.right() <= left) after.push_back(i);
+        else if (zone == "inBackForwardGroup" && nav_.frame.w >= 36 && nav_.frame.right() <= left) arrows.push_back(i);
+        else if (zone == "rightOfAddressBar") afterAddress.push_back(i);
+        else if (zone == "inRightActionsGroup" && tools_.frame.w > 1) actions.push_back(i);
+        else if (zone == "trailing") trailing.push_back(i);
+        else beforeAddress.push_back(i);
+    }
+    auto width = [](const auto& ids) { return 32.f * ids.size(); };
+    float reserved = width(extensionZones);
+    for (auto* ids : {&after, &beforeAddress, &afterAddress, &trailing}) if (!ids->empty()) reserved += 16;
+    if (right - left - reserved < 172) return single();
+
+    // Preserve logical button indices for menus, hover, badges and popup anchors.
+    extensions.customCells_.resize(extensionZones.size());
+    auto add = [&](std::vector<int>& ids, float x, Part merged = Part::Empty) {
+        if (ids.empty()) return;
+        Rect frame{x, 8, width(ids), 36};
+        if (const auto* group = actionGroupFor(merged)) {
+            frame.x = std::min(x, group->frame.x);
+            frame.w += group->frame.w;
+        } else {
+            frame.w += 8;
+            x += 4;
+        }
+        for (int i : ids) {
+            extensions.customCells_[i] = {x, 8, 32, 36};
+            x += 32;
+        }
+        if (extensions.frame.w == 0) extensions.frame = frame;
+        else {
+            float end = std::max(extensions.frame.right(), frame.right());
+            extensions.frame.x = std::min(extensions.frame.x, frame.x);
+            extensions.frame.w = end - extensions.frame.x;
+        }
+        extensionClusters_.push_back({frame, merged, ids});
+    };
+    auto insert = [&](float x, float amount) {
+        for (auto* group : {&side_, &nav_, &privacy_, &leftTools_})
+            if (group->frame.w > 0 && group->frame.x >= x && group->frame.x < left) group->frame.x += amount;
+        left += amount;
+    };
+    if (!sidebar.empty()) {
+        float x = side_.frame.right();
+        insert(x, width(sidebar));
+        add(sidebar, x, Part::Side);
+    }
+    if (!after.empty()) {
+        float x = nav_.frame.x;
+        insert(x, width(after) + 15.5f);
+        add(after, x);
+    }
+    if (!arrows.empty()) {
+        float x = nav_.frame.right();
+        insert(x, width(arrows));
+        add(arrows, x, Part::Nav);
+    }
+    if (!beforeAddress.empty()) {
+        add(beforeAddress, left);
+        left += width(beforeAddress) + 8 + gap;
+    }
+    if (!trailing.empty()) {
+        float amount = width(trailing) + 15.5f;
+        right -= amount;
+        if (tools_.frame.w > 0) tools_.frame.x -= amount;
+        add(trailing, tools_.frame.w > 0 ? tools_.frame.right() + 7.5f : right + 7.5f);
+    }
+    if (!actions.empty()) {
+        right -= width(actions);
+        tools_.frame.x -= width(actions);
+        add(actions, tools_.frame.right(), Part::Tools);
+    }
+    if (!afterAddress.empty()) {
+        right -= width(afterAddress) + 8;
+        add(afterAddress, right);
+        right -= gap;
+    }
+}
+
+void BrowserToolbar::drawExtensionClusters(const ElementContext& c, const ElementContext& side, DrawList& out) const {
+    for (auto part : {Part::Side, Part::Nav, Part::Tools}) {
+        if (std::none_of(extensionClusters_.begin(), extensionClusters_.end(),
+            [part](const auto& cluster) { return cluster.merged == part; }))
+            actionGroupFor(part)->draw(part == Part::Side ? side : c, out);
+    }
+    if (extensionClusters_.empty()) return extensions.draw(c, out);
+    for (const auto& cluster : extensionClusters_) {
+        auto host = actionGroupFor(cluster.merged);
+        ToolbarGroup group = host ? *host : ToolbarGroup{};
+        if (host) for (int i = 0; i < int(host->buttons.size()); ++i) group.customCells_.push_back(host->cell(i));
+        group.frame = cluster.frame;
+        for (int i : cluster.slots) {
+            if (extensions.hovered_ == i) group.hovered_ = int(group.buttons.size());
+            if (extensions.pressed_ == i) group.pressed_ = int(group.buttons.size());
+            if (extensions.shineCell_ == i && (extensions.pressed_ == i || group.pressed_ < 0)) {
+                group.shineCell_ = int(group.buttons.size());
+                group.press_ = extensions.press_;
+            }
+            group.customCells_.push_back(extensions.cell(i));
+            group.buttons.push_back(extensions.buttons[i]);
+        }
+        group.draw(cluster.merged == Part::Side ? side : c, out);
+    }
+}
+
 void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, float& right) {
     constexpr float spacing = 7.5f;
     const bool sideOnLeft = std::find(customization->leftClusters.begin(), customization->leftClusters.end(),
@@ -302,10 +466,16 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
     const bool sidebarHeader = sidebarVisible && sideOnLeft;
     const float sideW = customization->isVisibleInToolbar(CustomToolbarItem::sidebar) ? side_.frame.w : 0;
     const float navW = nav_.frame.w;
-    const float privacyW = customization->showsStandalonePrivacyShield() ? 36 : 0;
+    const float privacyW = customization->showsStandalonePrivacyShield() ? 40 : 0;
     side_.frame.w = 0;
     nav_.frame.w = 0;
-    privacy_.buttons = {symbol("shield.lefthalf.filled", 16)};
+    privacy_.buttons = {symbol("shield.lefthalf.filled", 15)};
+    privacy_.buttons.front().opticalOffset = {.5f, .5f};
+    if (privacyW > 0 && privacyShieldTint) {
+        auto& shield = privacy_.buttons.front();
+        shield.foreground = privacyShieldTint();
+        if (shield.foreground) shield.opacity = 1.f;
+    }
     privacy_.frame = {};
     float leftW = buildActions(leftTools_, leftActionItems_);
     float rightW = buildActions(tools_, rightActionItems_);
@@ -450,14 +620,7 @@ void BrowserToolbar::layout(float w, float h) {
             side_.buttons = {std::move(sb), std::move(labelBtn)};
             side_.leadingWidth_ = 38.f;
         } else {
-            side_.buttons = {symbol("sidebar.left", 17), symbol("chevron.down", 12)};
-            side_.buttons[0].opticalOffset = {3, -.5f};
-            side_.buttons[0].opacity = 1;
-            side_.buttons[0].highlightDiameter = 34;
-            side_.buttons[1].highlightDiameter = 34;
-            side_.buttons[1].hoverTint = side_.buttons[1].pressedTint = .045f;
-            side_.buttons[1].weight = FontWeight::Medium;
-            side_.buttons[1].opticalOffset = {-2, 0};
+            side_.buttons = sidebarButtons();
             side_.leadingWidth_ = 0;
         }
     }
@@ -486,13 +649,13 @@ void BrowserToolbar::layout(float w, float h) {
     nav_.leadingWidth_ = 36 * back + forward;
     nav_.surfaceOpacity_ = navigationOpacity_.value();
     if (back > 0) {
-        nav_.buttons.push_back(symbol("chevron.left", 16));
+        nav_.buttons.push_back(symbol("chevron.left", 15.5f));
         auto& arrow = nav_.buttons.back();
         arrow.enabled = canGoBack && target && back > .5f;
-        arrow.opacity = nav_.surfaceOpacity_;
+        arrow.opacity *= nav_.surfaceOpacity_;
         arrow.opticalOffset = {.5f, -.5f};
         if (forward > 0) {
-            nav_.buttons.push_back(symbol("chevron.right", 15));
+            nav_.buttons.push_back(symbol("chevron.right", 15.5f));
             auto& next = nav_.buttons.back();
             next.enabled = canGoForward && target == 2 && forward > .5f;
             next.opacity *= nav_.surfaceOpacity_ * forward;
@@ -535,11 +698,7 @@ void BrowserToolbar::layout(float w, float h) {
     }
     if (extensions.buttons.size() == 2) ew += .5f * forward;
     float gap = customization ? 2.5f : extensions.buttons.size() == 2 ? 4.f : 10.f;
-    extensions.frame = {};
-    if (!extensions.buttons.empty() && right - left - ew >= 172) {
-        extensions.frame = {left, 8, ew, 36};
-        left += ew + gap;
-    }
+    layoutExtensionClusters(left, right, ew, gap);
     if (customization) {
         // Custom spaces reserve fixed points beside the address capsule.
         const float extraLeft = customization->leftSpacerExtraWidth();
@@ -2333,8 +2492,8 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
                        std::min(size, 13.f), regular, toolbarInk(c, .51f * alpha), 1);
         return;
     }
-    const bool address = current && !moving && active_ && i == selected;
-    const bool editor = address && editing_;
+    const bool address = current && !moving && c.windowActive && i == selected;
+    const bool editor = address && active_ && editing_;
     const bool badge = current && !editor && !overviewActive && tab.isWebPage() && hiddenDistractingItemsCount_ > 0;
     const auto resting = controls(r, false, bool(tab.pageIndicator),badge);
     const auto ui = editor ? controls(r, true, bool(tab.pageIndicator)) : resting;
@@ -2354,7 +2513,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         drawMoreOptions(c, out, {ui.page, cy}, alpha * boosted);
     };
     const bool start = (current && overviewActive) || tab.address.empty() || tab.address.starts_with("safarium://");
-    if (current && start && !active_) {
+    if (current && start && !c.windowActive) {
         const std::string prompt = "Search or enter website name";
         float w = renderer.measureTextWidth(prompt, 13, FontWeight::Medium);
         float x = std::max(r.x + 13, r.center().x - (w + 21) * .5f);
@@ -2394,7 +2553,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         if (reveal > .001f) drawTabClose(c, out, {ui.close, cy}, down_ == Hit{Part::Close, i} && hover_ == down_,
                                          hover_ == Hit{Part::Close, i});
         if (!empty) {
-            pageIcon(dark && (active_ || c.blackBackdrop) ? .82f : disclosure ? .51f : .41f);
+            pageIcon(dark && (c.windowActive || c.blackBackdrop) ? .82f : disclosure ? .51f : .41f);
             if (pageLoading) putTextCmd(c,out,"sf:xmark",reloadX,cy,13,FontWeight::Regular,toolbarInk(c,reloadHot ? .96f : .72f),1);
             else if (hot > .001f) drawTabReload(c, out, {reloadX, cy}, reloadHot ? .88f : hot * .52f);
         }
@@ -2418,7 +2577,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
             putTextCmd(c,out,"sf:eye.slash",distractionBadgeX(ui,bool(tab.pageIndicator)),cy,
                        13.f,FontWeight::Medium,bc,1);
         }
-        pageIcon(dark && (active_ || c.blackBackdrop) ? .82f : disclosure ? .51f : .41f);
+        pageIcon(dark && (c.windowActive || c.blackBackdrop) ? .82f : disclosure ? .51f : .41f);
     }
     bool shared = layout.shared;
     float closeX = layout.closeX;
@@ -2480,7 +2639,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
         const bool pageHot = hover_ == Hit{Part::Page, selected} || (menu_.isOpen() && menuTrigger_ == Hit{Part::Page, selected});
         const bool badgeHot = hover_ == Hit{Part::DistractionBadge, selected} ||
                               (menu_.isOpen() && menuTrigger_ == Hit{Part::DistractionBadge, selected});
-        const float pageAlpha = pageHot ? (addressContext.darkMode ? 1.f : .82f) : (addressContext.darkMode && active_ ? .82f : .51f);
+        const float pageAlpha = pageHot ? (addressContext.darkMode ? 1.f : .82f) : (addressContext.darkMode && c.windowActive ? .82f : .51f);
         drawMoreOptions(addressContext, out, {controls.page, cy}, pageAlpha);
         if (indicator)
             tab.pageIndicator(addressContext, out, {controls.indicator - 9, cy - 9, 18, 18}, 1);
@@ -2504,7 +2663,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     const float left = r.x + (page ? 34.f + (indicator ? 24.f : 0.f) + (badge ? 24.f : 0.f) : 10.f);
     const float right = r.right() - (reload ? 34.f : 12.f);
     const float available = right - left;
-    const std::string title = (overviewActive || (!page && !active_)) ? "Search or enter website name" :
+    const std::string title = (overviewActive || (!page && !c.windowActive)) ? "Search or enter website name" :
         (tab.address.starts_with("chrome-extension://") && !tab.title.empty() ? tab.title : displayAddress(tab));
     const std::string label = fitToolbarLabel(renderer, title, available - 22.f);
     const float labelWidth = renderer.measureTextWidth(label, 13, FontWeight::Regular);
@@ -2938,22 +3097,20 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
     const auto firstText = out.texts.size();
     if (editing_ && active_ && (hover_.part == Part::Editor || down_.part == Part::Editor)) out.textCursor = true;
     c.mouse = mouse_;
-    c.windowActive = active_;
+    // The browser passes its main-window appearance separately from keyboard focus.
+    if (!sidebarContext) c.windowActive = active_;
     c.pointerDown = down_.part != Part::Empty;
     c.time = time_;
     drawWindowLights(c, out);
     ElementContext sideContext = c;
     if (sidebarHeader_ && sidebarContext)
         sideContext.adaptToBackdrop(makeThemeColors(sidebarContext->darkMode).sidebarBg);
-    side_.draw(sideContext, out);
-    nav_.draw(c, out);
-    extensions.draw(c, out);
+    drawExtensionClusters(c, sideContext, out);
     leftTools_.draw(c, out);
-    tools_.draw(c, out);
     privacy_.draw(c, out);
     if (addressVisible()) drawTabs(c, out, renderer);
     for (auto i = firstText; i < out.texts.size(); ++i)
-        out.texts[i].toolbarCoverage = active_ || out.texts[i].color.w < .999f;
+        out.texts[i].toolbarCoverage = c.windowActive || out.texts[i].color.w < .999f;
     if (addressVisible() && active_ && addressSlide_.elapsed > .005f && drawAddressContent && !menu_.isOpen() && !downloads.isOpen()) {
         Rect box = addressPanel();
         if (box.w > 0 && box.h > 0) {
@@ -2993,7 +3150,7 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
     drawTabPreview(c, out, renderer);
     drawToolTip(c, out, renderer);
     for (auto i = overlayTextStart; i < out.texts.size(); ++i)
-        out.texts[i].toolbarCoverage = active_ || out.texts[i].color.w < .999f;
+        out.texts[i].toolbarCoverage = c.windowActive || out.texts[i].color.w < .999f;
 }
 
 } // namespace lg

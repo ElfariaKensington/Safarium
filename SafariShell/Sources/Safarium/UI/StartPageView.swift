@@ -556,14 +556,14 @@ final class StartPageView: NSView {
         privateBannerCard.wantsLayer = true
         privateBannerCard.layer?.cornerRadius = 18
         privateBannerCard.layer?.cornerCurve = .continuous
-        privateBannerCard.layer?.backgroundColor = NSColor(srgbRed: 0.133, green: 0.133, blue: 0.137, alpha: 0.96).cgColor
+        privateBannerCard.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
         privateBannerCard.layer?.borderWidth = 0.0
 
         let heading = NSTextField(labelWithString: "Private Browsing")
         heading.translatesAutoresizingMaskIntoConstraints = false
         heading.alignment = .center
         heading.font = NSFont.systemFont(ofSize: 20.0, weight: .bold)
-        heading.textColor = NSColor.white.withAlphaComponent(0.95)
+        heading.textColor = .labelColor
         privateBannerCard.addSubview(heading)
 
         let appName = BrowserSettings.shared.effectiveAppDisplayName
@@ -571,7 +571,7 @@ final class StartPageView: NSView {
         body.translatesAutoresizingMaskIntoConstraints = false
         body.alignment = .center
         body.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
-        body.textColor = NSColor.white.withAlphaComponent(0.70)
+        body.textColor = .secondaryLabelColor
         body.maximumNumberOfLines = 4
         privateBannerCard.addSubview(body)
         self.privateBannerBodyLabel = body
@@ -703,6 +703,7 @@ final class StartPageView: NSView {
         privacyCardTintView?.layer?.backgroundColor = (isDark
             ? NSColor(srgbRed: 0.16, green: 0.165, blue: 0.18, alpha: 0.84)
             : NSColor.white.withAlphaComponent(0.84)).cgColor
+        privateBannerCard.layer?.backgroundColor = privacyCardTintView?.layer?.backgroundColor ?? NSColor.controlBackgroundColor.cgColor
         privacyCardView?.layer?.borderWidth = 0.5
         privacyCardView?.layer?.borderColor = (isDark
             ? NSColor.white.withAlphaComponent(0.11)

@@ -18,7 +18,8 @@ public:
     bool finished() const;
     float progress() const;
     const std::string& status() const { return status_; }
-    int failures() const { return failures_; }
+    int failures() const { return static_cast<int>(failed_.size()); }
+    const std::vector<ImportedExtensionCandidate>& failedCandidates() const { return failed_; }
 private:
     struct Package;
     std::vector<ImportedExtensionCandidate> candidates_;
@@ -28,7 +29,7 @@ private:
     std::filesystem::path root_;
     size_t next_ = 0;
     bool awaiting_ = false;
-    int failures_ = 0;
+    std::vector<ImportedExtensionCandidate> failed_;
     std::string status_;
     static std::shared_ptr<Package> prepare(const ImportedExtensionCandidate&, const std::filesystem::path& root);
     void completed(bool success);

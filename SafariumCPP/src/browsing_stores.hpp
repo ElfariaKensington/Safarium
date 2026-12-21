@@ -210,6 +210,7 @@ struct InstalledExtension {
     std::string permissionDetail;
     std::string shortScopeLabel;
     double installedAt = 0.0;
+    std::string storeID;
 };
 
 class ExtensionRegistryStore {
@@ -221,7 +222,7 @@ public:
 
     const std::vector<InstalledExtension>& extensions() const { return extensions_; }
     std::vector<InstalledExtension> enabledExtensions() const;
-    bool registerInstalled(const std::string& id, const std::string& path);
+    bool registerInstalled(const std::string& id, const std::string& path, const std::string& storeID = {});
     bool removeInstalled(const std::string& id);
     bool setEnabled(const std::string& id, bool enabled);
     bool setAllowInPrivate(const std::string& id, bool allow);

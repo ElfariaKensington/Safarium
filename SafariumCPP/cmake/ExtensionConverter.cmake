@@ -1,0 +1,25 @@
+find_program(SAFARIUM_SWIFTC swiftc REQUIRED)
+set(SX_CONVERTER "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/ExtensionCompatibilityConverter.swift")
+set(SX_PERMISSIONS "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/FirstLaunchPermissions.swift")
+set(SX_PANEL "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/UI/ExtensionPopoverController.swift")
+set(SX_PANEL_BRIDGE "${CMAKE_CURRENT_SOURCE_DIR}/src/extension_panel_mac.swift")
+set(SX_POPUP "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/UI/ExtensionPopupSizes.swift")
+set(SX_LITERAL "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/JSStringLiteral.swift")
+set(SX_CONVERTER_BRIDGE "${CMAKE_CURRENT_SOURCE_DIR}/src/extension_converter_mac.swift")
+set(SX_CONVERTER_LIB "${CMAKE_CURRENT_BINARY_DIR}/libSafariumConverter.a")
+set(SX_SWIFT_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+if(NOT SX_SWIFT_ARCH)
+    set(SX_SWIFT_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+set(SX_SWIFT_TARGET "${SX_SWIFT_ARCH}-apple-macosx26.0")
+add_custom_command(OUTPUT "${SX_CONVERTER_LIB}"
+    COMMAND "${SAFARIUM_SWIFTC}" -parse-as-library -O -emit-library -static
+        -target "${SX_SWIFT_TARGET}" -module-name SafariumConverter
+        "${SX_CONVERTER}" "${SX_PERMISSIONS}" "${SX_LITERAL}" "${SX_POPUP}" "${SX_PANEL}" "${SX_PANEL_BRIDGE}" "${SX_CONVERTER_BRIDGE}" -o "${SX_CONVERTER_LIB}"
+    DEPENDS "${SX_CONVERTER}" "${SX_PERMISSIONS}" "${SX_LITERAL}" "${SX_POPUP}" "${SX_PANEL}" "${SX_PANEL_BRIDGE}" "${SX_CONVERTER_BRIDGE}" VERBATIM)
+add_custom_target(SafariumConverter DEPENDS "${SX_CONVERTER_LIB}")
+function(link_safarium_converter target)
+    add_dependencies(${target} SafariumConverter)
+    target_link_libraries(${target} PRIVATE "${SX_CONVERTER_LIB}")
+    target_link_options(${target} PRIVATE "-L/usr/lib/swift")
+endfunction()

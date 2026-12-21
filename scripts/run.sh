@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/macos-signing.sh"
+SIGN_ID=$(safarium_signing_identity)
 SHELL_DIR="$ROOT_DIR/SafariShell"
 BUILD_DIR="${SAFARIUM_BUILD_DIR:-$ROOT_DIR/build}"
 APP_BUNDLE="$BUILD_DIR/Safarium.app"
@@ -78,18 +80,8 @@ if [[ -f "$ROOT_DIR/BrowserCore/Safarium.entitlements" ]]; then
 fi
 
 # Verify the signed bundle before registering it for macOS services.
-SIGNED=0
-while IFS= read -r SIGN_ID; do
-    if codesign --force --sign "$SIGN_ID" --entitlements "$ENTITLEMENTS" "$APP_BUNDLE" >/dev/null 2>&1 &&
-       codesign --verify --strict --deep "$APP_BUNDLE" >/dev/null 2>&1; then
-        SIGNED=1
-        break
-    fi
-done < <(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ && !/REVOKED/ {print $2}')
-if [[ "$SIGNED" == "0" ]]; then
-    codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP_BUNDLE"
-    codesign --verify --strict --deep "$APP_BUNDLE"
-fi
+codesign --force --sign "$SIGN_ID" --entitlements "$ENTITLEMENTS" "$APP_BUNDLE"
+codesign --verify --strict --deep "$APP_BUNDLE"
 
 # Register the updated app bundle with LaunchServices so macOS recognizes http/https default-browser support immediately
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" >/dev/null 2>&1 || true

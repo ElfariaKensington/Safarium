@@ -1,0 +1,47 @@
+#pragma once
+#include <functional>
+#include <string>
+#include <vector>
+#include <cstdint>
+
+class CefFrame;
+namespace lg { class Image; }
+namespace safarium { class WebTab; }
+namespace safarium::extensions {
+bool showPanel(const void* owner, intptr_t window, double x, double y, double w, double h,
+               const std::string& identifier, bool dark, bool incognito, WebTab* page, std::function<void()> remove);
+bool ownsActivePanel(const void* owner);
+void closePanel(const void* owner);
+void deliverDescribedPage(WebTab* tab, int popupID, const std::string& id);
+using Completion = std::function<void(bool, std::string)>;
+enum class Operation { Load, Enable, PrivateAccess, Uninstall };
+void configure(const std::string& profile);
+std::string startupDirectories();
+void ready();
+bool closingBrowsers();
+bool takeRegistryChange();
+void storeRequest(CefFrame*, const std::string& name, const std::string& id);
+void popout(const std::string& address, bool incognito, double width, double height, double left, double top);
+void shutdown();
+void perform(Operation op, const std::string& argument, bool value, Completion done);
+void reloadRegistry();
+std::string rendererNames();
+void registerBrowser(int id, bool add);
+void setTab(int id, const std::string& url, const std::string& title, bool incognito, bool loading, const lg::Image& frame);
+int resolvedTabID();
+uint64_t revision();
+struct Action {
+    std::string id, badge;
+    std::vector<uint8_t> icon;
+    uint32_t badgeColor = 0x344D5D;
+};
+std::vector<Action> actions(bool icons);
+struct MenuItem {
+    std::string id, title;
+    bool enabled, checked, separator;
+    std::vector<MenuItem> children;
+};
+std::vector<MenuItem> menu(const std::string& id);
+void click(const std::string& id, const std::string& item);
+bool takeURL(std::string& url, bool& incognito);
+}

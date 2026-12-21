@@ -133,7 +133,11 @@ set(SAFARIUM_RUNTIME_SOURCES
     src/safarium_app.cpp
 )
 if(APPLE)
-    list(APPEND SAFARIUM_RUNTIME_SOURCES src/cef_application_mac.mm src/tab_drop_window_mac.mm src/fullscreen_mac.mm src/download_dock_mac.mm)
+    include(cmake/ExtensionConverter.cmake)
+    link_safarium_converter(SafariumCPP)
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/cef_application_mac.mm src/site_permission_mac.mm src/extension_runtime_mac.mm src/tab_drop_window_mac.mm src/fullscreen_mac.mm src/download_dock_mac.mm)
+    set_source_files_properties(src/site_permission_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_source_files_properties(src/extension_runtime_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations;-Wno-nullability-completeness" INCLUDE_DIRECTORIES "${BROWSER_CORE}/../include")
     set_source_files_properties(src/fullscreen_mac.mm src/download_dock_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
     list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp src/download_dock_stub.cpp)
@@ -450,6 +454,7 @@ if(BUILD_TESTING)
             target_include_directories(SafariumLiveTabTests PRIVATE src "${BROWSER_CORE}"
                 "${SAFARIUM_CEF_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}")
             add_dependencies(SafariumLiveTabTests SafariumCPP)
+            link_safarium_converter(SafariumLiveTabTests)
             add_custom_command(TARGET SafariumLiveTabTests POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SAFARIUM_SHADER_FILE}"
                     "$<TARGET_FILE_DIR:SafariumLiveTabTests>/"
@@ -459,6 +464,16 @@ if(BUILD_TESTING)
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumLiveTabTests COMMAND SafariumLiveTabTests --test-type)
             find_package(Python3 COMPONENTS Interpreter QUIET)
+            if(Python3_Interpreter_FOUND)
+                add_test(NAME SafariumExtensionTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
+                    "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+            else()
+                add_test(NAME SafariumExtensionTests COMMAND SafariumLiveTabTests --test-type)
+            endif()
+            set_tests_properties(SafariumExtensionTests PROPERTIES TIMEOUT 60
+                ENVIRONMENT "SAFARIUM_TEST_EXTENSIONS_ONLY=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             if(Python3_Interpreter_FOUND)
                 add_test(NAME SafariumNotifyLiveTests COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"

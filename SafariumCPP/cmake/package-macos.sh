@@ -6,6 +6,8 @@ helper=$3
 client=$4
 shader=$5
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/scripts/macos-signing.sh"
+sign_id=$(safarium_signing_identity)
 core="$root/BrowserCore"
 resources="$app/Contents/Resources"
 frameworks="$app/Contents/Frameworks"
@@ -27,12 +29,12 @@ done
 ditto "$cef/Release/Chromium Embedded Framework.framework" "$framework"
 "$core/scripts/make-helper-bundles.sh" "$helper" "$frameworks"
 for lib in "$framework"/Libraries/*.dylib; do
-    codesign --force --sign - "$lib"
+    codesign --force --sign "$sign_id" "$lib"
 done
-codesign --force --sign - "$framework"
+codesign --force --sign "$sign_id" "$framework"
 for bundle in "$frameworks"/Safarium\ Helper*.app; do
-    codesign --force --sign - --entitlements "$core/Safarium.entitlements" "$bundle"
+    codesign --force --sign "$sign_id" --entitlements "$core/Safarium.entitlements" "$bundle"
 done
-codesign --force --sign - "$app/Contents/MacOS/safarium-ai"
-codesign --force --sign - "$app"
+codesign --force --sign "$sign_id" "$app/Contents/MacOS/safarium-ai"
+codesign --force --sign "$sign_id" "$app"
 codesign --verify --strict --deep "$app"

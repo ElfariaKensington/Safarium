@@ -7,6 +7,9 @@
 #include "json_lite.hpp"
 #if defined(__APPLE__)
 #include "cef_surface_mac.hpp"
+#include "extension_runtime_mac.hpp"
+#include "include/cef_client.h"
+namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
 #endif
 #if !defined(__APPLE__)
 #include "web_elements_scripts.hpp"
@@ -81,6 +84,7 @@ std::vector<SafariumCefClient*> activeClients;
 std::chrono::steady_clock::time_point lastExternalBeginFrame{};
 
 
+#ifndef __APPLE__
 // Chromium's extension manager is a Chrome-runtime WebUI, as used by
 // SXLiveExtensionLoader in BrowserCore. Only host-requested operations reach it.
 class ExtensionAdminClient final : public CefClient, public CefDialogHandler,
@@ -311,6 +315,7 @@ private:
 
 CefRefPtr<ExtensionAdminClient> extensionAdmin;
 
+#endif
 // A tab can be closed while asynchronous CreateBrowser is still pending.
 // Let Chromium finish OnAfterCreated before tearing down the new browser.
 class CloseCreatedBrowser final : public CefTask {
@@ -392,6 +397,17 @@ class SafariumCefApp : public CefApp, public CefBrowserProcessHandler {
 public:
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
 
+#ifdef __APPLE__
+    CefRefPtr<CefClient> GetDefaultClient() override {
+        if (!windowClient_) windowClient_ = extensions::makeWindowClient();
+        return windowClient_;
+    }
+    void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command) override {
+        if (command->GetSwitchValue("type") != "renderer") return;
+        auto names = extensions::rendererNames();
+        if (!names.empty()) command->AppendSwitchWithValue("sx-ext-names", names);
+    }
+#endif
     void OnScheduleMessagePumpWork(int64_t delayMs) override {
         if (delayMs <= 0) immediatePumpPending.store(true, std::memory_order_release);
     }
@@ -411,6 +427,10 @@ public:
             command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,InterestFeedContentSuggestions,FedCm");
             command_line->AppendSwitchWithValue("disable-blink-features", "FedCm,WebShare,DocumentPictureInPictureAPI");
             // Load persisted MV3 extensions so chrome-extension://<id>/ popups get full chrome.* APIs
+#ifdef __APPLE__
+            auto directories = extensions::startupDirectories();
+            if (!directories.empty()) command_line->AppendSwitchWithValue("load-extension", directories);
+#else
             std::string regPath = BrowserSettingsStore::appSupportDir() + "/Profile/SafariumExtensions/registry.json";
             Json reg;
             if (Json::loadFile(regPath, reg) && reg.isArray()) {
@@ -428,10 +448,14 @@ public:
                     command_line->AppendSwitchWithValue("load-extension", joined);
                 }
             }
+#endif
         }
     }
 
 private:
+#ifdef __APPLE__
+    CefRefPtr<CefClient> windowClient_;
+#endif
     IMPLEMENT_REFCOUNTING(SafariumCefApp);
 };
 
@@ -1241,6 +1265,9 @@ public:
             CefPostTask(TID_UI, new CloseCreatedBrowser(browser));
             return;
         }
+#ifdef __APPLE__
+        if (!callbacks_.extensionPopup) extensions::registerBrowser(browser->GetIdentifier(), true);
+#endif
         setInspectedCacheDisabled(true);
         std::string pending;
         {
@@ -1304,6 +1331,9 @@ public:
     }
 
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+#ifdef __APPLE__
+        extensions::registerBrowser(browser->GetIdentifier(), false);
+#endif
         {
             std::lock_guard<std::mutex> lk(activeClientsMu);
             std::erase(activeClients, this);
@@ -1502,6 +1532,37 @@ public:
             return true;
         }
         if (!frame->IsMain()) return false;
+#ifdef __APPLE__
+        if (name.starts_with("sx.cws_")) {
+            if (!private_ && args->GetSize()) extensions::storeRequest(frame.get(), name, args->GetString(0).ToString());
+            return true;
+        }
+#endif
+        if (name.starts_with("sx.ext_")) {
+            const auto originURL = frame->GetURL().ToString();
+            const auto popup = callbacks_.extensionPopup;
+            if (!originURL.starts_with("chrome-extension://")) return false;
+            const auto base = originURL.substr(0, originURL.find('/', 19)) + "/";
+            if (popup && base != "chrome-extension://" + popup->id + "/") return false;
+            if (name == "sx.ext_tab_reload" && popup && popup->reload) popup->reload();
+            if (name == "sx.ext_window_close" && popup && popup->close) popup->close();
+            if (name == "sx.ext_popup_size" && popup && popup->resize && args->GetSize() >= 2) {
+                double w = args->GetDouble(0), h = args->GetDouble(1);
+                if (w > 0 && w <= 4096 && h > 0 && h <= 4096) popup->resize(int(std::ceil(w)), int(std::ceil(h)));
+            }
+            if ((name == "sx.ext_tab_create" || name == "sx.ext_window_create") && args->GetSize() && callbacks_.onOpenNewTab) {
+                auto url = args->GetString(0).ToString();
+#ifdef __APPLE__
+                if (name == "sx.ext_window_create" && url.starts_with(base) && args->GetSize() >= 5) {
+                    extensions::popout(url, private_, args->GetDouble(1), args->GetDouble(2), args->GetDouble(3), args->GetDouble(4));
+                    return true;
+                }
+#endif
+                if (isSafeNavigableUrl(url) && (url.starts_with("https://") || url.starts_with("http://") || url.starts_with(base)))
+                    callbacks_.onOpenNewTab(url, name == "sx.ext_window_create" ? OpenDisposition::Window : OpenDisposition::Default);
+            }
+            return true;
+        }
         if (name == "sx.space_scroll" && args->GetSize() >= 1) {
             if (callbacks_.onSpaceScroll)
                 callbacks_.onSpaceScroll(args->GetInt(0), args->GetSize()>1 && args->GetBool(1),
@@ -2371,6 +2432,22 @@ public:
         callbacks_.onDownloadUpdated(u);
     }
 
+    // The hidden extension administrator has its own client. User-facing
+    // tabs must never present browser management pages, even on redirects.
+    bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
+                        bool, bool) override {
+        if (!frame || !frame->IsMain() || !request) return false;
+        const auto url = request->GetURL().ToString();
+        if (url.starts_with("chrome:") || url.starts_with("chrome-untrusted:")) return true;
+        if (const auto& popup = callbacks_.extensionPopup) {
+            if (url.starts_with("chrome-extension://" + popup->id + "/")) return false;
+            if (callbacks_.onOpenNewTab && (url.starts_with("https://") || url.starts_with("http://")))
+                callbacks_.onOpenNewTab(url, OpenDisposition::Default);
+            return true;
+        }
+        return false;
+    }
+
     // CefRequestHandler
     bool OnOpenURLFromTab(CefRefPtr<CefBrowser> browser,
                           CefRefPtr<CefFrame> frame,
@@ -2714,6 +2791,10 @@ public:
     CefWebTab(CefRefPtr<SafariumCefClient> client) : client_(std::move(client)) {}
 
     ~CefWebTab() override { close(); }
+    int browserIdentifier() const override {
+        auto browser = client_->browser();
+        return browser ? browser->GetIdentifier() : 0;
+    }
 
     void setCallbacks(WebTabCallbacks callbacks) override {
         if (replies_) replies_->clear();
@@ -3650,6 +3731,7 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
     }
     libraryLoaded_ = true;
     installCefApplicationProtocolHooks();
+    extensions::configure(BrowserSettingsStore::appSupportDir() + "/Profile");
     CefString(&settings.main_bundle_path).FromString(bundleDir);
     CefString(&settings.framework_dir_path).FromString(frameworkDir);
     CefString(&settings.browser_subprocess_path).FromString(helperBin);
@@ -3672,13 +3754,20 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
 
     initialized_ = true;
     applySettings(engineConfig().settings);
+#ifdef __APPLE__
+    extensions::ready();
+#endif
     return true;
 }
 
 void WebEngine::shutdown() {
     if (!initialized_) return;
     sessionPermissions.clear();
+#ifdef __APPLE__
+    extensions::shutdown();
+#else
     if (extensionAdmin) extensionAdmin->shutdown();
+#endif
     engineConfig().privateContext = nullptr;
     // SafariumEngineBridge: finish asynchronous closes before calling CefShutdown.
     // Pump here instead of re-entering the browser loop during a tab mutation.
@@ -3691,14 +3780,22 @@ void WebEngine::shutdown() {
 #endif
     };
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    while (outstandingBrowsers > 0 && std::chrono::steady_clock::now() < deadline) drain(10);
+    auto closing = [] {
+#ifdef __APPLE__
+        if (extensions::closingBrowsers()) return true;
+#endif
+        return outstandingBrowsers.load() > 0;
+    };
+    while (closing() && std::chrono::steady_clock::now() < deadline) drain(10);
     for (int i = 0; i < 5; ++i) drain(5);
     initialized_ = false;
-    if (int remaining = outstandingBrowsers.load(); remaining > 0) {
+    if (int remaining = outstandingBrowsers.load(); closing()) {
         std::fprintf(stderr, "[SafariumCPP] Skipping CefShutdown with %d browser(s) still closing.\n", remaining);
         return;
     }
+#ifndef __APPLE__
     extensionAdmin = nullptr;
+#endif
     CefShutdown();
 #if defined(__APPLE__)
     if (libraryLoaded_) {
@@ -3744,7 +3841,9 @@ void WebEngine::pumpMessageLoop() {
     } while (immediatePumpPending.load(std::memory_order_acquire) && slices < 6 &&
              std::chrono::steady_clock::now() < deadline);
     pumping = false;
+#ifndef __APPLE__
     if (extensionAdmin) extensionAdmin->advance();
+#endif
 }
 
 void WebEngine::loadUnpackedExtension(const std::string& directory, ExtensionCompletion done) {
@@ -3754,26 +3853,42 @@ void WebEngine::loadUnpackedExtension(const std::string& directory, ExtensionCom
         if (done) done(false, "Selected folder does not contain manifest.json");
         return;
     }
+#ifdef __APPLE__
+    extensions::perform(extensions::Operation::Load, directory, true, std::move(done));
+#else
     if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
     extensionAdmin->enqueue(ExtensionAdminClient::Operation::Load, directory, true, std::move(done));
+#endif
 }
 
 void WebEngine::setExtensionEnabled(const std::string& id, bool enabled, ExtensionCompletion done) {
-    if (!initialized_ || !ExtensionAdminClient::validID(id)) { if (done) done(false, "Invalid extension ID."); return; }
+    if (!initialized_ || (id.size() != 32 || id.find_first_not_of("abcdefghijklmnop") != std::string::npos)) { if (done) done(false, "Invalid extension ID."); return; }
+#ifdef __APPLE__
+    extensions::perform(extensions::Operation::Enable, id, enabled, std::move(done));
+#else
     if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
     extensionAdmin->enqueue(ExtensionAdminClient::Operation::Enable, id, enabled, std::move(done));
+#endif
 }
 
 void WebEngine::setExtensionPrivateAccess(const std::string& id, bool enabled, ExtensionCompletion done) {
-    if (!initialized_ || !ExtensionAdminClient::validID(id)) { if (done) done(false, "Invalid extension ID."); return; }
+    if (!initialized_ || (id.size() != 32 || id.find_first_not_of("abcdefghijklmnop") != std::string::npos)) { if (done) done(false, "Invalid extension ID."); return; }
+#ifdef __APPLE__
+    extensions::perform(extensions::Operation::PrivateAccess, id, enabled, std::move(done));
+#else
     if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
     extensionAdmin->enqueue(ExtensionAdminClient::Operation::PrivateAccess, id, enabled, std::move(done));
+#endif
 }
 
 void WebEngine::uninstallExtension(const std::string& id, ExtensionCompletion done) {
-    if (!initialized_ || !ExtensionAdminClient::validID(id)) { if (done) done(false, "Invalid extension ID."); return; }
+    if (!initialized_ || (id.size() != 32 || id.find_first_not_of("abcdefghijklmnop") != std::string::npos)) { if (done) done(false, "Invalid extension ID."); return; }
+#ifdef __APPLE__
+    extensions::perform(extensions::Operation::Uninstall, id, false, std::move(done));
+#else
     if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
     extensionAdmin->enqueue(ExtensionAdminClient::Operation::Uninstall, id, false, std::move(done));
+#endif
 }
 
 static void SXDisableChromiumAutofillInContext(CefRefPtr<CefRequestContext> ctx) {
@@ -3856,7 +3971,7 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
     if (!initialized_) return mockFallback_ ? createMockBrowserTab(initialUrl,widthPt,heightPt,std::move(callbacks)) : nullptr;
 
     CefRefPtr<CefRequestContext> context;
-    if (callbacks.privateMode) {
+    if (callbacks.privateMode && !callbacks.extensionPopup) {
         auto& cfg = engineConfig();
         if (!cfg.privateContext) {
             CefRequestContextSettings options;
@@ -3865,6 +3980,21 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
             applyPreferences(cfg.privateContext, cfg.settings);
         }
         context = cfg.privateContext;
+    }
+    CefRefPtr<CefDictionaryValue> extraInfo = CefDictionaryValue::Create();
+    extraInfo->SetBool("sx_defer_media", !callbacks.startActive);
+    if (auto popup = callbacks.extensionPopup) {
+        if (initialUrl.rfind("chrome-extension://" + popup->id + "/", 0) != 0) return nullptr;
+        extraInfo->SetBool("sx_is_ext_popup", true);
+        extraInfo->SetBool("sx_is_ext_popout", false);
+        extraInfo->SetString("sx_ext_id", popup->id);
+        extraInfo->SetString("sx_active_tab_url", popup->url);
+        extraInfo->SetString("sx_active_tab_title", popup->title);
+        extraInfo->SetInt("sx_active_tab_id", popup->tabID);
+        extraInfo->SetBool("sx_active_tab_incognito", callbacks.privateMode);
+        extraInfo->SetBool("sx_active_tab_loading", popup->loading);
+        extraInfo->SetInt("sx_host_win_width", popup->width);
+        extraInfo->SetInt("sx_host_win_height", popup->height);
     }
     CefRefPtr<SafariumCefClient> client =
         new SafariumCefClient(widthPt, heightPt, scaleFactor, std::move(callbacks));
@@ -3886,8 +4016,6 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
     }
     browserSettings.background_color = CefColorSetARGB(255, 255, 255, 255);
 
-    CefRefPtr<CefDictionaryValue> extraInfo = CefDictionaryValue::Create();
-    extraInfo->SetBool("sx_defer_media", !callbacks.startActive);
     if (!CefBrowserHost::CreateBrowser(windowInfo, client, initialUrl, browserSettings, extraInfo, context)) return nullptr;
     return std::make_unique<CefWebTab>(std::move(client));
 }

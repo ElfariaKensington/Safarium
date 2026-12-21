@@ -10,6 +10,11 @@
 #include <stdexcept>
 #include <thread>
 
+#ifdef __APPLE__
+#include <cstdlib>
+extern "C" char* SafariumConvertWebExtension(const char*, const char*, const char*, bool);
+#endif
+
 namespace safarium {
 namespace fs = std::filesystem;
 namespace {
@@ -69,7 +74,7 @@ float ExtensionImportJob::progress() const {
 std::shared_ptr<ExtensionImportJob::Package> ExtensionImportJob::prepare(const ImportedExtensionCandidate& candidate,
                                                                         const fs::path& root) {
     if (!validID(candidate.id)) throw std::runtime_error("Invalid extension ID.");
-    auto compatibility = ExtensionCompatibilityConverter::analyze(candidate.localDirectory, false);
+    auto compatibility = ExtensionCompatibilityConverter::analyze(candidate.localDirectory, candidate.fromSafariBundle);
     if (!compatibility.isImportable()) throw std::runtime_error(compatibility.detailTooltip());
     auto package = std::make_shared<Package>();
     fs::create_directories(root);
@@ -96,7 +101,16 @@ std::shared_ptr<ExtensionImportJob::Package> ExtensionImportJob::prepare(const I
     auto source = fs::canonical(candidate.localDirectory);
     if (within(fs::weakly_canonical(root), source)) throw std::runtime_error("Extension source overlaps staging.");
     if (compatibility.kind == ExtensionCompatibility::Kind::Convertible) {
+#ifdef __APPLE__
+        const auto conversionRoot = temporary / "converted";
+        std::unique_ptr<char, decltype(&std::free)> error(
+            SafariumConvertWebExtension(source.c_str(), candidate.id.c_str(), conversionRoot.c_str(), candidate.fromSafariBundle),
+            &std::free);
+        if (error) throw std::runtime_error(error.get());
+        auto converted = conversionRoot / candidate.id;
+#else
         auto converted = ExtensionCompatibilityConverter::convertToChromiumMV3(source, candidate.id, temporary / "converted");
+#endif
         fs::rename(converted, staged);
     } else fs::copy(source, staged, fs::copy_options::recursive | fs::copy_options::copy_symlinks);
     // An imported extension must not carry links that expose files outside its own package.
@@ -118,7 +132,7 @@ std::shared_ptr<ExtensionImportJob::Package> ExtensionImportJob::prepare(const I
 void ExtensionImportJob::completed(bool success) {
     const auto& name = candidates_[next_].name;
     status_ = success ? "Installed " + name : "Could not install " + name;
-    if (!success) ++failures_;
+    if (!success) failed_.push_back(candidates_[next_]);
     ++next_;
     awaiting_ = false;
 }
@@ -135,7 +149,7 @@ void ExtensionImportJob::advance() {
         auto path = utf8Path(package->path);
         WebEngine::shared().loadUnpackedExtension(path, [self, package, path](bool ok, std::string id) {
             if (!ok) { self->completed(false); return; }
-            if (self->registry_->registerInstalled(id, path)) {
+            if (self->registry_->registerInstalled(id, path, self->candidates_[self->next_].storeID)) {
                 package->installed = true;
                 if (self->changed_) self->changed_();
                 self->completed(true);

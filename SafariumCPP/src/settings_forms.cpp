@@ -105,6 +105,11 @@ const char* helpTopicForPane(int pane) {
 
 } // namespace
 
+void SafariumApp::openImportAccessSettings() {
+    if (importNeedsAccess())
+        openSystemTarget("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles", nullptr);
+}
+
 void SafariumApp::configureSettingsForms() {
     for (auto* popup : {&settingsStartupPopup_, &settingsNewWinPopup_, &settingsNewTabPopup_,
                         &settingsDownloadsPopup_, &settingsSearchPopup_, &settingsPrivateSearchPopup_,
@@ -340,26 +345,20 @@ void SafariumApp::configureSettingsForms() {
 #endif
     };
 
-    auto openBrowserUrl = [this](const std::string& url) {
-        auto* browser = auxiliaryWindow_ == AuxiliaryWindow::None && !privateMode_ ? this : nullptr;
-        if (!browser) {
-            for (auto* candidate : profile_->browserWindows)
-                if (!candidate->privateMode_) { browser = candidate; break; }
-        }
-        if (browser) {
-            browser->activateWindow();
-            browser->bar_.newTab();
-            browser->navigateActiveTab(url);
-        } else {
-            auto child = std::make_shared<SafariumApp>(false, profile_);
-            if (openWindow(child, WindowKind::Independent)) child->navigateActiveTab(url);
-        }
-    };
     styleBtn(settingsUI_.devInspectBtn, "Inspect…");
-    settingsUI_.devInspectBtn.config.onClick = [openBrowserUrl] { openBrowserUrl("chrome://inspect"); };
+    settingsUI_.devInspectBtn.config.onClick = [this] {
+        auto* browser = auxiliaryWindow_ == AuxiliaryWindow::None ? this : profile_->activeBrowserWindow;
+        if (browser && browser->openDevToolsForActiveTab()) browser->activateWindow();
+    };
 
     styleBtn(settingsUI_.devRemoteDebugBtn, "Remote Debugging…");
-    settingsUI_.devRemoteDebugBtn.config.onClick = [openBrowserUrl] { openBrowserUrl("chrome://inspect/#devices"); };
+    settingsUI_.devRemoteDebugBtn.config.onClick = [this] {
+        AlertOptions options;
+        options.headline = "Remote Debugging";
+        options.informativeText = "Remote device inspection is unavailable in this build. Use Inspect to examine the active page.";
+        options.actions = {{1, "OK", AlertActionRole::Default}};
+        extensionManagementAlert_.present(std::move(options), [](AlertResult) {});
+    };
 
     styleBtn(settingsUI_.helpBtn, "?", false, 22.f);
     settingsUI_.helpBtn.config.padX = 0.f;

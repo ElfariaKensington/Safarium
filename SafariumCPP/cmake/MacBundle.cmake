@@ -35,6 +35,7 @@ endif()
 set(package_script "${CMAKE_CURRENT_LIST_DIR}/package-macos.sh")
 set_property(TARGET SafariumCPP APPEND PROPERTY LINK_DEPENDS
     "${package_script}" "${core}/scripts/make-helper-bundles.sh"
+    "${core}/../scripts/macos-signing.sh"
     "${framework}/Chromium Embedded Framework" "${SAFARIUM_SHADER_FILE}"
     "${bundle_plist}" "${shell}/Resources/AppIcon.icns" "${core}/Safarium.entitlements"
     "$<TARGET_FILE:SafariumCPPHelper>" "$<TARGET_FILE:SafariumAIClient>")
@@ -42,5 +43,5 @@ add_custom_command(TARGET SafariumCPP POST_BUILD
     COMMAND /bin/bash "${package_script}" "$<TARGET_BUNDLE_DIR:SafariumCPP>"
         "${SAFARIUM_CEF_ROOT}" "$<TARGET_FILE:SafariumCPPHelper>"
         "$<TARGET_FILE:SafariumAIClient>" "${SAFARIUM_SHADER_FILE}"
-    COMMENT "Bundling and ad-hoc signing Safarium.app" VERBATIM)
+    COMMENT "Bundling and signing Safarium.app" VERBATIM)
 install(TARGETS SafariumCPP BUNDLE DESTINATION .)

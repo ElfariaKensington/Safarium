@@ -28,9 +28,10 @@ class ToolbarGroup {
   private:
     friend class BrowserToolbar;
     float leadingWidth_ = 0, surfaceOpacity_ = 1;
+    std::vector<Rect> customCells_;
     ToolbarPress press_;
     GlassInteractionState dragMotion_;
-    int hovered_ = -1, pressed_ = -1;
+    int hovered_ = -1, pressed_ = -1, shineCell_ = -1;
 };
 
 struct BrowserTab {
@@ -80,6 +81,8 @@ class BrowserToolbar {
     int selected = 0;
     TabTransition transition;
     ToolbarGroup extensions;
+    std::vector<std::string> extensionZones;
+    std::string extensionDropZone(float x, const std::string& previous) const;
     ToolbarGroup &sidebarGroup() { return side_; }
     ToolbarGroup &navigationGroup() { return nav_; }
     ToolbarGroup &actionGroup() { return tools_; }
@@ -135,6 +138,7 @@ class BrowserToolbar {
     // The host owns the drop, including moving the existing single-tab window.
     std::function<void(int, Vec2)> onTabDetach;
     std::function<bool()> privacyPopoverOpen;
+    std::function<std::optional<Vec4>()> privacyShieldTint;
     bool favoritesBarVisible = false;
     GlassStyleOverride panelStyle;
     float toolTipDelay = .65f;
@@ -235,6 +239,14 @@ class BrowserToolbar {
     Rect clusterFrame(safarium::ToolbarItem) const;
     float buildActions(ToolbarGroup&, const std::vector<safarium::ToolbarItem>&);
     void activateToolbarItem(safarium::ToolbarItem);
+    struct ExtensionCluster {
+        Rect frame;
+        Part merged;
+        std::vector<int> slots;
+    };
+    std::vector<ExtensionCluster> extensionClusters_;
+    void layoutExtensionClusters(float& left, float& right, float defaultWidth, float gap);
+    void drawExtensionClusters(const ElementContext& c, const ElementContext& side, DrawList& out) const;
     void layoutCustomizedGroups(float w, float slide, float& left, float& right);
     ContextMenu menu_;
     TextEditState edit_;

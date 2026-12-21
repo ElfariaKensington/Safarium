@@ -57,6 +57,7 @@ struct SiteSettings {
 
 struct ExtensionToolbarLayout {
     std::vector<std::string> order, hidden;
+    std::unordered_map<std::string, std::string> zones;
 };
 
 struct BrowserSettingsData {

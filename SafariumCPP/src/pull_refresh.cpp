@@ -130,6 +130,23 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
     const bool atTop = metrics.atTop && liveY <= 1 && !innerUp;
     notifyScrollY(liveY);
 
+    // A reload may take seconds. Give a new scroll to the page immediately,
+    // including its first delta and momentum, while the gap animates away.
+    if (phase_ == Phase::refreshing || phase_ == Phase::dismissing) {
+        const bool scrollContent = event.dy < -.01f || std::abs(event.dx) > std::max(.01f, std::abs(event.dy)) ||
+                                   (!atTop && std::abs(event.dy) > .01f);
+        if (scrollContent || (phase_ == Phase::dismissing && delegated_)) {
+            if (phase_ == Phase::refreshing) beginDismiss();
+            owning_ = awaitingDirection_ = dismissedThisGesture_ = recoilToHold_ = false;
+            const bool ended = event.phase == Scroll::Ended || event.phase == Scroll::Cancelled ||
+                               event.phase == Scroll::MomentumEnded;
+            fingersDown_ = event.precise && !ended && !momentum(event.phase);
+            chromiumSawStart_ = delegated_ = fingersDown_;
+            momentumBounceConsumed_ = true;
+            syncInteractionState();
+            return {};
+        }
+    }
     if (!event.precise) return {};
     const auto evPhase = event.phase;
     if (momentum(evPhase))
@@ -274,8 +291,7 @@ PullRefreshController::ScrollResult PullRefreshController::consumeActiveDelta(fl
     lastTouchTime_ = now;
     auto delta = applyPullDelta(offset_, dy, viewportHeight_);
     if (phase_ == Phase::refreshing) {
-        // A subsequent reverse gesture may reduce the excess stretch, but
-        // cannot close the refresh gap or send residual wheel input yet.
+        // Continued outward pull stretches the gap without a second reload.
         setVisual(std::max(holdOffsetY, delta.offset), spinningState(now - triggeredAt_));
         return {Kind::consume};
     }

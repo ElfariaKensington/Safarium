@@ -21,7 +21,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path != "/index.html":
+        if self.path.partition("?")[0] != "/index.html":
             self.send_error(404)
             return
         self.send_response(200)
@@ -75,6 +75,8 @@ def main(command):
             try:
                 env = dict(os.environ, SAFARIUM_PROFILE_DIR=profile,
                            SAFARIUM_FIXTURE_URL=f"http://127.0.0.1:{server.server_port}/index.html")
+                if env.get("SAFARIUM_TEST_EXTENSIONS_ONLY"):
+                    env["SAFARIUM_EXTENSION_FIXTURE"] = env.pop("SAFARIUM_FIXTURE_URL")
                 return subprocess.run(command, env=env, check=False).returncode
             finally:
                 server.shutdown()

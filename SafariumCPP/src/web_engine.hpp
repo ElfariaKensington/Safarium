@@ -103,7 +103,16 @@ struct NativeVideoEvent {
     bool autoplay = false;
 };
 
+struct ExtensionPopupContext {
+    std::string id, url, title;
+    int tabID = 1, width = 0, height = 0;
+    bool loading = false;
+    std::function<void()> reload, close;
+    std::function<void(int, int)> resize;
+};
+
 struct WebTabCallbacks {
+    std::shared_ptr<ExtensionPopupContext> extensionPopup;
     std::function<void(const PageViewport&)> onViewport;
     std::function<void(float,float)> onScrollOffset;
     std::function<void(float,float,float)> onPageBackground;
@@ -148,6 +157,7 @@ public:
     virtual ~WebTab() = default;
 
     // Rebind notifications on the UI thread when a live tab changes windows.
+    virtual int browserIdentifier() const { return 0; }
     virtual void setCallbacks(WebTabCallbacks callbacks) = 0;
     virtual void navigate(const std::string& url) = 0;
     virtual void goBack() = 0;

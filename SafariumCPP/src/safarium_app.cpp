@@ -4,6 +4,11 @@
 #include "toolbar_menu_style.hpp"
 #include "bookmark_import.hpp"
 #include "extension_import_job.hpp"
+#ifdef __APPLE__
+#include "extension_runtime_mac.hpp"
+#include "site_permission_mac.hpp"
+extern "C" void SafariumExtensionPopupSize(const char*, int*, int*, bool);
+#endif
 #include "tab_drop_window.hpp"
 #include "download_dock.hpp"
 #include <fstream>
@@ -672,6 +677,9 @@ SafariumApp::~SafariumApp() {
 }
 
 void SafariumApp::closeWebTabs(bool stopNotifications) {
+#ifdef __APPLE__
+    extensions::closePanel(this);
+#endif
     if (fullscreenHost_) fullscreenHost_->cancelImmediately();
     aiSettingsPane_.close();
     aiGateAlert_.dismiss();
@@ -687,6 +695,7 @@ void SafariumApp::closeWebTabs(bool stopNotifications) {
     pendingJsDialogs_.clear();
     pendingPermissions_.clear();
     activePermission_.reset();
+    if (auto cancel = std::exchange(cancelPermissionSheet_, {})) cancel();
     permissionAlert_.dismiss();
     if (jsAlert_.isOpen()) answerJsDialog(false);
     touchFetcher_.cancelAll();
@@ -744,10 +753,106 @@ void SafariumApp::saveSession() {
     tabGroupStore_.updateGroupTabs(tabGroupStore_.activeIndex(), tabs, selected);
 }
 
+#ifdef __APPLE__
+static void appendExtensionMenu(std::vector<ContextMenu::Item>& out, const std::string& id,
+                                const std::vector<extensions::MenuItem>& items) {
+    for (const auto& item : items) {
+        ContextMenu::Item row{item.separator ? "-" : item.title, 0, item.enabled};
+        row.checked = item.checked;
+        if (!item.children.empty()) appendExtensionMenu(row.children, id, item.children);
+        else if (!item.separator) row.action = [id, key=item.id] { extensions::click(id, key); };
+        out.push_back(std::move(row));
+    }
+}
+#endif
+
+void SafariumApp::syncExtensionActions() {
+#ifdef __APPLE__
+    if (!WebEngine::shared().isAvailable()) return;
+    if (auxiliaryWindow_ == AuxiliaryWindow::None && (!profile_->nativeLifecycle || profile_->activeBrowserWindow == this)) {
+        auto* slot = bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
+            !activeTabIsStartPage() && !activeTabIsHistoryPage() ? &webTabs_[bar_.selected] : nullptr;
+        if (slot && slot->tab) {
+            extensions::setTab(slot->tab->browserIdentifier(), slot->url, slot->pageTitle, privateMode_,
+                               slot->isLoading, slot->frame);
+        } else extensions::setTab(0, {}, {}, privateMode_, false, {});
+        std::string url;
+        bool incognito = false;
+        while (extensions::takeURL(url, incognito)) {
+            if (incognito && !privateMode_) {
+                auto child = std::make_shared<SafariumApp>(true, profile_);
+                if (openWindow(child, WindowKind::Independent)) child->navigateActiveTab(url);
+            } else {
+                bar_.newTab();
+                navigateActiveTab(url);
+            }
+        }
+    }
+    else return;
+    if (extensions::takeRegistryChange() && extensionStore_.load()) {
+        ++profile_->extensionsRevision;
+        return;
+    }
+    if (extensionActionRevision_ == extensions::revision() && !extensionIconsDirty_) return;
+    extensionActionRevision_ = extensions::revision();
+    for (auto& b : bar_.extensions.buttons) b.badge.clear();
+    for (const auto& action : extensions::actions(extensionIconsDirty_)) {
+        const auto pos = std::find(toolbarExtIDs_.begin(), toolbarExtIDs_.end(), action.id);
+        if (pos != toolbarExtIDs_.end() && size_t(pos - toolbarExtIDs_.begin()) < bar_.extensions.buttons.size()) {
+            auto& button = bar_.extensions.buttons[pos - toolbarExtIDs_.begin()];
+            button.badge = action.badge;
+            button.badgeColor = Vec4::hex(action.badgeColor);
+        }
+        if (!action.icon.empty()) {
+            if (auto image = loadImage(action.icon)) images_["ext_ico:" + action.id] = std::move(image);
+        }
+    }
+    extensionIconsDirty_ = false;
+#endif
+}
+
 void SafariumApp::refreshExtensionButtons() {
     // 3. Extensions capsule built dynamically from real enabled extensions in extensionStore_
     extensionsRevision_ = profile_->extensionsRevision;
+    extensionIconsDirty_ = true;
+#ifdef __APPLE__
+    extensions::reloadRegistry();
+    bar_.prepareExtensionMenu = [this](int index, std::vector<ContextMenu::Item>& rows) {
+        const auto* ext = toolbarExtensionForSlot(index);
+        if (!ext) return;
+        auto manage = std::move(rows.front());
+        rows.clear();
+        ContextMenu::Item submenu{ext->name};
+        appendExtensionMenu(submenu.children, ext->id, extensions::menu(ext->id));
+        if (submenu.children.empty()) {
+            submenu.children.push_back({"Open " + ext->name});
+            submenu.children.back().action = [this, index] { setExtensionPopoverIdx(index); };
+            submenu.children.push_back({"-"});
+            submenu.children.push_back({"Version " + ext->version, 0, false});
+        }
+        rows.push_back(std::move(submenu));
+        rows.push_back({"-"});
+        if (!privateMode_ && std::filesystem::exists(std::filesystem::path(ext->path) / "safarium-described-extension.json")) {
+            rows.push_back({"Edit Extension…"});
+            rows.back().action = [this, index] { if (auto* e = toolbarExtensionForSlot(index)) openDescribedEditor(*e); };
+        }
+        rows.push_back(std::move(manage));
+        rows.push_back({"-"});
+        rows.push_back({"Customize Toolbar…"});
+        rows.back().action = [this] { bar_.onAction(BrowserToolbar::Action::CustomizeToolbar, 0); };
+    };
+#endif
+    for (const auto& ext : extensionStore_.extensions()) {
+        const auto key = "ext_ico:" + ext.id;
+        images_.erase(key);
+        profile_->sharedMissingImages.erase(key);
+        profile_->sharedImages.erase(key);
+        if (!ext.iconPath.empty()) {
+            if (auto image = loadImageFile(ext.iconPath)) images_[key] = std::move(image);
+        }
+    }
     bar_.extensions.buttons.clear();
+    bar_.extensionZones.clear();
     toolbarExtIDs_.clear();
     {
         std::vector<const InstalledExtension*> enabledExts;
@@ -763,6 +868,9 @@ void SafariumApp::refreshExtensionButtons() {
         for (int i = 0; i < (int)enabledExts.size(); ++i) {
             std::string extId = enabledExts[i]->id;
             toolbarExtIDs_.push_back(extId);
+            auto& zones = extensionLayout().zones;
+            auto zone = zones.find(extId);
+            bar_.extensionZones.push_back(zone == zones.end() ? "leftOfAddressBar" : zone->second);
             ToolbarButton b;
             b.size = 16.0f;
             b.opticalOffset = {0.0f, 0.0f};
@@ -1377,6 +1485,8 @@ void SafariumApp::setupToolbar() {
             customizeSheet_.open();
             break;
         case A::ManageExtension:
+            if (auto* ext = toolbarExtensionForSlot(idx))
+                setSettingsSelectedExtIdx(int(ext - extensionStore_.extensions().data()));
             setExtensionPopoverIdx(-1);
             settingsTab_ = 4;
             setSettingsSheetOpen(true);
@@ -1976,7 +2086,7 @@ void SafariumApp::dismissJsDialog(uint64_t sid) {
 }
 
 void SafariumApp::showNextJsDialog() {
-    if (privateLocked_ || jsAlert_.isOpen() || permissionAlert_.isOpen()) return;
+    if (privateLocked_ || jsAlert_.isOpen() || isPermissionDialogOpen()) return;
     while (!pendingJsDialogs_.empty()) {
         auto [sid, request] = std::move(pendingJsDialogs_.front());
         pendingJsDialogs_.pop_front();
@@ -2019,11 +2129,12 @@ void SafariumApp::dismissPermission(uint64_t slot, uint64_t id) {
     std::erase_if(pendingPermissions_, [&](const auto& item) { return item.slot == slot && item.id == id; });
     if (!activePermission_ || activePermission_->slot != slot || activePermission_->id != id) return;
     activePermission_.reset();
+    if (auto cancel = std::exchange(cancelPermissionSheet_, {})) cancel();
     permissionAlert_.dismiss();
 }
 
 void SafariumApp::showNextPermission() {
-    if (privateLocked_ || permissionAlert_.isOpen() || jsAlert_.isOpen() || !bar_.active() || isFileDialogOpen() ||
+    if (privateLocked_ || isPermissionDialogOpen() || jsAlert_.isOpen() || !bar_.active() || isFileDialogOpen() ||
         settingsSheetOpen_ || privacySheetOpen_ || tabOverviewOpen_ || bar_.selected < 0 ||
         bar_.selected >= static_cast<int>(webTabs_.size())) return;
     std::erase_if(pendingPermissions_, [&](const auto& item) { return findTabIndexBySlotId(item.slot) < 0; });
@@ -2032,19 +2143,24 @@ void SafariumApp::showNextPermission() {
         return request.slot == slot;
     });
     if (item == pendingPermissions_.end()) return;
+    auto finish = [this](bool allow) {
+        cancelPermissionSheet_ = {};
+        auto prompt = std::exchange(activePermission_, std::nullopt);
+        if (prompt && prompt->respond) prompt->respond(allow);
+        showNextJsDialog();
+    };
+#ifdef __APPLE__
+    if (profile_->nativeLifecycle) {
+        // Queue until this tab's own window can present the AppKit sheet.
+        auto window = tabWindowHandle_ ? tabWindowHandle_ : focusedTabWindow();
+        cancelPermissionSheet_ = showSitePermissionSheet(window, item->headline, item->detail, finish);
+        if (!cancelPermissionSheet_) return;
+    }
+#endif
     activePermission_ = std::move(*item);
     pendingPermissions_.erase(item);
-    AlertOptions options;
-    options.iconImage = currentAppIcon();
-    options.headline = activePermission_->headline;
-    options.informativeText = activePermission_->detail;
-    options.actions = {{1, "Allow", AlertActionRole::Default}, {2, "Don’t Allow", AlertActionRole::Cancel}};
-    permissionAlert_.present(std::move(options), [this](AlertResult result) {
-        if (!activePermission_) return;
-        auto prompt = std::exchange(activePermission_, std::nullopt);
-        if (prompt->respond) prompt->respond(result.kind == AlertResultKind::Action && result.actionID == 1);
-        showNextJsDialog();
-    });
+    if (cancelPermissionSheet_) return;
+    permissionAlert_.present(currentAppIcon(), activePermission_->headline, activePermission_->detail, finish);
 }
 
 size_t SafariumApp::importItemCount(int index) const {
@@ -4095,15 +4211,31 @@ std::vector<std::string> SafariumApp::settingsWebsiteHosts() const {
 }
 
 void SafariumApp::setExtensionPopoverIdx(int idx) {
+    closeExtensionRequested_ = false;
     if (idx >= 0) {
         dismissPopovers();
         bar_.input(InputEvent::signal(InputEvent::PointerLeave));
         const auto* ext = toolbarExtensionForSlot(idx);
-        if (!ext || ext->popupPath.empty() || !std::filesystem::exists(ext->popupPath)) {
-            settingsTab_ = 4;
-            setSettingsSheetOpen(true);
-            return;
+        if (!ext || !ext->enabled || (privateMode_ && !ext->allowInPrivate)) return;
+#ifdef __APPLE__
+        // The Swift controller owns key focus, hit testing and dismissal.
+        // Keep the Metal fallback for offscreen sessions without a host window.
+        if (profile_->nativeLifecycle && WebEngine::shared().isAvailable()) {
+            auto window = tabWindowHandle_ ? tabWindowHandle_ : focusedTabWindow();
+            auto cell = bar_.extensions.cell(idx);
+            auto* slot = bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
+                !activeTabIsStartPage() && !activeTabIsHistoryPage() ? &webTabs_[bar_.selected] : nullptr;
+            if (slot && slot->tab)
+                extensions::setTab(slot->tab->browserIdentifier(), slot->url, slot->pageTitle, privateMode_,
+                                   slot->isLoading, slot->frame);
+            else extensions::setTab(0, {}, {}, privateMode_, false, {});
+            if (extensions::showPanel(this, window, cell.x, cell.y, cell.w, cell.h, ext->id, darkMode_, privateMode_,
+                                      slot ? slot->tab.get() : nullptr, [this, id = ext->id] {
+                    for (const auto& item : extensionStore_.extensions())
+                        if (item.id == id) { confirmExtensionAction(item, false); break; }
+                })) return;
         }
+#endif
         activeExtensionPopoverIdx_ = idx;
         closingExtensionPopover_.reset();
         extensionPopoverAnim_.target = 1.0f;
@@ -4139,21 +4271,80 @@ void SafariumApp::setExtensionPopoverIdx(int idx) {
 
                 WebTabCallbacks cbs;
                 cbs.privateMode = privateMode_;
+                cbs.initialDarkMode = darkMode_;
+                popupWidth_ = 380;
+                popupHeight_ = 520;
+#ifdef __APPLE__
+                if (!privateMode_) SafariumExtensionPopupSize(ext->id.c_str(), &popupWidth_, &popupHeight_, false);
+#endif
+                popupWidth_ = std::min(popupWidth_, std::max(240, int(vpW_) - 40));
+                popupHeight_ = std::min(popupHeight_, std::max(120, int(vpH_) - 128));
+                auto context = std::make_shared<ExtensionPopupContext>();
+                context->id = ext->id;
+                context->width = int(vpW_);
+                context->height = int(vpH_);
+                context->url = "about:blank";
+                const auto index = bar_.selected;
+                auto* slot = index >= 0 && index < int(webTabs_.size()) ? &webTabs_[index] : nullptr;
+                auto sid = slot ? slot->slotId : 0;
+                if (slot && slot->tab && !activeTabIsStartPage() && !activeTabIsHistoryPage()) {
+                    context->url = slot->url.empty() ? bar_.tabs[index].address : slot->url;
+                    context->title = slot->pageTitle.empty() ? bar_.tabs[index].title : slot->pageTitle;
+                    context->loading = slot->isLoading;
+                    context->tabID = slot->tab->browserIdentifier();
+#ifdef __APPLE__
+                    extensions::setTab(context->tabID, context->url, context->title, privateMode_, context->loading, slot->frame);
+                    context->tabID = extensions::resolvedTabID();
+#endif
+                }
+                context->reload = [this, sid] {
+                    int i = findTabIndexBySlotId(sid);
+                    if (i >= 0 && webTabs_[i].tab) webTabs_[i].tab->reload();
+                };
+                context->close = [this] { closeExtensionRequested_ = true; };
+                context->resize = [this, id = ext->id](int w, int h) {
+                    if (!extensionPopupTab_) return;
+                    w = std::clamp(w, 240, std::max(240, std::min(600, int(vpW_)-40)));
+                    h = std::clamp(h, 120, std::max(120, std::min(600, int(vpH_)-128)));
+                    if (w == popupWidth_ && h == popupHeight_) return;
+                    popupWidth_ = w;
+                    popupHeight_ = h;
+#ifdef __APPLE__
+                    if (!privateMode_) SafariumExtensionPopupSize(id.c_str(), &w, &h, true);
+#endif
+                    extensionPopupTab_->resize(w, h, 2.f);
+                };
+                cbs.extensionPopup = std::move(context);
+                cbs.onOpenNewTab = [this, sid](const std::string& url, OpenDisposition where) {
+                    std::lock_guard<std::mutex> lock(pendingNewTabMu_);
+                    pendingNewTabUrls_.push_back({sid, url, where});
+                    closeExtensionRequested_ = true;
+                };
                 cbs.onLoadingStateChange = [this](bool isLoading, bool, bool) {
                     extensionPopupLoading_ = isLoading;
                 };
-                cbs.onLoadEnd = [this](int) {
+                cbs.onLoadEnd = [this, sid, id = ext->id](int) {
                     extensionPopupLoading_ = false;
+#ifdef __APPLE__
+                    int i = findTabIndexBySlotId(sid);
+                    if (!privateMode_ && extensionPopupTab_ && i >= 0 && i == bar_.selected)
+                        extensions::deliverDescribedPage(webTabs_[i].tab.get(), extensionPopupTab_->browserIdentifier(), id);
+#endif
                 };
-                extensionPopupTab_ = WebEngine::shared().createTab(popupUrl, 344, 396, 2.0f, std::move(cbs));
+                extensionPopupTab_ = WebEngine::shared().createTab(popupUrl, popupWidth_, popupHeight_, 2.0f, std::move(cbs));
             }
         } else {
             extensionPopupTab_.reset();
             extensionPopupFrame_ = {};
             extensionPopupUrl_.clear();
             extensionPopupLoading_ = false;
+            popupWidth_ = 320;
+            popupHeight_ = 100;
         }
     } else {
+#ifdef __APPLE__
+        extensions::closePanel(this);
+#endif
         if (activeExtensionPopoverIdx_ < 0) return;
         const auto box = extensionPopoverBoxRect();
         const auto* extension = toolbarExtensionForSlot(activeExtensionPopoverIdx_);
@@ -5276,6 +5467,8 @@ void SafariumApp::tick(float dt) {
         setExtensionPopoverIdx(-1);
         refreshExtensionButtons();
     }
+    if (closeExtensionRequested_) setExtensionPopoverIdx(-1);
+    syncExtensionActions();
     favoritesMenu_.tick(dt);
     startMenu_.tick(dt);
     const float favoriteTarget = (startShowAll_ || startPress_.dragging) ? 1.f : 0.f;
@@ -5500,7 +5693,7 @@ uint32_t SafariumApp::onDragUpdated(const DragEvent& ev, const DragData& data) {
     const Vec2 pointer{ev.x, ev.y};
     const bool blocked = tabOverviewOpen_ || overviewAnimating_ || settingsSheetOpen_ || privacySheetOpen_ ||
         customizeSheet_.isOpen() || websiteData_.isOpen() || notifyPanel_.isOpen() || isFileDialogOpen() ||
-        jsAlert_.isOpen() || permissionAlert_.isOpen() || clearHistorySheetOpen_ || describeSheet_.isOpen() ||
+        jsAlert_.isOpen() || isPermissionDialogOpen() || clearHistorySheetOpen_ || describeSheet_.isOpen() ||
         describedEditorSheet_.isOpen();
     const bool liveWeb = !blocked && !activeTabIsStartPage() && !activeTabIsHistoryPage() &&
         bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab;
@@ -5719,6 +5912,10 @@ bool SafariumApp::transientPopoverInput(const InputEvent& ev) {
     }
 
     if (activeExtensionPopoverIdx_ >= 0) {
+        if (extensionPopupTab_ && ev.type == E::KeyDown) {
+            sendBrowserKey(extensionPopupTab_.get(), ev);
+            return true;
+        }
         const auto box = extensionPopoverBoxRect();
         const auto xf = makePopoverTransform({extensionPopoverAnchorX(), box.y - 4.f}, extensionPopoverAnim_.value, 0.f);
         const bool inside = xf.rect(box).contains(point);
@@ -5729,22 +5926,19 @@ bool SafariumApp::transientPopoverInput(const InputEvent& ev) {
         }
         if (extensionPopoverAnim_.value > .2f) {
             const Vec2 local = xf.anchor + (point - xf.anchor) * (1.f / xf.scale);
-            const Rect manageR{box.right() - 80.f, box.y + 8.f, 68.f, 22.f};
-            const Rect webR{box.x + 8.f, box.y + 42.f, box.w - 16.f, box.h - 50.f};
-            if (inside && ev.type == E::MouseDown && manageR.contains(local)) {
-                popoverPressKind_ = 2; popoverPressIndex_ = 0;
-                return true;
-            }
-            if (ev.type == E::MouseUp && popoverPressKind_ == 2) {
-                popoverPressKind_ = 0; popoverPressIndex_ = -1;
-                if (inside && manageR.contains(local)) {
-                    setExtensionPopoverIdx(-1);
-                    settingsTab_ = 4;
-                    setSettingsSheetOpen(true);
+            const Rect webR = box;
+            if (!extensionPopupTab_) {
+                Rect remove{webR.center().x - 80, webR.y + 52, 160, 26};
+                if (ev.type == E::MouseDown && remove.contains(local)) popoverPressKind_ = 3;
+                if (ev.type == E::MouseUp && popoverPressKind_ == 3) {
+                    popoverPressKind_ = 0;
+                    auto* ext = toolbarExtensionForSlot(activeExtensionPopoverIdx_);
+                    if (ext && remove.contains(local)) {
+                        setExtensionPopoverIdx(-1);
+                        confirmExtensionAction(*ext, false);
+                    }
                 }
-                return true;
-            }
-            if (extensionPopupTab_) {
+            } else {
                 const int lx = int(std::round(local.x - webR.x));
                 const int ly = int(std::round(local.y - webR.y));
                 if (inside && webR.contains(local) && ev.type == E::MouseDown) {
@@ -5855,6 +6049,122 @@ bool SafariumApp::transientPopoverInput(const InputEvent& ev) {
     return press || release || inside || popoverRelease_ || ev.type == E::KeyDown;
 }
 
+void SafariumApp::sendBrowserKey(WebTab* tab, const InputEvent& ev) {
+    const bool mod = ev.cmd || ev.ctrl;
+    const char c = char(std::tolower(static_cast<unsigned char>(ev.ch)));
+    if (mod && !ev.shift) {
+        if (c == 'c') { tab->copySelection(); return; }
+        if (c == 'v') { tab->pasteClipboard(); return; }
+        if (c == 'x') { tab->executeJavaScript("try{document.execCommand('cut');}catch(e){}"); return; }
+        if (c == 'a') { tab->executeJavaScript("try{document.execCommand('selectAll');}catch(e){}"); return; }
+    }
+    auto mapToWindowsVk = [](uint32_t kc, char ch) -> int {
+        switch (kc) {
+            case KeyCode::Backspace:     return 0x08; // VK_BACK
+            case KeyCode::Tab:           return 0x09; // VK_TAB
+            case KeyCode::Return:
+            case KeyCode::KeypadEnter:   return 0x0D; // VK_RETURN
+            case KeyCode::Escape:        return 0x1B; // VK_ESCAPE
+            case 116u:                   return 0x21; // VK_PRIOR (PageUp)
+            case 121u:                   return 0x22; // VK_NEXT (PageDown)
+            case KeyCode::End:           return 0x23; // VK_END
+            case KeyCode::Home:          return 0x24; // VK_HOME
+            case KeyCode::LeftArrow:     return 0x25; // VK_LEFT
+            case KeyCode::UpArrow:       return 0x26; // VK_UP
+            case KeyCode::RightArrow:    return 0x27; // VK_RIGHT
+            case KeyCode::DownArrow:     return 0x28; // VK_DOWN
+            case KeyCode::ForwardDelete: return 0x2E; // VK_DELETE
+            default: break;
+        }
+        if (ch == ' ' || kc == 49u) return 0x20; // VK_SPACE
+        if (ch >= 'a' && ch <= 'z') return (int)('A' + (ch - 'a'));
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) return (int)(unsigned char)ch;
+        if (ch != 0) return (int)(unsigned char)ch;
+        return (int)kc;
+    };
+    uint32_t cefMods = (ev.shift ? 2u : 0u) | (ev.ctrl ? 4u : 0u) | (ev.alt ? 8u : 0u) | (ev.cmd ? 128u : 0u);
+    int vk = mapToWindowsVk(ev.keyCode, ev.ch);
+    auto specialKeyChar = [](uint32_t kc, char ch) -> uint32_t {
+        switch (kc) {
+#ifdef __APPLE__
+            case KeyCode::Backspace:     return 0x7Fu;
+            case KeyCode::UpArrow:       return 0xF700u;
+            case KeyCode::DownArrow:     return 0xF701u;
+            case KeyCode::LeftArrow:     return 0xF702u;
+            case KeyCode::RightArrow:    return 0xF703u;
+            case KeyCode::ForwardDelete: return 0xF728u;
+            case KeyCode::Home:          return 0xF729u;
+            case KeyCode::End:           return 0xF72Bu;
+            case 116u:                   return 0xF72Cu;
+            case 121u:                   return 0xF72Du;
+#else
+            case KeyCode::Backspace:     return 0x08u;
+#endif
+            case KeyCode::Tab:           return 0x09u;
+            case KeyCode::Return:
+            case KeyCode::KeypadEnter:   return 0x0Du;
+            case KeyCode::Escape:        return 0x1Bu;
+            default: break;
+        }
+        return static_cast<uint32_t>(static_cast<unsigned char>(ch));
+    };
+    uint32_t keyChar = specialKeyChar(ev.keyCode, ev.ch);
+#ifdef __APPLE__
+    auto macEditCommand = [&]() -> const char* {
+        if (ev.cmd && !ev.ctrl && !ev.alt) {
+            if (ev.keyCode == KeyCode::Backspace)     return "DeleteToBeginningOfLine";
+            if (ev.keyCode == KeyCode::ForwardDelete) return "DeleteToEndOfLine";
+            if (ev.keyCode == KeyCode::LeftArrow)     return ev.shift ? "MoveToBeginningOfLineAndModifySelection" : "MoveToBeginningOfLine";
+            if (ev.keyCode == KeyCode::RightArrow)    return ev.shift ? "MoveToEndOfLineAndModifySelection" : "MoveToEndOfLine";
+            if (ev.keyCode == KeyCode::UpArrow)       return ev.shift ? "MoveToBeginningOfDocumentAndModifySelection" : "MoveToBeginningOfDocument";
+            if (ev.keyCode == KeyCode::DownArrow)     return ev.shift ? "MoveToEndOfDocumentAndModifySelection" : "MoveToEndOfDocument";
+            if (c == 'z')                             return ev.shift ? "Redo" : "Undo";
+        } else if (ev.alt && !ev.cmd && !ev.ctrl) {
+            if (ev.keyCode == KeyCode::Backspace)     return "DeleteWordBackward";
+            if (ev.keyCode == KeyCode::ForwardDelete) return "DeleteWordForward";
+            if (ev.keyCode == KeyCode::LeftArrow)     return ev.shift ? "MoveWordLeftAndModifySelection" : "MoveWordLeft";
+            if (ev.keyCode == KeyCode::RightArrow)    return ev.shift ? "MoveWordRightAndModifySelection" : "MoveWordRight";
+            if (ev.keyCode == KeyCode::UpArrow)       return ev.shift ? "MoveToBeginningOfParagraphAndModifySelection" : "MoveToBeginningOfParagraph";
+            if (ev.keyCode == KeyCode::DownArrow)     return ev.shift ? "MoveToEndOfParagraphAndModifySelection" : "MoveToEndOfParagraph";
+        } else if (ev.ctrl && !ev.cmd && !ev.alt) {
+            if (c == 'a') return ev.shift ? "MoveToBeginningOfParagraphAndModifySelection" : "MoveToBeginningOfParagraph";
+            if (c == 'e') return ev.shift ? "MoveToEndOfParagraphAndModifySelection" : "MoveToEndOfParagraph";
+            if (c == 'k') return "DeleteToEndOfParagraph";
+            if (c == 'h') return "DeleteBackward";
+            if (c == 'd') return "DeleteForward";
+        }
+        return nullptr;
+    };
+    if (const char* cmd = macEditCommand()) {
+        tab->sendKeyEventWithCommand(vk, keyChar, cefMods, cmd, (int)ev.keyCode);
+        return;
+    }
+#endif
+    tab->sendKeyEvent(vk, keyChar, true, cefMods, (int)ev.keyCode);
+    if (!mod) {
+        if (vk == 0x0D) {
+            // Chromium requires KEYEVENT_CHAR('\r') for <form> submit and <textarea> newline
+            tab->sendCharEvent(0x0Du, cefMods);
+        } else if (!ev.text.empty()) {
+            // Decode UTF-8 (IME / dead-key composed / international characters) into CEF char events
+            const unsigned char* p = reinterpret_cast<const unsigned char*>(ev.text.data());
+            size_t n = ev.text.size(), i = 0;
+            while (i < n) {
+                uint32_t cp = 0;
+                if ((p[i] & 0x80) == 0) { cp = p[i]; i += 1; }
+                else if ((p[i] & 0xE0) == 0xC0 && i + 1 < n) { cp = ((p[i] & 0x1F) << 6) | (p[i+1] & 0x3F); i += 2; }
+                else if ((p[i] & 0xF0) == 0xE0 && i + 2 < n) { cp = ((p[i] & 0x0F) << 12) | ((p[i+1] & 0x3F) << 6) | (p[i+2] & 0x3F); i += 3; }
+                else if ((p[i] & 0xF8) == 0xF0 && i + 3 < n) { cp = ((p[i] & 0x07) << 18) | ((p[i+1] & 0x3F) << 12) | ((p[i+2] & 0x3F) << 6) | (p[i+3] & 0x3F); i += 4; }
+                else { i += 1; continue; }
+                if (cp >= 32 && cp != 127) tab->sendCharEvent(cp, cefMods);
+            }
+        } else if (static_cast<unsigned char>(ev.ch) >= 32 && static_cast<unsigned char>(ev.ch) != 127) {
+            tab->sendCharEvent(static_cast<uint32_t>(static_cast<unsigned char>(ev.ch)), cefMods);
+        }
+    }
+    tab->sendKeyEvent(vk, keyChar, false, cefMods, (int)ev.keyCode);
+}
+
 void SafariumApp::onInput(const InputEvent& ev) {
     using E = InputEvent;
     if (singleTabGhosted_ && !closeAfterTabDrop_ && (ev.type == E::Cancel || ev.type == E::FocusLost ||
@@ -5880,7 +6190,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         privacyPopoverOpen_ || websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 || notifyPanel_.isOpen() ||
         settingsSheet_.isOpen() || privacySheet_.isOpen() || clearHistorySheet_.isOpen() ||
         fileDialogSheet_.isOpen() || customizeSheet_.isOpen() || websiteData_.isOpen() ||
-        jsAlert_.isOpen() || permissionAlert_.isOpen() || tabOverviewOpen_;
+        jsAlert_.isOpen() || isPermissionDialogOpen() || tabOverviewOpen_;
     if (webHoverSlot_ && (ev.type == E::PointerLeave || ev.type == E::FocusLost ||
         ev.type == E::Cancel || (ev.type == E::MouseMove && (blocksWebPointer || !webBounds().contains({ev.x, ev.y}))))) {
         const int index = findTabIndexBySlotId(std::exchange(webHoverSlot_, 0));
@@ -5951,7 +6261,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         if (describeSheet_.isOpen() && describePanelInput(ev)) return;
         if (describedEditorSheet_.isOpen() && describedEditorInput(ev)) return;
         if (addExtensionsMenu_.isOpen()) { extensionSettingsInput(ev); return; }
-        if (permissionAlert_.isOpen()) { permissionAlert_.input(ev, time_); return; }
+        if (isPermissionDialogOpen()) { permissionAlert_.input(ev); return; }
         if (clearHistoryHelpAlert_.isOpen()) { clearHistoryHelpAlert_.input(ev,time_); return; }
         if (clearHistorySheet_.isOpen()) { clearHistoryInput(ev); return; }
         if (auxiliaryWindow_ == AuxiliaryWindow::PrivacyReport) {
@@ -5990,7 +6300,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         ev.type == InputEvent::MouseDown || ev.type == InputEvent::MouseUp) startOption_ = ev.alt;
     if (webFullscreen_ && (ev.type == InputEvent::FocusLost || ev.type == InputEvent::Cancel ||
          ev.type == InputEvent::Magnify || ev.type == InputEvent::Scroll) && !isFileDialogOpen() &&
-         !jsAlert_.isOpen() && !permissionAlert_.isOpen() && !webContextMenu_.isOpen()) {
+         !jsAlert_.isOpen() && !isPermissionDialogOpen() && !webContextMenu_.isOpen()) {
         int idx = findTabIndexBySlotId(fullscreenSlot_);
         if (idx >= 0 && idx == bar_.selected && webTabs_[idx].tab) {
             auto action = fullscreenZoom_.input(ev, vpW_, vpH_);
@@ -6002,7 +6312,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
     if (describeSheet_.isOpen() && describePanelInput(ev)) return;
     if (describedEditorSheet_.isOpen() && describedEditorInput(ev)) return;
     if (addExtensionsMenu_.isOpen()) { extensionSettingsInput(ev); return; }
-    if (permissionAlert_.isOpen()) { permissionAlert_.input(ev, time_); return; }
+    if (isPermissionDialogOpen()) { permissionAlert_.input(ev); return; }
     if (websiteData_.isOpen()) { websiteData_.input(ev); return; }
     if (notifyPanel_.isOpen() && notifyPanel_.input(ev,notificationTime())) return;
     if (customizeSheet_.isOpen()) {
@@ -6704,120 +7014,9 @@ void SafariumApp::onInput(const InputEvent& ev) {
         if (!activeTabIsStartPage() && !activeTabIsHistoryPage() && !tabOverviewOpen_ &&
             bar_.selected >= 0 && bar_.selected < (int)webTabs_.size() && webTabs_[bar_.selected].tab) {
             auto& tab = webTabs_[bar_.selected].tab;
-            if (mod && !ev.shift) {
-                if (c == 'c') { tab->copySelection(); return; }
-                if (c == 'v') { tab->pasteClipboard(); return; }
-                if (c == 'x') { tab->executeJavaScript("try{document.execCommand('cut');}catch(e){}"); return; }
-                if (c == 'a') { tab->executeJavaScript("try{document.execCommand('selectAll');}catch(e){}"); return; }
-            }
-            auto mapToWindowsVk = [](uint32_t kc, char ch) -> int {
-                switch (kc) {
-                    case KeyCode::Backspace:     return 0x08; // VK_BACK
-                    case KeyCode::Tab:           return 0x09; // VK_TAB
-                    case KeyCode::Return:
-                    case KeyCode::KeypadEnter:   return 0x0D; // VK_RETURN
-                    case KeyCode::Escape:        return 0x1B; // VK_ESCAPE
-                    case 116u:                   return 0x21; // VK_PRIOR (PageUp)
-                    case 121u:                   return 0x22; // VK_NEXT (PageDown)
-                    case KeyCode::End:           return 0x23; // VK_END
-                    case KeyCode::Home:          return 0x24; // VK_HOME
-                    case KeyCode::LeftArrow:     return 0x25; // VK_LEFT
-                    case KeyCode::UpArrow:       return 0x26; // VK_UP
-                    case KeyCode::RightArrow:    return 0x27; // VK_RIGHT
-                    case KeyCode::DownArrow:     return 0x28; // VK_DOWN
-                    case KeyCode::ForwardDelete: return 0x2E; // VK_DELETE
-                    default: break;
-                }
-                if (ch == ' ' || kc == 49u) return 0x20; // VK_SPACE
-                if (ch >= 'a' && ch <= 'z') return (int)('A' + (ch - 'a'));
-                if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) return (int)(unsigned char)ch;
-                if (ch != 0) return (int)(unsigned char)ch;
-                return (int)kc;
-            };
-            uint32_t cefMods = (ev.shift ? 2u : 0u) | (ev.ctrl ? 4u : 0u) | (ev.alt ? 8u : 0u) | (ev.cmd ? 128u : 0u);
-            int vk = mapToWindowsVk(ev.keyCode, ev.ch);
-            auto specialKeyChar = [](uint32_t kc, char ch) -> uint32_t {
-                switch (kc) {
-#ifdef __APPLE__
-                    case KeyCode::Backspace:     return 0x7Fu;
-                    case KeyCode::UpArrow:       return 0xF700u;
-                    case KeyCode::DownArrow:     return 0xF701u;
-                    case KeyCode::LeftArrow:     return 0xF702u;
-                    case KeyCode::RightArrow:    return 0xF703u;
-                    case KeyCode::ForwardDelete: return 0xF728u;
-                    case KeyCode::Home:          return 0xF729u;
-                    case KeyCode::End:           return 0xF72Bu;
-                    case 116u:                   return 0xF72Cu;
-                    case 121u:                   return 0xF72Du;
-#else
-                    case KeyCode::Backspace:     return 0x08u;
-#endif
-                    case KeyCode::Tab:           return 0x09u;
-                    case KeyCode::Return:
-                    case KeyCode::KeypadEnter:   return 0x0Du;
-                    case KeyCode::Escape:        return 0x1Bu;
-                    default: break;
-                }
-                return static_cast<uint32_t>(static_cast<unsigned char>(ch));
-            };
-            uint32_t keyChar = specialKeyChar(ev.keyCode, ev.ch);
-#ifdef __APPLE__
-            auto macEditCommand = [&]() -> const char* {
-                if (ev.cmd && !ev.ctrl && !ev.alt) {
-                    if (ev.keyCode == KeyCode::Backspace)     return "DeleteToBeginningOfLine";
-                    if (ev.keyCode == KeyCode::ForwardDelete) return "DeleteToEndOfLine";
-                    if (ev.keyCode == KeyCode::LeftArrow)     return ev.shift ? "MoveToBeginningOfLineAndModifySelection" : "MoveToBeginningOfLine";
-                    if (ev.keyCode == KeyCode::RightArrow)    return ev.shift ? "MoveToEndOfLineAndModifySelection" : "MoveToEndOfLine";
-                    if (ev.keyCode == KeyCode::UpArrow)       return ev.shift ? "MoveToBeginningOfDocumentAndModifySelection" : "MoveToBeginningOfDocument";
-                    if (ev.keyCode == KeyCode::DownArrow)     return ev.shift ? "MoveToEndOfDocumentAndModifySelection" : "MoveToEndOfDocument";
-                    if (c == 'z')                             return ev.shift ? "Redo" : "Undo";
-                } else if (ev.alt && !ev.cmd && !ev.ctrl) {
-                    if (ev.keyCode == KeyCode::Backspace)     return "DeleteWordBackward";
-                    if (ev.keyCode == KeyCode::ForwardDelete) return "DeleteWordForward";
-                    if (ev.keyCode == KeyCode::LeftArrow)     return ev.shift ? "MoveWordLeftAndModifySelection" : "MoveWordLeft";
-                    if (ev.keyCode == KeyCode::RightArrow)    return ev.shift ? "MoveWordRightAndModifySelection" : "MoveWordRight";
-                    if (ev.keyCode == KeyCode::UpArrow)       return ev.shift ? "MoveToBeginningOfParagraphAndModifySelection" : "MoveToBeginningOfParagraph";
-                    if (ev.keyCode == KeyCode::DownArrow)     return ev.shift ? "MoveToEndOfParagraphAndModifySelection" : "MoveToEndOfParagraph";
-                } else if (ev.ctrl && !ev.cmd && !ev.alt) {
-                    if (c == 'a') return ev.shift ? "MoveToBeginningOfParagraphAndModifySelection" : "MoveToBeginningOfParagraph";
-                    if (c == 'e') return ev.shift ? "MoveToEndOfParagraphAndModifySelection" : "MoveToEndOfParagraph";
-                    if (c == 'k') return "DeleteToEndOfParagraph";
-                    if (c == 'h') return "DeleteBackward";
-                    if (c == 'd') return "DeleteForward";
-                }
-                return nullptr;
-            };
-            if (const char* cmd = macEditCommand()) {
-                tab->sendKeyEventWithCommand(vk, keyChar, cefMods, cmd, (int)ev.keyCode);
-                return;
-            }
-#endif
-            tab->sendKeyEvent(vk, keyChar, true, cefMods, (int)ev.keyCode);
-            if (!mod) {
-                if (vk == 0x0D) {
-                    // Chromium requires KEYEVENT_CHAR('\r') for <form> submit and <textarea> newline
-                    tab->sendCharEvent(0x0Du, cefMods);
-                } else if (!ev.text.empty()) {
-                    // Decode UTF-8 (IME / dead-key composed / international characters) into CEF char events
-                    const unsigned char* p = reinterpret_cast<const unsigned char*>(ev.text.data());
-                    size_t n = ev.text.size(), i = 0;
-                    while (i < n) {
-                        uint32_t cp = 0;
-                        if ((p[i] & 0x80) == 0) { cp = p[i]; i += 1; }
-                        else if ((p[i] & 0xE0) == 0xC0 && i + 1 < n) { cp = ((p[i] & 0x1F) << 6) | (p[i+1] & 0x3F); i += 2; }
-                        else if ((p[i] & 0xF0) == 0xE0 && i + 2 < n) { cp = ((p[i] & 0x0F) << 12) | ((p[i+1] & 0x3F) << 6) | (p[i+2] & 0x3F); i += 3; }
-                        else if ((p[i] & 0xF8) == 0xF0 && i + 3 < n) { cp = ((p[i] & 0x07) << 18) | ((p[i+1] & 0x3F) << 12) | ((p[i+2] & 0x3F) << 6) | (p[i+3] & 0x3F); i += 4; }
-                        else { i += 1; continue; }
-                        if (cp >= 32 && cp != 127) tab->sendCharEvent(cp, cefMods);
-                    }
-                } else if (static_cast<unsigned char>(ev.ch) >= 32 && static_cast<unsigned char>(ev.ch) != 127) {
-                    tab->sendCharEvent(static_cast<uint32_t>(static_cast<unsigned char>(ev.ch)), cefMods);
-                }
-            }
-            tab->sendKeyEvent(vk, keyChar, false, cefMods, (int)ev.keyCode);
+            sendBrowserKey(tab.get(), ev);
             return;
         }
-        if (!mod && c == 'd') { setDarkMode(!darkMode_, false); return; }
         return;
     }
 
@@ -7599,9 +7798,9 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
 
     if (privateMode_) {
         Rect banner{colX, layout.top, colW, 140};
-        out.uiMainRects.push_back(makeRectCmd(ctx, banner, 18, Vec4::rgba(.133f, .133f, .137f, .96f), {}, 0, {}, 0, 0, pageClip));
+        out.uiMainRects.push_back(makeRectCmd(ctx, banner, 18, cardBg, {}, 0, {}, 0, 0, pageClip));
         putTextCmd(ctx, out, "Private Browsing", banner.center().x, banner.y + 34, 20, FontWeight::Bold,
-                   Vec4::rgba(1, 1, 1, .95f), 1, 1, pageClip);
+                   primaryInk, 1, 1, pageClip);
         std::string body = "Safarium is designed with privacy in mind by preventing tracking by default. Private Browsing adds "
             "additional privacy protections for all tabs in this window. After you close this window, Safarium won’t "
             "remember the pages you visited, your search history, or your AutoFill information.";
@@ -7613,7 +7812,7 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
                 end = last;
             }
             putTextCmd(ctx, out, body.substr(0, end), banner.center().x, banner.y + 63 + line * 15, 12.5f,
-                       FontWeight::Regular, Vec4::rgba(1, 1, 1, .70f), 1, 1, pageClip);
+                       FontWeight::Regular, secondaryInk, 1, 1, pageClip);
             body.erase(0, end + 1);
         }
     }
@@ -9021,16 +9220,11 @@ void SafariumApp::drawSettingsSheet(const ElementContext& ctx, DrawList& out, co
 }
 
 float SafariumApp::extensionPopoverAnchorX() const {
-    float anchorX = bar_.extensions.frame.x + 20.0f;
-    if (bar_.extensions.frame.w > 0 && !bar_.extensions.buttons.empty() && activeExtensionPopoverIdx_ >= 0) {
-        float step = bar_.extensions.frame.w / (float)bar_.extensions.buttons.size();
-        anchorX = bar_.extensions.frame.x + (activeExtensionPopoverIdx_ + 0.5f) * step;
-    }
-    return anchorX;
+    return bar_.extensions.cell(activeExtensionPopoverIdx_).center().x;
 }
 
 Rect SafariumApp::extensionPopoverBoxRect() const {
-    float w = 360.0f, h = 446.0f;
+    float w = popupWidth_, h = popupHeight_;
     const float anchorX = extensionPopoverAnchorX();
     float x = clampf(anchorX - w * 0.5f, 12.0f, std::max(12.0f, vpW_ - w - 12.0f));
     return {x, Metrics::kToolbarHeight + 8.0f, w, h};
@@ -9055,27 +9249,7 @@ void SafariumApp::drawExtensionPopover(const ElementContext& ctx, DrawList& out,
     applyToolbarMenuStyle(popCtx, popGlass);
     const auto xf = drawFloatingPopover(popCtx, out, box, visual.anchor, a, popGlass);
     const ScopedPopoverTransform content(out, xf, box);
-    const auto& title = visual.title;
-    const auto& ver = visual.version;
-
-    // Compact native header bar ("Manage" button + clean ellipsis on long extension names)
-    Rect manageR = {box.right() - 80.0f, box.y + 8.0f, 68.0f, 22.0f};
-    float verRight = manageR.x - 8.0f;
-    float verW = ver.empty() ? 0.0f : std::min(88.0f, (float)ver.size() * 6.0f + 6.0f);
-    float availTitleW = std::max(90.0f, verRight - verW - (box.x + 16.0f));
-    size_t maxTitleChars = std::max<size_t>(12, static_cast<size_t>(availTitleW / 7.2f));
-    std::string displayTitle = ellipsizeLabel(title, maxTitleChars);
-    putTextCmd(ctx, out, displayTitle, box.x + 14.0f, box.y + 20.0f, 13.0f, FontWeight::Semibold, tc.textPrimary, 0, 2);
-    if (!ver.empty()) {
-        putTextCmd(ctx, out, ver, verRight, box.y + 20.0f, 10.5f, FontWeight::Regular, tc.textSecondary, 2, 2);
-    }
-    drawPushButton(ctx, out, manageR, "Manage",
-                   activeExtensionPopoverIdx_ >= 0 && xf.rect(manageR).contains(mouse_) ? tc.borderedClicked : tc.borderedIdle,
-                   tc.textPrimary, {}, true, 6.0f);
-    out.uiOverlayRects.push_back(makeRectCmd(ctx, {box.x + 8.0f, box.y + 38.0f, box.w - 16.0f, 0.5f}, 0.0f, tc.separator));
-
-    // Real Chromium CEF OSR Extension Popup HTML viewport
-    Rect webR = {box.x + 8.0f, box.y + 42.0f, box.w - 16.0f, box.h - 50.0f};
+    const Rect webR = box;
     if (extensionPopupTab_) {
         extensionPopupTab_->consumeFrame(extensionPopupFrame_);
     }
@@ -9083,11 +9257,16 @@ void SafariumApp::drawExtensionPopover(const ElementContext& ctx, DrawList& out,
         ImageStyle st;
         st.layer = ImageLayer::Overlay;
         st.scale = ImageScale::Stretch;
-        st.radius = 12.0f;
+        st.radius = 22.0f;
         st.opacity = 1.0f;
         out.drawImage(extensionPopupFrame_, webR, st);
+    } else if (!extensionPopupTab_ && popupHeight_ == 100) {
+        putTextCmd(ctx, out, "No popup is available for this extension.", webR.center().x, webR.y + 24,
+                   12.5f, FontWeight::Regular, tc.textSecondary, 1, 2);
+        drawPushButton(ctx, out, {webR.center().x - 80, webR.y + 52, 160, 26}, "Remove Extension",
+                       tc.borderedIdle, tc.textPrimary, {}, true, 6.f);
     } else {
-        out.uiOverlayRects.push_back(makeRectCmd(ctx, webR, 12.0f,
+        out.uiOverlayRects.push_back(makeRectCmd(ctx, webR, 22.0f,
             ctx.darkMode ? Vec4::hex(0x1C1C1E) : Vec4::hex(0xFFFFFF)));
         putTextCmd(ctx, out, "Loading extension popup…", webR.center().x, webR.center().y,
                    12.5f, FontWeight::Regular, tc.textSecondary, 1, 2);
@@ -9275,6 +9454,10 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     ctx.pointerDown = pointerDown_;
     ctx.showButtonFocusRings = false;
     ctx.windowActive = bar_.active();
+#ifdef __APPLE__
+    if (!ctx.windowActive && profile_->nativeLifecycle)
+        ctx.windowActive = extensions::ownsActivePanel(this);
+#endif
     ctx.displayHeadroom = displayHeadroom();
     if (privateLocked_) {
         drawPrivateLock(ctx,out,renderer);
@@ -9325,7 +9508,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         drawJsDialogSheet(ctx, out, tc);
         drawFileDialogSheet(ctx, out, tc);
         if (webContextMenu_.isOpen()) webContextMenu_.draw(ctx, out, &renderer);
-        if (permissionAlert_.isOpen()) permissionAlert_.draw(ctx, out, renderer);
+        if (isPermissionDialogOpen()) permissionAlert_.draw(ctx, out, renderer);
         return;
     }
 
@@ -9445,7 +9628,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     bar_.layout(vpW_, vpH_);
     bar_.showFullWebsiteAddress = settingsStore_.data().showFullWebsiteAddress;
     bar_.showTabPreviews = !notifyPanel_.isOpen() && !customizeSheet_.isOpen() && !privacyPopoverOpen_ && !tabOverviewOpen_ && !settingsSheetOpen_ && !privacySheetOpen_ &&
-        !favoriteSheet_.isOpen() && !isFileDialogOpen() && !jsAlert_.isOpen() && !permissionAlert_.isOpen() &&
+        !favoriteSheet_.isOpen() && !isFileDialogOpen() && !jsAlert_.isOpen() && !isPermissionDialogOpen() &&
         !clearHistorySheetOpen_ && !startMenu_.isOpen() && !editPopoverOpen_ && !websiteSettingsOpen_;
     if (!bar_.showTabPreviews) bar_.dismissTabPreview();
     layoutAlternateTabs();

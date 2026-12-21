@@ -6,6 +6,11 @@ HELPER_BIN="$1"
 OUT_DIR="$2"
 ENTITLEMENTS="${3:-}"
 
+if [[ -n "$ENTITLEMENTS" && -f "$ENTITLEMENTS" ]]; then
+  source "$(dirname "$0")/../../scripts/macos-signing.sh"
+  sign_id=$(safarium_signing_identity)
+fi
+
 mkdir -p "${OUT_DIR}"
 
 make_helper() {
@@ -56,7 +61,7 @@ make_helper() {
 EOF
 
   if [[ -n "${ENTITLEMENTS}" && -f "${ENTITLEMENTS}" ]]; then
-    codesign --force --sign - --entitlements "${ENTITLEMENTS}" "${bundle_dir}" >/dev/null 2>&1 || true
+    codesign --force --sign "$sign_id" --entitlements "${ENTITLEMENTS}" "${bundle_dir}"
   fi
 }
 

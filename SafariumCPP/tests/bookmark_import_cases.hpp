@@ -127,6 +127,49 @@ inline void runBookmarkImportTests() {
           extensions[0].compatibility.kind == ExtensionCompatibility::Kind::Convertible &&
           extensions[1].id == sideID && extensions[1].storeID.empty(),
           "Chromium extension profile scans highest version, localizes name, detects existing and unpacked candidates");
+    auto broken = dir / "partial";
+    fs::create_directories(broken / "Extensions" / extID / "1");
+    fs::copy_file(extPath / "2.0_0/manifest.json", broken / "Extensions" / extID / "1/manifest.json");
+    std::ofstream(broken / "History") << "invalid database";
+    auto partial = scanImportProfile(broken);
+    check(!partial.error.empty() && partial.history.empty() && partial.extensions.size() == 1,
+          "A damaged Chromium history does not block extension import");
+    auto live = dir / "live";
+    fs::create_directory(live);
+    sqlite3* writer = nullptr;
+    check(sqlite3_open((live / "History").string().c_str(), &writer) == SQLITE_OK &&
+          sqlite3_exec(writer, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+                      "CREATE TABLE urls(url TEXT,title TEXT,visit_count INTEGER,last_visit_time INTEGER,hidden INTEGER);"
+                      "INSERT INTO urls VALUES('https://live.example.test/','Live',1,13344473600000000,0);"
+                      "BEGIN IMMEDIATE; DELETE FROM urls;", nullptr, nullptr, nullptr) == SQLITE_OK,
+          "Open Chromium WAL with an uncommitted edit");
+    auto snapshot = scanImportProfile(live);
+    sqlite3_close(writer);
+    check(snapshot.error.empty() && snapshot.history.size() == 1 && snapshot.history.front().title == "Live",
+          "Read only committed visits from a running browser");
+#ifdef __APPLE__
+    auto safari = dir / "Safari";
+    fs::create_directory(safari);
+    database(safari / "History.db", "CREATE TABLE history_items(id INTEGER,url TEXT,visit_count INTEGER);"
+             "CREATE TABLE history_visits(history_item INTEGER,title TEXT,visit_time REAL);"
+             "INSERT INTO history_items VALUES(1,'https://example.test/',3);"
+             "INSERT INTO history_visits VALUES(1,'Earlier',1),(1,'Latest',721692800);");
+    auto apps = dir / "Applications";
+    auto plugin = apps / "Sample.app/Contents/PlugIns/Example.appex/Contents/Resources";
+    fs::create_directories(plugin);
+    std::ofstream(plugin / "manifest.json") << R"({"manifest_version":2,"name":"Latest","version":"1.0"})";
+    auto native = apps / "Other.app/Contents/PlugIns/Example.appex/Contents/Resources";
+    fs::create_directories(native);
+    std::ofstream(native / "manifest.json") << R"({"manifest_version":3,"name":"Native","version":"1.0","permissions":["nativeMessaging"]})";
+    auto web = scanSafariWebExtensions({apps, apps}, {existing});
+    check(web.size() == 2 && web[0].fromSafariBundle && web[0].isAlreadyInstalled &&
+          web[0].id.size() == 32 && web[0].id != web[1].id && web[0].storeID.empty() &&
+          web[0].compatibility.kind == ExtensionCompatibility::Kind::Convertible &&
+          !web[1].compatibility.isImportable(), "Discover Safari bundles, deduplicate and exclude native bridges");
+    auto safariScan = scanImportProfile(safari);
+    check(safariScan.error.empty() && safariScan.history.size() == 1 && safariScan.history[0].title == "Latest" &&
+          safariScan.history[0].lastVisitedUnix == 1700000000, "Read Safari visit dates and latest title");
+#endif
     HistoryStore history;
     check(history.mergeImported(profile.history) && history.mergeImported(profile.history), "Import history twice");
     auto entries = HistoryStore().search("visited.example.test");

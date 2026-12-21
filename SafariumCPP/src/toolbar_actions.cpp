@@ -16,6 +16,23 @@ void SafariumApp::setupCustomization() {
     bar_.customization = privateMode_ ? &profile_->privateToolbar : &profile_->toolbar;
     bar_.onCustomAction = [this](ToolbarItem item) { toolbarAction(item); };
     bar_.privacyPopoverOpen = [this] { return privacyPopoverOpen_; };
+    bar_.privacyShieldTint = [this]() -> std::optional<Vec4> {
+        const int index = bar_.selected;
+        if (index < 0 || index >= int(bar_.tabs.size())) return {};
+        const auto& tab = bar_.tabs[index];
+        if (!tab.isWebPage() || index >= int(webTabs_.size())) return {};
+        const auto& slot = webTabs_[index];
+        if (auto& error = slot.failure.error()) {
+            if (error->errorCode <= -200 && error->errorCode >= -217) return Vec4::hex(0xff3b30);
+            return {};
+        }
+        if (tab.address.starts_with("http://")) return Vec4::hex(0xff9500);
+        if (!slot.tab) return {};
+        if (!settingsStore_.data().preventCrossSiteTracking ||
+            !settingsStore_.siteSettingsForHost(BrowserSettingsStore::normalizeHost(tab.address)).contentBlockers)
+            return Vec4::hex(0x888888);
+        return Vec4::hex(0x33c759);
+    };
     configureGlassCapsuleButton(privacyReportButton_, "Privacy Report…", false, 30.f);
     configureGlassCapsuleButton(privacyWebsiteButton_, "Website Settings…", false, 30.f);
     privacyReportButton_.config.fontSize = 13.f;
@@ -59,6 +76,8 @@ void SafariumApp::setupCustomization() {
     customizeSheet_.placeExtension = [this, persist](const std::string& id, Vec2 point) {
         auto& layout = extensionLayout();
         std::erase(layout.hidden, id);
+        auto& zone = layout.zones[id];
+        zone = bar_.extensionDropZone(point.x, zone);
         layout.order.clear();
         bool inserted = false;
         for (int i = 0; i < int(toolbarExtIDs_.size()); ++i) {

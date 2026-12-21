@@ -218,31 +218,17 @@ enum AppIconManager {
         }
     }
 
-    private static func resignBundlePreservingEntitlements(at bundlePath: String) {
-        // Prefer an installed Apple Development certificate (matching scripts/run.sh), else ad-hoc.
-        let findRes = runProcess("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])
-        var identities: [String] = []
-        if findRes.status == 0 {
-            for line in findRes.stdout.components(separatedBy: .newlines) {
-                if line.contains("Apple Development"), !line.contains("REVOKED") {
-                    let tokens = line.split(whereSeparator: { $0.isWhitespace })
-                    if tokens.count >= 2 {
-                        identities.append(String(tokens[1]))
-                    }
-                }
-            }
-        }
-        for id in identities {
-            let res = runProcess("/usr/bin/codesign", [
-                "--force", "--sign", id, "--preserve-metadata=entitlements", bundlePath
-            ])
-            if res.status == 0 {
-                return
-            }
-        }
-        _ = runProcess("/usr/bin/codesign", [
-            "--force", "--sign", "-", "--preserve-metadata=entitlements", bundlePath
-        ])
+    private static func pinnedDevelopmentIdentity() -> String? {
+        let pin = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/SafariumBuild/signing-identity")
+        guard let id = try? String(contentsOf: pin, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              id.count == 40, id.allSatisfy({ $0.isHexDigit }) else { return nil }
+        let result = runProcess("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])
+        guard result.status == 0, result.stdout.split(separator: "\n").contains(where: {
+            $0.contains("Apple Development:") && !$0.contains("CSSMERR") && !$0.contains("REVOKED") &&
+            $0.split(whereSeparator: { $0.isWhitespace }).dropFirst().first == Substring(id)
+        }) else { return nil }
+        return id
     }
 
     private static func updateDockPersistentLabel(bundleID: String, desiredLabel: String) -> Bool {
@@ -284,6 +270,8 @@ enum AppIconManager {
         let icnsData = useStock ? safariIcon.flatMap { makeICNSData(from: $0) } : nil
 
         bundleSyncQueue.async {
+            // Do not rewrite sealed resources if we cannot restore the build identity.
+            guard let identity = pinnedDevelopmentIdentity() else { return }
             let fm = FileManager.default
             let contentsURL = bundleURL.appendingPathComponent("Contents", isDirectory: true)
             let resourcesURL = contentsURL.appendingPathComponent("Resources", isDirectory: true)
@@ -329,7 +317,13 @@ enum AppIconManager {
 
             // 3. Re-sign and re-register if the bundle changed
             if bundleChanged {
-                resignBundlePreservingEntitlements(at: bundleURL.path)
+                let signed = runProcess("/usr/bin/codesign", [
+                    "--force", "--sign", identity, "--preserve-metadata=entitlements", bundleURL.path
+                ])
+                guard signed.status == 0 else {
+                    NSLog("Unable to restore the pinned signature after Dock branding changed.")
+                    return
+                }
                 try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: bundleURL.path)
                 _ = runProcess(
                     "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
@@ -792,6 +786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        FirstLaunchPermissions.start()
         // Prevent macOS Sudden Termination from SIGKILLing us without saving state or closing Chromium cleanly.
         ProcessInfo.processInfo.disableSuddenTermination()
         // Catch external termination signals (SIGTERM, SIGINT, SIGHUP, SIGQUIT) so state is saved & quit is graceful.

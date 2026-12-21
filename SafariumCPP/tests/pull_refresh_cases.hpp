@@ -144,8 +144,8 @@ inline void runPullRefreshTests() {
     check(frame.images.size() == 1 && frame.backdropRects.size() == 1 &&
           near(frame.images[0].style.clipRect.w, 64, .25f), "Refresh still draws its full gap after a long load");
     send(0, Phase::MayBegin, 8.4, top);
-    check(send(-500, Phase::Changed, 8.5, top).kind == Kind::consume &&
-          near(pull.overscrollOffset(), 64), "Reverse gesture cannot close a running refresh");
+    check(send(0, Phase::Changed, 8.5, top).kind == Kind::consume &&
+          near(pull.overscrollOffset(), 64), "Resting fingers do not cancel the spinner");
     send(0, Phase::Cancelled, 8.6, top);
     pull.cancelInteraction(8.7);
     pull.step(9.0);
@@ -175,6 +175,26 @@ inline void runPullRefreshTests() {
     check(!pull.isActive() && pull.overscrollOffset() == 0 && pull.displayState().kind == Display::hidden &&
           reloads == 1, "Completed refresh returns to idle");
     reset();
+
+    for (bool precise : {true, false}) {
+        send(64, Phase::Began, 0, top);
+        send(320, Phase::Changed, .1, top);
+        send(0, Phase::Ended, .2, top);
+        pull.notifyPageLoadingStateChanged(true, .3);
+        pull.step(.8);
+        if (precise) send(0, Phase::MayBegin, .9, top);
+        check(send(-2, precise ? Phase::Began : Phase::Unspecified, 1, top, 0, precise).kind == Kind::passThrough &&
+              !pull.isOwningGesture(), "The first scroll reaches the page during a slow reload");
+        if (precise) {
+            check(send(-8, Phase::Changed, 1.01, top).kind == Kind::passThrough, "Continuous scroll during dismissal");
+            send(0, Phase::Ended, 1.02, top);
+            check(send(-6, Phase::MomentumBegan, 1.03, top).kind == Kind::passThrough, "Scroll momentum reaches the page");
+        }
+        pull.step(1.04);
+        pull.step(2);
+        check(!pull.isActive() && reloads == 1, "Dismissal does not wait for or repeat a reload");
+        reset();
+    }
 
     acceptReload = false;
     send(64, Phase::Began, 0, top);

@@ -411,6 +411,7 @@ bool BrowserSettingsStore::load() {
         const auto& value = root.get(name);
         layout = {};
         for (const auto& id : value.get("order").aval) if (id.isString()) layout.order.push_back(id.sval);
+        for (const auto& [id, zone] : value.get("zones").oval) if (zone.isString()) layout.zones[id] = zone.sval;
         for (const auto& id : value.get("hidden").aval) if (id.isString()) layout.hidden.push_back(id.sval);
     };
     readLayout("extensionToolbar", data_.extensionToolbar);
@@ -543,6 +544,8 @@ bool BrowserSettingsStore::save() const {
         value["order"] = Json::array();
         value["hidden"] = Json::array();
         for (const auto& id : layout.order) value["order"].push(Json(id));
+        value["zones"] = Json::object();
+        for (const auto& [id, zone] : layout.zones) value["zones"][id] = Json(zone);
         for (const auto& id : layout.hidden) value["hidden"].push(Json(id));
         root[name] = std::move(value);
     };

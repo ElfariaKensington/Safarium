@@ -1,9 +1,11 @@
 #include "safarium_app.hpp"
 #include "described_extension_installation.hpp"
 #include "local_extension_install.hpp"
+#include "extension_runtime_mac.hpp"
 #include "json_lite.hpp"
 #include "notify_live_cases.hpp"
 #include "trackpad_replay.hpp"
+#include <CoreFoundation/CFRunLoop.h>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -86,6 +88,306 @@ static bool exerciseAddressBar() {
     return !bar.editing() && bar.tabs[1].address == "http://localhost:8080/api";
 }
 
+static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& renderer) {
+    auto fail = [](const char* message) { std::cerr << message << '\n'; return 1; };
+    auto until = [&](auto predicate) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            app.tick(1.f / 60);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.003, false);
+            if (predicate()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    {
+        SafariumApp privateStart(true);
+        privateStart.setViewport(1200, 800);
+        auto key = InputEvent::signal(InputEvent::KeyDown);
+        key.ch = 'd';
+        privateStart.onInput(key);
+        for (int i=0; i<24; ++i) privateStart.tick(1.f/60);
+        DrawList frame;
+        privateStart.buildDrawList(frame, renderer);
+        if (frame.backdrop.darkMode || !privateStart.isPrivateMode())
+            return fail("A plain letter changed the private start page theme");
+        privateStart.closeWebTabs();
+    }
+    // Exercise the real browser extension manager on an inert unpacked package.
+    const auto package = page.parent_path() / "extension-fixture";
+    fs::create_directory(package);
+    std::ofstream(package / "manifest.json") << R"({"manifest_version":3,"name":"Local extension fixture","version":"1.0","permissions":["activeTab"],"action":{"default_popup":"popup.html"}})";
+    auto& engine = WebEngine::shared();
+    std::ofstream(package / "popup.html") << R"(<script src="popup.js"></script>)";
+    std::ofstream(package / "popup.js") << R"JS(
+        chrome.tabs.query({active:true,currentWindow:true}).then(([t]) => {
+            document.title = [t.id,t.url,t.title,t.incognito].join('|');
+        });
+    )JS";
+    struct ExtensionResult { bool completed = false, success = false; std::string detail; };
+    auto installed = std::make_shared<ExtensionResult>();
+    engine.loadUnpackedExtension(package.string(), [installed](bool ok, std::string result) {
+        installed->completed = true; installed->success = ok; installed->detail = std::move(result);
+    });
+    if (!until([&] { return installed->completed; }) || !installed->success) {
+        std::cerr << "Extension install status: " << (installed->completed ? installed->detail : "No completion") << '\n';
+        return fail("Live extension manager did not install a local package");
+    }
+    const auto extensionID = installed->detail;
+    {
+        WebTabCallbacks callbacks;
+        auto title = std::make_shared<std::string>();
+        callbacks.onTitleChange = [title](const auto& value) { *title = value; };
+        auto context = std::make_shared<ExtensionPopupContext>();
+        context->id = extensionID;
+        context->url = "https://example.test/article";
+        context->title = "Selected page";
+        context->tabID = 42;
+        callbacks.extensionPopup = context;
+        auto popup = engine.createTab("chrome-extension://" + extensionID + "/popup.html",
+                                     344, 396, 2, std::move(callbacks));
+        if (!popup || !until([&] { return *title == "42|https://example.test/article|Selected page|false"; }))
+            return fail("Extension popup did not resolve the selected page");
+        popup->close();
+    }
+    auto change = [&](const char* name, auto operation) {
+        auto result = std::make_shared<ExtensionResult>();
+        operation([result](bool ok, std::string detail) { result->completed = true; result->success = ok; result->detail = std::move(detail); });
+        const bool success = until([&] { return result->completed; }) && result->success;
+        if (!success) std::cerr << "Extension " << name << ": " << (result->completed ? result->detail : "No completion") << '\n';
+        return success;
+    };
+    if (!change("disable", [&](auto done) { engine.setExtensionEnabled(extensionID, false, done); }) ||
+        !change("enable", [&](auto done) { engine.setExtensionEnabled(extensionID, true, done); }) ||
+        !change("allow private access", [&](auto done) { engine.setExtensionPrivateAccess(extensionID, true, done); }) ||
+        !change("revoke private access", [&](auto done) { engine.setExtensionPrivateAccess(extensionID, false, done); }))
+        return fail("Live extension manager did not complete enable/disable or private-access configuration");
+    auto removal = std::make_shared<ExtensionResult>();
+    engine.uninstallExtension(extensionID, [removal](bool ok, std::string detail) {
+        removal->completed = true; removal->success = ok; removal->detail = std::move(detail);
+    });
+    if (!until([&] { return removal->completed; })) return fail("Extension removal did not return a result");
+    if (!removal->success) {
+        if (removal->detail.find("user gesture") == std::string::npos) return fail("Extension removal returned an unexpected failure");
+        if (!change("disable after rejected uninstall", [&](auto done) { engine.setExtensionEnabled(extensionID, false, done); }))
+            return fail("Extension manager could not disable fixture after rejected removal");
+    }
+    auto registry = std::make_shared<ExtensionRegistryStore>();
+    DescribedExtension description{"Local reviewed fixture", "An inert stylesheet", {"example.test"}, {
+        {"manifest.json", R"({"manifest_version":3,"name":"Fixture","version":"1.0","action":{"default_popup":"popup.html"},"content_scripts":[{"matches":["https://example.test/*"],"css":["style.css"]}]})"},
+        {"popup.html", "<!doctype html><title>Fixture</title>"},
+        {"style.css", "body { color: inherit; }"}
+    }};
+    DescribedExtensionDraft draft(description);
+    draft.allowedSites = {"example.test"};
+    auto described = std::make_shared<ExtensionResult>();
+    auto complete = [described](bool ok, std::string detail) {
+        described->completed = true; described->success = ok; described->detail = std::move(detail);
+    };
+    DescribedExtensionInstallation::install(draft, std::nullopt, registry, complete);
+    if (!until([&] { return described->completed; }) || !described->success) {
+        std::cerr << "Described-extension install: " << (described->completed ? described->detail : "No completion") << '\n';
+        return fail("Reviewed described-extension fixture did not install");
+    }
+    const auto describedID = described->detail;
+    auto stored = registry->extensions();
+    auto entry = std::find_if(stored.begin(), stored.end(), [&](const auto& item) { return item.id == describedID; });
+    if (entry == stored.end() || entry->supportsPrivate || registry->setAllowInPrivate(describedID, true) ||
+        DescribedExtensionInstallation::read(entry->path) != draft)
+        return fail("Installed described-extension metadata did not round-trip");
+    auto packagePath = entry->path;
+    {
+        SafariumApp extensionWindow(false);
+        extensionWindow.setViewport(1200, 800);
+        int slot = -1;
+        for (int i = 0; i < int(extensionWindow.toolbar().extensions.buttons.size()); ++i) {
+            const auto* ext = extensionWindow.toolbarExtensionForSlot(i);
+            if (ext && ext->id == describedID) slot = i;
+        }
+        if (slot < 0) return fail("Extension popup fixture absent from toolbar");
+        extensionWindow.setExtensionPopoverIdx(slot);
+        if (extensionWindow.activeExtensionPopoverIdx() != slot) return fail("Extension popup fixture did not open");
+        auto extensionContentAnimating = [&] {
+            for (int i = 0; i < 90; ++i) {
+                extensionWindow.tick(1.f/120);
+                DrawList frame;
+                extensionWindow.buildDrawList(frame,renderer);
+                if (std::any_of(frame.texts.begin(), frame.texts.end(), [](const auto& text) {
+                    return text.text == "Manage" || text.text == "Local reviewed fixture";
+                })) return false;
+                // Follow the animated bubble itself. The HTML owns the entire body.
+                if (std::any_of(frame.glassOverlay.begin(), frame.glassOverlay.end(), [](const auto& glass) {
+                    return glass.menuSurface && glass.shapes[0].hx > 2.f && glass.shapes[0].hx < 150.f;
+                })) return true;
+            }
+            return false;
+        };
+        if (!extensionContentAnimating()) return fail("Extension popup content did not animate on opening");
+        for (int i = 0; i < 90; ++i) extensionWindow.tick(1.f/60);
+        const auto point = extensionWindow.toolbar().downloadButton().center();
+        auto press = InputEvent::signal(InputEvent::MouseDown);
+        press.x = point.x; press.y = point.y;
+        extensionWindow.onInput(press);
+        press.type = InputEvent::MouseUp;
+        extensionWindow.onInput(press);
+        if (extensionWindow.activeExtensionPopoverIdx() >= 0 || extensionWindow.toolbar().downloads.isOpen())
+            return fail("Extension outside click did not dismiss and consume the popup");
+        if (!extensionContentAnimating()) return fail("Extension popup content did not survive closing animation");
+    }
+    auto next = draft;
+    next.plan.name = "Updated local fixture";
+    next.allowedSites.clear();
+    *described = {};
+    DescribedExtensionInstallation::install(next, describedID, registry, complete);
+    if (!until([&] { return described->completed; }) || !described->success || described->detail != describedID) {
+        std::cerr << "Described-extension update: " << (described->completed ? described->detail : "No completion") << '\n';
+        return fail("Described-extension update did not preserve its runtime identity");
+    }
+    ++next.revision;
+    if (DescribedExtensionInstallation::read(packagePath) != next)
+        return fail("Updated described-extension revision did not persist");
+    *described = {};
+    DescribedExtensionInstallation::remove(draft, describedID, registry, complete);
+    if (!described->completed || described->success)
+        return fail("Stale described-extension revision was accepted");
+    *described = {};
+    DescribedExtensionInstallation::remove(next, describedID, registry, complete);
+    if (!until([&] { return described->completed; }) || !described->success || fs::exists(packagePath) ||
+        std::any_of(registry->extensions().begin(), registry->extensions().end(), [&](const auto& item) { return item.id == describedID; }))
+        return fail("Described-extension removal did not clear its managed package and registry");
+    auto localFolder = page.parent_path() / "managed-extension-fixture";
+    fs::create_directory(localFolder);
+    std::ofstream(localFolder / "manifest.json") << R"({
+      "manifest_version":3,"name":"Managed local fixture","version":"1.0",
+      "permissions":["tabs"],"host_permissions":["http://127.0.0.1/*"],
+      "background":{"service_worker":"worker.js"},
+      "content_scripts":[{"matches":["http://127.0.0.1/*"],"js":["page.js"]}]
+    })";
+    // A message from a hidden document must not select it for the current-window query.
+    std::ofstream(localFolder / "worker.js") << R"JS(
+        let front, matches = 0, invalidActivation = false;
+        // An inline menu queries immediately on activation, before page scripts
+        // send their first message. A negative ID throws synchronously in CEF.
+        const checkActivation = id => {
+            if (id < 0) invalidActivation = true;
+            chrome.tabs.query({active:true, windowId:chrome.windows.WINDOW_ID_CURRENT}, ([tab]) => {
+                if (!tab) return;
+                try {
+                    chrome.tabs.sendMessage(tab.id, "activation", {frameId:0}, () => void chrome.runtime.lastError);
+                } catch { invalidActivation = true; }
+            });
+        };
+        chrome.tabs.onActivated.addListener(info => checkActivation(info.tabId));
+        chrome.tabs.onUpdated.addListener((id, change, tab) => { if (tab.active) checkActivation(id); });
+        chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+            if (msg === "field") {
+                const source = sender.tab;
+                chrome.tabs.query({active:true, windowId:chrome.windows.WINDOW_ID_CURRENT}, ([tab]) => {
+                    if (tab?.id !== source.id || tab.url !== source.url || tab.incognito !== source.incognito) return;
+                    chrome.tabs.sendMessage(tab.id, tab.incognito ? "private" : "regular", {frameId:sender.frameId});
+                });
+                reply("queued");
+                return;
+            }
+            if (msg === "front") {
+                front = sender.tab;
+                reply("ready");
+                return;
+            }
+            reply("running");
+            if (!front || sender.tab.id === front.id) return;
+            chrome.tabs.query({active:true, windowId:chrome.windows.WINDOW_ID_CURRENT}, ([tab]) => {
+                matches = tab?.id === front.id && tab.url === front.url ? matches + 1 : 0;
+                if (matches === 3 && !invalidActivation) chrome.tabs.sendMessage(front.id, "matched", {frameId:0});
+            });
+        });
+    )JS";
+    std::ofstream(localFolder / "page.js") << R"JS(
+        if (location.search === "?field") {
+            document.title = "injected";
+            const field = document.createElement("input");
+            document.body.appendChild(field);
+            chrome.runtime.onMessage.addListener(label => {
+                if (label === "activation") return;
+                field.value = label;
+                document.title = field.value;
+            });
+            setInterval(() => chrome.runtime.sendMessage("field"), 200);
+        } else if (location.search === "?front") {
+            chrome.runtime.onMessage.addListener(msg => { if (msg !== "activation") document.title = msg; });
+            chrome.runtime.sendMessage("front");
+        } else {
+            const ping = () => chrome.runtime.sendMessage("background", msg => { document.title = msg; });
+            ping();
+            setInterval(ping, 250);
+        }
+    )JS";
+    auto localJob = std::make_shared<LocalExtensionInstall>(localFolder,false,registry,[] {});
+    if (!until([&] { localJob->advance(); return localJob->finished(); }) || !localJob->error().empty()) {
+        std::cerr << "Local extension install: " << localJob->error() << '\n';
+        return fail("Local extension folder did not install");
+    }
+    auto managed = std::find_if(registry->extensions().begin(),registry->extensions().end(),
+        [](const auto& ext) { return ext.name=="Managed local fixture"; });
+    if (managed == registry->extensions().end() || !managedExtensionDirectory(managed->path) ||
+        !fs::is_regular_file(fs::path(managed->path)/"manifest.json"))
+        return fail("Local extension was not copied to the managed profile");
+    auto managedId = managed->id;
+    if (const char *fixture = std::getenv("SAFARIUM_EXTENSION_FIXTURE")) {
+        app.setViewport(1200, 800);
+        auto& toolbar = app.toolbar();
+        app.navigateActiveTab(std::string(fixture) + "?background");
+        if (!until([&] { return toolbar.tabs[toolbar.selected].title == "running"; }))
+            return fail("Extension worker did not receive the initial content message");
+        toolbar.newTab();
+        app.navigateActiveTab(std::string(fixture) + "?front");
+        if (!until([&] { return toolbar.tabs[toolbar.selected].title == "matched"; }))
+            return fail("Current-window messages did not reach the selected document");
+
+        const std::string fieldURL = std::string(fixture) + "?field";
+        app.navigateActiveTab(fieldURL);
+        if (!until([&] { return toolbar.tabs[toolbar.selected].title == "regular"; }))
+            return fail("The regular test field did not receive its own response");
+        auto setPrivate = [&](bool allow) {
+            if (!change("fixture private access", [&](auto done) {
+                    engine.setExtensionPrivateAccess(managedId, allow, done);
+                }) || !registry->setAllowInPrivate(managedId, allow)) return false;
+            extensions::reloadRegistry();
+            return true;
+        };
+        auto checkPrivate = [&](const std::string& url, bool expectField) {
+            SafariumApp window(true);
+            window.setViewport(1200, 800);
+            window.navigateActiveTab(url);
+            auto& bar = window.toolbar();
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            int stable = 0;
+            while (std::chrono::steady_clock::now() < deadline && stable < 45) {
+                window.tick(1.f / 60);
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.003, false);
+                const auto& title = bar.tabs[bar.selected].title;
+                if (title == "regular" || (!expectField && (title == "injected" || title == "private"))) break;
+                stable = title == (expectField ? "private" : "Local test") ? stable + 1 : 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            window.closeWebTabs();
+            return stable == 45;
+        };
+        if (!checkPrivate(fieldURL, false)) return fail("Private access was not off by default");
+        if (!setPrivate(true) || !checkPrivate(fieldURL, true))
+            return fail("The private field did not receive its own response");
+        auto otherHost = fieldURL;
+        otherHost.replace(otherHost.find("127.0.0.1"), 9, "localhost");
+        if (!checkPrivate(otherHost, false)) return fail("The field script ran outside its host match");
+        if (!setPrivate(false) || !checkPrivate(fieldURL, false))
+            return fail("The private field remained accessible after revocation");
+    }
+    fs::remove_all(localFolder);
+    if (!change("disable managed local fixture",[&](auto done){engine.setExtensionEnabled(managedId,false,done);}))
+        return fail("Managed local extension could not be disabled");
+    return 0;
+}
+
 // Exercise actual CEF callbacks using a local document and a second window
 // model. WindowAccess supplies the platform boundary without showing a window.
 static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& renderer) {
@@ -96,7 +398,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         context.vpW = app.windowConfig().defaultWidth;
         context.vpH = app.windowConfig().defaultHeight;
         context.displayHeadroom = 2.5f;
-        const Rect viewport{0,0,context.vpW,context.vpH};
+        const lg::Rect viewport{0,0,context.vpW,context.vpH};
         DrawList frame;
         frame.backdrop.viewportW = context.vpW;
         frame.backdrop.viewportH = context.vpH;
@@ -417,7 +719,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         toolbar.customization = &customization;
         toolbar.layout(950, 700);
         toolbar.toolTipDelay = .1f;
-        toolbar.drawAddressContent = [](const ElementContext&, DrawList&, Rect) {};
+        toolbar.drawAddressContent = [](const ElementContext&, DrawList&, lg::Rect) {};
         const auto point = toolbar.actionButtonFrame(safarium::ToolbarItem::newTab).center();
         auto hover = InputEvent::signal(InputEvent::MouseMove);
         hover.x = point.x;
@@ -972,7 +1274,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
                 if (call.style.layer == ImageLayer::Main && call.image.width() == 2400 &&
                     call.image.height() == 1512 && call.frame.x < 600 && std::abs(call.style.source.y - 16.f) < .1f)
                     return call.frame;
-            return Rect{};
+            return lg::Rect{};
         };
         magnify(ScrollPhase::Began, 0);
         magnify(ScrollPhase::Changed, -.01f);
@@ -1097,7 +1399,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             if (label.tier == 2 && label.text == "Favorites") return label.y;
         return -1000.f;
     };
-    const Rect panel = bar.addressPanel();
+    const lg::Rect panel = bar.addressPanel();
     const float initialY = favoritesY();
     auto toggleAlpha = [&] {
         for (const auto& label : draw().texts)
@@ -1953,7 +2255,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         std::string submitted;
         detail::WindowAccess::attachDeviceAuth(privateWindow,
             [&](DeviceAuthRequest, DeviceAuthCompletion done) { authCompletion=std::move(done); return true; },
-            []{}, [](std::optional<Rect>) { return false; });
+            []{}, [](std::optional<lg::Rect>) { return false; });
         detail::WindowAccess::attachPasswordVerification(privateWindow,
             [&](std::string password, DeviceAuthCompletion done) {
                 submitted=std::move(password);
@@ -2388,144 +2690,12 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     problem.setResponsive(false);
     auto action = InputEvent::signal(InputEvent::MouseDown);
     action.x = 756; action.y = 18;
-    Rect bounds{0, 0, 800, 36};
+    lg::Rect bounds{0, 0, 800, 36};
     if (problem.bannerInput(action, bounds) != PageBannerAction::Consumed) return fail("Hung page banner missed press");
     action.type = InputEvent::MouseUp;
     if (problem.bannerInput(action, bounds) != PageBannerAction::Reload || problem.bannerHeight())
         return fail("Hung page reload did not dismiss banner");
-    // Exercise the real browser extension manager on an inert unpacked package.
-    const auto package = page.parent_path() / "extension-fixture";
-    fs::create_directory(package);
-    std::ofstream(package / "manifest.json") << R"({"manifest_version":3,"name":"Local extension fixture","version":"1.0","action":{"default_title":"Fixture"}})";
-    auto& engine = WebEngine::shared();
-    struct ExtensionResult { bool completed = false, success = false; std::string detail; };
-    auto installed = std::make_shared<ExtensionResult>();
-    engine.loadUnpackedExtension(package.string(), [installed](bool ok, std::string result) {
-        installed->completed = true; installed->success = ok; installed->detail = std::move(result);
-    });
-    if (!until([&] { return installed->completed; }) || !installed->success) {
-        std::cerr << "Extension install status: " << (installed->completed ? installed->detail : "No completion") << '\n';
-        return fail("Live extension manager did not install a local package");
-    }
-    const auto extensionID = installed->detail;
-    auto change = [&](const char* name, auto operation) {
-        auto result = std::make_shared<ExtensionResult>();
-        operation([result](bool ok, std::string detail) { result->completed = true; result->success = ok; result->detail = std::move(detail); });
-        const bool success = until([&] { return result->completed; }) && result->success;
-        if (!success) std::cerr << "Extension " << name << ": " << (result->completed ? result->detail : "No completion") << '\n';
-        return success;
-    };
-    if (!change("disable", [&](auto done) { engine.setExtensionEnabled(extensionID, false, done); }) ||
-        !change("enable", [&](auto done) { engine.setExtensionEnabled(extensionID, true, done); }) ||
-        !change("allow private access", [&](auto done) { engine.setExtensionPrivateAccess(extensionID, true, done); }) ||
-        !change("revoke private access", [&](auto done) { engine.setExtensionPrivateAccess(extensionID, false, done); }))
-        return fail("Live extension manager did not complete enable/disable or private-access configuration");
-    auto removal = std::make_shared<ExtensionResult>();
-    engine.uninstallExtension(extensionID, [removal](bool ok, std::string detail) {
-        removal->completed = true; removal->success = ok; removal->detail = std::move(detail);
-    });
-    if (!until([&] { return removal->completed; })) return fail("Extension removal did not return a result");
-    if (!removal->success) {
-        if (removal->detail.find("user gesture") == std::string::npos) return fail("Extension removal returned an unexpected failure");
-        if (!change("disable after rejected uninstall", [&](auto done) { engine.setExtensionEnabled(extensionID, false, done); }))
-            return fail("Extension manager could not disable fixture after rejected removal");
-    }
-    auto registry = std::make_shared<ExtensionRegistryStore>();
-    DescribedExtension description{"Local reviewed fixture", "An inert stylesheet", {"example.test"}, {
-        {"manifest.json", R"({"manifest_version":3,"name":"Fixture","version":"1.0","action":{"default_popup":"popup.html"},"content_scripts":[{"matches":["https://example.test/*"],"css":["style.css"]}]})"},
-        {"popup.html", "<!doctype html><title>Fixture</title>"},
-        {"style.css", "body { color: inherit; }"}
-    }};
-    DescribedExtensionDraft draft(description);
-    draft.allowedSites = {"example.test"};
-    auto described = std::make_shared<ExtensionResult>();
-    auto complete = [described](bool ok, std::string detail) {
-        described->completed = true; described->success = ok; described->detail = std::move(detail);
-    };
-    DescribedExtensionInstallation::install(draft, std::nullopt, registry, complete);
-    if (!until([&] { return described->completed; }) || !described->success) {
-        std::cerr << "Described-extension install: " << (described->completed ? described->detail : "No completion") << '\n';
-        return fail("Reviewed described-extension fixture did not install");
-    }
-    const auto describedID = described->detail;
-    auto stored = registry->extensions();
-    auto entry = std::find_if(stored.begin(), stored.end(), [&](const auto& item) { return item.id == describedID; });
-    if (entry == stored.end() || entry->supportsPrivate || registry->setAllowInPrivate(describedID, true) ||
-        DescribedExtensionInstallation::read(entry->path) != draft)
-        return fail("Installed described-extension metadata did not round-trip");
-    auto packagePath = entry->path;
-    {
-        SafariumApp extensionWindow(false);
-        extensionWindow.setViewport(1200, 800);
-        int slot = -1;
-        for (int i = 0; i < int(extensionWindow.toolbar().extensions.buttons.size()); ++i) {
-            const auto* ext = extensionWindow.toolbarExtensionForSlot(i);
-            if (ext && ext->id == describedID) slot = i;
-        }
-        if (slot < 0) return fail("Extension popup fixture absent from toolbar");
-        extensionWindow.setExtensionPopoverIdx(slot);
-        if (extensionWindow.activeExtensionPopoverIdx() != slot) return fail("Extension popup fixture did not open");
-        auto extensionContentAnimating = [&] {
-            for (int i = 0; i < 90; ++i) {
-                extensionWindow.tick(1.f/120);
-                DrawList frame;
-                extensionWindow.buildDrawList(frame,renderer);
-                if (std::any_of(frame.texts.begin(),frame.texts.end(),[](const auto& text) {
-                    return text.text == "Manage" && text.drawScale > .02f && text.drawScale < .85f;
-                })) return true;
-            }
-            return false;
-        };
-        if (!extensionContentAnimating()) return fail("Extension popup content did not animate on opening");
-        for (int i = 0; i < 90; ++i) extensionWindow.tick(1.f/60);
-        const auto point = extensionWindow.toolbar().downloadButton().center();
-        auto press = InputEvent::signal(InputEvent::MouseDown);
-        press.x = point.x; press.y = point.y;
-        extensionWindow.onInput(press);
-        press.type = InputEvent::MouseUp;
-        extensionWindow.onInput(press);
-        if (extensionWindow.activeExtensionPopoverIdx() >= 0 || extensionWindow.toolbar().downloads.isOpen())
-            return fail("Extension outside click did not dismiss and consume the popup");
-        if (!extensionContentAnimating()) return fail("Extension popup content did not survive closing animation");
-    }
-    auto next = draft;
-    next.plan.name = "Updated local fixture";
-    next.allowedSites.clear();
-    *described = {};
-    DescribedExtensionInstallation::install(next, describedID, registry, complete);
-    if (!until([&] { return described->completed; }) || !described->success || described->detail != describedID) {
-        std::cerr << "Described-extension update: " << (described->completed ? described->detail : "No completion") << '\n';
-        return fail("Described-extension update did not preserve its runtime identity");
-    }
-    ++next.revision;
-    if (DescribedExtensionInstallation::read(packagePath) != next)
-        return fail("Updated described-extension revision did not persist");
-    *described = {};
-    DescribedExtensionInstallation::remove(draft, describedID, registry, complete);
-    if (!described->completed || described->success)
-        return fail("Stale described-extension revision was accepted");
-    *described = {};
-    DescribedExtensionInstallation::remove(next, describedID, registry, complete);
-    if (!until([&] { return described->completed; }) || !described->success || fs::exists(packagePath) ||
-        std::any_of(registry->extensions().begin(), registry->extensions().end(), [&](const auto& item) { return item.id == describedID; }))
-        return fail("Described-extension removal did not clear its managed package and registry");
-    auto localFolder = page.parent_path() / "managed-extension-fixture";
-    fs::create_directory(localFolder);
-    std::ofstream(localFolder / "manifest.json") << R"({"manifest_version":3,"name":"Managed local fixture","version":"1.0","action":{"default_title":"Fixture"}})";
-    auto localJob = std::make_shared<LocalExtensionInstall>(localFolder,false,registry,[] {});
-    if (!until([&] { localJob->advance(); return localJob->finished(); }) || !localJob->error().empty()) {
-        std::cerr << "Local extension install: " << localJob->error() << '\n';
-        return fail("Local extension folder did not install");
-    }
-    auto managed = std::find_if(registry->extensions().begin(),registry->extensions().end(),
-        [](const auto& ext) { return ext.name=="Managed local fixture"; });
-    if (managed == registry->extensions().end() || !managedExtensionDirectory(managed->path) ||
-        !fs::is_regular_file(fs::path(managed->path)/"manifest.json"))
-        return fail("Local extension was not copied to the managed profile");
-    auto managedId = managed->id;
-    fs::remove_all(localFolder);
-    if (!change("disable managed local fixture",[&](auto done){engine.setExtensionEnabled(managedId,false,done);}))
-        return fail("Managed local extension could not be disabled");
+    if (exerciseExtensions(app, page, renderer)) return 1;
     // Exercise the source history page without navigating to the synthetic fixture URLs.
     SafariumApp historyView;
     historyView.setViewport(1200,800);
@@ -2997,6 +3167,7 @@ int main(int argc, char** argv) {
                 return exerciseNotifyLive(app, renderer, url);
             if (const char* probeDir = std::getenv("SAFARIUM_DROP_PROBE_DIR"))
                 return exerciseDropProbe(app, renderer, probeDir);
+            if (std::getenv("SAFARIUM_TEST_EXTENSIONS_ONLY")) return exerciseExtensions(app, page, renderer);
             return exerciseTabs(app, page, renderer);
         });
         app.closeWebTabs();

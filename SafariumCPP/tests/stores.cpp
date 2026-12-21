@@ -291,7 +291,13 @@ int main() {
         settings.data().minFontSize = 4;
         settings.data().privacyProtectionLevel = 1;
         settings.data().globalPrivacyControl = true;
+        settings.data().extensionToolbar.zones["fixture"] = "inSidebarGroup";
+        settings.data().privateExtensionToolbar.zones["fixture"] = "rightOfAddressBar";
         settings.save();
+        BrowserSettingsStore layouts;
+        check(layouts.data().extensionToolbar.zones["fixture"] == "inSidebarGroup" &&
+              layouts.data().privateExtensionToolbar.zones["fixture"] == "rightOfAddressBar",
+              "Private and regular extension placements persist separately");
         auto restored = BrowserSettingsStore().data();
         check(restored.minFontSize==4 && restored.privacyProtectionLevel==1 && restored.globalPrivacyControl,
             "Advanced settings and protection level persist");
@@ -621,12 +627,13 @@ int main() {
         std::ofstream(path / "manifest.json") << R"({"manifest_version":3,"name":"Fixture","version":"1.0"})";
         ExtensionRegistryStore registry;
         const std::string id(32, 'a');
-        check(registry.registerInstalled(id, path.string()) && registry.extensions().size() == 1 &&
+        check(registry.registerInstalled(id, path.string(), std::string(32, 'b')) && registry.extensions().size() == 1 &&
               registry.extensions().front().name == "Fixture", "Register installed extension and load manifest metadata");
         check(registry.setEnabled(id, false) && registry.setAllowInPrivate(id, true), "Persist extension preferences");
         ExtensionRegistryStore reloaded;
         check(reloaded.extensions().size() == 1 && !reloaded.extensions().front().enabled &&
-              reloaded.extensions().front().allowInPrivate, "Reload extension registry state");
+              reloaded.extensions().front().allowInPrivate && reloaded.extensions().front().storeID == std::string(32, 'b'),
+              "Reload extension registry state and store identity");
         check(reloaded.removeInstalled(id) && ExtensionRegistryStore().extensions().empty(), "Remove registered extension after runtime removal");
     }
     fs::remove_all(dir);

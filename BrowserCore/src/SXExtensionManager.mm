@@ -52,18 +52,30 @@ static bool SXConstantTimeEquals(const std::string &a, const std::string &b) {
   for (size_t i = 0; i < a.size(); i++) diff |= (unsigned char)(a[i] ^ b[i]);
   return diff == 0;
 }
-/// True when the extension's manifest grants it access to tab URLs/screenshots (tabs, activeTab or <all_urls>).
-static bool SXManifestGrantsTabAccess(NSString *dir) {
+// Only required grants apply to unsolicited page updates. Temporary activeTab
+// and optional permissions stay with the engine's own permission checks.
+static BOOL SXURLMatchesExtensionPattern(NSString *urlString, NSString *pattern);
+static NSArray<NSString *> *SXRequiredPagePatterns(NSString *dir) {
   NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"manifest.json"]];
   NSDictionary *m = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-  if (![m isKindOfClass:[NSDictionary class]]) return false;
-  for (NSString *k in @[ @"permissions", @"host_permissions", @"optional_permissions" ]) {
-    NSArray *arr = [m[k] isKindOfClass:[NSArray class]] ? m[k] : nil;
-    for (id v in arr) {
-      if (![v isKindOfClass:[NSString class]]) continue;
-      if ([v isEqualToString:@"tabs"] || [v isEqualToString:@"activeTab"] || [v isEqualToString:@"<all_urls>"] ||
-          [v isEqualToString:@"*://*/*"] || [v isEqualToString:@"http://*/*"] || [v isEqualToString:@"https://*/*"]) return true;
+  if (![m isKindOfClass:NSDictionary.class]) return @[];
+  NSMutableArray *patterns = [NSMutableArray array];
+  for (NSString *k in @[ @"permissions", @"host_permissions" ]) {
+    if (![m[k] isKindOfClass:NSArray.class]) continue;
+    for (id value in m[k]) {
+      if (![value isKindOfClass:NSString.class]) continue;
+      if ([k isEqual:@"permissions"] && [value isEqual:@"tabs"]) return @[ @"<all_urls>" ];
+      if ([value isEqual:@"<all_urls>"] || [value containsString:@"://"]) [patterns addObject:value];
     }
+  }
+  return patterns;
+}
+
+static bool SXCanReportPage(NSArray<NSString *> *patterns, const std::string &url) {
+  if (url.empty()) return false;
+  NSString *address = @(url.c_str());
+  for (NSString *pattern in patterns) {
+    if (SXURLMatchesExtensionPattern(address, pattern)) return true;
   }
   return false;
 }
@@ -2186,7 +2198,7 @@ class SXLiveExtensionLoader : public CefClient,
       matchedId = active_task_->arg;
     }
 
-    if (active_task_->op == Op::kLoadUnpacked && !ok) {
+    if (!ok) {
       id detail = obj[@"err"];
       if ([detail isKindOfClass:[NSDictionary class]]) detail = detail[@"error"];
       if ([detail isKindOfClass:[NSString class]]) matchedId = [(NSString *)detail UTF8String] ?: "";
@@ -2291,7 +2303,8 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
   uint16_t _bridgePort;
   std::string _bridgeToken;
   std::unordered_map<std::string, std::string> _bridgeDirByKey;   // per-extension key -> canonical dir
-  std::unordered_map<std::string, bool> _bridgeTabAccessByKey;     // per-extension key -> manifest grants tab access
+  std::unordered_map<std::string, NSArray<NSString *> *> _bridgePagePatterns;
+  std::unordered_set<std::string> _privateExtensionDirs;
   std::atomic<bool> _bridgeRunning;
   std::atomic<long long> _sessionIDBase;
   std::thread _bridgeAcceptThread;
@@ -2300,9 +2313,8 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
   std::unordered_map<std::string, SXLiveBadgeState> _liveBadges;
   std::unordered_map<std::string, std::deque<std::string>> _pendingMenuClicks;
   std::unordered_map<std::string, std::deque<long long>> _pendingWindowRemovals;
-  std::unordered_map<std::string, int> _realTabIdByNormURL;
-  std::unordered_map<std::string, int> _realTabIdByHost;
-  int _lastRealWebTabId;
+  std::unordered_map<std::string, int> _realTabIdByURL;
+  std::unordered_map<int, std::string> _urlByRealTabId;
   uint64_t _activeTabSeq;
   int _activeTabId;
   bool _activeTabIncognito;
@@ -2382,7 +2394,6 @@ static BOOL SXBridgeExtIdBelongsToCaller(SXExtensionManager *mgr, NSString *extI
     _bridgeListenFD = -1;
     _bridgePort = 0;
     _bridgeRunning.store(false);
-    _lastRealWebTabId = -1;
     _activeTabSeq = 0;
     _activeTabId = 1;
     _badgeNotifyPending.store(false);
@@ -2611,15 +2622,15 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
   }
   // Per-extension credentials: token must be HMAC(globalToken, key) and the key must belong to a directory we injected.
   const std::string bridgeKey = SXQueryParam(query, "key");
-  bool bridgeTabAccess = false;
+  NSArray<NSString *> *patterns = nil;
   std::string bridgeDir;
   {
     std::lock_guard<std::mutex> lock(_bridgeMutex);
     auto it = _bridgeDirByKey.find(bridgeKey);
     if (it != _bridgeDirByKey.end()) {
       bridgeDir = it->second;
-      auto ta = _bridgeTabAccessByKey.find(bridgeKey);
-      bridgeTabAccess = (ta != _bridgeTabAccessByKey.end()) && ta->second;
+      auto ta = _bridgePagePatterns.find(bridgeKey);
+      if (ta != _bridgePagePatterns.end()) patterns = ta->second;
     }
   }
   if (bridgeKey.empty() || bridgeDir.empty() ||
@@ -2638,13 +2649,11 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
     std::unordered_set<int> knownSet;
     {
       std::lock_guard<std::mutex> lock(_bridgeMutex);
-      for (const auto &kv : _realTabIdByNormURL) {
+      for (const auto &kv : _realTabIdByURL) {
+        if (kv.first.rfind("1|", 0) == 0 && !_privateExtensionDirs.count(bridgeDir)) continue;
         if (kv.second > 0) knownSet.insert(kv.second);
       }
-      for (const auto &kv : _realTabIdByHost) {
-        if (kv.second > 0) knownSet.insert(kv.second);
-      }
-      if (_lastRealWebTabId > 0) knownSet.insert(_lastRealWebTabId);
+
     }
     std::string knownJson = "[";
     bool first = true;
@@ -2809,22 +2818,19 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
         if (SXExtractNormalizedBadgeURL(u, &normURL, &host)) {
           std::string prefix = isIncog ? "1|" : "0|";
           std::lock_guard<std::mutex> lock(_bridgeMutex);
-          _realTabIdByNormURL[prefix + normURL] = tid;
-          _realTabIdByHost[prefix + host] = tid;
-          if (!isIncog) {
-            _realTabIdByNormURL[normURL] = tid;
-            _realTabIdByHost[host] = tid;
+          // A badge groups pages by host. Extension messages must target a specific document.
+          const std::string key = prefix + urlStr.UTF8String;
+          auto previous = _urlByRealTabId.find(tid);
+          if (previous != _urlByRealTabId.end()) {
+            auto old = _realTabIdByURL.find(previous->second);
+            if (old != _realTabIdByURL.end() && old->second == tid) _realTabIdByURL.erase(old);
           }
-          _lastRealWebTabId = tid;
+          _urlByRealTabId[tid] = key;
+          _realTabIdByURL[key] = tid;
         }
       }
     }
     SXSendHTTPResponse(cfd, 200, "OK", "{\"ok\":true}");
-    return;
-  }
-
-  if (method == "GET" && (path == "/active-tab" || path == "/snapshot") && !bridgeTabAccess) {
-    SXSendHTTPResponse(cfd, 403, "Forbidden", "{\"error\":\"extension lacks tabs/activeTab permission\"}");
     return;
   }
 
@@ -2841,11 +2847,17 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       seq = _activeTabSeq;
       tid = _activeTabId;
       incog = _activeTabIncognito;
-      urlStr = _activeTabURL;
-      titleStr = _activeTabTitle;
+      if ((!incog || _privateExtensionDirs.count(bridgeDir)) && SXCanReportPage(patterns, _activeTabURL)) {
+        urlStr = _activeTabURL;
+        titleStr = _activeTabTitle;
+      } else {
+        tid = 0;
+        incog = false;
+      }
       realTid = [self lockedResolvedRealTabIdForURLString:urlStr incognito:incog];
       std::unordered_set<int> seen;
-      for (const auto &kv : _realTabIdByNormURL) {
+      for (const auto &kv : _realTabIdByURL) {
+        if (kv.first.rfind("1|", 0) == 0 && !_privateExtensionDirs.count(bridgeDir)) continue;
         if (kv.second > 0 && seen.insert(kv.second).second) [knownIds addObject:@(kv.second)];
       }
     }
@@ -2869,7 +2881,8 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
     __block NSData *pngData = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
       SXBrowserTab *activeTab = SXFindActiveVisibleTab();
-      if (!activeTab) {
+      if (!activeTab || activeTab.isPrivateBrowsing ||
+          !SXCanReportPage(patterns, activeTab.currentURL.absoluteString.UTF8String ?: "")) {
         dispatch_semaphore_signal(sem);
         return;
       }
@@ -2993,11 +3006,16 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       if (_activeTabSeq > clientTabSeq) {
         hasTabChange = true;
         outTabSeq = _activeTabSeq;
-        outActiveTabId = _activeTabId;
-        outActiveTabIncognito = _activeTabIncognito;
-        outActiveTabURL = _activeTabURL;
-        outActiveTabTitle = _activeTabTitle;
-        outRealActiveTabId = [self lockedResolvedRealTabIdForURLString:_activeTabURL incognito:_activeTabIncognito];
+        // Recheck under the lock after the long poll, including revocation.
+        outActiveTabId = 0;
+        if ((!_activeTabIncognito || _privateExtensionDirs.count(bridgeDir)) &&
+            SXCanReportPage(patterns, _activeTabURL)) {
+          outActiveTabId = _activeTabId;
+          outActiveTabIncognito = _activeTabIncognito;
+          outActiveTabURL = _activeTabURL;
+          outActiveTabTitle = _activeTabTitle;
+          outRealActiveTabId = [self lockedResolvedRealTabIdForURLString:_activeTabURL incognito:_activeTabIncognito];
+        }
       }
     }
     if (clicks.empty() && removedWinIds.empty() && !hasTabChange) {
@@ -3287,6 +3305,23 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
   }
 }
 
+- (void)refreshPrivateExtensionAccess {
+  std::unordered_set<std::string> allowed;
+  for (NSDictionary *entry in self.registryEntries) {
+    if (![entry[@"allowInPrivate"] boolValue] || (entry[@"enabled"] && ![entry[@"enabled"] boolValue])) continue;
+    NSString *path = entry[@"path"];
+    if (![path isKindOfClass:NSString.class] || !path.length) continue;
+    allowed.insert(path.stringByStandardizingPath.stringByResolvingSymlinksInPath.UTF8String);
+  }
+  {
+    std::lock_guard<std::mutex> lock(_bridgeMutex);
+    if (allowed == _privateExtensionDirs) return;
+    _privateExtensionDirs.swap(allowed);
+    ++_activeTabSeq;
+  }
+  _bridgeCV.notify_all();
+}
+
 - (void)loadRegistryFromDisk {
   [self.registryEntries removeAllObjects];
   NSData *data = [NSData dataWithContentsOfFile:self.registryFilePath];
@@ -3313,6 +3348,7 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
       }
     }
   }
+  [self refreshPrivateExtensionAccess];
 }
 
 - (void)saveRegistryToDisk {
@@ -3321,35 +3357,44 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
                                                  options:NSJSONWritingPrettyPrinted
                                                    error:nil];
   if (data) {
-    [data writeToFile:self.registryFilePath atomically:YES];
+    if ([data writeToFile:self.registryFilePath atomically:YES]) [self refreshPrivateExtensionAccess];
   }
 }
 
-- (NSArray<NSString *> *)startupExtensionDirectories {
+- (NSArray<NSString *> *)prepareStartupDirectories:(NSMutableArray<NSString *> *)changedIDs
+                                       managedOnly:(BOOL)managedOnly {
+  NSString *root = self.extensionsRootDir.stringByResolvingSymlinksInPath;
   NSMutableArray<NSString *> *dirs = [NSMutableArray array];
   NSFileManager *fm = [NSFileManager defaultManager];
-  BOOL anyBridgeChanged = NO;
+
   for (NSDictionary *entry in self.registryEntries) {
     BOOL enabled = entry[@"enabled"] ? [entry[@"enabled"] boolValue] : YES;
     NSString *path = entry[@"path"];
     if (enabled && path.length > 0 &&
         [fm fileExistsAtPath:[path stringByAppendingPathComponent:@"manifest.json"]]) {
-      if ([self ensureServiceWorkerBridgeInDirectory:path]) {
-        anyBridgeChanged = YES;
+      NSString *eid = entry[@"extensionID"];
+      BOOL managed = [path.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent isEqual:root];
+      if ((!managedOnly || managed) && [self ensureServiceWorkerBridgeInDirectory:path]) {
+        [changedIDs addObject:[eid isKindOfClass:NSString.class] ? eid : @""];
       }
       [dirs addObject:path];
-      NSString *eid = entry[@"extensionID"];
       if ([eid isKindOfClass:[NSString class]] && eid.length == 32) {
         [self.nativelyLoadedIDs addObject:[eid lowercaseString]];
       }
     }
   }
-  NSString *currentSig = [NSString stringWithFormat:@"V17:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
+  return dirs;
+}
+
+- (NSArray<NSString *> *)startupExtensionDirectories {
+  NSMutableArray *changed = [NSMutableArray array];
+  NSArray *dirs = [self prepareStartupDirectories:changed managedOnly:NO];
+  NSString *currentSig = [NSString stringWithFormat:@"V19:%u:%s", (unsigned)_bridgePort, _bridgeToken.c_str()];
   NSString *sigPath = self.extensionsRootDir.length
                           ? [self.extensionsRootDir stringByAppendingPathComponent:@".bridge_sig"]
                           : nil;
   NSString *savedSig = sigPath ? [NSString stringWithContentsOfFile:sigPath encoding:NSUTF8StringEncoding error:nil] : nil;
-  if (anyBridgeChanged || ![savedSig isEqualToString:currentSig]) {
+  if (changed.count || ![savedSig isEqualToString:currentSig]) {
     _clearedSWCacheThisLaunch = YES;
     [self invalidateStaleServiceWorkerScriptCache];
     if (sigPath) {
@@ -4409,7 +4454,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
   NSString *swContent = [NSString stringWithContentsOfFile:swAbsPath encoding:NSUTF8StringEncoding error:nil];
   if (!swContent.length) return NO;
 
-  // Strip any previous V2..V13 bridge block or ES-module bridge import before injecting current session's port & token
+  // Strip any previous V2..V19 bridge block or ES-module bridge import before injecting current session's port & token
   NSString *cleanBody = swContent;
   for (NSArray<NSString *> *pair in @[
          @[ @"/*SX_SW_BRIDGE_START_V2*/", @"/*SX_SW_BRIDGE_END_V2*/" ],
@@ -4427,7 +4472,9 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
          @[ @"/*SX_SW_BRIDGE_START_V14*/", @"/*SX_SW_BRIDGE_END_V14*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V15*/", @"/*SX_SW_BRIDGE_END_V15*/" ],
          @[ @"/*SX_SW_BRIDGE_START_V16*/", @"/*SX_SW_BRIDGE_END_V16*/" ],
-         @[ @"/*SX_SW_BRIDGE_START_V17*/", @"/*SX_SW_BRIDGE_END_V17*/" ]
+         @[ @"/*SX_SW_BRIDGE_START_V17*/", @"/*SX_SW_BRIDGE_END_V17*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V18*/", @"/*SX_SW_BRIDGE_END_V18*/" ],
+         @[ @"/*SX_SW_BRIDGE_START_V19*/", @"/*SX_SW_BRIDGE_END_V19*/" ]
        ]) {
     NSRange sRange = [cleanBody rangeOfString:pair[0]];
     NSRange eRange = [cleanBody rangeOfString:pair[1]];
@@ -4446,8 +4493,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
     cleanBody = [cleanBody substringFromIndex:modImportLine.length];
   }
 
-  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V17*/";
-  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V17*/";
+  NSString *startMarker = @"/*SX_SW_BRIDGE_START_V19*/";
+  NSString *endMarker = @"/*SX_SW_BRIDGE_END_V19*/";
   NSString *loopbackHost = [NSString stringWithFormat:@"%d.%d.%d.%d", 127, 0, 0, 1];
   NSString *baseURL = [NSString stringWithFormat:@"http://%@:%u", loopbackHost, (unsigned)_bridgePort];
   NSString *canonDir = [[dir stringByStandardizingPath] stringByResolvingSymlinksInPath];
@@ -4476,7 +4523,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
   {
     std::lock_guard<std::mutex> lock(_bridgeMutex);
     _bridgeDirByKey[extKey] = canonDir.UTF8String;
-    _bridgeTabAccessByKey[extKey] = SXManifestGrantsTabAccess(canonDir);
+    _bridgePagePatterns[extKey] = SXRequiredPagePatterns(canonDir);
     if (expectsDynScripts) {
       _expectedStartupDynExtKeys.insert(extKey);
     }
@@ -4492,8 +4539,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "const EXT_ID=(chrome.runtime&&chrome.runtime.id)||'';\n"
       "const postJSON=(path,obj)=>{if(!EXT_ID)return;try{fetch(BASE+path+'?token='+TOK+'&key='+KEY,{method:'POST',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify(obj)}).catch(()=>{});}catch(_){}};\n"
       "const isWebTab=(t)=>!!(t&&typeof t.id==='number'&&t.id>=0&&typeof t.url==='string'&&/^https?:\\/\\//i.test(t.url));\n"
-      "const normUrl=(u)=>String(u||'').replace(/\\/+$/,'');\n"
-      "const hostOf=(u)=>{try{return new URL(u).host.toLowerCase();}catch(_){return '';}};\n"
+      "let pageWithheld=false;\n"
       "let lastActiveTabId=null,lastActiveTab=null,lastTabSeq=0,sxActiveTab=null,lastRealTab=null;\n"
       "const tabUrls=new Map(),synthTabs=new Map(),realTabsById=new Map(),realTabsByUrl=new Map(),reportedRealTabs=new Map();\n"
       "const tabActivatedListeners=new Set(),tabUpdatedListeners=new Set();\n"
@@ -4504,16 +4550,12 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "  const matchesIncog=(t)=>wantIncog===null||(!!t.incognito===wantIncog);\n"
       "  if(wantIncog!==null){\n"
       "    const kExact=realTabsByUrl.get(tabUrlKey(url,wantIncog));\n"
-      "    if(kExact&&matchesIncog(kExact))return kExact;\n"
+      "    if(kExact&&matchesIncog(kExact)&&realTabsById.get(kExact.id)?.url===url)return kExact;\n"
       "  }\n"
-      "  const nu=normUrl(url);\n"
-      "  for(const t of realTabsById.values()){if(t&&matchesIncog(t)&&normUrl(t.url)===nu)return t;}\n"
-      "  const h=hostOf(url);\n"
-      "  if(h&&lastRealTab&&matchesIncog(lastRealTab)&&hostOf(lastRealTab.url)===h)return lastRealTab;\n"
-      "  if(h){for(const t of realTabsById.values()){if(t&&matchesIncog(t)&&hostOf(t.url)===h)return t;}}\n"
+      "  for(const t of realTabsById.values()){if(t&&matchesIncog(t)&&t.url===url)return t;}\n"
       "  if(wantIncog===null){\n"
       "    const exact=realTabsByUrl.get(url);\n"
-      "    if(exact)return exact;\n"
+      "    if(exact&&realTabsById.get(exact.id)?.url===url)return exact;\n"
       "  }\n"
       "  return null;\n"
       "};\n"
@@ -4545,7 +4587,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "    reportedRealTabs.set(tab.id,repKey);\n"
       "    postJSON('/real-tab',{extId:EXT_ID,tabId:tab.id,url:tab.url,incognito:inc});\n"
       "  }\n"
-      "  if(sxActiveTab&&!!sxActiveTab.incognito===inc&&(normUrl(sxActiveTab.url)===normUrl(tab.url)||hostOf(sxActiveTab.url)===hostOf(tab.url))){\n"
+      "  if(sxActiveTab&&!!sxActiveTab.incognito===inc&&sxActiveTab.url===tab.url){\n"
       "    const wasChanged=sxActiveTab.id!==copy.id||sxActiveTab.url!==copy.url;\n"
       "    sxActiveTab=copy;\n"
       "    if(wasChanged){\n"
@@ -4631,6 +4673,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "  }\n"
       "};\n"
       "const applyNativeActiveTab=(tabId,url,title,incog,realTabIdHint,knownIds)=>{\n"
+      "  pageWithheld=tabId===0;\n"
       "  hydrateKnownRealTabs(knownIds);\n"
       "  const prev=sxActiveTab;\n"
       "  const cleanUrl=typeof url==='string'?url:'';\n"
@@ -4640,7 +4683,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "    return;\n"
       "  }\n"
       "  let realMatch=(typeof realTabIdHint==='number'&&realTabIdHint>0)?realTabsById.get(realTabIdHint):null;\n"
-      "  if(!realMatch)realMatch=findRealTabForUrl(cleanUrl,isIncog);\n"
+      "  if(!realMatch||realMatch.url!==cleanUrl||!!realMatch.incognito!==isIncog)realMatch=findRealTabForUrl(cleanUrl,isIncog);\n"
       "  let tabObj;\n"
       "  if(realMatch){\n"
       "    tabObj=Object.assign({},realMatch,{url:realMatch.url||cleanUrl,incognito:isIncog,active:true,highlighted:true,selected:true});\n"
@@ -4662,6 +4705,9 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "    tabUrls.set(synthId,cleanUrl);\n"
       "  }\n"
       "  sxActiveTab=tabObj;\n"
+      // A pending CEF browser has no extension tab ID yet. The first real
+      // sender promotes it in rememberRealTab and emits both events there.
+      "  if(isSynthTabId(tabObj.id))return;\n"
       "  const idChanged=!prev||prev.id!==tabObj.id;\n"
       "  const urlChanged=!prev||prev.url!==tabObj.url||!!prev.incognito!==!!tabObj.incognito;\n"
       "  if(idChanged){\n"
@@ -4731,23 +4777,14 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "      const p=Promise.all([callOrigQuery(q),callOrigQuery({})]).then(async([origTabs,rawAll])=>{\n"
       "        const allTabs=await collectMergedTabs(rawAll);\n"
       "        const liveWebTabs=allTabs.filter(isWebTab);\n"
+      "        if(isActiveLookup&&pageWithheld)return origTabs;\n"
       "        if(isActiveLookup){\n"
-      "          if(sxActiveTab&&isWebTab(sxActiveTab)){\n"
+      "          if(sxActiveTab){\n"
       "            const wantInc=!!sxActiveTab.incognito;\n"
       "            const byExactId=!isSynthTabId(sxActiveTab.id)?liveWebTabs.find((t)=>t.id===sxActiveTab.id&&!!t.incognito===wantInc):null;\n"
-      "            if(byExactId&&hostOf(byExactId.url)===hostOf(sxActiveTab.url)){rememberRealTab(byExactId);return [Object.assign({},byExactId,{active:true,highlighted:true,selected:true})];}\n"
-      "            const exactSameMode=(lastRealTab&&!!lastRealTab.incognito===wantInc&&normUrl(lastRealTab.url)===normUrl(sxActiveTab.url)&&liveWebTabs.find((t)=>t.id===lastRealTab.id))||liveWebTabs.find((t)=>!!t.incognito===wantInc&&normUrl(t.url)===normUrl(sxActiveTab.url));\n"
-      "            if(exactSameMode){rememberRealTab(exactSameMode);return [Object.assign({},exactSameMode,{active:true,highlighted:true,selected:true})];}\n"
-      "            const sxHost=hostOf(sxActiveTab.url);\n"
-      "            const hostSameMode=sxHost?((lastRealTab&&!!lastRealTab.incognito===wantInc&&hostOf(lastRealTab.url)===sxHost&&liveWebTabs.find((t)=>t.id===lastRealTab.id))||liveWebTabs.find((t)=>!!t.incognito===wantInc&&hostOf(t.url)===sxHost)):null;\n"
-      "            if(hostSameMode){rememberRealTab(hostSameMode);return [Object.assign({},hostSameMode,{active:true,highlighted:true,selected:true})];}\n"
-      "            const realCached=findRealTabForUrl(sxActiveTab.url,wantInc);\n"
-      "            if(realCached){return [Object.assign({},realCached,{active:true,highlighted:true,selected:true})];}\n"
-      "            if(!wantInc){\n"
-      "              const anyMatch=liveWebTabs.find((t)=>normUrl(t.url)===normUrl(sxActiveTab.url));\n"
-      "              if(anyMatch){rememberRealTab(anyMatch);return [Object.assign({},anyMatch,{active:true,highlighted:true,selected:true})];}\n"
-      "            }\n"
-      "            return [Object.assign({},sxActiveTab)];\n"
+      "            const match=byExactId?.url===sxActiveTab.url?byExactId:liveWebTabs.find(t=>!!t.incognito===wantInc&&t.url===sxActiveTab.url);\n"
+      "            if(match){rememberRealTab(match);return [Object.assign({},match,{active:true,highlighted:true,selected:true})];}\n"
+      "            return isSynthTabId(sxActiveTab.id)?[]:[Object.assign({},sxActiveTab)];\n"
       "          }\n"
       "          if(lastActiveTabId!==null){\n"
       "            const liveMatch=liveWebTabs.find((t)=>t.id===lastActiveTabId);\n"
@@ -4760,7 +4797,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "          return origTabs;\n"
       "        }\n"
       "        if(isAllLookup){\n"
-      "          if(sxActiveTab&&isWebTab(sxActiveTab)&&!allTabs.some((t)=>t&&t.id===sxActiveTab.id)){\n"
+      "          if(sxActiveTab&&!isSynthTabId(sxActiveTab.id)&&!allTabs.some((t)=>t&&t.id===sxActiveTab.id)){\n"
       "            const realCached=findRealTabForUrl(sxActiveTab.url,!!sxActiveTab.incognito);\n"
       "            const chosen=realCached?Object.assign({},realCached,{active:true,highlighted:true,selected:true}):Object.assign({},sxActiveTab);\n"
       "            if(!allTabs.some((t)=>t&&t.id===chosen.id))return [chosen].concat(allTabs);\n"
@@ -4815,6 +4852,11 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "    };\n"
       "    const wrappedSendMessage=origSendMessage?function(tid,msg,opts,cb){\n"
       "      const realTid=remapRealTabId(tid);\n"
+      "      if(isSynthTabId(realTid)){\n"
+      "        const done=typeof opts==='function'?opts:cb;\n"
+      "        if(typeof done==='function')return respondMaybeCb(undefined,done);\n"
+      "        return Promise.reject(new Error('Tab is not ready for messages'));\n"
+      "      }\n"
       "      if(typeof opts==='function'){return origSendMessage(realTid,msg,opts);}\n"
       "      if(typeof cb==='function'){return origSendMessage(realTid,msg,opts,cb);}\n"
       "      return opts!==undefined?origSendMessage(realTid,msg,opts):origSendMessage(realTid,msg);\n"
@@ -4822,12 +4864,12 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "    const rawOnAct=tabsObj.onActivated||null;\n"
       "    const origActAdd=(rawOnAct&&typeof rawOnAct.addListener==='function')?rawOnAct.addListener.bind(rawOnAct):null;\n"
       "    const origActRem=(rawOnAct&&typeof rawOnAct.removeListener==='function')?rawOnAct.removeListener.bind(rawOnAct):null;\n"
-      "    const wrappedActAdd=origActAdd?function(fn){if(typeof fn==='function'){tabActivatedListeners.add(fn);if(sxActiveTab){const sid=sxActiveTab.id;setTimeout(()=>{try{fn({tabId:sid,windowId:1});}catch(_){}},50);}}return origActAdd(fn);}:null;\n"
+      "    const wrappedActAdd=origActAdd?function(fn){if(typeof fn==='function'){tabActivatedListeners.add(fn);if(sxActiveTab&&!isSynthTabId(sxActiveTab.id)){const st=sxActiveTab;setTimeout(()=>{if(sxActiveTab!==st||!tabActivatedListeners.has(fn))return;try{fn({tabId:st.id,windowId:st.windowId});}catch(_){}},50);}}return origActAdd(fn);}:null;\n"
       "    const wrappedActRem=origActRem?function(fn){tabActivatedListeners.delete(fn);return origActRem(fn);}:null;\n"
       "    const rawOnUpd=tabsObj.onUpdated||null;\n"
       "    const origUpdAdd=(rawOnUpd&&typeof rawOnUpd.addListener==='function')?rawOnUpd.addListener.bind(rawOnUpd):null;\n"
       "    const origUpdRem=(rawOnUpd&&typeof rawOnUpd.removeListener==='function')?rawOnUpd.removeListener.bind(rawOnUpd):null;\n"
-      "    const wrappedUpdAdd=origUpdAdd?function(fn){if(typeof fn==='function'){tabUpdatedListeners.add(fn);if(sxActiveTab){const st=Object.assign({},sxActiveTab);setTimeout(()=>{try{fn(st.id,{url:st.url,status:'complete'},st);}catch(_){}},80);}}return origUpdAdd(fn);}:null;\n"
+      "    const wrappedUpdAdd=origUpdAdd?function(fn){if(typeof fn==='function'){tabUpdatedListeners.add(fn);if(sxActiveTab&&!isSynthTabId(sxActiveTab.id)){const st=sxActiveTab;setTimeout(()=>{if(sxActiveTab!==st||!tabUpdatedListeners.has(fn))return;try{fn(st.id,{url:st.url,status:'complete'},Object.assign({},st));}catch(_){}},80);}}return origUpdAdd(fn);}:null;\n"
       "    const wrappedUpdRem=origUpdRem?function(fn){tabUpdatedListeners.delete(fn);return origUpdRem(fn);}:null;\n"
       "    let directOk=true;\n"
       "    const trySet=(obj,k,fn)=>{if(!obj||!fn)return;try{Object.defineProperty(obj,k,{value:fn,configurable:true,writable:true});}catch(_){try{obj[k]=fn;}catch(_2){}} if(obj[k]!==fn)directOk=false;};\n"
@@ -4962,7 +5004,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "const startEventPoll=()=>{\n"
       "  if(pollStarted||!EXT_ID)return;pollStarted=true;\n"
       "  fetch(BASE+'/active-tab?token='+TOK+'&key='+KEY).then((r)=>r.status===200?r.json():null).then((d)=>{\n"
-      "    if(d&&typeof d.tabSeq==='number'){lastTabSeq=Math.max(lastTabSeq,d.tabSeq);applyNativeActiveTab(d.activeTabId,d.activeTabUrl,d.activeTabTitle,!!d.activeTabIncognito,d.realActiveTabId,d.knownRealTabIds);}\n"
+      "    if(d&&typeof d.tabSeq==='number'){if(d.tabSeq<lastTabSeq)return;lastTabSeq=d.tabSeq;applyNativeActiveTab(d.activeTabId,d.activeTabUrl,d.activeTabTitle,!!d.activeTabIncognito,d.realActiveTabId,d.knownRealTabIds);}\n"
       "  }).catch(()=>{});\n"
       "  (async()=>{\n"
       "    while(true){\n"
@@ -5701,16 +5743,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
   std::string normURL, host;
   if (!SXExtractNormalizedBadgeURL(u, &normURL, &host)) return -1;
   const std::string prefix = isIncog ? "1|" : "0|";
-  auto pit = _realTabIdByNormURL.find(prefix + normURL);
-  if (pit != _realTabIdByNormURL.end() && pit->second > 0) return pit->second;
-  auto phit = _realTabIdByHost.find(prefix + host);
-  if (phit != _realTabIdByHost.end() && phit->second > 0) return phit->second;
-  if (!isIncog) {
-    auto uit = _realTabIdByNormURL.find(normURL);
-    if (uit != _realTabIdByNormURL.end() && uit->second > 0) return uit->second;
-    auto hit = _realTabIdByHost.find(host);
-    if (hit != _realTabIdByHost.end() && hit->second > 0) return hit->second;
-  }
+  auto pit = _realTabIdByURL.find(prefix + urlStr);
+  if (pit != _realTabIdByURL.end()) return pit->second;
   return -1;
 }
 
@@ -5918,31 +5952,11 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot) {
 }
 
 - (int)resolvedRealTabIdForTab:(nullable SXBrowserTab *)tab {
-  if (tab.currentURL) {
-    std::string normURL, host;
-    if (SXExtractNormalizedBadgeURL(tab.currentURL, &normURL, &host)) {
-      const bool isIncog = [tab isPrivateBrowsing] ? true : false;
-      const std::string prefix = isIncog ? "1|" : "0|";
-      std::lock_guard<std::mutex> lock(_bridgeMutex);
-      auto pit = _realTabIdByNormURL.find(prefix + normURL);
-      if (pit != _realTabIdByNormURL.end() && pit->second > 0) {
-        return pit->second;
-      }
-      auto phit = _realTabIdByHost.find(prefix + host);
-      if (phit != _realTabIdByHost.end() && phit->second > 0) {
-        return phit->second;
-      }
-      if (!isIncog) {
-        auto uit = _realTabIdByNormURL.find(normURL);
-        if (uit != _realTabIdByNormURL.end() && uit->second > 0) {
-          return uit->second;
-        }
-        auto hit = _realTabIdByHost.find(host);
-        if (hit != _realTabIdByHost.end() && hit->second > 0) {
-          return hit->second;
-        }
-      }
-    }
+  if (tab.currentURL.absoluteString.length) {
+    std::lock_guard<std::mutex> lock(_bridgeMutex);
+    int realID = [self lockedResolvedRealTabIdForURLString:tab.currentURL.absoluteString.UTF8String
+                                               incognito:tab.isPrivateBrowsing];
+    if (realID > 0) return realID;
   }
   return tab ? [tab chromiumBrowserIdentifier] : 1;
 }

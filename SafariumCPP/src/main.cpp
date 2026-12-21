@@ -2,6 +2,10 @@
 #include "safarium_app.hpp"
 #include "web_engine.hpp"
 
+#ifdef __APPLE__
+extern "C" void SafariumStartFirstLaunchPermissions();
+#endif
+
 #ifdef _WIN32
 #include "include/cef_sandbox_win.h"
 
@@ -25,6 +29,7 @@ int main(int argc, char** argv) {
     }
 #ifdef __APPLE__
     safarium::installBrowserFullscreenToolbarHandling();
+    SafariumStartFirstLaunchPermissions();
 #endif
     app.openInitialTabs(true);
     const int status = lg::runPlatformApp(app, app.configureNativeApplication());
