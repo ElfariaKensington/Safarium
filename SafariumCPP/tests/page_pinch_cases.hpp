@@ -88,6 +88,51 @@ inline void runPagePinchTests() {
     result = step(ScrollPhase::Ended, 0, .080);
     check(result.overview && !result.overview->keepOpen && result.overview->cardIndex == 2,
           "Outward Overview pinch commits the targeted tab");
+
+    // Follow one physical gesture through page size, a pause, and a reversal.
+    auto contacts=[&](int count) {
+        auto event=InputEvent::signal(InputEvent::GestureContacts);
+        event.contactSource=GestureContactSource::PhysicalIndirect;event.contactCount=count;
+        return pinch.handle(event,ctx,now+=.008);
+    };
+    contacts(2);
+    step(ScrollPhase::Began, 0);
+    step(ScrollPhase::Changed, .01f);
+    result = step(ScrollPhase::Changed, .45f);
+    const Rect halfway = result.overview.value().frame;
+    result = step(ScrollPhase::Changed, .50f);
+    const Rect stretched = result.overview.value().frame;
+    check(stretched.w > 1.4f * ctx.fullPage.w && stretched.w < 1.5f * ctx.fullPage.w &&
+          result.overview->backdrop == 0 && !result.forwardToPage,
+          "Spreading beyond the page elastically enlarges the same overview surface");
+    const float travel = (ctx.fullPage.w - stretched.w) / (ctx.fullPage.w - ctx.card.w);
+    check(near(stretched.x, ctx.card.x * travel) &&
+          near(stretched.y, ctx.fullPage.y + (ctx.card.y - ctx.fullPage.y) * travel),
+          "The enlarged page keeps the grid's fixed point instead of recentering");
+    result = step(ScrollPhase::Ended, 0, .12);
+    check(pinch.active() && !result.overview, "A pause with two contacts holds the stretched page");
+    result = step(ScrollPhase::Began, 0, .2);
+    check(result.overview && matching(result.overview->frame, stretched), "Resuming a held pinch keeps the displayed frame");
+    result = step(ScrollPhase::Changed, -.50f);
+    check(result.overview && matching(result.overview->frame, halfway), "Reversing the same distance retraces the card path");
+    result = step(ScrollPhase::Changed, -.60f);
+    check(result.overview && result.overview->frame.w < ctx.card.w && result.overview->frame.w > .96f * ctx.card.w &&
+          result.overview->backdrop == 1, "A tight inward pinch yields only slightly below the resting card");
+    step(ScrollPhase::Ended, 0, .08);
+    result = contacts(0);
+    check(result.overview && result.overview->keepOpen && matching(result.overview->frame, ctx.card) &&
+          !pinch.active(), "Lifting after a reversal settles back to the original card");
+
+    ctx.overviewTransitioning = true;
+    ctx.overviewOpenTarget = false;
+    ctx.currentZoomRect = stretched;
+    step(ScrollPhase::Began, 0);
+    result = step(ScrollPhase::Changed, -.01f);
+    check(result.overview && matching(result.overview->frame, stretched), "A new pinch catches the returning page without jumping");
+    result = step(ScrollPhase::Ended, 0, .080);
+    check(result.overview && !result.overview->keepOpen && near(result.overview->velocity, 0),
+          "A paused stretched page returns to full size without stale velocity");
+    ctx.overviewTransitioning = false;
     ctx.overviewPresented = ctx.overviewOpenTarget = false;
 
     // PinchAndScrollerRegressionTests: starting above 1x can never open Overview
@@ -147,11 +192,6 @@ inline void runPagePinchTests() {
 
     // A native .ended while both physical fingers remain down must preserve the held overshoot.
     ctx.currentOvershootScale=.91f;
-    auto contacts=[&](int count) {
-        auto event=InputEvent::signal(InputEvent::GestureContacts);
-        event.contactSource=GestureContactSource::PhysicalIndirect;event.contactCount=count;
-        return pinch.handle(event,ctx,now+=.008);
-    };
     contacts(2);
     step(ScrollPhase::Began,0);step(ScrollPhase::Changed,-.04f);
     result=step(ScrollPhase::Ended,0);

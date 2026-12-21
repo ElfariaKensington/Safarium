@@ -82,7 +82,8 @@ inline void runPullRefreshTests() {
           near(frame.images[0].style.clipRect.w, 32), "Pull reveal and spinner remain in the glass backdrop");
     send(0, Phase::Ended, .10, top);
     pull.step(.15);
-    check(pull.overscrollOffset() > 0 && pull.overscrollOffset() < 32 && reloads == 0, "Subthreshold release recoils");
+    check(pull.overscrollOffset() > 24 && pull.overscrollOffset() < 32 && reloads == 0,
+          "Subthreshold release eases into recoil over the first 50 ms");
     check(send(0, Phase::MayBegin, .16, top).kind == Kind::consume, "Touch catches live recoil");
     const float caught = pull.overscrollOffset();
     auto residual = send(-caught - 20, Phase::Changed, .17, top);
@@ -103,8 +104,9 @@ inline void runPullRefreshTests() {
     check(std::string(pull.phaseNameForTesting()) == "dismissing", "Fast load dismisses when loading finishes");
     const float heldPeak = pull.overscrollOffset();
     pull.step(.61);
-    check(pull.displayState().kind == Display::hidden && pull.overscrollOffset() < heldPeak,
-          "First dismiss frame hides spinner and moves page together");
+    check(pull.displayState().kind == Display::spinning && pull.displayState().opacity == 1 &&
+          pull.overscrollOffset() > .95f * heldPeak && pull.overscrollOffset() < heldPeak,
+          "Fast reload keeps the spinner visible as the page starts to return");
     send(20, Phase::Changed, 1.5, top);
     pull.step(1.5);
     check(pull.overscrollOffset() == 0 && reloads == 1, "Held fingers cannot repull after completed refresh");
@@ -151,10 +153,27 @@ inline void runPullRefreshTests() {
           near(pull.overscrollOffset(), 64), "Gesture cancellation does not stop loading");
     pull.notifyPageLoadingStateChanged(false, 9.1);
     pull.step(9.11);
-    check(pull.displayState().kind == Display::hidden && pull.overscrollOffset() < 64,
-          "Completed slow refresh closes the gap");
+    check(pull.displayState().kind == Display::spinning && pull.overscrollOffset() > 60 &&
+          pull.overscrollOffset() < 64, "Completed slow refresh starts returning gently");
+    pull.step(9.21);
+    const auto fading = pull.displayState();
+    check(fading.kind == Display::spinning && fading.opacity > .4f && fading.opacity < .6f &&
+          fading.shiftUp > 0 && fading.rotationRadians >= earlyAngle,
+          "Spinner fades and follows the closing gap instead of vanishing");
+    frame.clear();
+    pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF));
+    check(frame.images.size() == 1 &&
+          near(frame.images[0].frame.center().y, 80 + pull.overscrollOffset() * .5f, .5f),
+          "Fading spinner stays centered in the remaining reveal");
+    pull.step(9.29);
+    frame.clear();
+    pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF));
+    check(frame.images.size() == 1 && frame.images[0].frame.y >= 79.999f &&
+          frame.images[0].frame.bottom() <= 80 + pull.overscrollOffset() &&
+          pull.displayState().opacity < fading.opacity, "Closing gap does not clip the fading spokes");
     pull.step(10.0);
-    check(!pull.isActive() && pull.overscrollOffset() == 0 && reloads == 1, "Completed refresh returns to idle");
+    check(!pull.isActive() && pull.overscrollOffset() == 0 && pull.displayState().kind == Display::hidden &&
+          reloads == 1, "Completed refresh returns to idle");
     reset();
 
     acceptReload = false;

@@ -45,6 +45,13 @@ PullRefreshDelta PullRefreshController::applyPullDelta(float current, float delt
 
 float PullRefreshController::recoilOffset(float start, float target, float velocity, double elapsed) {
     const double t = std::max(0.0, elapsed);
+    // A release from rest should ease into the return. Keep the existing
+    // momentum curve for flings so their peak displacement stays unchanged.
+    if (velocity == 0) {
+        constexpr double returnOmega = 15.0;
+        const double u = returnOmega * t;
+        return float(target + (start - target) * (1 + u) * std::exp(-u));
+    }
     return float(target + (start - target + velocity * t) * std::exp(-recoilDecayRate * t));
 }
 
@@ -465,7 +472,15 @@ void PullRefreshController::step(double now) {
         if (next <= settleEpsilon) {
             phase_ = Phase::idle;
             setVisual(0, {});
-        } else setVisual(next, {});
+        } else {
+            // Follow the shrinking gap and fit the last visible spokes
+            // between the toolbar and the returning page.
+            auto state = spinningState(now - triggeredAt_);
+            state.opacity = std::min(1.f, next / holdOffsetY);
+            state.shiftUp = centerOffsetBelowToolbar * (1.f - state.opacity);
+            state.popScale = std::min(state.popScale, 2 * (centerOffsetBelowToolbar - state.shiftUp) / spinnerSize);
+            setVisual(next, state);
+        }
         break;
     }
     default:

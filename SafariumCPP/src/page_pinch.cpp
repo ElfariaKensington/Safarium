@@ -8,7 +8,32 @@ using namespace lg;
 namespace {
 constexpr float kExitHysteresis = .008f;
 constexpr double kTelemetryLatency = .050;
-float minCardRatio(Rect page, Rect card) { return std::clamp(card.w / std::max(1.f, page.w), .12f, .9f); }
+float minCardRatio(Rect page, Rect card) { return std::clamp(card.w / std::max(1.f, page.w), .001f, .999f); }
+
+// Keep the same log-scale coordinate in both directions. Beyond either
+// endpoint, taper the motion without changing the slope at the crossing.
+constexpr float kPinchGain = 2.25f;
+constexpr float kCardStretch = .035f;
+constexpr float kPageStretch = .50f;
+float overviewRatio(float& accum, float minimum) {
+    const float floor = std::log(minimum);
+    // Bound the excess finger travel so a long squeeze doesn't trap the grid.
+    const float zoom = std::clamp(accum * kPinchGain, floor - 3*kCardStretch, 3*kPageStretch);
+    accum = zoom / kPinchGain;
+    if (zoom < floor) return minimum * (1 + kCardStretch * std::tanh((zoom - floor) / kCardStretch));
+    if (zoom > 0) return 1 + kPageStretch * std::tanh(zoom / kPageStretch);
+    return std::exp(zoom);
+}
+
+float overviewMagnification(float ratio, float minimum) {
+    // Catch a returning page at its displayed size, including either stretch.
+    auto inverse = [](float excess, float limit) {
+        return limit * std::atanh(std::clamp(excess / limit, -.999f, .999f));
+    };
+    if (ratio < minimum) return (std::log(minimum) + inverse(ratio / minimum - 1, kCardStretch)) / kPinchGain;
+    if (ratio > 1) return inverse(ratio - 1, kPageStretch) / kPinchGain;
+    return std::log(ratio) / kPinchGain;
+}
 float scaleFor(const PagePinchContext& ctx) { return ctx.nativeInternalPage ? 1.f : std::max(1.f, ctx.pageScale); }
 void forward(PagePinchResult& result, float mag) {
     result.forwardToPage = true;
@@ -137,16 +162,9 @@ float PagePinchCoordinator::unitVelocity(float widthVelocity, Rect from, Rect to
     if (std::abs(distance) <= 2) return 0;
     return std::min(cap, std::max(-6.f, widthVelocity / distance));
 }
-float PagePinchCoordinator::opticalRatio(float accum, bool opening, Rect page, Rect card) {
-    const float minimum = minCardRatio(page, card);
-    float r = (opening ? 1.f : minimum) * std::exp(accum * 2.25f);
-    if (r < minimum) r = minimum - rubberBand(minimum - r, minimum * .16f);
-    else if (r > 1) r = 1 + rubberBand(r - 1, .065f);
-    return std::max(.08f, r);
-}
 Rect PagePinchCoordinator::pinchFrame(float ratio, float posT, Rect page, Rect card) {
     const float w = page.w * ratio;
-    const float h = lerpf(page.h * ratio, card.h * (w / std::max(1.f, card.w)), posT);
+    const float h = lerpf(page.h * ratio, card.h * (w / std::max(1.f, card.w)), std::clamp(posT, 0.f, 1.f));
     const float cx = lerpf(page.center().x, card.center().x, posT);
     return {cx - w * .5f, lerpf(page.y, card.y, posT), w, h};
 }
@@ -177,8 +195,10 @@ void PagePinchCoordinator::finishOvershoot(const PagePinchContext& ctx, float ve
 
 OverviewPinchUpdate PagePinchCoordinator::overviewUpdate(bool opening, OverviewPinchUpdate::Stage stage) const {
     const float minimum = minCardRatio(page_, card_);
-    const float t = std::clamp((1.f - ratio_) / std::max(.001f, 1.f - minimum), 0.f, 1.f);
-    return {stage, opening, true, cardIndex_, pinchFrame(ratio_, t, page_, card_), t, 0};
+    // The entire grid scales about one fixed point, even past full size.
+    // Only the backdrop opacity stops at the endpoints.
+    const float t = (1.f - ratio_) / std::max(.001f, 1.f - minimum);
+    return {stage, opening, true, cardIndex_, pinchFrame(ratio_, t, page_, card_), std::clamp(t, 0.f, 1.f), 0};
 }
 
 OverviewPinchUpdate PagePinchCoordinator::finishOverview(bool opening) const {
@@ -195,7 +215,7 @@ OverviewPinchUpdate PagePinchCoordinator::finishOverview(bool opening) const {
         else if (velocity_ > .10f) commit = projected < .58f;
         else commit = t < .50f;
     }
-    const bool keepOpen = opening ? commit : !commit;
+    const bool keepOpen = t >= 1 || (t > 0 && (opening ? commit : !commit));
     const Rect target = keepOpen ? card_ : page_;
     const float cap = opening && !commit ? 10.f : 12.f;
     const float v = unitVelocity(page_.w * velocity_, lastOverviewFrame_, target, cap);
@@ -204,12 +224,23 @@ OverviewPinchUpdate PagePinchCoordinator::finishOverview(bool opening) const {
 
 PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const PagePinchContext& ctx, double time) {
     PagePinchResult result;
+    const bool trackingOverview = mode_ == PagePinchMode::OpeningOverview || mode_ == PagePinchMode::ClosingOverview;
+    if (event.type == InputEvent::GestureContacts && event.phase == ScrollPhase::Cancelled) {
+        hasPhysicalContacts_ = false;
+        physicalContacts_ = 0;
+    }
     if (event.contactSource == GestureContactSource::PhysicalIndirect && event.contactCount >= 0) {
         hasPhysicalContacts_ = true;
         physicalContacts_ = event.contactCount;
     }
     if (event.type == InputEvent::GestureContacts) {
-        if (hasPhysicalContacts_ && physicalContacts_ < 2 && pendingPhysicalEnd_ && mode_ == PagePinchMode::PageOvershoot) {
+        if (trackingOverview && physicalContacts_ < 2 && (pendingPhysicalEnd_ || event.phase == ScrollPhase::Cancelled)) {
+            if (time - lastTime_ > .05) velocity_ = 0;
+            result.handled = true;
+            result.overview = finishOverview(mode_ == PagePinchMode::OpeningOverview);
+            pendingPhysicalEnd_ = false;
+            mode_ = PagePinchMode::Idle;
+        } else if (physicalContacts_ < 2 && pendingPhysicalEnd_ && mode_ == PagePinchMode::PageOvershoot) {
             pendingPhysicalEnd_ = false;
             mode_ = PagePinchMode::Idle;
             result.handled = true;
@@ -222,7 +253,12 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
     const bool ended = event.phase == ScrollPhase::Ended || event.phase == ScrollPhase::Cancelled;
     const float mag = event.magnification;
     const Vec2 point{event.x, event.y};
-    if (began) {
+    // AppKit may split one held pinch into several magnify sequences.
+    // Keep the original card and scale through pauses and reversals.
+    if (trackingOverview && !ended) {
+        pendingPhysicalEnd_ = false;
+        if (began) velocity_ = 0;
+    } else if (began) {
         result.handled = true;
         if (mode_ == PagePinchMode::PageOvershoot && pendingPhysicalEnd_ && physicalContacts_ >= 2) {
             pendingPhysicalEnd_ = false;
@@ -319,15 +355,8 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
             const bool opening = mode_ == PagePinchMode::OpeningOverview;
             const Rect current = ctx.overviewTransitioning && ctx.currentZoomRect.w > 0
                 ? ctx.currentZoomRect : opening ? page_ : card_;
-            const float pageW = std::max(1.f, page_.w);
-            if (opening) {
-                ratio_ = std::clamp(current.w / pageW, .1f, 1.05f);
-                accum_ = std::log(std::max(.1f, ratio_)) / 2.25f;
-            } else {
-                ratio_ = std::max(.1f, current.w / pageW);
-                const float cardRatio = std::max(.1f, card_.w / pageW);
-                accum_ = std::log(std::max(.1f, ratio_ / cardRatio)) / 2.25f;
-            }
+            ratio_ = current.w / std::max(1.f, page_.w);
+            accum_ = overviewMagnification(ratio_, minCardRatio(page_, card_));
             lastOverviewFrame_ = current;
         }
     }
@@ -413,13 +442,16 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
     case PagePinchMode::OpeningOverview:
     case PagePinchMode::ClosingOverview: {
         const bool opening = mode_ == PagePinchMode::OpeningOverview;
-        const float next = opticalRatio(accum_, opening, page_, card_);
+        const float next = overviewRatio(accum_, minCardRatio(page_, card_));
         const double dt = std::max(.004, time - lastTime_);
         if (ended && dt > .05 && std::abs(mag) < .0001f) velocity_ = 0;
         else velocity_ = velocity_ * .45f + float((next - ratio_) / dt) * .55f;
         lastTime_ = time;
         ratio_ = next;
-        if (ended) {
+        if (event.phase == ScrollPhase::Ended && hasPhysicalContacts_ && physicalContacts_ >= 2) {
+            pendingPhysicalEnd_ = true;
+        } else if (ended) {
+            pendingPhysicalEnd_ = false;
             mode_ = PagePinchMode::Idle;
             result.overview = finishOverview(opening);
             if (beganPassed_) forward(result, 0);

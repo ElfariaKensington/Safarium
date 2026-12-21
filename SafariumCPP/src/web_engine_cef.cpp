@@ -56,6 +56,7 @@
 #ifdef __APPLE__
 #include "include/wrapper/cef_library_loader.h"
 #include <CoreFoundation/CoreFoundation.h>
+#include <mach-o/dyld.h>
 #endif
 
 namespace safarium {
@@ -865,8 +866,67 @@ public:
         return true;
     }
 
+    static float computeFrameStdDev(const uint8_t* px, int width, int height) {
+        if (!px || width <= 0 || height <= 0) return 0.0f;
+        const int stepX = std::max(1, width / 48);
+        const int stepY = std::max(1, height / 48);
+        double sum = 0.0, sumSq = 0.0;
+        int cnt = 0;
+        for (int y = 0; y < height; y += stepY) {
+            for (int x = 0; x < width; x += stepX) {
+                const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4;
+                const double luma = 0.114 * px[off + 0] + 0.587 * px[off + 1] + 0.299 * px[off + 2];
+                sum += luma;
+                sumSq += luma * luma;
+                ++cnt;
+            }
+        }
+        if (cnt <= 0) return 0.0f;
+        const double mean = sum / cnt;
+        const double var = std::max(0.0, (sumSq / cnt) - (mean * mean));
+        return static_cast<float>(std::sqrt(var));
+    }
+
+    void armNavigationPaintHold() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!pendingPixels_.empty() && lastFrameStdDev_ > 1.8f) {
+            navigationPendingCommit_ = true;
+            paintHoldStartedAt_ = std::chrono::steady_clock::now();
+            deferredBlankPixels_.clear();
+            deferredBlankW_ = 0;
+            deferredBlankH_ = 0;
+        }
+    }
+
+    void releaseDeferredBlankFrameIfNeeded() {
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            navigationPendingCommit_ = false;
+            if (holdDepartingFrame_) {
+                holdDepartingFrame_ = false;
+                if (!mainLoadFailed_ && !deferredBlankPixels_.empty() &&
+                    deferredBlankW_ > 0 && deferredBlankH_ > 0) {
+                    pendingPixels_.swap(deferredBlankPixels_);
+                    pendingW_ = deferredBlankW_;
+                    pendingH_ = deferredBlankH_;
+                    lastFrameStdDev_ = computeFrameStdDev(pendingPixels_.data(), pendingW_, pendingH_);
+                    frameDirty_ = true;
+                    notify = true;
+                }
+                deferredBlankPixels_.clear();
+                deferredBlankW_ = 0;
+                deferredBlankH_ = 0;
+            }
+        }
+        if (notify && !detached_.load(std::memory_order_acquire) && callbacks_.onFrameReady) {
+            callbacks_.onFrameReady();
+        }
+    }
+
     void queueOrNavigate(const std::string& url) {
         if (!isSafeNavigableUrl(url)) return;
+        armNavigationPaintHold();
         CefRefPtr<CefBrowser> b;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -906,6 +966,14 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             dark = darkMode_;
             hasCapturedBackgroundFrame_ = false;
+            navigationPendingCommit_ = false;
+            if (!pendingPixels_.empty() && lastFrameStdDev_ > 1.8f) {
+                holdDepartingFrame_ = true;
+                paintHoldStartedAt_ = std::chrono::steady_clock::now();
+                deferredBlankPixels_.clear();
+                deferredBlankW_ = 0;
+                deferredBlankH_ = 0;
+            }
         }
         if (browser && callbacks_.backgroundCheck) {
             browser->GetHost()->SetAudioMuted(true);
@@ -1184,10 +1252,29 @@ public:
                  int height) override {
         if (mainLoadFailed_ || type != PET_VIEW || !buffer || width <= 0 || height <= 0) return;
         size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+        const float incomingStdDev = computeFrameStdDev(static_cast<const uint8_t*>(buffer), width, height);
         WebTab::RawFrameObserver frameObserver;
         bool rehideAfterSnapshot = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if ((navigationPendingCommit_ || holdDepartingFrame_) && !pendingPixels_.empty()) {
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - paintHoldStartedAt_).count();
+                if (incomingStdDev <= 1.8f && elapsedMs < 2500) {
+                    deferredBlankPixels_.resize(bytes);
+                    std::memcpy(deferredBlankPixels_.data(), buffer, bytes);
+                    deferredBlankW_ = width;
+                    deferredBlankH_ = height;
+                    return;
+                }
+                if (holdDepartingFrame_ || elapsedMs >= 2500) {
+                    holdDepartingFrame_ = false;
+                    navigationPendingCommit_ = false;
+                    deferredBlankPixels_.clear();
+                    deferredBlankW_ = 0;
+                    deferredBlankH_ = 0;
+                }
+            }
             frameObserver = rawFrameObserver_;
             pendingPixels_.resize(bytes);
             std::memcpy(pendingPixels_.data(), buffer, bytes);
@@ -1195,25 +1282,7 @@ public:
             pendingH_ = height;
             frameDirty_ = true;
             if (!pinchInteractionActive_.load() || !hasHeadingBandSample_) {
-                const uint8_t* px = static_cast<const uint8_t*>(buffer);
-                int stepX = std::max(1, width / 48);
-                int stepY = std::max(1, height / 48);
-                double sum = 0.0, sumSq = 0.0;
-                int cnt = 0;
-                for (int y = 0; y < height; y += stepY) {
-                    for (int x = 0; x < width; x += stepX) {
-                        size_t off = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4;
-                        double luma = 0.114 * px[off + 0] + 0.587 * px[off + 1] + 0.299 * px[off + 2];
-                        sum += luma;
-                        sumSq += luma * luma;
-                        ++cnt;
-                    }
-                }
-                if (cnt > 0) {
-                    double mean = sum / cnt;
-                    double var = std::max(0.0, (sumSq / cnt) - (mean * mean));
-                    lastFrameStdDev_ = static_cast<float>(std::sqrt(var));
-                }
+                lastFrameStdDev_ = incomingStdDev;
                 int hy0 = std::max(0, static_cast<int>(height * 0.06));
                 int hy1 = std::min(height, static_cast<int>(height * 0.16));
                 int hx0 = std::max(0, static_cast<int>(width * 0.20));
@@ -1615,6 +1684,14 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             dark = darkMode_;
             hasCapturedBackgroundFrame_ = false;
+            navigationPendingCommit_ = false;
+            if (!pendingPixels_.empty() && lastFrameStdDev_ > 1.8f) {
+                holdDepartingFrame_ = true;
+                paintHoldStartedAt_ = std::chrono::steady_clock::now();
+                deferredBlankPixels_.clear();
+                deferredBlankW_ = 0;
+                deferredBlankH_ = 0;
+            }
         }
         if (browser) applyColorScheme(browser, dark);
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadStart) {
@@ -1670,6 +1747,7 @@ public:
         } else if (url.starts_with("file://") || url.starts_with("blob:") || url.starts_with("data:")) {
             frame->ExecuteJavaScript("void 0;", frame->GetURL(), 0);
         }
+        releaseDeferredBlankFrameIfNeeded();
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadEnd) {
             callbacks_.onLoadEnd(httpStatusCode);
         }
@@ -1696,6 +1774,11 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             frameDirty_ = false;
             pendingPixels_.clear();
+            navigationPendingCommit_ = false;
+            holdDepartingFrame_ = false;
+            deferredBlankPixels_.clear();
+            deferredBlankW_ = 0;
+            deferredBlankH_ = 0;
         }
         if (callbacks_.onLoadError)
             callbacks_.onLoadError({failedUrl.ToString(), static_cast<int>(errorCode), errorText.ToString()});
@@ -1705,6 +1788,7 @@ public:
                               bool isLoading,
                               bool canGoBack,
                               bool canGoForward) override {
+        if (!isLoading) releaseDeferredBlankFrameIfNeeded();
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadingStateChange) {
             callbacks_.onLoadingStateChange(isLoading, canGoBack, canGoForward);
         }
@@ -1747,6 +1831,11 @@ public:
             pendingPixels_.clear();
             frameDirty_ = false;
             hasHeadingBandSample_ = false;
+            navigationPendingCommit_ = false;
+            holdDepartingFrame_ = false;
+            deferredBlankPixels_.clear();
+            deferredBlankW_ = 0;
+            deferredBlankH_ = 0;
         }
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onRenderProcessTerminated)
             callbacks_.onRenderProcessTerminated(reason);
@@ -2094,6 +2183,12 @@ private:
     int pendingW_ = 0;
     int pendingH_ = 0;
     bool frameDirty_ = false;
+    bool navigationPendingCommit_ = false;
+    bool holdDepartingFrame_ = false;
+    std::chrono::steady_clock::time_point paintHoldStartedAt_{};
+    std::vector<uint8_t> deferredBlankPixels_;
+    int deferredBlankW_ = 0;
+    int deferredBlankH_ = 0;
     std::atomic<bool> pinchInteractionActive_{false};
     float lastFrameStdDev_ = 0.0f;
     float headingBandMeanLum_ = 0.0f;
@@ -2169,18 +2264,25 @@ public:
 
     void goBack() override {
         if (auto b = client_->browser()) {
-            if (b->CanGoBack()) b->GoBack();
+            if (b->CanGoBack()) {
+                client_->armNavigationPaintHold();
+                b->GoBack();
+            }
         }
     }
 
     void goForward() override {
         if (auto b = client_->browser()) {
-            if (b->CanGoForward()) b->GoForward();
+            if (b->CanGoForward()) {
+                client_->armNavigationPaintHold();
+                b->GoForward();
+            }
         }
     }
 
     bool reload(bool ignoreCache) override {
         if (auto b = client_->browser()) {
+            client_->armNavigationPaintHold();
             if (ignoreCache) b->ReloadIgnoreCache();
             else b->Reload();
             return true;
@@ -3057,7 +3159,14 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
     settings.log_severity = LOGSEVERITY_WARNING;
 
 #if defined(__APPLE__)
-    const std::string bundleDir = SAFARIUM_BUNDLE_DIR;
+    uint32_t length = 0;
+    _NSGetExecutablePath(nullptr, &length);
+    std::vector<char> path(length);
+    if (_NSGetExecutablePath(path.data(), &length) != 0) return false;
+    const auto bin = std::filesystem::canonical(path.data()).parent_path();
+    // Standalone live tests use the app built alongside the test executable.
+    const std::string bundleDir = (bin.filename() == "MacOS" && bin.parent_path().filename() == "Contents"
+        ? bin.parent_path().parent_path() : bin / "Safarium.app").string();
     const std::string frameworkDir =
         bundleDir + "/Contents/Frameworks/Chromium Embedded Framework.framework";
     const std::string frameworkBin = frameworkDir + "/Chromium Embedded Framework";

@@ -456,6 +456,30 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         const float x = event.x - pane.x, y = event.y - pane.y;
         const bool ended = event.phase == ScrollPhase::Ended || event.phase == ScrollPhase::Cancelled;
         if (result.forwardToPage) {
+            // CEF updates slot.frame in place. Keep the unscaled source before
+            // the first native pinch paint, including rows above a scrolled page.
+            if (event.phase == ScrollPhase::Began && ctx.nativePinchRouting && slot.frame &&
+                !webFullscreen_ && slot.viewportScale <= 1.001f && !bar_.favoritesBarVisible && !stripHeight_) {
+                const int width = slot.frame.width(), height = slot.frame.height();
+                const float ratio = slot.viewport.height > 0 ? height / slot.viewport.height : 2.f;
+                const auto& history = toolbarHistory_;
+                const int above = history.slot == slot.slotId && history.navigation == slot.navigationRevision &&
+                    history.width == width && history.height == height && history.strip
+                    ? std::min(history.available, history.strip.height()) : 0;
+                const size_t stride = size_t(width) * 4;
+                auto pixels = slot.frame.pixels();
+                std::vector<uint8_t> joined;
+                if (above) {
+                    auto strip = history.strip.pixels();
+                    joined.reserve(stride * (above + height));
+                    joined.insert(joined.end(), strip.end() - above * stride, strip.end());
+                    joined.insert(joined.end(), pixels.begin(), pixels.end());
+                    pixels = std::span<const uint8_t>(joined);
+                }
+                toolbarZoomSource_ = {slot.slotId, slot.navigationRevision, zoomPercent_,
+                    slot.viewport.x, slot.viewport.y - above / ratio, ratio,
+                    Image::fromPixels(width, height + above, pixels, PixelFormat::PremultipliedRGBA8)};
+            }
             // AppKit's native view ignores mayBegin, and a begin primes the
             // compositor without applying its magnification as an update.
             if (event.phase == ScrollPhase::Began)
@@ -484,13 +508,14 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
             closeOverviewSelecting(update.cardIndex,update.velocity);
         else {
             overviewSelectionSlot_ = 0;
-            startOverviewTransition(update.keepOpen,false,update.velocity,update.keepOpen ? (update.opening ? .06f : .05f) : 0.f);
+            startOverviewTransition(update.keepOpen,false,update.velocity);
         }
         return;
     }
     if (!interactiveOverview_) {
         overviewSelectionSlot_ = 0;
         dismissPopovers();
+        bar_.overviewActive = true;
         pinchCard_ = update.cardIndex;
         overviewAnchorDoc_ = ctx.card;
         overviewFullK_ = ctx.fullPage.w / std::max(1.f,ctx.card.w);

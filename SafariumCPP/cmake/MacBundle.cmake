@@ -1,0 +1,46 @@
+# Share the shell's icon, usage descriptions and document types, but keep
+# the C++ and Swift applications distinct in Launch Services.
+set(shell "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell")
+set(core "${CMAKE_CURRENT_SOURCE_DIR}/../BrowserCore")
+set(framework "${SAFARIUM_CEF_ROOT}/Release/Chromium Embedded Framework.framework")
+if(NOT EXISTS "${framework}/Chromium Embedded Framework")
+    message(FATAL_ERROR "Missing macOS CEF framework: ${framework}")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shell}/Info.plist")
+file(READ "${shell}/Info.plist" plist)
+string(REPLACE "<string>com.safarium.browser</string>" "<string>com.safarium.browser.cpp</string>" plist "${plist}")
+set(bundle_plist "${CMAKE_CURRENT_BINARY_DIR}/SafariumCPP-Info.plist.in")
+file(CONFIGURE OUTPUT "${bundle_plist}" CONTENT "${plist}" @ONLY)
+set_target_properties(SafariumCPP PROPERTIES
+    MACOSX_BUNDLE TRUE OUTPUT_NAME Safarium
+    MACOSX_BUNDLE_INFO_PLIST "${bundle_plist}"
+    XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED NO)
+
+add_executable(SafariumCPPHelper "${core}/src/SXHelperMain.mm")
+target_include_directories(SafariumCPPHelper PRIVATE "${SAFARIUM_CEF_ROOT}")
+target_compile_options(SafariumCPPHelper PRIVATE -fobjc-arc -Wno-deprecated-declarations)
+target_link_libraries(SafariumCPPHelper PRIVATE "${_safarium_cef_wrapper_target}"
+    "-framework AppKit" "-framework Cocoa" "-framework Foundation" "-framework IOSurface")
+add_dependencies(SafariumCPP SafariumCPPHelper)
+
+# Use the shell and BrowserCore minimum instead of the build machine's SDK version.
+if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    foreach(product IN ITEMS SafariumCPP SafariumCPPHelper SafariumAIClient)
+        target_link_options(${product} PRIVATE -mmacosx-version-min=26.0)
+    endforeach()
+    target_compile_options(SafariumCPPHelper PRIVATE -mmacosx-version-min=26.0)
+    target_compile_options(SafariumAIClient PRIVATE -mmacosx-version-min=26.0)
+endif()
+
+set(package_script "${CMAKE_CURRENT_LIST_DIR}/package-macos.sh")
+set_property(TARGET SafariumCPP APPEND PROPERTY LINK_DEPENDS
+    "${package_script}" "${core}/scripts/make-helper-bundles.sh"
+    "${framework}/Chromium Embedded Framework" "${SAFARIUM_SHADER_FILE}"
+    "${bundle_plist}" "${shell}/Resources/AppIcon.icns" "${core}/Safarium.entitlements"
+    "$<TARGET_FILE:SafariumCPPHelper>" "$<TARGET_FILE:SafariumAIClient>")
+add_custom_command(TARGET SafariumCPP POST_BUILD
+    COMMAND /bin/bash "${package_script}" "$<TARGET_BUNDLE_DIR:SafariumCPP>"
+        "${SAFARIUM_CEF_ROOT}" "$<TARGET_FILE:SafariumCPPHelper>"
+        "$<TARGET_FILE:SafariumAIClient>" "${SAFARIUM_SHADER_FILE}"
+    COMMENT "Bundling and ad-hoc signing Safarium.app" VERBATIM)
+install(TARGETS SafariumCPP BUNDLE DESTINATION .)

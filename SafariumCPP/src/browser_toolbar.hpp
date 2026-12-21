@@ -1,12 +1,14 @@
 #pragma once
 #include "context_menu.hpp"
 #include "download_popover.hpp"
+#include "elastic_scroll.hpp"
 #include "toolbar_customization.hpp"
 #include <set>
 
 namespace lg {
 
 struct ToolbarButton : ToolbarIcon {
+    ToolbarButton() { pressedTint = .125f; }
     std::string toolTip;
     std::string badge;
     Vec4 badgeColor = Vec4::hex(0x344D5D);
@@ -24,6 +26,8 @@ class ToolbarGroup {
     void draw(const ElementContext &, DrawList &) const;
 
   private:
+    friend class BrowserToolbar;
+    float leadingWidth_ = 0, surfaceOpacity_ = 1;
     ToolbarPress press_;
     GlassInteractionState dragMotion_;
     int hovered_ = -1, pressed_ = -1;
@@ -113,6 +117,7 @@ class BrowserToolbar {
     std::function<Rect(int)> separateTabRect;
     std::string displayAddress(const BrowserTab& tab) const;
     Rect addressPanel() const;
+    float addressPanelScrollY() const;
     // The host can supply its system text selection color.
     std::optional<Vec4> addressSelectionColor;
     float addressPanelHeight = 560;
@@ -145,6 +150,7 @@ class BrowserToolbar {
     bool dragging() const { return dragging_; }
     bool dragDetached() const { return dragging_ && drag_.outside; }
     int draggedTab() const { return dragging_ ? down_.i : -1; }
+    Rect visualTrackRect() const { return (dragging_ && dragTrack_.w > 0.f) ? dragTrack_ : track_; }
     void setExternalDragHover(bool hovered, float targetPillWidth = 0.f, float targetPillHeight = 30.f);
     float externalDragMorph() const { return externalMorph_; }
     void setExternalDrop(int insertionIndex, bool pinned = false);
@@ -156,7 +162,7 @@ class BrowserToolbar {
     void beginDropReflow(std::vector<Rect> fromSlots, int insertedIndex = -1, Rect incomingStart = {});
     bool isDropReflowActive() const { return !dropFromSlots_.empty(); }
     void tick(float dt);
-    void draw(ElementContext, DrawList &, Renderer &);
+    void draw(ElementContext, DrawList &, Renderer &, const ElementContext* sidebarContext = nullptr);
     bool isEmptyTitlebar(float x, float y) const;
     bool active() const { return active_; }
     bool editing() const { return editing_; }
@@ -212,6 +218,9 @@ class BrowserToolbar {
         bool operator==(const Hit &) const = default;
     };
     ToolbarGroup side_, nav_, leftTools_, tools_, privacy_;
+    int navigationButtonCount() const;
+    int navigationTarget_ = -1;
+    Animated<float> navigationReveal_{0}, forwardReveal_{0}, navigationOpacity_{0};
     std::vector<safarium::ToolbarItem> leftActionItems_, rightActionItems_;
     std::vector<std::pair<safarium::ToolbarItem, Rect>> spacerFrames_;
     bool addressVisible() const;
@@ -219,6 +228,7 @@ class BrowserToolbar {
     std::optional<safarium::ToolbarItem> actionItem(Hit) const;
     Hit actionHit(safarium::ToolbarItem) const;
     Hit popupTrigger() const;
+    void drawButtonPress(const ElementContext&, DrawList&, Hit, Vec2 center) const;
     Rect clusterFrame(safarium::ToolbarItem) const;
     float buildActions(ToolbarGroup&, const std::vector<safarium::ToolbarItem>&);
     void activateToolbarItem(safarium::ToolbarItem);
@@ -232,6 +242,9 @@ class BrowserToolbar {
     Vec2 mouse_{-100, -100}, origin_;
     Hit down_, hover_, menuTrigger_;
     bool active_ = true, editing_ = false, dragging_ = false;
+    float lightGlyphs_ = 0;
+    float lightGrowth_[3]{};
+    void drawWindowLights(const ElementContext&, DrawList&) const;
     bool recentMenu_ = false;
     bool reducedMotion_ = false;
     bool standaloneDragCancelled_ = false;
@@ -241,6 +254,12 @@ class BrowserToolbar {
     int target_ = -1, menuTab_ = -1, first_ = 0, visible_ = 0;
     // Only placement interpolates. Input and text switch immediately.
     AddressSlide addressSlide_;
+    safarium::ElasticScrollEngine addressScroll_;
+    std::optional<bool> scrollInAddressPanel_;
+    float wheelReleaseTime_ = 0;
+    bool scrollAddressPanel(const InputEvent &);
+    void resetAddressScroll();
+    void syncAddressScroll(Rect panel);
     Spring1D focus_{0, .18f, .93f};
     Rect previousPill_{};
     Rect selectionRect() const;
@@ -252,6 +271,7 @@ class BrowserToolbar {
     std::vector<Rect> dragSlots_;
     std::vector<Rect> detachSlots_;
     Rect dragHomeRect_{};
+    Rect dragTrack_{};
     std::vector<Rect> dropFromSlots_;
     float dropElapsed_ = 0, dropDuration_ = .27f;
     Rect detachedPreviewRelative_{};

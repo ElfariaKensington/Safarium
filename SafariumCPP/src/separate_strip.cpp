@@ -182,7 +182,7 @@ void SeparateStrip::updateHover(int index) {
 void SeparateStrip::cancelDrag() {
     captured_ = dragging_ = outside_ = false;
     pressed_ = -1;
-    closePressed_ = -1;
+    closePressed_ = audioPressed_ = -1;
     if (!order_.empty()) {
         std::iota(order_.begin(), order_.end(), 0);
         retarget();
@@ -245,7 +245,7 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
     const bool inside = track_.contains(pointer_);
     if (e.type == E::MouseMove) {
         if (captured_) {
-            if (closePressed_ >= 0) return true;
+            if (closePressed_ >= 0 || audioPressed_ >= 0) return true;
             if (!dragging_ && (pointer_ - pressOrigin_).lenSq() > 25) {
                 dragging_ = true;
                 updateHover(-1);
@@ -383,7 +383,8 @@ void SeparateStrip::drawSlot(const ElementContext& ctx, DrawList& out, Renderer&
     const auto cy = r.center().y;
     if (hover && valid(close)) {
         const bool closeHover = close.inset(-2).contains(pointer_);
-        if (closeHover) fills.push_back(makeRectCmd(ctx,close,9,toolbarInk(ctx,dark ? .14f : .085f),{},0,{},0,0,tabClip));
+        const float closeTint = closePressed_ == index ? (dark ? .24f : .16f) : (dark ? .14f : .085f);
+        if (closeHover) fills.push_back(makeRectCmd(ctx,close,9,toolbarInk(ctx,closeTint),{},0,{},0,0,tabClip));
         putTextCmd(ctx,out,"sf:xmark",close.center().x,close.center().y,9.5f,FontWeight::Semibold,
                    toolbarInk(ctx,(closeHover ? dark ? .94f : .84f : dark ? .56f : .46f)*hoverOpacity_),1,tier,tabClip);
     }
@@ -417,6 +418,9 @@ void SeparateStrip::drawSlot(const ElementContext& ctx, DrawList& out, Renderer&
         putTextCmd(ctx,out,start ? "sf:star" : "sf:globe",icon.center().x,cy,std::min(12.f,iconSize),FontWeight::Regular,iconInk,1,tier,tabClip);
     }
     if (!label.empty()) putTextCmd(ctx,out,label,icon.right()+6,cy,12.5f,weight,color,0,tier,tabClip);
+    if (hasAudio && audioPressed_ == index && r.contains(pointer_) && std::abs(pointer_.x - (r.right() - 15.f)) <= 10)
+        fills.push_back(makeRectCmd(ctx, {r.right() - 25, cy - 10, 20, 20}, 10,
+                                    toolbarInk(ctx, dark ? .20f : .125f), {}, 0, {}, 0, 0, tabClip));
     if (hasAudio) tab.pageIndicator(ctx, out, {r.right() - 15.f - 9.f, cy - 9.f, 18.f, 18.f}, 1.f);
 }
 

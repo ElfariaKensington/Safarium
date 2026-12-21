@@ -41,14 +41,15 @@ void SafariumApp::drawFavoritesBar(const ElementContext& ctx, DrawList& out, Ren
         fill({pane.x, chromeBottom() - .5f, pane.w, .5f}, 0,
              Vec4::rgba(0, 0, 0, dark ? .24f : activeTabIsStartPage() ? .14f : .105f));
 
-    auto buttonInk = [&](Rect r, bool label) {
+    auto buttonInk = [&](Rect r, FavoriteTarget target, std::string_view url = {}) {
         bool hover = r.contains(mouse_) && !favoritesMenu_.isOpen() && !bar_.menuOpen();
-        if (hover) fill(r, 6, ink(dark ? .14f : .075f));
-        if (label) return ink(dark ? (hover ? 1.f : .84f) : (hover ? .86f : .52f));
+        const bool pressed = pressedFavorite_ == target && pressedFavoriteURL_ == url;
+        if (hover) fill(r, 6, ink(pressed ? (dark ? .24f : .15f) : (dark ? .14f : .075f)));
+        if (target == FavoriteTarget::Item) return ink(dark ? (hover ? 1.f : .84f) : (hover ? .86f : .52f));
         return ink(dark ? (hover ? .96f : .72f) : (hover ? .82f : .50f));
     };
     favoritesGrid_ = {pane.x + 7.5f, y, 29, 24};
-    auto grid = buttonInk(favoritesGrid_, false);
+    auto grid = buttonInk(favoritesGrid_, FavoriteTarget::Grid);
     for (int row = 0; row < 3; ++row)
         for (int col = 0; col < 4; ++col)
             fill({favoritesGrid_.center().x - 5.6f + col * 3.2f,
@@ -68,14 +69,14 @@ void SafariumApp::drawFavoritesBar(const ElementContext& ctx, DrawList& out, Ren
         const float w = std::min(210.f, padding + measured);
         if (x + w > limit - (i + 1 == favorites_.size() ? 0 : 28)) {
             favoritesOverflow_ = {limit - 24, y, 24, 24};
-            auto color = buttonInk(favoritesOverflow_, false);
+            auto color = buttonInk(favoritesOverflow_, FavoriteTarget::Overflow);
             putTextCmd(ctx, out, "sf:chevron.right.2", favoritesOverflow_.center().x,
                        y + 12, 10.5f, FontWeight::Medium, color, 1, 1);
             break;
         }
         Rect frame{x, y, w, 24};
         favoriteButtons_.push_back(frame);
-        auto color = buttonInk(frame, true);
+        auto color = buttonInk(frame, FavoriteTarget::Item, site.url);
         Rect icon{x + 7.5f, y + 4, 16, 16};
         auto it = images_.find("ico:" + site.domain);
         if (it != images_.end() && it->second) {

@@ -317,7 +317,16 @@ void SafariumApp::drawTabSettings(const ElementContext& c, DrawList& dl, const T
         Rect trackR{sh.x + settingsControlX, sh.y + y + 8.5f, 180.f, 5.f};
         settingsUI_.frostSliderRect = trackR;
         const float frac = clampf(sd.refractiveGlassFrost / 24.f, 0.f, 1.f);
+        // The idle thumb and the pressed glass lens crossfade on separate layers.
+        const auto rectStart = dl.uiOverlayRects.size();
+        const auto lensStart = dl.glassOverlay.size();
         drawLensSlider(c, dl, tc, trackR, frac, settingsUI_.frostLensAnim.value, 0, false, {}, /*overlay=*/true);
+        for (auto i = rectStart; i < dl.uiOverlayRects.size(); ++i) {
+            dl.uiOverlayRects[i].shadowColor = {};
+            dl.uiOverlayRects[i].shadowBlur = 0.f;
+        }
+        for (auto i = lensStart; i < dl.glassOverlay.size(); ++i)
+            dl.glassOverlay[i].shadowAlpha = 0.f;
         char frostBuf[24];
         std::snprintf(frostBuf, sizeof(frostBuf), "%.0f pt", std::round(sd.refractiveGlassFrost));
         putTextCmd(c, dl, frostBuf, trackR.right() + 10.f, trackR.center().y, 11.5f, FontWeight::Medium, tc.textSecondary, 0, 2);

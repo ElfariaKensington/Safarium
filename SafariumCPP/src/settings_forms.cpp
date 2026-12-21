@@ -183,6 +183,7 @@ void SafariumApp::configureSettingsForms() {
     settingsUI_.appIconPopup.onChange = [this](int id) {
         settingsStore_.data().useStockSafariAppIcon = (id == 2);
         settingsStore_.save();
+        applyAppAppearance();
     };
 
     settingsUI_.appNamePopup.addItem("Safarium", 1);
@@ -190,6 +191,7 @@ void SafariumApp::configureSettingsForms() {
     settingsUI_.appNamePopup.onChange = [this](int id) {
         settingsStore_.data().useSafariAppName = (id == 2);
         settingsStore_.save();
+        applyAppAppearance();
         if (settingsUI_.removeDownloadsPopup.contextMenu.items.size() > 1) {
             settingsUI_.removeDownloadsPopup.contextMenu.items[1].label =
                 "When " + settingsStore_.data().effectiveAppName() + " quits";

@@ -2,6 +2,8 @@
 
 #include "browser_settings.hpp"
 #include "browser_toolbar.hpp"
+#include "toolbar_rows.hpp"
+#include "default_toolbar_reflection.hpp"
 #include "separate_strip.hpp"
 #include "vertical_rail.hpp"
 #include "browsing_stores.hpp"
@@ -388,6 +390,8 @@ private:
     lg::Rect externalTabDropSlotRect() const;
     void transferTabToWindow(int index, SafariumApp& target, int targetIndex, lg::Vec2 localDropPoint);
     void installApplicationMenu();
+    void applyAppAppearance();
+    lg::Image currentAppIcon();
     void openBookmarkFileDialog(bool importing);
     void openBrowserProfileImport(const std::string& browser);
     BrowserSettingsStore& settingsStore_;
@@ -587,10 +591,10 @@ private:
     bool interactiveOverview_ = false;
     int pinchCard_ = -1;
     uint64_t overviewSelectionSlot_ = 0;
-    float overviewSpringVelocity_ = 0, overviewSpringBounce_ = 0;
+    std::optional<float> overviewReleaseVelocity_;
     lg::Rect overviewPageRect() const;
-    void closeOverviewSelecting(int index, float velocity = 0);
-    void startOverviewTransition(bool open, bool snap, float velocity, float bounce);
+    void closeOverviewSelecting(int index, std::optional<float> velocity = std::nullopt);
+    void startOverviewTransition(bool open, bool snap, std::optional<float> velocity);
     struct PageSnapshot { uint64_t slot; int entry; lg::Image image; lg::Vec2 size; lg::Vec4 background{}; };
     std::vector<PageSnapshot> snapshots_;
     PageSnapshot swipeDestination_{};
@@ -628,6 +632,8 @@ private:
     float findBarElapsed_ = 1.0f;
     float findBarSlideY_ = -Metrics::kFindBarH;
     float findBarAlpha_ = 0.0f;
+    float findSlideFrom_ = -Metrics::kFindBarH, findAlphaFrom_ = 0.f;
+    lg::PopUpButton findMatchPopup_{};
     lg::TextEditState findBarEdit_{};
     lg::TextEditState bookmarkSearchEdit_{};
     bool bookmarkSearchFocused_ = false;
@@ -698,7 +704,6 @@ private:
     std::vector<std::pair<lg::Rect,std::string>> reportRows_;
     bool findBarFocused_ = false;
     lg::Spring1D findBarFocusAnim_{0.0f, 0.22f, 0.85f};
-    lg::Rect findBarClearBtnRect_{};
 
     // History Page & Clear History Sheet
     lg::TextEditState historySearchEdit_{};
@@ -899,7 +904,6 @@ private:
     void commitAddressRow(int index);
     bool addressPopoverShowAll_ = false;
     TimedFloat addressPopoverExpand_{};
-    float addressPanelScroll_ = 0.f;
 
     // Website Settings & Zoom state
     int zoomPercent_ = 100;
@@ -917,7 +921,17 @@ private:
         std::vector<uint8_t> rows;
         lg::Image strip;
         int fixedLeft = 0, fixedRight = 0;
+        ToolbarRows retained;
+        lg::Image headerColors;
+        DefaultToolbarReflection defaultReflection;
     } toolbarHistory_;
+    // A pinch can move content above the CEF viewport without a scroll paint.
+    struct ToolbarZoomSource {
+        uint64_t slot = 0, navigation = 0;
+        int zoomPercent = 100;
+        float x = 0, y = 0, pixelsPerCSS = 1;
+        lg::Image page;
+    } toolbarZoomSource_;
     std::mutex pendingNewTabMu_;
     struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };
     std::vector<PageOpen> pendingNewTabUrls_;
@@ -967,7 +981,7 @@ private:
     lg::Rect contentBounds() const;
     float chromeBottom() const;
     float pageTop() const;
-    lg::Rect webBounds() const;
+    lg::Rect webBounds(bool targetLayout = false) const;
     lg::Rect pageBannerBounds() const;
     float lastBannerHeight_ = 0;
     void resizeWebTabs();
@@ -1006,7 +1020,7 @@ private:
     void drawBackdrop(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer);
     void drawStartPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
     void drawHistoryPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
-    void drawWebView(const lg::ElementContext& ctx, lg::DrawList& out, const lg::ThemeColors& tc);
+    void drawWebView(const lg::ElementContext& ctx, lg::DrawList& out, std::optional<lg::Vec4>& topColor);
     void drawSidebar(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
     void drawTabOverview(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
     void drawFindBar(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);

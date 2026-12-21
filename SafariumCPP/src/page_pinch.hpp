@@ -71,7 +71,6 @@ public:
     static float inverseRubberBand(float offset, float dimension);
     static float overshootScale(float accum);
     static float unitVelocity(float widthVelocity, lg::Rect from, lg::Rect to, float cap);
-    static float opticalRatio(float accum, bool opening, lg::Rect page, lg::Rect card);
     static lg::Rect pinchFrame(float ratio, float posT, lg::Rect page, lg::Rect card);
 
 private:

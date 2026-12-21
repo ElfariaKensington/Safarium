@@ -4,7 +4,7 @@ namespace safarium {
 
 lg::Rect SafariumApp::notifyBounds() const {
     auto cb = contentBounds();
-    float top = chromeBottom() + ((findBarOpen_ || findBarHiding_) ? Metrics::kFindBarH : 0.f);
+    const float top = (findBarOpen_ || findBarHiding_) ? findBarRect().bottom() : describedBannerBounds().bottom();
     return {cb.x,top,cb.w,webFullscreen_ ? 0.f : notifyBanner_.height()};
 }
 

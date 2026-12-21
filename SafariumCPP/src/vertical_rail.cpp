@@ -494,7 +494,8 @@ void VerticalRail::drawPreview(const ElementContext& c, DrawList& out, Renderer&
         auto close = closePreviewRect();
         auto center = close.center();
         putTextCmd(preview, out, "sf:xmark.circle.fill", center.x, center.y, 17, FontWeight::Regular,
-                   toolbarInk(preview, close.contains(pointer_) ? .9f : .55f), 1, 2);
+                   toolbarInk(preview, close.contains(pointer_) ? .9f : .55f), 1, 2, {},
+                   capture_ == Capture::previewClose && close.contains(pointer_) ? .88f : 1.f);
     }
 }
 

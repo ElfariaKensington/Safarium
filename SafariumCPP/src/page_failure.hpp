@@ -38,7 +38,7 @@ private:
     std::optional<WebPageLoadError> error_;
     std::optional<WebRenderTermination> recovery_;
     std::optional<Clock::time_point> lastRecovery_;
-    Clock::time_point bannerExpiry_{};
+    Clock::time_point bannerShownAt_{};
     Banner banner_ = Banner::None;
     Button pressed_ = Button::None;
     bool retrying_ = false;

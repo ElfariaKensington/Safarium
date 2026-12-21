@@ -21,6 +21,15 @@ namespace fs = std::filesystem;
 static bool exerciseAddressBar() {
     SafariumApp app(true);
     auto& bar = app.toolbar();
+#ifdef __APPLE__
+    // The window must own its buttons before the first focus event.
+    if (!app.windowConfig().macOSNativeWindowButtons || bar.lights.visible ||
+        app.windowConfig().trafficLights.visible) return false;
+    app.setWebFullscreen(true);
+    if (app.windowConfig().macOSNativeWindowButtons) return false;
+    app.setWebFullscreen(false);
+    if (!app.windowConfig().macOSNativeWindowButtons || bar.lights.visible) return false;
+#endif
     auto type = [&](std::string text) {
         bar.focusAddress();
         auto event = InputEvent::signal(InputEvent::KeyDown);
@@ -466,6 +475,34 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             return fail("In-track release must interpolate from the dragged card to its final slot");
     }
     {
+        BrowserToolbar start;
+        safarium::ToolbarCustomizationStore customization(false, false);
+        start.customization = &customization;
+        start.layout(1200, 800);
+        start.focusAddress();
+        ElementContext context{};
+        context.vpW = 1200;
+        context.vpH = 800;
+        for (float headroom : {1.f, 2.5f}) {
+            context.displayHeadroom = headroom;
+            DrawList frame;
+            start.draw(context, frame, renderer);
+            for (auto point : {start.sidebarGroup().frame.center(), start.downloadButton().center(),
+                               start.actionButtonFrame(safarium::ToolbarItem::privacyReport).center()}) {
+                bool found = false;
+                for (const auto& glass : frame.glassMain) {
+                    const auto& shape = glass.shapes[0];
+                    if (glass.shapeCount != 1 || glass.refractionHeight <= 0 ||
+                        std::abs(shape.cx - point.x) > shape.hx || std::abs(shape.cy - point.y) > shape.hy) continue;
+                    found = true;
+                    if (glass.faceWhite <= 1.f || (glass.hdrRestingExposure > 1.f) != (headroom > 1.f))
+                        return fail("Editing on Start Page must preserve the light toolbar button material");
+                }
+                if (!found) return fail("Missing glass group on Start Page");
+            }
+        }
+    }
+    {
         BrowserToolbar hdr;
         hdr.tabs.front().address = "https://example.test/";
         ElementContext context{};
@@ -473,6 +510,19 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         for (const auto* layout : {"compact", "separate", "vertical"}) {
             hdr.tabLayout = layout;
             hdr.layout(1200, 800);
+            for (bool dark : {false, true}) {
+                auto window = context;
+                window.darkMode = dark;
+                for (bool focused : {false, true}) {
+                    hdr.input(InputEvent::signal(focused ? InputEvent::FocusGained : InputEvent::FocusLost));
+                    DrawList state;
+                    hdr.draw(window, state, renderer);
+                    if (hdr.active() != focused) return fail("Toolbar focus did not change");
+                    for (const auto& rect : state.backdropRects)
+                        if (rect.w > 600 && rect.h <= 1 && std::abs(rect.y - Metrics::kToolbarHeight) <= 1)
+                            return fail("Window focus added a divider under the toolbar");
+                }
+            }
             const auto anchor = hdr.tabRect(0).center();
             DrawList frame, reference;
             auto selected = [&]() -> const GlassCmdGPU* {
@@ -629,6 +679,43 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (!until([&] { return bar.tabs[0].title == "Loaded" && bar.tabs[1].title == "Loaded"; }))
         return fail("Ordinary reload should affect both selected tabs");
 
+    {
+        // Regression: reloading a painted page must hold the departing frame instead of flashing a blank canvas.
+        const auto richPage = page.parent_path() / "rich-reload.html";
+        std::ofstream(richPage) << "<!doctype html><title>Rich</title><body style='margin:0;background:#f5f5f7'>"
+                                   "<div style='height:240px;background:#1d1d1f;color:#fff;font:700 48px sans-serif;padding:40px'>Store</div>"
+                                   "<div style='height:400px;background:#0071e3'></div></body>";
+        app.selectTab(2);
+        app.navigateActiveTab("file://" + richPage.string());
+        auto checkWebFrame = [&](bool& sawBlank) {
+            DrawList list;
+            app.buildDrawList(list, renderer);
+            bool meaningful = false;
+            for (const auto& img : list.images) {
+                if (img.style.layer == ImageLayer::Backdrop && img.frame.w >= 200.f && img.frame.h >= 200.f && img.image) {
+                    if (safarium::isMeaningfulThumbnailFrame(img.image)) meaningful = true;
+                    else sawBlank = true;
+                }
+            }
+            return meaningful;
+        };
+        bool preBlank = false;
+        if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[2].title == "Rich" && checkWebFrame(preBlank); }))
+            return fail("Rich page did not paint a meaningful frame before reload");
+        app.executeActiveTabJs("document.title = 'RichEdited'");
+        if (!until([&] { return bar.tabs[2].title == "RichEdited"; })) return fail("Rich page title did not update");
+        bool sawBlankDuringReload = false;
+        key('r', true);
+        if (!until([&] {
+                checkWebFrame(sawBlankDuringReload);
+                return !app.isActiveWebLoading() && bar.tabs[2].title == "Rich";
+            }))
+            return fail("Rich page did not finish reloading");
+        if (sawBlankDuringReload)
+            return fail("Reload exposed a blank frame instead of holding the departing page");
+        app.selectTab(0);
+    }
+
     app.selectTab(1);
     app.executeActiveTabJs("window.liveMarker = 42; document.title = 'Ready'");
     if (!until([&] { return bar.tabs[1].title == "Ready"; })) return fail("Page did not become ready");
@@ -713,12 +800,29 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (bar.selected != 0) return fail("Separate strip did not restore first tab");
     preferences.tabLayout = "vertical";
     if (!until([&] { return frameIs(1148,720); })) return fail("Vertical rail did not reserve 52pt");
+    auto railMatchesToolbar = [&](float left) {
+        const auto frame = draw();
+        const GlassCmdGPU *rail = nullptr, *top = nullptr;
+        for (const auto& glass : frame.glassMain) {
+            if (glass.refractionHeight != 0 || glass.shapeCount != 1) continue;
+            const auto& shape = glass.shapes[0];
+            if (shape.cx == left + 26 && shape.hx == 26 && shape.cy - shape.hy == 0 && shape.hy >= 400)
+                rail = &glass;
+            if (shape.cx - shape.hx == left + 52 && shape.cy - shape.hy == 0 && shape.hx > 400)
+                top = &glass;
+        }
+        return rail && top && rail->blurMix == top->blurMix && rail->refractionAmount == top->refractionAmount &&
+               rail->fillColor.x == top->fillColor.x && rail->fillColor.y == top->fillColor.y &&
+               rail->fillColor.z == top->fillColor.z && rail->fillColor.w == top->fillColor.w;
+    };
+    if (!railMatchesToolbar(0)) return fail("Vertical rail did not share the toolbar glass");
     hit(26,114);
     if (bar.selected != 1) return fail("Vertical tab did not activate");
     hit(26,78);
     if (bar.selected != 0) return fail("Vertical rail did not restore first tab");
     app.setSidebarOpen(true,true);
     if (!until([&] { return frameIs(908,720); })) return fail("Rail must remain visible beside sidebar");
+    if (!railMatchesToolbar(240)) return fail("Vertical glass did not move with the sidebar");
     app.setSidebarOpen(false,true);
     preferences.cmdNumberSwitch = false;
     app.tick(.016f);
@@ -747,12 +851,62 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         for (const auto& label : frame.texts) if (label.text == "1 of 1") return true;
         return false;
     })) return fail("Find result from Chromium missing");
+    {
+        auto findLabel = [&](const std::string& text) {
+            for (const auto& label : draw().texts)
+                if (label.tier == 2 && label.text == text) return Vec2{label.x, label.y};
+            return Vec2{-1, -1};
+        };
+        for (int i = 0; i < 12; ++i) app.tick(1.f / 60);
+        const auto done = findLabel("Done");
+        const auto match = findLabel("Contains");
+        if (done.y != 101.5f || match.y != done.y) return fail("Find controls not centered in 43pt strip");
+        hit(match.x + 8, match.y);
+        if (!until([&] { return findLabel("Starts With").x > 0; }))
+            return fail("Find match popup did not open");
+        special(KeyCode::Escape);
+        if (!app.isFindBarOpen() || findLabel("Starts With").x > 0)
+            return fail("Escape should close the match popup before the find bar");
+        hit(done.x, done.y);
+        if (app.isFindBarOpen()) return fail("Done did not close Find");
+        app.tick(.05f);
+        const auto pageEdge = [&] {
+            const auto frame = draw();
+            for (const auto& image : frame.images)
+                if (image.image.width() == 2400 && image.image.height() >= 1354)
+                    return image.frame.y;
+            return -1.f;
+        };
+        const auto hiding = findLabel("Done");
+        const float intermediate = pageEdge();
+        if (intermediate <= 80 || intermediate >= 123 || std::abs(intermediate - hiding.y - 21.5f) > .01f)
+            return fail("Page did not follow Find during dismissal");
+        key('f');
+        if (!app.isFindBarOpen() || hiding.y < 0 || findLabel("Done").y != hiding.y || pageEdge() != intermediate)
+            return fail("Find did not reverse from its visible position");
+        for (int i = 0; i < 12; ++i) app.tick(1.f / 60);
+        if (findLabel("Done").y != done.y || app.findBarQuery() != "test")
+            return fail("Find lost its position or query when reopened");
+    }
     app.executeActiveTabJs("window.liveMarker = 7; document.onclick = e => document.title = 'Y' + e.clientY;"
                            "document.title = 'Listening'");
     if (!until([&] { return bar.tabs[0].title == "Listening"; })) return fail("Click listener not ready");
     hit(420, 163);
     if (!until([&] { return bar.tabs[0].title == "Y40"; })) return fail("Web click used wrong chrome inset");
     special(KeyCode::Escape);
+    float previousEdge = 123.f;
+    for (int i = 0; i < 10; ++i) {
+        app.tick(1.f / 60);
+        const auto frame = draw();
+        auto page = std::find_if(frame.images.begin(), frame.images.end(), [](const auto& image) {
+            return image.image.width() == 2400 && image.image.height() >= 1354;
+        });
+        if (page == frame.images.end() || page->frame.y > previousEdge || page->frame.y < 80.f ||
+            previousEdge - page->frame.y > 16.f || page->style.clipRect.y != page->frame.y)
+            return fail("Find dismissal jumped or clipped the page incorrectly");
+        previousEdge = page->frame.y;
+    }
+    if (previousEdge != 80.f) return fail("Find left a gap after Escape");
     if (app.isFindBarOpen() || !until([&] { return frameIs(1200, 720); })) return fail("Find did not release space");
     app.setWebFullscreen(true);
     if (!until([&] { return frameIs(1200, 800); })) return fail("Fullscreen must cover all chrome");
@@ -792,6 +946,56 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         auto e = InputEvent::signal(InputEvent::Magnify);
         e.phase = phase; e.x = 500; e.y = 350; e.magnification = delta; app.onInput(e);
     };
+    const bool pinchGlass = preferences.refractiveGlassToolbar;
+    preferences.showFavoritesBar = false;
+    preferences.refractiveGlassToolbar = true;
+    app.setViewport(1200, 800);
+    if (!until([&] { return frameIs(1200, 756); })) return fail("Pinch glass viewport was not ready");
+    app.executeActiveTabJs("const zoomBand=document.createElement('div');"
+        "zoomBand.style.cssText='position:absolute;top:0;left:0;right:0;height:120px;background:#4285f4;z-index:999';"
+        "document.body.append(zoomBand);window.scrollTo(0,0)");
+    if (!until([&] {
+        const auto frame = draw();
+        for (const auto& call : frame.images) {
+            if (call.image.width() != 2400 || call.image.height() != 1512) continue;
+            const auto px = call.image.pixels();
+            const auto i = (2400 * 96 + 1200) * 4;
+            return px[i+2] > px[i]+100;
+        }
+        return false;
+    })) return fail("Pinch glass band did not paint");
+    {
+        // Follow the live page from the toolbar into the grid, reverse past
+        // full size, and let go. The web viewport itself must stay at 1x.
+        auto overviewSurface = [&] {
+            for (const auto& call : draw().images)
+                if (call.style.layer == ImageLayer::Main && call.image.width() == 2400 &&
+                    call.image.height() == 1512 && call.frame.x < 600 && std::abs(call.style.source.y - 16.f) < .1f)
+                    return call.frame;
+            return Rect{};
+        };
+        magnify(ScrollPhase::Began, 0);
+        magnify(ScrollPhase::Changed, -.01f);
+        const auto start = overviewSurface();
+        if (!bar.overviewActive || start.w != 1200 || start.y != 52)
+            return fail("Overview should start at the visible web rows below the toolbar");
+        magnify(ScrollPhase::Changed, -.14f);
+        const auto partial = overviewSurface();
+        if (partial.w >= start.w || partial.x <= 0 || partial.y <= start.y)
+            return fail("The web surface did not move toward its card");
+        magnify(ScrollPhase::Changed, .49f);
+        const auto stretched = overviewSurface();
+        if (stretched.w < 1.4f*start.w || stretched.x >= 0 || stretched.y >= start.y)
+            return fail("Reversing the pinch should expand beyond the page along the same path");
+        magnify(ScrollPhase::Ended, 0);
+        app.tick(.016f);
+        const auto returning = overviewSurface();
+        if (returning.w <= start.w || returning.w >= stretched.w || !bar.overviewActive)
+            return fail("Releasing the enlarged page should ease back before restoring the toolbar");
+        for (int i = 0; i < 20; ++i) app.tick(.016f);
+        if (app.isTabOverviewOpen() || bar.overviewActive || !frameIs(1200, 756))
+            return fail("Overview did not return to the original live page");
+    }
     const std::string cursorCSS = std::to_string(500.0 * 100 / originalZoom);
     app.executeActiveTabJs("window.__pinchCursorCSS=" + cursorCSS + ";"
                            "window.__pinchAnchorX=visualViewport.pageLeft+__pinchCursorCSS/visualViewport.scale;"
@@ -810,10 +1014,27 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (!until([&] { return bar.tabs[0].title == "Viewport zoomed"; }) || app.zoomPercent() != originalZoom)
         return fail("Pinch should zoom the visual viewport toward the cursor without changing website zoom");
     magnify(ScrollPhase::Ended,0);
+    if (!until([&] {
+        const auto frame = draw();
+        for (const auto& call : frame.images) {
+            if (call.style.clipRect.w != 44 || call.frame.w <= 1200 || call.frame.y >= 0) continue;
+            int y = int((22 - call.frame.y) * call.image.height() / call.frame.h);
+            if (y < 0 || y >= call.image.height()) continue;
+            const auto i = (call.image.width() * y + call.image.width() / 2) * 4;
+            const auto px = call.image.pixels();
+            if (px[i+2] > px[i]+100) return true;
+        }
+        return false;
+    })) return fail("Pinch lost page pixels behind the glass");
+    app.executeActiveTabJs("zoomBand.remove()");
     key('0');
     app.executeActiveTabJs("(()=>{let n=180;function check(){if(visualViewport.scale===1) document.title='Viewport reset';"
                            "else if(--n) requestAnimationFrame(check)}check()})()");
     if (!until([&] { return bar.tabs[0].title == "Viewport reset"; })) return fail("Zoom reset must also reset visual viewport");
+    preferences.showFavoritesBar = true;
+    preferences.refractiveGlassToolbar = pinchGlass;
+    app.setViewport(1200, 800);
+    if (!until([&] { return frameIs(1200, 720); })) return fail("Pinch viewport did not restore");
     app.executeActiveTabJs("window.pinchCanvas=document.createElement('canvas');"
                            "pinchCanvas.style='position:fixed;inset:0;width:100%;height:100%;z-index:1000';"
                            "document.body.append(pinchCanvas);window.pinchWheels=0;"
@@ -862,12 +1083,47 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
                            "addEventListener('scroll',()=>{if(scrollY>1000)document.title='Focused wheel moved'},{once:true});"
                            "document.title='Ready for focused wheel'}));");
     if (!until([&] { return bar.tabs[0].title == "Ready for focused wheel"; })) return fail("Focused wheel setup failed");
-    auto wheel = [&](ScrollPhase phase, float delta) {
+    // Keep the page wheel probe outside the focused popover. A gesture
+    // inside the panel moves its content while the page and glass stay put.
+    auto wheel = [&](ScrollPhase phase, float delta, Vec2 point = {100, 350}) {
         auto event = InputEvent::signal(InputEvent::Scroll);
-        event.precise = true; event.phase = phase; event.x = 500; event.y = 350; event.dy = delta;
+        event.precise = true; event.phase = phase; event.x = point.x; event.y = point.y; event.dy = delta;
         app.onInput(event);
     };
     bar.focusAddress();
+    for (int i = 0; i < 12; ++i) app.tick(1.f / 60);
+    auto favoritesY = [&] {
+        for (const auto& label : draw().texts)
+            if (label.tier == 2 && label.text == "Favorites") return label.y;
+        return -1000.f;
+    };
+    const Rect panel = bar.addressPanel();
+    const float initialY = favoritesY();
+    auto toggleAlpha = [&] {
+        for (const auto& label : draw().texts)
+            if (label.tier == 2 && label.text == "Show All") return label.color.w;
+        return 0.f;
+    };
+    const float restingAlpha = toggleAlpha();
+    auto togglePress = InputEvent::signal(InputEvent::MouseDown);
+    togglePress.x = panel.right() - 80;
+    togglePress.y = initialY;
+    app.onInput(togglePress);
+    if (restingAlpha <= 0 || toggleAlpha() >= restingAlpha * .8f)
+        return fail("Favorites toggle did not dim on mouse down");
+    togglePress.type = InputEvent::MouseMove;
+    togglePress.x = panel.center().x;
+    app.onInput(togglePress);
+    if (toggleAlpha() != restingAlpha) return fail("Favorites toggle stayed dim after drag out");
+    togglePress.type = InputEvent::MouseUp;
+    app.onInput(togglePress);
+    if (toggleAlpha() != restingAlpha) return fail("Drag out activated the Favorites toggle");
+    wheel(ScrollPhase::Began, 100, panel.center());
+    if (initialY < 0 || favoritesY() < initialY + 20 || bar.addressPanel().y != panel.y)
+        return fail("Address panel did not stretch its contents independently");
+    wheel(ScrollPhase::Ended, 0, panel.center());
+    if (!until([&] { return std::abs(favoritesY() - initialY) < .1f; }))
+        return fail("Address panel did not settle after release");
     wheel(ScrollPhase::Unspecified, -120);
     if (!until([&] { return bar.tabs[0].title == "Focused wheel moved"; }) || !bar.editing())
         return fail("Focused address panel blocked real Chromium wheel scrolling");
@@ -1020,10 +1276,15 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             return image.frame.y == 0.f && image.style.source.h > 0.f && image.style.source.h <= 2.f;
         });
     };
+    // The same fill must reach from the top of the window to the first
+    // live document pixel, including every fractional position on recoil.
     auto chromeColor = [&](const DrawList& frame) -> Vec4 {
-        for (const auto& rect : frame.backdropRects)
-            if (rect.x == 0.f && rect.y == 0.f && rect.w == 1200.f && rect.h == gesturePageTop)
-                return rect.fillColor;
+        for (const auto& image : frame.images) {
+            if (image.image.width() != 2400 || image.image.height() != int(2 * (800 - gesturePageTop))) continue;
+            for (const auto& rect : frame.backdropRects)
+                if (rect.x == 0.f && rect.y == 0.f && rect.w == 1200.f &&
+                    std::abs(rect.h - image.frame.y) < .01f) return rect.fillColor;
+        }
         return {};
     };
     auto difference = [](Vec4 a, Vec4 b) {
@@ -1038,23 +1299,18 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     auto isReveal = [&](const UIRectCmdGPU& rect) {
         return rect.x == 0.f && rect.y == gesturePageTop && rect.w == 1200.f && rect.h > 0.f && rect.h < 104.f;
     };
-    const auto reveal = std::find_if(pulledFrame.backdropRects.begin(), pulledFrame.backdropRects.end(), isReveal);
+    auto hasSplitReveal = [&](const DrawList& frame) {
+        return std::any_of(frame.backdropRects.begin(), frame.backdropRects.end(), isReveal) ||
+               std::any_of(frame.uiMainRects.begin(), frame.uiMainRects.end(), isReveal);
+    };
     const auto pageBackground = std::find_if(pulledFrame.backdropRects.begin(), pulledFrame.backdropRects.end(),
         [](const UIRectCmdGPU& rect) {
             return rect.x == 0.f && rect.y == 0.f && rect.w == 1200.f && rect.h == 800.f;
         });
-    if (reveal == pulledFrame.backdropRects.end() || pageBackground == pulledFrame.backdropRects.end() ||
-        difference(reveal->fillColor, pageBackground->fillColor) > .001f ||
-        std::any_of(pulledFrame.uiMainRects.begin(), pulledFrame.uiMainRects.end(), isReveal))
-        {
-            std::cerr << "Reveal: " << (reveal != pulledFrame.backdropRects.end())
-                      << " background: " << (pageBackground != pulledFrame.backdropRects.end())
-                      << " offset: " << pageOffset() << '\n';
-            for (const auto& rect : pulledFrame.backdropRects)
-                std::cerr << "Backdrop " << rect.x << " " << rect.y << " " << rect.w << " " << rect.h
-                          << " rgb " << rect.fillColor.x << " " << rect.fillColor.y << " " << rect.fillColor.z << '\n';
-            return fail("Rubber-band reveal must be rendered underneath the toolbar's reflection");
-        }
+    if (pageBackground == pulledFrame.backdropRects.end() || hasSplitReveal(pulledFrame) ||
+        difference(revealedColor, pageBackground->fillColor) > .001f)
+        return fail("The header and the exposed canvas split the lower rim during top pull");
+    const float pulledOffset = pageOffset();
 #ifdef __APPLE__
     const auto pulledToolbar = captureToolbar(pulledFrame);
     if (!pulledToolbar || pulledToolbar.width() != restToolbar.width() || pulledToolbar.height() != restToolbar.height())
@@ -1081,7 +1337,10 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     // covers the glass as a foreground rectangle. The real Metal output
     // must retain the reflection in the band below the chrome boundary.
     auto clippedFrame = pulledFrame;
-    clippedFrame.uiMainRects.push_back(*reveal);
+    auto cover = *pageBackground;
+    cover.y = gesturePageTop;
+    cover.h = pulledOffset;
+    clippedFrame.uiMainRects.push_back(cover);
     const auto clippedToolbar = captureToolbar(clippedFrame);
     if (!clippedToolbar || clippedToolbar.width() != pulledToolbar.width() ||
         clippedToolbar.height() != pulledToolbar.height()) return fail("Could not capture the clipped-reflection fixture");
@@ -1106,9 +1365,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
 #endif
     if (difference(restingColor, pageBackground->fillColor) <= .001f)
         return fail("Striped edge fixture must differ from the page background");
-    if (difference(revealedColor, restingColor) > .001f)
-        return fail("Pulling past the top edge changed the toolbar tint");
-    const float pulledOffset = pageOffset();
+    float previousDistance = difference(revealedColor, restingColor);
     wheel(ScrollPhase::Ended, 0);
     bool sawIntermediateOffset = false;
     bool recoilStable = true;
@@ -1118,9 +1375,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         const auto distance = difference(color, restingColor);
         const auto offset = pageOffset();
         recoilStable &= stableActionGlass(frame) && !hasStretchedTopRow(frame) &&
-            color.w == 1.f && distance <= .001f &&
-            !std::any_of(frame.uiMainRects.begin(), frame.uiMainRects.end(), isReveal) &&
-            (offset <= .05f || std::any_of(frame.backdropRects.begin(), frame.backdropRects.end(), isReveal));
+            color.w == 1.f && distance <= previousDistance + .001f && !hasSplitReveal(frame);
+        previousDistance = distance;
         if (offset > .05f && offset < pulledOffset - .05f && !sawIntermediateOffset) {
             sawIntermediateOffset = true;
 #ifdef __APPLE__
@@ -1159,6 +1415,31 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     app.executeActiveTabJs("window.scrollTo(0,398);");
     if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
         return fail("Toolbar lost the band after reversing direction");
+    // A long reversal should recover the exact band, even though the
+    // current viewport and the short motion-matching window are all white.
+    auto scrollAndPaint = [&](int y) {
+        const auto marker = "Scrolled " + std::to_string(y);
+        app.executeActiveTabJs("window.scrollTo(0," + std::to_string(y) + ");"
+            "requestAnimationFrame(()=>requestAnimationFrame(()=>document.title='Scrolled '+window.scrollY))");
+        return until([&] {
+            draw();
+            return bar.tabs[0].title == marker;
+        });
+    };
+    for (int y = 598; y <= 2798; y += 200)
+        if (!scrollAndPaint(y)) return fail("Long downward scroll did not settle");
+    if (hasBlueRow(stripHeight, stripHeight - 48)) return fail("Old band remained under the toolbar");
+    for (int y = 2598; y >= 398; y -= 200)
+        if (!scrollAndPaint(y)) return fail("Long reverse scroll did not settle");
+    if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
+        return fail("Toolbar lost the page after reversing by 2400 points");
+    if (hasBlueRow(stripHeight, stripHeight - 48, 72))
+        return fail("Reverse scroll copied the fixed sidebar into the toolbar");
+    // Leave an unpainted range, then jump back to a known position. A
+    // queue of recent scroll events loses both the band and its position.
+    if (!scrollAndPaint(3200) || !scrollAndPaint(398) ||
+        !until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
+        return fail("A disjoint scroll discarded the known toolbar image");
     // A repaint at the document origin can resemble a scroll. There are
     // no rows above the page for the toolbar to retain in this case.
     app.executeActiveTabJs("fixedRail.remove(); window.scrollTo(0,0); stripeFixture.style.top='30px';");
@@ -1176,15 +1457,287 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     app.executeActiveTabJs("window.scrollTo(0,230);");
     if (!until([&] { return hasBlueRow(stripHeight, stripHeight - 48); }))
         return fail("Toolbar dropped the color band during a single large scroll");
+    // A fixed banner stays in the viewport while a full-width band scrolls below
+    // it. Its button must not leave a second copy behind the toolbar controls.
+    app.executeActiveTabJs("window.scrollTo(0,0);"
+                           "stripeFixture.style.cssText='position:absolute;top:180px;left:0;right:0;height:48px;background:#4285f4';"
+                           "const fixedBanner=document.createElement('div');"
+                           "fixedBanner.style.cssText='position:fixed;inset:0 0 auto;height:74px;background:#eee;z-index:9999';"
+                           "fixedBanner.innerHTML='<div style=\"position:absolute;right:60px;top:12px;width:96px;"
+                           "height:32px;border-radius:6px;background:#135bda;color:white;text-align:center;line-height:32px\">Continue</div>';"
+                           "document.body.append(fixedBanner);");
+    for (bool liquid : {true, false}) {
+        preferences.refractiveGlassToolbar = liquid;
+        app.setViewport(1200, 800);
+        const int bannerDepth = int(2 * (Metrics::kToolbarHeight - (liquid ? toolbarGlassUnderlap : 0.f)));
+        const int pageHeight = 1600 - bannerDepth;
+        app.executeActiveTabJs("window.scrollTo(0,0);");
+        if (!until([&] { return hasBlueRow(pageHeight, 400) && hasBlueRow(pageHeight, 36, 2140); }))
+            return fail("Fixed banner did not paint above the scrolling band");
+        app.executeActiveTabJs("window.scrollTo(0,44);");
+        if (!until([&] { return hasBlueRow(pageHeight, 300) && hasBlueRow(pageHeight, 36, 2140); }))
+            return fail("Page did not scroll beneath the fixed banner");
+        const auto bannerFrame = draw();
+        if (const char* path = std::getenv(liquid ? "SAFARIUM_BANNER_CAPTURE" : "SAFARIUM_DEFAULT_BANNER_CAPTURE")) {
+            renderer.captureNextFrameToPNG(path);
+            renderer.renderImmediate(bannerFrame, true);
+        }
+        for (const auto& call : bannerFrame.images) {
+            if (call.image.width() != 2400 || call.image.height() != bannerDepth) continue;
+            const auto pixels = call.image.pixels();
+            for (int row = 0; row < bannerDepth; ++row) {
+                const auto i = (size_t(row) * 2400 + 2140) * 4;
+                if (pixels[i + 2] > pixels[i] + 100)
+                    return fail("Fixed banner button leaked into the toolbar reflection");
+            }
+        }
+    }
+    app.executeActiveTabJs("fixedBanner.remove();");
     app.executeActiveTabJs("window.scrollTo(0,0);");
-    preferences.refractiveGlassToolbar = originalGlass;
     auto escapeAddress = InputEvent::signal(InputEvent::KeyDown);
     escapeAddress.keyCode = KeyCode::Escape;
     app.onInput(escapeAddress);
+    // At rest a colored header can sit on an unrelated white canvas.
+    // Preserve the local colors and ignore the search field eight points
+    // below the edge, including the first few points of scroll.
+    app.executeActiveTabJs("stripeFixture.style.cssText='position:absolute;top:0;left:0;right:0;"
+                           "height:60px;background:linear-gradient(90deg,#253b82,#207a48)';"
+                           "stripeFixture.innerHTML='<div style=\"position:absolute;inset:8px 20%;background:white\"></div>';");
+    for (bool liquid : {true, false}) {
+        preferences.refractiveGlassToolbar = liquid;
+        gesturePageTop = Metrics::kToolbarHeight - (liquid ? toolbarGlassUnderlap : 0.f);
+        app.setViewport(1200, 800);
+        const int pageHeight = int(2 * (800 - gesturePageTop));
+        if (!until([&] {
+            for (const auto& call : draw().images) {
+                if (call.image.width() != 2400 || call.image.height() != pageHeight) continue;
+                const auto px = call.image.pixels();
+                return px[4 * 2100 + 1] > 100 && px[(2400 * 40 + 1200) * 4] > 240;
+            }
+            return false;
+        })) return fail("Gradient navigation fixture did not paint");
+        for (int offset : {0, 9, 0}) {
+            if (!scrollAndPaint(offset)) return fail("Header scroll did not settle");
+            const auto frame = draw();
+            if (chromeColor(frame).x > .3f)
+                return fail("A colorful header picked up the white page or its search field");
+#ifdef __APPLE__
+            const auto image = captureToolbar(frame);
+            if (!image) return fail("Could not capture the gradient toolbar");
+            const auto px = image.pixels();
+            auto greenMinusBlue = [&](int x) {
+                const size_t i = (size_t(5 * image.height() / 800) * image.width() + x * image.width() / 1200) * 4;
+                return int(px[i+1]) - int(px[i+2]);
+            };
+            // Default mixes in a neutral tint. Measure the change across
+            // the header, independent of that tint's own color balance.
+            const int spread = greenMinusBlue(1070) - greenMinusBlue(130);
+            std::cout << (liquid ? "Liquid" : "Default") << " header color spread at "
+                      << offset << "pt = " << spread << '\n';
+            if (spread < (liquid ? 50 : 10))
+                return fail("Glass flattened the local header colors at the document origin");
+#endif
+        }
+    }
+    app.executeActiveTabJs("stripeFixture.replaceChildren();");
+    // A contrasting navigation bar moves with the document. Pull, reverse
+    // without lifting, then release. The exposed canvas must meet the glass
+    // continuously, and the color at a given offset must be reversible.
+    app.executeActiveTabJs("stripeFixture.style.cssText='position:absolute;top:0;left:0;right:0;"
+                           "height:40px;background:#3157bb';");
+    for (bool liquid : {true, false}) {
+        preferences.refractiveGlassToolbar = liquid;
+        app.setViewport(1200, 800);
+        gesturePageTop = Metrics::kToolbarHeight - (liquid ? toolbarGlassUnderlap : 0.f);
+        if (!until([&] { return hasBlueRow(int(2 * (800 - gesturePageTop)), 12); }))
+            return fail("Top navigation did not paint");
+        const auto headerColor = chromeColor(draw());
+        wheel(ScrollPhase::MayBegin, 0);
+        wheel(ScrollPhase::Began, 12);
+        const auto midway = chromeColor(draw());
+        wheel(ScrollPhase::Changed, 48);
+        const auto held = draw();
+        const auto canvas = chromeColor(held);
+        if (hasSplitReveal(held) || canvas.w != 1 || midway.w != 1 ||
+            std::abs(pageOffset() - 60.f) > .01f || difference(canvas, headerColor) < .2f ||
+            difference(midway, canvas) < .05f || difference(midway, headerColor) < .05f)
+            return fail("Top pull did not transition from the navigation color to the canvas");
+#ifdef __APPLE__
+        if (liquid) {
+            const auto image = captureToolbar(held);
+            if (!image) return fail("Could not capture the top rubber band");
+            // Outside the tab track, the old split was inside the lens,
+            // eight points above the actual scroll-edge fade.
+            const int row = int(gesturePageTop * image.height() / 800);
+            const int x = 920 * image.width() / 1200;
+            const auto pixels = image.pixels();
+            for (int c = 0; c < 3; ++c) {
+                const auto i = (size_t(row) * image.width() + x) * 4 + c;
+                if (std::abs(int(pixels[i - 3 * image.width() * 4]) - pixels[i + 3 * image.width() * 4]) > 3)
+                    return fail("Metal showed a hard line inside the glass during top pull");
+            }
+        }
+#endif
+        wheel(ScrollPhase::Changed, -48);
+        if (difference(chromeColor(draw()), midway) > .001f)
+            return fail("Top pull changed color on direction reversal");
+        wheel(ScrollPhase::Ended, 0);
+        if (!until([&] { return std::abs(pageOffset()) < .01f; }) ||
+            difference(chromeColor(draw()), headerColor) > .001f)
+            return fail("Releasing the top pull left a stale canvas color");
+    }
+    // Jump beyond the visible document, reverse into unseen content, then
+    // change direction with only a few real rows above the viewport.
+    app.executeActiveTabJs("document.body.style.background='#292a2b';");
+    for (bool liquid : {true, false}) {
+        preferences.refractiveGlassToolbar = liquid;
+        for (bool favorites : {false, true}) {
+            preferences.showFavoritesBar = favorites;
+            app.setViewport(1200, 800);
+            const float top = Metrics::kToolbarHeight + (favorites ? Metrics::kFavoritesBarHeight : 0.f);
+            const int depth = int(2 * (top - (liquid && !favorites ? toolbarGlassUnderlap : 0.f)));
+            if (!until([&] { return frameIs(1200, 800-depth/2); })) return fail("Glass viewport resize failed");
+            app.executeActiveTabJs("stripeFixture.style.cssText='position:absolute;top:500px;left:25%;width:50%;"
+                                   "height:2400px;background:linear-gradient(90deg,#1376ed 50%,#ed5213 50%)'");
+            // CEF can deliver the title and surface separately. Start the
+            // reversal only after the new bands are visible at the origin.
+            if (!until([&] { return hasBlueRow(1600-depth, 1008, 900); }))
+                return fail("Two-color scroll fixture did not paint at the origin");
+            for (int y : {2400, 1680, 1660, 1672, 1750, 1666}) {
+                if (!scrollAndPaint(y) || !until([&] { return hasBlueRow(1600-depth, 8, 900); }))
+                    return fail("Glass reversal did not settle");
+                const auto frame = draw();
+                const auto strip = std::find_if(frame.images.begin(), frame.images.end(), [&](const auto& image) {
+                    return image.image.width() == 2400 && image.image.height() == depth;
+                });
+                if (strip == frame.images.end() || strip->style.clipRect.y > .5f)
+                    return fail("Missing or partially clipped toolbar after a jump or reversal");
+                const auto pixels = strip->image.pixels();
+                for (int row = 0; row < depth; ++row) {
+                    auto blue = [&](int x) {
+                        const auto i = (size_t(row) * 2400 + x) * 4;
+                        return int(pixels[i+2]) - pixels[i];
+                    };
+                    if (blue(900) < 100 || blue(1500) > -100 || std::abs(blue(560)) > 15) {
+                        std::cerr << "Glass=" << liquid << " favorites=" << favorites << " scroll=" << y
+                                  << " row=" << row << " chroma=" << blue(560) << ", " << blue(900)
+                                  << ", " << blue(1500) << '\n';
+                        return fail("Toolbar lost local colors or tinted the entire row");
+                    }
+                }
+            }
+#ifdef __APPLE__
+            const auto result = captureToolbar(draw());
+            if (!result) return fail("Could not capture the reversed toolbar");
+            const auto pixels = result.pixels();
+            auto chroma = [&](int x) {
+                const auto i = (size_t(result.height() * 5 / 800) * result.width() + x * result.width() / 1200) * 4;
+                return int(pixels[i+2]) - pixels[i];
+            };
+            if (chroma(450) < 15 || chroma(750) > -15)
+                return fail("Metal lost the left or right page color behind the toolbar");
+#endif
+            // A horizontal hairline and a narrow white stroke crossing
+            // the edge should not turn into a bright band behind the tabs.
+            app.executeActiveTabJs("stripeFixture.style.boxShadow='inset 0 1px 0 white';"
+                                   "stripeFixture.innerHTML='<div style=\"position:absolute;top:0;left:145px;"
+                                   "width:10px;height:34px;background:white\"></div>'");
+            if (!scrollAndPaint(500) || !until([&] {
+                    return hasBlueRow(1600-depth, 8, 820) && !hasBlueRow(1600-depth, 8, 900);
+                }))
+                return fail("Could not position the highlight at the seam");
+            if (!hasBlueRow(depth, 8, 900)) return fail("Thin highlight flooded the glass");
+            // Jump past the retained rows. Neither a rounded card nor a
+            // full-width image should project through a one-point gap.
+            app.executeActiveTabJs("stripeFixture.replaceChildren();"
+                                   "stripeFixture.style.cssText='position:absolute;top:2001px;left:1045px;"
+                                   "width:126px;height:126px;border-radius:12px;background:#1376ed'");
+            for (int y : {2000, 1000}) {
+                if (y == 1000)
+                    app.executeActiveTabJs("stripeFixture.style.cssText='position:absolute;top:1001px;left:0;"
+                                           "width:100%;height:126px;background:#1376ed'");
+                if (!scrollAndPaint(y) || !until([&] {
+                        return hasBlueRow(1600-depth, 8, 2200) && hasBlueRow(1600-depth, 8, 100) == (y == 1000);
+                    }))
+                    return fail("Image below the toolbar did not paint");
+                const auto frame = draw();
+                const auto strip = std::find_if(frame.images.begin(), frame.images.end(), [&](const auto& image) {
+                    return image.image.width() == 2400 && image.image.height() == depth;
+                });
+                if (strip == frame.images.end()) return fail("Missing toolbar above image");
+                const auto pixels = strip->image.pixels();
+                for (int row = 0; row < depth; ++row) {
+                    const size_t i = (size_t(row) * 2400 + 2200) * 4;
+                    if (pixels[i+2] > pixels[i] + 15)
+                        return fail("Image below the viewport edge stretched through the toolbar");
+                }
+            }
+            if (!scrollAndPaint(0)) return fail("Could not return to the document origin");
+            for (const auto& call : draw().images)
+                if (call.image.width() == 2400 && call.image.height() == depth)
+                    return fail("Glass kept a previous color at the document origin");
+        }
+    }
+    // The first jump lands on artwork that CEF has never painted. A
+    // pre-blurred color extension flattens its alternating horizontal bands
+    // even with the user's frost setting at zero.
+    preferences.showFavoritesBar = false;
+    preferences.refractiveGlassToolbar = true;
+    app.setViewport(1200, 800);
+    if (!until([&] { return frameIs(1200, 756); })) return fail("Glass viewport did not settle");
+    app.executeActiveTabJs("stripeFixture.style.cssText='position:absolute;top:2100px;left:25%;width:50%;"
+                           "height:240px;background:repeating-linear-gradient(#1376ed,#ed5213 8px,#1376ed 16px)'");
+    if (!scrollAndPaint(2100) || !until([&] { return hasBlueRow(1512, 2); }))
+        return fail("Unseen artwork did not reach the toolbar");
+    auto sharpReflection = [&] {
+        for (const auto& call : draw().images) {
+            if (call.image.width() != 2400 || call.image.height() != stripHeight) continue;
+            const auto px = call.image.pixels();
+            int low = 255, high = -255;
+            for (int row = 0; row < stripHeight; ++row) {
+                const int i = (row * 2400 + 1200) * 4;
+                const int chroma = int(px[i+2]) - px[i];
+                low = std::min(low, chroma);
+                high = std::max(high, chroma);
+            }
+            return low < -120 && high > 120;
+        }
+        return false;
+    };
+    if (!until(sharpReflection)) return fail("Liquid Glass switched to diffuse blur over an unseen image");
+    if (!scrollAndPaint(0)) return fail("Could not restore the document origin");
+    preferences.refractiveGlassToolbar = originalGlass;
+    app.executeActiveTabJs("document.body.style.background='';");
     app.executeActiveTabJs("document.getElementById('pullFixture')?.remove(); document.getElementById('stripeFixture')?.remove(); document.body.style.minHeight='';");
     preferences.showFavoritesBar = true;
     app.setViewport(1200, 800);
     if (!until([&] { return frameIs(1200, 720); })) return fail("Could not restore favorites after the pull fixture");
+    // The clip moves each frame, but the live document should only see the endpoints.
+    auto slideSidebar = [&](bool open, int frames) {
+        app.setSidebarOpen(open);
+        float previous = bar.sidebarInset;
+        for (int i = 0; i < frames; ++i) {
+            app.tick(1.f / 60);
+            const auto frame = draw();
+            if (open ? bar.sidebarInset < previous : bar.sidebarInset > previous) return false;
+            previous = bar.sidebarInset;
+            const auto page = std::find_if(frame.images.begin(), frame.images.end(), [](const auto& image) {
+                return image.image.height() == 1440 && image.image.width() >= 1920;
+            });
+            if (page == frame.images.end() || page->frame.w != page->image.width() * .5f ||
+                std::abs(page->frame.x - bar.sidebarInset) > .5f ||
+                std::abs(page->style.clipRect.z + page->frame.x - 1200) > .5f) return false;
+            if (page->frame.w != 1200 && !(page->frame.w == 960 && (!open || i >= 20))) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return true;
+    };
+    if (!slideSidebar(true, 23) || !until([&] { return frameIs(960, 720); }))
+        return fail("Opening sidebar resized the live page during the slide");
+    if (!slideSidebar(false, 23) || !until([&] { return frameIs(1200, 720); }))
+        return fail("Closing sidebar submitted intermediate page widths");
+    if (!slideSidebar(true, 7) || !slideSidebar(false, 23) || !frameIs(1200, 720))
+        return fail("Reversing sidebar disturbed the full-width page");
     app.setSidebarOpen(true, true);
     if (!until([&] { return frameIs(960, 720); })) return fail("Sidebar and favorites must compose");
     hit(262, 66);
@@ -1624,6 +2177,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     magnify(ScrollPhase::Began,0);
     magnify(ScrollPhase::Changed,-.02f);
     magnify(ScrollPhase::Changed,-.65f);
+    if (!bar.overviewActive || has(draw(), "Search Tabs"))
+        return fail("Search Tabs should stay hidden while holding the grid");
     magnify(ScrollPhase::Ended,0);
     if (!app.isTabOverviewOpen()) return fail("Inward pinch on Start Page should commit overview");
     for (int i=0;i<20;++i) app.tick(.016f);
@@ -1643,6 +2198,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (!overviewAddCard(draw())) return fail("Clearing overview search should restore the add-card");
     magnify(ScrollPhase::Began,0);
     magnify(ScrollPhase::Changed,.02f);
+    if (has(draw(), "Search Tabs")) return fail("Spreading the selected card should hide Search Tabs immediately");
     magnify(ScrollPhase::Changed,.85f);
     magnify(ScrollPhase::Ended,0);
     if (app.isTabOverviewOpen()) return fail("Outward pinch should exit overview");

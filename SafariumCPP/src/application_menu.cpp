@@ -33,7 +33,7 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
     auto profile = profile_;
     profile->notifications.enableNativeNotifications();
     profile->aiGate->start();
-    installApplicationMenu();
+    applyAppAppearance();
 
     AppLifecycleConfig lifecycle;
     lifecycle.keepAliveWithoutWindows = true;
@@ -125,7 +125,27 @@ void SafariumApp::openBrowserProfileImport(const std::string& browser) {
     beginProfileImport(selectedBrowserProfiles_.front().directory);
 }
 
+#ifdef __APPLE__
+void applyMacAppAppearance(const std::string& name, bool stockIcon);
+#endif
+
+void SafariumApp::applyAppAppearance() {
+    const auto& prefs = settingsStore_.data();
+    const auto name = prefs.effectiveAppName();
+    if (!profile_->nativeLifecycle) return;
+#ifdef __APPLE__
+    applyMacAppAppearance(name, prefs.useStockSafariAppIcon);
+#endif
+    for (auto* window : profile_->browserWindows) {
+        if (window->privateLocked_ || window->auxiliaryWindow_ != AuxiliaryWindow::None) continue;
+        window->windowCfg_.title = name + (window->privateMode_ ? " — Private Browsing" : "");
+        window->setWindowTitle(window->windowCfg_.title);
+    }
+    installApplicationMenu();
+}
+
 void SafariumApp::installApplicationMenu() {
+    const auto name = settingsStore_.data().effectiveAppName();
     std::weak_ptr<BrowserProfile> weak = profile_;
     auto active = [weak]() -> SafariumApp* {
         auto profile = weak.lock();
@@ -214,19 +234,19 @@ void SafariumApp::installApplicationMenu() {
         state.enabled = !host.empty();
         state.title = host.empty() ? "Settings for This Website…" : "Settings for " + host + "…";
     };
-    auto quit = role("Quit Safarium", MenuBarRole::QuitApp, key("q"));
+    auto quit = role("Quit " + name, MenuBarRole::QuitApp, key("q"));
     quit.onAction = [] { requestApplicationQuit(); };
     AppMenuBar menu;
-    menu.menus.push_back({"app", "Safarium", MenuBarRole::AppMenu, {
-        role("About Safarium", MenuBarRole::About),
-        settings("Safarium Extensions…", 4), separator,
+    menu.menus.push_back({"app", name, MenuBarRole::AppMenu, {
+        role("About " + name, MenuBarRole::About),
+        settings(name + " Extensions…", 4), separator,
         settings("Settings…", 0, key(","), "gearshape"),
         item("Privacy Report…", [](SafariumApp& app) { app.setPrivacySheetOpen(true); }, {}, "shield.lefthalf.filled"),
         settings("Privacy Settings…", 2, {}, "shield.lefthalf.filled"), separator,
         website, item("Clear History…", [](SafariumApp& app) { app.setClearHistorySheetOpen(true); }), separator,
 #ifdef __APPLE__
         role("Services", MenuBarRole::ServicesSubmenu), separator,
-        role("Hide Safarium", MenuBarRole::HideApp, key("h")),
+        role("Hide " + name, MenuBarRole::HideApp, key("h")),
         role("Hide Others", MenuBarRole::HideOthers, key("h", false, true)),
         role("Show All", MenuBarRole::ShowAll), separator,
 #endif
@@ -507,7 +527,7 @@ void SafariumApp::installApplicationMenu() {
     window.push_back(separator);
     window.push_back(role("Bring All to Front", MenuBarRole::BringAllToFront));
     menu.menus.push_back({"window", "Window", MenuBarRole::WindowsMenu, std::move(window)});
-    menu.menus.push_back({"help", "Help", MenuBarRole::HelpMenu, {settings("Safarium Settings…", 0)}});
+    menu.menus.push_back({"help", "Help", MenuBarRole::HelpMenu, {settings(name + " Settings…", 0)}});
 
     MenuBarStyleConfig style;
     style.preferGlobalMenuOnLinux = true;

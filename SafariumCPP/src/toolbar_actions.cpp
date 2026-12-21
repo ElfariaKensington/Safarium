@@ -121,6 +121,7 @@ void SafariumApp::toolbarAction(ToolbarItem item) {
         privacyWebsiteButton_.blur();
         privacyReportButton_.frame = {};
         privacyWebsiteButton_.frame = {};
+        protectionSwitch_.blur();
         protectionSwitch_.frame = {};
         privacyPopupHit_ = {};
         privacyPopoverOpen_ = true;
@@ -243,8 +244,14 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
         label("Private Browsing — Never Logged", 26, y + 12, 11.5f, FontWeight::Semibold, purple);
         y += 34.f;
     }
-    protectionSwitch_.frame = {};
+    if (!web) protectionSwitch_.frame = {};
     if (web) {
+        // Seed the current site's value without playing a transition on open.
+        if (protectionSwitch_.frame.w <= 0) {
+            protectionSwitch_.animated = false;
+            protectionSwitch_.setValue(enabled);
+            protectionSwitch_.animated = !prefersReducedMotion();
+        }
         label("Privacy Protections", 16, y + 14, 13.5f, FontWeight::Medium, tc.textPrimary);
         protectionSwitch_.overlay = true;
         protectionSwitch_.frame = {b.right() - 62, b.y + y + 3, 46, 22};
@@ -254,7 +261,8 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
         protectionSwitch_.config.knobHeight = 18;
         protectionSwitch_.config.onTrackColor = tc.accentBlue;
         protectionSwitch_.config.showOnOffLabels = true;
-        if (!protectionSwitch_.state().pressed) protectionSwitch_.setValue(enabled);
+        if (!protectionSwitch_.state().pressed && protectionSwitch_.value() != enabled)
+            protectionSwitch_.setValue(enabled);
         protectionSwitch_.continuous = false;
         protectionSwitch_.onCommit = [this](bool active) {
             if (bar_.selected < 0 || bar_.selected >= int(bar_.tabs.size())) return;
@@ -268,7 +276,16 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
                 webTabs_[bar_.selected].tab->reload();
             privacyScroll_ = 0;
         };
+        const auto glassStart = out.glassOverlay.size();
         protectionSwitch_.draw(c, out);
+        if (out.glassOverlay.size() > glassStart) {
+            // The switch track is overlay UI. Composite the library's lens
+            // after it so it refracts the track instead of sitting underneath.
+            auto lens = out.glassOverlay.back();
+            out.glassOverlay.pop_back();
+            DrawList::ScopedOverlayGroup aboveTrack(out, DrawList::OverlayLayer::Popover);
+            out.glassOverlay.push_back(lens);
+        }
         y += 38.f;
     }
     const Vec4 hairline = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, 0.11f) : Vec4::rgba(0.f, 0.f, 0.f, 0.085f);

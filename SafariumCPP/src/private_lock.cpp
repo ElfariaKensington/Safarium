@@ -161,7 +161,7 @@ void SafariumApp::unlockPrivateWindow(bool animated) {
     privateResignTime_.reset();
     privateLockExit_.snap(animated && !prefersReducedMotion()?1.f:0.f);
     if(privateLockExit_.value>0) privateLockExit_.animateTo(0,.28f);
-    windowCfg_.title="Safarium — Private Browsing";
+    windowCfg_.title=settingsStore_.data().effectiveAppName() + " — Private Browsing";
     setWindowTitle(windowCfg_.title);
     setAccessibilityNodes(std::move(privateSavedAccessibility_));
     if(profile_->nativeLifecycle) refreshApplicationMenuBar();

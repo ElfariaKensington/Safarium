@@ -366,21 +366,21 @@ elseif(UNIX)
     target_compile_options(SafariumCPP PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 endif()
 
-add_custom_command(TARGET SafariumCPP POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${SAFARIUM_SHADER_FILE}"
-        "$<TARGET_FILE_DIR:SafariumCPP>/"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/Assets/Components"
-        "$<TARGET_FILE_DIR:SafariumCPP>/Assets/Components"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/AppIcon.icns"
-        "$<TARGET_FILE_DIR:SafariumCPP>/Assets/AppIcon.icns"
-    COMMENT "Copying LiquidGlass shader and SafariShell components"
-)
-
 if(APPLE)
-    target_compile_definitions(SafariumCPP PRIVATE SAFARIUM_BUNDLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../build/Safarium.app")
+    include(cmake/MacBundle.cmake)
+else()
+    add_custom_command(TARGET SafariumCPP POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${SAFARIUM_SHADER_FILE}"
+            "$<TARGET_FILE_DIR:SafariumCPP>/"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/Assets/Components"
+            "$<TARGET_FILE_DIR:SafariumCPP>/Assets/Components"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Resources/AppIcon.icns"
+            "$<TARGET_FILE_DIR:SafariumCPP>/Assets/AppIcon.icns"
+        COMMENT "Copying LiquidGlass shader and SafariShell components"
+    )
 endif()
 include(cmake/DistractionScripts.cmake)
 include(cmake/FullscreenVideo.cmake)
@@ -445,8 +445,11 @@ if(BUILD_TESTING)
             add_executable(SafariumLiveTabTests tests/live_tabs.cpp ${SAFARIUM_RUNTIME_SOURCES})
             target_include_directories(SafariumLiveTabTests PRIVATE src "${BROWSER_CORE}"
                 "${SAFARIUM_CEF_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}")
-            target_compile_definitions(SafariumLiveTabTests PRIVATE
-                SAFARIUM_BUNDLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../build/Safarium.app")
+            add_dependencies(SafariumLiveTabTests SafariumCPP)
+            add_custom_command(TARGET SafariumLiveTabTests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SAFARIUM_SHADER_FILE}"
+                    "$<TARGET_FILE_DIR:SafariumLiveTabTests>/"
+                VERBATIM)
             target_link_libraries(SafariumLiveTabTests PRIVATE LiquidGlass SQLite3::SQLite3 "${_safarium_cef_wrapper_target}"
                 "-framework Security" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-weak_framework ScreenCaptureKit")
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.

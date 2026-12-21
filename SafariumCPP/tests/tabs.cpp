@@ -1,4 +1,6 @@
 #include "trackpad_replay_cases.hpp"
+#include "toolbar_rows_cases.hpp"
+#include "default_toolbar_reflection.hpp"
 #include "video_overlay_cases.hpp"
 #include "swipe_navigation_cases.hpp"
 #include "page_pinch_cases.hpp"
@@ -22,6 +24,7 @@ int main() {
     runElasticScrollTests();
     runDistractionDustTests();
     runTrackpadReplayTests();
+    runToolbarRowsTests();
     runVideoOverlayTests();
     runWebsiteDataTests();
     runSwipeNavigationTests();
@@ -32,6 +35,59 @@ int main() {
     auto check = [&](bool good, const char* what) {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
+    {
+        using safarium::DefaultToolbarReflection;
+        // Swap the two halves without changing the strip's average color.
+        auto split = [](bool reverse) {
+            std::vector<uint8_t> pixels(32 * 16 * 4, 255);
+            for (int i = 0; i < 32 * 16; ++i) {
+                const bool blue = (i % 32 < 16) == reverse;
+                pixels[4*i + (blue ? 0 : 2)] = 0;
+                pixels[4*i + 1] = 0;
+            }
+            return Image::fromPixels(32, 16, pixels);
+        };
+        const Image initial = split(false), swapped = split(true);
+        auto transition = [&](int hz) {
+            DefaultToolbarReflection reflection;
+            DrawList frame;
+            Vec4 top, fill;
+            auto draw = [&](int tick, bool dark) {
+                frame.clear();
+                top = Vec4::hex(dark ? 0 : 0xffffff);
+                fill = DefaultToolbarReflection::tint(top, dark);
+                reflection.update(float(tick) / hz, top, fill, dark ? swapped : initial,
+                                  {0, 0, 16, 8}, frame);
+            };
+            draw(0, false);
+            check(frame.images.empty() && top.x == 1, "Default starts at the page color");
+            reflection.stripChanged();
+            draw(1, true);
+            check(top.x > .8f && top.x < 1 && fill.w > .66f && fill.w < .82f,
+                  "Default eases brightness and opacity together");
+            check(frame.images.size() == 1, "Default eases local reflection changes");
+            if (!frame.images.empty()) {
+                const auto px = frame.images.front().image.pixels();
+                check(px[0] > px[2] && px[2] > 0 && px[4] < px[6] && swapped.pixels()[0] == 0,
+                      "Default preserves local colors and leaves the page strip untouched");
+            }
+            for (int i = 2; i <= hz/10; ++i) draw(i, true);
+            const float after100ms = top.x;
+            reflection.stripChanged();
+            draw(hz/10 + 1, false);
+            check(std::abs(top.x - after100ms) < .2f, "Scroll reversal stays continuous");
+            for (int i = hz/10 + 2; i <= hz/2; ++i) draw(i, false);
+            check(frame.images.empty() && top.x > .999f, "Default returns to the original strip at rest");
+            reflection.reset();
+            draw(hz/2 + 1, true);
+            check(frame.images.empty() && !top.x && fill.w == .82f,
+                  "Returning from Glass starts fresh with the current colors");
+            return after100ms;
+        };
+        const float at60 = transition(60), at120 = transition(120);
+        check(at60 > .1f && at60 < .3f && std::abs(at60 - at120) < .0001f,
+              "Default reflection timing is independent of display refresh rate");
+    }
     {
         ElementContext context{};
         context.showButtonFocusRings = false;
@@ -447,6 +503,50 @@ int main() {
     previewPointer(previews.tabRect(1).center());
     previews.tick(.7f);
     check(previews.previewTab() == -1, "Active compact tab has no preview");
+    {
+        BrowserToolbar nav;
+        safarium::ToolbarCustomizationStore store(false, false);
+        nav.customization = &store;
+        nav.canGoBack = false;
+        nav.extensions.buttons.resize(2);
+        auto& group = nav.navigationGroup();
+        nav.layout(1200, 800);
+        const float rest = nav.extensions.frame.x;
+        check(group.frame.w == 0, "Empty history starts without a navigation capsule");
+        nav.canGoBack = true;
+        nav.layout(1200, 800);
+        nav.tick(.05f);
+        const float mid = group.frame.w;
+        check(mid > 0 && mid < 36 && nav.extensions.frame.x > rest && nav.extensions.frame.x < rest + 43.5f,
+              "Extensions glide with the appearing Back button");
+        for (int i = 0; i < 26; ++i) {
+            nav.layout(1200, 800);
+            nav.tick(1.f / 120);
+        }
+        check(group.frame.w == 36 && group.buttons.size() == 1 && nav.extensions.frame.x == rest + 43.5f,
+              "Repeated layout does not restart navigation reflow");
+        nav.canGoForward = true;
+        nav.tick(.06f); // A history callback can precede the next paint.
+        const float expanded = group.frame.w;
+        check(expanded > 36 && expanded < 74 && group.cell(0).w >= 36 && group.cell(0).w <= 37 &&
+              group.hit(group.cell(1).center()) == 1, "Back remains anchored while Forward expands");
+        nav.canGoForward = false;
+        nav.layout(1200, 800);
+        check(group.frame.w == expanded && group.hit(group.cell(1).center()) == -1,
+              "Reversal keeps presentation width but disarms Forward immediately");
+        nav.tick(.04f);
+        check(group.frame.w < expanded && group.frame.w > 36, "Forward retracts continuously");
+        nav.canGoBack = false;
+        nav.layout(1200, 800);
+        nav.tick(.26f);
+        check(group.frame.w == 0 && group.buttons.empty() && nav.extensions.frame.x == rest,
+              "Navigation leaves no gap when hidden");
+        nav.setReducedMotion(true);
+        nav.canGoForward = true;
+        nav.layout(1200, 800);
+        check(group.frame.w == 74 && group.hit(group.cell(0).center()) == -1 &&
+              group.hit(group.cell(1).center()) == 1, "Reduced motion snaps to the correct enabled arrows");
+    }
     // Swift CustomizeToolbarSheetView: action capsules keep the store's order and use the same hit targets.
     using Item = safarium::ToolbarItem;
     safarium::ToolbarCustomizationStore customization(false, false);
@@ -596,12 +696,12 @@ int main() {
         for (int f = 0; f < 25; ++f) dropBar.tick(0.016f);
         check(dropBar.externalDragMorph() > 0.98f, "Leaving target window morphs pill smoothly back to preview card");
 
-        // 5. Source Compact bar preserves reflowed dragSlots_ inside onTabDetach (no snap-back narrow).
+        // 5. Compact tabs keep their captured widths until the drop commits.
         BrowserToolbar srcBar;
         srcBar.canGoBack = false;
         srcBar.tabs = {{"A", "https://a.example"}, {"B", "https://b.example"}, {"C", "https://c.example"}};
         srcBar.layout(1200, 800);
-        const float staleWidth0 = srcBar.tabRect(0).w;
+        const float initialWidth0 = srcBar.tabRect(0).w;
         float capturedWidth0 = 0.f;
         bool detachedCalled = false;
         srcBar.onTabDetach = [&](int idx, Vec2) {
@@ -619,8 +719,35 @@ int main() {
         sendPtr(InputEvent::MouseMove, {tab2Center.x, tab2Center.y + 80.f});
         for (int f = 0; f < 20; ++f) srcBar.tick(0.016f);
         sendPtr(InputEvent::MouseUp, {tab2Center.x, tab2Center.y + 80.f});
-        check(detachedCalled && capturedWidth0 > staleWidth0 + 10.f,
-              "Source Compact bar preserves widened dragSlots_ during onTabDetach instead of snapping narrow");
+        check(detachedCalled && capturedWidth0 == initialWidth0,
+              "Detach reflow starts from the original tab width");
+
+        for (int count : {2, 4}) {
+            srcBar.tabs.resize(count);
+            srcBar.layout(1200, 800);
+            const auto before = srcBar.captureVisualTabRects();
+            const Vec2 last = before.back().center();
+            sendPtr(InputEvent::MouseDown, last);
+            for (Vec2 point : {Vec2{last.x, last.y + 100.f}, before.front().center(), last}) {
+                const bool draggingOut = point.y > last.y + 50.f;
+                sendPtr(InputEvent::MouseMove, point);
+                for (int f = 0; f < 40; ++f) {
+                    srcBar.tick(.016f);
+                    const auto current = srcBar.captureVisualTabRects();
+                    for (int i = 0; i < count - 1; ++i)
+                        check(current[i].w == before[i].w, "Drag out and reentry preserve each neighbor width");
+                }
+                if (draggingOut) {
+                    const auto current = srcBar.captureVisualTabRects();
+                    const Rect vt = srcBar.visualTrackRect();
+                    check(std::abs(vt.x - current.front().x) < 1.f &&
+                              std::abs(vt.right() - current[count - 2].right()) < 1.f,
+                          "Dragging a tab outside shrinks the compact track tightly around the remaining tabs");
+                }
+            }
+            sendPtr(InputEvent::MouseUp, last);
+            srcBar.tick(.4f);
+        }
 
         // 6. SeparateStrip external drop gap, drop reflow, and MouseUp-only close button.
         BrowserToolbar sepBar;
@@ -778,6 +905,80 @@ int main() {
         send(field, KeyCode::ForwardDelete, 0, true, false, false, false);
         check(field.value() == "https://", "Option+ForwardDelete deletes selection");
 
+        {
+            BrowserToolbar controls;
+            controls.layout(1200, 800);
+            ElementContext context{};
+            context.vpW = 1200;
+            context.vpH = 800;
+            Renderer renderer;
+            auto lights = [&](float dt) {
+                controls.tick(dt);
+                DrawList frame;
+                controls.draw(context, frame, renderer);
+                std::vector<UIRectCmdGPU> result;
+                for (auto& r : frame.uiMainRects)
+                    if (r.isCircleOrSoft >= 4 && r.isCircleOrSoft <= 7) result.push_back(r);
+                return result;
+            };
+            auto move = InputEvent::signal(InputEvent::MouseMove);
+            move.x = 72; move.y = 26;
+            controls.input(move);
+            auto hot = lights(.15f);
+            check(hot.size() == 3 && hot[0].isCircleOrSoft == 5 && hot[1].isCircleOrSoft == 6 &&
+                  hot[2].isCircleOrSoft == 7 && hot[0].w == 14 && hot[1].w == 14 && hot[2].w == 16 &&
+                  hot[2].x + hot[2].w / 2 == 72, "Window symbols appear together and only the hovered light grows");
+            move.y = 72;
+            controls.input(move);
+            auto fading = lights(.05f);
+            check(fading.size() == 6 && fading.back().fillColor.w > 0 && fading.back().fillColor.w < 1,
+                  "Window symbols fade on pointer exit");
+            auto idle = lights(.2f);
+            check(idle.size() == 3 && idle.back().w == 14 && idle.back().isCircleOrSoft == 4,
+                  "Window lights return to rest");
+            controls.lights.visible = false;
+            check(lights(.1f).empty() && hitTestTrafficLights({72, 26}, controls.lights) == -1,
+                  "Native window buttons have no rendered or interactive duplicate");
+        }
+        for (auto layout : {"compact", "separate", "vertical"}) {
+            BrowserToolbar tb;
+            tb.tabLayout = layout;
+            tb.canGoBack = true;
+            tb.tabs.front().address = "https://example.test/";
+            tb.layout(1200, 800);
+            for (auto group : {&tb.sidebarGroup(), &tb.navigationGroup(), &tb.actionGroup()})
+                for (auto& button : group->buttons)
+                    check(button.pressedTint > button.hoverTint, "Toolbar presses are stronger than hover");
+            const auto tab = tb.tabRect(0);
+            float x = tb.tabLayout == "compact" ? tabControls(tab).reload : tab.right() - 20;
+            ElementContext ctx{}; ctx.vpW = 1200; ctx.vpH = 800; ctx.windowActive = true;
+            Renderer renderer;
+            auto pressed = [&](auto type, float px) {
+                auto e = InputEvent::signal(type);
+                e.x = px; e.y = tab.center().y;
+                tb.input(e);
+                tb.tick(.016f);
+                DrawList frame;
+                tb.draw(ctx, frame, renderer);
+                for (const auto& r : frame.uiMainRects)
+                    if (r.w == 20 && r.h == 20 && std::abs(r.x + 10 - x) < .1f) return true;
+                return false;
+            };
+            check(!pressed(InputEvent::MouseMove, x) && pressed(InputEvent::MouseDown, x),
+                  "Reload shows a local press on mouse down");
+            check(!pressed(InputEvent::MouseMove, x - 60) && pressed(InputEvent::MouseMove, x),
+                  "Reload disarms and rearms on drag");
+            check(!pressed(InputEvent::MouseUp, x), "Reload clears on release");
+            tb.pageLoading = true;
+            check(pressed(InputEvent::MouseDown, x) && !pressed(InputEvent::Cancel, x),
+                  "Stop clears on cancellation");
+            tb.pageLoading = false;
+            tb.pageItems = {{"Reload Page", 1}};
+            x = tb.tabLayout == "compact" ? tabControls(tab).page : tab.x + 20;
+            check(!pressed(InputEvent::MouseDown, x) && tb.menuOpen() && !pressed(InputEvent::MouseUp, x),
+                  "Page menu opens without a circular background behind the three lines");
+        }
+
         // Regression: BrowserToolbar tabs emit zero HDR press shine on mouse-down (standalone & compact).
         auto checkNoTabPressShine = [&](BrowserToolbar& tb, const char* label) {
             tb.layout(1200, 800);
@@ -816,9 +1017,73 @@ int main() {
         sheet.draw(mc, dl3);
         check(!sheet.isRendered(), "Completed ModalSheet close animation stops rendering");
 
+        // An address popover owns its gesture until release, even when
+        // content fits or the pointer crosses into the page during momentum.
+        {
+            BrowserToolbar panel;
+            panel.tabs = {{"Journal", "https://journal.example.org"}};
+            panel.drawAddressContent = [](const ElementContext&, DrawList&, Rect) {};
+            panel.layout(1200, 800);
+            panel.addressPanelHeight = 360;
+            panel.focusAddress();
+            panel.tick(.3f);
+            const auto center = panel.addressPanel().center();
+            using P = ScrollPhase;
+            auto wheel = [&](float dy, P phase, bool inside = true) {
+                auto e = InputEvent::signal(InputEvent::Scroll);
+                e.x = inside ? center.x : 50.f;
+                e.y = center.y;
+                e.precise = phase != P::Unspecified;
+                e.phase = phase;
+                e.dy = dy;
+                return panel.input(e);
+            };
+            auto y = [&] { return panel.addressPanelScrollY(); };
+            check(wheel(100, P::Began) && y() < -20 && y() > -100, "Fitted panel resists a top pull");
+            const float held = y();
+            panel.tick(.25f);
+            check(y() == held && wheel(5, P::Changed, false) && y() < held, "Trackpad owns stretch while held");
+            check(wheel(0, P::Ended, false), "Release outside still returns to the panel");
+            panel.tick(.08f);
+            check(y() < 0 && y() > held, "Recoil animates back without snapping");
+            panel.tick(.7f);
+            check(y() == 0 && panel.editing(), "Panel settles without losing focus");
+            check(!wheel(-50, P::Began, false) && !wheel(-50, P::Changed) && !wheel(0, P::Ended),
+                  "A page gesture stays on the page when crossing the popover");
+            check(wheel(-48, P::Unspecified) && y() > 0 && y() < 48, "Wheel stretches the lower edge");
+            panel.tick(1.f);
+            check(y() == 0, "Phase-less wheel gets an automatic release");
+            panel.addressPanelHeight = 660;
+            wheel(-75, P::Began);
+            check(y() == 75, "In-bounds scroll follows the pointer exactly");
+            wheel(-65, P::Changed);
+            check(y() > 100 && y() < 140, "Only the distance beyond the lower edge stretches");
+            wheel(0, P::Cancelled);
+            panel.tick(1.f);
+            check(y() == 100, "Cancelled overscroll settles at the bounded position");
+            wheel(20, P::Began);
+            wheel(0, P::Ended);
+            check(wheel(-60, P::MomentumBegan, false) && y() > 100, "Momentum hits the panel edge outside its frame");
+            wheel(0, P::MomentumEnded, false);
+            panel.tick(1.f);
+            check(y() == 100, "Momentum rebound settles at the lower edge");
+            panel.input(InputEvent::signal(InputEvent::FocusLost));
+            panel.input(InputEvent::signal(InputEvent::FocusGained));
+            check(y() == 0, "Focus loss clears panel scrolling");
+            panel.setReducedMotion(true);
+            check(wheel(-140, P::Began) && y() == 100, "Reduced motion scrolls without rubber banding");
+            wheel(0, P::Ended);
+            auto escape = InputEvent::signal(InputEvent::KeyDown);
+            escape.keyCode = KeyCode::Escape;
+            panel.input(escape);
+            panel.focusAddress();
+            check(y() == 0, "Reopened panel starts at rest");
+        }
+
         // Regression: Address bar panel passes dark toolbar context, translucent Liquid Glass, and wheel scroll to content.
         BrowserToolbar popBar;
         popBar.tabs = {{"GitHub", "https://github.com"}};
+        popBar.addressPanelHeight = 800.f;
         popBar.layout(1200, 800);
         bool callbackSawDark = false;
         bool callbackSawScroll = false;
@@ -829,21 +1094,66 @@ int main() {
             if (ev.type == InputEvent::Scroll) callbackSawScroll = true;
         };
         popBar.focusAddress();
-        popBar.tick(0.30f);
         {
             ElementContext dc{}; dc.vpW = 1200; dc.vpH = 800; dc.windowActive = true; dc.darkMode = true;
-            DrawList dl; Renderer dummy;
+            DrawList opening, dl; Renderer dummy;
+            popBar.tick(.03f);
+            popBar.draw(dc, opening, dummy);
+            popBar.tick(.30f);
             popBar.draw(dc, dl, dummy);
             check(callbackSawDark, "Address bar panel forwards toolbar darkMode to content callback");
+            const auto priority = static_cast<uint8_t>(DrawList::OverlayLayer::Popover);
             check(!dl.glassOverlay.empty() && dl.glassOverlay.back().menuSurface == 1u &&
-                  dl.glassOverlay.back().fillColor.w < 0.45f,
-                  "Address bar panel uses translucent Liquid Glass menu surface");
+                  dl.overlayPriorityAtGlass(dl.glassOverlay.size() - 1) == priority &&
+                  dl.glassOverlay.back().fillColor.w < .45f && dl.glassOverlay.back().blurMix == 1.f,
+                  "Address bar uses a fully frosted translucent popover");
+            check(!dl.glassOverlay.empty() && dl.glassOverlay.back().rimHighlightAmount > 0 &&
+                  dl.glassOverlay.back().clipRect.z == 0 && dl.uiOverlayRects.empty(),
+                  "The glass silhouette owns the rim and unclipped shadow without extra strokes");
+            check(!opening.glassOverlay.empty() && !dl.glassOverlay.empty() &&
+                  opening.glassOverlay.back().transparency > 0 && opening.glassOverlay.back().transparency < 1 &&
+                  dl.glassOverlay.back().transparency == 0 && dl.glassOverlay.back().shadowAlpha > 0 &&
+                  opening.glassOverlay.back().shadowAlpha == dl.glassOverlay.back().shadowAlpha,
+                  "The panel and shadow fade together exactly once");
+            ElementContext light = dc;
+            light.darkMode = false;
+            light.optRim = light.optShadow = 0;
+            DrawList plain;
+            popBar.draw(light, plain, dummy);
+            check(!plain.glassOverlay.empty() && plain.glassOverlay.back().fillColor.x > .9f &&
+                  plain.glassOverlay.back().rimHighlightAmount == 0 && plain.glassOverlay.back().shadowAlpha == 0 &&
+                  plain.uiOverlayRects.empty(), "Light popover respects disabled rim and shadow");
             Rect panel = popBar.addressPanel();
             auto mv = InputEvent::signal(InputEvent::MouseMove); mv.x = panel.center().x; mv.y = panel.center().y;
             popBar.input(mv);
             auto sc = InputEvent::signal(InputEvent::Scroll); sc.x = panel.center().x; sc.y = panel.center().y; sc.dy = -24.f;
             popBar.input(sc);
             check(callbackSawScroll, "Address bar panel delivers wheel scroll to content callback");
+
+            auto escape = InputEvent::signal(InputEvent::KeyDown);
+            escape.keyCode = KeyCode::Escape;
+            popBar.input(escape);
+            auto panelOpacity = [&] {
+                DrawList frame;
+                popBar.draw(dc, frame, dummy);
+                return frame.glassOverlay.empty() ? 0.f : 1.f - frame.glassOverlay.back().transparency;
+            };
+            popBar.tick(.08f);
+            const float halfway = panelOpacity();
+            check(!popBar.editing() && halfway > .4f && halfway < .6f,
+                  "Address exit releases input immediately and fades over the full slide");
+            popBar.focusAddress();
+            check(std::abs(panelOpacity() - halfway) < .001f, "Refocus reverses in place");
+            popBar.tick(.08f);
+            check(panelOpacity() == 1.f, "Reversed address slide completes");
+            popBar.input(escape);
+            popBar.tick(.16f);
+            check(panelOpacity() == 0.f, "Address exit settles");
+            popBar.focusAddress();
+            popBar.tick(.08f);
+            check(panelOpacity() > .4f && panelOpacity() < .6f, "Address entry matches exit timing");
+            popBar.setReducedMotion(true);
+            check(panelOpacity() == 1.f, "Reduced motion skips the remaining address slide");
         }
 
         // Regression: Tab thumbnail meaningfulness, downscaling, disk PNG persistence, and Overview card title fitting.

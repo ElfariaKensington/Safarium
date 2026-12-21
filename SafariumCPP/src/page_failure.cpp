@@ -123,7 +123,7 @@ bool PageFailureState::takeRecovery() {
     if (!recovery_ || error_) return false;
     if (*recovery_ != WebRenderTermination::EvictedForMemory) {
         lastRecovery_ = Clock::now();
-        bannerExpiry_ = *lastRecovery_ + std::chrono::seconds(8);
+        bannerShownAt_ = *lastRecovery_;
         banner_ = Banner::CrashReload;
     }
     recovery_.reset();
@@ -131,10 +131,11 @@ bool PageFailureState::takeRecovery() {
 }
 
 void PageFailureState::setResponsive(bool responsive) {
-    if (!responsive && !error_) {
+    if (!responsive && !error_ && banner_ != Banner::Unresponsive) {
+        bannerShownAt_ = Clock::now();
         banner_ = Banner::Unresponsive;
         pressed_ = Button::None;
-    } else if (banner_ == Banner::Unresponsive) {
+    } else if (responsive && banner_ == Banner::Unresponsive) {
         dismissBanner();
     }
 }
@@ -145,7 +146,7 @@ void PageFailureState::dismissBanner() {
 }
 
 PageFailureState::Banner PageFailureState::visibleBanner() const {
-    if (banner_ == Banner::CrashReload && Clock::now() >= bannerExpiry_) return Banner::None;
+    if (banner_ == Banner::CrashReload && Clock::now() - bannerShownAt_ >= std::chrono::seconds(8)) return Banner::None;
     return banner_;
 }
 
@@ -180,6 +181,8 @@ void PageFailureState::drawBanner(const ElementContext& ctx, DrawList& out, Rend
     const auto kind = visibleBanner();
     if (kind == Banner::None || bounds.w <= 0) return;
     bounds.h = kBannerHeight;
+    const float age = std::chrono::duration<float>(Clock::now() - bannerShownAt_).count();
+    const ScopedPopoverTransform fade(out, {{}, 1.f, std::min(1.f, age / .16f)});
     const auto bg = ctx.darkMode ? Vec4::hex(0x29292c) : Vec4::hex(0xffffff);
     const auto ink = ctx.darkMode ? Vec4::hex(0xf2f2f2) : Vec4::hex(0x212121);
     const auto dim = ctx.darkMode ? Vec4::rgba(1, 1, 1, .38f) : Vec4::hex(0x9e9e9e);

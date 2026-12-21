@@ -2,6 +2,7 @@
 #include "described_extension_installation.hpp"
 #include <algorithm>
 #include <array>
+#include <cctype>
 
 namespace safarium {
 using namespace lg;
@@ -173,7 +174,8 @@ void SafariumApp::saveDescribedPreview() {
 }
 
 Rect SafariumApp::describedBannerBounds() const {
-    auto r=notifyBounds();return {r.x,r.bottom(),r.w,describedPreview_&&!webFullscreen_?58.f:0.f};
+    const auto cb = contentBounds();
+    return {cb.x, chromeBottom(), cb.w, describedPreview_ && !webFullscreen_ ? 58.f : 0.f};
 }
 bool SafariumApp::describedBannerInput(const InputEvent& e) {
     if(!describedPreview_) { describeBannerPress_ = 0; return false; }
@@ -206,14 +208,44 @@ void SafariumApp::drawDescribedBanner(const ElementContext& c,DrawList& out,cons
     out.uiMainRects.push_back(makeRectCmd(c,r,0,c.darkMode?Vec4::hex(0x252525):Vec4::hex(0xffffff)));
     out.uiMainRects.push_back(makeRectCmd(c,{r.x,r.bottom()-.5f,r.w,.5f},0,tc.separator));
     Rect badge{r.x+14,r.center().y-16,32,32};
-    out.uiMainRects.push_back(makeRectCmd(c,badge,8,Vec4::rgba(1,.62,.2,1)));
-    putTextCmd(c,out,"sf:puzzlepiece.extension.fill",badge.center().x,badge.center().y,15,FontWeight::Semibold,Vec4::hex(0xffffff),1);
+    std::string description = draft.plan.name + " " + draft.plan.summary;
+    for (char& ch : description) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    auto mentions = [&](std::initializer_list<const char*> words) {
+        return std::any_of(words.begin(), words.end(), [&](auto word) { return description.find(word) != std::string::npos; });
+    };
+    const bool media = mentions({"play", "media", "audio", "video", "music"});
+    const auto icon = media ? "sf:play.fill" : mentions({"color", "background", "theme", "dark", "red", "style"})
+        ? "sf:paintbrush.fill" : "sf:puzzlepiece.extension.fill";
+    out.uiMainRects.push_back(makeRectCmd(c, badge, 8, Vec4::rgba(.98f,.57f,.17f,1),
+        Vec4::rgba(1,1,1,c.darkMode?.16f:.28f), .5f, Vec4::rgba(.95f,.52f,.14f,.22f), 2, 1));
+    putTextCmd(c,out,icon,badge.center().x + (media ? 1.f : 0.f),badge.center().y,15,FontWeight::Semibold,Vec4::hex(0xffffff),1);
     describedBannerSave_={r.right()-84,r.center().y-14,72,28};
     describedBannerEdit_={describedBannerSave_.x-68,r.center().y-14,60,28};
-    Vec4 clip{badge.right()+12,r.y,describedBannerEdit_.x-badge.right()-24,r.h};
-    putTextCmd(c,out,draft.plan.name,badge.right()+12,r.y+19,13,FontWeight::Semibold,tc.textPrimary,0,1,clip);
-    putTextCmd(c,out,describedInstallError_.empty()?draft.plan.summary:describedInstallError_,badge.right()+12,r.y+37,11.5f,
-               FontWeight::Regular,describedInstallError_.empty()?tc.textSecondary:Vec4::hex(0xff3b30),0,1,clip);
+    const float x = badge.right() + 12;
+    const float width = describedBannerEdit_.x - 14 - x;
+    if (width > 16) {
+        const float titleWidth = std::min(width - 14, rendererRef_->measureTextWidth(draft.plan.name, 13.5f, FontWeight::Semibold));
+        putTextCmd(c,out,draft.plan.name,x,r.y+20,13.5f,FontWeight::Semibold,tc.textPrimary,0,1,{x,r.y,titleWidth,r.h});
+        const Rect title{x,r.y+11,titleWidth+14,18};
+        putTextCmd(c,out,"sf:chevron.right",x+titleWidth+9,r.y+20.5f,10.5f,FontWeight::Semibold,
+                   title.contains(c.mouse) ? tc.textPrimary : tc.textSecondary,1,1);
+        auto subtitle = draft.plan.summary;
+        const auto first = subtitle.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos) {
+            subtitle = subtitle.substr(first, subtitle.find_last_not_of(" \t\r\n") - first + 1);
+        } else if (draft.allowedSites.empty()) {
+            subtitle = "Website access is off. Click Edit to adjust access.";
+        } else {
+            subtitle = "Applies on ";
+            for (const auto& site : draft.allowedSites) {
+                if (site != *draft.allowedSites.begin()) subtitle += ", ";
+                subtitle += DescribedExtension::displayLabel(site);
+            }
+            subtitle += ".";
+        }
+        putTextCmd(c,out,describedInstallError_.empty()?subtitle:describedInstallError_,x,r.y+37,11.5f,
+                   FontWeight::Regular,describedInstallError_.empty()?tc.textSecondary:Vec4::hex(0xff3b30),0,1,{x,r.y,width,r.h});
+    }
     ControlState editSt{}, saveSt{};
     editSt.hovered = describedBannerEdit_.contains(c.mouse);
     editSt.pressed = editSt.hovered && describeBannerPress_ == 2;

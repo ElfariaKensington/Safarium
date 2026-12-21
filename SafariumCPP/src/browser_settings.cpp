@@ -59,7 +59,12 @@ std::filesystem::path BrowserSettingsStore::componentsDir() {
     _NSGetExecutablePath(nullptr, &size);
     std::vector<char> path(size);
     _NSGetExecutablePath(path.data(), &size);
-    std::filesystem::path executable(path.data());
+    const auto executable = std::filesystem::canonical(path.data());
+    const auto bin = executable.parent_path();
+    if (bin.filename() == "MacOS" && bin.parent_path().filename() == "Contents")
+        return bin.parent_path() / "Resources" / "Assets" / "Components";
+    if (std::filesystem::exists(bin / "Safarium.app"))
+        return bin / "Safarium.app/Contents/Resources/Assets/Components";
 #else
     auto executable = std::filesystem::read_symlink("/proc/self/exe");
 #endif
