@@ -1,0 +1,334 @@
+name: Build Desktop Apps (macOS, Windows & Linux)
+
+on:
+  push:
+    branches:
+      - main
+      - windows-cpp-port
+  pull_request:
+    branches:
+      - main
+      - windows-cpp-port
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to attach macOS, Windows & Linux artifacts to"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CEF_REPO: ElfariaKensington/cef
+  CEF_TAG: 158.0.6-g498e4ff-chromium-158.0.8127.89
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 (Safarium)
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Safarium
+        uses: actions/checkout@v4
+
+      - name: Select newest available Xcode
+        run: |
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          BEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$BEST_XCODE" && -d "$BEST_XCODE/Contents/Developer" ]]; then
+            echo "Selecting Xcode: $BEST_XCODE"
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version || true
+          swift --version
+
+      - name: Cache macOS CEF framework
+        uses: actions/cache@v4
+        with:
+          path: BrowserCore/third_party/cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-chromium-framework.sh') }}
+
+      - name: Build BrowserCore
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            brew install cmake ninja
+          fi
+          ./scripts/build-chromium-framework.sh --mode=cef
+
+      - name: Build and package Safarium.app (Release)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          SAFARIUM_CONFIG=release SAFARIUM_BUNDLE_COPY_ASSETS=1 SAFARIUM_NO_LAUNCH=1 ./scripts/run.sh
+          ditto -c -k --sequesterRsrc --keepParent build/Safarium.app dist/Safarium-macos-arm64.zip
+          ls -lh dist/Safarium-macos-arm64.zip
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Safarium-macos-arm64
+          path: dist/Safarium-macos-arm64.zip
+
+      - name: Attach to GitHub Release (if requested)
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" dist/Safarium-macos-arm64.zip --clobber
+
+  windows-x64:
+    name: Windows x64 (Safarium)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Safarium
+        uses: actions/checkout@v4
+
+      - name: Checkout LiquidGlassCPP
+        uses: actions/checkout@v4
+        with:
+          repository: ElfariaKensington/LiquidGlassCPP
+          path: LiquidGlassCPP
+
+      - name: Cache Windows CEF
+        id: cache-cef
+        uses: actions/cache@v4
+        with:
+          path: build/cef-prebuilt
+          key: cef-win64-${{ env.CEF_TAG }}
+
+      - name: Download and extract Windows CEF
+        if: steps.cache-cef.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path build/cef-prebuilt | Out-Null
+          gh release download $env:CEF_TAG -R $env:CEF_REPO -p "*windows64_minimal*.tar.bz2" -D build/cef-prebuilt
+          $archive = Get-ChildItem -Path build/cef-prebuilt -Filter "*windows64_minimal*.tar.bz2" | Select-Object -First 1
+          if (-not $archive) { throw "Windows CEF archive not found" }
+          tar -xjf $archive.FullName -C build/cef-prebuilt
+          Remove-Item $archive.FullName -Force
+
+      - name: Install SQLite3 via vcpkg
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sqlite3:x64-windows
+
+      - name: Configure Safarium (Windows x64)
+        shell: pwsh
+        run: |
+          $cefDir = Get-ChildItem -Path build/cef-prebuilt -Directory -Filter "*windows64*" | Select-Object -First 1
+          if (-not $cefDir) { throw "Extracted Windows CEF directory not found" }
+          cmake -S SafariumCPP -B build-win -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DSAFARIUM_LIQUIDGLASS_DIR="$PWD/LiquidGlassCPP" `
+            -DSAFARIUM_CEF_ROOT="$($cefDir.FullName)"
+
+      - name: Build Safarium (Release)
+        shell: pwsh
+        run: |
+          cmake --build build-win --config Release --target SafariumCPP SafariumTabTests SafariumStoreTests SafariumAIGateTests --parallel
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build-win -C Release -R "SafariumAIGateTests|SafariumStoreTests|SafariumTabTests" --output-on-failure
+
+      - name: Embed Safarium icon and metadata into Safarium.exe
+        shell: pwsh
+        run: |
+          $outDir = "$PWD/build-win/Release"
+          $exe = Join-Path $outDir "Safarium.exe"
+          if (-not (Test-Path $exe)) { throw "Safarium.exe not found in $outDir" }
+          $rcedit = "$env:TEMP\rcedit-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit
+          & $rcedit $exe `
+            --set-icon "$PWD/SafariumCPP/resources/safarium.ico" `
+            --set-version-string "ProductName" "Safarium" `
+            --set-version-string "FileDescription" "Safarium Web Browser" `
+            --set-version-string "CompanyName" "Safarium" `
+            --set-version-string "OriginalFilename" "Safarium.exe" `
+            --set-file-version "1.0.0.0" `
+            --set-product-version "1.0.0.0"
+          if ($LASTEXITCODE -ne 0) { throw "rcedit failed with exit code $LASTEXITCODE" }
+
+      - name: Package Safarium Windows x64 zip
+        shell: pwsh
+        run: |
+          $stage = "$PWD/dist/Safarium"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $outDir = "$PWD/build-win/Release"
+          Get-ChildItem -Path $outDir -Exclude "*.lib","*.exp","*.pdb","*Tests.exe" | ForEach-Object {
+            Copy-Item $_.FullName -Destination $stage -Recurse -Force
+          }
+          Copy-Item "SafariumCPP/resources/safarium.ico" -Destination "$stage/safarium.ico" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "$PWD/dist/Safarium-windows-x64.zip" -Force
+          Get-Item "$PWD/dist/Safarium-windows-x64.zip" | Select-Object Name, Length
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Safarium-windows-x64
+          path: dist/Safarium-windows-x64.zip
+
+      - name: Attach to GitHub Release (if requested)
+        if: inputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" dist/Safarium-windows-x64.zip --clobber
+
+  linux-x86_64:
+    name: Linux x86_64 (Safarium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Safarium
+        uses: actions/checkout@v4
+
+      - name: Checkout LiquidGlassCPP
+        uses: actions/checkout@v4
+        with:
+          repository: ElfariaKensington/LiquidGlassCPP
+          path: LiquidGlassCPP
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config file bzip2 \
+            libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxfixes-dev \
+            libgl1-mesa-dev libglu1-mesa-dev \
+            libfreetype-dev libpng-dev libfontconfig1-dev libglib2.0-dev \
+            libsqlite3-dev libssl-dev libsecret-1-dev \
+            libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 \
+            libcups2t64 libdrm2 libgbm1 libasound2t64 libpango-1.0-0 libcairo2
+
+      - name: Cache Linux CEF
+        id: cache-cef
+        uses: actions/cache@v4
+        with:
+          path: build/cef-prebuilt
+          key: cef-linux64-${{ env.CEF_TAG }}
+
+      - name: Download and extract Linux CEF
+        if: steps.cache-cef.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/cef-prebuilt
+          gh release download "$CEF_TAG" -R "$CEF_REPO" -p "*linux64_minimal*.tar.bz2" -D build/cef-prebuilt
+          ARCHIVE="$(find build/cef-prebuilt -maxdepth 1 -name '*linux64_minimal*.tar.bz2' | head -n 1)"
+          tar -xjf "$ARCHIVE" -C build/cef-prebuilt
+          rm -f "$ARCHIVE"
+
+      - name: Configure Safarium (Linux x86_64)
+        run: |
+          set -euo pipefail
+          CEF_DIR="$(find "$PWD/build/cef-prebuilt" -maxdepth 1 -type d -name '*linux64*' | head -n 1)"
+          test -d "$CEF_DIR"
+          cmake -S SafariumCPP -B build-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSAFARIUM_LIQUIDGLASS_DIR="$PWD/LiquidGlassCPP" \
+            -DSAFARIUM_CEF_ROOT="$CEF_DIR"
+
+      - name: Build Safarium (Release)
+        run: |
+          cmake --build build-linux --target SafariumCPP SafariumTabTests SafariumStoreTests SafariumAIGateTests -j"$(nproc)"
+
+      - name: Run unit tests
+        run: |
+          ctest --test-dir build-linux -R "SafariumAIGateTests|SafariumStoreTests|SafariumTabTests" --output-on-failure
+
+      - name: Package Safarium Linux AppDir, AppImage, and tar.gz
+        run: |
+          set -euo pipefail
+          APPDIR="$PWD/dist/Safarium.AppDir"
+          mkdir -p "$APPDIR/usr/bin" \
+                   "$APPDIR/usr/share/applications" \
+                   "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          cp -a build-linux/Safarium "$APPDIR/usr/bin/"
+          cp -a build-linux/safarium-ai "$APPDIR/usr/bin/" || true
+          cp -a build-linux/shaders.glsl "$APPDIR/usr/bin/"
+          cp -a build-linux/Assets "$APPDIR/usr/bin/" || true
+          for f in build-linux/*.so* build-linux/*.bin build-linux/*.dat build-linux/*.pak build-linux/*.json; do
+            [ -e "$f" ] && cp -a "$f" "$APPDIR/usr/bin/"
+          done
+          [ -d build-linux/locales ] && cp -a build-linux/locales "$APPDIR/usr/bin/"
+          python3 - <<'PY'
+          import struct
+          with open("SafariumCPP/resources/safarium.ico", "rb") as f:
+              data = f.read()
+          _, _, count = struct.unpack("<HHH", data[:6])
+          best = b""
+          for i in range(count):
+              w, h, _, _, _, _, size, offset = struct.unpack("<BBBBHHII", data[6 + i*16 : 22 + i*16])
+              chunk = data[offset : offset + size]
+              if chunk.startswith(b"\x89PNG") and len(chunk) > len(best):
+                  best = chunk
+          assert best, "PNG icon entry not found in safarium.ico"
+          open("build-linux/safarium.png", "wb").write(best)
+          PY
+          cp build-linux/safarium.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/safarium.png"
+          cp build-linux/safarium.png "$APPDIR/safarium.png"
+          cp build-linux/safarium.png "$APPDIR/.DirIcon"
+          cp SafariumCPP/resources/safarium.desktop "$APPDIR/usr/share/applications/safarium.desktop"
+          cp SafariumCPP/resources/safarium.desktop "$APPDIR/safarium.desktop"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/usr/bin/env bash
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="$HERE/usr/bin:${LD_LIBRARY_PATH:-}"
+          exec "$HERE/usr/bin/Safarium" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun" "$APPDIR/usr/bin/Safarium"
+
+          # Portable tarball with desktop/icon installer
+          STAGE="$PWD/dist/Safarium-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp -a "$APPDIR/usr/bin/." "$STAGE/"
+          cp build-linux/safarium.png "$STAGE/safarium.png"
+          cp SafariumCPP/resources/safarium.desktop "$STAGE/safarium.desktop"
+          cat > "$STAGE/install-desktop-entry.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps"
+          cp "$DIR/safarium.png" "$HOME/.local/share/icons/hicolor/256x256/apps/safarium.png"
+          sed "s|^Exec=.*|Exec=$DIR/Safarium %U|" "$DIR/safarium.desktop" > "$HOME/.local/share/applications/safarium.desktop"
+          echo "Installed Safarium desktop entry and icon."
+          EOF
+          chmod +x "$STAGE/install-desktop-entry.sh"
+          tar -czf "$PWD/dist/Safarium-linux-x86_64.tar.gz" -C "$PWD/dist" Safarium-linux-x86_64
+
+          # Build AppImage (embedded icon + .desktop)
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool "$APPDIR" "$PWD/dist/Safarium-linux-x86_64.AppImage"
+          ls -lh "$PWD/dist/Safarium-linux-x86_64.AppImage" "$PWD/dist/Safarium-linux-x86_64.tar.gz"
+
+      - name: Upload Linux x86_64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Safarium-linux-x86_64
+          path: |
+            dist/Safarium-linux-x86_64.AppImage
+            dist/Safarium-linux-x86_64.tar.gz
+
+      - name: Attach to GitHub Release (if requested)
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" \
+            dist/Safarium-linux-x86_64.AppImage \
+            dist/Safarium-linux-x86_64.tar.gz --clobber
