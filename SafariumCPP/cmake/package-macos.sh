@@ -29,12 +29,12 @@ done
 ditto "$cef/Release/Chromium Embedded Framework.framework" "$framework"
 "$core/scripts/make-helper-bundles.sh" "$helper" "$frameworks"
 for lib in "$framework"/Libraries/*.dylib; do
-    codesign --force --sign "$sign_id" "$lib"
+    safarium_codesign --force --sign "$sign_id" "$lib"
 done
-codesign --force --sign "$sign_id" "$framework"
+safarium_codesign --force --sign "$sign_id" "$framework"
 for bundle in "$frameworks"/Safarium\ Helper*.app; do
-    codesign --force --sign "$sign_id" --entitlements "$core/Safarium.entitlements" "$bundle"
+    safarium_codesign --force --sign "$sign_id" --entitlements "$core/Safarium.entitlements" "$bundle"
 done
-codesign --force --sign "$sign_id" "$app/Contents/MacOS/safarium-ai"
-codesign --force --sign "$sign_id" "$app"
-codesign --verify --strict --deep "$app"
+safarium_codesign --force --sign "$sign_id" "$app/Contents/MacOS/safarium-ai"
+safarium_codesign --force --sign "$sign_id" "$app"
+safarium_codesign --verify --strict --deep "$app"

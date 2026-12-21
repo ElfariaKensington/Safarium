@@ -61,7 +61,7 @@ make_helper() {
 EOF
 
   if [[ -n "${ENTITLEMENTS}" && -f "${ENTITLEMENTS}" ]]; then
-    codesign --force --sign "$sign_id" --entitlements "${ENTITLEMENTS}" "${bundle_dir}"
+    safarium_codesign --force --sign "$sign_id" --entitlements "${ENTITLEMENTS}" "${bundle_dir}"
   fi
 }
 

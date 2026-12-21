@@ -79,12 +79,12 @@ done
 # Sign the embedded copies from the inside out with the host identity.
 for lib in "$FRAMEWORKS_DIR/Chromium Embedded Framework.framework/Libraries/"*.dylib; do
   [[ -f "$lib" ]] || continue
-  codesign --force --sign "$sign_id" "$lib"
+  safarium_codesign --force --sign "$sign_id" "$lib"
 done
-codesign --force --sign "$sign_id" "${FRAMEWORKS_DIR}/Chromium Embedded Framework.framework" >/dev/null
-codesign --force --sign "$sign_id" "${FRAMEWORKS_DIR}/libSafariumBrowserCore.dylib" >/dev/null
+safarium_codesign --force --sign "$sign_id" "${FRAMEWORKS_DIR}/Chromium Embedded Framework.framework" >/dev/null
+safarium_codesign --force --sign "$sign_id" "${FRAMEWORKS_DIR}/libSafariumBrowserCore.dylib" >/dev/null
 for helper_app in "${FRAMEWORKS_DIR}/"*Helper*.app; do
-  codesign --force --sign "$sign_id" --entitlements "${ENTITLEMENTS}" "${helper_app}" >/dev/null
+  safarium_codesign --force --sign "$sign_id" --entitlements "${ENTITLEMENTS}" "${helper_app}" >/dev/null
 done
 
 echo "Bundled BrowserCore + Chromium framework + Helpers into ${APP_BUNDLE}"

@@ -80,8 +80,8 @@ if [[ -f "$ROOT_DIR/BrowserCore/Safarium.entitlements" ]]; then
 fi
 
 # Verify the signed bundle before registering it for macOS services.
-codesign --force --sign "$SIGN_ID" --entitlements "$ENTITLEMENTS" "$APP_BUNDLE"
-codesign --verify --strict --deep "$APP_BUNDLE"
+safarium_codesign --force --sign "$SIGN_ID" --entitlements "$ENTITLEMENTS" "$APP_BUNDLE"
+safarium_codesign --verify --strict --deep "$APP_BUNDLE"
 
 # Register the updated app bundle with LaunchServices so macOS recognizes http/https default-browser support immediately
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" >/dev/null 2>&1 || true

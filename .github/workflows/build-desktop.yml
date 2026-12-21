@@ -29,12 +29,21 @@ jobs:
     name: macOS arm64 (Safarium)
     runs-on: xcode-27
     timeout-minutes: 45
+    environment: macos-signing
     env:
-      SAFARIUM_CI_ADHOC_SIGNING: "1"
+      SAFARIUM_CI_ADHOC_SIGNING: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+      SAFARIUM_CI_QUIET_SIGNING: "1"
 
     steps:
       - name: Checkout Safarium
         uses: actions/checkout@v4
+
+      - name: Install development signing identity
+        if: github.event_name != 'pull_request'
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+        run: bash ./scripts/install-ci-signing.sh
 
       - name: Select newest available Xcode
         run: |
@@ -81,6 +90,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${{ inputs.release_tag }}" dist/Safarium-macos-arm64.zip --clobber
+
+      - name: Delete temporary signing keychain
+        if: always() && github.event_name != 'pull_request'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/safarium-signing.keychain-db" >/dev/null 2>&1 || true
 
   windows-x64:
     name: Windows x64 (Safarium)
