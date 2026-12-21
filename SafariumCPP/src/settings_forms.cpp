@@ -241,6 +241,8 @@ void SafariumApp::configureSettingsForms() {
     settingsHomepage_.overlay = true;
     settingsHomepage_.placeholder = "https://example.com";
     settingsHomepage_.config.useGlassSurface = true;
+    settingsHomepage_.config.cornerRadius = 13.f;
+    settingsHomepage_.config.showFocusRing = false;
     settingsHomepage_.config.showClearButton = false;
     settingsHomepage_.onEndEditing = [this](const std::string& value) {
         auto& homepage = settingsStore_.data().homepage;

@@ -5266,13 +5266,14 @@ void SafariumApp::onInput(const InputEvent& ev) {
         pctx.darkMode = (darkMix_.value >= 0.5f); pctx.pointerDown = pointerDown_; pctx.windowActive = bar_.active();
 
         syncSettingsToolbar(sh);
-        if (ev.type != InputEvent::MouseDown && settingsToolbar_.input(ev)) return;
+        if (ev.type != InputEvent::MouseDown && ev.type != InputEvent::KeyDown && settingsToolbar_.input(ev)) return;
 
         if (settingsTab_ == 10 && aiSettingsPane_.input(ev, pctx, profile_->aiProviders, *profile_->aiGate, settingsStore_)) return;
         if (settingsTab_ == 4 && extensionSettingsInput(ev)) return;
         if (settingsTab_ == 3 && websiteSettingsPaneInput(ev, pctx, sh)) return;
         if (settingsTab_ == 6 && tabSettingsInput(ev, pctx, sh)) return;
         if (settingsFormsInput(ev, pctx, sh)) return;
+        if (ev.type == InputEvent::KeyDown && settingsToolbar_.input(ev)) return;
         if (auxiliaryWindow_ == AuxiliaryWindow::Settings &&
             ev.type == InputEvent::KeyDown && ev.keyCode == KeyCode::Escape) {
             closeWindow();
@@ -6106,6 +6107,45 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
     Vec4 boxClip = {box.x + 4.0f, box.y + 4.0f, std::max(0.0f, box.w - 8.0f), std::max(0.0f, box.h - 8.0f)};
 
     if (!addressRows_.empty()) {
+        std::string needle;
+        {
+            size_t a = addressQuery_.find_first_not_of(" \t\r\n");
+            size_t b = addressQuery_.find_last_not_of(" \t\r\n");
+            if (a != std::string::npos && b >= a) {
+                needle = addressQuery_.substr(a, b - a + 1);
+                for (char& ch : needle) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+        }
+        auto drawMatchedTitle = [&](const std::string& text, float x, float y, float size,
+                                    FontWeight baseWeight, Vec4 color) {
+            if (needle.empty() || text.empty() || baseWeight == FontWeight::Bold) {
+                putTextCmd(ctx, out, text, x, y, size, baseWeight, color, 0, 2, boxClip);
+                return;
+            }
+            std::string lower = text;
+            for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            size_t pos = 0;
+            float curX = x;
+            while (pos < text.size()) {
+                size_t hit = lower.find(needle, pos);
+                if (hit == std::string::npos) {
+                    std::string tail = text.substr(pos);
+                    putTextCmd(ctx, out, tail, curX, y, size, baseWeight, color, 0, 2, boxClip);
+                    break;
+                }
+                if (hit > pos) {
+                    std::string pre = text.substr(pos, hit - pos);
+                    putTextCmd(ctx, out, pre, curX, y, size, baseWeight, color, 0, 2, boxClip);
+                    curX += rendererRef_->measureTextWidth(pre, size, baseWeight);
+                }
+                std::string match = text.substr(hit, needle.size());
+                putTextCmd(ctx, out, match, curX, y, size, FontWeight::Bold, color, 0, 2, boxClip);
+                curX += rendererRef_->measureTextWidth(match, size, FontWeight::Bold);
+                pos = hit + needle.size();
+            }
+        };
+        const float hdrWhite = (ctx.windowActive && ctx.displayHeadroom > 1.02f)
+            ? std::min(ctx.displayHeadroom, 1.45f) : 1.0f;
         for (int i = 0; i < int(addressRows_.size()); ++i) {
             const auto& row = addressRows_[i];
             const auto& item = row.item;
@@ -6116,21 +6156,29 @@ void SafariumApp::drawAddressPanelContent(const ElementContext& ctx, DrawList& o
             bool search = item.kind == SuggestionKind::Search;
             bool top = item.kind == SuggestionKind::TopHit;
             if (selected)
-                out.uiOverlayRects.push_back(makeRectCmd(ctx, r, top ? 14 : search ? 10 : 12, tc.accentBlue,
+                out.uiOverlayRects.push_back(makeRectCmd(ctx, r, top ? 14.f : search ? 10.f : 12.f, tc.accentBlue,
                                                          {}, 0, {}, 0, 0, boxClip));
-            auto primary = selected ? Vec4::hex(0xffffff) : tc.textPrimary;
-            auto secondary = selected ? Vec4::hex(0xffffff, .82f) : tc.textSecondary;
+            const Vec4 primary = selected
+                ? Vec4{hdrWhite, hdrWhite, hdrWhite, 1.0f}
+                : tc.textPrimary;
+            const Vec4 secondary = selected
+                ? Vec4{hdrWhite, hdrWhite, hdrWhite, 0.84f}
+                : tc.textSecondary;
             auto symbol = search ? "sf:magnifyingglass" :
                           item.kind == SuggestionKind::SwitchToTab ? "sf:square.on.square" :
                           item.kind == SuggestionKind::Bookmark ? "sf:book" :
                           item.kind == SuggestionKind::History ? "sf:clock" : "sf:globe";
             putTextCmd(ctx, out, symbol, r.x + 20, r.center().y, search ? 13 : 16, FontWeight::Regular, primary, 1, 2, boxClip);
-            auto title = fitToolbarLabel(*rendererRef_, item.title, r.w - 54);
-            putTextCmd(ctx, out, title, r.x + 40, r.center().y - (search ? 0 : 8), 13,
-                       top ? FontWeight::Medium : FontWeight::Regular, primary, 0, 2, boxClip);
+            const float trailingPad = selected ? 72.f : 54.f;
+            auto title = fitToolbarLabel(*rendererRef_, item.title, r.w - trailingPad);
+            drawMatchedTitle(title, r.x + 40, r.center().y - (search ? 0 : 8), top ? 13.5f : 13.f,
+                             top ? FontWeight::Semibold : FontWeight::Regular, primary);
             if (!search)
-                putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, item.subtitle, r.w - 54), r.x + 40,
+                putTextCmd(ctx, out, fitToolbarLabel(*rendererRef_, item.subtitle, r.w - trailingPad), r.x + 40,
                            r.center().y + 8, 11.5f, FontWeight::Regular, secondary, 0, 2, boxClip);
+            if (selected)
+                putTextCmd(ctx, out, "sf:return", r.right() - 18.f, r.center().y, 11.5f, FontWeight::Medium,
+                           Vec4{hdrWhite, hdrWhite, hdrWhite, 0.90f}, 1, 2, boxClip);
         }
         return;
     }
@@ -7201,7 +7249,7 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
     Rect cb = contentBounds();
     OverviewGridLayout g = computeOverviewGrid(cb);
 
-    float bgAlpha = clampf(p * 30.0f, 0.0f, 1.0f);
+    float bgAlpha = clampf(p * 3.0f, 0.0f, 1.0f);
     Vec4 ovBg = lerpVec4(Vec4::rgba(0.894f, 0.894f, 0.894f, bgAlpha),
                          Vec4::rgba(0.110f, 0.110f, 0.118f, bgAlpha), dm);
     // The Swift overview has a separate toolbar backdrop. Painting it in
@@ -7479,6 +7527,7 @@ void SafariumApp::drawFindBar(const ElementContext& ctx, DrawList& out, Renderer
     SearchBarConfig fcfg{};
     fcfg.placeholder = "Search";
     fcfg.fontSize = 12.5f;
+    fcfg.focusRingWidth = 0.f;
     findBarClearBtnRect_ = drawGlassSearchBar(
         ctx, out, renderer, tc, searchR, findBarEdit_,
         findBarFocused_, findBarFocusAnim_.value, fcfg.placeholder, true, &fcfg);
@@ -7644,7 +7693,7 @@ void SafariumApp::syncSettingsToolbar(Rect sheet) {
 }
 
 void SafariumApp::drawSettingsSheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
-    if (!settingsSheet_.isOpen()) return;
+    if (!settingsSheet_.isRendered()) return;
     settingsSheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
         syncSettingsToolbar(sh);
         if (auto selected = settingsToolbar_.model.selectedItemIdentifier()) {
@@ -7779,7 +7828,7 @@ void SafariumApp::drawExtensionPopover(const ElementContext& ctx, DrawList& out,
 }
 
 void SafariumApp::drawClearHistorySheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
-    if (!clearHistorySheet_.isOpen()) return;
+    if (!clearHistorySheet_.isRendered()) return;
     clearHistorySheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
         if (!images_.count("appIcon")) images_["appIcon"] = loadAppIconArtwork();
         if (images_["appIcon"]) {
@@ -7817,7 +7866,7 @@ void SafariumApp::drawJsDialogSheet(const ElementContext& ctx, DrawList& out, co
 }
 
 void SafariumApp::drawFileDialogSheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
-    if (!fileDialogSheet_.isOpen()) return;
+    if (!fileDialogSheet_.isRendered()) return;
     if (importScan_) {
         const bool hasData = importItemCount(0) || importItemCount(1) || importItemCount(2) || importItemCount(3);
         const float profileHeight = selectedBrowserProfiles_.size() > 1 ? 24 : 0;
@@ -7985,21 +8034,10 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         drawTabOverview(ctx, out, renderer, tc);
     }
 
-    drawSidebar(ctx, out, renderer, tc);
-
-    bar_.sidebarVisible = (currentSidebarProgress() > 0.005f);
-    bar_.sidebarInset = currentSidebarVisibleW();
-    bar_.layout(vpW_, vpH_);
-    bar_.showFullWebsiteAddress = settingsStore_.data().showFullWebsiteAddress;
-    bar_.showTabPreviews = !notifyPanel_.isOpen() && !customizeSheet_.isOpen() && !privacyPopoverOpen_ && !tabOverviewOpen_ && !settingsSheetOpen_ && !privacySheetOpen_ &&
-        !favoriteSheet_.isOpen() && !isFileDialogOpen() && !jsAlert_.isOpen() && !permissionAlert_.isOpen() &&
-        !clearHistorySheetOpen_ && !startMenu_.isOpen() && !editPopoverOpen_ && !websiteSettingsOpen_;
-    if (!bar_.showTabPreviews) bar_.dismissTabPreview();
-    layoutAlternateTabs();
-    verticalRail_.setPreviewEnabled(bar_.showTabPreviews);
     // Soft scroll-under-toolbar edge blur (macOS 26/27 NSScrollEdgeEffect / ToolbarGlassView parity).
     // Sample live top-edge page luminance so dark website navbars (e.g. YouTube #0F0F0F in Light mode)
-    // automatically adapt toolbar ink & glass contrast instead of rendering black-on-charcoal.
+    // automatically adapt toolbar ink & glass contrast instead of rendering black-on-charcoal,
+    // and keep the sidebar surface & Tab Overview gesture transitions matched to the active toolbar tint.
     ElementContext toolbarCtx = ctx;
     const auto& toolbarPrefs = settingsStore_.data();
     const bool refractiveGlass = toolbarPrefs.refractiveGlassToolbar;
@@ -8014,24 +8052,66 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         toolbarCtx.hdrRestingRimStrength = 0.0f;
         toolbarCtx.hdrRestingSheenOpacity = 0.0f;
     }
-    if (!tabOverviewOpen_ && !overviewAnimating_ && !webFullscreen_) {
+
+    const float overviewBlend = (tabOverviewOpen_ && !overviewAnimating_)
+        ? 1.0f
+        : (overviewAnimating_ || overviewCardProgress_ > 0.002f)
+            ? clampf(overviewCardProgress_ * 3.0f, 0.0f, 1.0f)
+            : 0.0f;
+    const Vec4 ovBase = lerpVec4(Vec4::rgba(0.894f, 0.894f, 0.894f, 1.0f),
+                                 Vec4::rgba(0.110f, 0.110f, 0.118f, 1.0f), darkMix_.value);
+    Vec4 topColor = ctx.darkMode ? Vec4::hex(0x1c1c1e) : Vec4::hex(0xffffff);
+    bool sampledTop = false;
+    if (!webFullscreen_ && !activeTabIsStartPage() && !activeTabIsHistoryPage()) {
+        if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+            const auto& slot = webTabs_[bar_.selected];
+            if (slot.pageBackground.w > 0.f) {
+                topColor = slot.pageBackground;
+                sampledTop = true;
+            }
+            if (slot.frame) {
+                topColor = webTopEdgeColor(slot.frame, topColor);
+                sampledTop = true;
+            }
+        }
+        if (sampledTop) {
+            Vec4 effectiveTop = overviewBlend > 0.001f ? lerpVec4(topColor, ovBase, overviewBlend) : topColor;
+            toolbarCtx.adaptToBackdrop(effectiveTop);
+            topColor = effectiveTop;
+        }
+    }
+
+    ElementContext sidebarCtx = ctx;
+    sidebarCtx.darkMode = toolbarCtx.darkMode;
+    ThemeColors sidebarTc = makeThemeColors(sidebarCtx.darkMode);
+    if (sampledTop) {
+        Vec4 matchedBg = toolbarCtx.darkMode
+            ? lerpVec4(topColor, Vec4::hex(0x232326), 0.42f)
+            : lerpVec4(topColor, sidebarTc.sidebarBg, 0.45f);
+        matchedBg.w = 1.0f;
+        sidebarTc.sidebarBg = matchedBg;
+    } else if (overviewBlend > 0.001f) {
+        Vec4 matchedBg = lerpVec4(sidebarTc.sidebarBg, ovBase, overviewBlend * 0.65f);
+        matchedBg.w = 1.0f;
+        sidebarTc.sidebarBg = matchedBg;
+    }
+    drawSidebar(sidebarCtx, out, renderer, sidebarTc);
+
+    bar_.sidebarVisible = (currentSidebarProgress() > 0.005f);
+    bar_.sidebarInset = currentSidebarVisibleW();
+    bar_.layout(vpW_, vpH_);
+    bar_.showFullWebsiteAddress = settingsStore_.data().showFullWebsiteAddress;
+    bar_.showTabPreviews = !notifyPanel_.isOpen() && !customizeSheet_.isOpen() && !privacyPopoverOpen_ && !tabOverviewOpen_ && !settingsSheetOpen_ && !privacySheetOpen_ &&
+        !favoriteSheet_.isOpen() && !isFileDialogOpen() && !jsAlert_.isOpen() && !permissionAlert_.isOpen() &&
+        !clearHistorySheetOpen_ && !startMenu_.isOpen() && !editPopoverOpen_ && !websiteSettingsOpen_;
+    if (!bar_.showTabPreviews) bar_.dismissTabPreview();
+    layoutAlternateTabs();
+    verticalRail_.setPreviewEnabled(bar_.showTabPreviews);
+    if (!webFullscreen_ && overviewBlend < 0.995f) {
         const Rect cb = contentBounds();
         const float topBarH = chromeBottom();
+        const float barFade = 1.0f - overviewBlend;
         if (!activeTabIsStartPage() && !activeTabIsHistoryPage()) {
-            Vec4 topColor = ctx.darkMode ? Vec4::hex(0x1c1c1e) : Vec4::hex(0xffffff);
-            bool sampledTop = false;
-            if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
-                const auto& slot = webTabs_[bar_.selected];
-                if (slot.pageBackground.w > 0.f) {
-                    topColor = slot.pageBackground;
-                    sampledTop = true;
-                }
-                if (slot.frame) {
-                    topColor = webTopEdgeColor(slot.frame, topColor);
-                    sampledTop = true;
-                }
-            }
-            if (sampledTop) toolbarCtx.adaptToBackdrop(topColor);
             Vec4 tint;
             if (refractiveGlass) {
                 tint = toolbarCtx.darkMode ? Vec4::hex(0x1c1c1e, .10f) : Vec4::hex(0xededf0, .06f);
@@ -8043,11 +8123,11 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
                 tint = lerpVec4(topColor, Vec4::hex(0xf8f8fa), .35f);
                 tint.w = .66f;
             }
-            drawToolbarBackdrop(toolbarCtx, out, {cb.x, 0.f, cb.w, topBarH}, refractiveGlass, frost, tint);
+            drawToolbarBackdrop(toolbarCtx, out, {cb.x, 0.f, cb.w, topBarH}, refractiveGlass, frost, tint, barFade);
         } else if (activeTabIsStartPage()) {
             // Content can flow under chrome during elastic displacement even
             // when the entire Start Page fits and its bounded offset is zero.
-            const float fade = clampf(startPageVisualScrollY() / 24.f, 0.f, 1.f);
+            const float fade = clampf(startPageVisualScrollY() / 24.f, 0.f, 1.f) * barFade;
             const bool wallpaper = bool(startWallpaper());
             const float alpha = refractiveGlass ? .08f : (wallpaper ? .24f : .65f);
             Vec4 tint = ctx.darkMode ? Vec4::hex(0x1c1c1e, alpha) : Vec4::hex(0xdfdfe1, alpha);

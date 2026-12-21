@@ -69,16 +69,23 @@ void SafariumApp::openDescribePanel() {
     describePrompt_.setValue("");
     describePrompt_.overlay=true;
     describePrompt_.config.useGlassSurface=true;
+    describePrompt_.config.cornerRadius=-1.f;
     describePrompt_.config.fontSize=13.5f;
     describePrompt_.config.padX=15.f;
+    describePrompt_.config.borderColor=Vec4::rgba(0.f,0.f,0.f,0.12f);
+    describePrompt_.config.focusBorderColor=Vec4::rgba(0.08f,0.48f,0.96f,0.85f);
+    describePrompt_.config.focusBorderWidth=1.5f;
+    describePrompt_.config.focusHaloWidth=2.5f;
+    describePrompt_.config.focusHaloColor=Vec4::rgba(0.18f,0.56f,0.98f,0.32f);
+    describePrompt_.config.showFocusRing=true;
     describePrompt_.config.textColor=Vec4::hex(0x1a1a1a);
     describePrompt_.config.placeholderColor=Vec4::hex(0x808080);
     describePrompt_.placeholder="Describe something else…";
     describeSheet_.size={382,590};
-    describeSheet_.style.cornerRadius=24.f;
+    describeSheet_.style.cornerRadius=26.f;
     describeSheet_.style.fillColor=Vec4::hex(0xfbfbfb);
-    describeSheet_.style.shadowAlpha=.18f;
-    describeSheet_.style.shadowBlur=22.f;
+    describeSheet_.style.shadowAlpha=.14f;
+    describeSheet_.style.shadowBlur=26.f;
     describeSheet_.style.shadowOffsetY=8.f;
     describeSheet_.dismissOnOutsideClick=false;
     describeSheet_.open();
@@ -272,7 +279,7 @@ bool SafariumApp::describePanelInput(const InputEvent& e) {
 }
 
 void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Renderer& renderer) {
-    if(!describeSheet_.isOpen())return;
+    if(!describeSheet_.isRendered())return;
     auto light=ctx;light.darkMode=false;
     auto tc=makeThemeColors(false);
     describeSheet_.margin=std::max(8.f,std::min(52.f,(ctx.vpH-describeSheet_.size.y)*.5f));

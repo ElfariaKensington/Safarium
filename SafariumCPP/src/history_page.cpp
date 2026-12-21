@@ -260,6 +260,8 @@ void SafariumApp::drawHistoryPage(const ElementContext& ctx,DrawList& out,Render
 
     TextFieldConfig cfg;
     cfg.useGlassSurface=true;
+    cfg.cornerRadius=12.f;
+    cfg.showFocusRing=false;
     cfg.fontSize=12.5f;
     cfg.fontWeight=FontWeight::Regular;
     cfg.padX=8;

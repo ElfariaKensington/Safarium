@@ -2509,12 +2509,21 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer) {
             const float ease = 1.f - (1.f - raw) * (1.f - raw) * (1.f - raw);
             box.y -= (1.f - ease) * 6.f;
             auto style = panelStyle;
+            if (!style.variant) style.variant = GlassVariant::Regular;
             if (!style.cornerRadius) style.cornerRadius = 22.f;
             const auto glassBefore = out.glassOverlay.size();
             drawFloatingPanel(c, out, box, style);
             if (out.glassOverlay.size() > glassBefore) {
                 auto &g = out.glassOverlay.back();
                 g.shapes[0].radius = std::min(22.f, std::min(g.shapes[0].hx, g.shapes[0].hy));
+                g.blurMix = clampf(0.96f * c.optBlur, 0.f, 1.f);
+                g.refractionAmount = 18.f * c.optRefract;
+                g.rimHighlightAmount = (c.darkMode ? 0.50f : 0.74f) * c.optRim;
+                g.fillColor = c.darkMode ? Vec4::rgba(0.16f, 0.17f, 0.20f, 0.56f)
+                                         : Vec4::rgba(0.98f, 0.98f, 0.99f, 0.54f);
+                g.shadowOffsetY = 6.f;
+                g.shadowBlur = 22.f;
+                g.shadowAlpha = (c.darkMode ? 0.24f : 0.11f) * c.optShadow * ease;
                 g.transparency = 1.f - ease;
             }
             const PopoverTransform xf{{box.center().x, box.y}, 1.f, ease};

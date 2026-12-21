@@ -355,7 +355,7 @@ void WebsiteDataSheet::draw(const ElementContext& ctx, DrawList& out, Renderer& 
         if (!line.empty()) { text(line,x,y,12,FontWeight::Regular,tc.textSecondary); y+=16; }
         searchRect_ = {x,y+4,width,26};
         TextFieldConfig field;
-        field.useGlassSurface = true; field.padX=9;
+        field.useGlassSurface = true; field.padX=9; field.showFocusRing = false;
         field.fontSize=12.5f; field.fontWeight=FontWeight::Regular;
         ElementContext editing=c; editing.time=time_;
         clearRect_ = drawTextField(editing,dl,renderer,tc,searchRect_,search_,"Search",searchFocused_,boundsClip,-1,7,-1,-1,1,true,"sf:magnifyingglass",&field);

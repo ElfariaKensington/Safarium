@@ -143,7 +143,7 @@ bool SafariumApp::privacyReportInput(const InputEvent& ev) {
 }
 
 void SafariumApp::drawPrivacyReportSheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
-    if (!privacySheet_.isOpen()) return;
+    if (!privacySheet_.isRendered()) return;
     privacySheet_.margin = std::min(68.f, std::max(16.f,(vpH_-460.f)/2));
     privacySheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect r, ControlState) {
         static const PrivacySummary empty{};
