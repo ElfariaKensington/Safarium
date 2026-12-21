@@ -6,6 +6,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.parse
@@ -66,7 +67,13 @@ def main() -> None:
         download(base, filename, archive, algorithm, expected)
         extracted = temp / "extracted"
         extracted.mkdir()
-        subprocess.run(["tar", "-xf", str(archive), "-C", str(extracted)], check=True)
+        print(f"Extracting {filename}", flush=True)
+        if platform == "windows64":
+            # Stream the bzip2 archive instead of Windows tar's slow extraction.
+            with tarfile.open(archive, mode="r|bz2") as tar:
+                tar.extractall(extracted, filter="data")
+        else:
+            subprocess.run(["tar", "-xf", str(archive), "-C", str(extracted)], check=True)
         roots = [path for path in extracted.iterdir() if (path / "include/cef_app.h").is_file()]
         if len(roots) != 1:
             raise RuntimeError("CEF archive does not contain a single SDK root")
