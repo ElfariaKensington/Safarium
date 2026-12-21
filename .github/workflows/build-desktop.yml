@@ -204,7 +204,7 @@ jobs:
       - name: Verify Windows executables
         shell: pwsh
         run: |
-          foreach ($name in @("Safarium.exe", "Safarium.dll", "libcef.dll", "safarium-ai.exe")) {
+          foreach ($name in @("Safarium.exe", "Safarium.dll", "SafariumHelper.exe", "SafariumHelper.dll", "libcef.dll", "safarium-ai.exe")) {
             $bytes = [System.IO.File]::ReadAllBytes("$PWD/build-win/Release/$name")
             $offset = [BitConverter]::ToInt32($bytes, 0x3C)
             if ([BitConverter]::ToUInt16($bytes, $offset + 4) -ne ${{ matrix.pe_machine }}) {
@@ -438,11 +438,13 @@ jobs:
         run: |
           $folder = "$env:RUNNER_TEMP/SafariumCrashDumps"
           New-Item -ItemType Directory -Force -Path $folder | Out-Null
-          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Safarium.exe'
-          New-Item -Path $key -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value $folder -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 6 -Force | Out-Null
+          foreach ($exe in @('Safarium.exe', 'SafariumHelper.exe')) {
+            $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exe"
+            New-Item -Path $key -Force | Out-Null
+            New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value $folder -Force | Out-Null
+            New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
+            New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 6 -Force | Out-Null
+          }
       - name: Exercise the existing ARM64 artifact
         shell: pwsh
         env:
@@ -457,4 +459,6 @@ jobs:
           $folder = "$env:RUNNER_TEMP/SafariumCrashDumps"
           python scripts/windows-minidump-frames.py "$folder"
           Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
-          Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Safarium.exe' -Recurse -Force -ErrorAction SilentlyContinue
+          foreach ($exe in @('Safarium.exe', 'SafariumHelper.exe')) {
+            Remove-Item -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exe" -Recurse -Force -ErrorAction SilentlyContinue
+          }

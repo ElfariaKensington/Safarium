@@ -12,7 +12,7 @@
 namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
 #endif
 #if !defined(__APPLE__)
-#include "web_elements_scripts.hpp"
+#include "cef_render_process.hpp"
 #endif
 
 #include <algorithm>
@@ -54,10 +54,6 @@ namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_render_handler.h"
-#if !defined(__APPLE__)
-#include "include/cef_render_process_handler.h"
-#include "include/cef_v8.h"
-#endif
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_handler.h"
 #include "include/cef_resource_request_handler.h"
@@ -3387,270 +3383,16 @@ private:
     float pinchUnusedAmount_ = 1.f;
 };
 
-#if !defined(__APPLE__)
-// Cross-platform CEF renderer-process hooks for Windows & Linux so web pages get
-// byte-for-byte identical native Safari form controls, Liquid Glass <video controls>
-// Shadow DOM HUD, fullscreen hooks, and tab audio detection as macOS (SXHelperMain.mm).
-class SafariumRenderV8Handler final : public CefV8Handler {
-public:
-    explicit SafariumRenderV8Handler(CefRefPtr<CefFrame> frame) : frame_(std::move(frame)) {}
-
-    bool Execute(const CefString& name,
-                 CefRefPtr<CefV8Value>,
-                 const CefV8ValueList& arguments,
-                 CefRefPtr<CefV8Value>&,
-                 CefString&) override {
-        if (!frame_ || !frame_->IsValid()) return false;
-        if (name == "reportAudible" && arguments.size() >= 1) {
-            auto msg = CefProcessMessage::Create("sx.audible");
-            msg->GetArgumentList()->SetBool(0, arguments[0]->GetBoolValue());
-            frame_->SendProcessMessage(PID_BROWSER, msg);
-            return true;
-        }
-        if (name == "reportNativeVideo" && arguments.size() >= 8) {
-            auto msg = CefProcessMessage::Create("sx.native_video");
-            auto args = msg->GetArgumentList();
-            args->SetString(0, arguments[0]->GetStringValue());
-            args->SetString(1, arguments[1]->GetStringValue());
-            args->SetDouble(2, arguments[2]->GetDoubleValue());
-            args->SetDouble(3, arguments[3]->GetDoubleValue());
-            args->SetDouble(4, arguments[4]->GetDoubleValue());
-            args->SetDouble(5, arguments[5]->GetDoubleValue());
-            args->SetBool(6, arguments[6]->GetBoolValue());
-            args->SetBool(7, arguments[7]->GetBoolValue());
-            frame_->SendProcessMessage(PID_BROWSER, msg);
-            return true;
-        }
-        return false;
-    }
-
-private:
-    CefRefPtr<CefFrame> frame_;
-    IMPLEMENT_REFCOUNTING(SafariumRenderV8Handler);
-};
-
-class SafariumRenderApp final : public CefApp, public CefRenderProcessHandler {
-public:
-    CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
-
-    void OnBrowserCreated(CefRefPtr<CefBrowser> browser,
-                          CefRefPtr<CefDictionaryValue> extra_info) override {
-        if (!browser) return;
-        bool deferMedia = false;
-        if (extra_info && extra_info->HasKey("sx_defer_media")) {
-            deferMedia = extra_info->GetBool("sx_defer_media");
-        }
-        deferMediaByBrowser_[browser->GetIdentifier()] = deferMedia;
-    }
-
-    void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override {
-        if (!browser) return;
-        deferMediaByBrowser_.erase(browser->GetIdentifier());
-    }
-
-    bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
-                                  CefRefPtr<CefFrame> frame,
-                                  CefProcessId,
-                                  CefRefPtr<CefProcessMessage> message) override {
-        if (!browser || !message) return false;
-        if (message->GetName() == "sx.bg_media_gate") {
-            auto args = message->GetArgumentList();
-            bool deferMedia = args && args->GetSize() >= 1 ? args->GetBool(0) : false;
-            deferMediaByBrowser_[browser->GetIdentifier()] = deferMedia;
-            const std::string code = std::string("if(typeof window.__sxSetDeferMedia==='function')window.__sxSetDeferMedia(") +
-                                     (deferMedia ? "true" : "false") + ");";
-            if (frame && frame->IsValid()) {
-                frame->ExecuteJavaScript(code, frame->GetURL(), 0);
-            } else {
-                std::vector<CefString> ids;
-                browser->GetFrameIdentifiers(ids);
-                for (const auto& fid : ids) {
-                    if (auto f = browser->GetFrameByIdentifier(fid); f && f->IsValid()) {
-                        f->ExecuteJavaScript(code, f->GetURL(), 0);
-                    }
-                }
-            }
-            return true;
-        }
-        return false;
-    }
-
-    void OnContextCreated(CefRefPtr<CefBrowser> browser,
-                          CefRefPtr<CefFrame> frame,
-                          CefRefPtr<CefV8Context> context) override {
-        if (!browser || !frame || !context) return;
-        CefRefPtr<CefV8Context> mainCtx = frame->GetV8Context();
-        if (!mainCtx || !mainCtx->IsSame(context)) return;
-        const std::string url = frame->GetURL().ToString();
-        if (url.starts_with("chrome-extension://") || url.starts_with("devtools://") ||
-            url.starts_with("chrome://")) return;
-        if (!context->Enter()) return;
-
-        static const char* kMediaGateJS = R"JS(
-          (function(initialDeferMedia) {
-            if (window.__sxMediaGateInstalled) {
-              if (typeof window.__sxSetDeferMedia === 'function') window.__sxSetDeferMedia(!!initialDeferMedia);
-              return;
-            }
-            window.__sxMediaGateInstalled = true;
-            let sxDeferMedia = !!initialDeferMedia;
-            const deferredMedia = new Set(), deferredAutoplay = new Set(), pendingPlayResolvers = new Map();
-            const origPlay = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.play === 'function') ? HTMLMediaElement.prototype.play : null;
-            const origPause = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.pause === 'function') ? HTMLMediaElement.prototype.pause : null;
-            const origAutoplayDesc = (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype) ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'autoplay') : null;
-            const origSetAttr = (typeof Element !== 'undefined' && Element.prototype) ? Element.prototype.setAttribute : null;
-            function isMediaEl(el) { return !!(el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')); }
-            function suppressMedia(el, forceRecord) {
-              if (!isMediaEl(el)) return;
-              let hadAutoplay = false;
-              try { if (el.hasAttribute && el.hasAttribute('autoplay')) { hadAutoplay = true; el.removeAttribute('autoplay'); } } catch (_) {}
-              try { if (origAutoplayDesc && origAutoplayDesc.get && origAutoplayDesc.get.call(el)) { hadAutoplay = true; if (origAutoplayDesc.set) origAutoplayDesc.set.call(el, false); } } catch (_) {}
-              if (hadAutoplay) { try { deferredAutoplay.add(el); } catch (_) {} }
-              let wasPlaying = false;
-              try { wasPlaying = !el.paused; } catch (_) {}
-              if (forceRecord || hadAutoplay || wasPlaying) { try { deferredMedia.add(el); } catch (_) {} }
-              if (wasPlaying || forceRecord || hadAutoplay) { try { if (origPause) origPause.call(el); else el.pause(); } catch (_) {} }
-            }
-            function scanDocumentMedia() {
-              if (!sxDeferMedia || typeof document === 'undefined' || !document.querySelectorAll) return;
-              try { const list = document.querySelectorAll('video, audio'); for (let i = 0; i < list.length; i++) suppressMedia(list[i], false); } catch (_) {}
-            }
-            if (origPlay) {
-              const gatedPlay = function() {
-                if (sxDeferMedia) {
-                  suppressMedia(this, true);
-                  const selfEl = this;
-                  return new Promise(function(resolve, reject) {
-                    let list = pendingPlayResolvers.get(selfEl);
-                    if (!list) { list = []; pendingPlayResolvers.set(selfEl, list); }
-                    list.push([resolve, reject]);
-                  });
-                }
-                return origPlay.apply(this, arguments);
-              };
-              try { Object.defineProperty(HTMLMediaElement.prototype, 'play', { value: gatedPlay, configurable: true, writable: true }); }
-              catch (_) { HTMLMediaElement.prototype.play = gatedPlay; }
-            }
-            if (origAutoplayDesc && origAutoplayDesc.set && origAutoplayDesc.get) {
-              try {
-                Object.defineProperty(HTMLMediaElement.prototype, 'autoplay', {
-                  configurable: true, enumerable: origAutoplayDesc.enumerable,
-                  get: function() { if (sxDeferMedia && deferredAutoplay.has(this)) return true; return origAutoplayDesc.get.call(this); },
-                  set: function(v) { if (sxDeferMedia && v) { try { deferredAutoplay.add(this); deferredMedia.add(this); } catch (_) {} return origAutoplayDesc.set.call(this, false); } return origAutoplayDesc.set.call(this, v); }
-                });
-              } catch (_) {}
-            }
-            if (origSetAttr) {
-              try {
-                Element.prototype.setAttribute = function(name, value) {
-                  if (sxDeferMedia && isMediaEl(this) && String(name).toLowerCase() === 'autoplay') {
-                    try { deferredAutoplay.add(this); deferredMedia.add(this); } catch (_) {}
-                    return;
-                  }
-                  return origSetAttr.apply(this, arguments);
-                };
-              } catch (_) {}
-            }
-            const onMediaEvent = function(ev) { if (!sxDeferMedia) return; const t = ev && ev.target; if (!isMediaEl(t)) return; suppressMedia(t, ev.type === 'play' || ev.type === 'playing'); };
-            ['play', 'playing', 'loadedmetadata', 'canplay'].forEach(ev => document.addEventListener(ev, onMediaEvent, true));
-            let observer = null;
-            function syncObserver() {
-              if (sxDeferMedia) {
-                if (!observer && typeof MutationObserver !== 'undefined' && document) {
-                  try {
-                    observer = new MutationObserver(function(mutations) {
-                      if (!sxDeferMedia) return;
-                      for (let i = 0; i < mutations.length; i++) {
-                        const m = mutations[i];
-                        if (m.type === 'attributes') { suppressMedia(m.target, false); continue; }
-                        const added = m.addedNodes;
-                        if (!added) continue;
-                        for (let j = 0; j < added.length; j++) {
-                          const n = added[j];
-                          if (!n || n.nodeType !== 1) continue;
-                          if (isMediaEl(n)) suppressMedia(n, false);
-                          if (n.querySelectorAll) { const sub = n.querySelectorAll('video, audio'); for (let k = 0; k < sub.length; k++) suppressMedia(sub[k], false); }
-                        }
-                      }
-                    });
-                    observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['autoplay'] });
-                  } catch (_) {}
-                }
-                scanDocumentMedia();
-              } else if (observer) { try { observer.disconnect(); } catch (_) {} observer = null; }
-            }
-            syncObserver();
-            window.__sxSetDeferMedia = function(defer) {
-              const next = !!defer;
-              if (sxDeferMedia === next) { if (sxDeferMedia) scanDocumentMedia(); return; }
-              sxDeferMedia = next;
-              syncObserver();
-              if (!sxDeferMedia) {
-                const autoList = Array.from(deferredAutoplay); deferredAutoplay.clear();
-                for (let i = 0; i < autoList.length; i++) { const el = autoList[i]; if (!el || !el.isConnected) continue; try { if (origAutoplayDesc && origAutoplayDesc.set) origAutoplayDesc.set.call(el, true); } catch (_) {} }
-                const list = Array.from(deferredMedia); deferredMedia.clear();
-                for (let i = 0; i < list.length; i++) {
-                  const el = list[i], waiters = pendingPlayResolvers.get(el); pendingPlayResolvers.delete(el);
-                  if (!el || !el.isConnected) { if (waiters) waiters.forEach(w => { try { w[0](); } catch (_) {} }); continue; }
-                  try {
-                    const p = origPlay ? origPlay.call(el) : el.play();
-                    if (p && typeof p.then === 'function') p.then(v => { if (waiters) waiters.forEach(w => { try { w[0](v); } catch (_) {} }); }, e => { if (waiters) waiters.forEach(w => { try { w[1](e); } catch (_) {} }); });
-                    else if (waiters) waiters.forEach(w => { try { w[0](p); } catch (_) {} });
-                  } catch (err) { if (waiters) waiters.forEach(w => { try { w[1](err); } catch (_) {} }); }
-                }
-                pendingPlayResolvers.forEach(waiters => waiters.forEach(w => { try { w[0](); } catch (_) {} }));
-                pendingPlayResolvers.clear();
-              }
-            };
-          })
-        )JS";
-        {
-            CefRefPtr<CefV8Value> installer;
-            CefRefPtr<CefV8Exception> ex;
-            bool deferMedia = false;
-            if (auto it = deferMediaByBrowser_.find(browser->GetIdentifier()); it != deferMediaByBrowser_.end())
-                deferMedia = it->second;
-            if (context->Eval(kMediaGateJS, CefString(), 0, installer, ex) && installer && installer->IsFunction()) {
-                CefV8ValueList args;
-                args.push_back(CefV8Value::CreateBool(deferMedia));
-                installer->ExecuteFunction(nullptr, args);
-            }
-        }
-
-        auto invokeWithFn = [&](const std::string& script, const char* fnName) {
-            CefRefPtr<CefV8Value> installer;
-            CefRefPtr<CefV8Exception> ex;
-            if (context->Eval(script, CefString(), 0, installer, ex) && installer && installer->IsFunction()) {
-                CefV8ValueList args;
-                args.push_back(CefV8Value::CreateFunction(fnName, new SafariumRenderV8Handler(frame)));
-                installer->ExecuteFunction(nullptr, args);
-            }
-        };
-
-        invokeWithFn(audibleTrackerScript(), "reportAudible");
-        invokeWithFn(fullscreenHooksScript(), "reportNativeVideo");
-        if (frame->IsMain()) {
-            invokeWithFn(webElementsScript(), "reportNativeVideo");
-        }
-        context->Exit();
-    }
-
-private:
-    std::unordered_map<int, bool> deferMediaByBrowser_;
-    IMPLEMENT_REFCOUNTING(SafariumRenderApp);
-};
-#endif
-
 } // namespace
 
 int WebEngine::executeSubprocess(int argc, char** argv, void* sandbox) {
 #if defined(_WIN32)
     CefMainArgs mainArgs(GetModuleHandle(nullptr));
-    CefRefPtr<CefApp> app = new SafariumRenderApp();
+    CefRefPtr<CefApp> app = makeCefRenderApp();
     return CefExecuteProcess(mainArgs, app, sandbox);
 #elif !defined(__APPLE__)
     CefMainArgs mainArgs(argc, argv);
-    CefRefPtr<CefApp> app = new SafariumRenderApp();
+    CefRefPtr<CefApp> app = makeCefRenderApp();
     return CefExecuteProcess(mainArgs, app, sandbox);
 #else
     (void)argc; (void)argv;
@@ -3722,7 +3464,20 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
     settings.no_sandbox = sandbox == nullptr;
     settings.log_severity = LOGSEVERITY_WARNING;
 
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    // Sandboxed renderer processes load only the helper's CEF DLL. The main
+    // application's graphics and platform libraries must stay in the browser process.
+    std::vector<wchar_t> executable(32768);
+    const DWORD length = GetModuleFileNameW(nullptr, executable.data(),
+                                            static_cast<DWORD>(executable.size()));
+    if (length == 0 || length >= executable.size()) return false;
+    auto helper = std::filesystem::path(executable.data()).parent_path() / "SafariumHelper.exe";
+    if (!std::filesystem::is_regular_file(helper)) {
+        std::fprintf(stderr, "[SafariumCPP] CEF sandbox helper is missing.\n");
+        return false;
+    }
+    CefString(&settings.browser_subprocess_path).FromWString(helper.wstring());
+#elif defined(__APPLE__)
     uint32_t length = 0;
     _NSGetExecutablePath(nullptr, &length);
     std::vector<char> path(length);

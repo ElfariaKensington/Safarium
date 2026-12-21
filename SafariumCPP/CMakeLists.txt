@@ -140,7 +140,7 @@ if(APPLE)
     set_source_files_properties(src/extension_runtime_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations;-Wno-nullability-completeness" INCLUDE_DIRECTORIES "${BROWSER_CORE}/../include")
     set_source_files_properties(src/fullscreen_mac.mm src/download_dock_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
-    list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp src/download_dock_stub.cpp)
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp src/download_dock_stub.cpp src/cef_render_process.cpp)
 endif()
 target_sources(SafariumCPP PRIVATE src/main.cpp ${SAFARIUM_RUNTIME_SOURCES})
 
@@ -299,18 +299,30 @@ if(SAFARIUM_CEF_ROOT AND EXISTS "${SAFARIUM_CEF_ROOT}/include/cef_app.h" AND _sa
             message(FATAL_ERROR "The Windows CEF distribution is missing libcef.dll or Resources/icudtl.dat")
         endif()
         if(EXISTS "${SAFARIUM_CEF_ROOT}/Release/libcef.dll.lib")
-            target_link_libraries(SafariumCPP PRIVATE "${SAFARIUM_CEF_ROOT}/Release/libcef.dll.lib")
+            set(_cef_windows_import_library "${SAFARIUM_CEF_ROOT}/Release/libcef.dll.lib")
         elseif(EXISTS "${SAFARIUM_CEF_ROOT}/Release/libcef.lib")
-            target_link_libraries(SafariumCPP PRIVATE "${SAFARIUM_CEF_ROOT}/Release/libcef.lib")
+            set(_cef_windows_import_library "${SAFARIUM_CEF_ROOT}/Release/libcef.lib")
         else()
             message(FATAL_ERROR "CEF import library missing in ${SAFARIUM_CEF_ROOT}/Release")
         endif()
+        target_link_libraries(SafariumCPP PRIVATE "${_cef_windows_import_library}")
         if(NOT EXISTS "${SAFARIUM_CEF_ROOT}/Release/bootstrap.exe")
             message(FATAL_ERROR "Windows requires the sandbox bootstrap from the matching CEF distribution")
         endif()
         add_custom_command(TARGET SafariumCPP POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${SAFARIUM_CEF_ROOT}/Release/bootstrap.exe" "$<TARGET_FILE_DIR:SafariumCPP>/Safarium.exe")
+        # Keep non-CEF UI, storage and graphics dependencies out of the sandboxed child.
+        add_library(SafariumCEFHelper SHARED src/cef_subprocess_win.cpp src/cef_render_process.cpp)
+        set_target_properties(SafariumCEFHelper PROPERTIES PREFIX "" OUTPUT_NAME "SafariumHelper")
+        target_include_directories(SafariumCEFHelper PRIVATE "${SAFARIUM_CEF_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}")
+        target_compile_definitions(SafariumCEFHelper PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(SafariumCEFHelper PRIVATE "${_safarium_cef_wrapper_target}"
+                              "${_cef_windows_import_library}" wintrust crypt32)
+        add_custom_command(TARGET SafariumCEFHelper POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${SAFARIUM_CEF_ROOT}/Release/bootstrap.exe" "$<TARGET_FILE_DIR:SafariumCEFHelper>/SafariumHelper.exe")
+        add_dependencies(SafariumCPP SafariumCEFHelper)
         foreach(notice LICENSE.txt CREDITS.html)
             if(EXISTS "${SAFARIUM_CEF_ROOT}/${notice}")
                 add_custom_command(TARGET SafariumCPP POST_BUILD
