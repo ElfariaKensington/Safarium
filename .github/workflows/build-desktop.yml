@@ -1,4 +1,4 @@
-name: Build Desktop Apps (Windows & Linux)
+name: Build Desktop Apps (macOS, Windows & Linux)
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub Release tag to attach Windows & Linux artifacts to"
+        description: "Optional GitHub Release tag to attach macOS, Windows & Linux artifacts to"
         required: false
         type: string
         default: ""
@@ -25,6 +25,61 @@ env:
   CEF_TAG: 158.0.6-g498e4ff-chromium-158.0.8127.89
 
 jobs:
+  macos-arm64:
+    name: macOS arm64 (Safarium)
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Safarium
+        uses: actions/checkout@v4
+
+      - name: Select newest available Xcode
+        run: |
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          BEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$BEST_XCODE" && -d "$BEST_XCODE/Contents/Developer" ]]; then
+            echo "Selecting Xcode: $BEST_XCODE"
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version || true
+          swift --version
+
+      - name: Cache macOS CEF framework
+        uses: actions/cache@v4
+        with:
+          path: BrowserCore/third_party/cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-chromium-framework.sh') }}
+
+      - name: Build BrowserCore
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            brew install cmake ninja
+          fi
+          ./scripts/build-chromium-framework.sh --mode=cef
+
+      - name: Build and package Safarium.app (Release)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          SAFARIUM_CONFIG=release SAFARIUM_BUNDLE_COPY_ASSETS=1 SAFARIUM_NO_LAUNCH=1 ./scripts/run.sh
+          ditto -c -k --sequesterRsrc --keepParent build/Safarium.app dist/Safarium-macos-arm64.zip
+          ls -lh dist/Safarium-macos-arm64.zip
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Safarium-macos-arm64
+          path: dist/Safarium-macos-arm64.zip
+
+      - name: Attach to GitHub Release (if requested)
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" dist/Safarium-macos-arm64.zip --clobber
+
   windows-x64:
     name: Windows x64 (Safarium)
     runs-on: windows-latest
