@@ -16,12 +16,18 @@ on:
         required: false
         type: string
         default: ""
+      renderer_diagnostic_run:
+        description: "Optional completed run ID for an ARM64 renderer diagnostic"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
   macos-arm64:
+    if: inputs.renderer_diagnostic_run == ''
     name: macOS arm64 (Safarium)
     runs-on: xcode-27
     timeout-minutes: 45
@@ -123,6 +129,7 @@ jobs:
           security delete-keychain "$RUNNER_TEMP/safarium-signing.keychain-db" >/dev/null 2>&1 || true
 
   windows:
+    if: inputs.renderer_diagnostic_run == ''
     name: Windows ${{ matrix.arch }} (Safarium)
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -251,6 +258,7 @@ jobs:
           gh release upload "${{ inputs.release_tag }}" dist/Safarium-windows-${{ matrix.arch }}.zip --clobber
 
   linux:
+    if: inputs.renderer_diagnostic_run == ''
     name: Linux ${{ matrix.arch }} (Safarium)
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -408,3 +416,45 @@ jobs:
           gh release upload "${{ inputs.release_tag }}" \
             dist/Safarium-linux-${{ matrix.arch }}.AppImage \
             dist/Safarium-linux-${{ matrix.arch }}.tar.gz --clobber
+
+  windows-renderer-diagnostic:
+    if: inputs.renderer_diagnostic_run != ''
+    name: Windows ARM64 renderer diagnostic
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Safarium-windows-arm64
+          path: diagnostic-artifacts
+          run-id: ${{ inputs.renderer_diagnostic_run }}
+          github-token: ${{ github.token }}
+      - name: Enable worker-local renderer crash dumps
+        shell: pwsh
+        run: |
+          $folder = "$env:RUNNER_TEMP/SafariumCrashDumps"
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Safarium.exe'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value $folder -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 6 -Force | Out-Null
+      - name: Exercise the existing ARM64 artifact
+        shell: pwsh
+        env:
+          SAFARIUM_SMOKE_STDERR: '1'
+        run: |
+          Expand-Archive diagnostic-artifacts/Safarium-windows-arm64.zip -DestinationPath diagnostic-app -Force
+          python scripts/windows-renderer-smoke.py diagnostic-app
+      - name: Extract module-relative exception frames and clean up
+        if: always()
+        shell: pwsh
+        run: |
+          $folder = "$env:RUNNER_TEMP/SafariumCrashDumps"
+          python scripts/windows-minidump-frames.py "$folder"
+          Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\Safarium.exe' -Recurse -Force -ErrorAction SilentlyContinue

@@ -84,10 +84,16 @@ def main() -> None:
             }), encoding="utf-8")
             env = dict(os.environ, SAFARIUM_PROFILE_DIR=str(profile))
             log = profile / "cef.log"
-            process = subprocess.Popen([
-                str(target / "Safarium.exe"), "--remote-debugging-port=0",
-                "--remote-debugging-address=127.0.0.1", "--enable-logging", f"--log-file={log}",
-            ], cwd=target, env=env)
+            command = [str(target / "Safarium.exe"), "--remote-debugging-port=0",
+                       "--remote-debugging-address=127.0.0.1"]
+            if os.environ.get("SAFARIUM_SMOKE_STDERR") == "1":
+                command.append("--enable-logging=stderr")
+                with log.open("wb") as output:
+                    process = subprocess.Popen(command, cwd=target, env=env,
+                                               stdout=output, stderr=output)
+            else:
+                command.extend(["--enable-logging", f"--log-file={log}"])
+                process = subprocess.Popen(command, cwd=target, env=env)
             try:
                 wait_for_renderer(profile, url, process)
                 print("The native browser loaded the loopback page and executed JavaScript.")
