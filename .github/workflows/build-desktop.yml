@@ -190,6 +190,10 @@ jobs:
         run: |
           ctest --test-dir build-win -C Release -R "SafariumAIGateTests|SafariumStoreTests|SafariumTabTests" --output-on-failure
 
+      - name: Test packaged Windows page rendering
+        shell: pwsh
+        run: python scripts/windows-renderer-smoke.py build-win/Release
+
       - name: Verify Windows executables
         shell: pwsh
         run: |
