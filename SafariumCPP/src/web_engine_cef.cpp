@@ -37,6 +37,7 @@ namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
 #endif
 
 #include "include/cef_app.h"
+#include "include/base/cef_logging.h"
 #include "include/cef_task.h"
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
@@ -2324,6 +2325,8 @@ public:
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
                                    int errorCode, const CefString& errorString) override {
         unresponsiveCallback_ = nullptr;
+        LOG(ERROR) << "Safarium renderer terminated: status=" << static_cast<int>(status)
+                   << ", error=" << errorCode;
         WebRenderTermination reason = WebRenderTermination::Abnormal;
         switch (status) {
         case TS_PROCESS_CRASHED: reason = WebRenderTermination::Crashed; break;

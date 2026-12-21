@@ -161,9 +161,23 @@ final class HDRAndBackdropTests: HermeticTestCase {
         win.contentView?.addSubview(gv)
         ToolbarGlassHDRGuard.shared.register(gv)
 
+        // An unregistered native glass view provides the OS-specific defaults.
+        // AppKit's private filter parameters may vary with SDK and display conditions.
+        let referenceWindow = NSWindow(
+            contentRect: win.frame, styleMask: [.titled], backing: .buffered, defer: false
+        )
+        referenceWindow.contentView?.wantsLayer = true
+        let reference = NSGlassEffectView(frame: gv.frame)
+        reference.style = gv.style
+        reference.wantsLayer = true
+        referenceWindow.contentView?.addSubview(reference)
+
         // Trigger the exact deferred _NSCoreHostingView<RootView> filter rebuild that previously reset maxHeadroom=1.2 / clamp=1.308.
         gv.appearance = NSAppearance(named: .darkAqua)
         gv.tintColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.42)
+        reference.appearance = gv.appearance
+        reference.tintColor = gv.tintColor
+        referenceWindow.displayIfNeeded()
         win.displayIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
 
@@ -193,14 +207,22 @@ final class HDRAndBackdropTests: HermeticTestCase {
         BrowserSettings.shared.disableToolbarGlassHDR = false
         win.displayIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        for (_, f) in findFilters(gv.layer, type: "glassBackground") {
-            XCTAssertEqual((f.value(forKey: "inputMaxHeadroom") as? Double) ?? 0, 1.2, accuracy: 1e-5)
-            let restoredClamp = (f.value(forKey: "inputClamp") as? Double) ?? 0
-            XCTAssertGreaterThan(restoredClamp, 1.2, "darkAqua glassBackground inputClamp must restore above SDR 1.0")
+        func verifyRestoredFilter(_ type: String, key: String) {
+            let expected = findFilters(reference.layer, type: type).compactMap {
+                $0.1.value(forKey: key) as? Double
+            }.sorted()
+            let actual = findFilters(gv.layer, type: type).compactMap {
+                $0.1.value(forKey: key) as? Double
+            }.sorted()
+            XCTAssertFalse(expected.isEmpty, "Native reference must expose \(type).\(key)")
+            XCTAssertEqual(actual.count, expected.count)
+            for (restored, native) in zip(actual, expected) {
+                XCTAssertEqual(restored, native, accuracy: 1e-5, "\(type).\(key) must restore to the native value")
+            }
         }
-        for (_, f) in findFilters(gv.layer, type: "vibrantColorMatrix") where f.value(forKey: "inputClamp") != nil {
-            XCTAssertEqual((f.value(forKey: "inputClamp") as? Double) ?? 0, 1.2, accuracy: 1e-5)
-        }
+        verifyRestoredFilter("glassBackground", key: "inputMaxHeadroom")
+        verifyRestoredFilter("glassBackground", key: "inputClamp")
+        verifyRestoredFilter("vibrantColorMatrix", key: "inputClamp")
 
         let overlay = ToolbarSDRClampOverlayView(frame: NSRect(x: 0, y: 0, width: 600, height: 52))
         XCTAssertTrue(overlay.isHidden)

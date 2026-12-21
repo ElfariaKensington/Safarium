@@ -1,7 +1,7 @@
 import XCTest
 @testable import Safarium
 
-final class FirstLaunchPermissionsTests: XCTestCase {
+final class FirstLaunchPermissionsTests: HermeticTestCase {
     @MainActor func testSequenceResumesWithoutRepeatingCompletedRequests() async throws {
         let suite = "firstLaunch.tests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
