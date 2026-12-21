@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ""
+      windows_arm64_only:
+        description: "Build and test only Windows ARM64"
+        required: false
+        type: boolean
+        default: false
       renderer_diagnostic_run:
         description: "Optional completed run ID for an ARM64 renderer diagnostic"
         required: false
@@ -27,7 +32,7 @@ permissions:
 
 jobs:
   macos-arm64:
-    if: inputs.renderer_diagnostic_run == ''
+    if: inputs.renderer_diagnostic_run == '' && !inputs.windows_arm64_only
     name: macOS arm64 (Safarium)
     runs-on: xcode-27
     timeout-minutes: 45
@@ -135,19 +140,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            runner: windows-11-arm
-            cef: windowsarm64
-            triplet: arm64-windows
-            cmake_arch: ARM64
-            pe_machine: '0xAA64'
-          - arch: x64
-            runner: windows-2022
-            cef: windows64
-            triplet: x64-windows
-            cmake_arch: x64
-            pe_machine: '0x8664'
+        include: >-
+          ${{ fromJSON(inputs.windows_arm64_only && '[{"arch":"arm64","runner":"windows-11-arm","cef":"windowsarm64","triplet":"arm64-windows","cmake_arch":"ARM64","pe_machine":"0xAA64"}]' ||
+          '[{"arch":"arm64","runner":"windows-11-arm","cef":"windowsarm64","triplet":"arm64-windows","cmake_arch":"ARM64","pe_machine":"0xAA64"},{"arch":"x64","runner":"windows-2022","cef":"windows64","triplet":"x64-windows","cmake_arch":"x64","pe_machine":"0x8664"}]') }}
     timeout-minutes: 45
 
     steps:
@@ -258,7 +253,7 @@ jobs:
           gh release upload "${{ inputs.release_tag }}" dist/Safarium-windows-${{ matrix.arch }}.zip --clobber
 
   linux:
-    if: inputs.renderer_diagnostic_run == ''
+    if: inputs.renderer_diagnostic_run == '' && !inputs.windows_arm64_only
     name: Linux ${{ matrix.arch }} (Safarium)
     runs-on: ${{ matrix.runner }}
     strategy:
