@@ -129,6 +129,9 @@ struct WebTabSlot {
     int lastResizeW = 0, lastResizeH = 0;
     float lastResizeScale = 0.f;
     bool readerMode = false;
+    bool devToolsOpen = false;
+    DevToolsDock devToolsDock = DevToolsDock::Bottom;
+    float devToolsWidth = 420.f, devToolsHeight = 320.f;
     lg::CursorShape cursorShape = lg::CursorShape::Arrow;
     std::string pickerHost;
     std::vector<std::string> pendingSelectors;
@@ -363,6 +366,9 @@ public:
 
     // Real DevTools inspector tab, Reading List persistence, Tab Groups switching & persistence
     bool openDevToolsForActiveTab(int inspectX = 0, int inspectY = 0);
+    void closeDevToolsForActiveTab();
+    bool closeFocusedDevTools();
+    bool activeDevToolsReady() const;
     void addToReadingList(const std::string& title, const std::string& url);
     bool removeFromReadingList(const std::string& url);
     size_t readingListCount() const { return readingList_.size(); }
@@ -1025,6 +1031,14 @@ private:
     float chromeBottom() const;
     float pageTop() const;
     lg::Rect webBounds(bool targetLayout = false) const;
+    lg::Rect fullWebBounds(bool targetLayout = false) const;
+    lg::Rect devToolsBounds(const WebTabSlot&, lg::Rect) const;
+    lg::Rect devToolsDivider() const;
+    void syncDevToolsWindows();
+    bool handleDevToolsDivider(const lg::InputEvent&);
+    void handleDevToolsAction(uint64_t slotId, const std::string& action);
+    std::vector<std::pair<uint64_t, std::string>> pendingDevToolsActions_;
+    bool devToolsDividerDragging_ = false;
     lg::Rect pageBannerBounds() const;
     float lastBannerHeight_ = 0;
     float webDeviceScale() const;

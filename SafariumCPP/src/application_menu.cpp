@@ -314,6 +314,7 @@ void SafariumApp::installApplicationMenu() {
     closeTab.shortcut = key("w");
     closeTab.onAction = [activeKey] {
         if (auto* app = activeKey()) {
+            if (app->closeFocusedDevTools()) return;
             if (app->auxiliaryWindow_ != AuxiliaryWindow::None) app->closeWindow();
             else app->closeTab(app->bar_.selected);
         }
@@ -323,7 +324,10 @@ void SafariumApp::installApplicationMenu() {
     };
     AppMenuItem closeWindow = role("Close Window", MenuBarRole::CloseWindow, key("w", true));
     closeWindow.onAction = [activeKey] {
-        if (auto* app = activeKey()) app->closeWindow();
+        if (auto* app = activeKey()) {
+            if (app->closeFocusedDevTools()) return;
+            app->closeWindow();
+        }
     };
     closeWindow.onValidate = [activeKey](AppMenuItemState& state) {
         state.enabled = activeKey() != nullptr;

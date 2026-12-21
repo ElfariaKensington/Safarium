@@ -5,6 +5,7 @@
 #include <atomic>
 
 static const void *kSXStealthHiddenWindowKey = &kSXStealthHiddenWindowKey;
+static const void *kSXNativeDevToolsWindowKey = &kSXNativeDevToolsWindowKey;
 static const void *kSXNativeDialogProbingKey = &kSXNativeDialogProbingKey;
 static const void *kSXNativeDialogReplacedKey = &kSXNativeDialogReplacedKey;
 static const void *kSXNativeDialogAllowedRichKey = &kSXNativeDialogAllowedRichKey;
@@ -41,6 +42,7 @@ static BOOL SXIsChromiumNativeWindow(NSWindow * _Nullable w) {
 
 static BOOL SXIsDevToolsChromeWindow(NSWindow * _Nullable w) {
   if (!w) return NO;
+  if ([objc_getAssociatedObject(w, kSXNativeDevToolsWindowKey) boolValue]) return YES;
   NSString *title = w.title ?: @"";
   return [title rangeOfString:@"DevTools" options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
@@ -52,6 +54,7 @@ static BOOL SXIsWindowStealthLocked(NSWindow * _Nullable w) {
 
 static BOOL SXShouldStealthBlockWindow(NSWindow * _Nullable w) {
   if (!w) return NO;
+  if ([objc_getAssociatedObject(w, kSXNativeDevToolsWindowKey) boolValue]) return NO;
   if (SXIsWindowStealthLocked(w)) return YES;
 #if defined(SX_EMBEDDED_BROWSER_WINDOWS)
   // The embedded shell never presents a standalone browser, even before its title is set.
@@ -1015,6 +1018,7 @@ static BOOL SXIsCandidateChromiumModalDialog(NSWindow * _Nullable w) {
 
 static void SXTryReplaceChromiumDialogWithNativeAlert(NSWindow *chromeWin, int attempt) {
   if (!chromeWin || !chromeWin.isVisible ||
+      SXIsDevToolsChromeWindow(chromeWin) ||
       SXIsWindowAllowedRichModal(chromeWin) ||
       SXIsWindowPasskeyMirrored(chromeWin) ||
       SXIsWindowNativeDialogReplaced(chromeWin)) {
@@ -1353,6 +1357,39 @@ void SXLockWindowPermanentlyHidden(NSWindow * _Nullable window) {
   [window sx_orderWindow:NSWindowOut relativeTo:0];
   [NSApp removeWindowsItem:window];
 }
+
+#if defined(SX_EMBEDDED_BROWSER_WINDOWS)
+void SXMarkNativeDevToolsWindow(NSWindow *window) {
+  if (!window || [objc_getAssociatedObject(window, kSXNativeDevToolsWindowKey) boolValue]) return;
+  const BOOL wasLocked = SXIsWindowStealthLocked(window);
+  const BOOL wasProbing = SXIsWindowNativeDialogProbing(window);
+  objc_setAssociatedObject(window, kSXNativeDevToolsWindowKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  objc_setAssociatedObject(window, kSXStealthHiddenWindowKey, nil, OBJC_ASSOCIATION_ASSIGN);
+  objc_setAssociatedObject(window, kSXNativeDialogProbingKey, nil, OBJC_ASSOCIATION_ASSIGN);
+
+  // CEF may order its window before OnAfterCreated supplies its identity.
+  // Undo only the changes made to this confirmed inspector by the blocker.
+  if (wasLocked) {
+    window.excludedFromWindowsMenu = NO;
+    window.collectionBehavior = NSWindowCollectionBehaviorDefault;
+    window.sharingType = NSWindowSharingReadOnly;
+    window.canHide = YES;
+    [window setAccessibilityElement:YES];
+    NSScreen *screen = NSApp.keyWindow.screen ?: NSScreen.mainScreen;
+    if (screen) {
+      NSRect area = screen.visibleFrame;
+      CGFloat width = MIN(1000, NSWidth(area));
+      CGFloat height = MIN(700, NSHeight(area));
+      [window setFrame:NSMakeRect(NSMidX(area) - width / 2, NSMidY(area) - height / 2,
+                                  width, height) display:NO];
+    }
+  }
+  if (wasLocked || wasProbing) {
+    window.ignoresMouseEvents = NO;
+    window.alphaValue = 1;
+  }
+}
+#endif
 
 void SXBeginHiddenChromeWindowCreation(void) {
   SXInstallStealthWindowBlocker();

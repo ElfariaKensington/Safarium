@@ -2,6 +2,7 @@
 #include "mock_browser.hpp"
 #include "site_storage.hpp"
 #include "SXDevToolsTheme.h"
+#include "devtools_window.hpp"
 #include "SXPrivacyEngine.h"
 #include "browser_settings.hpp"
 #include "json_lite.hpp"
@@ -49,6 +50,7 @@ namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
 #include "include/cef_drag_data.h"
 #include "include/cef_image.h"
 #include "include/cef_jsdialog_handler.h"
+#include "include/cef_keyboard_handler.h"
 #include "include/cef_permission_handler.h"
 #include "include/cef_find_handler.h"
 #include "include/cef_life_span_handler.h"
@@ -1250,6 +1252,19 @@ public:
     // The inspector client owns the cache preference until its actual
     // browser closes, including when its tab moves to a different window.
     void inspectWithoutCache(CefRefPtr<CefBrowser> page) { inspectedPage_ = page; }
+    void notifyDevToolsAction(const std::string& action) {
+        if (!detached_.load(std::memory_order_acquire) && callbacks_.onDevToolsAction)
+            callbacks_.onDevToolsAction(action);
+    }
+    void notifyDevToolsClosed() {
+        if (!detached_.load(std::memory_order_acquire) && callbacks_.onDevToolsClosed)
+            callbacks_.onDevToolsClosed();
+    }
+    void openDevToolsLink(const std::string& url) {
+        if (!detached_.load(std::memory_order_acquire) && callbacks_.onOpenNewTab &&
+            (url.starts_with("http://") || url.starts_with("https://")))
+            callbacks_.onOpenNewTab(url, OpenDisposition::Default);
+    }
     void setInspectedCacheDisabled(bool disabled) {
         if (!inspectedPage_ || !inspectedPage_->IsValid()) return;
         auto params = CefDictionaryValue::Create();
@@ -2741,6 +2756,169 @@ private:
 
 // Only tab-owned browser operations can register a reply. Detaching a tab drops
 // all pending callbacks, including requests queued for a previous window.
+class NativeDevToolsClient final : public CefClient, public CefLifeSpanHandler,
+                                  public CefLoadHandler, public CefDisplayHandler, public CefKeyboardHandler {
+public:
+    NativeDevToolsClient(CefRefPtr<SafariumCefClient> owner, CefRefPtr<CefBrowser> inspected,
+                         DevToolsDock dock, bool disableCache)
+        : owner_(owner), inspected_(inspected), dock_(dock), disableCache_(disableCache) {
+        ++outstandingBrowsers;
+    }
+    ~NativeDevToolsClient() override { if (!closed_) --outstandingBrowsers; }
+
+    CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+    CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+    CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+    CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
+    bool OnPreKeyEvent(CefRefPtr<CefBrowser>, const CefKeyEvent& event,
+                       CefEventHandle, bool*) override {
+#ifdef __APPLE__
+        constexpr auto primary = EVENTFLAG_COMMAND_DOWN;
+#else
+        constexpr auto primary = EVENTFLAG_CONTROL_DOWN;
+#endif
+        if ((event.type == KEYEVENT_RAWKEYDOWN || event.type == KEYEVENT_KEYDOWN) &&
+            event.windows_key_code == 'W' && (event.modifiers & primary) &&
+            !(event.modifiers & EVENTFLAG_ALT_DOWN)) {
+            owner_->notifyDevToolsAction("close");
+            return true;
+        }
+        return false;
+    }
+    bool ready() const { return ready_ && !closing_ && !closed_; }
+    bool closed() const { return closed_; }
+    bool closing() const { return closing_; }
+    void activate() {
+#ifdef __APPLE__
+        if (!closing_ && !closed_) focusNativeDevToolsWindow(window_.window);
+#endif
+    }
+    bool focused() const {
+#ifdef __APPLE__
+        return !closing_ && !closed_ && nativeDevToolsWindowFocused(window_.window);
+#else
+        return false;
+#endif
+    }
+    bool presented() const {
+        if (!ready() || !layoutApplied_) return false;
+#ifdef __APPLE__
+        return nativeDevToolsWindowVisible(window_.window);
+#else
+        return true;
+#endif
+    }
+
+    void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+        browser_ = browser;
+        if (closing_) {
+            browser->GetHost()->CloseBrowser(true);
+            return;
+        }
+        setCacheDisabled(true);
+        updateWindow();
+    }
+
+    void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int) override {
+        if (!frame || !frame->IsMain() || !frame->GetURL().ToString().starts_with("devtools://")) return;
+        frame->ExecuteJavaScript(kSXDevToolsThemeJS, frame->GetURL(), 0);
+        ready_ = true;
+        pushDockMode();
+    }
+
+    bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t, const CefString& message,
+                          const CefString& source, int) override {
+        const std::string text = message.ToString();
+        if (!text.starts_with("__sxdt:") || !source.ToString().starts_with("devtools://")) return false;
+        const auto action = text.substr(7);
+        if (action == "close" || action == "left" || action == "bottom" ||
+            action == "right" || action == "separate") {
+            owner_->notifyDevToolsAction(action);
+            return true;
+        }
+        return false;
+    }
+
+    bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int,
+                       const CefString& targetUrl, const CefString&, WindowOpenDisposition,
+                       bool, const CefPopupFeatures&, CefWindowInfo&, CefRefPtr<CefClient>&,
+                       CefBrowserSettings&, CefRefPtr<CefDictionaryValue>&, bool*) override {
+        owner_->openDevToolsLink(targetUrl.ToString());
+        return true;
+    }
+
+    void OnBeforeClose(CefRefPtr<CefBrowser>) override {
+        setCacheDisabled(false);
+        browser_ = nullptr;
+        closed_ = true;
+        ready_ = false;
+        --outstandingBrowsers;
+        owner_->notifyDevToolsClosed();
+    }
+
+    void layout(DevToolsDock dock, uintptr_t owner, lg::Rect bounds, bool visible) {
+        const bool changedDock = dock_ != dock;
+        const bool changed = changedDock || nativeOwner_ != owner || visible_ != visible ||
+            bounds_.x != bounds.x || bounds_.y != bounds.y || bounds_.w != bounds.w || bounds_.h != bounds.h;
+        dock_ = dock;
+        nativeOwner_ = owner;
+        bounds_ = bounds;
+        visible_ = visible;
+        if (changed || !layoutApplied_
+#ifdef __APPLE__
+            || (dock_ != DevToolsDock::Separate && visible_)
+#endif
+        ) updateWindow();
+        if (changedDock) pushDockMode();
+    }
+
+    void close() {
+        if (closing_ || closed_) return;
+        closing_ = true;
+        if (inspected_ && inspected_->IsValid()) inspected_->GetHost()->CloseDevTools();
+        else if (browser_) browser_->GetHost()->CloseBrowser(true);
+    }
+
+private:
+    void setCacheDisabled(bool disabled) {
+        if (!disableCache_ || !inspected_ || !inspected_->IsValid()) return;
+        auto params = CefDictionaryValue::Create();
+        params->SetBool("cacheDisabled", disabled);
+        inspected_->GetHost()->ExecuteDevToolsMethod(0, "Network.setCacheDisabled", params);
+    }
+    void updateWindow() {
+        if (!browser_ || closing_) return;
+        const auto handle = browser_->GetHost()->GetWindowHandle();
+#if defined(__linux__)
+        const auto native = static_cast<uintptr_t>(handle);
+#else
+        const auto native = reinterpret_cast<uintptr_t>(handle);
+#endif
+        layoutApplied_ = layoutNativeDevTools(window_, native, nativeOwner_, bounds_,
+                                              dock_ != DevToolsDock::Separate && nativeOwner_, visible_);
+    }
+    void pushDockMode() {
+        if (!ready() || !browser_) return;
+        const char* mode = dock_ == DevToolsDock::Left ? "left" :
+                           dock_ == DevToolsDock::Right ? "right" :
+                           dock_ == DevToolsDock::Separate ? "separate" : "bottom";
+        if (auto frame = browser_->GetMainFrame())
+            frame->ExecuteJavaScript(std::string("window.__sxDevToolsDock && window.__sxDevToolsDock('") +
+                                     mode + "');", frame->GetURL(), 0);
+    }
+
+    CefRefPtr<SafariumCefClient> owner_;
+    CefRefPtr<CefBrowser> inspected_, browser_;
+    DevToolsDock dock_;
+    bool disableCache_ = false, ready_ = false, closing_ = false, closed_ = false;
+    uintptr_t nativeOwner_ = 0;
+    lg::Rect bounds_{};
+    bool visible_ = true;
+    bool layoutApplied_ = false;
+    DevToolsWindowState window_{};
+    IMPLEMENT_REFCOUNTING(NativeDevToolsClient);
+};
+
 class PageReplies final : public CefDevToolsMessageObserver {
     using Clock = std::chrono::steady_clock;
     struct Pending { Clock::time_point deadline; std::function<void(Json)> done; };
@@ -3192,6 +3370,7 @@ public:
 
     void clearDevToolsOverlay() override {
         suppressViewportOverlay_ = true;
+        if (devTools_) devTools_->close();
         if (auto b = client_->browser()) {
             if (auto host = b->GetHost()) {
                 CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
@@ -3200,7 +3379,7 @@ public:
                 host->ExecuteDevToolsMethod(0, "Overlay.setShowViewportSizeOnResize", params);
                 host->ExecuteDevToolsMethod(0, "Overlay.hideHighlight", nullptr);
                 host->ExecuteDevToolsMethod(0, "Overlay.disable", nullptr);
-                host->CloseDevTools();
+                if (!devTools_) host->CloseDevTools();
                 host->Invalidate(PET_VIEW);
             }
         }
@@ -3288,34 +3467,42 @@ public:
         if (auto b = client_->browser()) { if (auto f = b->GetMainFrame()) f->Paste(); }
     }
 
-    std::unique_ptr<WebTab> createDevToolsTab(int widthPt, int heightPt, float scaleFactor,
-                                              WebTabCallbacks callbacks,
-                                              int inspectX, int inspectY) override {
+    bool showDevTools(int inspectX, int inspectY, DevToolsDock dock) override {
         auto browser = client_->browser();
-        if (!browser || !browser->GetHost()) return nullptr;
+        if (!browser || !browser->GetHost()) return false;
         auto host = browser->GetHost();
+        if (devTools_ && devTools_->closing() && !devTools_->closed()) return false;
         CefWindowInfo window;
-        window.SetAsWindowless(kNullWindowHandle);
-        window.external_begin_frame_enabled = true;
-#if defined(__APPLE__)
-        window.shared_texture_enabled = useMacAcceleratedPaint();
+#ifdef _WIN32
+        window.SetAsPopup(nullptr, "Web Inspector");
 #endif
+        window.runtime_style = CEF_RUNTIME_STYLE_CHROME;
         CefBrowserSettings settings;
-        settings.windowless_frame_rate = 120;
         CefPoint point(inspectX, inspectY);
         if (host->HasDevTools()) {
-            host->ShowDevTools(window, nullptr, settings, point);
-            return nullptr;
+            if (!devTools_ || devTools_->closed()) return false;
+            host->ShowDevTools(window, devTools_, settings, point);
+            devTools_->activate();
+            return true;
         }
-        CefRefPtr<SafariumCefClient> devClient =
-            new SafariumCefClient(widthPt, heightPt, scaleFactor, std::move(callbacks));
+        if (devTools_ && !devTools_->closed()) return true;
+        bool disableCache = false;
         {
             auto& cfg = engineConfig();
             std::lock_guard lock(cfg.mu);
-            if (cfg.settings.devDisableCache) devClient->inspectWithoutCache(browser);
+            disableCache = cfg.settings.devDisableCache;
         }
-        host->ShowDevTools(window, devClient, settings, point);
-        return std::make_unique<CefWebTab>(devClient);
+        devTools_ = new NativeDevToolsClient(client_, browser, dock, disableCache);
+        suppressViewportOverlay_ = false;
+        host->ShowDevTools(window, devTools_, settings, point);
+        return true;
+    }
+
+    bool devToolsReady() const override { return devTools_ && devTools_->presented(); }
+    bool devToolsFocused() const override { return devTools_ && devTools_->focused(); }
+
+    void layoutDevTools(DevToolsDock dock, uintptr_t owner, lg::Rect bounds, bool visible) override {
+        if (devTools_) devTools_->layout(dock, owner, bounds, visible);
     }
 
     void find(const std::string& text, bool forward, bool matchCase, bool findNext) override {
@@ -3362,23 +3549,18 @@ public:
     void close() override {
         if (closed_) return;
         closed_ = true;
+        if (devTools_) devTools_->close();
         if (replies_) replies_->clear();
         registration_ = nullptr;
         client_->detachCallbacks();
         if (auto b = client_->browser()) {
-            if (auto f = b->GetMainFrame()) {
-                std::string u = f->GetURL().ToString();
-                if (u.rfind("devtools://", 0) == 0) {
-                    f->ExecuteJavaScript("try{window.close();}catch(e){}", u, 0);
-                    f->LoadURL("about:blank");
-                }
-            }
             if (auto h = b->GetHost()) h->CloseBrowser(true);
         }
     }
 
 private:
     CefRefPtr<SafariumCefClient> client_;
+    CefRefPtr<NativeDevToolsClient> devTools_;
     CefRefPtr<PageReplies> replies_;
     CefRefPtr<CefRegistration> registration_;
     bool closed_ = false;

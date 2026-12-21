@@ -167,7 +167,6 @@ public:
     void copySelection()override{}
     void pasteClipboard()override{}
     void clearDevToolsOverlay()override{}
-    std::unique_ptr<WebTab> createDevToolsTab(int,int,float,WebTabCallbacks,int,int)override{return {};}
     void find(const std::string& text,bool,bool,bool)override{
         const auto contents=page_.dump(-1);int count=0;
         if(!text.empty())for(size_t p=0;(p=contents.find(text,p))!=std::string::npos;p+=text.size())++count;

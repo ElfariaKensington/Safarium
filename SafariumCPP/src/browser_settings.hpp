@@ -105,6 +105,7 @@ struct BrowserSettingsData {
     bool tabHighlightsAll = false;
     bool devAllowUnsigned = true;
     bool devSeparateDevTools = false;
+    std::string devToolsDockMode = "bottom";
     bool devDisableCache = false;
     int privacyProtectionLevel = 0;
     int advancedFingerprintScope = 1;

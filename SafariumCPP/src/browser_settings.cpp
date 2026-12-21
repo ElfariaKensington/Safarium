@@ -398,6 +398,7 @@ bool BrowserSettingsStore::load() {
     readBool("tabHighlightsAll", data_.tabHighlightsAll);
     readBool("devAllowUnsigned", data_.devAllowUnsigned);
     readBool("devSeparateDevTools", data_.devSeparateDevTools);
+    readStr("devToolsDockMode", data_.devToolsDockMode);
     readBool("devDisableCache", data_.devDisableCache);
     data_.privacyProtectionLevel = std::clamp(root.get("privacyProtectionLevel").asInt(0), 0, 1);
     data_.advancedFingerprintScope = std::clamp(root.get("advancedFingerprintScope").asInt(1), 0, 1);
@@ -530,6 +531,7 @@ bool BrowserSettingsStore::save() const {
     root["tabHighlightsAll"] = Json(data_.tabHighlightsAll);
     root["devAllowUnsigned"] = Json(data_.devAllowUnsigned);
     root["devSeparateDevTools"] = Json(data_.devSeparateDevTools);
+    root["devToolsDockMode"] = Json(data_.devToolsDockMode);
     root["devDisableCache"] = Json(data_.devDisableCache);
     root["privacyProtectionLevel"] = Json(data_.privacyProtectionLevel);
     root["advancedFingerprintScope"] = Json(data_.advancedFingerprintScope);

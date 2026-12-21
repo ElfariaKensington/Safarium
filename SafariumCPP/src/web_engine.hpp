@@ -18,6 +18,7 @@ namespace safarium {
 
 struct Json;
 enum class WebPinchPhase { Begin, Update, End };
+enum class DevToolsDock { Bottom, Left, Right, Separate };
 
 struct WebDownloadUpdate {
     uint32_t id = 0;
@@ -132,6 +133,8 @@ struct WebTabCallbacks {
     std::function<void(WebRenderTermination)> onRenderProcessTerminated;
     std::function<void(bool)> onRenderProcessResponsivenessChanged;
     std::function<void(const std::string& msg)> onConsoleMessage;
+    std::function<void(const std::string&)> onDevToolsAction;
+    std::function<void()> onDevToolsClosed;
     std::function<void(const WebContextMenuParams& params)> onContextMenu;
     std::function<void(const WebJsDialogRequest& req)> onJsDialog;
     std::function<void()> onJsDialogReset;
@@ -238,9 +241,10 @@ public:
     virtual void copySelection() = 0;
     virtual void pasteClipboard() = 0;
     virtual void clearDevToolsOverlay() = 0;
-    virtual std::unique_ptr<WebTab> createDevToolsTab(int widthPt, int heightPt, float scaleFactor,
-                                                      WebTabCallbacks callbacks,
-                                                      int inspectX = 0, int inspectY = 0) = 0;
+    virtual bool showDevTools(int, int, DevToolsDock) { return false; }
+    virtual bool devToolsReady() const { return false; }
+    virtual bool devToolsFocused() const { return false; }
+    virtual void layoutDevTools(DevToolsDock, uintptr_t, lg::Rect, bool) {}
 
     virtual void find(const std::string& text, bool forward, bool matchCase, bool findNext) = 0;
     virtual void stopFinding() = 0;

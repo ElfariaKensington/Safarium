@@ -3256,6 +3256,57 @@ static bool exerciseToolbarDrags(const fs::path& dir) {
            saved.data().privateExtensionToolbar.hidden.empty() && saved.data().privateExtensionToolbar.order.empty();
 }
 
+static int exerciseDevTools(SafariumApp& app, const fs::path& page, Renderer& renderer) {
+    auto& bar = app.toolbar();
+    app.setViewport(1200, 800);
+    app.settingsStore().data().devSeparateDevTools = true;
+    const auto url = "file://" + page.string();
+    auto wait = [&](auto condition) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+        while (std::chrono::steady_clock::now() < deadline) {
+            app.tick(1.f / 60);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, .003, false);
+            DrawList frame;
+            app.buildDrawList(frame, renderer);
+            if (condition()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
+        return false;
+    };
+    auto fail = [](const char* message) { std::cerr << message << '\n'; return 1; };
+    app.navigateActiveTab(url);
+    if (!wait([&] { return app.activeWebFrameWidth() > 0 && app.activeWebFrameStdDev() > 2; }))
+        return fail("DevTools fixture page did not render");
+    if (!app.openDevToolsForActiveTab())
+        return fail("Opening DevTools failed");
+    if (!wait([&] { return app.activeDevToolsReady(); }))
+        return fail("DevTools frontend did not render");
+    if (!app.openDevToolsForActiveTab() || bar.tabs.size() != 1 || bar.selected != 0)
+        return fail("Existing inspector did not reactivate");
+    const bool focusedShortcut = app.closeFocusedDevTools();
+    if (!focusedShortcut) {
+        std::cerr << "Headless inspector has no AppKit key focus; keyboard routing requires a foreground app.\n";
+        app.closeDevToolsForActiveTab();
+    }
+    if (!wait([&] { return bar.tabs.size() == 1 && app.activeWebFrameWidth() > 0; }))
+        return fail("Closing DevTools failed to restore page");
+    if (!wait([&] { return app.openDevToolsForActiveTab(); }))
+        return fail("DevTools could not reopen after closing");
+    if (!wait([&] { return app.activeDevToolsReady(); }))
+        return fail("Reopened DevTools frontend did not render");
+    if (!app.openDevToolsForActiveTab())
+        return fail("Reopened inspector did not reactivate");
+    auto closeShortcut = InputEvent::signal(InputEvent::KeyDown);
+    closeShortcut.cmd = true;
+    closeShortcut.ch = 'w';
+    if (focusedShortcut) app.onInput(closeShortcut);
+    else app.closeDevToolsForActiveTab();
+    if (!wait([&] { return !app.activeDevToolsReady() && bar.tabs.size() == 1 &&
+                            bar.tabs[0].address == url && app.activeWebFrameWidth() > 0; }))
+        return fail("Closing inspector did not preserve its page");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
@@ -3264,12 +3315,13 @@ int main(int argc, char** argv) {
         fs::remove_all(dir);
         return ok ? 0 : 1;
     }
-    if (!exerciseBackgroundInsertion(false) || !exerciseBackgroundInsertion(true)) {
+    const bool devToolsOnly = std::getenv("SAFARIUM_TEST_DEVTOOLS_ONLY") != nullptr;
+    if (!devToolsOnly && (!exerciseBackgroundInsertion(false) || !exerciseBackgroundInsertion(true))) {
         std::cerr << "Background tab insertion failed\n";
         fs::remove_all(dir);
         return 1;
     }
-    if (!exerciseAddressBar()) {
+    if (!devToolsOnly && !exerciseAddressBar()) {
         std::cerr << "Address bar dispatch failed\n";
         fs::remove_all(dir);
         return 1;
@@ -3291,6 +3343,7 @@ int main(int argc, char** argv) {
     if (engine.initialize(argc, argv, nullptr, &app.privacyEngine(), app.settingsStore().data().downloadsLocation)) {
         result = runHeadlessSession(app, 2, [&](Renderer& renderer) {
             lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
+            if (devToolsOnly) return exerciseDevTools(app, page, renderer);
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL"))
                 return exerciseNotifyLive(app, renderer, url);
             if (const char* probeDir = std::getenv("SAFARIUM_DROP_PROBE_DIR"))

@@ -1470,6 +1470,9 @@ void SafariumApp::setupToolbar() {
                 }
             }
             restoreZoomForActiveTab();
+            devToolsDividerDragging_ = false;
+            resizeWebTabs();
+            syncDevToolsWindows();
             break;
         case A::NewTab:
             setTabOverviewOpen(false);
@@ -2389,6 +2392,12 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
     WebTabCallbacks cbs;
     cbs.privateMode = privateMode_;
     cbs.initialDarkMode = darkMode_;
+    cbs.onDevToolsAction = [this,sid](const std::string& action) {
+        pendingDevToolsActions_.emplace_back(sid, action);
+    };
+    cbs.onDevToolsClosed = [this,sid] {
+        pendingDevToolsActions_.emplace_back(sid, "closed");
+    };
     cbs.onLoadStart = [this, sid](const std::string&) {
         int idx = findTabIndexBySlotId(sid);
         if (idx < 0) return;
@@ -4137,35 +4146,66 @@ bool SafariumApp::openDevToolsForActiveTab(int inspectX, int inspectY) {
     if (bar_.selected < 0 || bar_.selected >= (int)webTabs_.size() || !webTabs_[bar_.selected].tab) {
         return false;
     }
-    std::string srcTitle = (bar_.selected < (int)bar_.tabs.size() && !bar_.tabs[bar_.selected].title.empty())
-                               ? bar_.tabs[bar_.selected].title
-                               : "Page";
-    Rect web = webBounds();
-    int w = int(std::round(web.w)), h = int(std::round(web.h));
-
-    uint64_t sid = nextTabSlotId_++;
-    WebTabCallbacks cbs;
-    cbs.privateMode = privateMode_;
-    cbs.initialDarkMode = darkMode_;
-    cbs.onTitleChange = [this, sid](const std::string& title) {
-        int idx = findTabIndexBySlotId(sid);
-        if (idx >= 0 && idx < (int)bar_.tabs.size() && !title.empty()) {
-            bar_.tabs[idx].title = "DevTools — " + title;
-        }
-    };
-    auto devTab = webTabs_[bar_.selected].tab->createDevToolsTab(w, h, webDeviceScale(), std::move(cbs), inspectX, inspectY);
-    if (!devTab) return false;
-
-    bar_.tabs.push_back({"DevTools — " + srcTitle, "devtools://inspector", {}});
-    histories_.push_back({{"devtools://inspector"}, 0});
-    WebTabSlot slot;
-    slot.slotId = sid;
-    slot.tab = std::move(devTab);
-    slot.url = "devtools://inspector";
-    webTabs_.push_back(std::move(slot));
-    selectTab((int)bar_.tabs.size() - 1);
-    if (settingsStore_.data().devSeparateDevTools) moveTabsToWindow({bar_.selected});
+    auto& slot = webTabs_[bar_.selected];
+    const auto& settings = settingsStore_.data();
+    slot.devToolsDock = settings.devSeparateDevTools ? DevToolsDock::Separate :
+        settings.devToolsDockMode == "left" ? DevToolsDock::Left :
+        settings.devToolsDockMode == "right" ? DevToolsDock::Right : DevToolsDock::Bottom;
+    if (!slot.tab->showDevTools(inspectX, inspectY, slot.devToolsDock)) return false;
+    slot.devToolsOpen = true;
+    resizeWebTabs();
+    syncDevToolsWindows();
     return true;
+}
+
+bool SafariumApp::activeDevToolsReady() const {
+    return bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
+           webTabs_[bar_.selected].tab && webTabs_[bar_.selected].devToolsOpen &&
+           webTabs_[bar_.selected].tab->devToolsReady();
+}
+
+void SafariumApp::closeDevToolsForActiveTab() {
+    if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
+        webTabs_[bar_.selected].devToolsOpen)
+        handleDevToolsAction(webTabs_[bar_.selected].slotId, "close");
+}
+
+bool SafariumApp::closeFocusedDevTools() {
+    auto closeIn = [](SafariumApp& app) {
+        for (auto& slot : app.webTabs_) {
+            if (slot.devToolsOpen && slot.tab && slot.tab->devToolsFocused()) {
+                app.handleDevToolsAction(slot.slotId, "close");
+                return true;
+            }
+        }
+        return false;
+    };
+    if (closeIn(*this)) return true;
+    for (auto* window : profile_->browserWindows)
+        if (window != this && closeIn(*window)) return true;
+    return false;
+}
+
+void SafariumApp::handleDevToolsAction(uint64_t slotId, const std::string& action) {
+    const int idx = findTabIndexBySlotId(slotId);
+    if (idx < 0 || !webTabs_[idx].tab) return;
+    auto& slot = webTabs_[idx];
+    if (action == "closed" || action == "close") {
+        slot.tab->clearDevToolsOverlay();
+        slot.devToolsOpen = false;
+        devToolsDividerDragging_ = false;
+    } else {
+        if (!slot.devToolsOpen) return;
+        auto& settings = settingsStore_.data();
+        slot.devToolsDock = action == "left" ? DevToolsDock::Left :
+                            action == "right" ? DevToolsDock::Right :
+                            action == "separate" ? DevToolsDock::Separate : DevToolsDock::Bottom;
+        settings.devSeparateDevTools = action == "separate";
+        if (!settings.devSeparateDevTools) settings.devToolsDockMode = action;
+        settingsStore_.save();
+    }
+    resizeWebTabs();
+    syncDevToolsWindows();
 }
 
 void SafariumApp::bookmarkCurrentPage() {
@@ -4929,7 +4969,7 @@ Rect SafariumApp::pageBannerBounds() const {
     return {cb.x, webFullscreen_ ? 0 : pageTop(), cb.w, height};
 }
 
-Rect SafariumApp::webBounds(bool targetLayout) const {
+Rect SafariumApp::fullWebBounds(bool targetLayout) const {
     auto banner = pageBannerBounds();
     // Resize Chromium once per transition. Draw and hit-test at the moving edge.
     if (targetLayout && !webFullscreen_ && (findBarOpen_ || findBarHiding_))
@@ -4943,6 +4983,80 @@ Rect SafariumApp::webBounds(bool targetLayout) const {
         top -= toolbarGlassUnderlap * (1.f - visible);
     }
     return {banner.x, top, banner.w, std::max(1.f, vpH_ - top)};
+}
+
+Rect SafariumApp::devToolsBounds(const WebTabSlot& slot, Rect full) const {
+    if (!slot.devToolsOpen || !tabWindowHandle_ || webFullscreen_ ||
+        slot.devToolsDock == DevToolsDock::Separate) return {};
+    if (slot.devToolsDock == DevToolsDock::Bottom) {
+        const float height = std::round(std::clamp(slot.devToolsHeight, 180.f, std::max(180.f, full.h-140.f)));
+        return {full.x, full.bottom() - height, full.w, height};
+    }
+    const float width = std::round(std::clamp(slot.devToolsWidth, 280.f, std::max(280.f, full.w-240.f)));
+    return {slot.devToolsDock == DevToolsDock::Left ? full.x : full.right()-width,
+            full.y, width, full.h};
+}
+
+Rect SafariumApp::webBounds(bool targetLayout) const {
+    auto full = fullWebBounds(targetLayout);
+    if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size()) ||
+        activeTabIsStartPage() || activeTabIsHistoryPage()) return full;
+    const auto& slot = webTabs_[bar_.selected];
+    const auto pane = devToolsBounds(slot, full);
+    if (pane.w <= 0) return full;
+    if (slot.devToolsDock == DevToolsDock::Bottom) full.h = std::max(1.f, full.h - pane.h - 1);
+    else {
+        full.w = std::max(1.f, full.w - pane.w - 1);
+        if (slot.devToolsDock == DevToolsDock::Left) full.x = pane.right() + 1;
+    }
+    return full;
+}
+
+Rect SafariumApp::devToolsDivider() const {
+    if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size()) ||
+        activeTabIsStartPage() || activeTabIsHistoryPage() || tabOverviewOpen_) return {};
+    const auto& slot = webTabs_[bar_.selected];
+    const auto pane = devToolsBounds(slot, fullWebBounds());
+    if (pane.w <= 0) return {};
+    if (slot.devToolsDock == DevToolsDock::Bottom) return {pane.x, pane.y-1, pane.w, 1};
+    return {slot.devToolsDock == DevToolsDock::Left ? pane.right() : pane.x-1, pane.y, 1, pane.h};
+}
+
+bool SafariumApp::handleDevToolsDivider(const InputEvent& ev) {
+    using E = InputEvent;
+    if (ev.type == E::Cancel || ev.type == E::FocusLost || ev.type == E::MouseUp) {
+        const bool wasDragging = std::exchange(devToolsDividerDragging_, false);
+        return wasDragging && ev.type == E::MouseUp;
+    }
+    const auto divider = devToolsDivider();
+    if (divider.w <= 0) return false;
+    if (ev.type == E::MouseDown && divider.inset(-4.f).contains({ev.x, ev.y})) {
+        devToolsDividerDragging_ = true;
+        return true;
+    }
+    if (ev.type != E::MouseMove || !devToolsDividerDragging_) return false;
+    auto& slot = webTabs_[bar_.selected];
+    const auto full = fullWebBounds();
+    if (slot.devToolsDock == DevToolsDock::Bottom) slot.devToolsHeight = full.bottom() - ev.y;
+    else slot.devToolsWidth = slot.devToolsDock == DevToolsDock::Left ? ev.x - full.x : full.right() - ev.x;
+    resizeWebTabs();
+    syncDevToolsWindows();
+    return true;
+}
+
+void SafariumApp::syncDevToolsWindows() {
+    const auto full = fullWebBounds();
+    for (int i = 0; i < int(webTabs_.size()); ++i) {
+        auto& slot = webTabs_[i];
+        if (!slot.tab || !slot.devToolsOpen) continue;
+        const bool docked = slot.devToolsDock != DevToolsDock::Separate && tabWindowHandle_;
+        const bool visible = !privateLocked_ && (!docked ||
+            (i == bar_.selected && !activeTabIsStartPage() && !activeTabIsHistoryPage() &&
+             !tabOverviewOpen_ && !webFullscreen_ &&
+             !settingsSheetOpen_ && !privacySheetOpen_ && !customizeSheet_.isOpen()));
+        slot.tab->layoutDevTools(docked ? slot.devToolsDock : DevToolsDock::Separate,
+                                 tabWindowHandle_, devToolsBounds(slot, full), visible);
+    }
 }
 
 float SafariumApp::webDeviceScale() const {
@@ -4963,20 +5077,25 @@ void SafariumApp::resizeWebTabs() {
     const Rect web = webBounds(true);
     // Like Swift's contentStageView, slide a full-width page behind the clip.
     // Keep unrelated layout updates from submitting intermediate viewport sizes.
-    const bool sliding = !webFullscreen_ && sidebarAnimElapsed_ < .35f;
+    const bool sliding = !webFullscreen_ && sidebarAnimElapsed_ < .35f && devToolsDivider().w <= 0;
     const int rw = int(std::round(sliding ? std::max(200.f, vpW_ - railWidth_) : web.w));
     const int rh = int(std::round(web.h));
     const float scale = webDeviceScale();
     const uint64_t dedicatedFsSlot = (fullscreenHost_ && fullscreenHost_->isDedicatedSpaceFullscreen())
         ? fullscreenHost_->fullscreenTabSlotId() : 0;
     if (fullscreenHost_) fullscreenHost_->onBrowserWindowResized();
+    const Rect full = fullWebBounds(true);
     for (auto& slot : webTabs_) {
         if (dedicatedFsSlot != 0 && slot.slotId == dedicatedFsSlot) continue;
-        if (slot.tab && (slot.lastResizeW != rw || slot.lastResizeH != rh || slot.lastResizeScale != scale)) {
-            slot.lastResizeW = rw;
-            slot.lastResizeH = rh;
+        const bool selected = bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
+                              &slot == &webTabs_[bar_.selected];
+        const int width = selected ? rw : int(std::round(full.w));
+        const int height = selected ? rh : int(std::round(full.h));
+        if (slot.tab && (slot.lastResizeW != width || slot.lastResizeH != height || slot.lastResizeScale != scale)) {
+            slot.lastResizeW = width;
+            slot.lastResizeH = height;
             slot.lastResizeScale = scale;
-            slot.tab->resize(rw, rh, scale);
+            slot.tab->resize(width, height, scale);
         }
     }
 }
@@ -5543,6 +5662,9 @@ void SafariumApp::tick(float dt) {
     }
 
     WebEngine::shared().pumpMessageLoop();
+    for (const auto& [sid, action] : std::exchange(pendingDevToolsActions_, {}))
+        handleDevToolsAction(sid, action);
+    syncDevToolsWindows();
     for (auto& slot : webTabs_) if (slot.tab) slot.tab->expirePageRequests();
     updateNotifications();
     swipe_.tick(dt);
@@ -6597,6 +6719,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         handleAddressPanelInput(ev, bar_.addressPanel());
         if (ev.type != E::Cancel && ev.type != E::FocusLost) return;
     }
+    if (!blocksWebPointer && !bar_.editing() && handleDevToolsDivider(ev)) return;
     if (toolbarPopupOpen && bar_.input(ev)) return;
     auto cefMods = [](const InputEvent& e) -> uint32_t {
         uint32_t m = 0;
@@ -6759,6 +6882,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
             return;
         }
         if (key == 'w') {
+            if (closeFocusedDevTools()) return;
             auto close = ev;
             close.ch = key;
             bar_.input(close);
@@ -8088,6 +8212,13 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
 
 void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::optional<Vec4>& topColor) {
     const Rect webR = webBounds();
+    const auto divider = devToolsDivider();
+    if (divider.w > 0) {
+        out.uiMainRects.push_back(makeRectCmd(ctx, divider, 0,
+            Vec4::hex(ctx.darkMode ? 0x373737 : 0xbcbcbc)));
+        if (devToolsDividerDragging_ || divider.inset(-4.f).contains(mouse_))
+            out.cursorShape = divider.w > divider.h ? CursorShape::ResizeUpDown : CursorShape::ResizeLeftRight;
+    }
 
     syncWebTabsSize();
     if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size()) {
