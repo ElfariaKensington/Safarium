@@ -38,8 +38,6 @@ private:
 // Returns true when macOS accelerated IOSurface paint should be enabled.
 bool useMacAcceleratedPaint();
 
-// Returns the maximum refresh rate (Hz) across connected displays (minimum 60, fallback 120).
-int macMaxDisplayRefreshRate();
 #endif
 
 } // namespace safarium

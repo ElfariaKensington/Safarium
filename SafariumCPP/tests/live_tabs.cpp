@@ -118,6 +118,97 @@ static bool exerciseAddressBar() {
     return !bar.editing() && bar.tabs[1].address == "http://localhost:8080/api";
 }
 
+static int exerciseNestedScrolling(SafariumApp& app, const fs::path& page, Renderer& renderer) {
+    std::ofstream(page) << R"HTML(
+        <!doctype html><title>Loading scroller</title>
+        <style>
+            body { margin: 0; height: 3000px; }
+            section { position: fixed; top: 120px; left: 50px; width: 250px; height: 200px; overflow: auto; background: red; }
+            article { height: 500px; background: blue; }
+        </style>
+        <section id="box"><article></article></section>
+        <script>
+            scrollTo(0, 600);
+            box.scrollTop = 150;
+            setInterval(() => document.title = [scrollY, box.scrollTop, getComputedStyle(box).overscrollBehaviorY].join(), 20);
+        </script>
+    )HTML";
+    app.setViewport(1200, 800);
+    app.navigateActiveTab("file://" + page.string());
+    auto title = [&]() -> const std::string& { return app.toolbar().tabs[app.toolbar().selected].title; };
+    auto pump = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            app.tick(1.f / 120);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.003, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+        }
+    };
+    auto wheel = [&](ScrollPhase phase, float delta) {
+        auto event = InputEvent::signal(InputEvent::Scroll);
+        event.precise = true;
+        event.phase = phase;
+        event.x = 100;
+        event.y = 260;
+        event.dy = delta;
+        app.onInput(event);
+        pump(8);
+    };
+    for (int i = 0; i < 50 && title() != "600,150,auto"; ++i) pump(10);
+    if (title() != "600,150,auto") {
+        std::cerr << "Nested scroller setup: " << title() << '\n';
+        return 1;
+    }
+    auto scrollThroughEdge = [&](float delta, const char* edge) {
+        wheel(ScrollPhase::MayBegin, 0);
+        wheel(ScrollPhase::Began, delta);
+        for (int i = 0; i < 12; ++i) wheel(ScrollPhase::Changed, delta);
+        const auto observed = title();
+        wheel(ScrollPhase::Ended, 0);
+        std::cout << "Nested scroll: " << observed << '\n';
+        return observed.find(edge) != std::string::npos && !observed.starts_with("600,");
+    };
+    if (!scrollThroughEdge(-24, ",300,auto")) return 1;
+    app.executeActiveTabJs("scrollTo(0, 600); box.scrollTop = 150;");
+    pump(40);
+    if (title() != "600,150,auto" || !scrollThroughEdge(24, ",0,auto")) return 1;
+    // A pinned inner scroller with no ancestor to chain to should stretch its
+    // content while leaving the document and its layout scroll offsets in place.
+    app.executeActiveTabJs("document.body.style.height = '100vh'; scrollTo(0,0); box.scrollTop = 0;");
+    auto sample = [&]() -> std::array<uint8_t, 3> {
+        DrawList frame;
+        app.buildDrawList(frame, renderer);
+        for (const auto& image : frame.images) {
+            if (image.frame.w < 1100 || image.frame.h < 600 || image.image.width() < 1100) continue;
+            const auto pixels = image.image.pixels();
+            const auto x = size_t(100 * image.image.width() / image.frame.w);
+            const auto y = size_t(130 * image.image.height() / image.frame.h);
+            const auto offset = (y * image.image.width() + x) * 4;
+            if (pixels.size() >= offset + 4) return {pixels[offset], pixels[offset + 1], pixels[offset + 2]};
+        }
+        return {};
+    };
+    pump(40);
+    wheel(ScrollPhase::MayBegin, 0);
+    const auto beforeBounce = sample();
+    wheel(ScrollPhase::Began, 24);
+    for (int i = 0; i < 5; ++i) wheel(ScrollPhase::Changed, 24);
+    const auto stretched = sample();
+    const auto pinned = title();
+    wheel(ScrollPhase::Ended, 0);
+    pump(120);
+    const auto settled = sample();
+    if (beforeBounce[2] < 200 || stretched == beforeBounce || settled != beforeBounce ||
+        pinned != "0,0,contain") {
+        std::cerr << "Nested elastic frame " << pinned
+                  << ": " << int(beforeBounce[0]) << ',' << int(beforeBounce[2])
+                  << " -> " << int(stretched[0]) << ',' << int(stretched[2])
+                  << " -> " << int(settled[0]) << ',' << int(settled[2]) << '\n';
+        return 1;
+    }
+
+    return 0;
+}
+
 static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& renderer) {
     auto fail = [](const char* message) { std::cerr << message << '\n'; return 1; };
     auto until = [&](auto predicate) {
@@ -3344,6 +3435,7 @@ int main(int argc, char** argv) {
         result = runHeadlessSession(app, 2, [&](Renderer& renderer) {
             lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
             if (devToolsOnly) return exerciseDevTools(app, page, renderer);
+            if (std::getenv("SAFARIUM_TEST_NESTED_SCROLL_ONLY")) return exerciseNestedScrolling(app, page, renderer);
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL"))
                 return exerciseNotifyLive(app, renderer, url);
             if (const char* probeDir = std::getenv("SAFARIUM_DROP_PROBE_DIR"))

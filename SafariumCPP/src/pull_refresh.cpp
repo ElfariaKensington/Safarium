@@ -1,4 +1,6 @@
 #include "pull_refresh.hpp"
+#include "elastic_scroll.hpp"
+#include "inferred_wheel_pull.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +23,14 @@ constexpr float momentumScale = .55f;
 // no longer all produce the same maximum bounce.
 constexpr float edgeImpactTransfer = .70f;
 constexpr double pi = std::numbers::pi_v<double>;
+
+PullRefreshDelta inferredPullDelta(float current, float deltaY, float viewportHeight) {
+    if (deltaY <= 0) return PullRefreshController::applyPullDelta(current, deltaY, viewportHeight);
+    const InferredWheelPull curve(124.f);
+    const float viewport = std::max(PullRefreshController::minViewportLength, viewportHeight);
+    const float force = ElasticScrollEngine::hyperbolicReboundDelta(curve.expand(current), viewport) + deltaY;
+    return {curve.compress(ElasticScrollEngine::hyperbolicElasticDelta(force, viewport)), 0};
+}
 }
 
 PullRefreshDelta PullRefreshController::applyPullDelta(float current, float deltaY, float viewportHeight) {
@@ -134,13 +144,22 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
     const bool atTop = metrics.atTop && liveY <= 1 && !innerUp;
     notifyScrollY(liveY);
 
-    // A reload may take seconds. Give a new scroll to the page immediately,
-    // including its first delta and momentum, while the gap animates away.
+    // Release the page for scrolling and keep the reserved spinner gap
+    // until the load completes.
     if (phase_ == Phase::refreshing || phase_ == Phase::dismissing) {
         const bool scrollContent = event.dy < -.01f || std::abs(event.dx) > std::max(.01f, std::abs(event.dy)) ||
                                    (!atTop && std::abs(event.dy) > .01f);
-        if (scrollContent || (phase_ == Phase::dismissing && delegated_)) {
-            if (phase_ == Phase::refreshing) beginDismiss();
+        if (phase_ == Phase::refreshing && (scrollingDuringRefresh_ || scrollContent)) {
+            if (!scrollingDuringRefresh_) {
+                scrollingDuringRefresh_ = true;
+                recoilStart_ = std::max(holdOffsetY, offset_);
+                recoilTime_ = now;
+                recoilToHold_ = true;
+            }
+            fingersDown_ = owning_ = awaitingDirection_ = false;
+            return {};
+        }
+        if (phase_ == Phase::dismissing && (scrollingDuringRefresh_ || scrollContent || delegated_)) {
             owning_ = awaitingDirection_ = dismissedThisGesture_ = recoilToHold_ = false;
             const bool ended = event.phase == Scroll::Ended || event.phase == Scroll::Cancelled ||
                                event.phase == Scroll::MomentumEnded;
@@ -172,6 +191,7 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
         if (offset_ > .05f) {
             owning_ = true;
             awaitingDirection_ = chromiumSawStart_ = false;
+            inferredPull_ = event.inferredWheelPhase;
             catchLiveOffsetOnTouch();
             syncInteractionState();
             return {Kind::consume};
@@ -196,6 +216,7 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
         if (offset_ > .05f) {
             owning_ = true;
             awaitingDirection_ = false;
+            inferredPull_ = event.inferredWheelPhase;
             catchLiveOffsetOnTouch();
             auto result = consumeActiveDelta(dy, now);
             if (result.kind == Kind::consume && chromiumSawStart_) {
@@ -207,7 +228,7 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
         if (atTop && dy > .01f && std::abs(dy) >= std::abs(dx)) {
             const bool needCancel = chromiumSawStart_;
             chromiumSawStart_ = false;
-            beginOwnedPull(dy, true, now);
+            beginOwnedPull(dy, true, now, event.inferredWheelPhase);
             return {needCancel ? Kind::cancelChromiumGesture : Kind::consume};
         }
         if (std::abs(dy) > .01f || std::abs(dx) > .01f) {
@@ -240,6 +261,10 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
                 return {};
             }
             if (!innerScroller_ && dy > .01f && std::abs(dy) >= std::abs(dx) && liveY <= 1) {
+                // An inferred wheel stream arrived at the top from inside
+                // the page. Let elastic scrolling absorb the inertial tail.
+                // A new pull starting at the top can still trigger a reload.
+                if (event.inferredWheelPhase) return {};
                 chromiumSawStart_ = false;
                 beginOwnedPull(std::max(dy, .5f), false, now);
                 return {Kind::cancelChromiumGestureAtTop};
@@ -251,7 +276,7 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
             if (atTop && dy > .01f && std::abs(dy) >= std::abs(dx)) {
                 const bool needCancel = chromiumSawStart_;
                 chromiumSawStart_ = false;
-                beginOwnedPull(dy, true, now);
+                beginOwnedPull(dy, true, now, event.inferredWheelPhase);
                 return {needCancel ? Kind::cancelChromiumGesture : Kind::consume};
             }
             awaitingDirection_ = false;
@@ -262,6 +287,10 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
 
     if (evPhase == Scroll::Ended || evPhase == Scroll::Cancelled) {
         const bool wasOwned = owning_ || dismissedThisGesture_;
+        // An inferred wheel stream can cross the threshold and reverse
+        // before release. Keep the page attached until the final delta.
+        if (evPhase == Scroll::Ended && owning_ && inferredPull_ && phase_ == Phase::pulling &&
+            offset_ >= triggerOffsetY && !triggeredThisGesture_) triggerRefresh(now);
         endTouchGesture(now);
         const bool needCancel = chromiumSawStart_;
         chromiumSawStart_ = false;
@@ -270,11 +299,12 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
     return {};
 }
 
-void PullRefreshController::beginOwnedPull(float dy, bool allowTrigger, double now) {
+void PullRefreshController::beginOwnedPull(float dy, bool allowTrigger, double now, bool inferred) {
     owning_ = true;
     awaitingDirection_ = delegated_ = false;
     momentumBounceConsumed_ = true;
     sawMomentumBegan_ = false;
+    inferredPull_ = inferred;
     if (!allowTrigger) triggeredThisGesture_ = true;
     phase_ = Phase::pulling;
     consumeActiveDelta(dy, now);
@@ -293,7 +323,8 @@ PullRefreshController::ScrollResult PullRefreshController::consumeActiveDelta(fl
     const double dt = now - lastTouchTime_;
     if (dt >= minEventInterval && dt <= maxEventInterval) touchInterval_ = touchInterval_ * .6 + dt * .4;
     lastTouchTime_ = now;
-    auto delta = applyPullDelta(offset_, dy, viewportHeight_);
+    auto delta = inferredPull_ ? inferredPullDelta(offset_, dy, viewportHeight_)
+                              : applyPullDelta(offset_, dy, viewportHeight_);
     if (phase_ == Phase::refreshing) {
         // Continued outward pull stretches the gap without a second reload.
         setVisual(std::max(holdOffsetY, delta.offset), spinningState(now - triggeredAt_));
@@ -311,13 +342,8 @@ PullRefreshController::ScrollResult PullRefreshController::consumeActiveDelta(fl
         return {Kind::forwardResidual, delta.residualDownScrollDY, needBegan};
     }
     if (phase_ == Phase::pulling) {
-        if (offset_ >= triggerOffsetY && !triggeredThisGesture_) {
-            triggeredThisGesture_ = true;
-            observedLoad_ = recoilToHold_ = false;
-            phase_ = Phase::refreshing;
-            triggeredAt_ = now;
-            setVisual(offset_, spinningState(0));
-            if (!onTriggerRefresh || !onTriggerRefresh()) beginDismiss();
+        if (!inferredPull_ && offset_ >= triggerOffsetY && !triggeredThisGesture_) {
+            triggerRefresh(now);
             return {Kind::consume};
         }
         setVisual(offset_, pullingState(offset_));
@@ -325,7 +351,17 @@ PullRefreshController::ScrollResult PullRefreshController::consumeActiveDelta(fl
     return {Kind::consume};
 }
 
+void PullRefreshController::triggerRefresh(double now) {
+    triggeredThisGesture_ = true;
+    observedLoad_ = recoilToHold_ = false;
+    phase_ = Phase::refreshing;
+    triggeredAt_ = now;
+    setVisual(offset_, spinningState(0));
+    if (!onTriggerRefresh || !onTriggerRefresh()) beginDismiss();
+}
+
 void PullRefreshController::endTouchGesture(double now) {
+    inferredPull_ = false;
     fingersDown_ = owning_ = awaitingDirection_ = delegated_ = dismissedThisGesture_ = false;
     if (phase_ == Phase::pulling) {
         if (offset_ <= settleEpsilon) {
@@ -491,6 +527,7 @@ void PullRefreshController::step(double now) {
         const float next = std::max(0.f, recoilOffset(recoilStart_, 0, 0, now - recoilTime_));
         if (next <= settleEpsilon) {
             phase_ = Phase::idle;
+            scrollingDuringRefresh_ = false;
             setVisual(0, {});
         } else {
             // Follow the shrinking gap and fit the last visible spokes
@@ -513,6 +550,8 @@ void PullRefreshController::resetImmediately() {
     fingersDown_ = owning_ = awaitingDirection_ = delegated_ = innerScroller_ = chromiumSawStart_ = false;
     momentumBounceConsumed_ = sawMomentumBegan_ = triggeredThisGesture_ = dismissedThisGesture_ = false;
     observedLoad_ = recoilToHold_ = dismissStarted_ = false;
+    scrollingDuringRefresh_ = false;
+    inferredPull_ = false;
     recoilStart_ = recoilVelocity_ = 0;
     recoilTime_ = triggeredAt_ = lastTouchTime_ = lastMomentumTime_ = 0;
     touchInterval_ = momentumInterval_ = defaultEventInterval;

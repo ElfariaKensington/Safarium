@@ -720,7 +720,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
                 impl_->bytesPerRow = bpr;
             }
             for (auto& slot : impl_->slots) {
-                if (slot && slot.use_count() == 1) {
+                if (slot && slot.use_count() == 1 && !IOSurfaceIsInUse(slot->surface)) {
                     dst = slot;
                     break;
                 }
@@ -806,18 +806,4 @@ bool useMacAcceleratedPaint() {
     return enabled;
 }
 
-int macMaxDisplayRefreshRate() {
-    int maxFps = 120;
-    @autoreleasepool {
-        NSArray<NSScreen*>* screens = [NSScreen screens];
-        if (screens.count > 0) {
-            NSInteger highest = 60;
-            for (NSScreen* screen in screens) {
-                highest = std::max(highest, screen.maximumFramesPerSecond);
-            }
-            maxFps = static_cast<int>(highest);
-        }
-    }
-    return std::clamp(maxFps, 60, 240);
-}
 } // namespace safarium

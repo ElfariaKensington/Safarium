@@ -707,6 +707,7 @@ struct SXPopupContextInfo {
 
 struct SXPrivacyRenderConfig {
   int ref_count = 0;
+  bool offscreen_shell = false;
   int top_inset = 0;   // px the page is inset below Safarium's toolbar (0 = not a toolbar tab, e.g. sign-in popup)
   int native_top_inset_px = 0;  // obscured Chromium top inset in DIPs when native inset is active
   bool glass_mode = false;
@@ -801,6 +802,7 @@ class SXHelperApp : public CefApp,
     SXPrivacyRenderConfig& pcfg = existingIt->second;
     pcfg.ref_count += 1;
     if (extra_info) {
+      pcfg.offscreen_shell = extra_info->GetBool("sx_offscreen_shell");
       if (extra_info->HasKey("sx_top_inset") && extra_info->GetType("sx_top_inset") == VTYPE_INT) {
         pcfg.top_inset = std::max(0, extra_info->GetInt("sx_top_inset"));
       }
@@ -2987,7 +2989,7 @@ class SXHelperApp : public CefApp,
     CefRefPtr<CefV8Value> installer;
     CefRefPtr<CefV8Exception> exception;
     const char* kInstallerJS = R"JS(
-      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode, _unusedDeferMedia, initialNativeTopInset) {
+      (function(reportMetrics, _unusedOverscroll, _unusedPullRefresh, cwsAction, spaceScroll, reportFixedHeader, reportPageBg, reportNativeVideo, reportAuthEvent, mediaProxyPort, mediaProxyToken, reportNavReady, initialTopInset, reportNavTraverse, reportDragImageInfo, initialGlassMode, _unusedDeferMedia, initialNativeTopInset, offscreenShell) {
         // Shared hook so calling `video.requestFullscreen()` directly (even on a `<video>` without `controls`)
         // promotes Safarium's Liquid Glass `.sx-vp-host` wrapper into fullscreen instead of showing Chromium's gray controls.
         // Fullscreen source-rect/gate/still hooks are installed for all frames by InstallFullscreenHooksIfNeeded.
@@ -5814,7 +5816,9 @@ class SXHelperApp : public CefApp,
                 if (authorAutoY) {
                   const chainsUp = !nodeUp && ancCanUp;
                   const chainsDown = !nodeDown && ancCanDown;
-                  const wantContainY = !chainsUp && !chainsDown;
+                  // Leave an ancestor in Chromium's scroll chain from the start of the gesture.
+                  // Changing containment only after the inner box reaches its edge is too late.
+                  const wantContainY = offscreenShell ? !ancCanUp && !ancCanDown : !chainsUp && !chainsDown;
                   setManagedObAttr(node, 'data-sx-oby', wantContainY);
                   if (wantContainY) {
                     ancCanUp = nodeUp;
@@ -5839,7 +5843,7 @@ class SXHelperApp : public CefApp,
                 if (authorAutoX) {
                   const chainsLeft = !nodeLeft && ancCanLeft;
                   const chainsRight = !nodeRight && ancCanRight;
-                  const wantContainX = !chainsLeft && !chainsRight;
+                  const wantContainX = offscreenShell ? !ancCanLeft && !ancCanRight : !chainsLeft && !chainsRight;
                   setManagedObAttr(node, 'data-sx-obx', wantContainX);
                   if (wantContainX) {
                     ancCanLeft = nodeLeft;
@@ -6384,14 +6388,14 @@ class SXHelperApp : public CefApp,
             }
             if (matchedRec) {
               const el = matchedRec.el;
-              if (matchedRec.scrollY && matchedRec.authorAutoY) {
+              if (!offscreenShell && matchedRec.scrollY && matchedRec.authorAutoY) {
                 const ch = el.clientHeight || 0;
                 const sh = el.scrollHeight || 0;
                 if (sh > ch + 2 && el.scrollTop > 0.5 && el.scrollTop + ch < sh - 0.5) {
                   setManagedObAttr(el, 'data-sx-oby', true);
                 }
               }
-              if (matchedRec.scrollX && matchedRec.authorAutoX) {
+              if (!offscreenShell && matchedRec.scrollX && matchedRec.authorAutoX) {
                 const cw = el.clientWidth || 0;
                 const sw = el.scrollWidth || 0;
                 if (sw > cw + 2 && el.scrollLeft > 0.5 && el.scrollLeft + cw < sw - 0.5) {
@@ -7058,6 +7062,7 @@ class SXHelperApp : public CefApp,
         int nativeTopInsetPx = 0;
         bool glassMode = false;
         bool deferMedia = false;
+        bool offscreenShell = false;
         auto pit = privacy_configs_.find(browser->GetIdentifier());
         if (pit != privacy_configs_.end()) {
           topInset = pit->second.top_inset;
@@ -7070,6 +7075,7 @@ class SXHelperApp : public CefApp,
             nativeTopInsetPx = 0;
           }
           deferMedia = pit->second.defer_media;
+          offscreenShell = pit->second.offscreen_shell;
         }
         args.push_back(CefV8Value::CreateInt(topInset));
         args.push_back(CefV8Value::CreateFunction("reportNavTraverse", handler));
@@ -7077,6 +7083,7 @@ class SXHelperApp : public CefApp,
         args.push_back(CefV8Value::CreateBool(glassMode));
         args.push_back(CefV8Value::CreateBool(deferMedia));
         args.push_back(CefV8Value::CreateInt(nativeTopInsetPx));
+        args.push_back(CefV8Value::CreateBool(offscreenShell));
       }
       CefRefPtr<CefV8Value> ret = installer->ExecuteFunction(nullptr, args);
       if (ret && ret->IsArray() && ret->GetArrayLength() >= 3) {

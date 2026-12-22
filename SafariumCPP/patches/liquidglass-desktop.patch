@@ -1,0 +1,989 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b8f0d7c..9b90b53 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -50,6 +50,10 @@ elseif(WIN32)
+     target_link_libraries(LiquidGlass PUBLIC d3d11 dxgi d3dcompiler dwrite dwmapi gdi32 user32 windowscodecs ole32 shell32 uuid advapi32)
+ elseif(UNIX)
+     find_package(X11 REQUIRED)
++    if(TARGET X11::Xext AND X11_Xshape_FOUND)
++        target_compile_definitions(LiquidGlass PRIVATE LG_USE_XSHAPE=1)
++        target_link_libraries(LiquidGlass PUBLIC X11::Xext)
++    endif()
+     if(TARGET X11::Xi)
+         target_compile_definitions(LiquidGlass PRIVATE LG_USE_XINPUT2=1)
+         target_link_libraries(LiquidGlass PUBLIC X11::Xi)
+diff --git a/src/customization.hpp b/src/customization.hpp
+index b356c0c..673bb59 100644
+--- a/src/customization.hpp
++++ b/src/customization.hpp
+@@ -385,6 +385,7 @@ struct WindowConfig {
+     bool animateWindowVisibility = true; // Let the native host animate window show and hide.
+     bool openAtCursor = false; // Place new window titlebar at cursor (clamped to screen) instead of centering.
+     bool macOSNativeWindowButtons = false; // AppKit owns the titlebar buttons and window management menu.
++    bool showsApplicationMenuBar = true;
+ };
+ 
+ struct SearchBarConfig {
+diff --git a/src/menu_bar_view.inl b/src/menu_bar_view.inl
+index 60a3806..600c922 100644
+--- a/src/menu_bar_view.inl
++++ b/src/menu_bar_view.inl
+@@ -595,6 +595,12 @@ public:
+         return false;
+     }
+ 
++    float visibleHeight() const {
++        if (!hasMenus() || deferredToGlobalMenu) return 0.f;
++        const float hidden = 1.f - barProgress_;
++        return style.height * (1.f - hidden * hidden * hidden);
++    }
++
+     void draw(const ElementContext& ctx, DrawList& dl, Renderer& r, float topY = 0.0f) {
+         lastViewportW_ = ctx.vpW > 0 ? ctx.vpW : 1280.0f;
+         lastViewportH_ = ctx.vpH > 0 ? ctx.vpH : 840.0f;
+@@ -602,7 +608,7 @@ public:
+         if (barProgress_ <= 0.001f && !isDropdownOpen()) return;
+ 
+         float easedBar = 1.0f - (1.0f - barProgress_) * (1.0f - barProgress_) * (1.0f - barProgress_);
+-        float h = style.height * easedBar;
++        float h = visibleHeight();
+         Rect strip{0.0f, topY, lastViewportW_, h};
+         layoutTopBar({0.0f, topY, lastViewportW_, style.height}, &r);
+         barFrame_ = strip;
+diff --git a/src/platform.hpp b/src/platform.hpp
+index 4bad75c..2d5a226 100644
+--- a/src/platform.hpp
++++ b/src/platform.hpp
+@@ -56,6 +56,7 @@ struct InputEvent {
+     std::string text;
+     ScrollPhase phase = ScrollPhase::Unspecified;
+     bool precise = false;
++    bool inferredWheelPhase = false; // Wheel stream has no physical contact or momentum phases.
+     float magnification = 0; // Relative zoom delta, +0.1 means 10% larger.
+     int contactCount = -1;   // -1 means the current count is unknown
+     GestureContactSource contactSource = GestureContactSource::Unknown;
+@@ -794,6 +795,8 @@ public:
+     virtual void onWindowClosed() {}
+     virtual ~PlatformApp() = default;
+     virtual const WindowConfig& windowConfig() const = 0;
++    virtual float applicationMenuBarTop() const { return windowConfig().titlebarHeight; }
++    float applicationMenuBarInset() const { return applicationMenuBarInset_; }
+     virtual void setViewport(float widthPt, float heightPt) = 0;
+     virtual void setWindowActionCallback(std::function<void(int)> cb) = 0;
+     virtual bool isEmptyTitlebar(float x, float y) const = 0;
+@@ -802,6 +805,7 @@ public:
+     virtual void buildDrawList(DrawList& out, MetalRenderer& renderer) = 0;
+ private:
+     friend struct detail::WindowAccess;
++    float applicationMenuBarInset_ = 0;
+     std::function<bool(std::shared_ptr<PlatformApp>,WindowKind)> open_;
+     std::function<void()> close_;
+     std::function<bool(float, float, WindowResizeOptions)> resizeWindow_;
+@@ -864,6 +868,9 @@ private:
+ 
+ namespace detail {
+ struct WindowAccess {
++    static void updateApplicationMenuBarInset(PlatformApp& app, float height) {
++        app.applicationMenuBarInset_ = height;
++    }
+     template<class Open, class Close> static void attach(PlatformApp& app, Open open, Close close) {
+         app.open_ = std::move(open);
+         app.close_ = std::move(close);
+diff --git a/src/platform_linux.cpp b/src/platform_linux.cpp
+index 5f425dd..97d6d36 100644
+--- a/src/platform_linux.cpp
++++ b/src/platform_linux.cpp
+@@ -8,6 +8,9 @@
+ #include <cctype>
+ 
+ #include <X11/Xlib.h>
++#ifdef LG_USE_XSHAPE
++#include <X11/extensions/shape.h>
++#endif
+ #ifdef LG_USE_XINPUT2
+ #include <X11/extensions/XInput2.h>
+ #endif
+@@ -304,6 +307,33 @@ struct LinuxWindow {
+     bool xdndPendingDrop = false;
+     DragData xdndData;
+ 
++    void updateWindowCorners() {
++#ifdef LG_USE_XSHAPE
++        int eventBase = 0, errorBase = 0;
++        if (!XShapeQueryExtension(dpy, &eventBase, &errorBase)) return;
++        const int radius = fullscreen ? 0 : std::clamp(
++            int(std::lround(app.windowConfig().cornerRadius * scale)), 0, std::min(winW, winH) / 2);
++        if (radius == 0) {
++            XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, None, ShapeSet);
++            return;
++        }
++        std::vector<XRectangle> rows;
++        rows.reserve(2 * radius + 1);
++        auto append = [&](int y, int inset, int height) {
++            if (height > 0) rows.push_back({short(inset), short(y), static_cast<unsigned short>(winW - 2 * inset),
++                                            static_cast<unsigned short>(height)});
++        };
++        auto insetAt = [&](int y) {
++            const float dy = radius - y - .5f;
++            return int(std::ceil(radius - std::sqrt(radius * float(radius) - dy * dy) - .5f));
++        };
++        for (int y = 0; y < radius; ++y) append(y, insetAt(y), 1);
++        append(radius, 0, winH - 2 * radius);
++        for (int y = radius - 1; y >= 0; --y) append(winH - y - 1, insetAt(y), 1);
++        XShapeCombineRectangles(dpy, win, ShapeBounding, 0, 0, rows.data(), int(rows.size()), ShapeSet, YXBanded);
++#endif
++    }
++
+     bool setWindowFullscreen(bool enable) {
+         if (!running || !dpy || !win || aNetWmState == None || aNetWmStateFullscreen == None) return false;
+         XEvent ev{};
+@@ -320,6 +350,7 @@ struct LinuxWindow {
+         XFlush(dpy);
+         if (fullscreen != enable) {
+             fullscreen = enable;
++            updateWindowCorners();
+             detail::WindowAccess::updateFullscreen(app, fullscreen);
+         }
+         return true;
+@@ -342,6 +373,7 @@ struct LinuxWindow {
+         }
+         if (fullscreen != isFs) {
+             fullscreen = isFs;
++            updateWindowCorners();
+             detail::WindowAccess::updateFullscreen(app, fullscreen);
+         }
+     }
+@@ -787,6 +819,7 @@ struct LinuxWindow {
+         colormap = swa.colormap;
+         XStoreName(dpy, win, wc.title.c_str());
+         setBorderlessHints(dpy, win);
++        updateWindowCorners();
+         if (XSizeHints* sh = XAllocSizeHints()) {
+             sh->flags = PMinSize | (wc.resizable ? 0 : PMaxSize);
+             sh->min_width  = wc.resizable ? (int)std::round(wc.minWidth * scale) : winW;
+@@ -855,6 +888,12 @@ struct LinuxWindow {
+         app.onInput(InputEvent::signal(InputEvent::Cancel));
+     }
+     void syncMenuBar() {
++        if (!app.windowConfig().showsApplicationMenuBar || fullscreen) {
++            if (menuBarView.hasMenus()) menuBarView.setMenuBar({});
++            menuBarRevision = 0;
++            detail::WindowAccess::updateApplicationMenuBarInset(app, 0);
++            return;
++        }
+         auto& st = linuxMenuBar();
+         if (menuBarRevision != st.revision) {
+             menuBarView.setMenuBar(st.menuBar);
+@@ -864,7 +903,7 @@ struct LinuxWindow {
+         menuBarView.visibility = st.visibility;
+         menuBarView.toggleBinding = st.toggleBinding;
+         menuBarView.style = st.style;
+-        menuBarView.deferredToGlobalMenu = st.globalMenuActive;
++        menuBarView.deferredToGlobalMenu = st.style.preferGlobalMenuOnLinux && st.globalMenuActive;
+         if (menuRevealRevision != st.revealRevision) {
+             menuBarView.setRevealed(st.revealed);
+             menuRevealRevision = st.revealRevision;
+@@ -998,6 +1037,7 @@ struct LinuxWindow {
+                 winH = std::max(2, ev.xconfigure.height);
+                 app.setViewport((float)winW / scale, (float)winH / scale);
+                 renderer->resize(winW, winH, scale);
++                updateWindowCorners();
+             }
+         } else if (ev.type == FocusIn || ev.type == FocusOut) {
+             if (ev.xfocus.mode == NotifyGrab || ev.xfocus.mode == NotifyUngrab ||
+@@ -1137,8 +1177,10 @@ struct LinuxWindow {
+             if ((ks == XK_Alt_L || ks == XK_Alt_R) && altDownSolo) {
+                 altDownSolo = false;
+                 syncMenuBar();
+-                menuBarView.handleStandaloneAltToggle();
+-                linuxMenuBar().revealed = menuBarView.isRevealed();
++                if (menuBarView.hasMenus()) {
++                    menuBarView.handleStandaloneAltToggle();
++                    linuxMenuBar().revealed = menuBarView.isRevealed();
++                }
+             }
+         } else if (ev.type == KeyPress) {
+             char buf[32]{};
+@@ -1184,6 +1226,7 @@ struct LinuxWindow {
+         stepAlphaAnimation(now);
+         syncMenuBar();
+         menuBarView.tick(dt, app.prefersReducedMotion());
++        detail::WindowAccess::updateApplicationMenuBarInset(app, menuBarView.visibleHeight());
+         app.tick(dt);
+         popupList.clear();
+         drawList.popupTarget = &popupList;
+@@ -1195,7 +1238,7 @@ struct LinuxWindow {
+             mctx.vpH = std::max(1.0f, (float)winH / scale);
+             mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
+             mctx.windowActive = focused;
+-            menuBarView.draw(mctx, drawList, *renderer, app.windowConfig().titlebarHeight);
++            menuBarView.draw(mctx, drawList, *renderer, app.applicationMenuBarTop());
+         }
+         if (textCursor != drawList.textCursor) {
+             textCursor = drawList.textCursor;
+@@ -1249,7 +1292,7 @@ struct LinuxWindow {
+             mctx.vpH = std::max(1.0f, (float)winH / scale);
+             mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
+             mctx.windowActive = focused;
+-            menuBarView.draw(mctx, drawList, *renderer, app.windowConfig().titlebarHeight);
++            menuBarView.draw(mctx, drawList, *renderer, app.applicationMenuBarTop());
+         }
+         if (textCursor != drawList.textCursor) {
+             textCursor = drawList.textCursor;
+@@ -1559,7 +1602,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+             return false;
+         }
+         auto* w = window.get();
+-        if (desktop.bus) {
++        if (desktop.bus && target.windowConfig().showsApplicationMenuBar) {
+             linuxMenuBar().globalMenuActive = LinuxGlobalMenuExporter::queryRegistrarActive(desktop.bus);
+             w->globalMenu = std::make_unique<LinuxGlobalMenuExporter>(desktop.bus, dpy, w->win);
+             w->syncMenuBar();
+diff --git a/src/platform_win32.cpp b/src/platform_win32.cpp
+index cbcaeb2..ed5ea1a 100644
+--- a/src/platform_win32.cpp
++++ b/src/platform_win32.cpp
+@@ -28,6 +28,7 @@
+ #include <atomic>
+ 
+ #include "elements.hpp"
++#include "frame_pacing_win32.hpp"
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
+@@ -160,7 +161,7 @@ struct Win32Host {
+     bool wheelGesture = false;
+     InputEvent lastWheelEvent = InputEvent::signal(InputEvent::Scroll);
+     std::chrono::steady_clock::time_point wheelDeadline{};
+-    std::chrono::steady_clock::time_point lastWheelTime{};
++    std::optional<DWORD> lastWheelMessageTime;
+     std::optional<QueuedFileDialog> queuedDialog;
+     IFileDialog* activeDialog = nullptr;
+     struct Win32AuthJob {
+@@ -238,6 +239,12 @@ static void updateWindowCornerRegion(Win32Host& host, HWND hwnd) {
+     }
+ }
+ 
++// Wheel messages have no release phase. End scroll promptly after input goes
++// quiet. Keep the longer grace period for Ctrl+wheel pinch.
++static DWORD wheelIdleMilliseconds(InputEvent::Type type) {
++    return type == InputEvent::Scroll ? 64 : 160;
++}
++
+ static void finishWheelGesture(Win32Host& host, ScrollPhase phase = ScrollPhase::Ended) {
+     if (!host.wheelGesture) return;
+     host.wheelGesture = false;
+@@ -650,6 +657,12 @@ static Win32MenuBarState& win32MenuBar() {
+     return st;
+ }
+ static void syncWin32MenuBar(Win32Host& host, uint64_t& lastRevealRev) {
++    if (!host.app->windowConfig().showsApplicationMenuBar || host.fullscreen) {
++        if (host.menuBarView.hasMenus()) host.menuBarView.setMenuBar({});
++        host.menuBarRevision = 0;
++        detail::WindowAccess::updateApplicationMenuBarInset(*host.app, 0);
++        return;
++    }
+     auto& st = win32MenuBar();
+     if (host.menuBarRevision != st.revision) {
+         host.menuBarView.setMenuBar(st.menuBar);
+@@ -931,7 +944,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+         case WM_KILLFOCUS:
+             finishWheelGesture(*host, ScrollPhase::Cancelled);
+             cancelNativeGesture(*host);
+-            host->lastWheelTime = {};
++            host->lastWheelMessageTime.reset();
+             host->altDownSolo = false;
+             host->menuBarView.input(InputEvent::signal(InputEvent::FocusLost), host->renderer);
+             cancelCapture(*host, hwnd);
+@@ -1113,11 +1126,15 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+             const auto now = std::chrono::steady_clock::now();
+             if (host->nativeGestureActive && now < host->nativeGestureDeadline) return 0;
+             cancelNativeGesture(*host);
+-            if (host->wheelGesture && now >= host->wheelDeadline) finishWheelGesture(*host);
++            // Measure the gap when Windows queued the messages. A blocked
++            // present can deliver a whole burst at the start of the next frame.
++            const DWORD messageTime = DWORD(GetMessageTime());
++            const DWORD gap = host->lastWheelMessageTime ? messageTime - *host->lastWheelMessageTime : MAXDWORD;
++            if (host->wheelGesture && gap >= wheelIdleMilliseconds(host->lastWheelEvent.type))
++                finishWheelGesture(*host);
+             const bool continuing = host->wheelGesture;
+-            const bool rapidStream = host->lastWheelTime.time_since_epoch().count() != 0 &&
+-                now - host->lastWheelTime < std::chrono::milliseconds(45);
+-            host->lastWheelTime = now;
++            const bool rapidStream = gap < 45;
++            host->lastWheelMessageTime = messageTime;
+             // Some virtualized precision touchpads report alternating whole and
+             // fractional deltas or identify as a mouse. Keep the current stream
+             // stable instead of changing its phase classification per message.
+@@ -1134,6 +1151,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+                 ie.dx = ie.dy = 0.f;
+             }
+             if (ie.precise) {
++                ie.inferredWheelPhase = ie.type == InputEvent::Scroll;
+                 if (host->wheelGesture && host->lastWheelEvent.type != ie.type) finishWheelGesture(*host);
+                 if (!host->wheelGesture) {
+                     auto begin = ie;
+@@ -1144,7 +1162,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+                 }
+                 ie.phase = ScrollPhase::Changed;
+                 host->lastWheelEvent = ie;
+-                host->wheelDeadline = now + std::chrono::milliseconds(160);
++                host->wheelDeadline = now + std::chrono::milliseconds(wheelIdleMilliseconds(ie.type));
+             } else {
+                 finishWheelGesture(*host);
+             }
+@@ -1156,8 +1174,10 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+             if (wp == VK_MENU && host->altDownSolo) {
+                 host->altDownSolo = false;
+                 syncWin32MenuBar(*host, host->menuRevealRevision);
+-                host->menuBarView.handleStandaloneAltToggle();
+-                win32MenuBar().revealed = host->menuBarView.isRevealed();
++                if (host->menuBarView.hasMenus()) {
++                    host->menuBarView.handleStandaloneAltToggle();
++                    win32MenuBar().revealed = host->menuBarView.isRevealed();
++                }
+                 return 0;
+             }
+             return DefWindowProcW(hwnd, msg, wp, lp);
+@@ -2389,7 +2409,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+                     mctx.vpH = std::max(1.0f, float(ch) / h.scale);
+                     mctx.darkMode = dl.backdrop.darkMode > 0.5f;
+                     mctx.windowActive = (GetForegroundWindow() == h.hwnd);
+-                    h.menuBarView.draw(mctx, dl, r, a.windowConfig().titlebarHeight);
++                    h.menuBarView.draw(mctx, dl, r, a.applicationMenuBarTop());
+                 }
+                 if (h.textCursor != dl.textCursor) {
+                     h.textCursor = dl.textCursor;
+@@ -2463,6 +2483,10 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+         if (!running || appHost.quitRequested) break;
+         bool presented = false;
+         bool visible = false;
++        bool scrolling = false;
++        HANDLE frameEvents[MAXIMUM_WAIT_OBJECTS - 1];
++        detail::Win32FramePacer* busyWindows[MAXIMUM_WAIT_OBJECTS - 1];
++        DWORD busyCount = 0;
+         for (auto it=windows.begin();it!=windows.end();) {
+             auto& window = **it;
+             auto& host = window.host;
+@@ -2481,12 +2505,21 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+             float dt = std::chrono::duration<float>(now - lastTime).count();
+             lastTime = now;
+             detail::WindowAccess::FrameScope frameScope(&app);
+-            if (host.wheelGesture && now >= host.wheelDeadline) finishWheelGesture(host);
++            if (host.wheelGesture && now >= host.wheelDeadline) {
++                // A busy present may leave fresh wheel messages queued while
++                // this frame is running. Do not synthesize a release before
++                // the queued input has been dispatched.
++                MSG queuedWheel{};
++                if (!PeekMessageW(&queuedWheel, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE) &&
++                    !PeekMessageW(&queuedWheel, hwnd, WM_MOUSEHWHEEL, WM_MOUSEHWHEEL, PM_NOREMOVE))
++                    finishWheelGesture(host);
++            }
+             if (host.nativeGestureActive && now >= host.nativeGestureDeadline) cancelNativeGesture(host);
+             stepResizeAnimation(host, now);
+             stepAlphaAnimation(host, now);
+             syncWin32MenuBar(host, host.menuRevealRevision);
+             host.menuBarView.tick(dt, app.prefersReducedMotion());
++            detail::WindowAccess::updateApplicationMenuBarInset(app, host.menuBarView.visibleHeight());
+             detail::WindowAccess::updateDisplayHeadroom(app,renderer.refreshDisplayHeadroom());
+             if (!host.hwnd) continue;
+             app.tick(dt);
+@@ -2499,6 +2532,15 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+                 continue;
+             }
+             visible = true;
++            scrolling |= host.wheelGesture || host.nativeGestureActive;
++            if (auto* pacer = detail::Win32FramePacer::forWindow(hwnd);
++                pacer && !renderer.hasPendingCapture() && !pacer->tryAcquire()) {
++                if (busyCount < MAXIMUM_WAIT_OBJECTS - 1) {
++                    frameEvents[busyCount] = pacer->event;
++                    busyWindows[busyCount++] = pacer;
++                }
++                continue;
++            }
+             window.popupList.clear();
+             drawList.popupTarget = &window.popupList;
+             drawList.popupRoom = computeWin32PopupRoom(host);
+@@ -2511,7 +2553,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+                 mctx.vpH = std::max(1.0f, float(cr.bottom - cr.top) / host.scale);
+                 mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
+                 mctx.windowActive = (GetForegroundWindow() == hwnd);
+-                host.menuBarView.draw(mctx, drawList, renderer, app.windowConfig().titlebarHeight);
++                host.menuBarView.draw(mctx, drawList, renderer, app.applicationMenuBarTop());
+             }
+             if (host.textCursor != drawList.textCursor) {
+                 host.textCursor = drawList.textCursor;
+@@ -2533,10 +2575,11 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+         }
+         if (!presented && running && !appHost.quitRequested &&
+             (!windows.empty() || appHost.lifecycle.keepAliveWithoutWindows)) {
+-            // With no vsynced Present there is no implicit wait. New input
+-            // wakes immediately, even if a nested message loop saw it first.
+-            DWORD waitMs = visible ? 16 : DWORD(std::clamp(bgInterval * 1000.0f, 10.0f, 50.0f));
+-            MsgWaitForMultipleObjectsEx(0, nullptr, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
++            // Wake on input, an available back buffer, or the next CEF tick.
++            const DWORD waitMs = visible ? (scrolling ? 8 : 16) : DWORD(std::clamp(bgInterval * 1000.0f, 10.0f, 50.0f));
++            const DWORD ready = MsgWaitForMultipleObjectsEx(busyCount, frameEvents, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
++            if (ready < WAIT_OBJECT_0 + busyCount)
++                busyWindows[ready - WAIT_OBJECT_0]->ready = true;
+         }
+     }
+     if (!appHost.terminated) {
+diff --git a/src/renderer_d3d11.cpp b/src/renderer_d3d11.cpp
+index a88b641..bf4caea 100644
+--- a/src/renderer_d3d11.cpp
++++ b/src/renderer_d3d11.cpp
+@@ -12,11 +12,16 @@
+ #include <dxgi1_6.h>
+ #include <d3dcompiler.h>
+ #include <dwrite.h>
++#ifdef LG_EMBED_SAFARIUM_FONTS
++#include <dwrite_3.h>
++#include "safarium_ui_fonts.hpp"
++#endif
+ #include <wrl/client.h>
+ 
+ #include "renderer.hpp"
+ #include "image_renderer.inl"
+ #include "frame_history.hpp"
++#include "frame_pacing_win32.hpp"
+ #include <wincodec.h>
+ #include "sf_icons.hpp"
+ #include "png_writer.hpp"
+@@ -347,9 +352,17 @@ struct MetalRenderer::Impl {
+     int popupDibW = 0, popupDibH = 0;
+ 
+     ~Impl() {
++        if (detail::Win32FramePacer::forWindow(hwnd) == &framePacer)
++            RemovePropW(hwnd, detail::Win32FramePacer::property);
++        if (framePacer.event) CloseHandle(framePacer.event);
+         if (popupMemDC && popupOldBmp) SelectObject(popupMemDC, popupOldBmp);
+         if (popupDib) DeleteObject(popupDib);
+         if (popupMemDC) DeleteDC(popupMemDC);
++#ifdef LG_EMBED_SAFARIUM_FONTS
++        embeddedFallback.Reset();
++        embeddedCollection.Reset();
++        if (embeddedLoader) dwFactory->UnregisterFontFileLoader(embeddedLoader.Get());
++#endif
+     }
+ 
+     static constexpr int kAtlasSize = 2048;
+@@ -362,12 +375,52 @@ struct MetalRenderer::Impl {
+     ComPtr<IDWriteGdiInterop>      dwGdiInterop;
+     ComPtr<IDWriteRenderingParams> dwParams;
+     std::wstring uiFontFamily = L"Segoe UI";
++#ifdef LG_EMBED_SAFARIUM_FONTS
++    ComPtr<IDWriteInMemoryFontFileLoader> embeddedLoader;
++    ComPtr<IDWriteFontCollection1> embeddedCollection;
++    ComPtr<IDWriteFontFallback> embeddedFallback;
++
++    bool loadEmbeddedFonts() {
++        using namespace embedded_font;
++        ComPtr<IDWriteFactory5> factory;
++        if (FAILED(dwFactory.As(&factory))) return false;
++        ComPtr<IDWriteInMemoryFontFileLoader> loader;
++        if (FAILED(factory->CreateInMemoryFontFileLoader(&loader)) ||
++            FAILED(factory->RegisterFontFileLoader(loader.Get()))) return false;
++        embeddedLoader = std::move(loader);
++        ComPtr<IDWriteFontSetBuilder1> builder;
++        if (FAILED(factory->CreateFontSetBuilder(&builder))) return false;
++        const std::span<const unsigned char> fonts[] = {
++            Inter_Regular_otf, Inter_Medium_otf, Inter_SemiBold_otf, Inter_Bold_otf, NotoSansSymbols2_Regular_ttf
++        };
++        for (auto font : fonts) {
++            ComPtr<IDWriteFontFile> file;
++            if (FAILED(embeddedLoader->CreateInMemoryFontFileReference(factory.Get(), font.data(),
++                    static_cast<UINT32>(font.size()), nullptr, &file)) ||
++                FAILED(builder->AddFontFile(file.Get()))) return false;
++        }
++        ComPtr<IDWriteFontSet> set;
++        if (FAILED(builder->CreateFontSet(&set)) ||
++            FAILED(factory->CreateFontCollectionFromFontSet(set.Get(), &embeddedCollection))) return false;
++        ComPtr<IDWriteFontFallbackBuilder> fallback;
++        DWRITE_UNICODE_RANGE all{0, 0x10ffff};
++        const wchar_t* symbols[] = {L"Noto Sans Symbols 2"};
++        if (FAILED(factory->CreateFontFallbackBuilder(&fallback)) ||
++            FAILED(fallback->AddMapping(&all, 1, symbols, 1, embeddedCollection.Get())) ||
++            FAILED(fallback->CreateFontFallback(&embeddedFallback))) return false;
++        uiFontFamily = L"Inter";
++        return true;
++    }
++#endif
+ 
+     int pixelW = 0;
+     int pixelH = 0;
+     float scale = 2.0f;
+     std::string pendingCapturePath;
+     bool nextPresentImmediate = true;
++    bool nextPresentCanSkip = false;
++    UINT swapchainFlags = 0;
++    detail::Win32FramePacer framePacer;
+     HDRFrameCompletion pendingHDRCompletion;
+ 
+     ComPtr<ID3D11Buffer> makeCB(size_t bytes) {
+@@ -419,8 +472,9 @@ struct MetalRenderer::Impl {
+         bool configured = false;
+         for (int attempt = 0; attempt < 2; ++attempt) {
+             DXGI_FORMAT format = wantHDR ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+-            HRESULT hr = swapchain->ResizeBuffers(2,(UINT)pixelW,(UINT)pixelH,format,0);
++            HRESULT hr = swapchain->ResizeBuffers(2,(UINT)pixelW,(UINT)pixelH,format,swapchainFlags);
+             if (SUCCEEDED(hr)) {
++                framePacer.ready = false;
+                 auto colorSpace = wantHDR ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+                 configured = SUCCEEDED(swapchain->SetColorSpace1(colorSpace));
+                 if (configured || !wantHDR) { hdrSwapchain = wantHDR; break; }
+@@ -770,7 +824,11 @@ struct MetalRenderer::Impl {
+         }
+ 
+         ComPtr<IDWriteTextFormat> fmt;
+-        dwFactory->CreateTextFormat(uiFontFamily.c_str(), nullptr, dwWeight,
++        IDWriteFontCollection* collection = nullptr;
++#ifdef LG_EMBED_SAFARIUM_FONTS
++        collection = embeddedCollection.Get();
++#endif
++        dwFactory->CreateTextFormat(uiFontFamily.c_str(), collection, dwWeight,
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                     sizePt * scale, L"en-us", &fmt);
+         if (!fmt) {
+@@ -781,6 +839,11 @@ struct MetalRenderer::Impl {
+ 
+         ComPtr<IDWriteTextLayout> layout;
+         dwFactory->CreateTextLayout(wtext.c_str(), (UINT32)wtext.size(), fmt.Get(), 4096.0f, 1024.0f, &layout);
++        if (!layout) return textCache.emplace(key, CachedTextRun{}).first->second;
++#ifdef LG_EMBED_SAFARIUM_FONTS
++        ComPtr<IDWriteTextLayout2> layout2;
++        if (SUCCEEDED(layout.As(&layout2))) layout2->SetFontFallback(embeddedFallback.Get());
++#endif
+         DWRITE_TEXT_METRICS tm{};
+         DWRITE_OVERHANG_METRICS ohm{};
+         layout->GetMetrics(&tm);
+@@ -999,12 +1062,27 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
+             sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+ 
+             ComPtr<IDXGISwapChain1> sc1;
+-            if (FAILED(factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1))) {
++            auto createSwapchain = [&] {
++                sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
++                HRESULT hr = factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1);
++                if (FAILED(hr)) {
++                    sd.Flags = 0;
++                    hr = factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1);
++                }
++                return SUCCEEDED(hr);
++            };
++            if (!createSwapchain()) {
+                 impl_->hdrSwapchain = false;
+                 sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+-                if (FAILED(factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1))) {
+-                    return false;
+-                }
++                if (!createSwapchain()) return false;
++            }
++            impl_->swapchainFlags = sd.Flags;
++            ComPtr<IDXGISwapChain2> latencySwapchain;
++            if (sd.Flags && SUCCEEDED(sc1.As(&latencySwapchain)) &&
++                SUCCEEDED(latencySwapchain->SetMaximumFrameLatency(1))) {
++                impl_->framePacer.event = latencySwapchain->GetFrameLatencyWaitableObject();
++                if (impl_->framePacer.event)
++                    SetPropW(impl_->hwnd, detail::Win32FramePacer::property, &impl_->framePacer);
+             }
+             factory->MakeWindowAssociation(impl_->hwnd, DXGI_MWA_NO_ALT_ENTER);
+             sc1.As(&impl_->swapchain);
+@@ -1119,12 +1197,15 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
+     impl_->device->CreateTexture2D(&ad, nullptr, &impl_->atlasTex);
+     impl_->device->CreateShaderResourceView(impl_->atlasTex.Get(), nullptr, &impl_->atlasSRV);
+ 
+-    // DirectWrite setup (prefer Segoe UI Variable Text on Win11, fallback Segoe UI)
++    // DirectWrite setup.
+     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                         reinterpret_cast<IUnknown**>(impl_->dwFactory.GetAddressOf()));
+     if (impl_->dwFactory) {
+         impl_->dwFactory->GetGdiInterop(&impl_->dwGdiInterop);
+         impl_->dwFactory->CreateRenderingParams(&impl_->dwParams);
++#ifdef LG_EMBED_SAFARIUM_FONTS
++        if (!impl_->loadEmbeddedFonts()) return false;
++#else
+         ComPtr<IDWriteFontCollection> sysFonts;
+         if (SUCCEEDED(impl_->dwFactory->GetSystemFontCollection(&sysFonts))) {
+             UINT32 idx = 0; BOOL exists = FALSE;
+@@ -1132,6 +1213,7 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
+                 impl_->uiFontFamily = L"Segoe UI Variable Text";
+             }
+         }
++#endif
+     }
+ 
+     return true;
+@@ -1194,6 +1276,7 @@ bool MetalRenderer::renderIfChanged(const DrawList& list) {
+     if (reusable && impl_->history.matches(list)) return false;
+     impl_->inputCache.ready = reusable && impl_->history.matchesInput(list, impl_->inputCache.source);
+     impl_->nextPresentImmediate = false;
++    impl_->nextPresentCanSkip = !hasPendingCapture() && impl_->framePacer.event;
+     if (!renderImmediate(list, false, {})) return false;
+     if (reusable) impl_->history.remember(list);
+     return true;
+@@ -1210,6 +1293,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+     const bool reuseInput = std::exchange(impl_->inputCache.ready, false);
+     invalidateFrame();
+     bool immediatePresent = std::exchange(impl_->nextPresentImmediate, true);
++    const bool canSkip = std::exchange(impl_->nextPresentCanSkip, false);
+     impl_->imageCache.prune();
+     if (!impl_->device || !impl_->ctx || impl_->pixelW < 2 || impl_->pixelH < 2) {
+         if (onCompleted) onCompleted(false);
+@@ -1219,6 +1303,16 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+     float vpH = list.backdrop.viewportH;
+     impl_->ctx->RSSetState(impl_->rastScissor.Get());
+ 
++    // In SDR the swapchain already clamps RGB to [0, 1]. Composite the
++    // final layer there during normal frames to skip the full-window copy.
++    RenderTarget2D displayTarget;
++    if (!immediatePresent && !impl_->hdrSwapchain && impl_->backbufferRTV && !hasPendingCapture() &&
++        !(list.popupTarget && list.popupTarget->popupFrame.w > 0)) {
++        displayTarget.rtv = impl_->backbufferRTV;
++        displayTarget.w = impl_->pixelW;
++        displayTarget.h = impl_->pixelH;
++    }
++    auto* finalTarget = displayTarget.rtv ? &displayTarget : &impl_->finalTex;
+     RenderTarget2D* current = nullptr;
+     auto ui = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
+                   std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
+@@ -1228,7 +1322,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+     auto backdrop = [&](bool last, detail::GlassInput input) {
+         // Overflow windows sample the unadorned backdrop, even without main glass.
+         const bool preserve = list.popupTarget && list.popupTarget->popupFrame.w > 0 && list.glassMain.empty();
+-        current = last && !preserve ? &impl_->finalTex : &impl_->sceneTex;
++        current = last && !preserve ? finalTarget : &impl_->sceneTex;
+         if (impl_->inputCache.begin(input, reuseInput)) return true;
+         impl_->unbindSRVs();
+         ID3D11RenderTargetView* rtv = current->rtv.Get();
+@@ -1245,7 +1339,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+ 
+         ui(list.backdropRects, list.images, list.texts, ImageLayer::Backdrop, 0, 0);
+         if (preserve) {
+-            auto target = last ? &impl_->finalTex : &impl_->midSceneTex;
++            auto target = last ? finalTarget : &impl_->midSceneTex;
+             impl_->blitTex(current->srv.Get(), target->rtv.Get(), impl_->pixelW, impl_->pixelH);
+             current = target;
+         }
+@@ -1256,7 +1350,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+         const auto region = detail::BlurRegion::forLayer(layer, impl_->pixelW, impl_->pixelH, impl_->scale);
+         if (impl_->inputCache.needsBlur(region, popover)) impl_->runBlurPyramid(*current, region, popover);
+         auto other = current == &impl_->midSceneTex ? &impl_->chromeSceneTex : &impl_->midSceneTex;
+-        auto target = last ? &impl_->finalTex : other;
++        auto target = last ? finalTarget : other;
+         auto scratch = last ? other : &impl_->finalTex;
+         if (frost && !frost->horizontal.empty() && impl_->inputCache.needsHorizontal(frost->horizontal)) {
+             ID3D11RenderTargetView* rtv = scratch->rtv.Get();
+@@ -1275,24 +1369,27 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+     // --- Present to Swapchain (with scRGB HDR conversion when Windows HDR is active) ---
+     if (impl_->swapchain && impl_->backbufferRTV) {
+         impl_->unbindSRVs();
+-        ID3D11RenderTargetView* bbRtv = impl_->backbufferRTV.Get();
+-        impl_->ctx->OMSetRenderTargets(1, &bbRtv, nullptr);
+-        impl_->ctx->OMSetBlendState(impl_->blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
+-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+-        PresentParamsCB pp{impl_->hdrSwapchain ? 1.0f : 0.0f, impl_->sdrWhiteScale, 0.0f, 0.0f};
+-        impl_->updateCB(impl_->cbPresent.Get(), &pp, sizeof(pp));
+-        impl_->ctx->IASetInputLayout(nullptr);
+-        impl_->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+-        impl_->ctx->VSSetShader(impl_->vsFullscreen.Get(), nullptr, 0);
+-        impl_->ctx->PSSetShader(impl_->psPresent.Get(), nullptr, 0);
+-        impl_->ctx->PSSetConstantBuffers(0, 1, impl_->cbPresent.GetAddressOf());
+-        ID3D11ShaderResourceView* finalSRV = impl_->finalTex.srv.Get();
+-        impl_->ctx->PSSetShaderResources(0, 1, &finalSRV);
+-        impl_->ctx->PSSetSamplers(0, 1, impl_->samplerLinear.GetAddressOf());
+-        impl_->ctx->Draw(3, 0);
+-        impl_->unbindSRVs();
++        if (!displayTarget.rtv) {
++            ID3D11RenderTargetView* bbRtv = impl_->backbufferRTV.Get();
++            impl_->ctx->OMSetRenderTargets(1, &bbRtv, nullptr);
++            impl_->ctx->OMSetBlendState(impl_->blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
++            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
++            PresentParamsCB pp{impl_->hdrSwapchain ? 1.0f : 0.0f, impl_->sdrWhiteScale, 0.0f, 0.0f};
++            impl_->updateCB(impl_->cbPresent.Get(), &pp, sizeof(pp));
++            impl_->ctx->IASetInputLayout(nullptr);
++            impl_->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            impl_->ctx->VSSetShader(impl_->vsFullscreen.Get(), nullptr, 0);
++            impl_->ctx->PSSetShader(impl_->psPresent.Get(), nullptr, 0);
++            impl_->ctx->PSSetConstantBuffers(0, 1, impl_->cbPresent.GetAddressOf());
++            ID3D11ShaderResourceView* finalSRV = impl_->finalTex.srv.Get();
++            impl_->ctx->PSSetShaderResources(0, 1, &finalSRV);
++            impl_->ctx->PSSetSamplers(0, 1, impl_->samplerLinear.GetAddressOf());
++            impl_->ctx->Draw(3, 0);
++            impl_->unbindSRVs();
++        }
+         UINT syncInterval = immediatePresent ? 0u : 1u;
+-        HRESULT hr = impl_->swapchain->Present(syncInterval, 0);
++        HRESULT hr = impl_->swapchain->Present(syncInterval, canSkip ? DXGI_PRESENT_DO_NOT_WAIT : 0);
++        impl_->framePacer.ready = false;
+         if (hr == DXGI_STATUS_OCCLUDED && !immediatePresent && !hasPendingCapture()) return false;
+         if (FAILED(hr)) {
+             if (onCompleted) onCompleted(false);
+diff --git a/src/renderer_gl.cpp b/src/renderer_gl.cpp
+index c524dbe..4edbf0a 100644
+--- a/src/renderer_gl.cpp
++++ b/src/renderer_gl.cpp
+@@ -10,6 +10,9 @@
+ #include <GL/glx.h>
+ 
+ #include <ft2build.h>
++#ifdef LG_EMBED_SAFARIUM_FONTS
++#include "safarium_ui_fonts.hpp"
++#endif
+ #include FT_FREETYPE_H
+ #include <fontconfig/fontconfig.h>
+ 
+@@ -169,6 +172,7 @@ std::unordered_map<std::string, std::string> loadShaderSections() {
+     return map;
+ }
+ 
++#ifndef LG_EMBED_SAFARIUM_FONTS
+ std::string findFontPath(int fcWeight) {
+     FcPattern* pat = FcPatternCreate();
+     FcPatternAddString(pat, FC_FAMILY, reinterpret_cast<const FcChar8*>("sans-serif"));
+@@ -188,6 +192,7 @@ std::string findFontPath(int fcWeight) {
+     FcPatternDestroy(pat);
+     return path;
+ }
++#endif
+ 
+ std::vector<uint32_t> decodeUTF8(const std::string& s) {
+     std::vector<uint32_t> cps;
+@@ -285,6 +290,7 @@ struct MetalRenderer::Impl {
+ 
+     FT_Library ftLib = nullptr;
+     FT_Face ftFaces[4]{nullptr, nullptr, nullptr, nullptr};
++    FT_Face symbolFace = nullptr;
+ 
+     int pixelW = 0;
+     int pixelH = 0;
+@@ -621,19 +627,19 @@ struct MetalRenderer::Impl {
+             return textCache.emplace(key, run).first->second;
+         }
+ 
+-        FT_Face face = ftFaces[(int)weight];
+-        if (!face) face = ftFaces[0];
+-        if (!face) {
++        FT_Face primary = ftFaces[(int)weight] ? ftFaces[(int)weight] : ftFaces[0];
++        if (!primary) {
+             CachedTextRun empty{};
+             return textCache.emplace(key, empty).first->second;
+         }
+ 
+         int pxSize = std::max(8, (int)std::round(sizePt * scale));
+-        FT_Set_Pixel_Sizes(face, 0, (FT_UInt)pxSize);
++        FT_Set_Pixel_Sizes(primary, 0, (FT_UInt)pxSize);
++        if (symbolFace) FT_Set_Pixel_Sizes(symbolFace, 0, (FT_UInt)pxSize);
+ 
+         auto cps = decodeUTF8(text);
+-        int ascPx = (int)(face->size->metrics.ascender >> 6);
+-        int descPx = (int)(-(face->size->metrics.descender >> 6));
++        int ascPx = (int)(primary->size->metrics.ascender >> 6);
++        int descPx = (int)(-(primary->size->metrics.descender >> 6));
+         if (ascPx <= 0) ascPx = pxSize;
+         if (descPx <= 0) descPx = std::max(2, pxSize / 4);
+ 
+@@ -641,21 +647,31 @@ struct MetalRenderer::Impl {
+         int penX = 0;
+         int minX = 0, maxX = 0;
+         FT_UInt prevGlyph = 0;
+-        for (uint32_t cp : cps) {
+-            FT_UInt gi = FT_Get_Char_Index(face, cp);
+-            if (prevGlyph && gi && FT_HAS_KERNING(face)) {
++        FT_Face previousFace = nullptr;
++        auto loadGlyph = [&](uint32_t cp) {
++            FT_Face face = primary;
++            FT_UInt gi = FT_Get_Char_Index(primary, cp);
++            if (!gi && symbolFace) {
++                gi = FT_Get_Char_Index(symbolFace, cp);
++                if (gi) face = symbolFace;
++            }
++            if (face == previousFace && prevGlyph && gi && FT_HAS_KERNING(face)) {
+                 FT_Vector kern{};
+                 FT_Get_Kerning(face, prevGlyph, gi, FT_KERNING_DEFAULT, &kern);
+                 penX += (int)(kern.x >> 6);
+             }
+-            if (FT_Load_Glyph(face, gi, FT_LOAD_RENDER) == 0) {
++            previousFace = face;
++            prevGlyph = gi;
++            return FT_Load_Glyph(face, gi, FT_LOAD_RENDER) == 0 ? face : nullptr;
++        };
++        for (uint32_t cp : cps) {
++            if (auto face = loadGlyph(cp)) {
+                 int gx0 = penX + face->glyph->bitmap_left;
+                 int gx1 = gx0 + (int)face->glyph->bitmap.width;
+                 minX = std::min(minX, gx0);
+                 maxX = std::max(maxX, gx1);
+                 penX += (int)(face->glyph->advance.x >> 6);
+             }
+-            prevGlyph = gi;
+         }
+ 
+         int pad = 2;
+@@ -667,14 +683,9 @@ struct MetalRenderer::Impl {
+         penX = pad - std::min(0, minX);
+         int baseY = pad + ascPx;
+         prevGlyph = 0;
++        previousFace = nullptr;
+         for (uint32_t cp : cps) {
+-            FT_UInt gi = FT_Get_Char_Index(face, cp);
+-            if (prevGlyph && gi && FT_HAS_KERNING(face)) {
+-                FT_Vector kern{};
+-                FT_Get_Kerning(face, prevGlyph, gi, FT_KERNING_DEFAULT, &kern);
+-                penX += (int)(kern.x >> 6);
+-            }
+-            if (FT_Load_Glyph(face, gi, FT_LOAD_RENDER) == 0) {
++            if (auto face = loadGlyph(cp)) {
+                 const FT_Bitmap& bm = face->glyph->bitmap;
+                 int dstX0 = penX + face->glyph->bitmap_left;
+                 int dstY0 = baseY - face->glyph->bitmap_top;
+@@ -691,7 +702,6 @@ struct MetalRenderer::Impl {
+                 }
+                 penX += (int)(face->glyph->advance.x >> 6);
+             }
+-            prevGlyph = gi;
+         }
+         CachedTextRun run = uploadAtlasBitmap(alpha.data(), pw, ph, (float)std::max(penX - pad, 0) / scale);
+         return textCache.emplace(key, run).first->second;
+@@ -800,6 +810,7 @@ struct MetalRenderer::Impl {
+         destroyAllTargets();
+         if (atlasTex) glDeleteTextures(1, &atlasTex);
+         for (int i = 0; i < 4; ++i) if (ftFaces[i]) FT_Done_Face(ftFaces[i]);
++        if (symbolFace) FT_Done_Face(symbolFace);
+         if (ftLib) FT_Done_FreeType(ftLib);
+     }
+ };
+@@ -905,12 +916,24 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+ 
+     if (FT_Init_FreeType(&impl_->ftLib) == 0) {
++#ifdef LG_EMBED_SAFARIUM_FONTS
++        using namespace embedded_font;
++        const std::span<const unsigned char> fonts[] = {
++            Inter_Regular_otf, Inter_Medium_otf, Inter_SemiBold_otf, Inter_Bold_otf, NotoSansSymbols2_Regular_ttf
++        };
++        for (int i = 0; i < 5; ++i) {
++            auto* face = i < 4 ? &impl_->ftFaces[i] : &impl_->symbolFace;
++            if (FT_New_Memory_Face(impl_->ftLib, fonts[i].data(), FT_Long(fonts[i].size()), 0, face) != 0)
++                return false;
++        }
++#else
+         FcInit();
+         const int weights[4] = {FC_WEIGHT_REGULAR, FC_WEIGHT_MEDIUM, FC_WEIGHT_DEMIBOLD, FC_WEIGHT_BOLD};
+         for (int i = 0; i < 4; ++i) {
+             std::string fp = findFontPath(weights[i]);
+             if (!fp.empty()) FT_New_Face(impl_->ftLib, fp.c_str(), 0, &impl_->ftFaces[i]);
+         }
++#endif
+     }
+ 
+     return true;
+diff --git a/src/renderer_metal.mm b/src/renderer_metal.mm
+index 0b0d9ee..7ef2ad5 100644
+--- a/src/renderer_metal.mm
++++ b/src/renderer_metal.mm
+@@ -9,6 +9,9 @@
+ #include "image_renderer.inl"
+ #include "frame_history.hpp"
+ #include "sf_icons.hpp"
++#ifdef LG_EMBED_SAFARIUM_FONTS
++#include "safarium_ui_fonts.hpp"
++#endif
+ #include <unordered_map>
+ #include <algorithm>
+ #include <cstdio>
+@@ -114,6 +117,32 @@ void allocateTexture(id<MTLDevice> device) {
+ 
+ struct ImageTexture { id<MTLTexture> value = nil; };
+ 
++#ifdef LG_EMBED_SAFARIUM_FONTS
++static NSFont* bundledFont(float size, uint8_t weight) {
++    using namespace embedded_font;
++    const std::span<const unsigned char> fonts[] = {
++        Inter_Regular_otf, Inter_Medium_otf, Inter_SemiBold_otf, Inter_Bold_otf
++    };
++    auto descriptorFrom = [](std::span<const unsigned char> data) {
++        auto bytes = CFDataCreateWithBytesNoCopy(nullptr, data.data(), CFIndex(data.size()), kCFAllocatorNull);
++        if (!bytes) return static_cast<CTFontDescriptorRef>(nullptr);
++        auto descriptor = CTFontManagerCreateFontDescriptorFromData(bytes);
++        CFRelease(bytes);
++        return descriptor;
++    };
++    CTFontDescriptorRef primary = descriptorFrom(fonts[weight]);
++    if (!primary) return nil;
++    CTFontDescriptorRef symbols = descriptorFrom(NotoSansSymbols2_Regular_ttf);
++    NSDictionary* attributes = symbols ? @{(__bridge NSString*)kCTFontCascadeListAttribute: @[(__bridge id)symbols]} : @{};
++    CTFontDescriptorRef descriptor = CTFontDescriptorCreateCopyWithAttributes(primary, (__bridge CFDictionaryRef)attributes);
++    NSFont* result = CFBridgingRelease(CTFontCreateWithFontDescriptor(descriptor, size, nullptr));
++    CFRelease(descriptor);
++    if (symbols) CFRelease(symbols);
++    CFRelease(primary);
++    return result;
++}
++#endif
++
+ struct SharedMetalState {
+     id<MTLDevice> device = nil;
+     id<MTLCommandQueue> queue = nil;
+@@ -146,7 +175,12 @@ void allocateTexture(id<MTLDevice> device) {
+         uint64_t key = (uint64_t(uint32_t(size10)) << 8) | uint64_t(weight);
+         auto it = fontCache.find(key);
+         if (it != fontCache.end()) return it->second;
++#ifdef LG_EMBED_SAFARIUM_FONTS
++        NSFont* f = bundledFont(float(size10) * 0.1f, weight);
++        (void)nsWeight;
++#else
+         NSFont* f = [NSFont systemFontOfSize:float(size10) * 0.1f weight:nsWeight];
++#endif
+         if (f) fontCache.emplace(key, f);
+         return f;
+     }
+diff --git a/src/sf_icons.hpp b/src/sf_icons.hpp
+index 4e40558..5c45a4a 100644
+--- a/src/sf_icons.hpp
++++ b/src/sf_icons.hpp
+@@ -125,6 +125,13 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
+         float box = std::fabs(sdBox(x,y,0,0,.68f,.68f,.22f))-.069f;
+         return std::min({box,sdSeg(x,y,0,-.34f,0,.34f,.07f),sdSeg(x,y,-.34f,0,.34f,0,.07f)});
+     }
++    if (name == "plus.square.on.square") {
++        const float front = sdBox(x,y,-.18f,.18f,.48f,.48f,.13f);
++        const float back = sdBox(x,y,.16f,-.16f,.48f,.48f,.13f);
++        const float stack = std::min(std::fabs(front)-.055f, std::max(std::fabs(back)-.055f, .11f-front));
++        return std::min({stack, sdSeg(x,y,-.40f,.18f,.04f,.18f,.055f),
++                         sdSeg(x,y,-.18f,-.04f,-.18f,.40f,.055f)});
++    }
+     if (name == "bell") {
+         float cap = sdCircle(x,y,0,-.19f,.47f);
+         float body = sdBox(x,y,0,.10f,.47f,.34f,.05f);
+diff --git a/src/frame_pacing_win32.hpp b/src/frame_pacing_win32.hpp
+new file mode 100644
+index 0000000..0306065
+--- /dev/null
++++ b/src/frame_pacing_win32.hpp
+@@ -0,0 +1,24 @@
++#pragma once
++#include <windows.h>
++
++namespace lg::detail {
++
++// The renderer owns the DXGI event. The window loop can wait on it alongside
++// input messages and run app ticks while the compositor is busy.
++struct Win32FramePacer {
++    static constexpr wchar_t property[] = L"LiquidGlass.DxgiFramePacer";
++    HANDLE event = nullptr;
++    bool ready = false;
++
++    static Win32FramePacer* forWindow(HWND window) {
++        return static_cast<Win32FramePacer*>(GetPropW(window, property));
++    }
++
++    bool tryAcquire() {
++        if (ready) return true;
++        ready = WaitForSingleObject(event, 0) != WAIT_TIMEOUT;
++        return ready;
++    }
++};
++
++} // namespace lg::detail

@@ -191,8 +191,19 @@ inline void runPullRefreshTests() {
             check(send(-6, Phase::MomentumBegan, 1.03, top).kind == Kind::passThrough, "Scroll momentum reaches the page");
         }
         pull.step(1.04);
+        check(pull.isScrollingDuringRefresh() && near(pull.overscrollOffset(), 64, .25f),
+              "Refresh gap stays reserved while scrolling continues");
         pull.step(2);
-        check(!pull.isActive() && reloads == 1, "Dismissal does not wait for or repeat a reload");
+        check(pull.isScrollingDuringRefresh() && near(pull.overscrollOffset(), 64, .25f) && reloads == 1,
+              "Scrolling retains the refresh gap until loading finishes");
+        frame.clear();
+        pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF));
+        check(frame.images.size() == 1 && frame.images[0].style.layer == lg::ImageLayer::Backdrop &&
+              frame.backdropRects.size() == 1, "Spinner draws inside the reserved gap");
+        pull.notifyPageLoadingStateChanged(false, 2.1);
+        pull.step(2.11);
+        pull.step(3);
+        check(!pull.isActive(), "Pinned spinner dismisses when the load finishes");
         reset();
     }
 
@@ -216,6 +227,107 @@ inline void runPullRefreshTests() {
     send(500, Phase::Changed, .05, top);
     check(pull.overscrollOffset() > 104 && reloads == 0, "Mid-scroll gesture never reloads");
     reset();
+
+    // An inferred wheel tail that reaches the top is an edge impact, not a
+    // fresh pull. Keep the refresh controller out of the elastic spring.
+    {
+        auto inferred = InputEvent::signal(InputEvent::Scroll);
+        inferred.precise = inferred.inferredWheelPhase = true;
+        inferred.phase = Phase::Began;
+        auto midPage = top;
+        midPage.atTop = false;
+        midPage.scrollY = 20;
+        check(pull.input(inferred, midPage, 0).kind == Kind::passThrough, "Wheel begins inside the document");
+        inferred.phase = Phase::Changed;
+        inferred.dy = 25;
+        check(pull.input(inferred, midPage, .01).kind == Kind::passThrough, "Wheel moves toward the top");
+        check(pull.input(inferred, top, .02).kind == Kind::passThrough && !pull.isActive(),
+              "Wheel tail reaching the top bypasses pull-to-refresh");
+        reset();
+    }
+
+    // Phase-less Windows wheel input starts with the same resistance at
+    // both edges and stays under direct control through a slow reversal.
+    {
+        auto inferred = InputEvent::signal(InputEvent::Scroll);
+        inferred.precise = inferred.inferredWheelPhase = true;
+        inferred.phase = Phase::Began;
+        pull.input(inferred, top, 1.0);
+        inferred.phase = Phase::Changed;
+        inferred.dy = 10;
+        for (int i = 1; i <= 10; ++i) pull.input(inferred, top, 1.0 + i*.015);
+        check(pull.overscrollOffset() > 40 && pull.overscrollOffset() < 48,
+              "Short inferred top pull has ordinary elastic resistance");
+        inferred.dy = 1;
+        for (int i = 1; i <= 120; ++i) {
+            const float previous = pull.overscrollOffset();
+            const double now = 1.15 + i*.012;
+            pull.input(inferred, top, now);
+            pull.step(now);
+            check(pull.isOwningGesture() && pull.overscrollOffset() > previous && reloads == 0,
+                  "A long slow top pull follows every delta");
+        }
+        inferred.dy = 1200;
+        pull.input(inferred, top, 2.6);
+        check(pull.overscrollOffset() >= 104 && !reloads, "Crossing the threshold keeps the pull attached");
+        inferred.dy = -35;
+        pull.input(inferred, top, 2.62);
+        inferred.phase = Phase::Ended; inferred.dy = 0;
+        pull.input(inferred, top, 2.68);
+        pull.step(3.55);
+        check(!pull.isActive() && !reloads, "Reversing below the threshold cancels the pending refresh");
+        reset();
+        inferred.phase = Phase::Began;
+        pull.input(inferred, top, 3.0);
+        inferred.phase = Phase::Changed; inferred.dy = 1200;
+        pull.input(inferred, top, 3.01);
+        inferred.phase = Phase::Ended; inferred.dy = 0;
+        pull.input(inferred, top, 3.02);
+        check(reloads == 1 && pull.overscrollOffset() < 124,
+              "A deliberate strong inferred pull still triggers refresh within its progressive range");
+        const float triggerOffset = pull.overscrollOffset();
+        for (int i = 1; i <= 30; ++i) {
+            const double now = 3.01 + i*.012;
+            pull.step(now);
+        }
+        check(reloads == 1 && pull.overscrollOffset() < triggerOffset,
+              "Triggered refresh recoils toward its hold position after release");
+        reset();
+        inferred.phase = Phase::Began; inferred.dy = 40;
+        pull.input(inferred, top, 4.0);
+        inferred.phase = Phase::Ended; inferred.dy = 0;
+        pull.input(inferred, top, 4.02);
+        pull.step(4.05);
+        const float liveOffset = pull.overscrollOffset();
+        inferred.phase = Phase::Began;
+        pull.input(inferred, top, 4.06);
+        inferred.phase = Phase::Changed; inferred.dy = 10;
+        pull.input(inferred, top, 4.07);
+        check(pull.overscrollOffset() > liveOffset && pull.overscrollOffset() < liveOffset + 8,
+              "An inferred pull grabbing a live spring maintains the same resistance");
+        reset();
+        inferred.phase = Phase::Began; inferred.dy = 0;
+        pull.input(inferred, top, 5.0);
+        inferred.phase = Phase::Changed;
+        for (int i = 1; i <= 14; ++i) {
+            inferred.dy = i % 2 ? 4 : 11;
+            pull.input(inferred, top, 5.0 + i * .025);
+        }
+        const float extendedPull = pull.overscrollOffset();
+        pull.step(5.37);
+        check(std::abs(pull.overscrollOffset() - extendedPull) < .001f, "Variable top pull stays attached past 160 ms");
+        for (int i = 1; i <= 4; ++i) {
+            inferred.dy = 5 - i;
+            pull.input(inferred, top, 5.35 + i * .025);
+        }
+        pull.step(5.48);
+        const float returning = pull.overscrollOffset();
+        check(pull.isOwningGesture() && returning > extendedPull, "Slowing down keeps top contact");
+        inferred.dy = 1;
+        pull.input(inferred, top, 5.49);
+        check(pull.overscrollOffset() > returning, "A small top delta continues the pull");
+        reset();
+    }
 
     send(20, Phase::Began, 0, top);
     send(0, Phase::Ended, .05, top);

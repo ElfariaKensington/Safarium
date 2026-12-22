@@ -12,6 +12,24 @@ namespace {
 double gestureTime() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+#ifdef _WIN32
+// The Win32 host normalizes a wheel detent to 40 points. The browser
+// scrolls 100 CSS pixels at default zoom. Only accelerate bounded travel:
+// first retract any stretch, and leave excess at the far edge unscaled.
+float pageWheelDelta(const ElasticScrollEngine& engine, float dy) {
+    constexpr float gain = 100.f / 40.f;
+    const auto& metrics = engine.metrics();
+    if (engine.reducedMotion || (dy > 0 ? metrics.canInnerScrollUp : metrics.canInnerScrollDown))
+        return dy * gain;
+    const float stretch = engine.overscrollY();
+    const float retract = dy * stretch < 0 ? std::abs(stretch) : 0.f;
+    const float travel = std::max(0.f, std::abs(dy) - retract);
+    const float available = dy > 0 ? engine.estimatedScrollY() : metrics.maxScrollY() - engine.estimatedScrollY();
+    const float bounded = std::min(travel, std::max(0.f, available) / gain);
+    return dy + std::copysign(bounded * (gain - 1.f), dy);
+}
+#endif
+
 }
 
 void SafariumApp::updatePageMetrics(WebTabSlot& slot) {
@@ -164,6 +182,9 @@ void SafariumApp::startPageScroll(const InputEvent& ev) {
         event.dx *= 40.f;
         event.dy *= 40.f;
     }
+#ifdef _WIN32
+    if (event.inferredWheelPhase || !event.precise) event.dy = pageWheelDelta(elastic_, event.dy);
+#endif
     const auto result = elastic_.handle(event, now);
     const float delta = result.consumed ? 0.f : result.residualDeltaY.value_or(event.dy);
     if (delta != 0.f) startScroll_.scrollTo({0.f, startScroll_.offset().y - delta});
@@ -180,25 +201,79 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
     if (begins) wheelRemainder_ = {};
     elastic_.reducedMotion = prefersReducedMotion();
     float dy = ev.dy;
+#if defined(__APPLE__) || defined(_WIN32)
+    const auto cancelTrackpadScroll = [&] {
+        if (ev.precise) slot.tab->sendTrackpadScroll(x, y, 0, 0, ScrollPhase::Cancelled);
+    };
+#endif
     if (!webFullscreen_ && !pinch_.active()) {
         using Kind = PullRefreshResult::Kind;
         const bool hasScrollMetrics = v.height > 1 && v.contentHeight > 0;
-        const auto pull = pullRefresh_.input(ev,{hasScrollMetrics && v.y<=1 && !v.innerUp,
+        // A whole detent can be followed by a precision stream. Regrab
+        // the same elastic surface instead of resetting it for refresh.
+        const bool resumeEdge = ev.inferredWheelPhase && elastic_.isOverscrolling();
+        const auto pull = pullRefresh_.input(ev,{hasScrollMetrics && v.y<=1 && !v.innerUp && !resumeEdge,
             v.y,v.innerUp,hasScrollMetrics,webBounds().h},now);
         if (pull.kind != Kind::passThrough) {
             if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
             if (pull.snapToTop) slot.tab->executeJavaScript("window.scrollTo({top:0,behavior:'instant'})");
-            if (pull.kind != Kind::forwardResidual) return;
+            if (pull.kind != Kind::forwardResidual) {
+#if defined(__APPLE__) || defined(_WIN32)
+                cancelTrackpadScroll();
+#endif
+                return;
+            }
             dy = pull.deltaY;
+#ifdef _WIN32
+            if (ev.inferredWheelPhase) dy = pageWheelDelta(elastic_, dy);
+#endif
+        } else if (pullRefresh_.isScrollingDuringRefresh()) {
+            // The refresh gap remains reserved even at the document edges.
+            if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
+            y = std::max(0, y - int(std::round(pullRefresh_.overscrollOffset())));
         } else if (v.height > 1 && v.contentHeight > 0) {
-            // The source's native Chromium compositor owns these remaining
-            // events. Windowless CEF supplies wheel deltas; the ported engine
-            // supplies the same edge translation and residual delta.
-            const auto elastic = elastic_.handle(ev,now);
-            if (elastic.consumed) return;
-            dy = elastic.residualDeltaY.value_or(dy);
+            // The shell owns the edge translation. Forward the bounded part
+            // of the gesture to Chromium so the paint can reach the edge.
+            auto event = ev;
+            const float wheelScale = event.precise ? 1.f : 40.f;
+            event.dx *= wheelScale;
+            event.dy *= wheelScale;
+#ifdef _WIN32
+            if (ev.inferredWheelPhase || !ev.precise) {
+                event.dy = pageWheelDelta(elastic_, event.dy);
+                dy = event.dy / wheelScale;
+            }
+#endif
+            const auto elastic = elastic_.handle(event,now);
+            if (elastic.consumed) {
+#if defined(__APPLE__) || defined(_WIN32)
+                cancelTrackpadScroll();
+#endif
+                return;
+            }
+            if (elastic.residualDeltaY) dy = *elastic.residualDeltaY / wheelScale;
         }
     }
+#if defined(__APPLE__) || defined(_WIN32)
+    if (ev.precise && !webFullscreen_) {
+        // Chromium selects its scroll target at gesture begin and latches it.
+        // Once the inner chain is exhausted, restart delivery so the same
+        // physical gesture can continue on the document.
+        const bool pageCanScroll = dy > 0 ? v.y > .5f : v.y + v.height < v.contentHeight - .5f;
+        const bool innerReachedEdge = dy > 0 ? trackpadInnerUp_ && !v.innerUp
+                                           : trackpadInnerDown_ && !v.innerDown;
+        if (!begins && dy && pageCanScroll && innerReachedEdge) cancelTrackpadScroll();
+        trackpadInnerUp_ = v.innerUp;
+        trackpadInnerDown_ = v.innerDown;
+#ifdef _WIN32
+        // Win32 wheel streams start with an empty synthetic Began. Let the
+        // first real delta begin delivery so pages don't see an empty wheel.
+        if (begins && ev.dx == 0 && dy == 0) return;
+#endif
+        slot.tab->sendTrackpadScroll(x, y, ev.dx, dy, ev.phase);
+        return;
+    }
+#endif
     const float scale = ev.precise ? 1.f : 40.f;
     const float totalX = ev.dx * scale + wheelRemainder_.x;
     const float totalY = dy * scale + wheelRemainder_.y;
@@ -290,10 +365,19 @@ void SafariumApp::resetGestures(bool preserveRefresh) {
     elastic_.resetImmediately();
     scrollRemainder_ = 0;
     wheelRemainder_ = {};
+#if defined(__APPLE__) || defined(_WIN32)
+    trackpadInnerUp_ = trackpadInnerDown_ = false;
+#endif
     swipe_.cancelImmediately();
     swipeDestination_ = {};
     pinch_.reset();
-    for (auto& slot : webTabs_) if (slot.tab) slot.tab->sendPinch(WebPinchPhase::End, 0, 0);
+    for (auto& slot : webTabs_) {
+        if (!slot.tab) continue;
+#if defined(__APPLE__) || defined(_WIN32)
+        slot.tab->sendTrackpadScroll(0, 0, 0, 0, ScrollPhase::Cancelled);
+#endif
+        slot.tab->sendPinch(WebPinchPhase::End, 0, 0);
+    }
     overshoot_.snap(1);
     if (!overviewAnimating_) pinchCard_ = -1;
     if (interactiveOverview_) {

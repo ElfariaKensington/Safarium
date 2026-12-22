@@ -35,6 +35,26 @@ else()
         "or place it in third_party/LiquidGlassCPP.")
 endif()
 
+set(_ui_font_dir "${CMAKE_CURRENT_SOURCE_DIR}/resources/fonts")
+function(safarium_embed_fonts header)
+    set(source "#pragma once\nnamespace lg::embedded_font {\n")
+    foreach(font IN LISTS ARGN)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ui_font_dir}/${font}")
+        string(MAKE_C_IDENTIFIER "${font}" identifier)
+        file(READ "${_ui_font_dir}/${font}" hex HEX)
+        string(REGEX REPLACE "(................................)" "\\1\n" hex "${hex}")
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bytes "${hex}")
+        string(APPEND source "inline constexpr unsigned char ${identifier}[] = {\n${bytes}\n};\n")
+    endforeach()
+    string(APPEND source "}\n")
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${header}" CONTENT "${source}" @ONLY)
+endfunction()
+safarium_embed_fonts(safarium_ui_fonts.hpp
+    Inter-Regular.otf Inter-Medium.otf Inter-SemiBold.otf Inter-Bold.otf NotoSansSymbols2-Regular.ttf)
+safarium_embed_fonts(safarium_web_fonts.hpp Inter-Regular.otf NotoSerif-Variable.ttf RobotoMono-Variable.ttf)
+target_include_directories(LiquidGlass PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_definitions(LiquidGlass PRIVATE LG_EMBED_SAFARIUM_FONTS)
+
 if(APPLE)
     set(SAFARIUM_SHADER_FILE "${LG_SOURCE_DIR}/src/shaders.metal")
 elseif(WIN32)
@@ -58,6 +78,17 @@ else()
         set_target_properties(SafariumCPP PROPERTIES OUTPUT_NAME "Safarium")
     endif()
 endif()
+if(APPLE)
+    set(_font_license_dir "$<TARGET_BUNDLE_DIR:SafariumCPP>/Contents/Resources/Assets/FontLicenses")
+else()
+    set(_font_license_dir "$<TARGET_FILE_DIR:SafariumCPP>/Assets/FontLicenses")
+endif()
+add_custom_command(TARGET SafariumCPP POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_font_license_dir}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_ui_font_dir}/Inter-OFL.txt" "${_ui_font_dir}/NotoSansSymbols2-OFL.txt"
+        "${_ui_font_dir}/NotoSerif-OFL.txt" "${_ui_font_dir}/RobotoMono-OFL.txt"
+        "${_font_license_dir}")
 # Local metadata client for the explicitly approved AI gate operations.
 add_executable(SafariumAIClient src/ai_gate_client.cpp src/ai_gate_transport.cpp)
 set_target_properties(SafariumAIClient PROPERTIES OUTPUT_NAME "safarium-ai")
@@ -144,7 +175,7 @@ else()
 endif()
 target_sources(SafariumCPP PRIVATE src/main.cpp ${SAFARIUM_RUNTIME_SOURCES})
 
-target_include_directories(SafariumCPP PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${BROWSER_CORE}")
+target_include_directories(SafariumCPP PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${BROWSER_CORE}" "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(SafariumCPP PRIVATE LiquidGlass)
 
 if(MINGW)
@@ -181,6 +212,11 @@ elseif(APPLE)
         "-weak_framework ScreenCaptureKit")
 elseif(UNIX AND NOT APPLE)
     find_package(Threads REQUIRED)
+    find_package(X11 QUIET COMPONENTS Xrandr)
+    if(TARGET X11::Xrandr)
+        target_compile_definitions(SafariumCPP PRIVATE SAFARIUM_XRANDR=1)
+        target_link_libraries(SafariumCPP PRIVATE X11::Xrandr)
+    endif()
     find_package(PkgConfig QUIET)
     if(PkgConfig_FOUND)
         pkg_check_modules(LIBSECRET QUIET IMPORTED_TARGET libsecret-1)
@@ -476,6 +512,10 @@ if(BUILD_TESTING)
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumToolbarDragTests COMMAND SafariumLiveTabTests --toolbar-drags)
             add_test(NAME SafariumLiveTabTests COMMAND SafariumLiveTabTests --test-type)
+            add_test(NAME SafariumNestedScrollTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumNestedScrollTests PROPERTIES TIMEOUT 30
+                ENVIRONMENT "SAFARIUM_TEST_NESTED_SCROLL_ONLY=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             find_package(Python3 COMPONENTS Interpreter QUIET)
             if(Python3_Interpreter_FOUND)
                 add_test(NAME SafariumExtensionTests COMMAND "${Python3_EXECUTABLE}"

@@ -84,6 +84,7 @@ public:
 
     bool isActive() const;
     bool isOwningGesture() const { return owning_; }
+    bool isScrollingDuringRefresh() const { return scrollingDuringRefresh_; }
     float overscrollOffset() const { return offset_; }
     const DisplayState& displayState() const { return display_; }
     const char* phaseNameForTesting() const;
@@ -106,6 +107,8 @@ private:
     bool momentumBounceConsumed_ = false, sawMomentumBegan_ = false;
     bool triggeredThisGesture_ = false, dismissedThisGesture_ = false;
     bool observedLoad_ = false, recoilToHold_ = false, dismissStarted_ = false, lastReportedActive_ = false;
+    bool scrollingDuringRefresh_ = false;
+    bool inferredPull_ = false;
     float recoilStart_ = 0, recoilVelocity_ = 0;
     double recoilTime_ = 0, triggeredAt_ = 0, lastTouchTime_ = 0, lastMomentumTime_ = 0;
     double touchInterval_ = defaultEventInterval, momentumInterval_ = defaultEventInterval;
@@ -117,9 +120,10 @@ private:
     void setVisual(float offset, DisplayState);
     static DisplayState pullingState(float offset);
     static DisplayState spinningState(double elapsed);
-    void beginOwnedPull(float deltaY, bool allowTrigger, double now);
+    void beginOwnedPull(float deltaY, bool allowTrigger, double now, bool inferred = false);
     void catchLiveOffsetOnTouch();
     ScrollResult consumeActiveDelta(float deltaY, double now);
+    void triggerRefresh(double now);
     void endTouchGesture(double now);
     ScrollResult handleMomentum(float deltaY, lg::ScrollPhase, bool atTop, float liveScrollY,
                                 bool innerUp, bool reloadable, double now);

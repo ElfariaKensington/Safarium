@@ -171,19 +171,41 @@ body { font-size: 11px; }`;
 :host(.main-tabbed-pane) .tabbed-pane-header-tab::before,
 :host(.main-tabbed-pane) .tabbed-pane-header-tab::after { display: none !important; }
 
-/* Sidebar and drawer tab strips: Safari's text-only radio buttons. */
+/* Sidebar and drawer tabs share a vertical center with their overflow menu. */
+:host(:not(.main-tabbed-pane)) .tabbed-pane-header-contents {
+  display: flex !important;
+  align-items: center !important;
+  height: 100% !important;
+}
+:host(:not(.main-tabbed-pane)) .tabbed-pane-header-tabs {
+  display: flex !important;
+  align-items: center !important;
+  height: 100% !important;
+  min-width: 0;
+}
+:host(:not(.main-tabbed-pane)) .tabbed-pane-header-tabs-drop-down-container {
+  float: none !important;
+  display: flex !important;
+  align-items: center !important;
+  align-self: center !important;
+  flex: none;
+}
 :host(:not(.main-tabbed-pane)) .tabbed-pane-header-tab {
+  display: flex !important;
+  align-items: center !important;
   align-self: center;
+  flex-shrink: 0;
+  box-sizing: border-box !important;
   height: 17px !important;
   margin: 0 2px !important;
-  padding: 2px 6px 4px !important;
+  padding: 0 6px !important;
   border: none !important;
   border-radius: 3px !important;
   background: transparent !important;
   color: var(--sx-text) !important;
   font-size: 11px !important;
   font-weight: 400 !important;
-  line-height: 11px !important;
+  line-height: normal !important;
 }
 :host(:not(.main-tabbed-pane)) .tabbed-pane-header-tab .tabbed-pane-header-tab-title { color: inherit !important; }
 :host(:not(.main-tabbed-pane)) .tabbed-pane-header-tab.selected { background: var(--sx-glyph-active) !important; color: white !important; }
@@ -255,7 +277,7 @@ body { font-size: 11px; }`;
     }
     group.dataset.mode = dockMode;
     group.textContent = '';
-    const actions = (dockMode === 'separate' ? [] : ['close'])
+    const actions = (dockMode === 'separate' && !window.__sxDevToolsFrameless ? [] : ['close'])
         .concat(['left', 'bottom', 'right', 'separate'].filter(m => m !== dockMode));
     for (const action of actions) {
       const b = document.createElement('button');

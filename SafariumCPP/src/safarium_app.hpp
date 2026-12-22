@@ -594,6 +594,10 @@ private:
     lg::Vec2 glidePoint_{.5f,.5f};
     float scrollRemainder_ = 0;
     lg::Vec2 wheelRemainder_{};
+#if defined(__APPLE__) || defined(_WIN32)
+    bool trackpadInnerUp_ = false;
+    bool trackpadInnerDown_ = false;
+#endif
     void syncPageScroll(const WebTabSlot& slot, bool fresh);
     void pageScroll(const lg::InputEvent&, int x, int y);
     void startPageScroll(const lg::InputEvent&);

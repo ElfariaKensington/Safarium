@@ -5,10 +5,63 @@
 #elif defined(__linux__)
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
+#ifdef SAFARIUM_XRANDR
+#include <X11/extensions/Xrandr.h>
+#include <cmath>
+#endif
 #include <string>
 #endif
 
 namespace safarium {
+
+#ifdef _WIN32
+int tabWindowRefreshRate(TabWindowHandle handle) {
+    auto window = reinterpret_cast<HWND>(handle);
+    if (!window) window = GetActiveWindow();
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY);
+    if (!GetMonitorInfoW(monitor, &info)) return 0;
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (!EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode)) return 0;
+    return mode.dmDisplayFrequency > 1 ? int(mode.dmDisplayFrequency) : 0;
+}
+#elif defined(SAFARIUM_XRANDR)
+int tabWindowRefreshRate(TabWindowHandle handle) {
+    Display* display = XOpenDisplay(nullptr);
+    if (!display) return 0;
+    const auto root = DefaultRootWindow(display);
+    int x = 0, y = 0;
+    Window child{};
+    XWindowAttributes attrs{};
+    if (handle && XGetWindowAttributes(display, handle, &attrs))
+        XTranslateCoordinates(display, handle, root, attrs.width / 2, attrs.height / 2, &x, &y, &child);
+    int hz = 0;
+    if (auto* resources = XRRGetScreenResourcesCurrent(display, root)) {
+        for (int i = 0; i < resources->ncrtc; ++i) {
+            auto* crtc = XRRGetCrtcInfo(display, resources, resources->crtcs[i]);
+            if (!crtc) continue;
+            const bool contains = x >= crtc->x && y >= crtc->y &&
+                x < crtc->x + int(crtc->width) && y < crtc->y + int(crtc->height);
+            for (int j = 0; j < resources->nmode; ++j) {
+                const auto& mode = resources->modes[j];
+                if (mode.id != crtc->mode || !mode.hTotal || !mode.vTotal) continue;
+                const double rate = double(mode.dotClock) / mode.hTotal / mode.vTotal;
+                if (contains || !hz) hz = int(std::round(rate));
+                break;
+            }
+            XRRFreeCrtcInfo(crtc);
+            if (contains && hz) break;
+        }
+        XRRFreeScreenResources(resources);
+    }
+    XCloseDisplay(display);
+    return hz;
+}
+#else
+int tabWindowRefreshRate(TabWindowHandle) { return 0; }
+#endif
 
 TabWindowHandle focusedTabWindow() {
 #ifdef _WIN32

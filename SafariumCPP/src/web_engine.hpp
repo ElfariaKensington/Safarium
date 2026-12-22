@@ -7,6 +7,7 @@ namespace lg { struct ElementContext; }
 #include "browser_settings.hpp"
 #include "privacy_engine.hpp"
 #include "touch_artwork.hpp"
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -114,6 +115,7 @@ struct ExtensionPopupContext {
 
 struct WebTabCallbacks {
     std::shared_ptr<ExtensionPopupContext> extensionPopup;
+    std::function<uintptr_t()> displayWindow;
     std::function<void(const PageViewport&)> onViewport;
     std::function<void(float,float)> onScrollOffset;
     std::function<void(float,float,float)> onPageBackground;
@@ -195,6 +197,9 @@ public:
     virtual void sendMouseMove(int x, int y, bool mouseLeave, uint32_t modifiers = 0) = 0;
     virtual void sendMouseClick(int x, int y, int button, bool mouseUp, int clickCount, uint32_t modifiers = 0) = 0;
     virtual void sendMouseWheel(int x, int y, int deltaX, int deltaY) = 0;
+    virtual void sendTrackpadScroll(int x, int y, float dx, float dy, lg::ScrollPhase) {
+        if (dx || dy) sendMouseWheel(x, y, int(std::round(dx)), int(std::round(dy)));
+    }
     virtual void probeScrollState(int x, int y) {}
     virtual void scrollToY(float y) {
         executeJavaScript("window.scrollTo({top:" + std::to_string(y) + ",behavior:'instant'})");

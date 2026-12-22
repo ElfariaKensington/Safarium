@@ -32,7 +32,16 @@ class SmokePage(http.server.BaseHTTPRequestHandler):
         <video id="video" muted playsinline style="width:64px;height:36px;position:fixed;bottom:0;left:0"></video>
         <script>
         let fullscreenSeen = false;
-        addEventListener("scroll", () => { if (scrollY > 0 && !fullscreenSeen) document.title = "Safarium scroll ready"; });
+        let fractionalWheelSeen = false;
+        function reportScroll() {
+            if (scrollY > 0 && fractionalWheelSeen && !fullscreenSeen) document.title = "Safarium scroll ready";
+        }
+        addEventListener("wheel", event => {
+            if (event.deltaMode === 0 && Math.abs(event.deltaY - Math.round(event.deltaY)) > 0.01)
+                fractionalWheelSeen = true;
+            reportScroll();
+        }, {passive: true});
+        addEventListener("scroll", reportScroll);
         document.body.focus({preventScroll: true});
         document.addEventListener("keydown", event => {
             if (event.key.toLowerCase() === "f") {
@@ -120,7 +129,8 @@ def test_wheel(user32, window) -> None:
     user32.ClientToScreen(window, ctypes.byref(center))
     position = (center.x & 0xffff) | ((center.y & 0xffff) << 16)
     for _ in range(8):
-        if not user32.PostMessageW(window, 0x020a, (-30 & 0xffff) << 16, position):
+        # Win32 converts -13/120 of a wheel step into -4 1/3 logical pixels.
+        if not user32.PostMessageW(window, 0x020a, (-13 & 0xffff) << 16, position):
             raise RuntimeError("Failed to send a fractional wheel event")
         time.sleep(.025)
 
@@ -194,7 +204,7 @@ def main() -> None:
                 user32, window = find_native_window(process)
                 test_wheel(user32, window)
                 wait_for_renderer(profile, url, process, SCROLL_TITLE)
-                print("The native window forwarded fractional wheel events to web content.")
+                print("The native window preserved subpixel wheel deltas and scrolled web content.")
                 test_fullscreen(user32, window, profile, url, process)
                 print("The native window entered video fullscreen and restored the document on Escape.")
             except RuntimeError:

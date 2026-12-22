@@ -2404,6 +2404,7 @@ void SafariumApp::answerFileDialog(const std::vector<std::string>& paths) {
 
 WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
     WebTabCallbacks cbs;
+    cbs.displayWindow = [this] { return tabWindowHandle_; };
     cbs.privateMode = privateMode_;
     cbs.initialDarkMode = darkMode_;
     cbs.onDevToolsAction = [this,sid](const std::string& action) {
@@ -4463,6 +4464,7 @@ void SafariumApp::setExtensionPopoverIdx(int idx) {
                 extensionPopupLoading_ = true;
 
                 WebTabCallbacks cbs;
+                cbs.displayWindow = [this] { return tabWindowHandle_; };
                 cbs.privateMode = privateMode_;
                 cbs.initialDarkMode = darkMode_;
                 popupWidth_ = 380;
@@ -7168,7 +7170,9 @@ void SafariumApp::onInput(const InputEvent& ev) {
             }
             return;
         }
-        if (!webFullscreen_ && !elastic_.isOverscrolling() && !pullRefresh_.isActive() && sidebarLayout_.bounds.contains({ev.x, ev.y}) && sidebarOpen_) {
+        if (!webFullscreen_ && !elastic_.isOverscrolling() && !pullRefresh_.isOwningGesture() &&
+            (pullRefresh_.isScrollingDuringRefresh() || pullRefresh_.overscrollOffset() == 0) &&
+            sidebarLayout_.bounds.contains({ev.x, ev.y}) && sidebarOpen_) {
             sidebarScroll_ = clampf(sidebarScroll_ - ev.dy * (ev.precise ? 1.f : Metrics::kSidebarRowH),
                                     0, sidebarLayout_.maxScroll);
             return;
@@ -7196,7 +7200,13 @@ void SafariumApp::onInput(const InputEvent& ev) {
             if (bar_.editing()) historyPageInput(pageEvent);
         } else if (webTab) {
             if (!web.contains({pageEvent.x, pageEvent.y}) && !elastic_.isElasticInteractionActive() &&
-                !pullRefresh_.isActive()) return;
+                !pullRefresh_.isOwningGesture() &&
+                (pullRefresh_.isScrollingDuringRefresh() || pullRefresh_.overscrollOffset() == 0)) {
+#if defined(__APPLE__) || defined(_WIN32)
+                if (ev.precise) webTab->sendTrackpadScroll(0, 0, 0, 0, ScrollPhase::Cancelled);
+#endif
+                return;
+            }
             const int lx = int(std::round(pageEvent.x - web.x));
             const int ly = int(std::round(pageEvent.y - web.y));
             pageScroll(pageEvent, lx, ly);

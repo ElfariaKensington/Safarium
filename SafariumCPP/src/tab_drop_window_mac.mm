@@ -3,6 +3,14 @@
 
 namespace safarium {
 
+int tabWindowRefreshRate(TabWindowHandle handle) {
+    @autoreleasepool {
+        NSWindow* window = handle ? [NSApp windowWithWindowNumber:NSInteger(handle)] : NSApp.keyWindow;
+        NSScreen* screen = window.screen ?: NSScreen.mainScreen;
+        return int(screen.maximumFramesPerSecond);
+    }
+}
+
 TabWindowHandle focusedTabWindow() {
     NSWindow* window = NSApp.keyWindow;
     return window ? TabWindowHandle(window.windowNumber) : 0;

@@ -3,7 +3,6 @@
 #include "platform.hpp"
 #include <functional>
 #include <optional>
-#include <vector>
 
 namespace safarium {
 
@@ -43,9 +42,9 @@ public:
     float pageStepDistance(bool isStartPage) const;
     const PageScrollMetrics& metrics() const { return metrics_; }
     float estimatedScrollY() const { return estimated_; }
-    float overscrollY() const { return -stretch_; }
+    float overscrollY() const { return offset_; }
     bool isOverscrolling() const;
-    bool isAnimatingRubberBand() const { return animation_.has_value(); }
+    bool isAnimatingRubberBand() const { return release_ || arrival_ || idleAt_ > 0; }
     bool isAnimatingKeyboardScroll() const { return keyboard_.has_value(); }
     bool isElasticInteractionActive() const;
 
@@ -53,59 +52,46 @@ public:
     static float hyperbolicElasticDelta(float force, float viewport, float coefficient = kHyperbolicCoefficient);
     static float hyperbolicReboundDelta(float stretch, float viewport, float coefficient = kHyperbolicCoefficient);
     static float elasticDelta(float initialPosition, float initialVelocity, double elapsedTime);
-
 private:
-    struct Animation {
-        double startTime = 0;
-        float initialStretch = 0, velocity = 0;
-        std::optional<double> edgeDeadline;
-        double edgeMaxDeadline = 0;
-        int edgeReportedTicks = 0;
-    };
-    struct Keyboard {
-        double lastTime = 0;
-        float sign = 0, remaining = 0, velocity = 0, peak = 0;
-        bool startPage = false, emittedBegan = false, liveTelemetry = false;
-        std::optional<float> speedCap;
-    };
-    struct Sample { double time; float delta; };
-    PageScrollMetrics metrics_;
-    float estimated_ = 0, stretch_ = 0, force_ = 0;
-    bool direct_ = false, momentum_ = false, directOwnsStretch_ = false;
-    bool gestureForwarded_ = false, mayBeginForwarded_ = false, momentumForwarded_ = false;
+    // All distances use screen points. Positive input moves the paper down.
+    PageScrollMetrics metrics_{};
+    float estimated_ = 0;
+    float offset_ = 0;
+    bool tracking_ = false, pending_ = false;
     bool innerUp_ = false, innerDown_ = false;
-    float activeSign_ = 0, ignoredSign_ = 0, stalledSign_ = 0, sameDirectionAccum_ = 0;
-    float lastTelemetryY_ = 0, axisX_ = 0, axisY_ = 0;
-    double lastTelemetryProgress_ = 0, axisTime_ = 0;
-    std::vector<Sample> samples_;
-    std::optional<Animation> animation_;
-    std::optional<Keyboard> keyboard_;
-    float spaceChain_ = 0, lastSpaceSign_ = 0, spaceLatchedSign_ = 0;
-    double lastSpaceTime_ = 0;
+    bool sentDirect_ = false, sentMomentum_ = false;
+    double idleAt_ = 0;
+    double inputTime_ = -1;
+    float speed_ = 0;
+    struct Return {
+        double start;
+        float origin, speed;
+    };
+    std::optional<Return> release_;
+    struct Arrival {
+        double deadline;
+        float excess;
+        bool presented = false;
+    };
+    std::optional<Arrival> arrival_;
+    struct Glide {
+        double start, duration;
+        float from, to;
+    };
+    std::optional<Glide> keyboard_;
 
-    float viewportLength() const;
-    float clampScroll(float value) const;
-    float clampStretch(float value) const;
-    float edgeTolerance() const;
-    bool canStretch(float scrollDY) const;
-    bool rendererAtEdge(float sign) const;
-    bool attachedToEdge() const;
-    void noteDirection(float sign, double now);
-    void setStretch(float value);
-    void startBounce(float velocity, float initial, double now, bool awaitRenderer = false);
-    void recoil(double now);
-    void advanceRubberBand(double now);
-    void recordVelocity(float delta, double now);
-    float velocity(float fallback) const;
-    bool predominantVertical(float dx, float dy, double now);
-    void markDirectForward(lg::ScrollPhase phase, ElasticScrollResult&);
-    void markMomentumForward(lg::ScrollPhase phase, ElasticScrollResult&);
-    bool directEvent(lg::ScrollPhase, float dx, float dy, double now, ElasticScrollResult&);
-    bool momentumEvent(lg::ScrollPhase, float dx, float dy, double now, ElasticScrollResult&);
-    bool applyDirect(float dy, double now, ElasticScrollResult&);
-    bool applyBoundedDelta(float dy, double now, ElasticScrollResult&);
-    void cancelKeyboard(bool emitEnded);
-    void keyboardStep(double now);
+    // A wheel stream has no contact or momentum flags. Only a sustained
+    // drop in the packet envelope can turn a continuous pull into a coast.
+    struct Envelope {
+        float previous = 0, onset = 0, minimum = 0;
+        double fallingSince = -1;
+        bool coasting = false;
+        bool sample(float magnitude, double time);
+    } wheel_;
+    float coastSign_ = 0;
+    void letGo(double now, float speed = 0);
+    void movePaper(float delta, bool wheel, double now);
+    void finishGlide();
+    void advanceGlide(double now);
 };
-
 } // namespace safarium

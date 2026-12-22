@@ -1,4 +1,5 @@
 #include "web_engine.hpp"
+#include "tab_drop_window.hpp"
 #include "mock_browser.hpp"
 #include "site_storage.hpp"
 #include "SXDevToolsTheme.h"
@@ -6,6 +7,7 @@
 #include "SXPrivacyEngine.h"
 #include "browser_settings.hpp"
 #include "json_lite.hpp"
+#include "safarium_web_fonts.hpp"
 #if defined(__APPLE__)
 #include "cef_surface_mac.hpp"
 #include "extension_runtime_mac.hpp"
@@ -35,13 +37,18 @@ namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
 #endif
 
 #include "include/cef_app.h"
+#include "include/cef_parser.h"
 #include "include/base/cef_logging.h"
 #include "include/cef_task.h"
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
+#include "include/cef_command_handler.h"
+#include "include/cef_id_mappers.h"
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_dialog_handler.h"
 #include "include/cef_devtools_message_observer.h"
@@ -77,16 +84,140 @@ namespace {
 // browsers already delivered to OnAfterCreated can race a close at startup.
 std::atomic<int> outstandingBrowsers{0};
 std::atomic<bool> immediatePumpPending{false};
-std::mutex activeClientsMu;
-class SafariumCefClient;
-std::vector<SafariumCefClient*> activeClients;
-std::chrono::steady_clock::time_point lastExternalBeginFrame{};
+#ifdef _WIN32
+std::atomic<DWORD> messagePumpThread{0};
 
+// The browser process must never present Chromium's own top-level shell.
+// CEF can create new Chrome-style windows outside the client callbacks, so
+// enforce this at the native window boundary before any window becomes visible.
+HHOOK chromeWindowHook = nullptr;
+HHOOK chromeWindowMessageHook = nullptr;
+
+bool isChromiumWidget(HWND window) {
+    wchar_t name[64]{};
+    return GetClassNameW(window, name, std::size(name)) &&
+        std::wstring_view(name).starts_with(L"Chrome_WidgetWin_");
+}
+
+bool isUnapprovedChromeWindow(HWND window) {
+    return isChromiumWidget(window) &&
+        !(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD);
+}
+
+LRESULT CALLBACK chromeWindowProcedure(HWND window, UINT message, WPARAM wparam,
+                                         LPARAM lparam, UINT_PTR id, DWORD_PTR) {
+    if (isUnapprovedChromeWindow(window)) {
+        if (message == WM_WINDOWPOSCHANGING) {
+            auto* position = reinterpret_cast<WINDOWPOS*>(lparam);
+            if (position->flags & SWP_SHOWWINDOW) {
+                position->flags = (position->flags & ~SWP_SHOWWINDOW) | SWP_HIDEWINDOW | SWP_NOACTIVATE;
+            }
+        } else if (message == WM_STYLECHANGING && wparam == GWL_STYLE) {
+            auto* style = reinterpret_cast<STYLESTRUCT*>(lparam);
+            if (!(style->styleNew & WS_CHILD)) style->styleNew &= ~WS_VISIBLE;
+        }
+    }
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(window, chromeWindowProcedure, id);
+    }
+    const auto result = DefSubclassProc(window, message, wparam, lparam);
+    if (message == WM_WINDOWPOSCHANGED && isUnapprovedChromeWindow(window) &&
+        IsWindowVisible(window)) {
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                     SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    return result;
+}
+
+LRESULT CALLBACK chromeWindowCreationHook(int code, WPARAM wparam, LPARAM lparam) {
+    auto window = reinterpret_cast<HWND>(wparam);
+    if (code == HCBT_CREATEWND) {
+        auto* creation = reinterpret_cast<CBT_CREATEWNDW*>(lparam);
+        const auto* name = creation->lpcs->lpszClass;
+        const bool chrome = isChromiumWidget(window) ||
+            (name && !IS_INTRESOURCE(name) && std::wstring_view(name).starts_with(L"Chrome_WidgetWin_"));
+        if (chrome) {
+            if (!(creation->lpcs->style & WS_CHILD)) creation->lpcs->style &= ~WS_VISIBLE;
+            // Install even on children: Chromium can reparent a widget later.
+            if (!SetWindowSubclass(window, chromeWindowProcedure, 1, 0)) return 1;
+        }
+    } else if (code == HCBT_ACTIVATE && isUnapprovedChromeWindow(window)) {
+        return 1;
+    }
+    return CallNextHookEx(chromeWindowHook, code, wparam, lparam);
+}
+
+LRESULT CALLBACK chromeWindowMessages(int code, WPARAM wparam, LPARAM lparam) {
+    if (code >= 0) {
+        const auto* message = reinterpret_cast<CWPSTRUCT*>(lparam);
+        if ((message->message == WM_NCCREATE || message->message == WM_CREATE) &&
+            isChromiumWidget(message->hwnd)) {
+            // Some registered classes are represented by an atom during CBT
+            // creation. Ensure the real widget procedure is guarded as well.
+            if (!SetWindowSubclass(message->hwnd, chromeWindowProcedure, 1, 0))
+                std::exit(EXIT_FAILURE);
+        }
+    }
+    return CallNextHookEx(chromeWindowMessageHook, code, wparam, lparam);
+}
+#endif
+
+std::string installPageFont(std::string_view family, std::span<const unsigned char> data,
+                            std::string_view weights) {
+    return "if(!Array.from(document.fonts).some(f=>f.family==='" + std::string(family) +
+           "')) document.fonts.add(new FontFace('" + std::string(family) +
+           "', Uint8Array.from(atob('" + CefBase64Encode(data.data(), data.size()).ToString() +
+           "'), c=>c.charCodeAt(0)), {weight:'" + std::string(weights) + "'}));";
+}
+
+// These Chrome-runtime surfaces are host-owned tools. Commands that
+// belong to Chrome's browser UI must never create a browser window.
+class ChromeToolClient : public CefClient, public CefCommandHandler {
+public:
+    CefRefPtr<CefCommandHandler> GetCommandHandler() override { return this; }
+    bool OnChromeCommand(CefRefPtr<CefBrowser>, int command, cef_window_open_disposition_t) override {
+        // Keep editing, zoom and closing the tool available.
+        static const int allowed[] = {
+            cef_id_for_command_id_name("IDC_CUT"),
+            cef_id_for_command_id_name("IDC_COPY"),
+            cef_id_for_command_id_name("IDC_PASTE"),
+            cef_id_for_command_id_name("IDC_ZOOM_PLUS"),
+            cef_id_for_command_id_name("IDC_ZOOM_NORMAL"),
+            cef_id_for_command_id_name("IDC_ZOOM_MINUS"),
+            cef_id_for_command_id_name("IDC_CLOSE_WINDOW"),
+            cef_id_for_command_id_name("IDC_CLOSE_TAB")
+        };
+        return std::find(std::begin(allowed), std::end(allowed), command) == std::end(allowed);
+    }
+    bool IsChromeAppMenuItemVisible(CefRefPtr<CefBrowser>, int) override { return false; }
+    bool IsChromeToolbarButtonVisible(cef_chrome_toolbar_button_type_t) override { return false; }
+    bool IsChromePageActionIconVisible(cef_chrome_page_action_icon_type_t) override { return false; }
+};
 
 #ifndef __APPLE__
+// A browser created without a Safarium-owned client is never a valid UI.
+class UnexpectedChromeClient final : public ChromeToolClient, public CefLifeSpanHandler {
+public:
+    CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+    void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+        ++outstandingBrowsers;
+#ifdef _WIN32
+        if (auto window = browser->GetHost()->GetWindowHandle())
+            ShowWindow(GetAncestor(window, GA_ROOT), SW_HIDE);
+#endif
+        browser->GetHost()->CloseBrowser(true);
+    }
+    void OnBeforeClose(CefRefPtr<CefBrowser>) override { --outstandingBrowsers; }
+    bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int,
+                       const CefString&, const CefString&, WindowOpenDisposition,
+                       bool, const CefPopupFeatures&, CefWindowInfo&, CefRefPtr<CefClient>&,
+                       CefBrowserSettings&, CefRefPtr<CefDictionaryValue>&, bool*) override { return true; }
+    IMPLEMENT_REFCOUNTING(UnexpectedChromeClient);
+};
+
 // Chromium's extension manager is a Chrome-runtime WebUI, as used by
 // SXLiveExtensionLoader in BrowserCore. Only host-requested operations reach it.
-class ExtensionAdminClient final : public CefClient, public CefDialogHandler,
+class ExtensionAdminClient final : public ChromeToolClient, public CefDialogHandler,
                                     public CefDisplayHandler, public CefLoadHandler,
                                     public CefLifeSpanHandler {
 public:
@@ -156,6 +287,11 @@ public:
         } else callback->Cancel();
         return true;
     }
+
+    bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int,
+                       const CefString&, const CefString&, WindowOpenDisposition,
+                       bool, const CefPopupFeatures&, CefWindowInfo&, CefRefPtr<CefClient>&,
+                       CefBrowserSettings&, CefRefPtr<CefDictionaryValue>&, bool*) override { return true; }
 
     void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
         if (!browser) return;
@@ -396,6 +532,11 @@ class SafariumCefApp : public CefApp, public CefBrowserProcessHandler {
 public:
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
 
+    bool OnAlreadyRunningAppRelaunch(CefRefPtr<CefCommandLine>, const CefString&) override {
+        lg::triggerApplicationReopen();
+        return true;
+    }
+
 #ifdef __APPLE__
     CefRefPtr<CefClient> GetDefaultClient() override {
         if (!windowClient_) windowClient_ = extensions::makeWindowClient();
@@ -406,9 +547,45 @@ public:
         auto names = extensions::rendererNames();
         if (!names.empty()) command->AppendSwitchWithValue("sx-ext-names", names);
     }
+#else
+    CefRefPtr<CefClient> GetDefaultClient() override {
+        if (!unexpectedClient_) unexpectedClient_ = new UnexpectedChromeClient();
+        return unexpectedClient_;
+    }
 #endif
+#ifdef _WIN32
+    ~SafariumCefApp() override {
+        if (pumpTimer_) {
+            SetThreadpoolTimer(pumpTimer_, nullptr, 0, 0);
+            WaitForThreadpoolTimerCallbacks(pumpTimer_, TRUE);
+            CloseThreadpoolTimer(pumpTimer_);
+        }
+    }
+#endif
+
     void OnScheduleMessagePumpWork(int64_t delayMs) override {
+#ifdef _WIN32
+        // Wake the UI thread at the compositor deadline even when no new
+        // input arrives. Only the UI thread may run CefDoMessageLoopWork.
+        if (delayMs > 0) {
+            if (!pumpTimer_ || delayMs > 16) return;
+            std::lock_guard lock(timerMutex_);
+            const auto due = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
+            if (due >= timerDeadline_) return;
+            timerDeadline_ = due;
+            LARGE_INTEGER ticks{};
+            ticks.QuadPart = -delayMs * 10000;
+            FILETIME timeout{ticks.LowPart, DWORD(ticks.HighPart)};
+            SetThreadpoolTimer(pumpTimer_, &timeout, 0, 0);
+            return;
+        }
+        if (!immediatePumpPending.exchange(true, std::memory_order_acq_rel)) {
+            const DWORD thread = messagePumpThread.load(std::memory_order_relaxed);
+            if (thread && thread != GetCurrentThreadId()) PostThreadMessageW(thread, WM_NULL, 0, 0);
+        }
+#else
         if (delayMs <= 0) immediatePumpPending.store(true, std::memory_order_release);
+#endif
     }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type,
@@ -452,8 +629,22 @@ public:
     }
 
 private:
+#ifdef _WIN32
+    static void CALLBACK wakePump(PTP_CALLBACK_INSTANCE, void* context, PTP_TIMER) {
+        auto& app = *static_cast<SafariumCefApp*>(context);
+        std::lock_guard lock(app.timerMutex_);
+        app.timerDeadline_ = std::chrono::steady_clock::time_point::max();
+        if (const DWORD thread = messagePumpThread.load(std::memory_order_relaxed))
+            PostThreadMessageW(thread, WM_NULL, 0, 0);
+    }
+    std::mutex timerMutex_;
+    std::chrono::steady_clock::time_point timerDeadline_ = std::chrono::steady_clock::time_point::max();
+    PTP_TIMER pumpTimer_ = CreateThreadpoolTimer(wakePump, this, nullptr);
+#endif
 #ifdef __APPLE__
     CefRefPtr<CefClient> windowClient_;
+#else
+    CefRefPtr<CefClient> unexpectedClient_;
 #endif
     IMPLEMENT_REFCOUNTING(SafariumCefApp);
 };
@@ -950,6 +1141,11 @@ public:
     CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
     CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
 
+    bool darkAppearance() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return darkMode_;
+    }
+
     void applyColorScheme(CefRefPtr<CefBrowser> b, bool dark) {
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1094,7 +1290,22 @@ public:
         outHeightPx = pendingH_;
     }
 
+    // Refresh independently of resize. A move between equal-DPI displays
+    // or a refresh-only mode change need not change the viewport at all.
+    void syncDisplayRate() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < nextDisplayCheck_) return;
+        nextDisplayCheck_ = now + std::chrono::milliseconds(500);
+        if (!tabActive_ || !browser_ || !callbacks_.displayWindow) return;
+        const int hz = tabWindowRefreshRate(callbacks_.displayWindow());
+        if (hz <= 0) return;
+        auto host = browser_->GetHost();
+        if (host && host->GetWindowlessFrameRate() != hz)
+            host->SetWindowlessFrameRate(hz);
+    }
+
     bool consumeFrame(lg::Image& outImage) {
+        syncDisplayRate();
         std::shared_ptr<lg::NativeImageSurface> surf;
         std::vector<uint8_t> local;
         int w = 0, h = 0;
@@ -1158,6 +1369,7 @@ public:
         }
         if (fileCb) fileCb->Cancel();
         callbacks_ = std::move(callbacks);
+        nextDisplayCheck_ = {};
     }
 
     void detachCallbacks() {
@@ -1325,11 +1537,6 @@ public:
                 deferredBlankStdDev_ = 0.0f;
             }
         }
-        {
-            std::lock_guard<std::mutex> lk(activeClientsMu);
-            if (std::find(activeClients.begin(), activeClients.end(), this) == activeClients.end())
-                activeClients.push_back(this);
-        }
         if (browser && callbacks_.backgroundCheck) {
             browser->GetHost()->SetAudioMuted(true);
         } else if (browser) {
@@ -1368,10 +1575,6 @@ public:
 #ifdef __APPLE__
         extensions::registerBrowser(browser->GetIdentifier(), false);
 #endif
-        {
-            std::lock_guard<std::mutex> lk(activeClientsMu);
-            std::erase(activeClients, this);
-        }
         setInspectedCacheDisabled(false);
         cancelPermissionRequests();
         inspectedPage_ = nullptr;
@@ -1833,13 +2036,6 @@ public:
     }
 #endif
 
-    CefRefPtr<CefBrowser> visibleBrowserForBeginFrame() {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (detached_.load(std::memory_order_acquire) || !browser_) return nullptr;
-        if (!tabActive_ && !tempUnhiddenForSnapshot_) return nullptr;
-        return browser_;
-    }
-
     // CefDisplayHandler
     bool OnCursorChange(CefRefPtr<CefBrowser> browser,
                         CefCursorHandle cursor,
@@ -2232,11 +2428,6 @@ public:
                 deferredBlankStdDev_ = 0.0f;
             }
         }
-        {
-            std::lock_guard<std::mutex> lk(activeClientsMu);
-            if (std::find(activeClients.begin(), activeClients.end(), this) == activeClients.end())
-                activeClients.push_back(this);
-        }
         if (browser) applyColorScheme(browser, dark);
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadStart) {
             callbacks_.onLoadStart(url);
@@ -2616,6 +2807,7 @@ private:
     }
 
     void setTabActive(bool active) {
+        if (active) nextDisplayCheck_ = {};
         CefRefPtr<CefBrowser> b;
         bool shouldUnmuteAuto = false;
         bool shouldAutoMute = false;
@@ -2731,6 +2923,7 @@ private:
     std::string pendingUrl_;
     bool darkMode_ = false;
     bool tabActive_ = true;
+    std::chrono::steady_clock::time_point nextDisplayCheck_{};
     bool hasEverBeenActivated_ = true;
     bool autoMutedForBackgroundLoad_ = false;
     bool userMuted_ = false;
@@ -2781,8 +2974,9 @@ private:
 
 // Only tab-owned browser operations can register a reply. Detaching a tab drops
 // all pending callbacks, including requests queued for a previous window.
-class NativeDevToolsClient final : public CefClient, public CefLifeSpanHandler,
-                                  public CefLoadHandler, public CefDisplayHandler, public CefKeyboardHandler {
+class NativeDevToolsClient final : public ChromeToolClient, public CefLifeSpanHandler,
+                                  public CefLoadHandler, public CefDisplayHandler, public CefKeyboardHandler,
+                                  public CefRequestHandler {
 public:
     NativeDevToolsClient(CefRefPtr<SafariumCefClient> owner, CefRefPtr<CefBrowser> inspected,
                          DevToolsDock dock, bool disableCache)
@@ -2795,6 +2989,15 @@ public:
     CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
     CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
+    CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+    bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
+                        CefRefPtr<CefRequest> request, bool userGesture, bool) override {
+        if (!frame || !frame->IsMain() || !request) return false;
+        const auto url = request->GetURL().ToString();
+        if (url.starts_with("devtools://") || url == "about:blank") return false;
+        if (userGesture) owner_->openDevToolsLink(url);
+        return true;
+    }
     bool OnPreKeyEvent(CefRefPtr<CefBrowser>, const CefKeyEvent& event,
                        CefEventHandle, bool*) override {
 #ifdef __APPLE__
@@ -2816,11 +3019,15 @@ public:
     void activate() {
 #ifdef __APPLE__
         if (!closing_ && !closed_) focusNativeDevToolsWindow(window_.window);
+#elif defined(_WIN32)
+        if (!closing_ && !closed_) focusNativeDevToolsWindow(window_);
 #endif
     }
     bool focused() const {
 #ifdef __APPLE__
         return !closing_ && !closed_ && nativeDevToolsWindowFocused(window_.window);
+#elif defined(_WIN32)
+        return !closing_ && !closed_ && nativeDevToolsWindowFocused(window_);
 #else
         return false;
 #endif
@@ -2846,7 +3053,17 @@ public:
 
     void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, int) override {
         if (!frame || !frame->IsMain() || !frame->GetURL().ToString().starts_with("devtools://")) return;
+#ifdef _WIN32
+        updateWindow();
+#endif
         frame->ExecuteJavaScript(kSXDevToolsThemeJS, frame->GetURL(), 0);
+        static const std::string fonts =
+            installPageFont("SafariumInspector", lg::embedded_font::Inter_Regular_otf, "400") +
+            installPageFont("SafariumCode", lg::embedded_font::RobotoMono_Variable_ttf, "100 700") +
+            "document.documentElement.style.setProperty('--default-font-family','SafariumInspector,sans-serif','important');"
+            "document.documentElement.style.setProperty('--monospace-font-family','SafariumCode,monospace','important');"
+            "document.documentElement.style.setProperty('--source-code-font-family','SafariumCode,monospace','important');";
+        frame->ExecuteJavaScript(fonts, frame->GetURL(), 0);
         ready_ = true;
         pushDockMode();
     }
@@ -2865,7 +3082,7 @@ public:
     }
 
     bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int,
-                       const CefString& targetUrl, const CefString&, WindowOpenDisposition,
+                       const CefString& targetUrl, const CefString&, CefLifeSpanHandler::WindowOpenDisposition,
                        bool, const CefPopupFeatures&, CefWindowInfo&, CefRefPtr<CefClient>&,
                        CefBrowserSettings&, CefRefPtr<CefDictionaryValue>&, bool*) override {
         owner_->openDevToolsLink(targetUrl.ToString());
@@ -2874,6 +3091,9 @@ public:
 
     void OnBeforeClose(CefRefPtr<CefBrowser>) override {
         setCacheDisabled(false);
+#ifdef _WIN32
+        releaseNativeDevToolsWindow(window_);
+#endif
         browser_ = nullptr;
         closed_ = true;
         ready_ = false;
@@ -2882,6 +3102,9 @@ public:
     }
 
     void layout(DevToolsDock dock, uintptr_t owner, lg::Rect bounds, bool visible) {
+#ifdef _WIN32
+        setNativeDevToolsDarkMode(window_, owner_->darkAppearance());
+#endif
         const bool changedDock = dock_ != dock;
         const bool changed = changedDock || nativeOwner_ != owner || visible_ != visible ||
             bounds_.x != bounds.x || bounds_.y != bounds.y || bounds_.w != bounds.w || bounds_.h != bounds.h;
@@ -2890,7 +3113,10 @@ public:
         bounds_ = bounds;
         visible_ = visible;
         if (changed || !layoutApplied_
-#ifdef __APPLE__
+#ifdef _WIN32
+            // CEF can replace or reposition the child after the host's WM_SIZE.
+            || visible_
+#elif defined(__APPLE__)
             || (dock_ != DevToolsDock::Separate && visible_)
 #endif
         ) updateWindow();
@@ -2913,6 +3139,9 @@ private:
     }
     void updateWindow() {
         if (!browser_ || closing_) return;
+#ifdef _WIN32
+        setNativeDevToolsDarkMode(window_, owner_->darkAppearance());
+#endif
         const auto handle = browser_->GetHost()->GetWindowHandle();
 #if defined(__linux__)
         const auto native = static_cast<uintptr_t>(handle);
@@ -3134,6 +3363,61 @@ public:
             b->GetHost()->SendMouseWheelEvent(ev, deltaX, deltaY);
         }
     }
+
+#if defined(__APPLE__) || defined(_WIN32)
+    void sendTrackpadScroll(int x, int y, float dx, float dy, lg::ScrollPhase phase) override {
+        using Phase = lg::ScrollPhase;
+        auto browser = client_->browser();
+        if (!browser) return;
+        auto host = browser->GetHost();
+        if (!host) return;
+        CefWheelInputEvent wheel;
+        wheel.x = float(x);
+        wheel.y = float(y);
+        wheel.screen_x = wheel.x;
+        wheel.screen_y = wheel.y;
+        wheel.delta_x = dx;
+        wheel.delta_y = dy;
+        wheel.delta_units = CEF_GESTURE_SCROLL_PRECISE_PIXEL;
+        switch (phase) {
+            case Phase::MayBegin:
+                wheel.phase = CEF_WHEEL_PHASE_MAY_BEGIN;
+                directScroll_ = true;
+                break;
+            case Phase::Began:
+            case Phase::Changed:
+                wheel.phase = phase == Phase::Began || !directScroll_
+                    ? CEF_WHEEL_PHASE_BEGAN : CEF_WHEEL_PHASE_CHANGED;
+                directScroll_ = true;
+                break;
+            case Phase::Ended:
+            case Phase::Cancelled:
+                if (!directScroll_ && !momentumScroll_) return;
+                wheel.phase = phase == Phase::Ended ? CEF_WHEEL_PHASE_ENDED : CEF_WHEEL_PHASE_CANCELLED;
+                directScroll_ = false;
+                if (phase == Phase::Cancelled && momentumScroll_) {
+                    wheel.momentum_phase = CEF_WHEEL_PHASE_ENDED;
+                    momentumScroll_ = false;
+                }
+                break;
+            case Phase::MomentumBegan:
+            case Phase::MomentumChanged:
+                wheel.momentum_phase = phase == Phase::MomentumBegan || !momentumScroll_
+                    ? CEF_WHEEL_PHASE_BEGAN : CEF_WHEEL_PHASE_CHANGED;
+                momentumScroll_ = true;
+                break;
+            case Phase::MomentumEnded:
+                if (!momentumScroll_) return;
+                wheel.momentum_phase = CEF_WHEEL_PHASE_ENDED;
+                momentumScroll_ = false;
+                break;
+            case Phase::Unspecified:
+                if (!dx && !dy) return;
+                break;
+        }
+        host->SendWheelEvent(wheel);
+    }
+#endif
 
     void probeScrollState(int x, int y) override {
         if (auto b = client_->browser()) {
@@ -3500,6 +3784,7 @@ public:
         CefWindowInfo window;
 #ifdef _WIN32
         window.SetAsPopup(nullptr, "Web Inspector");
+        window.style = WS_POPUP | WS_THICKFRAME | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
 #endif
         window.runtime_style = CEF_RUNTIME_STYLE_CHROME;
         CefBrowserSettings settings;
@@ -3584,6 +3869,10 @@ public:
     }
 
 private:
+#if defined(__APPLE__) || defined(_WIN32)
+    bool directScroll_ = false;
+    bool momentumScroll_ = false;
+#endif
     CefRefPtr<SafariumCefClient> client_;
     CefRefPtr<NativeDevToolsClient> devTools_;
     CefRefPtr<PageReplies> replies_;
@@ -3732,9 +4021,28 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
     CefString(&settings.cache_path).FromString(profileDir);
 
     CefRefPtr<SafariumCefApp> app = new SafariumCefApp();
+#ifdef _WIN32
+    MSG message{};
+    PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    messagePumpThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    chromeWindowHook = SetWindowsHookExW(WH_CBT, chromeWindowCreationHook, nullptr, GetCurrentThreadId());
+    chromeWindowMessageHook = SetWindowsHookExW(WH_CALLWNDPROC, chromeWindowMessages, nullptr, GetCurrentThreadId());
+    if (!chromeWindowHook || !chromeWindowMessageHook) {
+        std::fprintf(stderr, "[SafariumCPP] Could not enforce native browser window ownership.\n");
+        std::exit(EXIT_FAILURE);
+    }
+#endif
     if (!CefInitialize(mainArgs, settings, app, sandbox)) {
-        std::fprintf(stderr, "[SafariumCPP] CefInitialize failed.\n");
-        return false;
+#ifdef _WIN32
+        messagePumpThread.store(0, std::memory_order_relaxed);
+#endif
+        // CEF requires immediate exit on a failed or singleton-notified
+        // initialization. A relaunch is already handled by the native app.
+        const int exitCode = CefGetExitCode();
+        if (exitCode != CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED &&
+            exitCode != CEF_RESULT_CODE_NORMAL_EXIT)
+            std::fprintf(stderr, "[SafariumCPP] CefInitialize failed (%d).\n", exitCode);
+        std::exit(exitCode);
     }
 
     initialized_ = true;
@@ -3747,6 +4055,9 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
 
 void WebEngine::shutdown() {
     if (!initialized_) return;
+#ifdef _WIN32
+    messagePumpThread.store(0, std::memory_order_relaxed);
+#endif
     sessionPermissions.clear();
 #ifdef __APPLE__
     extensions::shutdown();
@@ -3782,6 +4093,12 @@ void WebEngine::shutdown() {
     extensionAdmin = nullptr;
 #endif
     CefShutdown();
+#ifdef _WIN32
+    UnhookWindowsHookEx(chromeWindowHook);
+    UnhookWindowsHookEx(chromeWindowMessageHook);
+    chromeWindowHook = nullptr;
+    chromeWindowMessageHook = nullptr;
+#endif
 #if defined(__APPLE__)
     if (libraryLoaded_) {
         cef_unload_library();
@@ -3798,25 +4115,8 @@ void WebEngine::pumpMessageLoop() {
         return;
     }
     pumping = true;
-    const auto pumpNow = std::chrono::steady_clock::now();
-    if (lastExternalBeginFrame.time_since_epoch().count() == 0 ||
-        std::chrono::duration_cast<std::chrono::microseconds>(pumpNow - lastExternalBeginFrame).count() >= 3000) {
-        lastExternalBeginFrame = pumpNow;
-        std::vector<CefRefPtr<CefBrowser>> toTick;
-        {
-            std::lock_guard<std::mutex> lk(activeClientsMu);
-            for (SafariumCefClient* c : activeClients) {
-                if (c) {
-                    if (auto b = c->visibleBrowserForBeginFrame()) toTick.push_back(std::move(b));
-                }
-            }
-        }
-        for (auto& b : toTick) {
-            if (auto h = b->GetHost()) h->SendExternalBeginFrame();
-        }
-    }
     // Drain chained compositor IPC in the source runtime's 4 ms / 6 slice
-    // budget. Delayed work is serviced by the platform's display-link tick.
+    // budget. A Windows timer wakes the loop for short compositor deadlines.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
     int slices = 0;
     do {
@@ -3967,6 +4267,9 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
         context = cfg.privateContext;
     }
     CefRefPtr<CefDictionaryValue> extraInfo = CefDictionaryValue::Create();
+#ifdef __APPLE__
+    extraInfo->SetBool("sx_offscreen_shell", true);
+#endif
     extraInfo->SetBool("sx_defer_media", !callbacks.startActive);
     if (auto popup = callbacks.extensionPopup) {
         if (initialUrl.rfind("chrome-extension://" + popup->id + "/", 0) != 0) return nullptr;
@@ -3981,18 +4284,20 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
         extraInfo->SetInt("sx_host_win_width", popup->width);
         extraInfo->SetInt("sx_host_win_height", popup->height);
     }
+    const int displayHz = tabWindowRefreshRate(callbacks.displayWindow ? callbacks.displayWindow() : 0);
     CefRefPtr<SafariumCefClient> client =
         new SafariumCefClient(widthPt, heightPt, scaleFactor, std::move(callbacks));
 
     CefWindowInfo windowInfo;
     windowInfo.SetAsWindowless(kNullWindowHandle);
-    windowInfo.external_begin_frame_enabled = true;
 #if defined(__APPLE__)
     windowInfo.shared_texture_enabled = useMacAcceleratedPaint();
 #endif
 
     CefBrowserSettings browserSettings;
-    browserSettings.windowless_frame_rate = 120;
+    // CEF requires an integer frame budget. Retry failed display queries
+    // after creation, keeping the last known good rate on subsequent failures.
+    browserSettings.windowless_frame_rate = displayHz > 0 ? displayHz : 60;
     {
         auto& cfg = engineConfig();
         std::lock_guard lock(cfg.mu);

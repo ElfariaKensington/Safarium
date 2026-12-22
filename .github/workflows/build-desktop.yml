@@ -67,8 +67,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: 7f1b0545b24a8f4f44a5f78447823c0ea71c9ee9
+          ref: d004a968f74e767a98350c8335e6cae8832aa611
           path: LiquidGlassCPP
+
+      - name: Apply Safarium desktop integration
+        run: git -C LiquidGlassCPP apply ../SafariumCPP/patches/liquidglass-desktop.patch
 
       - name: Cache patched macOS CEF
         uses: actions/cache@v4
@@ -155,6 +158,9 @@ jobs:
           repository: ElfariaKensington/LiquidGlassCPP
           ref: d004a968f74e767a98350c8335e6cae8832aa611
           path: LiquidGlassCPP
+
+      - name: Apply Safarium desktop integration
+        run: git -C LiquidGlassCPP apply ../SafariumCPP/patches/liquidglass-desktop.patch
 
       - name: Cache Windows CEF
         uses: actions/cache@v4
@@ -281,15 +287,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: 7f1b0545b24a8f4f44a5f78447823c0ea71c9ee9
+          ref: d004a968f74e767a98350c8335e6cae8832aa611
           path: LiquidGlassCPP
+
+      - name: Apply Safarium desktop integration
+        run: git -C LiquidGlassCPP apply ../SafariumCPP/patches/liquidglass-desktop.patch
 
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config file bzip2 \
-            libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxfixes-dev \
+            libx11-dev libxext-dev libxrandr-dev libxi-dev libxcursor-dev libxfixes-dev \
             libgl1-mesa-dev libglu1-mesa-dev \
             libfreetype-dev libpng-dev libfontconfig1-dev libglib2.0-dev \
             libsqlite3-dev libssl-dev libsecret-1-dev \

@@ -17,6 +17,52 @@ inline void runElasticScrollTests() {
     auto metrics = [](float y, bool up = false, bool down = false) {
         return PageScrollMetrics{y, 2400, 800, up, down, true, false, 1, 1};
     };
+    {
+        // A display stall can deliver a drag in a single packet. The same
+        // distance must lead to the same gap and the same timed return.
+        auto travel = [&](int packets, int frames, float sign) {
+            ElasticScrollEngine surface;
+            surface.updateMetrics(metrics(sign > 0 ? 0 : 1600), true, 0);
+            auto input = InputEvent::signal(InputEvent::Scroll);
+            input.precise = input.inferredWheelPhase = true;
+            input.phase = ScrollPhase::Began;
+            surface.handle(input, 0);
+            input.phase = ScrollPhase::Changed;
+            input.dy = sign * 1536.f / packets;
+            for (int i = 1; i <= packets; ++i)
+                surface.handle(input, double(i) / packets);
+            const float held = sign * surface.overscrollY();
+            surface.stepAnimation(1.05);
+            check(held > 0 && sign * surface.overscrollY() == held, "No drift while a pull is held");
+            input.phase = ScrollPhase::Ended;
+            input.dy = 0;
+            surface.handle(input, 1.06);
+            for (int i = 1; i <= frames; ++i)
+                surface.stepAnimation(1.06 + .085 * i / frames);
+            return sign * surface.overscrollY();
+        };
+        const float reference = travel(1, 1, 1);
+        check(reference > 0 && near(travel(128, 19, -1), reference) &&
+              near(travel(256, 7, 1), reference), "Packet splits and frame pacing preserve travel");
+    }
+    for (bool inferred : {true, false}) {
+        ElasticScrollEngine surface;
+        surface.updateMetrics(metrics(1600), true, 0);
+        auto input = InputEvent::signal(InputEvent::Scroll);
+        input.precise = true;
+        input.inferredWheelPhase = inferred;
+        input.phase = ScrollPhase::Began;
+        surface.handle(input, 0);
+        input.phase = ScrollPhase::Changed;
+        input.dy = -40;
+        surface.handle(input, .01);
+        const float held = surface.overscrollY();
+        surface.stepAnimation(.09);
+        check(held < 0 && surface.overscrollY() == held, "A short delivery gap must not release the edge");
+        surface.stepAnimation(1);
+        check(inferred ? !surface.isElasticInteractionActive() : surface.overscrollY() == held,
+              "Missing wheel end recovers without interrupting a stationary native finger");
+    }
     // An animation launched between two display frames must never move
     // backwards just because the next frame arrives in less than 1/120 s.
     {
@@ -30,6 +76,169 @@ inline void runElasticScrollTests() {
         monotonic.stepAnimation(1.031);
         check(near(atRelease, beforeRelease) && monotonic.overscrollY() <= atRelease,
               "Recoil keeps the release point and never grows on the next display frame");
+    }
+
+    // Virtualized touchpads can emit a whole detent without contact phases.
+    // The wheel still springs at both edges, including the Start Page.
+    {
+        ElasticScrollEngine discrete;
+        auto impulse = [&](float delta, double now) {
+            auto event = InputEvent::signal(InputEvent::Scroll);
+            event.dy = delta;
+            return discrete.handle(event, now);
+        };
+        discrete.updateMetrics(metrics(0), true, 1);
+        check(impulse(40, 1.01).consumed && discrete.overscrollY() > 10 && discrete.isAnimatingRubberBand(),
+              "A discrete outward wheel impulse springs at the top");
+        discrete.stepAnimation(1.8);
+        check(!discrete.isOverscrolling(), "A discrete wheel impulse settles without contact phases");
+        auto page = metrics(1600);
+        page.synchronousPosition = true;
+        discrete.updateMetrics(page, true, 2);
+        check(impulse(-40, 2.01).consumed && discrete.overscrollY() < -10,
+              "A discrete wheel impulse springs at the synchronous bottom edge");
+        check(!impulse(40, 2.02).consumed, "Reversing a discrete wheel still scrolls the page");
+        discrete.resetImmediately();
+        discrete.updateMetrics(metrics(400), true, 3);
+        check(!impulse(40, 3.01).consumed && near(discrete.estimatedScrollY(), 360),
+              "Discrete wheel movement inside a page stays ordinary bounded scroll");
+    }
+
+    // The Windows host supplies an idle Ended. A steady or slowing stream
+    // must stay attached until that event, including when a return is caught.
+    {
+        ElasticScrollEngine virtualWheel;
+        virtualWheel.updateMetrics(metrics(1600), true, 1.0);
+        auto send = [&](ScrollPhase phase, float delta, double time) {
+            auto event = InputEvent::signal(InputEvent::Scroll);
+            event.dy = delta;
+            event.phase = phase;
+            event.precise = event.inferredWheelPhase = true;
+            return virtualWheel.handle(event, time);
+        };
+        send(ScrollPhase::Began, 0, 1.0);
+        // A normal short pull still has exactly the original resistance.
+        for (int frame = 1; frame <= 10; ++frame)
+            send(ScrollPhase::Changed, -10, 1.0 + frame * .015);
+        check(near(std::abs(virtualWheel.overscrollY()), ElasticScrollEngine::hyperbolicElasticDelta(100, 800)),
+              "An inferred short wheel pull keeps the original stretch amplitude");
+        send(ScrollPhase::Ended, 0, 1.21);
+        virtualWheel.stepAnimation(2.0);
+        send(ScrollPhase::Began, 0, 2.1);
+        float previous = 0;
+        for (int frame = 1; frame <= 144; ++frame) {
+            const double now = 2.1 + frame / 120.0;
+            check(send(ScrollPhase::Changed, -1, now).consumed, "Slow pull stays at the edge");
+            virtualWheel.stepAnimation(now);
+            const float current = std::abs(virtualWheel.overscrollY());
+            check(current > previous && !virtualWheel.isAnimatingRubberBand(),
+                  "Constant wheel input stays attached past the old cutoff");
+            previous = current;
+        }
+        send(ScrollPhase::Ended, 0, 3.31);
+        virtualWheel.stepAnimation(3.33);
+        const float live = std::abs(virtualWheel.overscrollY());
+        send(ScrollPhase::Began, 0, 3.331);
+        send(ScrollPhase::Changed, -.5f, 3.34);
+        const float caught = std::abs(virtualWheel.overscrollY());
+        check(caught > live && caught <= live + .5f && !virtualWheel.isAnimatingRubberBand(),
+              "A fractional delta regrabs the visible spring without a jump");
+        send(ScrollPhase::Changed, 5, 3.36);
+        check(near(std::abs(virtualWheel.overscrollY()), caught - 5),
+              "Reversal retracts the visible stretch immediately");
+        check(!send(ScrollPhase::Changed, 100, 3.40).consumed,
+              "Reversal past the edge resumes document scrolling");
+        send(ScrollPhase::Ended, 0, 3.41);
+        virtualWheel.updateMetrics(metrics(1600), true, 4.0);
+        send(ScrollPhase::Began, 0, 4.1);
+        send(ScrollPhase::Changed, -200, 4.11);
+        const float firstPull = std::abs(virtualWheel.overscrollY());
+        for (int frame = 1; frame <= 20; ++frame)
+            send(ScrollPhase::Changed, frame % 2 ? -10 : -25, 4.11 + frame * .02);
+        send(ScrollPhase::Changed, -3000, 4.52);
+        const float strongerPull = std::abs(virtualWheel.overscrollY());
+        check(firstPull > 46 && strongerPull > firstPull && strongerPull < 80 &&
+              !virtualWheel.isAnimatingRubberBand(),
+              "A large packet alone cannot release a pull");
+        send(ScrollPhase::Ended, 0, 4.53);
+        virtualWheel.stepAnimation(4.56);
+        check(virtualWheel.isAnimatingRubberBand() && std::abs(virtualWheel.overscrollY()) < strongerPull,
+              "Releasing the stronger pull smoothly starts the spring");
+        virtualWheel.stepAnimation(5.3);
+        send(ScrollPhase::Began, 0, 5.4);
+        for (int i = 1; i <= 12; ++i)
+            send(ScrollPhase::Changed, i % 2 ? -18 : -30, 5.4 + i * .025);
+        check(!virtualWheel.isAnimatingRubberBand(), "Varying direct pull follows the wheel past 160 ms");
+        for (int i = 1; i <= 4; ++i)
+            send(ScrollPhase::Changed, -float(8 - i), 5.7 + i * .025);
+        const float slowed = std::abs(virtualWheel.overscrollY());
+        virtualWheel.stepAnimation(5.83);
+        check(!virtualWheel.isAnimatingRubberBand() && near(std::abs(virtualWheel.overscrollY()), slowed),
+              "Slowing down keeps the current stretch until release");
+        send(ScrollPhase::Changed, -1, 5.84);
+        check(std::abs(virtualWheel.overscrollY()) > slowed, "Small continued movements remain responsive");
+        send(ScrollPhase::Cancelled, 0, 5.85);
+        virtualWheel.stepAnimation(6.65);
+        check(!virtualWheel.isElasticInteractionActive(), "Cancelled wheel gesture settles");
+
+        // Pull all the way down, including crossing into the bottom edge.
+        // A full detent arriving every 12 ms used to start a return while
+        // the user was still pulling and lose most of the visible distance.
+        for (int mode = 0; mode < 3; ++mode) {
+            virtualWheel.resetImmediately();
+            virtualWheel.updateMetrics(metrics(mode == 0 ? 1200 : 1600), true, 7);
+            send(ScrollPhase::Began, 0, 7);
+            float last = 0, halfway = 0;
+            for (int i = 0; i < 105; ++i) {
+                const double t = 7 + (i / 3) * .036;
+                const float dy = mode == 0 ? 30.f : mode == 1 ? 40.f : std::min(48.f, 3.f + i);
+                send(ScrollPhase::Changed, -dy, t);
+                virtualWheel.stepAnimation(t);
+                const float extent = -virtualWheel.overscrollY();
+                check(extent >= last && !virtualWheel.isAnimatingRubberBand(),
+                      "Continued downward input never retracts the bottom edge");
+                last = extent;
+                if (i == 50) halfway = extent;
+            }
+            check(last > halfway + 1.f && last < 80, "The final half of the pull remains visible");
+            send(ScrollPhase::Changed, 12, 8.27);
+            check(near(-virtualWheel.overscrollY(), last - 12), "Reversing a full pull responds immediately");
+            send(ScrollPhase::Changed, -1, 8.28);
+            check(-virtualWheel.overscrollY() > last - 12 && -virtualWheel.overscrollY() < last - 11,
+                  "Regrab retains the visible displacement of a full pull");
+            send(ScrollPhase::Ended, 0, 8.29);
+            virtualWheel.stepAnimation(9.2);
+            check(!virtualWheel.isElasticInteractionActive(), "A released full pull returns to rest");
+        }
+
+        // A fast flick followed by a long OS-generated tail must not pin
+        // the page against the limit, even with no Ended for a full second.
+        for (int hz : {60, 120, 240, 360}) {
+            virtualWheel.resetImmediately();
+            virtualWheel.updateMetrics(metrics(1600), true, 7.0);
+            send(ScrollPhase::Began, 0, 7.0);
+            for (int i = 1; i <= 10; ++i)
+                send(ScrollPhase::Changed, -40, 7.0 + i * .01);
+            const float peak = std::abs(virtualWheel.overscrollY());
+            check(peak > 50 && peak < 80, "Flick retains a visible resisted peak");
+            for (int i = 1; i <= hz; ++i) {
+                const double t = double(i) / hz;
+                const float tail = float(3200 * std::exp(-5 * t) / hz);
+                check(send(ScrollPhase::Changed, -tail, 7.1 + t).consumed, "Coast stays on the edge");
+                virtualWheel.stepAnimation(7.1 + t);
+                if (i == hz/5) check(std::abs(virtualWheel.overscrollY()) < peak * .75f,
+                                      "The page is already returning during the tail");
+            }
+            const float remaining = std::abs(virtualWheel.overscrollY());
+            check(remaining < 2, "A long inertial tail cannot hold the page stretched");
+            send(ScrollPhase::Changed, -50, 8.11);
+            virtualWheel.stepAnimation(8.14);
+            check(std::abs(virtualWheel.overscrollY()) > remaining, "New pressure still drives the spring");
+            auto reverse = send(ScrollPhase::Changed, 40, 8.15);
+            check(!reverse.consumed && reverse.residualDeltaY && *reverse.residualDeltaY < 40 &&
+                  *reverse.residualDeltaY > 0, "Reversal unwraps the live spring and scrolls the remainder");
+            send(ScrollPhase::Ended, 0, 8.16);
+        }
     }
 
     // ElasticScrollEngineTests: forward and inverse hyperbolic elasticity.
