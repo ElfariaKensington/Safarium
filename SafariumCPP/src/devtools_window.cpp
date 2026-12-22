@@ -12,6 +12,7 @@
 #include <gdiplus.h>
 #include <dwmapi.h>
 #include <commctrl.h>
+#include "window_shadow_win.hpp"
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -26,7 +27,6 @@ namespace safarium {
 namespace {
 
 constexpr wchar_t kInspectorHostClass[] = L"SafariumInspectorWindow";
-constexpr wchar_t kShadowKey[] = L"SafariumInspectorShadow";
 constexpr float kTitlebarHeight = 34.f;
 constexpr float kLightDiameter = 14.f;
 constexpr float kLightSpacing = 23.f;
@@ -38,73 +38,6 @@ float windowScale(HWND window) {
 
 int titlebarHeight(HWND window) {
     return int(std::lround(kTitlebarHeight * windowScale(window)));
-}
-
-// A custom round region suppresses the normal DWM frame shadow. Keep the
-// alpha outside the client in a click-through sibling directly below it.
-void syncInspectorShadow(HWND host) {
-    auto shadow = reinterpret_cast<HWND>(GetPropW(host, kShadowKey));
-    if (!IsWindow(shadow)) return;
-    if (!IsWindowVisible(host) || IsZoomed(host) || IsIconic(host)) {
-        if (IsWindowVisible(shadow)) ShowWindow(shadow, SW_HIDE);
-        return;
-    }
-    RECT frame{}, previous{};
-    if (!GetWindowRect(host, &frame)) return;
-    const float scale = windowScale(host);
-    const int pad = int(std::ceil(60 * scale));
-    SIZE size{frame.right - frame.left + 2 * pad, frame.bottom - frame.top + 2 * pad};
-    POINT origin{frame.left - pad, frame.top - pad};
-    GetWindowRect(shadow, &previous);
-    if (previous.right - previous.left != size.cx || previous.bottom - previous.top != size.cy) {
-        BITMAPINFO info{};
-        info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
-        void* bits = nullptr;
-        HDC dc = CreateCompatibleDC(nullptr);
-        if (!dc) return;
-        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!bitmap) { DeleteDC(dc); return; }
-        auto old = SelectObject(dc, bitmap);
-        const int corner = int(std::lround(Metrics::kWindowCornerRadius * scale));
-        const int extent = std::min<int>(pad + corner, std::min(size.cx, size.cy) / 2);
-        // Mirror the corners and repeat straight spans. Moving the window
-        // reuses this surface without recomputing the falloff.
-        // The two soft edges are the integrals of a narrow contact blur
-        // and a broader, lower cast shadow. Keep the upper edge light.
-        const int offset = int(std::round(11 * scale));
-        const int contact = int(std::round(2 * scale));
-        for (int y = 0; y < size.cy; ++y) {
-            auto* row = static_cast<DWORD*>(bits) + size_t(y) * size.cx;
-            if (y > extent + offset && y < size.cy - extent + contact) {
-                std::copy_n(row - size.cx, size.cx, row);
-                continue;
-            }
-            auto side = [&](int shift) {
-                const int sy = std::min(y - shift, int(size.cy) - 1 - y + shift);
-                return float(std::max(0, extent - sy));
-            };
-            const float castY = side(offset), contactY = side(contact);
-            for (int x = 0; x <= extent; ++x) {
-                const float dx = float(extent - x);
-                auto blur = [&](float dy, float sigma) {
-                    const auto d = (std::sqrt(dx*dx + dy*dy) - corner) / scale;
-                    return .5f * std::erfc(d / (1.414214f * sigma));
-                };
-                const auto alpha = DWORD(std::lround(60 * blur(castY, 17) + 18 * blur(contactY, 2.5f)));
-                row[x] = row[size.cx - 1 - x] = alpha << 24;
-            }
-            if (size.cx > 2 * extent)
-                std::fill(row + extent, row + size.cx - extent, row[extent]);
-        }
-        POINT zero{};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        UpdateLayeredWindow(shadow, nullptr, &origin, &size, dc, &zero, 0, &blend, ULW_ALPHA);
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-    }
-    SetWindowPos(shadow, host, origin.x, origin.y, 0, 0,
-                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_SHOWWINDOW);
 }
 
 int trafficLightAt(HWND window, POINT point) {
@@ -353,11 +286,6 @@ LRESULT CALLBACK inspectorHostProcedure(HWND window, UINT message, WPARAM wparam
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
     }
     switch (message) {
-    case WM_WINDOWPOSCHANGED: {
-        const auto result = DefWindowProcW(window, message, wparam, lparam);
-        syncInspectorShadow(window);
-        return result;
-    }
     case WM_PAINT:
         if (state) { paintInspectorTitlebar(window, *state); return 0; }
         break;
@@ -481,8 +409,6 @@ LRESULT CALLBACK inspectorHostProcedure(HWND window, UINT message, WPARAM wparam
         if (state && IsWindow(inspectorRoot(*state))) SetFocus(inspectorRoot(*state));
         return 0;
     case WM_NCDESTROY:
-        if (auto shadow = reinterpret_cast<HWND>(RemovePropW(window, kShadowKey)); IsWindow(shadow))
-            DestroyWindow(shadow);
         if (inspectorDrag.window == window) inspectorDrag = {};
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
         break;
@@ -513,9 +439,7 @@ HWND createInspectorHost(DevToolsWindowState& state, HWND owner) {
         DwmSetWindowAttribute(host, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
         const DWORD borderColor = DWMWA_COLOR_NONE;
         DwmSetWindowAttribute(host, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
-        auto shadow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-                                     L"STATIC", nullptr, WS_POPUP, 0, 0, 0, 0, owner, nullptr, module, nullptr);
-        if (shadow && !SetPropW(host, kShadowKey, shadow)) DestroyWindow(shadow);
+        window_shadow::attach(host);
         state.cornerRadius = -1;
         updateInspectorCorners(host, state);
     }

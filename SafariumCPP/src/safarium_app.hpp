@@ -10,6 +10,7 @@
 #include "vertical_rail.hpp"
 #include "browsing_stores.hpp"
 #include "bookmark_import.hpp"
+#include "bookmark_sidebar.hpp"
 #include "privacy_engine.hpp"
 #include "page_failure.hpp"
 #include "notify_page.hpp"
@@ -74,12 +75,6 @@ struct ReadingItem {
     std::string domain;
     std::string summary;
     uint32_t brandColor = 0x007AFF;
-};
-
-struct BookmarkEntry {
-    std::string title;
-    std::string domain;
-    std::string url;
 };
 
 struct WallpaperEntry {
@@ -658,12 +653,7 @@ private:
     lg::TextEditState bookmarkSearchEdit_{};
     bool bookmarkSearchFocused_ = false;
     lg::Rect bookmarkSearchRect_{};
-    lg::Rect bookmarkTopicRects_[2]{};
-    lg::Rect bookmarkRecentRects_[2]{};
-    std::string bookmarkTopicUrls_[2]{};
-    std::string bookmarkTopicTitles_[2]{};
-    std::string bookmarkRecentUrls_[2]{};
-    std::string bookmarkRecentTitles_[2]{};
+    BookmarkShelf bookmarkTopics_, bookmarkRecent_;
     std::vector<std::pair<int, lg::Rect>> sidebarCloseBtnRects_;
     lg::Rect sidebarBackBtnRect_{};
     lg::Rect sidebarMoreBtnRect_{};

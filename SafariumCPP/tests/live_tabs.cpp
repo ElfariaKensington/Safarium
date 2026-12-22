@@ -2670,14 +2670,30 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     };
     const auto more = headerPoint("sf:ellipsis");
     if (more.x < 0) return fail("Bookmarks sidebar header menu button missing");
+    const auto backHeader = headerPoint("sf:chevron.backward");
+    if (backHeader.x < 0) return fail("Bookmarks sidebar back button missing");
+    auto headerFill = [&](Vec2 point) {
+        for (const auto& r : draw().uiOverlayRects) {
+            if (r.w == 26 && r.h == 26 && r.radius == 13 &&
+                std::abs(r.x + 13 - point.x) < 1 && std::abs(r.y + 13 - point.y) < 1)
+                return r.fillColor.w;
+        }
+        return 0.f;
+    };
+    const float restingFill = headerFill(backHeader);
+    if (restingFill <= 0 || headerFill(more) != restingFill)
+        return fail("Bookmarks header buttons must share a visible circular background");
     pointer(InputEvent::MouseDown, more.x, more.y);
+    const float pressedFill = headerFill(more);
+    if (pressedFill <= restingFill || headerFill(backHeader) != restingFill)
+        return fail("Only the pressed sidebar button should highlight");
     if (has(draw(), "Show Favorites")) return fail("Sidebar More should wait for mouse up");
     pointer(InputEvent::MouseUp, more.x, more.y);
     if (!has(draw(), "Show Favorites")) return fail("Sidebar More did not activate on mouse up");
     special(KeyCode::Escape);
-    const auto backHeader = headerPoint("sf:chevron.backward");
-    if (backHeader.x < 0) return fail("Bookmarks sidebar back button missing");
+    if (headerFill(more) != restingFill) return fail("Closing More should restore its background");
     pointer(InputEvent::MouseDown, backHeader.x, backHeader.y);
+    if (headerFill(backHeader) != pressedFill) return fail("Back and More should share a pressed style");
     if (headerPoint("sf:chevron.backward").x < 0) return fail("Sidebar Back should wait for mouse up");
     pointer(InputEvent::MouseUp, backHeader.x, backHeader.y);
     if (headerPoint("sf:chevron.backward").x >= 0) return fail("Sidebar Back did not activate on mouse up");

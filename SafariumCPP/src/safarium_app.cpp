@@ -28,6 +28,7 @@ extern "C" void SafariumExtensionPopupSize(const char*, int*, int*, bool);
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
+#include "window_shadow_win.hpp"
 #endif
 
 namespace safarium {
@@ -552,6 +553,9 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
 #endif
     windowCfg_.titlebarBlur = true;
     windowCfg_.cornerRadius = Metrics::kWindowCornerRadius;
+#ifdef _WIN32
+    windowCfg_.hasShadow = false; // The custom region has a separate shadow.
+#endif
     windowCfg_.defaultWidth = Metrics::kWindowDefaultW;
     windowCfg_.defaultHeight = Metrics::kWindowDefaultH;
     windowCfg_.minWidth = Metrics::kWindowMinW;
@@ -4098,7 +4102,7 @@ void SafariumApp::syncStoresToUi() {
         if (b.folder == "Reading List") {
             readingList_.push_back({b.title, dom, b.url, b.colorHex});
         } else {
-            bookmarks_.push_back({b.title, dom, b.url});
+            bookmarks_.push_back({b.title, dom, b.url, b.addedUnix, b.builtIn, b.colorHex});
             if (b.folder == "Favorites" || b.folder.empty()) {
                 std::string t1 = b.title, t2;
                 if (t1.size() > 12) {
@@ -4125,6 +4129,7 @@ void SafariumApp::syncStoresToUi() {
             }
         }
     }
+    indexBookmarkShelves(bookmarks_, bookmarkTopics_, bookmarkRecent_);
 }
 
 void SafariumApp::setSettingsSelectedExtIdx(int idx) {
@@ -4812,7 +4817,7 @@ void SafariumApp::ensureAssetsLoaded(Renderer& renderer) {
     const bool auxPrivacy = auxiliaryWindow_ == AuxiliaryWindow::PrivacyReport;
     const bool auxSettings = auxiliaryWindow_ == AuxiliaryWindow::Settings;
     if (!auxPrivacy && !auxSettings && touchIconsDirty_ &&
-        (activeTabIsStartPage() || bar_.favoritesBarVisible || bar_.editing())) {
+        (activeTabIsStartPage() || sidebarOpen_ || bar_.favoritesBarVisible || bar_.editing())) {
         loadFavoriteIcons();
     }
     auto loadCachedImage = [&](const std::string& key, const std::string& path) {
@@ -6437,6 +6442,9 @@ void SafariumApp::onInput(const InputEvent& ev) {
         if (ev.type != E::FocusLost) return;
     }
     if (ev.type == InputEvent::FocusGained && profile_->nativeLifecycle) {
+#ifdef _WIN32
+        window_shadow::attach(GetFocus());
+#endif
         profile_->activeKeyWindow = this;
         refreshMenuAppearance();
         if (auxiliaryWindow_ == AuxiliaryWindow::None) profile_->activeBrowserWindow = this;
@@ -7062,14 +7070,12 @@ void SafariumApp::onInput(const InputEvent& ev) {
                 }
                 return;
             }
-            if (kind == 11 && sidebarMode_ == SidebarMode::Bookmarks && idx >= 0 && idx < 2 &&
-                bookmarkTopicRects_[idx].w > 0 && !bookmarkTopicUrls_[idx].empty() && bookmarkTopicRects_[idx].contains(mouse_)) {
-                navigateActiveTab(bookmarkTopicUrls_[idx], bookmarkTopicTitles_[idx]);
-                return;
-            }
-            if (kind == 12 && sidebarMode_ == SidebarMode::Bookmarks && idx >= 0 && idx < 2 &&
-                bookmarkRecentRects_[idx].w > 0 && !bookmarkRecentUrls_[idx].empty() && bookmarkRecentRects_[idx].contains(mouse_)) {
-                navigateActiveTab(bookmarkRecentUrls_[idx], bookmarkRecentTitles_[idx]);
+            if ((kind == 11 || kind == 12) && sidebarMode_ == SidebarMode::Bookmarks) {
+                const auto& shelf = kind == 11 ? bookmarkTopics_ : bookmarkRecent_;
+                if (idx >= 0 && idx < int(bookmarks_.size()) && shelf.hit(mouse_) == idx) {
+                    const auto destination = bookmarks_[idx];
+                    navigateActiveTab(destination.url, destination.title);
+                }
                 return;
             }
             if (kind == 13) {
@@ -7173,6 +7179,17 @@ void SafariumApp::onInput(const InputEvent& ev) {
         if (!webFullscreen_ && !elastic_.isOverscrolling() && !pullRefresh_.isOwningGesture() &&
             (pullRefresh_.isScrollingDuringRefresh() || pullRefresh_.overscrollOffset() == 0) &&
             sidebarLayout_.bounds.contains({ev.x, ev.y}) && sidebarOpen_) {
+            if (sidebarMode_ == SidebarMode::Bookmarks && sidebarLayout_.viewport.contains({ev.x, ev.y})) {
+                const float dx = ev.shift && !ev.dx ? ev.dy : ev.dx;
+                if (dx && (ev.shift || std::abs(dx) > std::abs(ev.dy))) {
+                    for (auto* shelf : {&bookmarkTopics_, &bookmarkRecent_}) {
+                        if (shelf->limit > 0 && shelf->frame.contains({ev.x, ev.y})) {
+                            shelf->offset = clampf(shelf->offset - dx * (ev.precise ? 1.f : 40.f), 0.f, shelf->limit);
+                            return;
+                        }
+                    }
+                }
+            }
             sidebarScroll_ = clampf(sidebarScroll_ - ev.dy * (ev.precise ? 1.f : Metrics::kSidebarRowH),
                                     0, sidebarLayout_.maxScroll);
             return;
@@ -7236,6 +7253,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         }
         if (bookmarkSearchFocused_) {
             auto act = bookmarkSearchEdit_.handleKey(ev, time_);
+            sidebarScroll_ = 0;
             if (act == TextEditAction::Cancelled || act == TextEditAction::Submitted) bookmarkSearchFocused_ = false;
             return;
         }
@@ -7355,15 +7373,10 @@ void SafariumApp::onInput(const InputEvent& ev) {
                     bookmarkSearchEdit_.handleMouseDown(mouse_.x, ev.clickCount, ev.shift, time_);
                     return;
                 }
-                for (int i = 0; i < 2; ++i) {
-                    if (bookmarkTopicRects_[i].w > 0 && !bookmarkTopicUrls_[i].empty() && bookmarkTopicRects_[i].contains(mouse_)) {
-                        uiPressKind_ = 11; uiPressIndex_ = i;
-                        return;
-                    }
-                }
-                for (int i = 0; i < 2; ++i) {
-                    if (bookmarkRecentRects_[i].w > 0 && !bookmarkRecentUrls_[i].empty() && bookmarkRecentRects_[i].contains(mouse_)) {
-                        uiPressKind_ = 12; uiPressIndex_ = i;
+                for (auto* shelf : {&bookmarkTopics_, &bookmarkRecent_}) {
+                    if (int i = shelf->hit(mouse_); i >= 0) {
+                        uiPressKind_ = shelf == &bookmarkTopics_ ? 11 : 12;
+                        uiPressIndex_ = i;
                         return;
                     }
                 }
@@ -8535,13 +8548,51 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
     if (!webFullscreen_ && pullRefresh_.isActive()) pullRefresh_.draw(ctx, out, webR, pageBg);
 }
 
+// Measure visible labels only. Keep UTF-8 boundaries intact when wrapping or
+// eliding domains and imported page titles.
+static std::string fitSidebarText(Renderer& renderer, const std::string& text, float width,
+                                  float size, FontWeight weight, bool elide = true) {
+    if (renderer.measureTextWidth(text, size, weight) <= width) return text;
+    const float room = width - (elide ? renderer.measureTextWidth("…", size, weight) : 0.f);
+    size_t lo = 0, hi = text.size();
+    while (lo + 1 < hi) {
+        size_t mid = (lo + hi) / 2;
+        while (mid < hi && (text[mid] & 0xc0) == 0x80) ++mid;
+        if (mid == hi) {
+            --mid;
+            while (mid > lo && (text[mid] & 0xc0) == 0x80) --mid;
+            if (mid == lo) break;
+        }
+        if (renderer.measureTextWidth(text.substr(0, mid), size, weight) <= room) lo = mid;
+        else hi = mid;
+    }
+    return text.substr(0, lo) + (elide ? "…" : "");
+}
+
+static void drawSidebarLines(const ElementContext& ctx, Renderer& renderer, const SidebarCustomContext& sc,
+                             const std::string& text, float x, float y, float width, float size,
+                             FontWeight weight, Vec4 ink, Vec4 clip) {
+    const auto first = fitSidebarText(renderer, text, width, size, weight, false);
+    if (first == text) {
+        putTextCmd(ctx,sc.drawList,text,x,y,size,weight,ink,0,sc.tier,clip);
+        return;
+    }
+    size_t end = first.size();
+    const auto space = text.rfind(' ', end);
+    if (space != std::string::npos && space > end/2) end = space;
+    putTextCmd(ctx,sc.drawList,text.substr(0,end),x,y,size,weight,ink,0,sc.tier,clip);
+    const auto next = text.find_first_not_of(' ',end);
+    if (next != std::string::npos)
+        putTextCmd(ctx,sc.drawList,fitSidebarText(renderer,text.substr(next),width,size,weight),
+                   x,y+13,size,weight,ink,0,sc.tier,clip);
+}
+
 void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& renderer) {
     sidebarItems_.clear();
     sidebarCloseBtnRects_.clear();
     sidebarSelectedIdx_ = -1;
     bookmarkSearchRect_ = {};
-    bookmarkTopicRects_[0] = bookmarkTopicRects_[1] = {};
-    bookmarkRecentRects_[0] = bookmarkRecentRects_[1] = {};
+    bookmarkTopics_.frame = bookmarkRecent_.frame = {};
 
     const bool dark = ctx.darkMode;
     ThemeColors tc = makeThemeColors(dark);
@@ -8578,29 +8629,31 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
         back.style.height = 34.0f;
         back.style.padLeft = 2.0f;
         back.style.padRight = 2.0f;
-        back.style.iconSize = 26.0f;
+        constexpr float diameter = 26.0f;
+        back.style.iconSize = diameter;
         back.style.iconGap = 10.0f;
         back.style.fontWeight = FontWeight::Bold;
         back.style.fontSize = 15.0f;
         back.style.labelColor = primaryInk;
         back.style.hoverFillColor = Vec4{};
-        Vec4 navBtnHov = dark ? Vec4::rgba(1, 1, 1, 0.20f) : Vec4::rgba(0, 0, 0, 0.14f);
-        back.customLeading = [this, &ctx, navBtnBg, navBtnHov, primaryInk](const SidebarCustomContext& sc) {
-            Rect br = {sc.rect.x, sc.rect.center().y - 13.0f, 26.0f, 26.0f};
-            sidebarBackBtnRect_ = br;
-            sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, br, 13.0f, sidebarHeaderPress_ == 1 && br.contains(mouse_) ? navBtnHov : navBtnBg, {}, 0.0f, {}, 0.0f, 0.0f, sc.clip));
-            putTextCmd(ctx, sc.drawList, "sf:chevron.backward", br.center().x - 0.5f, br.center().y,
-                       12.5f, FontWeight::Semibold, primaryInk, 1, sc.tier, sc.clip);
-        };
-        if (showMore) {
-            back.customTrailing = [this, &ctx, navBtnBg, navBtnHov, primaryInk](const SidebarCustomContext& sc) {
-                Rect mr = {sc.rect.right() - 26.0f, sc.rect.center().y - 13.0f, 26.0f, 26.0f};
-                sidebarMoreBtnRect_ = mr;
-                sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, mr, 13.0f, (sidebarHeaderPress_ == 2 && mr.contains(mouse_)) || sidebarMenu_.isOpen() ? navBtnHov : navBtnBg, {}, 0.0f, {}, 0.0f, 0.0f, sc.clip));
-                putTextCmd(ctx, sc.drawList, "sf:ellipsis", mr.center().x, mr.center().y,
-                           13.0f, FontWeight::Medium, primaryInk, 1, sc.tier, sc.clip);
+        const Vec4 navBtnPressed = dark ? Vec4::rgba(1, 1, 1, 0.20f) : Vec4::rgba(0, 0, 0, 0.14f);
+        auto headerButton = [&](bool more) -> SidebarRenderFn {
+            return [this, &ctx, more, navBtnBg, navBtnPressed, primaryInk](const SidebarCustomContext& sc) {
+                const float radius = diameter * 0.5f;
+                Rect& button = more ? sidebarMoreBtnRect_ : sidebarBackBtnRect_;
+                button = {more ? sc.rect.right() - diameter : sc.rect.x, sc.rect.center().y - radius, diameter, diameter};
+                const bool pressed = (sidebarHeaderPress_ == (more ? 2 : 1) && button.contains(mouse_))
+                                  || (more && sidebarMenu_.isOpen());
+                sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, button, radius, pressed ? navBtnPressed : navBtnBg,
+                                                                 {}, 0.0f, {}, 0.0f, 0.0f, sc.clip));
+                putTextCmd(ctx, sc.drawList, more ? "sf:ellipsis" : "sf:chevron.backward",
+                           button.center().x - (more ? 0.0f : 0.5f), button.center().y,
+                           more ? 13.0f : 12.5f, more ? FontWeight::Medium : FontWeight::Semibold,
+                           primaryInk, 1, sc.tier, sc.clip);
             };
-        }
+        };
+        back.customLeading = headerButton(false);
+        if (showMore) back.customTrailing = headerButton(true);
         sidebarItems_.push_back(std::move(back));
     };
 
@@ -8749,149 +8802,162 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
             sidebarMode_ = SidebarMode::Tabs;
         });
 
-        // SafariSidebarView.swift Bookmarks rich block (Interactive Search Bookmarks + Topics + Recently Saved)
-        SidebarItem richItem;
-        richItem.id = "bm:rich_cards";
-        richItem.selectable = false;
-        richItem.style.height = 204.0f;
-        richItem.style.padLeft = 0.0f;
-        richItem.style.padRight = 0.0f;
-        richItem.customContent = [this, &ctx, &renderer, tc, dark, primaryInk, secondaryInk](const SidebarCustomContext& sc) {
-            Rect r = sc.rect;
-            float y = r.y + 4.0f;
-            Vec4 pillBg = dark ? Vec4::rgba(1, 1, 1, 0.10f) : Vec4::rgba(0, 0, 0, 0.06f);
-            Rect searchPill = {r.x + 2.0f, y, r.w - 4.0f, 27.0f};
-            bookmarkSearchRect_ = searchPill;
-            Vec4 searchBorder = dark ? Vec4::rgba(1, 1, 1, 0.10f) : Vec4::rgba(0, 0, 0, 0.08f);
-            sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, searchPill, 13.5f, pillBg, searchBorder,
-                                                             0.5f, {}, 0.0f, 0.0f, sc.clip));
-            putTextCmd(ctx, sc.drawList, "sf:magnifyingglass", searchPill.x + 14.0f, searchPill.center().y,
-                       11.5f, FontWeight::Regular, secondaryInk, 1, sc.tier, sc.clip);
-            Vec4 editClip{searchPill.x + 25.0f, searchPill.y, std::max(4.0f, searchPill.w - 32.0f), searchPill.h};
-            if (sc.clip.z > 0.f && sc.clip.w > 0.f) {
-                float cx0 = std::max(editClip.x, sc.clip.x), cy0 = std::max(editClip.y, sc.clip.y);
-                float cx1 = std::min(editClip.x + editClip.z, sc.clip.x + sc.clip.z);
-                float cy1 = std::min(editClip.y + editClip.w, sc.clip.y + sc.clip.w);
-                editClip = {cx0, cy0, std::max(1.f, cx1 - cx0), std::max(1.f, cy1 - cy0)};
-            }
-            drawEditableTextContent(ctx, sc.drawList, renderer, tc, searchPill, bookmarkSearchEdit_,
-                                    "Search Bookmarks", bookmarkSearchFocused_, searchPill.x + 26.0f,
-                                    12.5f, FontWeight::Regular, primaryInk, secondaryInk, editClip, sc.tier, true);
-            y += 36.0f;
-
-            putTextCmd(ctx, sc.drawList, "Topics  ›", r.x + 4.0f, y + 6.0f, 12.0f, FontWeight::Semibold, secondaryInk, 0, sc.tier, sc.clip);
-            y += 18.0f;
-            float halfW = (r.w - 10.0f) * 0.5f;
-            std::vector<std::pair<std::string, std::string>> topicList;
-            for (const auto& b : bookmarks_) {
-                bool dup = false;
-                for (const auto& t : topicList) if (t.first == b.domain) { dup = true; break; }
-                if (!dup && !b.domain.empty()) topicList.push_back({b.domain, b.url});
-                if (topicList.size() >= 2) break;
-            }
-            for (int i = 0; i < 2; ++i) {
-                bookmarkTopicRects_[i] = {};
-                bookmarkTopicUrls_[i].clear();
-                bookmarkTopicTitles_[i].clear();
-                if (i < (int)topicList.size()) {
-                    Rect tp = {r.x + 2.0f + i * (halfW + 6.0f), y, halfW, 30.0f};
-                    bookmarkTopicRects_[i] = tp;
-                    bookmarkTopicUrls_[i] = topicList[i].second;
-                    bookmarkTopicTitles_[i] = topicList[i].first;
-                    sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, tp, 15.0f, pillBg, {}, 0.0f, {}, 0.0f, 0.0f, sc.clip));
-                    drawDomainIcon(ctx, sc.drawList, renderer, topicList[i].first, "", 0x007AFF, {tp.x + 6.0f, tp.center().y - 8.0f, 16.0f, 16.0f}, 4.0f, sc.tier, sc.clip);
-                    putTextCmd(ctx, sc.drawList, ellipsizeLabel(topicList[i].first, 11), tp.x + 26.0f, tp.center().y, 11.5f, FontWeight::Medium, primaryInk, 0, sc.tier, sc.clip);
-                }
-            }
-            y += 40.0f;
-
-            putTextCmd(ctx, sc.drawList, "Recently Saved  ›", r.x + 4.0f, y + 6.0f, 12.0f, FontWeight::Semibold, secondaryInk, 0, sc.tier, sc.clip);
-            y += 18.0f;
-            Vec4 cardBg = dark ? Vec4::rgba(0.18f, 0.18f, 0.20f, 0.90f) : Vec4::rgba(1, 1, 1, 0.88f);
-            Vec4 tints[2] = {Vec4::rgba(0.90f, 0.94f, 1.0f, 1.0f), Vec4::rgba(0.14f, 0.16f, 0.19f, 1.0f)};
-            for (int i = 0; i < 2; ++i) {
-                bookmarkRecentRects_[i] = {};
-                bookmarkRecentUrls_[i].clear();
-                bookmarkRecentTitles_[i].clear();
-                if (i < (int)bookmarks_.size()) {
-                    const auto& bm = bookmarks_[i];
-                    Rect cr = {r.x + 2.0f + i * (halfW + 6.0f), y, halfW, 88.0f};
-                    bookmarkRecentRects_[i] = cr;
-                    bookmarkRecentUrls_[i] = bm.url;
-                    bookmarkRecentTitles_[i] = bm.title;
-                    sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, cr, 10.0f, cardBg, tc.separator, 0.5f, {}, 0.0f, 0.0f, sc.clip));
-                    sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, {cr.x, cr.y, cr.w, 42.0f}, 10.0f, tints[i], {}, 0.0f, {}, 0.0f, 0.0f, sc.clip));
-                    drawDomainIcon(ctx, sc.drawList, renderer, bm.domain, "", 0x007AFF, {cr.center().x - 11.0f, cr.y + 10.0f, 22.0f, 22.0f}, 5.0f, sc.tier, sc.clip);
-                    putTextCmd(ctx, sc.drawList, ellipsizeLabel(bm.title, 12), cr.x + 8.0f, cr.y + 56.0f, 11.5f, FontWeight::Semibold, primaryInk, 0, sc.tier, sc.clip);
-                    putTextCmd(ctx, sc.drawList, ellipsizeLabel(bm.domain, 14), cr.x + 8.0f, cr.y + 72.0f, 10.5f, FontWeight::Regular, secondaryInk, 0, sc.tier, sc.clip);
-                }
-            }
+        std::string query = bookmarkSearchEdit_.text;
+        const auto first = query.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) query.clear();
+        else query = query.substr(first, query.find_last_not_of(" \t\r\n") - first + 1);
+        auto lowercase = [](std::string value) {
+            for (char& c : value) c = char(std::tolower(static_cast<unsigned char>(c)));
+            return value;
         };
-        sidebarItems_.push_back(std::move(richItem));
+        query = lowercase(query);
+        const bool browsing = query.empty();
+        const Vec4 ink = dark ? primaryInk : Vec4::hex(0x38383B);
+        const Vec4 muted = dark ? secondaryInk : Vec4::hex(0x808086);
+        const Vec4 card = dark ? Vec4::rgba(1,1,1,.075f) : Vec4::rgba(1,1,1,.75f);
 
-        SidebarItem fldHdr = SidebarItem::sectionHeader("Folders");
-        fldHdr.style.padLeft = 7.0f;
-        fldHdr.style.fontSize = 12.0f;
-        fldHdr.style.fontWeight = FontWeight::Semibold;
-        fldHdr.style.labelColor = secondaryInk;
-        sidebarItems_.push_back(std::move(fldHdr));
-
-        SidebarItem fav;
-        fav.id = "bm:favorites";
-        fav.label = "Favorites";
-        fav.customLeading = makeSymbolLeading("sf:star.fill", 15.0f, FontWeight::Medium, accentBlue);
-        fav.style.height = Metrics::kSidebarRowH;
-        fav.style.cornerRadius = 10.0f;
-        fav.style.padLeft = 9.0f;
-        fav.style.iconSize = 22.0f;
-        fav.style.iconGap = 6.0f;
-        fav.style.fontSize = 13.5f;
-        fav.style.labelColor = primaryInk;
-        fav.style.hoverFillColor = hoverPill;
-        std::string favCount = std::to_string(favorites_.size()) + " ›";
-        fav.customTrailing = [&ctx, favCount, secondaryInk](const SidebarCustomContext& sc) {
-            putTextCmd(ctx, sc.drawList, favCount, sc.rect.right() - 4.0f, sc.rect.center().y,
-                       12.5f, FontWeight::Regular, secondaryInk, 2, sc.tier, sc.clip);
+        auto tile = [this, &ctx, &renderer](const SidebarCustomContext& sc, const std::string& domain,
+                                           unsigned color, Rect box, float radius, Vec4 clip) {
+            const bool artwork = touchArtwork_.contains(domain);
+            drawDomainIcon(ctx, sc.drawList, renderer, domain, "", color, box, radius, sc.tier, clip, 1, artwork);
         };
-        fav.onSelect = [this]() { sidebarMode_ = SidebarMode::FavoritesFolder; };
-        sidebarItems_.push_back(std::move(fav));
+        SidebarItem search;
+        search.id = "bm:search";
+        search.selectable = false;
+        search.style.height = 44;
+        search.style.padLeft = search.style.padRight = 2;
+        search.customContent = [this, &ctx, &renderer, tc, dark, primaryInk, muted](const SidebarCustomContext& sc) {
+            const Rect field{sc.rect.x, sc.rect.y + 8, sc.rect.w, 27};
+            bookmarkSearchRect_ = field;
+            const auto fill = dark ? Vec4::rgba(1,1,1,.09f) : Vec4::rgba(0,0,0,.04f);
+            sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, field, 13.5f, fill, {}, 0, {}, 0, 0, sc.clip));
+            putTextCmd(ctx, sc.drawList, "sf:magnifyingglass", field.x + 20, field.center().y,
+                       14, FontWeight::Regular, primaryInk, 1, sc.tier, sc.clip);
+            Vec4 clip = sidebar_detail::clip({field.x + 32, field.y, field.w - 40, field.h}, sc.clip);
+            if (clip.z > 0 && clip.w > 0)
+                drawEditableTextContent(ctx, sc.drawList, renderer, tc, field, bookmarkSearchEdit_,
+                    "Search Bookmarks", bookmarkSearchFocused_, field.x + 34, 12.5f, FontWeight::Regular,
+                    primaryInk, muted, clip, sc.tier, true);
+        };
+        sidebarItems_.push_back(std::move(search));
 
-        SidebarItem bmHdr = SidebarItem::sectionHeader("Bookmarks");
-        bmHdr.style.padLeft = 7.0f;
-        bmHdr.style.fontSize = 12.0f;
-        bmHdr.style.fontWeight = FontWeight::Semibold;
-        bmHdr.style.labelColor = secondaryInk;
-        sidebarItems_.push_back(std::move(bmHdr));
-
-        std::string qLower = bookmarkSearchEdit_.text;
-        const auto start = qLower.find_first_not_of(" \t\r\n");
-        if (start == std::string::npos) qLower.clear();
-        else qLower = qLower.substr(start, qLower.find_last_not_of(" \t\r\n") - start + 1);
-        for (char& ch : qLower) ch = (char)std::tolower((unsigned char)ch);
-
+        auto heading = [&](const std::string& text, float height, bool chevron = false) {
+            auto item = SidebarItem::sectionHeader(text);
+            item.style.height = height;
+            item.style.padLeft = 4;
+            item.style.fontSize = 12;
+            item.style.fontWeight = FontWeight::Semibold;
+            item.style.labelColor = muted;
+            if (chevron) item.label += " ›";
+            sidebarItems_.push_back(std::move(item));
+        };
+        auto shelf = [&](BookmarkShelf& strip, bool topics) {
+            if (strip.entries.empty()) return;
+            heading(topics ? "Topics" : "Recently Saved", 32, true);
+            SidebarItem item;
+            item.id = topics ? "bm:topics" : "bm:recent";
+            item.selectable = false;
+            item.style.height = topics ? 45 : 106;
+            item.style.padLeft = 2;
+            item.style.padRight = 0;
+            item.customContent = [this, &ctx, &renderer, &strip, topics, tile, card, ink, muted, dark](const SidebarCustomContext& sc) {
+                strip.layout({sc.rect.x, sc.rect.y, sc.rect.w, topics ? 35.f : 98.f}, topics ? 132.f : 90.f, 8);
+                const auto clip = sidebar_detail::clip(strip.frame, sc.clip);
+                if (clip.z <= 0 || clip.w <= 0) return;
+                for (const auto& link : strip.links) {
+                    if (link.entry < 0 || link.entry >= int(bookmarks_.size())) continue;
+                    const auto& b = bookmarks_[link.entry];
+                    const Rect r = link.bounds;
+                    const bool hover = strip.hit(mouse_) == link.entry;
+                    auto fill = hover ? (dark ? Vec4::rgba(1,1,1,.14f) : Vec4::hex(0xFFFFFF)) : card;
+                    sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, r, 10, fill, {}, 0, {}, 0, 0, clip));
+                    if (topics) {
+                        std::array<std::string_view, 3> icons{b.domain, "", ""};
+                        for (const auto& group : bookmarkTopics)
+                            if (group[0] == b.domain) icons = group;
+                        float x = r.x + 9;
+                        for (const auto& domain : icons) {
+                            if (domain.empty()) continue;
+                            const std::string key(domain);
+                            if (domain != b.domain && !touchArtwork_.contains(key) && !images_.contains("ico:" + key)) continue;
+                            tile(sc, key, b.color, {x, r.y + 8.5f, 18, 18}, 9, clip);
+                            x += 11;
+                        }
+                        const auto label = fitSidebarText(renderer, b.domain, r.right()-x-22, 11.5f, FontWeight::Semibold);
+                        putTextCmd(ctx, sc.drawList, label, x + 14, r.center().y, 11.5f, FontWeight::Semibold, ink, 0, sc.tier, clip);
+                        continue;
+                    }
+                    Vec4 tint = Vec4::hex(b.color);
+                    if (auto it = touchArtwork_.find(b.domain); it != touchArtwork_.end() && it->second.accent)
+                        tint = Vec4::hex(*it->second.accent);
+                    tint.w = dark ? .28f : .15f;
+                    if (b.domain == "github.com") tint = Vec4::hex(0x252930);
+                    if (b.domain == "reddit.com") tint = dark ? Vec4::hex(0x4C3530) : Vec4::hex(0xFFE8D6);
+                    auto bannerClip = sidebar_detail::clip({r.x, r.y, r.w, 42}, clip);
+                    if (bannerClip.z > 0 && bannerClip.w > 0) {
+                        sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, {r.x,r.y,r.w,54}, 10, tint, {}, 0, {}, 0, 0, bannerClip));
+                        tile(sc, b.domain, b.color, {r.center().x-13, r.y+8, 26, 26}, 6, bannerClip);
+                    }
+                    drawSidebarLines(ctx, renderer, sc, b.title, r.x+7, r.y+54, r.w-14, 11, FontWeight::Semibold, ink, clip);
+                    putTextCmd(ctx, sc.drawList, fitSidebarText(renderer,b.domain,r.w-14,10,FontWeight::Regular),
+                               r.x+7, r.y+87, 10, FontWeight::Regular, muted, 0, sc.tier, clip);
+                }
+            };
+            sidebarItems_.push_back(std::move(item));
+        };
+        if (browsing) {
+            shelf(bookmarkTopics_, true);
+            shelf(bookmarkRecent_, false);
+            heading("Folders", 30);
+            SidebarItem fav;
+            fav.id = "bm:favorites";
+            fav.label = "Favorites";
+            fav.customLeading = makeSymbolLeading("sf:star.fill", 16, FontWeight::Medium, accentBlue);
+            fav.style.height = 28;
+            fav.style.padLeft = 9;
+            fav.style.iconSize = 22;
+            fav.style.iconGap = 6;
+            fav.style.fontSize = 13.5f;
+            fav.style.labelColor = primaryInk;
+            fav.style.hoverFillColor = hoverPill;
+            fav.customTrailing = [this, &ctx, muted](const SidebarCustomContext& sc) {
+                putTextCmd(ctx, sc.drawList, std::to_string(favorites_.size()) + " ›", sc.rect.right() - 1,
+                           sc.rect.center().y, 12, FontWeight::Regular, muted, 2, sc.tier, sc.clip);
+            };
+            fav.onSelect = [this]() { sidebarMode_ = SidebarMode::FavoritesFolder; };
+            sidebarItems_.push_back(std::move(fav));
+        }
+        heading("Bookmarks", 32);
+        const auto before = sidebarItems_.size();
         for (size_t i = 0; i < bookmarks_.size(); ++i) {
             const auto& b = bookmarks_[i];
-            if (!qLower.empty()) {
-                std::string tLow = b.title, dLow = b.url;
-                for (char& ch : tLow) ch = (char)std::tolower((unsigned char)ch);
-                for (char& ch : dLow) ch = (char)std::tolower((unsigned char)ch);
-                if (tLow.find(qLower) == std::string::npos && dLow.find(qLower) == std::string::npos) continue;
-            }
-            SidebarItem it;
-            it.id = "bm:" + std::to_string(i);
-            it.label = ellipsizeLabel(b.title, 20);
-            it.subtitle = ellipsizeLabel(b.domain, 24);
-            it.style.height = 42.0f;
-            it.style.iconSize = 26.0f;
-            it.style.labelColor = primaryInk;
-            it.style.subtitleColor = secondaryInk;
-            it.style.hoverFillColor = hoverPill;
-            it.customLeading = makeDomainLeading(b.domain, "", 0x007AFF, 26.0f);
-            it.onSelect = [this, url = b.url, title = b.title]() {
-                navigateActiveTab(url, title);
+            if (!browsing && lowercase(b.title).find(query) == std::string::npos &&
+                lowercase(b.url).find(query) == std::string::npos) continue;
+            SidebarItem item;
+            item.id = "bm:" + std::to_string(i);
+            item.label = b.title;
+            item.subtitle = b.domain;
+            item.style.height = bookmarkSnippet(b).empty() ? 46 : 74;
+            item.style.padLeft = item.style.padRight = 4;
+            item.style.hoverFillColor = hoverPill;
+            item.customContent = [this, &ctx, &renderer, i, tile, ink, muted](const SidebarCustomContext& sc) {
+                const auto& b = bookmarks_[i];
+                const Rect r = sc.rect;
+                const float x = r.x + 37;
+                tile(sc, b.domain, b.color, {r.x,r.y+8,28,28}, 6.5f, sc.clip);
+                putTextCmd(ctx, sc.drawList, fitSidebarText(renderer, b.title.empty() ? b.url : b.title,
+                           r.right()-x, 12.5f, FontWeight::Semibold), x, r.y+14, 12.5f, FontWeight::Semibold, ink, 0, sc.tier, sc.clip);
+                tile(sc, b.domain, b.color, {x,r.y+24,12,12}, 2.75f, sc.clip);
+                putTextCmd(ctx, sc.drawList, fitSidebarText(renderer,b.domain,r.right()-x-16,11,FontWeight::Regular),
+                           x+16, r.y+30, 11, FontWeight::Regular, muted, 0, sc.tier, sc.clip);
+                const auto snippet = bookmarkSnippet(b);
+                if (!snippet.empty()) drawSidebarLines(ctx,renderer,sc,std::string(snippet),x,r.y+45,r.right()-x,
+                                                       10.5f,FontWeight::Regular,muted,sc.clip);
             };
-            sidebarItems_.push_back(std::move(it));
+            item.onSelect = [this, url = b.url, title = b.title]() { navigateActiveTab(url, title); };
+            sidebarItems_.push_back(std::move(item));
         }
+        if (sidebarItems_.size() == before) heading(browsing ? "No Bookmarks" : "No Results", 26);
     } else if (sidebarMode_ == SidebarMode::FavoritesFolder) {
         makeBackHeader("fav:back", "Favorites", false, [this]() { sidebarMode_ = SidebarMode::Bookmarks; });
 
@@ -8981,6 +9047,16 @@ void SafariumApp::drawSidebar(const ElementContext& ctx, DrawList& out, Renderer
     lastSidebarMode_ = sidebarMode_;
     m.scroll = sidebarScroll_;
     sidebarLayout_ = layoutSidebar(sbR, sidebarItems_, sidebarCfg_, m);
+    if (sidebarMode_ == SidebarMode::Bookmarks) {
+        // Let the next card peek through right up to the sidebar divider.
+        // The same frame controls both drawing and clicks on partial cards.
+        for (size_t i = 0; i < sidebarItems_.size(); ++i) {
+            const auto& id = sidebarItems_[i].id;
+            if (id == "bm:topics" || id == "bm:recent")
+                sidebarLayout_.rows[i].w += m.inset - sidebarCfg_.dividerWidth;
+            if (id == "bm:favorites") break;
+        }
+    }
     sidebarScroll_ = sidebarLayout_.scroll;
 
     SidebarState st;

@@ -7,6 +7,7 @@
 #include "page_pinch_cases.hpp"
 #include "pull_refresh_cases.hpp"
 #include "elastic_scroll_cases.hpp"
+#include "bookmark_sidebar.hpp"
 #include "distraction_dust_cases.hpp"
 #include "website_data_cases.hpp"
 #include "browser_toolbar.hpp"
@@ -37,6 +38,29 @@ int main() {
     auto check = [&](bool good, const char* what) {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
+    {
+        using namespace safarium;
+        BookmarkShelf topics, recent;
+        std::vector<BookmarkEntry> links{
+            {"Default", "apple.com", "https://apple.com/", 40, true},
+            {"First", "one.example", "https://one.example/", 10},
+            {"Second", "two.example", "https://two.example/", 30},
+            {"Third", "one.example", "https://one.example/page", 20}
+        };
+        indexBookmarkShelves(links, topics, recent);
+        check(recent.entries == std::vector<int>{2, 3, 1}, "Recent bookmarks respect save time");
+        check(topics.entries == std::vector<int>{0, 2, 3}, "Topics group by domain");
+        recent.layout({12, 100, 218, 98}, 90, 8);
+        check(recent.hit({214, 150}) == 1 && recent.hit({232, 150}) == -1 &&
+              recent.hit({106, 150}) == -1, "Only visible card pixels accept clicks");
+        recent.offset = 500;
+        recent.layout({12, 100, 218, 98}, 90, 8);
+        check(recent.offset == 68 && recent.hit({12, 105}) == 2 &&
+              recent.hit({60, 105}) == 3, "Horizontal scrolling keeps card targets aligned");
+        indexBookmarkShelves({}, topics, recent);
+        check(topics.entries.empty() && recent.hit({60, 105}) == -1,
+              "Rebuilding bookmarks clears stale links");
+    }
     {
         safarium::SitePermissionDialog sheet;
         Renderer renderer;
