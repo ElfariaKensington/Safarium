@@ -288,8 +288,10 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if(!visible("Describe an Extension")||!hit("Describe something else…"))return fail("Describe extension entry point did not open");
     enterPrompt("Show a local stylesheet");
     if(!hit("Next")||!hit("Create"))return fail("Describe extension prompt progression failed");
-    if(!until([&]{return visible("Reviewed fixture");}))return fail("Generation did not produce a visible review");
-    if(!hit("Edit")||!visible("Website Access")||!hit("Cancel"))return fail("Review editor did not open and cancel");
+    // Wait for the outgoing sheet to release its Cancel button before opening the editor.
+    if(!until([&]{return visible("Reviewed fixture") && !visible("Cancel");}))return fail("Generation did not produce a visible review");
+    if(!hit("Edit")||!visible("Website Access")||!hit("Cancel")||
+       !until([&]{return !visible("Website Access");}))return fail("Review editor did not open and cancel");
     if(!hit("Save"))return fail("Review save control was not available");
     if(!until([&]{
         const auto& items=app.extensionStore().extensions();
@@ -302,7 +304,7 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if (!until([&]{ return visible("No stored website data"); }))
         return fail("Website data sheet failed to finish fetching the empty loopback profile");
     key(KeyCode::Escape);
-    if (visible("Manage Website Data") || !app.isSettingsSheetOpen())
+    if (!until([&]{ return !visible("Manage Website Data"); }) || !app.isSettingsSheetOpen())
         return fail("Website data sheet dismissal did not return to settings");
     app.setSettingsSheetOpen(false);
     std::cout << "Notify Me live: local analysis, edit, cancelled analysis, deletion, stable reads, and one-off delivery passed\n";

@@ -6818,6 +6818,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
             char sc = (ev.ch >= 1 && ev.ch <= 26)
                 ? static_cast<char>('a' + ev.ch - 1)
                 : static_cast<char>(std::tolower(static_cast<unsigned char>(ev.ch)));
+            if (ev.keyCode == KeyCode::Escape && privacyReportInput(ev)) return;
             if ((primary && sc == 'w') || ev.keyCode == KeyCode::Escape) {
                 setPrivacySheetOpen(false);
                 return;

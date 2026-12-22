@@ -3343,9 +3343,11 @@ static bool exerciseToolbarDrags(const fs::path& dir) {
         bar.extensions.buttons[0].movement.offset().x <= 0) return false;
     normal.onInput(InputEvent::signal(InputEvent::Cancel));
     if (bar.extensions.buttons[1].placeholder || normal.toolbarExtensionForSlot(0)->id != id) return false;
-    pointer(InputEvent::MouseDown, start);
-    pointer(InputEvent::MouseMove, end);
-    pointer(InputEvent::MouseUp, end);
+    // Cancelling rebuilds the toolbar. Target the current cells for the next drag.
+    const auto retryEnd = bar.extensions.cell(1).center() + Vec2{6, 0};
+    pointer(InputEvent::MouseDown, bar.extensions.cell(0).center());
+    pointer(InputEvent::MouseMove, retryEnd);
+    pointer(InputEvent::MouseUp, retryEnd);
     if (normal.toolbarExtensionForSlot(1)->id != id || incognito.toolbarExtensionForSlot(0)->id != id) return false;
     bar.tick(.20f);
     if (bar.extensions.buttons[1].movement.offset().lenSq() > .01f) return false;
