@@ -150,10 +150,6 @@ void ToolbarGroup::tick(float dt, int hovered, int pressed, std::optional<Vec2> 
 void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime,
                         int extensionStart, float extensionTime) const {
     if (buttons.empty() || frame.w <= 1 || surfaceOpacity_ <= .001f) return;
-    const bool interactive = glassStyle.effectIsInteractive.value_or(true) &&
-        (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true));
-    const auto offset = dragMotion_.effectiveOffset(c.windowActive, interactive);
-    const auto stretch = dragMotion_.effectiveStretch(c.windowActive, interactive);
     const auto surface = out.glassMain.size();
     const auto rects = out.uiMainRects.size();
     auto material = glassStyle;
@@ -174,26 +170,36 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
         if (!material.faceWhite) material.faceWhite = 1.05f;
         if (!material.shadowAlpha) material.shadowAlpha = .012f * c.optShadow;
     }
-    auto transform = drawToolbarSurface(c, out, {frame.x + offset.x, frame.y + offset.y, frame.w, frame.h},
-                                        hovered_ >= 0, press_.lift.value, material);
+    const bool interactive = material.effectIsInteractive.value_or(true) &&
+                             (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true));
+    const auto motion = dragMotion_.effectiveOffset(c.windowActive, interactive);
+    auto surfaceFrame = frame;
+    surfaceFrame.x += motion.x;
+    surfaceFrame.y += motion.y;
+    auto transform = drawToolbarSurface(c, out, surfaceFrame, hovered_ >= 0, press_.lift.value, material);
     if (out.glassMain.size() > surface) {
         auto& glass = out.glassMain.back();
         auto& shape = glass.shapes[0];
         dragMotion_.applyShinePoint(glass);
+        if (!dragMotion_.shinePoint && shineCell_ >= 0 && shineCell_ < int(buttons.size())) {
+            const auto center = cell(shineCell_).center() + motion;
+            glass.pointerX = center.x;
+            glass.pointerY = center.y;
+        }
         if (frostedPill) {
             // Metal uses the continuous toolbar lip only for these button groups.
             glass.toolbarSurface = 2;
-            // Menu triggers without a pointer still light the originating cell.
-            if (!dragMotion_.shinePoint && !c.darkMode && shineCell_ >= 0 && shineCell_ < int(buttons.size()))
-                glass.pointerX = cell(shineCell_).center().x + offset.x;
             shape.hx += .5f;
             shape.stretchY = 1.f + glass.pressAmount / frame.h;
             if (c.darkMode && !material.suppressOutline.value_or(false)) glass.tabContact = .68f;
         } else if (lightPill && !material.suppressOutline.value_or(false)) {
             shape.hy += .08f;
         }
-        shape.stretchX *= stretch.x;
-        shape.stretchY *= stretch.y;
+        // The Back button must stay round under unequal press scales.
+        if (buttons.front().symbol == "sf:chevron.left" && !material.cornerRadius &&
+            shape.stretchX > 0 && shape.stretchY > 0)
+            shape.radius = std::min(shape.hx * shape.stretchX, shape.hy * shape.stretchY) /
+                           std::min(shape.stretchX, shape.stretchY);
         if (surfaceOpacity_ < 1) {
             glass.transparency = 1 - surfaceOpacity_ * (1 - glass.transparency);
             glass.shadowAlpha *= surfaceOpacity_;
@@ -207,8 +213,8 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
         if (b.placeholder) continue;
         auto r = cell(i);
         auto travel = b.movement.offset();
-        r.x += offset.x + travel.x;
-        r.y += offset.y + travel.y;
+        r.x += travel.x + motion.x;
+        r.y += travel.y + motion.y;
         if (separators && i > 0) {
             drawToolbarDivider(c, out, {r.x - .5f, r.center().y - 10, 1, 20});
             out.uiMainRects.back().fillColor.w *= surfaceOpacity_ * clampf(r.w / 37.f, 0, 1);
@@ -219,7 +225,7 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
         if (!b.symbol.empty() && b.symbol.rfind("text:", 0) == 0) {
             const std::string label = b.symbol.substr(5);
             Vec2 pt = r.center() + b.opticalOffset;
-            pt.x = frame.center().x + (pt.x - frame.center().x) * transform.scale;
+            pt.x = surfaceFrame.center().x + (pt.x - surfaceFrame.center().x) * transform.scale;
             auto ink = b.foreground.value_or(toolbarInk(c, 1));
             ink.w *= b.opacity * (b.enabled ? 1.f : .32f);
             putTextCmd(c, out, label, pt.x, pt.y, b.size, b.weight, ink, 1, 1, {}, transform.scale);
@@ -3179,8 +3185,25 @@ void BrowserToolbar::drawWindowLights(const ElementContext& c, DrawList& out) co
     const int pressed = down_.part == Part::Light && down_ == hover_ ? down_.i : -1;
     auto draw = [&](bool glyphs, float opacity) {
         const auto first = out.uiMainRects.size();
-        drawTrafficLights(c, out, lights.offsetX, lights.offsetY, glyphs, &lights, active_, pressed, false);
+        drawTrafficLights(c, out, lights.offsetX, lights.offsetY, glyphs, &lights, active_, lights.drawLight ? pressed : -1, false);
         if (lights.drawLight) return;
+        // Use the same extended-sRGB ceiling as pressed toolbar glass.
+        // Keep the lower half saturated and the glyph in the disc shader.
+        if (pressed >= 0 && c.windowActive) {
+            GlassCmdGPU limits{};
+            limits.hdrDisplayHeadroom = c.displayHeadroom;
+            limits.hdrMaxHeadroom = c.hdrMaxHeadroom;
+            const float peak = toolbarGlassCeiling(limits, GlassShine::pressedExposure);
+            for (auto j = first; j < out.uiMainRects.size(); ++j) {
+                auto& disc = out.uiMainRects[j];
+                if (std::abs(disc.x - (lights.offsetX + pressed * lights.spacing)) > .5f) continue;
+                const auto base = disc.fillColor;
+                const float gain = peak / std::max({base.x, base.y, base.z, .01f});
+                disc.fillColor = lerp4(Vec4::rgba(base.x*gain, base.y*gain, base.z*gain, base.w),
+                                       Vec4::rgba(peak, peak, peak, base.w), .29f);
+                disc.borderWidth = .5f;
+            }
+        }
         // Keep the control diameter stable when the group's glyphs fade in.
         for (auto j = first; j < out.uiMainRects.size(); ++j)
             out.uiMainRects[j].fillColor.w *= opacity;

@@ -957,6 +957,24 @@ index 4e40558..5c45a4a 100644
      if (name == "bell") {
          float cap = sdCircle(x,y,0,-.19f,.47f);
          float body = sdBox(x,y,0,.10f,.47f,.34f,.05f);
+diff --git a/src/value_elements.inl b/src/value_elements.inl
+index f8215fe..e665bc4 100644
+--- a/src/value_elements.inl
++++ b/src/value_elements.inl
+@@ -135,7 +135,12 @@ template<class D, class T, class Config> class ValueControl {
+         if (seconds <= 0) return;
+         if (animated) {
+             position_.tick(seconds);
+-            stepLensBubbleSpring(lift_, state_.pressed, seconds);
++            // A quick switch click can begin and end between frames.
++            // Keep the standard lens spring active during the thumb travel.
++            bool lifting = state_.pressed;
++            if constexpr (std::is_same_v<Config, SwitchConfig>)
++                lifting |= position_.running();
++            stepLensBubbleSpring(lift_, lifting, seconds);
+             gel_.step(seconds, pointerX_, state_.pressed, state_.pressed);
+         } else {
+             position_.snap(float(value()));
 diff --git a/src/frame_pacing_win32.hpp b/src/frame_pacing_win32.hpp
 new file mode 100644
 index 0000000..0306065

@@ -39,6 +39,25 @@ int main() {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
     {
+        Switch toggle;
+        toggle.frame = {0,0,46,22};
+        toggle.animated = true;
+        auto click = InputEvent::signal(InputEvent::MouseDown);
+        click.x = 10;
+        click.y = 10;
+        toggle.input(click);
+        click.type = InputEvent::MouseUp;
+        toggle.input(click);
+        DrawList frame;
+        for (int i = 0; i < 6; ++i) toggle.tick(1.f/60);
+        toggle.draw({},frame);
+        check(toggle.value() && !frame.glassOverlay.empty(), "Quick switch click lifts the glass lens");
+        for (int i = 0; i < 120; ++i) toggle.tick(1.f/60);
+        frame.clear();
+        toggle.draw({},frame);
+        check(frame.glassOverlay.empty(), "Switch returns to its solid thumb");
+    }
+    {
         using namespace safarium;
         BookmarkShelf topics, recent;
         std::vector<BookmarkEntry> links{
@@ -596,6 +615,19 @@ int main() {
         }
         check(group.frame.w == 36 && group.buttons.size() == 1 && nav.extensions.frame.x == rest + 43.5f,
               "Repeated layout does not restart navigation reflow");
+        {
+            ElementContext ctx{};
+            ctx.frostedToolbar = true;
+            ctx.mouse = group.cell(0).center();
+            group.tick(.016f, 0, 0, ctx.mouse);
+            DrawList pressed;
+            group.draw(ctx, pressed);
+            const auto& cap = pressed.glassMain.at(0).shapes[0];
+            check(std::abs(cap.radius * std::min(cap.stretchX, cap.stretchY) -
+                           std::min(cap.hx*cap.stretchX, cap.hy*cap.stretchY)) < .001f,
+                  "Pressed Back button retains fully rounded ends");
+            group.tick(.016f, -1, -1);
+        }
         nav.canGoForward = true;
         nav.tick(.06f); // A history callback can precede the next paint.
         const float expanded = group.frame.w;
@@ -1043,7 +1075,16 @@ int main() {
                   hot[2].isCircleOrSoft == 7 && hot[0].w == 14 && hot[1].w == 14 && hot[2].w == 14 &&
                   hot[0].x + hot[0].w / 2 == 26 && hot[1].x + hot[1].w / 2 == 49 &&
                   hot[2].x + hot[2].w / 2 == 72, "Window symbols appear together without changing control geometry");
+            context.displayHeadroom = 2;
+            move.type = InputEvent::MouseDown;
+            controls.input(move);
+            const auto lit = lights(.016f);
+            check(lit.size() == 3 && lit[2].fillColor.y > 1 && lit[0].fillColor.x == hot[0].fillColor.x,
+                  "Only the pressed traffic light uses HDR headroom");
+            move.type = InputEvent::MouseUp;
             move.y = 72;
+            controls.input(move);
+            move.type = InputEvent::MouseMove;
             controls.input(move);
             auto fading = lights(.05f);
             check(fading.size() == 6 && fading.back().fillColor.w > 0 && fading.back().fillColor.w < 1,
@@ -1154,6 +1195,12 @@ int main() {
             auto& group = toolbar.sidebarGroup();
             ElementContext c{};
             c.frostedToolbar = true;
+            for (bool dark : {false, true}) {
+                DrawList sdr;
+                c.darkMode = dark;
+                group.draw(c, sdr);
+                check(sdr.uiMainRects.empty(), "Resting toolbar glass has no added SDR tint or border");
+            }
             c.displayHeadroom = 2.f;
             c.mouse = group.cell(0).center();
             auto drawButton = [&] {
