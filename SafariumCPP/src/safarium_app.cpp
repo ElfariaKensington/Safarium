@@ -2,6 +2,7 @@
 #include "json_lite.hpp"
 #include "distraction_scripts.hpp"
 #include "safarium_app.hpp"
+#include "browser_backdrop.hpp"
 #include "SXPrivacyEngine.h"
 #include "browser_ui_fonts.hpp"
 #include "toolbar_menu_style.hpp"
@@ -752,13 +753,26 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
 
     configureSettingsForms();
 
-    clearHistorySheet_.size = {458.0f, 182.0f};
-    clearHistorySheet_.margin = 68.0f;
+    clearHistorySheet_.size = {416.f, 184.f};
+    clearHistorySheet_.margin = 12.f;
     clearHistorySheet_.dismissOnEscape = true;
     clearHistorySheet_.dismissOnOutsideClick = false;
     clearHistorySheet_.onDismiss = [this]() { clearHistorySheetOpen_ = false; };
+    historyActions_.cancel.config.onClick = [this] { setClearHistorySheetOpen(false); };
+    historyActions_.primary.config.onClick = [this] { confirmClearHistory(); };
+    historyActions_.auxiliary.config.onClick = [this] {
+        AlertOptions info;
+        info.headline = "Clear History";
+        info.informativeText = "The time range applies to your browsing history. Clearing history also removes "
+                               "cookies and website data for all sites, which may sign you out.";
+        info.actions = {{1, "OK", AlertActionRole::Default}};
+        clearHistoryHelpAlert_.present(std::move(info), [](AlertResult) {});
+    };
+    importActions_.cancel.config.onClick = [this] { answerFileDialog({}); };
+    importActions_.primary.config.onClick = [this] { finishProfileImport(); };
+    importActions_.auxiliary.config.onClick = [this] { openImportAccessSettings(); };
     configureSettingsPopup(clearHistoryRangePopup_);
-    clearHistoryRangePopup_.config.height = 24;
+    clearHistoryRangePopup_.config.height = 26;
     const char* ranges[] = {"Last Hour","Today","Today and Yesterday","All History"};
     for (int i=0;i<4;++i) clearHistoryRangePopup_.addItem(ranges[i],i+1);
     clearHistoryRangePopup_.onChange = [this](int index) { clearHistoryRangeIdx_=index-1; };
@@ -3034,19 +3048,8 @@ bool SafariumApp::importNeedsAccess() const {
     return importScan_ && importScan_->accessBlocked && !importScanning_ && !importJob_;
 }
 
-namespace {
-struct ImportButtons {
-    Rect cancel, primary, settings;
-    ImportButtons(Rect sheet, bool accessOnly) {
-        float width = accessOnly ? 166.f : 78.f;
-        primary = {sheet.right() - 20 - width, sheet.bottom() - 44, width, 26};
-        cancel = {primary.x - 88, primary.y, 78, 26};
-        settings = {sheet.x + 20, primary.y, 166, 26};
-    }
-};
-}
-
 void SafariumApp::beginProfileImport(const std::filesystem::path& path) {
+    importActions_.reset();
     importDirectory_ = path;
     fileDialogPressKind_ = 0;
     importScan_.emplace();
@@ -5623,7 +5626,7 @@ void SafariumApp::setClearHistorySheetOpen(bool open, bool snap) {
     clearHistorySheetOpen_ = open;
     if (open) {
         clearHistoryRangeIdx_=0;
-        clearHistoryPressed_=0;
+        historyActions_.reset();
         clearHistoryRangePopup_.setValue(1);
         clearHistorySheet_.open();
     } else {
@@ -6657,6 +6660,8 @@ void SafariumApp::tick(float dt) {
         if (!closeWindow()) restoreSingleTabWindow();
         return;
     }
+    if (clearHistorySheet_.isRendered()) historyActions_.tick(dt, prefersReducedMotion());
+    if (fileDialogSheet_.isRendered() && importScan_) importActions_.tick(dt, prefersReducedMotion());
     syncSingleTabDrag(dt);
     syncCrossWindowTabDrag();
     if (privacyPopoverOpen_ || privacyPopoverAnim_.value > .02f) {
@@ -7058,6 +7063,8 @@ void SafariumApp::clearUiPressState() {
     describeBannerPress_ = 0;
     describePanelPressKind_ = 0; describePanelPressIndex_ = -1;
     historySearchClearPressed_ = false;
+    historyActions_.reset();
+    importActions_.reset();
 }
 
 namespace {
@@ -7754,10 +7761,11 @@ void SafariumApp::onInput(const InputEvent& ev) {
             if (selectedBrowserProfiles_.size() > 1 && importProfilePopup_.input(ev, context)) return;
             auto sh = fileDialogSheet_.frame();
             const float firstRow = sh.y + 45 + (selectedBrowserProfiles_.size() > 1 ? 24 : 0);
-            const bool extraSettings = importNeedsAccess() && hasImportData();
-            const ImportButtons buttons(sh, importNeedsAccess() && !extraSettings);
-            const auto& choose = buttons.primary;
-            const auto& cancel = buttons.cancel;
+            if (importActions_.input(ev)) {
+                fileDialogPressKind_ = 0;
+                fileDialogPressIndex_ = -1;
+                return;
+            }
             if (ev.type == InputEvent::KeyDown && ev.keyCode == KeyCode::Escape) { fileDialogPressKind_ = 0; answerFileDialog({}); }
             else if (ev.type == InputEvent::KeyDown && ev.keyCode == KeyCode::Return) { fileDialogPressKind_ = 0; finishProfileImport(); }
             else if (ev.type == InputEvent::MouseDown) {
@@ -7768,9 +7776,6 @@ void SafariumApp::onInput(const InputEvent& ev) {
                     Rect row{sh.x + 98, firstRow + rowIndex++ * 24.f, sh.w - 120, 24};
                     if (row.contains(mouse_) && importItemCount(i)) { fileDialogPressKind_ = 1; fileDialogPressIndex_ = i; break; }
                 }
-                if (cancel.contains(mouse_)) fileDialogPressKind_ = 2;
-                else if (choose.contains(mouse_)) fileDialogPressKind_ = 3;
-                else if (extraSettings && buttons.settings.contains(mouse_)) fileDialogPressKind_ = 4;
             } else if (ev.type == InputEvent::MouseUp && fileDialogPressKind_ != 0) {
                 int kind = std::exchange(fileDialogPressKind_, 0);
                 int idx = std::exchange(fileDialogPressIndex_, -1);
@@ -7781,9 +7786,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
                         Rect row{sh.x + 98, firstRow + rowIndex++ * 24.f, sh.w - 120, 24};
                         if (i == idx && row.contains(mouse_)) { importSelection_[i] = !importSelection_[i]; break; }
                     }
-                } else if (kind == 2 && cancel.contains(mouse_)) answerFileDialog({});
-                else if (kind == 3 && choose.contains(mouse_)) finishProfileImport();
-                else if (kind == 4 && extraSettings && buttons.settings.contains(mouse_)) openImportAccessSettings();
+                }
             }
             return;
         }
@@ -9479,10 +9482,8 @@ void SafariumApp::drawBackdrop(const ElementContext& ctx, DrawList& out, Rendere
     float dm = darkMix_.value;
     out.backdrop.viewportW = vpW_;
     out.backdrop.viewportH = vpH_;
-    out.backdrop.time = time_;
     out.backdrop.scrollY = scrollY_;
     out.backdrop.darkMode = (dm >= 0.5f) ? 1u : 0u;
-    out.backdrop.style = (uint32_t)BackdropStyle::PureSurface;
     out.backdrop.sidebarWidth = currentSidebarVisibleW();
 
     const int targetIdx = (!tabOverviewOpen_ && overviewAnimating_ && pinchCard_ >= 0 && pinchCard_ < int(bar_.tabs.size()))
@@ -9498,8 +9499,7 @@ void SafariumApp::drawBackdrop(const ElementContext& ctx, DrawList& out, Rendere
     const bool prewarmStartBlur = !tabOverviewOpen_ && overviewAnimating_ && targetIsStart &&
         !hasWallpaper && !webFullscreen_ && !swipe_.visuals();
     const bool useStartBlur = (startReveal > 0.001f) || prewarmStartBlur;
-    out.backdrop.windowBlur = useStartBlur ? 1.0f : 0.0f;
-    if (useStartBlur) out.backdrop.darkMode = 0u;
+    configureBrowserBackdrop(out.backdrop, useStartBlur, startReveal, time_);
 
     if (startReveal < 0.999f) {
         if (useStartBlur || ((activeTabIsStartPage() || (!tabOverviewOpen_ && overviewAnimating_ && targetIsStart)) && !hasWallpaper)) {
@@ -11328,33 +11328,29 @@ void SafariumApp::drawExtensionPopover(const ElementContext& ctx, DrawList& out,
 void SafariumApp::drawClearHistorySheet(const ElementContext& ctx, DrawList& out, const ThemeColors& tc) {
     if (!clearHistorySheet_.isRendered()) return;
     clearHistorySheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
-        if (auto icon = currentAppIcon()) {
-            ImageStyle style;
-            style.layer=ImageLayer::Overlay;
-            style.scale=ImageScale::Fit;
-            dl.drawImage(icon,{sh.x+22,sh.y+22,56,56},style);
+        const bool compact = sh.w < 390.f;
+        const float x = sh.x + (compact ? 20.f : 90.f);
+        if (!compact) {
+            if (auto icon = currentAppIcon()) {
+                ImageStyle style;
+                style.layer = ImageLayer::Overlay;
+                style.scale = ImageScale::Fit;
+                dl.drawImage(icon, {sh.x + 16, sh.y + 16, 60, 60}, style);
+            } else {
+                putTextCmd(c, dl, "sf:clock", sh.x + 46, sh.y + 46, 38, FontWeight::Regular, tc.textSecondary, 1, 2);
+            }
         }
-        const float x=sh.x+96, width=sh.right()-22-x;
-        auto text=[&](const char* value,float y,float font,FontWeight weight,Vec4 color) {
-            putTextCmd(c,dl,value,x,sh.y+y,font,weight,color,0,2,{x,sh.y,width,sh.h});
-        };
-        text("Clearing history will remove related cookies",27,13,FontWeight::Bold,tc.textPrimary);
-        text("and other website data.",43,13,FontWeight::Bold,tc.textPrimary);
-        text("Visited pages, cookies, and cached website data for",63,11.5f,FontWeight::Regular,tc.textSecondary);
-        text("the selected time range will be removed.",77,11.5f,FontWeight::Regular,tc.textSecondary);
-        text("Clear:",108,13,FontWeight::Regular,tc.textPrimary);
-        clearHistoryRangePopup_.frame={x+43,sh.y+96,190,24};
-        const Rect help{sh.x+20,sh.bottom()-40,24,24};
-        const Rect clear{sh.right()-128,sh.bottom()-40,108,24};
-        const Rect cancel{clear.x-88,clear.y,78,24};
-        drawPushButton(c,dl,help,"?",clearHistoryPressed_==1&&help.contains(mouse_)?tc.borderedClicked:tc.borderedIdle,tc.textPrimary,{},true,12);
-        drawPushButton(c,dl,cancel,"Cancel",clearHistoryPressed_==2&&cancel.contains(mouse_)?tc.borderedClicked:tc.borderedIdle,tc.textPrimary,{},true,7);
-        auto clearColor=tc.accentBlue;
-        if(clearHistoryPressed_==3&&clear.contains(mouse_)) {clearColor.x*=.85f;clearColor.y*=.85f;clearColor.z*=.85f;}
-        drawPushButton(c,dl,clear,"Clear History",clearColor,Vec4::hex(0xffffff),{},true,7);
-        clearHistoryRangePopup_.draw(c,dl,rendererRef_);
+        putTextCmd(c, dl, "Clear History?", x, sh.y + 28, 15, FontWeight::Bold, tc.textPrimary, 0, 2);
+        putTextCmd(c, dl, "This also removes cookies and website data", x, sh.y + 52,
+                   12.5f, FontWeight::Regular, tc.textPrimary, 0, 2);
+        putTextCmd(c, dl, "for all sites. You may need to sign in again.", x, sh.y + 69,
+                   12.5f, FontWeight::Regular, tc.textPrimary, 0, 2);
+        putTextCmd(c, dl, "Time range", x, sh.y + 106, 13, FontWeight::Medium, tc.textPrimary, 0, 2);
+        clearHistoryRangePopup_.frame = {x + 88, sh.y + 93, sh.right() - x - 108, 26};
+        historyActions_.draw(c, dl, sh, 26, 116);
+        clearHistoryRangePopup_.draw(c, dl, rendererRef_);
     };
-    clearHistorySheet_.draw(ctx, out);
+    drawBrowserSheet(clearHistorySheet_, ctx, out);
     if (clearHistoryHelpAlert_.isOpen()) clearHistoryHelpAlert_.draw(ctx,out,*rendererRef_);
 }
 
@@ -11406,50 +11402,16 @@ void SafariumApp::drawFileDialogSheet(const ElementContext& ctx, DrawList& out, 
                 drawProgressTrack(c, dl, {x, sh.y + 77 + profileHeight + rows, sh.w - 120, 5},
                                   std::max(.08f, importJob_->progress()));
             }
-            const ImportButtons buttons(sh, accessOnly);
-            const auto& cancel = buttons.cancel;
-            const auto& choose = buttons.primary;
-            if (importNeedsAccess() && hasData) {
-                const auto before = dl.glassOverlay.size();
-                drawGlassButton(c, dl, buttons.settings, "Open System Settings", {}, GlassVariant::ControlPill, {},
-                                tc.textPrimary, {}, true, c.windowActive && buttons.settings.contains(mouse_) ? 1.f : 0.f);
-                safarium::applyGlassButtonWhiteTint(c, dl, before, true);
-            }
-            const bool cancelEnabled = !importJob_;
-            ElementContext cancelCtx = c;
-            if (!cancelEnabled) {
-                cancelCtx.mouse = {-1000.f, -1000.f};
-                cancelCtx.pointerDown = false;
-            }
-            {
-                const auto before = dl.glassOverlay.size();
-                drawGlassButton(cancelCtx, dl, cancel, "Cancel", {}, GlassVariant::ControlPill, {},
-                                cancelEnabled ? tc.textPrimary : tc.textSecondary, {}, true,
-                                cancelEnabled && c.windowActive && cancel.contains(mouse_) ? 1.f : 0.f,
-                                cancelEnabled ? -1.f : 0.f,
-                                cancelEnabled ? -1.f : 1.f);
-                safarium::applyGlassButtonWhiteTint(cancelCtx, dl, before, true);
-            }
-            const bool enabled = !importJob_ && (accessOnly || importSelection_[0] || importSelection_[1] || importSelection_[2] || importSelection_[3]);
-            ElementContext chooseCtx = c;
-            if (!enabled) {
-                chooseCtx.mouse = {-1000.f, -1000.f};
-                chooseCtx.pointerDown = false;
-            }
-            {
-                const auto before = dl.glassOverlay.size();
-                drawGlassButton(chooseCtx, dl, choose, accessOnly ? "Open System Settings" : "Import", {}, enabled ? GlassVariant::Tinted : GlassVariant::ControlPill,
-                                enabled ? tc.accentBlue : Vec4{}, enabled ? Vec4::hex(0xffffff) : tc.textSecondary,
-                                {}, true,
-                                enabled && c.windowActive && choose.contains(mouse_) ? 1.f : 0.f,
-                                enabled ? -1.f : 0.f,
-                                enabled ? -1.f : 1.f);
-                if (!enabled) safarium::applyGlassButtonWhiteTint(chooseCtx, dl, before, true);
-            }
+            const bool enabled = accessOnly || std::any_of(std::begin(importSelection_), std::end(importSelection_),
+                                                          [](bool selected) { return selected; });
+            importActions_.primary.config.label = accessOnly ? "Open System Settings" : "Import";
+            importActions_.draw(c, dl, sh, importNeedsAccess() && hasData ? 166.f : 0.f,
+                                accessOnly ? 166.f : 78.f, enabled, bool(importJob_));
         };
-        fileDialogSheet_.draw(ctx, out);
+        drawBrowserSheet(fileDialogSheet_, ctx, out);
         return;
     }
+    fileDialogSheet_.style = {};
     fileDialogSheet_.size = {460.0f, 178.0f};
     fileDialogSheet_.margin = 68.0f;
     fileDialogSheet_.content = [this, tc](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
@@ -11831,6 +11793,15 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     singleTabPopupReady_ = out.popupTarget && out.popupTarget->popupIgnoresMouse &&
         out.popupTarget->popupFrame.w > 0.f;
     finishMenuOverlays(popoverCtx, out);
+
+    // Legacy frame histories compare every command byte. Moving across
+    // the page cannot affect the lighting of a resting glass control.
+    for (auto* layer : {&out.glassMain, &out.glassChrome, &out.glassOverlay, &out.glassTopLens}) {
+        for (auto& glass : *layer) {
+            if (glass.hoverAmount == 0.f && glass.pressAmount == 0.f)
+                glass.pointerX = glass.pointerY = 0.f;
+        }
+    }
     updateDisplayIdleState();
 }
 
@@ -11881,6 +11852,8 @@ void SafariumApp::updateDisplayIdleState() {
            describedEditorScroll_.animating();
     busy = busy || privacySheet_.animating() || settingsSheet_.animating() ||
            clearHistorySheet_.animating() || fileDialogSheet_.animating() ||
+           (clearHistorySheet_.isOpen() && historyActions_.animating()) ||
+           (fileDialogSheet_.isOpen() && importScan_ && importActions_.animating()) ||
            describeSheet_.animating() || describedEditorSheet_.animating() ||
            favoriteSheet_.animating();
     busy = busy || dust_.active() || privatePasswordShake_ > 0.f ||

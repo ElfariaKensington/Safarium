@@ -25,6 +25,7 @@
 #include "described_extension.hpp"
 #include "ai_settings.hpp"
 #include "settings_ui_state.hpp"
+#include "sheet_actions.hpp"
 #include "ai_gate.hpp"
 #include "elastic_scroll.hpp"
 #include "pull_refresh.hpp"
@@ -793,7 +794,8 @@ private:
     int clearHistoryRangeIdx_ = 0;
     lg::PopUpButton clearHistoryRangePopup_;
     BrowserAlert clearHistoryHelpAlert_;
-    int clearHistoryPressed_ = 0;
+    SheetActions historyActions_{"?", "Clear History"};
+    SheetActions importActions_{"Open System Settings", "Import"};
     bool clearHistoryInput(const lg::InputEvent&);
     void confirmClearHistory();
 

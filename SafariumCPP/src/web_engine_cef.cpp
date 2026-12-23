@@ -2665,10 +2665,8 @@ public:
             }
         }
         bool needStats = false;
-        float scaleSnapshot = 2.0f;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            scaleSnapshot = scaleFactor_;
             needStats = !hasCapturedBackgroundFrame_ || navigationPendingCommit_ ||
                         holdDepartingFrame_ || tempUnhiddenForSnapshot_ || !hasHeadingBandSample_;
         }
@@ -2701,9 +2699,11 @@ public:
                     deferredBlankStdDev_ = 0.0f;
                 }
             }
+            // CEF already reports accelerated damage in surface pixels.
+            // Scaling again skips updates inside the retained toolbar rows.
             int minDirtyPx = dirtyRects.empty() ? 0 : stats.height;
             for (const auto& dr : dirtyRects) {
-                minDirtyPx = std::min(minDirtyPx, std::max(0, static_cast<int>(std::floor(dr.y * scaleSnapshot))));
+                minDirtyPx = std::min(minDirtyPx, std::max(0, dr.y));
             }
             if (pendingW_ != stats.width || pendingH_ != stats.height) minDirtyPx = 0;
             pendingDirtyMinY_ = std::min(pendingDirtyMinY_, minDirtyPx);

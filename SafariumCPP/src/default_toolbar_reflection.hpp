@@ -55,7 +55,7 @@ public:
         return result;
     }
 
-    void reset() { lastTime_ = -1.f; colorAnimating_ = false; }
+    void reset() { lastTime_ = -1.f; colorAnimating_ = stripDirty_ = false; }
     void stripChanged() { stripDirty_ = true; }
     bool animating() const { return stripDirty_ || colorAnimating_; }
 
@@ -81,6 +81,9 @@ public:
         // The 18 pt Gaussian needs only a coarse color field for the
         // transition. At rest the original full-resolution strip draws alone.
         if (!strip) {
+            // A partial scroll strip is not drawn. Reseed from the next
+            // complete one instead of waiting on an invisible animation.
+            stripDirty_ = false;
             samples_.clear();
             return;
         }

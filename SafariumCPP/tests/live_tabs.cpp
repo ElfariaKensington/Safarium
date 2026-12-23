@@ -932,7 +932,10 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         auto position = [&]() {
             DrawList frame;
             reorder.draw(context,frame,renderer);
-            for (const auto& text : frame.texts) if (text.text == "Drag Me") return text.x;
+            // Picking up a background tab selects it. The selected pill
+            // shows the host where the inactive tab showed the title.
+            for (const auto& text : frame.texts)
+                if (text.text == "second.example" || text.text == "Drag Me") return text.x;
             return -1.f;
         };
         auto event = InputEvent::signal(InputEvent::MouseDown);
@@ -1647,7 +1650,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             if (call.image.width() != 2400 || call.image.height() != height) continue;
             const auto pixels = call.image.pixels();
             const auto offset = (size_t(row) * 2400 + column) * 4;
-            return pixels[offset + 2] > pixels[offset] + 100;
+            return pixels.size() >= offset + 4 && pixels[offset + 2] > pixels[offset] + 100;
         }
         return false;
     };
@@ -1692,11 +1695,13 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     wheel(ScrollPhase::Ended, 0);
     if (!until([&] { return std::abs(pageOffset()) < .01f; })) return fail("Compact bottom stretch did not settle");
     app.executeActiveTabJs("bounceBand.remove();");
+    // Edge sampling selects the dominant color. Keep the light stripe
+    // distinct from the white canvas so the pull test detects a lost fill.
     app.executeActiveTabJs("const pullFixture = document.createElement('div'); pullFixture.id = 'pullFixture';"
                            "pullFixture.style.cssText='position:fixed;right:18px;top:30px;width:85px;height:40px;"
                            "border-radius:20px;background:#1a73e8'; document.body.appendChild(pullFixture);"
                            "const stripeFixture=document.createElement('div'); stripeFixture.id='stripeFixture';"
-                           "stripeFixture.style.cssText='position:fixed;z-index:9999;top:0;left:0;right:0;height:12px;background:linear-gradient(90deg,#fff 0%,#fff 25%,#333 25%,#333 50%,#fff 50%)';"
+                           "stripeFixture.style.cssText='position:fixed;z-index:9999;top:0;left:0;right:0;height:12px;background:linear-gradient(90deg,#ddd 0%,#ddd 25%,#333 25%,#333 50%,#ddd 50%)';"
                            "document.body.appendChild(stripeFixture);"
                            "window.scrollTo(0,0); requestAnimationFrame(()=>requestAnimationFrame(()=>document.title='At top'));");
     if (!until([&] { return bar.tabs[0].title == "At top"; })) return fail("Pull-to-refresh setup failed");
@@ -1876,6 +1881,13 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (toolbarDifference(captureToolbar(draw())) > 1.0)
         return fail("Right toolbar did not return to its resting material after recoil");
 #endif
+    // The retained CPU rows belong to the default toolbar. Metal glass
+    // uses a larger private texture, checked through the captures above.
+    preferences.refractiveGlassToolbar = false;
+    app.setViewport(1200, 800);
+    gesturePageTop = Metrics::kToolbarHeight;
+    if (!until([&] { return frameIs(1200, int(800 - gesturePageTop)); }))
+        return fail("Default toolbar scroll fixture did not resize");
     // Once the band is above the CEF viewport the next scroll produces
     // another all-white paint. Its color must still travel through the lens.
     app.executeActiveTabJs("pullFixture.remove(); stripeFixture.style.cssText="
@@ -3215,6 +3227,54 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     return 0;
 }
 
+// Exercise the same renderer decision as the macOS display link. Two
+// consecutive clean frames allow it to pause, provided no capture is due.
+static int exerciseIdleFrames(SafariumApp& app, const fs::path& page, Renderer& renderer) {
+    auto& bar = app.toolbar();
+    app.setViewport(1200, 800);
+    DrawList frame;
+    auto draw = [&] {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, .006, false);
+        app.tick(1.f / 60);
+        app.buildDrawList(frame, renderer);
+        return renderer.renderIfChanged(frame);
+    };
+    auto settle = [&](auto ready) {
+        int unchanged = 0;
+        bool submitted = false;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+        while (std::chrono::steady_clock::now() < end) {
+            const bool rendered = draw();
+            submitted |= rendered;
+            if (!submitted || rendered || !ready() || bar.hasActiveAnimation() || !renderer.canPauseDisplayLink())
+                unchanged = 0;
+            else if (++unchanged == 2)
+                return true;
+        }
+        return false;
+    };
+    auto fail = [](const char* reason) { std::cerr << reason << '\n'; return 1; };
+    app.navigateActiveTab("file://" + page.string());
+    if (!settle([&] {
+        return app.activeWebFrameWidth() > 0 && bar.tabs[bar.selected].title == "Loaded";
+    })) return fail("Static page kept redrawing");
+
+    auto move = InputEvent::signal(InputEvent::MouseMove);
+    move.x = 470;
+    move.y = 520;
+    app.onInput(move);
+    if (draw()) return fail("Moving over empty page space repainted resting glass");
+
+    app.executeActiveTabJs("document.body.style.background='#257adc';document.title='Updated'");
+    if (!settle([&] { return bar.tabs[bar.selected].title == "Updated"; }))
+        return fail("Page update failed to render or settle");
+
+    app.navigateActiveTab("safarium://start");
+    if (!settle([&] { return bar.tabs[bar.selected].address.empty(); }))
+        return fail("Start Page kept redrawing");
+    return 0;
+}
+
 static int exerciseProgressBarStability(SafariumApp& app, Renderer& renderer) {
     auto fail = [](const char* msg) { std::cerr << "[PROGRESS FAIL] " << msg << '\n'; return 1; };
 #ifdef _WIN32
@@ -4357,7 +4417,11 @@ static bool exerciseParityRegressions() {
                         return (std::cerr << "Exiting Tab Overview into Start Page falsely popped Back/Forward buttons in!\n", 1);
                     float veilAlpha = 0.0f, veilR = 0.0f;
                     sampleFullBackdropVeil(dl, veilAlpha, veilR);
-                    if (dl.backdrop.windowBlur < 0.5f)
+                    const bool blurActive = []<class Style = lg::BackdropStyle>(const auto& backdrop) {
+                        if constexpr (requires { backdrop.windowBlur; }) return backdrop.windowBlur > .5f;
+                        else return backdrop.style == uint32_t(Style::BehindWindowBlur);
+                    }(dl.backdrop);
+                    if (!blurActive)
                         return (std::cerr << "windowBlur was not pre-warmed/active during Tab Overview -> Start Page exit!\n", 1);
                     if (veilAlpha > 0.01f && veilR < 0.70f)
                         return (std::cerr << "Dark backdrop flashed during Tab Overview -> Start Page exit (r=" << veilR << ")!\n", 1);
@@ -6068,6 +6132,7 @@ int main(int argc, char** argv) {
                 return exerciseZoomScrollFlicker(app, page, renderer, zoomDir);
             if (std::getenv("SAFARIUM_TEST_PINCH_PERF"))
                 return exercisePinchPerf(app, page, renderer);
+            if (std::getenv("SAFARIUM_TEST_IDLE_ONLY")) return exerciseIdleFrames(app, page, renderer);
             if (std::getenv("SAFARIUM_TEST_PROGRESS_ONLY")) return exerciseProgressBarStability(app, renderer);
             if (std::getenv("SAFARIUM_TEST_NESTED_SCROLL_ONLY")) return exerciseNestedScrolling(app, page, renderer);
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL"))

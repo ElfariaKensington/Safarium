@@ -12,6 +12,7 @@
 #include "distraction_dust_cases.hpp"
 #include "website_data_cases.hpp"
 #include "browser_toolbar.hpp"
+#include "browser_backdrop.hpp"
 #include "fullscreen_zoom.hpp"
 #include "settings_ui_state.hpp"
 #include "download_popover.hpp"
@@ -20,7 +21,7 @@
 #include "separate_strip.hpp"
 #include "vertical_rail.hpp"
 #include "safarium_metrics.hpp"
-#include "settings_ui_state.hpp"
+#include "sheet_actions.hpp"
 #include "tab_drop_window.hpp"
 #include <cmath>
 #include <iostream>
@@ -142,6 +143,77 @@ int main() {
         check(replies == 3, "A dismissed site permission cannot reply to a stale request");
     }
     {
+        BackdropUniforms backdrop{};
+        safarium::configureBrowserBackdrop(backdrop, false, 0.f, 6.f);
+        const auto covered = backdrop.time;
+        safarium::configureBrowserBackdrop(backdrop, false, 0.f, 8.f);
+        check(backdrop.time == covered, "An opaque page should stop the hidden wallpaper clock");
+        safarium::configureBrowserBackdrop(backdrop, true, 1.f, 10.f);
+        check(backdrop.time == 0.f, "Native window blur should let the browser sleep");
+    }
+    for (bool dark : {false, true}) {
+        ModalSheet sheet;
+        ElementContext ctx{};
+        ctx.vpW = 800; ctx.vpH = 600; ctx.darkMode = dark;
+        DrawList out;
+        sheet.open();
+        safarium::drawBrowserSheet(sheet, ctx, out);
+        ctx.time += 1.f;
+        out.clear();
+        safarium::drawBrowserSheet(sheet, ctx, out);
+        check(!out.glassOverlay.empty() && out.glassOverlay.front().rimHighlightAmount == 0.f &&
+              out.glassOverlay.front().hdrRestingRimStrength == 0.f &&
+              out.glassOverlay.front().hdrRestingSheenOpacity == 0.f,
+              "History and import panels should have no bright outline");
+        check(!out.uiOverlayRects.empty() && out.uiOverlayRects.front().fillColor.w > 0.f &&
+              out.uiOverlayRects.front().fillColor.w < (dark ? .30f : .12f),
+              "The sheet should dim the page gently");
+    }
+    for (bool importing : {false, true}) {
+        safarium::SheetActions buttons(importing ? "Open System Settings" : "?", importing ? "Import" : "Clear History");
+        ElementContext ctx{};
+        ctx.vpW = 800; ctx.vpH = 600; ctx.windowActive = true;
+        DrawList out;
+        int accepted = 0, cancelled = 0;
+        buttons.primary.config.onClick = [&] { ++accepted; };
+        buttons.cancel.config.onClick = [&] { ++cancelled; };
+        auto draw = [&](bool enabled = true) {
+            out.clear();
+            buttons.draw(ctx, out, {100, 100, 424, 200}, importing ? 0 : 26, importing ? 78 : 116, enabled);
+            return out.glassOverlay.back().shapes[0];
+        };
+        auto pointer = [&](InputEvent::Type type, Vec2 point) {
+            ctx.mouse = point;
+            auto event = InputEvent::signal(type);
+            event.x = point.x; event.y = point.y;
+            buttons.input(event);
+            for (int i = 0; i < 10; ++i) buttons.tick(1.f / 120, false);
+        };
+        auto rest = draw();
+        auto center = buttons.primary.frame.center();
+        pointer(InputEvent::MouseDown, center);
+        pointer(InputEvent::MouseMove, center + Vec2{28, 0});
+        auto held = draw();
+        check(held.cx > rest.cx && held.stretchX > 1 && held.stretchY < 1 &&
+              out.glassOverlay.back().pressAmount > 0, "Glass sheet action follows the held pointer");
+        pointer(InputEvent::MouseUp, buttons.cancel.frame.center());
+        check(!accepted && !cancelled, "Dragging between actions cancels both");
+        for (int i = 0; i < 120; ++i) buttons.tick(1.f / 120, false);
+        auto released = draw();
+        check(std::abs(released.cx - rest.cx) < .01f && std::abs(released.stretchX - 1.f) < .001f,
+              "Glass sheet action returns to rest");
+        pointer(InputEvent::MouseDown, center);
+        pointer(InputEvent::FocusLost, center);
+        pointer(InputEvent::MouseUp, center);
+        check(!accepted, "Losing focus cancels the pending action");
+        pointer(InputEvent::MouseDown, center);
+        pointer(InputEvent::MouseUp, center);
+        draw(false);
+        pointer(InputEvent::MouseDown, center);
+        pointer(InputEvent::MouseUp, center);
+        check(accepted == 1, "Enabled glass action fires once and disabled action ignores clicks");
+    }
+    {
         using safarium::DefaultToolbarReflection;
         // Swap the two halves without changing the strip's average color.
         auto split = [](bool reverse) {
@@ -188,6 +260,12 @@ int main() {
             draw(hz/2 + 1, true);
             check(frame.images.empty() && !top.x && fill.w == .82f,
                   "Returning from Glass starts fresh with the current colors");
+            reflection.stripChanged();
+            reflection.update(float(hz/2 + 2) / hz, top, fill, {}, {0, 0, 16, 8}, frame);
+            check(!reflection.animating(), "A partial scroll strip should let the display sleep");
+            reflection.stripChanged();
+            reflection.reset();
+            check(!reflection.animating(), "Switching toolbar modes should end reflection work");
             return after100ms;
         };
         const float at60 = transition(60), at120 = transition(120);

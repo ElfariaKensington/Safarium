@@ -336,29 +336,10 @@ bool SafariumApp::clearHistoryInput(const InputEvent& ev) {
         confirmClearHistory();return true;
     }
     if(clearHistoryRangePopup_.input(ev,ctx)) return true;
-    const auto sh=clearHistorySheet_.frame();
-    Rect help{sh.x+20,sh.bottom()-40,24,24};
-    Rect clear{sh.right()-128,sh.bottom()-40,108,24};
-    Rect cancel{clear.x-88,clear.y,78,24};
-    if(ev.type==InputEvent::KeyDown) {
-        if(ev.keyCode==KeyCode::Return||ev.keyCode==KeyCode::KeypadEnter) { confirmClearHistory();return true; }
-        if(ev.keyCode==KeyCode::Escape) {setClearHistorySheetOpen(false);return true;}
-    }
-    if(ev.type==InputEvent::MouseDown) {
-        const Vec2 point{ev.x,ev.y};
-        clearHistoryPressed_=help.contains(point)?1:cancel.contains(point)?2:clear.contains(point)?3:0;
-    }
-    if(ev.type==InputEvent::MouseUp) {
-        const Vec2 point{ev.x,ev.y};
-        int pressed=std::exchange(clearHistoryPressed_,0);
-        if(pressed==1&&help.contains(point)) {
-            AlertOptions info;
-            info.headline="Clear History";
-            info.informativeText="Choose a time range to remove visited websites from your " + settingsStore_.data().effectiveAppName() + " browsing history along with related cookies and cached website data.";
-            info.actions={{1,"OK",AlertActionRole::Default}};
-            clearHistoryHelpAlert_.present(std::move(info),[](AlertResult){});
-        } else if(pressed==2&&cancel.contains(point)) setClearHistorySheetOpen(false);
-        else if(pressed==3&&clear.contains(point)) confirmClearHistory();
+    if (historyActions_.input(ev)) return true;
+    if (ev.type == InputEvent::KeyDown && ev.keyCode == KeyCode::Escape) {
+        setClearHistorySheetOpen(false);
+        return true;
     }
     clearHistorySheet_.input(ev);
     return true;
