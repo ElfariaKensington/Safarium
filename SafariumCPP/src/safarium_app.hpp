@@ -658,6 +658,8 @@ private:
     float overviewKCur_ = 1.0f;
     float overviewFullK_ = 1.0f;
     float overviewCardProgress_ = 0.0f;
+    TimedFloat startBackdropReveal_{1.0f};
+    bool startPreviewPass_ = false;
     lg::Rect overviewAnchorDoc_{};
     lg::Rect overviewStartRect_{};
     lg::Rect overviewTargetRect_{};
@@ -667,6 +669,30 @@ private:
     bool overviewSearchFocused_ = false;
     lg::Spring1D overviewSearchFocusAnim_{0.0f, 0.22f, 0.85f};
     lg::Rect overviewClearBtnRect_{};
+    struct OverviewClosingGhost {
+        lg::BrowserTab tab;
+        lg::Image thumbnail;
+        lg::Rect rect{};
+        float scrollAtCapture = 0.0f;
+        float elapsed = 0.0f;
+        float duration = 0.18f;
+    };
+    struct OverviewCardReflow {
+        lg::Rect fromRect{};
+        float scrollAtCapture = 0.0f;
+    };
+    std::vector<OverviewClosingGhost> overviewClosingGhosts_;
+    std::unordered_map<uint64_t, OverviewCardReflow> overviewReflowBySlot_;
+    std::optional<OverviewCardReflow> overviewPlusReflow_;
+    float overviewReflowElapsed_ = 1.0f;
+    float overviewReflowDuration_ = 0.24f;
+    uint64_t overviewMiddleDownSlot_ = 0;
+    bool keepOverviewOnSelect_ = false;
+    struct OverviewGridLayout;
+    lg::Rect overviewVisualCardRect(int slot, int tabIdx, const OverviewGridLayout& g) const;
+    lg::Rect overviewVisualPlusRect(int plusSlot, const OverviewGridLayout& g) const;
+    int hitOverviewCardAt(lg::Vec2 pt) const;
+    void clearOverviewCloseAnimations();
 
     // Find-on-Page Bar
     bool findBarOpen_ = false;

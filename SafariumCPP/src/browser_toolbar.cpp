@@ -342,7 +342,7 @@ float BrowserToolbar::buildActions(ToolbarGroup& group, const std::vector<Custom
             break;
         }
         case CustomToolbarItem::share:
-            b.enabled = canShare; b.size = 15.5f; b.opticalOffset = {1.f, -1.65f}; break;
+            b.enabled = canShare && (!overviewActive || customizing); b.size = 15.5f; b.opticalOffset = {1.f, -1.65f}; break;
         case CustomToolbarItem::newTab:
             b.size = 17; b.opacity = 1; b.opticalOffset = {-.7f, -.75f}; b.toolTip = "New tab"; break;
         case CustomToolbarItem::tabOverview:

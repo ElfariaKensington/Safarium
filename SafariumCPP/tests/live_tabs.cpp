@@ -3919,16 +3919,25 @@ static bool exerciseParityRegressions() {
             if (!app.toolbar().recentlyClosed.empty() || findStartText("Recently Closed Tabs"))
                 return (std::cerr << "Clear All did not empty and hide Recently Closed Tabs section!\n", 1);
 
-            // (c) Tab Overview toolbar: Sidebar button inactive + Back/Forward hidden while Tab Overview is active.
+            // (c) Tab Overview toolbar & Start Page backdrop transition:
+            // Sidebar + Share buttons inactive and Back/Forward hidden while Tab Overview is active,
+            // and Tab Overview -> Start Page backdrop dissolves smoothly (no 1-frame 1.0 -> 0.0 snap or dark-to-light pop).
             app.selectTab(1);
             app.navigateActiveTab("https://apple.com/");
             for (int i = 0; i < 6; ++i) app.tick(1.f / 60.f);
+            auto findShareBtnEnabled = [&]() -> int {
+                for (const auto& btn : app.toolbar().actionGroup().buttons) {
+                    if (btn.symbol == "sf:square.and.arrow.up") return btn.enabled ? 1 : 0;
+                }
+                return -1;
+            };
             {
                 DrawList beforeOv;
                 app.buildDrawList(beforeOv, renderer);
                 if (!app.toolbar().canGoBack || app.toolbar().navigationGroup().frame.w <= 0.f ||
-                    app.toolbar().sidebarGroup().buttons.empty() || !app.toolbar().sidebarGroup().buttons[0].enabled)
-                    return (std::cerr << "Expected enabled Sidebar and visible Back/Forward before Tab Overview!\n", 1);
+                    app.toolbar().sidebarGroup().buttons.empty() || !app.toolbar().sidebarGroup().buttons[0].enabled ||
+                    findShareBtnEnabled() != 1)
+                    return (std::cerr << "Expected enabled Sidebar/Share and visible Back/Forward before Tab Overview!\n", 1);
             }
             app.setTabOverviewOpen(true, true);
             {
@@ -3936,8 +3945,13 @@ static bool exerciseParityRegressions() {
                 app.buildDrawList(inOv, renderer);
                 if (app.toolbar().sidebarGroup().buttons.empty() || app.toolbar().sidebarGroup().buttons[0].enabled)
                     return (std::cerr << "Sidebar button remained active in Tab Overview!\n", 1);
+                if (findShareBtnEnabled() != 0)
+                    return (std::cerr << "Share button remained active in Tab Overview!\n", 1);
                 if (app.toolbar().navigationGroup().frame.w > 0.5f || !app.toolbar().navigationGroup().buttons.empty())
                     return (std::cerr << "Back/Forward remained visible in Tab Overview!\n", 1);
+                app.openShareMenu();
+                if (app.isShareMenuOpen())
+                    return (std::cerr << "Share menu opened while Tab Overview was active!\n", 1);
                 const lg::Rect sbCell = app.toolbar().sidebarGroup().cell(0);
                 InputEvent sbClick = InputEvent::signal(InputEvent::MouseDown);
                 sbClick.x = sbCell.center().x; sbClick.y = sbCell.center().y;
@@ -3960,9 +3974,162 @@ static bool exerciseParityRegressions() {
             {
                 DrawList afterOv;
                 app.buildDrawList(afterOv, renderer);
-                if (!app.toolbar().sidebarGroup().buttons[0].enabled || app.toolbar().navigationGroup().frame.w <= 0.f)
-                    return (std::cerr << "Exiting Tab Overview did not restore Sidebar enablement and Back/Forward!\n", 1);
+                if (!app.toolbar().sidebarGroup().buttons[0].enabled || findShareBtnEnabled() != 1 ||
+                    app.toolbar().navigationGroup().frame.w <= 0.f)
+                    return (std::cerr << "Exiting Tab Overview did not restore Sidebar/Share enablement and Back/Forward!\n", 1);
             }
+
+            // Verify smooth animated Tab Overview -> Start Page backdrop transition (including in Dark Mode):
+            for (bool testDark : {false, true}) {
+                app.setDarkMode(testDark, true);
+                app.selectTab(1); // start from web tab so selecting Start Page card tests cross-tab overview exit too
+                app.setTabOverviewOpen(true, true);
+                app.tick(1.f / 120.f);
+                // Click Start Page card (slot 0 in grid):
+                InputEvent cardDown = InputEvent::signal(InputEvent::MouseDown);
+                cardDown.x = 260.f; cardDown.y = 180.f;
+                app.onInput(cardDown);
+                cardDown.type = InputEvent::MouseUp;
+                app.onInput(cardDown);
+
+                auto sampleFullBackdropVeil = [&](const DrawList& dl, float& outAlpha, float& outR) -> bool {
+                    for (const auto& rc : dl.backdropRects) {
+                        if (rc.x <= 0.5f && rc.y <= 0.5f && rc.w >= 1199.f && rc.h >= 799.f) {
+                            outAlpha = rc.fillColor.w;
+                            outR = rc.fillColor.x;
+                            return true;
+                        }
+                    }
+                    outAlpha = 0.0f;
+                    outR = 0.875f;
+                    return false;
+                };
+
+                // Step through the 180ms card zoom + 240ms backdrop settle at 120Hz and verify monotonic, non-abrupt fade.
+                float prevVeilAlpha = 1.0f;
+                float maxSingleFrameDrop = 0.0f;
+                int midVeilFrames = 0;
+                for (int frame = 0; frame < 70; ++frame) {
+                    app.tick(1.f / 120.f);
+                    DrawList dl;
+                    app.buildDrawList(dl, renderer);
+                    float veilAlpha = 0.0f, veilR = 0.0f;
+                    sampleFullBackdropVeil(dl, veilAlpha, veilR);
+                    if (dl.backdrop.windowBlur < 0.5f)
+                        return (std::cerr << "windowBlur was not pre-warmed/active during Tab Overview -> Start Page exit!\n", 1);
+                    if (veilAlpha > 0.01f && veilR < 0.70f)
+                        return (std::cerr << "Dark backdrop flashed during Tab Overview -> Start Page exit (r=" << veilR << ")!\n", 1);
+                    const float drop = prevVeilAlpha - veilAlpha;
+                    if (drop > maxSingleFrameDrop) maxSingleFrameDrop = drop;
+                    if (veilAlpha > 0.05f && veilAlpha < 0.95f) ++midVeilFrames;
+                    prevVeilAlpha = veilAlpha;
+                }
+                if (midVeilFrames < 8 || maxSingleFrameDrop > 0.22f || prevVeilAlpha > 0.005f) {
+                    std::cerr << "Abrupt or incomplete Start Page backdrop transition (dark=" << testDark
+                              << ", midFrames=" << midVeilFrames
+                              << ", maxDrop=" << maxSingleFrameDrop
+                              << ", endAlpha=" << prevVeilAlpha << ")\n";
+                    return 1;
+                }
+            }
+            app.setDarkMode(false, true);
+
+            // (d) Tab Overview middle-click tab close (blocked when 1 tab remains) + smooth card close & grid reflow:
+            app.toolbar().newTab();
+            app.selectTab(2);
+            app.navigateActiveTab("https://wikipedia.org/");
+            app.toolbar().tabs[2].title = "Wikipedia";
+            for (int i = 0; i < 6; ++i) app.tick(1.f / 60.f);
+            if (app.toolbar().tabs.size() != 3)
+                return (std::cerr << "Expected 3 tabs before Tab Overview middle-click test!\n", 1);
+
+            app.setTabOverviewOpen(true, true);
+            app.tick(1.f / 120.f);
+
+            auto findCardTitleX = [&](std::string_view needle) -> float {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                for (const auto& t : dl.texts) {
+                    if (t.y > 60.f && t.text.find(needle) != std::string::npos) return t.x;
+                }
+                return -1.0f;
+            };
+            const float wikiStartX = findCardTitleX("Wikipedia");
+            if (wikiStartX < 0.f)
+                return (std::cerr << "Could not find Wikipedia card in 3-tab Tab Overview!\n", 1);
+
+            // Middle-press on card 1 (slot 1 in 4-item / 4-col grid @ 1200x800 -> card x ~ 330..590, y ~ 115..296)
+            // and release outside: must NOT close.
+            {
+                InputEvent midCancel = InputEvent::signal(InputEvent::MiddleMouseDown);
+                midCancel.x = 450.f; midCancel.y = 200.f;
+                app.onInput(midCancel);
+                midCancel.type = InputEvent::MiddleMouseUp;
+                midCancel.x = 40.f; midCancel.y = 200.f;
+                app.onInput(midCancel);
+                if (app.toolbar().tabs.size() != 3)
+                    return (std::cerr << "Middle-click released outside card should not close tab!\n", 1);
+            }
+
+            // Middle-click card 1 (active Apple tab): must close smoothly while keeping Tab Overview open (no zoom bounce),
+            // fading out the closed card ghost and smoothly reflowing Wikipedia from 4-col x to 3-col x!
+            {
+                InputEvent midClose = InputEvent::signal(InputEvent::MiddleMouseDown);
+                midClose.x = 450.f; midClose.y = 200.f;
+                app.onInput(midClose);
+                midClose.type = InputEvent::MiddleMouseUp;
+                app.onInput(midClose);
+                if (app.toolbar().tabs.size() != 2 || !app.isTabOverviewOpen())
+                    return (std::cerr << "Middle-click on Tab Overview card did not close tab while keeping overview open!\n", 1);
+
+                app.tick(0.05f); // mid-flight (~50ms into 180ms ghost fade / 240ms reflow)
+                const float wikiMidX = findCardTitleX("Wikipedia");
+                DrawList midDl;
+                app.buildDrawList(midDl, renderer);
+                bool sawFadingGhost = false;
+                for (const auto& rc : midDl.uiMainRects) {
+                    if (rc.y > 100.f && rc.w > 180.f && rc.w < 260.f && rc.fillColor.w > 0.05f && rc.fillColor.w < 0.95f)
+                        sawFadingGhost = true;
+                }
+                for (int i = 0; i < 30; ++i) app.tick(1.f / 60.f);
+                const float wikiEndX = findCardTitleX("Wikipedia");
+                if (!sawFadingGhost || !(std::abs(wikiMidX - wikiStartX) > 4.f && std::abs(wikiEndX - wikiMidX) > 4.f)) {
+                    std::cerr << "Tab close in Tab Overview was abrupt (ghost=" << sawFadingGhost
+                              << ", startX=" << wikiStartX << ", midX=" << wikiMidX << ", endX=" << wikiEndX << ")!\n";
+                    return 1;
+                }
+            }
+
+            // Middle-click remaining web card (2 tabs -> 1 tab): closes down to 1 tab smoothly.
+            {
+                const float remWikiX = findCardTitleX("Wikipedia");
+                InputEvent midClose2 = InputEvent::signal(InputEvent::MiddleMouseDown);
+                midClose2.x = remWikiX; midClose2.y = 200.f;
+                app.onInput(midClose2);
+                midClose2.type = InputEvent::MiddleMouseUp;
+                app.onInput(midClose2);
+                if (app.toolbar().tabs.size() != 1 || !app.isTabOverviewOpen())
+                    return (std::cerr << "Middle-click with 2 tabs did not close second tab!\n", 1);
+                for (int i = 0; i < 25; ++i) app.tick(1.f / 60.f);
+            }
+
+            // Now only 1 tab remains: middle-clicking the last card MUST NOT close it!
+            {
+                DrawList singleDl;
+                app.buildDrawList(singleDl, renderer);
+                float lastCardX = 320.f;
+                for (const auto& rc : singleDl.uiMainRects) {
+                    if (rc.y > 100.f && rc.w > 250.f && rc.h > 140.f) { lastCardX = rc.x + rc.w * 0.5f; break; }
+                }
+                InputEvent midSingle = InputEvent::signal(InputEvent::MiddleMouseDown);
+                midSingle.x = lastCardX; midSingle.y = 200.f;
+                app.onInput(midSingle);
+                midSingle.type = InputEvent::MiddleMouseUp;
+                app.onInput(midSingle);
+                if (app.toolbar().tabs.size() != 1 || !app.isTabOverviewOpen())
+                    return (std::cerr << "Middle-clicking the sole remaining tab in Tab Overview closed it!\n", 1);
+            }
+            app.setTabOverviewOpen(false, true);
         }
         return 0;
     };

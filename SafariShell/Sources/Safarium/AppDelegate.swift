@@ -397,6 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var helpSettingsMenuItem: NSMenuItem?
     private var fileMenuRef: NSMenu?
     private var saveAsMenuItem: NSMenuItem?
+    private var shareMenuItem: NSMenuItem?
     private var settingsForDomainMenuItem: NSMenuItem?
     private var importFromBrowserSubmenu: NSMenu?
     private var viewMenuRef: NSMenu?
@@ -1310,7 +1311,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let saveAsItem = makeMenuItem("Save As…", action: #selector(saveAsAction), keyEquivalent: "s")
         self.saveAsMenuItem = saveAsItem
         fileMenu.addItem(saveAsItem)
-        fileMenu.addItem(makeMenuItem("Share…", action: #selector(sharePageAction), symbol: "square.and.arrow.up"))
+        let shareItem = makeMenuItem("Share…", action: #selector(sharePageAction), symbol: "square.and.arrow.up")
+        self.shareMenuItem = shareItem
+        fileMenu.addItem(shareItem)
         fileMenu.addItem(makeMenuItem("Export as PDF…", action: #selector(exportAsPDFAction)))
         fileMenu.addItem(.separator())
 
@@ -1713,6 +1716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if menu === fileMenuRef {
             saveAsMenuItem?.isEnabled = activeWindowController?.canSaveActiveTab ?? false
+            shareMenuItem?.isEnabled = activeWindowController?.canShareActiveTab ?? false
             return
         }
 

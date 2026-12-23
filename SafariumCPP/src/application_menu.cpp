@@ -365,7 +365,14 @@ void SafariumApp::installApplicationMenu() {
                 if (auto w = profile->privacyReportWindow.lock()) w->closeWindow();
             }
         }, key("w", true, true)), separator,
-        item("Share…", [](SafariumApp& app) { app.openShareMenu(); }, {}, "square.and.arrow.up"),
+        [&]() {
+            AppMenuItem shareItem = item("Share…", [](SafariumApp& app) { app.openShareMenu(); }, {}, "square.and.arrow.up");
+            shareItem.onValidate = [activeKey](AppMenuItemState& state) {
+                auto* app = activeKey();
+                state.enabled = app != nullptr && !app->isTabOverviewOpen() && app->toolbar().canShare;
+            };
+            return shareItem;
+        }(),
         item("Export as PDF…", [](SafariumApp& app) { app.saveActivePageAsPdf(); }), separator,
         item("Import Browsing Data from File or Folder…", [](SafariumApp& app) { app.openBookmarkFileDialog(true); }),
         item("Export Bookmarks to HTML…", [](SafariumApp& app) { app.openBookmarkFileDialog(false); }),

@@ -1920,6 +1920,13 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             self.overviewRefreshToken += 1
             self.overviewResizeRecapture?.cancel()
             self.updateToolbarForTabOverview(false)
+            if let destTab = self.tabs.first(where: { $0.tabID == id }), destTab.isStartPage {
+                if self.startPageView.isHidden {
+                    self.startPageView.isHidden = false
+                    self.startPageView.flushPendingUpdatesIfVisible()
+                }
+                self.applyStartPageChrome(animated: true)
+            }
             // Lightweight (<1 ms) GPU wake-up behind the opaque overview backdrop so an inactive destination tab
             // composites in parallel during the 180 ms exit zoom without stalling frame 0 on `selectTab`.
             prewarmInactiveTab(id)
@@ -1945,7 +1952,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 self.liveOverviewMirrorTabIDs.remove(id)
                 self.closeTab(at: idx, keepOverviewOpen: true)
                 if self.tabOverviewView.isPresented {
-                    self.tabOverviewView.update(cards: self.buildOverviewCardModels())
+                    self.tabOverviewView.update(cards: self.buildOverviewCardModels(), animated: true)
                     self.beginLiveOverviewMirrors()
                 }
             }
@@ -2460,14 +2467,21 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             return event
         }
 
-        // 2. Middle-click (`buttonNumber == 2`) on ANY tab slot closes that tab (disabled when only 1 tab is open).
+        // 2. Middle-click (`buttonNumber == 2`) on ANY tab slot or Tab Overview card closes that tab (disabled when only 1 tab is open).
         middleClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseUp]) { [weak self] event in
             guard let self, event.window === self.window, event.buttonNumber == 2, !self.isPrivateWindowLocked else { return event }
+            let inOverview = self.tabOverviewView.isPresented
+            if inOverview, self.tabOverviewView.isTransitioning {
+                self.middleClickPressedTabID = nil
+                return nil
+            }
             if event.type == .otherMouseDown {
-                let hitID = self.tabIDAtWindowPoint(event.locationInWindow)
+                let hitID = inOverview
+                    ? self.tabOverviewView.tabId(atWindowPoint: event.locationInWindow)
+                    : self.tabIDAtWindowPoint(event.locationInWindow)
                 guard let hitID else {
                     self.middleClickPressedTabID = nil
-                    return event
+                    return inOverview ? nil : event
                 }
                 if self.tabs.count <= 1 {
                     self.middleClickPressedTabID = nil
@@ -2479,13 +2493,21 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if event.type == .otherMouseUp {
                 let pressedID = self.middleClickPressedTabID
                 self.middleClickPressedTabID = nil
+                let releaseID = inOverview
+                    ? self.tabOverviewView.tabId(atWindowPoint: event.locationInWindow)
+                    : self.tabIDAtWindowPoint(event.locationInWindow)
                 if let pressedID,
                    self.tabs.count > 1,
-                   self.tabIDAtWindowPoint(event.locationInWindow) == pressedID,
-                   let idx = self.tabs.firstIndex(where: { $0.tabID == pressedID }) {
-                    self.closeTab(at: idx)
-                    return nil
+                   releaseID == pressedID {
+                    if inOverview {
+                        self.tabOverviewView.onCloseTab?(pressedID)
+                        return nil
+                    } else if let idx = self.tabs.firstIndex(where: { $0.tabID == pressedID }) {
+                        self.closeTab(at: idx)
+                        return nil
+                    }
                 }
+                if inOverview { return nil }
             }
             return event
         }
@@ -3542,9 +3564,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             if tabOverviewView.isPresented || overviewOpenTarget {
                 setTabViewVisible(tab, visible: false)
                 overviewOpenTarget = false
+                updateToolbarForTabOverview(false)
                 let snap: NSImage?
                 if tab.isStartPage {
                     snap = captureStartPageSnapshot(allowCached: true)
+                    applyStartPageChrome(animated: true)
                 } else if tab.isHistoryPage {
                     snap = captureHistoryPageSnapshot()
                 } else {
@@ -4586,6 +4610,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             closeSelectedTabs()
             return
         }
+        if tabOverviewView.isPresented, !tabOverviewView.isTransitioning, tabs.count > 1, let id = activeTab?.tabID {
+            tabOverviewView.onCloseTab?(id)
+            return
+        }
         closeTab(at: activeTabIndex)
     }
 
@@ -5291,7 +5319,16 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
     }
 
+    var canShareActiveTab: Bool {
+        guard !tabOverviewView.isPresented, !isOverviewToolbarActive, !overviewOpenTarget,
+              let tab = activeTab, !tab.isNativeInternalPage, tab.currentURL != nil else {
+            return false
+        }
+        return true
+    }
+
     func shareActivePageFromMenu() {
+        guard canShareActiveTab else { return }
         showShareMenu()
     }
 
@@ -6495,8 +6532,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     // MARK: - Popovers & Auxiliary Actions
 
     private func showShareMenu() {
-        guard let url = activeTab?.currentURL,
-              let anchor = rightActionCapsule.button(for: "share") else { return }
+        guard canShareActiveTab,
+              let url = activeTab?.currentURL,
+              let anchor = rightActionCapsule.button(for: "share") ?? leftCustomActionCapsule.button(for: "share") else { return }
         let picker = NSSharingServicePicker(items: [url])
         picker.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
     }
@@ -7419,6 +7457,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             backForwardCapsule.setEnabled(false, for: "back")
             backForwardCapsule.setEnabled(false, for: "forward")
             rightActionCapsule.setEnabled(false, for: "share")
+            leftCustomActionCapsule.setEnabled(false, for: "share")
         } else {
             let canBack = activeTab?.canGoBack ?? false
             let canFwd = activeTab?.canGoForward ?? false
@@ -7432,6 +7471,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             backForwardCapsule.setEnabled(canFwd, for: "forward")
             let canShare = !(activeTab?.isNativeInternalPage ?? true)
             rightActionCapsule.setEnabled(canShare, for: "share")
+            leftCustomActionCapsule.setEnabled(canShare, for: "share")
         }
         updateToolbarExtensionConstraints(animated: animateBackForwardPop, animateToolbarChain: true) { [self] syncDuration, syncTiming in
             self.tabAddressBar.update(

@@ -1547,7 +1547,7 @@ void SafariumApp::setupToolbar() {
             reloadTabs();
             break;
         case A::Share: {
-            openShareMenu();
+            if (!tabOverviewOpen_) openShareMenu();
             break;
         }
         case A::Navigate: {
@@ -1590,7 +1590,7 @@ void SafariumApp::setupToolbar() {
             if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) webTabs_[bar_.selected].lastActive = notificationTime();
             if (findBarOpen_ && findTabIndexBySlotId(findTabId_) != bar_.selected)
                 setFindBarOpen(false, true);
-            setTabOverviewOpen(false);
+            if (!keepOverviewOnSelect_) setTabOverviewOpen(false);
             startScroll_.scrollTo({});
             scrollY_ = 0.0f;
             syncNavState();
@@ -1605,15 +1605,18 @@ void SafariumApp::setupToolbar() {
             resizeWebTabs();
             syncDevToolsWindows();
             break;
-        case A::NewTab:
-            setTabOverviewOpen(false);
+        case A::NewTab: {
+            const bool wasOverview = tabOverviewOpen_;
             syncHistoriesSize();
             syncWebTabsSize();
             syncStoresToUi();
             openDefaultPage(settingsStore_.data().newTabsOpenWith,
                             idx >= 0 && idx < int(bar_.tabs.size()) ? bar_.tabs[idx].address : std::string{});
+            if (wasOverview) pinchCard_ = bar_.selected;
+            setTabOverviewOpen(false);
             syncNavState();
             break;
+        }
         case A::Close:
             closeTab(idx);
             break;
@@ -4277,6 +4280,43 @@ void SafariumApp::removeTab(int idx, bool remember) {
     }
     syncWebTabsSize();
     syncHistoriesSize();
+    for (auto& slot : webTabs_) if (slot.slotId == 0) slot.slotId = nextTabSlotId_++;
+    if (tabOverviewOpen_ && !overviewAnimating_) {
+        if (prefersReducedMotion()) {
+            clearOverviewCloseAnimations();
+        } else {
+            const auto visTabs = overviewVisibleTabs();
+            const OverviewGridLayout g = computeOverviewGrid(contentBounds());
+            const float actualScroll = pageTop() + 63.0f - g.topY;
+            std::unordered_map<uint64_t, OverviewCardReflow> nextReflow;
+            for (int slot = 0; slot < (int)visTabs.size(); ++slot) {
+                const int i = visTabs[slot];
+                const Rect curR = overviewVisualCardRect(slot, i, g);
+                if (i == idx) {
+                    OverviewClosingGhost ghost;
+                    ghost.tab = bar_.tabs[i];
+                    if (!ghost.tab.address.empty() && ghost.tab.address != "safarium://history")
+                        ghost.thumbnail = tabThumbnailImage(i);
+                    ghost.rect = curR;
+                    ghost.scrollAtCapture = actualScroll;
+                    ghost.elapsed = 0.0f;
+                    ghost.duration = 0.18f;
+                    if (overviewClosingGhosts_.size() >= 8) overviewClosingGhosts_.erase(overviewClosingGhosts_.begin());
+                    overviewClosingGhosts_.push_back(std::move(ghost));
+                } else if (i >= 0 && i < (int)webTabs_.size()) {
+                    nextReflow[webTabs_[i].slotId] = {curR, actualScroll};
+                }
+            }
+            std::optional<OverviewCardReflow> nextPlus;
+            if (overviewSearchEdit_.text.empty()) {
+                nextPlus = OverviewCardReflow{overviewVisualPlusRect((int)visTabs.size(), g), actualScroll};
+            }
+            overviewReflowBySlot_ = std::move(nextReflow);
+            overviewPlusReflow_ = nextPlus;
+            overviewReflowElapsed_ = 0.0f;
+            overviewReflowDuration_ = 0.24f;
+        }
+    }
     const bool active = idx == bar_.selected;
     const auto& tab = bar_.tabs[idx];
     const bool devTools = tab.address.starts_with("devtools://");
@@ -4304,12 +4344,21 @@ void SafariumApp::removeTab(int idx, bool remember) {
         if (findBarOpen_) setFindBarOpen(false, true);
         int parent = findTabIndexBySlotId(removed.openerId);
         int next = parent >= 0 ? parent : std::min(idx, int(bar_.tabs.size()) - 1);
-        bool overview = tabOverviewOpen_;
+        const bool prevKeep = std::exchange(keepOverviewOnSelect_, tabOverviewOpen_);
         selectTab(next);
-        if (overview) setTabOverviewOpen(true);
+        keepOverviewOnSelect_ = prevKeep;
     } else {
         syncNavState();
         bar_.layout(vpW_, vpH_);
+    }
+    if (tabOverviewOpen_ && !overviewAnimating_) {
+        const auto postGrid = computeOverviewGrid(contentBounds());
+        const int postCount = int(overviewVisibleTabs().size()) + (overviewSearchEdit_.text.empty() ? 1 : 0);
+        const float curScroll = pageTop() + 63.0f - postGrid.topY;
+        const float maxScroll = postCount > 0
+            ? std::max(0.f, postGrid.cardRect(postCount - 1).bottom() + curScroll + 60.f - vpH_)
+            : 0.f;
+        overviewScrollY_ = clampf(overviewScrollY_, 0.f, maxScroll);
     }
     layoutAlternateTabs();
     if (!prefersReducedMotion()) {
@@ -4407,6 +4456,7 @@ void SafariumApp::copyActiveUrl() {
 }
 
 void SafariumApp::openShareMenu() {
+    if (tabOverviewOpen_) return;
     if (bar_.selected < 0 || bar_.selected >= (int)bar_.tabs.size()) return;
     const auto& url = bar_.tabs[bar_.selected].address;
     if (url.empty()) return;
@@ -5758,6 +5808,7 @@ void SafariumApp::onSystemPreferencesChanged(const SystemPreferences& preference
     if (!reduced) return;
     darkMix_.snap(darkMode_ ? 1.f : 0.f);
     setSidebarOpen(sidebarOpen_, true);
+    clearOverviewCloseAnimations();
     if (overviewAnimating_) setTabOverviewOpen(tabOverviewOpen_, true);
     editPopoverAnim_.snap(editPopoverOpen_ ? 1.f : 0.f);
     privacySheetAnim_.snap(privacySheetOpen_ ? 1.f : 0.f);
@@ -5988,11 +6039,65 @@ void SafariumApp::closeOverviewSelecting(int index, std::optional<float> velocit
     startOverviewTransition(false, false, velocity);
 }
 
+Rect SafariumApp::overviewVisualCardRect(int slot, int tabIdx, const OverviewGridLayout& g) const {
+    const Rect target = g.cardRect(slot);
+    if (!overviewAnimating_ && overviewReflowElapsed_ < overviewReflowDuration_ &&
+        tabIdx >= 0 && tabIdx < int(webTabs_.size())) {
+        auto it = overviewReflowBySlot_.find(webTabs_[tabIdx].slotId);
+        if (it != overviewReflowBySlot_.end()) {
+            const float u = clampf(overviewReflowElapsed_ / std::max(0.001f, overviewReflowDuration_), 0.0f, 1.0f);
+            const float f = evalCubicBezier(u, 0.22f, 1.0f, 0.36f, 1.0f);
+            const float curScroll = pageTop() + 63.0f - g.topY;
+            Rect from = it->second.fromRect;
+            from.y -= (curScroll - it->second.scrollAtCapture);
+            return lerpRect(from, target, f);
+        }
+    }
+    return target;
+}
+
+Rect SafariumApp::overviewVisualPlusRect(int plusSlot, const OverviewGridLayout& g) const {
+    const Rect target = g.cardRect(plusSlot);
+    if (!overviewAnimating_ && overviewReflowElapsed_ < overviewReflowDuration_ && overviewPlusReflow_) {
+        const float u = clampf(overviewReflowElapsed_ / std::max(0.001f, overviewReflowDuration_), 0.0f, 1.0f);
+        const float f = evalCubicBezier(u, 0.22f, 1.0f, 0.36f, 1.0f);
+        const float curScroll = pageTop() + 63.0f - g.topY;
+        Rect from = overviewPlusReflow_->fromRect;
+        from.y -= (curScroll - overviewPlusReflow_->scrollAtCapture);
+        return lerpRect(from, target, f);
+    }
+    return target;
+}
+
+int SafariumApp::hitOverviewCardAt(Vec2 pt) const {
+    if (!tabOverviewOpen_ || overviewAnimating_ || pt.y < pageTop()) return -1;
+    if (overviewSearchRect().contains(pt)) return -1;
+    const Rect cb = contentBounds();
+    if (pt.x < cb.x || pt.x > cb.right()) return -1;
+    const auto visTabs = overviewVisibleTabs();
+    const OverviewGridLayout g = computeOverviewGrid(cb);
+    for (int slot = 0; slot < (int)visTabs.size(); ++slot) {
+        const int i = visTabs[slot];
+        if (overviewVisualCardRect(slot, i, g).contains(pt)) return i;
+    }
+    return -1;
+}
+
+void SafariumApp::clearOverviewCloseAnimations() {
+    overviewClosingGhosts_.clear();
+    overviewReflowBySlot_.clear();
+    overviewPlusReflow_.reset();
+    overviewReflowElapsed_ = overviewReflowDuration_;
+    overviewMiddleDownSlot_ = 0;
+}
+
 void SafariumApp::startOverviewTransition(bool open, bool snap, std::optional<float> velocity) {
     snap |= prefersReducedMotion();
     if (tabOverviewOpen_ == open && !snap && !overviewAnimating_) return;
     const bool transitioning = overviewAnimating_;
+    overviewMiddleDownSlot_ = 0;
     if (open && !tabOverviewOpen_ && !transitioning) {
+        clearOverviewCloseAnimations();
         overviewSearchEdit_.setText("");
         overviewScrollY_ = 0;
         ensureOverviewThumbnailsReady();
@@ -6011,6 +6116,7 @@ void SafariumApp::startOverviewTransition(bool open, bool snap, std::optional<fl
         if (found == visible.end()) {
             // The Swift exit fallback rebuilds the unfiltered grid if the
             // destination card was removed by a search.
+            clearOverviewCloseAnimations();
             overviewSearchEdit_.setText("");
             overviewScrollY_ = 0;
             visible = overviewVisibleTabs();
@@ -6019,7 +6125,10 @@ void SafariumApp::startOverviewTransition(bool open, bool snap, std::optional<fl
         if (found == visible.end() && !visible.empty()) pinchCard_ = visible.front();
         auto grid = computeOverviewGrid(pane);
         const int index = found == visible.end() ? 0 : int(found-visible.begin());
-        auto card = grid.cardRect(index);
+        auto card = (!open && index < int(visible.size()))
+            ? overviewVisualCardRect(index, visible[index], grid)
+            : grid.cardRect(index);
+        clearOverviewCloseAnimations();
         overviewAnchorDoc_ = {card.x,card.y+Metrics::kOverviewCardHeaderH,card.w,
                               std::max(1.f,card.h-Metrics::kOverviewCardHeaderH)};
     }
@@ -6038,8 +6147,10 @@ void SafariumApp::startOverviewTransition(bool open, bool snap, std::optional<fl
             const int index = findTabIndexBySlotId(selectedSlot);
             if (index >= 0 && index != bar_.selected) selectTab(index);
         }
+        startBackdropReveal_.snap(open ? 0.f : 1.f);
         return;
     }
+    startBackdropReveal_.snap(0.f);
     const Rect current = transitioning ? overviewZoomRect_ : open ? fullPage : overviewAnchorDoc_;
     overviewStartRect_ = overviewZoomRect_ = current;
     overviewTargetRect_ = target;
@@ -6557,6 +6668,29 @@ void SafariumApp::tick(float dt) {
                 if (index>=0 && index!=bar_.selected) selectTab(index);
             }
         }
+    }
+    if (prefersReducedMotion() || (!tabOverviewOpen_ && !overviewAnimating_)) {
+        if (!overviewClosingGhosts_.empty() || overviewReflowElapsed_ < overviewReflowDuration_)
+            clearOverviewCloseAnimations();
+    } else {
+        if (overviewReflowElapsed_ < overviewReflowDuration_) {
+            overviewReflowElapsed_ = std::min(overviewReflowDuration_, overviewReflowElapsed_ + dt);
+            if (overviewReflowElapsed_ >= overviewReflowDuration_) {
+                overviewReflowBySlot_.clear();
+                overviewPlusReflow_.reset();
+            }
+        }
+        for (auto& gh : overviewClosingGhosts_) gh.elapsed += dt;
+        std::erase_if(overviewClosingGhosts_, [](const auto& gh) { return gh.elapsed >= gh.duration; });
+    }
+    if (tabOverviewOpen_ || overviewAnimating_ || interactiveOverview_ || overviewCardProgress_ > 0.002f) {
+        startBackdropReveal_.snap(0.0f);
+    } else if (!startBackdropReveal_.initialized || prefersReducedMotion() ||
+               !(activeTabIsStartPage() && !startWallpaper() && !webFullscreen_ && !swipe_.visuals())) {
+        startBackdropReveal_.snap(1.0f);
+    } else {
+        if (startBackdropReveal_.target != 1.0f) startBackdropReveal_.animateTo(1.0f, 0.24f);
+        startBackdropReveal_.step(dt, [](float u) { return evalCubicBezier(u, 0.22f, 1.0f, 0.36f, 1.0f); });
     }
 
     if (findBarOpen_ && !findBarHiding_) {
@@ -7106,7 +7240,10 @@ void SafariumApp::onInput(const InputEvent& ev) {
         const int index = findTabIndexBySlotId(std::exchange(webHoverSlot_, 0));
         if (index >= 0 && webTabs_[index].tab) webTabs_[index].tab->sendMouseMove(0, 0, true);
     }
-    if (ev.type == E::MouseDown || ev.type == E::FocusLost || ev.type == E::Cancel) webLeftPressSlot_ = 0;
+    if (ev.type == E::MouseDown || ev.type == E::FocusLost || ev.type == E::Cancel) {
+        webLeftPressSlot_ = 0;
+        if (ev.type != E::MouseDown) overviewMiddleDownSlot_ = 0;
+    }
     if (ev.type == E::MiddleMouseDown || ev.type == E::FocusLost || ev.type == E::Cancel) webMiddlePressSlot_ = 0;
     const uint64_t releasedLeft = ev.type == E::MouseUp ? std::exchange(webLeftPressSlot_, 0) : 0;
     const uint64_t releasedMiddle = ev.type == E::MiddleMouseUp ? std::exchange(webMiddlePressSlot_, 0) : 0;
@@ -7757,6 +7894,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         // Tab Overview buttons/cards (20..23)
         if (tabOverviewOpen_ && !overviewAnimating_ && kind >= 20 && kind <= 23) {
             if (kind == 20 && overviewClearBtnRect_.w > 0 && overviewClearBtnRect_.inset(-3.0f).contains(mouse_)) {
+                clearOverviewCloseAnimations();
                 overviewSearchEdit_.setText("");
                 overviewScrollY_ = 0;
                 return;
@@ -7767,12 +7905,10 @@ void SafariumApp::onInput(const InputEvent& ev) {
                 for (int slot = 0; slot < (int)visTabs.size(); ++slot) {
                     int i = visTabs[slot];
                     if (i != idx) continue;
-                    Rect cardR = g.cardRect(slot);
+                    Rect cardR = overviewVisualCardRect(slot, i, g);
                     Rect closeR = {cardR.x + 6.0f, cardR.y + 4.5f, 16.0f, 16.0f};
                     if (kind == 21 && bar_.tabs.size() > 1 && closeR.inset(-4.0f).contains(mouse_)) {
-                        bar_.closeTab(i);
-                        syncHistoriesSize();
-                        syncNavState();
+                        closeTab(i);
                     } else if (kind == 22 && cardR.contains(mouse_) && !(bar_.tabs.size() > 1 && closeR.inset(-4.0f).contains(mouse_))) {
                         closeOverviewSelecting(i);
                     }
@@ -7780,10 +7916,16 @@ void SafariumApp::onInput(const InputEvent& ev) {
                 }
                 return;
             }
-            if (kind == 23 && overviewSearchEdit_.text.empty() && g.cardRect((int)visTabs.size()).contains(mouse_)) {
+            if (kind == 23 && overviewSearchEdit_.text.empty() && overviewVisualPlusRect((int)visTabs.size(), g).contains(mouse_)) {
+                const std::string prevAddr = (bar_.selected >= 0 && bar_.selected < int(bar_.tabs.size()))
+                    ? bar_.tabs[bar_.selected].address : std::string{};
                 bar_.newTab();
-                setTabOverviewOpen(false);
                 syncHistoriesSize();
+                syncWebTabsSize();
+                syncStoresToUi();
+                openDefaultPage(settingsStore_.data().newTabsOpenWith, prevAddr);
+                pinchCard_ = bar_.selected;
+                setTabOverviewOpen(false);
                 syncNavState();
                 return;
             }
@@ -7803,6 +7945,30 @@ void SafariumApp::onInput(const InputEvent& ev) {
     }
     if (ev.type == InputEvent::MiddleMouseDown || ev.type == InputEvent::MiddleMouseUp) {
         const Vec2 point{ev.x, ev.y};
+        if (tabOverviewOpen_) {
+            sidebarMiddleDown_ = 0;
+            if (!overviewAnimating_) {
+                const int hitIdx = hitOverviewCardAt(point);
+                if (ev.type == InputEvent::MiddleMouseDown) {
+                    syncWebTabsSize();
+                    if (hitIdx >= 0 && hitIdx < int(webTabs_.size()) && bar_.tabs.size() > 1) {
+                        if (webTabs_[hitIdx].slotId == 0) webTabs_[hitIdx].slotId = nextTabSlotId_++;
+                        overviewMiddleDownSlot_ = webTabs_[hitIdx].slotId;
+                    } else {
+                        overviewMiddleDownSlot_ = 0;
+                    }
+                } else {
+                    const uint64_t pressedSlot = std::exchange(overviewMiddleDownSlot_, 0);
+                    if (pressedSlot != 0 && bar_.tabs.size() > 1 && hitIdx >= 0 &&
+                        hitIdx < int(webTabs_.size()) && webTabs_[hitIdx].slotId == pressedSlot) {
+                        closeTab(hitIdx);
+                    }
+                }
+            } else {
+                overviewMiddleDownSlot_ = 0;
+            }
+            return;
+        }
         const int row = sidebarLayout_.hitTest(point, sidebarItems_);
         if (!webFullscreen_ && sidebarMode_ == SidebarMode::Tabs && row > 0 && row <= int(webTabs_.size()) &&
             sidebarItems_[row].id.starts_with("tab:")) {
@@ -7904,7 +8070,10 @@ void SafariumApp::onInput(const InputEvent& ev) {
         if (overviewSearchFocused_) {
             const auto query = overviewSearchEdit_.text;
             auto act = overviewSearchEdit_.handleKey(ev, time_);
-            if (query != overviewSearchEdit_.text) overviewScrollY_ = 0;
+            if (query != overviewSearchEdit_.text) {
+                clearOverviewCloseAnimations();
+                overviewScrollY_ = 0;
+            }
             if (act == TextEditAction::Submitted || act == TextEditAction::Cancelled) overviewSearchFocused_ = false;
             return;
         }
@@ -8076,7 +8245,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
             OverviewGridLayout g = computeOverviewGrid(contentBounds());
             for (int slot = 0; slot < (int)visTabs.size(); ++slot) {
                 int i = visTabs[slot];
-                Rect cardR = g.cardRect(slot);
+                Rect cardR = overviewVisualCardRect(slot, i, g);
                 if (cardR.contains(mouse_)) {
                     Rect closeR = {cardR.x + 6.0f, cardR.y + 4.5f, 16.0f, 16.0f};
                     if (bar_.tabs.size() > 1 && closeR.inset(-4.0f).contains(mouse_)) {
@@ -8087,7 +8256,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
                     return;
                 }
             }
-            Rect plusR = g.cardRect((int)visTabs.size());
+            Rect plusR = overviewVisualPlusRect((int)visTabs.size(), g);
             if (overviewSearchEdit_.text.empty() && plusR.contains(mouse_)) {
                 uiPressKind_ = 23;
                 return;
@@ -8987,20 +9156,35 @@ void SafariumApp::drawBackdrop(const ElementContext& ctx, DrawList& out, Rendere
     out.backdrop.style = (uint32_t)BackdropStyle::PureSurface;
     out.backdrop.sidebarWidth = currentSidebarVisibleW();
 
-    const bool translucentStart = activeTabIsStartPage() && !startWallpaper() &&
+    const int targetIdx = (!tabOverviewOpen_ && overviewAnimating_ && pinchCard_ >= 0 && pinchCard_ < int(bar_.tabs.size()))
+        ? pinchCard_ : bar_.selected;
+    const bool targetIsStart = targetIdx >= 0 && targetIdx < int(bar_.tabs.size()) && bar_.tabs[targetIdx].address.empty();
+    const bool hasWallpaper = static_cast<bool>(startWallpaper());
+    const bool settledTranslucentStart = activeTabIsStartPage() && !hasWallpaper &&
         !tabOverviewOpen_ && !overviewAnimating_ && overviewCardProgress_ <= 0.002f &&
         !webFullscreen_ && !swipe_.visuals();
-    out.backdrop.windowBlur = translucentStart ? 1.0f : 0.0f;
-    if (translucentStart) out.backdrop.darkMode = 0u;
+    const float startReveal = settledTranslucentStart
+        ? (startBackdropReveal_.initialized ? clampf(startBackdropReveal_.value, 0.0f, 1.0f) : 1.0f)
+        : 0.0f;
+    const bool prewarmStartBlur = !tabOverviewOpen_ && overviewAnimating_ && targetIsStart &&
+        !hasWallpaper && !webFullscreen_ && !swipe_.visuals();
+    const bool useStartBlur = (startReveal > 0.001f) || prewarmStartBlur;
+    out.backdrop.windowBlur = useStartBlur ? 1.0f : 0.0f;
+    if (useStartBlur) out.backdrop.darkMode = 0u;
 
-    if (!translucentStart) {
-        Vec4 lightBg = activeTabIsStartPage() ? Vec4::hex(0xDFDFE1) : Vec4::hex(0xFFFFFF);
-        Vec4 darkBg = Vec4::hex(0x1C1C1E);
-        out.backdropRects.push_back(makeRectCmd(ctx, {0.0f, 0.0f, vpW_, vpH_}, 0.0f, lerpVec4(lightBg, darkBg, dm)));
+    if (startReveal < 0.999f) {
+        if (useStartBlur || ((activeTabIsStartPage() || (!tabOverviewOpen_ && overviewAnimating_ && targetIsStart)) && !hasWallpaper)) {
+            out.backdropRects.push_back(makeRectCmd(ctx, {0.0f, 0.0f, vpW_, vpH_}, 0.0f,
+                                                    Vec4::hex(0xDFDFE1, 1.0f - startReveal)));
+        } else {
+            Vec4 lightBg = activeTabIsStartPage() ? Vec4::hex(0xDFDFE1) : Vec4::hex(0xFFFFFF);
+            Vec4 darkBg = Vec4::hex(0x1C1C1E);
+            out.backdropRects.push_back(makeRectCmd(ctx, {0.0f, 0.0f, vpW_, vpH_}, 0.0f, lerpVec4(lightBg, darkBg, dm)));
+        }
     }
 
     (void)renderer;
-    if (activeTabIsStartPage()) {
+    if (activeTabIsStartPage() || (!tabOverviewOpen_ && overviewAnimating_ && targetIsStart)) {
         if (auto wallpaper = startWallpaper()) {
             ImageStyle st;
             st.layer = ImageLayer::Backdrop;
@@ -9028,32 +9212,35 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
     const size_t startImgBegin = out.images.size();
     const size_t startTextBegin = out.texts.size();
 
-    const bool translucentStart = !startWallpaper() &&
+    const bool hasWallpaper = static_cast<bool>(startWallpaper());
+    const float startReveal = (!hasWallpaper && !startPreviewPass_ &&
         !tabOverviewOpen_ && !overviewAnimating_ && overviewCardProgress_ <= 0.002f &&
-        !webFullscreen_ && !swipe_.visuals();
-    // Start Page without a custom wallpaper is always light translucent frosted blur.
-    const bool startDark = !translucentStart && ctx.darkMode;
-    const float startDm = translucentStart ? 0.0f : dm;
+        !webFullscreen_ && !swipe_.visuals())
+        ? (startBackdropReveal_.initialized ? clampf(startBackdropReveal_.value, 0.0f, 1.0f) : 1.0f)
+        : 0.0f;
+    // Start Page without a custom wallpaper is always light (both in card preview and settled frosted blur).
+    const bool startDark = hasWallpaper && ctx.darkMode;
+    const float startDm = hasWallpaper ? dm : 0.0f;
     ElementContext startCtx = ctx;
-    if (translucentStart) startCtx.darkMode = false;
-    Vec4 hdrInk = translucentStart
-        ? Vec4::rgba(0.140f, 0.148f, 0.162f, 0.94f)
-        : lerpVec4(Vec4::rgba(0.220f, 0.239f, 0.259f, 1.0f), Vec4::rgba(1, 1, 1, 0.94f), startDm);
-    Vec4 primaryInk = translucentStart
-        ? Vec4::rgba(0.110f, 0.114f, 0.122f, 0.96f)
-        : lerpVec4(Vec4::rgba(0.133f, 0.133f, 0.133f, 1.0f), Vec4::rgba(1, 1, 1, 0.94f), startDm);
-    Vec4 secondaryInk = translucentStart
-        ? Vec4::rgba(0.24f, 0.25f, 0.27f, 0.84f)
-        : lerpVec4(Vec4::rgba(0.44f, 0.45f, 0.47f, 1.0f), Vec4::rgba(1, 1, 1, 0.62f), startDm);
-    Vec4 cardBg = translucentStart
-        ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.30f)
-        : lerpVec4(Vec4::rgba(1.0f, 1.0f, 1.0f, 0.84f), Vec4::rgba(0.16f, 0.165f, 0.18f, 0.86f), startDm);
-    Vec4 cardBorder = translucentStart
-        ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.22f)
-        : lerpVec4(Vec4::rgba(0, 0, 0, 0.06f), Vec4::rgba(1, 1, 1, 0.11f), startDm);
-    Vec4 tileBg = translucentStart
-        ? Vec4::rgba(0.0f, 0.0f, 0.0f, 0.045f)
-        : lerpVec4(Vec4::rgba(0, 0, 0, 0.035f), Vec4::rgba(1, 1, 1, 0.07f), startDm);
+    if (!hasWallpaper) startCtx.darkMode = false;
+    Vec4 hdrInk = lerpVec4(
+        lerpVec4(Vec4::rgba(0.220f, 0.239f, 0.259f, 1.0f), Vec4::rgba(1, 1, 1, 0.94f), startDm),
+        Vec4::rgba(0.140f, 0.148f, 0.162f, 0.94f), startReveal);
+    Vec4 primaryInk = lerpVec4(
+        lerpVec4(Vec4::rgba(0.133f, 0.133f, 0.133f, 1.0f), Vec4::rgba(1, 1, 1, 0.94f), startDm),
+        Vec4::rgba(0.110f, 0.114f, 0.122f, 0.96f), startReveal);
+    Vec4 secondaryInk = lerpVec4(
+        lerpVec4(Vec4::rgba(0.44f, 0.45f, 0.47f, 1.0f), Vec4::rgba(1, 1, 1, 0.62f), startDm),
+        Vec4::rgba(0.24f, 0.25f, 0.27f, 0.84f), startReveal);
+    Vec4 cardBg = lerpVec4(
+        lerpVec4(Vec4::rgba(1.0f, 1.0f, 1.0f, 0.84f), Vec4::rgba(0.16f, 0.165f, 0.18f, 0.86f), startDm),
+        Vec4::rgba(1.0f, 1.0f, 1.0f, 0.30f), startReveal);
+    Vec4 cardBorder = lerpVec4(
+        lerpVec4(Vec4::rgba(0, 0, 0, 0.06f), Vec4::rgba(1, 1, 1, 0.11f), startDm),
+        Vec4::rgba(1.0f, 1.0f, 1.0f, 0.22f), startReveal);
+    Vec4 tileBg = lerpVec4(
+        lerpVec4(Vec4::rgba(0, 0, 0, 0.035f), Vec4::rgba(1, 1, 1, 0.07f), startDm),
+        Vec4::rgba(0.0f, 0.0f, 0.0f, 0.045f), startReveal);
 
     if (privateMode_) {
         Rect banner{colX, layout.top, colW, 140};
@@ -9097,7 +9284,7 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
             bool pressed = startPress_.recent && startPress_.source == i && cardR.contains(mouse_);
             bool pill = pressed && startPress_.pill && pillR.contains(mouse_);
             out.uiMainRects.push_back(makeRectCmd(ctx, cardR, Metrics::kRecentCardRadius,
-                Vec4::rgba(1, 1, 1, startDark ? .10f : (translucentStart ? .30f : .78f)), {}, 0, {}, 0, 0, pageClip));
+                Vec4::rgba(1, 1, 1, startDark ? .10f : (.78f + (.30f - .78f) * startReveal)), {}, 0, {}, 0, 0, pageClip));
             if (pressed) {
                 auto overlay = startDark ? Vec4::rgba(1, 1, 1, pill ? .04f : .10f) : Vec4::rgba(0, 0, 0, pill ? .03f : .08f);
                 out.uiMainRects.push_back(makeRectCmd(ctx, cardR, Metrics::kRecentCardRadius, overlay, {}, 0, {}, 0, 0, pageClip));
@@ -9129,7 +9316,7 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
         putTextCmd(ctx, out, "Clear All", colX + colW - 19.0f, y + 12.0f, 13.0f, FontWeight::Regular, clearCol, 2, 1, pageClip);
         const Vec4 closedPillFill = startDark
             ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.10f)
-            : (translucentStart ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.34f) : Vec4::rgba(1.0f, 1.0f, 1.0f, 0.76f));
+            : Vec4::rgba(1.0f, 1.0f, 1.0f, 0.76f + (0.34f - 0.76f) * startReveal);
         for (int i = 0; i < layout.closedCount; ++i) {
             const Rect pillR = layout.closedPill(i);
             out.uiMainRects.push_back(makeRectCmd(ctx, pillR, 20.0f, closedPillFill, {}, 0.0f, {}, 0.0f, 0.0f, pageClip));
@@ -9230,13 +9417,13 @@ void SafariumApp::drawStartPage(const ElementContext& ctx, DrawList& out, Render
     }
 
     Rect editR = startPageEditButtonRect();
-    Vec4 editBg = translucentStart
-        ? (editR.contains(mouse_)
-            ? Vec4::rgba(0.28f, 0.28f, 0.31f, 0.84f)
-            : Vec4::rgba(0.35f, 0.35f, 0.38f, 0.76f))
-        : (editR.contains(mouse_)
-            ? Vec4::rgba(0.38f, 0.38f, 0.41f, 0.92f)
-            : Vec4::rgba(0.44f, 0.44f, 0.47f, 0.86f));
+    const Vec4 editTranslucent = editR.contains(mouse_)
+        ? Vec4::rgba(0.28f, 0.28f, 0.31f, 0.84f)
+        : Vec4::rgba(0.35f, 0.35f, 0.38f, 0.76f);
+    const Vec4 editOpaque = editR.contains(mouse_)
+        ? Vec4::rgba(0.38f, 0.38f, 0.41f, 0.92f)
+        : Vec4::rgba(0.44f, 0.44f, 0.47f, 0.86f);
+    Vec4 editBg = lerpVec4(editOpaque, editTranslucent, startReveal);
     out.uiMainRects.push_back(makeRectCmd(ctx, editR, 13.0f, editBg));
     putTextCmd(ctx, out, "Edit", editR.center().x, editR.center().y, 12.5f, FontWeight::Medium, Vec4::rgba(1, 1, 1, 1), 1, 1);
     startScroll_.draw(ctx, out);
@@ -10108,16 +10295,22 @@ void SafariumApp::drawNativePreview(NativePreview kind, ElementContext ctx, Draw
     const auto theme = makeThemeColors(ctx.darkMode);
     const auto full = overviewPageRect();
     if (kind == NativePreview::start) {
-        const auto bg = lerpVec4(Vec4::hex(0xDFDFE1), Vec4::hex(0x1C1C1E), darkMix_.value);
+        auto wallpaper = startWallpaper();
+        const auto bg = wallpaper
+            ? lerpVec4(Vec4::hex(0xDFDFE1), Vec4::hex(0x1C1C1E), darkMix_.value)
+            : Vec4::hex(0xDFDFE1);
         page.backdropRects.push_back(makeRectCmd(ctx,full,0,bg));
-        if (auto wallpaper = startWallpaper()) {
+        if (wallpaper) {
             ImageStyle style;
             style.layer = ImageLayer::Backdrop;
             style.scale = ImageScale::Fill;
-            page.drawImage(wallpaper,full,style);
+            style.clipRect = {full.x, full.y, full.w, full.h};
+            page.drawImage(wallpaper,{0.f, 0.f, vpW_, vpH_},style);
             page.backdropRects.push_back(makeRectCmd(ctx,full,0,Vec4::rgba(0,0,0,.14f)));
         }
+        const bool prevPreview = std::exchange(startPreviewPass_, true);
         drawStartPage(ctx,page,renderer,theme);
+        startPreviewPass_ = prevPreview;
     } else {
         page.backdropRects.push_back(makeRectCmd(ctx,full,0,Vec4::hex(ctx.darkMode ? 0x1c1c1e : 0xffffff)));
         drawHistoryPage(ctx,page,renderer,theme);
@@ -10209,6 +10402,77 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
     // Reuse the real native page drawing commands for the thumbnail. Transform their
     // coordinates and clips uniformly around the same page surface as Chromium.
     std::optional<DrawList> startPage, historyPage;
+    const float curOverviewScroll = pageTop() + 63.0f - g.topY;
+    if (!overviewAnimating_ && !overviewClosingGhosts_.empty()) {
+        for (const auto& gh : overviewClosingGhosts_) {
+            const float u = clampf(gh.elapsed / std::max(0.001f, gh.duration), 0.0f, 1.0f);
+            const float ease = evalCubicBezier(u, 0.22f, 1.0f, 0.36f, 1.0f);
+            const float ghostAlpha = (1.0f - ease) * bgAlpha;
+            if (ghostAlpha <= 0.005f) continue;
+            const float ghostScale = 1.0f - 0.12f * ease;
+            Rect baseR = gh.rect;
+            baseR.y -= (curOverviewScroll - gh.scrollAtCapture);
+            const Vec2 ctr = baseR.center();
+            const float gw = baseR.w * ghostScale, ghH = baseR.h * ghostScale;
+            const Rect cardR{ctr.x - gw * 0.5f, ctr.y - ghH * 0.5f, gw, ghH};
+            if (cardR.right() < cb.x - 40.0f || cardR.x > vpW_ + 40.0f ||
+                cardR.bottom() < pageTop() - 40.0f || cardR.y > vpH_ + 40.0f) continue;
+            const float hh = Metrics::kOverviewCardHeaderH * ghostScale;
+            const Rect bodyR{cardR.x, cardR.y + hh, cardR.w, std::max(4.0f, cardR.h - hh)};
+            const float gRadius = cardRadius * ghostScale;
+            Vec4 cardBg = lerpVec4(Vec4::rgba(1.0f, 1.0f, 1.0f, ghostAlpha),
+                                   Vec4::rgba(0.173f, 0.173f, 0.180f, ghostAlpha), dm);
+            out.uiMainRects.push_back(makeRectCmd(ctx, cardR, gRadius, cardBg, {}, 0.0f,
+                                                  Vec4::rgba(0, 0, 0, 0.05f * ghostAlpha), 4.0f, 1.0f, ovClip));
+            if (bodyR.y > ovClip.y && cardR.y < vpH_) {
+                Vec4 titleCol = lerpVec4(Vec4::rgba(0.15f, 0.15f, 0.17f, ghostAlpha),
+                                         Vec4::rgba(1, 1, 1, 0.92f * ghostAlpha), dm);
+                const auto domain = extractDomain(gh.tab.address);
+                const float maxTitleW = std::max(16.f, baseR.w - 56.f);
+                const std::string& rawTitle = gh.tab.title.empty() ? domain : gh.tab.title;
+                const std::string fittedTitle = fitOverviewCardTitle(renderer, rawTitle, maxTitleW);
+                const float left = std::max(cb.x, cardR.x + 26.f * ghostScale);
+                const float top = std::max(ovClip.y, cardR.y);
+                const float right = std::min(cb.right(), cardR.right() - 26.f * ghostScale);
+                if (right > left) {
+                    const Vec4 titleClip{left, top, right - left, std::min(bodyR.y, vpH_) - top};
+                    putTextCmd(ctx, out, fittedTitle, cardR.center().x, bodyR.y - hh * 0.5f,
+                               12.0f, FontWeight::Semibold, titleCol, 1, 1, titleClip, ghostScale);
+                }
+            }
+            Vec4 bodyClip = {std::max(ovClip.x, bodyR.x), std::max(ovClip.y, bodyR.y),
+                             std::max(0.0f, std::min(ovClip.x + ovClip.z, bodyR.right()) - std::max(ovClip.x, bodyR.x)),
+                             std::max(0.0f, std::min(ovClip.y + ovClip.w, bodyR.bottom()) - std::max(ovClip.y, bodyR.y))};
+            if (bodyClip.z <= 0 || bodyClip.w <= 0) continue;
+            if (gh.tab.address.empty() || gh.tab.address == "safarium://history") {
+                const bool start = gh.tab.address.empty();
+                auto& cached = start ? startPage : historyPage;
+                if (!cached) {
+                    cached.emplace();
+                    drawNativePreview(start ? NativePreview::start : NativePreview::history, ctx, *cached, renderer);
+                }
+                appendPage(out, *cached, bodyR, bodyClip, ghostAlpha);
+            } else {
+                Vec4 pageBg = lerpVec4(Vec4::rgba(0.96f, 0.96f, 0.97f, ghostAlpha),
+                                       Vec4::rgba(0.14f, 0.14f, 0.15f, ghostAlpha), dm);
+                out.uiMainRects.push_back(makeRectCmd(ctx, cardR, gRadius, pageBg, {}, 0.0f, {}, 0.0f, 0.0f, bodyClip));
+                if (gh.thumbnail) {
+                    ImageStyle st;
+                    st.layer = ImageLayer::Main;
+                    st.scale = ImageScale::Stretch;
+                    st.opacity = ghostAlpha;
+                    const float scale = bodyR.w / gh.thumbnail.width();
+                    const float sourceW = float(gh.thumbnail.width());
+                    const float sourceY = std::min(underlap * sourceW / cb.w, float(gh.thumbnail.height() - 1));
+                    const float sourceH = std::min(gh.thumbnail.height() - sourceY, bodyR.h / scale);
+                    st.source = {0, sourceY, sourceW, sourceH};
+                    st.clipRect = bodyClip;
+                    st.radius = gRadius;
+                    out.drawImage(gh.thumbnail, {bodyR.x, bodyR.y, bodyR.w, sourceH * scale}, st);
+                }
+            }
+        }
+    }
     auto visTabs = overviewVisibleTabs();
     std::vector<int> order(visTabs.size());
     for(int i=0;i<int(order.size());++i)order[i]=i;
@@ -10222,7 +10486,8 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
     for (int slot : order) {
         int i = visTabs[slot];
         bool isZoomCard = overviewAnimating_ && (i == (pinchCard_ >= 0 ? pinchCard_ : bar_.selected));
-        Rect cardR = xform(g.cardRect(slot));
+        const Rect baseCardR = overviewVisualCardRect(slot, i, g);
+        Rect cardR = xform(baseCardR);
         const float hh = Metrics::kOverviewCardHeaderH * kCur;
         Rect bodyR = {cardR.x, cardR.y + hh, cardR.w, std::max(4.0f, cardR.h - hh)};
         if (isZoomCard) bodyR = overviewZoomRect_;
@@ -10248,7 +10513,7 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
             const auto domain = extractDomain(bar_.tabs[i].address);
             const auto icon = images_.find("ico:" + domain);
             const float iconSpace = icon != images_.end() && icon->second ? 19.f : 0.f;
-            const float maxTitleW = std::max(16.f, g.cardW - sidePad * 2.f - iconSpace - 4.f);
+            const float maxTitleW = std::max(16.f, baseCardR.w - sidePad * 2.f - iconSpace - 4.f);
             const std::string& rawTitle = bar_.tabs[i].title.empty() ? domain : bar_.tabs[i].title;
             const std::string fittedTitle = fitOverviewCardTitle(renderer, rawTitle, maxTitleW);
             const float left = std::max(cb.x, cardR.x + sidePad*kCur);
@@ -10350,13 +10615,14 @@ void SafariumApp::drawTabOverview(const ElementContext& ctx, DrawList& out, Rend
     }
 
     if (overviewSearchEdit_.text.empty()) {
-        Rect plusR = xform(g.cardRect((int)visTabs.size()));
+        const Rect basePlusR = overviewVisualPlusRect((int)visTabs.size(), g);
+        Rect plusR = xform(basePlusR);
         Vec4 plusBg = lerpVec4(Vec4::rgba(0.808f, 0.808f, 0.808f, bgAlpha),
                                Vec4::rgba(0.173f, 0.173f, 0.180f, bgAlpha), dm);
         Vec4 plusInk = lerpVec4(Vec4::rgba(0.365f, 0.365f, 0.380f, bgAlpha),
                                 Vec4::rgba(0.596f, 0.596f, 0.616f, bgAlpha), dm);
         out.uiMainRects.push_back(makeRectCmd(ctx, plusR, cardRadius, plusBg, {}, 0.0f, {}, 0.0f, 0.0f, ovClip));
-        const float plusSize = clampf(g.cardW * .15f, 34.f, 68.f);
+        const float plusSize = clampf(basePlusR.w * .15f, 34.f, 68.f);
         putTextCmd(ctx, out, "sf:plus", plusR.center().x, plusR.center().y, plusSize,
                    FontWeight::Regular, plusInk, 1, 1, ovClip, kCur);
     }
@@ -11006,7 +11272,9 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     }
     // Sample after drawWebView consumes the latest CEF paint. Toolbar
     // contrast and the backdrop must describe the same frame during recoil.
-    Vec4 rawPageTop = ctx.darkMode ? Vec4::hex(0x161618) : Vec4::hex(0xffffff);
+    Vec4 rawPageTop = (!webFullscreen_ && sampleIsStart && !startWallpaper())
+        ? Vec4::hex(0xDFDFE1)
+        : (ctx.darkMode ? Vec4::hex(0x161618) : Vec4::hex(0xffffff));
     bool sampledTop = false;
     if (!webFullscreen_ && sampleIsWeb && sampleIdx < int(webTabs_.size())) {
         const auto& slot = webTabs_[sampleIdx];
@@ -11263,8 +11531,10 @@ void SafariumApp::updateDisplayIdleState() {
            elastic_.isAnimatingRubberBand() || elastic_.isAnimatingKeyboardScroll() || elastic_.isOverscrolling() ||
            swipe_.isTrackingOrAnimating() || swipe_.isHoldingCommittedSnapshot() || overshoot_.returning;
     busy = busy || sidebarAnimElapsed_ < 0.35f - 1e-4f || overviewAnimating_ || interactiveOverview_ ||
+           (overviewReflowElapsed_ < overviewReflowDuration_ - 1e-4f) || !overviewClosingGhosts_.empty() ||
            findBarHiding_ || (findBarOpen_ && findBarElapsed_ < 0.17f - 1e-4f);
     busy = busy || tfActive(darkMix_) || tfActive(startFavoritesExpansion_) ||
+           tfActive(startBackdropReveal_) ||
            tfActive(addressPopoverExpand_) || tfActive(settingsPaneOpacity_) ||
            tfActive(privateLockEntrance_) || tfActive(privateLockExit_);
     if (!busy) {

@@ -90,9 +90,9 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     }
     let toolbarBackdrop: NSView = ToolbarBackdrop()
 
-    private func setBackdropOpacity(_ value: CGFloat) {
+    private func setBackdropOpacity(_ value: CGFloat, toolbarValue: CGFloat? = nil) {
         backdropView.setLayerOpacity(value)
-        toolbarBackdrop.setLayerOpacity(value)
+        toolbarBackdrop.setLayerOpacity(toolbarValue ?? value)
     }
     private let scrollView = NSScrollView()
     private let gridCanvasView = FlippedOverviewCanvas()
@@ -103,6 +103,22 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     private var cards: [CardModel] = []
     private var cardViews: [String: TabOverviewCardView] = [:]
     private var addCardView: TabOverviewAddCardView?
+    private struct ClosingCardAnim {
+        let view: TabOverviewCardView
+        let baseFrame: NSRect
+        var elapsed: Double
+        let duration: Double
+    }
+    private var closingCardAnims: [ClosingCardAnim] = []
+    private var reflowFromFrames: [String: NSRect] = [:]
+    private var reflowTargetFrames: [String: NSRect] = [:]
+    private var reflowAddFromFrame: NSRect? = nil
+    private var reflowAddTargetFrame: NSRect? = nil
+    private var reflowElapsed: Double = 1.0
+    private let reflowDuration: Double = 0.24
+    private var reflowLastTick: CFTimeInterval = 0
+    private var reflowTargetCanvasHeight: CGFloat? = nil
+    private var reflowDisplayLink: CADisplayLink?
     var searchQuery: String = ""
     private var isDarkMode: Bool = false
     var orderedVisibleIDs: [String] = []
@@ -124,11 +140,57 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         interactiveLink?.invalidate()
         springDisplayLink?.invalidate()
         springDisplayLink = nil
+        reflowDisplayLink?.invalidate()
+        reflowDisplayLink = nil
         releaseCachedCards()
+    }
+
+    private static func evalEaseOutCubicBezier(_ u: Double) -> CGFloat {
+        let clamped = max(0.0, min(1.0, u))
+        let x1 = 0.22, y1 = 1.0, x2 = 0.36, y2 = 1.0
+        var s = clamped
+        for _ in 0..<5 {
+            let inv = 1.0 - s
+            let bx = 3.0 * inv * inv * s * x1 + 3.0 * inv * s * s * x2 + s * s * s
+            let dx = 3.0 * inv * inv * x1 + 6.0 * inv * s * (x2 - x1) + 3.0 * s * s * (1.0 - x2)
+            if abs(dx) < 1e-6 { break }
+            s = max(0.0, min(1.0, s - (bx - clamped) / dx))
+        }
+        let inv = 1.0 - s
+        return CGFloat(3.0 * inv * inv * s * y1 + 3.0 * inv * s * s * y2 + s * s * s)
+    }
+
+    private func stopReflowAnimation(snapToTargets: Bool) {
+        reflowDisplayLink?.invalidate()
+        reflowDisplayLink = nil
+        reflowLastTick = 0
+        for item in closingCardAnims {
+            item.view.setSnapshot(nil)
+            item.view.removeFromSuperview()
+        }
+        closingCardAnims.removeAll()
+        if snapToTargets {
+            for (id, target) in reflowTargetFrames {
+                cardViews[id]?.frame = target
+            }
+            if let addTarget = reflowAddTargetFrame {
+                addCardView?.frame = addTarget
+            }
+            if let h = reflowTargetCanvasHeight {
+                gridCanvasView.frame.size.height = h
+            }
+        }
+        reflowFromFrames.removeAll()
+        reflowTargetFrames.removeAll()
+        reflowAddFromFrame = nil
+        reflowAddTargetFrame = nil
+        reflowTargetCanvasHeight = nil
+        reflowElapsed = reflowDuration
     }
 
     /// Releases all card views, snapshot references, and GPU layer textures when overview is closed.
     func releaseCachedCards() {
+        stopReflowAnimation(snapToTargets: false)
         for card in cardViews.values {
             card.setSnapshot(nil)
             card.removeFromSuperview()
@@ -254,9 +316,196 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         )
     }
 
-    func update(cards: [CardModel]) {
+    func update(cards: [CardModel], animated: Bool = false) {
+        guard animated, !MotionPreference.reduced, !isHidden, !isTransitioning, !cardViews.isEmpty else {
+            self.cards = cards
+            rebuildGrid()
+            return
+        }
+
+        var currentFrames: [String: NSRect] = [:]
+        for (id, view) in cardViews {
+            currentFrames[id] = view.frame
+        }
+        let currentAddFrame = addCardView?.frame
+
         self.cards = cards
-        rebuildGrid()
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visibleCards = q.isEmpty
+            ? cards
+            : cards.filter {
+                $0.title.localizedCaseInsensitiveContains(q) ||
+                ($0.url?.absoluteString.localizedCaseInsensitiveContains(q) ?? false)
+            }
+        let visibleIDSet = Set(visibleCards.map(\.id))
+        let allowClose = cards.count > 1
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        let existingIDs = Array(cardViews.keys)
+        for id in existingIDs where !visibleIDSet.contains(id) {
+            if let removedView = cardViews.removeValue(forKey: id) {
+                removedView.setLiveLayer(nil)
+                removedView.isClosingGhost = true
+                removedView.layer?.zPosition = -1
+                closingCardAnims.append(ClosingCardAnim(
+                    view: removedView,
+                    baseFrame: removedView.frame,
+                    elapsed: 0,
+                    duration: 0.18
+                ))
+            }
+        }
+
+        for model in visibleCards {
+            if let existing = cardViews[model.id] {
+                existing.setCanCloseCard(allowClose)
+                existing.updateTitle(model.title, url: model.url)
+                if !existing.hasLiveLayer {
+                    if let surface = model.frameSurface, model.frameSize.width > 1 {
+                        existing.setFrameSurface(surface, size: model.frameSize)
+                    } else if let snap = model.snapshot {
+                        existing.setSnapshot(snap)
+                    }
+                }
+                existing.layer?.zPosition = 0
+            } else {
+                let card = makeCardView(for: model, allowClose: allowClose)
+                gridCanvasView.addSubview(card)
+                cardViews[model.id] = card
+            }
+        }
+
+        if q.isEmpty {
+            if addCardView == nil {
+                let addCard = TabOverviewAddCardView(isDarkMode: isDarkMode) { [weak self] in
+                    self?.onNewTab?()
+                }
+                gridCanvasView.addSubview(addCard)
+                self.addCardView = addCard
+            }
+        } else {
+            addCardView?.removeFromSuperview()
+            addCardView = nil
+        }
+
+        let prevCanvasH = gridCanvasView.frame.height
+        layoutGridCards()
+        let newCanvasH = gridCanvasView.frame.height
+        if newCanvasH > prevCanvasH {
+            gridCanvasView.frame.size.height = newCanvasH
+            reflowTargetCanvasHeight = nil
+        } else {
+            gridCanvasView.frame.size.height = prevCanvasH
+            reflowTargetCanvasHeight = newCanvasH
+        }
+
+        reflowFromFrames.removeAll()
+        reflowTargetFrames.removeAll()
+        for id in orderedVisibleIDs {
+            guard let view = cardViews[id] else { continue }
+            let target = view.frame
+            let start = currentFrames[id] ?? target
+            reflowFromFrames[id] = start
+            reflowTargetFrames[id] = target
+            view.frame = start
+        }
+        if let addView = addCardView {
+            let target = addView.frame
+            let start = currentAddFrame ?? target
+            reflowAddFromFrame = start
+            reflowAddTargetFrame = target
+            addView.frame = start
+        } else {
+            reflowAddFromFrame = nil
+            reflowAddTargetFrame = nil
+        }
+        CATransaction.commit()
+
+        reflowElapsed = 0
+        reflowLastTick = 0
+        if reflowDisplayLink == nil {
+            let link = displayLink(target: self, selector: #selector(handleReflowDisplayLink(_:)))
+            link.preferFullRefreshRate()
+            link.add(to: .main, forMode: .common)
+            link.add(to: .main, forMode: .eventTracking)
+            reflowDisplayLink = link
+        }
+    }
+
+    @objc private func handleReflowDisplayLink(_ link: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        let dt: Double
+        if reflowLastTick == 0 {
+            let nominal = link.targetTimestamp > link.timestamp ? (link.targetTimestamp - link.timestamp) : (1.0 / 120.0)
+            dt = max(0.004, min(1.0 / 60.0, nominal))
+        } else {
+            dt = max(0.001, min(1.0 / 30.0, now - reflowLastTick))
+        }
+        reflowLastTick = now
+        reflowElapsed = min(reflowDuration, reflowElapsed + dt)
+        let reflowU = reflowElapsed / max(0.001, reflowDuration)
+        let f = Self.evalEaseOutCubicBezier(reflowU)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        for (id, target) in reflowTargetFrames {
+            guard let view = cardViews[id] else { continue }
+            let from = reflowFromFrames[id] ?? target
+            view.frame = NSRect(
+                x: from.minX + (target.minX - from.minX) * f,
+                y: from.minY + (target.minY - from.minY) * f,
+                width: from.width + (target.width - from.width) * f,
+                height: from.height + (target.height - from.height) * f
+            )
+        }
+        if let addView = addCardView, let target = reflowAddTargetFrame {
+            let from = reflowAddFromFrame ?? target
+            addView.frame = NSRect(
+                x: from.minX + (target.minX - from.minX) * f,
+                y: from.minY + (target.minY - from.minY) * f,
+                width: from.width + (target.width - from.width) * f,
+                height: from.height + (target.height - from.height) * f
+            )
+        }
+
+        var idx = closingCardAnims.count - 1
+        while idx >= 0 {
+            closingCardAnims[idx].elapsed += dt
+            let item = closingCardAnims[idx]
+            let u = min(1.0, item.elapsed / max(0.001, item.duration))
+            if u >= 1.0 {
+                item.view.setSnapshot(nil)
+                item.view.removeFromSuperview()
+                closingCardAnims.remove(at: idx)
+            } else {
+                let ease = Self.evalEaseOutCubicBezier(u)
+                let scale = 1.0 - 0.12 * ease
+                let w = item.baseFrame.width * scale
+                let h = item.baseFrame.height * scale
+                item.view.frame = NSRect(
+                    x: item.baseFrame.midX - w * 0.5,
+                    y: item.baseFrame.midY - h * 0.5,
+                    width: w,
+                    height: h
+                )
+                item.view.setLayerOpacity(1.0 - ease)
+            }
+            idx -= 1
+        }
+
+        let reflowDone = reflowElapsed >= reflowDuration - 1e-5
+        if reflowDone, let targetH = reflowTargetCanvasHeight {
+            gridCanvasView.frame.size.height = targetH
+            reflowTargetCanvasHeight = nil
+        }
+        CATransaction.commit()
+
+        if reflowDone && closingCardAnims.isEmpty {
+            stopReflowAnimation(snapToTargets: false)
+        }
     }
 
     func updateSnapshot(_ image: NSImage?, forTabID id: String) {
@@ -364,11 +613,18 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         return NSRect(x: p.midX - w * 0.5, y: p.midY - h * 0.5, width: w, height: h)
     }
 
-    /// Returns the tab card ID under a window point (for cursor-targeted pinch-in zoom from Tab Overview).
+    /// Returns the tab card ID under a window point (for cursor-targeted pinch-in zoom or middle-click close in Tab Overview).
     func tabId(atWindowPoint ptInWindow: NSPoint) -> String? {
+        guard !isHidden else { return nil }
+        let ptInSelf = convert(ptInWindow, from: nil)
+        guard scrollView.frame.contains(ptInSelf) else { return nil }
+        if !searchPillContainer.isHidden, (searchPillContainer.layer?.opacity ?? 1) > 0.05,
+           searchPillContainer.frame.contains(ptInSelf) {
+            return nil
+        }
         let ptInCanvas = gridCanvasView.convert(ptInWindow, from: nil)
-        for (id, card) in cardViews {
-            if card.frame.contains(ptInCanvas) {
+        for id in orderedVisibleIDs {
+            if let card = cardViews[id], !card.isClosingGhost, card.frame.contains(ptInCanvas) {
                 return id
             }
         }
@@ -376,6 +632,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     }
 
     func beginZoomTransition(cards: [CardModel], tabId: String?, progress: CGFloat) {
+        stopReflowAnimation(snapToTargets: false)
         stopInteractiveRendering(flush: false)
         springDisplayLink?.invalidate()
         springDisplayLink = nil
@@ -455,6 +712,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             return false
         }
 
+        stopReflowAnimation(snapToTargets: false)
         stopInteractiveRendering(flush: false)
         springDisplayLink?.invalidate()
         springDisplayLink = nil
@@ -518,8 +776,9 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
         // Real Safari: overview backdrop becomes solid quickly as soon as the page detaches from full-bleed edges
         // Fades go straight to layer opacity: NSView.alphaValue re-renders the views' contents (icons, text) every frame.
         // Solid within the first few % of travel: the full-size live page sits behind the backdrop, so a partly
-        // transparent backdrop showed it as a ghost "double image" around a held, slightly shrunken pinch card.
-        setBackdropOpacity(cardProgress * 30)
+        // transparent backdrop showed it as a ghost "double image" around a held, slightly shrunken pinch card,
+        // while the 52pt toolbar strip dissolves smoothly across the final third of travel with zero 1-frame snap.
+        setBackdropOpacity(cardProgress * 30, toolbarValue: cardProgress * 3.0)
         // Exact macOS 27.3 Safari (`01_ov_enter_6tabs.png` / `05_ov_exit_esc.png`):
         // Search Tabs stays hidden during the zoom-out and fades in cleanly as the grid lands; disappears immediately on exit.
         searchPillContainer.setLayerOpacity((cardProgress - 0.82) / 0.18)
@@ -894,6 +1153,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
             return
         }
 
+        stopReflowAnimation(snapToTargets: false)
         stopInteractiveRendering(flush: false)
         springDisplayLink?.invalidate()
         springDisplayLink = nil
@@ -989,6 +1249,9 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     override func layout() {
         super.layout()
         if !isHidden && !isTransitioning {
+            if reflowDisplayLink != nil {
+                stopReflowAnimation(snapToTargets: false)
+            }
             layoutGridCards()
         }
     }
@@ -1014,6 +1277,7 @@ final class TabOverviewView: NSView, NSSearchFieldDelegate {
     }
 
     private func rebuildGrid() {
+        stopReflowAnimation(snapToTargets: false)
         for sub in gridCanvasView.subviews {
             sub.removeFromSuperview()
         }
@@ -1233,9 +1497,18 @@ private final class TabOverviewCardView: NSView {
     private let fallbackPlaceholder = NSView()
     private var trackingArea: NSTrackingArea?
     private var isDarkMode: Bool
-    private let canCloseCard: Bool
+    private var canCloseCard: Bool
     private let isActiveCard: Bool
     private var isKeyboardSelected: Bool = false
+    var isClosingGhost: Bool = false
+
+    func setCanCloseCard(_ allow: Bool) {
+        guard canCloseCard != allow else { return }
+        canCloseCard = allow
+        if !allow { middlePressed = false }
+        closeButton.isHidden = !allow
+        layoutHeaderSubviews(for: bounds.size)
+    }
 
     func setKeyboardSelected(_ selected: Bool) {
         isKeyboardSelected = selected
@@ -1469,7 +1742,7 @@ private final class TabOverviewCardView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden else { return nil }
+        guard !isHidden, !isClosingGhost else { return nil }
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return nil }
         let ptInHeader = headerBar.convert(local, from: self)
