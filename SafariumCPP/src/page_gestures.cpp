@@ -694,29 +694,44 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         const float x = event.x - pane.x, y = event.y - pane.y;
         const bool ended = event.phase == ScrollPhase::Ended || event.phase == ScrollPhase::Cancelled;
         if (result.forwardToPage) {
-            // CEF updates slot.frame in place. Keep the unscaled source before
-            // the first native pinch paint, including rows above a scrolled page.
             if (event.phase == ScrollPhase::Began && ctx.nativePinchRouting && slot.frame &&
-                !webFullscreen_ && slot.viewportScale <= 1.001f && !bar_.favoritesBarVisible && !stripHeight_) {
-                const int width = slot.frame.width(), height = slot.frame.height();
-                const float ratio = slot.viewport.height > 0 ? height / slot.viewport.height : 2.f;
-                const auto& history = toolbarHistory_;
-                const int above = history.slot == slot.slotId && history.navigation == slot.navigationRevision &&
-                    history.width == width && history.height == height && history.strip
-                    ? std::min(history.available, history.strip.height()) : 0;
-                const size_t stride = size_t(width) * 4;
-                auto pixels = slot.frame.pixels();
-                std::vector<uint8_t> joined;
-                if (above) {
-                    auto strip = history.strip.pixels();
-                    joined.reserve(stride * (above + height));
-                    joined.insert(joined.end(), strip.end() - above * stride, strip.end());
-                    joined.insert(joined.end(), pixels.begin(), pixels.end());
-                    pixels = std::span<const uint8_t>(joined);
+                !webFullscreen_ && !bar_.favoritesBarVisible && !stripHeight_) {
+                if (settingsStore_.data().refractiveGlassToolbar) {
+                    ToolbarGlassBacking::FrameParams bp;
+                    bp.slotId = slot.slotId;
+                    bp.navRevision = slot.navigationRevision;
+                    bp.zoomPercent = zoomPercent_;
+                    bp.webR = webBounds();
+                    bp.pixelScale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
+                    bp.overshootScale = std::min(1.f, overshoot_.value);
+                    bp.underToolbar = true;
+                    bp.pinching = true;
+                    bp.viewport = slot.viewport;
+                    toolbarGlassBacking_.beginPinch(slot.frame, bp);
+                } else if (slot.viewportScale <= 1.001f) {
+                    // Default frosted mode retains its existing CPU zoom snapshot path.
+                    const int width = slot.frame.width(), height = slot.frame.height();
+                    const float ratio = slot.viewport.height > 0 ? height / slot.viewport.height : 2.f;
+                    const auto& history = toolbarHistory_;
+                    const int above = history.slot == slot.slotId && history.navigation == slot.navigationRevision &&
+                        history.width == width && history.height == height && history.strip
+                        ? std::min(history.available, history.strip.height()) : 0;
+                    const size_t stride = size_t(width) * 4;
+                    auto pixels = slot.frame.pixels();
+                    std::vector<uint8_t> joined;
+                    if (above) {
+                        auto strip = history.strip.pixels();
+                        if (strip.size() >= size_t(above) * stride) {
+                            joined.reserve(stride * (above + height));
+                            joined.insert(joined.end(), strip.end() - above * stride, strip.end());
+                            joined.insert(joined.end(), pixels.begin(), pixels.end());
+                            pixels = std::span<const uint8_t>(joined);
+                        }
+                    }
+                    toolbarZoomSource_ = {slot.slotId, slot.navigationRevision, zoomPercent_,
+                        slot.viewport.x, slot.viewport.y - above / ratio, ratio,
+                        Image::fromPixels(width, height + above, pixels, PixelFormat::PremultipliedRGBA8)};
                 }
-                toolbarZoomSource_ = {slot.slotId, slot.navigationRevision, zoomPercent_,
-                    slot.viewport.x, slot.viewport.y - above / ratio, ratio,
-                    Image::fromPixels(width, height + above, pixels, PixelFormat::PremultipliedRGBA8)};
             }
             // AppKit's native view ignores mayBegin, and a begin primes the
             // compositor without applying its magnification as an update.
@@ -733,9 +748,11 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         if (result.overshootScale) {
             overshootAnchor_ = result.overshootAnchor;
             overshoot_.snap(*result.overshootScale);
+            wakeDisplay();
         }
         if (result.overshootReleaseVelocity) {
             overshoot_.release(*result.overshootReleaseVelocity);
+            wakeDisplay();
         }
     }
     if (!result.overview) return;

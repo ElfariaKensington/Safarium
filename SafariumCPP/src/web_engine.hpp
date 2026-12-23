@@ -125,6 +125,7 @@ struct PageViewport {
     bool innerUp = false, innerDown = false, left = false, right = false;
     bool consumesPinch = false, pinching = false, hasInnerMetrics = false;
     bool viewportOverlay = false;
+    uint64_t fixedTopMask = 0;
 };
 
 struct NativeVideoEvent {

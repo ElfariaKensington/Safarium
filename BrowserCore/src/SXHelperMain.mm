@@ -519,6 +519,10 @@ class SXTelemetryV8Handler : public CefV8Handler {
       if (arguments.size() >= 13) {
         args->SetBool(12, arguments[12]->GetBoolValue());
       }
+      if (arguments.size() >= 15) {
+        args->SetDouble(13, arguments[13]->GetDoubleValue());
+        args->SetDouble(14, arguments[14]->GetDoubleValue());
+      }
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
@@ -6522,6 +6526,133 @@ class SXHelperApp : public CefApp,
           }
         };
 
+        function sxElementPaints(el, cs) {
+          if (!el || !cs) return false;
+          if (sxParseBgAlpha(cs.backgroundColor) > 0.04) return true;
+          if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
+          if ((cs.backdropFilter && cs.backdropFilter !== 'none') ||
+              (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none')) return true;
+          if (parseFloat(cs.borderBottomWidth || '0') > 0 && sxParseBgAlpha(cs.borderBottomColor) > 0.04) return true;
+          if (parseFloat(cs.borderTopWidth || '0') > 0 && sxParseBgAlpha(cs.borderTopColor) > 0.04) return true;
+          if (cs.boxShadow && cs.boxShadow !== 'none') return true;
+          const tag = el.tagName || '';
+          if (/^(IMG|SVG|PATH|USE|CANVAS|VIDEO|INPUT|BUTTON|SELECT|TEXTAREA|A|IFRAME|HR)$/.test(tag)) return true;
+          if (tag.indexOf('-') !== -1 && !el.shadowRoot && el.childElementCount === 0) return true;
+          for (let n = el.firstChild; n; n = n.nextSibling) {
+            if (n.nodeType === 3 && n.nodeValue && /\S/.test(n.nodeValue)) return true;
+          }
+          return false;
+        }
+        function sxIsFixedOrPinnedHeader(el, cs, vw, vh) {
+          if (!el || !cs) return false;
+          const pos = cs.position;
+          if (pos !== 'fixed' && pos !== 'sticky') return false;
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width < 12 || r.height < 12 || r.bottom <= 4 || r.top > 46) return false;
+          if (r.width >= vw * 0.85 && r.height >= vh * 0.72) return false;
+          if (pos === 'fixed') return true;
+          const stTop = parseFloat(cs.top);
+          if (!Number.isFinite(stTop) || stTop < -2 || stTop > 46) return false;
+          if (r.top < stTop - 3 || r.top > stTop + 3) return false;
+          let container = sxComposedParent(el);
+          while (container && container !== document.body && container !== document.documentElement) {
+            const pcs = window.getComputedStyle ? window.getComputedStyle(container) : null;
+            if (pcs && pcs.display !== 'contents') {
+              const pr = container.getBoundingClientRect();
+              if (pr.bottom <= r.bottom + 3 && pr.height <= r.height + 6) return false;
+              break;
+            }
+            container = sxComposedParent(container);
+          }
+          return true;
+        }
+        function sxFindFixedRectFromNode(el, vw, vh) {
+          let cur = el, hops = 0, paintEl = null;
+          while (cur && cur !== document.body && cur !== document.documentElement && hops++ < 28) {
+            const cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+            if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return null;
+            if (sxElementPaints(cur, cs)) paintEl = cur;
+            if (sxIsFixedOrPinnedHeader(cur, cs, vw, vh)) {
+              const target = sxElementPaints(cur, cs) ? cur : paintEl;
+              return target ? target.getBoundingClientRect() : null;
+            }
+            cur = sxComposedParent(cur);
+          }
+          return null;
+        }
+        function sxHitTestFixedRect(root, x, y, vw, vh, seen) {
+          if (!root || typeof root.elementsFromPoint !== 'function') return {state: 0};
+          let list;
+          try { list = root.elementsFromPoint(x, y); } catch (_) { return {state: 0}; }
+          for (let i = 0; i < list.length; i++) {
+            const el = list[i];
+            if (!el || seen.has(el) || el === document.documentElement || el === document.body) continue;
+            seen.add(el);
+            const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+            if (el.shadowRoot) {
+              const sub = sxHitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen);
+              if (sub.state !== 0) return sub;
+            }
+            const fixedRect = sxFindFixedRectFromNode(el, vw, vh);
+            if (fixedRect) return {state: 1, rect: fixedRect};
+            if (sxElementPaints(el, cs)) return {state: -1};
+          }
+          return {state: 0};
+        }
+        function detectFixedTopMask() {
+          const vw = Math.max(1, window.innerWidth || 1);
+          const vh = Math.max(1, window.innerHeight || 1);
+          let lo = 0, hi = 0;
+          if (pageScroller && pageScroller.isConnected && (pageScroller.scrollTop || 0) > 0.5 && (window.scrollY || 0) < 0.5) {
+            const psr = pageScroller.getBoundingClientRect();
+            if (psr.top >= 12) return [0xFFFFFFFF, 0xFFFFFFFF];
+            if (psr.left > 4) {
+              const cEnd = Math.max(0, Math.min(63, Math.floor(((psr.left - 0.5) / vw) * 64)));
+              for (let c = 0; c <= cEnd; ++c) {
+                if (c < 32) lo = (lo | (1 << c)) >>> 0;
+                else hi = (hi | (1 << (c - 32))) >>> 0;
+              }
+            }
+            if (psr.right < vw - 4) {
+              const cStart = Math.max(0, Math.min(63, Math.floor((psr.right / vw) * 64)));
+              for (let c = cStart; c <= 63; ++c) {
+                if (c < 32) lo = (lo | (1 << c)) >>> 0;
+                else hi = (hi | (1 << (c - 32))) >>> 0;
+              }
+            }
+          }
+          const xs = [0.5, 0.05, 0.95, 0.16, 0.84, 0.28, 0.72, 0.39, 0.61, 0.10, 0.90, 0.22, 0.78, 0.34, 0.66];
+          const ys = [6, 26];
+          for (let yi = 0; yi < ys.length; yi++) {
+            const y = ys[yi];
+            if (y >= vh) continue;
+            for (let xi = 0; xi < xs.length; xi++) {
+              const xf = xs[xi];
+              const col = Math.min(63, Math.floor(xf * 64));
+              const already = col < 32 ? ((lo & (1 << col)) !== 0) : ((hi & (1 << (col - 32))) !== 0);
+              if (already) continue;
+              const res = sxHitTestFixedRect(document, xf * vw, y, vw, vh, new Set());
+              if (res.state === 1 && res.rect) {
+                const c0 = Math.max(0, Math.min(63, Math.floor((res.rect.left / vw) * 64)));
+                const c1 = Math.max(0, Math.min(63, Math.floor(((res.rect.right - 0.5) / vw) * 64)));
+                for (let c = c0; c <= c1; ++c) {
+                  if (c < 32) lo = (lo | (1 << c)) >>> 0;
+                  else hi = (hi | (1 << (c - 32))) >>> 0;
+                }
+                if (lo === 0xFFFFFFFF && hi === 0xFFFFFFFF) return [lo, hi];
+              }
+            }
+          }
+          return [lo >>> 0, hi >>> 0];
+        }
+        let lastSentFixedMaskLo = 0, lastSentFixedMaskHi = 0;
+        let cachedFixedMaskLo = 0, cachedFixedMaskHi = 0;
+        let fixedMaskDirty = true;
+        let lastFixedMaskScrollY = -1e9, lastFixedMaskAt = -1e9;
+        let lastPinchWheelTarget = null;
+
         function emitMetrics(isPinching, force) {
           const se = document.scrollingElement || document.documentElement || document.body;
           const vv = window.visualViewport;
@@ -6576,7 +6707,21 @@ class SXHelperApp : public CefApp,
 
           const x = docScrollLeft + vvOffsetLeft;
           if (force) overlayDirty = true;
+          if (overlayDirty) fixedMaskDirty = true;
           const viewportOverlay = detectViewportOverlay(vvScale);
+          let fixedLo = cachedFixedMaskLo, fixedHi = cachedFixedMaskHi;
+          if (!isPinching && vvScale <= 1.005 && !viewportOverlay) {
+            const nowMask = performance.now();
+            const scrollMoved = Math.abs(y - lastFixedMaskScrollY) >= 12 && (nowMask - lastFixedMaskAt) >= 60;
+            if (fixedMaskDirty || scrollMoved) {
+              const fixedMask = detectFixedTopMask();
+              fixedLo = cachedFixedMaskLo = fixedMask[0];
+              fixedHi = cachedFixedMaskHi = fixedMask[1];
+              fixedMaskDirty = false;
+              lastFixedMaskScrollY = y;
+              lastFixedMaskAt = nowMask;
+            }
+          }
           if (!force &&
               Math.abs(x - lastX) < 0.25 && Math.abs(y - lastY) < 0.25 &&
               Math.abs(h - lastH) < 0.5 &&
@@ -6588,7 +6733,9 @@ class SXHelperApp : public CefApp,
               canLeft === lastSentCanLeft &&
               canRight === lastSentCanRight &&
               consumesPinch === lastSentConsumesPinch &&
-              viewportOverlay === lastSentViewportOverlay) {
+              viewportOverlay === lastSentViewportOverlay &&
+              fixedLo === lastSentFixedMaskLo &&
+              fixedHi === lastSentFixedMaskHi) {
             return;
           }
           lastX = x; lastY = y; lastH = h; lastVH = vh; lastS = s; lastPinch = !!isPinching;
@@ -6596,7 +6743,8 @@ class SXHelperApp : public CefApp,
           lastSentCanLeft = canLeft; lastSentCanRight = canRight;
           lastSentConsumesPinch = consumesPinch;
           lastSentViewportOverlay = viewportOverlay;
-          reportMetrics(y, h, s, !!isPinching, vh, lastCanUp, lastCanDown, canLeft, canRight, consumesPinch, x, pinchOnImage, viewportOverlay);
+          lastSentFixedMaskLo = fixedLo; lastSentFixedMaskHi = fixedHi;
+          reportMetrics(y, h, s, !!isPinching, vh, lastCanUp, lastCanDown, canLeft, canRight, consumesPinch, x, pinchOnImage, viewportOverlay, fixedLo, fixedHi);
         }
 
         let lastCtrlWheelPreventedAt = -1e9;
@@ -6730,8 +6878,11 @@ class SXHelperApp : public CefApp,
           lastPtrY = e.clientY;
           if (e.ctrlKey) {
             const t = deepEventTarget(e);
-            pinchOnImage = !!(t && t.tagName === 'IMG' && t.complete && t.naturalWidth >= 320);
-            updatePinchSurface(t);
+            if (t !== lastPinchWheelTarget) {
+              lastPinchWheelTarget = t;
+              pinchOnImage = !!(t && t.tagName === 'IMG' && t.complete && t.naturalWidth >= 320);
+              updatePinchSurface(t);
+            }
             scheduleMetrics();
             return;
           }

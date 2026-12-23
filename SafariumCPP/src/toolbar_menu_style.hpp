@@ -3,6 +3,19 @@
 
 namespace safarium {
 
+// Uniform SDR white face tint shared by every neutral Liquid Glass button
+// (toolbar pills, popover buttons, downloads close button, settings capsules, and sheets).
+inline lg::Vec4 glassButtonWhiteTint(bool darkMode) {
+    return lg::Vec4::hex(0xffffff, darkMode ? .14f : .36f);
+}
+
+inline void applyGlassButtonWhiteTint(const lg::ElementContext& ctx, lg::DrawList& out,
+                                      size_t before, bool overlay = true) {
+    auto& layer = overlay ? out.glassOverlay : out.glassMain;
+    if (layer.size() > before)
+        layer.back().fillColor = glassButtonWhiteTint(ctx.darkMode);
+}
+
 enum class OverlayMaterial { Panel, Menu };
 
 // Translucent dark Liquid Glass for popovers and context menus: preserves background

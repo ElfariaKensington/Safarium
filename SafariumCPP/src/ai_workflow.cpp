@@ -375,7 +375,9 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 float yy=describePrompt_.frame.bottom()+18.f;
                 for(auto& line:wrap(renderer,describeError_,r.w-44.f,12.f)){text(line,r.x+22.f,yy,12.f,FontWeight::Regular,Vec4::hex(0x8a3030));yy+=16.f;}
                 describeSettingsButton_={r.x+22.f,yy+8.f,120.f,26.f};
+                const auto before=dl.glassOverlay.size();
                 drawGlassButton(c,dl,describeSettingsButton_,"AI Settings…",{},GlassVariant::ControlPill,{},ink,{},true);
+                safarium::applyGlassButtonWhiteTint(c,dl,before,true);
             }
         }else if(describeCategory_<0){
             text("Describe an Extension",x,y+12.f,23.f,FontWeight::Bold,ink);

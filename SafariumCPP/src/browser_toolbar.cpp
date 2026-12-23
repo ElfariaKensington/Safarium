@@ -161,9 +161,9 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
     const bool standardPill = c.windowActive && !c.custom && !material.variant;
     const bool frostedPill = standardPill && c.frostedToolbar;
     const bool lightPill = standardPill && !c.darkMode;
+    if (standardPill && !material.fillColor)
+        material.fillColor = safarium::glassButtonWhiteTint(c.darkMode);
     if (frostedPill) {
-        // Keep the face close to the backdrop. The lip supplies the contrast.
-        if (!material.fillColor) material.fillColor = Vec4::hex(0xffffff, c.darkMode ? .045f : 0.f);
         if (!material.rimHighlightAmount) material.rimHighlightAmount = (c.darkMode ? .18f : .095f) * c.optRim;
         if (!c.darkMode) {
             if (!material.faceBlack) material.faceBlack = .07f;

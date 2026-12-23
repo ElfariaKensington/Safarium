@@ -294,7 +294,7 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
                                  const StartLayout& l, Vec4 clip) {
     const bool wallpaper = bool(startWallpaper());
     const bool dark = wallpaper || ctx.darkMode;
-    const Vec4 ink = dark ? Vec4::rgba(1.f, 1.f, 1.f, .88f) : Vec4::hex(0x484848);
+    const Vec4 ink = dark ? Vec4::rgba(1.f, 1.f, 1.f, .88f) : Vec4::rgba(0.11f, 0.11f, 0.12f, 0.92f);
     const auto& press = startPress_;
     tileMotion_.resize(favorites_.size());
     const int dragged = press.dragging ? press.source : -1;

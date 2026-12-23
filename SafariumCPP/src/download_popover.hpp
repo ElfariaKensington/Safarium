@@ -311,7 +311,9 @@ class DownloadPopover {
         if (clear.w > 0 && progress > .05f) {
             float hover = canClear && hovered_ == ClearHit ? 1.f : 0.f;
             float press = canClear ? clampf(clearPress_.value, 0, 1) : 0;
+            const auto before = out.glassOverlay.size();
             drawGlassCloseButton(ctx, out, clear, canClear, hover > 0, press, xf);
+            safarium::applyGlassButtonWhiteTint(ctx, out, before, true);
         }
         Rect body = bodyRect();
         Rect scaledBody = xf.rect(body);

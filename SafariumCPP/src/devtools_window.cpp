@@ -205,8 +205,8 @@ void updateInspectorCorners(HWND window, DevToolsWindowState& state) {
         MONITORINFO mi{sizeof(MONITORINFO)};
         if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
         const auto& w = mi.rcWork;
-        const bool tL = std::abs(bounds.left - w.left) <= 2, tR = std::abs(bounds.right - w.right) <= 2;
-        const bool tT = std::abs(bounds.top - w.top) <= 2, tB = std::abs(bounds.bottom - w.bottom) <= 2;
+        const bool tL = std::abs(frame.left - w.left) <= 2, tR = std::abs(frame.right - w.right) <= 2;
+        const bool tT = std::abs(frame.top - w.top) <= 2, tB = std::abs(frame.bottom - w.bottom) <= 2;
         return (tT && tB) || (int(tL) + int(tR) + int(tT) + int(tB) >= 2 && (tT || tB));
     };
     const int radius = (IsZoomed(window) || isSnapped()) ? 0 : std::clamp(

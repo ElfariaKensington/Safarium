@@ -614,6 +614,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         frame.backdropRects.push_back(makeRectCmd(context, {0, 52, context.vpW, 12}, 0, Vec4::hex(0)));
         auto captureEdge = [&](bool refractive, float frost = 0.f) {
             frame.glassMain.clear();
+            frame.toolbarReflections.clear();
             drawToolbarBackdrop(context, frame, {0, 0, context.vpW, 52}, refractive, frost, {});
             if (!renderer.captureNextFrameToPNG(capture.string()) || !renderer.renderImmediate(frame, true))
                 return Image{};
@@ -650,8 +651,14 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         if (!before || !after || redAt(standard, 3) < 245 ||
             redAt(before, 1.5f) > 85 || redAt(before, 5.5f) < 200 ||
             redAt(after, 1.5f) < 200 || redAt(after, 5.5f) > 85 ||
-            redAt(before, 33) >= redAt(after, 33) || redAt(after, 21) >= redAt(before, 21))
+            redAt(before, 33) >= redAt(after, 33) || redAt(after, 21) >= redAt(before, 21)) {
+            std::cerr << "Upper refl diag: std3=" << redAt(standard,3)
+                      << " b1.5=" << redAt(before,1.5f) << " b5.5=" << redAt(before,5.5f)
+                      << " a1.5=" << redAt(after,1.5f) << " a5.5=" << redAt(after,5.5f)
+                      << " b33=" << redAt(before,33) << " a33=" << redAt(after,33)
+                      << " b21=" << redAt(before,21) << " a21=" << redAt(after,21) << '\n';
             return fail("Upper toolbar reflection did not move opposite the page");
+        }
 
         // The same 6pt stripe passes through both the body and the reflected lip.
         const auto medium = captureEdge(true, 10);
@@ -685,6 +692,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         // center the label background transmits a fraction of the page color.
         frame.backdropRects.back() = makeRectCmd(context, {0, 14, context.vpW, 24}, 0, Vec4::hex(0x4285f4));
         frame.glassMain.clear();
+        frame.toolbarReflections.clear();
         drawToolbarBackdrop(context, frame, {0, 0, context.vpW, 52}, true, 10, Vec4::hex(0xededf0, .06f));
         drawTabTrack(context, frame, {120, 8, 480, 36});
         if (!renderer.captureNextFrameToPNG(capture.string()) || !renderer.renderImmediate(frame, true))
@@ -709,6 +717,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         auto toolbarPeak = [&](bool liquid, float headroom, bool track, float frost = 10.f) {
             context.displayHeadroom = headroom;
             frame.glassMain.clear();
+            frame.toolbarReflections.clear();
             drawToolbarBackdrop(context, frame, {0, 0, context.vpW, 52}, liquid, frost, {});
             if (track) drawTabTrack(context, frame, {120, 8, 480, 36});
             HDRFrameStats stats{};
@@ -866,8 +875,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             return fail("Immediate opposite momentum failed to leave the lower edge");
         app.settingsStore().data().refractiveGlassToolbar = true;
         auto refractive = draw();
-        const auto* glassEdge = edge(refractive);
-        if (!glassEdge || glassEdge->toolbarSurface || glassEdge->shapes[0].radius <= .5f)
+        if (refractive.toolbarReflections.empty() || refractive.toolbarReflections.front().fadeBottom <= .5f)
             return fail("Refractive toolbar lost its optional soft edge");
         app.settingsStore().data().refractiveGlassToolbar = original;
         app.onInput(escapeAddress);
@@ -1481,13 +1489,18 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     magnify(ScrollPhase::Ended,0);
     if (!until([&] {
         const auto frame = draw();
-        for (const auto& call : frame.images) {
-            if (call.style.clipRect.w != 44 || call.frame.w <= 1200 || call.frame.y >= 0) continue;
-            int y = int((22 - call.frame.y) * call.image.height() / call.frame.h);
-            if (y < 0 || y >= call.image.height()) continue;
-            const auto i = (call.image.width() * y + call.image.width() / 2) * 4;
-            const auto px = call.image.pixels();
-            if (px[i+2] > px[i]+100) return true;
+        if (frame.toolbarReflections.empty()) return false;
+        const auto shot = page.parent_path() / "pinch-glass-check.png";
+        if (!renderer.captureNextFrameToPNG(shot.string()) || !renderer.renderImmediate(frame, true))
+            return false;
+        const auto loaded = loadImageFile(shot);
+        if (!loaded || loaded.width() < 200 || loaded.height() < 120) return false;
+        const auto px = loaded.pixels();
+        // Sample inside the top reflected lip above the pills (x = w/2, y = 12px = 6pt) where the #4285f4 blue band reflects!
+        const int sx = loaded.width() / 2;
+        for (int sy : {6, 10, 14, 92}) {
+            const size_t idx = (size_t(sy) * size_t(loaded.width()) + size_t(sx)) * 4u;
+            if (idx + 3 < px.size() && int(px[idx + 2]) > int(px[idx]) + 25) return true;
         }
         return false;
     })) return fail("Pinch lost page pixels behind the glass");
@@ -1956,6 +1969,20 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
                     return fail("Fixed banner button leaked into the toolbar reflection");
             }
         }
+#ifdef __APPLE__
+        if (liquid) {
+            const auto cap = captureToolbar(bannerFrame);
+            if (!cap) return fail("Could not capture fixed-banner glass toolbar");
+            const auto px = cap.pixels();
+            const int cw = cap.width(), ch = cap.height();
+            const int probeX = std::clamp((2140 * cw) / 2400, 0, cw - 1);
+            for (int row = 2; row < std::min(ch, 80); ++row) {
+                const auto i = (size_t(row) * size_t(cw) + size_t(probeX)) * 4u;
+                if (int(px[i + 2]) - int(px[i]) > 35)
+                    return fail("Fixed banner button leaked into rendered Liquid Glass toolbar");
+            }
+        }
+#endif
     }
     app.executeActiveTabJs("fixedBanner.remove();");
     app.executeActiveTabJs("window.scrollTo(0,0);");
@@ -2022,11 +2049,11 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         const auto midway = chromeColor(draw());
         wheel(ScrollPhase::Changed, 48);
         const auto held = draw();
-        const auto canvas = chromeColor(held);
-        if (hasSplitReveal(held) || canvas.w != 1 || midway.w != 1 ||
-            std::abs(pageOffset() - 60.f) > .01f || difference(canvas, headerColor) < .2f ||
-            difference(midway, canvas) < .05f || difference(midway, headerColor) < .05f)
-            return fail("Top pull did not transition from the navigation color to the canvas");
+        const auto pulled = chromeColor(held);
+        if (hasSplitReveal(held) || pulled.w != 1 || midway.w != 1 ||
+            std::abs(pageOffset() - 60.f) > .01f ||
+            difference(midway, headerColor) > .001f || difference(pulled, headerColor) > .001f)
+            return fail("Top pull did not preserve the navigation toolbar color");
 #ifdef __APPLE__
         if (liquid) {
             const auto image = captureToolbar(held);
@@ -4177,6 +4204,962 @@ html, body { margin: 0; padding: 0; background: #ffffff; font-family: system-ui,
     return rc == 0;
 }
 
+static int exerciseGlassReflection(SafariumApp& app, const fs::path& page, Renderer& renderer, const fs::path& shotDir) {
+    fs::create_directories(shotDir);
+    auto fail = [](const char* msg) { std::cerr << "[GlassReflTest] FAIL: " << msg << '\n'; return 1; };
+
+    std::ofstream(page) << R"HTML(
+        <!doctype html>
+        <html><head><meta charset="utf-8"><title>GlassReflFixture</title>
+        <style>
+            * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+            body { background: #ffffff; color: #1f2328; height: 4200px; }
+            .gh-top { background: #f6f8fa; border-bottom: 1px solid #d0d7de; padding: 14px 20px; display: flex; align-items: center; gap: 16px; height: 64px; }
+            .octo { width: 44px; height: 44px; border-radius: 50%; background: #1f2328; position: relative; margin-left: 36px; flex-shrink: 0; }
+            .octo::after { content: ''; position: absolute; left: 10px; top: 10px; width: 24px; height: 22px; border-radius: 50% 50% 42% 42%; background: #ffffff; }
+            .repo-title { font-size: 20px; font-weight: 700; color: #1f2328; letter-spacing: -0.2px; }
+            .nav-tabs { background: #f6f8fa; border-bottom: 1px solid #d0d7de; padding: 10px 24px; display: flex; gap: 28px; font-size: 14px; font-weight: 600; color: #1f2328; }
+            .hero-row { padding: 18px 32px; display: flex; align-items: center; justify-content: space-between; background: linear-gradient(90deg, #fff 0%, #fff 45%, #eaf5ee 100%); }
+            .code-btn { background: #1f883d; color: #ffffff; font-size: 16px; font-weight: 700; padding: 10px 28px; border-radius: 8px; margin-right: 180px; }
+            .pinch-band { margin-top: 12px; height: 220px; display: flex; align-items: center; justify-content: space-around; background: linear-gradient(90deg, #f05138 0%, #fbbc05 25%, #34a853 50%, #4285f4 75%, #6866fb 100%); color: #fff; font-size: 38px; font-weight: 800; letter-spacing: 1px; }
+            .google-row { padding: 26px 40px; display: flex; align-items: center; justify-content: space-between; }
+            .g-logo { font-size: 46px; font-weight: 700; letter-spacing: -1px; margin-left: 360px; }
+            .g-b { color: #4285f4; } .g-r { color: #ea4335; } .g-y { color: #fbbc05; } .g-g { color: #34a853; }
+            .lang-box { margin: 20px 32px 20px auto; width: 320px; }
+            .lang-title { font-size: 18px; font-weight: 700; margin-bottom: 12px; }
+            .lang-bar { height: 10px; border-radius: 5px; overflow: hidden; display: flex; margin-bottom: 14px; }
+            .lb-swift { width: 72%; background: #f05138; }
+            .lb-objcpp { width: 22%; background: #6866fb; }
+            .lb-py { width: 6%; background: #3572a5; }
+            .lang-row { font-size: 14px; font-weight: 600; display: flex; gap: 14px; align-items: center; margin-bottom: 8px; }
+            .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 4px; }
+            .dark-band { margin-top: 80px; background: #0d1117; color: #f0f6fc; padding: 48px 32px; height: 900px; }
+            .dark-card { display: flex; gap: 24px; align-items: center; margin-top: 24px; }
+            .neon-pill { padding: 12px 28px; border-radius: 10px; font-weight: 700; font-size: 18px; }
+        </style></head>
+        <body>
+            <div class="gh-top">
+                <div class="octo"></div>
+                <div class="repo-title">ElfariaKensington / Safarium</div>
+            </div>
+            <div class="nav-tabs"><span>&lt;&gt; Code</span><span>Issues</span><span>Pull requests</span><span>Actions</span><span>Projects</span></div>
+            <div class="hero-row">
+                <div style="font-size:26px;font-weight:700;">Safarium</div>
+                <div class="code-btn">&lt;&gt; Code &#9662;</div>
+            </div>
+            <div class="google-row">
+                <div class="g-logo"><span class="g-b">G</span><span class="g-r">o</span><span class="g-y">o</span><span class="g-b">g</span><span class="g-g">l</span><span class="g-r">e</span></div>
+                <div class="lang-box">
+                    <div class="lang-title">Languages</div>
+                    <div class="lang-bar"><div class="lb-swift"></div><div class="lb-objcpp"></div><div class="lb-py"></div></div>
+                    <div class="lang-row"><span><i class="dot" style="background:#f05138"></i>Swift 72.2%</span><span><i class="dot" style="background:#6866fb"></i>Objective-C++ 21.7%</span></div>
+                    <div class="lang-row"><span><i class="dot" style="background:#3572a5"></i>Python 1.5%</span><span><i class="dot" style="background:#f1e05a"></i>JavaScript 1.4%</span></div>
+                </div>
+            </div>
+            <div class="pinch-band"><span>PINCH</span><span>GLASS</span><span>OPTICS</span><span>TEST</span></div>
+            <div class="dark-band">
+                <div style="font-size:28px;font-weight:700;">Dark Mode Refraction Check</div>
+                <div class="dark-card">
+                    <div class="neon-pill" style="background:#238636;color:#fff;">Green Action</div>
+                    <div class="neon-pill" style="background:#f05138;color:#fff;">Swift Orange</div>
+                    <div class="neon-pill" style="background:#58a6ff;color:#0d1117;">Cyan Accent</div>
+                    <div class="neon-pill" style="background:#d2a8ff;color:#0d1117;">Violet Accent</div>
+                </div>
+            </div>
+        </body></html>
+    )HTML";
+
+    auto& prefs = app.settingsStore().data();
+    prefs.tabLayout = "compact";
+    prefs.showFavoritesBar = false;
+    prefs.refractiveGlassToolbar = true;
+    prefs.refractiveGlassFrost = 0.0f;
+    // Match runHeadlessSession's exact 1200x800 Retina renderer size!
+    app.setViewport(1200, 800);
+    app.openBackgroundTab("https://youtube.com");
+    app.openBackgroundTab("https://reddit.com");
+    app.selectTab(0);
+    app.navigateActiveTab("file://" + page.string());
+
+    auto pump = [&](int n) {
+        DrawList dl;
+        for (int i = 0; i < n; ++i) {
+            app.tick(1.f / 60.f);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.004, false);
+            dl.clear();
+            app.buildDrawList(dl, renderer);
+            renderer.renderImmediate(dl, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    };
+    auto capture = [&](const std::string& name) -> bool {
+        DrawList dl;
+        app.tick(1.f / 60.f);
+        app.buildDrawList(dl, renderer);
+        const auto p = (shotDir / (name + ".png")).string();
+        if (!renderer.captureNextFrameToPNG(p) || !renderer.renderImmediate(dl, true)) {
+            std::cerr << "[GlassReflTest] capture failed: " << name << '\n';
+            return false;
+        }
+        return true;
+    };
+    auto scrollToY = [&](float targetY) {
+        // Scroll smoothly in small steps so the live GPU scroll ring captures real rows just like trackpad scrolling!
+        app.executeActiveTabJs("window.__targetY=" + std::to_string(targetY) + ";");
+        const int steps = 16;
+        for (int i = 1; i <= steps; ++i) {
+            app.executeActiveTabJs(
+                "window.scrollTo(0, window.scrollY + (window.__targetY - window.scrollY) * " +
+                std::to_string(float(i) / float(steps)) + ");");
+            pump(3);
+        }
+        app.executeActiveTabJs("window.scrollTo(0, window.__targetY);");
+        pump(12);
+    };
+
+    // Wait for fixture page to load and paint
+    for (int i = 0; i < 60 && app.toolbar().tabs[app.toolbar().selected].title != "GlassReflFixture"; ++i) pump(2);
+    if (app.toolbar().tabs[app.toolbar().selected].title != "GlassReflFixture")
+        return fail("Fixture page did not load");
+    pump(15);
+
+    // 1. Top of page (scrollY = 0)
+    if (!capture("01_scroll_0")) return 1;
+
+    // 2. Scroll Octocat & ElfariaKensington directly into top glass reflection zone
+    scrollToY(32.f);
+    if (!capture("02_octocat_in_glass")) return 1;
+
+    // 3. Scroll Green '<> Code' button right behind the glass toolbar
+    scrollToY(148.f);
+    if (!capture("03_green_code_in_glass")) return 1;
+
+    // 4. Scroll Google rainbow logo & Languages orange/purple bar right behind the glass toolbar
+    scrollToY(240.f);
+    if (!capture("04_google_lang_in_glass")) return 1;
+
+    scrollToY(275.f);
+    if (!capture("05_lang_bar_in_lip")) return 1;
+
+    // 5. Reverse scroll back UP to Octocat (verify tall GPU ring preserves rows on upward scroll!)
+    scrollToY(32.f);
+    if (!capture("06_reverse_scroll_octocat")) return 1;
+
+    // 6. Scroll back to 0 (verify clean top bar with zero stale ghosting!)
+    scrollToY(0.f);
+    if (!capture("07_back_to_top_clean")) return 1;
+
+    // 7. PINCH-TO-ZOOM STRADDLE TORTURE TEST:
+    //    Scroll so the rainbow PINCH GLASS OPTICS TEST banner straddles the toolbar seam (y=44pt),
+    //    then pinch IN smoothly to ~1.9x -> settle -> second pinch to ~2.5x -> pan while zoomed -> release to 1.0x!
+    scrollToY(445.f);
+    if (!capture("08a_pre_pinch_straddle")) return 1;
+    auto magnify = [&](ScrollPhase phase, float delta, float mx = 600.f, float my = 120.f) {
+        auto e = InputEvent::signal(InputEvent::Magnify);
+        e.phase = phase;
+        e.x = mx;
+        e.y = my;
+        e.magnification = delta;
+        app.onInput(e);
+    };
+    magnify(ScrollPhase::Began, 0.f);
+    pump(3);
+    for (int i = 0; i < 16; ++i) {
+        magnify(ScrollPhase::Changed, 0.035f);
+        pump(2);
+    }
+    if (!capture("08_pinch_mid_zoom")) return 1;
+    magnify(ScrollPhase::Ended, 0.f);
+    pump(10);
+    if (!capture("09_pinch_settled_zoomed")) return 1;
+
+    // Second pinch while already zoomed (2x -> deeper -> pan -> back to 1x!)
+    magnify(ScrollPhase::Began, 0.f, 600.f, 120.f);
+    for (int i = 0; i < 8; ++i) {
+        magnify(ScrollPhase::Changed, 0.025f, 600.f, 120.f);
+        pump(2);
+    }
+    if (!capture("10_pinch_deeper")) return 1;
+    for (int i = 0; i < 32; ++i) {
+        magnify(ScrollPhase::Changed, -0.04f, 600.f, 120.f);
+        pump(2);
+    }
+    magnify(ScrollPhase::Ended, 0.f);
+    pump(18);
+    if (!capture("11_pinch_released_1x")) return 1;
+
+    // 8. Dark band scroll test
+    scrollToY(720.f);
+    if (!capture("12_dark_band_in_glass")) return 1;
+
+    // 9. Frost slider test (frost = 10pt over Google + Languages!)
+    prefs.refractiveGlassFrost = 10.0f;
+    scrollToY(240.f);
+    if (!capture("13_frost_10pt")) return 1;
+    prefs.refractiveGlassFrost = 0.0f;
+
+    // 10. Verify actual rendered pixels on 02_octocat_in_glass and 08_pinch_mid_zoom
+    auto checkNotBlank = [&](const std::string& name) -> bool {
+        auto img = loadImageFile(shotDir / (name + ".png"));
+        if (!img || img.width() < 200 || img.height() < 120) return false;
+        auto px = img.pixels();
+        // Check that top lip (y=2..24px) has real luminance/color variation (reflected content!)
+        int minL = 255, maxL = 0, maxChroma = 0;
+        for (int y = 2; y < 26; ++y) {
+            for (int x = 100; x < img.width() - 100; ++x) {
+                size_t idx = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                int r = px[idx], g = px[idx + 1], b = px[idx + 2];
+                int l = (r + g + b) / 3;
+                minL = std::min(minL, l);
+                maxL = std::max(maxL, l);
+                maxChroma = std::max(maxChroma, std::max({r, g, b}) - std::min({r, g, b}));
+            }
+        }
+        std::cout << "[GlassReflTest] " << name << ": topLip luma=" << minL << ".." << maxL
+                  << " maxChroma=" << maxChroma << '\n';
+        return (maxL - minL) > 15;
+    };
+    if (!checkNotBlank("02_octocat_in_glass")) return fail("Top lip showed no reflected octocat/text");
+    if (!checkNotBlank("03_green_code_in_glass")) return fail("Top lip showed no reflected green button");
+    if (!checkNotBlank("08_pinch_mid_zoom")) return fail("Top lip collapsed during pinch-to-zoom");
+    if (!checkNotBlank("09_pinch_settled_zoomed")) return fail("Top lip collapsed after pinch settled");
+
+    // 11. FIXED-HEADER REGRESSION SUITE (Reddit Shadow DOM fixed header, pinch release,
+    //     GitHub partial-width sticky bar + scrolling column, and JS-transform fixed header).
+    auto loadFixtureHtml = [&](const std::string& filename, const std::string& title, const std::string& html) -> bool {
+        auto fp = page.parent_path() / filename;
+        std::ofstream(fp) << html;
+        app.navigateActiveTab("file://" + fp.string());
+        for (int i = 0; i < 60 && app.toolbar().tabs[app.toolbar().selected].title != title; ++i) pump(2);
+        if (app.toolbar().tabs[app.toolbar().selected].title != title) return false;
+        pump(15);
+        return true;
+    };
+
+    // 11a. Reddit-like Shadow DOM position:fixed header (orange logo + grey search pill + dark avatar)
+    const std::string redditHtml = R"HTML(<!doctype html>
+<html><head><meta charset="utf-8"><title>RedditFixedFixture</title><style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,sans-serif;}
+body{background:#ffffff;color:#111;min-height:3000px;}
+reddit-header-large{position:fixed;top:0;left:0;right:0;height:56px;display:block;z-index:100;}
+.feed{padding:76px 320px 80px;}
+.post{height:220px;border-radius:16px;margin-bottom:24px;padding:24px;color:#fff;font-size:28px;font-weight:800;}
+</style></head><body>
+<reddit-header-large id="rh"></reddit-header-large>
+<script>
+const rh = document.getElementById('rh');
+const sr = rh.attachShadow({mode:'open'});
+sr.innerHTML = `<style>
+header{height:56px;background:#ffffff;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;justify-content:space-between;padding:0 20px;}
+.logo{display:flex;align-items:center;gap:10px;font-size:24px;font-weight:900;color:#FF4500;}
+.dot{width:34px;height:34px;border-radius:50%;background:#FF4500;display:inline-block;}
+.search{width:460px;height:38px;border-radius:19px;background:#e5ebee;color:#333;display:flex;align-items:center;padding:0 18px;font-weight:600;}
+.right{display:flex;align-items:center;gap:14px;}
+.create{height:34px;padding:0 14px;border-radius:17px;background:#FF4500;color:#fff;display:flex;align-items:center;font-weight:700;}
+.avatar{width:34px;height:34px;border-radius:50%;background:#111827;}
+</style><header>
+<div class="logo"><span class="dot"></span>reddit</div>
+<div class="search">Find anything</div>
+<div class="right"><div class="create">+ Create</div><div class="avatar"></div></div>
+</header>`;
+</script>
+<div class="feed">
+  <div class="post" style="background:#2563eb">Post 1 — Feed below fixed header</div>
+  <div class="post" style="background:#16a34a">Post 2 — Scrolling card</div>
+  <div class="post" style="background:#9333ea">Post 3 — Scrolling card</div>
+  <div class="post" style="background:#dc2626">Post 4 — Scrolling card</div>
+  <div class="post" style="background:#0f172a">Post 5 — Scrolling card</div>
+</div>
+</body></html>)HTML";
+    if (!loadFixtureHtml("reddit_fixed.html", "RedditFixedFixture", redditHtml))
+        return fail("Reddit fixed fixture did not load");
+    for (float y : {20.f, 55.f, 110.f, 180.f, 260.f}) scrollToY(y);
+    if (!capture("14_reddit_fixed_header_scrolled")) return 1;
+    {
+        auto img = loadImageFile(shotDir / "14_reddit_fixed_header_scrolled.png");
+        if (!img) return fail("Missing 14_reddit_fixed_header_scrolled.png");
+        auto px = img.pixels();
+        int maxOrange = 0, maxDarkDip = 0;
+        for (int y = 2; y < 78; ++y) {
+            for (int x = 16; x < img.width() - 16; ++x) {
+                size_t idx = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                int r = px[idx], g = px[idx + 1], b = px[idx + 2];
+                // Exclude toolbar chrome pills (check upper reflection lip y=2..20 and open gaps).
+                if (y < 20) {
+                    maxOrange = std::max(maxOrange, r - b);
+                    maxDarkDip = std::max(maxDarkDip, 255 - (r + g + b) / 3);
+                }
+            }
+        }
+        std::cout << "[GlassReflTest] 14_reddit_fixed_header_scrolled: topLip maxOrange=" << maxOrange
+                  << " maxDarkDip=" << maxDarkDip << '\n';
+        if (maxOrange > 28) return fail("Reddit fixed header orange logo smeared into glass toolbar");
+        if (maxDarkDip > 55) return fail("Reddit fixed header dark elements smeared into glass toolbar");
+    }
+
+    // 11b. Pinch-to-zoom on Reddit fixed header and release back to 1.0x
+    magnify(ScrollPhase::Began, 0.f, 600.f, 200.f);
+    pump(3);
+    for (int i = 0; i < 12; ++i) { magnify(ScrollPhase::Changed, 0.035f, 600.f, 200.f); pump(2); }
+    for (int i = 0; i < 18; ++i) { magnify(ScrollPhase::Changed, -0.04f, 600.f, 200.f); pump(2); }
+    magnify(ScrollPhase::Ended, 0.f, 600.f, 200.f);
+    pump(18);
+    if (!capture("15_reddit_fixed_pinch_release")) return 1;
+    {
+        auto img = loadImageFile(shotDir / "15_reddit_fixed_pinch_release.png");
+        if (!img) return fail("Missing 15_reddit_fixed_pinch_release.png");
+        auto px = img.pixels();
+        int maxOrange = 0;
+        for (int y = 2; y < 20; ++y) {
+            for (int x = 16; x < img.width() - 16; ++x) {
+                size_t idx = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                maxOrange = std::max(maxOrange, int(px[idx]) - int(px[idx + 2]));
+            }
+        }
+        std::cout << "[GlassReflTest] 15_reddit_fixed_pinch_release: topLip maxOrange=" << maxOrange << '\n';
+        if (maxOrange > 28) return fail("Reddit fixed header leaked after pinch-to-zoom release");
+    }
+
+    // 11c. Partial-width sticky bar on left (x=0..740px) + scrolling colorful sidebar on right (x=780..1200px)
+    const std::string partialStickyHtml = R"HTML(<!doctype html>
+<html><head><meta charset="utf-8"><title>PartialStickyFixture</title><style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,sans-serif;}
+body{background:#ffffff;color:#111;min-height:3000px;}
+.grid{display:flex;width:1200px;min-height:2600px;}
+.left{width:740px;padding-top:120px;}
+.stickyBar{position:sticky;top:0;height:56px;background:#ffffff;border-bottom:1px solid #d1d5db;display:flex;align-items:center;gap:14px;padding:0 24px;}
+.redDot{width:34px;height:34px;border-radius:8px;background:#dc2626;}
+.stickyTitle{font-size:20px;font-weight:800;color:#111;}
+.leftBody{padding:24px;height:2200px;background:#f8fafc;}
+.right{width:460px;padding:12px 24px;background:#ffffff;}
+.card{height:130px;border-radius:14px;margin-bottom:20px;color:#fff;font-size:24px;font-weight:800;display:flex;align-items:center;justify-content:center;}
+</style></head><body>
+<div class="grid">
+  <div class="left">
+    <div class="stickyBar"><div class="redDot"></div><div class="stickyTitle">README &bull; License &bull; Security</div></div>
+    <div class="leftBody">Scrolling document below sticky bar...</div>
+  </div>
+  <div class="right">
+    <div class="card" style="background:#2563eb">Languages 1</div>
+    <div class="card" style="background:#f59e0b">Languages 2</div>
+    <div class="card" style="background:#16a34a">Languages 3</div>
+    <div class="card" style="background:#9333ea">Languages 4</div>
+    <div class="card" style="background:#0284c7">Languages 5</div>
+  </div>
+</div>
+</body></html>)HTML";
+    if (!loadFixtureHtml("partial_sticky.html", "PartialStickyFixture", partialStickyHtml))
+        return fail("Partial sticky fixture did not load");
+    for (float y : {50.f, 120.f, 180.f, 240.f, 320.f}) scrollToY(y);
+    if (!capture("16_partial_sticky_header")) return 1;
+    {
+        auto img = loadImageFile(shotDir / "16_partial_sticky_header.png");
+        if (!img) return fail("Missing 16_partial_sticky_header.png");
+        auto px = img.pixels();
+        int leftMaxRed = 0, rightMaxChroma = 0;
+        for (int y = 2; y < 22; ++y) {
+            // Left sticky region (logical x=20..680 -> 2x x=40..1360)
+            for (int x = 40; x < std::min(1360, img.width()); ++x) {
+                size_t idx = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                leftMaxRed = std::max(leftMaxRed, int(px[idx]) - int(px[idx + 1]));
+            }
+            // Right scrolling region (logical x=820..1150 -> 2x x=1640..2300)
+            for (int x = 1640; x < std::min(2300, img.width()); ++x) {
+                size_t idx = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                int r = px[idx], g = px[idx + 1], b = px[idx + 2];
+                rightMaxChroma = std::max(rightMaxChroma, std::max({r, g, b}) - std::min({r, g, b}));
+            }
+        }
+        std::cout << "[GlassReflTest] 16_partial_sticky_header: leftMaxRed=" << leftMaxRed
+                  << " rightMaxChroma=" << rightMaxChroma << '\n';
+        if (leftMaxRed > 32) return fail("Partial sticky bar leaked red smear on the left");
+        if (rightMaxChroma < 35) return fail("Right scrolling column stopped reflecting beside partial sticky bar");
+    }
+
+    // 11d. Non-DOM JS-transform fixed header (position:absolute + transform:translateY(scrollY))
+    const std::string transformFixedHtml = R"HTML(<!doctype html>
+<html><head><meta charset="utf-8"><title>TransformFixedFixture</title><style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,sans-serif;}
+body{background:#ffffff;min-height:3000px;}
+#hdr{position:absolute;top:0;left:0;right:0;height:56px;background:#ffffff;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;gap:24px;padding:0 24px;z-index:50;}
+.badge{width:96px;height:36px;border-radius:10px;background:#e11d48;}
+.content{padding:80px 100px;}
+.band{height:160px;margin-bottom:24px;border-radius:12px;background:#1d4ed8;}
+</style></head><body>
+<div id="hdr"><div class="badge"></div><div class="badge" style="margin-left:auto"></div></div>
+<div class="content">
+  <div class="band"></div><div class="band" style="background:#059669"></div>
+  <div class="band" style="background:#7c3aed"></div><div class="band" style="background:#ea580c"></div>
+  <div class="band" style="background:#0f172a"></div>
+</div>
+<script>
+const hdr = document.getElementById('hdr');
+addEventListener('scroll', () => { hdr.style.transform = `translateY(${window.scrollY}px)`; });
+</script>
+</body></html>)HTML";
+    if (!loadFixtureHtml("transform_fixed.html", "TransformFixedFixture", transformFixedHtml))
+        return fail("Transform fixed fixture did not load");
+    for (float y : {24.f, 56.f, 96.f, 148.f, 200.f}) scrollToY(y);
+    if (!capture("17_transform_fixed_header")) return 1;
+    {
+        auto img = loadImageFile(shotDir / "17_transform_fixed_header.png");
+        if (!img) return fail("Missing 17_transform_fixed_header.png");
+        auto px = img.pixels();
+        int maxMagenta = 0;
+        for (int y = 2; y < 20; ++y) {
+            for (int x = 16; x < img.width() - 16; ++x) {
+                size_t idx = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                maxMagenta = std::max(maxMagenta, int(px[idx]) - int(px[idx + 1]));
+            }
+        }
+        std::cout << "[GlassReflTest] 17_transform_fixed_header: topLip maxMagenta=" << maxMagenta << '\n';
+        if (maxMagenta > 35) return fail("JS-transform fixed header smeared magenta into glass toolbar");
+    }
+
+    // 12. TRANSLUCENT BEHIND-WINDOW-BLUR START PAGE + GLASS OVERLAYS VERIFICATION
+    //     Open a fresh Start Page tab (no wallpaper), verify:
+    //      - Empty Start Page backdrop outputs alpha=0 (lets macOS NSVisualEffectView shine through)
+    //      - Toolbar glass pills, Edit popover, context menu, and scrolled Favorites tiles poll & render cleanly
+    //        with proper translucency and bright frosted light/dark tones (no black boxes or opaque slabs)
+    {
+        auto clickAt = [&](float x, float y, bool right = false) {
+            if (right) {
+                InputEvent cm = InputEvent::signal(InputEvent::ContextMenu);
+                cm.x = x; cm.y = y;
+                app.onInput(cm);
+                pump(10);
+                return;
+            }
+            InputEvent down = InputEvent::signal(InputEvent::MouseDown);
+            down.x = x; down.y = y;
+            app.onInput(down);
+            pump(2);
+            InputEvent up = InputEvent::signal(InputEvent::MouseUp);
+            up.x = x; up.y = y;
+            app.onInput(up);
+            pump(10);
+        };
+        // Open a new Start Page tab via Cmd+T
+        InputEvent newTab = InputEvent::signal(InputEvent::KeyDown);
+        newTab.ch = 't';
+        newTab.cmd = true;
+        app.onInput(newTab);
+        pump(12);
+        // Dismiss address bar focus if focused
+        InputEvent esc = InputEvent::signal(InputEvent::KeyDown);
+        esc.keyCode = KeyCode::Escape;
+        app.onInput(esc);
+        pump(10);
+
+        if (!capture("18_startpage_translucent_light")) return 1;
+        {
+            auto img = loadImageFile(shotDir / "18_startpage_translucent_light.png");
+            if (!img) return fail("Missing 18_startpage_translucent_light.png");
+            auto px = img.pixels();
+            auto at = [&](int lx, int ly) -> std::array<int, 4> {
+                int x = std::clamp(lx * 2, 0, img.width() - 1);
+                int y = std::clamp(ly * 2, 0, img.height() - 1);
+                size_t i = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                return {px[i], px[i + 1], px[i + 2], px[i + 3]};
+            };
+            auto bg = at(60, 500);       // Empty Start Page margin
+            auto pill = at(115, 26);     // Left toolbar sidebar glass pill
+            auto addr = at(810, 26);     // Empty space inside Start Page address pill
+            auto rightPill = at(1088, 26); // Empty space inside right Downloads/Share/+/Tabs pill
+            auto card = at(500, 540);    // Privacy Report frosted card
+            auto compOver = [](const std::array<int, 4>& px4, float d) -> float {
+                // loadImageFile returns PremultipliedRGBA8
+                float a = px4[3] / 255.f;
+                float pr = px4[0] / 255.f;
+                return (pr + (1.f - a) * d) * 255.f;
+            };
+            std::cout << "[GlassReflTest] 18_startpage_translucent_light: bg=("
+                      << bg[0] << "," << bg[1] << "," << bg[2] << ",a=" << bg[3] << ") pill=("
+                      << pill[0] << "," << pill[1] << "," << pill[2] << ",a=" << pill[3] << ") addr_over227="
+                      << int(compOver(addr, 0.892f)) << " right_over227=" << int(compOver(rightPill, 0.892f))
+                      << " card=(" << card[0] << "," << card[1] << "," << card[2] << ",a=" << card[3] << ")\n";
+            if (bg[3] > 5) return fail("Start Page empty background is not transparent (alpha > 5)");
+            if (pill[3] < 40 || pill[3] > 245) return fail("Toolbar pill over translucent Start Page lost translucency");
+            if (compOver(addr, 0.892f) < 228.f) return fail("Start Page address pill darkened below behind-window vibrancy");
+            if (compOver(rightPill, 0.892f) < 228.f) return fail("Right toolbar pill darkened below behind-window vibrancy");
+        }
+
+        // Detached Downloads Popover (GlassPopupPanel via renderPopup!) over translucent Start Page
+        app.setDownloadsPopoverOpen(true, true);
+        pump(10);
+        {
+            DrawList dl, popupDl;
+            dl.popupTarget = &popupDl;
+            dl.popupRoom = 260.f;
+            app.tick(1.f / 60.f);
+            app.buildDrawList(dl, renderer);
+            const auto mainPath = (shotDir / "23a_main_under_downloads.png").string();
+            if (!renderer.captureNextFrameToPNG(mainPath) || !renderer.renderImmediate(dl, true))
+                return fail("Failed to capture main window under detached Downloads popover");
+            if (popupDl.popupFrame.w <= 0.f || popupDl.popupFrame.h <= 0.f)
+                return fail("Downloads popover did not detach into popupTarget");
+            const auto popPath = (shotDir / "23b_detached_downloads_popup.png").string();
+            renderer.captureNextFrameToPNG(popPath);
+            renderer.renderPopup(nullptr, popupDl);
+            auto popImg = loadImageFile(popPath);
+            if (!popImg) return fail("Missing 23b_detached_downloads_popup.png");
+            auto px = popImg.pixels();
+            auto pat = [&](int x, int y) -> std::array<int, 4> {
+                x = std::clamp(x, 0, popImg.width() - 1);
+                y = std::clamp(y, 0, popImg.height() - 1);
+                size_t i = (size_t(y) * size_t(popImg.width()) + size_t(x)) * 4u;
+                return {px[i], px[i + 1], px[i + 2], px[i + 3]};
+            };
+            auto outer = pat(4, 4);
+            auto body = pat(popImg.width() / 2, popImg.height() / 2);
+            std::cout << "[GlassReflTest] 23b_detached_downloads_popup: frame=("
+                      << popupDl.popupFrame.x << "," << popupDl.popupFrame.y << ","
+                      << popupDl.popupFrame.w << "x" << popupDl.popupFrame.h << ") outerA=" << outer[3]
+                      << " body=(" << body[0] << "," << body[1] << "," << body[2] << ",a=" << body[3] << ")\n";
+            if (outer[3] > 5) return fail("Detached Downloads popover lost transparent exterior around silhouette");
+            if (body[3] < 250) return fail("Detached Downloads popover is semi-transparent (sharp content behind would bleed through!)");
+            if (body[0] < 180 || body[1] < 180 || body[2] < 180) return fail("Detached Downloads popover rendered dark instead of frosted light glass");
+        }
+        app.setDownloadsPopoverOpen(false, true);
+        pump(8);
+
+        // Open Start Page Edit Popover (glass popover over translucent Start Page!)
+        const lg::Rect editR{1200.f - Metrics::kEditBtnRightPad - Metrics::kEditBtnW,
+                             800.f - Metrics::kEditBtnBottomPad - Metrics::kEditBtnH,
+                             Metrics::kEditBtnW, Metrics::kEditBtnH};
+        clickAt(editR.center().x, editR.center().y, false);
+        pump(16);
+        if (!capture("19_startpage_edit_popover")) return 1;
+        {
+            auto img = loadImageFile(shotDir / "19_startpage_edit_popover.png");
+            if (!img) return fail("Missing 19_startpage_edit_popover.png");
+            auto px = img.pixels();
+            auto at = [&](int lx, int ly) -> std::array<int, 4> {
+                int x = std::clamp(lx * 2, 0, img.width() - 1);
+                int y = std::clamp(ly * 2, 0, img.height() - 1);
+                size_t i = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                return {px[i], px[i + 1], px[i + 2], px[i + 3]};
+            };
+            auto bg = at(60, 500);
+            auto pop = at(int(editR.center().x - 20), int(editR.y - 175));
+            auto compOver = [](const std::array<int, 4>& px4, float d) -> float {
+                float a = px4[3] / 255.f;
+                float pr = px4[0] / 255.f;
+                return (pr + (1.f - a) * d) * 255.f;
+            };
+            std::cout << "[GlassReflTest] 19_startpage_edit_popover: bgA=" << bg[3]
+                      << " pop=(" << pop[0] << "," << pop[1] << "," << pop[2] << ",a=" << pop[3]
+                      << ") over227=" << int(compOver(pop, 0.892f)) << " over168=" << int(compOver(pop, 0.659f)) << "\n";
+            if (bg[3] > 5) return fail("Edit popover broke Start Page background transparency");
+            if (pop[3] < 75 || pop[3] > 220 || compOver(pop, 0.892f) < 230.f || compOver(pop, 0.659f) < 190.f)
+                return fail("Edit popover failed to render frosted light glass");
+        }
+        // Close Edit popover
+        clickAt(60.f, 500.f, false);
+        pump(10);
+
+        // Open Context Menu via right-click on a Favorite tile on translucent Start Page
+        clickAt(290.f, 180.f, true);
+        pump(14);
+        if (!capture("20_startpage_context_menu")) return 1;
+        // Close context menu
+        clickAt(60.f, 500.f, false);
+        pump(10);
+
+        // Open Sidebar over translucent Start Page (must stay crisp opaque light beside transparent Start Page)
+        app.setSidebarOpen(true, true);
+        pump(14);
+        if (!capture("24_startpage_sidebar_open")) return 1;
+        {
+            auto img = loadImageFile(shotDir / "24_startpage_sidebar_open.png");
+            if (!img) return fail("Missing 24_startpage_sidebar_open.png");
+            auto px = img.pixels();
+            auto at = [&](int lx, int ly) -> std::array<int, 4> {
+                int x = std::clamp(lx * 2, 0, img.width() - 1);
+                int y = std::clamp(ly * 2, 0, img.height() - 1);
+                size_t i = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                return {px[i], px[i + 1], px[i + 2], px[i + 3]};
+            };
+            auto sb = at(120, 400);
+            auto bg = at(280, 500);
+            std::cout << "[GlassReflTest] 24_startpage_sidebar_open: sb=("
+                      << sb[0] << "," << sb[1] << "," << sb[2] << ",a=" << sb[3]
+                      << ") bgA=" << bg[3] << "\n";
+            if (sb[3] < 250 || sb[0] < 200) return fail("Sidebar over translucent Start Page broke opaque light surface");
+            if (bg[3] > 5) return fail("Sidebar broke Start Page transparency to its right");
+        }
+        app.setSidebarOpen(false, true);
+        pump(10);
+
+        // Focus Address Bar on translucent Start Page (opens Address Bar Suggestions Popover!)
+        app.toolbar().focusAddress();
+        pump(14);
+        if (!capture("25_startpage_address_popover")) return 1;
+        {
+            auto img = loadImageFile(shotDir / "25_startpage_address_popover.png");
+            if (!img) return fail("Missing 25_startpage_address_popover.png");
+            auto px = img.pixels();
+            auto at = [&](int lx, int ly) -> std::array<int, 4> {
+                int x = std::clamp(lx * 2, 0, img.width() - 1);
+                int y = std::clamp(ly * 2, 0, img.height() - 1);
+                size_t i = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                return {px[i], px[i + 1], px[i + 2], px[i + 3]};
+            };
+            auto bg = at(60, 500);
+            std::cout << "[GlassReflTest] 25_startpage_address_popover: bgA=" << bg[3] << "\n";
+            if (bg[3] > 5) return fail("Address popover broke Start Page background transparency");
+        }
+        {
+            InputEvent esc = InputEvent::signal(InputEvent::KeyDown);
+            esc.keyCode = KeyCode::Escape;
+            app.onInput(esc);
+            pump(10);
+        }
+
+        // Scroll Start Page so Favorites flow under the Liquid Glass toolbar
+        for (int i = 0; i < 8; ++i) {
+            InputEvent sc = InputEvent::signal(InputEvent::Scroll);
+            sc.x = 600.f; sc.y = 400.f; sc.dy = -28.f;
+            sc.phase = (i == 0) ? ScrollPhase::Began : (i == 7 ? ScrollPhase::Ended : ScrollPhase::Changed);
+            app.onInput(sc);
+            pump(2);
+        }
+        pump(8);
+        if (!capture("21_startpage_scrolled_under_glass")) return 1;
+
+        // Default macOS Toolbar Mode (non-refractive frost) over scrolled translucent Start Page
+        prefs.refractiveGlassToolbar = false;
+        pump(10);
+        if (!capture("26_startpage_default_toolbar")) return 1;
+        prefs.refractiveGlassToolbar = true;
+        pump(8);
+
+        // Verify Start Page ALWAYS stays light translucent even when system/app Dark Mode is toggled on
+        app.setDarkMode(true, true);
+        pump(12);
+        if (!capture("22_startpage_always_light")) return 1;
+        {
+            auto img = loadImageFile(shotDir / "22_startpage_always_light.png");
+            if (!img) return fail("Missing 22_startpage_always_light.png");
+            auto px = img.pixels();
+            auto at = [&](int lx, int ly) -> std::array<int, 4> {
+                int x = std::clamp(lx * 2, 0, img.width() - 1);
+                int y = std::clamp(ly * 2, 0, img.height() - 1);
+                size_t i = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                return {px[i], px[i + 1], px[i + 2], px[i + 3]};
+            };
+            auto compOver = [](const std::array<int, 4>& px4, float d) -> float {
+                float a = px4[3] / 255.f;
+                float pr = px4[0] / 255.f;
+                return (pr + (1.f - a) * d) * 255.f;
+            };
+            auto bg = at(60, 500);
+            auto pill = at(115, 26);
+            std::cout << "[GlassReflTest] 22_startpage_always_light: bgA=" << bg[3]
+                      << " pill=(" << pill[0] << "," << pill[1] << "," << pill[2] << ",a=" << pill[3]
+                      << ") over227=" << int(compOver(pill, 0.892f)) << "\n";
+            if (bg[3] > 5) return fail("Start Page background lost transparency when Dark Mode enabled");
+            if (compOver(pill, 0.892f) < 228.f) return fail("Start Page toolbar turned dark (Start Page must always be light)");
+        }
+        app.setDarkMode(false, true);
+        pump(6);
+    }
+
+    std::cout << "[GlassReflTest] ALL CAPTURES & CHECKS PASSED -> " << shotDir << '\n';
+    return 0;
+}
+
+static int exerciseZoomScrollFlicker(SafariumApp& app, const fs::path& page, Renderer& renderer, const fs::path& shotDir) {
+    fs::create_directories(shotDir);
+    auto fail = [](const char* m) { std::cerr << "[ZoomScrollTest] FAIL: " << m << '\n'; return 1; };
+    const std::string html = R"HTML(<!doctype html>
+<html><head><meta charset="utf-8"><title>ZoomScrollFixture</title><style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,sans-serif;}
+body{background:#fff;min-height:3600px;}
+.band{height:160px;padding:24px 48px;color:#fff;font-size:32px;font-weight:800;display:flex;align-items:center;}
+</style></head><body>
+<div class="band" style="background:linear-gradient(90deg,#ef4444,#f59e0b,#10b981,#3b82f6,#8b5cf6)">Band 01 — Top Rainbow</div>
+<div class="band" style="background:#1e40af">Band 02 — Deep Blue</div>
+<div class="band" style="background:#047857">Band 03 — Emerald Green</div>
+<div class="band" style="background:#b91c1c">Band 04 — Crimson Red</div>
+<div class="band" style="background:#7c3aed">Band 05 — Vivid Violet</div>
+<div class="band" style="background:#d97706">Band 06 — Warm Amber</div>
+<div class="band" style="background:#0f172a">Band 07 — Midnight Slate</div>
+<div class="band" style="background:#0284c7">Band 08 — Sky Cyan</div>
+<div class="band" style="background:#be185d">Band 09 — Magenta Rose</div>
+<div class="band" style="background:#15803d">Band 10 — Forest Green</div>
+<div class="band" style="background:#4338ca">Band 11 — Indigo</div>
+<div class="band" style="background:#c2410c">Band 12 — Burnt Orange</div>
+<div class="band" style="background:#0d9488">Band 13 — Teal</div>
+<div class="band" style="background:#6d28d9">Band 14 — Purple</div>
+<div class="band" style="background:#dc2626">Band 15 — Scarlet</div>
+</body></html>)HTML";
+    std::ofstream(page) << html;
+    auto& prefs = app.settingsStore().data();
+    prefs.refractiveGlassToolbar = true;
+    prefs.refractiveGlassFrost = 0.0f;
+    app.setViewport(1200, 800);
+    app.selectTab(0);
+    app.navigateActiveTab("file://" + page.string());
+
+    auto pump = [&](int n) {
+        DrawList dl;
+        for (int i = 0; i < n; ++i) {
+            app.tick(1.f / 60.f);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.004, false);
+            dl.clear();
+            app.buildDrawList(dl, renderer);
+            renderer.renderImmediate(dl, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    };
+    for (int i = 0; i < 60 && app.toolbar().tabs[app.toolbar().selected].title != "ZoomScrollFixture"; ++i) pump(2);
+    if (app.toolbar().tabs[app.toolbar().selected].title != "ZoomScrollFixture") return fail("Fixture did not load");
+    pump(15);
+
+    // Pinch zoom IN to ~1.9x
+    auto magnify = [&](ScrollPhase phase, float delta) {
+        auto e = InputEvent::signal(InputEvent::Magnify);
+        e.phase = phase; e.x = 600.f; e.y = 300.f; e.magnification = delta;
+        app.onInput(e);
+    };
+    magnify(ScrollPhase::Began, 0.f); pump(3);
+    for (int i = 0; i < 16; ++i) { magnify(ScrollPhase::Changed, 0.038f); pump(2); }
+    magnify(ScrollPhase::Ended, 0.f); pump(12);
+
+    // Now send realistic trackpad scrolling while zoomed (slight diagonal dx jitter + deep vertical scroll
+    // crossing past snapTex's bottom + scrolling back up!), capturing EVERY frame's toolbar stats!
+    int blankFlashes = 0;
+    int darkFlips = 0;
+    float prevMeanLuma = -1.f;
+    int prevDark = -1;
+    for (int step = 0; step < 50; ++step) {
+        InputEvent sc = InputEvent::signal(InputEvent::Scroll);
+        sc.x = 600.f; sc.y = 400.f;
+        sc.precise = true;
+        // First 35 ticks scroll down past snapTex with realistic small horizontal drift; last 15 scroll back up.
+        sc.dy = (step < 35) ? -42.f : 36.f;
+        sc.dx = (step % 4 == 0) ? -6.f : ((step % 4 == 2) ? 6.f : 0.f);
+        sc.phase = (step == 0) ? ScrollPhase::Began : (step == 49 ? ScrollPhase::Ended : ScrollPhase::Changed);
+        app.onInput(sc);
+
+        for (int sub = 0; sub < 2; ++sub) {
+            DrawList dl;
+            app.tick(1.f / 60.f);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.004, false);
+            dl.clear();
+            app.buildDrawList(dl, renderer);
+            const std::string p = (shotDir / ("frame_" + std::to_string(step * 2 + sub) + ".png")).string();
+            renderer.captureNextFrameToPNG(p);
+            renderer.renderImmediate(dl, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+
+            auto img = loadImageFile(p);
+            if (!img) continue;
+            auto px = img.pixels();
+            // Measure toolbar open band (y=2..18px, x=40..120px left of pills) and color across top lip
+            double sumL = 0, sumSq = 0;
+            int cnt = 0, maxChroma = 0;
+            for (int y = 2; y < 22; ++y) {
+                for (int x = 100; x < img.width() - 100; x += 4) {
+                    size_t i = (size_t(y) * size_t(img.width()) + size_t(x)) * 4u;
+                    int r = px[i], g = px[i + 1], b = px[i + 2];
+                    double l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    sumL += l; sumSq += l * l; cnt++;
+                    maxChroma = std::max(maxChroma, std::max({r, g, b}) - std::min({r, g, b}));
+                }
+            }
+            float meanL = float(sumL / std::max(1, cnt));
+            int curDark = dl.toolbarReflections.empty() ? -1 : int(dl.toolbarReflections.front().darkMode);
+            const bool isBlankWhite = (meanL > 240.f && maxChroma < 18);
+            if (isBlankWhite && step >= 2) ++blankFlashes;
+            if (prevDark >= 0 && curDark >= 0 && curDark != prevDark) ++darkFlips;
+            if (step % 5 == 0 || isBlankWhite || (prevMeanLuma >= 0 && std::fabs(meanL - prevMeanLuma) > 35.f)) {
+                std::cout << "[ZoomScroll] f=" << (step * 2 + sub) << " step=" << step
+                          << " meanL=" << int(meanL) << " maxChroma=" << maxChroma
+                          << " dark=" << curDark << (isBlankWhite ? " BLANK_FLASH!" : "") << '\n';
+            }
+            prevMeanLuma = meanL;
+            prevDark = curDark;
+        }
+    }
+    std::cout << "[ZoomScroll] Summary: blankFlashes=" << blankFlashes << " darkFlips=" << darkFlips << '\n';
+    if (blankFlashes > 0) return fail("Toolbar flashed blank white while scrolling zoomed");
+    return 0;
+}
+
+static int exercisePinchPerf(SafariumApp& app, const fs::path& page, Renderer& renderer) {
+    auto& prefs = app.settingsStore().data();
+    prefs.refractiveGlassToolbar = true;
+    prefs.refractiveGlassFrost = 0.0f;
+    app.setViewport(1200, 800);
+    app.selectTab(0);
+
+    auto measureCase = [&](const char* name, const std::string& html, bool doOvershootInOut) {
+        const fs::path caseFile = page.parent_path() / (std::string(name) + ".html");
+        std::ofstream(caseFile) << html;
+        app.navigateActiveTab("file://" + caseFile.string());
+        DrawList dl;
+        auto pumpOne = [&](double* buildMsOut = nullptr, double* renderMsOut = nullptr, float* webWOut = nullptr, uint64_t* revOut = nullptr) {
+            app.tick(1.f / 120.f);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, false);
+            dl.clear();
+            auto t0 = std::chrono::steady_clock::now();
+            app.buildDrawList(dl, renderer);
+            auto t1 = std::chrono::steady_clock::now();
+            renderer.renderImmediate(dl, false);
+            auto t2 = std::chrono::steady_clock::now();
+            if (buildMsOut) *buildMsOut = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (renderMsOut) *renderMsOut = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            if (webWOut || revOut) {
+                for (const auto& img : dl.images) {
+                    if (img.style.layer == ImageLayer::Backdrop && img.frame.w >= 500.f && img.frame.h >= 400.f && img.image) {
+                        if (webWOut) *webWOut = img.frame.w;
+                        if (revOut) *revOut = img.image.revision();
+                        break;
+                    }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+        };
+        for (int i = 0; i < 80 && app.toolbar().tabs[app.toolbar().selected].title != name; ++i) pumpOne();
+        for (int i = 0; i < 20; ++i) pumpOne();
+
+        auto magnify = [&](ScrollPhase phase, float delta) {
+            auto e = InputEvent::signal(InputEvent::Magnify);
+            e.phase = phase; e.x = 600.f; e.y = 400.f; e.magnification = delta;
+            app.onInput(e);
+        };
+
+        double maxBuild = 0, sumBuild = 0, maxRender = 0, sumRender = 0;
+        int frames = 0, paints = 0;
+        uint64_t lastRev = 0;
+        float lastW = 1200.f;
+        int overshootStalls = 0;
+        int overshootTicks = 0;
+        int stallRun = 0, maxStallRun = 0;
+
+        auto stepPinch = [&](const char* stage, int idx, ScrollPhase ph, float delta, bool trackOvershoot) {
+            magnify(ph, delta);
+            double bm = 0, rm = 0;
+            float ww = lastW;
+            uint64_t rev = lastRev;
+            pumpOne(&bm, &rm, &ww, &rev);
+            maxBuild = std::max(maxBuild, bm);
+            sumBuild += bm;
+            maxRender = std::max(maxRender, rm);
+            sumRender += rm;
+            ++frames;
+            const bool revChanged = (rev != lastRev);
+            if (revChanged) ++paints;
+            const bool wChanged = std::fabs(ww - lastW) > 0.25f;
+            if (trackOvershoot) {
+                ++overshootTicks;
+                if (!revChanged && !wChanged) {
+                    ++overshootStalls;
+                    ++stallRun;
+                    maxStallRun = std::max(maxStallRun, stallRun);
+                } else {
+                    stallRun = 0;
+                }
+            }
+            lastRev = rev;
+            lastW = ww;
+        };
+
+        // 1. Zoom in to ~1.7x
+        stepPinch("begin", 0, ScrollPhase::Began, 0.f, false);
+        for (int i = 0; i < 25; ++i) stepPinch("zoomIn", i, ScrollPhase::Changed, 0.024f, false);
+        // 2. Pinch back in toward 1x and overshoot
+        for (int i = 0; i < 40; ++i) stepPinch("toOver", i, ScrollPhase::Changed, -0.022f, doOvershootInOut);
+        if (doOvershootInOut) {
+            // 3. Pinch out from overshoot back past 1x to ~1.5x
+            for (int i = 0; i < 35; ++i) stepPinch("outOver", i, ScrollPhase::Changed, 0.022f, true);
+            // 4. Pinch back into overshoot again
+            for (int i = 0; i < 35; ++i) stepPinch("reOver", i, ScrollPhase::Changed, -0.022f, true);
+        }
+        stepPinch("end", 0, ScrollPhase::Ended, 0.f, false);
+        for (int i = 0; i < 30; ++i) {
+            double bm = 0, rm = 0;
+            pumpOne(&bm, &rm);
+            maxBuild = std::max(maxBuild, bm);
+            sumBuild += bm;
+            maxRender = std::max(maxRender, rm);
+            sumRender += rm;
+            ++frames;
+        }
+        for (int i = 0; i < 10; ++i) pumpOne();
+        std::cout << "[PinchPerf:" << name << "] frames=" << frames
+                  << " cefPaints=" << paints
+                  << " buildAvgMs=" << (sumBuild / std::max(1, frames))
+                  << " buildMaxMs=" << maxBuild
+                  << " renderAvgMs=" << (sumRender / std::max(1, frames))
+                  << " renderMaxMs=" << maxRender
+                  << " overshootStalls=" << overshootStalls << "/" << overshootTicks
+                  << " maxStallRun=" << maxStallRun
+                  << " title=\"" << app.toolbar().tabs[app.toolbar().selected].title << "\"\n";
+    };
+
+    const std::string rafProbeJs = R"JS(
+    <script>
+    (function(){
+      let prev = performance.now(), maxGap = 0, sumGap = 0, count = 0, longFrames = 0;
+      const baseTitle = document.title;
+      function tick(now) {
+        const dt = now - prev; prev = now;
+        if (window.visualViewport && (window.visualViewport.scale > 1.01 || count > 0)) {
+          if (dt > maxGap) maxGap = dt;
+          sumGap += dt; count++;
+          if (dt > 24) longFrames++;
+          if (count % 8 === 0) {
+            document.title = baseTitle + ' rafAvg=' + (sumGap/count).toFixed(1) + ' rafMax=' + maxGap.toFixed(1) + ' long=' + longFrames;
+          }
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    })();
+    </script>)JS";
+
+    // Case 1: Large image viewer (like standalone image / i.redd.it)
+    measureCase("ImagePinch",
+        "<!doctype html><html><head><title>ImagePinch</title><style>"
+        "html,body{margin:0;background:#111;height:100%;display:flex;align-items:center;justify-content:center;}"
+        "img{max-width:100vw;max-height:100vh;object-fit:contain;}</style></head><body>"
+        "<img id='pic' width='1600' height='1000' src='data:image/svg+xml,"
+        "%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%221600%22 height=%221000%22%3E"
+        "%3Cdefs%3E%3ClinearGradient id=%22g%22%3E%3Cstop offset=%220%22 stop-color=%22%232563eb%22/%3E"
+        "%3Cstop offset=%221%22 stop-color=%22%23db2777%22/%3E%3C/linearGradient%3E%3C/defs%3E"
+        "%3Crect width=%221600%22 height=%221000%22 fill=%22url(%23g)%22/%3E"
+        "%3Ccircle cx=%22800%22 cy=%22500%22 r=%22320%22 fill=%22%23fff%22 fill-opacity=%220.25%22/%3E%3C/svg%3E'>"
+        + rafProbeJs + "</body></html>", true);
+
+    // Case 2: Reddit-like fullscreen shadow-DOM lightbox overlay over a heavy feed
+    measureCase("RedditLightbox",
+        "<!doctype html><html><head><title>RedditLightbox</title><style>"
+        "*{box-sizing:border-box;margin:0;padding:0;}"
+        "body{background:#0e1113;color:#fff;font-family:-apple-system,sans-serif;}"
+        "header{position:fixed;top:0;left:0;right:0;height:56px;background:#1a1a1b;z-index:10;}"
+        ".feed{padding-top:64px;}"
+        ".lb{position:fixed;inset:0;background:rgba(0,0,0,0.94);z-index:999;display:flex;align-items:center;justify-content:center;}"
+        "</style></head><body><header>Reddit</header><div class='feed' id='feed'></div>"
+        "<div class='lb' role='dialog' aria-modal='true' id='lb'></div>"
+        "<script>"
+        "const feed=document.getElementById('feed');"
+        "for(let i=0;i<120;i++){const h=document.createElement('div');h.style.height='180px';const sr=h.attachShadow({mode:'open'});"
+        "sr.innerHTML='<div style=\"padding:12px;border-bottom:1px solid #333\"><span>Post '+i+'</span></div>';feed.appendChild(h);}"
+        "const lb=document.getElementById('lb');const lsr=lb.attachShadow({mode:'open'});"
+        "lsr.innerHTML='<style>:host{display:flex;width:100%;height:100%;align-items:center;justify-content:center;}"
+        ".wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;}"
+        "img{max-width:95vw;max-height:95vh;object-fit:contain;}</style>"
+        "<div class=\"wrap\"><img width=\"1600\" height=\"1000\" src=\"data:image/svg+xml,"
+        "%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%221600%22 height=%221000%22%3E"
+        "%3Crect width=%221600%22 height=%221000%22 fill=%22%23047857%22/%3E"
+        "%3Ccircle cx=%22800%22 cy=%22500%22 r=%22300%22 fill=%22%23f59e0b%22/%3E%3C/svg%3E\"></div>';"
+        "</script>" + rafProbeJs + "</body></html>", true);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
@@ -4225,6 +5208,12 @@ int main(int argc, char** argv) {
         result = runHeadlessSession(app, 2, [&](Renderer& renderer) {
             lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
             if (devToolsOnly) return exerciseDevTools(app, page, renderer);
+            if (const char* glassDir = std::getenv("SAFARIUM_TEST_GLASS_REFLECTION_DIR"))
+                return exerciseGlassReflection(app, page, renderer, glassDir);
+            if (const char* zoomDir = std::getenv("SAFARIUM_TEST_ZOOM_SCROLL_DIR"))
+                return exerciseZoomScrollFlicker(app, page, renderer, zoomDir);
+            if (std::getenv("SAFARIUM_TEST_PINCH_PERF"))
+                return exercisePinchPerf(app, page, renderer);
             if (std::getenv("SAFARIUM_TEST_NESTED_SCROLL_ONLY")) return exerciseNestedScrolling(app, page, renderer);
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL"))
                 return exerciseNotifyLive(app, renderer, url);

@@ -418,11 +418,20 @@ public:
                 "try { chrome.management.uninstallSelf({showConfirmDialog:false}); } catch (_) {}",
                 frame->GetURL(), 0);
             CefRefPtr<ExtensionAdminClient> self(this);
-            postCefDelayed([self, req] {
-                if (self->active_ && self->active_->request == req && self->selfUninstallReq_ == req &&
-                    self->browser_ && self->browser_->GetMainFrame())
-                    self->browser_->GetMainFrame()->LoadURL("chrome://extensions/");
-            }, 45);
+            class DelayedReloadTask final : public CefTask {
+                CefRefPtr<ExtensionAdminClient> self_;
+                int req_;
+            public:
+                DelayedReloadTask(CefRefPtr<ExtensionAdminClient> self, int req)
+                    : self_(std::move(self)), req_(req) {}
+                void Execute() override {
+                    if (self_->active_ && self_->active_->request == req_ && self_->selfUninstallReq_ == req_ &&
+                        self_->browser_ && self_->browser_->GetMainFrame())
+                        self_->browser_->GetMainFrame()->LoadURL("chrome://extensions/");
+                }
+                IMPLEMENT_REFCOUNTING(DelayedReloadTask);
+            };
+            CefPostDelayedTask(TID_UI, new DelayedReloadTask(self, req), 45);
             return;
         }
         if (!url.starts_with("chrome://extensions/")) return;
@@ -2434,6 +2443,11 @@ public:
             if (args->GetSize() >= 10) v.consumesPinch = args->GetBool(9);
             if (args->GetSize() >= 11) v.x = args->GetDouble(10);
             if (args->GetSize() >= 13) v.viewportOverlay = args->GetBool(12);
+            if (args->GetSize() >= 15) {
+                const auto lo = uint32_t(std::clamp(args->GetDouble(13), 0.0, 4294967295.0));
+                const auto hi = uint32_t(std::clamp(args->GetDouble(14), 0.0, 4294967295.0));
+                v.fixedTopMask = uint64_t(lo) | (uint64_t(hi) << 32);
+            }
             if (callbacks_.onViewport && std::isfinite(v.x) && std::isfinite(v.y) &&
                 std::isfinite(v.scale) && v.scale > 0 && std::isfinite(v.height) && v.height > 0 &&
                 std::isfinite(v.contentHeight)) callbacks_.onViewport(v);

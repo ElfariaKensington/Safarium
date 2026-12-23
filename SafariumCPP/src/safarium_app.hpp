@@ -5,6 +5,7 @@
 #include "site_permission.hpp"
 #include "browser_toolbar.hpp"
 #include "toolbar_rows.hpp"
+#include "toolbar_glass_backing.hpp"
 #include "default_toolbar_reflection.hpp"
 #include "separate_strip.hpp"
 #include "vertical_rail.hpp"
@@ -990,6 +991,7 @@ private:
         float x = 0, y = 0, pixelsPerCSS = 1;
         lg::Image page;
     } toolbarZoomSource_;
+    ToolbarGlassBacking toolbarGlassBacking_;
     std::mutex pendingNewTabMu_;
     struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };
     std::vector<PageOpen> pendingNewTabUrls_;

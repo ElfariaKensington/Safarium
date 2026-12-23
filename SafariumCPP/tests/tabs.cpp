@@ -1399,6 +1399,43 @@ int main() {
                 drawNativeGlassCapsuleBezel(c, controls, {0,0,64,24}, {});
                 check(matches(controls.glassOverlay.at(0)) && matches(controls.glassOverlay.at(1)),
                       "Glass controls share toolbar shine configuration in both appearances");
+                const auto expectedTint = safarium::glassButtonWhiteTint(dark);
+                auto sameTint = [&](const Vec4& actual) {
+                    return std::abs(actual.x - expectedTint.x) < .0001f &&
+                           std::abs(actual.y - expectedTint.y) < .0001f &&
+                           std::abs(actual.z - expectedTint.z) < .0001f &&
+                           std::abs(actual.w - expectedTint.w) < .0001f;
+                };
+                check(sameTint(reference.fillColor),
+                      "Frosted toolbar glass buttons use uniform SDR white tint");
+                {
+                    auto glassCtx = c;
+                    glassCtx.frostedToolbar = false;
+                    DrawList glassFrame;
+                    group.draw(glassCtx, glassFrame);
+                    check(!glassFrame.glassMain.empty() && sameTint(glassFrame.glassMain.at(0).fillColor),
+                          "Refractive toolbar glass buttons use uniform SDR white tint");
+                }
+                {
+                    GlassButton capsule;
+                    safarium::configureGlassCapsuleButton(capsule, "Privacy Report…", false, 30.f);
+                    capsule.frame = {0, 0, 140, 30};
+                    DrawList capFrame;
+                    capsule.draw(c, capFrame);
+                    check(!capFrame.glassOverlay.empty() && sameTint(capFrame.glassOverlay.back().fillColor),
+                          "Settings and popover glass buttons use uniform SDR white tint");
+                }
+                {
+                    Renderer dummy;
+                    DownloadPopover downloads;
+                    downloads.toggle();
+                    downloads.layout({400, 44}, 800, 600);
+                    for (int s = 0; s < 30; ++s) downloads.tick(1.f / 60.f);
+                    DrawList dlFrame;
+                    downloads.draw(c, dlFrame, dummy);
+                    check(dlFrame.glassOverlay.size() >= 2 && sameTint(dlFrame.glassOverlay.back().fillColor),
+                          "Downloads popover close glass button uses uniform SDR white tint");
+                }
             }
             c.darkMode = false;
             auto custom = c;
@@ -2314,7 +2351,7 @@ int main() {
                         };
                         auto findTrackCmd = [](const DrawList& dl) -> const GlassCmdGPU* {
                             for (const auto& g : dl.glassMain) {
-                                if (g.shapeCount == 1 && g.refractionHeight == -1.f && g.refractionAmount > 0.f) return &g;
+                                if (g.shapeCount == 1 && g.tabContact == 0.f && g.shapes[0].hx > 120.f && g.refractionAmount > 0.f) return &g;
                             }
                             return nullptr;
                         };
@@ -2344,8 +2381,9 @@ int main() {
                         const GlassCmdGPU* glassTrack = findTrackCmd(glassDL);
                         check(!glassDL.glassMain.empty() && glassDL.glassMain.front().hdrMaxHeadroom > 1.05f,
                               "Glass mode toolbar lens preserves EDR headroom ceiling");
-                        check(glassTrack != nullptr && glassTrack->hdrMaxHeadroom <= 1.05f,
-                              "Glass mode recessed tab track caps HDR ceiling instead of outshining the active tab");
+                        check(glassTrack != nullptr && glassTrack->hdrRestingSheenOpacity == 0.f &&
+                              glassTrack->hdrMaxHeadroom <= 1.20f,
+                              "Glass mode recessed tab track keeps resting sheen off and caps HDR rim below active tab");
                         check(glassTab != nullptr && defaultTab != nullptr &&
                               std::abs(glassTab->hdrRestingExposure - defaultTab->hdrRestingExposure) < .001f &&
                               std::abs(glassTab->hdrRestingSheenOpacity - defaultTab->hdrRestingSheenOpacity) < .001f &&

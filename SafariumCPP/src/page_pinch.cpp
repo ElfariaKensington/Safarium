@@ -375,7 +375,7 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
         }
         const float reported = scaleFor(ctx);
         const bool crossing = tracker_.inwardCrossing(mag, reported, time);
-        if (!crossing || (ctx.nativePinchRouting && reported > 1.001f) || ctx.nativeInternalPage || ctx.pageConsumesPinchZoom) {
+        if (!crossing || ctx.nativeInternalPage || ctx.pageConsumesPinchZoom) {
             forward(result, mag);
             return result;
         }

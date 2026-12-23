@@ -228,12 +228,17 @@ public:
         if (name == "reportMetrics" && arguments.size() >= 11) {
             auto msg = CefProcessMessage::Create("sx.telemetry");
             auto args = msg->GetArgumentList();
-            const int argCount = arguments.size() >= 13 ? 13 : (arguments.size() >= 12 ? 12 : 11);
+            const int argCount = arguments.size() >= 15 ? 15
+                : (arguments.size() >= 13 ? 13 : (arguments.size() >= 12 ? 12 : 11));
             args->SetSize(argCount);
             for (int i : {0, 1, 2, 4, 10}) args->SetDouble(i, arguments[i]->GetDoubleValue());
             for (int i : {3, 5, 6, 7, 8, 9}) args->SetBool(i, arguments[i]->GetBoolValue());
             if (argCount >= 12) args->SetBool(11, arguments[11]->GetBoolValue());
             if (argCount >= 13) args->SetBool(12, arguments[12]->GetBoolValue());
+            if (argCount >= 15) {
+                args->SetDouble(13, arguments[13]->GetDoubleValue());
+                args->SetDouble(14, arguments[14]->GetDoubleValue());
+            }
             frame_->SendProcessMessage(PID_BROWSER, msg);
             return true;
         }
@@ -839,6 +844,107 @@ public:
                 setTarget(node);
                 emit();
               }
+              function elementPaints(el, cs) {
+                if (!el || !cs) return false;
+                if (parseAlpha(cs.backgroundColor) > 0.04) return true;
+                if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
+                if ((cs.backdropFilter && cs.backdropFilter !== 'none') ||
+                    (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none')) return true;
+                if (parseFloat(cs.borderBottomWidth || '0') > 0 && parseAlpha(cs.borderBottomColor) > 0.04) return true;
+                if (parseFloat(cs.borderTopWidth || '0') > 0 && parseAlpha(cs.borderTopColor) > 0.04) return true;
+                if (cs.boxShadow && cs.boxShadow !== 'none') return true;
+                const tag = el.tagName || '';
+                if (/^(IMG|SVG|PATH|USE|CANVAS|VIDEO|INPUT|BUTTON|SELECT|TEXTAREA|A|IFRAME|HR)$/.test(tag)) return true;
+                if (tag.indexOf('-') !== -1 && !el.shadowRoot && el.childElementCount === 0) return true;
+                for (let n = el.firstChild; n; n = n.nextSibling) {
+                  if (n.nodeType === 3 && n.nodeValue && /\S/.test(n.nodeValue)) return true;
+                }
+                return false;
+              }
+              function isFixedOrPinnedHeader(el, cs, vw, vh) {
+                if (!el || !cs) return false;
+                const pos = cs.position;
+                if (pos !== 'fixed' && pos !== 'sticky') return false;
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width < 12 || r.height < 12 || r.bottom <= 4 || r.top > 46) return false;
+                if (r.width >= vw * 0.85 && r.height >= vh * 0.72) return false;
+                if (pos === 'fixed') return true;
+                const stTop = parseFloat(cs.top);
+                if (!Number.isFinite(stTop) || stTop < -2 || stTop > 46) return false;
+                if (r.top < stTop - 3 || r.top > stTop + 3) return false;
+                let container = composedParent(el);
+                while (container && container !== document.body && container !== document.documentElement) {
+                  const pcs = getComputedStyle(container);
+                  if (pcs.display !== 'contents') {
+                    const pr = container.getBoundingClientRect();
+                    if (pr.bottom <= r.bottom + 3 && pr.height <= r.height + 6) return false;
+                    break;
+                  }
+                  container = composedParent(container);
+                }
+                return true;
+              }
+              function findFixedRectFromNode(el, vw, vh) {
+                let cur = el, hops = 0, paintEl = null;
+                while (cur && cur !== document.body && cur !== document.documentElement && hops++ < 28) {
+                  const cs = getComputedStyle(cur);
+                  if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return null;
+                  if (elementPaints(cur, cs)) paintEl = cur;
+                  if (isFixedOrPinnedHeader(cur, cs, vw, vh)) {
+                    const target = elementPaints(cur, cs) ? cur : paintEl;
+                    return target ? target.getBoundingClientRect() : null;
+                  }
+                  cur = composedParent(cur);
+                }
+                return null;
+              }
+              function hitTestFixedRect(root, x, y, vw, vh, seen) {
+                if (!root || typeof root.elementsFromPoint !== 'function') return {state: 0};
+                let list;
+                try { list = root.elementsFromPoint(x, y); } catch (_) { return {state: 0}; }
+                for (const el of list) {
+                  if (!el || seen.has(el) || el === document.documentElement || el === document.body) continue;
+                  seen.add(el);
+                  const cs = getComputedStyle(el);
+                  if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+                  if (el.shadowRoot) {
+                    const sub = hitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen);
+                    if (sub.state !== 0) return sub;
+                  }
+                  const fixedRect = findFixedRectFromNode(el, vw, vh);
+                  if (fixedRect) return {state: 1, rect: fixedRect};
+                  if (elementPaints(el, cs)) return {state: -1};
+                }
+                return {state: 0};
+              }
+              function detectFixedTopMask() {
+                const vw = Math.max(1, innerWidth), vh = Math.max(1, innerHeight);
+                let lo = 0, hi = 0;
+                const xs = [0.5, 0.05, 0.95, 0.16, 0.84, 0.28, 0.72, 0.39, 0.61, 0.10, 0.90, 0.22, 0.78, 0.34, 0.66];
+                const ys = [6, 26];
+                for (const y of ys) {
+                  if (y >= vh) continue;
+                  for (const xf of xs) {
+                    const col = Math.min(63, Math.floor(xf * 64));
+                    const already = col < 32 ? ((lo & (1 << col)) !== 0) : ((hi & (1 << (col - 32))) !== 0);
+                    if (already) continue;
+                    const res = hitTestFixedRect(document, xf * vw, y, vw, vh, new Set());
+                    if (res.state === 1 && res.rect) {
+                      const c0 = Math.max(0, Math.min(63, Math.floor((res.rect.left / vw) * 64)));
+                      const c1 = Math.max(0, Math.min(63, Math.floor(((res.rect.right - 0.5) / vw) * 64)));
+                      for (let c = c0; c <= c1; ++c) {
+                        if (c < 32) lo = (lo | (1 << c)) >>> 0;
+                        else hi = (hi | (1 << (c - 32))) >>> 0;
+                      }
+                      if (lo === 0xFFFFFFFF && hi === 0xFFFFFFFF) return [lo, hi];
+                    }
+                  }
+                }
+                return [lo >>> 0, hi >>> 0];
+              }
+              let cachedFixedMaskLo = 0, cachedFixedMaskHi = 0, fixedMaskDirty = true;
+              let lastFixedMaskY = -1e9, lastFixedMaskAt = -1e9;
               function emit() {
                 pending = false;
                 const root = documentRoot();
@@ -860,8 +966,22 @@ public:
                     right = right || el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
                   }
                 }
+                if (overlayDirty) fixedMaskDirty = true;
                 const overlay = detectOverlay(scale);
-                const metrics = [y, Math.max(root.scrollHeight, innerHeight), scale, false, innerHeight, up, down, left, right, false, x, false, overlay];
+                let fixedLo = cachedFixedMaskLo, fixedHi = cachedFixedMaskHi;
+                if (scale <= 1.005 && !overlay) {
+                  const nowMask = performance.now();
+                  const scrollMoved = Math.abs(y - lastFixedMaskY) >= 12 && (nowMask - lastFixedMaskAt) >= 60;
+                  if (fixedMaskDirty || scrollMoved) {
+                    const fixedMask = detectFixedTopMask();
+                    fixedLo = cachedFixedMaskLo = fixedMask[0];
+                    fixedHi = cachedFixedMaskHi = fixedMask[1];
+                    fixedMaskDirty = false;
+                    lastFixedMaskY = y;
+                    lastFixedMaskAt = nowMask;
+                  }
+                }
+                const metrics = [y, Math.max(root.scrollHeight, innerHeight), scale, false, innerHeight, up, down, left, right, false, x, false, overlay, fixedLo, fixedHi];
                 const key = metrics.join(',');
                 if (key !== previous) { previous = key; report(...metrics); }
               }

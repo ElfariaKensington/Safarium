@@ -169,6 +169,23 @@ inline void runPagePinchTests() {
     check(result.resetPageScaleOnRelease, "Lagged scale is reset at overshoot release");
     ctx.pageScale = 1;
 
+    // Native pinch routing must also enter overshoot on the tick after crossing
+    // without stalling for delayed renderer telemetry.
+    ctx.nativePinchRouting = true;
+    ctx.pageScale = 1.3f;
+    step(ScrollPhase::Began, 0);
+    step(ScrollPhase::Changed, -.04f);
+    ctx.pageScale = 1.15f;
+    step(ScrollPhase::Changed, -.1f);
+    result = step(ScrollPhase::Changed, -.2f);
+    check(result.forwardToPage && !result.overshootScale, "Native crossing tick is forwarded once to the compositor");
+    result = step(ScrollPhase::Changed, -.03f);
+    check(result.overshootScale && *result.overshootScale < 1.f, "Native routing enters overshoot without waiting for lagged telemetry");
+    result = step(ScrollPhase::Ended, 0);
+    check(result.resetPageScaleOnRelease, "Native lagged scale is reset at overshoot release");
+    ctx.nativePinchRouting = false;
+    ctx.pageScale = 1;
+
     ctx.currentOvershootScale = .92f;
     result = step(ScrollPhase::Began, 0);
     check(result.overshootScale && near(*result.overshootScale, .92f) && !result.overview,
