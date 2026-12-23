@@ -28,7 +28,112 @@ static std::string makeUUID() {
     return buf;
 }
 
+namespace {
+const std::map<std::string, std::string> categoryNames = {
+    {"advertising","Advertising"}, {"analytics","Analytics"}, {"social","Social"},
+    {"fingerprinting","Fingerprinting"}, {"cryptomining","Cryptomining"}, {"sessionReplay","Session Replay"},
+    {"dataBroker","Data Broker"}, {"emailTracking","Email Tracking"}, {"cookie","Cookie"},
+    {"linkTracking","Link Tracking"}, {"httpsUpgrade","HTTPS Upgrade"}, {"bounceTracking","Bounce Tracking"},
+    {"other","Other"}
+};
+
+std::string lowercase(std::string value) {
+    for (char& ch : value) ch = char(std::tolower((unsigned char)ch));
+    return value;
+}
+
+std::string fallbackOwnerFromHost(std::string_view host) {
+    std::string reg = sx::privacy::RegistrableDomain(host);
+    if (reg.empty()) reg = std::string(host);
+    std::string label = reg.substr(0, reg.find('.'));
+    if (!label.empty())
+        label.front() = char(std::toupper((unsigned char)label.front()));
+    return label;
+}
+
+void finishTracker(TrackerDetails& tracker) {
+    if (tracker.owner.empty()) {
+        auto match = sx::privacy::SXPrivacyEngine::Shared().ClassifyTrackerHost(tracker.host, 1, true);
+        tracker.owner = match.matched ? match.owner_name : fallbackOwnerFromHost(tracker.host);
+    }
+    // PrivacyReportStore.primaryCategory prefers specific categories and then raw name on ties.
+    std::pair<int,bool> best{};
+    for (const auto& [name,count] : tracker.categories) {
+        std::pair<int,bool> rank{count, name != "cookie" && name != "other"};
+        if (rank > best) { tracker.category = categoryNames.at(name); best = rank; }
+    }
+    tracker.categories.clear();
+}
+}
+
+std::string PrivacyEngine::sanitizeStoredHost(std::string_view raw, bool requireWebSchemeIfUrl) {
+    while (!raw.empty() && std::isspace((unsigned char)raw.front())) raw.remove_prefix(1);
+    while (!raw.empty() && std::isspace((unsigned char)raw.back())) raw.remove_suffix(1);
+    if (raw.empty()) return {};
+
+    if (raw.size() > 5 && lowercase(std::string(raw.substr(0, 5))) == "blob:") {
+        return sanitizeStoredHost(raw.substr(5), requireWebSchemeIfUrl);
+    }
+    if (raw.find("://") != std::string_view::npos) {
+        std::string scheme = sx::privacy::ExtractSchemeFromURL(raw);
+        if (requireWebSchemeIfUrl && scheme != "http" && scheme != "https") return {};
+        std::string host = sx::privacy::NormalizeHost(sx::privacy::ExtractHostFromURL(raw));
+        for (unsigned char ch : host)
+            if (ch <= 0x20 || ch == '/' || ch == '\\' || ch == '?' || ch == '#') return {};
+        return host;
+    }
+    if (raw.front() == '[') {
+        std::string wrapped = "http://" + std::string(raw);
+        return sx::privacy::NormalizeHost(sx::privacy::ExtractHostFromURL(wrapped));
+    }
+    const size_t slash = raw.find_first_of("/?#");
+    const size_t colon = raw.find(':');
+    if (colon != std::string_view::npos && (slash == std::string_view::npos || colon < slash)) {
+        std::string_view after = raw.substr(colon + 1, (slash == std::string_view::npos ? raw.size() : slash) - (colon + 1));
+        bool allDigits = !after.empty() && std::all_of(after.begin(), after.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+        if (!allDigits) {
+            // Non-numeric token after ':' before '/' is a non-hierarchical URI scheme (about:blank, safarium:start, data:, javascript:).
+            return {};
+        }
+        raw = raw.substr(0, colon);
+    } else if (slash != std::string_view::npos) {
+        raw = raw.substr(0, slash);
+    }
+    if (const size_t at = raw.rfind('@'); at != std::string_view::npos) {
+        raw.remove_prefix(at + 1);
+    }
+    std::string host = sx::privacy::NormalizeHost(raw);
+    for (unsigned char ch : host)
+        if (ch <= 0x20 || ch == '/' || ch == '\\' || ch == '?' || ch == '#' || ch == ':') return {};
+    return host;
+}
+
+void PrivacyEngine::pruneExpired() {
+    if (dbPath_.empty()) return;
+    sqlite3* db = nullptr;
+    if (sqlite3_open(dbPath_.c_str(), &db) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return;
+    }
+    sqlite3_busy_timeout(db, 1000);
+    const double cutoff = nowUnixSec() - 30.0 * 86400.0;
+    for (auto sql : {"DELETE FROM privacy_events WHERE timestamp < ?",
+                     "DELETE FROM page_visits WHERE timestamp < ?"}) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+            sqlite3_bind_double(st, 1, cutoff);
+            sqlite3_step(st);
+            sqlite3_finalize(st);
+        }
+    }
+    sqlite3_close(db);
+}
+
 void PrivacyEngine::load() {
+    {
+        std::lock_guard lock(visitMu_);
+        lastVisitedHost_.clear();
+    }
     std::filesystem::create_directories(BrowserSettings::appSupportDir());
     dbPath_ = BrowserSettings::appSupportDir() + "/privacy-report.sqlite";
     sqlite3* db = nullptr;
@@ -39,42 +144,16 @@ void PrivacyEngine::load() {
             "  id TEXT PRIMARY KEY, event_type TEXT NOT NULL, page_host TEXT NOT NULL,"
             "  tracker_host TEXT NOT NULL, entity_domain TEXT NOT NULL, owner_name TEXT NOT NULL,"
             "  category TEXT NOT NULL, detail TEXT NOT NULL, count INTEGER NOT NULL, timestamp REAL NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS idx_privacy_events_ts ON privacy_events(timestamp);"
+            "CREATE INDEX IF NOT EXISTS idx_privacy_events_host ON privacy_events(page_host);"
             "CREATE TABLE IF NOT EXISTS page_visits ("
-            "  id INTEGER PRIMARY KEY AUTOINCREMENT, page_host TEXT NOT NULL, timestamp REAL NOT NULL);";
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT, page_host TEXT NOT NULL, timestamp REAL NOT NULL);"
+            "CREATE INDEX IF NOT EXISTS idx_page_visits_ts ON page_visits(timestamp);";
         sqlite3_exec(db, initSql, nullptr, nullptr, nullptr);
         sqlite3_close(db);
     }
+    pruneExpired();
     refreshSummary();
-}
-
-namespace {
-const std::map<std::string, std::string> categoryNames = {
-    {"advertising","Advertising"}, {"analytics","Analytics"}, {"social","Social"},
-    {"fingerprinting","Fingerprinting"}, {"cryptomining","Cryptomining"}, {"sessionReplay","Session Replay"},
-    {"dataBroker","Data Broker"}, {"emailTracking","Email Tracking"}, {"cookie","Cookie"},
-    {"linkTracking","Link Tracking"}, {"httpsUpgrade","HTTPS Upgrade"}, {"bounceTracking","Bounce Tracking"},
-    {"other","Other"}
-};
-
-void finishTracker(TrackerDetails& tracker) {
-    if (tracker.owner.empty()) {
-        auto match = sx::privacy::SXPrivacyEngine::Shared().ClassifyTrackerHost(tracker.host, 0, false);
-        tracker.owner = match.matched ? match.owner_name : tracker.host.substr(0, tracker.host.find('.'));
-        if (!match.matched && !tracker.owner.empty())
-            tracker.owner.front() = char(std::toupper((unsigned char)tracker.owner.front()));
-    }
-    // PrivacyReportStore.primaryCategory prefers specific categories and then raw name on ties.
-    std::pair<int,bool> best{};
-    for (const auto& [name,count] : tracker.categories) {
-        std::pair<int,bool> rank{count, name != "cookie" && name != "other"};
-        if (rank > best) { tracker.category = categoryNames.at(name); best = rank; }
-    }
-    tracker.categories.clear();
-}
-std::string lowercase(std::string value) {
-    for (char& ch : value) ch = char(std::tolower((unsigned char)ch));
-    return value;
-}
 }
 
 std::vector<size_t> PrivacySummary::filtered(bool trackers, std::string query) const {
@@ -234,8 +313,13 @@ void PrivacyEngine::refreshSummaryAsync() {
 }
 
 void PrivacyEngine::recordPageVisit(const std::string& host) {
-    std::string h = BrowserSettings::normalizeHost(host);
-    if (h.empty()) return;
+    std::string h = sanitizeStoredHost(host, true);
+    if (h.empty() || dbPath_.empty()) return;
+    {
+        std::lock_guard lock(visitMu_);
+        if (h == lastVisitedHost_) return;
+        lastVisitedHost_ = h;
+    }
     sqlite3* db = nullptr;
     if (sqlite3_open(dbPath_.c_str(), &db) != SQLITE_OK) {
         if (db) sqlite3_close(db);
@@ -255,8 +339,10 @@ void PrivacyEngine::recordPageVisit(const std::string& host) {
 
 void PrivacyEngine::recordEvent(const std::string& eventType, const std::string& pageHost,
                                 const std::string& trackerHost, const std::string& category, const std::string& detail, int count) {
-    std::string ph = BrowserSettings::normalizeHost(pageHost);
-    std::string th = BrowserSettings::normalizeHost(trackerHost);
+    if (dbPath_.empty()) return;
+    std::string ph = sanitizeStoredHost(pageHost, true);
+    std::string th = sanitizeStoredHost(trackerHost, false);
+    if (ph.empty() && th.empty()) return;
     sqlite3* db = nullptr;
     if (sqlite3_open(dbPath_.c_str(), &db) != SQLITE_OK) {
         if (db) sqlite3_close(db);
@@ -273,10 +359,11 @@ void PrivacyEngine::recordEvent(const std::string& eventType, const std::string&
         sqlite3_bind_text(st, 2, eventType.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 3, ph.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 4, th.c_str(), -1, SQLITE_TRANSIENT);
-        auto match = sx::privacy::SXPrivacyEngine::Shared().ClassifyTrackerHost(th, 0, false);
+        auto match = sx::privacy::SXPrivacyEngine::Shared().ClassifyTrackerHost(th, 1, true);
         const auto entity = match.matched ? match.entity_domain : sx::privacy::RegistrableDomain(th);
+        const std::string owner = match.matched ? match.owner_name : fallbackOwnerFromHost(entity);
         sqlite3_bind_text(st, 5, entity.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 6, match.matched ? match.owner_name.c_str() : th.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 6, owner.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 7, category.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 8, detail.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(st, 9, std::max(1, count));
@@ -289,7 +376,7 @@ void PrivacyEngine::recordEvent(const std::string& eventType, const std::string&
 }
 
 int PrivacyEngine::blockedCountForHost(const std::string& pageHost) const {
-    std::string ph = BrowserSettings::normalizeHost(pageHost);
+    std::string ph = sanitizeStoredHost(pageHost, true);
     if (ph.empty() || dbPath_.empty()) return 0;
     sqlite3* db = nullptr;
     if (sqlite3_open(dbPath_.c_str(), &db) != SQLITE_OK) {
@@ -311,6 +398,11 @@ int PrivacyEngine::blockedCountForHost(const std::string& pageHost) const {
 }
 
 void PrivacyEngine::clearReport(double cutoff) {
+    {
+        std::lock_guard lock(visitMu_);
+        lastVisitedHost_.clear();
+    }
+    if (dbPath_.empty()) return;
     sqlite3* db = nullptr;
     if (sqlite3_open(dbPath_.c_str(), &db) == SQLITE_OK) {
         sqlite3_busy_timeout(db, 1000);
@@ -336,19 +428,25 @@ std::string PrivacyEngine::sanitizeURL(const std::string& rawUrl, bool httpsOnly
     auto& engine = SXPrivacyEngine::Shared();
     std::string url = rawUrl;
     const auto host = NormalizeHost(ExtractHostFromURL(url));
-    PolicySnapshot policy;
+    auto baseSnap = engine.Snapshot();
+    PolicySnapshot policy = baseSnap ? *baseSnap : PolicySnapshot{};
     policy.https_only_mode = httpsOnly;
     if (engine.ShouldUpgradeMainFrameToHTTPS(url, host, policy, isPrivate)) {
         url = UpgradeURLSchemeToHTTPS(url);
         if (upgraded) *upgraded = true;
-        if (recordEv && !isPrivate) recordEvent("httpsUpgraded", host, host, "security", "http->https");
+        if (recordEv && !isPrivate) recordEvent("httpsUpgraded", host, "", "httpsUpgrade", "http->https");
     }
-    if (stripParams) {
+    if (stripParams && policy.IsSiteProtectionEnabled(host)) {
         auto result = engine.StripTrackingParamsFromURL(url);
         if (result.modified) {
             url = std::move(result.cleaned_url);
             if (stripped) *stripped = int(result.stripped_params.size());
-            if (recordEv && !isPrivate) recordEvent("trackingParamStripped", host, host, "linkTracking", "query-params",
+            std::string detail;
+            for (size_t i = 0; i < result.stripped_params.size(); ++i) {
+                if (i > 0) detail.push_back(',');
+                detail.append(result.stripped_params[i]);
+            }
+            if (recordEv && !isPrivate) recordEvent("trackingParamStripped", host, "", "linkTracking", detail,
                 static_cast<int>(result.stripped_params.size()));
         }
     }
@@ -356,7 +454,7 @@ std::string PrivacyEngine::sanitizeURL(const std::string& rawUrl, bool httpsOnly
 }
 
 std::string PrivacyEngine::classifyTrackerCategory(const std::string& host) {
-    return sx::privacy::SXPrivacyEngine::Shared().ClassifyTrackerHost(host, 0, false).category;
+    return sx::privacy::SXPrivacyEngine::Shared().ClassifyTrackerHost(host, 1, true).category;
 }
 
 } // namespace safarium

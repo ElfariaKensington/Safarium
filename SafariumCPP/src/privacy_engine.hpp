@@ -77,7 +77,11 @@ private:
         std::atomic<bool> inFlight{false};
     };
     static std::shared_ptr<PrivacySummary> computeSummary(const std::string& dbPath);
+    static std::string sanitizeStoredHost(std::string_view raw, bool requireWebSchemeIfUrl = true);
+    void pruneExpired();
     std::string dbPath_;
+    mutable std::mutex visitMu_;
+    std::string lastVisitedHost_;
     std::shared_ptr<SharedState> state_ = std::make_shared<SharedState>();
 };
 

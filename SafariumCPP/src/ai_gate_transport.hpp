@@ -2,6 +2,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -38,6 +39,7 @@ class AIGateServer {
 public:
     AIGateServer();
     ~AIGateServer();
+    void setOnRequest(std::function<void()> cb) { onRequest_ = std::move(cb); }
     bool start();
     void stop();
     bool running() const;
@@ -47,6 +49,7 @@ public:
 private:
     struct State;
     std::shared_ptr<State> state_;
+    std::function<void()> onRequest_;
     std::thread worker_;
 };
 } // namespace safarium

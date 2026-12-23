@@ -91,6 +91,9 @@ class SXPrivacyEngine {
   std::shared_ptr<const PolicySnapshot> UpdatePolicyFromDictionary(NSDictionary<NSString*, id>* policy);
 
 #endif
+  // Replaces the immutable policy snapshot atomically from a pure-C++ PolicySnapshot.
+  std::shared_ptr<const PolicySnapshot> UpdatePolicy(PolicySnapshot policy);
+
   // Fast thread-safe snapshot accessor for TID_IO / TID_UI.
   std::shared_ptr<const PolicySnapshot> Snapshot() const;
 
@@ -99,6 +102,7 @@ class SXPrivacyEngine {
   std::string IncognitoSessionSalt() const;
   std::string ResetIncognitoSessionSalt();
   void ResetIncognitoState();
+  void ResetNormalHTTPState();
 
   // Allowlist & entity queries.
   bool IsEssentialAllowlistedHost(std::string_view req_host) const;

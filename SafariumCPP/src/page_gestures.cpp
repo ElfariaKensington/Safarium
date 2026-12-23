@@ -64,36 +64,53 @@ void SafariumApp::updatePageMetrics(WebTabSlot& slot) {
 
 void SafariumApp::updateNavigationEntries(WebTabSlot& slot) {
     if (!slot.tab) return;
-    slot.tab->requestPageInfo("Page.getNavigationHistory", {}, [this,id=slot.slotId,rev=slot.navigationRevision](Json response) {
+    // Use the browser-side CEF visitor shared with the history menu.
+    // It works even when the DevTools session is unavailable.
+    slot.tab->requestPageInfo("Safarium.getNavigationHistory", {}, [this,id=slot.slotId,rev=slot.navigationRevision](Json response) {
         int index = findTabIndexBySlotId(id);
         if (index < 0 || webTabs_[index].navigationRevision != rev) return;
         auto& current = webTabs_[index];
         int pos = response.get("currentIndex").asInt(-1);
         auto& entries = response.get("entries").aval;
         if (pos < 0 || pos >= int(entries.size()) || entries[pos].get("url").sval != current.url) return;
-        auto entry = [&](int i) { return i >= 0 && i < int(entries.size()) ? entries[i].get("id").asInt() : 0; };
+        // Reserve zero for missing entries. Discard snapshots from a
+        // truncated forward branch or a reused history index.
+        auto entry = [&](int i) { return i >= 0 && i < int(entries.size()) ? i + 1 : 0; };
+        std::erase_if(snapshots_, [&](const auto& snap) {
+            return snap.slot == id && (snap.entry <= 0 || snap.entry > int(entries.size()) ||
+                entries[snap.entry-1].get("url").sval != snap.url);
+        });
         current.entryId = entry(pos);
         current.backEntryId = entry(pos-1);
         current.forwardEntryId = entry(pos+1);
+
+        // Address commits update history before the final loading callback.
+        // Start the toolbar glide now, leaving the final CEF flags authoritative.
+        if (current.isLoading) {
+            current.canGoBack = current.backEntryId != 0;
+            current.canGoForward = current.forwardEntryId != 0;
+            if (index == bar_.selected) syncNavState();
+        }
     });
 }
 
 void SafariumApp::rememberFrame(WebTabSlot& slot) {
     if (!slot.entryId || !slot.frame || slot.failure.error()) return;
-    auto bounds = webBounds();
-    // Preserve an immutable reference in slot.thumbnail before moving slot.frame out of CEF's
-    // reusable surface so Tab Overview and Hover Previews never fall back to a placeholder mid-navigation.
-    if (isMeaningfulThumbnailFrame(slot.frame)) slot.thumbnail = slot.frame;
-    // Move the image out of CEF's reusable surface so future paints cannot change it.
-    std::erase_if(snapshots_, [&](auto& s) { return s.slot == slot.slotId && s.entry == slot.entryId; });
-    Image snapshotImage = slot.frame.hasNativeSurface()
-        ? Image::fromPixels(slot.frame.width(), slot.frame.height(), slot.frame.pixels(), PixelFormat::PremultipliedRGBA8)
-        : std::move(slot.frame);
-    snapshots_.push_back({slot.slotId,slot.entryId,std::move(snapshotImage),{bounds.w,bounds.h},slot.pageBackground});
-    slot.entryId = 0;
+    // CEF may rehydrate the displayed frame and reuse its backing storage
+    // on the next paint. Freeze the pixels before leaving the entry.
+    const auto& frame = slot.frame;
+    const bool bgra = frame.hasNativeBGRAStorage();
+    auto image = Image::fromPixels(frame.width(), frame.height(), bgra ? frame.bgraPixels() : frame.pixels(),
+                                   bgra ? PixelFormat::PremultipliedBGRA8 : PixelFormat::PremultipliedRGBA8);
+    const int entry = std::exchange(slot.entryId, 0);
+    if (!image) return;
+    if (isMeaningfulThumbnailFrame(image)) slot.thumbnail = image;
+    const float scale = slot.lastResizeScale > 0 ? slot.lastResizeScale : webDeviceScale();
+    std::erase_if(snapshots_, [&](auto& s) { return s.slot == slot.slotId && s.entry == entry; });
+    snapshots_.push_back({slot.slotId,entry,std::move(image),{frame.width()/scale,frame.height()/scale},slot.pageBackground,slot.url});
     size_t bytes = 0;
     for (auto& s : snapshots_) bytes += size_t(s.image.width())*s.image.height()*4;
-    while (snapshots_.size() > 6 || bytes > 64*1024*1024) {
+    while (snapshots_.size() > 6 || (snapshots_.size() > 1 && bytes > 64*1024*1024)) {
         auto& image = snapshots_.front().image;
         bytes -= size_t(image.width())*image.height()*4;
         snapshots_.erase(snapshots_.begin());
@@ -208,12 +225,22 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
 #endif
     if (!webFullscreen_ && !pinch_.active()) {
         using Kind = PullRefreshResult::Kind;
+        auto isNonRefreshUrl = [](const std::string& u) {
+            return u.starts_with("chrome-extension://") || u.starts_with("safari-web-extension://") ||
+                   u.starts_with("devtools://");
+        };
+        const bool isExtensionPage = isNonRefreshUrl(slot.url) ||
+            (bar_.selected >= 0 && bar_.selected < int(bar_.tabs.size()) &&
+             isNonRefreshUrl(bar_.tabs[bar_.selected].address));
+        if (isExtensionPage && pullRefresh_.isActive()) pullRefresh_.resetImmediately();
         const bool hasScrollMetrics = v.height > 1 && v.contentHeight > 0;
         // A whole detent can be followed by a precision stream. Regrab
         // the same elastic surface instead of resetting it for refresh.
         const bool resumeEdge = ev.inferredWheelPhase && elastic_.isOverscrolling();
-        const auto pull = pullRefresh_.input(ev,{hasScrollMetrics && v.y<=1 && !v.innerUp && !resumeEdge,
-            v.y,v.innerUp,hasScrollMetrics,webBounds().h},now);
+        const auto pull = isExtensionPage
+            ? PullRefreshController::ScrollResult{}
+            : pullRefresh_.input(ev,{hasScrollMetrics && v.y<=1 && !v.innerUp && !resumeEdge,
+                v.y,v.innerUp,hasScrollMetrics,webBounds().h},now);
         if (pull.kind != Kind::passThrough) {
             if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
             if (pull.snapToTop) slot.tab->executeJavaScript("window.scrollTo({top:0,behavior:'instant'})");
@@ -332,8 +359,28 @@ void SafariumApp::configureGestures() {
                 tab->sendMouseWheel(int(bounds.w*glidePoint_.x),int(bounds.h*glidePoint_.y),0,whole);
         }
     };
-    swipe_.canGoBack = [this] { return bar_.canGoBack; };
-    swipe_.canGoForward = [this] { return bar_.canGoForward; };
+    swipe_.canGoBack = [this] {
+        if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return false;
+        const auto& slot = webTabs_[bar_.selected];
+        if (!bar_.canGoBack && !canSwipeBackToClose(slot)) return false;
+        const bool native = activeTabIsStartPage() || activeTabIsHistoryPage();
+        if (!native) {
+            if (slot.viewport.hasInnerMetrics && slot.viewport.left) return false;
+            if (slot.maxScrollX >= 0 && slot.scrollX > .5f) return false;
+        }
+        return true;
+    };
+    swipe_.canGoForward = [this] {
+        if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return false;
+        if (!bar_.canGoForward) return false;
+        const auto& slot = webTabs_[bar_.selected];
+        const bool native = activeTabIsStartPage() || activeTabIsHistoryPage();
+        if (!native) {
+            if (slot.viewport.hasInnerMetrics && slot.viewport.right) return false;
+            if (slot.maxScrollX >= 0 && slot.scrollX < slot.maxScrollX - .5f) return false;
+        }
+        return true;
+    };
     swipe_.canScrollHorizontally = [this](SwipeDirection direction) {
         if (activeTabIsStartPage() || activeTabIsHistoryPage()) return false;
         const auto& slot = webTabs_[bar_.selected];
@@ -345,14 +392,62 @@ void SafariumApp::configureGestures() {
         return false;
     };
     swipe_.onBeginSwipe = [this](SwipeDirection direction) {
+        if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return;
         auto& slot = webTabs_[bar_.selected];
+        if (direction == SwipeDirection::back && !bar_.canGoBack && canSwipeBackToClose(slot)) {
+            const int destIdx = swipeBackCloseDestinationTab(bar_.selected);
+            swipeDestination_ = {};
+            if (destIdx >= 0 && destIdx < int(webTabs_.size()) && destIdx < int(bar_.tabs.size())) {
+                const auto& dest = webTabs_[destIdx];
+                const auto& destAddr = bar_.tabs[destIdx].address;
+                swipeDestination_ = {dest.slotId, dest.entryId, {}, {}, dest.pageBackground};
+                if (destAddr.empty()) {
+                    swipeDestination_.native = NativePreview::start;
+                } else if (destAddr == "safarium://history") {
+                    swipeDestination_.native = NativePreview::history;
+                } else {
+                    for (const auto& s : snapshots_) {
+                        if (s.slot == dest.slotId && s.entry == dest.entryId && s.image) {
+                            swipeDestination_ = s;
+                            break;
+                        }
+                    }
+                    if (!swipeDestination_.image)
+                        swipeDestination_.image = dest.frame ? dest.frame : dest.thumbnail;
+                }
+            }
+            return;
+        }
         int entry = direction == SwipeDirection::back ? slot.backEntryId : slot.forwardEntryId;
         swipeDestination_ = {slot.slotId, entry, {}, {}, slot.pageBackground};
-        for (auto& s : snapshots_) if (s.slot == slot.slotId && s.entry == entry) swipeDestination_ = s;
+        const bool forward = direction == SwipeDirection::forward;
+        if (!activeTabIsStartPage() && !activeTabIsHistoryPage() &&
+            (forward ? slot.canGoForward : slot.canGoBack)) {
+            for (const auto& s : snapshots_)
+                if (s.slot == slot.slotId && s.entry == entry) swipeDestination_ = s;
+        } else if (bar_.selected < int(histories_.size())) {
+            // Shell pages have no Chromium entry. Follow stepShellHistory
+            // and reuse the still-live web frame when returning to it.
+            const auto& history = histories_[bar_.selected];
+            const int next = history.cursor + (forward ? 1 : -1);
+            swipeDestination_.entry = 0;
+            if (next < 0 || next >= int(history.stack.size())) return;
+            const auto& url = history.stack[next];
+            if (url.empty()) swipeDestination_.native = NativePreview::start;
+            else if (url == "safarium://history") swipeDestination_.native = NativePreview::history;
+            else if (url == slot.url) swipeDestination_.image = slot.frame;
+        }
     };
     swipe_.onCommitNavigation = [this](SwipeDirection direction) {
+        if (direction == SwipeDirection::back && bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
+            !bar_.canGoBack && canSwipeBackToClose(webTabs_[bar_.selected])) {
+            closeTab(bar_.selected);
+            swipe_.finishTransitionRevealIfNeeded();
+            return;
+        }
+        const bool cached = swipeDestination_.entry && swipeDestination_.image;
         stepHistory(direction == SwipeDirection::forward);
-        if (activeTabIsStartPage() || activeTabIsHistoryPage())
+        if (!cached || activeTabIsStartPage() || activeTabIsHistoryPage())
             swipe_.finishTransitionRevealIfNeeded();
     };
 }
@@ -448,15 +543,54 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
         ? slot.pageBackground
         : Vec4::hex(ctx.darkMode ? 0x161618 : 0xffffff);
 
+    // Native previews contain labels and controls on the main layer.
+    // Clip them to their visible side of the moving edge.
+    auto drawNative = [&](NativePreview kind, float offset, bool underneath) {
+        if (!rendererRef_) return;
+        auto body = overviewPageRect();
+        body.x += offset;
+        auto visible = clipRect(body);
+        if (underneath) visible.w = std::min(visible.w, pane.x + v->shadowX - visible.x);
+        if (visible.w <= 0 || visible.h <= 0) return;
+        DrawList page;
+        drawNativePreview(kind,ctx,page,*rendererRef_);
+        const Vec4 clip{visible.x,visible.y,visible.w,visible.h};
+        appendPage(out,page,body,clip,1.f);
+        if (underneath) {
+            out.uiMainRects.push_back(makeRectCmd(ctx,visible,0,Vec4::rgba(0,0,0,v->veilOpacity)));
+            ensureShadowImage();
+            ImageStyle style;
+            style.layer = ImageLayer::Main;
+            style.clipRect = clip;
+            style.opacity = v->shadowOpacity;
+            style.scale = ImageScale::Stretch;
+            const float w = SwipeNavigationController::edgeShadowWidth;
+            out.drawImage(swipeShadowImage_,{visible.right()-w,visible.y,w,visible.h},style);
+        }
+    };
     auto drawDestination = [&]() {
+        if (swipeDestination_.native != NativePreview::none)
+            return drawNative(swipeDestination_.native,v->destinationX,!v->destinationAboveCurrent);
         const Rect destBox{pane.x + v->destinationX, pane.y, pane.w, pane.h};
         if (swipeDestination_.image) {
             if (!v->committed) drawRectBackdrop(destBox, fallbackBg);
-            drawImageBackdrop(swipeDestination_.image, destBox, destBox, v->opacity);
+            // Match SwipeSnapshotLayerView. Absorb rounding differences,
+            // otherwise pin the original logical image to the top left.
+            Rect imageBox = destBox;
+            const auto size = swipeDestination_.size;
+            if (size.x >= 32 && size.y >= 32 &&
+                (std::abs(size.x-pane.w) > 2 || std::abs(size.y-pane.h) > 2)) {
+                imageBox.w = size.x;
+                imageBox.h = size.y;
+            }
+            drawImageBackdrop(swipeDestination_.image, imageBox, destBox, v->opacity);
         } else
             drawRectBackdrop(destBox, {fallbackBg.x, fallbackBg.y, fallbackBg.z, fallbackBg.w * v->opacity});
     };
     auto drawCurrent = [&]() {
+        if (activeTabIsStartPage() || activeTabIsHistoryPage())
+            return drawNative(activeTabIsStartPage() ? NativePreview::start : NativePreview::history,
+                              v->currentX,v->destinationAboveCurrent);
         const Rect curBox{pane.x + v->currentX, pane.y, pane.w, pane.h};
         drawRectBackdrop(curBox, currentBg);
         drawImageBackdrop(slot.frame, curBox, curBox, 1.f);

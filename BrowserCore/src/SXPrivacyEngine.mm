@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <random>
 
 namespace sx::privacy {
 
@@ -1108,8 +1109,14 @@ std::string SXPrivacyEngine::GenerateRandomHexSalt32() {
   if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
     std::abort();
   }
-#else
+#elif defined(__APPLE__)
   arc4random_buf(bytes, sizeof(bytes));
+#else
+  std::random_device rd;
+  for (size_t i = 0; i < sizeof(bytes); i += sizeof(unsigned int)) {
+    unsigned int val = rd();
+    std::memcpy(bytes + i, &val, std::min(sizeof(unsigned int), sizeof(bytes) - i));
+  }
 #endif
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
@@ -1211,6 +1218,27 @@ std::shared_ptr<const PolicySnapshot> SXPrivacyEngine::UpdatePolicyFromDictionar
 
 #endif
 
+std::shared_ptr<const PolicySnapshot> SXPrivacyEngine::UpdatePolicy(PolicySnapshot policy) {
+  auto normalizeSet = [](std::unordered_set<std::string>& src) {
+    std::unordered_set<std::string> out;
+    for (const auto& raw : src) {
+      std::string norm = NormalizeHost(raw);
+      if (!norm.empty()) out.insert(std::move(norm));
+    }
+    src = std::move(out);
+  };
+  normalizeSet(policy.content_blockers_disabled_hosts);
+  normalizeSet(policy.content_blockers_enabled_hosts);
+  normalizeSet(policy.microphone_allowed_hosts);
+  normalizeSet(policy.camera_allowed_hosts);
+  auto next = std::make_shared<PolicySnapshot>(std::move(policy));
+  {
+    std::lock_guard<std::mutex> lock(policy_mutex_);
+    snapshot_ = next;
+  }
+  return next;
+}
+
 std::shared_ptr<const PolicySnapshot> SXPrivacyEngine::Snapshot() const {
   std::lock_guard<std::mutex> lock(policy_mutex_);
   return snapshot_;
@@ -1237,6 +1265,12 @@ void SXPrivacyEngine::ResetIncognitoState() {
   std::lock_guard<std::mutex> lock(http_mutex_);
   incognito_allowed_http_hosts_.clear();
   incognito_http_fallback_hosts_.clear();
+}
+
+void SXPrivacyEngine::ResetNormalHTTPState() {
+  std::lock_guard<std::mutex> lock(http_mutex_);
+  normal_allowed_http_hosts_.clear();
+  normal_http_fallback_hosts_.clear();
 }
 
 bool SXPrivacyEngine::IsEssentialAllowlistedHost(std::string_view req_host) const {

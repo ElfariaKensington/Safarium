@@ -109,6 +109,10 @@ final class FaviconCache {
         lock.unlock()
         saveToDisk(image: image, host: host)
 
+        // The shipped Favorites artwork includes deliberate monogram cards.
+        // A live tab favicon must not replace either form of that artwork.
+        if bundledTouchIcon(forHost: host) != nil { return }
+
         // If Chromium delivered a real high-res touch icon (>= 72px square) and we don't already have one cached, promote it.
         if let px = Self.pixelSize(of: image), min(px.width, px.height) >= 72, Self.isRoughlySquare(px) {
             let existing = cachedTouchIcon(forURLString: url.absoluteString)
@@ -342,7 +346,23 @@ final class FaviconCache {
         }
         lock.unlock()
 
-        let metaURL = touchMetaDiskURL(forHost: host)
+        guard let result = bundledTouchIcon(forHost: host) ?? readTouchIcon(from: touchCacheDir, host: host) else {
+            return nil
+        }
+        lock.lock()
+        insertTouchMemoryLocked(result, forKey: host)
+        lock.unlock()
+        return result
+    }
+
+    private func bundledTouchIcon(forHost host: String) -> TouchIconResult? {
+        let directory = AssetLoader.shared.referenceRootURL.appendingPathComponent("Components/FavoriteArtwork", isDirectory: true)
+        return readTouchIcon(from: directory, host: host)
+    }
+
+    private func readTouchIcon(from directory: URL, host: String) -> TouchIconResult? {
+        let name = safeFilename(host)
+        let metaURL = directory.appendingPathComponent("\(name).meta.json")
         guard let metaData = try? Data(contentsOf: metaURL),
               let meta = try? JSONDecoder().decode(DiskTouchMeta.self, from: metaData),
               meta.version == Self.metaVersion else {
@@ -351,7 +371,7 @@ final class FaviconCache {
 
         var loadedImage: NSImage?
         if meta.hasTouchIcon {
-            let imgURL = touchImageDiskURL(forHost: host)
+            let imgURL = directory.appendingPathComponent("\(name).png")
             loadedImage = NSImage(contentsOf: imgURL)
             if loadedImage == nil { return nil }
         }
@@ -359,16 +379,12 @@ final class FaviconCache {
         if let r = meta.r, let g = meta.g, let b = meta.b {
             color = NSColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1.0)
         }
-        let res = TouchIconResult(
+        return TouchIconResult(
             image: loadedImage,
             isOpaque: meta.isOpaque,
             hasTightEdges: meta.hasTightEdges,
             accentColor: color
         )
-        lock.lock()
-        insertTouchMemoryLocked(res, forKey: host)
-        lock.unlock()
-        return res
     }
 
     func fetchTouchIcon(forURLString urlString: String, completion: @escaping (TouchIconResult) -> Void) {

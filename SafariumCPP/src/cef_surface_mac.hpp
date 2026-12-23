@@ -27,7 +27,8 @@ public:
     // Returns nullptr if the surface format is unsupported or Metal is unavailable.
     std::shared_ptr<lg::NativeImageSurface> copyFromIOSurface(void* srcIOSurface,
                                                               bool sampleBand,
-                                                              CefSurfaceStats& outStats);
+                                                              CefSurfaceStats& outStats,
+                                                              bool computeStats = true);
     void clear();
 
 private:

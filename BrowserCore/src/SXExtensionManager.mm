@@ -538,6 +538,24 @@ static NSString * _Nullable SXPickBestIconPath(NSString *extDir, id iconSpec) {
                        enabled:(BOOL)enabled
                        checked:(BOOL)checked
                       children:(NSArray<SXExtensionContextMenuItem *> *)children {
+  return [self initWithItemID:itemID
+                     parentID:parentID
+                        title:title
+                    separator:separator
+                      enabled:enabled
+                      checked:checked
+                     children:children
+                     contexts:nil];
+}
+
+- (instancetype)initWithItemID:(NSString *)itemID
+                      parentID:(nullable NSString *)parentID
+                         title:(NSString *)title
+                     separator:(BOOL)separator
+                       enabled:(BOOL)enabled
+                       checked:(BOOL)checked
+                      children:(NSArray<SXExtensionContextMenuItem *> *)children
+                      contexts:(nullable NSArray<NSString *> *)contexts {
   self = [super init];
   if (self) {
     _itemID = [itemID copy] ?: @"";
@@ -547,6 +565,7 @@ static NSString * _Nullable SXPickBestIconPath(NSString *extDir, id iconSpec) {
     _enabled = enabled;
     _checked = checked;
     _children = [children copy] ?: @[];
+    _contexts = (contexts.count > 0) ? [contexts copy] : @[ @"page" ];
   }
   return self;
 }
@@ -652,6 +671,7 @@ static NSColor * _Nullable SXColorFromBadgeSpec(id spec) {
 #pragma mark - Extension Popup CefClient & Host View
 
 static SXBrowserTab * _Nullable SXFindFrontmostShownTab(void);
+static void SXInstallExtensionPullToRefreshGuard(void);
 
 // Returns the tab owning the currently active standalone auth popup window (e.g. Sign in with Google/Apple),
 // or nil when a normal browser window is focused ahead of any auth popup.
@@ -1099,6 +1119,7 @@ class SXExtensionPopupClient : public CefClient,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    SXInstallExtensionPullToRefreshGuard();
     NSView *retainedParent = pending_parent_view_;
     pending_parent_view_ = nil;
     (void)retainedParent;
@@ -1338,6 +1359,110 @@ class SXExtensionPopupClient : public CefClient,
   IMPLEMENT_REFCOUNTING(SXExtensionPopupClient);
 };
 
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+static BOOL SXShouldSuppressPullToRefreshForView(NSView * _Nullable view) {
+#ifdef SX_METAL_EXTENSION_HOST
+  // In SafariumCPP (Metal OSR tabs), every NSView-hosted CEF browser is an extension popup,
+  // private extension overlay, or extension popout window; regular web tabs use Metal PullRefreshController.
+  (void)view;
+  return YES;
+#else
+  for (NSView *cur = view; cur != nil; cur = cur.superview) {
+    NSString *cls = NSStringFromClass([cur class]);
+    if ([cls containsString:@"Extension"] || [cls containsString:@"DevTools"]) {
+      return YES;
+    }
+  }
+  NSWindow *win = view.window;
+  if (win) {
+    NSString *wcls = NSStringFromClass([win class]);
+    if ([wcls containsString:@"Extension"] || [wcls containsString:@"DevTools"] ||
+        [win isKindOfClass:[NSPanel class]] || win.parentWindow != nil) {
+      return YES;
+    }
+  }
+  return NO;
+#endif
+}
+
+static void (*gOrigSXCEFPTR_ensure)(id, SEL, NSView *, double, BOOL) = nullptr;
+static void (*gOrigSXCEFPTR_update)(id, SEL, double, BOOL, void *) = nullptr;
+static void (*gOrigSXCEFPTR_ended)(id, SEL, void *) = nullptr;
+
+static NSView * _Nullable SXCEFPTRSpinnerHostView(id overlay) {
+  if (!overlay) return nil;
+  Ivar iv = class_getInstanceVariable(object_getClass(overlay), "_spinnerHost");
+  if (!iv) return nil;
+  id val = object_getIvar(overlay, iv);
+  return [val isKindOfClass:[NSView class]] ? (NSView *)val : nil;
+}
+
+static void SXCEFPTRInvalidateIfNeeded(id overlay) {
+  if (!overlay) return;
+  SEL invSel = @selector(invalidate);
+  if ([overlay respondsToSelector:invSel]) {
+    ((void (*)(id, SEL))objc_msgSend)(overlay, invSel);
+  }
+}
+
+static void SXSwizzled_PTR_ensureViewAttachedTo(id self, SEL _cmd, NSView *view, double topInset, BOOL darkMode) {
+  if (SXShouldSuppressPullToRefreshForView(view)) {
+    SXCEFPTRInvalidateIfNeeded(self);
+    return;
+  }
+  if (gOrigSXCEFPTR_ensure) gOrigSXCEFPTR_ensure(self, _cmd, view, topInset, darkMode);
+}
+
+static void SXSwizzled_PTR_updateOverscrollY(id self, SEL _cmd, double overscrollY, BOOL directTouch, void *rwhv) {
+  if (SXShouldSuppressPullToRefreshForView(SXCEFPTRSpinnerHostView(self))) {
+    SXCEFPTRInvalidateIfNeeded(self);
+    return;
+  }
+  if (gOrigSXCEFPTR_update) gOrigSXCEFPTR_update(self, _cmd, overscrollY, directTouch, rwhv);
+}
+
+static void SXSwizzled_PTR_handleDirectTouchEndedForRwhv(id self, SEL _cmd, void *rwhv) {
+  if (SXShouldSuppressPullToRefreshForView(SXCEFPTRSpinnerHostView(self))) {
+    SXCEFPTRInvalidateIfNeeded(self);
+    return;
+  }
+  if (gOrigSXCEFPTR_ended) gOrigSXCEFPTR_ended(self, _cmd, rwhv);
+}
+
+static void SXInstallExtensionPullToRefreshGuard(void) {
+  static std::atomic<bool> sInstalled{false};
+  if (sInstalled.load(std::memory_order_acquire)) return;
+  Class cls = objc_getClass("SXCEFPullToRefreshOverlay");
+  if (!cls) return;
+  static std::mutex sMu;
+  std::lock_guard<std::mutex> lock(sMu);
+  if (sInstalled.load(std::memory_order_relaxed)) return;
+
+  Method mEnsure = class_getInstanceMethod(cls, NSSelectorFromString(@"ensureViewAttachedTo:topInset:darkMode:"));
+  if (mEnsure) {
+    gOrigSXCEFPTR_ensure = (void (*)(id, SEL, NSView *, double, BOOL))method_setImplementation(
+        mEnsure, (IMP)SXSwizzled_PTR_ensureViewAttachedTo);
+  }
+  Method mUpdate = class_getInstanceMethod(cls, NSSelectorFromString(@"updateOverscrollY:directTouch:rwhv:"));
+  if (mUpdate) {
+    gOrigSXCEFPTR_update = (void (*)(id, SEL, double, BOOL, void *))method_setImplementation(
+        mUpdate, (IMP)SXSwizzled_PTR_updateOverscrollY);
+  }
+  Method mEnded = class_getInstanceMethod(cls, NSSelectorFromString(@"handleDirectTouchEndedForRwhv:"));
+  if (mEnded) {
+    gOrigSXCEFPTR_ended = (void (*)(id, SEL, void *))method_setImplementation(
+        mEnded, (IMP)SXSwizzled_PTR_handleDirectTouchEndedForRwhv);
+  }
+  sInstalled.store(true, std::memory_order_release);
+}
+
+__attribute__((constructor))
+static void SXExtensionPullToRefreshGuardInit(void) {
+  SXInstallExtensionPullToRefreshGuard();
+}
+
 @interface SXExtensionPopupView : NSView {
  @public
   CefRefPtr<SXExtensionPopupClient> _popupClient;
@@ -1346,6 +1471,12 @@ class SXExtensionPopupClient : public CefClient,
 @end
 
 @implementation SXExtensionPopupView
+
++ (void)initialize {
+  if (self == [SXExtensionPopupView class]) {
+    SXInstallExtensionPullToRefreshGuard();
+  }
+}
 
 - (BOOL)isFlipped {
   return NO;
@@ -1563,6 +1694,7 @@ class SXExtensionPageOverlayClient : public CefClient,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    SXInstallExtensionPullToRefreshGuard();
     NSView *retainedParent = pending_parent_view_;
     pending_parent_view_ = nil;
     (void)retainedParent;
@@ -1654,6 +1786,12 @@ class SXExtensionPageOverlayClient : public CefClient,
 @end
 
 @implementation SXExtensionPageOverlayView
++ (void)initialize {
+  if (self == [SXExtensionPageOverlayView class]) {
+    SXInstallExtensionPullToRefreshGuard();
+  }
+}
+
 - (BOOL)isFlipped {
   return NO;
 }
@@ -1853,6 +1991,14 @@ class SXLiveExtensionLoader : public CefClient,
     }
   }
 
+  void ReturnToAdminAfterSelfUninstall(int reqId) {
+    CEF_REQUIRE_UI_THREAD();
+    if (!active_task_ || active_task_->reqId != reqId || self_uninstall_req_ != reqId) return;
+    if (browser_ && browser_->GetMainFrame()) {
+      browser_->GetMainFrame()->LoadURL("chrome://extensions/");
+    }
+  }
+
   void OnLoadError(CefRefPtr<CefBrowser> browser,
                    CefRefPtr<CefFrame> frame,
                    ErrorCode errorCode,
@@ -1863,6 +2009,10 @@ class SXLiveExtensionLoader : public CefClient,
       fprintf(stderr, "[ExtLoader] OnLoadError code=%d text=%s url=%s\n",
               (int)errorCode, errorText.ToString().c_str(), failedUrl.ToString().c_str());
       fflush(stderr);
+    }
+    if (frame && frame->IsMain() && active_task_ && self_uninstall_req_ == active_task_->reqId &&
+        errorCode != ERR_ABORTED && browser_ && browser_->GetMainFrame()) {
+      browser_->GetMainFrame()->LoadURL("chrome://extensions/");
     }
   }
 
@@ -1876,8 +2026,31 @@ class SXLiveExtensionLoader : public CefClient,
       fprintf(stderr, "[ExtLoader] OnLoadEnd url=%s status=%d\n", url.c_str(), httpStatusCode);
       fflush(stderr);
     }
+    if (active_task_ && self_uninstall_req_ == active_task_->reqId &&
+        url == ("chrome-extension://" + active_task_->arg + "/manifest.json")) {
+      int reqId = active_task_->reqId;
+      frame->ExecuteJavaScript(
+          "try { chrome.management.uninstallSelf({ showConfirmDialog: false }); } catch (_) {}",
+          frame->GetURL(), 0);
+      CefRefPtr<SXLiveExtensionLoader> selfRef(this);
+      CefPostDelayedTask(
+          TID_UI,
+          CefCreateClosureTask(base::BindOnce(&SXLiveExtensionLoader::ReturnToAdminAfterSelfUninstall, selfRef, reqId)),
+          45);
+      return;
+    }
     if (url.rfind("chrome://extensions", 0) == 0) {
       ready_ = true;
+      if (active_task_ && self_uninstall_req_ == active_task_->reqId) {
+        self_uninstall_req_ = 0;
+        std::string removedId = active_task_->arg;
+        ResultCallback cb = std::move(active_task_->callback);
+        active_task_.reset();
+        if (cb) cb(true, removedId);
+        DrainQueue();
+        ScheduleIdleClose();
+        return;
+      }
       DrainQueue();
     }
   }
@@ -1889,6 +2062,16 @@ class SXLiveExtensionLoader : public CefClient,
                         int line) override {
     CEF_REQUIRE_UI_THREAD();
     std::string msg = message.ToString();
+    const std::string selfNavPrefix = "__SX_SELF_UNINSTALL_NAV__:";
+    if (msg.rfind(selfNavPrefix, 0) == 0) {
+      int reqId = std::atoi(msg.substr(selfNavPrefix.size()).c_str());
+      if (active_task_ && active_task_->reqId == reqId && browser_ && browser_->GetMainFrame()) {
+        ready_ = false;
+        self_uninstall_req_ = reqId;
+        browser_->GetMainFrame()->LoadURL("chrome-extension://" + active_task_->arg + "/manifest.json");
+      }
+      return true;
+    }
     const std::string prefix = "__SX_LIVE_EXT__:";
     if (msg.rfind(prefix, 0) == 0) {
       std::string jsonStr = msg.substr(prefix.size());
@@ -1925,6 +2108,14 @@ class SXLiveExtensionLoader : public CefClient,
       browser_ = nullptr;
       ready_ = false;
       creating_ = false;
+      if (!shutting_down_ && active_task_ && self_uninstall_req_ == active_task_->reqId) {
+        self_uninstall_req_ = 0;
+        std::string removedId = active_task_->arg;
+        ResultCallback cb = std::move(active_task_->callback);
+        active_task_.reset();
+        if (cb) cb(true, removedId);
+        if (!queue_.empty()) EnsureBrowserCreated();
+      }
     }
   }
 
@@ -2068,8 +2259,16 @@ class SXLiveExtensionLoader : public CefClient,
       js = "(async () => {"
            "  const reqId = " + std::to_string(reqId) + ";"
            "  try {"
-           "    await chrome.management.uninstall('" + extId + "', { showConfirmDialog: false });"
-           "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'uninstall', ok: true, id: '" + extId + "' }));"
+           "    const list = await chrome.developerPrivate.getExtensionsInfo({ includeDisabled: true });"
+           "    const item = (list || []).find(x => x.id === '" + extId + "');"
+           "    if (!item) {"
+           "      console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'uninstall', ok: true, id: '" + extId + "' }));"
+           "      return;"
+           "    }"
+           "    if (item.state !== 'ENABLED') {"
+           "      try { await chrome.management.setEnabled('" + extId + "', true); } catch (_) {}"
+           "    }"
+           "    console.log('__SX_SELF_UNINSTALL_NAV__:' + String(reqId));"
            "  } catch (e) {"
            "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'uninstall', ok: false, err: String(e) }));"
            "  }"
@@ -2223,6 +2422,7 @@ class SXLiveExtensionLoader : public CefClient,
   }
 
   int admin_browser_id_ = -1;
+  int self_uninstall_req_ = 0;
   CefRefPtr<CefBrowser> browser_;
   std::vector<CefRefPtr<CefBrowser>> open_browsers_;
   bool creating_ = false;
@@ -2289,6 +2489,14 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
     title = [title stringByReplacingOccurrencesOfString:@"\u0001" withString:@"&"];
     BOOL enabled = d[@"enabled"] ? [d[@"enabled"] boolValue] : YES;
     BOOL checked = d[@"checked"] ? [d[@"checked"] boolValue] : NO;
+    NSMutableArray<NSString *> *contexts = [NSMutableArray array];
+    if ([d[@"contexts"] isKindOfClass:[NSArray class]]) {
+      for (id ctxObj in (NSArray *)d[@"contexts"]) {
+        if ([ctxObj isKindOfClass:[NSString class]] && [(NSString *)ctxObj length] > 0) {
+          [contexts addObject:[(NSString *)ctxObj lowercaseString]];
+        }
+      }
+    }
     NSArray<NSDictionary *> *kidsRaw = childrenByParent[iid];
     NSArray<SXExtensionContextMenuItem *> *kids =
         (kidsRaw.count > 0) ? SXBuildContextMenuTree(kidsRaw, childrenByParent, depth + 1) : @[];
@@ -2299,7 +2507,8 @@ static NSArray<SXExtensionContextMenuItem *> *SXBuildContextMenuTree(
                                                             separator:isSep
                                                               enabled:enabled
                                                               checked:checked
-                                                             children:kids]];
+                                                             children:kids
+                                                             contexts:contexts]];
   }
   return out;
 }
@@ -3249,24 +3458,32 @@ static std::string SXQueryParam(const std::string &query, const std::string &key
 - (void)triggerContextMenuItemWithID:(NSString *)menuItemID
                       forExtensionID:(NSString *)extensionID
                              pageURL:(nullable NSURL *)pageURL {
+  NSMutableDictionary *info = [NSMutableDictionary dictionary];
+  if (pageURL.absoluteString.length > 0) info[@"pageUrl"] = pageURL.absoluteString;
+  [self triggerContextMenuItemWithID:menuItemID forExtensionID:extensionID contextInfo:info];
+}
+
+- (void)triggerContextMenuItemWithID:(NSString *)menuItemID
+                      forExtensionID:(NSString *)extensionID
+                         contextInfo:(nullable NSDictionary<NSString *, id> *)contextInfo {
   if (!menuItemID.length || !extensionID.length) return;
   SXBrowserTab *authPopupTab = SXFindActiveAuthPopupTab();
+  NSString *pageUrlFromInfo = [contextInfo[@"pageUrl"] isKindOfClass:[NSString class]] ? contextInfo[@"pageUrl"] : nil;
   NSString *urlStr = @"";
   int tabId = -1;
   if (authPopupTab) {
-    urlStr = pageURL.absoluteString ?: authPopupTab.activeAuthPopupURL.absoluteString ?: @"";
+    urlStr = pageUrlFromInfo.length ? pageUrlFromInfo : (authPopupTab.activeAuthPopupURL.absoluteString ?: @"");
     tabId = [authPopupTab authPopupBrowserIdentifier];
     if (tabId <= 0) tabId = [authPopupTab chromiumBrowserIdentifier];
   } else {
     SXBrowserTab *activeTab = SXFindActiveVisibleTab();
-    urlStr = pageURL.absoluteString ?: activeTab.currentURL.absoluteString ?: @"";
+    urlStr = pageUrlFromInfo.length ? pageUrlFromInfo : (activeTab.currentURL.absoluteString ?: @"");
     tabId = activeTab ? [activeTab chromiumBrowserIdentifier] : -1;
   }
-  NSDictionary *evt = @{
-    @"menuItemId" : menuItemID,
-    @"pageUrl" : urlStr,
-    @"tabId" : @(tabId),
-  };
+  NSMutableDictionary *evt = [NSMutableDictionary dictionaryWithDictionary:contextInfo ?: @{}];
+  evt[@"menuItemId"] = menuItemID;
+  evt[@"pageUrl"] = urlStr;
+  evt[@"tabId"] = @(tabId);
   NSData *jsonData = [NSJSONSerialization dataWithJSONObject:evt options:0 error:nil];
   if (!jsonData) return;
   std::string jsonStr((const char *)jsonData.bytes, jsonData.length);
@@ -5046,7 +5263,8 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "    try{\n"
       "      const p=props||{};\n"
       "      const id=String(p.id!=null?p.id:(retId!=null?retId:('sx_cm_'+(menuSeq++))));\n"
-      "      const item={id,parentId:p.parentId!=null?String(p.parentId):null,title:p.title!=null?String(p.title):'',type:p.type||'normal',enabled:p.enabled!==false,checked:!!p.checked};\n"
+      "      const ctxs=Array.isArray(p.contexts)&&p.contexts.length?p.contexts.map(String):['page'];\n"
+      "      const item={id,parentId:p.parentId!=null?String(p.parentId):null,title:p.title!=null?String(p.title):'',type:p.type||'normal',enabled:p.enabled!==false,checked:!!p.checked,contexts:ctxs};\n"
       "      if(!menuMap.has(id))menuOrder.push(id);\n"
       "      menuMap.set(id,item);\n"
       "      scheduleFlush();\n"
@@ -5062,6 +5280,7 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
       "        if(props.enabled!==undefined)cur.enabled=!!props.enabled;\n"
       "        if(props.checked!==undefined)cur.checked=!!props.checked;\n"
       "        if(props.parentId!==undefined)cur.parentId=props.parentId!=null?String(props.parentId):null;\n"
+      "        if(Array.isArray(props.contexts)&&props.contexts.length)cur.contexts=props.contexts.map(String);\n"
       "        scheduleFlush();\n"
       "      }\n"
       "    }catch(_){}\n"
@@ -5560,15 +5779,14 @@ static NSDictionary *SXChromiumExtensionSettings(NSString *profileRoot);
     return;
   }
 
-  removeInstalledFiles();
+  [self closePopupForExtensionID:runtimeID];
   _liveLoader->Uninstall(
       runtimeID.UTF8String,
-      [self, runtimeID, storeID, completion](bool success, const std::string& removedId) {
+      [removeInstalledFiles, completion](bool success, const std::string& removedId) {
         (void)success;
         (void)removedId;
         dispatch_async(dispatch_get_main_queue(), ^{
-          [[SXEngineRuntime sharedRuntime] notifyExtensionsUpdated];
-          [self broadcastCWSStateForStoreID:(storeID ?: runtimeID) installed:NO];
+          removeInstalledFiles();
           if (completion) {
             completion(YES, nil);
           }

@@ -2,6 +2,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include "window_shadow_win.hpp"
 #elif defined(__linux__)
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
@@ -120,8 +121,9 @@ std::optional<lg::Vec2> tabDropPointInWindow(TabWindowHandle handle) {
     return point;
 }
 
-bool setTabWindowGhosted(TabWindowHandle handle, bool ghosted) {
+bool setTabWindowOpacity(TabWindowHandle handle, float alpha) {
     if (!handle) return false;
+    const bool ghosted = alpha < 1.f;
 #ifdef _WIN32
     const HWND window = reinterpret_cast<HWND>(handle);
     if (!IsWindow(window)) return false;
@@ -132,13 +134,17 @@ bool setTabWindowGhosted(TabWindowHandle handle, bool ghosted) {
             if (!SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED) && GetLastError()) return false;
             SetPropW(window, L"SafariumTabDragAddedLayered", reinterpret_cast<HANDLE>(1));
         }
-        if (SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA)) return true;
-        setTabWindowGhosted(handle, false);
+        if (SetLayeredWindowAttributes(window, 0, BYTE(alpha * 255 + .5f), LWA_ALPHA)) {
+            window_shadow::refresh(window);
+            return true;
+        }
+        setTabWindowOpacity(handle, 1.f);
         return false;
     }
     SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
     if (RemovePropW(window, L"SafariumTabDragAddedLayered"))
         SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+    window_shadow::refresh(window);
     return true;
 #elif defined(__linux__)
     Display* display = XOpenDisplay(nullptr);
@@ -150,9 +156,9 @@ bool setTabWindowGhosted(TabWindowHandle handle, bool ghosted) {
     const Atom opacity = XInternAtom(display, "_NET_WM_WINDOW_OPACITY", False);
     const bool composited = XGetSelectionOwner(display, manager) != None;
     if (ghosted && composited) {
-        unsigned long transparent = 0;
+        unsigned long value = static_cast<unsigned long>(double(alpha) * 0xffffffffUL);
         XChangeProperty(display, handle, opacity, XA_CARDINAL, 32, PropModeReplace,
-                        reinterpret_cast<unsigned char*>(&transparent), 1);
+                        reinterpret_cast<unsigned char*>(&value), 1);
     } else if (!ghosted) XDeleteProperty(display, handle, opacity);
     XCloseDisplay(display);
     return !ghosted || composited;

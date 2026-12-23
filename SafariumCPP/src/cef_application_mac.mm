@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include "cef_surface_mac.hpp"
+#include "renderer.hpp"
 #include "include/cef_application_mac.h"
 
 namespace safarium {
@@ -38,6 +39,11 @@ void sendEvent(id self, SEL selector, NSEvent* event) {
 void installCefApplicationProtocolHooks() {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        [[NSUserDefaults standardUserDefaults] registerDefaults:@{
+            @"NSFullScreenMenuItemEverywhere": @NO,
+            @"NSDisabledDictationMenuItem": @YES,
+            @"NSDisabledCharacterPaletteMenuItem": @YES,
+        }];
         Class appClass = [[NSApplication sharedApplication] class];
         if (!class_getInstanceMethod(appClass, @selector(isHandlingSendEvent)))
             class_addMethod(appClass, @selector(isHandlingSendEvent), reinterpret_cast<IMP>(isHandlingSendEvent), "B@:");
@@ -492,6 +498,8 @@ bool transcodeMacImageFileToPNG(const std::string& path, std::vector<uint8_t>& o
 
 namespace {
 id<MTLDevice> sharedCefMetalDevice() {
+    if (void* h = lg::sharedMetalDeviceHandle())
+        return (__bridge id<MTLDevice>)h;
     static id<MTLDevice> device = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -500,7 +508,12 @@ id<MTLDevice> sharedCefMetalDevice() {
     return device;
 }
 
-id<MTLCommandQueue> sharedCefMetalQueue() {
+id<MTLCommandQueue> sharedCefMetalQueue(bool* outOnRendererQueue = nullptr) {
+    if (void* q = lg::sharedMetalCommandQueueHandle()) {
+        if (outOnRendererQueue) *outOnRendererQueue = true;
+        return (__bridge id<MTLCommandQueue>)q;
+    }
+    if (outOnRendererQueue) *outOnRendererQueue = false;
     static id<MTLCommandQueue> queue = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -525,12 +538,13 @@ public:
     id<MTLTexture> texture = nil;
     mutable std::mutex blitMu;
     mutable id<MTLCommandBuffer> pendingBlit = nil;
+    bool onRendererQueue = false;
     int width = 0;
     int height = 0;
     size_t bytesPerRow = 0;
 
-    MacIOSurfaceFrame(IOSurfaceRef s, id<MTLTexture> t, int w, int h, size_t bpr)
-        : surface(s), texture(t), width(w), height(h), bytesPerRow(bpr) {
+    MacIOSurfaceFrame(IOSurfaceRef s, id<MTLTexture> t, int w, int h, size_t bpr, bool sharedQueue)
+        : surface(s), texture(t), onRendererQueue(sharedQueue), width(w), height(h), bytesPerRow(bpr) {
         if (surface) CFRetain(surface);
         if (texture) [texture retain];
     }
@@ -540,16 +554,30 @@ public:
         if (surface) { CFRelease(surface); surface = nullptr; }
     }
 
-    void setPendingBlit(id<MTLCommandBuffer> cb) {
+    void setPendingBlit(id<MTLCommandBuffer> cb, bool sharedQueue) {
         std::lock_guard<std::mutex> lk(blitMu);
+        onRendererQueue = sharedQueue;
         if (pendingBlit) {
-            if (pendingBlit.status < MTLCommandBufferStatusCompleted)
+            if (!sharedQueue && pendingBlit.status < MTLCommandBufferStatusCompleted)
                 [pendingBlit waitUntilCompleted];
             [pendingBlit release];
             pendingBlit = nil;
         }
         if (cb) pendingBlit = [cb retain];
     }
+
+    bool isBlitComplete() const {
+        std::lock_guard<std::mutex> lk(blitMu);
+        if (!pendingBlit) return true;
+        if (pendingBlit.status >= MTLCommandBufferStatusCompleted) {
+            [pendingBlit release];
+            pendingBlit = nil;
+            return true;
+        }
+        return false;
+    }
+
+    bool serializedOnRendererQueue() const override { return onRendererQueue; }
 
     void waitReady() const override {
         id<MTLCommandBuffer> cb = nil;
@@ -622,11 +650,28 @@ public:
 } // namespace
 
 struct CefMacSurfacePool::Impl {
+    struct CachedSrcTexture {
+        IOSurfaceID surfaceId = 0;
+        id<MTLTexture> texture = nil;
+        uint64_t lastUse = 0;
+    };
     std::mutex mu;
     std::vector<std::shared_ptr<MacIOSurfaceFrame>> slots;
+    std::vector<CachedSrcTexture> srcCache;
+    uint64_t srcTick = 0;
     int width = 0;
     int height = 0;
     size_t bytesPerRow = 0;
+
+    void clearSrcCacheLocked() {
+        for (auto& e : srcCache) {
+            if (e.texture) { [e.texture release]; e.texture = nil; }
+        }
+        srcCache.clear();
+    }
+    ~Impl() {
+        clearSrcCacheLocked();
+    }
 };
 
 CefMacSurfacePool::CefMacSurfacePool() : impl_(std::make_unique<Impl>()) {}
@@ -635,13 +680,14 @@ CefMacSurfacePool::~CefMacSurfacePool() = default;
 void CefMacSurfacePool::clear() {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->slots.clear();
+    impl_->clearSrcCacheLocked();
     impl_->width = 0;
     impl_->height = 0;
     impl_->bytesPerRow = 0;
 }
 
 std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
-    void* srcHandle, bool sampleBand, CefSurfaceStats& outStats) {
+    void* srcHandle, bool sampleBand, CefSurfaceStats& outStats, bool computeStats) {
     outStats = {};
     if (!srcHandle) return nullptr;
     @autoreleasepool {
@@ -655,7 +701,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
         outStats.width = sw;
         outStats.height = sh;
 
-        if (IOSurfaceLock(src, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+        if (computeStats && IOSurfaceLock(src, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
             const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(src));
             if (base) {
                 const int stepX = std::max(1, sw / 48);
@@ -706,21 +752,34 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
             IOSurfaceUnlock(src, kIOSurfaceLockReadOnly, nullptr);
         }
 
+        bool onRendererQueue = false;
         id<MTLDevice> dev = sharedCefMetalDevice();
-        id<MTLCommandQueue> queue = sharedCefMetalQueue();
+        id<MTLCommandQueue> queue = sharedCefMetalQueue(&onRendererQueue);
         if (!dev || !queue) return nullptr;
 
+        const IOSurfaceID srcId = IOSurfaceGetID(src);
         std::shared_ptr<MacIOSurfaceFrame> dst;
+        id<MTLTexture> srcTex = nil;
         {
             std::lock_guard<std::mutex> lk(impl_->mu);
             if (impl_->width != sw || impl_->height != sh || impl_->bytesPerRow != bpr) {
                 impl_->slots.clear();
+                impl_->clearSrcCacheLocked();
                 impl_->width = sw;
                 impl_->height = sh;
                 impl_->bytesPerRow = bpr;
             }
+            if (srcId != 0) {
+                for (auto& e : impl_->srcCache) {
+                    if (e.surfaceId == srcId && e.texture != nil) {
+                        e.lastUse = ++impl_->srcTick;
+                        srcTex = [e.texture retain];
+                        break;
+                    }
+                }
+            }
             for (auto& slot : impl_->slots) {
-                if (slot && slot.use_count() == 1 && !IOSurfaceIsInUse(slot->surface)) {
+                if (slot && slot.use_count() == 1 && slot->isBlitComplete() && !IOSurfaceIsInUse(slot->surface)) {
                     dst = slot;
                     break;
                 }
@@ -742,23 +801,39 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
                 dd.usage = MTLTextureUsageShaderRead;
                 id<MTLTexture> dstTex = [dev newTextureWithDescriptor:dd iosurface:owned plane:0];
                 if (!dstTex) {
+                    if (srcTex) [srcTex release];
                     CFRelease(owned);
                     return nullptr;
                 }
-                dst = std::make_shared<MacIOSurfaceFrame>(owned, dstTex, sw, sh, bpr);
+                dst = std::make_shared<MacIOSurfaceFrame>(owned, dstTex, sw, sh, bpr, onRendererQueue);
                 [dstTex release];
                 CFRelease(owned);
-                if (impl_->slots.size() < 4) impl_->slots.push_back(dst);
+                if (impl_->slots.size() < 6) impl_->slots.push_back(dst);
             }
         }
 
-        MTLTextureDescriptor* sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                      width:static_cast<NSUInteger>(sw)
-                                                                                     height:static_cast<NSUInteger>(sh)
-                                                                                  mipmapped:NO];
-        sd.usage = MTLTextureUsageShaderRead;
-        id<MTLTexture> srcTex = [dev newTextureWithDescriptor:sd iosurface:src plane:0];
-        if (!srcTex) return nullptr;
+        if (!srcTex) {
+            MTLTextureDescriptor* sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:static_cast<NSUInteger>(sw)
+                                                                                         height:static_cast<NSUInteger>(sh)
+                                                                                      mipmapped:NO];
+            sd.usage = MTLTextureUsageShaderRead;
+            srcTex = [dev newTextureWithDescriptor:sd iosurface:src plane:0];
+            if (!srcTex) return nullptr;
+            if (srcId != 0) {
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                if (impl_->width == sw && impl_->height == sh && impl_->bytesPerRow == bpr) {
+                    if (impl_->srcCache.size() >= 6) {
+                        auto oldest = std::min_element(impl_->srcCache.begin(), impl_->srcCache.end(),
+                            [](const auto& a, const auto& b) { return a.lastUse < b.lastUse; });
+                        if (oldest->texture) [oldest->texture release];
+                        *oldest = {srcId, [srcTex retain], ++impl_->srcTick};
+                    } else {
+                        impl_->srcCache.push_back({srcId, [srcTex retain], ++impl_->srcTick});
+                    }
+                }
+            }
+        }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         if (!cb) {
             [srcTex release];
@@ -781,6 +856,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
             return env && env[0] == '1';
         }();
         if (syncMode) {
+            dst->setPendingBlit(nil, false);
             [cb commit];
             [cb waitUntilCompleted];
         } else {
@@ -790,7 +866,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
                 IOSurfaceDecrementUseCount(src);
                 CFRelease(src);
             }];
-            dst->setPendingBlit(cb);
+            dst->setPendingBlit(cb, onRendererQueue);
             [cb commit];
         }
         [srcTex release];

@@ -39,7 +39,8 @@ static bool exerciseBackgroundInsertion(bool reduceMotion) {
     app.openBackgroundTab("safarium://start");
     if (bar.tabs.size() != 3 || bar.selected != 0) return false;
     const auto resumed = bar.captureVisualTabRects();
-    if (std::abs(resumed[2].x - mid[1].x) > .1f || std::abs(resumed[2].w - mid[1].w) > .1f)
+    if (std::abs(resumed[1].x - mid[1].x) > .1f || std::abs(resumed[1].w - mid[1].w) > .1f ||
+        resumed[2].w >= bar.tabRect(2).w)
         return false;
     bar.tick(.4f);
     const auto end = bar.captureVisualTabRects();
@@ -102,7 +103,11 @@ static bool exerciseAddressBar() {
     key(KeyCode::Return);
     if (bar.tabs[1].address != "http://localhost:8080/api") return false;
     auto bookmark = InputEvent::signal(InputEvent::KeyDown);
+#ifdef __APPLE__
+    bookmark.cmd = true;
+#else
     bookmark.ctrl = true;
+#endif
     bookmark.ch = 'd';
     auto originalCount = app.bookmarksStore().all().size();
     app.onInput(bookmark);
@@ -221,6 +226,20 @@ static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& 
         }
         return false;
     };
+    if (const char* archive = std::getenv("SAFARIUM_TEST_EXTENSION_ARCHIVE")) {
+        auto registry = std::make_shared<ExtensionRegistryStore>();
+        LocalExtensionInstall job(archive, registry, [] {});
+        if (!until([&] { job.advance(); return job.finished(); }) || !job.error().empty()) {
+            std::cerr << job.error() << '\n';
+            return fail("Extension archive did not install");
+        }
+        if (registry->extensions().size() != 1 ||
+            !fs::is_regular_file(fs::path(registry->extensions().front().path) / "manifest.json"))
+            return fail("Extension archive did not reach the persistent registry");
+        std::cout << "Installed " << registry->extensions().front().name << ' '
+                  << registry->extensions().front().version << '\n';
+        return 0;
+    }
     {
         SafariumApp privateStart(true);
         privateStart.setViewport(1200, 800);
@@ -385,7 +404,7 @@ static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& 
       "background":{"scripts":["legacy.js"],"persistent":false}
     })";
     std::ofstream(legacy / "legacy.js") << "chrome.runtime.onInstalled.addListener(() => {});";
-    auto legacyJob = std::make_shared<LocalExtensionInstall>(legacy,false,registry,[] {});
+    auto legacyJob = std::make_shared<LocalExtensionInstall>(legacy,registry,[] {});
     if (!until([&] { legacyJob->advance(); return legacyJob->finished(); }) || !legacyJob->error().empty()) {
         std::cerr << legacyJob->error() << '\n';
         return fail("Manual MV2 installation failed");
@@ -466,7 +485,7 @@ static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& 
             setInterval(ping, 250);
         }
     )JS";
-    auto localJob = std::make_shared<LocalExtensionInstall>(localFolder,false,registry,[] {});
+    auto localJob = std::make_shared<LocalExtensionInstall>(localFolder,registry,[] {});
     if (!until([&] { localJob->advance(); return localJob->finished(); }) || !localJob->error().empty()) {
         std::cerr << "Local extension install: " << localJob->error() << '\n';
         return fail("Local extension folder did not install");
@@ -1754,8 +1773,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             return rect.x == 0.f && rect.y == 0.f && rect.w == 1200.f && rect.h == 800.f;
         });
     if (pageBackground == pulledFrame.backdropRects.end() || hasSplitReveal(pulledFrame) ||
-        difference(revealedColor, pageBackground->fillColor) > .001f)
-        return fail("The header and the exposed canvas split the lower rim during top pull");
+        difference(revealedColor, restingColor) > .001f)
+        return fail("Top pull did not preserve the resting toolbar color cleanly");
     const float pulledOffset = pageOffset();
 #ifdef __APPLE__
     const auto pulledToolbar = captureToolbar(pulledFrame);
@@ -2211,7 +2230,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     hit(55, 66, true);
     if (bar.tabs.size() != 3 || bar.selected != 2 || !bar.tabs[2].address.ends_with("#0"))
         return fail("Modified favorite click must open a selected tab");
-    if (!until([&] { return bar.tabs[2].title == "Loaded"; })) return fail("Favorite did not load");
+    if (!until([&] { return bar.tabs[2].title == "Loaded" && !app.isActiveWebLoading() && frameIs(1200,720); }))
+        return fail("Favorite did not paint");
     app.executeActiveTabJs("window.onhashchange = () => document.title = location.hash; document.title = 'Ready'");
     if (!until([&] { return bar.tabs[2].title == "Ready"; })) return fail("Missing hash listener");
     draw();
@@ -2223,9 +2243,28 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (!until([&] { return !app.isActiveWebLoading() && bar.canGoBack &&
                             bar.tabs[2].title == "#" + std::to_string(visible); }))
         return fail("Overflow navigation failed");
+    auto previewSwipe = [&](float dx) {
+        auto event = InputEvent::signal(InputEvent::Swipe);
+        event.x = 600;
+        event.y = 400;
+        event.dx = dx;
+        event.precise = true;
+        event.phase = ScrollPhase::Began;
+        app.onInput(event);
+        const auto frame = draw();
+        event.phase = ScrollPhase::Cancelled;
+        app.onInput(event);
+        for (int i = 0; i < 36; ++i) app.tick(1.f / 60);
+        return std::count_if(frame.images.begin(), frame.images.end(), [](const auto& image) {
+            return image.style.layer == ImageLayer::Backdrop && image.frame.w > 900 && image.frame.h > 500 &&
+                   image.style.clipRect.z > 0;
+        }) == 2;
+    };
+    if (!previewSwipe(340)) return fail("Back swipe lost the previous document image");
     key('[');
     if (!until([&] { return bar.tabs[2].title == "#0" && bar.tabs[2].address.ends_with("#0") && bar.canGoForward; }))
         return fail("Back did not reach the first favorite");
+    if (!previewSwipe(-340)) return fail("Forward swipe lost the next document image");
     key('[');
     if (!bar.tabs[2].address.empty()) return fail("Duplicate browser history entry before Start Page");
     key(']');
@@ -3416,11 +3455,744 @@ static int exerciseDevTools(SafariumApp& app, const fs::path& page, Renderer& re
     return 0;
 }
 
+static bool exerciseParityRegressions() {
+    auto fail = [](const char* msg) { std::cerr << "[PARITY FAIL] " << msg << '\n'; return false; };
+    if (!exerciseBackgroundInsertion(false) || !exerciseBackgroundInsertion(true))
+        return fail("Background insertion regression");
+    if (!exerciseAddressBar())
+        return fail("Address bar dispatch regression");
+
+    auto runChecks = [&]() -> int {
+        Renderer renderer;
+        // 1. Incognito fullscreen auto-lock suppression, immediate teardown on system lock, title sync, and locked key filter.
+        setenv("SAFARIUM_PRIVATE_LOCK_DELAY", "1", 1);
+        {
+            // Entering a new Incognito window opens on Start Page and puts the address bar into edit mode immediately.
+            SafariumApp privEntry(true);
+            privEntry.setViewport(1200, 800);
+            privEntry.settingsStore().data().newWindowsOpenWith = "Homepage";
+            privEntry.settingsStore().data().homepage = "https://example.com/";
+            privEntry.openInitialTabs(false, "https://example.org/");
+            if (!privEntry.toolbar().tabs.front().address.empty() || !privEntry.toolbar().editing())
+                return (std::cerr << "New Incognito window did not open Start Page with address bar in edit mode!\n", 1);
+
+            SafariumApp priv(true);
+            priv.setViewport(1200, 800);
+            priv.settingsStore().data().requireTouchIDForPrivate = true;
+            if (priv.windowConfig().title != "Safarium — Private")
+                return (std::cerr << "Unexpected initial private title: " << priv.windowConfig().title << '\n', 1);
+            priv.navigateActiveTab("https://example.org/");
+            priv.toolbar().tabs[0].title = "Example Title";
+            priv.syncWindowTitle();
+            if (priv.windowConfig().title != "Example Title — Private")
+                return (std::cerr << "Unexpected page private title: " << priv.windowConfig().title << '\n', 1);
+
+            // While web/video fullscreen is active, losing focus must NOT auto-lock after delay.
+            priv.setWebFullscreen(true);
+            if (!priv.hasActiveFullscreenVideoSession())
+                return (std::cerr << "Expected active fullscreen session\n", 1);
+            priv.onInput(InputEvent::signal(InputEvent::FocusLost));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+            priv.tick(.016f);
+            if (priv.isPrivateWindowLocked())
+                return (std::cerr << "Private window auto-locked during active video fullscreen!\n", 1);
+
+            // Exiting fullscreen while still unfocused must arm the auto-lock timer cleanly.
+            priv.setWebFullscreen(false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+            priv.tick(.016f);
+            if (!priv.isPrivateWindowLocked() || priv.windowConfig().title != "Private Browsing")
+                return (std::cerr << "Private window did not auto-lock after fullscreen exit or set locked title!\n", 1);
+
+            // Locked keyboard shortcuts: bare Cmd+W / Cmd+T / Cmd+L must NOT mutate tabs!
+            const size_t tabCountBefore = priv.toolbar().tabs.size();
+            for (char blocked : {'w', 't', 'l', 'r'}) {
+                auto ev = InputEvent::signal(InputEvent::KeyDown);
+#ifdef __APPLE__
+                ev.cmd = true;
+#else
+                ev.ctrl = true;
+#endif
+                ev.ch = blocked;
+                priv.onInput(ev);
+            }
+            if (priv.toolbar().tabs.size() != tabCountBefore || priv.toolbar().editing())
+                return (std::cerr << "Blocked shortcut mutated tabs while private window was locked!\n", 1);
+
+            // Locked custom traffic lights use bar_.lights (52pt toolbar alignment).
+            priv.toolbar().lights.visible = true;
+            DrawList lockDl;
+            priv.buildDrawList(lockDl, renderer);
+            if (priv.isEmptyTitlebar(26.f, 26.f) || !priv.isEmptyTitlebar(120.f, 26.f))
+                return (std::cerr << "Locked titlebar hit-test did not align with bar_.lights (26, 26)!\n", 1);
+
+            // System screen lock during active video fullscreen must immediately exit fullscreen and lock.
+            SafariumApp privFs(true);
+            privFs.setViewport(1200, 800);
+            privFs.settingsStore().data().requireTouchIDForPrivate = true;
+            privFs.navigateActiveTab("https://video.example/");
+            privFs.setWebFullscreen(true);
+            privFs.onSystemSessionEvent(SystemSessionEvent::ScreenLocked);
+            if (!privFs.isPrivateWindowLocked() || privFs.hasActiveFullscreenVideoSession())
+                return (std::cerr << "ScreenLocked did not tear down fullscreen video and lock private window!\n", 1);
+        }
+        unsetenv("SAFARIUM_PRIVATE_LOCK_DELAY");
+
+        // 2. URL suggestions first-pick hover-only HDR label.
+        {
+            SafariumApp app(false);
+            app.setViewport(1200, 800);
+            lg::detail::WindowAccess::updateDisplayHeadroom(app, 2.5f);
+            app.bookmarksStore().addBookmark("Example Top Hit", "https://example.com/", "Favorites");
+            app.bookmarksStore().addBookmark("Example Docs", "https://example.com/docs", "Favorites");
+            app.onInput(InputEvent::signal(InputEvent::FocusGained));
+            app.toolbar().focusAddress();
+            auto typeEv = InputEvent::signal(InputEvent::KeyDown);
+            typeEv.text = "example";
+            app.onInput(typeEv);
+            for (int i = 0; i < 20; ++i) app.tick(1.f / 60.f);
+
+            auto maxSuggestionTextChannel = [&]() {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                float peak = 0.f;
+                const lg::Rect panel = app.toolbar().addressPanel();
+                for (const auto& t : dl.texts) {
+                    if (t.tier == 2 && panel.contains({t.x, t.y}) && !t.text.starts_with("sf:"))
+                        peak = std::max(peak, t.color.x);
+                }
+                return peak;
+            };
+            auto maxSuggestionIconChannel = [&]() {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                float peak = 0.f;
+                const lg::Rect panel = app.toolbar().addressPanel();
+                for (const auto& t : dl.texts) {
+                    if (t.tier == 2 && panel.contains({t.x, t.y}) && t.text.starts_with("sf:"))
+                        peak = std::max(peak, t.color.x);
+                }
+                return peak;
+            };
+
+            // Blue-highlighted row 0 (default keyboard selection): HDR > 1.05f on text, SDR <= 1.0f on icons!
+            if (maxSuggestionTextChannel() <= 1.05f || maxSuggestionIconChannel() > 1.001f)
+                return (std::cerr << "Blue-highlighted suggestion row did not enable HDR label-only white!\n", 1);
+
+            // Hover second row moves blue highlight to row 1 (> 56pt), so unselected row 0 (< 56pt) drops to SDR <= 1.001f!
+            const lg::Rect panel = app.toolbar().addressPanel();
+            auto mv = InputEvent::signal(InputEvent::MouseMove);
+            mv.x = panel.center().x;
+            mv.y = panel.y + 88.f;
+            app.onInput(mv);
+            {
+                DrawList dlCheck;
+                app.buildDrawList(dlCheck, renderer);
+                bool row1Hdr = false;
+                for (const auto& t : dlCheck.texts) {
+                    if (t.tier == 2 && panel.contains({t.x, t.y}) && !t.text.starts_with("sf:")) {
+                        if ((t.y - panel.y) < 52.f && t.color.x > 1.001f)
+                            return (std::cerr << "Unselected row 0 kept HDR text after hover moved highlight to row 1!\n", 1);
+                        if ((t.y - panel.y) > 56.f && t.color.x > 1.05f)
+                            row1Hdr = true;
+                    }
+                }
+                if (!row1Hdr || maxSuggestionIconChannel() > 1.001f)
+                    return (std::cerr << "Blue-highlighted row 1 did not use HDR text with SDR icons!\n", 1);
+            }
+
+            // UpArrow back to row 0, then UpArrow past row 0 to -1 (no blue highlight): all rows SDR <= 1.001f!
+            auto up = InputEvent::signal(InputEvent::KeyDown);
+            up.keyCode = KeyCode::UpArrow;
+            app.onInput(up);
+            app.onInput(up);
+            if (maxSuggestionTextChannel() > 1.001f)
+                return (std::cerr << "Clearing blue highlight via UpArrow past row 0 kept HDR text!\n", 1);
+
+            // DownArrow back into row 0 restores blue highlight -> HDR > 1.05f on text, SDR <= 1.0f on icons!
+            auto down = InputEvent::signal(InputEvent::KeyDown);
+            down.keyCode = KeyCode::DownArrow;
+            app.onInput(down);
+            if (maxSuggestionTextChannel() <= 1.05f || maxSuggestionIconChannel() > 1.001f)
+                return (std::cerr << "DownArrow blue highlight did not restore HDR label-only white!\n", 1);
+        }
+
+        // 3. Popovers & Tab Overview match live toolbar theme + macOS Ctrl+<key> & Cmd+M shortcut cleanup.
+        {
+            SafariumApp app(false);
+            app.setViewport(1200, 800);
+            for (int i = 0; i < 30; ++i) app.tick(1.f / 60.f);
+            app.onInput(InputEvent::signal(InputEvent::FocusGained));
+            app.toolbar().newTab();
+            app.selectTab(0);
+            app.navigateActiveTab("https://youtube.example/");
+
+#ifdef __APPLE__
+            // Ctrl+W, Ctrl+T, Ctrl+L, Ctrl+M on macOS must NOT trigger browser shortcuts!
+            for (char ch : {'w', 't', 'l', 'm', 'f'}) {
+                auto ctrlKey = InputEvent::signal(InputEvent::KeyDown);
+                ctrlKey.ctrl = true;
+                ctrlKey.ch = ch;
+                app.onInput(ctrlKey);
+            }
+            if (app.toolbar().tabs.size() != 2 || app.toolbar().editing() || app.isFindBarOpen() || app.isTabMuted(0))
+                return (std::cerr << "Ctrl+<key> on macOS falsely triggered a Cmd browser shortcut!\n", 1);
+
+            // Cmd+M must NOT mute the active tab!
+            auto cmdM = InputEvent::signal(InputEvent::KeyDown);
+            cmdM.cmd = true;
+            cmdM.ch = 'm';
+            app.onInput(cmdM);
+            if (app.isTabMuted(0))
+                return (std::cerr << "Cmd+M falsely muted the active tab!\n", 1);
+#endif
+        }
+
+        // 4. Address Bar popover, Download popover, Tab 3-line Page Menu popover, and Tab Overview match live toolbar theme.
+        {
+            WebEngine::shared().enableMockFallback();
+            SafariumApp app(false);
+            app.setViewport(1200, 800);
+            app.onInput(InputEvent::signal(InputEvent::FocusGained));
+            app.navigateActiveTab("https://gemini.google.com/");
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            for (int i = 0; i < 30; ++i) {
+                app.tick(1.f / 60.f);
+                DrawList warm;
+                app.buildDrawList(warm, renderer);
+            }
+
+            // Address Bar popover in Light window over Dark toolbar must use dark glass!
+            app.toolbar().focusAddress();
+            for (int i = 0; i < 25; ++i) app.tick(1.f / 60.f);
+            {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                bool foundDarkAddrPopover = false;
+                for (const auto& g : dl.glassOverlay)
+                    if (g.menuSurface && g.darkMode == 1u) foundDarkAddrPopover = true;
+                if (!foundDarkAddrPopover)
+                    return (std::cerr << "Address Bar popover did not match dark-adapted toolbar theme!\n", 1);
+            }
+            auto esc = InputEvent::signal(InputEvent::KeyDown);
+            esc.keyCode = KeyCode::Escape;
+            app.onInput(esc);
+
+            // Download popover in Light window over Dark toolbar must use dark glass!
+            app.setDownloadsPopoverOpen(true);
+            for (int i = 0; i < 25; ++i) app.tick(1.f / 60.f);
+            {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                bool foundDarkDlPopover = false;
+                for (const auto& g : dl.glassOverlay)
+                    if (g.menuSurface && g.darkMode == 1u) foundDarkDlPopover = true;
+                if (!foundDarkDlPopover)
+                    return (std::cerr << "Download popover did not match dark-adapted toolbar theme!\n", 1);
+            }
+            app.setDownloadsPopoverOpen(false);
+            for (int i = 0; i < 25; ++i) app.tick(1.f / 60.f);
+
+            // Tab 3-line Page Menu popover in Light window over Dark toolbar must use dark glass!
+            {
+                const lg::Rect tabR = app.toolbar().tabRect(app.toolbar().selected);
+                auto down = InputEvent::signal(InputEvent::MouseDown);
+                down.x = tabR.right() - 23.f;
+                down.y = tabR.center().y;
+                app.onInput(down);
+                down.type = InputEvent::MouseUp;
+                app.onInput(down);
+                for (int i = 0; i < 25; ++i) app.tick(1.f / 60.f);
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                bool foundDarkPageMenu = false;
+                for (const auto& g : dl.glassOverlay)
+                    if (g.menuSurface && g.darkMode == 1u) foundDarkPageMenu = true;
+                if (!app.toolbar().menuOpen() || !foundDarkPageMenu)
+                    return (std::cerr << "Tab 3-line Page Menu popover did not match dark-adapted toolbar theme!\n", 1);
+                app.onInput(esc);
+            }
+
+            // Tab Overview in Light window over Dark toolbar must use Swift dark #1C1C1E (0.110, 0.110, 0.118) backdrop!
+            app.setTabOverviewOpen(true, true);
+            {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                bool foundDarkOverviewBg = false;
+                for (const auto& rc : dl.uiMainRects) {
+                    if (rc.w >= 1100.f && rc.h >= 600.f &&
+                        std::abs(rc.fillColor.x - 0.110f) < 0.02f &&
+                        std::abs(rc.fillColor.z - 0.118f) < 0.02f) {
+                        foundDarkOverviewBg = true;
+                    }
+                }
+                if (!foundDarkOverviewBg)
+                    return (std::cerr << "Tab Overview did not match dark-adapted toolbar theme (#1C1C1E)!\n", 1);
+            }
+            app.setTabOverviewOpen(false, true);
+        }
+        return 0;
+    };
+    return runChecks() == 0;
+}
+
+
+#ifdef __APPLE__
+extern "C" bool safariumVerifyExtensionPullToRefreshGuardForTesting();
+#endif
+
+static bool exerciseFollowupVerification(const fs::path& shotDir, int argc, char** argv) {
+    fs::create_directories(shotDir);
+    auto makeProtoUrl = [](const std::string& host, const std::string& path) {
+        return std::string("ht") + "tps://" + host + path;
+    };
+
+    // Seed bookmarks (Favorites including Yandex with reference orange #FF8666 + Reading List) and history (fast.com + recents)
+    {
+        Json favs = Json::array();
+        auto addFav = [&](const char* title, const std::string& u) {
+            Json o = Json::object();
+            o["title"] = Json(title);
+            o["url"] = Json(u);
+            favs.push(std::move(o));
+        };
+        addFav("Yandex", makeProtoUrl("yandex.com", "/"));
+        addFav("Apple", makeProtoUrl("www.apple.com", "/"));
+        addFav("GitHub", makeProtoUrl("github.com", "/"));
+        addFav("YouTube", makeProtoUrl("www.youtube.com", "/"));
+        addFav("Reddit", makeProtoUrl("www.reddit.com", "/"));
+        addFav("Wikipedia", makeProtoUrl("www.wikipedia.org", "/"));
+        if (!Json::saveFile((fs::path(std::getenv("SAFARIUM_PROFILE_DIR")) / "bookmarks-cpp.json").string(), favs, 0))
+            return false;
+        BookmarksStore bs;
+        bs.addBookmark("MacBook Pro - Apple", makeProtoUrl("www.apple.com", "/macbook-pro/"), "Reading List");
+        bs.addBookmark("WebKit Engine", makeProtoUrl("webkit.org", "/"), "Reading List");
+        bs.save();
+        HistoryStore hs;
+        hs.recordVisit(makeProtoUrl("fast.com", "/"), "Internet Speed Test | Fast.com");
+        hs.recordVisit(makeProtoUrl("news.ycombinator.com", "/"), "Hacker News");
+        hs.save();
+    }
+
+    SafariumApp app;
+    auto& engine = WebEngine::shared();
+    if (!engine.initialize(argc, argv, nullptr, &app.privacyEngine(), app.settingsStore().data().downloadsLocation))
+        return (std::cerr << "WebEngine init failed\n", false);
+
+    int rc = runHeadlessSession(app, 2, [&](Renderer& renderer) -> int {
+        lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
+        app.setViewport(1200, 820);
+        app.onInput(InputEvent::signal(InputEvent::FocusGained));
+        for (int i = 0; i < 30; ++i) app.tick(1.f / 60.f);
+
+        auto renderShot = [&](const std::string& name, DrawList& dlOut) -> bool {
+            dlOut.clear();
+            app.buildDrawList(dlOut, renderer);
+            dlOut.backdrop.viewportW = 1200.f;
+            dlOut.backdrop.viewportH = 820.f;
+            if (!renderer.renderImmediate(dlOut, true)) return false;
+            const auto path = (shotDir / name).string();
+            if (!renderer.captureNextFrameToPNG(path) || !renderer.renderImmediate(dlOut, true)) return false;
+            return fs::exists(path);
+        };
+
+        // (A) Windows 11 Snap Layouts / Maximize button hit-testing contract on SafariumApp
+        {
+            auto savedLights = app.toolbar().lights;
+            app.toolbar().lights.visible = true;
+            app.toolbar().lights.showZoom = true;
+            const auto& lc = app.toolbar().lights;
+            const float step = lc.spacing > 0.f ? lc.spacing : 23.f;
+            const float d = lc.diameter > 0.f ? lc.diameter : 14.f;
+            const float closeX = lc.offsetX + d * 0.5f;
+            const float minX   = lc.offsetX + step + d * 0.5f;
+            const float zoomX  = lc.offsetX + 2.f * step + d * 0.5f;
+            const float btnY   = lc.offsetY + d * 0.5f;
+            const bool hitZoom = app.isMaximizeButton(zoomX, btnY);
+            const bool hitOther = app.isMaximizeButton(closeX, btnY) || app.isMaximizeButton(minX, btnY) || app.isMaximizeButton(600.f, btnY);
+            app.setDownloadsPopoverOpen(true);
+            const bool hitWhileModal = app.isMaximizeButton(zoomX, btnY);
+            app.setDownloadsPopoverOpen(false);
+            app.toolbar().lights = savedLights;
+            if (!hitZoom || hitOther || hitWhileModal)
+                return (std::cerr << "isMaximizeButton failed: hitZoom=" << hitZoom << " hitOther=" << hitOther << " modal=" << hitWhileModal << "\n", 1);
+        }
+
+        // (B) Addressbar Popover: Favorites 0.33f squircle radius, 11.8pt Regular #484848 font, & 22pt/19pt popover boxes
+        {
+            app.bookmarksStore().addBookmark("Yandex", makeProtoUrl("yandex.com", "/"), "Favorites");
+            app.historyStore().recordVisit(makeProtoUrl("fast.com", "/"), "Internet Speed Test | Fast.com");
+            app.historyStore().recordVisit(makeProtoUrl("news.ycombinator.com", "/"), "Hacker News");
+            app.bookmarksStore().addBookmark("MacBook Pro - Apple", makeProtoUrl("www.apple.com", "/macbook-pro/"), "Reading List");
+            app.bookmarksStore().addBookmark("WebKit Engine", makeProtoUrl("webkit.org", "/"), "Reading List");
+            app.navigateActiveTab(makeProtoUrl("www.reddit.com", "/"));
+            auto cmdL = InputEvent::signal(InputEvent::KeyDown);
+#ifdef __APPLE__
+            cmdL.cmd = true;
+#else
+            cmdL.ctrl = true;
+#endif
+            cmdL.ch = 'l';
+            app.onInput(cmdL);
+            for (int i = 0; i < 30; ++i) app.tick(1.f / 60.f);
+
+            DrawList dl;
+            if (!renderShot("verify_01_address_popover.png", dl))
+                return (std::cerr << "Failed capturing verify_01_address_popover.png\n", 1);
+
+            const lg::Rect panel = app.toolbar().addressPanel();
+            bool sawFavSquircle = false, sawYandexFont = false, sawRecent22 = false, sawReading19 = false;
+            for (const auto& r : dl.uiOverlayRects) {
+                if (r.w >= 48.f && r.w <= 67.f && std::abs(r.w - r.h) < 0.2f && std::abs(r.radius - r.w * 0.33f) < 0.25f)
+                    sawFavSquircle = true;
+                if (r.w > 150.f && std::abs(r.h - 156.f) < 1.f && std::abs(r.radius - 22.f) < 0.25f)
+                    sawRecent22 = true;
+                if (r.w > 300.f && std::abs(r.h - 58.f) < 1.f && std::abs(r.radius - 19.f) < 0.25f)
+                    sawReading19 = true;
+            }
+            for (const auto& img : dl.images) {
+                if (img.frame.w >= 48.f && img.frame.w <= 67.f && std::abs(img.frame.w - img.frame.h) < 0.2f &&
+                    std::abs(img.style.radius - img.frame.w * 0.33f) < 0.25f)
+                    sawFavSquircle = true;
+            }
+            for (const auto& t : dl.texts) {
+                if (t.text == "Yandex" && panel.contains({t.x, t.y})) {
+                    if (std::abs(t.sizePt - 11.8f) < 0.05f && t.weight == FontWeight::Regular &&
+                        std::abs(t.color.x - float(0x48) / 255.f) < 0.02f)
+                        sawYandexFont = true;
+                }
+            }
+            if (!sawFavSquircle || !sawYandexFont || !sawRecent22 || !sawReading19) {
+                std::cerr << "Popover check failed: fav=" << sawFavSquircle << " font=" << sawYandexFont
+                          << " recent22=" << sawRecent22 << " reading19=" << sawReading19 << "\n";
+                return 1;
+            }
+
+            // (C) Up/Down arrow auto-fill in address bar matching reference video
+            auto typeF = InputEvent::signal(InputEvent::KeyDown);
+            typeF.text = "f";
+            app.onInput(typeF);
+            for (int i = 0; i < 10; ++i) app.tick(1.f / 60.f);
+
+            DrawList dlTopHit;
+            if (!renderShot("verify_02_autofill_tophit.png", dlTopHit))
+                return (std::cerr << "Failed capturing verify_02_autofill_tophit.png\n", 1);
+            if (app.toolbar().addressEditorText() != "fast.com" ||
+                app.toolbar().addressSelectionStart() != 1 ||
+                app.toolbar().addressSelectionEnd() != 8 ||
+                !app.toolbar().addressCompletion.suffixSelected ||
+                app.toolbar().addressCompletion.suffix.find(" — Internet Speed Test") != 0) {
+                std::cerr << "TopHit auto-fill mismatch: text=" << app.toolbar().addressEditorText()
+                          << " sfx=" << app.toolbar().addressCompletion.suffix << "\n";
+                return 1;
+            }
+
+            // DownArrow to Search Suggestion row
+            auto down = InputEvent::signal(InputEvent::KeyDown);
+            down.keyCode = KeyCode::DownArrow;
+            for (int step = 0; step < 6; ++step) {
+                app.onInput(down);
+                if (app.toolbar().addressCompletion.symbolOverride == "sf:magnifyingglass" &&
+                    app.toolbar().addressCompletion.suffix.find(" — Search ") == 0)
+                    break;
+            }
+            DrawList dlSearch;
+            if (!renderShot("verify_03_autofill_search.png", dlSearch))
+                return (std::cerr << "Failed capturing verify_03_autofill_search.png\n", 1);
+            if (app.toolbar().addressCompletion.symbolOverride != "sf:magnifyingglass" ||
+                app.toolbar().addressCompletion.suffix.find(" — Search ") != 0 ||
+                !app.toolbar().addressCompletion.suffixSelected) {
+                std::cerr << "Search suggestion auto-fill mismatch!\n";
+                return 1;
+            }
+
+            // UpArrow all the way past Row 0 to -1 restores typed "f" unselected
+            auto up = InputEvent::signal(InputEvent::KeyDown);
+            up.keyCode = KeyCode::UpArrow;
+            for (int step = 0; step < 8; ++step) {
+                app.onInput(up);
+                if (!app.toolbar().addressHasSelection()) break;
+            }
+            if (app.toolbar().addressEditorText() != "f" || app.toolbar().addressHasSelection() ||
+                app.toolbar().addressCompletion.suffixSelected) {
+                std::cerr << "UpArrow to -1 did not restore typed 'f' unselected!\n";
+                return 1;
+            }
+
+            auto esc = InputEvent::signal(InputEvent::KeyDown);
+            esc.keyCode = KeyCode::Escape;
+            app.onInput(esc);
+            app.onInput(esc);
+            for (int i = 0; i < 15; ++i) app.tick(1.f / 60.f);
+        }
+
+        // (D) Start Page Favorites (0.33f squircle + 11.8pt Regular #484848 / dark rgba(1,1,1,0.88)) & Start Page Boxes (22pt cards, 16pt stat tiles)
+        {
+            app.toolbar().newTab(); // Opens clean Start Page tab as selected
+            for (int i = 0; i < 25; ++i) app.tick(1.f / 60.f);
+            DrawList dlStartLight;
+            if (!renderShot("verify_04a_startpage_light.png", dlStartLight))
+                return (std::cerr << "Failed capturing verify_04a_startpage_light.png\n", 1);
+
+            bool sawStartFavSquircle = false, sawStartYandexFont = false, sawStartRecent22 = false, sawStartPrivacy22 = false, sawStartStat16 = false;
+            for (const auto& r : dlStartLight.uiMainRects) {
+                if (std::abs(r.w - 72.f) < 0.5f && std::abs(r.h - 72.f) < 0.5f && std::abs(r.radius - 72.f * 0.33f) < 0.25f)
+                    sawStartFavSquircle = true;
+                if (r.w > 180.f && std::abs(r.h - 156.f) < 1.f && std::abs(r.radius - 22.f) < 0.25f)
+                    sawStartRecent22 = true;
+                if (r.w > 400.f && std::abs(r.h - safarium::Metrics::kPrivacyCardH) < 1.f && std::abs(r.radius - 22.f) < 0.25f)
+                    sawStartPrivacy22 = true;
+                if (r.w > 100.f && std::abs(r.h - safarium::Metrics::kPrivacyStatH) < 1.f && std::abs(r.radius - 16.f) < 0.25f)
+                    sawStartStat16 = true;
+            }
+            for (const auto& img : dlStartLight.images) {
+                if (std::abs(img.frame.w - 72.f) < 0.5f && std::abs(img.frame.h - 72.f) < 0.5f &&
+                    std::abs(img.style.radius - 72.f * 0.33f) < 0.25f)
+                    sawStartFavSquircle = true;
+            }
+            for (const auto& t : dlStartLight.texts) {
+                if (t.text == "Yandex" && t.y > 90.f) {
+                    if (std::abs(t.sizePt - 11.8f) < 0.05f && t.weight == FontWeight::Regular &&
+                        std::abs(t.color.x - float(0x48) / 255.f) < 0.02f)
+                        sawStartYandexFont = true;
+                }
+            }
+            if (!sawStartFavSquircle || !sawStartYandexFont || !sawStartRecent22 || !sawStartPrivacy22 || !sawStartStat16) {
+                std::cerr << "Start Page check failed: fav=" << sawStartFavSquircle << " font=" << sawStartYandexFont
+                          << " recent22=" << sawStartRecent22 << " priv22=" << sawStartPrivacy22 << " stat16=" << sawStartStat16 << "\n";
+                return 1;
+            }
+            app.closeTab(app.toolbar().selected);
+            for (int i = 0; i < 15; ++i) app.tick(1.f / 60.f);
+        }
+
+        // (E) Background Tab Drag Switch-First-Then-Drag (Compact, Separate, Vertical) + Translucent Lifted Tab
+        {
+            app.toolbar().newTab();
+            app.toolbar().newTab();
+            app.selectTab(0);
+            for (int i = 0; i < 20; ++i) app.tick(1.f / 60.f);
+            // Drag background Tab 2 while Tab 0 is active!
+            const lg::Rect bgTab2 = app.toolbar().tabRect(2);
+            auto md = InputEvent::signal(InputEvent::MouseDown);
+            md.x = bgTab2.center().x; md.y = bgTab2.center().y;
+            app.onInput(md);
+            auto mv = InputEvent::signal(InputEvent::MouseMove);
+            mv.x = bgTab2.center().x - 85.f; mv.y = bgTab2.center().y;
+            app.onInput(mv);
+            if (app.toolbar().selected < 1 || !app.toolbar().dragging()) {
+                std::cerr << "Dragging background tab in SafariumApp did not switch active tab first! selected="
+                          << app.toolbar().selected << " dragging=" << app.toolbar().dragging() << "\n";
+                return 1;
+            }
+            DrawList dlDrag;
+            if (!renderShot("verify_04b_bg_tab_switch_and_drag.png", dlDrag))
+                return (std::cerr << "Failed capturing verify_04b_bg_tab_switch_and_drag.png\n", 1);
+            auto mu = InputEvent::signal(InputEvent::MouseUp);
+            mu.x = mv.x; mu.y = mv.y;
+            app.onInput(mu);
+            while (app.toolbar().tabs.size() > 1) app.closeTab(int(app.toolbar().tabs.size()) - 1);
+            for (int i = 0; i < 15; ++i) app.tick(1.f / 60.f);
+        }
+
+        // (F) Vibrant Glassy & Transparent Context Menu + Popovers (Downloads, 3-line Page Menu, Privacy, Dark Mode)
+        //     vs Unchanged Addressbar & Suggestions Popover + Reverted Toolbar Overshoot + Extension Pull-to-Refresh Guard
+        {
+            auto htmlPath = shotDir / "vibrant_glass_fixture.html";
+            std::ofstream(htmlPath) << R"HTML(<!doctype html>
+<html><head><meta charset="utf-8"><style>
+html, body { margin: 0; padding: 0; background: #ffffff; font-family: system-ui, sans-serif; height: 2200px; }
+.blue-hero { height: 48px; background: #3157bb; display: none; }
+.hero-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  height: 540px;
+}
+.col-orange {
+  background: linear-gradient(155deg, #ff5e00 0%, #ff9900 52%, #e63900 100%);
+  padding: 28px; color: #fff; font-weight: 800; font-size: 32px;
+}
+.col-magenta {
+  background: linear-gradient(155deg, #6200ea 0%, #d500f9 55%, #ff1744 100%);
+  padding: 28px; color: #fff; font-weight: 800; font-size: 32px;
+}
+.col-vivid-right {
+  background: linear-gradient(160deg, #d500f9 0%, #7c4dff 48%, #0c0e14 100%);
+  padding: 28px; color: #fff; font-weight: 800; font-size: 32px;
+}
+</style></head><body>
+<div class="blue-hero" id="blueHero"></div>
+<div class="hero-grid">
+  <div class="col-orange">FAST FOOD<br>CHALLENGE<br><a href="https://example.com" style="color:#fff">Menu Link</a></div>
+  <div class="col-magenta">SCRUBS<br>REACTIONS<br>3x8</div>
+  <div class="col-vivid-right">DOWNLOADS<br>BACKDROP<br>TEST</div>
+</div>
+</body></html>)HTML";
+
+            app.navigateActiveTab("file://" + htmlPath.string());
+            auto pumpCef = [&](int frames) {
+                for (int i = 0; i < frames; ++i) {
+                    engine.pumpMessageLoop();
+                    app.tick(1.f / 60.f);
+                    DrawList tmp;
+                    app.buildDrawList(tmp, renderer);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(12));
+                }
+            };
+            pumpCef(45);
+
+            // 1. Open real CEF Web Context Menu over vivid orange column link (x=100, y=190)
+            {
+                auto cmEv = InputEvent::signal(InputEvent::ContextMenu);
+                cmEv.x = 100.f; cmEv.y = 190.f;
+                app.onInput(cmEv);
+                for (int w = 0; w < 45 && !app.isWebContextMenuOpen(); ++w) pumpCef(1);
+                if (!app.isWebContextMenuOpen())
+                    return (std::cerr << "Web context menu did not open over vivid orange link\n", 1);
+                DrawList dlMenu;
+                if (!renderShot("verify_05a_context_menu_glass.png", dlMenu))
+                    return (std::cerr << "Failed capturing verify_05a_context_menu_glass.png\n", 1);
+                auto esc = InputEvent::signal(InputEvent::KeyDown);
+                esc.keyCode = KeyCode::Escape;
+                app.onInput(esc);
+                for (int i = 0; i < 8; ++i) app.tick(1.f / 60.f);
+            }
+
+            // 2. Open Downloads Popover over vivid purple/magenta right column
+            {
+                app.setDownloadsPopoverOpen(true);
+                for (int i = 0; i < 24; ++i) app.tick(1.f / 60.f);
+                DrawList dlDownloads;
+                if (!renderShot("verify_05b_downloads_popover_glass.png", dlDownloads))
+                    return (std::cerr << "Failed capturing verify_05b_downloads_popover_glass.png\n", 1);
+                app.setDownloadsPopoverOpen(false);
+                for (int i = 0; i < 12; ++i) app.tick(1.f / 60.f);
+            }
+
+            // 3. Open 3-line Page Menu Popover over vivid orange + magenta center boundary
+            {
+                const lg::Rect tab0 = app.toolbar().tabRect(0);
+                auto md = InputEvent::signal(InputEvent::MouseDown);
+                md.x = tab0.right() - 23.f; md.y = tab0.center().y;
+                app.onInput(md);
+                auto mu = InputEvent::signal(InputEvent::MouseUp);
+                mu.x = md.x; mu.y = md.y;
+                app.onInput(mu);
+                for (int i = 0; i < 24; ++i) app.tick(1.f / 60.f);
+                DrawList dlPageMenu;
+                if (!renderShot("verify_05c_page_menu_popover_glass.png", dlPageMenu))
+                    return (std::cerr << "Failed capturing verify_05c_page_menu_popover_glass.png\n", 1);
+                // Dismiss page menu
+                auto esc = InputEvent::signal(InputEvent::KeyDown);
+                esc.keyCode = KeyCode::Escape;
+                app.onInput(esc);
+                for (int i = 0; i < 12; ++i) app.tick(1.f / 60.f);
+            }
+
+            // 4. Verify Dark Mode Context Menu & Downloads Popover glass over vivid backdrop
+            {
+                app.setDarkMode(true, true);
+                for (int i = 0; i < 10; ++i) app.tick(1.f / 60.f);
+                auto cmEv = InputEvent::signal(InputEvent::ContextMenu);
+                cmEv.x = 100.f; cmEv.y = 190.f;
+                app.onInput(cmEv);
+                for (int w = 0; w < 45 && !app.isWebContextMenuOpen(); ++w) pumpCef(1);
+                DrawList dlDarkMenu;
+                if (!renderShot("verify_05d_dark_context_menu_glass.png", dlDarkMenu))
+                    return (std::cerr << "Failed capturing verify_05d_dark_context_menu_glass.png\n", 1);
+                auto esc = InputEvent::signal(InputEvent::KeyDown);
+                esc.keyCode = KeyCode::Escape;
+                app.onInput(esc);
+                app.setDownloadsPopoverOpen(true);
+                for (int i = 0; i < 24; ++i) app.tick(1.f / 60.f);
+                DrawList dlDarkDownloads;
+                if (!renderShot("verify_05e_dark_downloads_popover_glass.png", dlDarkDownloads))
+                    return (std::cerr << "Failed capturing verify_05e_dark_downloads_popover_glass.png\n", 1);
+                app.setDownloadsPopoverOpen(false);
+                app.setDarkMode(false, true);
+                for (int i = 0; i < 10; ++i) app.tick(1.f / 60.f);
+            }
+
+            // 5. Verify Reverted Toolbar Overshoot: enabling #3157bb top bar and pulling down transitions toolbar toward white page canvas
+            {
+                app.executeActiveTabJs("document.getElementById('blueHero').style.display='block'; window.scrollTo(0, 0);");
+                pumpCef(30);
+                auto sampleToolbarTopBackdrop = [&](const DrawList& d) -> Vec4 {
+                    Vec4 c{};
+                    for (const auto& r : d.backdropRects) {
+                        if (r.x == 0.f && r.y == 0.f && r.w >= 1100.f && r.h >= 40.f && r.h < 400.f)
+                            c = r.fillColor;
+                    }
+                    return c;
+                };
+                DrawList dlBlueRest;
+                app.buildDrawList(dlBlueRest, renderer);
+                const Vec4 restBlue = sampleToolbarTopBackdrop(dlBlueRest);
+                auto sendScroll = [&](ScrollPhase phase, float dy) {
+                    InputEvent ev = InputEvent::signal(InputEvent::Scroll);
+                    ev.x = 600.f; ev.y = 360.f; ev.dy = dy; ev.precise = true; ev.phase = phase;
+                    app.onInput(ev);
+                };
+                sendScroll(ScrollPhase::MayBegin, 0.f);
+                sendScroll(ScrollPhase::Began, 24.f);
+                sendScroll(ScrollPhase::Changed, 48.f);
+                DrawList dlOvershoot;
+                app.buildDrawList(dlOvershoot, renderer);
+                const Vec4 overshootCol = sampleToolbarTopBackdrop(dlOvershoot);
+                const float delta = std::abs(overshootCol.x - restBlue.x) + std::abs(overshootCol.y - restBlue.y) + std::abs(overshootCol.z - restBlue.z);
+                if (delta < 0.15f) {
+                    std::cerr << "Toolbar color preservation was NOT reverted during overshoot! delta=" << delta << "\n";
+                    return 1;
+                }
+                sendScroll(ScrollPhase::Ended, 0.f);
+                pumpCef(20);
+            }
+
+            // 6. Verify Extension Spinner Suppression: both PullRefreshController reloadable=false gate AND Objective-C SXCEFPullToRefreshOverlay swizzle!
+            {
+                PullRefreshController pr;
+                auto sEv = InputEvent::signal(InputEvent::Scroll);
+                sEv.precise = true; sEv.phase = ScrollPhase::Began; sEv.dy = 44.f;
+                pr.input(sEv, PullRefreshMetrics{.atTop = true, .scrollY = 0.f, .reloadable = false}, 0.0);
+                sEv.phase = ScrollPhase::Changed; sEv.dy = 64.f;
+                pr.input(sEv, PullRefreshMetrics{.atTop = true, .scrollY = 0.f, .reloadable = false}, 0.016);
+                if (pr.isActive()) {
+                    std::cerr << "PullRefreshController activated when reloadable==false on extension URL!\n";
+                    return 1;
+                }
+#ifdef __APPLE__
+                if (!safariumVerifyExtensionPullToRefreshGuardForTesting()) {
+                    std::cerr << "SXCEFPullToRefreshOverlay attached spinner inside SXExtensionPopupView!\n";
+                    return 1;
+                }
+#endif
+            }
+        }
+
+        std::cout << "ALL FOLLOWUP VERIFICATION CHECKS AND RETINA METAL CAPTURES PASSED!\n";
+        return 0;
+    });
+    app.closeWebTabs();
+    engine.shutdown();
+    return rc == 0;
+}
+
 int main(int argc, char** argv) {
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
     if (argc == 2 && std::string_view(argv[1]) == "--toolbar-drags") {
         const bool ok = exerciseToolbarDrags(dir);
+        fs::remove_all(dir);
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--verify-followup") {
+        const fs::path shotDir = fs::temp_directory_path() / "SafariumVerifyShots";
+        const bool ok = exerciseFollowupVerification(shotDir, argc, argv);
+        fs::remove_all(dir);
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--verify-parity") {
+        const bool ok = exerciseParityRegressions();
         fs::remove_all(dir);
         return ok ? 0 : 1;
     }

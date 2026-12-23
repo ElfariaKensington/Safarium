@@ -13,6 +13,7 @@ inline void configureGlassCapsuleButton(lg::GlassButton& btn, const std::string&
     btn.emphasized = emphasized;
     btn.config.label = title;
     btn.config.height = height;
+    btn.config.fontWeight = lg::FontWeight::Regular;
     btn.config.glass.variant = emphasized ? lg::GlassVariant::Tinted : lg::GlassVariant::ControlPill;
     if (emphasized) {
         btn.config.glass.tintColor = lg::Vec4::hex(0x007aff);
@@ -23,7 +24,28 @@ inline void configureGlassCapsuleButton(lg::GlassButton& btn, const std::string&
 inline void configureSettingsPopup(lg::PopUpButton& popup) {
     popup.overlay = true;
     popup.config.cornerRadius = -1.f;
+    popup.config.fontWeight = lg::FontWeight::Regular;
     popup.glassStyle.reset();
+}
+
+inline float settingsPopupContentWidth(const lg::PopUpButton& popup, lg::Renderer* renderer,
+                                       float minW = 68.f, float maxW = 360.f) {
+    const float fontSize = popup.config.fontSize > 0.f ? popup.config.fontSize : 13.f;
+    const lg::FontWeight weight = popup.config.fontWeight;
+    const float padX = popup.config.padX > 0.f ? popup.config.padX : 10.f;
+    auto measure = [&](const std::string& s) -> float {
+        if (s.empty()) return 0.f;
+        return renderer ? renderer->measureTextWidth(s, fontSize, weight)
+                        : float(s.size()) * (fontSize * 0.56f);
+    };
+    float widest = 0.f;
+    for (const auto& item : popup.contextMenu.items) {
+        if (item.isSeparator()) continue;
+        widest = std::max(widest, measure(item.label));
+    }
+    if (widest <= 0.f) widest = measure(popup.placeholder);
+    const float hi = std::max(minW, maxW);
+    return std::clamp(std::ceil(widest + padX * 2.f + 26.f), minW, hi);
 }
 
 inline void drawSettingsGlassPanel(const lg::ElementContext& ctx, lg::DrawList& out,

@@ -14,6 +14,12 @@ class DefaultToolbarReflection {
     static constexpr float tau = .032f; // 90% of a step in 125 ms.
     struct Sample {
         Color value{}, velocity{};
+        bool settled(Color target) const {
+            return std::abs(value.x - target.x) < 1e-4f && std::abs(value.y - target.y) < 1e-4f &&
+                   std::abs(value.z - target.z) < 1e-4f && std::abs(value.w - target.w) < 1e-4f &&
+                   std::abs(velocity.x) < 1e-3f && std::abs(velocity.y) < 1e-3f &&
+                   std::abs(velocity.z) < 1e-3f && std::abs(velocity.w) < 1e-3f;
+        }
         void step(Color target, float dt, float decay) {
             // Exact critically damped response at any display refresh rate.
             // Retarget from the current velocity even on a scroll reversal.
@@ -22,6 +28,10 @@ class DefaultToolbarReflection {
                 const float c = speed + delta / tau;
                 v = goal + (delta + c * dt) * decay;
                 speed = (speed - c * dt / tau) * decay;
+                if (std::abs(v - goal) < 1e-4f && std::abs(speed) < 1e-3f) {
+                    v = goal;
+                    speed = 0.f;
+                }
             };
             channel(value.x, velocity.x, target.x);
             channel(value.y, velocity.y, target.y);
@@ -31,6 +41,7 @@ class DefaultToolbarReflection {
     };
     float lastTime_ = -1.f;
     bool stripDirty_ = false;
+    bool colorAnimating_ = false;
     Sample top_, tint_;
     std::vector<Sample> samples_;
     std::vector<uint8_t> pixels_;
@@ -44,8 +55,9 @@ public:
         return result;
     }
 
-    void reset() { lastTime_ = -1.f; }
+    void reset() { lastTime_ = -1.f; colorAnimating_ = false; }
     void stripChanged() { stripDirty_ = true; }
+    bool animating() const { return stripDirty_ || colorAnimating_; }
 
     void update(float now, Color& top, Color& fill, const lg::Image& strip,
                 lg::Rect bounds, lg::DrawList& out) {
@@ -56,9 +68,12 @@ public:
         if (snap) {
             top_ = {top};
             tint_ = {fill};
+            colorAnimating_ = false;
         } else {
-            top_.step(top, dt, decay);
-            tint_.step(fill, dt, decay);
+            const Color topGoal = top, fillGoal = fill;
+            top_.step(topGoal, dt, decay);
+            tint_.step(fillGoal, dt, decay);
+            colorAnimating_ = !top_.settled(topGoal) || !tint_.settled(fillGoal);
             top = top_.value;
             fill = tint_.value;
         }

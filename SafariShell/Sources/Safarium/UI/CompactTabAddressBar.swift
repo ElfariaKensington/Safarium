@@ -1357,25 +1357,8 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
     ///   while inactive tabs share the remaining width evenly (verified to 0.0 pt across 800..1600 pt & 1..10 tabs).
     static func slotMetrics(trackWidth w: CGFloat, totalSlots: Int, inactivePinnedCount: Int, hasVisibleActive: Bool)
         -> (pinnedW: CGFloat, activeW: CGFloat, eachOtherW: CGFloat) {
-        let pinnedW: CGFloat = inactivePinnedCount > 0
-            ? min(36.0, max(12.0, floor((w - 120.0) / CGFloat(inactivePinnedCount))))
-            : 36.0
-        let regularSlots = max(0, totalSlots - inactivePinnedCount)
-        let regularInactiveCount = max(0, regularSlots - (hasVisibleActive ? 1 : 0))
-        let pinnedGap: CGFloat = (inactivePinnedCount > 0 && regularSlots > 0) ? SafariMetrics.pinnedGroupGap : 0.0
-        let interGaps: CGFloat = CGFloat(max(0, regularSlots - 1)) * SafariMetrics.tabPillSpacing
-        let remainingW = max(0.0, w - CGFloat(inactivePinnedCount) * pinnedW - pinnedGap - interGaps)
-        let equalW = regularSlots > 0 ? floor(remainingW / CGFloat(regularSlots)) : 0
-        if hasVisibleActive && regularInactiveCount > 0 {
-            let activeMin = SafariMetrics.compactActiveMinWidth(forAvailableSlotWidth: w)
-            let maxActiveAllowed = max(equalW, remainingW - 24.0 * CGFloat(regularInactiveCount))
-            let activeW = min(maxActiveAllowed, max(equalW, activeMin))
-            let eachOtherW = floor(max(0.0, remainingW - activeW) / CGFloat(regularInactiveCount))
-            return (pinnedW, activeW, eachOtherW)
-        }
-        let activeW: CGFloat = hasVisibleActive ? equalW : 0
-        let eachOtherW: CGFloat = regularInactiveCount > 0 ? equalW : 0
-        return (pinnedW, activeW, eachOtherW)
+        CompactTabMetrics.slotMetrics(trackWidth: w, totalSlots: totalSlots,
+                                      inactivePinnedCount: inactivePinnedCount, hasVisibleActive: hasVisibleActive)
     }
 
     func computeHypotheticalPlaceholderGeometry(

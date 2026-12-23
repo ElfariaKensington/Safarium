@@ -42,8 +42,13 @@ struct MenuItem {
     std::string id, title;
     bool enabled, checked, separator;
     std::vector<MenuItem> children;
+    std::vector<std::string> contexts;
+};
+struct ClickContext {
+    std::string pageUrl, frameUrl, linkUrl, srcUrl, mediaType, selectionText;
+    bool editable = false;
 };
 std::vector<MenuItem> menu(const std::string& id);
-void click(const std::string& id, const std::string& item);
+void click(const std::string& id, const std::string& item, const ClickContext& ctx = {});
 bool takeURL(std::string& url, bool& incognito);
 }

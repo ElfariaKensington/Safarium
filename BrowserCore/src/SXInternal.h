@@ -179,6 +179,14 @@ class SXBrowserClient;
                        enabled:(BOOL)enabled
                        checked:(BOOL)checked
                       children:(NSArray<SXExtensionContextMenuItem *> *)children;
+- (instancetype)initWithItemID:(NSString *)itemID
+                      parentID:(nullable NSString *)parentID
+                         title:(NSString *)title
+                     separator:(BOOL)separator
+                       enabled:(BOOL)enabled
+                       checked:(BOOL)checked
+                      children:(NSArray<SXExtensionContextMenuItem *> *)children
+                      contexts:(nullable NSArray<NSString *> *)contexts;
 @end
 
 @interface SXExtensionItem (Internal)

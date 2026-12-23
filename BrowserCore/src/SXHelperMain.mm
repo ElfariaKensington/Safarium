@@ -516,6 +516,9 @@ class SXTelemetryV8Handler : public CefV8Handler {
       args->SetBool(9, arguments.size() >= 10 ? arguments[9]->GetBoolValue() : false);
       args->SetDouble(10, arguments[10]->GetDoubleValue());
       args->SetBool(11, arguments[11]->GetBoolValue());
+      if (arguments.size() >= 13) {
+        args->SetBool(12, arguments[12]->GetBoolValue());
+      }
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
@@ -1213,21 +1216,62 @@ class SXHelperApp : public CefApp,
         if (window.__sxAudibleInstalled) return;
         window.__sxAudibleInstalled = true;
         const els = new Set();
+        const roots = new Set();
+        const audioCtxs = new Set();
         let shown = false, offTimer = 0, poll = 0;
-        function sounds(el) {
+        function hasAudioTrackOrDecoded(el) {
           try {
-            if (!el.isConnected || el.paused || el.ended || el.muted || !(el.volume > 0)) return false;
-            if (typeof el.webkitAudioDecodedByteCount === 'number' && el.webkitAudioDecodedByteCount === 0) return false;
-            return true;
+            if (typeof el.webkitAudioDecodedByteCount === 'number' && el.webkitAudioDecodedByteCount > 0) return true;
+            if (el.audioTracks && typeof el.audioTracks.length === 'number') return el.audioTracks.length > 0;
+            if (typeof el.mozHasAudio === 'boolean') return el.mozHasAudio;
+            if (el.tagName === 'AUDIO') return el.readyState >= 2;
+            if (el.srcObject && typeof el.srcObject.getAudioTracks === 'function')
+              return el.srcObject.getAudioTracks().some(function(t) { return t.enabled && t.readyState === 'live'; });
+            return false;
           } catch (_) { return false; }
         }
+        function sounds(el) {
+          try {
+            if (el.paused || el.ended || el.muted || !(el.volume > 0)) return false;
+            if (el.tagName === 'VIDEO' && !el.isConnected && !el.srcObject) return false;
+            return hasAudioTrackOrDecoded(el);
+          } catch (_) { return false; }
+        }
+        function scanRoot(root) {
+          try {
+            if (!root || !root.querySelectorAll) return;
+            const list = root.querySelectorAll('video, audio');
+            for (let i = 0; i < list.length; i++) els.add(list[i]);
+          } catch (_) {}
+        }
         function anySound() {
+          scanRoot(document);
+          roots.forEach(function(r) {
+            if (r && r.host && r.host.isConnected) scanRoot(r);
+            else if (r && r.host && !r.host.isConnected) roots.delete(r);
+          });
           let a = false;
           els.forEach(function(el) {
             if (sounds(el)) a = true;
-            else if (!el.isConnected || el.paused || el.ended) els.delete(el);
+            else if (el.ended) els.delete(el);
           });
+          if (!a && audioCtxs.size) {
+            audioCtxs.forEach(function(entry) {
+              try {
+                if (entry.ctx.state === 'closed') { audioCtxs.delete(entry); return; }
+                if (entry.ctx.state === 'running' && entry.sources > 0) a = true;
+              } catch (_) {}
+            });
+          }
           return a;
+        }
+        function ensurePoll() {
+          if (!poll && (els.size || audioCtxs.size || shown)) {
+            poll = setInterval(function() {
+              sync();
+              if (!els.size && !audioCtxs.size && !shown) { clearInterval(poll); poll = 0; }
+            }, 650);
+          }
         }
         function sync() {
           const a = anySound();
@@ -1240,20 +1284,92 @@ class SXHelperApp : public CefApp,
               if (shown && !anySound()) { shown = false; report(false); }
             }, 1500);
           }
-          // Poll while candidates exist: the decoded byte count only grows after 'playing', and there's no event for it.
-          if (els.size && !poll) {
-            poll = setInterval(function() { sync(); if (!els.size) { clearInterval(poll); poll = 0; } }, 1000);
-          }
+          ensurePoll();
         }
-        function onMedia(e) {
-          const el = e.target;
+        function trackMedia(el) {
           if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
-          els.add(el);
+          if (!els.has(el)) {
+            els.add(el);
+            ['playing', 'timeupdate', 'pause', 'ended', 'volumechange', 'emptied'].forEach(function(ev) {
+              try { el.addEventListener(ev, sync, { passive: true }); } catch (_) {}
+            });
+          }
           sync();
         }
+        function onMedia(e) { trackMedia(e && e.target); }
         ['play', 'playing', 'pause', 'ended', 'emptied', 'volumechange', 'abort'].forEach(function(n) {
           window.addEventListener(n, onMedia, true);
         });
+        try {
+          if (window.HTMLMediaElement && HTMLMediaElement.prototype && HTMLMediaElement.prototype.play) {
+            const origPlay = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function() {
+              trackMedia(this);
+              const p = origPlay.apply(this, arguments);
+              if (p && typeof p.then === 'function') p.then(sync, sync);
+              setTimeout(sync, 120);
+              return p;
+            };
+          }
+        } catch (_) {}
+        try {
+          if (window.Element && Element.prototype && Element.prototype.attachShadow) {
+            const origAttach = Element.prototype.attachShadow;
+            Element.prototype.attachShadow = function() {
+              const sr = origAttach.apply(this, arguments);
+              if (sr) {
+                roots.add(sr);
+                ['play', 'playing', 'pause', 'ended', 'volumechange'].forEach(function(n) {
+                  try { sr.addEventListener(n, onMedia, true); } catch (_) {}
+                });
+              }
+              return sr;
+            };
+          }
+        } catch (_) {}
+        try {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (AC && AC.prototype) {
+            const map = new WeakMap();
+            function getEntry(ctx) {
+              let e = map.get(ctx);
+              if (!e) {
+                e = { ctx: ctx, sources: 0 };
+                map.set(ctx, e);
+                audioCtxs.add(e);
+                try { ctx.addEventListener('statechange', sync); } catch (_) {}
+              }
+              return e;
+            }
+            ['createBufferSource', 'createOscillator', 'createMediaStreamSource', 'createMediaElementSource'].forEach(function(fn) {
+              if (typeof AC.prototype[fn] !== 'function') return;
+              const orig = AC.prototype[fn];
+              AC.prototype[fn] = function() {
+                const node = orig.apply(this, arguments);
+                const entry = getEntry(this);
+                if (fn === 'createMediaStreamSource' || fn === 'createMediaElementSource') {
+                  entry.sources++;
+                  setTimeout(sync, 80);
+                } else if (node && typeof node.start === 'function') {
+                  const origStart = node.start;
+                  node.start = function() {
+                    entry.sources++;
+                    try { node.addEventListener('ended', function() { entry.sources = Math.max(0, entry.sources - 1); sync(); }, { once: true }); } catch (_) {}
+                    const r = origStart.apply(this, arguments);
+                    sync();
+                    return r;
+                  };
+                }
+                return node;
+              };
+            });
+          }
+        } catch (_) {}
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', sync, { once: true });
+        } else {
+          setTimeout(sync, 60);
+        }
         window.addEventListener('pagehide', function() {
           if (shown) { shown = false; report(false); }
         }, true);
@@ -1282,7 +1398,7 @@ class SXHelperApp : public CefApp,
     CefRefPtr<CefV8Value> installer;
     CefRefPtr<CefV8Exception> ex;
     const char* kFullscreenHookJS = R"JS(
-      (function(reportNativeVideo) {
+      (function(reportNativeVideo, capturePlayer) {
         if (typeof reportNativeVideo !== 'function' || typeof Element === 'undefined' ||
             window.__sxFsSourceHooked) return;
         window.__sxFsSourceHooked = true;
@@ -1705,7 +1821,7 @@ class SXHelperApp : public CefApp,
             if (cw2 > 40 && ch2 > 40) {
               reportNativeVideo('fullscreen-source', d.kind || 'video', cx, cy, cw2, ch2, true, false);
             }
-            const stillReady = !!d.stillSent;
+            const stillReady = capturePlayer || !!d.stillSent;
             const willCaptureTainted = !stillReady && cw2 > 40 && ch2 > 40;
             reportNativeVideo('fullscreen-gate', willCaptureTainted ? 'tainted' : 'ready', window.scrollY || 0, 0, 0, 0, true, false);
             if (willCaptureTainted) {
@@ -1810,11 +1926,12 @@ class SXHelperApp : public CefApp,
               sxFsChildWin = null;
               sxSnapPreFs(best);
             }
-            let kind = 'element', r = el.getBoundingClientRect();
+            // The fullscreen element owns the controls and overlays. The OSR
+            // shell captures its composited frame before releasing the gate.
+            let kind = best ? 'video' : 'element', r = el.getBoundingClientRect();
             let x = r.left, y = r.top, w = r.width, h = r.height;
             let natW = 0, natH = 0;
-            if (best && info) {
-              kind = 'video';
+            if (best && !capturePlayer) {
               x = info.x; y = info.y; w = info.w; h = info.h;
               const poster = (!best.videoWidth || !best.videoHeight) ? sxPosterImage(best) : null;
               natW = best.videoWidth || (poster ? poster.naturalWidth : 0);
@@ -1826,18 +1943,18 @@ class SXHelperApp : public CefApp,
                 const cw = natW * s, ch = natH * s;
                 if (fit !== 'cover') { x += (w - cw) / 2; y += (h - ch) / 2; w = cw; h = ch; }
               }
-            } else if (isTopFrame && (el === document.documentElement || el === document.body)) {
+            } else if (!best && isTopFrame && (el === document.documentElement || el === document.body)) {
               return true;
             }
-            const clipL = (best && info && isFinite(info.clipL)) ? info.clipL : 0;
-            const clipT = (best && info && isFinite(info.clipT)) ? info.clipT : 0;
-            const clipR = (best && info && isFinite(info.clipR)) ? info.clipR : vw;
-            const clipB = (best && info && isFinite(info.clipB)) ? info.clipB : vh;
+            const clipL = (!capturePlayer && info && isFinite(info.clipL)) ? info.clipL : 0;
+            const clipT = (!capturePlayer && info && isFinite(info.clipT)) ? info.clipT : 0;
+            const clipR = (!capturePlayer && info && isFinite(info.clipR)) ? info.clipR : vw;
+            const clipB = (!capturePlayer && info && isFinite(info.clipB)) ? info.clipB : vh;
             const cx = Math.max(clipL, x), cy = Math.max(clipT, y);
             const cw2 = Math.min(clipR, x + w) - cx, ch2 = Math.min(clipB, y + h) - cy;
-            if (!(cw2 > 40 && ch2 > 40)) return best ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', false)) : true;
+            if (!(cw2 > 40 && ch2 > 40)) return best && !capturePlayer ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', false)) : true;
             if (!isTopFrame) {
-              const stillSent = best ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', true)) : true;
+              const stillSent = best && !capturePlayer ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', true)) : true;
               try {
                 window.parent.postMessage({
                   __sxFsMsg: 'source',
@@ -1856,13 +1973,72 @@ class SXHelperApp : public CefApp,
               reportNativeVideo('fullscreen-aspect', '', 0, 0, natW, natH, true, false);
             }
             reportNativeVideo('fullscreen-source', kind, cx, cy, cw2, ch2, true, false);
-            const stillSent = best ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', false)) : true;
+            const stillSent = best && !capturePlayer ? (sxStillLastTime = -1, sxGrabVideoFrame(best, 'enter', false)) : true;
             reportNativeVideo('fullscreen-gate', stillSent ? 'ready' : 'tainted', window.scrollY || 0, 0, 0, 0, true, false);
             return false;
           } catch (_) {}
           return true;
         };
-        const sxInvokeEnterFullscreen = function(origFn, target, args) {
+        let sxRestorePlayerCorners = null;
+        let sxRestorePlayerCornersTimer = 0;
+        const sxClearPlayerCorners = function() {
+          if (sxRestorePlayerCornersTimer) clearTimeout(sxRestorePlayerCornersTimer);
+          sxRestorePlayerCornersTimer = 0;
+          const restore = sxRestorePlayerCorners;
+          sxRestorePlayerCorners = null;
+          if (restore) restore();
+        };
+        Object.defineProperty(window, '__sxRestorePlayerCorners', { value: sxClearPlayerCorners, configurable: true });
+        document.addEventListener('fullscreenerror', sxClearPlayerCorners, true);
+        document.addEventListener('fullscreenchange', function() {
+          if (!capturePlayer || !sxRestorePlayerCorners || sxInFs()) return;
+          // The exit animation also needs a square windowed player while Blink settles.
+          if (sxRestorePlayerCornersTimer) clearTimeout(sxRestorePlayerCornersTimer);
+          sxRestorePlayerCornersTimer = setTimeout(sxClearPlayerCorners, 550);
+        }, true);
+        const sxSquarePlayerForCapture = function(player) {
+          if (!capturePlayer || !player || sxInFs()) return false;
+          sxClearPlayerCorners();
+          const corners = ['border-top-left-radius', 'border-top-right-radius',
+                           'border-bottom-right-radius', 'border-bottom-left-radius'];
+          const nodes = new Set([player]);
+          const video = sxLargestVideo(player);
+          let node = video;
+          while (node && node !== player && node.ownerDocument === player.ownerDocument) {
+            nodes.add(node);
+            const root = node.getRootNode();
+            node = node.parentElement || (root && root.host);
+          }
+          const playerRect = player.getBoundingClientRect();
+          node = player.parentElement;
+          for (let i = 0; node && node !== document.body && i < 4; ++i, node = node.parentElement) {
+            const r = node.getBoundingClientRect();
+            if (Math.abs(r.left - playerRect.left) > 2 || Math.abs(r.top - playerRect.top) > 2 ||
+                Math.abs(r.width - playerRect.width) > 2 || Math.abs(r.height - playerRect.height) > 2) break;
+            nodes.add(node);
+          }
+          const changes = [];
+          nodes.forEach(function(el) {
+            if (!el.style || el === document.body || el === document.documentElement) return;
+            const css = getComputedStyle(el);
+            if (!corners.some(function(prop) { return parseFloat(css.getPropertyValue(prop)) > 0; })) return;
+            ['transition-property'].concat(corners).forEach(function(prop) {
+              const applied = prop === 'transition-property' ? 'none' : '0px';
+              changes.push([el, prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop), applied]);
+              el.style.setProperty(prop, applied, 'important');
+            });
+          });
+          if (!changes.length) return false;
+          sxRestorePlayerCorners = function() {
+            changes.reverse().forEach(function([el, prop, value, priority, applied]) {
+              if (el.style.getPropertyValue(prop) !== applied || el.style.getPropertyPriority(prop) !== 'important') return;
+              if (value) el.style.setProperty(prop, value, priority);
+              else el.style.removeProperty(prop);
+            });
+          };
+          return true;
+        };
+        const sxEnterAfterPlayerPaint = function(origFn, target, args) {
           const proceedNow = sxReportFsSource(target);
           if (proceedNow || sxPendingEnterProceed) {
             return origFn.apply(target, args);
@@ -1878,10 +2054,29 @@ class SXHelperApp : public CefApp,
                 const res = origFn.apply(target, args);
                 if (res && typeof res.then === 'function') res.then(resolve, reject);
                 else resolve(res);
-              } catch (e) { reject(e); }
+              } catch (e) { sxClearPlayerCorners(); reject(e); }
             };
             sxPendingEnterProceed = finish;
             sxPendingEnterTimer = setTimeout(finish, 700);
+          });
+        };
+        const sxInvokeEnterFullscreen = function(origFn, target, args) {
+          if (!sxSquarePlayerForCapture(target)) return sxEnterAfterPlayerPaint(origFn, target, args);
+          return new Promise(function(resolve, reject) {
+            let finished = false;
+            const ready = function() {
+              if (finished) return;
+              finished = true;
+              clearTimeout(timer);
+              Promise.resolve().then(function() {
+                return sxEnterAfterPlayerPaint(origFn, target, args);
+              }).then(resolve, function(error) {
+                sxClearPlayerCorners();
+                reject(error);
+              });
+            };
+            const timer = setTimeout(ready, 100);
+            requestAnimationFrame(function() { requestAnimationFrame(ready); });
           });
         };
         let origRequestFullscreen = null;
@@ -1930,6 +2125,8 @@ class SXHelperApp : public CefApp,
     if (context->Eval(kFullscreenHookJS, CefString(), 0, installer, ex) && installer && installer->IsFunction()) {
       CefV8ValueList args;
       args.push_back(CefV8Value::CreateFunction("reportNativeVideo", new SXTelemetryV8Handler(browser, frame)));
+      const auto it = privacy_configs_.find(browser->GetIdentifier());
+      args.push_back(CefV8Value::CreateBool(it != privacy_configs_.end() && it->second.offscreen_shell));
       installer->ExecuteFunction(nullptr, args);
     }
     context->Exit();
@@ -6086,6 +6283,195 @@ class SXHelperApp : public CefApp,
           } catch (_) {}
         }
         let lastSentCanUp = false, lastSentCanDown = false, lastSentCanLeft = false, lastSentCanRight = false;
+        let lastSentViewportOverlay = false, cachedViewportOverlay = false, overlayDirty = true, activeOverlayEl = null;
+        const sxModalHintRe = /(lightbox|modal|viewer|gallery|fancybox|pswp|dialog|backdrop|scrim|overlay)/i;
+        function sxParseBgAlpha(bg) {
+          if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') return 0;
+          const slash = bg.match(/\/\s*([0-9.]+%?)\s*\)/);
+          if (slash) {
+            const v = parseFloat(slash[1]);
+            return Number.isFinite(v) ? (slash[1].endsWith('%') ? v / 100 : v) : 1;
+          }
+          const m = bg.match(/rgba?\(([^)]+)\)/i);
+          if (m) {
+            const parts = m[1].trim().split(/[\s,]+/).filter(Boolean);
+            if (parts.length >= 4) {
+              const a = parseFloat(parts[3]);
+              return Number.isFinite(a) ? a : 1;
+            }
+            return 1;
+          }
+          return bg !== 'none' ? 1 : 0;
+        }
+        function sxComposedParent(node) {
+          if (!node) return null;
+          if (node.parentElement) return node.parentElement;
+          const root = node.getRootNode && node.getRootNode();
+          return (root && root.host && root.host.nodeType === 1) ? root.host : null;
+        }
+        function sxComposedContains(container, node) {
+          if (!container || !node) return false;
+          let cur = node;
+          let hops = 0;
+          while (cur && hops++ < 64) {
+            if (cur === container) return true;
+            if (container.contains && container.contains(cur)) return true;
+            cur = sxComposedParent(cur);
+          }
+          return false;
+        }
+        function sxIsOverlayStillOpen(el) {
+          if (!el || !el.isConnected) return false;
+          if (el.tagName === 'DIALOG' && !el.open) return false;
+          if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+          const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+          if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
+          const r = el.getBoundingClientRect();
+          const minDim = el.tagName === 'DIALOG' ? 60 : 120;
+          return r.width >= minDim && r.height >= minDim;
+        }
+        function sxCollectHitChain(x, y) {
+          const out = [];
+          const seen = new Set();
+          function walk(root) {
+            if (!root || typeof root.elementsFromPoint !== 'function') return;
+            let list;
+            try { list = root.elementsFromPoint(x, y); } catch (_) { return; }
+            for (let i = 0; i < list.length; i++) {
+              const el = list[i];
+              if (!el || seen.has(el)) continue;
+              seen.add(el);
+              out.push(el);
+              if (el.shadowRoot) walk(el.shadowRoot);
+            }
+          }
+          walk(document);
+          return out;
+        }
+        function sxHasContentBehindInChain(layer, chain) {
+          let seenLayer = false;
+          for (let i = 0; i < chain.length; i++) {
+            const item = chain[i];
+            if (!item || item === document.documentElement || item === document.body) continue;
+            if (!seenLayer) {
+              if (item === layer || sxComposedContains(layer, item) || sxComposedContains(item, layer)) {
+                seenLayer = true;
+              }
+              continue;
+            }
+            if (!sxComposedContains(layer, item) && !sxComposedContains(item, layer)) {
+              const ir = item.getBoundingClientRect();
+              if (ir.width >= 80 && ir.height >= 40) return true;
+            }
+          }
+          return false;
+        }
+        function sxHasSiblingPageContent(layer, allowGeneralSibling) {
+          let cur = layer;
+          let hops = 0;
+          while (cur && cur !== document.body && cur !== document.documentElement && hops++ < 12) {
+            const parent = cur.parentNode;
+            const children = parent && parent.children;
+            if (children && children.length > 1) {
+              for (let i = 0; i < children.length; i++) {
+                const sib = children[i];
+                if (!sib || sib === cur) continue;
+                const tag = sib.tagName;
+                if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+                const sr = sib.getBoundingClientRect();
+                if (sr.width < 160 || sr.height < 100) continue;
+                if (allowGeneralSibling) return true;
+                if (sib.hasAttribute('inert') || sib.getAttribute('aria-hidden') === 'true') return true;
+                const scs = window.getComputedStyle ? window.getComputedStyle(sib) : null;
+                if (scs && scs.pointerEvents === 'none') return true;
+              }
+            }
+            const next = sxComposedParent(cur);
+            if (!next || next === document.body || next === document.documentElement) break;
+            const nr = next.getBoundingClientRect();
+            const ncs = window.getComputedStyle ? window.getComputedStyle(next) : null;
+            const nextIsWrapper = (nr.width === 0 && nr.height === 0) ||
+              (ncs && (ncs.display === 'contents' || ncs.position === 'fixed')) ||
+              (children && children.length <= 2);
+            if (!nextIsWrapper) break;
+            cur = next;
+          }
+          return false;
+        }
+        function detectViewportOverlay(scale) {
+          if (activeOverlayEl) {
+            if (sxIsOverlayStillOpen(activeOverlayEl)) {
+              cachedViewportOverlay = true;
+              overlayDirty = false;
+              return true;
+            }
+            activeOverlayEl = null;
+            cachedViewportOverlay = false;
+            overlayDirty = true;
+          }
+          if (!overlayDirty) return cachedViewportOverlay;
+          overlayDirty = false;
+          if (scale > 1.05) {
+            cachedViewportOverlay = false;
+            return false;
+          }
+          const vw = Math.max(1, window.innerWidth || 1);
+          const vh = Math.max(1, window.innerHeight || 1);
+          const topChain = sxCollectHitChain(vw * 0.5, Math.min(12, vh * 0.05));
+          const midChain = sxCollectHitChain(vw * 0.5, vh * 0.5);
+          const sideChain = sxCollectHitChain(Math.min(120, vw * 0.2), Math.min(180, vh * 0.3));
+          for (let i = 0; i < topChain.length; i++) {
+            const el = topChain[i];
+            if (!el || el.nodeType !== 1 || el === document.documentElement || el === document.body) continue;
+            const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+            const r = el.getBoundingClientRect();
+            const isOpenDialogEl = (el.tagName === 'DIALOG' && el.open);
+            let dialogBackdropTinted = false;
+            if (isOpenDialogEl && window.getComputedStyle) {
+              try {
+                const bcs = window.getComputedStyle(el, '::backdrop');
+                if (bcs) {
+                  dialogBackdropTinted = sxParseBgAlpha(bcs.backgroundColor) > 0.08 ||
+                    (bcs.backdropFilter && bcs.backdropFilter !== 'none') ||
+                    (bcs.webkitBackdropFilter && bcs.webkitBackdropFilter !== 'none');
+                }
+              } catch (_) {}
+            }
+            const coversViewport = (r.top <= 12 && r.left <= 24 && r.width >= vw - 48 && r.height >= vh * 0.72);
+            if (!coversViewport && !(isOpenDialogEl && dialogBackdropTinted)) continue;
+            let host = sxComposedParent(el);
+            if (host === document.body || host === document.documentElement) host = null;
+            const hostCs = (host && window.getComputedStyle) ? window.getComputedStyle(host) : null;
+            const role = String(el.getAttribute('role') || (host && host.getAttribute('role')) || '').toLowerCase();
+            const ariaModal = el.getAttribute('aria-modal') === 'true' || !!(host && host.getAttribute('aria-modal') === 'true');
+            const isDialog = isOpenDialogEl || !!(host && host.tagName === 'DIALOG' && host.open) ||
+                             role === 'dialog' || role === 'alertdialog' || ariaModal;
+            const isFixedLayer = cs.position === 'fixed' || !!(hostCs && hostCs.position === 'fixed') || isDialog;
+            if (!isFixedLayer) continue;
+            const ident = el.tagName + ' ' + (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '') + ' ' +
+                          (host ? (host.tagName + ' ' + (host.id || '') + ' ' + (typeof host.className === 'string' ? host.className : '')) : '');
+            const hasModalHint = sxModalHintRe.test(ident);
+            const bgAlpha = Math.max(sxParseBgAlpha(cs.backgroundColor), hostCs ? sxParseBgAlpha(hostCs.backgroundColor) : 0);
+            const hasBackdropFilter = (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+                                      (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none') ||
+                                      !!(hostCs && ((hostCs.backdropFilter && hostCs.backdropFilter !== 'none') ||
+                                                    (hostCs.webkitBackdropFilter && hostCs.webkitBackdropFilter !== 'none')));
+            const paintsBackdrop = bgAlpha > 0.08 || hasBackdropFilter || (cs.backgroundImage && cs.backgroundImage !== 'none') || dialogBackdropTinted;
+            if (!paintsBackdrop && !isDialog) continue;
+            const behindInHits = sxHasContentBehindInChain(el, topChain) ||
+                                 sxHasContentBehindInChain(el, midChain) ||
+                                 sxHasContentBehindInChain(el, sideChain);
+            const behindInDom = sxHasSiblingPageContent(el, isDialog || hasModalHint);
+            if (behindInHits || behindInDom) {
+              activeOverlayEl = el;
+              cachedViewportOverlay = true;
+              return true;
+            }
+          }
+          cachedViewportOverlay = false;
+          return false;
+        }
         let pinchEndTimer = null;
         let lastScaleChangeAt = 0;
         function finishPinch() {
@@ -6123,11 +6509,14 @@ class SXHelperApp : public CefApp,
         const prevDomMut = sxTopInset.onDomChildMutation;
         sxTopInset.onDomChildMutation = function(nodes) {
           if (prevDomMut) { try { prevDomMut(nodes); } catch (_) {} }
+          overlayDirty = true;
+          scheduleMetrics();
           const vhNow = window.innerHeight || 1;
           if (cachedDocScrollH <= vhNow + 2 && !dimGrowthTimer) {
             dimGrowthTimer = setTimeout(function() {
               dimGrowthTimer = 0;
               docDimensionsDirty = true;
+              overlayDirty = true;
               scheduleMetrics();
             }, 120);
           }
@@ -6186,6 +6575,8 @@ class SXHelperApp : public CefApp,
           const consumesPinch = lastSurfaceConsumesPinch || ((performance.now() - lastCtrlWheelPreventedAt) < 8000);
 
           const x = docScrollLeft + vvOffsetLeft;
+          if (force) overlayDirty = true;
+          const viewportOverlay = detectViewportOverlay(vvScale);
           if (!force &&
               Math.abs(x - lastX) < 0.25 && Math.abs(y - lastY) < 0.25 &&
               Math.abs(h - lastH) < 0.5 &&
@@ -6196,14 +6587,16 @@ class SXHelperApp : public CefApp,
               lastCanDown === lastSentCanDown &&
               canLeft === lastSentCanLeft &&
               canRight === lastSentCanRight &&
-              consumesPinch === lastSentConsumesPinch) {
+              consumesPinch === lastSentConsumesPinch &&
+              viewportOverlay === lastSentViewportOverlay) {
             return;
           }
           lastX = x; lastY = y; lastH = h; lastVH = vh; lastS = s; lastPinch = !!isPinching;
           lastSentCanUp = lastCanUp; lastSentCanDown = lastCanDown;
           lastSentCanLeft = canLeft; lastSentCanRight = canRight;
           lastSentConsumesPinch = consumesPinch;
-          reportMetrics(y, h, s, !!isPinching, vh, lastCanUp, lastCanDown, canLeft, canRight, consumesPinch, x, pinchOnImage);
+          lastSentViewportOverlay = viewportOverlay;
+          reportMetrics(y, h, s, !!isPinching, vh, lastCanUp, lastCanDown, canLeft, canRight, consumesPinch, x, pinchOnImage, viewportOverlay);
         }
 
         let lastCtrlWheelPreventedAt = -1e9;
@@ -6421,8 +6814,44 @@ class SXHelperApp : public CefApp,
           scheduleMetrics();
         }, { passive: true, capture: true });
 
+        function scheduleOverlayCheck(withFollowUp) {
+          overlayDirty = true;
+          scheduleMetrics();
+          if (withFollowUp) {
+            setTimeout(function() { overlayDirty = true; scheduleMetrics(); }, 60);
+            setTimeout(function() { overlayDirty = true; scheduleMetrics(); }, 200);
+          }
+        }
+        window.addEventListener('click', function() { scheduleOverlayCheck(true); }, { passive: true, capture: true });
+        window.addEventListener('pointerup', function() { scheduleOverlayCheck(true); }, { passive: true, capture: true });
+        window.addEventListener('keydown', function() { scheduleOverlayCheck(true); }, { passive: true, capture: true });
+        window.addEventListener('popstate', function() { scheduleOverlayCheck(true); }, { passive: true });
+        window.addEventListener('hashchange', function() { scheduleOverlayCheck(true); }, { passive: true });
+        window.addEventListener('transitionend', function() { scheduleOverlayCheck(false); }, { passive: true, capture: true });
+        window.addEventListener('animationend', function() { scheduleOverlayCheck(false); }, { passive: true, capture: true });
+        if (typeof MutationObserver === 'function') {
+          const attachOverlayMO = function() {
+            try {
+              if (!document.documentElement) return;
+              const mo = new MutationObserver(function() {
+                overlayDirty = true;
+                scheduleMetrics();
+              });
+              mo.observe(document.documentElement, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['open', 'style', 'class', 'hidden', 'aria-hidden', 'aria-modal', 'inert']
+              });
+            } catch (_) {}
+          };
+          if (document.documentElement) attachOverlayMO();
+          else document.addEventListener('DOMContentLoaded', attachOverlayMO, { once: true, passive: true });
+        }
+
         window.addEventListener('resize', function() {
           docDimensionsDirty = true;
+          overlayDirty = true;
           scheduleMetrics();
           // Report again once the first frame at the new size has been produced (second rAF): the browser's
           // fullscreen transition waits for this before it shows Chromium's layer at the new size.
@@ -6438,6 +6867,7 @@ class SXHelperApp : public CefApp,
         window.addEventListener('load', function() {
           disableRootBlinkOverscroll();
           docDimensionsDirty = true;
+          overlayDirty = true;
           emitMetrics(false, true);
         }, { passive: true });
         // BFCache restores (`history.back()` / swipe back) fire `pageshow`, NOT `load`, while keeping

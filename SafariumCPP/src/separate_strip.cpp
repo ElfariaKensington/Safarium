@@ -247,6 +247,20 @@ bool SeparateStrip::input(const InputEvent& e, BrowserToolbar& toolbar) {
         if (captured_) {
             if (closePressed_ >= 0 || audioPressed_ >= 0) return true;
             if (!dragging_ && (pointer_ - pressOrigin_).lenSq() > 25) {
+                if (pressed_ != toolbar.selected && !shift_ && !command_) {
+                    const int targetTab = pressed_;
+                    const Vec2 curPtr = pointer_;
+                    const Vec2 delta = curPtr - pressOrigin_;
+                    const float dist = std::sqrt(delta.lenSq());
+                    const Vec2 thresholdOrigin = dist > 5.f ? (pressOrigin_ + delta * (5.f / dist)) : pressOrigin_;
+                    toolbar.select(targetTab);
+                    layout(bounds_, toolbar);
+                    captured_ = true;
+                    pressed_ = targetTab;
+                    pointer_ = curPtr;
+                    pressOrigin_ = thresholdOrigin;
+                    dragOrigin_ = tabRect(targetTab);
+                }
                 dragging_ = true;
                 updateHover(-1);
                 toolbar.dismissTabPreview();
@@ -362,7 +376,9 @@ void SeparateStrip::drawSlot(const ElementContext& ctx, DrawList& out, Renderer&
     if (!valid(r) || index < 0 || index >= int(toolbar.tabs.size())) return;
     const auto& tab = toolbar.tabs[index];
     const bool current = index == toolbar.selected;
-    const bool hover = index == hovered_ && !dragging_;
+    const bool pressedOrDragged = (captured_ && pressed_ == index) || raised;
+    const bool hover = (index == hovered_ && !dragging_) || pressedOrDragged;
+    const float hoverAmt = pressedOrDragged ? 1.f : hoverOpacity_;
     const bool marked = toolbar.multiSelection().contains(index);
     const bool dark = ctx.darkMode;
     const auto radius = std::min(r.w,r.h)*.5f;
@@ -376,8 +392,8 @@ void SeparateStrip::drawSlot(const ElementContext& ctx, DrawList& out, Renderer&
         auto border = accent;
         accent.w = dark ? .28f : .16f; border.w = dark ? .68f : .52f;
         fills.push_back(makeRectCmd(ctx,r,radius,accent,border,1,{},0,0,tabClip));
-    } else if (hover) {
-        fills.push_back(makeRectCmd(ctx,r,radius,toolbarInk(ctx,(dark ? .08f : .055f)*hoverOpacity_),{},0,{},0,0,tabClip));
+    } else if (!current && hover) {
+        fills.push_back(makeRectCmd(ctx,r,radius,toolbarInk(ctx,(dark ? .08f : .055f)*hoverAmt),{},0,{},0,0,tabClip));
     }
     const auto close = closeRect(index);
     const auto cy = r.center().y;
@@ -421,7 +437,11 @@ void SeparateStrip::drawSlot(const ElementContext& ctx, DrawList& out, Renderer&
     if (hasAudio && audioPressed_ == index && r.contains(pointer_) && std::abs(pointer_.x - (r.right() - 15.f)) <= 10)
         fills.push_back(makeRectCmd(ctx, {r.right() - 25, cy - 10, 20, 20}, 10,
                                     toolbarInk(ctx, dark ? .20f : .125f), {}, 0, {}, 0, 0, tabClip));
-    if (hasAudio) tab.pageIndicator(ctx, out, {r.right() - 15.f - 9.f, cy - 9.f, 18.f, 18.f}, 1.f);
+    if (hasAudio) {
+        const size_t t0 = out.texts.size();
+        tab.pageIndicator(ctx, out, {r.right() - 15.f - 9.f, cy - 9.f, 18.f, 18.f}, 1.f);
+        if (raised) for (size_t ti = t0; ti < out.texts.size(); ++ti) out.texts[ti].tier = 2;
+    }
 }
 
 void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& renderer, BrowserToolbar& toolbar) {

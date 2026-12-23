@@ -443,7 +443,7 @@ void AISettingsPane::draw(const ElementContext& c, DrawList& out, Renderer& rend
         form.thinking.frame = {};
 
         labelAt(i == 0 ? "Extension provider:" : "Notify Me provider:", y);
-        form.provider.frame = {ctrl, y, w, 24.f};
+        form.provider.frame = {ctrl, y, settingsPopupContentWidth(form.provider, &renderer, 84.f, w), 24.f};
         form.provider.onCommit = [this, i, &store](int id) { select(i, id, store); };
         if (!form.provider.isOpen()) form.provider.draw(c, out, &renderer);
         y += 34.f;
@@ -456,7 +456,7 @@ void AISettingsPane::draw(const ElementContext& c, DrawList& out, Renderer& rend
         if (info.isCLI) {
             if (form.cliInstalled) {
                 labelAt("Model:", y);
-                form.cliModel.frame = {ctrl, y, w, 24.f};
+                form.cliModel.frame = {ctrl, y, settingsPopupContentWidth(form.cliModel, &renderer, 84.f, w), 24.f};
                 form.cliModel.onCommit = [this, i, &store](int id) {
                     auto& f = forms_[i];
                     if (id < 1 || id > int(f.models.size())) return;
@@ -470,7 +470,7 @@ void AISettingsPane::draw(const ElementContext& c, DrawList& out, Renderer& rend
 
                 if (form.levels.size() > 1) {
                     labelAt("Thinking:", y);
-                    form.thinking.frame = {ctrl, y, w, 24.f};
+                    form.thinking.frame = {ctrl, y, settingsPopupContentWidth(form.thinking, &renderer, 84.f, w), 24.f};
                     form.thinking.onCommit = [this, i, &store](int id) {
                         auto& f = forms_[i];
                         if (id < 1 || id > int(f.levels.size())) return;
@@ -574,7 +574,7 @@ void AISettingsPane::draw(const ElementContext& c, DrawList& out, Renderer& rend
         gatePolicy_.addItem("Only AIs I've approved", 2);
         gatePolicy_.addItem("Allow all AIs without asking", 3);
     }
-    gatePolicy_.frame = {ctrl, y, 260.f, 24.f};
+    gatePolicy_.frame = {ctrl, y, settingsPopupContentWidth(gatePolicy_, &renderer, 120.f, maxCtrlW), 24.f};
     gatePolicy_.setValue(int(gate.policy()) + 1);
     gatePolicy_.onCommit = [&gate](int id) {
         if (id >= 1 && id <= 3) gate.setPolicy(static_cast<AIGate::Policy>(id - 1));

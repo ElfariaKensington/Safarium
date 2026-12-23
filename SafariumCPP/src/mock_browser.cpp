@@ -138,9 +138,9 @@ public:
             value["cssVisualViewport"]["clientHeight"]=double(height_/(zoom_*scale_));
             value["cssContentSize"]["width"]=double(width_/(zoom_*scale_));
             value["cssContentSize"]["height"]=page_.get("heroHeight").asDouble(360)+920;
-        }else if(method=="Page.getNavigationHistory"){
+        }else if(method=="Page.getNavigationHistory" || method=="Safarium.getNavigationHistory"){
             value["currentIndex"]=index_;Json entries=Json::array();
-            for(size_t i=0;i<history_.size();++i){Json entry;entry["id"]=int(i+1);entry["url"]=history_[i];entry["title"]=preset(history_[i]).get("title").sval;entries.push(entry);}
+            for(size_t i=0;i<history_.size();++i){Json entry;entry["index"]=int(i);entry["id"]=int(i+1);entry["url"]=history_[i];entry["title"]=preset(history_[i]).get("title").sval;entries.push(entry);}
             value["entries"]=std::move(entries);
         }
         if(done)done(std::move(value));
@@ -166,6 +166,10 @@ public:
     void respondToFileDialog(const std::vector<std::string>&)override{}
     void copySelection()override{}
     void pasteClipboard()override{}
+    void cutSelection()override{}
+    void selectAll()override{}
+    void undo()override{}
+    void redo()override{}
     void clearDevToolsOverlay()override{}
     void find(const std::string& text,bool,bool,bool)override{
         const auto contents=page_.dump(-1);int count=0;

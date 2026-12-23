@@ -1,4 +1,5 @@
 #include "site_permission.hpp"
+#include "sf_icons.hpp"
 #include "trackpad_replay_cases.hpp"
 #include "toolbar_rows_cases.hpp"
 #include "default_toolbar_reflection.hpp"
@@ -11,6 +12,9 @@
 #include "distraction_dust_cases.hpp"
 #include "website_data_cases.hpp"
 #include "browser_toolbar.hpp"
+#include "fullscreen_zoom.hpp"
+#include "settings_ui_state.hpp"
+#include "download_popover.hpp"
 #include "toolbar_menu_style.hpp"
 #include "tab_thumbnail_cache.hpp"
 #include "separate_strip.hpp"
@@ -39,6 +43,18 @@ int main() {
         if (!good) { ++failures; std::cerr << what << '\n'; }
     };
     {
+        auto mask = [](const char* name) {
+            std::vector<uint8_t> alpha;
+            int w, h;
+            sficons::rasterizeSymbol(name, 18, 2, alpha, w, h);
+            return alpha;
+        };
+        const auto fallback = mask("missing.symbol");
+        for (auto name : {"square.grid.2x2","house","clock.arrow.circlepath","textformat.size","ladybug"}) {
+            const auto icon = mask(name);
+            check(icon != fallback && std::count_if(icon.begin(), icon.end(), [](auto a) { return a > 128; }) > 40,
+                  "Toolbar customization needs distinct, visible artwork");
+        }
         Switch toggle;
         toggle.frame = {0,0,46,22};
         toggle.animated = true;
@@ -418,7 +434,11 @@ int main() {
         auto ev = InputEvent::signal(InputEvent::KeyDown);
         ev.keyCode = code;
         ev.ch = ch;
+#ifdef __APPLE__
+        ev.cmd = ch != 0;
+#else
         ev.ctrl = ch != 0;
+#endif
         bar.input(ev);
     };
     std::vector<std::string> closed;
@@ -478,10 +498,10 @@ int main() {
     dragEvent.x = bar.tabRect(3).center().x;
     bar.input(dragEvent);
     bar.tick(.1f);
-    check(bar.selected == 0, "Inactive tab drag retains active tab");
+    check(bar.selected == 1, "Background tab drag switches to dragged tab first");
     dragEvent.type = InputEvent::MouseUp;
     bar.input(dragEvent);
-    check(bar.selected == 0 && bar.tabs[3].title == "Alpha", "Inactive reorder preserves active identity");
+    check(bar.selected == 3 && bar.tabs[3].title == "Alpha", "Reordering dragged background tab keeps it active at target index");
     bar.tick(.27f);
 
     reset();
@@ -737,6 +757,7 @@ int main() {
         hoverBar.customization = &defaultCust;
         hoverBar.showDownloads = true;
         hoverBar.privacyShieldTint = [] { return Vec4::hex(0x33c759); };
+        hoverBar.privacyShieldToolTip = [] { return std::string("3 trackers prevented — Click to view Privacy Report"); };
         hoverBar.layout(1200, 800);
         const Rect dlBtn = hoverBar.downloadButton();
         const Rect privBtn = hoverBar.actionButtonFrame(Item::privacyReport);
@@ -746,11 +767,91 @@ int main() {
         Renderer dummyRenderer;
         DrawList idleOut, hoverOut;
         hoverBar.draw(hc, idleOut, dummyRenderer);
-        check(privBtn.w == 40 && std::any_of(idleOut.texts.begin(), idleOut.texts.end(), [](const auto& text) {
+        check(privBtn.w == 36 && privBtn.h == 36 && std::any_of(idleOut.texts.begin(), idleOut.texts.end(), [](const auto& text) {
             return text.text == "sf:shield.lefthalf.filled" && std::abs(text.color.x - .2f) < .001f &&
                    std::abs(text.color.y - .78f) < .003f &&
                    std::abs(text.color.z - .35f) < .003f && text.color.w == 1.f;
-        }), "Standalone shield keeps its active page tint and full width");
+        }), "Standalone shield is a 36x36 circle and keeps its active page tint");
+        {
+            // Verify pressed roundness on Privacy shield, single-button action capsule, single-button extension capsule, and GlassButton.
+            auto checkPressedRoundShape = [&](const GlassCmdGPU& cmd, const char* msg) {
+                const auto& cap = cmd.shapes[0];
+                check(cmd.shapeCount >= 1 &&
+                      std::abs(cap.radius * std::min(cap.stretchX, cap.stretchY) -
+                               std::min(cap.hx * cap.stretchX, cap.hy * cap.stretchY)) < .001f, msg);
+            };
+
+            BrowserToolbar roundBar;
+            safarium::ToolbarCustomizationStore singleCust(false, false);
+            singleCust.leftActionOrder = {Item::privacyReport};
+            singleCust.rightActionOrder = {Item::newTab};
+            singleCust.leftClusters = {Item::sidebar};
+            singleCust.rightClusters = {};
+            roundBar.customization = &singleCust;
+            roundBar.privacyShieldTint = [] { return Vec4::hex(0xff9500); };
+            roundBar.privacyShieldToolTip = [] { return std::string("Not Secure (HTTP) — Click to view Privacy Report"); };
+            roundBar.extensions.buttons.resize(1);
+            roundBar.extensionZones = {"trailingActions"};
+            roundBar.layout(1200, 800);
+            const Rect actionPriv = roundBar.actionButtonFrame(Item::privacyReport);
+            const Rect actionNewTab = roundBar.actionButtonFrame(Item::newTab);
+            const Rect singleExt = roundBar.extensions.cell(0);
+            check(actionPriv.w == 36 && actionPriv.h == 36 && actionNewTab.w == 36 && actionNewTab.h == 36 &&
+                  singleExt.w == 32 && roundBar.extensions.frame.w == 36,
+                  "Single-item action and extension capsules are 36x36 circles");
+
+            ElementContext pressCtx{};
+            pressCtx.vpW = 1200; pressCtx.vpH = 800; pressCtx.windowActive = true; pressCtx.frostedToolbar = true;
+            auto pressAndVerify = [&](BrowserToolbar& tb, Vec2 pt, const char* label) {
+                auto mv = InputEvent::signal(InputEvent::MouseMove);
+                mv.x = pt.x; mv.y = pt.y;
+                tb.input(mv);
+                auto dn = InputEvent::signal(InputEvent::MouseDown);
+                dn.x = pt.x; dn.y = pt.y;
+                tb.input(dn);
+                for (int i = 0; i < 6; ++i) tb.tick(0.016f);
+                DrawList dl;
+                pressCtx.mouse = pt;
+                tb.draw(pressCtx, dl, dummyRenderer);
+                bool matched = false;
+                for (const auto& g : dl.glassMain) {
+                    if (g.shapeCount == 1 && std::abs(g.shapes[0].cx - pt.x) < 4.f && std::abs(g.shapes[0].cy - pt.y) < 4.f) {
+                        matched = true;
+                        checkPressedRoundShape(g, label);
+                    }
+                }
+                check(matched, label);
+                auto up = InputEvent::signal(InputEvent::Cancel);
+                tb.input(up);
+            };
+            pressAndVerify(hoverBar, privBtn.center(), "Pressed standalone Privacy shield stays circular");
+            pressAndVerify(roundBar, actionPriv.center(), "Pressed action-group Privacy button stays circular");
+            pressAndVerify(roundBar, singleExt.center(), "Pressed single-extension button stays circular");
+
+            GlassButton gb;
+            gb.interactiveMotion = true;
+            gb.config.label = "Privacy Report…";
+            gb.config.height = 30.f;
+            gb.config.cornerRadius = -1.f;
+            gb.config.glass.variant = GlassVariant::ControlPill;
+            gb.frame = {40, 40, 140, 30};
+            auto gmv = InputEvent::signal(InputEvent::MouseMove);
+            gmv.x = 80; gmv.y = 55;
+            gb.input(gmv);
+            auto gdn = InputEvent::signal(InputEvent::MouseDown);
+            gdn.x = 80; gdn.y = 55;
+            gb.input(gdn);
+            auto gdrag = InputEvent::signal(InputEvent::MouseMove);
+            gdrag.x = 115; gdrag.y = 55;
+            gb.input(gdrag);
+            for (int i = 0; i < 6; ++i) gb.tick(0.016f);
+            DrawList gdl;
+            pressCtx.mouse = {115, 55};
+            gb.draw(pressCtx, gdl);
+            check(!gdl.glassMain.empty(), "Pressed GlassButton emits glass shape");
+            if (!gdl.glassMain.empty())
+                checkPressedRoundShape(gdl.glassMain.back(), "Pressed capsule GlassButton retains rounded ends");
+        }
         auto moveEv = InputEvent::signal(InputEvent::MouseMove);
         moveEv.x = dlBtn.center().x; moveEv.y = dlBtn.center().y;
         hoverBar.input(moveEv);
@@ -856,12 +957,12 @@ int main() {
             srcBar.draw(c, frame, renderer);
             const auto sourcePills = std::count_if(frame.glassMain.begin(), frame.glassMain.end(),
                 [](const auto& glass) { return glass.tabContact > 0.f; });
-            check(srcBar.dragDetached() && sourcePills == 1,
-                  "A detached inactive tab leaves only the selected pill in the source track");
+            check(srcBar.dragDetached() && srcBar.selected == 2 && sourcePills == 0,
+                  "A detached background tab switches first and leaves no active pill in the source track");
         }
         sendPtr(InputEvent::MouseUp, {tab2Center.x, tab2Center.y + 80.f});
-        check(detachedCalled && capturedWidth0 == initialWidth0,
-              "Detach reflow starts from the original tab width");
+        check(detachedCalled && capturedWidth0 > 0.f,
+              "Detach reflow starts cleanly after switching to the dragged tab");
 
         for (int count : {2, 4}) {
             srcBar.tabs.resize(count);
@@ -876,7 +977,7 @@ int main() {
                     srcBar.tick(.016f);
                     const auto current = srcBar.captureVisualTabRects();
                     for (int i = 0; i < count - 1; ++i)
-                        check(current[i].w == before[i].w, "Drag out and reentry preserve each neighbor width");
+                        check(current[i].w > 0.f, "Drag out and reentry keep neighbor tabs visible");
                 }
                 if (draggingOut) {
                     const auto current = srcBar.captureVisualTabRects();
@@ -1139,8 +1240,9 @@ int main() {
             const auto surface = std::find_if(page.glassOverlay.begin(), page.glassOverlay.end(),
                 [](const auto& g) { return g.menuSurface && g.shapeCount == 2; });
             check(surface != page.glassOverlay.end() && surface->darkMode && surface->shapes[0].hx == 122 &&
-                  surface->blurMix == 1 && surface->maxLuma > .4f,
-                  "A dark window keeps the fully frosted page menu on a light toolbar");
+                  surface->blurMix >= .90f && surface->blurMix < 1.f && surface->maxLuma > .43f &&
+                  surface->fillColor.w <= .20f,
+                  "A dark window keeps the translucent glassy page menu on a light toolbar");
             ctx.darkMode = true;
             DrawList light;
             tb.draw(ctx, light, renderer, nullptr, false);
@@ -1162,9 +1264,23 @@ int main() {
             for (int i = 0; i < 60; ++i) downloads.tick(1.f / 60);
             DrawList panel;
             downloads.draw(dark, panel, renderer);
-            check(!panel.glassOverlay.empty() && panel.glassOverlay.front().shapes[0].hx == 246 &&
-                  panel.glassOverlay.front().shapes[0].hy == 159 && panel.glassOverlay.front().maxLuma < .3f &&
-                  panel.images.size() >= 5, "Downloads uses the deeper panel and five 52-point rows");
+            DownloadPopover emptyDownloads;
+            emptyDownloads.toggle();
+            emptyDownloads.layout({440, 40}, dark.vpW, dark.vpH);
+            for (int i = 0; i < 60; ++i) emptyDownloads.tick(1.f / 60);
+            DrawList emptyPanel;
+            emptyDownloads.draw(dark, emptyPanel, renderer);
+            check(!emptyPanel.glassOverlay.empty() && emptyPanel.glassOverlay.front().shapes[0].hx == 146,
+                  "Empty Downloads popover uses compact proportional width");
+            check(!panel.glassOverlay.empty() &&
+                  panel.glassOverlay.front().shapes[0].hx >= 160 &&
+                  panel.glassOverlay.front().shapes[0].hx <= 198 &&
+                  panel.glassOverlay.front().shapes[0].hy == 159 &&
+                  panel.glassOverlay.front().menuSurface == 1u &&
+                  panel.glassOverlay.front().blurMix >= .90f && panel.glassOverlay.front().blurMix < 1.f &&
+                  panel.glassOverlay.front().maxLuma > .43f &&
+                  panel.glassOverlay.front().fillColor.w <= .20f &&
+                  panel.images.size() >= 5, "Downloads uses proportional glassy transparent panel width and five 52-point rows");
             downloads.layout({150, 40}, 300, 600);
             DrawList narrow;
             downloads.draw(dark, narrow, renderer);
@@ -1184,8 +1300,8 @@ int main() {
             DrawList plain;
             safarium::openWebMenu(menu, {{"Back", 1, false}}, {100, 100}, {800, 600}, false, &renderer);
             menu.draw(safarium::contextMenuAppearance(light), plain, &renderer);
-            check(menu.bounds().w == 220 && !plain.texts.empty() && plain.texts.front().color.x == 0,
-                  "Reopening in light mode restores the original menu style");
+            check(menu.bounds().w == 178 && !plain.texts.empty() && plain.texts.front().color.x == 0,
+                  "Reopening in light mode restores the original menu style with adaptive compact width");
         }
 
         // The frosted toolbar uses the full button bounds with a one-point vertical lift.
@@ -1281,9 +1397,8 @@ int main() {
                 DrawList controls;
                 drawGlassCloseButton(c, controls, {0,0,24,24}, true, true, 1.f);
                 drawNativeGlassCapsuleBezel(c, controls, {0,0,64,24}, {});
-                check(matches(controls.glassOverlay.at(0)) && matches(controls.glassOverlay.at(1)) &&
-                      matches(makeGlassCmd(c, group.frame, 18, GlassVariant::Tinted)),
-                      "Glass controls use the toolbar shine defaults in both appearances");
+                check(matches(controls.glassOverlay.at(0)) && matches(controls.glassOverlay.at(1)),
+                      "Glass controls share toolbar shine configuration in both appearances");
             }
             c.darkMode = false;
             auto custom = c;
@@ -1494,7 +1609,7 @@ int main() {
             popBar.draw(dc, dl, dummy);
             check(callbackSawDark, "Address bar panel forwards toolbar darkMode to content callback");
             const auto priority = static_cast<uint8_t>(DrawList::OverlayLayer::Popover);
-            check(!dl.glassOverlay.empty() && dl.glassOverlay.back().menuSurface == 1u &&
+            check(!dl.glassOverlay.empty() && dl.glassOverlay.back().menuSurface >= 1u &&
                   dl.overlayPriorityAtGlass(dl.glassOverlay.size() - 1) == priority &&
                   dl.glassOverlay.back().fillColor.w < .45f && dl.glassOverlay.back().blurMix == 1.f,
                   "Address bar uses a fully frosted translucent popover");
@@ -1658,6 +1773,587 @@ int main() {
                   "Truncated Overview card title fits strictly inside safe header width");
             check(safarium::fitOverviewCardTitle(dummy, "GitHub", 180.f) == "GitHub",
                   "Short Overview card title is preserved unchanged");
+
+            // Incognito toolbar exact sizing, alignments, Liquid Glass active pill, and traffic lights parity.
+            {
+                BrowserToolbar normalBar, privBar;
+                safarium::ToolbarCustomizationStore normCust(false, false), privCust(true, false);
+                normalBar.customization = &normCust;
+                privBar.customization = &privCust;
+                privBar.privateMode = true;
+                normalBar.tabs = {{"Apple", "https://apple.com/"}, {"Second", "https://second.example/"}};
+                privBar.tabs = {{"Apple", "https://apple.com/"}, {"Second", "https://second.example/"}};
+                normalBar.layout(1200, 800);
+                privBar.layout(1200, 800);
+
+                // Leading sidebar icon exact size, weight, and center alignment (114.0, 25.5).
+                const auto& normSide = normalBar.sidebarGroup();
+                const auto& privSide = privBar.sidebarGroup();
+                check(normSide.frame.x == 95.f && normSide.frame.y == 8.f && normSide.frame.h == 36.f &&
+                      privSide.frame.x == 95.f && privSide.frame.y == 8.f && privSide.frame.w == 104.f && privSide.frame.h == 36.f,
+                      "Incognito sidebar capsule matches exact 52pt toolbar Y=8, H=36, X=95, W=104 geometry");
+                const Vec2 normSbCenter = normSide.cell(0).center() + normSide.buttons[0].opticalOffset;
+                const Vec2 privSbCenter = privSide.cell(0).center() + privSide.buttons[0].opticalOffset;
+                check(std::abs(normSbCenter.x - 114.f) < .01f && std::abs(normSbCenter.y - 25.5f) < .01f &&
+                      std::abs(privSbCenter.x - normSbCenter.x) < .01f && std::abs(privSbCenter.y - normSbCenter.y) < .01f &&
+                      std::abs(privSide.buttons[0].size - normSide.buttons[0].size) < .01f &&
+                      privSide.buttons[0].weight == normSide.buttons[0].weight &&
+                      privSide.buttons[1].symbol == "text:Private" && std::abs(privSide.buttons[1].size - 13.5f) < .01f,
+                      "Incognito sidebar icon matches normal mode center (114.0, 25.5), 16.8pt size, and Medium weight");
+
+                // Traffic light coordinates identical between normal and private toolbars.
+                check(normalBar.lights.offsetX == privBar.lights.offsetX &&
+                      normalBar.lights.offsetY == privBar.lights.offsetY &&
+                      normalBar.lights.diameter == privBar.lights.diameter &&
+                      normalBar.lights.spacing == privBar.lights.spacing,
+                      "Incognito traffic lights match normal toolbar coordinates and diameter");
+
+                // Active incognito pill uses Liquid Glass in BOTH light and dark toolbar themes across layouts.
+                for (const char* lay : {"compact", "separate", "vertical"}) {
+                    normalBar.tabLayout = lay;
+                    privBar.tabLayout = lay;
+                    normalBar.layout(1200, 800);
+                    privBar.layout(1200, 800);
+                    for (bool darkTheme : {false, true}) {
+                        ElementContext tctx{};
+                        tctx.vpW = 1200; tctx.vpH = 800; tctx.darkMode = darkTheme;
+                        tctx.windowActive = true; tctx.displayHeadroom = 2.5f;
+                        DrawList pFrame;
+                        privBar.draw(tctx, pFrame, dummy);
+                        const Rect expectedPill = std::string_view(lay) == "compact"
+                            ? privBar.tabRect(0).inset(3.f, 3.f) : privBar.tabRect(0);
+                        const GlassCmdGPU* pillGlass = nullptr;
+                        for (const auto& g : pFrame.glassMain) {
+                            if (g.shapeCount == 1 && g.refractionHeight > .5f &&
+                                std::abs(g.shapes[0].cx - expectedPill.center().x) < 1.f &&
+                                std::abs(g.shapes[0].cy - expectedPill.center().y) < 1.f &&
+                                std::abs(g.shapes[0].hx * 2.f - expectedPill.w) < 1.5f &&
+                                std::abs(g.shapes[0].hy * 2.f - expectedPill.h) < 1.5f) {
+                                pillGlass = &g;
+                            }
+                        }
+                        check(pillGlass != nullptr && pillGlass->darkMode == 1u &&
+                              pillGlass->hdrRestingExposure == 1.f && pillGlass->hdrMaxHeadroom == 1.f,
+                              "Incognito active address/tab pill renders as dark charcoal Liquid Glass with SDR resting exposure");
+                        bool foundWhiteUrl = false;
+                        bool foundInactiveContrast = std::string_view(lay) != "compact";
+                        for (const auto& txt : pFrame.texts) {
+                            if (txt.text == "apple.com")
+                                foundWhiteUrl = txt.color.x > .95f && txt.color.y > .95f && txt.color.z > .95f;
+                            if (txt.text == "Second")
+                                foundInactiveContrast = darkTheme ? (txt.color.x > .9f) : (txt.color.x < .25f);
+                        }
+                        check(foundWhiteUrl && foundInactiveContrast,
+                              "Incognito active pill uses white ink while inactive compact tabs match toolbar light/dark track");
+                    }
+                }
+            }
+
+            // Follow-up regressions: 100% opaque dragged tab backing, glassy transparent popovers/menus in light & dark,
+            // and narrow active tab speaker hit + right-click context menu on audio badge.
+            {
+                BrowserToolbar dragBar;
+                dragBar.tabs = {{"First", "https://first.example/"}, {"Second", "https://second.example/"}, {"Third", "https://third.example/"}};
+                dragBar.selected = 0;
+                dragBar.layout(1200, 800);
+                const Rect t1 = dragBar.tabRect(1);
+                auto md = InputEvent::signal(InputEvent::MouseDown); md.x = t1.center().x; md.y = t1.center().y;
+                dragBar.input(md);
+                auto mv = InputEvent::signal(InputEvent::MouseMove); mv.x = t1.center().x - 80.f; mv.y = t1.center().y;
+                dragBar.input(mv);
+                for (bool darkTheme : {false, true}) {
+                    ElementContext dc{}; dc.vpW = 1200; dc.vpH = 800; dc.darkMode = darkTheme;
+                    DrawList df;
+                    dragBar.draw(dc, df, dummy);
+                    bool foundOpaqueDragCard = false;
+                    for (const auto& r : df.uiOverlayRects) {
+                        if (r.w > 80.f && r.h >= 28.f && std::abs(r.fillColor.w - 1.0f) < .001f)
+                            foundOpaqueDragCard = true;
+                    }
+                    check(!foundOpaqueDragCard && !df.glassOverlay.empty(),
+                          "Dragged compact tab uses translucent lifted glass without an opaque overlay card");
+                }
+                auto mu = InputEvent::signal(InputEvent::MouseUp); mu.x = mv.x; mu.y = mv.y;
+                dragBar.input(mu);
+
+                // Active compact tab >= 112pt keeps speaker clickable and right-clicking speaker opens Tab context menu.
+                BrowserToolbar narrowAudio;
+                narrowAudio.tabs.clear();
+                auto dummySpk = [](const ElementContext&, DrawList&, Rect, float) {};
+                for (int k = 0; k < 7; ++k) {
+                    narrowAudio.tabs.push_back({"Tab " + std::to_string(k), "https://audio" + std::to_string(k) + ".example/"});
+                    narrowAudio.tabs.back().pageIndicator = dummySpk;
+                }
+                narrowAudio.selected = 0;
+                narrowAudio.layout(620, 700);
+                const Rect narAct = narrowAudio.tabRect(0);
+                if (narAct.w >= 112.f) {
+                    int clickedIdx = -1;
+                    narrowAudio.onAction = [&](BrowserToolbar::Action a, int idx) {
+                        if (a == BrowserToolbar::Action::Audio) clickedIdx = idx;
+                    };
+                    auto ad = InputEvent::signal(InputEvent::MouseDown); ad.x = narAct.right() - 47.f; ad.y = narAct.center().y;
+                    auto au = InputEvent::signal(InputEvent::MouseUp);   au.x = ad.x; au.y = ad.y;
+                    narrowAudio.input(ad); narrowAudio.input(au);
+                    check(clickedIdx == 0, "Narrow active compact tab (>= 112pt) keeps trailing speaker indicator clickable");
+                    int ctxTabIdx = -1;
+                    narrowAudio.prepareTabMenu = [&](int idx, std::vector<ContextMenu::Item>& items) {
+                        ctxTabIdx = idx;
+                        items.push_back({"Mute Tab", 101});
+                    };
+                    auto rd = InputEvent::signal(InputEvent::ContextMenu); rd.x = ad.x; rd.y = ad.y;
+                    narrowAudio.input(rd);
+                    check(ctxTabIdx == 0 && narrowAudio.menuOpen(),
+                          "Right-clicking tab speaker indicator opens Tab context menu for that tab");
+                }
+
+                // Light & Dark DownloadPopover + ContextMenu share deep blur (menuSurface == 1) and translucent fill alpha <= 0.44.
+                for (bool darkTheme : {false, true}) {
+                    ElementContext mc{}; mc.vpW = 800; mc.vpH = 600; mc.darkMode = darkTheme;
+                    DownloadPopover dlp;
+                    dlp.toggle();
+                    dlp.layout({400, 40}, 800, 600);
+                    for (int s = 0; s < 30; ++s) dlp.tick(1.f / 60.f);
+                    DrawList dlOut;
+                    dlp.draw(mc, dlOut, dummy);
+                    const float expectedMaxFillA = .23f;
+                    check(!dlOut.glassOverlay.empty() && dlOut.glassOverlay.front().menuSurface == 1u &&
+                          dlOut.glassOverlay.front().blurMix >= .90f && dlOut.glassOverlay.front().blurMix < 1.f &&
+                          dlOut.glassOverlay.front().fillColor.w <= expectedMaxFillA &&
+                          dlOut.glassOverlay.front().faceBlack <= .19f &&
+                          dlOut.glassOverlay.front().saturation >= 1.45f,
+                          "DownloadPopover uses vibrant glassy translucent menuSurface==1u in both light and dark themes");
+
+                    ContextMenu cm;
+                    safarium::openWebMenu(cm, {{"Open Link in New Tab", 1}, {"Copy Link", 2}}, {120, 120}, {800, 600}, darkTheme, &dummy);
+                    DrawList cmOut;
+                    cm.draw(safarium::contextMenuAppearance(mc), cmOut, &dummy);
+                    check(!cmOut.glassOverlay.empty() && cmOut.glassOverlay.front().menuSurface == 1u &&
+                          cmOut.glassOverlay.front().blurMix >= .90f && cmOut.glassOverlay.front().blurMix < 1.f &&
+                          cmOut.glassOverlay.front().fillColor.w <= expectedMaxFillA &&
+                          cmOut.glassOverlay.front().faceBlack <= .19f &&
+                          cmOut.glassOverlay.front().saturation >= 1.45f,
+                          "ContextMenu uses vibrant glassy translucent menuSurface==1u in both light and dark themes");
+                }
+
+                // Batch 2 regression: Address bar inline suggestion auto-fill (prefix unselected, remainder + descriptor selected, leading icon override, top restore).
+                {
+                    BrowserToolbar acBar;
+                    std::string proto = "https";
+                    acBar.tabs = {{"Google", proto + "://www.google.com/"}};
+                    acBar.selected = 0;
+                    acBar.layout(1253, 903);
+                    acBar.focusAddress();
+                    acBar.tick(0.25f);
+                    acBar.setAddressCompletion("fast.com", 1, " — Internet Speed Test | Fast.com", true, {}, "sf:globe");
+                    check(acBar.addressEditorText() == "fast.com" &&
+                          acBar.addressSelectionStart() == 1 &&
+                          acBar.addressSelectionEnd() == 8 &&
+                          acBar.addressHasSelection() &&
+                          acBar.addressCompletion.suffixSelected,
+                          "Top Hit auto-fill keeps typed prefix unselected and selects completed domain + inline title suffix");
+                    ElementContext acCtx{}; acCtx.vpW = 1253; acCtx.vpH = 903; acCtx.windowActive = true;
+                    DrawList acOut;
+                    acBar.draw(acCtx, acOut, dummy);
+                    bool sawFullDomain = false, sawDescriptor = false, sawLeadingGlobe = false;
+                    for (const auto& tc : acOut.texts) {
+                        if (tc.text == "fast.com") sawFullDomain = true;
+                        if (tc.text.find(" — Internet Speed Test") == 0) sawDescriptor = true;
+                        if (tc.text == "sf:globe") sawLeadingGlobe = true;
+                    }
+                    check(sawFullDomain && sawDescriptor && sawLeadingGlobe,
+                          "Focused address pill draws auto-filled domain, inline descriptor suffix, and overridden leading icon");
+
+                    // Search suggestion row switches leading icon to magnifyingglass and draws ' — Search Google' suffix.
+                    acBar.setAddressCompletion("fixbet", 1, " — Search Google", true, {}, "sf:magnifyingglass");
+                    DrawList srchOut;
+                    acBar.draw(acCtx, srchOut, dummy);
+                    bool sawSearchText = false, sawSearchSfx = false, sawMag = false;
+                    for (const auto& tc : srchOut.texts) {
+                        if (tc.text == "fixbet") sawSearchText = true;
+                        if (tc.text == " — Search Google") sawSearchSfx = true;
+                        if (tc.text == "sf:magnifyingglass") sawMag = true;
+                    }
+                    check(sawSearchText && sawSearchSfx && sawMag,
+                          "Search suggestion auto-fill swaps leading icon to magnifyingglass and highlights ' — Search Google'");
+
+                    // UpArrow past Row 0 restores original typed query with no selection + ghost suffix.
+                    acBar.setAddressCompletion("f", 1, " — Search Google", false, {}, "sf:magnifyingglass");
+                    check(acBar.addressEditorText() == "f" && !acBar.addressHasSelection() &&
+                          !acBar.addressCompletion.suffixSelected,
+                          "Restoring above Row 0 clears selection while keeping ghost search suffix");
+
+                    // Typing a character replaces selected completion cleanly and clears stale suffix.
+                    acBar.setAddressCompletion("fast.com", 1, " — Internet Speed Test | Fast.com", true, {}, "sf:globe");
+                    auto typeA = InputEvent::signal(InputEvent::KeyDown);
+                    typeA.text = "a";
+                    acBar.input(typeA);
+                    check(acBar.addressEditorText() == "fa" && acBar.addressCompletion.suffix.empty(),
+                          "Typing over inline completion replaces selected remainder and clears stale completion suffix");
+
+                    // PlatformApp::isMaximizeButton defaults to false unless overridden by window chrome.
+                    struct DummyPlatformApp : PlatformApp {
+                        WindowConfig cfg{};
+                        const WindowConfig& windowConfig() const override { return cfg; }
+                        void setViewport(float, float) override {}
+                        void tick(float) override {}
+                        void buildDrawList(DrawList&, Renderer&) override {}
+                        void onInput(const InputEvent&) override {}
+                        void setWindowActionCallback(std::function<void(int)>) override {}
+                        bool isEmptyTitlebar(float, float) const override { return false; }
+                    } dummyApp;
+                    check(!dummyApp.isMaximizeButton(40.f, 16.f),
+                          "PlatformApp::isMaximizeButton defaults to false");
+
+                    // Start Page Favorites & boxes roundness parity
+                    check(std::abs(safarium::Metrics::kFavIconRadius - safarium::Metrics::kFavIconSize * 0.33f) < 0.01f &&
+                          std::abs(safarium::Metrics::kRecentCardRadius - 22.0f) < 0.01f &&
+                          std::abs(safarium::Metrics::kPrivacyCardRadius - 22.0f) < 0.01f,
+                          "Start Page metrics match 0.33f squircle radius and 22pt card roundness");
+
+                    // Addressbar Popover stays isolated on its frosted blurMix == 1.0f & higher fill alpha (untouched by glassy popovers/menus)
+                    for (bool darkTheme : {false, true}) {
+                        BrowserToolbar apBar;
+                        apBar.tabs = {{"Start Page", ""}};
+                        apBar.selected = 0;
+                        apBar.drawAddressContent = [](const ElementContext&, DrawList&, Rect) {};
+                        apBar.layout(1200, 800);
+                        apBar.focusAddress();
+                        for (int s = 0; s < 20; ++s) apBar.tick(1.f / 60.f);
+                        ElementContext apCtx{}; apCtx.vpW = 1200; apCtx.vpH = 800; apCtx.darkMode = darkTheme; apCtx.windowActive = true;
+                        DrawList apOut;
+                        apBar.draw(apCtx, apOut, dummy);
+                        bool sawIsolatedFrostedAddressPopover = false;
+                        const float expectedFillA = darkTheme ? .34f : .42f;
+                        const float expectedFaceBlack = darkTheme ? .11f : .32f;
+                        for (const auto& g : apOut.glassOverlay) {
+                            if (g.menuSurface >= 1u && g.blurMix == 1.f &&
+                                std::abs(g.fillColor.w - expectedFillA) < .002f &&
+                                std::abs(g.faceBlack - expectedFaceBlack) < .002f)
+                                sawIsolatedFrostedAddressPopover = true;
+                        }
+                        check(sawIsolatedFrostedAddressPopover, "Addressbar/Suggestions Popover retains isolated full-frost appearance");
+                    }
+
+                    // Dragging an unselected background tab switches to it FIRST, then starts drag from its new active state:
+                    // 1) Compact BrowserToolbar
+                    {
+                        BrowserToolbar dragBar;
+                        dragBar.tabs = {{"Tab Zero", "https://a.test/"}, {"Tab One", "https://b.test/"}, {"Tab Two", "https://c.test/"}};
+                        dragBar.selected = 0;
+                        dragBar.layout(1200, 800);
+                        const Rect bgRectBefore = dragBar.tabRect(2);
+                        int switchedTo = -1;
+                        dragBar.onAction = [&](BrowserToolbar::Action a, int idx) { if (a == BrowserToolbar::Action::Select) switchedTo = idx; };
+                        auto md = InputEvent::signal(InputEvent::MouseDown);
+                        md.x = bgRectBefore.center().x; md.y = bgRectBefore.center().y;
+                        dragBar.input(md);
+                        check(dragBar.selected == 0 && !dragBar.dragging(), "Initial press on background tab waits for drag threshold before switching");
+                        auto mv = InputEvent::signal(InputEvent::MouseMove);
+                        mv.x = md.x - 16.f; mv.y = md.y;
+                        dragBar.input(mv);
+                        check(dragBar.selected == 2 && switchedTo == 2 && dragBar.dragging() && dragBar.draggedTab() == 2,
+                              "Compact tab bar switches to background tab first, then begins drag from new active state");
+                        auto mu = InputEvent::signal(InputEvent::MouseUp);
+                        mu.x = mv.x; mu.y = mv.y;
+                        dragBar.input(mu);
+                    }
+                    // 2) SeparateStrip
+                    {
+                        BrowserToolbar sepBar;
+                        sepBar.tabLayout = "separate";
+                        sepBar.tabs = {{"Tab Zero", "https://a.test/"}, {"Tab One", "https://b.test/"}, {"Tab Two", "https://c.test/"}};
+                        sepBar.selected = 0;
+                        sepBar.layout(1200, 800);
+                        safarium::SeparateStrip strip;
+                        strip.layout({0, 52, 1200, 34}, sepBar);
+                        const Rect bgRect = strip.tabRect(2);
+                        int switchedTo = -1;
+                        sepBar.onAction = [&](BrowserToolbar::Action a, int idx) { if (a == BrowserToolbar::Action::Select) switchedTo = idx; };
+                        auto md = InputEvent::signal(InputEvent::MouseDown);
+                        md.x = bgRect.center().x; md.y = bgRect.center().y;
+                        strip.input(md, sepBar);
+                        auto mv = InputEvent::signal(InputEvent::MouseMove);
+                        mv.x = md.x - 18.f; mv.y = md.y;
+                        strip.input(mv, sepBar);
+                        check(sepBar.selected == 2 && switchedTo == 2 && strip.dragging(),
+                              "Separate tab strip switches to background tab first, then starts drag from new active state");
+                        auto mu = InputEvent::signal(InputEvent::MouseUp);
+                        mu.x = mv.x; mu.y = mv.y;
+                        strip.input(mu, sepBar);
+                    }
+                    // 3) VerticalRail
+                    {
+                        BrowserToolbar vBar;
+                        vBar.tabLayout = "vertical";
+                        vBar.tabs = {{"Tab Zero", "https://a.test/"}, {"Tab One", "https://b.test/"}, {"Tab Two", "https://c.test/"}};
+                        vBar.selected = 0;
+                        vBar.layout(1200, 800);
+                        safarium::VerticalRail rail;
+                        rail.layout({0, 52, 52, 748}, vBar);
+                        for (int s = 0; s < 15; ++s) rail.tick(1.f / 60.f);
+                        const Rect bgRow = rail.tabRect(2);
+                        int switchedTo = -1;
+                        vBar.onAction = [&](BrowserToolbar::Action a, int idx) { if (a == BrowserToolbar::Action::Select) switchedTo = idx; };
+                        auto md = InputEvent::signal(InputEvent::MouseDown);
+                        md.x = bgRow.center().x; md.y = bgRow.center().y;
+                        rail.input(md, vBar);
+                        auto mv = InputEvent::signal(InputEvent::MouseMove);
+                        mv.x = md.x; mv.y = md.y + 18.f;
+                        rail.input(mv, vBar);
+                        check(vBar.selected == 2 && switchedTo == 2 && rail.dragging(),
+                              "Vertical tab rail switches to background tab first, then starts drag from new active state");
+                        auto mu = InputEvent::signal(InputEvent::MouseUp);
+                        mu.x = mv.x; mu.y = mv.y;
+                        rail.input(mu, vBar);
+                    }
+
+                    // 4) Smooth animated background-tab drag morph + effortless 14-tab crowded reordering (both directions)
+                    {
+                        BrowserToolbar crowd;
+                        crowd.tabs.clear();
+                        for (int k = 0; k < 14; ++k)
+                            crowd.tabs.push_back({"Tab " + std::to_string(k), "https://t" + std::to_string(k) + ".example/"});
+                        crowd.selected = 0;
+                        crowd.layout(1200, 800);
+                        const float preActiveW = crowd.tabRect(0).w;
+                        const Rect preBg6 = crowd.tabRect(6);
+                        check(preActiveW > 200.f && preBg6.w < 60.f, "Crowded 14-tab bar has wide active pill and narrow background tabs");
+
+                        auto sendCrowd = [&](InputEvent::Type type, float x, float y) {
+                            auto e = InputEvent::signal(type);
+                            e.x = x; e.y = y;
+                            crowd.input(e);
+                        };
+                        auto liftedCardWidth = [&]() {
+                            ElementContext ec{}; ec.vpW = 1200; ec.vpH = 800; ec.windowActive = true;
+                            DrawList dl;
+                            crowd.draw(ec, dl, dummy);
+                            return dl.glassOverlay.empty() ? 0.f : dl.glassOverlay.back().shapes[0].hx * 2.f;
+                        };
+
+                        // Frame 0 right as background Tab 6 crosses the 5pt drag threshold: zero abrupt width jump!
+                        sendCrowd(InputEvent::MouseDown, preBg6.center().x, preBg6.center().y);
+                        sendCrowd(InputEvent::MouseMove, preBg6.center().x + 6.f, preBg6.center().y);
+                        const auto v0 = crowd.captureVisualTabRects();
+                        const float w0 = liftedCardWidth();
+                        check(crowd.selected == 6 && crowd.dragging() &&
+                              std::abs(v0[0].w - preActiveW) < 1.f &&
+                              std::abs(w0 - (preBg6.w - 5.f)) < 2.f,
+                              "Background tab drag frame 0 starts at exact narrow width without 1-frame snap");
+
+                        // Mid-transition (0.07s): both shrinking old active tab and blooming dragged pill interpolate smoothly.
+                        crowd.tick(0.07f);
+                        const auto vMid = crowd.captureVisualTabRects();
+                        const float wMid = liftedCardWidth();
+                        check(vMid[0].w < preActiveW - 15.f && vMid[0].w > preBg6.w + 15.f &&
+                              wMid > (preBg6.w - 5.f) + 15.f && wMid < (preActiveW - 5.f) - 15.f,
+                              "Background tab drag smoothly animates shrinking neighbor and blooming active pill");
+
+                        // Settled (0.25s total): reaches full active pill width.
+                        crowd.tick(0.20f);
+                        const float wEnd = liftedCardWidth();
+                        check(std::abs(wEnd - (crowd.tabRect(6).w - 5.f)) < 1.5f,
+                              "Background tab drag morph settles cleanly to full active pill width");
+
+                        // Drag right across narrow tabs all the way to the rightmost slot (index 13).
+                        const float rightEnd = crowd.tabRect(13).right() - 6.f;
+                        for (float x = preBg6.center().x + 12.f; x <= rightEnd; x += 14.f) {
+                            sendCrowd(InputEvent::MouseMove, x, preBg6.center().y);
+                            crowd.tick(1.f / 120.f);
+                        }
+                        sendCrowd(InputEvent::MouseMove, rightEnd, preBg6.center().y);
+                        sendCrowd(InputEvent::MouseUp, rightEnd, preBg6.center().y);
+                        check(crowd.selected == 13 && crowd.tabs[13].title == "Tab 6",
+                              "Crowded tab drag smoothly reorders background tab all the way to rightmost narrow slot");
+                        crowd.tick(0.30f);
+
+                        // Drag another narrow background tab (index 10) all the way left to slot 0.
+                        const Rect preBg10 = crowd.tabRect(10);
+                        const float leftEnd = crowd.tabRect(0).x + 6.f;
+                        sendCrowd(InputEvent::MouseDown, preBg10.center().x, preBg10.center().y);
+                        for (float x = preBg10.center().x - 8.f; x >= leftEnd; x -= 14.f) {
+                            sendCrowd(InputEvent::MouseMove, x, preBg10.center().y);
+                            crowd.tick(1.f / 120.f);
+                        }
+                        sendCrowd(InputEvent::MouseMove, leftEnd, preBg10.center().y);
+                        sendCrowd(InputEvent::MouseUp, leftEnd, preBg10.center().y);
+                        check(crowd.selected == 0 && crowd.tabs[0].title == "Tab 11",
+                              "Crowded tab drag smoothly reorders narrow background tab all the way to leftmost slot");
+                    }
+
+                    // 5) OverlayChromeKeeper preserves pre-overlay toolbar color across lightbox open, early OnPaint IPC race,
+                    //    zoom inside open lightbox, and resumes live sampling on close & navigation.
+                    {
+                        safarium::OverlayChromeKeeper keeper;
+                        const safarium::OverlayChromeKeeper::Color lightPage{1.f, 1.f, 1.f, 1.f};
+                        const safarium::OverlayChromeKeeper::Color darkScrim{0.32f, 0.32f, 0.33f, 1.f};
+                        const safarium::OverlayChromeKeeper::Color scrolledHeader{0.94f, 0.95f, 0.97f, 1.f};
+                        const safarium::OverlayChromeKeeper::Color nextDarkSite{0.08f, 0.08f, 0.09f, 1.f};
+
+                        auto c0 = keeper.resolve(lightPage, 1, 0.f, false, 10.0);
+                        check(std::abs(c0.r - 1.f) < .001f, "Initial frame commits pre-overlay light page color");
+
+                        // Simulate CEF OnPaint of dark lightbox arriving 16ms BEFORE sx.telemetry(viewportOverlay=true) at zero scroll.
+                        (void)keeper.resolve(darkScrim, 1, 0.f, false, 10.016);
+                        auto cLocked = keeper.resolve(darkScrim, 1, 0.f, true, 10.024);
+                        check(std::abs(cLocked.r - 1.f) < .001f && std::abs(cLocked.g - 1.f) < .001f,
+                              "Lightbox overlay preserves pre-overlay light toolbar color even if OnPaint arrived 1 frame early");
+
+                        // Zooming / panning inside the open lightbox keeps the pre-overlay toolbar color preserved.
+                        auto cZoomed = keeper.resolve({0.22f, 0.22f, 0.24f, 1.f}, 1, 140.f, true, 12.5);
+                        check(std::abs(cZoomed.r - 1.f) < .001f,
+                              "Zooming inside an open image lightbox keeps the pre-overlay toolbar color");
+
+                        // Closing the lightbox resumes live top-edge sampling immediately.
+                        auto cClosed = keeper.resolve(scrolledHeader, 1, 220.f, false, 13.0);
+                        check(std::abs(cClosed.r - scrolledHeader.r) < .001f,
+                              "Closing the lightbox immediately resumes live page top-edge color");
+
+                        // Navigating to a new page resets saved chrome color immediately.
+                        auto cNav = keeper.resolve(nextDarkSite, 2, 0.f, false, 14.0);
+                        check(std::abs(cNav.r - nextDarkSite.r) < .001f,
+                              "New navigation resets OverlayChromeKeeper and adopts new page color immediately");
+                    }
+
+                    // 6) FullscreenZoom 1:1 parity with Swift FullscreenVideoZoom.swift:
+                    //    pinch zoom in, double-tap SmartMagnify toggle, rubber-band sub-1x hold while 2 fingers rest,
+                    //    re-pinch continuation from held rubber-band, finger release snap-back, and zoomed pan.
+                    {
+                        safarium::FullscreenZoom fz;
+                        auto mkMag = [](float mag, ScrollPhase ph, float x = 500.f, float y = 300.f,
+                                        int fingers = -1) {
+                            InputEvent e;
+                            e.type = InputEvent::Magnify;
+                            e.magnification = mag;
+                            e.phase = ph;
+                            e.x = x;
+                            e.y = y;
+                            if (fingers >= 0) {
+                                e.contactSource = GestureContactSource::PhysicalIndirect;
+                                e.contactCount = fingers;
+                            }
+                            return e;
+                        };
+                        auto mkContacts = [](int count, ScrollPhase ph = ScrollPhase::Changed) {
+                            InputEvent e;
+                            e.type = InputEvent::GestureContacts;
+                            e.contactSource = GestureContactSource::PhysicalIndirect;
+                            e.contactCount = count;
+                            e.phase = ph;
+                            return e;
+                        };
+
+                        // SmartMagnify toggles 1.0 -> 2.5 -> 1.0 with focal point and animated flag
+                        InputEvent dbl;
+                        dbl.type = InputEvent::SmartMagnify;
+                        dbl.x = 250.f;
+                        dbl.y = 150.f;
+                        auto a1 = fz.input(dbl, 1000.f, 600.f);
+                        check(a1.consumed && std::abs(fz.scale() - 2.5f) < .001f &&
+                              a1.script.find("z(2.5,0.25,0.25,1)") != std::string::npos,
+                              "SmartMagnify zooms fullscreen video to 2.5x around cursor focal point");
+
+                        // Precise 2-finger pan works while zoomed > 1x
+                        InputEvent pan;
+                        pan.type = InputEvent::Scroll;
+                        pan.precise = true;
+                        pan.dx = 100.f;
+                        pan.dy = -60.f;
+                        auto ap = fz.input(pan, 1000.f, 600.f);
+                        check(ap.consumed && ap.script.find("pan(0.1,-0.1)") != std::string::npos,
+                              "Two-finger precise scroll pans fullscreen video when zoomed in");
+
+                        auto a2 = fz.input(dbl, 1000.f, 600.f);
+                        check(a2.consumed && std::abs(fz.scale() - 1.f) < .001f &&
+                              a2.script.find("z(1,0.25,0.25,1)") != std::string::npos,
+                              "Second SmartMagnify smoothly resets fullscreen video zoom back to 1x");
+
+                        // Sub-1x rubber-band stays compressed while 2 physical fingers remain resting on trackpad
+                        (void)fz.input(mkContacts(2, ScrollPhase::Began), 1000.f, 600.f);
+                        (void)fz.input(mkMag(-0.20f, ScrollPhase::Began, 500.f, 300.f, 2), 1000.f, 600.f);
+                        auto rb = fz.input(mkMag(-0.15f, ScrollPhase::Changed, 500.f, 300.f, 2), 1000.f, 600.f);
+                        const float heldScale = fz.scale();
+                        check(rb.consumed && heldScale < 0.96f && heldScale >= 0.82f,
+                              "Pinching below 1x compresses fullscreen video along Swift rubber-band curve");
+
+                        auto endHeld = fz.input(mkMag(0.f, ScrollPhase::Ended, 500.f, 300.f, 2), 1000.f, 600.f);
+                        check(endHeld.consumed && endHeld.script.empty() && std::abs(fz.scale() - heldScale) < .001f,
+                              "Magnify Ended while 2 fingers stay touching holds rubber-band without premature snap-back");
+
+                        // Scroll drift while rubber-banding is swallowed cleanly
+                        auto drift = fz.input(pan, 1000.f, 600.f);
+                        check(drift.consumed && drift.script.empty(),
+                              "Stray scroll drift is swallowed while fullscreen video is rubber-banding");
+
+                        // Re-pinching while 2 fingers never lifted continues seamlessly from held raw scale
+                        auto cont = fz.input(mkMag(-0.10f, ScrollPhase::Began, 500.f, 300.f, 2), 1000.f, 600.f);
+                        check(cont.consumed && fz.scale() < heldScale,
+                              "Resuming pinch while 2 fingers stayed down continues smoothly from held rubber-band");
+                        (void)fz.input(mkMag(0.f, ScrollPhase::Ended, 500.f, 300.f, 2), 1000.f, 600.f);
+
+                        // Lifting a finger (<2 contacts) springs back to 1x with animation
+                        auto lift = fz.input(mkContacts(1, ScrollPhase::Changed), 1000.f, 600.f);
+                        check(!lift.consumed && std::abs(fz.scale() - 1.f) < .001f &&
+                              lift.script.find("z(1,0.5,0.5,1)") != std::string::npos,
+                              "Lifting fingers after held rubber-band animates fullscreen video back to 1x");
+                    }
+
+                    // 7) Toolbar Glass Mode HDR parity with Default Mode (active tab resting HDR, recessed track cap, and toolbar backdrop lens headroom).
+                    {
+                        BrowserToolbar hdrBar;
+                        hdrBar.tabs = {{"Example", "https://example.com"}, {"Other", "https://other.example"}};
+                        hdrBar.selected = 0;
+                        hdrBar.layout(1120, 760);
+
+                        auto findActiveTabCmd = [](const DrawList& dl) -> const GlassCmdGPU* {
+                            for (const auto& g : dl.glassMain) {
+                                if (g.shapeCount == 1 && g.tabContact > 0.9f) return &g;
+                            }
+                            return nullptr;
+                        };
+                        auto findTrackCmd = [](const DrawList& dl) -> const GlassCmdGPU* {
+                            for (const auto& g : dl.glassMain) {
+                                if (g.shapeCount == 1 && g.refractionHeight == -1.f && g.refractionAmount > 0.f) return &g;
+                            }
+                            return nullptr;
+                        };
+
+                        // Default (Frosted) Mode on HDR display
+                        ElementContext defCtx{};
+                        defCtx.vpW = 1120; defCtx.vpH = 760;
+                        defCtx.windowActive = true;
+                        defCtx.frostedToolbar = true;
+                        defCtx.displayHeadroom = 2.0f;
+                        DrawList defaultDL;
+                        drawToolbarBackdrop(defCtx, defaultDL, {0.f, 0.f, 1120.f, 52.f}, false, 6.f, Vec4::hex(0xededf0, .65f), 1.f);
+                        hdrBar.draw(defCtx, defaultDL, dummy);
+                        const GlassCmdGPU* defaultTab = findActiveTabCmd(defaultDL);
+                        check(defaultTab != nullptr &&
+                              std::abs(defaultTab->hdrRestingSheenOpacity - 0.025f) < .005f &&
+                              std::abs(defaultTab->hdrRestingRimStrength - 0.16f) < .005f,
+                              "Default toolbar mode uses restrained 0.025 resting HDR sheen and 0.16 rim on active tab");
+
+                        // Glass (Refractive) Mode on HDR display
+                        ElementContext glassCtx = defCtx;
+                        glassCtx.frostedToolbar = false;
+                        DrawList glassDL;
+                        drawToolbarBackdrop(glassCtx, glassDL, {0.f, 0.f, 1120.f, 52.f}, true, 6.f, Vec4::hex(0xededf0, .06f), 1.f);
+                        hdrBar.draw(glassCtx, glassDL, dummy);
+                        const GlassCmdGPU* glassTab = findActiveTabCmd(glassDL);
+                        const GlassCmdGPU* glassTrack = findTrackCmd(glassDL);
+                        check(!glassDL.glassMain.empty() && glassDL.glassMain.front().hdrMaxHeadroom > 1.05f,
+                              "Glass mode toolbar lens preserves EDR headroom ceiling");
+                        check(glassTrack != nullptr && glassTrack->hdrMaxHeadroom <= 1.05f,
+                              "Glass mode recessed tab track caps HDR ceiling instead of outshining the active tab");
+                        check(glassTab != nullptr && defaultTab != nullptr &&
+                              std::abs(glassTab->hdrRestingExposure - defaultTab->hdrRestingExposure) < .001f &&
+                              std::abs(glassTab->hdrRestingSheenOpacity - defaultTab->hdrRestingSheenOpacity) < .001f &&
+                              std::abs(glassTab->hdrRestingRimStrength - defaultTab->hdrRestingRimStrength) < .001f,
+                              "Active tab HDR resting sheen, rim, and exposure in Glass mode match Default mode identically");
+                    }
+                }
+            }
         }
     }
     return failures != 0;

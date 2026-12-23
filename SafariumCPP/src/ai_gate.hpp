@@ -33,6 +33,7 @@ public:
 
     AIGate();
     ~AIGate();
+    void setOnRequest(std::function<void()> cb) { server_.setOnRequest(std::move(cb)); }
     void start();
     void stop();
     void tick(const List&,const Prompt&);

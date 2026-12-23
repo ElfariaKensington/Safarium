@@ -53,7 +53,7 @@ void SafariumApp::tickAIGate() {
         return metadata;
     };
     auto prompt=[host](const AIGate::Consent& consent,AIGate::Decide decide) {
-        if(host->aiGateAlert_.isOpen()||host->privateLocked_||host->privateMode_||host->webFullscreen_||
+        if(host->aiGateAlert_.isOpen()||host->privateLocked_||host->privateMode_||host->hasActiveFullscreenVideoSession()||
            host->isPermissionDialogOpen()||host->jsAlert_.isOpen()||host->extensionManagementAlert_.isOpen())return false;
         AlertOptions options;
         options.severity=AlertSeverity::Warning;

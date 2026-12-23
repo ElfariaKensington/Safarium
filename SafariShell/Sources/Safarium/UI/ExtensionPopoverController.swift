@@ -143,8 +143,8 @@ private final class ExtensionBubbleFillView: NSView {
         tintLayer.frame = bounds
         tintLayer.path = path
         tintLayer.fillColor = (isDark
-            ? NSColor(srgbRed: 0.13, green: 0.13, blue: 0.15, alpha: 0.80)
-            : NSColor(srgbRed: 0.99, green: 0.99, blue: 1.0, alpha: 0.80)).cgColor
+            ? NSColor(srgbRed: 0.13, green: 0.14, blue: 0.17, alpha: 0.22)
+            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.22)).cgColor
         CATransaction.commit()
     }
 }
@@ -1038,8 +1038,8 @@ final class ExtensionPopoverController: NSObject, NSPopoverDelegate {
             bloomTintLayer.frame = fullBounds
             bloomTintLayer.path = bloomMaskPath
             bloomTintLayer.fillColor = (isDark
-                ? NSColor(srgbRed: 0.16, green: 0.16, blue: 0.18, alpha: 0.72)
-                : NSColor(srgbRed: 0.98, green: 0.98, blue: 0.99, alpha: 0.76)).cgColor
+                ? NSColor(srgbRed: 0.13, green: 0.14, blue: 0.17, alpha: 0.22)
+                : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.22)).cgColor
             bloomShell.layer?.addSublayer(bloomTintLayer)
 
             let bloomRim = ExtensionBubbleRimView(frame: fullBounds)

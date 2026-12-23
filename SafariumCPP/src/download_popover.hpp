@@ -278,7 +278,7 @@ class DownloadPopover {
         // Reuse the same geometry for hit testing and drawing, including when
         // the window moves to a display with less room beside the anchor.
         rightRoom_ = parent.popupTarget ? std::max(0.f, parent.popupRoom) : 0.f;
-        preferredWidth_ = ctx.darkMode ? 492.f : 320.f;
+        preferredWidth_ = computePreferredWidth(&renderer);
         float progress = clampf(reveal_.value, 0.0f, 1.1f);
         if (std::abs(progress - 1.f) < .001f) progress = 1;
         if (progress <= 0.02f || viewport_.x <= 0.0f || viewport_.y <= 0.0f) return;
@@ -469,7 +469,7 @@ class DownloadPopover {
     Spring1D reveal_{0.0f, 0.27f, 0.56f};
     Spring1D animHeight_{kHeaderHeight + kBottomPadding + kRowHeight, .24f, .86f};
     Vec2 anchor_, viewport_;
-    float preferredWidth_ = 320.f;
+    float preferredWidth_ = 292.f;
     int selected_ = -1, hovered_ = -1, pressed_ = -1, menuRow_ = -1;
     int lastHoverId_ = -1, lastPressId_ = -1;
     float hoverLerp_ = 0.0f, pressLerp_ = 0.0f;
@@ -478,6 +478,27 @@ class DownloadPopover {
     std::unordered_map<uint32_t, float> rowVisualY_;
     std::unordered_map<uint32_t, float> shownProgress_;
     ContextMenu menu_;
+
+    float computePreferredWidth(Renderer* renderer) const {
+        if (entries.empty() && exiting_.empty()) return 292.f;
+        float needed = 320.f;
+        auto measure = [&](const std::string& text, float size) -> float {
+            if (text.empty()) return 0.f;
+            return renderer ? renderer->measureTextWidth(text, size, FontWeight::Regular)
+                            : float(text.size()) * (size * 0.56f);
+        };
+        for (const auto& entry : entries) {
+            const bool hasPrimary = (inProgress(entry) && bool(entry.setPaused)) ||
+                                    (entry.paused && (bool(entry.setPaused) || bool(entry.onResumeAttempt))) ||
+                                    (entry.canceled && bool(entry.retry));
+            const float rightInset = (hasPrimary ? kPrimaryButtonRightInset : kRevealButtonRightInset) +
+                                     kButtonHitSize * 0.5f + kTextToButtonGap + 6.f;
+            const float nameW = std::min(220.f, measure(entry.name, 13.f));
+            const float detailW = std::min(250.f, measure(entry.detail, 11.f));
+            needed = std::max(needed, std::ceil(kTextX + std::max(nameW, detailW) + rightInset));
+        }
+        return clampf(needed, 320.f, 396.f);
+    }
 
     enum class Document { Generic, Archive, Extension };
 

@@ -133,8 +133,6 @@ static int liveWindows;
         case Op::Uninstall: {
             // A user-confirmed managed package can be disabled and removed from
             // disk like BrowserCore's described packages. Never delete a source.
-            NSString *path = [self registryEntryForID:arg][@"path"];
-            NSString *base = self.extensionsRootDir.stringByResolvingSymlinksInPath;
             auto finish = [self, arg, reply](bool ok, const std::string& result) {
                 if (ok) {
                     [self removeInjectedCSSForExtensionID:arg];
@@ -142,9 +140,7 @@ static int liveWindows;
                 }
                 reply(ok, result);
             };
-            if ([path.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent isEqual:base])
-                _liveLoader->RemoveDescribed(arg.UTF8String, finish);
-            else _liveLoader->Uninstall(arg.UTF8String, finish);
+            _liveLoader->Uninstall(arg.UTF8String, finish);
             break;
         }
     }
@@ -465,16 +461,31 @@ std::vector<Action> actions(bool icons) {
 }
 static std::vector<MenuItem> items(NSArray<SXExtensionContextMenuItem *> *list) {
     std::vector<MenuItem> result;
-    for (SXExtensionContextMenuItem *i in list)
+    for (SXExtensionContextMenuItem *i in list) {
+        std::vector<std::string> ctxs;
+        for (NSString *c in i.contexts) {
+            if (c.length) ctxs.emplace_back(c.UTF8String);
+        }
         result.push_back({i.itemID.UTF8String ?: "", i.title.UTF8String ?: "", bool(i.enabled),
-                          bool(i.checked), bool(i.separator), items(i.children)});
+                          bool(i.checked), bool(i.separator), items(i.children), std::move(ctxs)});
+    }
     return result;
 }
 std::vector<MenuItem> menu(const std::string& id) {
     return running ? items([manager() contextMenuItemsForExtensionID:@(id.c_str())]) : std::vector<MenuItem>{};
 }
-void click(const std::string& id, const std::string& item) {
-    if (running) [manager() triggerContextMenuItemWithID:@(item.c_str()) forExtensionID:@(id.c_str()) pageURL:current.currentURL];
+void click(const std::string& id, const std::string& item, const ClickContext& ctx) {
+    if (!running) return;
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    NSString *page = ctx.pageUrl.empty() ? current.currentURL.absoluteString : @(ctx.pageUrl.c_str());
+    if (page.length) info[@"pageUrl"] = page;
+    if (!ctx.frameUrl.empty()) info[@"frameUrl"] = @(ctx.frameUrl.c_str());
+    if (!ctx.linkUrl.empty()) info[@"linkUrl"] = @(ctx.linkUrl.c_str());
+    if (!ctx.srcUrl.empty()) info[@"srcUrl"] = @(ctx.srcUrl.c_str());
+    if (!ctx.mediaType.empty()) info[@"mediaType"] = @(ctx.mediaType.c_str());
+    if (!ctx.selectionText.empty()) info[@"selectionText"] = @(ctx.selectionText.c_str());
+    info[@"editable"] = @(ctx.editable);
+    [manager() triggerContextMenuItemWithID:@(item.c_str()) forExtensionID:@(id.c_str()) contextInfo:info];
 }
 bool takeURL(std::string& url, bool& incognito) {
     if (openRequests.empty()) return false;
@@ -482,4 +493,36 @@ bool takeURL(std::string& url, bool& incognito) {
     openRequests.pop_front();
     return true;
 }
+}
+
+extern "C" bool safariumVerifyExtensionPullToRefreshGuardForTesting() {
+    SXInstallExtensionPullToRefreshGuard();
+    Class cls = objc_getClass("SXCEFPullToRefreshOverlay");
+    if (!cls) return false;
+    id overlay = [[cls alloc] init];
+    if (!overlay) return false;
+
+    NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 360, 480)
+                                                styleMask:NSWindowStyleMaskBorderless
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:YES];
+    SXExtensionPopupView *popupHost = [[SXExtensionPopupView alloc] initWithFrame:NSMakeRect(0, 0, 360, 480)];
+    NSView *fakeRwhv = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 360, 480)];
+    [popupHost addSubview:fakeRwhv];
+    [panel.contentView addSubview:popupHost];
+
+    SEL selEnsure = NSSelectorFromString(@"ensureViewAttachedTo:topInset:darkMode:");
+    SEL selUpdate = NSSelectorFromString(@"updateOverscrollY:directTouch:rwhv:");
+    SEL selEnded  = NSSelectorFromString(@"handleDirectTouchEndedForRwhv:");
+    if ([overlay respondsToSelector:selEnsure]) {
+        ((void (*)(id, SEL, NSView *, double, BOOL))objc_msgSend)(overlay, selEnsure, fakeRwhv, 0.0, NO);
+    }
+    if ([overlay respondsToSelector:selUpdate]) {
+        ((void (*)(id, SEL, double, BOOL, void *))objc_msgSend)(overlay, selUpdate, -85.0, YES, nullptr);
+    }
+    if ([overlay respondsToSelector:selEnded]) {
+        ((void (*)(id, SEL, void *))objc_msgSend)(overlay, selEnded, nullptr);
+    }
+    const bool noSpinnerAttached = (fakeRwhv.subviews.count == 0) && (SXCEFPTRSpinnerHostView(overlay) == nil);
+    return noSpinnerAttached;
 }

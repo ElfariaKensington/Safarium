@@ -29,6 +29,6 @@ int tabWindowRefreshRate(TabWindowHandle window);
 std::vector<TabWindowHandle> orderedTabWindows();
 std::optional<lg::Vec2> tabDropPointInWindow(TabWindowHandle window);
 void moveWindowToTabDrop(TabWindowHandle window);
-bool setTabWindowGhosted(TabWindowHandle window, bool ghosted);
+bool setTabWindowOpacity(TabWindowHandle window, float alpha);
 
 } // namespace safarium

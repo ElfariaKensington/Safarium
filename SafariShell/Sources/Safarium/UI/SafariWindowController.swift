@@ -2942,7 +2942,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 atTop: tab.scrollY <= 1.0 && !tab.canInnerScrollUp,
                 scrollY: tab.scrollY,
                 canInnerScrollUp: tab.canInnerScrollUp,
-                isReloadableWebPage: !tab.isNativeInternalPage,
+                isReloadableWebPage: !tab.isNativeInternalPage && tab.currentURL?.scheme != "chrome-extension",
                 topInset: topInset,
                 viewportHeight: viewportH,
                 pageBackground: effectiveBg

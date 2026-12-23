@@ -6,6 +6,8 @@
 namespace safarium {
 namespace {
 using Phase = lg::ScrollPhase;
+constexpr float snapshotTimeout = .90f;
+constexpr float timeoutFade = .08f;
 
 bool momentum(Phase phase) {
     return phase == Phase::MomentumBegan || phase == Phase::MomentumChanged || phase == Phase::MomentumEnded;
@@ -65,7 +67,9 @@ void SwipeNavigationController::finishTransitionRevealIfNeeded() {
 }
 
 void SwipeNavigationController::revealCommittedSnapshot() {
-    if (committedDirection_) holdRemaining_ = 0;
+    // Like Swift, swap on the destination paint. Only a timeout fades
+    // the overlay, so the cached and live documents never ghost together.
+    finishTransitionRevealIfNeeded();
 }
 
 bool SwipeNavigationController::canNavigate(Direction direction) const {
@@ -212,8 +216,8 @@ void SwipeNavigationController::finalizeCommit() {
     committing_ = false;
     rawOffsetX_ = velocityX_ = 0;
     committedDirection_ = direction_;
-    holdRemaining_ = 2.5f;
-    fadeRemaining_ = .18f;
+    holdRemaining_ = snapshotTimeout;
+    fadeRemaining_ = timeoutFade;
     if (onCommitNavigation) onCommitNavigation(direction_);
 }
 
@@ -247,7 +251,7 @@ std::optional<SwipeVisuals> SwipeNavigationController::visuals() const {
         result.progress = 1;
         result.destinationAboveCurrent = true;
         result.committed = true;
-        if (holdRemaining_ <= 0) result.opacity = 1 - timingEase(1 - fadeRemaining_ / .18f, 0, 0, .58f, 1);
+        if (holdRemaining_ <= 0) result.opacity = 1 - timingEase(1 - fadeRemaining_ / timeoutFade, 0, 0, .58f, 1);
         return result;
     }
 

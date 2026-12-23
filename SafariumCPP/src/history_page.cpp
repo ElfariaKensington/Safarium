@@ -1,4 +1,5 @@
 #include "safarium_app.hpp"
+#include "SXPrivacyEngine.h"
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
@@ -314,8 +315,12 @@ void SafariumApp::drawHistoryPage(const ElementContext& ctx,DrawList& out,Render
 void SafariumApp::confirmClearHistory() {
     const auto cutoff=HistoryStore::cutoffForRange(static_cast<ClearHistoryRange>(clearHistoryRangeIdx_));
     historyStore_.clearSince(cutoff);
-    if(cutoff<=0) profile_->suggestionUsage.clearAll();
-    else profile_->suggestionUsage.removeEntries(cutoff);
+    if(cutoff<=0) {
+        profile_->suggestionUsage.clearAll();
+        sx::privacy::SXPrivacyEngine::Shared().ResetNormalHTTPState();
+    } else {
+        profile_->suggestionUsage.removeEntries(cutoff);
+    }
     privacyEngine_.clearReport(cutoff);
     savedPagesChanged();
     setClearHistorySheetOpen(false);
@@ -349,7 +354,7 @@ bool SafariumApp::clearHistoryInput(const InputEvent& ev) {
         if(pressed==1&&help.contains(point)) {
             AlertOptions info;
             info.headline="Clear History";
-            info.informativeText="Choose a time range to remove visited websites from your Safarium browsing history along with related cookies and cached website data.";
+            info.informativeText="Choose a time range to remove visited websites from your " + settingsStore_.data().effectiveAppName() + " browsing history along with related cookies and cached website data.";
             info.actions={{1,"OK",AlertActionRole::Default}};
             clearHistoryHelpAlert_.present(std::move(info),[](AlertResult){});
         } else if(pressed==2&&cancel.contains(point)) setClearHistorySheetOpen(false);

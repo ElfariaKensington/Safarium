@@ -6,17 +6,215 @@
 #include "include/cef_render_process_handler.h"
 #include "include/cef_v8.h"
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace safarium {
 namespace {
 
+uint64_t nextRandomU64() {
+    static thread_local std::mt19937_64 rng{[]() {
+        std::random_device rd;
+        const auto now = static_cast<uint64_t>(
+            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        std::seed_seq seq{rd(), rd(), rd(), rd(),
+                          static_cast<unsigned int>(now & 0xFFFFFFFFu),
+                          static_cast<unsigned int>(now >> 32)};
+        return std::mt19937_64(seq);
+    }()};
+    return rng();
+}
+
+std::string defaultSessionSalt() {
+    static const std::string salt = []() {
+        const uint64_t a = nextRandomU64();
+        const uint64_t b = nextRandomU64();
+        char hex[33];
+        std::snprintf(hex, sizeof(hex), "%016llx%016llx",
+                      static_cast<unsigned long long>(a),
+                      static_cast<unsigned long long>(b));
+        return std::string(hex);
+    }();
+    return salt;
+}
+
+std::string generateNavNonce() {
+    const uint64_t val = nextRandomU64();
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(val));
+    return std::string(hex);
+}
+
+std::string normalizeHost(std::string host) {
+    std::transform(host.begin(), host.end(), host.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (host.rfind("www.", 0) == 0 && host.size() > 4) host.erase(0, 4);
+    return host;
+}
+
+std::string registrableDomain(std::string host) {
+    host = normalizeHost(std::move(host));
+    if (host.empty()) return "";
+    if (host.front() == '[' && host.back() == ']' && host.size() > 2)
+        return host.substr(1, host.size() - 2);
+    if (host.find(':') != std::string::npos) return host;
+    bool allDigitsOrDots = true;
+    for (char c : host) {
+        if (!std::isdigit(static_cast<unsigned char>(c)) && c != '.') {
+            allDigitsOrDots = false;
+            break;
+        }
+    }
+    if (allDigitsOrDots) return host;
+
+    std::vector<std::string> labels;
+    size_t start = 0;
+    while (start <= host.size()) {
+        size_t dot = host.find('.', start);
+        if (dot == std::string::npos) {
+            if (start < host.size()) labels.push_back(host.substr(start));
+            break;
+        }
+        if (dot > start) labels.push_back(host.substr(start, dot - start));
+        start = dot + 1;
+    }
+    if (labels.size() <= 2) return host;
+    static const std::unordered_set<std::string> kMultiPartTlds = {
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "net.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+        "com.br", "net.br", "org.br", "gov.br",
+        "com.cn", "net.cn", "org.cn", "gov.cn",
+        "co.in", "net.in", "org.in", "ac.in", "gov.in",
+        "co.kr", "or.kr", "ne.kr", "go.kr",
+        "co.nz", "net.nz", "org.nz", "govt.nz",
+        "co.za", "org.za", "gov.za", "com.mx", "com.sg", "com.hk", "com.tw",
+        "com.ar", "com.co", "com.pl", "com.ua", "com.my", "com.ph", "co.id", "co.il", "co.th"
+    };
+    std::string lastTwo = labels[labels.size() - 2] + "." + labels.back();
+    if (kMultiPartTlds.count(lastTwo) > 0 && labels.size() >= 3)
+        return labels[labels.size() - 3] + "." + lastTwo;
+    return lastTwo;
+}
+
+void parseCommaHosts(const std::string& csv, std::unordered_set<std::string>& out) {
+    out.clear();
+    size_t start = 0;
+    while (start < csv.size()) {
+        size_t comma = csv.find(',', start);
+        std::string item = (comma == std::string::npos) ? csv.substr(start) : csv.substr(start, comma - start);
+        std::string norm = normalizeHost(std::move(item));
+        if (!norm.empty()) out.insert(std::move(norm));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+}
+
+std::string extractHostFromURL(const std::string& urlStr) {
+    if (urlStr.empty()) return "";
+    size_t schemePos = urlStr.find("://");
+    if (schemePos == std::string::npos) return "";
+    size_t hostStart = schemePos + 3;
+    size_t pathStart = urlStr.find_first_of("/?#", hostStart);
+    size_t authEnd = (pathStart == std::string::npos) ? urlStr.size() : pathStart;
+    size_t atPos = urlStr.rfind('@', authEnd > 0 ? authEnd - 1 : 0);
+    if (atPos != std::string::npos && atPos >= hostStart && atPos < authEnd)
+        hostStart = atPos + 1;
+    if (hostStart >= authEnd) return "";
+    size_t hostEnd = authEnd;
+    if (urlStr[hostStart] == '[') {
+        size_t closeBracket = urlStr.find(']', hostStart);
+        if (closeBracket != std::string::npos && closeBracket < authEnd)
+            hostEnd = closeBracket + 1;
+    } else {
+        size_t colonPos = urlStr.find(':', hostStart);
+        if (colonPos != std::string::npos && colonPos < authEnd)
+            hostEnd = colonPos;
+    }
+    if (hostEnd <= hostStart) return "";
+    return normalizeHost(urlStr.substr(hostStart, hostEnd - hostStart));
+}
+
+bool startsWithCaseInsensitive(const std::string& str, const char* prefix) {
+    if (!prefix) return false;
+    size_t len = std::strlen(prefix);
+    if (str.size() < len) return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (std::tolower(static_cast<unsigned char>(str[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isHttpScheme(const std::string& url) {
+    return startsWithCaseInsensitive(url, "http://") ||
+           startsWithCaseInsensitive(url, "https://");
+}
+
+bool isInternalScheme(const std::string& url) {
+    return startsWithCaseInsensitive(url, "chrome://") ||
+           startsWithCaseInsensitive(url, "chrome-extension://") ||
+           startsWithCaseInsensitive(url, "devtools://") ||
+           startsWithCaseInsensitive(url, "safarium:") ||
+           startsWithCaseInsensitive(url, "view-source:");
+}
+
+struct RenderPrivacyConfig {
+    int refCount = 0;
+    bool isPrivate = false;
+    bool fpEnabled = true;
+    int fpScope = 1;    // 0 = Private Only, 1 = All Browsing
+    bool gpcEnabled = false;
+    int level = 0;      // 0 = Standard, 1 = Strict
+    int cbDefault = 0;  // 0 = On, 1 = Off
+    int micDefault = 0; // 0 = Ask, 1 = Deny, 2 = Allow
+    int camDefault = 0; // 0 = Ask, 1 = Deny, 2 = Allow
+    std::string sessionSalt;
+    std::unordered_set<std::string> disabledHosts;
+    std::unordered_set<std::string> enabledHosts;
+    std::unordered_set<std::string> micAllowedHosts;
+    std::unordered_set<std::string> camAllowedHosts;
+};
+
+RenderPrivacyConfig& launchPrivacyConfig() {
+    static RenderPrivacyConfig* cfg = new RenderPrivacyConfig();
+    return *cfg;
+}
+
+struct PrivacyRealmCache {
+    CefRefPtr<CefV8Context> mainContext;
+    CefRefPtr<CefV8Value> installIntoRealmFn;
+    std::string key;
+};
+
+#if defined(_WIN32)
+constexpr const char* kMaskedWebGLVendor = "Google Inc. (Microsoft)";
+constexpr const char* kMaskedWebGLRenderer = "ANGLE (Microsoft, D3D11 Renderer, Direct3D11)";
+#elif defined(__APPLE__)
+constexpr const char* kMaskedWebGLVendor = "Google Inc. (Apple)";
+constexpr const char* kMaskedWebGLRenderer = "ANGLE (Apple, ANGLE Metal Renderer: Apple GPU, Unspecified Version)";
+#else
+constexpr const char* kMaskedWebGLVendor = "Google Inc. (Mesa)";
+constexpr const char* kMaskedWebGLRenderer = "ANGLE (Mesa, Vulkan Renderer, OpenGL)";
+#endif
+
 // Cross-platform CEF renderer-process hooks for Windows & Linux so web pages get
 // byte-for-byte identical native Safari form controls, Liquid Glass <video controls>
-// Shadow DOM HUD, fullscreen hooks, and tab audio detection as macOS (SXHelperMain.mm).
+// Shadow DOM HUD, fullscreen hooks, tab audio detection, and anti-fingerprinting /
+// GPC privacy protections as macOS (SXHelperMain.mm).
 class SafariumRenderV8Handler final : public CefV8Handler {
 public:
     explicit SafariumRenderV8Handler(CefRefPtr<CefFrame> frame) : frame_(std::move(frame)) {}
@@ -30,9 +228,12 @@ public:
         if (name == "reportMetrics" && arguments.size() >= 11) {
             auto msg = CefProcessMessage::Create("sx.telemetry");
             auto args = msg->GetArgumentList();
-            args->SetSize(11);
+            const int argCount = arguments.size() >= 13 ? 13 : (arguments.size() >= 12 ? 12 : 11);
+            args->SetSize(argCount);
             for (int i : {0, 1, 2, 4, 10}) args->SetDouble(i, arguments[i]->GetDoubleValue());
             for (int i : {3, 5, 6, 7, 8, 9}) args->SetBool(i, arguments[i]->GetBoolValue());
+            if (argCount >= 12) args->SetBool(11, arguments[11]->GetBoolValue());
+            if (argCount >= 13) args->SetBool(12, arguments[12]->GetBoolValue());
             frame_->SendProcessMessage(PID_BROWSER, msg);
             return true;
         }
@@ -56,6 +257,12 @@ public:
             frame_->SendProcessMessage(PID_BROWSER, msg);
             return true;
         }
+        if (name == "reportPrivacyFpEvent" && arguments.size() >= 1) {
+            auto msg = CefProcessMessage::Create("sx_privacy_fp_event");
+            msg->GetArgumentList()->SetString(0, arguments[0]->GetStringValue());
+            frame_->SendProcessMessage(PID_BROWSER, msg);
+            return true;
+        }
         return false;
     }
 
@@ -66,21 +273,102 @@ private:
 
 class SafariumRenderApp final : public CefApp, public CefRenderProcessHandler {
 public:
+    void OnBeforeCommandLineProcessing(const CefString&,
+                                       CefRefPtr<CefCommandLine> command_line) override {
+        initRenderPrivacyFromCommandLine(command_line);
+    }
+
     CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
 
     void OnBrowserCreated(CefRefPtr<CefBrowser> browser,
                           CefRefPtr<CefDictionaryValue> extra_info) override {
         if (!browser) return;
+        const int bid = browser->GetIdentifier();
         bool deferMedia = false;
         if (extra_info && extra_info->HasKey("sx_defer_media")) {
             deferMedia = extra_info->GetBool("sx_defer_media");
         }
-        deferMediaByBrowser_[browser->GetIdentifier()] = deferMedia;
+        deferMediaByBrowser_[bid] = deferMedia;
+
+        bool offscreenShell = false;
+        if (extra_info && extra_info->HasKey("sx_offscreen_shell")) {
+            offscreenShell = extra_info->GetBool("sx_offscreen_shell");
+        }
+        offscreenShellByBrowser_[bid] = offscreenShell;
+
+        if (extra_info && extra_info->HasKey("sx_is_ext_popup") && extra_info->GetBool("sx_is_ext_popup")) {
+            extensionPopupBrowsers_.insert(bid);
+        }
+
+        auto existingIt = privacyConfigs_.find(bid);
+        if (existingIt == privacyConfigs_.end()) {
+            RenderPrivacyConfig initial = launchPrivacyConfig();
+            initial.refCount = 0;
+            existingIt = privacyConfigs_.emplace(bid, std::move(initial)).first;
+        }
+        RenderPrivacyConfig& pcfg = existingIt->second;
+        pcfg.refCount += 1;
+        if (extra_info) {
+            if (extra_info->HasKey("sx_privacy_is_private") && extra_info->GetType("sx_privacy_is_private") == VTYPE_BOOL)
+                pcfg.isPrivate = extra_info->GetBool("sx_privacy_is_private");
+            if (extra_info->HasKey("sx_privacy_fp_enabled") && extra_info->GetType("sx_privacy_fp_enabled") == VTYPE_BOOL)
+                pcfg.fpEnabled = extra_info->GetBool("sx_privacy_fp_enabled");
+            if (extra_info->HasKey("sx_privacy_fp_scope") && extra_info->GetType("sx_privacy_fp_scope") == VTYPE_INT)
+                pcfg.fpScope = extra_info->GetInt("sx_privacy_fp_scope");
+            if (extra_info->HasKey("sx_privacy_gpc_enabled") && extra_info->GetType("sx_privacy_gpc_enabled") == VTYPE_BOOL)
+                pcfg.gpcEnabled = extra_info->GetBool("sx_privacy_gpc_enabled");
+            if (extra_info->HasKey("sx_privacy_level") && extra_info->GetType("sx_privacy_level") == VTYPE_INT)
+                pcfg.level = extra_info->GetInt("sx_privacy_level");
+            if (extra_info->HasKey("sx_privacy_cb_default") && extra_info->GetType("sx_privacy_cb_default") == VTYPE_INT)
+                pcfg.cbDefault = extra_info->GetInt("sx_privacy_cb_default");
+            if (extra_info->HasKey("sx_privacy_mic_default") && extra_info->GetType("sx_privacy_mic_default") == VTYPE_INT)
+                pcfg.micDefault = extra_info->GetInt("sx_privacy_mic_default");
+            if (extra_info->HasKey("sx_privacy_cam_default") && extra_info->GetType("sx_privacy_cam_default") == VTYPE_INT)
+                pcfg.camDefault = extra_info->GetInt("sx_privacy_cam_default");
+            if (extra_info->HasKey("sx_privacy_session_salt") && extra_info->GetType("sx_privacy_session_salt") == VTYPE_STRING)
+                pcfg.sessionSalt = extra_info->GetString("sx_privacy_session_salt").ToString();
+
+            auto loadHostList = [&](const char* key, std::unordered_set<std::string>& dest) {
+                if (extra_info->HasKey(key) && extra_info->GetType(key) == VTYPE_LIST) {
+                    dest.clear();
+                    if (auto list = extra_info->GetList(key)) {
+                        const size_t count = list->GetSize();
+                        for (size_t i = 0; i < count; ++i) {
+                            if (list->GetType(i) == VTYPE_STRING) {
+                                std::string h = normalizeHost(list->GetString(i).ToString());
+                                if (!h.empty()) dest.insert(std::move(h));
+                            }
+                        }
+                    }
+                }
+            };
+            loadHostList("sx_privacy_disabled_hosts", pcfg.disabledHosts);
+            loadHostList("sx_privacy_enabled_hosts", pcfg.enabledHosts);
+            loadHostList("sx_privacy_mic_allowed_hosts", pcfg.micAllowedHosts);
+            loadHostList("sx_privacy_cam_allowed_hosts", pcfg.camAllowedHosts);
+        }
+        if (pcfg.sessionSalt.empty()) pcfg.sessionSalt = defaultSessionSalt();
+
+        if (auto mainFrame = browser->GetMainFrame(); mainFrame && mainFrame->IsValid()) {
+            mainFrame->SendProcessMessage(PID_BROWSER, CefProcessMessage::Create("sx_privacy_request_config"));
+        }
     }
 
     void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override {
         if (!browser) return;
-        deferMediaByBrowser_.erase(browser->GetIdentifier());
+        const int bid = browser->GetIdentifier();
+        deferMediaByBrowser_.erase(bid);
+        offscreenShellByBrowser_.erase(bid);
+        extensionPopupBrowsers_.erase(bid);
+        auto pit = privacyConfigs_.find(bid);
+        if (pit != privacyConfigs_.end()) {
+            pit->second.refCount -= 1;
+            if (pit->second.refCount <= 0) {
+                privacyConfigs_.erase(pit);
+                mainFrameNavNonces_.erase(bid);
+                privacyRealmCaches_.erase(bid);
+            }
+        }
     }
 
     bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
@@ -89,6 +377,62 @@ public:
                                   CefRefPtr<CefProcessMessage> message) override {
         if (!browser || !message) return false;
         const auto name = message->GetName();
+        if (name == "sx_privacy_config_update") {
+            auto args = message->GetArgumentList();
+            if (args && args->GetSize() >= 1 && args->GetType(0) == VTYPE_DICTIONARY) {
+                if (auto dict = args->GetDictionary(0)) {
+                    const int bid = browser->GetIdentifier();
+                    auto pit = privacyConfigs_.find(bid);
+                    if (pit == privacyConfigs_.end()) {
+                        RenderPrivacyConfig initial = launchPrivacyConfig();
+                        initial.refCount = 1;
+                        pit = privacyConfigs_.emplace(bid, std::move(initial)).first;
+                    }
+                    RenderPrivacyConfig& pcfg = pit->second;
+                    if (dict->HasKey("is_private") && dict->GetType("is_private") == VTYPE_BOOL)
+                        pcfg.isPrivate = dict->GetBool("is_private");
+                    if (dict->HasKey("session_salt") && dict->GetType("session_salt") == VTYPE_STRING) {
+                        std::string s = dict->GetString("session_salt").ToString();
+                        if (!s.empty()) pcfg.sessionSalt = std::move(s);
+                    }
+                    if (pcfg.sessionSalt.empty()) pcfg.sessionSalt = defaultSessionSalt();
+                    if (dict->HasKey("fp_enabled") && dict->GetType("fp_enabled") == VTYPE_BOOL)
+                        pcfg.fpEnabled = dict->GetBool("fp_enabled");
+                    if (dict->HasKey("fp_scope") && dict->GetType("fp_scope") == VTYPE_INT)
+                        pcfg.fpScope = dict->GetInt("fp_scope");
+                    if (dict->HasKey("gpc_enabled") && dict->GetType("gpc_enabled") == VTYPE_BOOL)
+                        pcfg.gpcEnabled = dict->GetBool("gpc_enabled");
+                    if (dict->HasKey("level") && dict->GetType("level") == VTYPE_INT)
+                        pcfg.level = dict->GetInt("level");
+                    if (dict->HasKey("cb_default") && dict->GetType("cb_default") == VTYPE_INT)
+                        pcfg.cbDefault = dict->GetInt("cb_default");
+                    if (dict->HasKey("mic_default") && dict->GetType("mic_default") == VTYPE_INT)
+                        pcfg.micDefault = dict->GetInt("mic_default");
+                    if (dict->HasKey("cam_default") && dict->GetType("cam_default") == VTYPE_INT)
+                        pcfg.camDefault = dict->GetInt("cam_default");
+
+                    auto loadHostList = [&](const char* key, std::unordered_set<std::string>& dest) {
+                        if (dict->HasKey(key) && dict->GetType(key) == VTYPE_LIST) {
+                            dest.clear();
+                            if (auto list = dict->GetList(key)) {
+                                const size_t count = list->GetSize();
+                                for (size_t i = 0; i < count; ++i) {
+                                    if (list->GetType(i) == VTYPE_STRING) {
+                                        std::string h = normalizeHost(list->GetString(i).ToString());
+                                        if (!h.empty()) dest.insert(std::move(h));
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    loadHostList("disabled_hosts", pcfg.disabledHosts);
+                    loadHostList("enabled_hosts", pcfg.enabledHosts);
+                    loadHostList("mic_allowed_hosts", pcfg.micAllowedHosts);
+                    loadHostList("cam_allowed_hosts", pcfg.camAllowedHosts);
+                }
+            }
+            return true;
+        }
         if (name == "sx.probe_point" || name == "sx.scroll_to") {
             auto it = frame ? scrollHooks_.find(frame->GetIdentifier().ToString()) : scrollHooks_.end();
             if (it == scrollHooks_.end() || !it->second.context->Enter()) return true;
@@ -123,11 +467,17 @@ public:
         return false;
     }
 
-    void OnContextReleased(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
+    void OnContextReleased(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                            CefRefPtr<CefV8Context> context) override {
         if (!frame || !context) return;
         const auto it = scrollHooks_.find(frame->GetIdentifier().ToString());
         if (it != scrollHooks_.end() && it->second.context->IsSame(context)) scrollHooks_.erase(it);
+        if (browser) {
+            auto cit = privacyRealmCaches_.find(browser->GetIdentifier());
+            if (cit != privacyRealmCaches_.end() && cit->second.mainContext && cit->second.mainContext->IsSame(context)) {
+                privacyRealmCaches_.erase(cit);
+            }
+        }
     }
 
     void OnContextCreated(CefRefPtr<CefBrowser> browser,
@@ -139,6 +489,9 @@ public:
         const std::string url = frame->GetURL().ToString();
         if (url.starts_with("chrome-extension://") || url.starts_with("devtools://") ||
             url.starts_with("chrome://")) return;
+
+        installPrivacyProtectionsIfNeeded(browser, frame, context);
+
         if (!context->Enter()) return;
 
         static const char* kMediaGateJS = R"JS(
@@ -211,7 +564,7 @@ public:
             let observer = null;
             function syncObserver() {
               if (sxDeferMedia) {
-                if (!observer && typeof MutationObserver !== 'undefined' && document) {
+                if (!observer && typeof MutationObserver === 'function' && document) {
                   try {
                     observer = new MutationObserver(function(mutations) {
                       if (!sxDeferMedia) return;
@@ -272,23 +625,197 @@ public:
             }
         }
 
-        auto invokeWithFn = [&](const std::string& script, const char* fnName) {
+        auto invokeWithFn = [&](const std::string& script, const char* fnName, std::optional<bool> extraBool = std::nullopt) {
             CefRefPtr<CefV8Value> installer;
             CefRefPtr<CefV8Exception> ex;
             if (context->Eval(script, CefString(), 0, installer, ex) && installer && installer->IsFunction()) {
                 CefV8ValueList args;
                 args.push_back(CefV8Value::CreateFunction(fnName, new SafariumRenderV8Handler(frame)));
+                if (extraBool.has_value()) {
+                    args.push_back(CefV8Value::CreateBool(*extraBool));
+                }
                 installer->ExecuteFunction(nullptr, args);
             }
         };
 
+        bool offscreenShell = false;
+        if (auto it = offscreenShellByBrowser_.find(browser->GetIdentifier()); it != offscreenShellByBrowser_.end()) {
+            offscreenShell = it->second;
+        }
         invokeWithFn(audibleTrackerScript(), "reportAudible");
-        invokeWithFn(fullscreenHooksScript(), "reportNativeVideo");
+        invokeWithFn(fullscreenHooksScript(), "reportNativeVideo", offscreenShell);
         if (frame->IsMain()) {
             invokeWithFn(webElementsScript(), "reportNativeVideo");
             constexpr auto scrollTelemetry = R"JS((function(report) {
-              let target = null, pending = false, previous = '', inner = [];
+              let target = null, pending = false, previous = '', inner = [], activeOverlayEl = null;
               const documentRoot = () => document.scrollingElement || document.documentElement;
+              const modalHintRe = /(lightbox|modal|viewer|gallery|fancybox|pswp|dialog|backdrop|scrim|overlay)/i;
+              function parseAlpha(bg) {
+                if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') return 0;
+                const slash = bg.match(/\/\s*([0-9.]+%?)\s*\)/);
+                if (slash) {
+                  const v = parseFloat(slash[1]);
+                  return Number.isFinite(v) ? (slash[1].endsWith('%') ? v / 100 : v) : 1;
+                }
+                const m = bg.match(/rgba?\(([^)]+)\)/i);
+                if (m) {
+                  const parts = m[1].trim().split(/[\s,]+/).filter(Boolean);
+                  if (parts.length >= 4) {
+                    const a = parseFloat(parts[3]);
+                    return Number.isFinite(a) ? a : 1;
+                  }
+                  return 1;
+                }
+                return bg !== 'none' ? 1 : 0;
+              }
+              let overlayDirty = true, cachedOverlay = false;
+              function composedParent(node) {
+                if (!node) return null;
+                if (node.parentElement) return node.parentElement;
+                const root = node.getRootNode && node.getRootNode();
+                return (root && root.host instanceof Element) ? root.host : null;
+              }
+              function composedContains(container, node) {
+                if (!container || !node) return false;
+                let cur = node, hops = 0;
+                while (cur && hops++ < 64) {
+                  if (cur === container) return true;
+                  if (container.contains && container.contains(cur)) return true;
+                  cur = composedParent(cur);
+                }
+                return false;
+              }
+              function isOverlayStillOpen(el) {
+                if (!el || !el.isConnected) return false;
+                if (el.tagName === 'DIALOG' && !el.open) return false;
+                if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
+                const r = el.getBoundingClientRect();
+                const minDim = el.tagName === 'DIALOG' ? 60 : 120;
+                return r.width >= minDim && r.height >= minDim;
+              }
+              function collectHitChain(x, y) {
+                const out = [];
+                const seen = new Set();
+                function walk(root) {
+                  if (!root || typeof root.elementsFromPoint !== 'function') return;
+                  let list;
+                  try { list = root.elementsFromPoint(x, y); } catch (_) { return; }
+                  for (const el of list) {
+                    if (!el || seen.has(el)) continue;
+                    seen.add(el);
+                    out.push(el);
+                    if (el.shadowRoot) walk(el.shadowRoot);
+                  }
+                }
+                walk(document);
+                return out;
+              }
+              function hasContentBehindInChain(layer, chain) {
+                let seenLayer = false;
+                for (const item of chain) {
+                  if (!item || item === document.documentElement || item === document.body) continue;
+                  if (!seenLayer) {
+                    if (item === layer || composedContains(layer, item) || composedContains(item, layer)) seenLayer = true;
+                    continue;
+                  }
+                  if (!composedContains(layer, item) && !composedContains(item, layer)) {
+                    const ir = item.getBoundingClientRect();
+                    if (ir.width >= 80 && ir.height >= 40) return true;
+                  }
+                }
+                return false;
+              }
+              function hasSiblingPageContent(layer, allowGeneralSibling) {
+                let cur = layer, hops = 0;
+                while (cur && cur !== document.body && cur !== document.documentElement && hops++ < 12) {
+                  const parent = cur.parentNode;
+                  const children = parent && parent.children;
+                  if (children && children.length > 1) {
+                    for (const sib of children) {
+                      if (!sib || sib === cur) continue;
+                      if (/^(SCRIPT|STYLE|LINK|NOSCRIPT|TEMPLATE)$/.test(sib.tagName)) continue;
+                      const sr = sib.getBoundingClientRect();
+                      if (sr.width < 160 || sr.height < 100) continue;
+                      if (allowGeneralSibling) return true;
+                      if (sib.hasAttribute('inert') || sib.getAttribute('aria-hidden') === 'true') return true;
+                      if (getComputedStyle(sib).pointerEvents === 'none') return true;
+                    }
+                  }
+                  const next = composedParent(cur);
+                  if (!next || next === document.body || next === document.documentElement) break;
+                  const nr = next.getBoundingClientRect();
+                  const ncs = getComputedStyle(next);
+                  const nextIsWrapper = (nr.width === 0 && nr.height === 0) ||
+                    ncs.display === 'contents' || ncs.position === 'fixed' ||
+                    (children && children.length <= 2);
+                  if (!nextIsWrapper) break;
+                  cur = next;
+                }
+                return false;
+              }
+              function detectOverlay(scale) {
+                if (activeOverlayEl) {
+                  if (isOverlayStillOpen(activeOverlayEl)) { cachedOverlay = true; overlayDirty = false; return true; }
+                  activeOverlayEl = null; cachedOverlay = false; overlayDirty = true;
+                }
+                if (!overlayDirty) return cachedOverlay;
+                overlayDirty = false;
+                if (scale > 1.05) { cachedOverlay = false; return false; }
+                const vw = Math.max(1, innerWidth), vh = Math.max(1, innerHeight);
+                const topChain = collectHitChain(vw * 0.5, Math.min(12, vh * 0.05));
+                const midChain = collectHitChain(vw * 0.5, vh * 0.5);
+                const sideChain = collectHitChain(Math.min(120, vw * 0.2), Math.min(180, vh * 0.3));
+                for (const el of topChain) {
+                  if (!(el instanceof Element) || el === document.documentElement || el === document.body) continue;
+                  const cs = getComputedStyle(el);
+                  if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+                  const r = el.getBoundingClientRect();
+                  const isOpenDialogEl = el.tagName === 'DIALOG' && el.open;
+                  let dialogBackdropTinted = false;
+                  if (isOpenDialogEl) {
+                    try {
+                      const bcs = getComputedStyle(el, '::backdrop');
+                      dialogBackdropTinted = parseAlpha(bcs.backgroundColor) > 0.08 ||
+                        (bcs.backdropFilter && bcs.backdropFilter !== 'none') ||
+                        (bcs.webkitBackdropFilter && bcs.webkitBackdropFilter !== 'none');
+                    } catch (_) {}
+                  }
+                  const coversViewport = r.top <= 12 && r.left <= 24 && r.width >= vw - 48 && r.height >= vh * 0.72;
+                  if (!coversViewport && !(isOpenDialogEl && dialogBackdropTinted)) continue;
+                  let host = composedParent(el);
+                  if (host === document.body || host === document.documentElement) host = null;
+                  const hostCs = host ? getComputedStyle(host) : null;
+                  const role = String(el.getAttribute('role') || (host && host.getAttribute('role')) || '').toLowerCase();
+                  const ariaModal = el.getAttribute('aria-modal') === 'true' || !!(host && host.getAttribute('aria-modal') === 'true');
+                  const isDialog = isOpenDialogEl || !!(host && host.tagName === 'DIALOG' && host.open) ||
+                                   role === 'dialog' || role === 'alertdialog' || ariaModal;
+                  const isFixedLayer = cs.position === 'fixed' || !!(hostCs && hostCs.position === 'fixed') || isDialog;
+                  if (!isFixedLayer) continue;
+                  const ident = `${el.tagName} ${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ` +
+                                `${host ? host.tagName : ''} ${host ? (host.id || '') : ''} ${host && typeof host.className === 'string' ? host.className : ''}`;
+                  const hasModalHint = modalHintRe.test(ident);
+                  const bgAlpha = Math.max(parseAlpha(cs.backgroundColor), hostCs ? parseAlpha(hostCs.backgroundColor) : 0);
+                  const hasBackdropFilter = (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+                                            (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none') ||
+                                            !!(hostCs && ((hostCs.backdropFilter && hostCs.backdropFilter !== 'none') ||
+                                                          (hostCs.webkitBackdropFilter && hostCs.webkitBackdropFilter !== 'none')));
+                  const paintsBackdrop = bgAlpha > 0.08 || hasBackdropFilter || (cs.backgroundImage && cs.backgroundImage !== 'none') || dialogBackdropTinted;
+                  if (!paintsBackdrop && !isDialog) continue;
+                  const behindInHits = hasContentBehindInChain(el, topChain) ||
+                                       hasContentBehindInChain(el, midChain) ||
+                                       hasContentBehindInChain(el, sideChain);
+                  const behindInDom = hasSiblingPageContent(el, isDialog || hasModalHint);
+                  if (behindInHits || behindInDom) {
+                    activeOverlayEl = el;
+                    cachedOverlay = true;
+                    return true;
+                  }
+                }
+                cachedOverlay = false;
+                return false;
+              }
               function setTarget(node) {
                 if (node === target) return;
                 target = node;
@@ -333,17 +860,33 @@ public:
                     right = right || el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
                   }
                 }
-                const metrics = [y, Math.max(root.scrollHeight, innerHeight), scale, false, innerHeight, up, down, left, right, false, x];
+                const overlay = detectOverlay(scale);
+                const metrics = [y, Math.max(root.scrollHeight, innerHeight), scale, false, innerHeight, up, down, left, right, false, x, false, overlay];
                 const key = metrics.join(',');
                 if (key !== previous) { previous = key; report(...metrics); }
               }
               function schedule() { if (!pending) { pending = true; requestAnimationFrame(emit); } }
+              function scheduleOverlay() { overlayDirty = true; schedule(); }
+              function scheduleInteractive() { scheduleOverlay(); setTimeout(scheduleOverlay, 60); setTimeout(scheduleOverlay, 200); }
               addEventListener('scroll', schedule, {passive:true,capture:true});
-              addEventListener('resize', schedule, {passive:true});
+              addEventListener('resize', scheduleOverlay, {passive:true});
+              addEventListener('click', scheduleInteractive, {passive:true,capture:true});
+              addEventListener('pointerup', scheduleInteractive, {passive:true,capture:true});
+              addEventListener('keydown', scheduleInteractive, {passive:true,capture:true});
+              addEventListener('popstate', scheduleInteractive, {passive:true});
+              addEventListener('hashchange', scheduleInteractive, {passive:true});
+              addEventListener('transitionend', scheduleOverlay, {passive:true,capture:true});
+              addEventListener('animationend', scheduleOverlay, {passive:true,capture:true});
               addEventListener('pointerover', e => { setTarget(e.composedPath()[0]); schedule(); }, {passive:true,capture:true});
               if (visualViewport) { visualViewport.addEventListener('resize',schedule); visualViewport.addEventListener('scroll',schedule); }
-              const observer = new ResizeObserver(schedule);
-              if (document.documentElement) observer.observe(document.documentElement);
+              const observer = new ResizeObserver(scheduleOverlay);
+              if (document.documentElement) {
+                observer.observe(document.documentElement);
+                new MutationObserver(scheduleOverlay).observe(document.documentElement, {
+                  childList: true, subtree: true, attributes: true,
+                  attributeFilter: ['open', 'style', 'class', 'hidden', 'aria-hidden', 'aria-modal', 'inert']
+                });
+              }
               if (document.body) observer.observe(document.body);
               else document.addEventListener('DOMContentLoaded', () => { if (document.body) observer.observe(document.body); schedule(); }, {once:true});
               addEventListener('load', schedule, {once:true});
@@ -363,6 +906,902 @@ public:
     }
 
 private:
+    void installPrivacyProtectionsIfNeeded(CefRefPtr<CefBrowser> browser,
+                                           CefRefPtr<CefFrame> frame,
+                                           CefRefPtr<CefV8Context> context) {
+        if (!browser || !frame || !context) return;
+        const int bid = browser->GetIdentifier();
+        if (extensionPopupBrowsers_.find(bid) != extensionPopupBrowsers_.end()) return;
+
+        const std::string frameURL = frame->GetURL().ToString();
+        if (isInternalScheme(frameURL)) return;
+
+        CefRefPtr<CefFrame> mainFrame = browser->GetMainFrame();
+        const std::string topURL =
+            (frame->IsMain() || !mainFrame) ? frameURL : mainFrame->GetURL().ToString();
+        if (isInternalScheme(topURL)) return;
+
+        if (frame->IsMain()) {
+            if (frameURL.empty() || startsWithCaseInsensitive(frameURL, "about:") || !isHttpScheme(frameURL))
+                return;
+        } else {
+            if (!isHttpScheme(topURL)) return;
+            if (!isHttpScheme(frameURL) &&
+                !frameURL.empty() &&
+                !startsWithCaseInsensitive(frameURL, "about:blank") &&
+                !startsWithCaseInsensitive(frameURL, "about:srcdoc") &&
+                !startsWithCaseInsensitive(frameURL, "blob:") &&
+                !startsWithCaseInsensitive(frameURL, "data:")) {
+                return;
+            }
+        }
+
+        auto cfgIt = privacyConfigs_.find(bid);
+        const RenderPrivacyConfig& cfg =
+            (cfgIt != privacyConfigs_.end()) ? cfgIt->second : launchPrivacyConfig();
+        const std::string& sessionSalt =
+            cfg.sessionSalt.empty() ? defaultSessionSalt() : cfg.sessionSalt;
+
+        const std::string topHost = extractHostFromURL(topURL);
+        const std::string frameHost = extractHostFromURL(frameURL);
+        bool siteProtectionsActive = (cfg.cbDefault == 0);
+        if (!topHost.empty()) {
+            if (cfg.disabledHosts.find(topHost) != cfg.disabledHosts.end()) {
+                siteProtectionsActive = false;
+            } else if (cfg.enabledHosts.find(topHost) != cfg.enabledHosts.end()) {
+                siteProtectionsActive = true;
+            }
+        }
+        const bool applyGpc = cfg.gpcEnabled;
+        const bool applyFp =
+            cfg.fpEnabled && (cfg.fpScope == 1 || cfg.isPrivate) && siteProtectionsActive;
+        if (!applyGpc && !applyFp) return;
+
+        std::string navNonce;
+        if (frame->IsMain()) {
+            navNonce = generateNavNonce();
+            mainFrameNavNonces_[bid] = navNonce;
+        } else {
+            auto nit = mainFrameNavNonces_.find(bid);
+            if (nit != mainFrameNavNonces_.end() && !nit->second.empty()) {
+                navNonce = nit->second;
+            } else {
+                navNonce = generateNavNonce();
+                mainFrameNavNonces_[bid] = navNonce;
+            }
+        }
+
+        const std::string siteHost = !topHost.empty() ? topHost : (!frameHost.empty() ? frameHost : "local");
+        const std::string siteReg = registrableDomain(siteHost);
+        const std::string siteKey = !siteReg.empty() ? siteReg : siteHost;
+        const std::string siteSeedStr = sessionSalt + "|" + siteKey;
+        const std::string docSeedStr = siteSeedStr + "|" + navNonce;
+        const bool mediaAllowedAudio =
+            (cfg.micDefault == 2) || (!topHost.empty() && cfg.micAllowedHosts.count(topHost) > 0);
+        const bool mediaAllowedVideo =
+            (cfg.camDefault == 2) || (!topHost.empty() && cfg.camAllowedHosts.count(topHost) > 0);
+
+        static const std::string kPrivacyJS = std::string(R"JS(
+          (function(applyGpc, applyFp, fpLevel, siteSeedStr, docSeedStr, pageHost, frameHost, mediaAllowedAudio, mediaAllowedVideo, maskedVendor, maskedRenderer, reportFpEvent) {
+            'use strict';
+
+            function hashSeed32(str) {
+              let h = 0x811c9dc5;
+              for (let i = 0; i < str.length; i++) {
+                h ^= str.charCodeAt(i);
+                h = Math.imul(h, 0x01000193);
+              }
+              h ^= h >>> 16;
+              h = Math.imul(h, 0x85ebca6b);
+              h ^= h >>> 13;
+              h = Math.imul(h, 0xc2b2ae35);
+              h ^= h >>> 16;
+              return (h >>> 0) || 0x9e3779b9;
+            }
+
+            function mulberry32(seed) {
+              let a = seed >>> 0;
+              return function() {
+                a = (a + 0x6D2B79F5) >>> 0;
+                let t = Math.imul(a ^ (a >>> 15), 1 | a);
+                t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+                return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+              };
+            }
+
+            const siteSeed = hashSeed32(siteSeedStr || 'default');
+            const docSeed = hashSeed32(docSeedStr || siteSeedStr || 'default');
+
+            const reportedApis = new Set();
+            function reportFp(api) {
+              if (typeof reportFpEvent !== 'function') return;
+              if (reportedApis.has(api)) return;
+              reportedApis.add(api);
+              try {
+                reportFpEvent(JSON.stringify({
+                  api: api,
+                  pageHost: pageHost || '',
+                  frameHost: frameHost || ''
+                }));
+              } catch (_) {}
+            }
+
+            const mediaGrantState = {
+              audio: !!mediaAllowedAudio,
+              video: !!mediaAllowedVideo
+            };
+
+            const patchedRealms = new WeakSet();
+            const nativeStrings = new WeakMap();
+
+            function farblePixels(data, width, height) {
+              const total = (width | 0) * (height | 0);
+              if (!data || total < 16 || data.length < total * 4) return false;
+              const prng = mulberry32(
+                (docSeed ^ Math.imul(width | 0, 0x9e3779b1) ^ Math.imul(height | 0, 0x85ebca6b)) >>> 0
+              );
+              const targetNudges = Math.min(8, Math.max(2, total >> 8));
+              let nudged = 0;
+              const visited = new Set();
+              const maxProbes = Math.min(total, 128);
+              for (let i = 0; i < maxProbes && nudged < targetNudges; i++) {
+                const px = Math.floor(prng() * total);
+                if (visited.has(px)) continue;
+                visited.add(px);
+                const off = px * 4;
+                if (data[off + 3] > 0) {
+                  const ch = Math.floor(prng() * 3);
+                  const dir = prng() < 0.5 ? -1 : 1;
+                  const v = data[off + ch];
+                  data[off + ch] = (v + dir >= 0 && v + dir <= 255) ? (v + dir) : (v - dir);
+                  nudged++;
+                }
+              }
+              if (nudged === 0) {
+                const stride = Math.max(1, Math.floor(total / 128));
+                const start = Math.floor(prng() * stride);
+                for (let px = start; px < total && nudged < targetNudges; px += stride) {
+                  const off = px * 4;
+                  if (data[off + 3] > 0) {
+                    const ch = Math.floor(prng() * 3);
+                    const dir = prng() < 0.5 ? -1 : 1;
+                    const v = data[off + ch];
+                    data[off + ch] = (v + dir >= 0 && v + dir <= 255) ? (v + dir) : (v - dir);
+                    nudged++;
+                  }
+                }
+              }
+              if (nudged === 0 && total <= 131072) {
+                for (let px = 0; px < total && nudged < 2; px++) {
+                  const off = px * 4;
+                  if (data[off + 3] > 0) {
+                    const ch = Math.floor(prng() * 3);
+                    const dir = prng() < 0.5 ? -1 : 1;
+                    const v = data[off + ch];
+                    data[off + ch] = (v + dir >= 0 && v + dir <= 255) ? (v + dir) : (v - dir);
+                    nudged++;
+                  }
+                }
+              }
+              return nudged > 0;
+            }
+
+            function audioDeltaAt(channelSeed, idx) {
+              let h = (channelSeed ^ Math.imul(idx | 0, 0x9e3779b1)) >>> 0;
+              h ^= h >>> 16;
+              h = Math.imul(h, 0x85ebca6b);
+              h ^= h >>> 13;
+              h = Math.imul(h, 0xc2b2ae35);
+              h ^= h >>> 16;
+              return (((h >>> 0) / 4294967296) - 0.5) * 2e-7;
+            }
+
+            function audioChannelParams(bufLen, ch) {
+              const channelSeed = (docSeed ^ Math.imul(bufLen | 0, 0x9e3779b1) ^ Math.imul((ch | 0) + 1, 0x85ebca6b)) >>> 0;
+              const stride = Math.max(1, Math.min(16, (bufLen | 0) >> 4));
+              const start = (channelSeed >>> 0) % stride;
+              return { channelSeed, stride, start };
+            }
+
+            function hasNonZeroSamples(arr) {
+              const checkStep = Math.max(1, Math.floor(arr.length / 256));
+              for (let i = 0; i < arr.length; i += checkStep) {
+                if (arr[i] !== 0) return true;
+              }
+              return false;
+            }
+
+            function installIntoRealm(win) {
+              if (!win) return;
+              let realmObject = null;
+              let realmFunction = null;
+              try {
+                realmObject = win.Object;
+                realmFunction = win.Function;
+                if (!realmObject || !realmFunction) return;
+                if (patchedRealms.has(realmObject)) return;
+                patchedRealms.add(realmObject);
+              } catch (_) {
+                return;
+              }
+
+              const origFnToString = realmFunction.prototype.toString;
+
+              function maskAsNative(fn, name, length) {
+                try {
+                  realmObject.defineProperty(fn, 'name', {
+                    value: name,
+                    writable: false,
+                    enumerable: false,
+                    configurable: true
+                  });
+                } catch (_) {}
+                if (typeof length === 'number') {
+                  try {
+                    realmObject.defineProperty(fn, 'length', {
+                      value: length,
+                      writable: false,
+                      enumerable: false,
+                      configurable: true
+                    });
+                  } catch (_) {}
+                }
+                nativeStrings.set(fn, 'function ' + name + '() { [native code] }');
+                return fn;
+              }
+
+              const wrappedToString = ({
+                toString() {
+                  if (typeof this === 'function' && nativeStrings.has(this)) {
+                    return nativeStrings.get(this);
+                  }
+                  return origFnToString.call(this);
+                }
+              }).toString;
+              maskAsNative(wrappedToString, 'toString', 0);
+
+              try {
+                realmObject.defineProperty(realmFunction.prototype, 'toString', {
+                  value: wrappedToString,
+                  writable: true,
+                  enumerable: false,
+                  configurable: true
+                });
+              } catch (_) {}
+
+              function wrapMethod(proto, prop, impl) {
+                if (!proto) return null;
+                const desc = realmObject.getOwnPropertyDescriptor(proto, prop);
+                if (!desc || typeof desc.value !== 'function') return null;
+                const orig = desc.value;
+                const wrapped = ({
+                  [prop]() {
+                    return impl.call(this, orig, arguments);
+                  }
+                })[prop];
+                maskAsNative(wrapped, prop, orig.length);
+                try {
+)JS") + R"JS(                  realmObject.defineProperty(proto, prop, {
+                    value: wrapped,
+                    writable: desc.writable,
+                    enumerable: desc.enumerable,
+                    configurable: desc.configurable
+                  });
+                } catch (_) {}
+                return orig;
+              }
+
+              function wrapGetter(proto, prop, impl) {
+                if (!proto) return null;
+                const desc = realmObject.getOwnPropertyDescriptor(proto, prop);
+                if (!desc || typeof desc.get !== 'function') return null;
+                const origGet = desc.get;
+                const getterName = 'get ' + prop;
+                const wrappedGet = ({
+                  [getterName]() {
+                    return impl.call(this, origGet);
+                  }
+                })[getterName];
+                maskAsNative(wrappedGet, getterName, 0);
+                try {
+                  realmObject.defineProperty(proto, prop, {
+                    get: wrappedGet,
+                    set: desc.set,
+                    enumerable: desc.enumerable,
+                    configurable: desc.configurable
+                  });
+                } catch (_) {}
+                return origGet;
+              }
+
+              function hookFrameElement(ctor) {
+                const proto = ctor && ctor.prototype;
+                if (!proto) return;
+                wrapGetter(proto, 'contentWindow', function(origGet) {
+                  const cw = origGet.call(this);
+                  try {
+                    if (cw && cw !== win) installIntoRealm(cw);
+                  } catch (_) {}
+                  return cw;
+                });
+                wrapGetter(proto, 'contentDocument', function(origGet) {
+                  const cd = origGet.call(this);
+                  try {
+                    const cw = cd && cd.defaultView;
+                    if (cw && cw !== win) installIntoRealm(cw);
+                  } catch (_) {}
+                  return cd;
+                });
+              }
+              hookFrameElement(win.HTMLIFrameElement);
+              hookFrameElement(win.HTMLFrameElement);
+              hookFrameElement(win.HTMLObjectElement);
+
+              const navCtor = win.Navigator;
+              const navProto = navCtor ? navCtor.prototype : null;
+              if (applyGpc && navProto) {
+                const existingGpc = realmObject.getOwnPropertyDescriptor(navProto, 'globalPrivacyControl');
+                const gpcGet = ({
+                  ['get globalPrivacyControl']() {
+                    if (!this || (!(this instanceof navCtor) &&
+                        realmObject.prototype.toString.call(this) !== '[object Navigator]')) {
+                      throw new win.TypeError('Illegal invocation');
+                    }
+                    return true;
+                  }
+                })['get globalPrivacyControl'];
+                maskAsNative(gpcGet, 'get globalPrivacyControl', 0);
+                try {
+                  realmObject.defineProperty(navProto, 'globalPrivacyControl', {
+                    get: gpcGet,
+                    set: existingGpc ? existingGpc.set : undefined,
+                    enumerable: true,
+                    configurable: true
+                  });
+                } catch (_) {}
+              }
+
+              if (!applyFp) return;
+
+              // --- 1. Canvas 2D & OffscreenCanvas Readback Farbling ---
+              const MAX_FARBLE_PIXELS = 2048 * 2048;
+              const htmlCanvasProto = win.HTMLCanvasElement ? win.HTMLCanvasElement.prototype : null;
+              const ctx2dProto = win.CanvasRenderingContext2D ? win.CanvasRenderingContext2D.prototype : null;
+              const canvasColorSpaces = new WeakMap();
+              const origGetContext = wrapMethod(htmlCanvasProto, 'getContext', function(orig, args) {
+                const ctx = orig.apply(this, args);
+                if (ctx && args[0] === '2d' && typeof ctx.getContextAttributes === 'function') {
+                  try {
+                    const attrs = ctx.getContextAttributes();
+                    if (attrs && attrs.colorSpace) {
+                      canvasColorSpaces.set(this, attrs.colorSpace);
+                    }
+                  } catch (_) {}
+                }
+                return ctx;
+              });
+              const origDrawImage = ctx2dProto && typeof ctx2dProto.drawImage === 'function'
+                ? ctx2dProto.drawImage : null;
+              const origPutImageData = ctx2dProto && typeof ctx2dProto.putImageData === 'function'
+                ? ctx2dProto.putImageData : null;
+              const origGetImageData = wrapMethod(ctx2dProto, 'getImageData', function(orig, args) {
+                const img = orig.apply(this, args);
+                if (img && img.data && (img.width | 0) * (img.height | 0) >= 16) {
+                  if (farblePixels(img.data, img.width, img.height)) {
+                    reportFp('canvas');
+                  }
+                }
+                return img;
+              });
+
+              function createCloneContext2d(clone, origGetCtx, colorSpace) {
+                if (colorSpace) {
+                  try {
+                    const csCtx = origGetCtx.call(clone, '2d', { willReadFrequently: true, colorSpace: colorSpace });
+                    if (csCtx) return csCtx;
+                  } catch (_) {}
+                }
+                return origGetCtx.call(clone, '2d', { willReadFrequently: true });
+              }
+
+              function cloneAndFarbleCanvas(canvas, w, h) {
+                const doc = canvas.ownerDocument || win.document;
+                if (!doc || typeof doc.createElement !== 'function') return null;
+                const clone = doc.createElement('canvas');
+                clone.width = w;
+                clone.height = h;
+                const ctx = createCloneContext2d(clone, origGetContext, canvasColorSpaces.get(canvas));
+                if (!ctx) return null;
+                origDrawImage.call(ctx, canvas, 0, 0);
+                const img = origGetImageData.call(ctx, 0, 0, w, h);
+                if (!farblePixels(img.data, w, h)) return null;
+                origPutImageData.call(ctx, img, 0, 0);
+                return clone;
+              }
+
+              wrapMethod(htmlCanvasProto, 'toDataURL', function(orig, args) {
+                let w = 0, h = 0;
+                try { w = this.width | 0; h = this.height | 0; } catch (_) { return orig.apply(this, args); }
+                const pxCount = w * h;
+                if (w <= 0 || h <= 0 || pxCount < 16 || pxCount > MAX_FARBLE_PIXELS ||
+                    !origGetContext || !origDrawImage || !origGetImageData || !origPutImageData) {
+                  return orig.apply(this, args);
+                }
+                try {
+                  const clone = cloneAndFarbleCanvas(this, w, h);
+                  if (!clone) return orig.apply(this, args);
+                  reportFp('canvas');
+                  return orig.apply(clone, args);
+                } catch (_) {
+                  return orig.apply(this, args);
+                }
+              });
+
+              wrapMethod(htmlCanvasProto, 'toBlob', function(orig, args) {
+                let w = 0, h = 0;
+                try { w = this.width | 0; h = this.height | 0; } catch (_) { return orig.apply(this, args); }
+                const pxCount = w * h;
+                if (w <= 0 || h <= 0 || pxCount < 16 || pxCount > MAX_FARBLE_PIXELS ||
+                    !origGetContext || !origDrawImage || !origGetImageData || !origPutImageData) {
+                  return orig.apply(this, args);
+                }
+                try {
+                  const clone = cloneAndFarbleCanvas(this, w, h);
+                  if (!clone) return orig.apply(this, args);
+                  reportFp('canvas');
+                  return orig.apply(clone, args);
+                } catch (_) {
+                  return orig.apply(this, args);
+)JS" + R"JS(                }
+              });
+
+              const OrigOffscreenCanvas = win.OffscreenCanvas || null;
+              if (OrigOffscreenCanvas) {
+                const offProto = OrigOffscreenCanvas.prototype;
+                const offCtxProto = win.OffscreenCanvasRenderingContext2D
+                  ? win.OffscreenCanvasRenderingContext2D.prototype : null;
+                const offColorSpaces = new WeakMap();
+                const origOffGetContext = wrapMethod(offProto, 'getContext', function(orig, args) {
+                  const ctx = orig.apply(this, args);
+                  if (ctx && args[0] === '2d' && typeof ctx.getContextAttributes === 'function') {
+                    try {
+                      const attrs = ctx.getContextAttributes();
+                      if (attrs && attrs.colorSpace) offColorSpaces.set(this, attrs.colorSpace);
+                    } catch (_) {}
+                  }
+                  return ctx;
+                });
+                const origOffDrawImage = offCtxProto && typeof offCtxProto.drawImage === 'function'
+                  ? offCtxProto.drawImage : null;
+                const origOffPutImageData = offCtxProto && typeof offCtxProto.putImageData === 'function'
+                  ? offCtxProto.putImageData : null;
+                const origOffGetImageData = wrapMethod(offCtxProto, 'getImageData', function(orig, args) {
+                  const img = orig.apply(this, args);
+                  if (img && img.data && (img.width | 0) * (img.height | 0) >= 16) {
+                    if (farblePixels(img.data, img.width, img.height)) reportFp('canvas');
+                  }
+                  return img;
+                });
+                wrapMethod(offProto, 'convertToBlob', function(orig, args) {
+                  let w = 0, h = 0;
+                  try { w = this.width | 0; h = this.height | 0; } catch (_) { return orig.apply(this, args); }
+                  const pxCount = w * h;
+                  if (w <= 0 || h <= 0 || pxCount < 16 || pxCount > MAX_FARBLE_PIXELS ||
+                      !origOffGetContext || !origOffDrawImage || !origOffGetImageData || !origOffPutImageData) {
+                    return orig.apply(this, args);
+                  }
+                  try {
+                    const clone = new OrigOffscreenCanvas(w, h);
+                    const ctx = createCloneContext2d(clone, origOffGetContext, offColorSpaces.get(this));
+                    if (!ctx) return orig.apply(this, args);
+                    origOffDrawImage.call(ctx, this, 0, 0);
+                    const img = origOffGetImageData.call(ctx, 0, 0, w, h);
+                    if (!farblePixels(img.data, w, h)) return orig.apply(this, args);
+                    origOffPutImageData.call(ctx, img, 0, 0);
+                    reportFp('canvas');
+                    return orig.apply(clone, args);
+                  } catch (_) {
+                    return orig.apply(this, args);
+                  }
+                });
+              }
+
+              // --- 2. WebGL / WebGL2 Mitigation ---
+              function wrapWebGL(proto) {
+                if (!proto) return;
+                wrapMethod(proto, 'getParameter', function(orig, args) {
+                  const pname = args[0];
+                  const val = orig.apply(this, args);
+                  if (pname === 0x9245) {
+                    if (val !== null && val !== undefined) {
+                      reportFp('webgl');
+                      return maskedVendor;
+                    }
+                    return val;
+                  }
+                  if (pname === 0x9246) {
+                    if (val !== null && val !== undefined) {
+                      reportFp('webgl');
+                      return maskedRenderer;
+                    }
+                    return val;
+                  }
+                  if (fpLevel === 1 && val !== null && val !== undefined) {
+                    if (typeof val === 'number') {
+                      switch (pname) {
+                        case 0x0D33: return Math.min(val, 16384);
+                        case 0x851C: return Math.min(val, 8192);
+                        case 0x84E8: return Math.min(val, 8192);
+                        case 0x8872: return Math.min(val, 16);
+                        case 0x8B4C: return Math.min(val, 16);
+                        case 0x8B4D: return Math.min(val, 32);
+                        case 0x8869: return Math.min(val, 16);
+                        case 0x8DFC: return Math.min(val, 30);
+                        case 0x8DFB: return Math.min(val, 1024);
+                        case 0x8DFD: return Math.min(val, 1024);
+                        case 0x8D57: return Math.min(val, 4);
+                        default: break;
+                      }
+                    } else if (pname === 0x0D3A && typeof val.length === 'number' && val.length >= 2) {
+                      val[0] = Math.min(val[0], 16384);
+                      val[1] = Math.min(val[1], 16384);
+                    }
+                  }
+                  return val;
+                });
+
+                wrapMethod(proto, 'getSupportedExtensions', function(orig, args) {
+                  const exts = orig.apply(this, args);
+                  if (!Array.isArray(exts) || exts.length <= 1) return exts;
+                  const out = exts.slice();
+                  const prng = mulberry32((siteSeed ^ 0x57474c45) >>> 0);
+                  for (let i = out.length - 1; i > 0; i--) {
+                    const j = Math.floor(prng() * (i + 1));
+                    const tmp = out[i];
+                    out[i] = out[j];
+                    out[j] = tmp;
+                  }
+                  reportFp('webgl');
+                  return out;
+                });
+
+                wrapMethod(proto, 'readPixels', function(orig, args) {
+                  const res = orig.apply(this, args);
+                  const width = args[2] | 0;
+                  const height = args[3] | 0;
+                  const pixels = args[6];
+                  const dstOffset = args.length >= 8 ? (args[7] >>> 0) : 0;
+                  const isByteView = pixels && ArrayBuffer.isView(pixels) && pixels.BYTES_PER_ELEMENT === 1;
+                  if (isByteView && width > 0 && height > 0 &&
+                      width * height >= 16 && dstOffset < pixels.length) {
+                    const view = dstOffset > 0 ? pixels.subarray(dstOffset) : pixels;
+                    if (view.length >= width * height * 4) {
+                      if (farblePixels(view, width, height)) reportFp('webgl');
+                    } else if (view.length >= 16) {
+                      const prng = mulberry32(
+                        (docSeed ^ Math.imul(width, 0x9e3779b1) ^ Math.imul(height, 0x85ebca6b)) >>> 0
+                      );
+                      const nudges = Math.min(8, Math.max(2, view.length >> 8));
+                      for (let i = 0; i < nudges; i++) {
+                        const idx = Math.floor(prng() * view.length);
+                        const dir = prng() < 0.5 ? -1 : 1;
+                        const v = view[idx];
+                        view[idx] = (v + dir >= 0 && v + dir <= 255) ? (v + dir) : (v - dir);
+                      }
+                      reportFp('webgl');
+                    }
+                  }
+                  return res;
+                });
+              }
+
+              if (win.WebGLRenderingContext) wrapWebGL(win.WebGLRenderingContext.prototype);
+              if (win.WebGL2RenderingContext) wrapWebGL(win.WebGL2RenderingContext.prototype);
+
+              // --- 3. AudioContext Fingerprint Mitigation ---
+              const farbledAudioBuffers = new WeakMap();
+              const audioBufProto = win.AudioBuffer ? win.AudioBuffer.prototype : null;
+              wrapMethod(audioBufProto, 'getChannelData', function(orig, args) {
+                const buf = orig.apply(this, args);
+                if (buf && buf.length >= 16) {
+                  const ch = args[0] | 0;
+)JS" + R"JS(                  let chSet = farbledAudioBuffers.get(this);
+                  if ((!chSet || !chSet.has(ch)) && hasNonZeroSamples(buf)) {
+                    const p = audioChannelParams(buf.length, ch);
+                    for (let i = p.start; i < buf.length; i += p.stride) {
+                      buf[i] += audioDeltaAt(p.channelSeed, i);
+                    }
+                    if (!chSet) {
+                      chSet = new Set();
+                      farbledAudioBuffers.set(this, chSet);
+                    }
+                    chSet.add(ch);
+                    reportFp('audio');
+                  }
+                }
+                return buf;
+              });
+
+              wrapMethod(audioBufProto, 'copyFromChannel', function(orig, args) {
+                orig.apply(this, args);
+                const dst = args[0];
+                const ch = args[1] | 0;
+                const bufferOffset = args.length >= 3 ? (args[2] >>> 0) : 0;
+                const bufLen = this && typeof this.length === 'number' ? (this.length | 0) : 0;
+                const isFloatView = dst && ArrayBuffer.isView(dst) && dst.BYTES_PER_ELEMENT === 4;
+                if (isFloatView && dst.length > 0 && bufLen >= 16) {
+                  const chSet = farbledAudioBuffers.get(this);
+                  if ((!chSet || !chSet.has(ch)) && hasNonZeroSamples(dst)) {
+                    const p = audioChannelParams(bufLen, ch);
+                    const end = Math.min(bufLen, bufferOffset + dst.length);
+                    if (end > bufferOffset) {
+                      let first = p.start;
+                      if (first < bufferOffset) {
+                        const rem = (bufferOffset - first) % p.stride;
+                        first = rem === 0 ? bufferOffset : (bufferOffset + p.stride - rem);
+                      }
+                      for (let i = first; i < end; i += p.stride) {
+                        dst[i - bufferOffset] += audioDeltaAt(p.channelSeed, i);
+                      }
+                      reportFp('audio');
+                    }
+                  }
+                }
+              });
+
+              const analyserProto = win.AnalyserNode ? win.AnalyserNode.prototype : null;
+              wrapMethod(analyserProto, 'getFloatFrequencyData', function(orig, args) {
+                orig.apply(this, args);
+                const arr = args[0];
+                if (arr && ArrayBuffer.isView(arr) && arr.BYTES_PER_ELEMENT === 4 && arr.length > 0) {
+                  const prng = mulberry32((docSeed ^ Math.imul(arr.length, 0xc2b2ae35)) >>> 0);
+                  const stride = Math.max(1, Math.min(8, arr.length >> 4));
+                  const start = Math.floor(prng() * stride);
+                  for (let i = start; i < arr.length; i += stride) {
+                    if (Number.isFinite(arr[i])) arr[i] += (prng() - 0.5) * 2e-7;
+                  }
+                  reportFp('audio');
+                }
+              });
+
+              wrapMethod(analyserProto, 'getByteFrequencyData', function(orig, args) {
+                orig.apply(this, args);
+                const arr = args[0];
+                if (arr && ArrayBuffer.isView(arr) && arr.BYTES_PER_ELEMENT === 1 && arr.length > 0) {
+                  const prng = mulberry32((docSeed ^ Math.imul(arr.length, 0x85ebca6b)) >>> 0);
+                  const stride = Math.max(1, Math.min(8, arr.length >> 4));
+                  const start = Math.floor(prng() * stride);
+                  let touched = false;
+                  for (let i = start; i < arr.length; i += stride) {
+                    const v = arr[i];
+                    if (v > 0) {
+                      const dir = prng() < 0.5 ? -1 : 1;
+                      arr[i] = (v + dir >= 0 && v + dir <= 255) ? (v + dir) : (v - dir);
+                      touched = true;
+                    }
+                  }
+                  if (touched) reportFp('audio');
+                }
+              });
+
+              // --- 4. WebRTC MediaDevices Enumeration Scrubbing ---
+              const mediaDevicesProto = win.MediaDevices ? win.MediaDevices.prototype : null;
+              if (mediaDevicesProto) {
+                wrapMethod(mediaDevicesProto, 'getUserMedia', function(orig, args) {
+                  const constraints = args[0];
+                  const promise = orig.apply(this, args);
+                  if (promise && typeof promise.then === 'function') {
+                    return promise.then(function(stream) {
+                      try {
+                        if (constraints && constraints.audio) mediaGrantState.audio = true;
+                        if (constraints && constraints.video) mediaGrantState.video = true;
+                        if (stream && typeof stream.getAudioTracks === 'function' && stream.getAudioTracks().length > 0)
+                          mediaGrantState.audio = true;
+                        if (stream && typeof stream.getVideoTracks === 'function' && stream.getVideoTracks().length > 0)
+                          mediaGrantState.video = true;
+                      } catch (_) {}
+                      return stream;
+                    });
+                  }
+                  return promise;
+                });
+
+                const mdiProto = win.MediaDeviceInfo ? win.MediaDeviceInfo.prototype : realmObject.prototype;
+                function makeScrubbedDevice(kind) {
+                  const dev = realmObject.create(mdiProto);
+                  const defRO = function(k, v) {
+                    realmObject.defineProperty(dev, k, {
+                      value: v, writable: false, enumerable: true, configurable: true
+                    });
+                  };
+                  defRO('deviceId', '');
+                  defRO('groupId', '');
+                  defRO('kind', kind);
+                  defRO('label', '');
+                  const toJsonFn = maskAsNative(({
+                    toJSON() { return { deviceId: '', kind: kind, label: '', groupId: '' }; }
+                  }).toJSON, 'toJSON', 0);
+                  realmObject.defineProperty(dev, 'toJSON', {
+                    value: toJsonFn, writable: true, enumerable: false, configurable: true
+                  });
+                  return dev;
+                }
+
+                wrapMethod(mediaDevicesProto, 'enumerateDevices', function(orig, args) {
+                  const promise = orig.apply(this, args);
+                  if (!promise || typeof promise.then !== 'function') return promise;
+                  return promise.then(function(devices) {
+                    if (!Array.isArray(devices)) return devices;
+                    if (mediaGrantState.audio && mediaGrantState.video) return devices;
+                    const out = [];
+                    let sawAudioIn = false, sawVideoIn = false, scrubbed = false;
+                    for (let i = 0; i < devices.length; i++) {
+                      const d = devices[i];
+                      if (!d) continue;
+                      const kind = d.kind;
+                      if (kind === 'audioinput') {
+                        if (mediaGrantState.audio) out.push(d);
+                        else {
+                          if (d.label || d.deviceId || d.groupId || sawAudioIn) scrubbed = true;
+                          if (!sawAudioIn) { sawAudioIn = true; out.push(makeScrubbedDevice('audioinput')); }
+                        }
+                      } else if (kind === 'videoinput') {
+                        if (mediaGrantState.video) out.push(d);
+                        else {
+                          if (d.label || d.deviceId || d.groupId || sawVideoIn) scrubbed = true;
+                          if (!sawVideoIn) { sawVideoIn = true; out.push(makeScrubbedDevice('videoinput')); }
+                        }
+                      } else if (kind === 'audiooutput') {
+                        if (mediaGrantState.audio) out.push(d);
+                        else scrubbed = true;
+                      }
+                    }
+)JS" + R"JS(                    if (scrubbed) reportFp('mediaDevices');
+                    return out;
+                  });
+                });
+              }
+
+              // --- 5. Hardware, Battery & Timing Hardening ---
+              if (navProto) {
+                if (typeof navProto.getBattery === 'function') {
+                  const addL = maskAsNative(({ addEventListener() {} }).addEventListener, 'addEventListener', 2);
+                  const remL = maskAsNative(({ removeEventListener() {} }).removeEventListener, 'removeEventListener', 2);
+                  const dispE = maskAsNative(({ dispatchEvent() { return true; } }).dispatchEvent, 'dispatchEvent', 1);
+                  wrapMethod(navProto, 'getBattery', function(orig, args) {
+                    if (!this || (!(this instanceof navCtor) &&
+                        realmObject.prototype.toString.call(this) !== '[object Navigator]')) {
+                      return orig.apply(this, args);
+                    }
+                    reportFp('battery');
+                    return Promise.resolve({
+                      charging: true, chargingTime: 0, dischargingTime: Infinity, level: 1.0,
+                      onchargingchange: null, onchargingtimechange: null,
+                      ondischargingtimechange: null, onlevelchange: null,
+                      addEventListener: addL, removeEventListener: remL, dispatchEvent: dispE
+                    });
+                  });
+                }
+
+                wrapGetter(navProto, 'hardwareConcurrency', function(origGet) {
+                  const val = origGet.call(this);
+                  reportFp('hardware');
+                  const real = (typeof val === 'number' && val >= 2) ? val : 8;
+                  const basePool = fpLevel === 1 ? [2, 4] : [2, 4, 6, 8];
+                  const pool = basePool.filter(function(c) { return c <= Math.max(4, real); });
+                  const choices = pool.length > 0 ? pool : [4];
+                  const prng = mulberry32((siteSeed ^ 0x48574343) >>> 0);
+                  return choices[Math.floor(prng() * choices.length)];
+                });
+
+                wrapGetter(navProto, 'deviceMemory', function(origGet) {
+                  origGet.call(this);
+                  reportFp('hardware');
+                  return 8;
+                });
+
+                if (fpLevel === 1) {
+                  const addConnL = maskAsNative(({ addEventListener() {} }).addEventListener, 'addEventListener', 2);
+                  const remConnL = maskAsNative(({ removeEventListener() {} }).removeEventListener, 'removeEventListener', 2);
+                  const dispConnE = maskAsNative(({ dispatchEvent() { return true; } }).dispatchEvent, 'dispatchEvent', 1);
+                  const neutralConnection = {
+                    effectiveType: '4g', rtt: 50, downlink: 10, saveData: false, onchange: null,
+                    addEventListener: addConnL, removeEventListener: remConnL, dispatchEvent: dispConnE
+                  };
+                  wrapGetter(navProto, 'connection', function(origGet) {
+                    origGet.call(this);
+                    reportFp('hardware');
+                    return neutralConnection;
+                  });
+                }
+              }
+
+              const perfProto = win.Performance ? win.Performance.prototype : null;
+              if (perfProto) {
+                const pDesc = realmObject.getOwnPropertyDescriptor(perfProto, 'now');
+                if (pDesc && typeof pDesc.value === 'function') {
+                  const origPerfNow = pDesc.value;
+                  const wrappedPerfNow = ({
+                    now() { return Math.round(origPerfNow.call(this) * 10) / 10; }
+                  }).now;
+                  maskAsNative(wrappedPerfNow, 'now', 0);
+                  try {
+                    realmObject.defineProperty(perfProto, 'now', {
+                      value: wrappedPerfNow,
+                      writable: pDesc.writable,
+                      enumerable: pDesc.enumerable,
+                      configurable: pDesc.configurable
+                    });
+                  } catch (_) {}
+                }
+              }
+            }
+
+            installIntoRealm(window);
+            return installIntoRealm;
+          })
+        )JS";
+
+        const std::string cacheKey = siteKey + "|" + navNonce + "|" +
+                                     (applyGpc ? "1" : "0") + "|" +
+                                     (applyFp ? "1" : "0") + "|" +
+                                     std::to_string(cfg.level) + "|" +
+                                     (mediaAllowedAudio ? "1" : "0") + "|" +
+                                     (mediaAllowedVideo ? "1" : "0");
+
+        if (!frame->IsMain() && (frameHost.empty() || frameHost == topHost)) {
+            auto cit = privacyRealmCaches_.find(bid);
+            if (cit != privacyRealmCaches_.end() &&
+                cit->second.key == cacheKey &&
+                cit->second.mainContext &&
+                cit->second.mainContext->IsValid() &&
+                cit->second.installIntoRealmFn &&
+                cit->second.installIntoRealmFn->IsFunction()) {
+                CefRefPtr<CefV8Value> subGlobal;
+                if (context->Enter()) {
+                    subGlobal = context->GetGlobal();
+                    context->Exit();
+                }
+                if (subGlobal && cit->second.mainContext->Enter()) {
+                    CefV8ValueList callArgs;
+                    callArgs.push_back(subGlobal);
+                    cit->second.installIntoRealmFn->ExecuteFunction(nullptr, callArgs);
+                    const bool ok = !cit->second.installIntoRealmFn->HasException();
+                    if (!ok) cit->second.installIntoRealmFn->ClearException();
+                    cit->second.mainContext->Exit();
+                    if (ok) return;
+                }
+            }
+        }
+
+        if (context->Enter()) {
+            CefRefPtr<CefV8Value> privacyInstaller;
+            CefRefPtr<CefV8Exception> privacyEx;
+            if (context->Eval(kPrivacyJS, CefString(), 0, privacyInstaller, privacyEx) &&
+                privacyInstaller && privacyInstaller->IsFunction()) {
+                CefRefPtr<CefV8Handler> handler = new SafariumRenderV8Handler(frame);
+                CefV8ValueList args;
+                args.push_back(CefV8Value::CreateBool(applyGpc));
+                args.push_back(CefV8Value::CreateBool(applyFp));
+                args.push_back(CefV8Value::CreateInt(cfg.level));
+                args.push_back(CefV8Value::CreateString(siteSeedStr));
+                args.push_back(CefV8Value::CreateString(docSeedStr));
+                args.push_back(CefV8Value::CreateString(topHost));
+                args.push_back(CefV8Value::CreateString(frameHost));
+                args.push_back(CefV8Value::CreateBool(mediaAllowedAudio));
+                args.push_back(CefV8Value::CreateBool(mediaAllowedVideo));
+                args.push_back(CefV8Value::CreateString(kMaskedWebGLVendor));
+                args.push_back(CefV8Value::CreateString(kMaskedWebGLRenderer));
+                args.push_back(CefV8Value::CreateFunction("reportPrivacyFpEvent", handler));
+                CefRefPtr<CefV8Value> installIntoRealmFn = privacyInstaller->ExecuteFunction(nullptr, args);
+                if (frame->IsMain() && installIntoRealmFn && installIntoRealmFn->IsFunction()) {
+                    privacyRealmCaches_[bid] = PrivacyRealmCache{context, installIntoRealmFn, cacheKey};
+                }
+            }
+            context->Exit();
+        }
+    }
+
     struct ScrollHooks {
         CefRefPtr<CefV8Context> context;
         CefRefPtr<CefV8Value> probe;
@@ -370,9 +1809,45 @@ private:
     };
     std::unordered_map<std::string, ScrollHooks> scrollHooks_;
     std::unordered_map<int, bool> deferMediaByBrowser_;
+    std::unordered_map<int, bool> offscreenShellByBrowser_;
+    std::unordered_set<int> extensionPopupBrowsers_;
+    std::unordered_map<int, RenderPrivacyConfig> privacyConfigs_;
+    std::unordered_map<int, std::string> mainFrameNavNonces_;
+    std::unordered_map<int, PrivacyRealmCache> privacyRealmCaches_;
     IMPLEMENT_REFCOUNTING(SafariumRenderApp);
 };
 } // namespace
+
+void initRenderPrivacyFromCommandLine(CefRefPtr<CefCommandLine> commandLine) {
+    if (!commandLine) return;
+    auto& cfg = launchPrivacyConfig();
+    if (commandLine->HasSwitch("sx-privacy-fp"))
+        cfg.fpEnabled = (commandLine->GetSwitchValue("sx-privacy-fp").ToString() != "0");
+    if (commandLine->HasSwitch("sx-privacy-scope"))
+        cfg.fpScope = std::atoi(commandLine->GetSwitchValue("sx-privacy-scope").ToString().c_str());
+    if (commandLine->HasSwitch("sx-privacy-gpc"))
+        cfg.gpcEnabled = (commandLine->GetSwitchValue("sx-privacy-gpc").ToString() == "1");
+    if (commandLine->HasSwitch("sx-privacy-level"))
+        cfg.level = std::atoi(commandLine->GetSwitchValue("sx-privacy-level").ToString().c_str());
+    if (commandLine->HasSwitch("sx-privacy-cb-default"))
+        cfg.cbDefault = std::atoi(commandLine->GetSwitchValue("sx-privacy-cb-default").ToString().c_str());
+    if (commandLine->HasSwitch("sx-privacy-mic-default"))
+        cfg.micDefault = std::atoi(commandLine->GetSwitchValue("sx-privacy-mic-default").ToString().c_str());
+    if (commandLine->HasSwitch("sx-privacy-cam-default"))
+        cfg.camDefault = std::atoi(commandLine->GetSwitchValue("sx-privacy-cam-default").ToString().c_str());
+    if (commandLine->HasSwitch("sx-privacy-salt"))
+        cfg.sessionSalt = commandLine->GetSwitchValue("sx-privacy-salt").ToString();
+    if (commandLine->HasSwitch("sx-privacy-disabled-hosts"))
+        parseCommaHosts(commandLine->GetSwitchValue("sx-privacy-disabled-hosts").ToString(), cfg.disabledHosts);
+    if (commandLine->HasSwitch("sx-privacy-enabled-hosts"))
+        parseCommaHosts(commandLine->GetSwitchValue("sx-privacy-enabled-hosts").ToString(), cfg.enabledHosts);
+    if (commandLine->HasSwitch("sx-privacy-mic-allowed-hosts"))
+        parseCommaHosts(commandLine->GetSwitchValue("sx-privacy-mic-allowed-hosts").ToString(), cfg.micAllowedHosts);
+    if (commandLine->HasSwitch("sx-privacy-cam-allowed-hosts"))
+        parseCommaHosts(commandLine->GetSwitchValue("sx-privacy-cam-allowed-hosts").ToString(), cfg.camAllowedHosts);
+    if (cfg.sessionSalt.empty())
+        cfg.sessionSalt = defaultSessionSalt();
+}
 
 CefRefPtr<CefApp> makeCefRenderApp() {
     return new SafariumRenderApp();

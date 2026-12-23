@@ -38,14 +38,14 @@ std::optional<lg::Vec2> tabDropPointInWindow(TabWindowHandle handle) {
     return lg::Vec2{float(point.x - NSMinX(bounds)), float(content.isFlipped ? point.y - NSMinY(bounds) : NSMaxY(bounds) - point.y)};
 }
 
-bool setTabWindowGhosted(TabWindowHandle handle, bool ghosted) {
+bool setTabWindowOpacity(TabWindowHandle handle, float alpha) {
     NSWindow* window = [NSApp windowWithWindowNumber:NSInteger(handle)];
     if (!window) return false;
     // Preserve the active AppKit mouse tracking and independent popup panel.
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
         context.duration = 0;
         context.allowsImplicitAnimation = NO;
-        window.alphaValue = ghosted ? 0.0 : 1.0;
+        window.alphaValue = alpha;
     } completionHandler:nil];
     return true;
 }

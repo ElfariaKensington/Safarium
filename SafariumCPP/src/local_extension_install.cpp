@@ -217,11 +217,12 @@ struct LocalExtensionInstall::Prepared {
     ~Prepared(){if(!temporary.empty()){std::error_code ec;fs::remove_all(temporary,ec);}}
 };
 
-std::shared_ptr<LocalExtensionInstall::Prepared> LocalExtensionInstall::prepare(const fs::path& source,bool archive,
+std::shared_ptr<LocalExtensionInstall::Prepared> LocalExtensionInstall::prepare(const fs::path& source,
     const std::vector<InstalledExtension>& installed) {
     auto result=std::make_shared<Prepared>();
     auto& candidate=result->candidate;
     fs::path package=fs::canonical(source);
+    const bool archive = fs::is_regular_file(package);
     Bytes key;
     if(archive) {
         auto bytes=readBytes(package);
@@ -257,7 +258,7 @@ std::shared_ptr<LocalExtensionInstall::Prepared> LocalExtensionInstall::prepare(
 #endif
         candidate.packagePrefix="crx-";
     } else {
-        if(!fs::is_directory(package))throw std::runtime_error("Select an unpacked extension folder.");
+        if(!fs::is_directory(package))throw std::runtime_error("Select a .crx, .zip, or unpacked extension folder.");
         auto text=pathText(package);
         candidate.id=chromiumID({reinterpret_cast<const uint8_t*>(text.data()),text.size()});
     }
@@ -289,10 +290,10 @@ std::shared_ptr<LocalExtensionInstall::Prepared> LocalExtensionInstall::prepare(
     return result;
 }
 
-LocalExtensionInstall::LocalExtensionInstall(fs::path source,bool archive,std::shared_ptr<ExtensionRegistryStore> registry,std::function<void()> changed):
+LocalExtensionInstall::LocalExtensionInstall(fs::path source,std::shared_ptr<ExtensionRegistryStore> registry,std::function<void()> changed):
     registry_(std::move(registry)),changed_(std::move(changed)) {
-    std::packaged_task<std::shared_ptr<Prepared>()> task([source=std::move(source),archive,installed=registry_->extensions()] {
-        return prepare(source,archive,installed);
+    std::packaged_task<std::shared_ptr<Prepared>()> task([source=std::move(source),installed=registry_->extensions()] {
+        return prepare(source,installed);
     });
     preparing_=task.get_future();std::thread(std::move(task)).detach();
 }

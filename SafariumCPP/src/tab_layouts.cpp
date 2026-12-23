@@ -93,8 +93,9 @@ float SafariumApp::tabsSettingsContentHeight() const {
 }
 
 bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& ctx, Rect sh) {
-    openPagesPopup_.frame = {sh.x + settingsControlX, sh.y + 116.f, 210.f, 24.f};
-    autoClosePopup_.frame = {sh.x + settingsControlX, sh.y + 150.f, 164.f, 24.f};
+    const float maxTabPopupW = std::max(120.f, sh.w - settingsControlX - 28.f);
+    openPagesPopup_.frame = {sh.x + settingsControlX, sh.y + 116.f, settingsPopupContentWidth(openPagesPopup_, rendererRef_, 80.f, maxTabPopupW), 24.f};
+    autoClosePopup_.frame = {sh.x + settingsControlX, sh.y + 150.f, settingsPopupContentWidth(autoClosePopup_, rendererRef_, 80.f, maxTabPopupW), 24.f};
     if (openPagesPopup_.isOpen()) { openPagesPopup_.input(ev, ctx); return true; }
     if (autoClosePopup_.isOpen()) { autoClosePopup_.input(ev, ctx); return true; }
     if (openPagesPopup_.input(ev, ctx) || autoClosePopup_.input(ev, ctx)) return true;
@@ -108,6 +109,20 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
         settingsUI_.frostDragging = false;
     }
 
+    auto wakeToolbarWindows = [this]() {
+        syncTabLayout();
+        wakeDisplay();
+        if (profile_) {
+            for (auto* w : profile_->browserWindows) {
+                if (w) {
+                    w->syncTabLayout();
+                    w->wakeDisplay();
+                }
+            }
+            if (auto sw = profile_->settingsWindow.lock()) sw->wakeDisplay();
+        }
+    };
+
     // Glass frost slider drag (using LiquidGlassCPP sliderNormFromX + LensKnob animation)
     auto updateFrost = [&](float mouseX) {
         const Rect sr = settingsUI_.frostSliderRect;
@@ -117,6 +132,7 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
         if (sd.refractiveGlassFrost != val) {
             sd.refractiveGlassFrost = val;
             settingsStore_.save();
+            wakeToolbarWindows();
         }
     };
     if (settingsUI_.frostDragging) {
@@ -132,25 +148,26 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
 
     // Stateful animated checkboxes (MouseDown capture -> MouseUp commit inside)
     if (sd.refractiveGlassToolbar) {
-        settingsUI_.disableHDRCheck.onChange = [this](bool v) {
+        settingsUI_.disableHDRCheck.onChange = [this, wakeToolbarWindows](bool v) {
             settingsStore_.data().disableToolbarGlassHDR = v;
             settingsStore_.save();
+            wakeToolbarWindows();
         };
         if (settingsUI_.disableHDRCheck.input(ev)) return true;
     }
-    settingsUI_.alwaysShowTitlesCheck.onChange = [this](bool v) {
+    settingsUI_.alwaysShowTitlesCheck.onChange = [this, wakeToolbarWindows](bool v) {
         settingsStore_.data().alwaysShowTabTitles = v;
         settingsStore_.save();
-        syncTabLayout();
+        wakeToolbarWindows();
     };
     settingsUI_.activateNewTabsCheck.onChange = [this](bool v) {
         settingsStore_.data().activateNewTabs = v;
         settingsStore_.save();
     };
-    settingsUI_.cmdNumberSwitchCheck.onChange = [this](bool v) {
+    settingsUI_.cmdNumberSwitchCheck.onChange = [this, wakeToolbarWindows](bool v) {
         settingsStore_.data().cmdNumberSwitch = v;
         settingsStore_.save();
-        syncTabLayout();
+        wakeToolbarWindows();
     };
     if (settingsUI_.alwaysShowTitlesCheck.input(ev)) return true;
     if (settingsUI_.activateNewTabsCheck.input(ev)) return true;
@@ -165,7 +182,7 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
             if (idx >= 0 && idx < 3 && layoutCardRect(sh, idx).contains(pt)) {
                 sd.tabLayout = layouts[idx];
                 settingsStore_.save();
-                syncTabLayout();
+                wakeToolbarWindows();
             }
             return true;
         }
@@ -180,7 +197,7 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
                 if (sd.refractiveGlassToolbar != enableGlass) {
                     sd.refractiveGlassToolbar = enableGlass;
                     settingsStore_.save();
-                    syncTabLayout();
+                    wakeToolbarWindows();
                     displayedSettingsPane_ = -1;
                     syncSettingsWindowPane();
                 }
@@ -394,8 +411,9 @@ void SafariumApp::drawTabSettings(const ElementContext& c, DrawList& dl, const T
 
     openPagesPopup_.setValue(sd.openPagesInTabs + 1);
     autoClosePopup_.setValue(sd.autoCloseTabs + 1);
-    openPagesPopup_.frame = {sh.x + settingsControlX, sh.y + 116.f, 210.f, 24.f};
-    autoClosePopup_.frame = {sh.x + settingsControlX, sh.y + 150.f, 164.f, 24.f};
+    const float maxTabPopupW = std::max(120.f, sh.w - settingsControlX - 28.f);
+    openPagesPopup_.frame = {sh.x + settingsControlX, sh.y + 116.f, settingsPopupContentWidth(openPagesPopup_, rendererRef_, 80.f, maxTabPopupW), 24.f};
+    autoClosePopup_.frame = {sh.x + settingsControlX, sh.y + 150.f, settingsPopupContentWidth(autoClosePopup_, rendererRef_, 80.f, maxTabPopupW), 24.f};
     if (openPagesPopup_.isOpen()) {
         autoClosePopup_.draw(c, dl, rendererRef_);
         openPagesPopup_.draw(c, dl, rendererRef_);

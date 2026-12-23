@@ -178,6 +178,51 @@ target_sources(SafariumCPP PRIVATE src/main.cpp ${SAFARIUM_RUNTIME_SOURCES})
 target_include_directories(SafariumCPP PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${BROWSER_CORE}" "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(SafariumCPP PRIVATE LiquidGlass)
 
+# Opt in while the Windows Swift port is being developed. The existing CEF
+# bootstrap and LiquidGlass host remain responsible for the native window.
+option(SAFARIUM_SWIFT_BRIDGE "Build the shared Swift URL normalizer for Windows" OFF)
+if(SAFARIUM_SWIFT_BRIDGE)
+    if(NOT WIN32)
+        message(FATAL_ERROR "SAFARIUM_SWIFT_BRIDGE requires a Windows Swift toolchain")
+    endif()
+    find_program(SAFARIUM_SWIFTC swiftc REQUIRED)
+    set(SAFARIUM_SWIFT_LIBRARY_DIR "" CACHE PATH "Optional directory containing Swift Windows import libraries")
+    set(SAFARIUM_SWIFT_RUNTIME_DIR "" CACHE PATH "Optional directory containing Swift Windows runtime DLLs")
+    set(_swift_library_flags "")
+    if(SAFARIUM_SWIFT_LIBRARY_DIR)
+        list(APPEND _swift_library_flags -L "${SAFARIUM_SWIFT_LIBRARY_DIR}")
+    endif()
+    set(_swift_bridge_dir "${CMAKE_CURRENT_BINARY_DIR}/swift-bridge")
+    set(_swift_bridge_dll "${_swift_bridge_dir}/SafariumSwift.dll")
+    set(_swift_normalizer "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/Engine/URLInputNormalizer.swift")
+    set(_swift_search "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/Engine/BrowserSearchEngine.swift")
+    set(_swift_metrics "${CMAKE_CURRENT_SOURCE_DIR}/../SafariShell/Sources/Safarium/Engine/CompactTabMetrics.swift")
+    set(_swift_bridge "${CMAKE_CURRENT_SOURCE_DIR}/swift/WindowsURLBridge.swift")
+    add_custom_command(OUTPUT "${_swift_bridge_dll}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_swift_bridge_dir}"
+        COMMAND "${SAFARIUM_SWIFTC}" -O -emit-library -module-name SafariumSwift ${_swift_library_flags}
+            -Xlinker /EXPORT:safarium_normalize_url -Xlinker /EXPORT:safarium_compact_tab_metrics -Xlinker /EXPORT:safarium_compact_track_width
+            "${_swift_normalizer}" "${_swift_search}" "${_swift_metrics}" "${_swift_bridge}" -o "${_swift_bridge_dll}"
+        DEPENDS "${_swift_normalizer}" "${_swift_search}" "${_swift_metrics}" "${_swift_bridge}"
+        VERBATIM)
+    add_custom_target(SafariumSwiftBridge DEPENDS "${_swift_bridge_dll}")
+    add_dependencies(SafariumCPP SafariumSwiftBridge)
+    target_compile_definitions(SafariumCPP PRIVATE SAFARIUM_SWIFT_BRIDGE)
+    add_custom_command(TARGET SafariumCPP POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_swift_bridge_dll}" "$<TARGET_FILE_DIR:SafariumCPP>/SafariumSwift.dll"
+        VERBATIM)
+    if(SAFARIUM_SWIFT_RUNTIME_DIR)
+        file(GLOB _swift_runtime_dlls "${SAFARIUM_SWIFT_RUNTIME_DIR}/*.dll")
+        if(NOT _swift_runtime_dlls)
+            message(FATAL_ERROR "No Swift runtime DLLs found in SAFARIUM_SWIFT_RUNTIME_DIR")
+        endif()
+        add_custom_command(TARGET SafariumCPP POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_swift_runtime_dlls} "$<TARGET_FILE_DIR:SafariumCPP>/"
+            VERBATIM)
+    endif()
+endif()
+
+
 if(MINGW)
     # Use the SQLite implementation shipped with Windows. Only the header is needed.
     find_path(SQLite3_INCLUDE_DIR sqlite3.h REQUIRED)
@@ -471,7 +516,7 @@ if(BUILD_TESTING)
     target_include_directories(SafariumStoreTests PRIVATE src "${BROWSER_CORE}")
     target_link_libraries(SafariumStoreTests PRIVATE SQLite3::SQLite3)
     if(APPLE)
-        target_link_libraries(SafariumStoreTests PRIVATE "-framework CoreFoundation")
+        target_link_libraries(SafariumStoreTests PRIVATE "-framework CoreFoundation" "-framework Foundation")
     endif()
     if(WIN32)
         target_compile_definitions(SafariumStoreTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -482,9 +527,9 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME SafariumStoreTests COMMAND SafariumStoreTests)
 
-    add_executable(SafariumTabTests tests/tabs.cpp src/trackpad_replay.cpp src/website_data.cpp src/distraction_dust.cpp src/video_overlay.cpp src/page_pinch.cpp src/pull_refresh.cpp src/elastic_scroll.cpp src/swipe_navigation.cpp src/browser_toolbar.cpp src/separate_strip.cpp src/vertical_rail.cpp src/toolbar_customization.cpp src/tab_thumbnail_cache.cpp
+    add_executable(SafariumTabTests tests/tabs.cpp src/trackpad_replay.cpp src/website_data.cpp src/distraction_dust.cpp src/video_overlay.cpp src/page_pinch.cpp src/pull_refresh.cpp src/elastic_scroll.cpp src/swipe_navigation.cpp src/fullscreen_zoom.cpp src/browser_toolbar.cpp src/separate_strip.cpp src/vertical_rail.cpp src/toolbar_customization.cpp src/tab_thumbnail_cache.cpp
         src/browser_settings.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
-    target_include_directories(SafariumTabTests PRIVATE src "${BROWSER_CORE}")
+    target_include_directories(SafariumTabTests PRIVATE src "${BROWSER_CORE}" "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(SafariumTabTests PRIVATE LiquidGlass)
     if(WIN32)
         target_compile_definitions(SafariumTabTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)

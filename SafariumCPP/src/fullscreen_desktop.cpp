@@ -17,6 +17,7 @@ struct FullscreenHost::Impl {
 
     void enterFullscreen(uint64_t slot, WebTab* tab) {
         if (active && fsSlot == slot) return;
+        if (cb.onWillEnterFullscreen) cb.onWillEnterFullscreen();
         active = true;
         fsSlot = slot;
         const bool alreadyWinFs = cb.isWindowFullscreen ? cb.isWindowFullscreen() : false;
@@ -116,6 +117,10 @@ void FullscreenHost::cancelImmediately() {
 }
 
 bool FullscreenHost::isFullscreenActive() const {
+    return impl_ && impl_->active;
+}
+
+bool FullscreenHost::hasActiveSession() const {
     return impl_ && impl_->active;
 }
 

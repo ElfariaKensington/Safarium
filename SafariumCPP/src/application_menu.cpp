@@ -9,6 +9,8 @@ using namespace lg;
 void SafariumApp::refreshMenuAppearance() {
     MenuBarStyleConfig style;
     style.preferGlobalMenuOnLinux = true;
+    // Resize the offscreen browser once for each reveal.
+    style.barRevealDuration = 0;
     if (darkMode_) {
         // The in-window menu bar composites a second fill above the glass.
         style.dropdownBackground = Vec4::hex(0x303035, .55f);
@@ -46,6 +48,13 @@ void SafariumApp::onWindowClosed() {
     if (primaryWindow_) saveSession();
     unregisterBrowserWindow();
     if (profile_->nativeLifecycle) closeWebTabs(false);
+    if (privateMode_) {
+        const auto& windows = profile_->browserWindows;
+        const bool anyPrivateRemaining = std::any_of(windows.begin(), windows.end(), [](const SafariumApp* w) {
+            return w && w->privateMode_;
+        });
+        if (!anyPrivateRemaining) WebEngine::shared().resetPrivateSession();
+    }
 }
 
 AppLifecycleConfig SafariumApp::configureNativeApplication() {
@@ -53,12 +62,24 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
     registerBrowserWindow();
     auto profile = profile_;
     profile->notifications.enableNativeNotifications();
+    std::weak_ptr<BrowserProfile> weakProfile = profile;
+    profile->aiGate->setOnRequest([weakProfile]() {
+        if (auto p = weakProfile.lock()) {
+            for (auto* w : p->browserWindows) {
+                if (w) w->wakeDisplay();
+            }
+        }
+    });
     profile->aiGate->start();
     applyAppAppearance();
 
     AppLifecycleConfig lifecycle;
     lifecycle.keepAliveWithoutWindows = true;
+#ifdef __APPLE__
+    lifecycle.backgroundTickIntervalSeconds = 1.0f;
+#else
     lifecycle.backgroundTickIntervalSeconds = .05f;
+#endif
     lifecycle.onBackgroundTick = [profile, ranInBackground = false](float) mutable {
         if (liveWindowCount() == 0) {
             profile->aiGate->tick({},{});
@@ -81,11 +102,11 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
         profile->notifications.tick(notificationTime());
     };
     lifecycle.onReopen = [profile](bool visible) {
-        if (visible) return;
         if (auto* window = profile->activeBrowserWindow) {
             window->activateWindow();
             return;
         }
+        if (visible) return;
         auto child = std::make_shared<SafariumApp>(false, profile);
         child->openInitialTabs(false);
         child->primaryWindow_ = true;
@@ -170,9 +191,7 @@ void SafariumApp::applyAppAppearance() {
     applyMacAppAppearance(name, prefs.useStockSafariAppIcon);
 #endif
     for (auto* window : profile_->browserWindows) {
-        if (window->privateLocked_ || window->auxiliaryWindow_ != AuxiliaryWindow::None) continue;
-        window->windowCfg_.title = name + (window->privateMode_ ? " — Private Browsing" : "");
-        window->setWindowTitle(window->windowCfg_.title);
+        window->syncWindowTitle();
     }
     installApplicationMenu();
 }
@@ -426,43 +445,28 @@ void SafariumApp::installApplicationMenu() {
     auto bookmarksSidebar = [](SafariumApp& app) { app.setSidebarMode(SidebarMode::Bookmarks); app.setSidebarOpen(true); };
     auto readingSidebar = [](SafariumApp& app) { app.setSidebarMode(SidebarMode::ReadingList); app.setSidebarOpen(true); };
 #ifdef __APPLE__
-    // The system ToggleFullScreen role targets the NSWindow directly. On
-    // watch pages let YouTube request HTML fullscreen for its own player.
-    auto videoTab = [](SafariumApp& app) -> WebTab* {
-        const int index = app.bar_.selected;
-        if (index < 0 || index >= int(app.webTabs_.size()) || app.bar_.editing() ||
-            app.tabOverviewOpen_ || app.isWindowFullscreen()) return nullptr;
-        const auto& url = app.bar_.tabs[index].address;
-        if (!url.starts_with("https://www.youtube.com/watch?") &&
-            !url.starts_with("https://youtube.com/watch?")) return nullptr;
-        return app.webTabs_[index].tab.get();
-    };
-    auto fullscreen = item("Enter Full Screen", [videoTab](SafariumApp& app) {
+    auto fullscreen = item("Enter Full Screen", [](SafariumApp& app) {
         if (app.fullscreenHost_ && app.fullscreenHost_->isFullscreenActive()) {
             const int index = app.findTabIndexBySlotId(app.fullscreenHost_->fullscreenTabSlotId());
             if (index >= 0) app.fullscreenHost_->requestUserExit(app.webTabs_[index].tab.get());
-        } else if (auto* tab = videoTab(app)) {
-            tab->setFocus(true);
-            tab->sendKeyEvent('F', 'f', true, 0, 3);
-            tab->sendKeyEvent('F', 'f', false, 0, 3);
         } else {
             app.setWindowFullscreen(!app.isWindowFullscreen());
         }
     }, key("f", false, false, true));
-    fullscreen.onValidate = [active, videoTab](AppMenuItemState& state) {
+    fullscreen.onValidate = [active](AppMenuItemState& state) {
         auto* app = active();
         state.enabled = app != nullptr;
         if (!app) return;
-        if (app->isWindowFullscreen() || (app->fullscreenHost_ && app->fullscreenHost_->isFullscreenActive()))
-            state.title = "Exit Full Screen";
-        else
-            state.title = videoTab(*app) ? "Enter Video Full Screen" : "Enter Full Screen";
+        state.title = (app->isWindowFullscreen() ||
+            (app->fullscreenHost_ && app->fullscreenHost_->isFullscreenActive()))
+            ? "Exit Full Screen" : "Enter Full Screen";
     };
 #else
     auto fullscreen = role("Enter Full Screen", MenuBarRole::ToggleFullScreen, key("f", false, false, true));
 #endif
     menu.menus.push_back({"view", "View", MenuBarRole::None, {
-        item("Customize Toolbar…", [](SafariumApp& app) { app.bar_.onAction(BrowserToolbar::Action::CustomizeToolbar, -1); }), separator,
+        item("Customize Toolbar…", [](SafariumApp& app) { app.bar_.onAction(BrowserToolbar::Action::CustomizeToolbar, -1); }),
+        separator,
         submenu("Tab Layout", std::move(layouts)), favorites, separator,
         sidebar, item("Show Bookmarks Sidebar", bookmarksSidebar, key("1", false, false, true)),
         item("Show Reading List Sidebar", readingSidebar, key("2", false, false, true)), separator,
@@ -543,8 +547,12 @@ void SafariumApp::installApplicationMenu() {
         item("Chrome Web Store…", [](SafariumApp& app) { app.openChromeWebStore(); }, {}, "bag"),
         settings("Manage Extensions…", 4, {}, "puzzlepiece.extension"),
         item("Describe Extension…", [](SafariumApp& app) { app.openDescribePanel(); }), separator,
+#ifdef __APPLE__
+        item("Install Extension from Disk…", [](SafariumApp& app) { app.promptLocalExtension(true); })
+#else
         item("Load Unpacked Extension…", [](SafariumApp& app) { app.promptLocalExtension(false); }),
         item("Install .crx / .zip Extension…", [](SafariumApp& app) { app.promptLocalExtension(true); })
+#endif
     }});
     if (settingsStore_.data().showDevelopMenu) menu.menus.push_back({"develop", "Develop", MenuBarRole::None, {
         item("Show Web Inspector", [](SafariumApp& app) { app.openDevToolsForActiveTab(); }, key("i", false, true)), separator,

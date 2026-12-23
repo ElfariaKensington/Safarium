@@ -200,7 +200,16 @@ void updateInspectorCorners(HWND window, DevToolsWindowState& state) {
     if (!GetWindowRect(window, &frame)) return;
     const int width = frame.right - frame.left, height = frame.bottom - frame.top;
     if (width <= 0 || height <= 0) return;
-    const int radius = IsZoomed(window) ? 0 : std::clamp(
+    auto isSnapped = [&]() {
+        HMONITOR mon = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(MONITORINFO)};
+        if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+        const auto& w = mi.rcWork;
+        const bool tL = std::abs(bounds.left - w.left) <= 2, tR = std::abs(bounds.right - w.right) <= 2;
+        const bool tT = std::abs(bounds.top - w.top) <= 2, tB = std::abs(bounds.bottom - w.bottom) <= 2;
+        return (tT && tB) || (int(tL) + int(tR) + int(tT) + int(tB) >= 2 && (tT || tB));
+    };
+    const int radius = (IsZoomed(window) || isSnapped()) ? 0 : std::clamp(
         int(std::lround(Metrics::kWindowCornerRadius * windowScale(window))),
         0, std::min(width, height) / 2);
     if (radius == state.cornerRadius && (radius == 0 ||
@@ -295,14 +304,20 @@ LRESULT CALLBACK inspectorHostProcedure(HWND window, UINT message, WPARAM wparam
         return 0;
     case WM_NCHITTEST: {
         const int x = GET_X_LPARAM(lparam), y = GET_Y_LPARAM(lparam);
-        const auto resize = inspectorResizeHit(window, x, y);
-        if (resize != HTCLIENT) return resize;
         POINT point{x,y};
         ScreenToClient(window, &point);
-        if (point.y < titlebarHeight(window) && trafficLightAt(window, point) < 0) return HTCAPTION;
+        const int light = trafficLightAt(window, point);
+        if (light == 2) return HTMAXBUTTON;
+        const auto resize = inspectorResizeHit(window, x, y);
+        if (resize != HTCLIENT) return resize;
+        if (point.y < titlebarHeight(window) && light < 0) return HTCAPTION;
         return HTCLIENT;
     }
     case WM_NCLBUTTONDOWN:
+        if (wparam == HTMAXBUTTON) {
+            if (state) { state->pressedLight = 2; repaintTitlebar(window); }
+            return 0;
+        }
         if (wparam == HTCAPTION || (wparam >= HTLEFT && wparam <= HTBOTTOMRIGHT)) {
             if (IsZoomed(window)) break;
             inspectorDrag.window = window;
@@ -310,6 +325,16 @@ LRESULT CALLBACK inspectorHostProcedure(HWND window, UINT message, WPARAM wparam
             GetCursorPos(&inspectorDrag.origin);
             GetWindowRect(window, &inspectorDrag.frame);
             SetCapture(window);
+            return 0;
+        }
+        break;
+    case WM_NCLBUTTONUP:
+        if (wparam == HTMAXBUTTON) {
+            if (state && state->pressedLight == 2) {
+                state->pressedLight = -1;
+                repaintTitlebar(window);
+                ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
+            }
             return 0;
         }
         break;
@@ -337,8 +362,19 @@ LRESULT CALLBACK inspectorHostProcedure(HWND window, UINT message, WPARAM wparam
         }
         break;
     case WM_MOUSELEAVE:
-    case WM_NCMOUSEMOVE:
+    case WM_NCMOUSELEAVE:
         if (state && state->hoveredLight >= 0) { state->hoveredLight = -1; repaintTitlebar(window); }
+        break;
+    case WM_NCMOUSEMOVE:
+        if (state) {
+            const int next = (wparam == HTMAXBUTTON) ? 2 : -1;
+            if (state->hoveredLight != next) { state->hoveredLight = next; repaintTitlebar(window); }
+            if (wparam == HTMAXBUTTON) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE | TME_NONCLIENT, window, 0};
+                TrackMouseEvent(&track);
+                return 0;
+            }
+        }
         break;
     case WM_LBUTTONDOWN:
         if (state) {

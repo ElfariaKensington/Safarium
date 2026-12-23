@@ -363,7 +363,7 @@ void SafariumApp::configureSettingsForms() {
     styleBtn(settingsUI_.helpBtn, "?", false, 22.f);
     settingsUI_.helpBtn.config.padX = 0.f;
     settingsUI_.helpBtn.config.fontSize = 12.5f;
-    settingsUI_.helpBtn.config.fontWeight = FontWeight::Medium;
+    settingsUI_.helpBtn.config.fontWeight = FontWeight::Regular;
     settingsUI_.helpBtn.config.onClick = [this] {
         const std::string topic = helpTopicForPane(settingsTab_);
         std::string lowerTopic = topic;
@@ -528,38 +528,43 @@ void SafariumApp::layoutSettingsForms(Rect sheet) {
         settingsUI_.setDefaultBtn.frame = {sheet.center().x - totalDefW * .5f + defTextW + 12.f,
                                            sheet.y + 114.f, defBtnW, 24.f};
 
-        settingsStartupPopup_.frame = formControl(sheet, 154.f, 296.f);
-        settingsNewWinPopup_.frame = formControl(sheet, 188.f, 296.f);
-        settingsNewTabPopup_.frame = formControl(sheet, 222.f, 296.f);
-        settingsHomepage_.frame = formControl(sheet, 256.f, 296.f, 26.f);
-        settingsUI_.setHomepageBtn.frame = formControl(sheet, 290.f, btnWidth(rendererRef_, "Set to Current Page", 152.f));
-        settingsUI_.setHomepageBtn.setEnabled(true);
-        settingsUI_.removeHistoryPopup.frame = formControl(sheet, 330.f, 296.f);
-        settingsDownloadsPopup_.frame = formControl(sheet, 374.f, 296.f);
-        settingsUI_.removeDownloadsPopup.frame = formControl(sheet, 408.f, 296.f);
-        settingsUI_.openSafeFilesCheck.frame = formControl(sheet, 442.f, checkW, 20.f);
-        settingsUI_.appIconPopup.frame = formControl(sheet, 510.f, 296.f);
-        settingsUI_.appNamePopup.frame = formControl(sheet, 544.f, 296.f);
-
-        settingsStartupPopup_.setValue(std::clamp(prefs.opensWith, 0, 3) + 1);
-        settingsNewWinPopup_.setValue(openOption(prefs.newWindowsOpenWith));
-        settingsNewTabPopup_.setValue(openOption(prefs.newTabsOpenWith));
-        settingsUI_.removeHistoryPopup.setValue(std::clamp(prefs.removeHistoryItems, 0, 5) + 1);
         const int dlOpt = downloadOption(prefs.downloadsLocation);
         if (settingsDownloadsPopup_.contextMenu.items.size() > 3) {
             settingsDownloadsPopup_.contextMenu.items[3].label = (dlOpt == 4)
                 ? std::filesystem::path(prefs.downloadsLocation).filename().string()
                 : "Other…";
         }
+        const float maxFormPopupW = std::max(120.f, sheet.w - (ctrlX - sheet.x) - 28.f);
+        auto popupW = [&](const PopUpButton& p) {
+            return settingsPopupContentWidth(p, rendererRef_, 76.f, maxFormPopupW);
+        };
+        settingsStartupPopup_.frame = formControl(sheet, 154.f, popupW(settingsStartupPopup_));
+        settingsNewWinPopup_.frame = formControl(sheet, 188.f, popupW(settingsNewWinPopup_));
+        settingsNewTabPopup_.frame = formControl(sheet, 222.f, popupW(settingsNewTabPopup_));
+        settingsHomepage_.frame = formControl(sheet, 256.f, 296.f, 26.f);
+        settingsUI_.setHomepageBtn.frame = formControl(sheet, 290.f, btnWidth(rendererRef_, "Set to Current Page", 152.f));
+        settingsUI_.setHomepageBtn.setEnabled(true);
+        settingsUI_.removeHistoryPopup.frame = formControl(sheet, 330.f, popupW(settingsUI_.removeHistoryPopup));
+        settingsDownloadsPopup_.frame = formControl(sheet, 374.f, popupW(settingsDownloadsPopup_));
+        settingsUI_.removeDownloadsPopup.frame = formControl(sheet, 408.f, popupW(settingsUI_.removeDownloadsPopup));
+        settingsUI_.openSafeFilesCheck.frame = formControl(sheet, 442.f, checkW, 20.f);
+        settingsUI_.appIconPopup.frame = formControl(sheet, 510.f, popupW(settingsUI_.appIconPopup));
+        settingsUI_.appNamePopup.frame = formControl(sheet, 544.f, popupW(settingsUI_.appNamePopup));
+
+        settingsStartupPopup_.setValue(std::clamp(prefs.opensWith, 0, 3) + 1);
+        settingsNewWinPopup_.setValue(openOption(prefs.newWindowsOpenWith));
+        settingsNewTabPopup_.setValue(openOption(prefs.newTabsOpenWith));
+        settingsUI_.removeHistoryPopup.setValue(std::clamp(prefs.removeHistoryItems, 0, 5) + 1);
         settingsDownloadsPopup_.setValue(dlOpt);
         settingsUI_.removeDownloadsPopup.setValue(std::clamp(prefs.removeDownloadItems, 0, 3) + 1);
         settingsUI_.openSafeFilesCheck.setChecked(prefs.openSafeFiles, false);
         settingsUI_.appIconPopup.setValue(prefs.useStockSafariAppIcon ? 2 : 1);
         settingsUI_.appNamePopup.setValue(prefs.useSafariAppName ? 2 : 1);
     } else if (settingsTab_ == 1) {
-        settingsSearchPopup_.frame = formControl(sheet, 118.f, 148.f);
+        const float maxSearchPopupW = std::max(120.f, sheet.w - (ctrlX - sheet.x) - 28.f);
+        settingsSearchPopup_.frame = formControl(sheet, 118.f, settingsPopupContentWidth(settingsSearchPopup_, rendererRef_, 76.f, maxSearchPopupW));
         settingsUI_.samePrivateSearchCheck.frame = formControl(sheet, 152.f, checkW, 20.f);
-        settingsPrivateSearchPopup_.frame = formControl(sheet, 186.f, 148.f);
+        settingsPrivateSearchPopup_.frame = formControl(sheet, 186.f, settingsPopupContentWidth(settingsPrivateSearchPopup_, rendererRef_, 76.f, maxSearchPopupW));
         settingsUI_.searchSuggestionsCheck.frame = formControl(sheet, 228.f, checkW, 20.f);
         settingsUI_.showFavoritesInSearchCheck.frame = formControl(sheet, 294.f, checkW, 20.f);
 
@@ -570,8 +575,9 @@ void SafariumApp::layoutSettingsForms(Rect sheet) {
         settingsUI_.searchSuggestionsCheck.setChecked(prefs.includeSearchSuggestions, false);
         settingsUI_.showFavoritesInSearchCheck.setChecked(prefs.showFavoritesInSearch, false);
     } else if (settingsTab_ == 2) {
+        const float maxPrivPopupW = std::max(120.f, sheet.w - (ctrlX - sheet.x) - 28.f);
         settingsUI_.preventTrackingCheck.frame = formControl(sheet, 116.f, checkW, 20.f);
-        protectionLevel_.frame = formControl(sheet, 148.f, 230.f);
+        protectionLevel_.frame = formControl(sheet, 148.f, settingsPopupContentWidth(protectionLevel_, rendererRef_, 76.f, maxPrivPopupW));
         settingsUI_.stripParamsCheck.frame = formControl(sheet, 186.f, checkW, 20.f);
         settingsUI_.trimReferrerCheck.frame = formControl(sheet, 213.f, checkW, 20.f);
         settingsUI_.webrtcIPCheck.frame = formControl(sheet, 240.f, checkW, 20.f);
@@ -594,19 +600,21 @@ void SafariumApp::layoutSettingsForms(Rect sheet) {
             : ("Require " + caps.biometryLabel + " to view locked tabs");
         settingsUI_.touchIDCheck.setChecked(prefs.requireTouchIDForPrivate, false);
     } else if (settingsTab_ == 5) {
+        const float maxAdvPopupW = std::max(120.f, sheet.w - (ctrlX - sheet.x) - 28.f);
+        const float minFontW = settingsPopupContentWidth(minFont_, rendererRef_, 58.f, 120.f);
         const float minFontLabelW = rendererRef_
             ? rendererRef_->measureTextWidth("Never use font sizes smaller than", 13.f, FontWeight::Regular) + 28.f
             : 236.f;
         settingsUI_.showFullAddrCheck.frame = formControl(sheet, 116.f, checkW, 20.f);
         settingsUI_.minFontCheck.frame = formControl(sheet, 152.f, std::min(checkW, minFontLabelW), 20.f);
-        minFont_.frame = {ctrlX + std::min(checkW - 80.f, minFontLabelW + 8.f), sheet.y + 150.f, 70.f, 24.f};
+        minFont_.frame = {ctrlX + std::min(checkW - (minFontW + 10.f), minFontLabelW + 8.f), sheet.y + 150.f, minFontW, 24.f};
         settingsUI_.tabHighlightsCheck.frame = formControl(sheet, 184.f, checkW, 20.f);
         settingsUI_.advFingerprintCheck.frame = formControl(sheet, 236.f, checkW, 20.f);
-        trackingScope_.frame = {ctrlX + 24.f, sheet.y + 262.f, 186.f, 24.f};
+        trackingScope_.frame = {ctrlX + 24.f, sheet.y + 262.f, settingsPopupContentWidth(trackingScope_, rendererRef_, 96.f, maxAdvPopupW - 24.f), 24.f};
         settingsUI_.gpcCheck.frame = formControl(sheet, 296.f, checkW, 20.f);
         settingsUI_.blockCookiesCheck.frame = formControl(sheet, 358.f, checkW, 20.f);
-        settingsUI_.styleSheetPopup.frame = formControl(sheet, 394.f, 236.f);
-        settingsUI_.defaultEncodingPopup.frame = formControl(sheet, 428.f, 236.f);
+        settingsUI_.styleSheetPopup.frame = formControl(sheet, 394.f, settingsPopupContentWidth(settingsUI_.styleSheetPopup, rendererRef_, 76.f, maxAdvPopupW));
+        settingsUI_.defaultEncodingPopup.frame = formControl(sheet, 428.f, settingsPopupContentWidth(settingsUI_.defaultEncodingPopup, rendererRef_, 76.f, maxAdvPopupW));
         settingsUI_.proxiesBtn.frame = formControl(sheet, 464.f, btnWidth(rendererRef_, "Change Settings…", 138.f));
         settingsUI_.showDevCheck.frame = formControl(sheet, 506.f, checkW, 20.f);
 

@@ -70,7 +70,7 @@ inline constexpr float kStartColumnW        = 738.0f;
 inline constexpr float kStartTopPadding     = 42.0f;
 inline constexpr int   kFavCols             = 8;
 inline constexpr float kFavIconSize         = 72.0f;
-inline constexpr float kFavIconRadius       = 16.0f;
+inline constexpr float kFavIconRadius       = kFavIconSize * 0.33f;
 inline constexpr float kFavCellW            = 80.0f;
 inline constexpr float kFavCellH            = 108.0f;
 inline constexpr float kFavColGap           = 14.0f;
@@ -78,12 +78,12 @@ inline constexpr float kFavRowGap           = 16.0f;
 
 inline constexpr float kRecentCardW         = 236.0f;
 inline constexpr float kRecentCardH         = 156.0f;
-inline constexpr float kRecentCardRadius    = 14.0f;
+inline constexpr float kRecentCardRadius    = 22.0f;
 inline constexpr float kRecentCardGap       = 15.0f;
 inline constexpr float kRecentIconSize      = 33.0f;
 
 inline constexpr float kPrivacyCardH        = 198.0f;
-inline constexpr float kPrivacyCardRadius   = 18.0f;
+inline constexpr float kPrivacyCardRadius   = 22.0f;
 inline constexpr float kPrivacyRightColX    = 308.0f;
 inline constexpr float kPrivacyStatH        = 86.0f;
 

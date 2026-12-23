@@ -409,7 +409,8 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
     // Square joining edge at the toolbar and continuous lower sheet corners.
     Rect glassBox = {card_.x, card_.y - 22, card_.w, card_.h + 22};
     auto glass = makeGlassCmd(c, glassBox, 22, GlassVariant::Menu, {}, clipOf(card_));
-    glass.fillColor = c.darkMode ? Vec4::rgba(.11f, .115f, .13f, .84f) : Vec4::rgba(.97f, .97f, .985f, .88f);
+    glass.menuSurface = 1u;
+    glass.fillColor = c.darkMode ? Vec4::rgba(.11f, .12f, .15f, .16f) : Vec4::rgba(1.0f, 1.0f, 1.0f, .15f);
     glass.shadowAlpha *= .6f;
     glass.shadowBlur = 28;
     glass.shadowOffsetY = 10;

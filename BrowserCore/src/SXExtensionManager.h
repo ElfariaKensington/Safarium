@@ -128,6 +128,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)triggerContextMenuItemWithID:(NSString *)menuItemID
                       forExtensionID:(NSString *)extensionID
                              pageURL:(nullable NSURL *)pageURL;
+- (void)triggerContextMenuItemWithID:(NSString *)menuItemID
+                      forExtensionID:(NSString *)extensionID
+                         contextInfo:(nullable NSDictionary<NSString *, id> *)contextInfo;
 
 @end
 

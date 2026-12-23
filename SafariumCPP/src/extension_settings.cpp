@@ -51,18 +51,25 @@ float extBtnWidth(Renderer* renderer, const std::string& label, float minW = 72.
 void SafariumApp::promptLocalExtension(bool archive) {
     if (privateLocked_ || fileDialogPending() || profile_->localExtensionInstall) return;
     FileDialogOptions options;
+#ifdef __APPLE__
+    (void)archive;
+    options.mode = FileDialogMode::OpenFilesAndFolders;
+    options.title = "Install Extension (.crx, .zip, or unpacked folder)";
+    options.filters = {{"Extension Package", {"crx", "zip"}}};
+#else
     options.mode = archive ? FileDialogMode::OpenFiles : FileDialogMode::OpenFolders;
     options.title = archive ? "Install Chrome Extension (.crx / .zip)" : "Load Unpacked Extension";
     if (archive) options.filters = {{"Chrome Extension", {"crx", "zip"}}};
+#endif
     std::weak_ptr<BrowserProfile> weak = profile_;
-    if (!showFileDialog(std::move(options), [weak, archive](FileDialogResult result) {
+    if (!showFileDialog(std::move(options), [weak](FileDialogResult result) {
         auto profile = weak.lock();
         if (!profile || result.status != FileDialogStatus::Accepted || result.paths.empty() ||
             profile->localExtensionInstall) return;
         const auto& path = result.paths.front();
         auto registry = std::shared_ptr<ExtensionRegistryStore>(profile, &profile->extensions);
         profile->localExtensionInstall = std::make_shared<LocalExtensionInstall>(
-            fs::path(std::u8string(path.begin(), path.end())), archive, std::move(registry), [weak] {
+            fs::path(std::u8string(path.begin(), path.end())), std::move(registry), [weak] {
                 if (auto profile = weak.lock()) ++profile->extensionsRevision;
             });
         profile->localExtensionInstall->advance();
@@ -103,7 +110,7 @@ void SafariumApp::tickExtensionInstall() {
 }
 
 void SafariumApp::confirmExtensionAction(const InstalledExtension& ext, bool clearStorage) {
-    if (isPermissionDialogOpen() || profile_->pendingExtensionChanges.contains(ext.id)) return;
+    if (isPermissionDialogOpen() || extensionManagementAlert_.isOpen() || profile_->pendingExtensionChanges.contains(ext.id)) return;
     const std::string action = clearStorage ? "Clear Storage" : "Uninstall";
     const auto question = action + (clearStorage ? " for “" : " “") + ext.name + "”?";
     const std::string detail = clearStorage
@@ -177,8 +184,12 @@ bool SafariumApp::extensionSettingsInput(const InputEvent& ev) {
                 {"Chrome Web Store…", 1},
                 {"Describe Extension…", 4, !privateMode_ && WebEngine::shared().isAvailable()},
                 {"", 0},
+#ifdef __APPLE__
+                {"Install Extension from Disk…", 3}
+#else
                 {"Load Unpacked Extension…", 2},
                 {"Install .crx / .zip Extension…", 3}
+#endif
             }, vpW_, vpH_, true);
         }
         return true;
@@ -780,8 +791,9 @@ void SafariumApp::drawDescribedEditor(const ElementContext& ctx, DrawList& out, 
         describedEditorScroll_.content = [&](const ElementContext&, DrawList&, Rect body, ControlState) {
             for (size_t i = 0; i < describedSiteControls_.size(); ++i) {
                 auto& popup = describedSiteControls_[i];
-                popup.frame = {body.right() - 84.f, body.y + float(i) * 33.f, 84.f, 24.f};
-                const Rect label{body.x, popup.frame.y, body.w - 96.f, 24.f};
+                const float pw = settingsPopupContentWidth(popup, &renderer, 72.f, std::max(72.f, body.w * 0.45f));
+                popup.frame = {body.right() - pw, body.y + float(i) * 33.f, pw, 24.f};
+                const Rect label{body.x, popup.frame.y, std::max(0.f, body.w - pw - 12.f), 24.f};
                 putTextCmd(c, dl, DescribedExtension::displayLabel(describedEditorDraft_->plan.sites[i]),
                            label.x, label.center().y, 13.f, FontWeight::Regular, tc.textPrimary, 0, 2,
                            {label.x, label.y, label.w, label.h});

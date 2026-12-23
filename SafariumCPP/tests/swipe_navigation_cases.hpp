@@ -99,12 +99,8 @@ inline void runSwipeNavigationTests() {
           "Commit exactly once and hold snapshot for destination paint");
     check(scroll(20, 0, 1.3, Phase::MomentumChanged), "Residual momentum stays owned after commit");
     swipe.revealCommittedSnapshot();
-    check(swipe.visuals() && near(swipe.visuals()->opacity, 1), "Reveal starts without an opacity jump");
-    swipe.tick(.09f);
-    check(swipe.visuals() && swipe.visuals()->opacity > 0 && swipe.visuals()->opacity < 1,
-          "Destination paint crossfades the held snapshot");
-    swipe.finishTransitionRevealIfNeeded();
-    check(!swipe.visuals() && !swipe.isHoldingCommittedSnapshot(), "Reveal removes committed overlay");
+    check(!swipe.visuals() && !swipe.isHoldingCommittedSnapshot(),
+          "Destination paint replaces the snapshot in the same frame");
     reset();
 
     check(scroll(-10, 0, 1, Phase::Began) && scroll(-300, 0, 1.1, Phase::Changed),
@@ -116,10 +112,10 @@ inline void runSwipeNavigationTests() {
     scroll(0, 0, 1.2, Phase::Ended);
     swipe.tick(.12f);
     check(commits == std::vector<Direction>{Direction::forward}, "Forward navigation commits once");
-    swipe.tick(2.5f);
+    swipe.tick(.90f);
     check(!swipe.isHoldingCommittedSnapshot() && swipe.visuals() && swipe.visuals()->opacity < 1,
           "Unpainted destination times out and fades");
-    swipe.tick(.18f);
+    swipe.tick(.08f);
     check(!swipe.visuals(), "Timed-out snapshot removed");
     reset();
 

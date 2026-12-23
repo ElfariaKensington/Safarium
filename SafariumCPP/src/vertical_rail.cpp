@@ -371,6 +371,17 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
         }
         dismissPreview();
         if (row < 0) return false;
+        if (event.type == E::MouseDown && row < int(toolbar.tabs.size()) &&
+            toolbar.tabs[row].pageIndicator && !isStart(toolbar.tabs[row])) {
+            Rect rowR = rows_[row];
+            if (row < int(visualY_.size())) rowR.y = visualY_[row];
+            const Rect circle = railTabSurface(rowR);
+            const Rect badgeR{circle.right() - 14.f, circle.bottom() - 14.f, 16.f, 16.f};
+            if (badgeR.contains(pointer_)) {
+                if (toolbar.onAction) toolbar.onAction(BrowserToolbar::Action::Audio, row);
+                return true;
+            }
+        }
         capture_ = event.type == E::MiddleMouseDown ? Capture::middle : Capture::row;
         pressed_ = row;
         pressOrigin_ = pointer_;
@@ -383,6 +394,21 @@ bool VerticalRail::input(const InputEvent& event, BrowserToolbar& toolbar) {
         hovered_ = row;
         if (capture_ == Capture::row && pressed_ >= 0) {
             if (!dragging_ && (pointer_ - pressOrigin_).lenSq() > 25) {
+                if (pressed_ != toolbar.selected && !modified_) {
+                    const int targetTab = pressed_;
+                    const Vec2 curPtr = pointer_;
+                    const Vec2 delta = curPtr - pressOrigin_;
+                    const float dist = std::sqrt(delta.lenSq());
+                    const Vec2 thresholdOrigin = dist > 5.f ? (pressOrigin_ + delta * (5.f / dist)) : pressOrigin_;
+                    toolbar.select(targetTab);
+                    layout(bounds_, toolbar);
+                    rebuildRows(false);
+                    capture_ = Capture::row;
+                    pressed_ = targetTab;
+                    pointer_ = curPtr;
+                    pressOrigin_ = thresholdOrigin;
+                    dragStartY_ = dragY_ = rows_[targetTab].y;
+                }
                 dragging_ = true;
                 dismissPreview();
                 dragOrder_.resize(count_);
@@ -448,28 +474,58 @@ void VerticalRail::drawRow(const ElementContext& c, DrawList& out, const Browser
     const Rect circle = railTabSurface(row);
     Vec4 fill{}, border{};
     float stroke = 0;
-    if (elevated) fill = toolbarInk(c, c.darkMode ? .24f : .14f);
-    else if (toolbar.multiSelection().contains(index)) {
+    const bool pressed = capture_ == Capture::row && index == pressed_;
+    if (toolbar.multiSelection().contains(index)) {
         fill = Vec4::hex(0x0A84FF, c.darkMode ? .30f : .18f);
         border = Vec4::hex(0x0A84FF, c.darkMode ? .72f : .58f);
         stroke = 1.25f;
-    } else if (index == hovered_) fill = toolbarInk(c, c.darkMode ? .08f : .045f);
+    } else if (elevated || pressed || index == hovered_) {
+        fill = toolbarInk(c, c.darkMode ? .08f : .045f);
+    }
 
     const Vec4 clip = clipRect(viewport_);
-    const bool pressed = capture_ == Capture::row && index == pressed_;
+    const int tier = elevated ? 2 : 1;
     if (pressed || (index == toolbar.selected && !toolbar.multiSelection().contains(index))) {
         drawTabSurface(c, out, circle, !dragging_ && index == hovered_, false, false,
-                       isStart(tab), {}, false, false, clip);
+                       isStart(tab), {}, false, elevated, clip);
     } else {
-        out.uiMainRects.push_back(makeRectCmd(c, circle, 15, fill, border, stroke, {}, 0, 0, clip));
+        auto& rects = elevated ? out.uiOverlayRects : out.uiMainRects;
+        rects.push_back(makeRectCmd(c, circle, 15, fill, border, stroke, {}, 0, 0, clip));
     }
     const float size = std::min(16.f, row.w);
     Rect icon{row.center().x - size / 2, row.center().y - size / 2, size, size};
     if (tab.favicon && !isStart(tab) && icon.y >= viewport_.y && icon.bottom() <= viewport_.bottom()) {
-        drawToolbarArtwork(c, out, tab.favicon, icon, 1, 0);
+        if (!elevated) {
+            drawToolbarArtwork(c, out, tab.favicon, icon, 1, 0);
+        } else {
+            DrawList lifted;
+            drawToolbarArtwork(c, lifted, tab.favicon, icon, 1, 0);
+            const size_t baseRects = out.uiOverlayRects.size();
+            for (auto& r : lifted.uiMainRects) out.uiOverlayRects.push_back(r);
+            for (auto& img : lifted.images) {
+                img.style.layer = ImageLayer::Overlay;
+                img.afterRects += baseRects;
+                out.images.push_back(std::move(img));
+            }
+            for (auto& txt : lifted.texts) { txt.tier = 2; out.texts.push_back(std::move(txt)); }
+        }
     } else if (!tab.favicon || isStart(tab)) {
         putTextCmd(c, out, isStart(tab) ? "sf:star" : "sf:globe", row.center().x, row.center().y,
-                   std::min(14.f, row.w), FontWeight::Regular, toolbarInk(c, c.darkMode ? .75f : .62f), 1, 1, clip);
+                   std::min(14.f, row.w), FontWeight::Regular, toolbarInk(c, c.darkMode ? .75f : .62f), 1, tier, clip);
+    }
+    if (tab.pageIndicator && !isStart(tab)) {
+        const Rect badgeR{circle.right() - 12.f, circle.bottom() - 12.f, 13.f, 13.f};
+        auto& badgeLayer = elevated ? out.uiOverlayRects : out.uiMainRects;
+        badgeLayer.push_back(makeRectCmd(c, badgeR, 6.5f,
+            c.darkMode ? Vec4::hex(0x252528, .94f) : Vec4::hex(0xFFFFFF, .96f),
+            toolbarInk(c, .12f), .5f, {}, 0, 0, clip));
+        const size_t t0 = out.texts.size();
+        tab.pageIndicator(c, out, badgeR, 1.f);
+        for (size_t ti = t0; ti < out.texts.size(); ++ti) {
+            out.texts[ti].sizePt = 8.5f;
+            out.texts[ti].clipRect = clip;
+            if (elevated) out.texts[ti].tier = 2;
+        }
     }
 }
 

@@ -57,21 +57,18 @@ enum SafariMetrics {
     /// Exact macOS 27.3 Safari responsive Compact tab natural width: `max(280, round(contentW * 290/1200))`.
     /// Verified at w=800..1000->280, 1200->290, 1440->348, 1600->387, sidebar-open 1200 (content 960)->280.
     static func compactNaturalTabWidth(forContentWidth contentWidth: CGFloat) -> CGFloat {
-        let clamped = max(320.0, contentWidth)
-        return max(activePillSingleTabSidebarWidth, round(clamped * (290.0 / 1200.0)))
+        CompactTabMetrics.naturalTabWidth(contentWidth: contentWidth)
     }
 
     /// Exact macOS 27.3 Safari Compact active tab minimum reservation when tabs fill the available slot:
     /// `min(280, floor(slotW / 3))`. Verified at 800->132, 1000->199, 1200->265, 1440->280, 1600->280.
     static func compactActiveMinWidth(forAvailableSlotWidth slotWidth: CGFloat) -> CGFloat {
-        guard slotWidth > 0 else { return 0 }
-        return min(activePillSingleTabSidebarWidth, floor(slotWidth / 3.0))
+        CompactTabMetrics.activeMinimumWidth(trackWidth: slotWidth)
     }
 
     /// Exact macOS 27.3 Safari Separate / Vertical address bar width (`~36.5%` of content width, clamped to 280..540).
     static func standaloneAddressBarWidth(forContentWidth contentWidth: CGFloat, availableWidth: CGFloat) -> CGFloat {
-        let desired = max(280.0, min(540.0, round(contentWidth * 0.365) + 40.0))
-        return min(availableWidth, desired)
+        CompactTabMetrics.addressWidth(contentWidth: contentWidth, availableWidth: availableWidth)
     }
 
     // MARK: - Measured macOS 27.3 Safari Animation Curves & Durations (120fps ScreenCaptureKit Verified)

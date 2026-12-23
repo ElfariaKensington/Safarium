@@ -272,27 +272,21 @@ void SafariumApp::drawFavoriteDialog(const ElementContext& ctx, DrawList& out, R
 }
 
 namespace {
-// Preserve complete UTF-8 scalars while fitting a two-line, word-wrapped label.
-std::string takeLine(Renderer& renderer, std::string& text, float width, bool last) {
-    if (renderer.measureTextWidth(text, 11, FontWeight::Regular) <= width) {
-        auto line = text;
-        text.clear();
-        return line;
+constexpr float kStartFavFontPt = 11.8f;
+constexpr FontWeight kStartFavFontWeight = FontWeight::Regular;
+
+std::string fitStartFavLine(Renderer& renderer, const std::string& text, float maxW) {
+    if (text.empty() || renderer.measureTextWidth(text, kStartFavFontPt, kStartFavFontWeight) <= maxW) return text;
+    const std::string ell = "…";
+    const float ellW = renderer.measureTextWidth(ell, kStartFavFontPt, kStartFavFontWeight);
+    size_t cut = text.size();
+    while (cut > 0) {
+        --cut;
+        while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) --cut;
+        if (renderer.measureTextWidth(text.substr(0, cut), kStartFavFontPt, kStartFavFontWeight) + ellW <= maxW)
+            return text.substr(0, cut) + ell;
     }
-    size_t end = 0, space = 0;
-    while (end < text.size()) {
-        size_t next = end + 1;
-        while (next < text.size() && (text[next] & 0xc0) == 0x80) ++next;
-        if (text[end] == ' ') space = end;
-        if (renderer.measureTextWidth(text.substr(0, next) + (last ? "…" : ""), 11, FontWeight::Regular) > width)
-            break;
-        end = next;
-    }
-    if (!last && space) end = space;
-    auto line = text.substr(0, end);
-    text.erase(0, end);
-    text.erase(0, text.find_first_not_of(' '));
-    return last ? line + "…" : line;
+    return ell;
 }
 }
 
@@ -300,7 +294,7 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
                                  const StartLayout& l, Vec4 clip) {
     const bool wallpaper = bool(startWallpaper());
     const bool dark = wallpaper || ctx.darkMode;
-    const Vec4 ink = dark ? Vec4::rgba(1, 1, 1, .92f) : Vec4::rgba(.2f, .2f, .2f, 1);
+    const Vec4 ink = dark ? Vec4::rgba(1.f, 1.f, 1.f, .88f) : Vec4::hex(0x484848);
     const auto& press = startPress_;
     tileMotion_.resize(favorites_.size());
     const int dragged = press.dragging ? press.source : -1;
@@ -327,7 +321,7 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
         float scale = l.width / Metrics::kStartColumnW;
         float size = Metrics::kFavIconSize * scale;
         Rect icon{cell.center().x - size * .5f, cell.y + 4, size, size};
-        const float radius = Metrics::kFavIconRadius * scale;
+        const float radius = size * 0.33f;
         const auto& f = favorites_[i];
         int layer = i == dragged ? 2 : 1;
         auto& rects = i == dragged ? out.uiOverlayRects : out.uiMainRects;
@@ -341,11 +335,28 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
             putTextCmd(ctx, out, "sf:xmark", badge.center().x, badge.center().y, 9, FontWeight::Bold,
                        dark ? Vec4::rgba(.14f, .14f, .16f, .95f) : Vec4::rgba(1, 1, 1, .96f), 1, 2, clip);
         }
-        auto text = f.fullTitle();
-        for (int line = 0; line < 2 && !text.empty(); ++line) {
-            auto label = takeLine(renderer, text, cell.w, line == 1);
-            putTextCmd(ctx, out, label, cell.center().x, icon.bottom() + 11.5f + line * 13, 11,
-                       FontWeight::Regular, Vec4::rgba(ink.x, ink.y, ink.z, ink.w * alpha), 1, layer, clip);
+        const Vec4 labelColor = Vec4::rgba(ink.x, ink.y, ink.z, ink.w * alpha);
+        const float maxLabelW = std::max(cell.w, size + 10.0f);
+        const std::string full = f.fullTitle();
+        if (renderer.measureTextWidth(full, kStartFavFontPt, kStartFavFontWeight) <= maxLabelW) {
+            putTextCmd(ctx, out, full, icon.center().x, icon.bottom() + 14.0f,
+                       kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, clip);
+        } else {
+            size_t bestSpace = std::string::npos;
+            for (size_t sp = full.find(' '); sp != std::string::npos; sp = full.find(' ', sp + 1)) {
+                if (renderer.measureTextWidth(full.substr(0, sp), kStartFavFontPt, kStartFavFontWeight) <= maxLabelW)
+                    bestSpace = sp;
+                else break;
+            }
+            if (bestSpace != std::string::npos) {
+                const std::string l1 = full.substr(0, bestSpace);
+                const std::string l2 = fitStartFavLine(renderer, full.substr(bestSpace + 1), maxLabelW);
+                putTextCmd(ctx, out, l1, icon.center().x, icon.bottom() + 14.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, clip);
+                putTextCmd(ctx, out, l2, icon.center().x, icon.bottom() + 28.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, clip);
+            } else {
+                const std::string l1 = fitStartFavLine(renderer, full, maxLabelW);
+                putTextCmd(ctx, out, l1, icon.center().x, icon.bottom() + 14.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, clip);
+            }
         }
     };
     for (int i = 0; i < drawCount; ++i) if (i != dragged) drawTile(i);

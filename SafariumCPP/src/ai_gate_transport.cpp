@@ -292,12 +292,22 @@ struct AIGateServer::State {
     std::atomic_bool running{false};
     std::mutex mutex;
     std::shared_ptr<AIGateRequest> pending;
+    std::function<void()> onRequest;
     std::string endpoint;
     fs::path discovery;
+#ifndef _WIN32
+    int wakePipe[2]{-1,-1};
+    ~State(){
+        if(wakePipe[0]>=0)close(wakePipe[0]);
+        if(wakePipe[1]>=0)close(wakePipe[1]);
+    }
+#endif
     AIGateResponse dispatch(std::string raw,AIGatePeer peer){
         AIGateResponse refusal{400,"Invalid local request."};
         auto req=parse(std::move(raw),std::move(peer),refusal);if(!req)return refusal;
-        {std::lock_guard lock(mutex);pending=req;}
+        std::function<void()> notify;
+        {std::lock_guard lock(mutex);pending=req;notify=onRequest;}
+        if(notify)notify();
         std::unique_lock lock(req->mutex);const auto deadline=Clock::now()+120s;
         while(running&&!req->response&&Clock::now()<deadline)req->changed.wait_for(lock,100ms);
         if(req->response)return *req->response;
@@ -321,6 +331,7 @@ bool AIGateServer::start(){
     std::error_code ec;fs::create_directories(directory,ec);
     if(ec||fs::is_symlink(directory,ec))return false;
     auto state=std::make_shared<State>();
+    state->onRequest=onRequest_;
 #ifdef _WIN32
     state->endpoint=pipeName(directory);
     auto sd=restrictedDescriptor();if(!sd)return false;
@@ -337,6 +348,10 @@ bool AIGateServer::start(){
     auto native=::socket(AF_UNIX,SOCK_STREAM,0);if(native<0)return false;
     if(::bind(native,reinterpret_cast<sockaddr*>(&address),sizeof(address))!=0){close(native);return false;}
     if(chmod(socket.c_str(),0600)||listen(native,8)){close(native);unlink(socket.c_str());return false;}
+    if(::pipe(state->wakePipe)==0){
+        fcntl(state->wakePipe[0],F_SETFL,O_NONBLOCK);
+        fcntl(state->wakePipe[1],F_SETFL,O_NONBLOCK);
+    }
 #endif
     auto discovery=directory/"gate.json";
     if(fs::exists(discovery,ec)||fs::is_symlink(discovery,ec))discovery=directory/("gate-"+std::to_string(processID())+".json");
@@ -373,7 +388,15 @@ bool AIGateServer::start(){
 #else
         Channel listener{native};
         while(state->running){
-            pollfd event{listener.fd,POLLIN,0};if(poll(&event,1,100)<=0)continue;
+            pollfd events[2]{{listener.fd,POLLIN,0},{state->wakePipe[0],POLLIN,0}};
+            const nfds_t nfds=state->wakePipe[0]>=0?2:1;
+            const int timeoutMs=state->wakePipe[0]>=0?-1:250;
+            if(poll(events,nfds,timeoutMs)<=0)continue;
+            if(nfds==2&&(events[1].revents&POLLIN)){
+                char drain[16];while(read(state->wakePipe[0],drain,sizeof(drain))>0){}
+                if(!state->running)break;
+            }
+            if(!(events[0].revents&POLLIN))continue;
             Channel channel{accept(listener.fd,nullptr,nullptr)};if(channel.fd<0)continue;
             auto peer=socketPeer(channel.fd);
             if(!peer){sendChannel(channel.fd,httpResponse({403,"Local client identity could not be verified."}));continue;}
@@ -386,6 +409,9 @@ bool AIGateServer::start(){
 }
 void AIGateServer::stop(){
     auto state=state_;if(!state)return;state->running=false;
+#ifndef _WIN32
+    if(state->wakePipe[1]>=0){char b=1;(void)write(state->wakePipe[1],&b,1);}
+#endif
     if(auto pending=take())pending->reply({403,"AI access is off."});
     if(worker_.joinable())worker_.join();
     std::error_code ec;

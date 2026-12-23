@@ -134,6 +134,23 @@ class BrowserToolbar {
     std::string displayAddress(const BrowserTab& tab) const;
     Rect addressPanel() const;
     float addressPanelScrollY() const;
+    struct AddressInlineCompletion {
+        std::string suffix;
+        bool suffixSelected = false;
+        ToolbarArtwork iconOverride{};
+        std::string symbolOverride;
+    };
+    AddressInlineCompletion addressCompletion;
+    void setAddressCompletion(std::string fullText, size_t selectFromByte,
+                              std::string suffix = {}, bool suffixSelected = false,
+                              ToolbarArtwork iconOverride = {}, std::string symbolOverride = {});
+    void clearAddressCompletion() { addressCompletion = {}; }
+    const std::string& addressEditorText() const { return edit_.text; }
+    size_t addressSelectionStart() const { return edit_.selMin(); }
+    size_t addressSelectionEnd() const { return edit_.selMax(); }
+    bool addressHasSelection() const { return edit_.hasSelection(); }
+    void scrollAddressRowIntoView(float rowTop, float rowBottom);
+
     // The host can supply its system text selection color.
     std::optional<Vec4> addressSelectionColor;
     float addressPanelHeight = 560;
@@ -151,6 +168,7 @@ class BrowserToolbar {
     std::function<void(int, Vec2)> onTabDetach;
     std::function<bool()> privacyPopoverOpen;
     std::function<std::optional<Vec4>()> privacyShieldTint;
+    std::function<std::string()> privacyShieldToolTip;
     bool favoritesBarVisible = false;
     GlassStyleOverride panelStyle;
     float toolTipDelay = .65f;
@@ -180,6 +198,9 @@ class BrowserToolbar {
     void beginDropReflow(std::vector<Rect> fromSlots, int insertedIndex = -1, Rect incomingStart = {});
     bool isDropReflowActive() const { return !dropFromSlots_.empty(); }
     void tick(float dt);
+    void advanceIdleClock(float extraSeconds) { if (extraSeconds > 0.f) time_ += extraSeconds; }
+    bool hasActiveAnimation() const;
+    double nextIdleWakeSeconds(float currentTime) const;
     void draw(ElementContext, DrawList &, Renderer &, const ElementContext* sidebarContext = nullptr,
               std::optional<bool> darkWindow = {});
     bool isEmptyTitlebar(float x, float y) const;
@@ -305,9 +326,15 @@ class BrowserToolbar {
     void beginSwitch(int i);
     TabDrag drag_;
     std::vector<Rect> dragSlots_;
+    std::vector<float> dragStartWidths_;
     std::vector<Rect> detachSlots_;
+    Rect dragPreHome_{};
+    Rect dragTargetHome_{};
     Rect dragHomeRect_{};
     Rect dragTrack_{};
+    float dragMorphElapsed_ = 0.f;
+    int dragDepartingTab_ = -1;
+    float dragEdgeScrollAccum_ = 0.f;
     std::vector<Rect> dropFromSlots_;
     float dropElapsed_ = 0, dropDuration_ = .27f;
     Rect detachedPreviewRelative_{};

@@ -6,6 +6,7 @@
 #include "devtools_window.hpp"
 #include "SXPrivacyEngine.h"
 #include "browser_settings.hpp"
+#include "browser_ui_fonts.hpp"
 #include "json_lite.hpp"
 #include "safarium_web_fonts.hpp"
 #if defined(__APPLE__)
@@ -34,6 +35,7 @@ namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
 #include <utility>
 #include <thread>
 #include <set>
+#include <unordered_set>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -63,9 +65,11 @@ namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_render_handler.h"
+#include "include/cef_cookie.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_handler.h"
 #include "include/cef_resource_request_handler.h"
+#include "include/cef_ssl_info.h"
 #ifdef __APPLE__
 #include "include/wrapper/cef_library_loader.h"
 #include <CoreFoundation/CoreFoundation.h>
@@ -84,6 +88,82 @@ namespace {
 // browsers already delivered to OnAfterCreated can race a close at startup.
 std::atomic<int> outstandingBrowsers{0};
 std::atomic<bool> immediatePumpPending{false};
+#ifdef __APPLE__
+std::atomic<bool> macPumpActive{false};
+std::atomic<bool> macImmediateBlockScheduled{false};
+std::mutex macTimerMutex;
+CFRunLoopTimerRef macPumpTimer = nullptr;
+CFAbsoluteTime macTimerFireDate = 0.0;
+
+void cancelMacPumpTimer() {
+    std::lock_guard<std::mutex> lk(macTimerMutex);
+    if (macPumpTimer) {
+        CFRunLoopTimerInvalidate(macPumpTimer);
+        CFRelease(macPumpTimer);
+        macPumpTimer = nullptr;
+    }
+    macTimerFireDate = 0.0;
+}
+
+void scheduleMacMessagePumpWork(int64_t delayMs) {
+    if (!macPumpActive.load(std::memory_order_acquire)) return;
+    if (delayMs <= 0) {
+        immediatePumpPending.store(true, std::memory_order_release);
+        if (!macImmediateBlockScheduled.exchange(true, std::memory_order_acq_rel)) {
+            if (CFRunLoopRef mainLoop = CFRunLoopGetMain()) {
+                CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
+                    macImmediateBlockScheduled.store(false, std::memory_order_release);
+                    if (macPumpActive.load(std::memory_order_acquire)) {
+                        WebEngine::shared().pumpMessageLoop();
+                    }
+                });
+                CFRunLoopWakeUp(mainLoop);
+            } else {
+                macImmediateBlockScheduled.store(false, std::memory_order_release);
+            }
+        }
+        return;
+    }
+    if (immediatePumpPending.load(std::memory_order_acquire) ||
+        macImmediateBlockScheduled.load(std::memory_order_acquire)) {
+        return;
+    }
+    const double sec = std::clamp(static_cast<double>(delayMs) / 1000.0, 0.001, 10.0);
+    const CFAbsoluteTime due = CFAbsoluteTimeGetCurrent() + sec;
+    std::lock_guard<std::mutex> lk(macTimerMutex);
+    if (macPumpTimer && CFRunLoopTimerIsValid(macPumpTimer) &&
+        macTimerFireDate > 0.0 && macTimerFireDate <= due + 0.002) {
+        return;
+    }
+    if (macPumpTimer) {
+        CFRunLoopTimerInvalidate(macPumpTimer);
+        CFRelease(macPumpTimer);
+        macPumpTimer = nullptr;
+    }
+    macPumpTimer = CFRunLoopTimerCreateWithHandler(
+        kCFAllocatorDefault, due, 0.0, 0, 0, ^(CFRunLoopTimerRef timer) {
+            {
+                std::lock_guard<std::mutex> tlk(macTimerMutex);
+                if (macPumpTimer == timer) {
+                    CFRelease(macPumpTimer);
+                    macPumpTimer = nullptr;
+                    macTimerFireDate = 0.0;
+                }
+            }
+            if (macPumpActive.load(std::memory_order_acquire)) {
+                WebEngine::shared().pumpMessageLoop();
+            }
+        });
+    if (macPumpTimer) {
+        CFRunLoopTimerSetTolerance(macPumpTimer, sec <= 0.020 ? 0.0 : std::min(0.200, sec * 0.25));
+        macTimerFireDate = due;
+        if (CFRunLoopRef mainLoop = CFRunLoopGetMain()) {
+            CFRunLoopAddTimer(mainLoop, macPumpTimer, kCFRunLoopCommonModes);
+            CFRunLoopWakeUp(mainLoop);
+        }
+    }
+}
+#endif
 #ifdef _WIN32
 std::atomic<DWORD> messagePumpThread{0};
 
@@ -310,13 +390,47 @@ public:
         if (!browser_ || !browser->IsSame(browser_)) return;
         browser_ = nullptr;
         ready_ = closing_ = false;
+        if (!shuttingDown_ && active_ && selfUninstallReq_ == active_->request) {
+            selfUninstallReq_ = 0;
+            const auto removedId = active_->argument;
+            complete(true, removedId);
+            advance();
+            return;
+        }
         if (active_) complete(false, "Extension manager closed unexpectedly.");
     }
 
+    void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                     ErrorCode errorCode, const CefString&, const CefString&) override {
+        if (browser_ && browser->IsSame(browser_) && frame && frame->IsMain() &&
+            active_ && selfUninstallReq_ == active_->request && errorCode != ERR_ABORTED) {
+            frame->LoadURL("chrome://extensions/");
+        }
+    }
+
     void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int) override {
-        if (!browser_ || !browser->IsSame(browser_) || !frame || !frame->IsMain() ||
-            !frame->GetURL().ToString().starts_with("chrome://extensions/")) return;
+        if (!browser_ || !browser->IsSame(browser_) || !frame || !frame->IsMain()) return;
+        const auto url = frame->GetURL().ToString();
+        if (active_ && selfUninstallReq_ == active_->request &&
+            url == ("chrome-extension://" + active_->argument + "/manifest.json")) {
+            const int req = active_->request;
+            frame->ExecuteJavaScript(
+                "try { chrome.management.uninstallSelf({showConfirmDialog:false}); } catch (_) {}",
+                frame->GetURL(), 0);
+            CefRefPtr<ExtensionAdminClient> self(this);
+            postCefDelayed([self, req] {
+                if (self->active_ && self->active_->request == req && self->selfUninstallReq_ == req &&
+                    self->browser_ && self->browser_->GetMainFrame())
+                    self->browser_->GetMainFrame()->LoadURL("chrome://extensions/");
+            }, 45);
+            return;
+        }
+        if (!url.starts_with("chrome://extensions/")) return;
         ready_ = true;
+        if (active_ && selfUninstallReq_ == active_->request) {
+            selfUninstallReq_ = 0;
+            complete(true, active_->argument);
+        }
         advance();
     }
 
@@ -324,6 +438,17 @@ public:
                           const CefString&, int) override {
         if (!browser_ || !browser->IsSame(browser_) || !active_ || !browser_->GetMainFrame() ||
             !browser_->GetMainFrame()->GetURL().ToString().starts_with("chrome://extensions/")) return false;
+        const std::string selfNavPrefix = "__SX_SELF_UNINSTALL_NAV__:";
+        auto rawText = message.ToString();
+        if (rawText.starts_with(selfNavPrefix)) {
+            int req = std::atoi(rawText.substr(selfNavPrefix.size()).c_str());
+            if (req == active_->request) {
+                ready_ = false;
+                selfUninstallReq_ = req;
+                browser_->GetMainFrame()->LoadURL("chrome-extension://" + active_->argument + "/manifest.json");
+            }
+            return true;
+        }
         const std::string prefix = "__SX_LIVE_EXT__:";
         auto text = message.ToString();
         if (!text.starts_with(prefix)) return false;
@@ -367,6 +492,7 @@ private:
     std::optional<Task> active_;
     std::string pendingFolder_;
     int nextRequest_ = 0;
+    int selfUninstallReq_ = 0;
     bool ready_ = false, creating_ = false, closing_ = false, shuttingDown_ = false;
     Clock::time_point idleSince_ = Clock::now();
 
@@ -438,7 +564,13 @@ private:
             if (task.operation == Operation::Enable) body = "await chrome.management.setEnabled(" + id + "," + value + ");";
             else if (task.operation == Operation::PrivateAccess)
                 body = "await chrome.developerPrivate.updateExtensionConfiguration({extensionId:" + id + ",incognitoAccess:" + value + "});";
-            else body = "await chrome.management.uninstall(" + id + ",{showConfirmDialog:false});";
+            else {
+                body = "const list=await chrome.developerPrivate.getExtensionsInfo({includeDisabled:true});"
+                       "const item=(list||[]).find(x=>x.id===" + id + ");"
+                       "if(!item){report({ok:true});return;}"
+                       "if(item.state!=='ENABLED'){try{await chrome.management.setEnabled(" + id + ",true);}catch(_){}}"
+                       "console.log('__SX_SELF_UNINSTALL_NAV__:" + std::to_string(task.request) + "');return;";
+            }
             body += "report({ok:true});";
         }
         auto js = "(async()=>{const report=(result)=>console.log('__SX_LIVE_EXT__:'+JSON.stringify({reqId:" +
@@ -476,9 +608,115 @@ EnginePrivacyConfig& engineConfig() {
     return cfg;
 }
 
+class SafariumCefClient;
+
 namespace {
 using PermissionKey = std::tuple<bool, bool, std::string, uint32_t>;
 std::map<PermissionKey, bool> sessionPermissions;
+std::mutex liveClientsMutex;
+std::unordered_set<SafariumCefClient*> liveClients;
+
+sx::privacy::PolicySnapshot buildPolicySnapshot(const BrowserSettingsData& s) {
+    sx::privacy::PolicySnapshot snap;
+    snap.prevent_cross_site_tracking = s.preventCrossSiteTracking;
+    snap.block_all_cookies = s.blockAllCookies;
+    snap.advanced_fingerprint = s.advancedFingerprint;
+    snap.advanced_fingerprint_scope = s.advancedFingerprintScope;
+    snap.global_privacy_control = s.globalPrivacyControl;
+    snap.https_only_mode = s.upgradeToHTTPS;
+    snap.warn_http = s.warnHTTP;
+    snap.strip_tracking_params = s.stripTrackingParameters;
+    snap.referrer_trimming = s.referrerTrimming;
+    snap.webrtc_ip_protection = s.hideIPAddressFromTrackers;
+    snap.protection_level = s.privacyProtectionLevel;
+    snap.content_blockers_default = s.defaultSite.contentBlockers ? 0 : 1;
+    auto mediaIdx = [](const std::string& p) { return p == "Allow" ? 2 : (p == "Deny" ? 1 : 0); };
+    snap.microphone_default = mediaIdx(s.defaultSite.microphone);
+    snap.camera_default = mediaIdx(s.defaultSite.camera);
+    for (const auto& [rawHost, rawSite] : s.perSite) {
+        std::string norm = sx::privacy::NormalizeHost(rawHost);
+        if (norm.empty()) continue;
+        SiteSettings effective = s.siteSettingsForHost(norm);
+        if ((rawSite.configuredPolicies & websitePolicyBit(WebsitePolicy::ContentBlockers)) ||
+            rawSite.contentBlockers != s.defaultSite.contentBlockers) {
+            if (!effective.contentBlockers) snap.content_blockers_disabled_hosts.insert(norm);
+            else snap.content_blockers_enabled_hosts.insert(norm);
+        }
+        if (((rawSite.configuredPolicies & websitePolicyBit(WebsitePolicy::Microphone)) ||
+             rawSite.microphone != s.defaultSite.microphone) && effective.microphone == "Allow") {
+            snap.microphone_allowed_hosts.insert(norm);
+        }
+        if (((rawSite.configuredPolicies & websitePolicyBit(WebsitePolicy::Camera)) ||
+             rawSite.camera != s.defaultSite.camera) && effective.camera == "Allow") {
+            snap.camera_allowed_hosts.insert(norm);
+        }
+    }
+    return snap;
+}
+
+CefRefPtr<CefListValue> buildHostCefList(const std::unordered_set<std::string>& hosts) {
+    auto list = CefListValue::Create();
+    size_t idx = 0;
+    for (const auto& h : hosts) {
+        if (!h.empty()) list->SetString(idx++, h);
+    }
+    return list;
+}
+
+std::string joinCommaHosts(const std::unordered_set<std::string>& hosts) {
+    std::string out;
+    for (const auto& h : hosts) {
+        if (h.empty()) continue;
+        if (!out.empty()) out.push_back(',');
+        out.append(h);
+    }
+    return out;
+}
+
+CefRefPtr<CefDictionaryValue> buildPrivacyConfigDict(const sx::privacy::PolicySnapshot& snap, bool isPrivate) {
+    auto& engine = sx::privacy::SXPrivacyEngine::Shared();
+    auto dict = CefDictionaryValue::Create();
+    dict->SetBool("is_private", isPrivate);
+    dict->SetString("session_salt", isPrivate ? engine.IncognitoSessionSalt() : engine.NormalSessionSalt());
+    dict->SetBool("fp_enabled", snap.advanced_fingerprint);
+    dict->SetInt("fp_scope", snap.advanced_fingerprint_scope);
+    dict->SetBool("gpc_enabled", snap.global_privacy_control);
+    dict->SetInt("level", snap.protection_level);
+    dict->SetInt("cb_default", snap.content_blockers_default);
+    dict->SetInt("mic_default", snap.microphone_default);
+    dict->SetInt("cam_default", snap.camera_default);
+    dict->SetList("disabled_hosts", buildHostCefList(snap.content_blockers_disabled_hosts));
+    dict->SetList("enabled_hosts", buildHostCefList(snap.content_blockers_enabled_hosts));
+    dict->SetList("mic_allowed_hosts", buildHostCefList(snap.microphone_allowed_hosts));
+    dict->SetList("cam_allowed_hosts", buildHostCefList(snap.camera_allowed_hosts));
+    return dict;
+}
+
+void populatePrivacyExtraInfo(CefRefPtr<CefDictionaryValue> extra, const sx::privacy::PolicySnapshot& snap, bool isPrivate) {
+    if (!extra) return;
+    auto& engine = sx::privacy::SXPrivacyEngine::Shared();
+    extra->SetBool("sx_privacy_is_private", isPrivate);
+    extra->SetBool("sx_privacy_fp_enabled", snap.advanced_fingerprint);
+    extra->SetInt("sx_privacy_fp_scope", snap.advanced_fingerprint_scope);
+    extra->SetBool("sx_privacy_gpc_enabled", snap.global_privacy_control);
+    extra->SetInt("sx_privacy_level", snap.protection_level);
+    extra->SetInt("sx_privacy_cb_default", snap.content_blockers_default);
+    extra->SetInt("sx_privacy_mic_default", snap.microphone_default);
+    extra->SetInt("sx_privacy_cam_default", snap.camera_default);
+    extra->SetString("sx_privacy_session_salt", isPrivate ? engine.IncognitoSessionSalt() : engine.NormalSessionSalt());
+    extra->SetList("sx_privacy_disabled_hosts", buildHostCefList(snap.content_blockers_disabled_hosts));
+    extra->SetList("sx_privacy_enabled_hosts", buildHostCefList(snap.content_blockers_enabled_hosts));
+    extra->SetList("sx_privacy_mic_allowed_hosts", buildHostCefList(snap.microphone_allowed_hosts));
+    extra->SetList("sx_privacy_cam_allowed_hosts", buildHostCefList(snap.camera_allowed_hosts));
+}
+
+std::string prettyOwnerForHost(std::string_view host) {
+    std::string reg = sx::privacy::RegistrableDomain(host);
+    if (reg.empty()) reg = std::string(host);
+    std::string label = reg.substr(0, reg.find('.'));
+    if (!label.empty()) label.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(label.front())));
+    return label;
+}
 
 SiteSettings permissionSettings(const std::string& host) {
     auto& cfg = engineConfig();
@@ -542,17 +780,38 @@ public:
         if (!windowClient_) windowClient_ = extensions::makeWindowClient();
         return windowClient_;
     }
-    void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command) override {
-        if (command->GetSwitchValue("type") != "renderer") return;
-        auto names = extensions::rendererNames();
-        if (!names.empty()) command->AppendSwitchWithValue("sx-ext-names", names);
-    }
 #else
     CefRefPtr<CefClient> GetDefaultClient() override {
         if (!unexpectedClient_) unexpectedClient_ = new UnexpectedChromeClient();
         return unexpectedClient_;
     }
 #endif
+    void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command) override {
+        if (!command || command->GetSwitchValue("type") != "renderer") return;
+#ifdef __APPLE__
+        auto names = extensions::rendererNames();
+        if (!names.empty()) command->AppendSwitchWithValue("sx-ext-names", names);
+#endif
+        auto& engine = sx::privacy::SXPrivacyEngine::Shared();
+        auto snap = engine.Snapshot();
+        if (!snap) return;
+        command->AppendSwitchWithValue("sx-privacy-fp", snap->advanced_fingerprint ? "1" : "0");
+        command->AppendSwitchWithValue("sx-privacy-scope", std::to_string(snap->advanced_fingerprint_scope));
+        command->AppendSwitchWithValue("sx-privacy-gpc", snap->global_privacy_control ? "1" : "0");
+        command->AppendSwitchWithValue("sx-privacy-level", std::to_string(snap->protection_level));
+        command->AppendSwitchWithValue("sx-privacy-cb-default", std::to_string(snap->content_blockers_default));
+        command->AppendSwitchWithValue("sx-privacy-mic-default", std::to_string(snap->microphone_default));
+        command->AppendSwitchWithValue("sx-privacy-cam-default", std::to_string(snap->camera_default));
+        command->AppendSwitchWithValue("sx-privacy-salt", engine.NormalSessionSalt());
+        if (auto disabled = joinCommaHosts(snap->content_blockers_disabled_hosts); !disabled.empty())
+            command->AppendSwitchWithValue("sx-privacy-disabled-hosts", disabled);
+        if (auto enabled = joinCommaHosts(snap->content_blockers_enabled_hosts); !enabled.empty())
+            command->AppendSwitchWithValue("sx-privacy-enabled-hosts", enabled);
+        if (auto mic = joinCommaHosts(snap->microphone_allowed_hosts); !mic.empty())
+            command->AppendSwitchWithValue("sx-privacy-mic-allowed-hosts", mic);
+        if (auto cam = joinCommaHosts(snap->camera_allowed_hosts); !cam.empty())
+            command->AppendSwitchWithValue("sx-privacy-cam-allowed-hosts", cam);
+    }
 #ifdef _WIN32
     ~SafariumCefApp() override {
         if (pumpTimer_) {
@@ -583,6 +842,8 @@ public:
             const DWORD thread = messagePumpThread.load(std::memory_order_relaxed);
             if (thread && thread != GetCurrentThreadId()) PostThreadMessageW(thread, WM_NULL, 0, 0);
         }
+#elif defined(__APPLE__)
+        scheduleMacMessagePumpWork(delayMs);
 #else
         if (delayMs <= 0) immediatePumpPending.store(true, std::memory_order_release);
 #endif
@@ -599,7 +860,10 @@ public:
             command_line->AppendSwitch("disable-component-update");
             command_line->AppendSwitch("disable-domain-reliability");
             command_line->AppendSwitch("disable-backgrounding-occluded-windows");
+            command_line->AppendSwitch("site-per-process");
+            command_line->AppendSwitch("origin-keyed-processes-by-default");
             command_line->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
+            command_line->AppendSwitchWithValue("enable-features", "ThirdPartyStoragePartitioning,PartitionedCookies");
             command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,InterestFeedContentSuggestions,FedCm");
             command_line->AppendSwitchWithValue("disable-blink-features", "FedCm,WebShare,DocumentPictureInPictureAPI");
             // Load persisted MV3 extensions so chrome-extension://<id>/ popups get full chrome.* APIs
@@ -906,12 +1170,63 @@ class SXInlineFileRangeResourceHandler : public CefResourceHandler {
 struct RequestPrivacy {
     mutable std::mutex mutex;
     PagePrivacy page;
+    std::set<std::pair<std::string, std::string>> reportedCookies;
+    std::set<std::pair<std::string, std::string>> reportedFingerprints;
+    std::set<std::string> reportedBounces;
+
+    void addTrackerLocked(const std::string& entityOrHost, const std::string& rawOwner,
+                          const std::string& category, int delta = 1) {
+        std::string entity = sx::privacy::RegistrableDomain(entityOrHost);
+        if (entity.empty()) entity = sx::privacy::NormalizeHost(entityOrHost);
+        if (entity.empty()) return;
+        std::string owner = rawOwner;
+        if (owner.empty()) {
+            auto m = sx::privacy::SXPrivacyEngine::Shared().ClassifyTrackerHost(entityOrHost, 1, true);
+            owner = m.matched ? m.owner_name : prettyOwnerForHost(entity);
+        }
+        auto row = std::find_if(page.trackers.begin(), page.trackers.end(),
+            [&](const auto& t) { return t.entity == entity; });
+        if (row == page.trackers.end())
+            page.trackers.push_back({entity, owner, category, delta});
+        else
+            row->count += delta;
+    }
 };
 
-class SafariumResourceRequestHandler : public CefResourceRequestHandler {
+struct PendingHttpsUpgradeState {
+    std::mutex mutex;
+    bool active = false;
+    std::string originalHttpUrl;
+    std::string upgradedHttpsUrl;
+    std::string host;
+    std::shared_ptr<RequestPrivacy> snapshot;
+};
+
+class SafariumResourceRequestHandler : public CefResourceRequestHandler,
+                                       public CefCookieAccessFilter {
 public:
-    SafariumResourceRequestHandler(std::string pageHost, bool isPrivate, std::shared_ptr<RequestPrivacy> snapshot)
-        : pageHost_(std::move(pageHost)), private_(isPrivate), snapshot_(std::move(snapshot)) {}
+    SafariumResourceRequestHandler(std::string pageHost, bool isPrivate,
+                                   std::shared_ptr<RequestPrivacy> snapshot,
+                                   std::shared_ptr<PendingHttpsUpgradeState> upgradeState)
+        : pageHost_(std::move(pageHost)), private_(isPrivate),
+          snapshot_(std::move(snapshot)), upgradeState_(std::move(upgradeState)) {}
+
+    CefRefPtr<CefCookieAccessFilter> GetCookieAccessFilter(CefRefPtr<CefBrowser>,
+                                                           CefRefPtr<CefFrame>,
+                                                           CefRefPtr<CefRequest>) override {
+        return this;
+    }
+
+    bool CanSendCookie(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                       CefRefPtr<CefRequest> request, const CefCookie& cookie) override {
+        return evaluateCookieAccess(browser, frame, request, nullptr, cookie);
+    }
+
+    bool CanSaveCookie(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                       CefRefPtr<CefRequest> request, CefRefPtr<CefResponse> response,
+                       const CefCookie& cookie) override {
+        return evaluateCookieAccess(browser, frame, request, response, cookie);
+    }
 
     CefRefPtr<CefResourceHandler> GetResourceHandler(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                                      CefRefPtr<CefRequest> request) override {
@@ -957,6 +1272,7 @@ public:
                                      CefRefPtr<CefFrame> frame,
                                      CefRefPtr<CefRequest> request,
                                      CefRefPtr<CefCallback> callback) override {
+        (void)browser; (void)frame; (void)callback;
         using namespace sx::privacy;
         if (!request) return RV_CONTINUE;
         auto url = request->GetURL().ToString();
@@ -965,95 +1281,267 @@ public:
         const auto host = ExtractHostFromURL(url);
         const bool main = request->GetResourceType() == RT_MAIN_FRAME;
         const auto page = NormalizeHost(main ? host : pageHost_);
+
+        auto& engine = SXPrivacyEngine::Shared();
+        auto snapPtr = engine.Snapshot();
+        PolicySnapshot policy = snapPtr ? *snapPtr : PolicySnapshot{};
+
         auto& cfg = engineConfig();
-        PrivacyEngine* pe;
-        PolicySnapshot policy;
-        bool report;
+        PrivacyEngine* pe = nullptr;
+        bool report = false;
+        bool stripLinks = false;
+        bool siteBlockers = true;
         {
             std::lock_guard lock(cfg.mu);
             pe = cfg.privacy;
             const auto& settings = cfg.settings;
-            if (!pe || !settings.siteSettingsForHost(page).contentBlockers) return RV_CONTINUE;
-            policy.prevent_cross_site_tracking = settings.preventCrossSiteTracking;
-            policy.https_only_mode = settings.upgradeToHTTPS;
-            policy.strip_tracking_params = settings.stripLinks(private_);
-            policy.protection_level = settings.privacyProtectionLevel;
-            policy.referrer_trimming = settings.referrerTrimming;
-            policy.global_privacy_control = settings.globalPrivacyControl;
-            policy.advanced_fingerprint = settings.advancedFingerprint;
-            policy.advanced_fingerprint_scope = settings.advancedFingerprintScope;
-            policy.warn_http = settings.warnHTTP;
+            siteBlockers = settings.siteSettingsForHost(page).contentBlockers;
+            stripLinks = settings.stripLinks(private_);
             report = !private_ && settings.enablePrivacyReport;
         }
-        auto& engine = SXPrivacyEngine::Shared();
-        if (policy.global_privacy_control) request->SetHeaderByName("Sec-GPC","1",true);
+
+        // Sec-GPC applies whenever Global Privacy Control is enabled, even if site content blockers are paused.
+        if (policy.global_privacy_control) request->SetHeaderByName("Sec-GPC", "1", true);
+        if (!siteBlockers || !policy.IsSiteProtectionEnabled(page)) return RV_CONTINUE;
+
         if (policy.referrer_trimming && policy.prevent_cross_site_tracking) {
             const auto ref = request->GetReferrerURL().ToString();
-            if (!ref.empty() && !IsSameOriginURL(ref,url)) {
-                const auto match = engine.ClassifyTrackerHost(host,policy.protection_level,false);
+            if (!ref.empty() && !IsSameOriginURL(ref, url)) {
+                const auto match = engine.ClassifyTrackerHost(host, policy.protection_level, policy.protection_level >= 1);
                 const auto current = request->GetReferrerPolicy();
-                if ((ExtractSchemeFromURL(ref)=="https" && scheme=="http") ||
-                    (match.matched && !engine.IsSameEntity(page,host,match.entity_domain)) ||
+                if ((ExtractSchemeFromURL(ref) == "https" && scheme == "http") ||
+                    (match.matched && !engine.IsSameEntity(page, host, match.entity_domain)) ||
                     current == REFERRER_POLICY_NO_REFERRER ||
                     current == REFERRER_POLICY_CLEAR_REFERRER_ON_TRANSITION_CROSS_ORIGIN) {
-                    request->SetReferrer("",REFERRER_POLICY_NO_REFERRER);
+                    request->SetReferrer("", REFERRER_POLICY_NO_REFERRER);
                 } else if (auto origin = ExtractOriginFromURL(ref); !origin.empty()) {
-                    request->SetReferrer(origin,REFERRER_POLICY_ORIGIN_CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE);
+                    request->SetReferrer(origin, REFERRER_POLICY_ORIGIN_CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE);
                 }
             }
         }
+
         const auto method = request->GetMethod().ToString();
-        if (main && (method=="GET" || method=="HEAD") && !request->GetPostData()) {
-            auto cleaned = pe->sanitizeURL(url, policy.https_only_mode, policy.strip_tracking_params, report, private_);
-            if (cleaned != url) {
-                request->SetURL(cleaned);
-                std::lock_guard lock(snapshot_->mutex);
-                snapshot_->page.upgraded = scheme == "http" && cleaned.starts_with("https:");
-                if (policy.strip_tracking_params)
-                    snapshot_->page.stripped = int(engine.StripTrackingParamsFromURL(url).stripped_params.size());
+        if (main && (method == "GET" || method == "HEAD") && !request->GetPostData()) {
+            std::string modifiedUrl = url;
+            if (stripLinks) {
+                auto stripped = engine.StripTrackingParamsFromURL(modifiedUrl);
+                if (stripped.modified) {
+                    modifiedUrl = std::move(stripped.cleaned_url);
+                    const int n = static_cast<int>(stripped.stripped_params.size());
+                    if (snapshot_) {
+                        std::lock_guard lock(snapshot_->mutex);
+                        snapshot_->page.stripped += n;
+                    }
+                    if (report && pe) {
+                        std::string detail;
+                        for (size_t i = 0; i < stripped.stripped_params.size(); ++i) {
+                            if (i > 0) detail.push_back(',');
+                            detail.append(stripped.stripped_params[i]);
+                        }
+                        pe->recordEvent("trackingParamStripped", page, "", "linkTracking", detail, n);
+                    }
+                }
             }
+            if (engine.ShouldUpgradeMainFrameToHTTPS(modifiedUrl, host, policy, private_)) {
+                const std::string originalHttp = modifiedUrl;
+                modifiedUrl = UpgradeURLSchemeToHTTPS(modifiedUrl);
+                if (upgradeState_) {
+                    std::lock_guard lock(upgradeState_->mutex);
+                    upgradeState_->active = true;
+                    upgradeState_->originalHttpUrl = originalHttp;
+                    upgradeState_->upgradedHttpsUrl = modifiedUrl;
+                    upgradeState_->host = NormalizeHost(host);
+                    upgradeState_->snapshot = snapshot_;
+                }
+            }
+            if (modifiedUrl != url) request->SetURL(modifiedUrl);
         } else if (!main && policy.prevent_cross_site_tracking && !page.empty()) {
             auto match = engine.EvaluateSubresourceBlock(url, host, page, policy);
             if (match.matched) {
-                {
+                if (snapshot_) {
                     std::lock_guard lock(snapshot_->mutex);
-                    auto& snapshot = snapshot_->page;
                     auto entity = match.entity_domain.empty() ? RegistrableDomain(host) : match.entity_domain;
-                    auto row = std::find_if(snapshot.trackers.begin(), snapshot.trackers.end(),
-                        [&](const auto& t) { return t.entity == entity; });
-                    if (row == snapshot.trackers.end())
-                        snapshot.trackers.push_back({entity, match.owner_name, match.category, 1});
-                    else ++row->count;
-                    ++snapshot.blocked;
+                    snapshot_->addTrackerLocked(entity, match.owner_name, match.category, 1);
+                    ++snapshot_->page.blocked;
                 }
-                if (report) pe->recordEvent("trackerBlocked", page, host, match.category, match.matched_domain);
+                if (report && pe) pe->recordEvent("trackerBlocked", page, host, match.category, match.matched_domain);
                 if (!match.is_surrogate_eligible) return RV_CANCEL;
                 surrogate_ = engine.SurrogateScriptBody(engine.DetectSurrogateKind(url));
                 surrogateUrl_ = url;
                 if (!surrogate_) return RV_CANCEL;
             }
         }
-        const auto ref = request->GetReferrerURL().ToString();
-        if (policy.prevent_cross_site_tracking && !ref.empty() && !IsSameOriginURL(ref, url)) {
-            auto current = request->GetReferrerPolicy();
-            auto tracker = engine.ClassifyTrackerHost(host, policy.protection_level, false);
-            if ((ExtractSchemeFromURL(ref) == "https" && scheme == "http") ||
-                (tracker.matched && !engine.IsSameEntity(page, host, tracker.entity_domain)) ||
-                current == REFERRER_POLICY_NO_REFERRER ||
-                current == REFERRER_POLICY_CLEAR_REFERRER_ON_TRANSITION_CROSS_ORIGIN) {
-                request->SetReferrer("", REFERRER_POLICY_NO_REFERRER);
-            } else {
-                request->SetReferrer(ExtractOriginFromURL(ref),
-                    REFERRER_POLICY_ORIGIN_CLEAR_ON_TRANSITION_FROM_SECURE_TO_INSECURE);
-            }
-        }
         return RV_CONTINUE;
     }
 
+    void OnResourceRedirect(CefRefPtr<CefBrowser> browser,
+                            CefRefPtr<CefFrame> frame,
+                            CefRefPtr<CefRequest> request,
+                            CefRefPtr<CefResponse> response,
+                            CefString& new_url) override {
+        (void)frame; (void)response;
+        using namespace sx::privacy;
+        if (!request) return;
+        const bool main = request->GetResourceType() == RT_MAIN_FRAME;
+        const std::string oldUrl = request->GetURL().ToString();
+        std::string nextUrl = new_url.ToString();
+        if (nextUrl.empty()) return;
+
+        const std::string oldScheme = ExtractSchemeFromURL(oldUrl);
+        const std::string nextScheme = ExtractSchemeFromURL(nextUrl);
+        const std::string fromHost = NormalizeHost(ExtractHostFromURL(oldUrl));
+        const std::string toHost = NormalizeHost(ExtractHostFromURL(nextUrl));
+
+        auto& engine = SXPrivacyEngine::Shared();
+        // If a server redirects https://host back to http://host, remember fallback so we never loop.
+        if (main && oldScheme == "https" && nextScheme == "http" && !fromHost.empty() && fromHost == toHost) {
+            engine.AddSessionHTTPSFallbackHost(fromHost, private_);
+            if (upgradeState_) {
+                std::lock_guard lock(upgradeState_->mutex);
+                if (upgradeState_->host == fromHost) upgradeState_->active = false;
+            }
+        }
+
+        auto snapPtr = engine.Snapshot();
+        PolicySnapshot policy = snapPtr ? *snapPtr : PolicySnapshot{};
+        auto& cfg = engineConfig();
+        PrivacyEngine* pe = nullptr;
+        bool report = false;
+        bool stripLinks = false;
+        {
+            std::lock_guard lock(cfg.mu);
+            pe = cfg.privacy;
+            stripLinks = cfg.settings.stripLinks(private_);
+            report = !private_ && cfg.settings.enablePrivacyReport;
+        }
+
+        const std::string targetPage = main ? (!toHost.empty() ? toHost : fromHost) : NormalizeHost(pageHost_);
+        if (!policy.IsSiteProtectionEnabled(targetPage)) return;
+
+        if (stripLinks && (nextScheme == "http" || nextScheme == "https")) {
+            auto stripped = engine.StripTrackingParamsFromURL(nextUrl);
+            if (stripped.modified) {
+                nextUrl = std::move(stripped.cleaned_url);
+                new_url = nextUrl;
+                const int n = static_cast<int>(stripped.stripped_params.size());
+                if (snapshot_) {
+                    std::lock_guard lock(snapshot_->mutex);
+                    snapshot_->page.stripped += n;
+                }
+                if (report && pe) {
+                    std::string detail;
+                    for (size_t i = 0; i < stripped.stripped_params.size(); ++i) {
+                        if (i > 0) detail.push_back(',');
+                        detail.append(stripped.stripped_params[i]);
+                    }
+                    pe->recordEvent("trackingParamStripped", targetPage, "", "linkTracking", detail, n);
+                }
+            }
+        }
+
+        if (main && policy.prevent_cross_site_tracking && !fromHost.empty() && !toHost.empty() &&
+            engine.IsBounceTrackerHost(fromHost) &&
+            !engine.IsSameEntity(toHost, fromHost, RegistrableDomain(fromHost))) {
+            if (browser && browser->GetHost()) {
+                if (auto reqCtx = browser->GetHost()->GetRequestContext()) {
+                    if (auto cm = reqCtx->GetCookieManager(nullptr)) {
+                        cm->DeleteCookies("https://" + fromHost, "", nullptr);
+                        cm->DeleteCookies("http://" + fromHost, "", nullptr);
+                    }
+                }
+            }
+            bool firstForNav = true;
+            if (snapshot_) {
+                std::lock_guard lock(snapshot_->mutex);
+                firstForNav = snapshot_->reportedBounces.insert(fromHost).second;
+                if (firstForNav) {
+                    ++snapshot_->page.bounces;
+                    ++snapshot_->page.blocked;
+                    auto tm = engine.ClassifyTrackerHost(fromHost, 1, true);
+                    snapshot_->addTrackerLocked(tm.matched ? tm.entity_domain : fromHost,
+                                                tm.matched ? tm.owner_name : "", "bounceTracking", 1);
+                }
+            }
+            if (firstForNav && report && pe) {
+                pe->recordEvent("bounceTrackerMitigated", toHost, fromHost, "bounceTracking", fromHost);
+            }
+        }
+    }
+
 private:
+    bool evaluateCookieAccess(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                              CefRefPtr<CefRequest> request, CefRefPtr<CefResponse> response,
+                              const CefCookie& cookie) {
+        using namespace sx::privacy;
+        auto& engine = SXPrivacyEngine::Shared();
+        auto snapPtr = engine.Snapshot();
+        PolicySnapshot policy = snapPtr ? *snapPtr : PolicySnapshot{};
+        if (policy.block_all_cookies) return false;
+        if (!request) return true;
+
+        const std::string url = request->GetURL().ToString();
+        const std::string scheme = ExtractSchemeFromURL(url);
+        if (scheme != "http" && scheme != "https") return true;
+        const std::string reqHost = NormalizeHost(ExtractHostFromURL(url));
+        const bool main = request->GetResourceType() == RT_MAIN_FRAME;
+        const std::string page = NormalizeHost(main ? reqHost : pageHost_);
+        if (!policy.prevent_cross_site_tracking || page.empty() || !policy.IsSiteProtectionEnabled(page))
+            return true;
+
+        // Block Set-Cookie on 3xx bounce-tracker main-frame redirects.
+        if (main) {
+            if (response) {
+                const int status = response->GetStatus();
+                if (status >= 300 && status < 400 && engine.IsBounceTrackerHost(reqHost))
+                    return false;
+            }
+            return true;
+        }
+
+        if (engine.IsEssentialAllowlistedHost(reqHost)) return true;
+
+        std::string cookieDom = CefString(&cookie.domain).ToString();
+        while (!cookieDom.empty() && cookieDom.front() == '.') cookieDom.erase(0, 1);
+        cookieDom = NormalizeHost(cookieDom);
+        if (cookieDom.empty()) cookieDom = reqHost;
+
+        const auto tm = engine.ClassifyTrackerHost(reqHost, policy.protection_level, policy.protection_level >= 1);
+        const std::string pageReg = RegistrableDomain(page);
+        const std::string reqReg = RegistrableDomain(reqHost);
+        const bool trackerBlocked = tm.matched && !engine.IsSameEntity(page, reqHost, tm.entity_domain);
+        const bool thirdPartyBlocked = !pageReg.empty() && !reqReg.empty() && pageReg != reqReg &&
+                                       !engine.IsSameEntity(page, reqHost, tm.matched ? tm.entity_domain : reqReg);
+        if (!trackerBlocked && !thirdPartyBlocked) return true;
+
+        bool firstForDomain = false;
+        if (snapshot_) {
+            std::lock_guard lock(snapshot_->mutex);
+            firstForDomain = snapshot_->reportedCookies.insert({cookieDom, page}).second;
+            if (firstForDomain) {
+                ++snapshot_->page.cookies;
+                ++snapshot_->page.blocked;
+                snapshot_->addTrackerLocked(tm.matched ? tm.entity_domain : cookieDom,
+                                            tm.matched ? tm.owner_name : "", "cookie", 1);
+            }
+        }
+        if (firstForDomain) {
+            auto& cfg = engineConfig();
+            PrivacyEngine* pe = nullptr;
+            bool report = false;
+            {
+                std::lock_guard lock(cfg.mu);
+                pe = cfg.privacy;
+                report = !private_ && cfg.settings.enablePrivacyReport;
+            }
+            if (report && pe) pe->recordEvent("cookieBlocked", page, reqHost, "cookie", cookieDom);
+        }
+        return false;
+    }
+
     std::string pageHost_;
     bool private_;
     std::shared_ptr<RequestPrivacy> snapshot_;
+    std::shared_ptr<PendingHttpsUpgradeState> upgradeState_;
     const char* surrogate_ = nullptr;
     std::string surrogateUrl_;
     IMPLEMENT_REFCOUNTING(SafariumResourceRequestHandler);
@@ -1122,9 +1610,15 @@ public:
           hasEverBeenActivated_(cbs.startActive),
           private_(cbs.privateMode), callbacks_(std::move(cbs)) {
         ++outstandingBrowsers;
+        std::lock_guard lock(liveClientsMutex);
+        liveClients.insert(this);
     }
 
     ~SafariumCefClient() override {
+        {
+            std::lock_guard lock(liveClientsMutex);
+            liveClients.erase(this);
+        }
         // A rejected creation request never receives OnBeforeClose.
         if (!closed_) --outstandingBrowsers;
     }
@@ -1229,9 +1723,22 @@ public:
 
     void setPinchInteractionActive(bool active) { pinchInteractionActive_.store(active); }
 
-    void setRawFrameObserver(WebTab::RawFrameObserver observer) {
-        std::lock_guard<std::mutex> lk(mu_);
-        rawFrameObserver_ = std::move(observer);
+    void setFrameObserver(WebTab::FrameObserver observer) {
+        CefRefPtr<CefBrowser> changed;
+        const bool presenting = bool(observer);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!tabActive_ && presenting != bool(frameObserver_)) changed = browser_;
+            frameObserver_ = std::move(observer);
+            if (presenting) {
+                tempUnhiddenForSnapshot_ = false;
+                tempSnapshotPaints_ = 0;
+            }
+        }
+        if (changed && changed->GetHost()) {
+            changed->GetHost()->WasHidden(!presenting);
+            if (presenting) changed->GetHost()->Invalidate(PET_VIEW);
+        }
     }
 
     // Under mu_, a consumed Windows paint belongs to the displayed image.
@@ -1317,6 +1824,8 @@ public:
                 surf = pendingSurface_;
                 w = pendingW_;
                 h = pendingH_;
+                consumedDirtyMinY_ = needsHydrate ? 0 : pendingDirtyMinY_;
+                pendingDirtyMinY_ = 1000000;
                 frameDirty_ = false;
             } else {
 #if defined(_WIN32) && defined(LG_HAS_IMAGE_REVISION)
@@ -1358,16 +1867,19 @@ public:
         cancelPermissionRequests();
         CefRefPtr<CefJSDialogCallback> jsCb;
         CefRefPtr<CefFileDialogCallback> fileCb;
+        CefRefPtr<CefRunContextMenuCallback> menuCb;
         {
             std::lock_guard<std::mutex> lk(mu_);
             jsCb.swap(pendingJsDialog_);
             fileCb.swap(pendingFileDialog_);
+            menuCb.swap(pendingContextMenu_);
         }
         if (jsCb) {
             if (callbacks_.onJsDialogReset) callbacks_.onJsDialogReset();
             jsCb->Continue(false, "");
         }
         if (fileCb) fileCb->Cancel();
+        if (menuCb) menuCb->Cancel();
         callbacks_ = std::move(callbacks);
         nextDisplayCheck_ = {};
     }
@@ -1377,16 +1889,37 @@ public:
         cancelPermissionRequests();
         CefRefPtr<CefJSDialogCallback> jsCb;
         CefRefPtr<CefFileDialogCallback> fileCb;
+        CefRefPtr<CefRunContextMenuCallback> menuCb;
         {
             std::lock_guard<std::mutex> lk(mu_);
             callbacks_ = {};
-            rawFrameObserver_ = {};
+            frameObserver_ = {};
             unresponsiveCallback_ = nullptr;
             jsCb.swap(pendingJsDialog_);
             fileCb.swap(pendingFileDialog_);
+            menuCb.swap(pendingContextMenu_);
         }
         if (jsCb) jsCb->Continue(false, "");
         if (fileCb) fileCb->Cancel();
+        if (menuCb) menuCb->Cancel();
+    }
+
+    void executeContextMenuCommand(int commandId) {
+        CefRefPtr<CefRunContextMenuCallback> cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cb.swap(pendingContextMenu_);
+        }
+        if (cb) cb->Continue(commandId, EVENTFLAG_NONE);
+    }
+
+    void cancelContextMenu() {
+        CefRefPtr<CefRunContextMenuCallback> cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cb.swap(pendingContextMenu_);
+        }
+        if (cb) cb->Cancel();
     }
 
     static bool isSafeNavigableUrl(const std::string& u) {
@@ -1553,16 +2086,9 @@ public:
                     autoMutedForBackgroundLoad_ = false;
                 }
             }
-            if (!active && !everActive) {
-                browser->GetHost()->SetFocus(false);
-                browser->GetHost()->WasHidden(true);
-                if (!uMuted && !browser->GetHost()->IsAudioMuted()) {
-                    browser->GetHost()->SetAudioMuted(true);
-                }
-            } else {
-                browser->GetHost()->WasHidden(false);
-                if (uMuted) browser->GetHost()->SetAudioMuted(true);
-            }
+            if (!active) browser->GetHost()->SetFocus(false);
+            browser->GetHost()->WasHidden(!active);
+            if (uMuted || (!active && !everActive)) browser->GetHost()->SetAudioMuted(true);
             pushBackgroundMediaGate(browser);
         }
         if (browser) applyColorScheme(browser, dark);
@@ -1572,6 +2098,10 @@ public:
     }
 
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+        {
+            std::lock_guard lock(liveClientsMutex);
+            liveClients.erase(this);
+        }
 #ifdef __APPLE__
         extensions::registerBrowser(browser->GetIdentifier(), false);
 #endif
@@ -1584,6 +2114,35 @@ public:
         if (!closed_) {
             closed_ = true;
             --outstandingBrowsers;
+        }
+    }
+
+    bool isPrivateClient() const { return private_; }
+
+    void pushPrivacyConfig(const sx::privacy::PolicySnapshot& snap) {
+        CefRefPtr<CefBrowser> b;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            b = browser_;
+        }
+        if (!b) return;
+        auto dict = buildPrivacyConfigDict(snap, private_);
+        std::vector<CefString> frameIds;
+        b->GetFrameIdentifiers(frameIds);
+        if (frameIds.empty()) {
+            if (auto main = b->GetMainFrame(); main && main->IsValid()) {
+                auto msg = CefProcessMessage::Create("sx_privacy_config_update");
+                msg->GetArgumentList()->SetDictionary(0, dict->Copy(false));
+                main->SendProcessMessage(PID_RENDERER, msg);
+            }
+            return;
+        }
+        for (const auto& fid : frameIds) {
+            if (auto f = b->GetFrameByIdentifier(fid); f && f->IsValid()) {
+                auto msg = CefProcessMessage::Create("sx_privacy_config_update");
+                msg->GetArgumentList()->SetDictionary(0, dict->Copy(false));
+                f->SendProcessMessage(PID_RENDERER, msg);
+            }
         }
     }
 
@@ -1768,6 +2327,57 @@ public:
             }
             return true;
         }
+        if (name == "sx_privacy_request_config") {
+            auto snap = sx::privacy::SXPrivacyEngine::Shared().Snapshot();
+            if (snap && frame->IsValid()) {
+                auto msg = CefProcessMessage::Create("sx_privacy_config_update");
+                msg->GetArgumentList()->SetDictionary(0, buildPrivacyConfigDict(*snap, private_));
+                frame->SendProcessMessage(PID_RENDERER, msg);
+            }
+            return true;
+        }
+        if (name == "sx_privacy_fp_event" && args->GetSize() >= 1) {
+            Json payload;
+            if (Json::parse(args->GetString(0).ToString(), payload) && payload.isObject()) {
+                std::string api = payload.get("api").asString();
+                std::string pageHost = sx::privacy::NormalizeHost(payload.get("pageHost").asString());
+                std::string frameHost = sx::privacy::NormalizeHost(payload.get("frameHost").asString());
+                std::shared_ptr<RequestPrivacy> snap;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (pageHost.empty()) pageHost = sx::privacy::NormalizeHost(currentHost_);
+                    snap = snapshot_;
+                }
+                if (!api.empty() && !pageHost.empty()) {
+                    const std::string probeHost = !frameHost.empty() ? frameHost : pageHost;
+                    const auto tm = sx::privacy::SXPrivacyEngine::Shared().ClassifyTrackerHost(probeHost, 1, true);
+                    const std::string entityKey = tm.matched ? tm.entity_domain : sx::privacy::RegistrableDomain(probeHost);
+                    bool firstForApi = false;
+                    if (snap) {
+                        std::lock_guard lock(snap->mutex);
+                        firstForApi = snap->reportedFingerprints.insert({entityKey, api}).second;
+                        if (firstForApi) {
+                            ++snap->page.fingerprints;
+                            ++snap->page.blocked;
+                            snap->addTrackerLocked(entityKey, tm.matched ? tm.owner_name : "", "fingerprinting", 1);
+                        }
+                    }
+                    if (firstForApi && !private_) {
+                        auto& cfg = engineConfig();
+                        PrivacyEngine* pe = nullptr;
+                        bool report = false;
+                        {
+                            std::lock_guard lock(cfg.mu);
+                            pe = cfg.privacy;
+                            report = cfg.settings.enablePrivacyReport;
+                        }
+                        if (report && pe)
+                            pe->recordEvent("fingerprintBlocked", pageHost, probeHost, "fingerprinting", api);
+                    }
+                }
+            }
+            return true;
+        }
         if (!frame->IsMain()) return false;
 #ifdef __APPLE__
         if (name.starts_with("sx.cws_")) {
@@ -1823,6 +2433,7 @@ public:
             }
             if (args->GetSize() >= 10) v.consumesPinch = args->GetBool(9);
             if (args->GetSize() >= 11) v.x = args->GetDouble(10);
+            if (args->GetSize() >= 13) v.viewportOverlay = args->GetBool(12);
             if (callbacks_.onViewport && std::isfinite(v.x) && std::isfinite(v.y) &&
                 std::isfinite(v.scale) && v.scale > 0 && std::isfinite(v.height) && v.height > 0 &&
                 std::isfinite(v.contentHeight)) callbacks_.onViewport(v);
@@ -1849,7 +2460,7 @@ public:
         if (mainLoadFailed_ || type != PET_VIEW || !buffer || width <= 0 || height <= 0) return;
         size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
         const float incomingStdDev = computeFrameStdDev(static_cast<const uint8_t*>(buffer), width, height);
-        WebTab::RawFrameObserver frameObserver;
+        WebTab::FrameObserver frameObserver;
         bool rehideAfterSnapshot = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1871,7 +2482,7 @@ public:
                     deferredBlankH_ = 0;
                 }
             }
-            frameObserver = rawFrameObserver_;
+            frameObserver = frameObserver_;
             pendingPixels_.resize(bytes);
             std::memcpy(pendingPixels_.data(), buffer, bytes);
             pendingW_ = width;
@@ -1927,7 +2538,7 @@ public:
             browser->GetHost()->WasHidden(true);
         }
         if (frameObserver && !detached_.load(std::memory_order_acquire)) {
-            frameObserver(static_cast<const uint8_t*>(buffer), width, height);
+            frameObserver(static_cast<const uint8_t*>(buffer), width, height, nullptr);
         }
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onFrameReady) callbacks_.onFrameReady();
     }
@@ -1937,7 +2548,6 @@ public:
                             PaintElementType type,
                             const RectList& dirtyRects,
                             const CefAcceleratedPaintInfo& info) override {
-        (void)dirtyRects;
         if (mainLoadFailed_ || type != PET_VIEW || !info.shared_texture_io_surface) return;
         {
             const auto& cr = info.extra.content_rect;
@@ -1955,11 +2565,19 @@ public:
                 if (pendingSurface_ || !currentPixelsLocked().empty()) return;
             }
         }
-        const bool sampleBand = !pinchInteractionActive_.load() || !hasHeadingBandSample_;
+        bool needStats = false;
+        float scaleSnapshot = 2.0f;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            scaleSnapshot = scaleFactor_;
+            needStats = !hasCapturedBackgroundFrame_ || navigationPendingCommit_ ||
+                        holdDepartingFrame_ || tempUnhiddenForSnapshot_ || !hasHeadingBandSample_;
+        }
+        const bool sampleBand = needStats && (!pinchInteractionActive_.load() || !hasHeadingBandSample_);
         CefSurfaceStats stats{};
-        auto surface = surfacePool_.copyFromIOSurface(info.shared_texture_io_surface, sampleBand, stats);
+        auto surface = surfacePool_.copyFromIOSurface(info.shared_texture_io_surface, sampleBand, stats, needStats);
         if (!surface || stats.width <= 0 || stats.height <= 0) return;
-        WebTab::RawFrameObserver frameObserver;
+        WebTab::FrameObserver frameObserver;
         bool rehideAfterSnapshot = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1984,13 +2602,19 @@ public:
                     deferredBlankStdDev_ = 0.0f;
                 }
             }
-            frameObserver = rawFrameObserver_;
+            int minDirtyPx = dirtyRects.empty() ? 0 : stats.height;
+            for (const auto& dr : dirtyRects) {
+                minDirtyPx = std::min(minDirtyPx, std::max(0, static_cast<int>(std::floor(dr.y * scaleSnapshot))));
+            }
+            if (pendingW_ != stats.width || pendingH_ != stats.height) minDirtyPx = 0;
+            pendingDirtyMinY_ = std::min(pendingDirtyMinY_, minDirtyPx);
+            frameObserver = frameObserver_;
             pendingSurface_ = surface;
             pendingPixels_.clear();
             pendingW_ = stats.width;
             pendingH_ = stats.height;
             frameDirty_ = true;
-            if (sampleBand) {
+            if (needStats) {
                 lastFrameStdDev_ = stats.stdDev;
                 if (stats.hasBand) {
                     headingBandMeanLum_ = stats.bandMean;
@@ -2021,16 +2645,7 @@ public:
             browser->GetHost()->WasHidden(true);
         }
         if (frameObserver && !detached_.load(std::memory_order_acquire)) {
-            std::vector<uint8_t> rgba;
-            if (surface->readPixelsRGBA(rgba) && !rgba.empty()) {
-                auto* p32 = reinterpret_cast<uint32_t*>(rgba.data());
-                const size_t count = static_cast<size_t>(stats.width) * static_cast<size_t>(stats.height);
-                for (size_t i = 0; i < count; ++i) {
-                    const uint32_t v = p32[i];
-                    p32[i] = (v & 0xFF00FF00u) | ((v & 0x00FF0000u) >> 16) | ((v & 0x000000FFu) << 16);
-                }
-                frameObserver(rgba.data(), stats.width, stats.height);
-            }
+            frameObserver(nullptr, stats.width, stats.height, surface);
         }
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onFrameReady) callbacks_.onFrameReady();
     }
@@ -2173,27 +2788,118 @@ public:
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onFullscreenChange) callbacks_.onFullscreenChange(fullscreen);
     }
 
+    static std::string stripMenuMnemonics(std::string s) {
+        std::string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '&') {
+                if (i + 1 < s.size() && s[i + 1] == '&') { out.push_back('&'); ++i; }
+                continue;
+            }
+            out.push_back(s[i]);
+        }
+        return out;
+    }
+
+    static bool isCustomExtensionCommandId(int cmdId) {
+        // CEF custom/user menu IDs (26500..28500) + Chromium IDC_EXTENSIONS_CONTEXT_CUSTOM_FIRST..LAST (49000..49999).
+        return (cmdId >= MENU_ID_CUSTOM_FIRST && cmdId <= MENU_ID_USER_LAST) ||
+               (cmdId >= 49000 && cmdId <= 49999);
+    }
+
+    static std::vector<WebCustomMenuItem> extractCustomMenuTree(CefRefPtr<CefMenuModel> m, int depth = 0) {
+        std::vector<WebCustomMenuItem> items;
+        if (!m || depth > 5) return items;
+        const size_t n = m->GetCount();
+        for (size_t i = 0; i < n; ++i) {
+            if (!m->IsVisibleAt(i)) continue;
+            const auto type = m->GetTypeAt(i);
+            const int cmdId = m->GetCommandIdAt(i);
+            if (type == MENUITEMTYPE_SEPARATOR) {
+                if (depth > 0 && !items.empty() && !items.back().separator) {
+                    WebCustomMenuItem sep;
+                    sep.separator = true;
+                    items.push_back(std::move(sep));
+                }
+                continue;
+            }
+            if (type == MENUITEMTYPE_SUBMENU) {
+                auto kids = extractCustomMenuTree(m->GetSubMenuAt(i), depth + 1);
+                while (!kids.empty() && kids.back().separator) kids.pop_back();
+                if (!kids.empty() || isCustomExtensionCommandId(cmdId)) {
+                    WebCustomMenuItem sub;
+                    sub.commandId = cmdId;
+                    sub.label = stripMenuMnemonics(m->GetLabelAt(i).ToString());
+                    sub.enabled = m->IsEnabledAt(i);
+                    sub.children = std::move(kids);
+                    if (!sub.label.empty() && !sub.children.empty())
+                        items.push_back(std::move(sub));
+                }
+                continue;
+            }
+            if (depth > 0 || isCustomExtensionCommandId(cmdId)) {
+                if (depth == 0 && !isCustomExtensionCommandId(cmdId)) continue;
+                WebCustomMenuItem it;
+                it.commandId = cmdId;
+                it.label = stripMenuMnemonics(m->GetLabelAt(i).ToString());
+                it.enabled = m->IsEnabledAt(i);
+                it.checked = (type == MENUITEMTYPE_CHECK || type == MENUITEMTYPE_RADIO) && m->IsCheckedAt(i);
+                if (!it.label.empty()) items.push_back(std::move(it));
+            }
+        }
+        while (!items.empty() && items.back().separator) items.pop_back();
+        return items;
+    }
+
     // CefContextMenuHandler
     bool RunContextMenu(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefContextMenuParams> params,
                         CefRefPtr<CefMenuModel> model,
                         CefRefPtr<CefRunContextMenuCallback> callback) override {
-        if (callback) callback->Cancel();
-        if (!detached_.load(std::memory_order_acquire) && callbacks_.onContextMenu && params) {
-            WebContextMenuParams out;
-            out.x = params->GetXCoord();
-            out.y = params->GetYCoord();
-            out.linkUrl = params->GetLinkUrl().ToString();
-            out.sourceUrl = params->GetSourceUrl().ToString();
-            out.selectionText = params->GetSelectionText().ToString();
-            out.isEditable = params->IsEditable();
-            if (browser) {
-                out.canGoBack = browser->CanGoBack();
-                out.canGoForward = browser->CanGoForward();
-            }
-            callbacks_.onContextMenu(out);
+        CefRefPtr<CefRunContextMenuCallback> prevCb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            prevCb.swap(pendingContextMenu_);
         }
+        if (prevCb) prevCb->Cancel();
+        if (detached_.load(std::memory_order_acquire) || !callbacks_.onContextMenu || !params) {
+            if (callback) callback->Cancel();
+            return true;
+        }
+        WebContextMenuParams out;
+        out.x = params->GetXCoord();
+        out.y = params->GetYCoord();
+        out.pageUrl = params->GetPageUrl().ToString();
+        out.frameUrl = params->GetFrameUrl().ToString();
+        out.linkUrl = params->GetLinkUrl().ToString();
+        out.sourceUrl = params->GetSourceUrl().ToString();
+        out.selectionText = params->GetSelectionText().ToString();
+        out.isEditable = params->IsEditable();
+        out.isSubframe = frame && !frame->IsMain();
+        out.mediaStateFlags = static_cast<uint32_t>(params->GetMediaStateFlags());
+        out.editStateFlags = static_cast<uint32_t>(params->GetEditStateFlags());
+        switch (params->GetMediaType()) {
+            case CM_MEDIATYPE_IMAGE:  out.mediaType = WebMediaType::Image; break;
+            case CM_MEDIATYPE_VIDEO:  out.mediaType = WebMediaType::Video; break;
+            case CM_MEDIATYPE_AUDIO:  out.mediaType = WebMediaType::Audio; break;
+            case CM_MEDIATYPE_CANVAS: out.mediaType = WebMediaType::Canvas; break;
+            case CM_MEDIATYPE_FILE:   out.mediaType = WebMediaType::File; break;
+            case CM_MEDIATYPE_PLUGIN: out.mediaType = WebMediaType::Plugin; break;
+            default:                  out.mediaType = WebMediaType::None; break;
+        }
+        if (browser) {
+            out.canGoBack = browser->CanGoBack();
+            out.canGoForward = browser->CanGoForward();
+        }
+        out.customItems = extractCustomMenuTree(model);
+        if (!out.customItems.empty() && callback) {
+            std::lock_guard<std::mutex> lk(mu_);
+            pendingContextMenu_ = callback;
+        } else if (callback) {
+            callback->Cancel();
+        }
+        callbacks_.onContextMenu(out);
         return true;
     }
 
@@ -2439,6 +3145,38 @@ public:
                    int httpStatusCode) override {
         if (!frame || !frame->IsMain() || mainLoadFailed_ || frame->GetURL().ToString().starts_with("chrome-error:")) return;
         const auto url = frame->GetURL().ToString();
+        if (url.starts_with("https://") && pendingHttpsUpgrade_) {
+            std::string upgradedHost;
+            std::shared_ptr<RequestPrivacy> snap;
+            {
+                std::lock_guard lock(pendingHttpsUpgrade_->mutex);
+                const std::string committedHost = sx::privacy::NormalizeHost(sx::privacy::ExtractHostFromURL(url));
+                if (pendingHttpsUpgrade_->active &&
+                    (pendingHttpsUpgrade_->host == committedHost || pendingHttpsUpgrade_->upgradedHttpsUrl == url)) {
+                    upgradedHost = pendingHttpsUpgrade_->host.empty() ? committedHost : pendingHttpsUpgrade_->host;
+                    snap = pendingHttpsUpgrade_->snapshot;
+                    pendingHttpsUpgrade_->active = false;
+                }
+            }
+            if (!upgradedHost.empty()) {
+                if (snap) {
+                    std::lock_guard lock(snap->mutex);
+                    snap->page.upgraded = true;
+                }
+                if (!private_) {
+                    auto& cfg = engineConfig();
+                    PrivacyEngine* pe = nullptr;
+                    bool report = false;
+                    {
+                        std::lock_guard lock(cfg.mu);
+                        pe = cfg.privacy;
+                        report = cfg.settings.enablePrivacyReport;
+                    }
+                    if (report && pe)
+                        pe->recordEvent("httpsUpgraded", upgradedHost, "", "httpsUpgrade", "http->https");
+                }
+            }
+        }
         if (url.starts_with("devtools://")) {
             // Apply Safari Web Inspector theme (verbatim from BrowserCore/src/SXDevToolsTheme.h).
             frame->ExecuteJavaScript(kSXDevToolsThemeJS, frame->GetURL(), 0);
@@ -2504,6 +3242,7 @@ public:
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode,
                      const CefString& errorText, const CefString& failedUrl) override {
         if (!frame || !frame->IsMain() || errorCode == ERR_ABORTED || detached_.load(std::memory_order_acquire)) return;
+        if (tryFallbackPendingHttpsUpgrade(browser, failedUrl.ToString())) return;
         mainLoadFailed_ = true;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -2531,6 +3270,16 @@ public:
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadingStateChange) {
             callbacks_.onLoadingStateChange(isLoading, canGoBack, canGoForward);
         }
+    }
+
+    bool OnCertificateError(CefRefPtr<CefBrowser> browser,
+                            cef_errorcode_t cert_error,
+                            const CefString& request_url,
+                            CefRefPtr<CefSSLInfo> ssl_info,
+                            CefRefPtr<CefCallback> callback) override {
+        (void)cert_error; (void)ssl_info; (void)callback;
+        if (tryFallbackPendingHttpsUpgrade(browser, request_url.ToString())) return true;
+        return false;
     }
 
     // CefRequestHandler: all renderer lifecycle callbacks run on the browser UI thread.
@@ -2722,10 +3471,12 @@ public:
         bool is_download,
         const CefString& request_initiator,
         bool& disable_default_handling) override {
+        (void)browser; (void)frame; (void)is_navigation; (void)is_download;
+        (void)request_initiator; (void)disable_default_handling;
         std::lock_guard<std::mutex> lk(mu_);
         if (request && request->GetResourceType() == RT_MAIN_FRAME)
             snapshot_ = std::make_shared<RequestPrivacy>();
-        return new SafariumResourceRequestHandler(currentHost_, private_, snapshot_);
+        return new SafariumResourceRequestHandler(currentHost_, private_, snapshot_, pendingHttpsUpgrade_);
     }
 
     PagePrivacy pagePrivacy() const {
@@ -2736,6 +3487,46 @@ public:
 
 private:
     friend class CefWebTab;
+
+    bool tryFallbackPendingHttpsUpgrade(CefRefPtr<CefBrowser> browser, const std::string& failedUrl) {
+        if (!pendingHttpsUpgrade_ || !failedUrl.starts_with("https://")) return false;
+        std::string fallbackHttp;
+        std::string fallbackHost;
+        {
+            std::lock_guard lock(pendingHttpsUpgrade_->mutex);
+            if (!pendingHttpsUpgrade_->active) return false;
+            const std::string failedHost = sx::privacy::NormalizeHost(sx::privacy::ExtractHostFromURL(failedUrl));
+            if (failedHost != pendingHttpsUpgrade_->host && failedUrl != pendingHttpsUpgrade_->upgradedHttpsUrl)
+                return false;
+            fallbackHttp = pendingHttpsUpgrade_->originalHttpUrl;
+            fallbackHost = pendingHttpsUpgrade_->host;
+            pendingHttpsUpgrade_->active = false;
+        }
+        if (fallbackHttp.empty() || fallbackHost.empty()) return false;
+        sx::privacy::SXPrivacyEngine::Shared().AddSessionHTTPSFallbackHost(fallbackHost, private_);
+        if (browser) {
+            if (CefCurrentlyOn(TID_UI)) {
+                if (auto f = browser->GetMainFrame(); f && f->IsValid()) f->LoadURL(fallbackHttp);
+            } else {
+                class FallbackLoadTask final : public CefTask {
+                    CefRefPtr<CefBrowser> b_;
+                    std::string url_;
+                public:
+                    FallbackLoadTask(CefRefPtr<CefBrowser> b, std::string u) : b_(std::move(b)), url_(std::move(u)) {}
+                    void Execute() override {
+                        if (b_ && b_->IsValid()) {
+                            if (auto f = b_->GetMainFrame(); f && f->IsValid()) f->LoadURL(url_);
+                        }
+                    }
+                    IMPLEMENT_REFCOUNTING(FallbackLoadTask);
+                };
+                CefPostTask(TID_UI, new FallbackLoadTask(browser, fallbackHttp));
+            }
+        }
+        return true;
+    }
+
+    std::shared_ptr<PendingHttpsUpgradeState> pendingHttpsUpgrade_ = std::make_shared<PendingHttpsUpgradeState>();
     struct PendingPermission {
         std::optional<uint64_t> prompt;
         std::shared_ptr<std::function<void(bool)>> respond;
@@ -2829,12 +3620,10 @@ private:
                 shouldUnhide = true;
             } else {
                 tabActive_ = false;
-                if (!hasEverBeenActivated_) {
-                    shouldHide = true;
-                    if (!userMuted_) {
-                        autoMutedForBackgroundLoad_ = true;
-                        shouldAutoMute = true;
-                    }
+                shouldHide = !frameObserver_;
+                if (!hasEverBeenActivated_ && !userMuted_) {
+                    autoMutedForBackgroundLoad_ = true;
+                    shouldAutoMute = true;
                 }
             }
         }
@@ -2888,7 +3677,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(mu_);
             b = browser_;
-            active = tabActive_;
+            active = tabActive_ || bool(frameObserver_);
             if (!b) {
                 pendingBackgroundSnapshot_ = true;
                 return;
@@ -2934,6 +3723,7 @@ private:
     std::chrono::steady_clock::time_point tempSnapshotStartedAt_{};
     CefRefPtr<CefJSDialogCallback> pendingJsDialog_;
     CefRefPtr<CefFileDialogCallback> pendingFileDialog_;
+    CefRefPtr<CefRunContextMenuCallback> pendingContextMenu_;
     CefRefPtr<CefUnresponsiveProcessCallback> unresponsiveCallback_;
     bool userTerminatedRenderer_ = false;
     bool mainLoadFailed_ = false;
@@ -2943,13 +3733,15 @@ private:
     bool closed_ = false;
     const bool private_;
     WebTabCallbacks callbacks_;
-    WebTab::RawFrameObserver rawFrameObserver_;
+    WebTab::FrameObserver frameObserver_;
     CefRefPtr<CefBrowser> inspectedPage_;
     std::vector<uint8_t> pendingPixels_;
     lg::Image displayedFrame_;
     std::shared_ptr<lg::NativeImageSurface> pendingSurface_;
     int pendingW_ = 0;
     int pendingH_ = 0;
+    int pendingDirtyMinY_ = 0;
+    int consumedDirtyMinY_ = 0;
     bool frameDirty_ = false;
     bool navigationPendingCommit_ = false;
     bool holdDepartingFrame_ = false;
@@ -3310,8 +4102,12 @@ public:
     bool consumeFrame(lg::Image& outImage) override {
         return client_->consumeFrame(outImage);
     }
-    void setRawFrameObserver(RawFrameObserver observer) override {
-        client_->setRawFrameObserver(std::move(observer));
+    int lastPaintDirtyMinY() const override {
+        std::lock_guard<std::mutex> lk(client_->mu_);
+        return client_->consumedDirtyMinY_;
+    }
+    void setFrameObserver(FrameObserver observer) override {
+        client_->setFrameObserver(std::move(observer));
     }
     bool copyCurrentFrameBGRA(std::vector<uint8_t>& outBgra, int& outWidthPx, int& outHeightPx) const override {
         return client_->copyCurrentFrameBGRA(outBgra, outWidthPx, outHeightPx);
@@ -3769,11 +4565,79 @@ public:
     }
 
     void copySelection() override {
-        if (auto b = client_->browser()) { if (auto f = b->GetMainFrame()) f->Copy(); }
+        if (auto b = client_->browser()) {
+            if (auto f = b->GetFocusedFrame() ? b->GetFocusedFrame() : b->GetMainFrame()) f->Copy();
+        }
     }
 
     void pasteClipboard() override {
-        if (auto b = client_->browser()) { if (auto f = b->GetMainFrame()) f->Paste(); }
+        if (auto b = client_->browser()) {
+            if (auto f = b->GetFocusedFrame() ? b->GetFocusedFrame() : b->GetMainFrame()) f->Paste();
+        }
+    }
+
+    void pasteAndMatchStyle() override {
+        if (auto b = client_->browser(); b && b->GetHost()) {
+            const std::string plain = lg::getClipboardText();
+            if (!plain.empty()) {
+                CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+                params->SetString("text", plain);
+                b->GetHost()->ExecuteDevToolsMethod(0, "Input.insertText", params);
+                return;
+            }
+            if (auto f = b->GetFocusedFrame() ? b->GetFocusedFrame() : b->GetMainFrame()) f->Paste();
+        }
+    }
+
+    void copyImageAt(int x, int y) override {
+        auto b = client_->browser();
+        if (!b) return;
+        auto f = b->GetFocusedFrame() ? b->GetFocusedFrame() : b->GetMainFrame();
+        if (!f) return;
+        char js[640];
+        std::snprintf(js, sizeof(js),
+            "(async()=>{try{const el=document.elementFromPoint(%d,%d);"
+            "const img=el&&(el.tagName==='IMG'?el:el.closest&&el.closest('img'));"
+            "const src=img&&(img.currentSrc||img.src);if(!src)return;"
+            "const r=await fetch(src);const b=await r.blob();"
+            "let png=b;if(b.type!=='image/png'){const bmp=await createImageBitmap(b);"
+            "const c=document.createElement('canvas');c.width=bmp.width;c.height=bmp.height;"
+            "c.getContext('2d').drawImage(bmp,0,0);png=await new Promise(res=>c.toBlob(res,'image/png'));}"
+            "if(png&&navigator.clipboard&&window.ClipboardItem)"
+            "await navigator.clipboard.write([new ClipboardItem({'image/png':png})]);}catch(_){}})();", x, y);
+        f->ExecuteJavaScript(js, f->GetURL(), 0);
+    }
+
+    void executeContextMenuCommand(int commandId) override {
+        client_->executeContextMenuCommand(commandId);
+    }
+
+    void cancelContextMenu() override {
+        client_->cancelContextMenu();
+    }
+
+    void cutSelection() override {
+        if (auto b = client_->browser()) {
+            if (auto f = b->GetFocusedFrame() ? b->GetFocusedFrame() : b->GetMainFrame()) f->Cut();
+        }
+    }
+
+    void selectAll() override {
+        if (auto b = client_->browser()) {
+            if (auto f = b->GetFocusedFrame() ? b->GetFocusedFrame() : b->GetMainFrame()) f->SelectAll();
+        }
+    }
+
+    void undo() override {
+        if (auto b = client_->browser()) {
+            if (auto f = b->GetFocusedFrame() ? b->GetFocusedFrame() : b->GetMainFrame()) f->Undo();
+        }
+    }
+
+    void redo() override {
+        if (auto b = client_->browser()) {
+            if (auto f = b->GetFocusedFrame() ? b->GetFocusedFrame() : b->GetMainFrame()) f->Redo();
+        }
     }
 
     bool showDevTools(int inspectX, int inspectY, DevToolsDock dock) override {
@@ -3878,7 +4742,6 @@ private:
     CefRefPtr<PageReplies> replies_;
     CefRefPtr<CefRegistration> registration_;
     bool closed_ = false;
-    bool muted_ = false;
     bool suppressViewportOverlay_ = false;
     bool pinchActive_ = false;
     bool pinchReachedZoomThreshold_ = false;
@@ -3887,17 +4750,28 @@ private:
 
 } // namespace
 
+const std::string& readerFontScript() {
+    static const auto fonts = installPageFont("SafariumReader", lg::embedded_font::NotoSerif_Variable_ttf, "100 900");
+    return fonts;
+}
+
 int WebEngine::executeSubprocess(int argc, char** argv, void* sandbox) {
 #if defined(_WIN32)
+    auto cmd = CefCommandLine::CreateCommandLine();
+    cmd->InitFromString(GetCommandLineW());
+    initRenderPrivacyFromCommandLine(cmd);
     CefMainArgs mainArgs(GetModuleHandle(nullptr));
     CefRefPtr<CefApp> app = makeCefRenderApp();
     return CefExecuteProcess(mainArgs, app, sandbox);
 #elif !defined(__APPLE__)
+    auto cmd = CefCommandLine::CreateCommandLine();
+    cmd->InitFromArgv(argc, argv);
+    initRenderPrivacyFromCommandLine(cmd);
     CefMainArgs mainArgs(argc, argv);
     CefRefPtr<CefApp> app = makeCefRenderApp();
     return CefExecuteProcess(mainArgs, app, sandbox);
 #else
-    (void)argc; (void)argv;
+    (void)argc; (void)argv; (void)sandbox;
     return -1;
 #endif
 }
@@ -3951,6 +4825,7 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
         std::lock_guard<std::mutex> lk(cfg.mu);
         cfg.privacy = privacyEngine;
         cfg.downloadsDir = downloadsDir;
+        sx::privacy::SXPrivacyEngine::Shared().UpdatePolicy(buildPolicySnapshot(cfg.settings));
     }
 
 
@@ -4046,15 +4921,23 @@ bool WebEngine::initialize(int argc, char** argv, void* sandbox,
     }
 
     initialized_ = true;
+#ifdef __APPLE__
+    macPumpActive.store(true, std::memory_order_release);
+#endif
     applySettings(engineConfig().settings);
 #ifdef __APPLE__
     extensions::ready();
+    scheduleMacMessagePumpWork(0);
 #endif
     return true;
 }
 
 void WebEngine::shutdown() {
     if (!initialized_) return;
+#ifdef __APPLE__
+    macPumpActive.store(false, std::memory_order_release);
+    cancelMacPumpTimer();
+#endif
 #ifdef _WIN32
     messagePumpThread.store(0, std::memory_order_relaxed);
 #endif
@@ -4114,9 +4997,12 @@ void WebEngine::pumpMessageLoop() {
         immediatePumpPending.store(true, std::memory_order_release);
         return;
     }
+#ifdef __APPLE__
+    cancelMacPumpTimer();
+#endif
     pumping = true;
     // Drain chained compositor IPC in the source runtime's 4 ms / 6 slice
-    // budget. A Windows timer wakes the loop for short compositor deadlines.
+    // budget. Platform timers wake the loop for compositor deadlines.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
     int slices = 0;
     do {
@@ -4126,7 +5012,20 @@ void WebEngine::pumpMessageLoop() {
     } while (immediatePumpPending.load(std::memory_order_acquire) && slices < 6 &&
              std::chrono::steady_clock::now() < deadline);
     pumping = false;
-#ifndef __APPLE__
+#ifdef __APPLE__
+    if (macPumpActive.load(std::memory_order_acquire)) {
+        if (immediatePumpPending.load(std::memory_order_acquire)) {
+            scheduleMacMessagePumpWork(0);
+        } else if (outstandingBrowsers.load(std::memory_order_relaxed) > 0) {
+            bool hasTimer = false;
+            {
+                std::lock_guard<std::mutex> lk(macTimerMutex);
+                hasTimer = (macPumpTimer != nullptr && CFRunLoopTimerIsValid(macPumpTimer));
+            }
+            if (!hasTimer) scheduleMacMessagePumpWork(1000);
+        }
+    }
+#else
     if (extensionAdmin) extensionAdmin->advance();
 #endif
 }
@@ -4207,7 +5106,7 @@ static void SXDisableChromiumAutofillInContext(CefRefPtr<CefRequestContext> ctx)
   setFalse("payments.can_make_payment_enabled");
 }
 
-static void applyPreferences(CefRefPtr<CefRequestContext> context, const BrowserSettingsData& s) {
+static void applyPreferences(CefRefPtr<CefRequestContext> context, const BrowserSettingsData& s, bool isPrivate) {
     if (!context) return;
     SXDisableChromiumAutofillInContext(context);
     auto set = [&](const char* name, auto value) {
@@ -4221,6 +5120,7 @@ static void applyPreferences(CefRefPtr<CefRequestContext> context, const Browser
     set("privacy_sandbox.m1.topics_enabled", false);
     set("privacy_sandbox.m1.fledge_enabled", false);
     set("privacy_sandbox.m1.ad_measurement_enabled", false);
+    set("net.network_prediction_options", isPrivate ? 2 : 0);
     set("extensions.ui.developer_mode", s.devAllowUnsigned);
     set("safebrowsing.enabled", s.fraudulentWebsiteWarning);
     set("webkit.webprefs.minimum_font_size", s.minFontEnabled ? BrowserSettingsData::fontSizes[s.minFontSize] : 0);
@@ -4233,15 +5133,52 @@ static void applyPreferences(CefRefPtr<CefRequestContext> context, const Browser
     set("webrtc.ip_handling_policy", s.hideIPAddressFromTrackers ? "default_public_interface_only" : "default");
 }
 
+static void broadcastPrivacyConfigToClients(const sx::privacy::PolicySnapshot& snap, bool onlyPrivate = false) {
+    std::vector<CefRefPtr<SafariumCefClient>> clients;
+    {
+        std::lock_guard lock(liveClientsMutex);
+        clients.reserve(liveClients.size());
+        for (auto* raw : liveClients) {
+            if (!raw) continue;
+            if (onlyPrivate && !raw->isPrivateClient()) continue;
+            clients.emplace_back(raw);
+        }
+    }
+    for (auto& c : clients) c->pushPrivacyConfig(snap);
+}
+
 void WebEngine::applySettings(const BrowserSettingsData& settings) {
     auto& cfg = engineConfig();
     {
         std::lock_guard lock(cfg.mu);
         cfg.settings = settings;
     }
+    auto snap = sx::privacy::SXPrivacyEngine::Shared().UpdatePolicy(buildPolicySnapshot(settings));
     if (!initialized_) return;
-    applyPreferences(CefRequestContext::GetGlobalContext(), settings);
-    applyPreferences(cfg.privateContext, settings);
+    applyPreferences(CefRequestContext::GetGlobalContext(), settings, false);
+    applyPreferences(cfg.privateContext, settings, true);
+    if (snap) broadcastPrivacyConfigToClients(*snap, false);
+}
+
+void WebEngine::allowInsecureHTTPForHost(const std::string& host, bool isPrivate) {
+    sx::privacy::SXPrivacyEngine::Shared().AllowInsecureHTTPForHost(host, isPrivate);
+}
+
+void WebEngine::resetPrivateSession() {
+    auto& engine = sx::privacy::SXPrivacyEngine::Shared();
+    engine.ResetIncognitoState();
+    std::erase_if(sessionPermissions, [](const auto& kv) { return std::get<1>(kv.first); });
+    if (!initialized_) return;
+    auto& cfg = engineConfig();
+    CefRefPtr<CefRequestContext> oldPrivate;
+    {
+        std::lock_guard lock(cfg.mu);
+        oldPrivate.swap(cfg.privateContext);
+    }
+    if (oldPrivate) {
+        if (auto cm = oldPrivate->GetCookieManager(nullptr)) cm->DeleteCookies("", "", nullptr);
+    }
+    if (auto snap = engine.Snapshot()) broadcastPrivacyConfigToClients(*snap, true);
 }
 
 void WebEngine::setDownloadsDirectory(const std::string& dir) {
@@ -4258,13 +5195,20 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
     CefRefPtr<CefRequestContext> context;
     if (callbacks.privateMode && !callbacks.extensionPopup) {
         auto& cfg = engineConfig();
-        if (!cfg.privateContext) {
-            CefRequestContextSettings options;
-            cfg.privateContext = CefRequestContext::CreateContext(options, nullptr);
-            if (!cfg.privateContext) return nullptr;
-            applyPreferences(cfg.privateContext, cfg.settings);
+        BrowserSettingsData settingsCopy;
+        bool created = false;
+        {
+            std::lock_guard lock(cfg.mu);
+            if (!cfg.privateContext) {
+                CefRequestContextSettings options;
+                cfg.privateContext = CefRequestContext::CreateContext(options, nullptr);
+                settingsCopy = cfg.settings;
+                created = static_cast<bool>(cfg.privateContext);
+            }
+            context = cfg.privateContext;
         }
-        context = cfg.privateContext;
+        if (!context) return nullptr;
+        if (created) applyPreferences(context, settingsCopy, true);
     }
     CefRefPtr<CefDictionaryValue> extraInfo = CefDictionaryValue::Create();
 #ifdef __APPLE__
@@ -4283,6 +5227,8 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
         extraInfo->SetBool("sx_active_tab_loading", popup->loading);
         extraInfo->SetInt("sx_host_win_width", popup->width);
         extraInfo->SetInt("sx_host_win_height", popup->height);
+    } else if (auto snap = sx::privacy::SXPrivacyEngine::Shared().Snapshot()) {
+        populatePrivacyExtraInfo(extraInfo, *snap, callbacks.privateMode);
     }
     const int displayHz = tabWindowRefreshRate(callbacks.displayWindow ? callbacks.displayWindow() : 0);
     CefRefPtr<SafariumCefClient> client =

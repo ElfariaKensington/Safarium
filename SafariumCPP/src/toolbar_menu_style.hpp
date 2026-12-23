@@ -5,26 +5,38 @@ namespace safarium {
 
 enum class OverlayMaterial { Panel, Menu };
 
-// Decode the PQ references relative to 203 nit white. After the glass shader's
-// luminance compression a white page should give ~15 nits for a panel
-// and ~40 nits for a menu. Keep the sampled hue over colored chrome.
+// Translucent dark Liquid Glass for popovers and context menus: preserves background
+// colors and shapes through medium-soft popover blur while keeping light ink crisp.
 inline void applyDarkOverlayGlass(const lg::ElementContext& ctx, lg::GlassStyleOverride& glass,
                                   OverlayMaterial material) {
     if (!ctx.darkMode) return;
     const bool menu = material == OverlayMaterial::Menu;
-    glass.faceBlack = menu ? .116f : .11f;
-    glass.faceWhite = menu ? 1.f : .64f;
-    glass.maxLuma = menu ? .412f : .285f;
-    glass.saturation = (menu ? 1.42f : 1.33f) * ctx.optSaturation;
-    glass.rimHighlightAmount = (menu ? .29f : .22f) * ctx.optRim;
-    glass.fillColor = menu ? lg::Vec4::rgba(.24f, .255f, .29f, .25f)
-                           : lg::Vec4::rgba(.15f, .16f, .208f, .34f);
+    glass.blurMix = lg::clampf(.97f * ctx.optBlur, 0.f, 1.f);
+    glass.faceBlack = .06f;
+    glass.faceWhite = menu ? .80f : .78f;
+    glass.maxLuma = menu ? .46f : .44f;
+    glass.saturation = (menu ? 1.50f : 1.48f) * ctx.optSaturation;
+    glass.bleedAmount = .30f * ctx.optRefract;
+    glass.rimHighlightAmount = (menu ? .34f : .30f) * ctx.optRim;
+    glass.fillColor = menu ? lg::Vec4::rgba(.13f, .14f, .17f, .18f)
+                           : lg::Vec4::rgba(.12f, .13f, .16f, .19f);
     glass.fillColor->w = lg::clampf(glass.fillColor->w * ctx.optFillAlpha, 0.f, .95f);
 }
 
 inline void applyToolbarMenuStyle(lg::ElementContext& ctx, lg::GlassStyleOverride& glass,
                                   OverlayMaterial material = OverlayMaterial::Panel) {
-    if (!ctx.darkMode) return;
+    const bool menu = material == OverlayMaterial::Menu;
+    if (!ctx.darkMode) {
+        glass.blurMix = lg::clampf(.97f * ctx.optBlur, 0.f, 1.f);
+        glass.faceBlack = .18f;
+        glass.faceWhite = 1.f;
+        glass.maxLuma = 1.f;
+        glass.saturation = 1.54f * ctx.optSaturation;
+        glass.bleedAmount = .26f * ctx.optRefract;
+        glass.rimHighlightAmount = .70f * ctx.optRim;
+        glass.fillColor = lg::Vec4::rgba(1.f, 1.f, 1.f, lg::clampf((menu ? .20f : .22f) * ctx.optFillAlpha, 0.f, .95f));
+        return;
+    }
     applyDarkOverlayGlass(ctx, glass, material);
     ctx.optShadow *= .60f;
     static const auto darkMenu = [] {
@@ -59,14 +71,13 @@ inline void finishDarkPopover(const lg::ElementContext& ctx, lg::DrawList& out, 
     if (first >= out.glassOverlay.size()) return;
     auto& panel = out.glassOverlay[first];
     if (!panel.darkMode || !panel.menuSurface || panel.shapeCount != 2) return;
-    // Use the shorter popover blur so the page color stays near the
-    // bottom of the toolbar. Match the arrow used by arrowHairline.
-    panel.menuSurface = 2u;
+    // Match the arrow used by arrowHairline while retaining menuSurface == 1u
+    // (all menuSurface overlays now route through the tighter popover blur).
+    panel.menuSurface = 1u;
     const float scale = panel.shapes[1].hy / 10.f;
     panel.shapes[1].hx = 10.f * scale;
     panel.mergeSmoothness = 4.95f * scale;
-    panel.refractionAmount *= .25f;
-    panel.bleedAmount *= .5f;
+    panel.refractionAmount *= .75f;
 
     // Dark glass supplies the inner glint only. Use the same continuous
     // corners for the outer hairline, leaving the arrow's base open.
@@ -77,7 +88,7 @@ inline void finishDarkPopover(const lg::ElementContext& ctx, lg::DrawList& out, 
     const auto box = lg::Rect{body.cx - body.hx, body.cy - body.hy, body.hx*2, body.hy*2}.inset(-line);
     const float left = arrow.cx - 16.f * scale, right = arrow.cx + 16.f * scale;
     const bool down = arrow.radius < -1.5f;
-    const float opacity = .85f * (1.f - panel.transparency) * lg::clampf(ctx.optRim, 0.f, 1.f);
+    const float opacity = .58f * (1.f - panel.transparency) * lg::clampf(ctx.optRim, 0.f, 1.f);
     auto stroke = [&](lg::Vec4 clip) {
         out.uiOverlayRects.push_back(lg::makeRectCmd(ctx, box, body.radius + line, {},
             lg::Vec4::hex(0, opacity), line, {}, 0, 0, clip, -1));
@@ -112,7 +123,7 @@ inline lg::ElementContext contextMenuAppearance(lg::ElementContext ctx) {
         dark.darkMode = true;
         applyDarkOverlayGlass(dark, custom.globalGlass, OverlayMaterial::Menu);
         custom.globalGlass.cornerRadius = 13.f;
-        custom.globalGlass.rimHighlightAmount = .19f;
+        custom.globalGlass.rimHighlightAmount = .28f;
         custom.theme.textPrimary = lg::Vec4::hex(0xffffff, .85f);
         custom.theme.separator = lg::Vec4::hex(0xffffff, .16f);
         return custom;
@@ -125,7 +136,6 @@ inline lg::ElementContext contextMenuAppearance(lg::ElementContext ctx) {
 // A picker is drawn by its parent button. Apply the menu appearance to
 // just its dropdown layer, leaving the button and the sheet underneath alone.
 inline void finishMenuOverlays(const lg::ElementContext& ctx, lg::DrawList& out) {
-    if (!ctx.darkMode) return;
     const auto menu = static_cast<uint8_t>(lg::DrawList::OverlayLayer::Menu);
     const auto borderStart = out.uiOverlayRects.size();
     const size_t count = out.overlayStarts.size();
@@ -136,8 +146,10 @@ inline void finishMenuOverlays(const lg::ElementContext& ctx, lg::DrawList& out)
             lg::DrawList::OverlayStart{out.glassOverlay.size(), borderStart, out.texts.size()};
         if (start.glass == end.glass) continue;
         auto& panel = out.glassOverlay[start.glass];
-        if (!panel.menuSurface || panel.shapeCount != 1) continue;
-        const auto appearance = contextMenuAppearance(ctx);
+        if (!panel.darkMode || !panel.menuSurface || panel.shapeCount != 1) continue;
+        lg::ElementContext darkCtx = ctx;
+        darkCtx.darkMode = true;
+        const auto appearance = contextMenuAppearance(darkCtx);
         if (appearance.custom) lg::applyGlassOverride(panel, appearance.custom->globalGlass);
         panel.shadowAlpha = .235f * ctx.optShadow;
         panel.darkMode = 1;
@@ -165,25 +177,24 @@ inline void finishMenuOverlays(const lg::ElementContext& ctx, lg::DrawList& out)
 
 inline void openWebMenu(lg::ContextMenu& menu, std::vector<lg::ContextMenu::Item> items,
                         lg::Vec2 point, lg::Vec2 viewport, bool dark, lg::Renderer* renderer) {
-    if (!dark) {
-        menu.open(point, std::move(items), viewport.x, viewport.y);
-        return;
-    }
-    // Account for the glyph atlas padding in the leading inset and grow
-    // beyond the compact width for longer commands.
+    // Size web context menus adaptively to their actual items in both light and dark modes.
     const auto saved = menu.style;
-    menu.style.indentWidth = .5f;
-    menu.style.disabledTextColor = lg::Vec4::hex(0xffffff, .24f);
+    if (dark) {
+        menu.style.indentWidth = .5f;
+        menu.style.disabledTextColor = lg::Vec4::hex(0xffffff, .24f);
+    }
     float width = 178.f;
     for (auto& item : items) {
         if (item.isSeparator()) continue;
-        item.indentationLevel = 1;
+        if (dark) item.indentationLevel = 1;
         if (renderer) {
             const float label = renderer->measureTextWidth(item.label, menu.style.fontSize, menu.style.fontWeight);
-            width = std::max(width, std::ceil(label) + (item.children.empty() ? 34.f : 50.f));
+            width = std::max(width, std::ceil(label) + (item.children.empty() ? 34.f : 52.f));
+        } else {
+            width = std::max(width, float(item.label.size()) * 7.2f + (item.children.empty() ? 34.f : 52.f));
         }
     }
-    menu.open(point, std::move(items), viewport.x, viewport.y, true, width);
+    menu.open(point, std::move(items), viewport.x, viewport.y, true, std::min(width, 320.f));
     menu.style = saved;
 }
 

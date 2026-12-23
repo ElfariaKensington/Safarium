@@ -35,6 +35,7 @@
 #include "download_flight.hpp"
 #include "web_engine.hpp"
 #include "tab_thumbnail_cache.hpp"
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -97,6 +98,7 @@ struct WebTabSlot {
     lg::Image thumbnail;
     std::string persistedThumbnailUrl;
     PageViewport viewport;
+    safarium::OverlayChromeKeeper overlayChrome;
     bool pinchMetricsPending = false;
     lg::Vec4 pageBackground{};
     float viewportScale = 1, scrollX = 0, maxScrollX = -1;
@@ -113,6 +115,7 @@ struct WebTabSlot {
     float estimatedProgress = 1.f;
     bool canGoBack = false;
     bool canGoForward = false;
+    bool openedFromLink = false;
     bool muted = false;
     bool audible = false;
     double bgSnapshotDueAt = 0.0;
@@ -235,7 +238,10 @@ public:
     void onInput(const lg::InputEvent& ev) override;
     void tick(float dt) override;
     void buildDrawList(lg::DrawList& out, lg::Renderer& renderer) override;
+    void wakeDisplay();
+    void updateDisplayIdleState();
     bool isEmptyTitlebar(float x, float y) const override;
+    bool isMaximizeButton(float x, float y) const override;
 
     void openInitialTabs(bool restore, std::string sourcePage = {});
     void openDefaultPage(const std::string& choice, const std::string& sourcePage = {});
@@ -296,6 +302,8 @@ public:
     bool isTabOverviewOpen() const { return tabOverviewOpen_; }
     bool isPrivateMode() const { return privateMode_; }
     bool isPrivateWindowLocked() const { return privateLocked_; }
+    bool hasActiveFullscreenVideoSession() const;
+    void syncWindowTitle();
     int zoomPercent() const { return zoomPercent_; }
     const std::string& bookmarkSearchQuery() const { return bookmarkSearchEdit_.text; }
     const std::string& historySearchQuery() const { return historySearchEdit_.text; }
@@ -383,7 +391,8 @@ private:
     bool singleTabPopupReady_ = false;
     bool singleTabGhosted_ = false;
     SafariumApp* hoveredDropTarget_ = nullptr;
-    void syncSingleTabDrag();
+    float singleTabFade_ = 0;
+    void syncSingleTabDrag(float dt);
     void syncCrossWindowTabDrag();
     void clearHoveredDropTarget(bool animateClose = true);
     void restoreSingleTabWindow();
@@ -452,6 +461,7 @@ private:
     std::optional<lg::DeviceAuthCapabilities> privatePreferenceCaps_;
     lg::SecureTextField privatePassword_;
     BrowserAlert privatePreferenceAlert_;
+    BrowserAlert httpWarningAlert_;
     lg::Rect privateLockBadge_, privateLockAction_;
     TimedFloat privateLockEntrance_, privateLockExit_;
     float privatePasswordShake_ = 0.f;
@@ -511,6 +521,8 @@ private:
     lg::ContextMenu shareMenu_{};
     std::string lastSharedUrl_;
     WebContextMenuParams webContextParams_{};
+    std::unordered_map<int, int> webCefMenuCommands_;
+    std::unordered_map<int, std::pair<std::string, std::string>> webExtMenuCommands_;
     WebJsDialogRequest jsDialogReq_{};
     uint64_t jsDialogSlotId_ = 0;
     std::deque<std::pair<uint64_t, WebJsDialogRequest>> pendingJsDialogs_;
@@ -534,6 +546,7 @@ private:
     std::unique_ptr<FullscreenHost> fullscreenHost_;
     void ensureFullscreenHost();
     uint64_t nextTabSlotId_ = 1;
+    uint64_t unvisitedChildTabChainEndId_ = 0;
     std::unordered_map<std::string, lg::Image> images_;
     std::set<std::string> lightBackedIcons_;
     std::unordered_map<std::string, TouchArtwork> touchArtwork_;
@@ -565,6 +578,8 @@ private:
     float vpW_ = Metrics::kWindowDefaultW;
     float vpH_ = Metrics::kWindowDefaultH;
     float time_ = 0.0f;
+    std::chrono::steady_clock::time_point lastTickWallClock_{};
+    bool idleSleepRequested_ = false;
     float scrollY_ = 0.0f;
     lg::Vec2 mouse_{0.0f, 0.0f};
     bool pointerDown_ = false;
@@ -610,7 +625,18 @@ private:
     lg::Rect overviewPageRect() const;
     void closeOverviewSelecting(int index, std::optional<float> velocity = std::nullopt);
     void startOverviewTransition(bool open, bool snap, std::optional<float> velocity);
-    struct PageSnapshot { uint64_t slot; int entry; lg::Image image; lg::Vec2 size; lg::Vec4 background{}; };
+    enum class NativePreview { none, start, history };
+    struct PageSnapshot {
+        uint64_t slot;
+        int entry;
+        lg::Image image;
+        lg::Vec2 size;
+        lg::Vec4 background{};
+        std::string url;
+        NativePreview native = NativePreview::none;
+    };
+    void appendPage(lg::DrawList&, const lg::DrawList&, lg::Rect, lg::Vec4, float) const;
+    void drawNativePreview(NativePreview, lg::ElementContext, lg::DrawList&, lg::Renderer&);
     std::vector<PageSnapshot> snapshots_;
     PageSnapshot swipeDestination_{};
     lg::Image swipeShadowImage_;
@@ -655,6 +681,7 @@ private:
     lg::Rect bookmarkSearchRect_{};
     BookmarkShelf bookmarkTopics_, bookmarkRecent_;
     std::vector<std::pair<int, lg::Rect>> sidebarCloseBtnRects_;
+    std::vector<std::pair<int, lg::Rect>> sidebarAudioBtnRects_;
     lg::Rect sidebarBackBtnRect_{};
     lg::Rect sidebarMoreBtnRect_{};
     int sidebarHeaderPress_ = 0;
@@ -912,9 +939,13 @@ private:
     };
     std::vector<AddressRow> addressRows_;
     int addressSelected_ = 0;
+    int addressHovered_ = -1;
     std::string addressQuery_;
+    std::string addressUserTyped_;
+    bool addressSuppressAutoTopHit_ = false;
     lg::Vec2 addressLastPointer_{};
     void updateAddressSuggestions(const std::string& text);
+    void applyAddressSuggestionAutoFill(int index, bool explicitMove);
     std::vector<ReadingItem> addressReadingList() const;
     float addressFavoritesRows() const;
     void updateAddressFavoritesHeight();
@@ -1008,6 +1039,8 @@ private:
     void openLinkInTab(uint64_t opener, const std::string& url, bool activate = true);
     void reloadTabs(bool ignoreCache = false);
     int findTabIndexBySlotId(uint64_t slotId) const;
+    bool canSwipeBackToClose(const WebTabSlot& slot) const;
+    int swipeBackCloseDestinationTab(int idx) const;
     void updateTabAudioIndicator(int idx);
     void openWebContextMenu(const WebContextMenuParams& params);
     void ensureWebTabFor(int index, const std::string& url);
@@ -1024,6 +1057,7 @@ private:
     float currentSidebarProgress() const;
     float currentSidebarVisibleW() const;
     lg::Rect contentBounds() const;
+    float applicationMenuBarTop() const override;
     float chromeBottom() const;
     float pageTop() const;
     lg::Rect webBounds(bool targetLayout = false) const;

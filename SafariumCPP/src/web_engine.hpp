@@ -37,15 +37,41 @@ struct WebDownloadUpdate {
     std::function<void()> cancel;
 };
 
+enum class WebMediaType {
+    None = 0,
+    Image,
+    Video,
+    Audio,
+    Canvas,
+    File,
+    Plugin
+};
+
+struct WebCustomMenuItem {
+    int commandId = 0;
+    std::string label;
+    bool enabled = true;
+    bool checked = false;
+    bool separator = false;
+    std::vector<WebCustomMenuItem> children;
+};
+
 struct WebContextMenuParams {
     int x = 0;
     int y = 0;
+    std::string pageUrl;
+    std::string frameUrl;
     std::string linkUrl;
     std::string sourceUrl;
     std::string selectionText;
+    WebMediaType mediaType = WebMediaType::None;
+    uint32_t mediaStateFlags = 0;
+    uint32_t editStateFlags = 0xFFFFFFFFu;
     bool isEditable = false;
+    bool isSubframe = false;
     bool canGoBack = false;
     bool canGoForward = false;
+    std::vector<WebCustomMenuItem> customItems;
 };
 
 enum class WebJsDialogType {
@@ -78,6 +104,9 @@ struct PagePrivacy {
     std::vector<Tracker> trackers;
     int blocked = 0;
     int stripped = 0;
+    int cookies = 0;
+    int fingerprints = 0;
+    int bounces = 0;
     bool upgraded = false;
 };
 
@@ -95,6 +124,7 @@ struct PageViewport {
     float x = 0, y = 0, contentHeight = 0, height = 0, scale = 1;
     bool innerUp = false, innerDown = false, left = false, right = false;
     bool consumesPinch = false, pinching = false, hasInnerMetrics = false;
+    bool viewportOverlay = false;
 };
 
 struct NativeVideoEvent {
@@ -174,8 +204,10 @@ public:
 
     virtual void resize(int widthPt, int heightPt, float scaleFactor) = 0;
     virtual bool consumeFrame(lg::Image& outImage) = 0;
-    using RawFrameObserver = std::function<void(const uint8_t* bgra, int widthPx, int heightPx)>;
-    virtual void setRawFrameObserver(RawFrameObserver) {}
+    virtual int lastPaintDirtyMinY() const { return 0; }
+    using FrameObserver = std::function<void(const uint8_t* bgra, int widthPx, int heightPx,
+                                             std::shared_ptr<lg::NativeImageSurface> surface)>;
+    virtual void setFrameObserver(FrameObserver) {}
     virtual bool copyCurrentFrameBGRA(std::vector<uint8_t>& outBgra, int& outWidthPx, int& outHeightPx) const {
         outBgra.clear(); outWidthPx = outHeightPx = 0; return false;
     }
@@ -245,6 +277,14 @@ public:
     virtual void respondToFileDialog(const std::vector<std::string>& filePaths) = 0;
     virtual void copySelection() = 0;
     virtual void pasteClipboard() = 0;
+    virtual void pasteAndMatchStyle() { pasteClipboard(); }
+    virtual void copyImageAt(int, int) {}
+    virtual void executeContextMenuCommand(int) {}
+    virtual void cancelContextMenu() {}
+    virtual void cutSelection() {}
+    virtual void selectAll() {}
+    virtual void undo() {}
+    virtual void redo() {}
     virtual void clearDevToolsOverlay() = 0;
     virtual bool showDevTools(int, int, DevToolsDock) { return false; }
     virtual bool devToolsReady() const { return false; }
@@ -277,6 +317,8 @@ public:
     lg::Image decodeFavicon(const std::vector<uint8_t>& png, bool& needsLightBacking, TouchArtwork* artwork = nullptr) const;
 
     void applySettings(const BrowserSettingsData& settings);
+    void allowInsecureHTTPForHost(const std::string& host, bool isPrivate);
+    void resetPrivateSession();
     void setDownloadsDirectory(const std::string& dir);
     using ExtensionCompletion = std::function<void(bool, std::string)>;
     void loadUnpackedExtension(const std::string& directory, ExtensionCompletion done);

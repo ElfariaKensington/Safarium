@@ -605,6 +605,60 @@ int main() {
     check(report.summary().trackersPrevented == 0, "Clear recent privacy events");
 
     {
+        // Verify non-web scheme rejection, visit deduplication, strict owner naming, and SXPrivacyEngine policy/session isolation.
+        report.clearReport(0);
+        const int baseVisits = report.summary().websitesVisited;
+        report.recordPageVisit("safarium:start");
+        report.recordPageVisit("about:blank");
+        report.recordPageVisit("file:///tmp/index.html");
+        report.recordPageVisit("chrome-extension://abcdef/popup.html");
+        report.recordPageVisit("data:text/html,hello");
+        report.recordPageVisit("javascript:void(0)");
+        check(report.summary().websitesVisited == baseVisits, "Internal and non-web schemes never pollute page visits");
+
+        report.recordEvent("trackerBlocked", "one.sub.customtracker.example", "two.sub.customtracker.example", "analytics");
+        const auto customSummary = report.summary();
+        check(!customSummary.topTrackers.empty() &&
+              customSummary.topTrackers.front().host == "customtracker.example" &&
+              customSummary.topTrackers.front().tracker.owner == "Customtracker",
+              "Unmatched tracker owner derives capitalized registrable domain label");
+        report.clearReport(0);
+
+        auto& core = sx::privacy::SXPrivacyEngine::Shared();
+        sx::privacy::PolicySnapshot pol;
+        pol.content_blockers_disabled_hosts.insert("WWW.Paused.Example.");
+        pol.microphone_allowed_hosts.insert("https://www.Meet.Example:443/room");
+        auto snap = core.UpdatePolicy(std::move(pol));
+        check(snap && !snap->IsSiteProtectionEnabled("paused.example") &&
+              snap->IsSiteProtectionEnabled("active.example") &&
+              snap->content_blockers_disabled_hosts.count("paused.example") == 1,
+              "Pure-C++ UpdatePolicy normalizes per-site host sets");
+        check(report.sanitizeURL("http://paused.example/?utm_source=ad&ok=1", true, true, false, false) ==
+              "http://paused.example/?utm_source=ad&ok=1",
+              "Paused site protections skip HTTPS upgrade and param stripping");
+
+        const auto normalSaltBefore = core.NormalSessionSalt();
+        const auto incogSaltBefore = core.IncognitoSessionSalt();
+        core.AllowInsecureHTTPForHost("normal-http.example", false);
+        core.AllowInsecureHTTPForHost("private-http.example", true);
+        check(core.IsHostAllowedInsecureHTTP("normal-http.example", false) &&
+              !core.IsHostAllowedInsecureHTTP("normal-http.example", true) &&
+              core.IsHostAllowedInsecureHTTP("private-http.example", true) &&
+              !core.IsHostAllowedInsecureHTTP("private-http.example", false),
+              "Normal and private HTTP exceptions are strictly isolated");
+        core.ResetIncognitoState();
+        check(core.NormalSessionSalt() == normalSaltBefore &&
+              core.IncognitoSessionSalt() != incogSaltBefore &&
+              core.IsHostAllowedInsecureHTTP("normal-http.example", false) &&
+              !core.IsHostAllowedInsecureHTTP("private-http.example", true),
+              "ResetIncognitoState rotates incognito salt and wipes private HTTP state without touching normal session");
+        core.ResetNormalHTTPState();
+        check(!core.IsHostAllowedInsecureHTTP("normal-http.example", false),
+              "ResetNormalHTTPState clears normal HTTP exceptions");
+        core.UpdatePolicy(sx::privacy::PolicySnapshot{});
+    }
+
+    {
         BookmarksStore entries;
         const auto url = "https://imports.example/path?a=1&b=2";
         const auto count = entries.inFolder("Favorites").size();

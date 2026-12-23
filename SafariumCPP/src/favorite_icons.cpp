@@ -27,6 +27,25 @@ bool readArtwork(const Json& meta, TouchArtwork& art) {
     return true;
 }
 
+bool loadArtwork(const fs::path& directory, const std::string& domain, TouchArtwork& artwork, lg::Image& image) {
+    Json meta;
+    TouchArtwork candidate;
+    if (!Json::loadFile((directory / (domain + ".meta.json")).string(), meta) ||
+        !readArtwork(meta, candidate)) return false;
+    lg::Image icon;
+    if (meta.get("hasTouchIcon").asBool()) {
+        icon = lg::loadImageFile((directory / (domain + ".png")).string());
+        if (!icon || !isTouchArtworkSize(icon.width(), icon.height())) return false;
+    }
+    artwork = candidate;
+    image = std::move(icon);
+    return true;
+}
+
+fs::path bundledArtworkDir() {
+    return BrowserSettingsStore::componentsDir() / "FavoriteArtwork";
+}
+
 bool saveIcon(const fs::path& dir, const std::string& domain, const std::vector<uint8_t>& bytes) {
     std::error_code ec;
     fs::create_directories(dir, ec);
@@ -71,6 +90,7 @@ void SafariumApp::requestDomainFavicon(const std::string& url, const std::string
             profile_->sharedImages["ico:" + domain] = images_["ico:" + domain];
             if (lightBackedIcons_.contains(domain)) profile_->sharedLightBackedIcons.insert(domain);
             saveIcon(iconDir("Favicons"), domain, png);
+            wakeDisplay();
         }
     }, true);
 }
@@ -87,6 +107,25 @@ void SafariumApp::loadFavoriteIcons() {
         if ((!favorite.url.starts_with("http://") && !favorite.url.starts_with("https://")) ||
             host.empty() || host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-_") != std::string::npos ||
             touchArtwork_.contains(host) || requestedTouchIcons_.contains(host)) continue;
+        auto storeArtwork = [&](const TouchArtwork& art, const lg::Image& icon) {
+            touchArtwork_[host] = art;
+            profile_->sharedTouchArtwork[host] = art;
+            if (icon) {
+                images_["touch:" + host] = icon;
+                profile_->sharedImages["touch:" + host] = icon;
+            } else {
+                images_.erase("touch:" + host);
+                profile_->sharedImages.erase("touch:" + host);
+            }
+        };
+        TouchArtwork bundled;
+        lg::Image bundledIcon;
+        // The default Favorites use the same artwork in both desktop shells.
+        // A previously fetched favicon or failed cache entry must not mask it.
+        if (loadArtwork(bundledArtworkDir(), host, bundled, bundledIcon)) {
+            storeArtwork(bundled, bundledIcon);
+            continue;
+        }
         if (auto artIt = profile_->sharedTouchArtwork.find(host); artIt != profile_->sharedTouchArtwork.end()) {
             touchArtwork_[host] = artIt->second;
             if (auto imgIt = profile_->sharedImages.find("touch:" + host); imgIt != profile_->sharedImages.end()) {
@@ -95,27 +134,11 @@ void SafariumApp::loadFavoriteIcons() {
             continue;
         }
         if (!profile_->sharedMissingTouchArtwork.contains(host)) {
-            Json meta;
             TouchArtwork art;
-            auto cachedDir = dir;
-            if (!Json::loadFile((cachedDir / (host + ".meta.json")).string(), meta)) {
-                cachedDir = legacy;
-                Json::loadFile((cachedDir / (host + ".meta.json")).string(), meta);
-            }
-            if (readArtwork(meta, art)) {
-                if (!meta.get("hasTouchIcon").asBool()) {
-                    touchArtwork_[host] = art;
-                    profile_->sharedTouchArtwork[host] = art;
-                    continue;
-                }
-                if (auto icon = lg::loadImageFile((cachedDir / (host + ".png")).string());
-                    icon && isTouchArtworkSize(icon.width(), icon.height())) {
-                    images_["touch:" + host] = icon;
-                    profile_->sharedImages["touch:" + host] = icon;
-                    touchArtwork_[host] = art;
-                    profile_->sharedTouchArtwork[host] = art;
-                    continue;
-                }
+            lg::Image icon;
+            if (loadArtwork(dir, host, art, icon) || loadArtwork(legacy, host, art, icon)) {
+                storeArtwork(art, icon);
+                continue;
             }
             profile_->sharedMissingTouchArtwork.insert(host);
         }
@@ -124,12 +147,16 @@ void SafariumApp::loadFavoriteIcons() {
         touchFetcher_.request(favorite.url, [this, host](std::vector<uint8_t> png, std::string theme) {
             requestedTouchIcons_.erase(host);
             if (!images_.contains("touch:" + host)) acceptFavoriteIcon(host, png, theme, false);
+            wakeDisplay();
         });
     }
 }
 
 void SafariumApp::acceptFavoriteIcon(const std::string& domain, const std::vector<uint8_t>& png,
                                      const std::string& theme, bool fromTab) {
+    TouchArtwork bundled;
+    lg::Image bundledIcon;
+    if (loadArtwork(bundledArtworkDir(), domain, bundled, bundledIcon)) return;
     TouchArtwork art;
     bool needsLightBacking = false;
     auto icon = png.empty() ? lg::Image{} : WebEngine::shared().decodeFavicon(png, needsLightBacking, &art);

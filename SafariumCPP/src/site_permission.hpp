@@ -13,22 +13,37 @@ class SitePermissionDialog {
     bool pendingFocus_ = false, selectAll_ = false;
     lg::Image icon_;
     lg::AlertCompletion reply_;
-    lg::Rect buttons_[2]{}, body_{};
+    lg::Rect buttons_[4]{}, body_{};
     int down_ = -1, focus_ = -1;
     float offset_ = 0, limit_ = 0;
 
-    void finish(bool confirmed) {
+    void finishActionIndex(size_t index) {
         auto reply = std::move(reply_);
         lg::AlertResult result;
-        const size_t index = confirmed ? 0 : 1;
-        if (index < actions_.size()) result.actionID = actions_[index].id;
-        if (confirmed) {
-            result.kind = lg::AlertResultKind::Action;
-            if (field_) result.promptText = field_->value();
-            result.suppressionChecked = suppression_ && suppression_->checked;
+        if (index < actions_.size()) {
+            result.actionID = actions_[index].id;
+            if (actions_[index].role != lg::AlertActionRole::Cancel) {
+                result.kind = lg::AlertResultKind::Action;
+                if (field_) result.promptText = field_->value();
+                result.suppressionChecked = suppression_ && suppression_->checked;
+            }
         }
         dismiss();
         if (reply) reply(std::move(result));
+    }
+
+    void finish(bool confirmed) {
+        if (confirmed) {
+            finishActionIndex(0);
+            return;
+        }
+        for (size_t i = 0; i < actions_.size(); ++i) {
+            if (actions_[i].role == lg::AlertActionRole::Cancel) {
+                finishActionIndex(i);
+                return;
+            }
+        }
+        finishActionIndex(actions_.size() > 1 ? actions_.size() - 1 : actions_.size());
     }
 
 public:
@@ -69,15 +84,21 @@ public:
         if (!reply_) return;
         using E = InputEvent;
         Vec2 point{e.x, e.y};
-        int hit = buttons_[0].w > 0 && buttons_[0].contains(point) ? 0 :
-                  buttons_[1].w > 0 && buttons_[1].contains(point) ? 1 : -1;
+        int hit = -1;
+        const int maxBtns = std::min(4, std::max(2, int(actions_.size())));
+        for (int i = 0; i < maxBtns; ++i) {
+            if (buttons_[i].w > 0 && buttons_[i].contains(point)) { hit = i; break; }
+        }
         if (suppression_ && check_.contains(point) && e.type == E::MouseDown) {
             suppression_->checked = !suppression_->checked;
             return;
         }
         if (e.type == E::FocusLost || e.type == E::Cancel) down_ = -1;
         if (e.type == E::MouseDown) down_ = hit;
-        if (e.type == E::MouseUp && std::exchange(down_, -1) == hit && hit >= 0) finish(hit == 1);
+        if (e.type == E::MouseUp && std::exchange(down_, -1) == hit && hit >= 0) {
+            if (actions_.size() >= 3) finishActionIndex(size_t(hit));
+            else finish(hit == 1);
+        }
         if (e.type == E::Scroll && body_.contains(point))
             offset_ = clampf(offset_ - e.dy * (e.precise ? 1.f : 30.f), 0, limit_);
         if (field_ && (e.type != E::KeyDown ||
@@ -104,15 +125,21 @@ public:
             suppression_->checked = !suppression_->checked;
             return;
         }
-        if (e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter) return finish(focus_ == 1 || (focus_ < 0 && actions_.front().role != AlertActionRole::Destructive));
-        if (e.ch == ' ' && focus_ >= 0) finish(focus_ == 1);
+        if (e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter) {
+            if (actions_.size() >= 3 && focus_ >= 0 && focus_ < int(actions_.size())) return finishActionIndex(size_t(focus_));
+            return finish(focus_ == 1 || (focus_ < 0 && !actions_.empty() && actions_.front().role != AlertActionRole::Destructive));
+        }
+        if (e.ch == ' ' && focus_ >= 0) {
+            if (actions_.size() >= 3 && focus_ < int(actions_.size())) return finishActionIndex(size_t(focus_));
+            finish(focus_ == 1);
+        }
     }
 
     void draw(const lg::ElementContext& c, lg::DrawList& out, lg::Renderer& renderer) {
         using namespace lg;
         if (!reply_) return;
         const float width = std::min(260.f, c.vpW - 16), inner = width - 32;
-        if (inner <= 0 || c.vpH < 100) { buttons_[0] = buttons_[1] = {}; return; }
+        if (inner <= 0 || c.vpH < 100) { for (auto& b : buttons_) b = {}; return; }
         auto wrap = [&](const std::string& text, float size, FontWeight weight) {
             std::vector<std::string> lines;
             TextEditState chars(text);
@@ -136,9 +163,11 @@ public:
         auto detail = wrap(detail_, 12, FontWeight::Regular);
         float height = 80 + 16 * title.size() + (detail.empty() ? 0 : 8 + 15 * detail.size());
         const bool single = actions_.size() == 1;
-        bool stack = !single && inner < 190;
+        const bool multi3 = actions_.size() >= 3;
+        const int multiCount = std::min(4, int(actions_.size()));
+        bool stack = multi3 || (!single && inner < 190);
         float accessory = field_ || suppression_ ? 36.f : 0.f;
-        float footer = (stack ? 96 : 62) + accessory;
+        float footer = (multi3 ? (28.f + 34.f * multiCount) : (stack ? 96.f : 62.f)) + accessory;
         float h = std::min(height + footer + 18, c.vpH - 16);
         lg::Rect box{std::round((c.vpW-width)/2), std::round((c.vpH-h)/2), width, h};
         body_ = {box.x+16,box.y+18,inner,std::max(0.f,h-footer-18)};
@@ -180,19 +209,36 @@ public:
             drawCheckbox(c,out,theme,check_.x,check_.y,suppression_->checked,suppression_->title,
                          {check_.x,check_.y,check_.w,check_.h},nullptr,state,false,true);
         }
-        float w = stack || single ? inner : (inner-8)/2;
-        for (int i=single ? 1 : 0;i<2;++i) {
-            auto& r = buttons_[i];
-            r = {body_.x+(stack || single ? 0 : i*(w+8)),box.bottom()-44-(stack && !i ? 34 : 0),w,28};
-            ControlState state;
-            state.focused = focus_ == i && c.windowActive;
-            state.hovered = r.contains(c.mouse) && c.windowActive;
-            state.pressed = state.hovered && down_ == i;
-            auto bg = i ? (state.pressed ? theme.accentBlueClicked : theme.accentBlue)
-                        : (state.pressed ? theme.borderedClicked : theme.borderedIdle);
-            const auto& label = actions_[1-i].title;
-            drawPushButton(c,out,r,label,bg,i ? Vec4::hex(0xffffff) : theme.textPrimary,
-                           {box.x,box.y,width,h},true,14,nullptr,state);
+        for (auto& b : buttons_) b = {};
+        if (multi3) {
+            for (int i = 0; i < multiCount; ++i) {
+                auto& r = buttons_[i];
+                r = {body_.x, box.bottom() - 44.f - (multiCount - 1 - i) * 34.f, inner, 28.f};
+                ControlState state;
+                state.focused = focus_ == i && c.windowActive;
+                state.hovered = r.contains(c.mouse) && c.windowActive;
+                state.pressed = state.hovered && down_ == i;
+                const bool primary = i == 0 && actions_[i].role == AlertActionRole::Default;
+                auto bg = primary ? (state.pressed ? theme.accentBlueClicked : theme.accentBlue)
+                                  : (state.pressed ? theme.borderedClicked : theme.borderedIdle);
+                drawPushButton(c, out, r, actions_[i].title, bg, primary ? Vec4::hex(0xffffff) : theme.textPrimary,
+                               {box.x, box.y, width, h}, true, 14, nullptr, state);
+            }
+        } else {
+            float w = stack || single ? inner : (inner-8)/2;
+            for (int i=single ? 1 : 0;i<2;++i) {
+                auto& r = buttons_[i];
+                r = {body_.x+(stack || single ? 0 : i*(w+8)),box.bottom()-44-(stack && !i ? 34 : 0),w,28};
+                ControlState state;
+                state.focused = focus_ == i && c.windowActive;
+                state.hovered = r.contains(c.mouse) && c.windowActive;
+                state.pressed = state.hovered && down_ == i;
+                auto bg = i ? (state.pressed ? theme.accentBlueClicked : theme.accentBlue)
+                            : (state.pressed ? theme.borderedClicked : theme.borderedIdle);
+                const auto& label = actions_[1-i].title;
+                drawPushButton(c,out,r,label,bg,i ? Vec4::hex(0xffffff) : theme.textPrimary,
+                               {box.x,box.y,width,h},true,14,nullptr,state);
+            }
         }
     }
 };

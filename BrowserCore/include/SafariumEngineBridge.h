@@ -112,6 +112,7 @@ SX_EXPORT
 @property (nonatomic, readonly, getter=isEnabled) BOOL enabled;
 @property (nonatomic, readonly, getter=isChecked) BOOL checked;
 @property (nonatomic, readonly, copy) NSArray<SXExtensionContextMenuItem *> *children;
+@property (nonatomic, readonly, copy) NSArray<NSString *> *contexts;
 
 @end
 

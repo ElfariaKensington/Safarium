@@ -6,7 +6,7 @@ namespace safarium {
 
 class LocalExtensionInstall {
 public:
-    LocalExtensionInstall(std::filesystem::path source, bool archive,
+    LocalExtensionInstall(std::filesystem::path source,
                           std::shared_ptr<ExtensionRegistryStore> registry, std::function<void()> changed);
     void advance();
     bool finished() const { return finished_; }
@@ -20,7 +20,7 @@ private:
     std::function<void()> changed_;
     std::string error_;
     bool finished_ = false;
-    static std::shared_ptr<Prepared> prepare(const std::filesystem::path&, bool,
+    static std::shared_ptr<Prepared> prepare(const std::filesystem::path&,
                                             const std::vector<InstalledExtension>&);
 };
 

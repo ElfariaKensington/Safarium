@@ -33,6 +33,28 @@ void SafariumApp::setupCustomization() {
             return Vec4::hex(0x888888);
         return Vec4::hex(0x33c759);
     };
+    bar_.privacyShieldToolTip = [this]() -> std::string {
+        const int index = bar_.selected;
+        if (index < 0 || index >= int(bar_.tabs.size())) return "Privacy Report";
+        const auto& tab = bar_.tabs[index];
+        if (!tab.isWebPage() || index >= int(webTabs_.size())) return "Privacy Report";
+        const auto& slot = webTabs_[index];
+        if (auto& error = slot.failure.error()) {
+            if (error->errorCode <= -200 && error->errorCode >= -217)
+                return "Certificate Warning — Click to view Privacy Report";
+        }
+        if (tab.address.starts_with("http://"))
+            return "Not Secure (HTTP) — Click to view Privacy Report";
+        const auto host = BrowserSettingsStore::normalizeHost(tab.address);
+        if (!settingsStore_.data().preventCrossSiteTracking ||
+            !settingsStore_.siteSettingsForHost(host).contentBlockers)
+            return "Privacy Protections Off — Click to view Privacy Report";
+        int blocked = slot.tab ? slot.tab->pagePrivacy().blocked : slot.navigationPrivacy.blocked;
+        if (blocked > 0)
+            return std::to_string(blocked) + (blocked == 1 ? " tracker" : " trackers") +
+                   " prevented — Click to view Privacy Report";
+        return "Privacy Report";
+    };
     configureGlassCapsuleButton(privacyReportButton_, "Privacy Report…", false, 30.f);
     configureGlassCapsuleButton(privacyWebsiteButton_, "Website Settings…", false, 30.f);
     privacyReportButton_.config.fontSize = 13.f;
@@ -237,34 +259,61 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
         else if (enabled && !slot.navigationPrivacy.trackers.empty()) stats = slot.navigationPrivacy;
         stats.upgraded |= slot.navigationPrivacy.upgraded;
         stats.stripped += slot.navigationPrivacy.stripped;
+        stats.cookies += slot.navigationPrivacy.cookies;
+        stats.fingerprints += slot.navigationPrivacy.fingerprints;
+        stats.bounces += slot.navigationPrivacy.bounces;
         if (auto& error = slot.failure.error()) certificateError = error->errorCode <= -200 && error->errorCode >= -217;
     }
     const bool http = tab.address.starts_with("http://");
-    int probesBlocked = 0;
-    int cookiesBlocked = 0;
-    for (const auto& t : stats.trackers) {
-        std::string cat = t.category;
-        std::transform(cat.begin(), cat.end(), cat.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
-        if (cat.find("fingerprint") != std::string::npos) probesBlocked += t.count;
-        else if (cat.find("cookie") != std::string::npos) cookiesBlocked += t.count;
+    int probesBlocked = stats.fingerprints;
+    int cookiesBlocked = stats.cookies;
+    int bouncesMitigated = stats.bounces;
+    if (probesBlocked == 0 || cookiesBlocked == 0 || bouncesMitigated == 0) {
+        for (const auto& t : stats.trackers) {
+            std::string cat = t.category;
+            std::transform(cat.begin(), cat.end(), cat.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+            if (stats.fingerprints == 0 && cat.find("fingerprint") != std::string::npos) probesBlocked += t.count;
+            else if (stats.cookies == 0 && cat.find("cookie") != std::string::npos) cookiesBlocked += t.count;
+            else if (stats.bounces == 0 && cat.find("bounce") != std::string::npos) bouncesMitigated += t.count;
+        }
     }
-    struct StatChip { std::string text; Vec4 color; };
+    struct StatChip { std::string text; Vec4 color; float width = 0.f; };
     std::vector<StatChip> statChips;
     const auto green = c.darkMode ? Vec4::hex(0x30d158) : Vec4::hex(0x34c759);
     const auto purple = c.darkMode ? Vec4::hex(0xbf5af2) : Vec4::hex(0x9b4dca);
     const auto teal = c.darkMode ? Vec4::hex(0x40c8e0) : Vec4::hex(0x30b0c7);
     const auto orange = c.darkMode ? Vec4::hex(0xff9f0a) : Vec4::hex(0xff9500);
+    const auto pink = c.darkMode ? Vec4::hex(0xff375f) : Vec4::hex(0xff2d55);
     const float chipAlpha = c.darkMode ? 0.22f : 0.14f;
     if (enabled) {
         if (probesBlocked > 0) statChips.push_back({std::to_string(probesBlocked) + (probesBlocked == 1 ? " probe" : " probes"), purple});
         if (cookiesBlocked > 0) statChips.push_back({std::to_string(cookiesBlocked) + (cookiesBlocked == 1 ? " cookie" : " cookies"), orange});
+        if (bouncesMitigated > 0) statChips.push_back({std::to_string(bouncesMitigated) + (bouncesMitigated == 1 ? " bounce" : " bounces"), pink});
         if (stats.stripped > 0) statChips.push_back({std::to_string(stats.stripped) + (stats.stripped == 1 ? " link" : " links"), teal});
         if (stats.upgraded) statChips.push_back({"HTTPS", green});
     }
     const bool hasChips = !statChips.empty();
+    int chipRowCount = 0;
+    if (hasChips) {
+        chipRowCount = 1;
+        if (statChips.size() > 1) {
+            float dx = 16.f;
+            for (auto& chip : statChips) {
+                const float tw = rendererRef_ ? rendererRef_->measureTextWidth(chip.text, 11.f, FontWeight::Semibold)
+                                              : chip.text.size() * 6.5f;
+                chip.width = std::max(54.f, tw + 18.f);
+                if (dx > 16.f && dx + chip.width > 320.f) {
+                    ++chipRowCount;
+                    dx = 16.f;
+                }
+                dx += chip.width + 6.f;
+            }
+        }
+    }
+    const float chipSectionH = hasChips ? (statChips.size() == 1 ? 30.f : chipRowCount * 24.f + 6.f) : 0.f;
     const float rows = enabled ? stats.trackers.size() * 46.f : 0.f;
     const float listH = std::min(184.f, rows);
-    const float h = 200.f + (web ? 38.f : 0.f) + (privateMode_ ? 34.f : 0.f) + (hasChips ? 30.f : 0.f) + listH;
+    const float h = 200.f + (web ? 38.f : 0.f) + (privateMode_ ? 34.f : 0.f) + chipSectionH + listH;
     privacyPopup_ = {clampf(privacyAnchor_.x - 168.f, 10.f, std::max(10.f, vpW_ - 346.f)),
                      privacyAnchor_.y + 11.f, 336.f, h};
     const auto b = privacyPopup_;
@@ -285,7 +334,7 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
     putTextCmd(c, out, symbol, b.x + 30, b.y + 32, 25, FontWeight::Semibold, tint, 1, 2);
     const Vec4 hostClip{b.x + 51, b.y + 10, 270, 46};
     label(host.empty() ? (privateMode_ ? "Private Window" : "Start Page") : host, 54, 23, 15.f, FontWeight::Bold, tc.textPrimary, hostClip);
-    label(!web ? "Safarium Page" : certificateError ? "Certificate Warning" : http ? "Not Secure (HTTP)" :
+    label(!web ? (sd.effectiveAppName() + " Page") : certificateError ? "Certificate Warning" : http ? "Not Secure (HTTP)" :
           stats.upgraded ? "Automatically Upgraded to HTTPS" : "Connection is Secure (HTTPS)",
           54, 41, 12.f, FontWeight::Regular, tc.textSecondary, hostClip);
     float y = 62.f;
@@ -353,16 +402,19 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
             label(chip.text, 26, y + 11, 11.5f, FontWeight::Semibold, chip.color);
         } else {
             float dx = 16.f;
+            float cy = y;
             for (const auto& chip : statChips) {
-                float tw = rendererRef_ ? rendererRef_->measureTextWidth(chip.text, 11.f, FontWeight::Semibold) : chip.text.size() * 6.5f;
-                float pw = std::max(54.f, tw + 18.f);
-                if (dx + pw > 320.f) break;
-                fill({b.x + dx, b.y + y + 1, pw, 20}, 10.f, Vec4::rgba(chip.color.x, chip.color.y, chip.color.z, chipAlpha));
-                putTextCmd(c, out, chip.text, b.x + dx + pw * 0.5f, b.y + y + 11, 11.f, FontWeight::Semibold, chip.color, 1, 2);
+                const float pw = chip.width;
+                if (dx > 16.f && dx + pw > 320.f) {
+                    dx = 16.f;
+                    cy += 24.f;
+                }
+                fill({b.x + dx, b.y + cy + 1, pw, 20}, 10.f, Vec4::rgba(chip.color.x, chip.color.y, chip.color.z, chipAlpha));
+                putTextCmd(c, out, chip.text, b.x + dx + pw * 0.5f, b.y + cy + 11, 11.f, FontWeight::Semibold, chip.color, 1, 2);
                 dx += pw + 6.f;
             }
         }
-        y += 30.f;
+        y += chipSectionH;
     }
     privacyTrackerList_ = {b.x + 16, b.y + y, 304, listH};
     privacyScroll_ = clampf(privacyScroll_, 0, std::max(0.f, rows - listH));
@@ -372,23 +424,34 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
     const Vec4 clip{b.x + 16, b.y + y, 304, listH};
     float top = b.y + y - privacyScroll_;
     const Vec4 cardFill = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, 0.06f) : Vec4::rgba(0.f, 0.f, 0.f, 0.045f);
+    const Vec4 redTint = c.darkMode ? Vec4::hex(0xff453a) : Vec4::hex(0xff3b30);
     for (const auto& t : stats.trackers) {
         if (top >= b.y + y + listH) break;
         if (top + 42 > b.y + y) {
             fill({b.x + 16, top, 304, 42}, 10.f, cardFill, clip);
-            Vec4 shortClip = clip;
-            shortClip.z = 170;
-            putTextCmd(c, out, t.entity, b.x + 26, top + 13, 13.f, FontWeight::Semibold, tc.textPrimary, 0, 2, shortClip);
-            putTextCmd(c, out, t.owner, b.x + 26, top + 29, 11.5f, FontWeight::Regular, tc.textSecondary, 0, 2, shortClip);
             auto category = t.category;
             std::transform(category.begin(), category.end(), category.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
-            Vec4 color = category.find("fingerprint") != std::string::npos ? purple :
-                         category.find("advertis") != std::string::npos ? orange :
-                         category.find("cookie") != std::string::npos ? Vec4::hex(0xffc92a) : tc.accentBlue;
-            float pillW = rendererRef_ ? std::max(72.f, rendererRef_->measureTextWidth(t.category, 11.f, FontWeight::Semibold) + 18.f) : 88.f;
+            std::string displayCat = t.category;
+            Vec4 color = tc.accentBlue;
+            if (category.find("fingerprint") != std::string::npos) { displayCat = "Fingerprinting"; color = purple; }
+            else if (category.find("session") != std::string::npos || category.find("replay") != std::string::npos) { displayCat = "Session Replay"; color = purple; }
+            else if (category.find("advertis") != std::string::npos) { displayCat = "Advertising"; color = orange; }
+            else if (category.find("cookie") != std::string::npos) { displayCat = "Cookie"; color = Vec4::hex(0xffc92a); }
+            else if (category.find("bounce") != std::string::npos) { displayCat = "Bounce"; color = pink; }
+            else if (category.find("broker") != std::string::npos) { displayCat = "Data Broker"; color = pink; }
+            else if (category.find("crypto") != std::string::npos) { displayCat = "Cryptomining"; color = redTint; }
+            else if (category.find("social") != std::string::npos) { displayCat = "Social"; color = teal; }
+            else if (category.find("email") != std::string::npos) { displayCat = "Email"; color = teal; }
+            else if (category.find("analytic") != std::string::npos) { displayCat = "Analytics"; color = tc.accentBlue; }
+            else if (!displayCat.empty()) { displayCat.front() = char(std::toupper((unsigned char)displayCat.front())); }
+            float pillW = rendererRef_ ? std::max(68.f, rendererRef_->measureTextWidth(displayCat, 11.f, FontWeight::Semibold) + 18.f) : 88.f;
             Rect pill{b.right() - 44.f - pillW, top + 11, pillW, 20};
+            Vec4 shortClip = clip;
+            shortClip.z = std::max(90.f, pill.x - (b.x + 24.f));
+            putTextCmd(c, out, t.entity, b.x + 26, top + 13, 13.f, FontWeight::Semibold, tc.textPrimary, 0, 2, shortClip);
+            putTextCmd(c, out, t.owner, b.x + 26, top + 29, 11.5f, FontWeight::Regular, tc.textSecondary, 0, 2, shortClip);
             fill(pill, 10.f, Vec4::rgba(color.x, color.y, color.z, chipAlpha), clip);
-            putTextCmd(c, out, t.category, pill.center().x, pill.center().y, 11.f, FontWeight::Semibold, color, 1, 2, clip);
+            putTextCmd(c, out, displayCat, pill.center().x, pill.center().y, 11.f, FontWeight::Semibold, color, 1, 2, clip);
             putTextCmd(c, out, std::to_string(t.count), b.right() - 26, top + 21, 12.5f, FontWeight::Semibold, tc.textSecondary, 2, 2, clip);
         }
         top += 46.f;

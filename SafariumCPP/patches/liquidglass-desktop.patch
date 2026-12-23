@@ -1,8 +1,7 @@
-diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b8f0d7c..9b90b53 100644
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -50,6 +50,10 @@ elseif(WIN32)
+diff -ruN --exclude=.git --exclude=build a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt	2026-12-22 00:20:31
++++ b/CMakeLists.txt	2026-12-22 16:41:08
+@@ -50,6 +50,10 @@
      target_link_libraries(LiquidGlass PUBLIC d3d11 dxgi d3dcompiler dwrite dwmapi gdi32 user32 windowscodecs ole32 shell32 uuid advapi32)
  elseif(UNIX)
      find_package(X11 REQUIRED)
@@ -13,11 +12,31 @@ index b8f0d7c..9b90b53 100644
      if(TARGET X11::Xi)
          target_compile_definitions(LiquidGlass PRIVATE LG_USE_XINPUT2=1)
          target_link_libraries(LiquidGlass PUBLIC X11::Xi)
-diff --git a/src/customization.hpp b/src/customization.hpp
-index b356c0c..673bb59 100644
---- a/src/customization.hpp
-+++ b/src/customization.hpp
-@@ -385,6 +385,7 @@ struct WindowConfig {
+diff -ruN --exclude=.git --exclude=build a/src/control_elements.inl b/src/control_elements.inl
+--- a/src/control_elements.inl	2026-12-22 00:20:31
++++ b/src/control_elements.inl	2026-12-23 10:17:03
+@@ -415,9 +415,14 @@
+                         cmd.pressAmount = 1.f;
+                     }
+                     if (cmd.shapeCount > 0) {
+-                        cmd.shapes[0].scale = scale;
+-                        cmd.shapes[0].stretchX = stretch.x;
+-                        cmd.shapes[0].stretchY = stretch.y;
++                        auto& shape = cmd.shapes[0];
++                        shape.scale = scale;
++                        shape.stretchX = stretch.x;
++                        shape.stretchY = stretch.y;
++                        if (shape.radius >= std::min(shape.hx, shape.hy) - .5f &&
++                            shape.stretchX > 0 && shape.stretchY > 0)
++                            shape.radius = std::min(shape.hx * shape.stretchX, shape.hy * shape.stretchY) /
++                                           std::min(shape.stretchX, shape.stretchY);
+                     }
+                 }
+             }
+diff -ruN --exclude=.git --exclude=build a/src/customization.hpp b/src/customization.hpp
+--- a/src/customization.hpp	2026-12-22 00:20:31
++++ b/src/customization.hpp	2026-12-22 20:31:15
+@@ -385,6 +385,7 @@
      bool animateWindowVisibility = true; // Let the native host animate window show and hide.
      bool openAtCursor = false; // Place new window titlebar at cursor (clamped to screen) instead of centering.
      bool macOSNativeWindowButtons = false; // AppKit owns the titlebar buttons and window management menu.
@@ -25,11 +44,106 @@ index b356c0c..673bb59 100644
  };
  
  struct SearchBarConfig {
-diff --git a/src/menu_bar_view.inl b/src/menu_bar_view.inl
-index 60a3806..600c922 100644
---- a/src/menu_bar_view.inl
-+++ b/src/menu_bar_view.inl
-@@ -595,6 +595,12 @@ public:
+diff -ruN --exclude=.git --exclude=build a/src/frame_pacing_win32.hpp b/src/frame_pacing_win32.hpp
+--- a/src/frame_pacing_win32.hpp	1970-01-01 02:00:00
++++ b/src/frame_pacing_win32.hpp	2026-12-22 20:31:15
+@@ -0,0 +1,24 @@
++#pragma once
++#include <windows.h>
++
++namespace lg::detail {
++
++// The renderer owns the DXGI event. The window loop can wait on it alongside
++// input messages and run app ticks while the compositor is busy.
++struct Win32FramePacer {
++    static constexpr wchar_t property[] = L"LiquidGlass.DxgiFramePacer";
++    HANDLE event = nullptr;
++    bool ready = false;
++
++    static Win32FramePacer* forWindow(HWND window) {
++        return static_cast<Win32FramePacer*>(GetPropW(window, property));
++    }
++
++    bool tryAcquire() {
++        if (ready) return true;
++        ready = WaitForSingleObject(event, 0) != WAIT_TIMEOUT;
++        return ready;
++    }
++};
++
++} // namespace lg::detail
+diff -ruN --exclude=.git --exclude=build a/src/glass_params.hpp b/src/glass_params.hpp
+--- a/src/glass_params.hpp	2026-12-22 00:20:31
++++ b/src/glass_params.hpp	2026-12-23 00:14:22
+@@ -87,24 +87,24 @@
+             break;
+ 
+         case GlassVariant::Menu:
+-            // Silky translucent Liquid Glass matched to macOS 27 NSGlassEffectView:
+-            // 100% deep Gaussian blur (zero sharp ghosting), smooth frosted lift, crisp rim.
+-            p.refractionAmount   = 22.0f;
+-            p.refractionHeight   = 11.0f;
+-            p.blurMix            = 1.00f;
+-            p.saturation         = darkMode ? 1.24f : 1.24f;
+-            p.faceWhite          = darkMode ? 0.78f : 1.00f;
+-            p.faceBlack          = darkMode ? 0.22f : 0.18f;
+-            p.maxLuma            = darkMode ? 0.44f : 0.99f;
+-            p.rimHighlightAmount = darkMode ? 0.68f : 0.78f;
++            // Translucent vibrant Liquid Glass for context menus and popovers:
++            // full smooth popover blur (no sharp text leakage), low fill alpha, and rich color transmission.
++            p.refractionAmount   = 24.0f;
++            p.refractionHeight   = 11.5f;
++            p.blurMix            = 0.97f;
++            p.saturation         = darkMode ? 1.50f : 1.54f;
++            p.faceWhite          = darkMode ? 0.80f : 1.00f;
++            p.faceBlack          = darkMode ? 0.06f : 0.18f;
++            p.maxLuma            = darkMode ? 0.46f : 1.00f;
++            p.rimHighlightAmount = darkMode ? 0.50f : 0.70f;
+             p.rimSpreadRad       = 2.0943951f;
+-            p.bleedAmount        = darkMode ? 0.14f : 0.14f;
++            p.bleedAmount        = darkMode ? 0.30f : 0.26f;
+             p.dispersion         = 0.0f;
+             p.shadowOffsetY      = 8.0f;
+             p.shadowBlur         = 24.0f;
+             p.shadowAlpha        = darkMode ? 0.30f : 0.11f;
+-            p.fillColor          = darkMode ? Vec4::rgba(0.24f, 0.245f, 0.265f, 0.34f)
+-                                            : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.36f);
++            p.fillColor          = darkMode ? Vec4::rgba(0.13f, 0.14f, 0.17f, 0.18f)
++                                            : Vec4::rgba(1.00f, 1.00f, 1.00f, 0.20f);
+             break;
+ 
+         case GlassVariant::Dock:
+diff -ruN --exclude=.git --exclude=build a/src/image.hpp b/src/image.hpp
+--- a/src/image.hpp	2026-12-22 00:20:31
++++ b/src/image.hpp	2026-12-22 20:31:15
+@@ -35,6 +35,7 @@
+     virtual bool readTopRowsRGBA(int maxRows, std::vector<uint8_t>& outRgba) const { return false; }
+     virtual bool sampleMeaningful() const { return true; }
+     virtual void waitReady() const {}
++    virtual bool serializedOnRendererQueue() const { return false; }
+ };
+ 
+ namespace detail {
+diff -ruN --exclude=.git --exclude=build a/src/image_renderer.inl b/src/image_renderer.inl
+--- a/src/image_renderer.inl	2026-12-22 00:20:31
++++ b/src/image_renderer.inl	2026-12-23 00:03:22
+@@ -128,8 +128,10 @@
+     std::span<const DrawList::TextCall> texts;
+     std::span<const ImageCall> images;
+     size_t rectOffset = 0;
+-    // GPU menuSurface 2 is reserved for a single rectangular popover.
+-    bool usesPopoverBlur() const { return glass.size() == 1 && glass.front().menuSurface == 2u; }
++    // Use the tighter popover blur pyramid for all menuSurface popovers and context menus.
++    bool usesPopoverBlur() const {
++        return std::any_of(glass.begin(), glass.end(), [](const GlassCmdGPU& g) { return g.menuSurface != 0u; });
++    }
+ };
+ 
+ template<class Split>
+diff -ruN --exclude=.git --exclude=build a/src/menu_bar_view.inl b/src/menu_bar_view.inl
+--- a/src/menu_bar_view.inl	2026-12-22 00:20:31
++++ b/src/menu_bar_view.inl	2026-12-22 20:31:15
+@@ -595,6 +595,12 @@
          return false;
      }
  
@@ -42,7 +156,7 @@ index 60a3806..600c922 100644
      void draw(const ElementContext& ctx, DrawList& dl, Renderer& r, float topY = 0.0f) {
          lastViewportW_ = ctx.vpW > 0 ? ctx.vpW : 1280.0f;
          lastViewportH_ = ctx.vpH > 0 ? ctx.vpH : 840.0f;
-@@ -602,7 +608,7 @@ public:
+@@ -602,7 +608,7 @@
          if (barProgress_ <= 0.001f && !isDropdownOpen()) return;
  
          float easedBar = 1.0f - (1.0f - barProgress_) * (1.0f - barProgress_) * (1.0f - barProgress_);
@@ -51,11 +165,24 @@ index 60a3806..600c922 100644
          Rect strip{0.0f, topY, lastViewportW_, h};
          layoutTopBar({0.0f, topY, lastViewportW_, style.height}, &r);
          barFrame_ = strip;
-diff --git a/src/platform.hpp b/src/platform.hpp
-index 4bad75c..2d5a226 100644
---- a/src/platform.hpp
-+++ b/src/platform.hpp
-@@ -56,6 +56,7 @@ struct InputEvent {
+diff -ruN --exclude=.git --exclude=build a/src/menu_elements.inl b/src/menu_elements.inl
+--- a/src/menu_elements.inl	2026-12-22 00:20:31
++++ b/src/menu_elements.inl	2026-12-23 00:14:31
+@@ -522,7 +522,9 @@
+             auto &surface = out.glassOverlay.back();
+             surface.menuSurface = 1;
+             applyMenuShadow(ctx, surface);
+-            if (!ctx.darkMode) surface.fillColor = Vec4::hex(0xfdfdfd, panel.picker ? .86f : .67f);
++            if (!ctx.darkMode)
++                surface.fillColor = Vec4::rgba(1.0f, 1.0f, 1.0f,
++                                               clampf((panel.picker ? .23f : .20f) * ctx.optFillAlpha, 0.f, .95f));
+             applyGlassOverride(out.glassOverlay.back(), glassStyle);
+             float left = frame.x + active_.menuPaddingX;
+             float right = frame.right() - active_.menuPaddingX;
+diff -ruN --exclude=.git --exclude=build a/src/platform.hpp b/src/platform.hpp
+--- a/src/platform.hpp	2026-12-22 00:20:31
++++ b/src/platform.hpp	2026-12-22 20:31:15
+@@ -56,6 +56,7 @@
      std::string text;
      ScrollPhase phase = ScrollPhase::Unspecified;
      bool precise = false;
@@ -63,7 +190,7 @@ index 4bad75c..2d5a226 100644
      float magnification = 0; // Relative zoom delta, +0.1 means 10% larger.
      int contactCount = -1;   // -1 means the current count is unknown
      GestureContactSource contactSource = GestureContactSource::Unknown;
-@@ -794,6 +795,8 @@ public:
+@@ -794,14 +795,26 @@
      virtual void onWindowClosed() {}
      virtual ~PlatformApp() = default;
      virtual const WindowConfig& windowConfig() const = 0;
@@ -72,7 +199,17 @@ index 4bad75c..2d5a226 100644
      virtual void setViewport(float widthPt, float heightPt) = 0;
      virtual void setWindowActionCallback(std::function<void(int)> cb) = 0;
      virtual bool isEmptyTitlebar(float x, float y) const = 0;
-@@ -802,6 +805,7 @@ public:
++    virtual bool isMaximizeButton(float x, float y) const {
++        const auto& wc = windowConfig();
++        if (!wc.resizable || !wc.trafficLights.visible || !wc.trafficLights.showZoom) return false;
++        const auto& c = wc.trafficLights;
++        const float step = c.spacing > 0.0f ? c.spacing : 23.0f;
++        const float d = c.diameter > 0.0f ? c.diameter : 14.0f;
++        const Rect tr{c.offsetX + 2.0f * step, c.offsetY, d, d};
++        return c.hitTest ? c.hitTest(2, tr, {x, y}) : tr.inset(-3.0f).contains({x, y});
++    }
+     virtual void onInput(const InputEvent& ev) = 0;
+     virtual void tick(float dt) = 0;
      virtual void buildDrawList(DrawList& out, MetalRenderer& renderer) = 0;
  private:
      friend struct detail::WindowAccess;
@@ -80,7 +217,7 @@ index 4bad75c..2d5a226 100644
      std::function<bool(std::shared_ptr<PlatformApp>,WindowKind)> open_;
      std::function<void()> close_;
      std::function<bool(float, float, WindowResizeOptions)> resizeWindow_;
-@@ -864,6 +868,9 @@ private:
+@@ -864,6 +877,9 @@
  
  namespace detail {
  struct WindowAccess {
@@ -90,10 +227,9 @@ index 4bad75c..2d5a226 100644
      template<class Open, class Close> static void attach(PlatformApp& app, Open open, Close close) {
          app.open_ = std::move(open);
          app.close_ = std::move(close);
-diff --git a/src/platform_linux.cpp b/src/platform_linux.cpp
-index 5f425dd..97d6d36 100644
---- a/src/platform_linux.cpp
-+++ b/src/platform_linux.cpp
+diff -ruN --exclude=.git --exclude=build a/src/platform_linux.cpp b/src/platform_linux.cpp
+--- a/src/platform_linux.cpp	2026-12-22 00:20:31
++++ b/src/platform_linux.cpp	2026-12-22 06:55:58
 @@ -8,6 +8,9 @@
  #include <cctype>
  
@@ -104,7 +240,7 @@ index 5f425dd..97d6d36 100644
  #ifdef LG_USE_XINPUT2
  #include <X11/extensions/XInput2.h>
  #endif
-@@ -304,6 +307,33 @@ struct LinuxWindow {
+@@ -304,6 +307,33 @@
      bool xdndPendingDrop = false;
      DragData xdndData;
  
@@ -138,7 +274,7 @@ index 5f425dd..97d6d36 100644
      bool setWindowFullscreen(bool enable) {
          if (!running || !dpy || !win || aNetWmState == None || aNetWmStateFullscreen == None) return false;
          XEvent ev{};
-@@ -320,6 +350,7 @@ struct LinuxWindow {
+@@ -320,6 +350,7 @@
          XFlush(dpy);
          if (fullscreen != enable) {
              fullscreen = enable;
@@ -146,7 +282,7 @@ index 5f425dd..97d6d36 100644
              detail::WindowAccess::updateFullscreen(app, fullscreen);
          }
          return true;
-@@ -342,6 +373,7 @@ struct LinuxWindow {
+@@ -342,6 +373,7 @@
          }
          if (fullscreen != isFs) {
              fullscreen = isFs;
@@ -154,7 +290,7 @@ index 5f425dd..97d6d36 100644
              detail::WindowAccess::updateFullscreen(app, fullscreen);
          }
      }
-@@ -787,6 +819,7 @@ struct LinuxWindow {
+@@ -787,6 +819,7 @@
          colormap = swa.colormap;
          XStoreName(dpy, win, wc.title.c_str());
          setBorderlessHints(dpy, win);
@@ -162,7 +298,7 @@ index 5f425dd..97d6d36 100644
          if (XSizeHints* sh = XAllocSizeHints()) {
              sh->flags = PMinSize | (wc.resizable ? 0 : PMaxSize);
              sh->min_width  = wc.resizable ? (int)std::round(wc.minWidth * scale) : winW;
-@@ -855,6 +888,12 @@ struct LinuxWindow {
+@@ -855,6 +888,12 @@
          app.onInput(InputEvent::signal(InputEvent::Cancel));
      }
      void syncMenuBar() {
@@ -175,7 +311,7 @@ index 5f425dd..97d6d36 100644
          auto& st = linuxMenuBar();
          if (menuBarRevision != st.revision) {
              menuBarView.setMenuBar(st.menuBar);
-@@ -864,7 +903,7 @@ struct LinuxWindow {
+@@ -864,7 +903,7 @@
          menuBarView.visibility = st.visibility;
          menuBarView.toggleBinding = st.toggleBinding;
          menuBarView.style = st.style;
@@ -184,7 +320,7 @@ index 5f425dd..97d6d36 100644
          if (menuRevealRevision != st.revealRevision) {
              menuBarView.setRevealed(st.revealed);
              menuRevealRevision = st.revealRevision;
-@@ -998,6 +1037,7 @@ struct LinuxWindow {
+@@ -998,6 +1037,7 @@
                  winH = std::max(2, ev.xconfigure.height);
                  app.setViewport((float)winW / scale, (float)winH / scale);
                  renderer->resize(winW, winH, scale);
@@ -192,7 +328,7 @@ index 5f425dd..97d6d36 100644
              }
          } else if (ev.type == FocusIn || ev.type == FocusOut) {
              if (ev.xfocus.mode == NotifyGrab || ev.xfocus.mode == NotifyUngrab ||
-@@ -1137,8 +1177,10 @@ struct LinuxWindow {
+@@ -1137,8 +1177,10 @@
              if ((ks == XK_Alt_L || ks == XK_Alt_R) && altDownSolo) {
                  altDownSolo = false;
                  syncMenuBar();
@@ -205,7 +341,7 @@ index 5f425dd..97d6d36 100644
              }
          } else if (ev.type == KeyPress) {
              char buf[32]{};
-@@ -1184,6 +1226,7 @@ struct LinuxWindow {
+@@ -1184,6 +1226,7 @@
          stepAlphaAnimation(now);
          syncMenuBar();
          menuBarView.tick(dt, app.prefersReducedMotion());
@@ -213,7 +349,7 @@ index 5f425dd..97d6d36 100644
          app.tick(dt);
          popupList.clear();
          drawList.popupTarget = &popupList;
-@@ -1195,7 +1238,7 @@ struct LinuxWindow {
+@@ -1195,7 +1238,7 @@
              mctx.vpH = std::max(1.0f, (float)winH / scale);
              mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
              mctx.windowActive = focused;
@@ -222,7 +358,7 @@ index 5f425dd..97d6d36 100644
          }
          if (textCursor != drawList.textCursor) {
              textCursor = drawList.textCursor;
-@@ -1249,7 +1292,7 @@ struct LinuxWindow {
+@@ -1249,7 +1292,7 @@
              mctx.vpH = std::max(1.0f, (float)winH / scale);
              mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
              mctx.windowActive = focused;
@@ -231,7 +367,7 @@ index 5f425dd..97d6d36 100644
          }
          if (textCursor != drawList.textCursor) {
              textCursor = drawList.textCursor;
-@@ -1559,7 +1602,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+@@ -1559,7 +1602,7 @@
              return false;
          }
          auto* w = window.get();
@@ -240,10 +376,448 @@ index 5f425dd..97d6d36 100644
              linuxMenuBar().globalMenuActive = LinuxGlobalMenuExporter::queryRegistrarActive(desktop.bus);
              w->globalMenu = std::make_unique<LinuxGlobalMenuExporter>(desktop.bus, dpy, w->win);
              w->syncMenuBar();
-diff --git a/src/platform_win32.cpp b/src/platform_win32.cpp
-index cbcaeb2..ed5ea1a 100644
---- a/src/platform_win32.cpp
-+++ b/src/platform_win32.cpp
+diff -ruN --exclude=.git --exclude=build a/src/platform_macos.hpp b/src/platform_macos.hpp
+--- a/src/platform_macos.hpp	2026-12-22 00:20:31
++++ b/src/platform_macos.hpp	2026-12-22 20:31:15
+@@ -6,6 +6,7 @@
+ namespace lg {
+ // Main thread only. Request sleep at the end of a settled frame. Input and
+ // window changes resume ticks. Async producers must pass false to wake the host.
+-void setMacDisplayLinkIdle(PlatformApp& app, bool idle);
++// Optional nextWakeSeconds (> 0) schedules a coalesced one-shot wake (e.g. 2Hz caret blink).
++void setMacDisplayLinkIdle(PlatformApp& app, bool idle, double nextWakeSeconds = 0.0);
+ }
+ #endif
+diff -ruN --exclude=.git --exclude=build a/src/platform_macos.mm b/src/platform_macos.mm
+--- a/src/platform_macos.mm	2026-12-22 00:20:31
++++ b/src/platform_macos.mm	2026-12-23 10:17:05
+@@ -320,6 +320,9 @@
+ }
+ - (BOOL)performKeyEquivalent:(NSEvent*)ev {
+     if (ev.type == NSEventTypeKeyDown) {
++        const NSEventModifierFlags chordMods =
++            ev.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
++        if (!chordMods) return NO;
+         if (NSApp.mainMenu && NSApp.mainMenu.numberOfItems > 0 &&
+             [NSApp.mainMenu performKeyEquivalent:ev]) {
+             return YES;
+@@ -328,7 +331,7 @@
+             return [self dispatchKeyEvent:ev];
+         }
+     }
+-    return [super performKeyEquivalent:ev];
++    return NO;
+ }
+ - (void)keyDown:(NSEvent*)ev {
+     [self dispatchKeyEvent:ev];
+@@ -799,10 +802,35 @@
+ }
+ @end
+ 
+-@interface GlassWindow : NSWindow
++@interface GlassWindow : NSWindow {
++    BOOL _pointerWasInside;
++}
+ @property (copy) void (^wakeDisplay)(void);
+ @end
++@interface LGUnifiedChromeToolbar : NSToolbar <NSToolbarDelegate>
++@property (weak, nonatomic) NSWindow* hostWindow;
++@property (nonatomic) BOOL allowFullscreenHide;
++@end
++
++@implementation LGUnifiedChromeToolbar
++- (NSArray<NSToolbarItemIdentifier>*)toolbarAllowedItemIdentifiers:(NSToolbar*)toolbar { (void)toolbar; return @[]; }
++- (NSArray<NSToolbarItemIdentifier>*)toolbarDefaultItemIdentifiers:(NSToolbar*)toolbar { (void)toolbar; return @[]; }
++- (void)setVisible:(BOOL)shown {
++    if (!shown) {
++        NSWindow* w = self.hostWindow;
++        const BOOL inFullscreen = w && ((w.styleMask & NSWindowStyleMaskFullScreen) != 0);
++        if (!self.allowFullscreenHide && !inFullscreen) {
++            if (!super.isVisible) [super setVisible:YES];
++            return;
++        }
++    }
++    [super setVisible:shown];
++}
++@end
++
+ @implementation GlassWindow
++- (void)toggleToolbarShown:(id)sender { (void)sender; }
++- (void)runToolbarCustomizationPalette:(id)sender { (void)sender; }
+ // AppKit may consume Control-Tab for key-view traversal before keyDown:.
+ - (BOOL)handleTabShortcut:(NSEvent*)event {
+     if (event.type != NSEventTypeKeyDown || event.keyCode != lg::KeyCode::Tab ||
+@@ -811,6 +839,11 @@
+ }
+ - (BOOL)performKeyEquivalent:(NSEvent*)event {
+     if (self.wakeDisplay) self.wakeDisplay();
++    if (event.type == NSEventTypeKeyDown) {
++        const NSEventModifierFlags chordMods =
++            event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
++        if (!chordMods) return NO;
++    }
+     return [self handleTabShortcut:event] || [super performKeyEquivalent:event];
+ }
+ - (BOOL)pointOverStandardWindowButton:(NSPoint)winPt {
+@@ -823,7 +856,15 @@
+     return NO;
+ }
+ - (void)sendEvent:(NSEvent*)event {
+-    if (self.wakeDisplay) self.wakeDisplay();
++    if (event.type == NSEventTypeMouseMoved) {
++        const NSRect winBounds = NSMakeRect(-2.0, -2.0, self.frame.size.width + 4.0, self.frame.size.height + 4.0);
++        const BOOL inside = !self.ignoresMouseEvents && NSPointInRect(event.locationInWindow, winBounds);
++        const BOOL shouldWake = inside || _pointerWasInside;
++        _pointerWasInside = inside;
++        if (shouldWake && self.wakeDisplay) self.wakeDisplay();
++    } else {
++        if (self.wakeDisplay) self.wakeDisplay();
++    }
+     if ([self handleTabShortcut:event]) return;
+     if ([self.contentView isKindOfClass:GlassMetalView.class]) {
+         GlassMetalView* view = (GlassMetalView*)self.contentView;
+@@ -1028,7 +1069,27 @@
+     return nsItem;
+ }
+ 
++static void stripNonChordKeyEquivalents(NSMenu* menu) {
++    if (!menu) return;
++    for (NSMenuItem* item in menu.itemArray) {
++        if (item.keyEquivalent.length > 0) {
++            const NSEventModifierFlags chordMods =
++                item.keyEquivalentModifierMask & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
++            if (!chordMods) {
++                unichar ch = [item.keyEquivalent characterAtIndex:0];
++                const bool isFunctionKey = (ch >= NSF1FunctionKey && ch <= NSF35FunctionKey);
++                if (!isFunctionKey) {
++                    item.keyEquivalent = @"";
++                    item.keyEquivalentModifierMask = 0;
++                }
++            }
++        }
++        if (item.submenu) stripNonChordKeyEquivalents(item.submenu);
++    }
++}
++
+ - (void)validateItemsInMenu:(NSMenu*)menu {
++    stripNonChordKeyEquivalents(menu);
+     for (NSMenuItem* nsItem in menu.itemArray) {
+         if (nsItem.isSeparatorItem) continue;
+         LGMenuItemBox* box = [nsItem.representedObject isKindOfClass:[LGMenuItemBox class]]
+@@ -1085,13 +1146,24 @@
+     return box.binding->enabled ? YES : NO;
+ }
+ 
++static void wakeAllMacHostDisplays();
++
+ - (void)invokeMenuItem:(NSMenuItem*)sender {
+     LGMenuItemBox* box = [sender.representedObject isKindOfClass:[LGMenuItemBox class]]
+         ? (LGMenuItemBox*)sender.representedObject : nil;
+     if (!box || !box.binding || !box.binding->onAction) return;
+     auto cb = box.binding->onAction;
+-    if (NSThread.isMainThread) cb();
+-    else dispatch_async(dispatch_get_main_queue(), ^{ cb(); });
++    if (NSThread.isMainThread) {
++        wakeAllMacHostDisplays();
++        cb();
++        wakeAllMacHostDisplays();
++    } else {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            wakeAllMacHostDisplays();
++            cb();
++            wakeAllMacHostDisplays();
++        });
++    }
+ }
+ 
+ - (void)applyMenuBar:(lg::AppMenuBar)menuBar {
+@@ -1118,10 +1190,16 @@
+         if (top.role == lg::MenuBarRole::WindowsMenu) windowsMenu = sub;
+         if (top.role == lg::MenuBarRole::HelpMenu) helpMenu = sub;
+     }
++    [[NSUserDefaults standardUserDefaults] registerDefaults:@{
++        @"NSFullScreenMenuItemEverywhere": @NO,
++        @"NSDisabledDictationMenuItem": @YES,
++        @"NSDisabledCharacterPaletteMenuItem": @YES,
++    }];
+     NSApplication* app = [NSApplication sharedApplication];
+     app.mainMenu = mainMenu;
+     if (windowsMenu) app.windowsMenu = windowsMenu;
+     if (helpMenu) app.helpMenu = helpMenu;
++    stripNonChordKeyEquivalents(mainMenu);
+ }
+ 
+ - (void)clearMenuBar {
+@@ -1200,6 +1278,44 @@
+ }
+ @end
+ 
++@interface LGEmbeddedAuthScaleHost : NSView
++@property (nonatomic) CGFloat scale;
++@property (nonatomic) NSSize naturalSize;
++- (void)applyScaleTransform;
++@end
++
++@implementation LGEmbeddedAuthScaleHost
++- (instancetype)initWithFrame:(NSRect)frameRect {
++    if ((self = [super initWithFrame:frameRect])) {
++        _scale = 1.0;
++        _naturalSize = NSMakeSize(64.0, 64.0);
++        self.wantsLayer = YES;
++        self.layer.masksToBounds = YES;
++    }
++    return self;
++}
++- (BOOL)wantsUpdateLayer { return YES; }
++- (void)setScale:(CGFloat)scale {
++    _scale = scale;
++    [self applyScaleTransform];
++}
++- (void)updateLayer { [self applyScaleTransform]; }
++- (void)layout {
++    [super layout];
++    [self applyScaleTransform];
++}
++- (void)applyScaleTransform {
++    if (!self.layer) return;
++    self.layer.masksToBounds = YES;
++    self.layer.cornerRadius = MIN(self.bounds.size.width, self.bounds.size.height) * 0.5;
++    self.layer.sublayerTransform = CATransform3DMakeScale(_scale, _scale, 1.0);
++}
++- (NSView*)hitTest:(NSPoint)point {
++    (void)point;
++    return nil;
++}
++@end
++
+ @interface LiquidGlassHostDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
+ @property (strong) GlassWindow* window;
+ @property (nonatomic) BOOL nativeButtonsVisible;
+@@ -1323,16 +1439,55 @@
+     NSRect _windowResizeFrom;
+     NSRect _windowResizeTo;
+     double _windowResizeDuration;
++    int _unchangedFrames;
++    NSTimer* _wakeTimer;
++    std::chrono::steady_clock::time_point _wakeDeadline;
+ }
+ 
++- (void)cancelScheduledWake {
++    if (_wakeTimer) {
++        [_wakeTimer invalidate];
++        _wakeTimer = nil;
++    }
++}
++
+ - (void)wakeDisplay {
++    [self cancelScheduledWake];
+     self.idleRequested = NO;
++    _unchangedFrames = 0;
+     if (self.displayLink.paused) {
+         _lastTime = std::chrono::steady_clock::now();
+         self.displayLink.paused = NO;
+     }
+ }
+ 
++- (void)requestIdleWithWakeAfter:(double)nextWakeSeconds {
++    self.idleRequested = YES;
++    if (nextWakeSeconds > 0.0 && std::isfinite(nextWakeSeconds)) {
++        const double clamped = std::max(0.004, nextWakeSeconds);
++        const auto due = std::chrono::steady_clock::now() +
++                         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                             std::chrono::duration<double>(clamped));
++        if (_wakeTimer && _wakeTimer.isValid) {
++            const double diff = std::abs(std::chrono::duration<double>(due - _wakeDeadline).count());
++            if (due >= _wakeDeadline - std::chrono::milliseconds(8) && diff < 0.020) return;
++        }
++        [self cancelScheduledWake];
++        _wakeDeadline = due;
++        __weak LiquidGlassHostDelegate* weakSelf = self;
++        _wakeTimer = [NSTimer timerWithTimeInterval:clamped repeats:NO block:^(NSTimer* _Nonnull timer) {
++            LiquidGlassHostDelegate* strongSelf = weakSelf;
++            if (!strongSelf) return;
++            if (strongSelf->_wakeTimer == timer) strongSelf->_wakeTimer = nil;
++            [strongSelf wakeDisplay];
++        }];
++        _wakeTimer.tolerance = (clamped <= 0.030) ? 0.0 : std::min(0.050, clamped * 0.15);
++        [[NSRunLoop mainRunLoop] addTimer:_wakeTimer forMode:NSRunLoopCommonModes];
++    } else {
++        [self cancelScheduledWake];
++    }
++}
++
+ - (void)setRetainedApp:(std::shared_ptr<lg::PlatformApp>)app {
+     _retainedApp = std::move(app);
+     self.app = _retainedApp.get();
+@@ -1357,6 +1512,7 @@
+         auto cb = st.config.onBackgroundTick;
+         cb(dt);
+     }];
++    lc.backgroundTimer.tolerance = std::min(0.25, interval * 0.25);
+     [[NSRunLoop mainRunLoop] addTimer:lc.backgroundTimer forMode:NSRunLoopCommonModes];
+ }
+ 
+@@ -1475,7 +1631,13 @@
+     self.window.titlebarAppearsTransparent = YES;
+     self.window.titleVisibility = NSWindowTitleHidden;
+     self.window.title = [NSString stringWithUTF8String:wc.title.c_str()] ?: @"";
+-    NSToolbar* tb = [[NSToolbar alloc] initWithIdentifier:@"UnifiedChromeToolbar"];
++    NSString* tbIdent = [NSString stringWithFormat:@"UnifiedChromeToolbar.%p", self.window];
++    LGUnifiedChromeToolbar* tb = [[LGUnifiedChromeToolbar alloc] initWithIdentifier:tbIdent];
++    tb.hostWindow = self.window;
++    tb.delegate = tb;
++    tb.displayMode = NSToolbarDisplayModeIconOnly;
++    tb.allowsUserCustomization = NO;
++    tb.autosavesConfiguration = NO;
+     self.window.toolbar = tb;
+     self.window.toolbarStyle = NSWindowToolbarStyleUnified;
+     self.window.movable = wc.movableByTitlebar ? YES : NO;
+@@ -1747,16 +1909,39 @@
+                 return true;
+             }
+             if (!lg::queryDeviceAuthCapabilities().biometricsOrCompanion) return false;
++            const CGFloat stageW = MAX(1.0, boundsPt->w);
++            const CGFloat stageH = MAX(1.0, boundsPt->h);
++            const CGFloat viewY = host.metalView.isFlipped
++                ? boundsPt->y
++                : (host.metalView.bounds.size.height - boundsPt->y - stageH);
++            const NSRect hostFrame = NSMakeRect(boundsPt->x, viewY, stageW, stageH);
+             if (!host.embeddedAuthContext || !host.embeddedAuthView) {
+                 LAContext* ctx = [[LAContext alloc] init];
+                 ctx.touchIDAuthenticationAllowableReuseDuration = 0;
+                 ctx.localizedFallbackTitle = @"Use Password…";
+                 LAAuthenticationView* authView = [[LAAuthenticationView alloc] initWithContext:ctx controlSize:NSControlSizeRegular];
++                NSSize natural = authView.fittingSize;
++                if (natural.width < 1.0 || natural.height < 1.0) natural = authView.frame.size;
++                if (natural.width < 1.0 || natural.height < 1.0) natural = NSMakeSize(64.0, 64.0);
++                authView.translatesAutoresizingMaskIntoConstraints = YES;
++                authView.frame = NSMakeRect(0.0, 0.0, natural.width, natural.height);
++                LGEmbeddedAuthScaleHost* scaleHost = [[LGEmbeddedAuthScaleHost alloc] initWithFrame:hostFrame];
++                scaleHost.naturalSize = natural;
++                scaleHost.scale = MIN(stageW, stageH) / MAX(natural.width, natural.height);
++                [scaleHost addSubview:authView];
+                 host.embeddedAuthContext = ctx;
+-                host.embeddedAuthView = authView;
+-                [host.metalView addSubview:authView];
++                host.embeddedAuthView = scaleHost;
++                [host.metalView addSubview:scaleHost];
++            } else {
++                if (!NSEqualRects(host.embeddedAuthView.frame, hostFrame))
++                    host.embeddedAuthView.frame = hostFrame;
++                if ([host.embeddedAuthView isKindOfClass:[LGEmbeddedAuthScaleHost class]]) {
++                    LGEmbeddedAuthScaleHost* scaleHost = (LGEmbeddedAuthScaleHost*)host.embeddedAuthView;
++                    const NSSize natural = scaleHost.naturalSize;
++                    scaleHost.scale = MIN(stageW, stageH) / MAX(1.0, MAX(natural.width, natural.height));
++                    [scaleHost applyScaleTransform];
++                }
+             }
+-            host.embeddedAuthView.frame = NSMakeRect(boundsPt->x, boundsPt->y, boundsPt->w, boundsPt->h);
+             return true;
+         });
+     ensureMacSystemSessionObservers();
+@@ -1935,6 +2120,7 @@
+ 
+ - (void)windowWillClose:(NSNotification*)note {
+     if (!self.displayLink) return;
++    [self cancelScheduledWake];
+     [self.displayLink invalidate];
+     self.displayLink = nil;
+     [NSNotificationCenter.defaultCenter removeObserver:self];
+@@ -1969,14 +2155,36 @@
+ - (void)windowDidResize:(NSNotification*)note { [self wakeDisplay]; }
+ - (void)windowDidBecomeKey:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
+ - (void)windowDidResignKey:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
++- (void)windowWillEnterFullScreen:(NSNotification*)note {
++    (void)note;
++    if ([self.window.toolbar isKindOfClass:LGUnifiedChromeToolbar.class]) {
++        LGUnifiedChromeToolbar* tb = (LGUnifiedChromeToolbar*)self.window.toolbar;
++        tb.allowFullscreenHide = YES;
++        tb.visible = NO;
++    }
++}
+ - (void)windowDidEnterFullScreen:(NSNotification*)note {
+     (void)note;
+     if (self.app) lg::detail::WindowAccess::updateFullscreen(*self.app, true);
+ }
++- (void)restoreUnifiedToolbarAfterFullScreen {
++    if ([self.window.toolbar isKindOfClass:LGUnifiedChromeToolbar.class]) {
++        LGUnifiedChromeToolbar* tb = (LGUnifiedChromeToolbar*)self.window.toolbar;
++        tb.allowFullscreenHide = NO;
++        if (!tb.isVisible) tb.visible = YES;
++        if (self.window.toolbarStyle != NSWindowToolbarStyleUnified)
++            self.window.toolbarStyle = NSWindowToolbarStyleUnified;
++    }
++}
+ - (void)windowDidExitFullScreen:(NSNotification*)note {
+     (void)note;
++    [self restoreUnifiedToolbarAfterFullScreen];
+     if (self.app) lg::detail::WindowAccess::updateFullscreen(*self.app, false);
+ }
++- (void)windowDidFailToEnterFullScreen:(NSWindow*)window {
++    (void)window;
++    [self restoreUnifiedToolbarAfterFullScreen];
++}
+ - (void)applicationDidBecomeActive:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
+ - (void)applicationDidResignActive:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
+ 
+@@ -2202,6 +2410,11 @@
+         !_windowResizeActive && !self.popup.isVisible && !_renderer.hasPendingCapture()) return;
+     const BOOL nativeButtons = self.app->windowConfig().macOSNativeWindowButtons;
+     if (nativeButtons != self.nativeButtonsVisible) [self applyNativeWindowButtons:nativeButtons];
++    if (nativeButtons && (self.window.styleMask & NSWindowStyleMaskFullScreen) == 0 &&
++        [self.window.toolbar isKindOfClass:LGUnifiedChromeToolbar.class]) {
++        LGUnifiedChromeToolbar* tb = (LGUnifiedChromeToolbar*)self.window.toolbar;
++        if (!tb.allowFullscreenHide && !tb.isVisible) tb.visible = YES;
++    }
+     _popupList.clear();
+     _drawList.popupTarget = &_popupList;
+     _drawList.popupRoom = std::max(0.0, NSMaxX(self.window.screen.visibleFrame) - NSMaxX(self.window.frame));
+@@ -2211,11 +2424,13 @@
+     lg::CursorShape nextCursor = effectiveCursorShape(_drawList);
+     if (prevCursor != nextCursor && self.window.isKeyWindow)
+         [nsCursorForShape(nextCursor) set];
+-    _renderer.renderIfChanged(_drawList);
++    const bool rendered = _renderer.renderIfChanged(_drawList);
++    _unchangedFrames = rendered ? 0 : (_unchangedFrames + 1);
+     [self syncPopupAfterRender];
+     // Only the application knows when its animations, timers and producers
+     // are settled. Unchanged pixels alone cannot justify stopping tick().
+-    if (self.idleRequested && !_windowResizeActive && !self.window.inLiveResize &&
++    if (self.idleRequested && _unchangedFrames >= 2 &&
++        !_windowResizeActive && !self.window.inLiveResize &&
+         _renderer.canPauseDisplayLink() && !self.popup.isVisible) {
+         self.displayLink.paused = YES;
+     }
+@@ -2312,6 +2527,13 @@
+ }
+ @end
+ 
++static void wakeAllMacHostDisplays() {
++    if (!activeHosts) return;
++    for (LiquidGlassHostDelegate* host in activeHosts) {
++        [host wakeDisplay];
++    }
++}
++
+ namespace lg {
+ 
+ std::string getClipboardText() {
+@@ -2661,10 +2883,10 @@
+     else dispatch_async(dispatch_get_main_queue(), ^{ cb(liveWindowCount() > 0); });
+ }
+ 
+-void setMacDisplayLinkIdle(PlatformApp& app, bool idle) {
++void setMacDisplayLinkIdle(PlatformApp& app, bool idle, double nextWakeSeconds) {
+     for (LiquidGlassHostDelegate* host in activeHosts) {
+         if (host.app != &app) continue;
+-        if (idle) host.idleRequested = YES;
++        if (idle) [host requestIdleWithWakeAfter:nextWakeSeconds];
+         else [host wakeDisplay];
+         break;
+     }
+diff -ruN --exclude=.git --exclude=build a/src/platform_win32.cpp b/src/platform_win32.cpp
+--- a/src/platform_win32.cpp	2026-12-22 00:20:31
++++ b/src/platform_win32.cpp	2026-12-22 19:53:20
 @@ -28,6 +28,7 @@
  #include <atomic>
  
@@ -252,7 +826,16 @@ index cbcaeb2..ed5ea1a 100644
  #include <algorithm>
  #include <chrono>
  #include <cmath>
-@@ -160,7 +161,7 @@ struct Win32Host {
+@@ -150,6 +151,8 @@
+     wchar_t highSurrogate = 0;
+     UINT trackedButton = 0;
+     bool trackingLeave = false;
++    bool trackingNcLeave = false;
++    bool ncMaxButtonPressed = false;
+     bool textCursor = false;
+     double zoomDistance = 0;
+     POINT panPoint{};
+@@ -160,7 +163,7 @@
      bool wheelGesture = false;
      InputEvent lastWheelEvent = InputEvent::signal(InputEvent::Scroll);
      std::chrono::steady_clock::time_point wheelDeadline{};
@@ -261,7 +844,36 @@ index cbcaeb2..ed5ea1a 100644
      std::optional<QueuedFileDialog> queuedDialog;
      IFileDialog* activeDialog = nullptr;
      struct Win32AuthJob {
-@@ -238,6 +239,12 @@ static void updateWindowCornerRegion(Win32Host& host, HWND hwnd) {
+@@ -207,6 +210,19 @@
+ // radius for restored client windows, with a rectangular region when maximized.
+ #include "platform_win32_drag.inl"
+ 
++static bool isWin32WindowSnapped(HWND hwnd, const RECT& bounds) {
++    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
++    MONITORINFO mi{};
++    mi.cbSize = sizeof(mi);
++    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
++    const auto& w = mi.rcWork;
++    const bool touchL = std::abs(bounds.left - w.left) <= 2;
++    const bool touchR = std::abs(bounds.right - w.right) <= 2;
++    const bool touchT = std::abs(bounds.top - w.top) <= 2;
++    const bool touchB = std::abs(bounds.bottom - w.bottom) <= 2;
++    return (touchT && touchB) || (int(touchL) + int(touchR) + int(touchT) + int(touchB) >= 2 && (touchT || touchB));
++}
++
+ static void updateWindowCornerRegion(Win32Host& host, HWND hwnd) {
+     if (!host.app || !hwnd || IsIconic(hwnd)) return;
+     RECT bounds{};
+@@ -214,7 +230,7 @@
+     const int width = bounds.right - bounds.left;
+     const int height = bounds.bottom - bounds.top;
+     if (width <= 0 || height <= 0) return;
+-    const bool rectangular = host.fullscreen || IsZoomed(hwnd);
++    const bool rectangular = host.fullscreen || IsZoomed(hwnd) || isWin32WindowSnapped(hwnd, bounds);
+     const int radius = rectangular ? 0 : std::clamp(
+         static_cast<int>(std::lround(host.app->windowConfig().cornerRadius * host.scale)),
+         0, std::min(width, height) / 2);
+@@ -238,6 +254,12 @@
      }
  }
  
@@ -274,7 +886,7 @@ index cbcaeb2..ed5ea1a 100644
  static void finishWheelGesture(Win32Host& host, ScrollPhase phase = ScrollPhase::Ended) {
      if (!host.wheelGesture) return;
      host.wheelGesture = false;
-@@ -650,6 +657,12 @@ static Win32MenuBarState& win32MenuBar() {
+@@ -650,6 +672,12 @@
      return st;
  }
  static void syncWin32MenuBar(Win32Host& host, uint64_t& lastRevealRev) {
@@ -287,7 +899,127 @@ index cbcaeb2..ed5ea1a 100644
      auto& st = win32MenuBar();
      if (host.menuBarRevision != st.revision) {
          host.menuBarView.setMenuBar(st.menuBar);
-@@ -931,7 +944,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+@@ -823,6 +851,11 @@
+         case WM_NCHITTEST: {
+             if (host->fullscreen) return HTCLIENT;
+             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
++            POINT cl = pt;
++            ScreenToClient(hwnd, &cl);
++            float lx = (float)cl.x / host->scale;
++            float ly = (float)cl.y / host->scale;
++            const bool overMaxButton = host->resizable && host->app && host->app->isMaximizeButton(lx, ly);
+             RECT wr{};
+             GetWindowRect(hwnd, &wr);
+             if (host->resizable && !IsZoomed(hwnd)) {
+@@ -837,18 +870,102 @@
+                 if (B && R) return HTBOTTOMRIGHT;
+                 if (L) return HTLEFT;
+                 if (R) return HTRIGHT;
+-                if (T) return HTTOP;
++                if (T && !overMaxButton) return HTTOP;
+                 if (B) return HTBOTTOM;
+             }
+-            POINT cl = pt;
+-            ScreenToClient(hwnd, &cl);
+-            float lx = (float)cl.x / host->scale;
+-            float ly = (float)cl.y / host->scale;
++            // Expose HTMAXBUTTON to Windows 11 DWM so hovering the Maximize/Zoom button or pressing
++            // Win+Z invokes native Windows 11 Snap Layouts full-screen/split-screen tiling.
++            if (overMaxButton) {
++                return HTMAXBUTTON;
++            }
+             if (host->app->windowConfig().movableByTitlebar && host->app->isEmptyTitlebar(lx, ly)) {
+                 return HTCAPTION;
+             }
+             return HTCLIENT;
+         }
++        case WM_NCMOUSEMOVE: {
++            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
++            ScreenToClient(hwnd, &pt);
++            if (!host->trackingNcLeave) {
++                TRACKMOUSEEVENT tracking{sizeof(TRACKMOUSEEVENT), TME_LEAVE | TME_NONCLIENT, hwnd, 0};
++                host->trackingNcLeave = TrackMouseEvent(&tracking) != FALSE;
++            }
++            if (host->ncMaxButtonPressed && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
++                host->ncMaxButtonPressed = false;
++                InputEvent up{};
++                up.type = InputEvent::MouseUp;
++                up.x = -100.0f; up.y = -100.0f;
++                fillMods(up);
++                host->app->onInput(up);
++            }
++            InputEvent ie{};
++            ie.type = InputEvent::MouseMove;
++            ie.x = (float)pt.x / host->scale;
++            ie.y = (float)pt.y / host->scale;
++            fillMods(ie);
++            host->app->onInput(ie);
++            if (wp == HTMAXBUTTON) return 0;
++            return DefWindowProcW(hwnd, msg, wp, lp);
++        }
++        case WM_NCMOUSELEAVE: {
++            host->trackingNcLeave = false;
++            POINT spt{};
++            GetCursorPos(&spt);
++            RECT client{};
++            GetClientRect(hwnd, &client);
++            POINT cpt = spt;
++            ScreenToClient(hwnd, &cpt);
++            if (!PtInRect(&client, cpt)) {
++                if (host->ncMaxButtonPressed && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
++                    host->ncMaxButtonPressed = false;
++                    InputEvent up{};
++                    up.type = InputEvent::MouseUp;
++                    up.x = -100.0f; up.y = -100.0f;
++                    fillMods(up);
++                    host->app->onInput(up);
++                }
++                InputEvent ie{};
++                ie.type = InputEvent::PointerLeave;
++                ie.x = (float)cpt.x / host->scale;
++                ie.y = (float)cpt.y / host->scale;
++                host->app->onInput(ie);
++            }
++            return 0;
++        }
++        case WM_NCLBUTTONDOWN: {
++            if (wp == HTMAXBUTTON) {
++                if (GetForegroundWindow() != hwnd) SetForegroundWindow(hwnd);
++                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
++                ScreenToClient(hwnd, &pt);
++                host->ncMaxButtonPressed = true;
++                InputEvent ie{};
++                ie.type = InputEvent::MouseDown;
++                ie.x = (float)pt.x / host->scale;
++                ie.y = (float)pt.y / host->scale;
++                ie.clickCount = 1;
++                fillMods(ie);
++                host->app->onInput(ie);
++                return 0; // Suppress classic Win32 GDI button draw over D3D11 chrome
++            }
++            return DefWindowProcW(hwnd, msg, wp, lp);
++        }
++        case WM_NCLBUTTONUP: {
++            if (wp == HTMAXBUTTON) {
++                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
++                ScreenToClient(hwnd, &pt);
++                if (host->ncMaxButtonPressed) {
++                    host->ncMaxButtonPressed = false;
++                    InputEvent ie{};
++                    ie.type = InputEvent::MouseUp;
++                    ie.x = (float)pt.x / host->scale;
++                    ie.y = (float)pt.y / host->scale;
++                    fillMods(ie);
++                    host->app->onInput(ie);
++                }
++                return 0;
++            }
++            return DefWindowProcW(hwnd, msg, wp, lp);
++        }
+         case WM_PAINT:
+         case WM_DISPLAYCHANGE:
+         case WM_SHOWWINDOW:
+@@ -931,7 +1048,7 @@
          case WM_KILLFOCUS:
              finishWheelGesture(*host, ScrollPhase::Cancelled);
              cancelNativeGesture(*host);
@@ -296,7 +1028,23 @@ index cbcaeb2..ed5ea1a 100644
              host->altDownSolo = false;
              host->menuBarView.input(InputEvent::signal(InputEvent::FocusLost), host->renderer);
              cancelCapture(*host, hwnd);
-@@ -1113,11 +1126,15 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+@@ -954,6 +1071,15 @@
+             return 0;
+         }
+         case WM_MOUSEMOVE: {
++            if (host->ncMaxButtonPressed && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
++                host->ncMaxButtonPressed = false;
++                InputEvent up{};
++                up.type = InputEvent::MouseUp;
++                up.x = (float)GET_X_LPARAM(lp) / host->scale;
++                up.y = (float)GET_Y_LPARAM(lp) / host->scale;
++                fillMods(up);
++                host->app->onInput(up);
++            }
+             if (!host->trackingLeave) {
+                 RECT client{};
+                 GetClientRect(hwnd, &client);
+@@ -1113,11 +1239,15 @@
              const auto now = std::chrono::steady_clock::now();
              if (host->nativeGestureActive && now < host->nativeGestureDeadline) return 0;
              cancelNativeGesture(*host);
@@ -316,7 +1064,7 @@ index cbcaeb2..ed5ea1a 100644
              // Some virtualized precision touchpads report alternating whole and
              // fractional deltas or identify as a mouse. Keep the current stream
              // stable instead of changing its phase classification per message.
-@@ -1134,6 +1151,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+@@ -1134,6 +1264,7 @@
                  ie.dx = ie.dy = 0.f;
              }
              if (ie.precise) {
@@ -324,7 +1072,7 @@ index cbcaeb2..ed5ea1a 100644
                  if (host->wheelGesture && host->lastWheelEvent.type != ie.type) finishWheelGesture(*host);
                  if (!host->wheelGesture) {
                      auto begin = ie;
-@@ -1144,7 +1162,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+@@ -1144,7 +1275,7 @@
                  }
                  ie.phase = ScrollPhase::Changed;
                  host->lastWheelEvent = ie;
@@ -333,7 +1081,7 @@ index cbcaeb2..ed5ea1a 100644
              } else {
                  finishWheelGesture(*host);
              }
-@@ -1156,8 +1174,10 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+@@ -1156,8 +1287,10 @@
              if (wp == VK_MENU && host->altDownSolo) {
                  host->altDownSolo = false;
                  syncWin32MenuBar(*host, host->menuRevealRevision);
@@ -346,7 +1094,7 @@ index cbcaeb2..ed5ea1a 100644
                  return 0;
              }
              return DefWindowProcW(hwnd, msg, wp, lp);
-@@ -2389,7 +2409,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+@@ -2389,7 +2522,7 @@
                      mctx.vpH = std::max(1.0f, float(ch) / h.scale);
                      mctx.darkMode = dl.backdrop.darkMode > 0.5f;
                      mctx.windowActive = (GetForegroundWindow() == h.hwnd);
@@ -355,7 +1103,7 @@ index cbcaeb2..ed5ea1a 100644
                  }
                  if (h.textCursor != dl.textCursor) {
                      h.textCursor = dl.textCursor;
-@@ -2463,6 +2483,10 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+@@ -2463,6 +2596,10 @@
          if (!running || appHost.quitRequested) break;
          bool presented = false;
          bool visible = false;
@@ -366,7 +1114,7 @@ index cbcaeb2..ed5ea1a 100644
          for (auto it=windows.begin();it!=windows.end();) {
              auto& window = **it;
              auto& host = window.host;
-@@ -2481,12 +2505,21 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+@@ -2481,12 +2618,21 @@
              float dt = std::chrono::duration<float>(now - lastTime).count();
              lastTime = now;
              detail::WindowAccess::FrameScope frameScope(&app);
@@ -389,7 +1137,7 @@ index cbcaeb2..ed5ea1a 100644
              detail::WindowAccess::updateDisplayHeadroom(app,renderer.refreshDisplayHeadroom());
              if (!host.hwnd) continue;
              app.tick(dt);
-@@ -2499,6 +2532,15 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+@@ -2499,6 +2645,15 @@
                  continue;
              }
              visible = true;
@@ -405,7 +1153,7 @@ index cbcaeb2..ed5ea1a 100644
              window.popupList.clear();
              drawList.popupTarget = &window.popupList;
              drawList.popupRoom = computeWin32PopupRoom(host);
-@@ -2511,7 +2553,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+@@ -2511,7 +2666,7 @@
                  mctx.vpH = std::max(1.0f, float(cr.bottom - cr.top) / host.scale);
                  mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
                  mctx.windowActive = (GetForegroundWindow() == hwnd);
@@ -414,7 +1162,7 @@ index cbcaeb2..ed5ea1a 100644
              }
              if (host.textCursor != drawList.textCursor) {
                  host.textCursor = drawList.textCursor;
-@@ -2533,10 +2575,11 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+@@ -2533,10 +2688,11 @@
          }
          if (!presented && running && !appHost.quitRequested &&
              (!windows.empty() || appHost.lifecycle.keepAliveWithoutWindows)) {
@@ -430,10 +1178,65 @@ index cbcaeb2..ed5ea1a 100644
          }
      }
      if (!appHost.terminated) {
-diff --git a/src/renderer_d3d11.cpp b/src/renderer_d3d11.cpp
-index a88b641..bf4caea 100644
---- a/src/renderer_d3d11.cpp
-+++ b/src/renderer_d3d11.cpp
+diff -ruN --exclude=.git --exclude=build a/src/popover_elements.inl b/src/popover_elements.inl
+--- a/src/popover_elements.inl	2026-12-22 00:20:31
++++ b/src/popover_elements.inl	2026-12-23 00:14:30
+@@ -12,16 +12,17 @@
+     if (!local.glassOverlay.empty()) {
+         auto &panel = local.glassOverlay.back();
+         panel.menuSurface = 1u;
+-        panel.blurMix = clampf(1.00f * ctx.optBlur, 0.0f, 1.0f);
+-        panel.refractionAmount = 22.0f * xf.scale * ctx.optRefract;
+-        panel.saturation = 1.24f;
++        panel.blurMix = clampf(0.97f * ctx.optBlur, 0.0f, 1.0f);
++        panel.refractionAmount = 24.0f * xf.scale * ctx.optRefract;
++        panel.saturation = (ctx.darkMode ? 1.48f : 1.54f) * ctx.optSaturation;
+         panel.faceWhite = ctx.darkMode ? 0.78f : 1.00f;
+-        panel.faceBlack = ctx.darkMode ? 0.22f : 0.18f;
+-        panel.maxLuma = ctx.darkMode ? 0.44f : 0.99f;
+-        panel.bleedAmount = 0.14f * ctx.optRefract;
+-        panel.rimHighlightAmount = (ctx.darkMode ? 0.68f : 0.78f) * ctx.optRim;
+-        panel.fillColor = ctx.darkMode ? Vec4::rgba(0.24f, 0.245f, 0.265f, 0.34f)
+-                                       : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.36f);
++        panel.faceBlack = ctx.darkMode ? 0.06f : 0.18f;
++        panel.maxLuma = ctx.darkMode ? 0.44f : 1.00f;
++        panel.bleedAmount = (ctx.darkMode ? 0.30f : 0.26f) * ctx.optRefract;
++        panel.rimHighlightAmount = (ctx.darkMode ? 0.50f : 0.70f) * ctx.optRim;
++        panel.fillColor = ctx.darkMode
++            ? Vec4::rgba(0.12f, 0.13f, 0.16f, clampf(0.19f * ctx.optFillAlpha, 0.f, 0.95f))
++            : Vec4::rgba(1.00f, 1.00f, 1.00f, clampf(0.22f * ctx.optFillAlpha, 0.f, 0.95f));
+         panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.11f) * ctx.optShadow * xf.opacity;
+         applyMenuShadow(ctx, panel, xf.scale);
+         applyGlassOverride(panel, glassStyle);
+diff -ruN --exclude=.git --exclude=build a/src/presentation.inl b/src/presentation.inl
+--- a/src/presentation.inl	2026-12-22 00:20:31
++++ b/src/presentation.inl	2026-12-22 20:31:15
+@@ -55,6 +55,7 @@
+ 
+     bool isOpen() const { return visible_; }
+     bool isRendered() const { return visible_ || closing_; }
++    bool animating() const { return (visible_ && lastP_ < 0.999f) || closing_; }
+     Rect frame() const { return frame_; }
+     void open() {
+         if (!visible_) {
+diff -ruN --exclude=.git --exclude=build a/src/renderer.hpp b/src/renderer.hpp
+--- a/src/renderer.hpp	2026-12-22 00:20:31
++++ b/src/renderer.hpp	2026-12-22 23:40:41
+@@ -352,4 +352,11 @@
+ // Platform-neutral alias (Metal on macOS, Direct3D 11 on Windows, OpenGL 3.3 on Linux).
+ using Renderer = MetalRenderer;
+ 
++#ifdef __APPLE__
++// Shared Metal device & serial command queue so external IOSurface blits can
++// serialize on the GPU without blocking the main CPU thread on waitUntilCompleted.
++void* sharedMetalDeviceHandle();
++void* sharedMetalCommandQueueHandle();
++#endif
++
+ } // namespace lg
+diff -ruN --exclude=.git --exclude=build a/src/renderer_d3d11.cpp b/src/renderer_d3d11.cpp
+--- a/src/renderer_d3d11.cpp	2026-12-22 00:20:31
++++ b/src/renderer_d3d11.cpp	2026-12-22 07:24:09
 @@ -12,11 +12,16 @@
  #include <dxgi1_6.h>
  #include <d3dcompiler.h>
@@ -451,7 +1254,7 @@ index a88b641..bf4caea 100644
  #include <wincodec.h>
  #include "sf_icons.hpp"
  #include "png_writer.hpp"
-@@ -347,9 +352,17 @@ struct MetalRenderer::Impl {
+@@ -347,9 +352,17 @@
      int popupDibW = 0, popupDibH = 0;
  
      ~Impl() {
@@ -469,7 +1272,7 @@ index a88b641..bf4caea 100644
      }
  
      static constexpr int kAtlasSize = 2048;
-@@ -362,12 +375,52 @@ struct MetalRenderer::Impl {
+@@ -362,12 +375,52 @@
      ComPtr<IDWriteGdiInterop>      dwGdiInterop;
      ComPtr<IDWriteRenderingParams> dwParams;
      std::wstring uiFontFamily = L"Segoe UI";
@@ -477,7 +1280,7 @@ index a88b641..bf4caea 100644
 +    ComPtr<IDWriteInMemoryFontFileLoader> embeddedLoader;
 +    ComPtr<IDWriteFontCollection1> embeddedCollection;
 +    ComPtr<IDWriteFontFallback> embeddedFallback;
-+
+ 
 +    bool loadEmbeddedFonts() {
 +        using namespace embedded_font;
 +        ComPtr<IDWriteFactory5> factory;
@@ -510,7 +1313,7 @@ index a88b641..bf4caea 100644
 +        return true;
 +    }
 +#endif
- 
++
      int pixelW = 0;
      int pixelH = 0;
      float scale = 2.0f;
@@ -522,7 +1325,7 @@ index a88b641..bf4caea 100644
      HDRFrameCompletion pendingHDRCompletion;
  
      ComPtr<ID3D11Buffer> makeCB(size_t bytes) {
-@@ -419,8 +472,9 @@ struct MetalRenderer::Impl {
+@@ -419,8 +472,9 @@
          bool configured = false;
          for (int attempt = 0; attempt < 2; ++attempt) {
              DXGI_FORMAT format = wantHDR ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -533,7 +1336,7 @@ index a88b641..bf4caea 100644
                  auto colorSpace = wantHDR ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
                  configured = SUCCEEDED(swapchain->SetColorSpace1(colorSpace));
                  if (configured || !wantHDR) { hdrSwapchain = wantHDR; break; }
-@@ -770,7 +824,11 @@ struct MetalRenderer::Impl {
+@@ -770,7 +824,11 @@
          }
  
          ComPtr<IDWriteTextFormat> fmt;
@@ -546,7 +1349,7 @@ index a88b641..bf4caea 100644
                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                      sizePt * scale, L"en-us", &fmt);
          if (!fmt) {
-@@ -781,6 +839,11 @@ struct MetalRenderer::Impl {
+@@ -781,6 +839,11 @@
  
          ComPtr<IDWriteTextLayout> layout;
          dwFactory->CreateTextLayout(wtext.c_str(), (UINT32)wtext.size(), fmt.Get(), 4096.0f, 1024.0f, &layout);
@@ -558,7 +1361,7 @@ index a88b641..bf4caea 100644
          DWRITE_TEXT_METRICS tm{};
          DWRITE_OVERHANG_METRICS ohm{};
          layout->GetMetrics(&tm);
-@@ -999,12 +1062,27 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
+@@ -999,13 +1062,28 @@
              sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
  
              ComPtr<IDXGISwapChain1> sc1;
@@ -579,7 +1382,7 @@ index a88b641..bf4caea 100644
 -                    return false;
 -                }
 +                if (!createSwapchain()) return false;
-+            }
+             }
 +            impl_->swapchainFlags = sd.Flags;
 +            ComPtr<IDXGISwapChain2> latencySwapchain;
 +            if (sd.Flags && SUCCEEDED(sc1.As(&latencySwapchain)) &&
@@ -587,10 +1390,11 @@ index a88b641..bf4caea 100644
 +                impl_->framePacer.event = latencySwapchain->GetFrameLatencyWaitableObject();
 +                if (impl_->framePacer.event)
 +                    SetPropW(impl_->hwnd, detail::Win32FramePacer::property, &impl_->framePacer);
-             }
++            }
              factory->MakeWindowAssociation(impl_->hwnd, DXGI_MWA_NO_ALT_ENTER);
              sc1.As(&impl_->swapchain);
-@@ -1119,12 +1197,15 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
+             if (impl_->hdrSwapchain && impl_->swapchain) {
+@@ -1119,12 +1197,15 @@
      impl_->device->CreateTexture2D(&ad, nullptr, &impl_->atlasTex);
      impl_->device->CreateShaderResourceView(impl_->atlasTex.Get(), nullptr, &impl_->atlasSRV);
  
@@ -607,7 +1411,7 @@ index a88b641..bf4caea 100644
          ComPtr<IDWriteFontCollection> sysFonts;
          if (SUCCEEDED(impl_->dwFactory->GetSystemFontCollection(&sysFonts))) {
              UINT32 idx = 0; BOOL exists = FALSE;
-@@ -1132,6 +1213,7 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
+@@ -1132,6 +1213,7 @@
                  impl_->uiFontFamily = L"Segoe UI Variable Text";
              }
          }
@@ -615,7 +1419,7 @@ index a88b641..bf4caea 100644
      }
  
      return true;
-@@ -1194,6 +1276,7 @@ bool MetalRenderer::renderIfChanged(const DrawList& list) {
+@@ -1194,6 +1276,7 @@
      if (reusable && impl_->history.matches(list)) return false;
      impl_->inputCache.ready = reusable && impl_->history.matchesInput(list, impl_->inputCache.source);
      impl_->nextPresentImmediate = false;
@@ -623,7 +1427,7 @@ index a88b641..bf4caea 100644
      if (!renderImmediate(list, false, {})) return false;
      if (reusable) impl_->history.remember(list);
      return true;
-@@ -1210,6 +1293,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+@@ -1210,6 +1293,7 @@
      const bool reuseInput = std::exchange(impl_->inputCache.ready, false);
      invalidateFrame();
      bool immediatePresent = std::exchange(impl_->nextPresentImmediate, true);
@@ -631,7 +1435,7 @@ index a88b641..bf4caea 100644
      impl_->imageCache.prune();
      if (!impl_->device || !impl_->ctx || impl_->pixelW < 2 || impl_->pixelH < 2) {
          if (onCompleted) onCompleted(false);
-@@ -1219,6 +1303,16 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+@@ -1219,6 +1303,16 @@
      float vpH = list.backdrop.viewportH;
      impl_->ctx->RSSetState(impl_->rastScissor.Get());
  
@@ -648,7 +1452,7 @@ index a88b641..bf4caea 100644
      RenderTarget2D* current = nullptr;
      auto ui = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
                    std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
-@@ -1228,7 +1322,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+@@ -1228,7 +1322,7 @@
      auto backdrop = [&](bool last, detail::GlassInput input) {
          // Overflow windows sample the unadorned backdrop, even without main glass.
          const bool preserve = list.popupTarget && list.popupTarget->popupFrame.w > 0 && list.glassMain.empty();
@@ -657,7 +1461,7 @@ index a88b641..bf4caea 100644
          if (impl_->inputCache.begin(input, reuseInput)) return true;
          impl_->unbindSRVs();
          ID3D11RenderTargetView* rtv = current->rtv.Get();
-@@ -1245,7 +1339,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+@@ -1245,7 +1339,7 @@
  
          ui(list.backdropRects, list.images, list.texts, ImageLayer::Backdrop, 0, 0);
          if (preserve) {
@@ -666,7 +1470,7 @@ index a88b641..bf4caea 100644
              impl_->blitTex(current->srv.Get(), target->rtv.Get(), impl_->pixelW, impl_->pixelH);
              current = target;
          }
-@@ -1256,7 +1350,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+@@ -1256,7 +1350,7 @@
          const auto region = detail::BlurRegion::forLayer(layer, impl_->pixelW, impl_->pixelH, impl_->scale);
          if (impl_->inputCache.needsBlur(region, popover)) impl_->runBlurPyramid(*current, region, popover);
          auto other = current == &impl_->midSceneTex ? &impl_->chromeSceneTex : &impl_->midSceneTex;
@@ -675,7 +1479,7 @@ index a88b641..bf4caea 100644
          auto scratch = last ? other : &impl_->finalTex;
          if (frost && !frost->horizontal.empty() && impl_->inputCache.needsHorizontal(frost->horizontal)) {
              ID3D11RenderTargetView* rtv = scratch->rtv.Get();
-@@ -1275,24 +1369,27 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+@@ -1275,24 +1369,27 @@
      // --- Present to Swapchain (with scRGB HDR conversion when Windows HDR is active) ---
      if (impl_->swapchain && impl_->backbufferRTV) {
          impl_->unbindSRVs();
@@ -720,10 +1524,9 @@ index a88b641..bf4caea 100644
          if (hr == DXGI_STATUS_OCCLUDED && !immediatePresent && !hasPendingCapture()) return false;
          if (FAILED(hr)) {
              if (onCompleted) onCompleted(false);
-diff --git a/src/renderer_gl.cpp b/src/renderer_gl.cpp
-index c524dbe..4edbf0a 100644
---- a/src/renderer_gl.cpp
-+++ b/src/renderer_gl.cpp
+diff -ruN --exclude=.git --exclude=build a/src/renderer_gl.cpp b/src/renderer_gl.cpp
+--- a/src/renderer_gl.cpp	2026-12-22 00:20:31
++++ b/src/renderer_gl.cpp	2026-12-22 06:58:24
 @@ -10,6 +10,9 @@
  #include <GL/glx.h>
  
@@ -734,7 +1537,7 @@ index c524dbe..4edbf0a 100644
  #include FT_FREETYPE_H
  #include <fontconfig/fontconfig.h>
  
-@@ -169,6 +172,7 @@ std::unordered_map<std::string, std::string> loadShaderSections() {
+@@ -169,6 +172,7 @@
      return map;
  }
  
@@ -742,7 +1545,7 @@ index c524dbe..4edbf0a 100644
  std::string findFontPath(int fcWeight) {
      FcPattern* pat = FcPatternCreate();
      FcPatternAddString(pat, FC_FAMILY, reinterpret_cast<const FcChar8*>("sans-serif"));
-@@ -188,6 +192,7 @@ std::string findFontPath(int fcWeight) {
+@@ -188,6 +192,7 @@
      FcPatternDestroy(pat);
      return path;
  }
@@ -750,7 +1553,7 @@ index c524dbe..4edbf0a 100644
  
  std::vector<uint32_t> decodeUTF8(const std::string& s) {
      std::vector<uint32_t> cps;
-@@ -285,6 +290,7 @@ struct MetalRenderer::Impl {
+@@ -285,6 +290,7 @@
  
      FT_Library ftLib = nullptr;
      FT_Face ftFaces[4]{nullptr, nullptr, nullptr, nullptr};
@@ -758,7 +1561,7 @@ index c524dbe..4edbf0a 100644
  
      int pixelW = 0;
      int pixelH = 0;
-@@ -621,19 +627,19 @@ struct MetalRenderer::Impl {
+@@ -621,19 +627,19 @@
              return textCache.emplace(key, run).first->second;
          }
  
@@ -784,7 +1587,7 @@ index c524dbe..4edbf0a 100644
          if (ascPx <= 0) ascPx = pxSize;
          if (descPx <= 0) descPx = std::max(2, pxSize / 4);
  
-@@ -641,21 +647,31 @@ struct MetalRenderer::Impl {
+@@ -641,21 +647,31 @@
          int penX = 0;
          int minX = 0, maxX = 0;
          FT_UInt prevGlyph = 0;
@@ -821,7 +1624,7 @@ index c524dbe..4edbf0a 100644
          }
  
          int pad = 2;
-@@ -667,14 +683,9 @@ struct MetalRenderer::Impl {
+@@ -667,14 +683,9 @@
          penX = pad - std::min(0, minX);
          int baseY = pad + ascPx;
          prevGlyph = 0;
@@ -838,7 +1641,7 @@ index c524dbe..4edbf0a 100644
                  const FT_Bitmap& bm = face->glyph->bitmap;
                  int dstX0 = penX + face->glyph->bitmap_left;
                  int dstY0 = baseY - face->glyph->bitmap_top;
-@@ -691,7 +702,6 @@ struct MetalRenderer::Impl {
+@@ -691,7 +702,6 @@
                  }
                  penX += (int)(face->glyph->advance.x >> 6);
              }
@@ -846,7 +1649,7 @@ index c524dbe..4edbf0a 100644
          }
          CachedTextRun run = uploadAtlasBitmap(alpha.data(), pw, ph, (float)std::max(penX - pad, 0) / scale);
          return textCache.emplace(key, run).first->second;
-@@ -800,6 +810,7 @@ struct MetalRenderer::Impl {
+@@ -800,6 +810,7 @@
          destroyAllTargets();
          if (atlasTex) glDeleteTextures(1, &atlasTex);
          for (int i = 0; i < 4; ++i) if (ftFaces[i]) FT_Done_Face(ftFaces[i]);
@@ -854,7 +1657,7 @@ index c524dbe..4edbf0a 100644
          if (ftLib) FT_Done_FreeType(ftLib);
      }
  };
-@@ -905,12 +916,24 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
+@@ -905,12 +916,24 @@
      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
  
      if (FT_Init_FreeType(&impl_->ftLib) == 0) {
@@ -879,10 +1682,9 @@ index c524dbe..4edbf0a 100644
      }
  
      return true;
-diff --git a/src/renderer_metal.mm b/src/renderer_metal.mm
-index 0b0d9ee..7ef2ad5 100644
---- a/src/renderer_metal.mm
-+++ b/src/renderer_metal.mm
+diff -ruN --exclude=.git --exclude=build a/src/renderer_metal.mm b/src/renderer_metal.mm
+--- a/src/renderer_metal.mm	2026-12-22 00:20:31
++++ b/src/renderer_metal.mm	2026-12-23 00:03:27
 @@ -9,6 +9,9 @@
  #include "image_renderer.inl"
  #include "frame_history.hpp"
@@ -893,7 +1695,7 @@ index 0b0d9ee..7ef2ad5 100644
  #include <unordered_map>
  #include <algorithm>
  #include <cstdio>
-@@ -114,6 +117,32 @@ void allocateTexture(id<MTLDevice> device) {
+@@ -114,6 +117,32 @@
  
  struct ImageTexture { id<MTLTexture> value = nil; };
  
@@ -926,7 +1728,7 @@ index 0b0d9ee..7ef2ad5 100644
  struct SharedMetalState {
      id<MTLDevice> device = nil;
      id<MTLCommandQueue> queue = nil;
-@@ -146,7 +175,12 @@ void allocateTexture(id<MTLDevice> device) {
+@@ -146,7 +175,12 @@
          uint64_t key = (uint64_t(uint32_t(size10)) << 8) | uint64_t(weight);
          auto it = fontCache.find(key);
          if (it != fontCache.end()) return it->second;
@@ -939,11 +1741,85 @@ index 0b0d9ee..7ef2ad5 100644
          if (f) fontCache.emplace(key, f);
          return f;
      }
-diff --git a/src/sf_icons.hpp b/src/sf_icons.hpp
-index 4e40558..5c45a4a 100644
---- a/src/sf_icons.hpp
-+++ b/src/sf_icons.hpp
-@@ -125,6 +125,13 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
+@@ -522,7 +556,7 @@
+         auto r = u.frame;
+         if (!setScissorBounds(enc,r.x,r.y,r.x+r.z,r.y+r.w,u.clipRect)) return;
+         if (auto surf = image.nativeSurface()) {
+-            surf->waitReady();
++            if (!surf->serializedOnRendererQueue()) surf->waitReady();
+             if (void* mt = surf->metalTexture()) {
+                 id<MTLTexture> nativeTex = (__bridge id<MTLTexture>)mt;
+                 [enc setRenderPipelineState:pipeImage];
+@@ -770,6 +804,14 @@
+     return s;
+ }
+ 
++void* sharedMetalDeviceHandle() {
++    return (__bridge void*)sharedMetalState().device;
++}
++
++void* sharedMetalCommandQueueHandle() {
++    return (__bridge void*)sharedMetalState().queue;
++}
++
+ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
+     auto& shared = sharedMetalState();
+     if (!shared.initialized || !shared.device) return false;
+@@ -877,7 +919,7 @@
+     for (auto& t : labels) { t.x -= b.x; t.y -= b.y; clip(t.clipRect); }
+     const Vec4 parentRect{b.x, b.y, oldW / impl_->scale, oldH / impl_->scale};
+     bool failed = false;
+-    auto snapshot = [&]() {
++    auto snapshot = [&](bool popoverBlur) {
+         [enc endEncoding];
+         enc = nil;
+         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+@@ -901,7 +943,7 @@
+         [copy setFragmentBytes:&crop length:sizeof(crop) atIndex:0];
+         [copy drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+         [copy endEncoding];
+-        return impl_->runBlurPyramid(cb, impl_->popupSource, impl_->popupBlur);
++        return impl_->runBlurPyramid(cb, impl_->popupSource, impl_->popupBlur, {}, popoverBlur);
+     };
+     auto glass = [&](std::span<const GlassCmdGPU> commands) {
+         for (auto& batch : detail::splitIntoDepthLayers(commands)) {
+@@ -914,14 +956,16 @@
+                 }
+             }
+             const bool local = enc != nil;
++            const bool popoverBlur = std::any_of(batch.begin(), batch.end(),
++                                                 [](const GlassCmdGPU& g) { return g.menuSurface != 0u; });
+             if (failed) return;
+             // Only the first layer without local content samples the parent
+             // directly. Later layers blur the smaller, composited popup.
+             if (local) {
+-                if (!snapshot()) { failed = true; return; }
++                if (!snapshot(popoverBlur)) { failed = true; return; }
+             } else {
+                 auto region = detail::BlurRegion::forPopup(batch, b, parentRect.z, parentRect.w);
+-                if (!impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur, region)) {
++                if (!impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur, region, popoverBlur)) {
+                     failed = true;
+                     return;
+                 }
+diff -ruN --exclude=.git --exclude=build a/src/scroll_view.inl b/src/scroll_view.inl
+--- a/src/scroll_view.inl	2026-12-22 00:20:31
++++ b/src/scroll_view.inl	2026-12-22 20:31:15
+@@ -22,6 +22,10 @@
+     ControlState state() const {
+         return {.hovered=hovered_, .pressed=drag_!=Drag::Idle, .focused=focused_, .enabled=enabled};
+     }
++    bool animating() const {
++        return drag_ != Drag::Idle || direct_ || momentum_ || velocity_.lenSq() > 1.f || excess_.lenSq() > 0.f ||
++               (showsIndicators && autoHide && visible_ > 0.f && maxOffset().lenSq() > 0.f);
++    }
+     void focus() { focused_ = enabled; }
+     void blur() { focused_ = false; }
+ 
+diff -ruN --exclude=.git --exclude=build a/src/sf_icons.hpp b/src/sf_icons.hpp
+--- a/src/sf_icons.hpp	2026-12-22 00:20:31
++++ b/src/sf_icons.hpp	2026-12-22 20:31:15
+@@ -125,6 +125,58 @@
          float box = std::fabs(sdBox(x,y,0,0,.68f,.68f,.22f))-.069f;
          return std::min({box,sdSeg(x,y,0,-.34f,0,.34f,.07f),sdSeg(x,y,-.34f,0,.34f,0,.07f)});
      }
@@ -954,14 +1830,248 @@ index 4e40558..5c45a4a 100644
 +        return std::min({stack, sdSeg(x,y,-.40f,.18f,.04f,.18f,.055f),
 +                         sdSeg(x,y,-.18f,-.04f,-.18f,.40f,.055f)});
 +    }
++    if (name == "square.grid.2x2")
++        return std::fabs(sdBox(std::fabs(x), std::fabs(y), .38f, .38f, .28f, .28f, .075f)) - .055f;
++    if (name == "house") {
++        const float u = std::fabs(x);
++        return std::min({sdSeg(u,y,0,-.68f,.78f,-.02f,.06f),
++                         sdSeg(u,y,.56f,-.19f,.56f,.61f,.06f),
++                         sdSeg(u,y,.56f,.61f,.18f,.61f,.06f),
++                         sdSeg(u,y,.18f,.61f,.18f,.08f,.06f),
++                         sdSeg(u,y,.18f,.08f,0,.08f,.06f),
++                         sdSeg(x,y,.45f,-.32f,.45f,-.55f,.06f)});
++    }
++    if (name == "clock.arrow.circlepath") {
++        const float ring = std::fabs(sdCircle(x,y,.04f,0,.67f)) - .06f;
++        return std::min({std::max(ring,std::min(x+.32f,std::fabs(y-.12f)-.18f)),
++                         sdSeg(x,y,-.63f,-.06f,-.84f,-.35f,.06f),
++                         sdSeg(x,y,-.63f,-.06f,-.34f,-.26f,.06f),
++                         sdSeg(x,y,.04f,-.38f,.04f,0,.055f),
++                         sdSeg(x,y,.04f,0,.30f,.16f,.055f)});
++    }
++    if (name == "textformat.size") {
++        auto letter = [&](float center, float size) {
++            const float u = std::fabs(x-center);
++            return std::min(sdSeg(u,y,0,.53f-size,.36f*size,.53f,.06f),
++                            sdSeg(u,y,0,.53f-.31f*size,.25f*size,.53f-.31f*size,.055f));
++        };
++        return std::min(letter(-.54f,.68f),letter(.34f,1.14f));
++    }
++    if (name == "ladybug") {
++        const float u = std::fabs(x);
++        const float body = sdCircle(x,y,0,.16f,.51f);
++        return std::min({std::fabs(body)-.055f, std::max(body,std::fabs(x)-.05f),
++                         std::max(std::fabs(sdCircle(x,y,0,-.32f,.29f))-.055f,y+.28f),
++                         sdSeg(u,y,.15f,-.54f,.31f,-.76f,.055f),
++                         sdSeg(u,y,.43f,-.11f,.69f,-.32f,.055f),
++                         sdSeg(u,y,.52f,.15f,.77f,.15f,.055f),
++                         sdSeg(u,y,.42f,.45f,.62f,.67f,.055f),
++                         sdCircle(u,y,.25f,.06f,.075f),sdCircle(u,y,.22f,.35f,.075f)});
++    }
++    if (name == "plus.square.on.square") {
++        const float front = sdBox(x,y,-.18f,.18f,.48f,.48f,.13f);
++        const float back = sdBox(x,y,.16f,-.16f,.48f,.48f,.13f);
++        const float stack = std::min(std::fabs(front)-.055f, std::max(std::fabs(back)-.055f, .11f-front));
++        return std::min({stack, sdSeg(x,y,-.40f,.18f,.04f,.18f,.055f),
++                         sdSeg(x,y,-.18f,-.04f,-.18f,.40f,.055f)});
++    }
      if (name == "bell") {
          float cap = sdCircle(x,y,0,-.19f,.47f);
          float body = sdBox(x,y,0,.10f,.47f,.34f,.05f);
-diff --git a/src/value_elements.inl b/src/value_elements.inl
-index f8215fe..e665bc4 100644
---- a/src/value_elements.inl
-+++ b/src/value_elements.inl
-@@ -135,7 +135,12 @@ template<class D, class T, class Config> class ValueControl {
+diff -ruN --exclude=.git --exclude=build a/src/shaders.glsl b/src/shaders.glsl
+--- a/src/shaders.glsl	2026-12-22 00:20:31
++++ b/src/shaders.glsl	2026-12-23 00:14:20
+@@ -641,7 +641,7 @@
+     float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * pressGate * 0.35);
+     vec2 dispUV = vec2(-n.x * dispScale, n.y * dispScale) / viewport;
+ 
+-    float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
++    float rimBlurFloor = (cmd.blurMix > 0.99) ? 1.0 : ((menu || popover || cmd.blurMix > 0.75) ? 0.84 : 0.32);
+     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
+ 
+     // With zero dispersion the three color channels have identical UVs.
+@@ -656,7 +656,7 @@
+     vec3 outwardCol = refracted;
+     if (cmd.bleedAmount > 0.001) {
+         float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
+-        float bleedBlur = (menu || popover) ? 0.96 : 0.42;
++        float bleedBlur = (cmd.blurMix > 0.99) ? 0.96 : ((menu || popover) ? 0.84 : 0.42);
+         outwardCol = sampleDualBlur(vTexUV + vec2(n.x, -n.y) * (14.0 / viewport), bleedBlur);
+         outwardCol = adjustSaturation(outwardCol, 1.50);
+         refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
+diff -ruN --exclude=.git --exclude=build a/src/shaders.hlsl b/src/shaders.hlsl
+--- a/src/shaders.hlsl	2026-12-22 00:20:31
++++ b/src/shaders.hlsl	2026-12-23 00:14:14
+@@ -625,7 +625,7 @@
+     float dispScale = dispersion * bevelSlope * (1.0 + pressAmount * pressGate * 0.35);
+     float2 dispUV = (-n * dispScale) / viewport;
+ 
+-    float rimBlurFloor = (menu || popover || blurMix > 0.95) ? 1.0 : ((blurMix > 0.75) ? 0.88 : 0.32);
++    float rimBlurFloor = (blurMix > 0.99) ? 1.0 : ((menu || popover || blurMix > 0.75) ? 0.84 : 0.32);
+     float localBlur = blurMix * lerp(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
+ 
+     // With zero dispersion the three color channels have identical UVs.
+@@ -640,7 +640,7 @@
+     float3 outwardCol = refracted;
+     if (bleedAmount > 0.001) {
+         float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
+-        float bleedBlur = (menu || popover) ? 0.96 : 0.42;
++        float bleedBlur = (blurMix > 0.99) ? 0.96 : ((menu || popover) ? 0.84 : 0.42);
+         outwardCol = sampleDualBlur(inp.uv + n * (14.0 / viewport), bleedBlur);
+         outwardCol = adjustSaturation(outwardCol, 1.50);
+         refracted = lerp(refracted, outwardCol, bleedBand * bleedAmount * 0.68);
+diff -ruN --exclude=.git --exclude=build a/src/shaders.metal b/src/shaders.metal
+--- a/src/shaders.metal	2026-12-22 00:20:31
++++ b/src/shaders.metal	2026-12-23 01:47:30
+@@ -449,7 +449,7 @@
+         bCol = mix(bCol, cmd.fillColor.rgb, cmd.fillColor.a * topFade);
+         bCol = mix(bCol, cmd.darkMode != 0u ? float3(0.10) : float3(1.0), veil);
+         float white = lens ? mix(1.0, cmd.hdrMaxHeadroom, topFade) : 1.0;
+-        return float4(clamp(bCol * white, 0.0, white), (lens ? 1.0 : topFade) * (1.0 - cmd.transparency));
++        return float4(clamp(bCol, 0.0, white), (lens ? 1.0 : topFade) * (1.0 - cmd.transparency));
+     }
+ 
+     float d = evalGlassGroupSDF(pt, cmd);
+@@ -772,9 +772,9 @@
+     float dispScale = cmd.dispersion * bevelSlope * (1.0 + localPress * pressGate * 0.35);
+     float2 dispUV = (-n * dispScale) / viewport;
+ 
+-    // Heavy frosted glass (Regular/Menu/Popover) stays 100% creamy blur with zero sharp ghosting;
+-    // lighter pills/dock stay crisper at the rim so lensing is legible
+-    float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
++    // Heavy frosted glass (blurMix > 0.99, e.g. Addressbar Popover) stays 100% deep blur everywhere;
++    // glassy menus/popovers (blurMix ~ 0.97) stay creamy inside with subtle refractive rim lensing.
++    float rimBlurFloor = (cmd.blurMix > 0.99) ? 1.0 : ((menu || popover || cmd.blurMix > 0.75) ? 0.84 : 0.32);
+     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
+ 
+     // With zero dispersion the three color channels have identical UVs.
+@@ -790,7 +790,7 @@
+     float3 outwardCol = refracted;
+     if (cmd.bleedAmount > 0.001) {
+         float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
+-        float bleedBlur = (menu || popover) ? 0.96 : 0.42;
++        float bleedBlur = (cmd.blurMix > 0.99) ? 0.96 : ((menu || popover) ? 0.84 : 0.42);
+         outwardCol = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + n * (14.0 / viewport), bleedBlur);
+         outwardCol = adjustSaturation(outwardCol, 1.50);
+         refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
+diff -ruN --exclude=.git --exclude=build a/src/tab_elements.inl b/src/tab_elements.inl
+--- a/src/tab_elements.inl	2026-12-22 00:20:31
++++ b/src/tab_elements.inl	2026-12-23 01:47:32
+@@ -171,7 +171,7 @@
+                                bool hasIndicator = false) {
+     // The compact field and the full-width address field have different
+     // accessory spacing. Use these centers for both drawing and tracking.
+-    const bool disclosure = showPageDisclosure && r.w >= 150;
++    const bool disclosure = showPageDisclosure && r.w >= (hasIndicator ? 112.f : 150.f);
+     const bool wide = !disclosure && r.w >= 190;
+     float page = r.right() - (showPageDisclosure && middle ? 15.5f : 23.f);
+     // Lay out the three accessories from the trailing edge. The full-size
+@@ -279,7 +279,7 @@
+         // The track refracts the already frosted toolbar layer.
+         surface.blurMix = 0.f;
+         surface.fillColor = Vec4::hex(c.darkMode ? 0x363638 : 0xe8e8ea, .60f);
+-        surface.hdrMaxHeadroom = toolbarGlassCeiling(surface, 1.50f);
++        surface.hdrMaxHeadroom = toolbarGlassCeiling(surface, 1.08f);
+     }
+     surface.transparency = 0.f;
+     surface.shadowAlpha = 0.f;
+@@ -399,7 +399,8 @@
+             makeRectCmd(c, {x, center.y - 4.3f + j * 3.75f, 12.f - 2 * j, 1.2f}, .6f, toolbarInk(c, opacity)));
+ }
+ inline void drawAddressText(const ElementContext &c, DrawList &out, Renderer &renderer, Rect r, TextEditState &edit,
+-                            const std::string &prompt, std::optional<Vec4> selectionColor = {}) {
++                            const std::string &prompt, std::optional<Vec4> selectionColor = {},
++                            std::string_view inlineSuffix = {}, bool suffixSelected = false) {
+     float start = r.x, end = r.right(), cy = r.center().y, titleX = start - 2;
+     bool dark = c.darkMode;
+     Vec4 clip{start, cy - 8, std::max(1.f, end - start), 16};
+@@ -408,8 +409,70 @@
+     theme.accentBlue = toolbarInk(c, .92f);
+     Rect textRow = r;
+     textRow.y -= .5f;
++    if (inlineSuffix.empty() || edit.text.empty()) {
++        drawEditableTextContent(c, out, renderer, theme, textRow, edit, prompt, c.windowActive, titleX, 13,
++                                FontWeight::Regular, toolbarInk(c, 1), toolbarInk(c, .52f), clip, 1, false, &selection);
++        return;
++    }
++    auto fitInlineSuffix = [&](std::string_view sfx, float maxW) -> std::string {
++        if (sfx.empty() || maxW <= 8.f) return {};
++        std::string full(sfx);
++        if (renderer.measureTextWidth(full, 13, FontWeight::Regular) <= maxW) return full;
++        const std::string ell = "…";
++        const float ellW = renderer.measureTextWidth(ell, 13, FontWeight::Regular);
++        if (ellW > maxW) return {};
++        size_t cut = full.size();
++        while (cut > 0) {
++            --cut;
++            while (cut > 0 && (static_cast<unsigned char>(full[cut]) & 0xC0u) == 0x80u) --cut;
++            if (renderer.measureTextWidth(full.substr(0, cut), 13, FontWeight::Regular) + ellW <= maxW)
++                return full.substr(0, cut) + ell;
++        }
++        return {};
++    };
++    if (suffixSelected && c.windowActive) {
++        edit.clampOffsets();
++        float fontScale = c.custom ? clampf(c.custom->theme.fontScale, .5f, 2.5f) : 1.f;
++        edit.updateLayoutCache(renderer, titleX, clip.z, 13.f * fontScale, FontWeight::Regular);
++        float totalW = edit.charXs.empty() ? 0.0f : edit.charXs.back();
++        float viewW = std::max(8.0f, clip.z - 4.0f);
++        const size_t selStartByte = edit.hasSelection() ? edit.selMin() : edit.caret;
++        float prefixEndLocal = edit.xAtByte(selStartByte);
++        if (prefixEndLocal - edit.scrollX > viewW * 0.75f) edit.scrollX = prefixEndLocal - viewW * 0.75f;
++        if (prefixEndLocal - edit.scrollX < 0.0f) edit.scrollX = 0.0f;
++        edit.scrollX = clampf(edit.scrollX, 0.0f, std::max(0.0f, totalW - viewW));
++        float drawX = edit.lastTextOriginX - edit.scrollX;
++        float textEndX = drawX + totalW;
++        std::string fitted = fitInlineSuffix(inlineSuffix, std::max(0.f, end - 2.f - textEndX));
++        float fittedW = fitted.empty() ? 0.f : renderer.measureTextWidth(fitted, 13, FontWeight::Regular);
++        float x0 = drawX + prefixEndLocal;
++        float x1 = fitted.empty() ? (drawX + edit.xAtByte(edit.selMax())) : (textEndX + fittedW);
++        if (x1 > x0 + 0.5f) {
++            float selH = clampf(textRow.h - 10.0f, 15.0f, 20.0f);
++            out.uiMainRects.push_back(makeRectCmd(c, {x0 - 0.5f, textRow.center().y - selH * 0.5f,
++                                                      std::max(3.0f, x1 - x0 + 1.5f), selH},
++                                                  0.f, selection, {}, 0.0f, {}, 0.0f, 0.0f, clip));
++        }
++        putTextCmd(c, out, edit.displayText(), drawX, textRow.center().y, 13,
++                   FontWeight::Regular, toolbarInk(c, 1), 0, 1, clip);
++        if (!fitted.empty()) {
++            putTextCmd(c, out, fitted, textEndX, textRow.center().y, 13,
++                       FontWeight::Regular, toolbarInk(c, dark ? .52f : .44f), 0, 1, clip);
++        }
++        return;
++    }
+     drawEditableTextContent(c, out, renderer, theme, textRow, edit, prompt, c.windowActive, titleX, 13,
+                             FontWeight::Regular, toolbarInk(c, 1), toolbarInk(c, .52f), clip, 1, false, &selection);
++    if (c.windowActive && !edit.hasSelection()) {
++        float totalW = edit.charXs.empty() ? 0.0f : edit.charXs.back();
++        float drawX = edit.lastTextOriginX - edit.scrollX;
++        float suffixX = drawX + totalW;
++        std::string fitted = fitInlineSuffix(inlineSuffix, std::max(0.f, end - 2.f - suffixX));
++        if (!fitted.empty()) {
++            putTextCmd(c, out, fitted, suffixX, textRow.center().y, 13,
++                       FontWeight::Regular, toolbarInk(c, dark ? .42f : .38f), 0, 1, clip);
++        }
++    }
+ }
+ inline void drawTabLabel(const ElementContext &c, DrawList &out, const std::string &label, float titleX, float cy,
+                          float left, float right, bool current = false) {
+diff -ruN --exclude=.git --exclude=build a/src/toolbar_elements.inl b/src/toolbar_elements.inl
+--- a/src/toolbar_elements.inl	2026-12-22 00:20:31
++++ b/src/toolbar_elements.inl	2026-12-23 00:04:27
+@@ -263,7 +263,7 @@
+     cmd.shadowOffsetY = 6.f;
+     cmd.shadowBlur = 18.f;
+     cmd.shadowAlpha = (c.darkMode ? 0.24f : 0.095f) * c.optShadow;
+-    if (!c.darkMode) cmd.fillColor = Vec4::hex(0xfefefe, .88f);
++    if (!c.darkMode) cmd.fillColor = Vec4::rgba(1.0f, 1.0f, 1.0f, clampf(.16f * c.optFillAlpha, 0.f, .95f));
+     applyGlassOverride(cmd, panelStyle);
+     out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
+     out.glassOverlay.push_back(cmd);
+diff -ruN --exclude=.git --exclude=build a/src/value_elements.inl b/src/value_elements.inl
+--- a/src/value_elements.inl	2026-12-22 00:20:31
++++ b/src/value_elements.inl	2026-12-22 20:31:15
+@@ -135,7 +135,12 @@
          if (seconds <= 0) return;
          if (animated) {
              position_.tick(seconds);
@@ -975,33 +2085,3 @@ index f8215fe..e665bc4 100644
              gel_.step(seconds, pointerX_, state_.pressed, state_.pressed);
          } else {
              position_.snap(float(value()));
-diff --git a/src/frame_pacing_win32.hpp b/src/frame_pacing_win32.hpp
-new file mode 100644
-index 0000000..0306065
---- /dev/null
-+++ b/src/frame_pacing_win32.hpp
-@@ -0,0 +1,24 @@
-+#pragma once
-+#include <windows.h>
-+
-+namespace lg::detail {
-+
-+// The renderer owns the DXGI event. The window loop can wait on it alongside
-+// input messages and run app ticks while the compositor is busy.
-+struct Win32FramePacer {
-+    static constexpr wchar_t property[] = L"LiquidGlass.DxgiFramePacer";
-+    HANDLE event = nullptr;
-+    bool ready = false;
-+
-+    static Win32FramePacer* forWindow(HWND window) {
-+        return static_cast<Win32FramePacer*>(GetPropW(window, property));
-+    }
-+
-+    bool tryAcquire() {
-+        if (ready) return true;
-+        ready = WaitForSingleObject(event, 0) != WAIT_TIMEOUT;
-+        return ready;
-+    }
-+};
-+
-+} // namespace lg::detail
