@@ -248,6 +248,7 @@ class BrowserToolbar {
     bool distractionControlActive_ = false;
     size_t distractionHiddenSessionCount_ = 0, hiddenDistractingItemsCount_ = 0;
     std::string previousTabLayout_ = "compact";
+    bool previousOverviewActive_ = false;
     bool standaloneAddress() const { return tabLayout == "separate" || tabLayout == "vertical"; }
     const safarium::ToolbarCustomizationStore* lastCustomization_ = nullptr;
     uint64_t customizationRevision_ = 0;

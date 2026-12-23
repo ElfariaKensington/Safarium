@@ -73,6 +73,10 @@ final class SafariSidebarView: NSView, NSSearchFieldDelegate, NSSpringLoadingDes
         .init(id: "hideSidebar", symbolName: "sidebar.left", tooltip: "Hide Sidebar (⌘⇧L)", width: 33, pointSize: 16.0, weight: .regular, onClick: { [weak self] in self?.onToggleSidebar?() })
     ], horizontalPadding: 3)
 
+    func setSidebarToggleEnabled(_ enabled: Bool) {
+        headerCapsule.setEnabled(enabled, for: "hideSidebar")
+    }
+
     private let scrollView = NSScrollView()
     let contentStack = NSStackView()
     private var bookmarkSearchField: NSSearchField?

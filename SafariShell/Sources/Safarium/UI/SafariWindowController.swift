@@ -1683,6 +1683,12 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         startPageView.onOpenPrivacyReport = { [weak self] in
             self?.onOpenPrivacyReport?()
         }
+        startPageView.onReopenClosedTab = { [weak self] reversedIdx in
+            self?.reopenClosedTab(atReversedIndex: reversedIdx)
+        }
+        startPageView.onClearClosedTabs = { [weak self] in
+            self?.clearRecentlyClosedTabs()
+        }
 
         privacyPopover.onToggleSiteProtection = { [weak self] host, enabled in
             guard let self, !host.isEmpty else { return }
@@ -4527,6 +4533,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
                 closedTabURLs.removeFirst(drop)
                 if closedTabMeta.count >= drop { closedTabMeta.removeFirst(drop) }
             }
+            syncStartPageRecentlyClosedTabs()
         }
         if let win = window, let frView = win.firstResponder as? NSView, frView.isDescendant(of: removed.contentView) {
             win.makeFirstResponder(win)
@@ -4949,6 +4956,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     func reopenLastClosedTab() {
         guard let url = closedTabURLs.popLast() else { return }
         let meta = closedTabMeta.popLast()
+        syncStartPageRecentlyClosedTabs()
         createNewTab(url: url, activate: true, atIndex: meta?.index, pinned: meta?.wasPinned ?? false)
     }
 
@@ -5788,7 +5796,27 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         let meta: (index: Int, wasPinned: Bool, title: String)? = (actualIdx < closedTabMeta.count)
             ? closedTabMeta.remove(at: actualIdx)
             : nil
+        syncStartPageRecentlyClosedTabs()
         createNewTab(url: url, activate: true, atIndex: meta?.index, pinned: meta?.wasPinned ?? false)
+    }
+
+    func clearRecentlyClosedTabs() {
+        closedTabURLs.removeAll()
+        closedTabMeta.removeAll()
+        syncStartPageRecentlyClosedTabs()
+    }
+
+    private func syncStartPageRecentlyClosedTabs() {
+        guard !isPrivate else { return }
+        let items = recentClosedTabsForMenu.prefix(6).map { item -> StartPageView.ClosedTabEntry in
+            let clean = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = URLInputNormalizer.displayDomain(for: item.url)
+            return StartPageView.ClosedTabEntry(
+                title: clean.isEmpty ? (fallback.isEmpty ? item.url.absoluteString : fallback) : clean,
+                url: item.url
+            )
+        }
+        startPageView.updateRecentlyClosedTabs(items)
     }
 
     func showBookmarksSidebar() {
@@ -6196,6 +6224,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func toggleSidebar() {
+        if tabOverviewView.isPresented || isOverviewToolbarActive { return }
         isSidebarOpen.toggle()
         if isSidebarOpen && sidebarView.isHidden {
             sidebarView.apply(theme: chromeController.currentTheme, animated: false)
@@ -7381,6 +7410,11 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         // Unified toolbar & tab transition: back/forward `< >` morphing (0 <-> 36 <-> 72pt), extensions,
         // and the compact tab bar glide together on one critically damped 120Hz curve with zero delayed snap.
         var animateBackForwardPop = false
+        sidebarCapsule.setEnabled(!isOverviewToolbarActive, for: "sidebar")
+        if isPrivate {
+            sidebarCapsule.setEnabled(!isOverviewToolbarActive, for: "privateLabel")
+        }
+        sidebarView.setSidebarToggleEnabled(!isOverviewToolbarActive)
         if isOverviewToolbarActive {
             backForwardCapsule.setEnabled(false, for: "back")
             backForwardCapsule.setEnabled(false, for: "forward")
@@ -7449,9 +7483,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     ) {
         let animated = rawAnimated && !MotionPreference.reduced && (window?.isVisible == true) && toolbarBarView.bounds.width > 1.0
         let store = toolbarCustomizationStore
-        let canBack = activeTab?.canGoBack ?? false
-        let canFwd = activeTab?.canGoForward ?? false
-        let backFwdEnabled = store.isVisibleInToolbar(.backForward)
+        let canBack = !isOverviewToolbarActive && (activeTab?.canGoBack ?? false)
+        let canFwd = !isOverviewToolbarActive && (activeTab?.canGoForward ?? false)
+        let backFwdEnabled = !isOverviewToolbarActive && store.isVisibleInToolbar(.backForward)
         let isStandaloneLayout = BrowserSettings.shared.tabLayout != "compact"
         let forceShowDisabledArrows = customizeToolbarSheet.isPresented || isStandaloneLayout
         let hasHistory = backFwdEnabled && (canBack || canFwd || forceShowDisabledArrows)

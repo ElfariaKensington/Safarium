@@ -608,6 +608,7 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
 }
 
 int BrowserToolbar::navigationButtonCount() const {
+    if (overviewActive && !customizing) return 0;
     const bool navigationVisible = !customization || customization->isVisibleInToolbar(CustomToolbarItem::backForward);
     const bool forceArrows = customizing || standaloneAddress();
     return !navigationVisible ? 0 : (canGoForward || forceArrows) ? 2 : canGoBack ? 1 : 0;
@@ -618,6 +619,8 @@ void BrowserToolbar::layout(float w, float h) {
     bool resized = w != width_ || h != height_ || inset != contentLeft_;
     const bool tabLayoutChanged = tabLayout != previousTabLayout_;
     previousTabLayout_ = tabLayout;
+    const bool overviewChanged = overviewActive != previousOverviewActive_;
+    previousOverviewActive_ = overviewActive;
     const bool customizationChanged = customization != lastCustomization_ ||
         (customization && customization->revision != customizationRevision_);
     lastCustomization_ = customization;
@@ -681,6 +684,13 @@ void BrowserToolbar::layout(float w, float h) {
             side_.leadingWidth_ = 0;
         }
     }
+    const bool sidebarEnabled = !overviewActive || customizing;
+    if (sidebarHeader_) {
+        if (side_.buttons.size() > 1) side_.buttons[1].enabled = sidebarEnabled;
+    } else {
+        if (!side_.buttons.empty()) side_.buttons[0].enabled = sidebarEnabled;
+        if (sidebarPrivateLabel_ && side_.buttons.size() > 1) side_.buttons[1].enabled = sidebarEnabled;
+    }
     const float openX = safarium::Metrics::kSidebarWidth - safarium::Metrics::kSidebarHeaderPadR
                         - safarium::Metrics::kSidebarHeaderCapW;
     const float closedSideW = wantPrivateLabel ? 104.f : 64.f;
@@ -691,7 +701,7 @@ void BrowserToolbar::layout(float w, float h) {
     nav_.separators = true;
     const int target = navigationButtonCount();
     const bool snap = navigationTarget_ < 0 || reducedMotion_ || tabLayoutChanged ||
-                      customizationChanged || customizing || !active_;
+                      customizationChanged || customizing || !active_ || overviewChanged;
     // History notifications often repeat during a load. Retarget only on a
     // real change, starting at the current presentation on a quick reversal.
     if (snap || target != navigationTarget_) {

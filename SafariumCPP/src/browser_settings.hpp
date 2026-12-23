@@ -140,6 +140,7 @@ struct BrowserSettingsData {
     bool showBackgroundImage = false;
     std::string customWallpaperPath;
     bool showFavoritesInStartPage = true;
+    bool showRecentlyClosedInStartPage = true;
     bool showPrivacyReportInStartPage = true;
     bool showReadingListInStartPage = true;
     bool showSuggestionsInStartPage = true;

@@ -878,6 +878,7 @@ private:
     // Start Page section toggles & wallpaper
     bool showFavorites_ = true;
     bool showRecentlyViewed_ = true;
+    bool showRecentlyClosed_ = true;
     bool showPrivacyReport_ = true;
     bool choosingWallpaper_ = false;
     enum class BookmarkFile { None, Import, Export };
@@ -903,19 +904,21 @@ private:
     int selectedWallpaperIdx_ = 0;
     float wallpaperOffset_ = 0;
     struct StartLayout {
-        float x, width, top, favoritesY, recentY, privacyY;
-        int count;
-        bool recent, privacy;
+        float x = 0, width = 0, top = 0, favoritesY = 0, recentY = 0, closedY = 0, privacyY = 0;
+        int count = 0, closedCount = 0;
+        bool recent = false, closed = false, privacy = false;
         lg::Rect tile(int index) const;
         lg::Rect card(int index) const;
+        lg::Rect closedPill(int index) const;
+        lg::Rect clearClosedBtn() const;
     };
     struct StartPress {
         int source = -1, target = -1;
-        bool recent = false, middle = false, badge = false, dragging = false, pill = false;
+        bool recent = false, closedTab = false, middle = false, badge = false, dragging = false, pill = false;
         lg::Vec2 down{}, grab{};
         std::string url;
     } startPress_;
-    struct TileMotion { TimedFloat x, y; };
+    struct TileMotion { TimedFloat x, y, lift; };
     std::vector<TileMotion> tileMotion_;
     bool startOption_ = false;
     lg::ContextMenu startMenu_;

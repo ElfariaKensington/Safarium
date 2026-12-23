@@ -15,6 +15,11 @@ final class StartPageView: NSView {
         let favicon: NSImage?
     }
 
+    struct ClosedTabEntry: Equatable {
+        let title: String
+        let url: URL
+    }
+
     var onSelectURL: ((URL) -> Void)?
     var onHoverURL: ((URL) -> Void)?
     var onOpenInNewTab: ((URL) -> Void)?
@@ -22,6 +27,8 @@ final class StartPageView: NSView {
     var onOpenInNewTabGroup: ((URL) -> Void)?
     var onBackdropColorChanged: ((NSColor) -> Void)?
     var onOpenPrivacyReport: (() -> Void)?
+    var onReopenClosedTab: ((Int) -> Void)?
+    var onClearClosedTabs: (() -> Void)?
 
     private let wallpaperView = StartPageWallpaperView()
     private let wallpaperTintOverlay = NSView()
@@ -35,6 +42,10 @@ final class StartPageView: NSView {
     private let favoritesGrid = FavoritesReorderGridView()
     var recentHeaderLabel: NSTextField?
     let recentRowStack = NSStackView()
+    private let recentlyClosedHeaderRow = NSView()
+    private let recentlyClosedHeaderLabel = NSTextField(labelWithString: "Recently Closed Tabs")
+    private let clearAllClosedButton = NSButton()
+    private let recentlyClosedGrid = NSStackView()
     var privacyHeaderLabel: NSTextField?
     var privacyCardView: NSView?
     private var privacyCardVisualEffect: NSVisualEffectView?
@@ -61,6 +72,7 @@ final class StartPageView: NSView {
     private var sampledWallpaperTopColor: NSColor? = nil
     private var showFavoritesSection: Bool = true
     private var showRecentlyViewedSection: Bool = true
+    private var showRecentlyClosedSection: Bool = true
     private var showPrivacyReportSection: Bool = true
     private var needsRecentRebuild: Bool = false
     /// Favorites/history changed while hidden (history changes on every page visit): rebuilt when shown.
@@ -70,6 +82,7 @@ final class StartPageView: NSView {
     private var contentTopConstraint: NSLayoutConstraint?
     /// Starts empty: a fresh profile must not show sites that were never visited as "Recently Viewed".
     var recentEntries: [RecentEntry] = []
+    var recentlyClosedEntries: [ClosedTabEntry] = []
 
     private enum PrefKey {
         static let bgEnabled = "Safarium.StartPage.bgEnabled"
@@ -77,6 +90,7 @@ final class StartPageView: NSView {
         static let customPath = "Safarium.StartPage.customWallpaperPath"
         static let showFavorites = "Safarium.StartPage.showFavorites"
         static let showRecent = "Safarium.StartPage.showRecent"
+        static let showRecentlyClosed = "Safarium.StartPage.showRecentlyClosed"
         static let showPrivacy = "Safarium.StartPage.showPrivacy"
     }
 
@@ -208,6 +222,7 @@ final class StartPageView: NSView {
         customWallpaperPath = ud.string(forKey: PrefKey.customPath)
         showFavoritesSection = ud.object(forKey: PrefKey.showFavorites) as? Bool ?? true
         showRecentlyViewedSection = ud.object(forKey: PrefKey.showRecent) as? Bool ?? true
+        showRecentlyClosedSection = ud.object(forKey: PrefKey.showRecentlyClosed) as? Bool ?? true
         showPrivacyReportSection = ud.object(forKey: PrefKey.showPrivacy) as? Bool ?? true
     }
 
@@ -218,6 +233,7 @@ final class StartPageView: NSView {
         ud.set(customWallpaperPath, forKey: PrefKey.customPath)
         ud.set(showFavoritesSection, forKey: PrefKey.showFavorites)
         ud.set(showRecentlyViewedSection, forKey: PrefKey.showRecent)
+        ud.set(showRecentlyClosedSection, forKey: PrefKey.showRecentlyClosed)
         ud.set(showPrivacyReportSection, forKey: PrefKey.showPrivacy)
     }
 
@@ -228,6 +244,9 @@ final class StartPageView: NSView {
         let showRecent = showRecentlyViewedSection && (!isPrivateMode || !recentEntries.isEmpty)
         recentHeaderLabel?.isHidden = !showRecent
         recentRowStack.isHidden = !showRecent
+        let showClosed = !isPrivateMode && showRecentlyClosedSection && !recentlyClosedEntries.isEmpty
+        recentlyClosedHeaderRow.isHidden = !showClosed
+        recentlyClosedGrid.isHidden = !showClosed
         let showPrivacy = !isPrivateMode && showPrivacyReportSection
         privacyHeaderLabel?.isHidden = !showPrivacy
         privacyCardView?.isHidden = !showPrivacy
@@ -414,6 +433,38 @@ final class StartPageView: NSView {
         recentRowStack.spacing = 15
         recentRowStack.translatesAutoresizingMaskIntoConstraints = false
         contentStack.addArrangedSubview(recentRowStack)
+
+        recentlyClosedHeaderRow.translatesAutoresizingMaskIntoConstraints = false
+        recentlyClosedHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+        recentlyClosedHeaderLabel.font = NSFont.systemFont(ofSize: 20.0, weight: .bold)
+        recentlyClosedHeaderLabel.textColor = NSColor(srgbRed: 0.220, green: 0.239, blue: 0.259, alpha: 1.0)
+        recentlyClosedHeaderLabel.tag = 901
+        recentlyClosedHeaderRow.addSubview(recentlyClosedHeaderLabel)
+
+        clearAllClosedButton.translatesAutoresizingMaskIntoConstraints = false
+        clearAllClosedButton.isBordered = false
+        clearAllClosedButton.imagePosition = .imageTrailing
+        clearAllClosedButton.target = self
+        clearAllClosedButton.action = #selector(clearAllClosedTabsClicked)
+        recentlyClosedHeaderRow.addSubview(clearAllClosedButton)
+
+        NSLayoutConstraint.activate([
+            recentlyClosedHeaderRow.widthAnchor.constraint(equalToConstant: 738),
+            recentlyClosedHeaderRow.heightAnchor.constraint(equalToConstant: 26),
+            recentlyClosedHeaderLabel.leadingAnchor.constraint(equalTo: recentlyClosedHeaderRow.leadingAnchor),
+            recentlyClosedHeaderLabel.centerYAnchor.constraint(equalTo: recentlyClosedHeaderRow.centerYAnchor),
+            clearAllClosedButton.trailingAnchor.constraint(equalTo: recentlyClosedHeaderRow.trailingAnchor),
+            clearAllClosedButton.centerYAnchor.constraint(equalTo: recentlyClosedHeaderRow.centerYAnchor)
+        ])
+        contentStack.addArrangedSubview(recentlyClosedHeaderRow)
+        contentStack.setCustomSpacing(17, after: recentlyClosedHeaderRow)
+
+        recentlyClosedGrid.orientation = .vertical
+        recentlyClosedGrid.alignment = .leading
+        recentlyClosedGrid.spacing = 8
+        recentlyClosedGrid.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.addArrangedSubview(recentlyClosedGrid)
+        updateClearAllClosedButtonStyle()
 
         let privHeader = makeSectionHeader("Privacy Report")
         self.privacyHeaderLabel = privHeader
@@ -634,6 +685,61 @@ final class StartPageView: NSView {
         showAllButton.contentTintColor = tint
     }
 
+    private func updateClearAllClosedButtonStyle() {
+        let lightInk = hasActiveWallpaper
+        let tint: NSColor = lightInk
+            ? NSColor.white.withAlphaComponent(0.88)
+            : NSColor(srgbRed: 0.0, green: 0.478, blue: 1.0, alpha: 1.0)
+        clearAllClosedButton.attributedTitle = NSAttributedString(string: "Clear All ", attributes: [
+            .font: NSFont.systemFont(ofSize: 13.0, weight: .regular),
+            .foregroundColor: tint
+        ])
+        clearAllClosedButton.image = AssetLoader.shared.symbol(named: "xmark.square.fill", pointSize: 12.5, weight: .regular)
+        clearAllClosedButton.contentTintColor = tint
+    }
+
+    @objc private func clearAllClosedTabsClicked() {
+        onClearClosedTabs?()
+    }
+
+    func updateRecentlyClosedTabs(_ entries: [ClosedTabEntry]) {
+        let capped = Array(entries.prefix(6))
+        guard capped != recentlyClosedEntries else {
+            applySectionVisibility()
+            return
+        }
+        recentlyClosedEntries = capped
+        rebuildRecentlyClosedGrid()
+    }
+
+    private func rebuildRecentlyClosedGrid() {
+        for row in recentlyClosedGrid.arrangedSubviews {
+            recentlyClosedGrid.removeArrangedSubview(row)
+            row.removeFromSuperview()
+        }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let pillW: CGFloat = (738.0 - 8.0) * 0.5
+        var index = 0
+        while index < recentlyClosedEntries.count {
+            let rowStack = NSStackView()
+            rowStack.orientation = .horizontal
+            rowStack.alignment = .centerY
+            rowStack.spacing = 8
+            rowStack.translatesAutoresizingMaskIntoConstraints = false
+            for col in 0..<2 where (index + col) < recentlyClosedEntries.count {
+                let itemIdx = index + col
+                let entry = recentlyClosedEntries[itemIdx]
+                let pill = RecentlyClosedTabPillView(title: entry.title, width: pillW, isDark: isDark) { [weak self] in
+                    self?.onReopenClosedTab?(itemIdx)
+                }
+                rowStack.addArrangedSubview(pill)
+            }
+            recentlyClosedGrid.addArrangedSubview(rowStack)
+            index += 2
+        }
+        applySectionVisibility()
+    }
+
     private func rebuildRecent() {
         for v in recentRowStack.arrangedSubviews {
             recentRowStack.removeArrangedSubview(v)
@@ -651,6 +757,7 @@ final class StartPageView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyPrivacyCardAppearance()
+        rebuildRecentlyClosedGrid()
     }
 
     func refreshAppDisplayName() {
@@ -934,8 +1041,9 @@ final class StartPageView: NSView {
         let vc = NSViewController()
         let popW: CGFloat = 278
         let showRecentToggle = !isPrivateMode || !recentEntries.isEmpty
+        let showClosedToggle = !isPrivateMode
         let showPrivacyToggle = !isPrivateMode
-        let popH: CGFloat = 198 + (showRecentToggle ? 26 : 0) + (showPrivacyToggle ? 26 : 0)
+        let popH: CGFloat = 198 + (showRecentToggle ? 26 : 0) + (showClosedToggle ? 26 : 0) + (showPrivacyToggle ? 26 : 0)
         let container = FlippedStartDocView(frame: NSRect(x: 0, y: 0, width: popW, height: popH))
 
         var y: CGFloat = 14
@@ -985,6 +1093,10 @@ final class StartPageView: NSView {
         if showRecentToggle {
             y += 26
             addCheckRow(title: "Recently Viewed", symbol: "rectangle.stack", checked: showRecentlyViewedSection, tag: 102, action: #selector(toggleSectionCheckbox(_:)), at: y)
+        }
+        if showClosedToggle {
+            y += 26
+            addCheckRow(title: "Recently Closed Tabs", symbol: "clock.arrow.circlepath", checked: showRecentlyClosedSection, tag: 103, action: #selector(toggleSectionCheckbox(_:)), at: y)
         }
         if showPrivacyToggle {
             y += 26
@@ -1058,6 +1170,7 @@ final class StartPageView: NSView {
         switch sender.tag {
         case 101: showFavoritesSection = on
         case 102: showRecentlyViewedSection = on
+        case 103: showRecentlyClosedSection = on
         case 104: showPrivacyReportSection = on
         default: break
         }
@@ -1210,12 +1323,14 @@ final class StartPageView: NSView {
 
     private func updateHeaderTextColor(_ color: NSColor) {
         favoritesHeaderLabel.textColor = color
+        recentlyClosedHeaderLabel.textColor = color
         for view in contentStack.arrangedSubviews {
             if let lbl = view as? NSTextField, lbl.tag == 901 {
                 lbl.textColor = color
             }
         }
         updateShowAllButtonStyle()
+        updateClearAllClosedButtonStyle()
     }
 }
 
@@ -2011,6 +2126,16 @@ final class FavoriteTileView: NSView {
         shadowHost.layer?.cornerRadius = cornerRadius
         shadowHost.layer?.cornerCurve = .continuous
         shadowHost.layer?.backgroundColor = NSColor.clear.cgColor
+        shadowHost.layer?.shadowColor = NSColor.black.cgColor
+        shadowHost.layer?.shadowOpacity = 0.0
+        shadowHost.layer?.shadowRadius = round(8.0 * (size / 72.0))
+        shadowHost.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        shadowHost.layer?.shadowPath = CGPath(
+            roundedRect: CGRect(x: 0, y: 0, width: size, height: size),
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
+            transform: nil
+        )
         jiggleHost.addSubview(shadowHost)
 
         squircleArtworkView.translatesAutoresizingMaskIntoConstraints = false
@@ -2244,32 +2369,155 @@ final class FavoriteTileView: NSView {
         }
     }
 
+    override func layout() {
+        super.layout()
+        let cornerRadius: CGFloat = round(tileSize * (16.0 / 72.0))
+        if shadowHost.bounds.width > 0 && shadowHost.bounds.height > 0 {
+            shadowHost.layer?.shadowPath = CGPath(
+                roundedRect: shadowHost.bounds,
+                cornerWidth: cornerRadius,
+                cornerHeight: cornerRadius,
+                transform: nil
+            )
+        }
+    }
+
     func setDragElevated(_ elevated: Bool, animated: Bool) {
         wantsLayer = true
         layer?.masksToBounds = false
         shadowHost.layer?.masksToBounds = false
 
+        let sScale = tileSize / 72.0
         let targetScale: CGFloat = elevated ? 1.06 : 1.0
         let targetAlpha: CGFloat = elevated ? 0.96 : 1.0
+        let targetShadowOpacity: Float = elevated ? (isDarkBackdrop ? 0.42 : 0.28) : 0.0
+        let targetShadowRadius: CGFloat = elevated ? round(14.0 * sScale) : round(8.0 * sScale)
+        let targetShadowOffset = elevated ? CGSize(width: 0, height: -round(6.0 * sScale)) : CGSize(width: 0, height: -2)
+        let duration: CFTimeInterval = animated ? (elevated ? 0.18 : 0.22) : 0.0
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
 
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.16 : 0.0)
-        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
         if let l = shadowHost.layer {
+            let cornerRadius: CGFloat = round(tileSize * (16.0 / 72.0))
+            if l.bounds.width > 0 && l.bounds.height > 0 {
+                l.shadowPath = CGPath(roundedRect: l.bounds, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
+            }
+            l.shadowColor = NSColor.black.cgColor
             let cx = l.bounds.midX
             let cy = l.bounds.midY
             var t = CATransform3DIdentity
             t = CATransform3DTranslate(t, cx, cy, 0)
             t = CATransform3DScale(t, targetScale, targetScale, 1.0)
             t = CATransform3DTranslate(t, -cx, -cy, 0)
+
+            let pres = l.presentation() ?? l
+            if duration > 0 {
+                let opAnim = CABasicAnimation(keyPath: "shadowOpacity")
+                opAnim.fromValue = pres.shadowOpacity
+                opAnim.toValue = targetShadowOpacity
+                opAnim.duration = duration
+                opAnim.timingFunction = timing
+                l.add(opAnim, forKey: "dragShadowOpacity")
+
+                let radAnim = CABasicAnimation(keyPath: "shadowRadius")
+                radAnim.fromValue = pres.shadowRadius
+                radAnim.toValue = targetShadowRadius
+                radAnim.duration = duration
+                radAnim.timingFunction = timing
+                l.add(radAnim, forKey: "dragShadowRadius")
+
+                let offAnim = CABasicAnimation(keyPath: "shadowOffset")
+                offAnim.fromValue = NSValue(size: pres.shadowOffset)
+                offAnim.toValue = NSValue(size: targetShadowOffset)
+                offAnim.duration = duration
+                offAnim.timingFunction = timing
+                l.add(offAnim, forKey: "dragShadowOffset")
+
+                let tfAnim = CABasicAnimation(keyPath: "transform")
+                tfAnim.fromValue = NSValue(caTransform3D: pres.transform)
+                tfAnim.toValue = NSValue(caTransform3D: t)
+                tfAnim.duration = duration
+                tfAnim.timingFunction = timing
+                l.add(tfAnim, forKey: "dragTransform")
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            l.shadowOpacity = targetShadowOpacity
+            l.shadowRadius = targetShadowRadius
+            l.shadowOffset = targetShadowOffset
             l.transform = t
+            CATransaction.commit()
         }
-        CATransaction.commit()
 
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = animated ? 0.16 : 0.0
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            ctx.duration = duration
+            ctx.timingFunction = timing
             self.animator().alphaValue = targetAlpha
+        }
+    }
+}
+
+private final class RecentlyClosedTabPillView: NSView {
+    private let onClick: () -> Void
+    private let isDark: Bool
+    private var isPressedInside = false
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    init(title: String, width: CGFloat, isDark: Bool, onClick: @escaping () -> Void) {
+        self.isDark = isDark
+        self.onClick = onClick
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 20.0
+        layer?.cornerCurve = .continuous
+        applyFill(pressed: false)
+
+        let label = NSTextField(labelWithString: title)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+        label.textColor = isDark ? NSColor.white.withAlphaComponent(0.94) : NSColor(white: 0.10, alpha: 0.96)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.cell?.truncatesLastVisibleLine = true
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: width),
+            heightAnchor.constraint(equalToConstant: 40.0),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16.5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16.5),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func applyFill(pressed: Bool) {
+        let alpha: CGFloat = isDark ? (pressed ? 0.18 : 0.10) : (pressed ? 0.90 : 0.78)
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressedInside = true
+        applyFill(pressed: true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        if inside != isPressedInside {
+            isPressedInside = inside
+            applyFill(pressed: inside)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let shouldFire = isPressedInside && bounds.contains(convert(event.locationInWindow, from: nil))
+        isPressedInside = false
+        applyFill(pressed: false)
+        if shouldFire {
+            onClick()
         }
     }
 }

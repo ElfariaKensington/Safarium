@@ -17,6 +17,15 @@ Rect SafariumApp::StartLayout::card(int index) const {
     return {x + index * (w + Metrics::kRecentCardGap), recentY + 50, w, Metrics::kRecentCardH};
 }
 
+Rect SafariumApp::StartLayout::closedPill(int index) const {
+    const float w = (width - 8.0f) * 0.5f;
+    return {x + (index % 2) * (w + 8.0f), closedY + 39.0f + (index / 2) * 48.0f, w, 40.0f};
+}
+
+Rect SafariumApp::StartLayout::clearClosedBtn() const {
+    return {x + width - 74.0f, closedY, 74.0f, 24.0f};
+}
+
 Rect SafariumApp::recentPill(Rect card) const {
     const float w = rendererRef_ ? rendererRef_->measureTextWidth("1 Tab", 10.5f, FontWeight::Semibold) : 24;
     return {card.x + 14.5f, card.bottom() - 34, w + 26.5f, 22};
@@ -41,8 +50,13 @@ SafariumApp::StartLayout SafariumApp::startLayout(float offsetY) const {
         l.recentY = lerpf(compactBottom, fullBottom, progress) + 24;
     }
     l.recent = showRecentlyViewed_ && (!privateMode_ || !recents_.empty());
+    l.closedY = l.recentY + (l.recent ? 50 + (recents_.empty() ? 0 : Metrics::kRecentCardH) + 24 : 0);
+    l.closed = showRecentlyClosed_ && !privateMode_ && !bar_.recentlyClosed.empty();
+    l.closedCount = l.closed ? std::min(6, int(bar_.recentlyClosed.size())) : 0;
+    const int closedRows = (l.closedCount + 1) / 2;
+    const float closedH = 39.0f + closedRows * 40.0f + std::max(0, closedRows - 1) * 8.0f;
     l.privacy = showPrivacyReport_ && !privateMode_;
-    l.privacyY = l.recentY + (l.recent ? 50 + (recents_.empty() ? 0 : Metrics::kRecentCardH) + 24 : 0);
+    l.privacyY = l.closedY + (l.closed ? closedH + 28.0f : 0.0f);
     return l;
 }
 
@@ -78,6 +92,13 @@ bool SafariumApp::startInput(const InputEvent& ev) {
         }
         return true;
     }
+    if (p.source == -3) {
+        if (ev.type == E::MouseUp) {
+            p = {};
+            if (inside && l.closed && l.clearClosedBtn().contains(point)) bar_.recentlyClosed.clear();
+        }
+        return true;
+    }
     auto hit = [&](int i) {
         return inside && i < l.count && l.tile(i).contains(point);
     };
@@ -91,13 +112,22 @@ bool SafariumApp::startInput(const InputEvent& ev) {
             return true;
         }
         const int index = p.source;
-        const bool valid = p.recent ? index < int(recents_.size()) && recents_[index].url == p.url :
-                                      index < int(favorites_.size()) && favorites_[index].url == p.url;
+        const bool valid = p.closedTab
+            ? (index < int(bar_.recentlyClosed.size()) && bar_.recentlyClosed[index].address == p.url)
+            : (p.recent ? index < int(recents_.size()) && recents_[index].url == p.url :
+                          index < int(favorites_.size()) && favorites_[index].url == p.url);
         if (!valid) { p = {}; return false; }
         if (ev.type == E::MouseMove) {
-            if (p.recent || p.middle || p.badge) return true;
+            if (p.recent || p.closedTab || p.middle || p.badge) return true;
             if (!p.dragging && std::hypot(point.x - p.down.x, point.y - p.down.y) < 5) return true;
-            p.dragging = true;
+            if (!p.dragging) {
+                p.dragging = true;
+                tileMotion_.resize(favorites_.size());
+                if (index < int(tileMotion_.size())) {
+                    if (!tileMotion_[index].lift.initialized) tileMotion_[index].lift.snap(0.0f);
+                    tileMotion_[index].lift.animateTo(1.0f, 0.18f);
+                }
+            }
             const auto origin = l.tile(0);
             const float pitch = l.tile(1).x - origin.x;
             const float centerX = point.x - p.grab.x + origin.w * .5f - origin.x;
@@ -111,14 +141,21 @@ bool SafariumApp::startInput(const InputEvent& ev) {
             auto press = p;
             p = {};
             if (press.dragging) {
+                int settledIdx = index;
                 if (bookmarksStore_.moveFavorite(index, press.target, press.url)) {
                     if (int(tileMotion_.size()) > std::max(index, press.target)) {
                         auto moving = tileMotion_[index];
                         tileMotion_.erase(tileMotion_.begin() + index);
                         tileMotion_.insert(tileMotion_.begin() + press.target, moving);
                     }
+                    settledIdx = press.target;
                     savedPagesChanged();
                 }
+                if (settledIdx >= 0 && settledIdx < int(tileMotion_.size()) && tileMotion_[settledIdx].lift.initialized)
+                    tileMotion_[settledIdx].lift.animateTo(0.0f, 0.22f);
+            } else if (press.closedTab) {
+                if (inside && l.closed && index < l.closedCount && l.closedPill(index).contains(point))
+                    reopenClosedTab(index);
             } else if (press.recent) {
                 if (inside && l.card(index).contains(point)) navigateActiveTab(press.url, recents_[index].title);
             } else if (press.badge) {
@@ -150,6 +187,22 @@ bool SafariumApp::startInput(const InputEvent& ev) {
         p.grab = {point.x - l.tile(i).x, point.y - l.tile(i).y};
         p.url = favorites_[i].url;
         return true;
+    }
+    if (l.closed && (ev.type == E::MouseDown || ev.type == E::MiddleMouseDown)) {
+        if (ev.type == E::MouseDown && l.clearClosedBtn().contains(point)) {
+            p = {};
+            p.source = -3;
+            return true;
+        }
+        for (int i = 0; i < l.closedCount; ++i) {
+            if (!l.closedPill(i).contains(point)) continue;
+            p = {};
+            p.source = i;
+            p.closedTab = true;
+            p.middle = ev.type == E::MiddleMouseDown;
+            p.url = bar_.recentlyClosed[i].address;
+            return true;
+        }
     }
     if (ev.type != E::MouseDown) return false;
     if (showFavorites_ && favorites_.size() > 16 &&
@@ -317,30 +370,50 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
         };
         cell.x = l.x + place(motion.x, cell.x - l.x, mouse_.x - press.grab.x - l.x);
         cell.y = l.favoritesY + place(motion.y, cell.y - l.favoritesY, mouse_.y - press.grab.y - l.favoritesY);
-        if (cell.bottom() < clip.y || cell.y > clip.y + clip.w) return;
+        const float liftTarget = (i == dragged) ? 1.0f : 0.0f;
+        if (!motion.lift.initialized) motion.lift.snap(liftTarget);
+        else if (std::abs(motion.lift.target - liftTarget) > 0.001f)
+            motion.lift.animateTo(liftTarget, i == dragged ? 0.18f : 0.22f);
+        const float lift = motion.lift.value;
+        if (cell.bottom() + 28.f < clip.y || cell.y - 20.f > clip.y + clip.w) return;
         float scale = l.width / Metrics::kStartColumnW;
         float size = Metrics::kFavIconSize * scale;
         Rect icon{cell.center().x - size * .5f, cell.y + 4, size, size};
         const float radius = size * 0.33f;
         const auto& f = favorites_[i];
-        int layer = i == dragged ? 2 : 1;
-        auto& rects = i == dragged ? out.uiOverlayRects : out.uiMainRects;
-        drawDomainIcon(ctx, out, renderer, f.domain, f.monogram, f.brandColor, icon, radius, layer, clip, alpha, true);
-        if (i == press.source && !press.recent && !press.middle && !press.dragging && !press.badge && cell.contains(mouse_))
-            rects.push_back(makeRectCmd(ctx, icon, radius, Vec4::rgba(0, 0, 0, dark ? .30f : .22f), {}, 0, {}, 0, 0, clip));
+        const bool elevated = (i == dragged || lift > 0.004f);
+        int layer = elevated ? 2 : 1;
+        auto& rects = elevated ? out.uiOverlayRects : out.uiMainRects;
+        const float topClipY = elevated ? std::max(clip.y, pageTop()) : clip.y;
+        const Vec4 effClip = {clip.x, topClipY, clip.z, std::max(0.0f, clip.y + clip.w - topClipY)};
+        if (lift > 0.004f) {
+            const float sScale = size / Metrics::kFavIconSize;
+            const float inset = 5.0f * sScale;
+            const Rect shadowR = icon.inset(inset);
+            const float shadowRad = std::max(4.0f, radius - inset);
+            const float shadowBlur = (10.0f + 8.0f * lift) * sScale;
+            const float shadowOffY = 5.0f * sScale * lift;
+            const float shadowAlpha = (dark ? 0.42f : 0.28f) * lift * alpha;
+            rects.push_back(makeRectCmd(ctx, shadowR, shadowRad, {}, {}, 0.0f,
+                                        Vec4::rgba(0.0f, 0.0f, 0.0f, shadowAlpha),
+                                        shadowBlur, shadowOffY, effClip));
+        }
+        drawDomainIcon(ctx, out, renderer, f.domain, f.monogram, f.brandColor, icon, radius, layer, effClip, alpha, true);
+        if (i == press.source && !press.recent && !press.closedTab && !press.middle && !press.dragging && !press.badge && cell.contains(mouse_))
+            rects.push_back(makeRectCmd(ctx, icon, radius, Vec4::rgba(0, 0, 0, dark ? .30f : .22f), {}, 0, {}, 0, 0, effClip));
         if (startOption_ && i != dragged) {
             Rect badge{cell.x, cell.y, 20, 20};
             auto fill = dark ? Vec4::rgba(.94f, .94f, .96f, .96f) : Vec4::rgba(.2f, .2f, .22f, .9f);
-            out.uiOverlayRects.push_back(makeRectCmd(ctx, badge, 10, fill, {}, 0, {}, 0, 0, clip));
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, badge, 10, fill, {}, 0, {}, 0, 0, effClip));
             putTextCmd(ctx, out, "sf:xmark", badge.center().x, badge.center().y, 9, FontWeight::Bold,
-                       dark ? Vec4::rgba(.14f, .14f, .16f, .95f) : Vec4::rgba(1, 1, 1, .96f), 1, 2, clip);
+                       dark ? Vec4::rgba(.14f, .14f, .16f, .95f) : Vec4::rgba(1, 1, 1, .96f), 1, 2, effClip);
         }
         const Vec4 labelColor = Vec4::rgba(ink.x, ink.y, ink.z, ink.w * alpha);
         const float maxLabelW = std::max(cell.w, size + 10.0f);
         const std::string full = f.fullTitle();
         if (renderer.measureTextWidth(full, kStartFavFontPt, kStartFavFontWeight) <= maxLabelW) {
             putTextCmd(ctx, out, full, icon.center().x, icon.bottom() + 14.0f,
-                       kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, clip);
+                       kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, effClip);
         } else {
             size_t bestSpace = std::string::npos;
             for (size_t sp = full.find(' '); sp != std::string::npos; sp = full.find(' ', sp + 1)) {
@@ -351,16 +424,20 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
             if (bestSpace != std::string::npos) {
                 const std::string l1 = full.substr(0, bestSpace);
                 const std::string l2 = fitStartFavLine(renderer, full.substr(bestSpace + 1), maxLabelW);
-                putTextCmd(ctx, out, l1, icon.center().x, icon.bottom() + 14.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, clip);
-                putTextCmd(ctx, out, l2, icon.center().x, icon.bottom() + 28.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, clip);
+                putTextCmd(ctx, out, l1, icon.center().x, icon.bottom() + 14.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, effClip);
+                putTextCmd(ctx, out, l2, icon.center().x, icon.bottom() + 28.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, effClip);
             } else {
                 const std::string l1 = fitStartFavLine(renderer, full, maxLabelW);
-                putTextCmd(ctx, out, l1, icon.center().x, icon.bottom() + 14.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, clip);
+                putTextCmd(ctx, out, l1, icon.center().x, icon.bottom() + 14.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, effClip);
             }
         }
     };
-    for (int i = 0; i < drawCount; ++i) if (i != dragged) drawTile(i);
-    if (dragged >= 0 && dragged < l.count) drawTile(dragged);
+    auto isSettling = [&](int i) {
+        return i < int(tileMotion_.size()) && tileMotion_[i].lift.initialized && tileMotion_[i].lift.value > 0.004f;
+    };
+    for (int i = 0; i < drawCount; ++i) if (i != dragged && !isSettling(i)) drawTile(i);
+    for (int i = 0; i < drawCount; ++i) if (i != dragged && isSettling(i)) drawTile(i);
+    if (dragged >= 0 && dragged < drawCount) drawTile(dragged);
 }
 
 } // namespace safarium

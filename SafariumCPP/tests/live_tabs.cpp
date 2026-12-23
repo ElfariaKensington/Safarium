@@ -3606,26 +3606,15 @@ static bool exerciseParityRegressions() {
             if (maxSuggestionTextChannel() <= 1.05f || maxSuggestionIconChannel() > 1.001f)
                 return (std::cerr << "Blue-highlighted suggestion row did not enable HDR label-only white!\n", 1);
 
-            // Hover second row moves blue highlight to row 1 (> 56pt), so unselected row 0 (< 56pt) drops to SDR <= 1.001f!
+            // Hover second row moves blue highlight to row 1 (> 56pt): BOTH unselected row 0 AND selected row 1+ must render SDR <= 1.001f (HDR text is strictly for the primarily suggested item)!
             const lg::Rect panel = app.toolbar().addressPanel();
             auto mv = InputEvent::signal(InputEvent::MouseMove);
             mv.x = panel.center().x;
             mv.y = panel.y + 88.f;
             app.onInput(mv);
             {
-                DrawList dlCheck;
-                app.buildDrawList(dlCheck, renderer);
-                bool row1Hdr = false;
-                for (const auto& t : dlCheck.texts) {
-                    if (t.tier == 2 && panel.contains({t.x, t.y}) && !t.text.starts_with("sf:")) {
-                        if ((t.y - panel.y) < 52.f && t.color.x > 1.001f)
-                            return (std::cerr << "Unselected row 0 kept HDR text after hover moved highlight to row 1!\n", 1);
-                        if ((t.y - panel.y) > 56.f && t.color.x > 1.05f)
-                            row1Hdr = true;
-                    }
-                }
-                if (!row1Hdr || maxSuggestionIconChannel() > 1.001f)
-                    return (std::cerr << "Blue-highlighted row 1 did not use HDR text with SDR icons!\n", 1);
+                if (maxSuggestionTextChannel() > 1.001f || maxSuggestionIconChannel() > 1.001f)
+                    return (std::cerr << "Non-primary suggestion item rendered HDR text when selected!\n", 1);
             }
 
             // UpArrow back to row 0, then UpArrow past row 0 to -1 (no blue highlight): all rows SDR <= 1.001f!
@@ -3757,6 +3746,223 @@ static bool exerciseParityRegressions() {
                     return (std::cerr << "Tab Overview did not match dark-adapted toolbar theme (#1C1C1E)!\n", 1);
             }
             app.setTabOverviewOpen(false, true);
+        }
+
+        // 5. Non-abrupt Favorites drag shadow (Start Page & Address Popover) + Start Page Recently Closed Tabs section.
+        {
+            {
+                Json favs = Json::array();
+                for (const auto& [t, u] : {std::pair{"Apple", "https://apple.com/"},
+                                           std::pair{"Yandex", "https://yandex.com/"},
+                                           std::pair{"Google", "https://google.com/"}}) {
+                    Json o = Json::object();
+                    o["title"] = Json(t);
+                    o["url"] = Json(u);
+                    favs.push(std::move(o));
+                }
+                Json::saveFile((fs::path(std::getenv("SAFARIUM_PROFILE_DIR")) / "bookmarks-cpp.json").string(), favs, 0);
+            }
+            SafariumApp app(false);
+            app.setViewport(1200, 800);
+            app.onInput(InputEvent::signal(InputEvent::FocusGained));
+            for (int i = 0; i < 15; ++i) app.tick(1.f / 60.f);
+
+            auto maxOverlayFavShadowAlpha = [&](float minSize, float maxSize) {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                float bestA = 0.f;
+                for (const auto& rc : dl.uiOverlayRects) {
+                    if (rc.w >= minSize && rc.w <= maxSize && std::abs(rc.w - rc.h) < 1.f && rc.shadowBlur > 1.f)
+                        bestA = std::max(bestA, rc.shadowColor.w);
+                }
+                return bestA;
+            };
+
+            // (a) Start Page Favorites drag shadow: 0 at rest -> smooth mid-lift -> full -> smooth mid-settle -> 0 at rest.
+            if (maxOverlayFavShadowAlpha(55.f, 70.f) > 0.001f)
+                return (std::cerr << "Start Page Favorites had resting drag shadow!\n", 1);
+            // First Start Page tile at 1200x800: colX = (1200 - 738)*0.5 = 231, favoritesY = 52 + 42 = 94, tile0 = {231, 144, 80, 108}.
+            InputEvent down = InputEvent::signal(InputEvent::MouseDown);
+            down.x = 271.f; down.y = 180.f;
+            app.onInput(down);
+            InputEvent drag = InputEvent::signal(InputEvent::MouseMove);
+            drag.x = 340.f; drag.y = 192.f;
+            app.onInput(drag);
+            app.tick(0.05f);
+            const float spMidLift = maxOverlayFavShadowAlpha(55.f, 70.f);
+            if (!(spMidLift > 0.01f && spMidLift < 0.27f))
+                return (std::cerr << "Start Page Favorites drag shadow was abrupt on lift: " << spMidLift << '\n', 1);
+            for (int i = 0; i < 20; ++i) app.tick(1.f / 60.f);
+            const float spFull = maxOverlayFavShadowAlpha(55.f, 70.f);
+            if (spFull < 0.26f)
+                return (std::cerr << "Start Page Favorites drag shadow did not reach full strength: " << spFull << '\n', 1);
+            InputEvent up = InputEvent::signal(InputEvent::MouseUp);
+            up.x = 340.f; up.y = 192.f;
+            app.onInput(up);
+            app.tick(0.05f);
+            const float spMidSettle = maxOverlayFavShadowAlpha(55.f, 70.f);
+            if (!(spMidSettle > 0.01f && spMidSettle < spFull))
+                return (std::cerr << "Start Page Favorites drag shadow vanished abruptly on MouseUp: " << spMidSettle << '\n', 1);
+            for (int i = 0; i < 25; ++i) app.tick(1.f / 60.f);
+            if (maxOverlayFavShadowAlpha(55.f, 70.f) > 0.001f)
+                return (std::cerr << "Start Page Favorites drag shadow did not return to 0 after settling!\n", 1);
+
+            // (b) Open 2 web tabs and close them so Start Page Recently Closed Tabs section populates.
+            app.toolbar().newTab();
+            app.selectTab(1);
+            app.navigateActiveTab("https://apple.com/watch");
+            app.toolbar().tabs[1].title = "Apple Watch Series 12 - Apple";
+            app.toolbar().newTab();
+            app.selectTab(2);
+            app.navigateActiveTab("https://google.com/search?q=sf+pro");
+            app.toolbar().tabs[2].title = "sf pro - Google Search";
+            app.closeTab(2);
+            app.closeTab(1);
+            app.selectTab(0);
+            for (int i = 0; i < 10; ++i) app.tick(1.f / 60.f);
+
+            auto findStartText = [&](std::string_view needle, lg::Vec2* outPos = nullptr) {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                for (const auto& t : dl.texts) {
+                    if (t.text == needle) {
+                        if (outPos) *outPos = {t.x, t.y};
+                        return true;
+                    }
+                }
+                return false;
+            };
+            lg::Vec2 pill0TextPos{}, clearPos{};
+            if (!findStartText("Recently Closed Tabs") ||
+                !findStartText("Clear All", &clearPos) ||
+                !findStartText("sf:xmark.square.fill") ||
+                !findStartText("sf pro - Google Search", &pill0TextPos) ||
+                !findStartText("Apple Watch Series 12 - Apple"))
+                return (std::cerr << "Start Page Recently Closed Tabs section missing header, Clear All, or closed tab pills!\n", 1);
+
+            // Verify 40pt tall r=20pt capsule pills rendered in backdropRects.
+            {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                int capsuleCount = 0;
+                for (const auto& rc : dl.backdropRects) {
+                    if (std::abs(rc.h - 40.f) < 0.5f && std::abs(rc.radius - 20.f) < 0.5f && rc.w > 300.f)
+                        ++capsuleCount;
+                }
+                if (capsuleCount != 2)
+                    return (std::cerr << "Expected 2 Recently Closed Tabs 40pt capsule pills, got " << capsuleCount << '\n', 1);
+            }
+
+            // Clicking pill 0 reopens "sf pro - Google Search", leaving 1 closed tab remaining.
+            InputEvent clickPill = InputEvent::signal(InputEvent::MouseDown);
+            clickPill.x = pill0TextPos.x + 20.f; clickPill.y = pill0TextPos.y;
+            app.onInput(clickPill);
+            clickPill.type = InputEvent::MouseUp;
+            app.onInput(clickPill);
+            if (app.toolbar().tabs.size() != 2 || app.toolbar().recentlyClosed.size() != 1)
+                return (std::cerr << "Clicking Recently Closed Tabs pill did not reopen tab!\n", 1);
+
+            // Address Popover Favorites drag shadow on the reopened web tab (non-abrupt lift & settle).
+            app.selectTab(1);
+            app.toolbar().focusAddress();
+            auto clearQ = InputEvent::signal(InputEvent::KeyDown);
+            clearQ.keyCode = KeyCode::Backspace;
+            app.onInput(clearQ);
+            for (int i = 0; i < 15; ++i) app.tick(1.f / 60.f);
+            {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                const lg::Rect panel = app.toolbar().addressPanel();
+                const float fav0X = panel.x + 38.f + 25.f;
+                const float fav0Y = panel.y + 70.f + 25.f;
+                if (maxOverlayFavShadowAlpha(42.f, 65.f) > 0.001f)
+                    return (std::cerr << "Address Popover Favorites had resting drag shadow!\n", 1);
+                InputEvent pDown = InputEvent::signal(InputEvent::MouseDown);
+                pDown.x = fav0X; pDown.y = fav0Y;
+                app.onInput(pDown);
+                InputEvent pDrag = InputEvent::signal(InputEvent::MouseMove);
+                pDrag.x = fav0X + 64.f; pDrag.y = fav0Y + 8.f;
+                app.onInput(pDrag);
+                app.tick(0.05f);
+                const float popMidLift = maxOverlayFavShadowAlpha(42.f, 65.f);
+                if (!(popMidLift > 0.01f && popMidLift < 0.41f))
+                    return (std::cerr << "Address Popover Favorites drag shadow was abrupt on lift: " << popMidLift << '\n', 1);
+                for (int i = 0; i < 20; ++i) app.tick(1.f / 60.f);
+                const float popFull = maxOverlayFavShadowAlpha(42.f, 65.f);
+                if (popFull < 0.26f)
+                    return (std::cerr << "Address Popover Favorites drag shadow did not reach full strength: " << popFull << '\n', 1);
+                InputEvent pUp = InputEvent::signal(InputEvent::MouseUp);
+                pUp.x = fav0X + 64.f; pUp.y = fav0Y + 8.f;
+                app.onInput(pUp);
+                app.tick(0.05f);
+                const float popMidSettle = maxOverlayFavShadowAlpha(42.f, 65.f);
+                if (!(popMidSettle > 0.01f && popMidSettle < popFull))
+                    return (std::cerr << "Address Popover Favorites drag shadow vanished abruptly on MouseUp: " << popMidSettle << '\n', 1);
+                for (int i = 0; i < 25; ++i) app.tick(1.f / 60.f);
+                if (maxOverlayFavShadowAlpha(42.f, 65.f) > 0.001f)
+                    return (std::cerr << "Address Popover Favorites drag shadow did not fade back to 0!\n", 1);
+                auto esc = InputEvent::signal(InputEvent::KeyDown);
+                esc.keyCode = KeyCode::Escape;
+                app.onInput(esc);
+            }
+
+            // Switch back to Start Page and click "Clear All" to empty and hide Recently Closed Tabs.
+            app.selectTab(0);
+            for (int i = 0; i < 5; ++i) app.tick(1.f / 60.f);
+            if (!findStartText("Clear All", &clearPos))
+                return (std::cerr << "Clear All missing before clear click!\n", 1);
+            InputEvent clickClear = InputEvent::signal(InputEvent::MouseDown);
+            clickClear.x = clearPos.x - 10.f; clickClear.y = clearPos.y;
+            app.onInput(clickClear);
+            clickClear.type = InputEvent::MouseUp;
+            app.onInput(clickClear);
+            if (!app.toolbar().recentlyClosed.empty() || findStartText("Recently Closed Tabs"))
+                return (std::cerr << "Clear All did not empty and hide Recently Closed Tabs section!\n", 1);
+
+            // (c) Tab Overview toolbar: Sidebar button inactive + Back/Forward hidden while Tab Overview is active.
+            app.selectTab(1);
+            app.navigateActiveTab("https://apple.com/");
+            for (int i = 0; i < 6; ++i) app.tick(1.f / 60.f);
+            {
+                DrawList beforeOv;
+                app.buildDrawList(beforeOv, renderer);
+                if (!app.toolbar().canGoBack || app.toolbar().navigationGroup().frame.w <= 0.f ||
+                    app.toolbar().sidebarGroup().buttons.empty() || !app.toolbar().sidebarGroup().buttons[0].enabled)
+                    return (std::cerr << "Expected enabled Sidebar and visible Back/Forward before Tab Overview!\n", 1);
+            }
+            app.setTabOverviewOpen(true, true);
+            {
+                DrawList inOv;
+                app.buildDrawList(inOv, renderer);
+                if (app.toolbar().sidebarGroup().buttons.empty() || app.toolbar().sidebarGroup().buttons[0].enabled)
+                    return (std::cerr << "Sidebar button remained active in Tab Overview!\n", 1);
+                if (app.toolbar().navigationGroup().frame.w > 0.5f || !app.toolbar().navigationGroup().buttons.empty())
+                    return (std::cerr << "Back/Forward remained visible in Tab Overview!\n", 1);
+                const lg::Rect sbCell = app.toolbar().sidebarGroup().cell(0);
+                InputEvent sbClick = InputEvent::signal(InputEvent::MouseDown);
+                sbClick.x = sbCell.center().x; sbClick.y = sbCell.center().y;
+                app.onInput(sbClick);
+                sbClick.type = InputEvent::MouseUp;
+                app.onInput(sbClick);
+                auto cmdShiftL = InputEvent::signal(InputEvent::KeyDown);
+#ifdef __APPLE__
+                cmdShiftL.cmd = true;
+#else
+                cmdShiftL.ctrl = true;
+#endif
+                cmdShiftL.shift = true;
+                cmdShiftL.ch = 'l';
+                app.onInput(cmdShiftL);
+                if (app.toolbar().sidebarVisible)
+                    return (std::cerr << "Inactive Sidebar button or shortcut opened Sidebar during Tab Overview!\n", 1);
+            }
+            app.setTabOverviewOpen(false, true);
+            {
+                DrawList afterOv;
+                app.buildDrawList(afterOv, renderer);
+                if (!app.toolbar().sidebarGroup().buttons[0].enabled || app.toolbar().navigationGroup().frame.w <= 0.f)
+                    return (std::cerr << "Exiting Tab Overview did not restore Sidebar enablement and Back/Forward!\n", 1);
+            }
         }
         return 0;
     };

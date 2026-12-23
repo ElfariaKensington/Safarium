@@ -437,6 +437,7 @@ bool BrowserSettingsStore::load() {
     readBool("showBackgroundImage", data_.showBackgroundImage);
     readStr("customWallpaperPath", data_.customWallpaperPath);
     readBool("showFavoritesInStartPage", data_.showFavoritesInStartPage);
+    readBool("showRecentlyClosedInStartPage", data_.showRecentlyClosedInStartPage);
     readBool("showPrivacyReportInStartPage", data_.showPrivacyReportInStartPage);
     readBool("showReadingListInStartPage", data_.showReadingListInStartPage);
     readBool("showSuggestionsInStartPage", data_.showSuggestionsInStartPage);
@@ -569,6 +570,7 @@ bool BrowserSettingsStore::save() const {
     root["showBackgroundImage"] = Json(data_.showBackgroundImage);
     root["customWallpaperPath"] = Json(data_.customWallpaperPath);
     root["showFavoritesInStartPage"] = Json(data_.showFavoritesInStartPage);
+    root["showRecentlyClosedInStartPage"] = Json(data_.showRecentlyClosedInStartPage);
     root["showPrivacyReportInStartPage"] = Json(data_.showPrivacyReportInStartPage);
     root["showReadingListInStartPage"] = Json(data_.showReadingListInStartPage);
     root["showSuggestionsInStartPage"] = Json(data_.showSuggestionsInStartPage);

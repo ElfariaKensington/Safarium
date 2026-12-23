@@ -419,10 +419,10 @@ void SafariumApp::installApplicationMenu() {
         };
         layouts.push_back(std::move(layout));
     }
-    auto sidebar = item("Show Sidebar", [](SafariumApp& app) { app.setSidebarOpen(!app.sidebarOpen_); }, key("l", true));
+    auto sidebar = item("Show Sidebar", [](SafariumApp& app) { if (!app.tabOverviewOpen_) app.setSidebarOpen(!app.sidebarOpen_); }, key("l", true));
     sidebar.onValidate = [active](AppMenuItemState& state) {
         auto* app = active();
-        state.enabled = app != nullptr;
+        state.enabled = app != nullptr && !app->tabOverviewOpen_;
         state.title = app && app->sidebarOpen_ ? "Hide Sidebar" : "Show Sidebar";
     };
     auto favorites = item("Show Favorites Bar", [](SafariumApp& app) {
@@ -442,8 +442,8 @@ void SafariumApp::installApplicationMenu() {
         state.enabled = app != nullptr;
         state.title = app && app->tabOverviewOpen_ ? "Hide Tab Overview" : "Show Tab Overview";
     };
-    auto bookmarksSidebar = [](SafariumApp& app) { app.setSidebarMode(SidebarMode::Bookmarks); app.setSidebarOpen(true); };
-    auto readingSidebar = [](SafariumApp& app) { app.setSidebarMode(SidebarMode::ReadingList); app.setSidebarOpen(true); };
+    auto bookmarksSidebar = [](SafariumApp& app) { if (!app.tabOverviewOpen_) { app.setSidebarMode(SidebarMode::Bookmarks); app.setSidebarOpen(true); } };
+    auto readingSidebar = [](SafariumApp& app) { if (!app.tabOverviewOpen_) { app.setSidebarMode(SidebarMode::ReadingList); app.setSidebarOpen(true); } };
 #ifdef __APPLE__
     auto fullscreen = item("Enter Full Screen", [](SafariumApp& app) {
         if (app.fullscreenHost_ && app.fullscreenHost_->isFullscreenActive()) {

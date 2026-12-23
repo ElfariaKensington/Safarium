@@ -3159,6 +3159,16 @@ private final class PopoverFavoriteSquircleButton: NSView {
         shadowHost.layer?.masksToBounds = false
         shadowHost.layer?.cornerRadius = cr
         shadowHost.layer?.cornerCurve = .continuous
+        shadowHost.layer?.shadowColor = NSColor.black.cgColor
+        shadowHost.layer?.shadowOpacity = 0.0
+        shadowHost.layer?.shadowRadius = round(8.0 * (tileSize / 72.0))
+        shadowHost.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        shadowHost.layer?.shadowPath = CGPath(
+            roundedRect: shadowHost.bounds,
+            cornerWidth: cr,
+            cornerHeight: cr,
+            transform: nil
+        )
         jiggleHost.addSubview(shadowHost)
 
         squircleCanvas.frame = shadowHost.bounds
@@ -3326,26 +3336,70 @@ private final class PopoverFavoriteSquircleButton: NSView {
         layer?.masksToBounds = false
         shadowHost.layer?.masksToBounds = false
 
+        let sScale = tileSize / 72.0
         let targetScale: CGFloat = elevated ? 1.06 : 1.0
         let targetAlpha: CGFloat = elevated ? 0.96 : 1.0
+        let targetShadowOpacity: Float = elevated ? (isDark ? 0.42 : 0.28) : 0.0
+        let targetShadowRadius: CGFloat = elevated ? round(14.0 * sScale) : round(8.0 * sScale)
+        let targetShadowOffset = elevated ? CGSize(width: 0, height: -round(6.0 * sScale)) : CGSize(width: 0, height: -2)
+        let duration: CFTimeInterval = animated ? (elevated ? 0.18 : 0.22) : 0.0
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
 
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.16 : 0.0)
-        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
         if let l = shadowHost.layer {
+            let cr = tileSize * 0.22
+            if l.bounds.width > 0 && l.bounds.height > 0 {
+                l.shadowPath = CGPath(roundedRect: l.bounds, cornerWidth: cr, cornerHeight: cr, transform: nil)
+            }
+            l.shadowColor = NSColor.black.cgColor
             let cx = l.bounds.midX
             let cy = l.bounds.midY
             var t = CATransform3DIdentity
             t = CATransform3DTranslate(t, cx, cy, 0)
             t = CATransform3DScale(t, targetScale, targetScale, 1.0)
             t = CATransform3DTranslate(t, -cx, -cy, 0)
+
+            let pres = l.presentation() ?? l
+            if duration > 0 {
+                let opAnim = CABasicAnimation(keyPath: "shadowOpacity")
+                opAnim.fromValue = pres.shadowOpacity
+                opAnim.toValue = targetShadowOpacity
+                opAnim.duration = duration
+                opAnim.timingFunction = timing
+                l.add(opAnim, forKey: "dragShadowOpacity")
+
+                let radAnim = CABasicAnimation(keyPath: "shadowRadius")
+                radAnim.fromValue = pres.shadowRadius
+                radAnim.toValue = targetShadowRadius
+                radAnim.duration = duration
+                radAnim.timingFunction = timing
+                l.add(radAnim, forKey: "dragShadowRadius")
+
+                let offAnim = CABasicAnimation(keyPath: "shadowOffset")
+                offAnim.fromValue = NSValue(size: pres.shadowOffset)
+                offAnim.toValue = NSValue(size: targetShadowOffset)
+                offAnim.duration = duration
+                offAnim.timingFunction = timing
+                l.add(offAnim, forKey: "dragShadowOffset")
+
+                let tfAnim = CABasicAnimation(keyPath: "transform")
+                tfAnim.fromValue = NSValue(caTransform3D: pres.transform)
+                tfAnim.toValue = NSValue(caTransform3D: t)
+                tfAnim.duration = duration
+                tfAnim.timingFunction = timing
+                l.add(tfAnim, forKey: "dragTransform")
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            l.shadowOpacity = targetShadowOpacity
+            l.shadowRadius = targetShadowRadius
+            l.shadowOffset = targetShadowOffset
             l.transform = t
+            CATransaction.commit()
         }
-        CATransaction.commit()
 
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = animated ? 0.16 : 0.0
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            ctx.duration = duration
+            ctx.timingFunction = timing
             self.animator().alphaValue = targetAlpha
         }
     }
@@ -3886,12 +3940,9 @@ final class PopoverAutocompleteRowView: NSView {
         wantsLayer = true
         let hdrEnabled = !BrowserSettings.shared.isToolbarGlassHDRDisabled
         if #available(macOS 26.0, *) {
-            layer?.contentsFormat = hdrEnabled ? .RGBA16Float : .RGBA8Uint
-            if hdrEnabled {
-                layer?.preferredDynamicRange = (isSelected && item.style == .topHit) ? .high : .constrainedHigh
-            } else {
-                layer?.preferredDynamicRange = .standard
-            }
+            let isPrimaryHDR = hdrEnabled && isSelected && item.style == .topHit
+            layer?.contentsFormat = isPrimaryHDR ? .RGBA16Float : .RGBA8Uint
+            layer?.preferredDynamicRange = isPrimaryHDR ? .high : .standard
         }
     }
 
@@ -4056,9 +4107,11 @@ final class PopoverAutocompleteRowView: NSView {
             } else {
                 // Crisp contrast plate so dark transparent favicons (GitHub, Apple, X, Notion) stay legible
                 // in Dark Mode and over the blue accent selection highlight.
-                let plateColor: NSColor = active
+                let plateColor: NSColor = isHDRTopHit
                     ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.96)
-                    : (isDark ? NSColor.white.withAlphaComponent(0.92) : NSColor.white.withAlphaComponent(0.96))
+                    : (active
+                        ? NSColor(white: 1.0, alpha: 0.96)
+                        : (isDark ? NSColor.white.withAlphaComponent(0.92) : NSColor.white.withAlphaComponent(0.96)))
                 plateColor.setFill()
                 iconRect.fill()
                 let insetRect = iconRect.insetBy(dx: 2.0, dy: 2.0)
@@ -4093,7 +4146,9 @@ final class PopoverAutocompleteRowView: NSView {
         // Optional trailing affordances: subtle return hint on selected row or bookmark star.
         var trailingInset: CGFloat = 12.0
         if active {
-            let retColor = HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.90)
+            let retColor = isHDRTopHit
+                ? HDRColorFactory.popoverHDRWhite(for: screen, alpha: 0.90)
+                : NSColor(white: 1.0, alpha: 0.90)
             if let retImg = hdrSymbolImage("return", pointSize: 11.0, weight: .medium, color: retColor) {
                 let rx = bounds.width - 12.0 - retImg.size.width
                 let ry = (bounds.height - retImg.size.height) * 0.5
