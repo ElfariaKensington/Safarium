@@ -51,7 +51,11 @@ struct BrowserTab {
     ToolbarArtwork pageIndicator{}; // Optional page status artwork.
 };
 
-struct ClosedTab : BrowserTab { int index; };
+struct ClosedTab : BrowserTab {
+    int index = 0;
+    std::vector<std::string> backUrls;
+    std::vector<std::string> forwardUrls;
+};
 
 class BrowserToolbar {
   public:
@@ -122,6 +126,7 @@ class BrowserToolbar {
     std::function<bool(const InputEvent&)> addressKey;
     bool showFullWebsiteAddress = false;
     bool overviewActive = false;
+    void setOverviewActive(bool active, bool snapNavigation = false);
     bool alwaysShowTabTitles = false;
     bool cmdNumberSwitch = true;
     std::string tabLayout = "compact";
@@ -248,7 +253,7 @@ class BrowserToolbar {
     bool distractionControlActive_ = false;
     size_t distractionHiddenSessionCount_ = 0, hiddenDistractingItemsCount_ = 0;
     std::string previousTabLayout_ = "compact";
-    bool previousOverviewActive_ = false;
+    bool snapOverviewNavigation_ = false;
     bool standaloneAddress() const { return tabLayout == "separate" || tabLayout == "vertical"; }
     const safarium::ToolbarCustomizationStore* lastCustomization_ = nullptr;
     uint64_t customizationRevision_ = 0;

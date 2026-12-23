@@ -81,6 +81,7 @@ class SXBrowserClient;
 - (NSUInteger)currentFaviconGeneration;
 - (void)handleMainFrameLoadStart;
 - (void)handleMainFrameNavigationWillStart;
+- (void)handlePendingMainFrameNavigationAborted;
 - (void)handleMainFrameResponseReceived;
 - (void)handleMainFrameLoadEnd:(int)httpStatusCode;
 - (void)handleMainFrameLoadError:(NSInteger)errorCode

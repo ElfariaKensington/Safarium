@@ -1998,6 +1998,59 @@ bool PromptForAppLink(SXBrowserTab* tab, NSURL* url) {
   return tab.isTabActive && [SXBrowserTab promptForExternalURL:url inWindow:tab.contentView.window];
 }
 
+bool SXIsPrimaryMainFrame(const CefRefPtr<CefBrowser>& browser, const CefRefPtr<CefFrame>& frame) {
+  if (!frame || !frame->IsMain()) return false;
+  if (browser) {
+    CefRefPtr<CefFrame> primary = browser->GetMainFrame();
+    if (primary) {
+      const std::string frameId = frame->GetIdentifier().ToString();
+      const std::string primaryId = primary->GetIdentifier().ToString();
+      if (!frameId.empty() && !primaryId.empty() && frameId != primaryId) return false;
+    }
+  }
+  return true;
+}
+
+std::string SXAsciiLower(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return s;
+}
+
+bool SXIsSpeculativePrefetchOrPrerender(const CefRefPtr<CefRequest>& request) {
+  if (!request) return false;
+  const auto check = [](const std::string& raw) {
+    if (raw.empty()) return false;
+    const std::string v = SXAsciiLower(raw);
+    return v.find("prefetch") != std::string::npos || v.find("prerender") != std::string::npos;
+  };
+  return check(request->GetHeaderByName("Sec-Purpose").ToString()) ||
+         check(request->GetHeaderByName("Purpose").ToString()) ||
+         check(request->GetHeaderByName("X-Moz").ToString());
+}
+
+std::string SXStripUrlFragment(std::string_view u) {
+  const size_t pos = u.find('#');
+  return std::string(pos == std::string_view::npos ? u : u.substr(0, pos));
+}
+
+bool SXIsNonLoadingMainFrameBrowse(std::string_view currentMainUrl,
+                                   std::string_view targetUrl,
+                                   const CefRefPtr<CefRequest>& request) {
+  if (targetUrl.empty()) return true;
+  const std::string lowerPrefix = SXAsciiLower(std::string(targetUrl.substr(0, std::min<size_t>(targetUrl.size(), 24))));
+  if (lowerPrefix.rfind("javascript:", 0) == 0 || lowerPrefix.rfind("chrome-error:", 0) == 0) return true;
+  const bool isReload = request && ((request->GetTransitionType() & TT_SOURCE_MASK) == TT_RELOAD);
+  const std::string method = request ? SXAsciiLower(request->GetMethod().ToString()) : std::string{};
+  if (!isReload && (method.empty() || method == "get") &&
+      targetUrl.find('#') != std::string_view::npos && !currentMainUrl.empty() &&
+      SXStripUrlFragment(currentMainUrl) == SXStripUrlFragment(targetUrl)) {
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 bool SXBrowserClient::OnOpenURLFromTab(CefRefPtr<CefBrowser> browser,
@@ -2321,7 +2374,7 @@ void SXBrowserClient::OnAddressChange(CefRefPtr<CefBrowser> browser,
                                       CefRefPtr<CefFrame> frame,
                                       const CefString& url) {
   CEF_REQUIRE_UI_THREAD();
-  if (!frame || !frame->IsMain()) {
+  if (!SXIsPrimaryMainFrame(browser, frame)) {
     return;
   }
   NSString* urlStr = NSStringFromCefString(url);
@@ -2536,7 +2589,7 @@ void SXBrowserClient::OnLoadStart(CefRefPtr<CefBrowser> browser,
   // Push latest privacy policy snapshot to main frames and cross-origin OOPIF subframes
   // (same-origin subframes share the main frame's renderer process and already have the live config).
   if (frame->IsValid()) {
-    bool shouldPushConfig = frame->IsMain();
+    bool shouldPushConfig = SXIsPrimaryMainFrame(browser, frame);
     if (!shouldPushConfig) {
       std::string subUrl = frame->GetURL().ToString();
       if (!subUrl.empty() && subUrl != "about:blank" && subUrl != "about:srcdoc") {
@@ -2564,7 +2617,7 @@ void SXBrowserClient::OnLoadStart(CefRefPtr<CefBrowser> browser,
     }
   }
 
-  if (!frame->IsMain()) {
+  if (!SXIsPrimaryMainFrame(browser, frame)) {
     return;
   }
   std::string startUrl = frame->GetURL().ToString();
@@ -2644,6 +2697,9 @@ void SXBrowserClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
     if (httpStatusCode == 0 || subUrl.rfind("chrome-error://", 0) == 0) {
       SXEraseChromiumErrorPageInFrame(frame);
     }
+    return;
+  }
+  if (!SXIsPrimaryMainFrame(browser, frame)) {
     return;
   }
 
@@ -2765,7 +2821,17 @@ void SXBrowserClient::OnLoadError(CefRefPtr<CefBrowser> browser,
                                   const CefString& errorText,
                                   const CefString& failedUrl) {
   CEF_REQUIRE_UI_THREAD();
-  if (!frame || !frame->IsMain() || errorCode == ERR_ABORTED) {
+  if (!SXIsPrimaryMainFrame(browser, frame)) {
+    return;
+  }
+  if (errorCode == ERR_ABORTED) {
+    if (!browser || !browser->IsLoading()) {
+      if (SXBrowserTab* abortedTab = RetainTab()) {
+        SXDispatchMain(^{
+          [abortedTab handlePendingMainFrameNavigationAborted];
+        });
+      }
+    }
     return;
   }
 
@@ -3470,6 +3536,7 @@ bool SXBrowserClient::OnBeforeDownload(
   SXBrowserTab* strongTab = RetainTab();
   if (strongTab) {
     dispatch_async(dispatch_get_main_queue(), ^{
+      [strongTab handlePendingMainFrameNavigationAborted];
       [strongTab handleDownloadStarted:item];
     });
   }
@@ -3782,6 +3849,9 @@ bool SXBrowserClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
   CEF_REQUIRE_UI_THREAD();
   (void)browser;
   if (frame && frame->IsMain() && request) {
+    if (SXIsSpeculativePrefetchOrPrerender(request)) {
+      return false;
+    }
     std::string urlUtf8 = request->GetURL().ToString();
     // Server redirects and script handoffs often have no user gesture.
     // The foreground sheet still requires an explicit Open before launching.
@@ -3789,7 +3859,8 @@ bool SXBrowserClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
       NSURL* url = SXURLFromCefTargetString(request->GetURL());
       if (url && PromptForAppLink(RetainTab(), url)) return true;
     }
-    if (!urlUtf8.empty() && urlUtf8.rfind("chrome-error://", 0) != 0 && !is_redirect) {
+    const bool nonLoadingBrowse = SXIsNonLoadingMainFrameBrowse(frame->GetURL().ToString(), urlUtf8, request);
+    if (!urlUtf8.empty() && urlUtf8.rfind("chrome-error://", 0) != 0 && !is_redirect && !nonLoadingBrowse) {
       {
         std::lock_guard<std::mutex> lock(inline_media_mutex_);
         if (inline_override_mime_by_url_.find(urlUtf8) == inline_override_mime_by_url_.end()) {
@@ -3806,7 +3877,7 @@ bool SXBrowserClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
         upgraded_committed_url_.clear();
       }
     }
-    if (!urlUtf8.empty() && urlUtf8.rfind("chrome-error://", 0) != 0 && !is_redirect) {
+    if (!urlUtf8.empty() && urlUtf8.rfind("chrome-error://", 0) != 0 && !is_redirect && !nonLoadingBrowse) {
       // Copy the current page now, while it is still on screen, so it can cover Chromium's view swap at commit.
       SXBrowserTab* strongTab = RetainTab();
       if (strongTab) {

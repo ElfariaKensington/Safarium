@@ -72,7 +72,51 @@ void SafariumApp::updateNavigationEntries(WebTabSlot& slot) {
         auto& current = webTabs_[index];
         int pos = response.get("currentIndex").asInt(-1);
         auto& entries = response.get("entries").aval;
-        if (pos < 0 || pos >= int(entries.size()) || entries[pos].get("url").sval != current.url) return;
+        if (pos < 0 || pos >= int(entries.size())) return;
+        const std::string posUrl = entries[pos].get("url").sval;
+        const bool mockStep = current.pendingLiveHistoryStep && !WebEngine::shared().isAvailable();
+        if (posUrl != current.url && !mockStep) return;
+
+        const int prevPos = current.navigationIndex;
+        current.navigationEntries.clear();
+        current.navigationEntries.reserve(entries.size());
+        for (const auto& item : entries) {
+            current.navigationEntries.push_back({item.get("index").asInt(), item.get("url").sval, item.get("title").sval});
+        }
+        current.navigationIndex = pos;
+        if (current.minLiveNavigationIndex < 0 || current.minLiveNavigationIndex > pos)
+            current.minLiveNavigationIndex = pos;
+        if (current.pendingRestoredNavigation) {
+            current.minLiveNavigationIndex = pos;
+            current.pendingRestoredNavigation = false;
+        } else if (prevPos >= 0 && pos > prevPos && pos > current.minLiveNavigationIndex &&
+                   !current.pendingLiveHistoryStep && pos == int(entries.size()) - 1 &&
+                   index < int(histories_.size())) {
+            histories_[index].restoredForward.clear();
+        }
+        if (!current.isLoading) current.pendingLiveHistoryStep = false;
+
+        if (mockStep && posUrl != current.url) {
+            current.url = posUrl;
+            if (index < int(bar_.tabs.size())) {
+                auto& tab = bar_.tabs[index];
+                if (!tab.address.empty() && !tab.address.starts_with("safarium://")) {
+                    tab.address = posUrl;
+                    const std::string title = entries[pos].get("title").sval;
+                    tab.title = title.empty() ? extractDomain(posUrl) : title;
+                    current.pageTitle = tab.title;
+                    tab.favicon = makeDomainArtwork(extractDomain(posUrl));
+                }
+            }
+            if (index < int(histories_.size())) {
+                auto& h = histories_[index];
+                if (h.cursor >= 0 && h.cursor < int(h.stack.size()) &&
+                    !h.stack[h.cursor].empty() && !h.stack[h.cursor].starts_with("safarium://")) {
+                    h.stack[h.cursor] = posUrl;
+                }
+            }
+        }
+
         // Reserve zero for missing entries. Discard snapshots from a
         // truncated forward branch or a reused history index.
         auto entry = [&](int i) { return i >= 0 && i < int(entries.size()) ? i + 1 : 0; };
@@ -81,12 +125,12 @@ void SafariumApp::updateNavigationEntries(WebTabSlot& slot) {
                 entries[snap.entry-1].get("url").sval != snap.url);
         });
         current.entryId = entry(pos);
-        current.backEntryId = entry(pos-1);
+        current.backEntryId = pos > current.minLiveNavigationIndex ? entry(pos-1) : 0;
         current.forwardEntryId = entry(pos+1);
 
         // Address commits update history before the final loading callback.
-        // Start the toolbar glide now, leaving the final CEF flags authoritative.
-        if (current.isLoading) {
+        // Start the toolbar glide now, and enforce minLiveNavigationIndex bounds.
+        if (current.isLoading || current.minLiveNavigationIndex > 0 || mockStep) {
             current.canGoBack = current.backEntryId != 0;
             current.canGoForward = current.forwardEntryId != 0;
             if (index == bar_.selected) syncNavState();
@@ -426,16 +470,24 @@ void SafariumApp::configureGestures() {
             for (const auto& s : snapshots_)
                 if (s.slot == slot.slotId && s.entry == entry) swipeDestination_ = s;
         } else if (bar_.selected < int(histories_.size())) {
-            // Shell pages have no Chromium entry. Follow stepShellHistory
-            // and reuse the still-live web frame when returning to it.
+            // Shell pages and restored entries live outside Chromium's active list.
             const auto& history = histories_[bar_.selected];
             const int next = history.cursor + (forward ? 1 : -1);
             swipeDestination_.entry = 0;
-            if (next < 0 || next >= int(history.stack.size())) return;
-            const auto& url = history.stack[next];
-            if (url.empty()) swipeDestination_.native = NativePreview::start;
-            else if (url == "safarium://history") swipeDestination_.native = NativePreview::history;
-            else if (url == slot.url) swipeDestination_.image = slot.frame;
+            if (next >= 0 && next < int(history.stack.size())) {
+                const auto& url = history.stack[next];
+                if (url.empty()) swipeDestination_.native = NativePreview::start;
+                else if (url == "safarium://history") swipeDestination_.native = NativePreview::history;
+                else if (url == slot.url) swipeDestination_.image = slot.frame;
+            } else {
+                const auto& restored = forward ? history.restoredForward : history.restoredBack;
+                if (restored.empty()) return;
+                const std::string url = restored.back() == "safarium://start" ? std::string() : restored.back();
+                if (url.empty()) swipeDestination_.native = NativePreview::start;
+                else if (url == "safarium://history") swipeDestination_.native = NativePreview::history;
+                else if (url == slot.url && slot.frame) swipeDestination_.image = slot.frame;
+                else if (!privateMode_) swipeDestination_.image = profile_->thumbnailCache.get(url);
+            }
         }
     };
     swipe_.onCommitNavigation = [this](SwipeDirection direction) {

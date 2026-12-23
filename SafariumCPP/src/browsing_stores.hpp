@@ -307,6 +307,8 @@ struct TabGroupTab {
     std::string title;
     std::string url;
     bool pinned = false;
+    std::vector<std::string> backUrls;
+    std::vector<std::string> forwardUrls;
 };
 
 struct TabGroupRecord {

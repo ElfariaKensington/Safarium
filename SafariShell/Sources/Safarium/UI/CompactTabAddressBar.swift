@@ -306,6 +306,16 @@ final class CompactTabAddressBar: NSView, NSTextFieldDelegate, NSGestureRecogniz
             if isEditingAddress {
                 endAddressEditing(restoreURL: true)
             }
+            if window?.isVisible == true && !MotionPreference.reduced {
+                for targetLayer in [centeredTitleClipView.layer, pageMenuButton.layer, hoverReloadButton.layer] {
+                    guard let targetLayer else { continue }
+                    let fade = CATransition()
+                    fade.type = .fade
+                    fade.duration = 0.18
+                    fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    targetLayer.add(fade, forKey: "safarium.overviewPillContentFade")
+                }
+            }
             applyOverviewPresentationState()
             updateActiveHoverControls()
         }

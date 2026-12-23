@@ -788,6 +788,7 @@ SafariumApp::~SafariumApp() {
 }
 
 void SafariumApp::closeWebTabs(bool stopNotifications) {
+    if (stopNotifications && primaryWindow_ && !privateMode_) saveSession();
 #ifdef __APPLE__
     extensions::closePanel(this);
     SafariumRemoveWebScroller(this);
@@ -854,6 +855,7 @@ void SafariumApp::openInitialTabs(bool restore, std::string sourcePage) {
 void SafariumApp::saveSession() {
     if (privateMode_) return;
     syncWebTabsSize();
+    syncHistoriesSize();
     std::vector<TabGroupTab> tabs;
     int selected = 0;
     for (int i = 0; i < (int)bar_.tabs.size(); ++i) {
@@ -864,7 +866,8 @@ void SafariumApp::saveSession() {
             updateAndPersistThumbnail(i, true);
         }
         if (i == bar_.selected) selected = (int)tabs.size();
-        tabs.push_back({tab.title, tab.address, tab.pinned});
+        auto [backUrls, forwardUrls] = persistedTabHistory(i);
+        tabs.push_back({tab.title, tab.address, tab.pinned, std::move(backUrls), std::move(forwardUrls)});
     }
     tabGroupStore_.updateGroupTabs(tabGroupStore_.activeIndex(), tabs, selected);
 }
@@ -1638,6 +1641,7 @@ void SafariumApp::setupToolbar() {
             for (int i : indices) {
                 if (i < 0 || i >= int(bar_.tabs.size())) continue;
                 const auto tab = bar_.tabs[i];
+                auto [backUrls, forwardUrls] = persistedTabHistory(i);
                 lg::Image seedThumb;
                 if (i < int(webTabs_.size())) {
                     if (webTabs_[i].frame && isMeaningfulThumbnailFrame(webTabs_[i].frame))
@@ -1649,11 +1653,13 @@ void SafariumApp::setupToolbar() {
                 syncWebTabsSize();
                 syncHistoriesSize();
                 const int at = int(bar_.tabs.size()) - 1;
+                histories_[at] = TabHistory{{tab.address}, 0, std::move(backUrls), std::move(forwardUrls)};
                 if (seedThumb) webTabs_[at].thumbnail = std::move(seedThumb);
                 else hydrateThumbnailFromCache(at);
                 if (tab.isWebPage()) ensureWebTabFor(at, tab.address);
             }
             bar_.layout(vpW_, vpH_);
+            syncNavState();
             break;
         }
         case A::Pin:
@@ -1703,20 +1709,258 @@ void SafariumApp::syncHistoriesSize() {
     }
 }
 
+static bool isShellNativeAddress(const std::string& addr) {
+    return addr.empty() || addr == "safarium://start" || addr == "safarium://history";
+}
+
+static std::string encodeHistoryUrl(const std::string& addr) {
+    return addr.empty() ? std::string("safarium://start") : addr;
+}
+
+static std::string decodeHistoryUrl(const std::string& addr) {
+    return addr == "safarium://start" ? std::string() : addr;
+}
+
+bool SafariumApp::canTabGoBack(int index) const {
+    if (index < 0 || index >= int(bar_.tabs.size())) return false;
+    const bool native = isShellNativeAddress(bar_.tabs[index].address);
+    if (index < int(histories_.size())) {
+        const auto& h = histories_[index];
+        if (h.cursor > 0 || !h.restoredBack.empty()) return true;
+    }
+    if (!native && index < int(webTabs_.size()) && webTabs_[index].canGoBack) return true;
+    return false;
+}
+
+bool SafariumApp::canTabGoForward(int index) const {
+    if (index < 0 || index >= int(bar_.tabs.size())) return false;
+    const bool native = isShellNativeAddress(bar_.tabs[index].address);
+    if (index < int(histories_.size())) {
+        const auto& h = histories_[index];
+        if (h.cursor + 1 < int(h.stack.size()) || !h.restoredForward.empty()) return true;
+    }
+    if (!native && index < int(webTabs_.size()) && webTabs_[index].canGoForward) return true;
+    return false;
+}
+
+std::pair<std::vector<std::string>, std::vector<std::string>> SafariumApp::persistedTabHistory(int index) {
+    syncWebTabsSize();
+    syncHistoriesSize();
+    if (index < 0 || index >= int(bar_.tabs.size()) || index >= int(histories_.size())) return {};
+    auto& slot = webTabs_[index];
+    if (slot.tab) updateNavigationEntries(slot);
+    const auto& h = histories_[index];
+    const std::string currentAddr = decodeHistoryUrl(bar_.tabs[index].address);
+    const bool currentNative = isShellNativeAddress(currentAddr);
+    const bool hasLiveWeb = slot.tab &&
+        slot.navigationIndex >= slot.minLiveNavigationIndex &&
+        slot.navigationIndex < int(slot.navigationEntries.size());
+
+    int webStackIdx = -1;
+    if (hasLiveWeb) {
+        if (!currentNative && h.cursor >= 0 && h.cursor < int(h.stack.size()) && !isShellNativeAddress(h.stack[h.cursor])) {
+            webStackIdx = h.cursor;
+        } else {
+            for (int s = int(h.stack.size()) - 1; s >= 0; --s) {
+                if (!isShellNativeAddress(h.stack[s])) { webStackIdx = s; break; }
+            }
+        }
+    }
+
+    auto pushClean = [](std::vector<std::string>& out, const std::string& raw) {
+        std::string encoded = encodeHistoryUrl(raw);
+        if (encoded.empty() || encoded == "about:blank") return;
+        out.push_back(std::move(encoded));
+    };
+
+    std::vector<std::string> chronoBack;
+    for (const auto& u : h.restoredBack) pushClean(chronoBack, u);
+    const int clampedCursor = std::clamp(h.cursor, 0, std::max(0, int(h.stack.size()) - 1));
+    for (int s = 0; s < clampedCursor && s < int(h.stack.size()); ++s) {
+        if (s == webStackIdx && hasLiveWeb) {
+            for (int k = slot.minLiveNavigationIndex; k <= slot.navigationIndex; ++k)
+                pushClean(chronoBack, slot.navigationEntries[k].url);
+        } else {
+            pushClean(chronoBack, h.stack[s]);
+        }
+    }
+    if (!currentNative && hasLiveWeb) {
+        for (int k = slot.minLiveNavigationIndex; k < slot.navigationIndex; ++k)
+            pushClean(chronoBack, slot.navigationEntries[k].url);
+    }
+
+    std::vector<std::string> chronoForward;
+    if (!currentNative && hasLiveWeb) {
+        for (int k = slot.navigationIndex + 1; k < int(slot.navigationEntries.size()); ++k)
+            pushClean(chronoForward, slot.navigationEntries[k].url);
+    }
+    for (int s = clampedCursor + 1; s < int(h.stack.size()); ++s) {
+        if (s == webStackIdx && hasLiveWeb) {
+            for (int k = std::max(slot.minLiveNavigationIndex, slot.navigationIndex); k < int(slot.navigationEntries.size()); ++k)
+                pushClean(chronoForward, slot.navigationEntries[k].url);
+        } else {
+            pushClean(chronoForward, h.stack[s]);
+        }
+    }
+    for (auto it = h.restoredForward.rbegin(); it != h.restoredForward.rend(); ++it)
+        pushClean(chronoForward, *it);
+
+    if (chronoBack.size() > 50) chronoBack.erase(chronoBack.begin(), chronoBack.end() - 50);
+    if (chronoForward.size() > 50) chronoForward.resize(50);
+    std::reverse(chronoForward.begin(), chronoForward.end());
+    return {std::move(chronoBack), std::move(chronoForward)};
+}
+
+void SafariumApp::applyRestoredDestination(int index, const std::string& targetAddr) {
+    if (index < 0 || index >= int(bar_.tabs.size()) || index >= int(webTabs_.size()) || index >= int(histories_.size())) return;
+    if (findBarOpen_ && index == bar_.selected) setFindBarOpen(false, true);
+    auto& tab = bar_.tabs[index];
+    auto& slot = webTabs_[index];
+    tab.address = targetAddr;
+    histories_[index].stack = {targetAddr};
+    histories_[index].cursor = 0;
+    slot.pendingRestoredNavigation = true;
+    slot.pendingLiveHistoryStep = false;
+    slot.canGoBack = false;
+    slot.canGoForward = false;
+    slot.backEntryId = 0;
+    slot.forwardEntryId = 0;
+    if (targetAddr.empty() || targetAddr == "safarium://history") {
+        tab.title = targetAddr.empty() ? "Start Page" : "History";
+        tab.favicon = {};
+        if (slot.tab) slot.tab->setFocus(false);
+    } else {
+        auto domain = extractDomain(targetAddr);
+        std::string foundTitle;
+        for (const auto& entry : historyStore_.entries()) {
+            if (entry.url == targetAddr && !entry.title.empty()) { foundTitle = entry.title; break; }
+        }
+        tab.title = !foundTitle.empty() ? foundTitle : (slot.url == targetAddr && !slot.pageTitle.empty() ? slot.pageTitle : domain);
+        tab.favicon = makeDomainArtwork(domain);
+        requestDomainFavicon(targetAddr, domain);
+        ensureWebTabFor(index, targetAddr);
+        if (slot.tab && index == bar_.selected) slot.tab->setFocus(true);
+        if (index == bar_.selected) restoreZoomForActiveTab();
+    }
+    if (index == bar_.selected) {
+        startScroll_.scrollTo({});
+        scrollY_ = 0.0f;
+        syncNavState();
+    }
+}
+
+void SafariumApp::jumpToRestoredHistory(int index, bool forward, int restoredIndex) {
+    syncWebTabsSize();
+    syncHistoriesSize();
+    if (index < 0 || index >= int(bar_.tabs.size()) || index >= int(histories_.size()) || index >= int(webTabs_.size())) return;
+    auto& slot = webTabs_[index];
+    if (slot.tab) updateNavigationEntries(slot);
+    auto& h = histories_[index];
+    const auto& targetStack = forward ? h.restoredForward : h.restoredBack;
+    if (restoredIndex < 0 || restoredIndex >= int(targetStack.size())) return;
+
+    const std::string currentAddr = decodeHistoryUrl(bar_.tabs[index].address);
+    const bool currentNative = isShellNativeAddress(currentAddr);
+    const bool hasLiveWeb = slot.tab &&
+        slot.navigationIndex >= slot.minLiveNavigationIndex &&
+        slot.navigationIndex < int(slot.navigationEntries.size());
+
+    int webStackIdx = -1;
+    if (hasLiveWeb) {
+        if (!currentNative && h.cursor >= 0 && h.cursor < int(h.stack.size()) && !isShellNativeAddress(h.stack[h.cursor])) {
+            webStackIdx = h.cursor;
+        } else {
+            for (int s = int(h.stack.size()) - 1; s >= 0; --s) {
+                if (!isShellNativeAddress(h.stack[s])) { webStackIdx = s; break; }
+            }
+        }
+    }
+
+    std::vector<std::string> timeline;
+    for (const auto& u : h.restoredBack) timeline.push_back(encodeHistoryUrl(u));
+    const int rbCount = int(timeline.size());
+
+    const int clampedCursor = std::clamp(h.cursor, 0, std::max(0, int(h.stack.size()) - 1));
+    for (int s = 0; s < clampedCursor && s < int(h.stack.size()); ++s) {
+        if (s == webStackIdx && hasLiveWeb) {
+            for (int k = slot.minLiveNavigationIndex; k <= slot.navigationIndex; ++k)
+                timeline.push_back(encodeHistoryUrl(slot.navigationEntries[k].url));
+        } else {
+            timeline.push_back(encodeHistoryUrl(h.stack[s]));
+        }
+    }
+    if (!currentNative && hasLiveWeb) {
+        for (int k = slot.minLiveNavigationIndex; k < slot.navigationIndex; ++k)
+            timeline.push_back(encodeHistoryUrl(slot.navigationEntries[k].url));
+    }
+
+    timeline.push_back(encodeHistoryUrl(currentAddr));
+
+    if (!currentNative && hasLiveWeb) {
+        for (int k = slot.navigationIndex + 1; k < int(slot.navigationEntries.size()); ++k)
+            timeline.push_back(encodeHistoryUrl(slot.navigationEntries[k].url));
+    }
+    for (int s = clampedCursor + 1; s < int(h.stack.size()); ++s) {
+        if (s == webStackIdx && hasLiveWeb) {
+            for (int k = std::max(slot.minLiveNavigationIndex, slot.navigationIndex); k < int(slot.navigationEntries.size()); ++k)
+                timeline.push_back(encodeHistoryUrl(slot.navigationEntries[k].url));
+        } else {
+            timeline.push_back(encodeHistoryUrl(h.stack[s]));
+        }
+    }
+    const int fwdRestoredStart = int(timeline.size());
+    const int rfCount = int(h.restoredForward.size());
+    for (auto it = h.restoredForward.rbegin(); it != h.restoredForward.rend(); ++it)
+        timeline.push_back(encodeHistoryUrl(*it));
+
+    const int targetPos = forward ? (fwdRestoredStart + (rfCount - 1 - restoredIndex)) : restoredIndex;
+    if (targetPos < 0 || targetPos >= int(timeline.size())) return;
+    const std::string targetAddr = decodeHistoryUrl(timeline[targetPos]);
+
+    std::vector<std::string> nextBack;
+    for (int i = 0; i < targetPos; ++i) {
+        if (!timeline[i].empty() && timeline[i] != "about:blank") nextBack.push_back(timeline[i]);
+    }
+    if (nextBack.size() > 50) nextBack.erase(nextBack.begin(), nextBack.end() - 50);
+
+    std::vector<std::string> nextChronoFwd;
+    for (int i = targetPos + 1; i < int(timeline.size()); ++i) {
+        if (!timeline[i].empty() && timeline[i] != "about:blank") nextChronoFwd.push_back(timeline[i]);
+    }
+    if (nextChronoFwd.size() > 50) nextChronoFwd.resize(50);
+    std::reverse(nextChronoFwd.begin(), nextChronoFwd.end());
+
+    h.restoredBack = std::move(nextBack);
+    h.restoredForward = std::move(nextChronoFwd);
+    (void)rbCount;
+    applyRestoredDestination(index, targetAddr);
+}
+
 void SafariumApp::stepHistory(bool forward) {
     syncWebTabsSize();
+    syncHistoriesSize();
     const int idx = bar_.selected;
-    if (idx < 0 || idx >= int(histories_.size())) return;
+    if (idx < 0 || idx >= int(histories_.size()) || idx >= int(webTabs_.size())) return;
     auto& slot = webTabs_[idx];
     const bool native = activeTabIsStartPage() || activeTabIsHistoryPage();
     if (!native && slot.tab && (forward ? slot.canGoForward : slot.canGoBack)) {
+        slot.pendingLiveHistoryStep = true;
         slot.failure.clearError();
         slot.failure.dismissBanner();
         if (forward) slot.tab->goForward();
         else slot.tab->goBack();
         return;
     }
-    stepShellHistory(forward);
+    auto& history = histories_[idx];
+    const int next = history.cursor + (forward ? 1 : -1);
+    if (next >= 0 && next < int(history.stack.size())) {
+        stepShellHistory(forward);
+        return;
+    }
+    const auto& restored = forward ? history.restoredForward : history.restoredBack;
+    if (!restored.empty()) {
+        jumpToRestoredHistory(idx, forward, int(restored.size()) - 1);
+    }
 }
 
 void SafariumApp::stepShellHistory(bool forward) {
@@ -1750,60 +1994,99 @@ void SafariumApp::stepShellHistory(bool forward) {
 }
 
 void SafariumApp::prepareHistoryMenu(bool forward, bool alternate, std::vector<ContextMenu::Item>& items) {
+    syncWebTabsSize();
+    syncHistoriesSize();
     const int idx = bar_.selected;
     if (idx < 0 || idx >= int(webTabs_.size()) || idx >= int(histories_.size())) return;
     auto& slot = webTabs_[idx];
+    if (slot.slotId == 0) slot.slotId = nextTabSlotId_++;
     const auto sid = slot.slotId;
     const int delta = forward ? 1 : -1;
     const bool native = activeTabIsStartPage() || activeTabIsHistoryPage();
-    if (!native && slot.tab) {
-        slot.tab->requestPageInfo("Safarium.getNavigationHistory", {}, [this, sid](Json response) {
-            int index = findTabIndexBySlotId(sid);
-            if (index < 0) return;
-            auto& current = webTabs_[index];
-            current.navigationEntries.clear();
-            current.navigationIndex = response.get("currentIndex").asInt(-1);
-            for (const auto& item : response.get("entries").aval)
-                current.navigationEntries.push_back({item.get("index").asInt(), item.get("url").sval, item.get("title").sval});
-        });
-    }
+    if (!native && slot.tab) updateNavigationEntries(slot);
     auto label = [alternate](std::string title, const std::string& url) {
         if (alternate || title.empty()) title = url;
         std::replace(title.begin(), title.end(), '\n', ' ');
         std::replace(title.begin(), title.end(), '\r', ' ');
         return ellipsizeLabel(title.empty() ? "Untitled" : title, alternate ? 72 : 60);
     };
-    if (!native && slot.tab && slot.navigationIndex >= 0 && slot.navigationIndex < int(slot.navigationEntries.size())) {
-        for (int i = slot.navigationIndex + delta; i >= 0 && i < int(slot.navigationEntries.size()) && items.size() < 25; i += delta) {
+    if (!native && slot.tab && slot.navigationIndex >= slot.minLiveNavigationIndex &&
+        slot.navigationIndex < int(slot.navigationEntries.size())) {
+        for (int i = slot.navigationIndex + delta;
+             i >= slot.minLiveNavigationIndex && i < int(slot.navigationEntries.size()) && items.size() < 25;
+             i += delta) {
             auto& entry = slot.navigationEntries[i];
             if (entry.url == "about:blank") continue;
             ContextMenu::Item item{label(entry.title, entry.url)};
-            const int offset = entry.id - slot.navigationEntries[slot.navigationIndex].id;
+            const int offset = i - slot.navigationIndex;
             item.action = [this, sid, offset, revision = slot.navigationRevision] {
                 int index = findTabIndexBySlotId(sid);
                 if (index < 0 || index != bar_.selected || webTabs_[index].navigationRevision != revision) return;
                 auto& current = webTabs_[index];
-                if (!current.tab || activeTabIsStartPage() || activeTabIsHistoryPage()) return;
+                if (!current.tab || activeTabIsStartPage() || activeTabIsHistoryPage() || offset == 0) return;
+                current.pendingLiveHistoryStep = true;
                 current.failure.clearError();
                 current.failure.dismissBanner();
-                if (offset == -1) current.tab->goBack();
-                else if (offset == 1) current.tab->goForward();
-                else current.tab->executeJavaScript("window.history.go(" + std::to_string(offset) + ");");
+                if (!WebEngine::shared().isAvailable()) {
+                    const int steps = std::abs(offset);
+                    for (int step = 0; step < steps; ++step) {
+                        if (offset < 0) current.tab->goBack();
+                        else current.tab->goForward();
+                    }
+                } else if (offset == -1) {
+                    current.tab->goBack();
+                } else if (offset == 1) {
+                    current.tab->goForward();
+                } else {
+                    current.tab->executeJavaScript("window.history.go(" + std::to_string(offset) + ");");
+                }
             };
             items.push_back(std::move(item));
         }
     }
     const auto& shell = histories_[idx];
-    const int target = shell.cursor + delta;
-    if (target >= 0 && target < int(shell.stack.size()) && items.size() < 25) {
+    for (int target = shell.cursor + delta;
+         target >= 0 && target < int(shell.stack.size()) && items.size() < 25;
+         target += delta) {
         const auto& url = shell.stack[target];
-        ContextMenu::Item item{url.empty() ? "Start Page" : url == "safarium://history" ? "History" : label(slot.url == url ? slot.pageTitle : "", url)};
-        item.action = [this, sid, cursor = shell.cursor, forward, url] {
+        std::string text = url.empty() ? (alternate ? "safarium://start" : "Start Page")
+                         : url == "safarium://history" ? (alternate ? "safarium://history" : "History")
+                         : label(slot.url == url ? slot.pageTitle : "", url);
+        ContextMenu::Item item{std::move(text)};
+        const int steps = std::abs(target - shell.cursor);
+        item.action = [this, sid, cursor = shell.cursor, target, steps, forward, url] {
             int index = findTabIndexBySlotId(sid);
             if (index < 0 || index != bar_.selected || histories_[index].cursor != cursor) return;
             const auto& history = histories_[index];
-            int target = cursor + (forward ? 1 : -1);
-            if (target >= 0 && target < int(history.stack.size()) && history.stack[target] == url) stepShellHistory(forward);
+            if (target < 0 || target >= int(history.stack.size()) || history.stack[target] != url) return;
+            for (int step = 0; step < steps; ++step) stepShellHistory(forward);
+        };
+        items.push_back(std::move(item));
+    }
+    const auto& restored = forward ? shell.restoredForward : shell.restoredBack;
+    for (int r = int(restored.size()) - 1; r >= 0 && items.size() < 25; --r) {
+        const std::string raw = restored[r];
+        if (raw.empty() || raw == "about:blank") continue;
+        const std::string decoded = decodeHistoryUrl(raw);
+        std::string text;
+        if (decoded.empty()) {
+            text = alternate ? "safarium://start" : "Start Page";
+        } else if (decoded == "safarium://history") {
+            text = alternate ? "safarium://history" : "History";
+        } else {
+            std::string foundTitle;
+            for (const auto& entry : historyStore_.entries()) {
+                if (entry.url == decoded && !entry.title.empty()) { foundTitle = entry.title; break; }
+            }
+            text = label(foundTitle, decoded);
+        }
+        ContextMenu::Item item{std::move(text)};
+        item.action = [this, sid, forward, r, expected = raw] {
+            int index = findTabIndexBySlotId(sid);
+            if (index < 0 || index != bar_.selected || index >= int(histories_.size())) return;
+            const auto& stack = forward ? histories_[index].restoredForward : histories_[index].restoredBack;
+            if (r < 0 || r >= int(stack.size()) || stack[r] != expected) return;
+            jumpToRestoredHistory(index, forward, r);
         };
         items.push_back(std::move(item));
     }
@@ -1821,13 +2104,16 @@ void SafariumApp::syncActiveLoadingProgress() {
 
 void SafariumApp::syncNavState() {
     syncHistoriesSize();
-    if (bar_.selected >= 0 && bar_.selected < (int)histories_.size()) {
-        const auto& h = histories_[bar_.selected];
-        const auto* slot = bar_.selected < (int)webTabs_.size() && !activeTabIsStartPage() &&
-                           !activeTabIsHistoryPage() ? &webTabs_[bar_.selected] : nullptr;
-        bar_.canGoBack = h.cursor > 0 || (slot && slot->canGoBack);
-        bar_.canGoForward = h.cursor + 1 < (int)h.stack.size() || (slot && slot->canGoForward);
-        bar_.canShare = !bar_.tabs[bar_.selected].address.empty();
+    int navIdx = bar_.selected;
+    if (!tabOverviewOpen_ && overviewSelectionSlot_ != 0) {
+        const int destIdx = findTabIndexBySlotId(overviewSelectionSlot_);
+        if (destIdx >= 0 && destIdx < int(bar_.tabs.size())) navIdx = destIdx;
+    }
+    if (navIdx >= 0 && navIdx < (int)histories_.size() && navIdx < (int)bar_.tabs.size()) {
+        const auto& addr = bar_.tabs[navIdx].address;
+        bar_.canGoBack = canTabGoBack(navIdx);
+        bar_.canGoForward = canTabGoForward(navIdx);
+        bar_.canShare = !addr.empty();
     } else {
         bar_.canGoBack = false;
         bar_.canGoForward = false;
@@ -2212,8 +2498,8 @@ void SafariumApp::openWebContextMenu(const WebContextMenuParams& params) {
         items.push_back({});
         items.push_back({"Share…", 150, true});
     } else {
-        items.push_back({"Back", 103, params.canGoBack});
-        if (params.canGoForward) items.push_back({"Forward", 104, true});
+        items.push_back({"Back", 103, params.canGoBack || bar_.canGoBack});
+        if (params.canGoForward || bar_.canGoForward) items.push_back({"Forward", 104, true});
         items.push_back({"Reload Page", 105, true});
         items.push_back({});
         if (params.isSubframe && !params.frameUrl.empty()) {
@@ -3092,20 +3378,30 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
         int idx = findTabIndexBySlotId(sid);
         if (idx >= 0 && idx < (int)webTabs_.size()) {
             auto& slot = webTabs_[idx];
-            if (loading && !slot.isLoading && slot.estimatedProgress >= .99f) slot.estimatedProgress = 0;
+            const bool wasLoading = slot.isLoading;
+            if (loading && !wasLoading && slot.estimatedProgress >= .99f) slot.estimatedProgress = 0;
             slot.isLoading = loading;
-            if (!loading) slot.estimatedProgress = 1.f;
-            if (idx == bar_.selected) loadingChanged(loading);
-            webTabs_[idx].canGoBack = back;
-            webTabs_[idx].canGoForward = fwd;
-            if (!loading && webTabs_[idx].tab) {
-                updateNavigationEntries(webTabs_[idx]);
+            if (!loading && wasLoading) slot.estimatedProgress = 1.f;
+            if (wasLoading != loading && idx == bar_.selected) loadingChanged(loading);
+            if (slot.pendingRestoredNavigation) {
+                slot.canGoBack = false;
+                slot.canGoForward = false;
+                if (slot.tab) updateNavigationEntries(slot);
+            } else {
+                slot.canGoBack = back;
+                slot.canGoForward = fwd;
+                if (slot.tab && ((!loading && wasLoading) || slot.minLiveNavigationIndex > 0 || slot.pendingLiveHistoryStep)) {
+                    updateNavigationEntries(slot);
+                }
+            }
+            if (!loading && wasLoading && webTabs_[idx].tab) {
                 updatePageMetrics(webTabs_[idx]);
             }
             if (idx == bar_.selected) syncNavState();
+            if (!wasLoading || loading) return;
             if (idx >= int(bar_.tabs.size()) || bar_.tabs[idx].address.empty() ||
                 bar_.tabs[idx].address.starts_with("safarium://")) return;
-            if (!loading && webTabs_[idx].tab && idx < (int)bar_.tabs.size()) {
+            if (webTabs_[idx].tab && idx < (int)bar_.tabs.size()) {
                 std::string host = extractDomain(bar_.tabs[idx].address);
                 if (distractionStore_.hiddenCountForHost(host)) {
                     webTabs_[idx].tab->executeJavaScript(distraction::applyRulesScript(selectorJson(distractionStore_, host)));
@@ -3131,7 +3427,7 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
     };
     cbs.onLoadingProgress = [this, sid](float progress) {
         int idx = findTabIndexBySlotId(sid);
-        if (idx < 0 || idx >= int(webTabs_.size())) return;
+        if (idx < 0 || idx >= int(webTabs_.size()) || !webTabs_[idx].isLoading) return;
         webTabs_[idx].estimatedProgress = std::clamp(progress, 0.f, 1.f);
         if (idx == bar_.selected) { syncActiveLoadingProgress(); wakeDisplay(); }
     };
@@ -3594,23 +3890,23 @@ void SafariumApp::ensureWebTabFor(int index, const std::string& url) {
         slot.bgSnapshotRetries = 0;
         slot.bgSnapshotRequested = false;
         if (slot.muted && slot.tab) slot.tab->setAudioMuted(true);
-    } else if (slot.url != url) {
+    } else if (slot.url != url || slot.pendingRestoredNavigation) {
         if (slot.failure.error()) slot.frame = {};
         slot.failure.clearError();
         slot.failure.dismissBanner();
-        slot.pageTitle.clear();
+        if (slot.url != url) slot.pageTitle.clear();
         slot.bgSnapshotDueAt = 0.0;
         slot.bgSnapshotRetryAt = 0.0;
         slot.bgSnapshotRetries = 0;
         slot.bgSnapshotRequested = false;
-        slot.persistedThumbnailUrl.clear();
+        if (slot.url != url) slot.persistedThumbnailUrl.clear();
         // Same-document navigation may skip OnLoadStart, and the address
         // callback will already see the new URL. Save the departing entry now.
-        rememberFrame(slot);
+        if (slot.url != url) rememberFrame(slot);
         ++slot.navigationRevision;
         slot.metricsRequestInFlight = false;
-        slot.tab->navigate(url);
         slot.url = url;
+        slot.tab->navigate(url);
     }
 }
 
@@ -4102,7 +4398,9 @@ void SafariumApp::dropDetachedTab(int index) {
 }
 
 bool SafariumApp::canSwipeBackToClose(const WebTabSlot& slot) const {
-    return !slot.canGoBack && bar_.tabs.size() > 1 && slot.openedFromLink;
+    const int idx = findTabIndexBySlotId(slot.slotId);
+    const bool hasBack = idx >= 0 ? canTabGoBack(idx) : slot.canGoBack;
+    return !hasBack && bar_.tabs.size() > 1 && slot.openedFromLink;
 }
 
 int SafariumApp::swipeBackCloseDestinationTab(int idx) const {
@@ -4321,7 +4619,8 @@ void SafariumApp::removeTab(int idx, bool remember) {
     const auto& tab = bar_.tabs[idx];
     const bool devTools = tab.address.starts_with("devtools://");
     if (remember && !privateMode_ && tab.isWebPage()) {
-        bar_.recentlyClosed.insert(bar_.recentlyClosed.begin(), ClosedTab{tab, idx});
+        auto [backUrls, forwardUrls] = persistedTabHistory(idx);
+        bar_.recentlyClosed.insert(bar_.recentlyClosed.begin(), ClosedTab{tab, idx, std::move(backUrls), std::move(forwardUrls)});
         if (bar_.recentlyClosed.size() > 50) bar_.recentlyClosed.pop_back();
     }
     const auto preCompact = bar_.captureVisualTabRects();
@@ -4393,7 +4692,7 @@ bool SafariumApp::reopenClosedTab(int index) {
     bar_.recentlyClosed.erase(bar_.recentlyClosed.begin() + index);
     int pins = std::count_if(bar_.tabs.begin(), bar_.tabs.end(), [](const auto& t) { return t.pinned; });
     int at = tab.pinned ? std::min(tab.index, pins) : std::clamp(tab.index, pins, int(bar_.tabs.size()));
-    histories_.insert(histories_.begin() + at, TabHistory{{tab.address}, 0});
+    histories_.insert(histories_.begin() + at, TabHistory{{tab.address}, 0, std::move(tab.backUrls), std::move(tab.forwardUrls)});
     webTabs_.insert(webTabs_.begin() + at, WebTabSlot{});
     tab.pageIndicator = {};
     bar_.tabs.insert(bar_.tabs.begin() + at, std::move(tab));
@@ -4407,6 +4706,7 @@ int SafariumApp::duplicateTab(int idx) {
     syncHistoriesSize();
     syncWebTabsSize();
     const auto tab = bar_.tabs[idx];
+    auto [backUrls, forwardUrls] = persistedTabHistory(idx);
     lg::Image seedThumb;
     if (idx < int(webTabs_.size())) {
         if (webTabs_[idx].frame && isMeaningfulThumbnailFrame(webTabs_[idx].frame))
@@ -4418,6 +4718,7 @@ int SafariumApp::duplicateTab(int idx) {
     syncWebTabsSize();
     syncHistoriesSize();
     int at = int(bar_.tabs.size()) - 1;
+    histories_[at] = TabHistory{{tab.address}, 0, std::move(backUrls), std::move(forwardUrls)};
     if (seedThumb) webTabs_[at].thumbnail = std::move(seedThumb);
     else hydrateThumbnailFromCache(at);
     selectTab(at);
@@ -4431,12 +4732,13 @@ bool SafariumApp::moveTabToGroup(int tabIdx, int targetGroupIdx) {
     if (targetGroupIdx < 0 || targetGroupIdx >= (int)groups.size() || targetGroupIdx == curGrp) return false;
 
     const auto& moving = bar_.tabs[tabIdx];
+    auto [backUrls, forwardUrls] = persistedTabHistory(tabIdx);
     auto targetTabs = groups[targetGroupIdx].tabs;
     int selected = groups[targetGroupIdx].selectedIdx;
     auto at = moving.pinned ? std::find_if(targetTabs.begin(), targetTabs.end(),
         [](const auto& t) { return !t.pinned; }) : targetTabs.end();
     if (!targetTabs.empty() && at - targetTabs.begin() <= selected) ++selected;
-    targetTabs.insert(at, TabGroupTab{moving.title, moving.address, moving.pinned});
+    targetTabs.insert(at, TabGroupTab{moving.title, moving.address, moving.pinned, std::move(backUrls), std::move(forwardUrls)});
     tabGroupStore_.updateGroupTabs(targetGroupIdx, targetTabs, selected);
 
     if (bar_.tabs.size() == 1) bar_.tabs.push_back({"Start Page", {}});
@@ -4883,15 +5185,20 @@ bool SafariumApp::loadTabGroup(int groupIdx) {
     const auto& grp = tabGroupStore_.groups()[groupIdx];
     if (grp.tabs.empty()) {
         bar_.tabs.push_back({"Start Page", "", {}});
+        histories_.push_back(TabHistory{{"" }, 0, {}, {}});
     } else {
         for (const auto& t : grp.tabs) {
-            ToolbarArtwork art = t.url.empty() ? ToolbarArtwork{} : makeDomainArtwork(extractDomain(t.url));
-            BrowserTab bt{t.title.empty() ? "Start Page" : t.title, t.url, art, t.pinned};
+            const std::string addr = decodeHistoryUrl(t.url);
+            ToolbarArtwork art = isShellNativeAddress(addr) ? ToolbarArtwork{} : makeDomainArtwork(extractDomain(addr));
+            std::string title = t.title.empty() ? (addr == "safarium://history" ? "History" : "Start Page") : t.title;
+            BrowserTab bt{std::move(title), addr, art, t.pinned};
             bar_.tabs.push_back(std::move(bt));
+            histories_.push_back(TabHistory{{addr}, 0, t.backUrls, t.forwardUrls});
         }
     }
     syncWebTabsSize();
     syncHistoriesSize();
+    for (auto& slot : webTabs_) if (slot.slotId == 0) slot.slotId = nextTabSlotId_++;
     for (int i = 0; i < int(bar_.tabs.size()); ++i) hydrateThumbnailFromCache(i);
     int sel = std::clamp(grp.selectedIdx, 0, (int)bar_.tabs.size() - 1);
     selectTab(sel);
@@ -5386,7 +5693,23 @@ void SafariumApp::navigateActiveTab(const std::string& urlOrQuery, const std::st
         }
     }
     if (findBarOpen_ && (url.empty() || url == "safarium://history")) setFindBarOpen(false, true);
+    syncWebTabsSize();
+    syncHistoriesSize();
     auto& t = bar_.tabs[bar_.selected];
+    const std::string prevAddr = t.address;
+    const bool hadLiveTabBefore = bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab != nullptr;
+    histories_[bar_.selected].restoredForward.clear();
+    if (!hadLiveTabBefore && !isShellNativeAddress(prevAddr) && !isShellNativeAddress(url) && prevAddr != url &&
+        WebEngine::shared().canCreateTabs()) {
+        auto& rb = histories_[bar_.selected].restoredBack;
+        if (prevAddr != "about:blank") {
+            rb.push_back(encodeHistoryUrl(prevAddr));
+            if (rb.size() > 50) rb.erase(rb.begin(), rb.end() - 50);
+        }
+    }
+    if (hadLiveTabBefore && isShellNativeAddress(prevAddr) && !isShellNativeAddress(url)) {
+        webTabs_[bar_.selected].pendingRestoredNavigation = true;
+    }
     t.address = url;
     if (url.empty()) {
         t.title = "Start Page";
@@ -6104,7 +6427,11 @@ void SafariumApp::startOverviewTransition(bool open, bool snap, std::optional<fl
     }
     if (!open) overviewSearchFocused_ = false;
     tabOverviewOpen_ = open;
-    if (!open && !velocity) bar_.overviewActive = false;
+    if (!snap && !velocity) {
+        bar_.setOverviewActive(open, false);
+        syncNavState();
+        bar_.layout(vpW_, vpH_);
+    }
     if (open) dismissPopovers();
 
     const Rect pane = contentBounds();
@@ -6140,13 +6467,15 @@ void SafariumApp::startOverviewTransition(bool open, bool snap, std::optional<fl
         overviewKCur_ = open ? 1.f : overviewFullK_;
         overviewStartRect_ = overviewTargetRect_ = overviewZoomRect_ = target;
         overviewCardProgress_ = open ? 1.f : 0.f;
-        bar_.overviewActive = open;
+        bar_.setOverviewActive(open, true);
         pinchCard_ = -1;
         auto selectedSlot = std::exchange(overviewSelectionSlot_,0);
         if (!open && selectedSlot) {
             const int index = findTabIndexBySlotId(selectedSlot);
             if (index >= 0 && index != bar_.selected) selectTab(index);
         }
+        syncNavState();
+        bar_.layout(vpW_, vpH_);
         startBackdropReveal_.snap(open ? 0.f : 1.f);
         return;
     }
@@ -6661,7 +6990,7 @@ void SafariumApp::tick(float dt) {
             overviewKCur_ = overviewKTarget_;
             overviewZoomRect_ = overviewTargetRect_;
             overviewCardProgress_ = tabOverviewOpen_ ? 1.f : 0.f;
-            bar_.overviewActive = tabOverviewOpen_;
+            bar_.setOverviewActive(tabOverviewOpen_, false);
             const auto selectedSlot = std::exchange(overviewSelectionSlot_,0);
             if (!tabOverviewOpen_ && selectedSlot) {
                 const int index = findTabIndexBySlotId(selectedSlot);

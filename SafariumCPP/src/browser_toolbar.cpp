@@ -607,6 +607,11 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
     }
 }
 
+void BrowserToolbar::setOverviewActive(bool active, bool snapNavigation) {
+    overviewActive = active;
+    if (snapNavigation) snapOverviewNavigation_ = true;
+}
+
 int BrowserToolbar::navigationButtonCount() const {
     if (overviewActive && !customizing) return 0;
     const bool navigationVisible = !customization || customization->isVisibleInToolbar(CustomToolbarItem::backForward);
@@ -619,8 +624,7 @@ void BrowserToolbar::layout(float w, float h) {
     bool resized = w != width_ || h != height_ || inset != contentLeft_;
     const bool tabLayoutChanged = tabLayout != previousTabLayout_;
     previousTabLayout_ = tabLayout;
-    const bool overviewChanged = overviewActive != previousOverviewActive_;
-    previousOverviewActive_ = overviewActive;
+    const bool snapOverviewNav = std::exchange(snapOverviewNavigation_, false);
     const bool customizationChanged = customization != lastCustomization_ ||
         (customization && customization->revision != customizationRevision_);
     lastCustomization_ = customization;
@@ -701,7 +705,7 @@ void BrowserToolbar::layout(float w, float h) {
     nav_.separators = true;
     const int target = navigationButtonCount();
     const bool snap = navigationTarget_ < 0 || reducedMotion_ || tabLayoutChanged ||
-                      customizationChanged || customizing || !active_ || overviewChanged;
+                      customizationChanged || customizing || !active_ || snapOverviewNav;
     // History notifications often repeat during a load. Retarget only on a
     // real change, starting at the current presentation on a quick reversal.
     if (snap || target != navigationTarget_) {

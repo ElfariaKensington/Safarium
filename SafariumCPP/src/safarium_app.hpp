@@ -89,6 +89,8 @@ struct WallpaperEntry {
 struct TabHistory {
     std::vector<std::string> stack;
     int cursor = -1;
+    std::vector<std::string> restoredBack;
+    std::vector<std::string> restoredForward;
 };
 
 struct WebTabSlot {
@@ -105,9 +107,10 @@ struct WebTabSlot {
     float viewportScale = 1, scrollX = 0, maxScrollX = -1;
     int entryId = 0, backEntryId = 0, forwardEntryId = 0;
     std::vector<NavigationEntry> navigationEntries;
-    int navigationIndex = -1;
+    int navigationIndex = -1, minLiveNavigationIndex = 0;
     uint64_t navigationRevision = 0, metricsRequest = 0;
     bool metricsRequestInFlight = false;
+    bool pendingRestoredNavigation = false, pendingLiveHistoryStep = false;
     PageFailureState failure;
     PagePrivacy navigationPrivacy;
     std::string url, pageTitle;
@@ -1055,6 +1058,11 @@ private:
     void ensureAssetsLoaded(lg::Renderer& renderer);
     void syncNavState();
     void syncActiveLoadingProgress();
+    bool canTabGoBack(int index) const;
+    bool canTabGoForward(int index) const;
+    std::pair<std::vector<std::string>, std::vector<std::string>> persistedTabHistory(int index);
+    void applyRestoredDestination(int index, const std::string& targetAddr);
+    void jumpToRestoredHistory(int index, bool forward, int restoredIndex);
     void stepHistory(bool forward);
     void stepShellHistory(bool forward);
     void prepareHistoryMenu(bool forward, bool alternate, std::vector<lg::ContextMenu::Item>& items);

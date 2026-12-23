@@ -1939,6 +1939,84 @@ public:
         return true;
     }
 
+    static bool isPrimaryMainFrame(const CefRefPtr<CefBrowser>& browser, const CefRefPtr<CefFrame>& frame) {
+        if (!frame || !frame->IsMain()) return false;
+        if (browser) {
+            if (auto primary = browser->GetMainFrame()) {
+                const auto frameId = frame->GetIdentifier().ToString();
+                const auto primaryId = primary->GetIdentifier().ToString();
+                if (!frameId.empty() && !primaryId.empty() && frameId != primaryId) return false;
+            }
+        }
+        return true;
+    }
+
+    static std::string asciiLower(std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    }
+
+    static bool isSpeculativePrefetchOrPrerender(const CefRefPtr<CefRequest>& request) {
+        if (!request) return false;
+        const auto check = [](const std::string& raw) {
+            if (raw.empty()) return false;
+            const auto v = asciiLower(raw);
+            return v.find("prefetch") != std::string::npos || v.find("prerender") != std::string::npos;
+        };
+        return check(request->GetHeaderByName("Sec-Purpose").ToString()) ||
+               check(request->GetHeaderByName("Purpose").ToString()) ||
+               check(request->GetHeaderByName("X-Moz").ToString());
+    }
+
+    static std::string stripUrlFragment(std::string_view u) {
+        const auto pos = u.find('#');
+        return std::string(pos == std::string_view::npos ? u : u.substr(0, pos));
+    }
+
+    static bool isNonLoadingMainFrameBrowse(std::string_view currentMainUrl,
+                                            std::string_view targetUrl,
+                                            const CefRefPtr<CefRequest>& request) {
+        if (targetUrl.empty()) return true;
+        const auto lowerPrefix = asciiLower(std::string(targetUrl.substr(0, std::min<size_t>(targetUrl.size(), 24))));
+        if (lowerPrefix.starts_with("javascript:") || lowerPrefix.starts_with("chrome-error:")) return true;
+        const bool isReload = request && ((request->GetTransitionType() & TT_SOURCE_MASK) == TT_RELOAD);
+        const auto method = request ? asciiLower(request->GetMethod().ToString()) : std::string{};
+        if (!isReload && (method.empty() || method == "get") &&
+            targetUrl.find('#') != std::string_view::npos && !currentMainUrl.empty() &&
+            stripUrlFragment(currentMainUrl) == stripUrlFragment(targetUrl)) {
+            return true;
+        }
+        return false;
+    }
+
+    void armPendingMainFrameNavigation(std::string url = {}) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pendingMainFrameNavigation_ = true;
+        pendingMainFrameUrl_ = std::move(url);
+    }
+
+    void cancelPendingMainFrameNavigation(bool clearActiveMainLoad = false) {
+        bool emitStopped = false;
+        bool back = false, fwd = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pendingMainFrameNavigation_ = false;
+            pendingMainFrameUrl_.clear();
+            if (clearActiveMainLoad) mainFrameLoading_ = false;
+            if (!mainFrameLoading_ && (clearActiveMainLoad || !cefIsLoading_) && reportedMainLoading_) {
+                reportedMainLoading_ = false;
+                emitStopped = true;
+                back = lastCanGoBack_;
+                fwd = lastCanGoForward_;
+            }
+        }
+        if (emitStopped && !detached_.load(std::memory_order_acquire) && callbacks_.onLoadingStateChange) {
+            callbacks_.onLoadingStateChange(false, back, fwd);
+        }
+    }
+
     static float computeFrameStdDev(const uint8_t* px, int width, int height) {
         if (!px || width <= 0 || height <= 0) return 0.0f;
         const int stepX = std::max(1, width / 48);
@@ -2012,12 +2090,19 @@ public:
 
     void queueOrNavigate(const std::string& url) {
         if (!isSafeNavigableUrl(url)) return;
-        armNavigationPaintHold();
         CefRefPtr<CefBrowser> b;
         {
             std::lock_guard<std::mutex> lk(mu_);
             b = browser_;
             if (!b) pendingUrl_ = url;
+        }
+        std::string currentMainUrl;
+        if (b) {
+            if (auto f = b->GetMainFrame()) currentMainUrl = f->GetURL().ToString();
+        }
+        if (!isNonLoadingMainFrameBrowse(currentMainUrl, url, nullptr)) {
+            armPendingMainFrameNavigation(url);
+            armNavigationPaintHold();
         }
         if (b) {
             if (auto f = b->GetMainFrame()) f->LoadURL(url);
@@ -2762,11 +2847,17 @@ public:
     void OnAddressChange(CefRefPtr<CefBrowser> browser,
                          CefRefPtr<CefFrame> frame,
                          const CefString& url) override {
-        if (!frame || !frame->IsMain()) return;
+        if (!isPrimaryMainFrame(browser, frame)) return;
         std::string u = url.ToString();
         if (u.starts_with("chrome-error:")) return;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            const bool urlChanged = (u != lastMainAddress_);
+            lastMainAddress_ = u;
+            if (urlChanged && !mainFrameLoading_ && (!browser || !browser->IsLoading())) {
+                pendingMainFrameNavigation_ = false;
+                pendingMainFrameUrl_.clear();
+            }
             ++faviconGeneration_;
             currentHost_ = sx::privacy::ExtractHostFromURL(u);
         }
@@ -2782,6 +2873,11 @@ public:
     }
 
     void OnLoadingProgressChange(CefRefPtr<CefBrowser> browser, double progress) override {
+        (void)browser;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!mainFrameLoading_ && !pendingMainFrameNavigation_ && !reportedMainLoading_) return;
+        }
         if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadingProgress) {
             callbacks_.onLoadingProgress(static_cast<float>(std::clamp(progress, 0.0, 1.0)));
         }
@@ -3123,7 +3219,7 @@ public:
             document.adoptedStyleSheets.push(sheet);
         })())JS", frame->GetURL(), 0);
 #endif
-        if (!frame->IsMain()) return;
+        if (!isPrimaryMainFrame(browser, frame)) return;
         cancelPermissionRequests();
         const auto url = frame->GetURL().ToString();
         if (url.starts_with("chrome-error:")) return;
@@ -3133,8 +3229,23 @@ public:
             if (!detached_.load() && callbacks_.onAudioStateChange) callbacks_.onAudioStateChange(false);
         }
         bool dark = false;
+        bool promoteLoading = false;
+        bool back = false, fwd = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            pendingMainFrameNavigation_ = false;
+            pendingMainFrameUrl_.clear();
+            mainFrameLoading_ = true;
+            if (!reportedMainLoading_) {
+                reportedMainLoading_ = true;
+                promoteLoading = true;
+                if (browser) {
+                    lastCanGoBack_ = browser->CanGoBack();
+                    lastCanGoForward_ = browser->CanGoForward();
+                }
+                back = lastCanGoBack_;
+                fwd = lastCanGoForward_;
+            }
             dark = darkMode_;
             hasCapturedBackgroundFrame_ = false;
             navigationPendingCommit_ = false;
@@ -3149,15 +3260,26 @@ public:
             }
         }
         if (browser) applyColorScheme(browser, dark);
-        if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadStart) {
-            callbacks_.onLoadStart(url);
+        if (!detached_.load(std::memory_order_acquire)) {
+            if (promoteLoading && callbacks_.onLoadingStateChange) {
+                callbacks_.onLoadingStateChange(true, back, fwd);
+            }
+            if (callbacks_.onLoadStart) {
+                callbacks_.onLoadStart(url);
+            }
         }
     }
 
     void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                    CefRefPtr<CefFrame> frame,
                    int httpStatusCode) override {
-        if (!frame || !frame->IsMain() || mainLoadFailed_ || frame->GetURL().ToString().starts_with("chrome-error:")) return;
+        if (!isPrimaryMainFrame(browser, frame) || mainLoadFailed_ || frame->GetURL().ToString().starts_with("chrome-error:")) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pendingMainFrameNavigation_ = false;
+            pendingMainFrameUrl_.clear();
+            mainFrameLoading_ = false;
+        }
         const auto url = frame->GetURL().ToString();
         if (url.starts_with("https://") && pendingHttpsUpgrade_) {
             std::string upgradedHost;
@@ -3255,11 +3377,38 @@ public:
 
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode,
                      const CefString& errorText, const CefString& failedUrl) override {
-        if (!frame || !frame->IsMain() || errorCode == ERR_ABORTED || detached_.load(std::memory_order_acquire)) return;
+        if (!isPrimaryMainFrame(browser, frame) || detached_.load(std::memory_order_acquire)) return;
+        if (errorCode == ERR_ABORTED) {
+            bool emitStopped = false;
+            bool back = false, fwd = false;
+            const std::string failed = failedUrl.ToString();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (pendingMainFrameNavigation_ &&
+                    (pendingMainFrameUrl_.empty() || pendingMainFrameUrl_ == failed)) {
+                    pendingMainFrameNavigation_ = false;
+                    pendingMainFrameUrl_.clear();
+                    if (!mainFrameLoading_ && (!browser || !browser->IsLoading()) && reportedMainLoading_) {
+                        reportedMainLoading_ = false;
+                        emitStopped = true;
+                        back = browser ? browser->CanGoBack() : lastCanGoBack_;
+                        fwd = browser ? browser->CanGoForward() : lastCanGoForward_;
+                    }
+                }
+            }
+            if (emitStopped && callbacks_.onLoadingStateChange) {
+                callbacks_.onLoadingStateChange(false, back, fwd);
+            }
+            return;
+        }
         if (tryFallbackPendingHttpsUpgrade(browser, failedUrl.ToString())) return;
         mainLoadFailed_ = true;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            pendingMainFrameNavigation_ = false;
+            pendingMainFrameUrl_.clear();
+            mainFrameLoading_ = false;
+            reportedMainLoading_ = false;
             frameDirty_ = false;
             pendingPixels_.clear();
             displayedFrame_ = {};
@@ -3280,9 +3429,32 @@ public:
                               bool isLoading,
                               bool canGoBack,
                               bool canGoForward) override {
+        (void)browser;
         if (!isLoading) releaseDeferredBlankFrameIfNeeded();
-        if (!detached_.load(std::memory_order_acquire) && callbacks_.onLoadingStateChange) {
-            callbacks_.onLoadingStateChange(isLoading, canGoBack, canGoForward);
+        bool effectiveLoading = false;
+        bool shouldEmit = true;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool navChanged = (canGoBack != lastCanGoBack_ || canGoForward != lastCanGoForward_);
+            cefIsLoading_ = isLoading;
+            lastCanGoBack_ = canGoBack;
+            lastCanGoForward_ = canGoForward;
+            if (!isLoading) {
+                pendingMainFrameNavigation_ = false;
+                pendingMainFrameUrl_.clear();
+                mainFrameLoading_ = false;
+                reportedMainLoading_ = false;
+                effectiveLoading = false;
+            } else if (mainFrameLoading_ || pendingMainFrameNavigation_ || reportedMainLoading_) {
+                reportedMainLoading_ = true;
+                effectiveLoading = true;
+            } else {
+                effectiveLoading = false;
+                shouldEmit = navChanged;
+            }
+        }
+        if (shouldEmit && !detached_.load(std::memory_order_acquire) && callbacks_.onLoadingStateChange) {
+            callbacks_.onLoadingStateChange(effectiveLoading, canGoBack, canGoForward);
         }
     }
 
@@ -3332,6 +3504,11 @@ public:
         userTerminatedRenderer_ = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            pendingMainFrameNavigation_ = false;
+            pendingMainFrameUrl_.clear();
+            mainFrameLoading_ = false;
+            cefIsLoading_ = false;
+            reportedMainLoading_ = false;
             pendingPixels_.clear();
             displayedFrame_ = {};
             pendingSurface_.reset();
@@ -3366,6 +3543,7 @@ public:
                           CefRefPtr<CefDownloadItem> download_item,
                           const CefString& suggested_name,
                           CefRefPtr<CefBeforeDownloadCallback> callback) override {
+        cancelPendingMainFrameNavigation(false);
         if (callbacks_.backgroundCheck) return true;
         std::string host;
         if (browser && browser->GetMainFrame())
@@ -3428,16 +3606,40 @@ public:
 
     // The hidden extension administrator has its own client. User-facing
     // tabs must never present browser management pages, even on redirects.
-    bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
+    bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
                         bool, bool) override {
         if (!frame || !frame->IsMain() || !request) return false;
         const auto url = request->GetURL().ToString();
         if (url.starts_with("chrome:") || url.starts_with("chrome-untrusted:")) return true;
         if (const auto& popup = callbacks_.extensionPopup) {
-            if (url.starts_with("chrome-extension://" + popup->id + "/")) return false;
-            if (callbacks_.onOpenNewTab && (url.starts_with("https://") || url.starts_with("http://")))
-                callbacks_.onOpenNewTab(url, OpenDisposition::Default);
-            return true;
+            if (!url.starts_with("chrome-extension://" + popup->id + "/")) {
+                if (callbacks_.onOpenNewTab && (url.starts_with("https://") || url.starts_with("http://")))
+                    callbacks_.onOpenNewTab(url, OpenDisposition::Default);
+                return true;
+            }
+        }
+        if (!isSpeculativePrefetchOrPrerender(request) &&
+            !isNonLoadingMainFrameBrowse(frame->GetURL().ToString(), url, request)) {
+            bool promoteLoading = false;
+            bool back = false, fwd = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                pendingMainFrameNavigation_ = true;
+                pendingMainFrameUrl_ = url;
+                if (cefIsLoading_ && !reportedMainLoading_) {
+                    reportedMainLoading_ = true;
+                    promoteLoading = true;
+                    if (browser) {
+                        lastCanGoBack_ = browser->CanGoBack();
+                        lastCanGoForward_ = browser->CanGoForward();
+                    }
+                    back = lastCanGoBack_;
+                    fwd = lastCanGoForward_;
+                }
+            }
+            if (promoteLoading && !detached_.load(std::memory_order_acquire) && callbacks_.onLoadingStateChange) {
+                callbacks_.onLoadingStateChange(true, back, fwd);
+            }
         }
         return false;
     }
@@ -3741,6 +3943,14 @@ private:
     CefRefPtr<CefUnresponsiveProcessCallback> unresponsiveCallback_;
     bool userTerminatedRenderer_ = false;
     bool mainLoadFailed_ = false;
+    bool mainFrameLoading_ = false;
+    bool pendingMainFrameNavigation_ = true;
+    bool cefIsLoading_ = false;
+    bool reportedMainLoading_ = false;
+    bool lastCanGoBack_ = false;
+    bool lastCanGoForward_ = false;
+    std::string pendingMainFrameUrl_;
+    std::string lastMainAddress_;
     std::set<std::string> audibleFrames_;
     std::atomic<bool> detached_{false};
     std::atomic<uint32_t> currentDragOp_{lg::DragOperation::None};
@@ -4047,6 +4257,7 @@ public:
     void goBack() override {
         if (auto b = client_->browser()) {
             if (b->CanGoBack()) {
+                client_->armPendingMainFrameNavigation();
                 client_->armNavigationPaintHold();
                 b->GoBack();
             }
@@ -4056,6 +4267,7 @@ public:
     void goForward() override {
         if (auto b = client_->browser()) {
             if (b->CanGoForward()) {
+                client_->armPendingMainFrameNavigation();
                 client_->armNavigationPaintHold();
                 b->GoForward();
             }
@@ -4064,6 +4276,7 @@ public:
 
     bool reload(bool ignoreCache) override {
         if (auto b = client_->browser()) {
+            client_->armPendingMainFrameNavigation();
             client_->armNavigationPaintHold();
             if (ignoreCache) b->ReloadIgnoreCache();
             else b->Reload();
@@ -4076,8 +4289,12 @@ public:
         if (auto b = client_->browser()) {
             auto host = b->GetHost();
             auto entry = host ? host->GetVisibleNavigationEntry() : nullptr;
-            if (entry && entry->IsValid() && !entry->GetURL().empty()) b->Reload();
-            else if (!fallbackUrl.empty()) client_->queueOrNavigate(fallbackUrl);
+            if (entry && entry->IsValid() && !entry->GetURL().empty()) {
+                client_->armPendingMainFrameNavigation();
+                b->Reload();
+            } else if (!fallbackUrl.empty()) {
+                client_->queueOrNavigate(fallbackUrl);
+            }
         }
     }
 
@@ -4086,6 +4303,7 @@ public:
     }
 
     void stop() override {
+        client_->cancelPendingMainFrameNavigation(true);
         if (auto b = client_->browser()) b->StopLoad();
     }
 

@@ -2489,6 +2489,7 @@ static void SXApplyPreferencesDictionaryToContext(
   NSMutableSet<NSString *> *_audibleFrameIDs;  // frames reporting a media element playing sound
   BOOL _mainFrameLoading;
   BOOL _pendingMainFrameNavigation;
+  BOOL _cefIsLoading;
   BOOL _scrollInteractionActive;
   BOOL _pinchInteractionActive;
   BOOL _pendingOriginThemeReset;
@@ -7101,6 +7102,9 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
 #pragma mark Internal Delegate Dispatchers
 
 - (void)handleURLChanged:(NSURL *)url {
+  NSString *prevURLString = self.currentURL.absoluteString ?: @"";
+  NSString *newURLString = url.absoluteString ?: @"";
+  BOOL anyURLChanged = ![prevURLString isEqualToString:newURLString];
   NSString *prevHost = self.currentURL.host.lowercaseString ?: @"";
   NSString *newHost = url.host.lowercaseString ?: @"";
   NSString *prevScheme = self.currentURL.scheme.lowercaseString ?: @"";
@@ -7113,6 +7117,13 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   BOOL routeChanged = originChanged || ![prevPath isEqualToString:newPath] || ![prevQuery isEqualToString:newQuery];
 
   self.currentURL = url;
+  if (anyURLChanged && !_mainFrameLoading && (!_browser || !_browser->IsLoading())) {
+    _pendingMainFrameNavigation = NO;
+    if (!_freezeOverlay && _freezeCommittedGeneration != _freezeGeneration) {
+      _freezeCommittedGeneration = _freezeGeneration;
+      _freezeImage = nil;
+    }
+  }
   // Invalidate stale standby/cached previews on same-origin SPA route changes (e.g. YouTube /watch -> /)
   // so Tab Overview and transitions never flash an earlier page's frame.
   if (routeChanged) {
@@ -7206,17 +7217,19 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
 - (void)handleLoadingStateChanged:(BOOL)isLoading
                         canGoBack:(BOOL)canGoBack
                      canGoForward:(BOOL)canGoForward {
+  const BOOL navChanged = (self.canGoBack != canGoBack) || (self.canGoForward != canGoForward);
+  _cefIsLoading = isLoading;
   self.canGoBack = canGoBack;
   self.canGoForward = canGoForward;
 
-  // Ignore subframe-only loading bursts (e.g. Bitwarden password-field autofill iframe injection)
-  // so clicking a password input never flashes the address bar progress bar.
+  // Ignore subframe-only loading bursts (e.g. hover preview iframes, lazy embeds, autofill iframes)
+  // so moving or clicking inside an already-loaded page never flashes the address bar progress bar.
   // Allow loading=YES whenever the main frame is loading or a main-frame navigation is in flight
   // awaiting its response/commit (_pendingMainFrameNavigation).
-  if (isLoading && !_mainFrameLoading && !_pendingMainFrameNavigation) {
-    if ([self.delegate respondsToSelector:@selector(browserTab:didChangeLoadingState:canGoBack:canGoForward:)]) {
+  if (isLoading && !_mainFrameLoading && !_pendingMainFrameNavigation && !self.loading) {
+    if (navChanged && [self.delegate respondsToSelector:@selector(browserTab:didChangeLoadingState:canGoBack:canGoForward:)]) {
       [self.delegate browserTab:self
-          didChangeLoadingState:self.loading
+          didChangeLoadingState:NO
                       canGoBack:canGoBack
                    canGoForward:canGoForward];
     }
@@ -7224,10 +7237,6 @@ static NSComparisonResult SXOrderViewToBack(__kindof NSView * _Nonnull v1,
   }
 
   BOOL wasLoading = self.loading;
-  if (isLoading && !wasLoading && !_mainFrameLoading && !_pendingMainFrameNavigation) {
-    // Renderer-initiated history navigations (history.back(), back/forward cache) never reach OnBeforeBrowse.
-    [self handleMainFrameNavigationWillStart];
-  }
   BOOL wasMainLoading = NO;
   if (!isLoading) {
     wasMainLoading = _mainFrameLoading || _pendingMainFrameNavigation;
@@ -7881,9 +7890,42 @@ static const CFTimeInterval kSXFreezeFrameMaxImageAge = 4.0;    // capture older
   [self handleMainFrameNavigationWillStartSuppressingFreeze:keepSwipeSuppression];
 }
 
+- (void)handlePendingMainFrameNavigationAborted {
+  if (_isClosed) return;
+  _pendingMainFrameNavigation = NO;
+  if (!_mainFrameLoading) {
+    if (!_freezeOverlay && _freezeCommittedGeneration != _freezeGeneration) {
+      _freezeCommittedGeneration = _freezeGeneration;
+      _freezeImage = nil;
+    }
+    if (!_cefIsLoading && self.loading) {
+      self.loading = NO;
+      self.estimatedProgress = 1.0;
+      if ([self.delegate respondsToSelector:@selector(browserTab:didChangeLoadingState:canGoBack:canGoForward:)]) {
+        [self.delegate browserTab:self
+            didChangeLoadingState:NO
+                        canGoBack:self.canGoBack
+                     canGoForward:self.canGoForward];
+      }
+    }
+  }
+}
+
 - (void)handleMainFrameNavigationWillStartSuppressingFreeze:(BOOL)suppressFreeze {
   if (_isClosed) return;
   _pendingMainFrameNavigation = YES;
+  if (_cefIsLoading && !self.loading) {
+    self.loading = YES;
+    if (self.estimatedProgress >= 0.99) {
+      self.estimatedProgress = 0.0;
+    }
+    if ([self.delegate respondsToSelector:@selector(browserTab:didChangeLoadingState:canGoBack:canGoForward:)]) {
+      [self.delegate browserTab:self
+          didChangeLoadingState:YES
+                      canGoBack:self.canGoBack
+                   canGoForward:self.canGoForward];
+    }
+  }
   if (!_tabActiveState) {
     // Background warm tabs do not need navigation freeze-frame captures or overlays.
     _freezeGeneration += 1;

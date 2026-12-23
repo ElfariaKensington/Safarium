@@ -38,5 +38,5 @@ for bundle in "$frameworks"/Safarium\ Helper*.app; do
     safarium_codesign --force --sign "$sign_id" --entitlements "$core/Safarium.entitlements" "$bundle"
 done
 safarium_codesign --force --sign "$sign_id" "$app/Contents/MacOS/safarium-ai"
-safarium_codesign --force --sign "$sign_id" "$app"
+safarium_codesign --force --sign "$sign_id" --entitlements "$core/Safarium.entitlements" "$app"
 safarium_codesign --verify --strict --deep "$app"

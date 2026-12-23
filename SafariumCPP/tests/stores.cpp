@@ -690,6 +690,35 @@ int main() {
               "Reload extension registry state and store identity");
         check(reloaded.removeInstalled(id) && ExtensionRegistryStore().extensions().empty(), "Remove registered extension after runtime removal");
     }
+    {
+        TabGroupStore groups;
+        std::vector<std::string> bigBack;
+        for (int i = 0; i < 60; ++i) bigBack.push_back("https://history.example/back-" + std::to_string(i));
+        bigBack.push_back("about:blank");
+        std::vector<std::string> fwd = {"https://history.example/fwd-far", "safarium://start", "https://history.example/fwd-near"};
+        TabGroupTab t0{"Current", "https://history.example/current", true, bigBack, fwd};
+        TabGroupTab t1{"Plain", "https://history.example/plain", false, {}, {}};
+        groups.updateGroupTabs(0, {t0, t1}, 0);
+
+        TabGroupStore reloaded;
+        const auto& savedTabs = reloaded.groups().front().tabs;
+        check(savedTabs.size() == 2 &&
+              savedTabs[0].backUrls.size() == 50 &&
+              savedTabs[0].backUrls.front() == "https://history.example/back-10" &&
+              savedTabs[0].backUrls.back() == "https://history.example/back-59" &&
+              savedTabs[0].forwardUrls == fwd &&
+              savedTabs[1].backUrls.empty() &&
+              savedTabs[1].forwardUrls.empty(),
+              "TabGroupStore round-trips backURLs/forwardURLs, filters about:blank, and caps to 50 entries");
+
+        std::ofstream(BrowserSettingsStore::appSupportDir() + "/tab-groups-cpp.json")
+            << R"({"activeIndex":0,"groups":[{"id":"default","name":"Default","selectedIdx":0,"tabs":[{"title":"Legacy","url":"https://legacy.example/","pinned":false}]}]})";
+        TabGroupStore legacy;
+        check(legacy.groups().front().tabs.size() == 1 &&
+              legacy.groups().front().tabs[0].backUrls.empty() &&
+              legacy.groups().front().tabs[0].forwardUrls.empty(),
+              "TabGroupStore loads legacy JSON without backURLs/forwardURLs");
+    }
     fs::remove_all(dir);
     std::cout << "Store tests: " << failed << " failures\n";
     return failed ? 1 : 0;

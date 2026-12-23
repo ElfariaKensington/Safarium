@@ -76,7 +76,9 @@ static bool setRunningDisplayName(NSString* name) {
 // Only update a local development build signed with the pinned identity.
 // Never downgrade a certificate-signed app to an ad-hoc signature.
 static NSString* brandingIdentity(NSBundle* bundle) {
-    if (![bundle.bundleIdentifier isEqualToString:@"com.safarium.browser.cpp"]) return nil;
+    NSString* bid = bundle.bundleIdentifier;
+    if (![bid isEqualToString:@"com.safarium.browser"] &&
+        ![bid isEqualToString:@"com.safarium.browser.cpp"]) return nil;
     SecStaticCodeRef code = nullptr;
     if (SecStaticCodeCreateWithPath((CFURLRef)bundle.bundleURL, kSecCSDefaultFlags, &code) != errSecSuccess)
         return nil;
@@ -311,7 +313,7 @@ static void syncDockBranding(NSString* name, bool stockIcon, NSData* stockICNS, 
     }
 
     // 5. Sync pinned Dock tile label if pinned (matching Swift AppIconManager).
-    const bool dockLabelChanged = updateDockPersistentLabel(bundle.bundleIdentifier ?: @"com.safarium.browser.cpp", name);
+    const bool dockLabelChanged = updateDockPersistentLabel(bundle.bundleIdentifier ?: @"com.safarium.browser", name);
     if (!changed && !dockLabelChanged) return;
 
     if (changed) {

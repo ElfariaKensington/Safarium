@@ -6,6 +6,13 @@
 #include "notify_live_cases.hpp"
 #include "trackpad_replay.hpp"
 #include <CoreFoundation/CFRunLoop.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -3208,6 +3215,292 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     return 0;
 }
 
+static int exerciseProgressBarStability(SafariumApp& app, Renderer& renderer) {
+    auto fail = [](const char* msg) { std::cerr << "[PROGRESS FAIL] " << msg << '\n'; return 1; };
+#ifdef _WIN32
+    (void)app; (void)renderer;
+    return 0;
+#else
+    int listenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listenFd < 0) return fail("socket() failed");
+    int yes = 1;
+    ::setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(listenFd, 32) != 0) {
+        ::close(listenFd);
+        return fail("bind/listen failed");
+    }
+    socklen_t addrLen = sizeof(addr);
+    if (::getsockname(listenFd, reinterpret_cast<sockaddr*>(&addr), &addrLen) != 0) {
+        ::close(listenFd);
+        return fail("getsockname failed");
+    }
+    const int port = ntohs(addr.sin_port);
+    std::atomic<bool> stopServer{false};
+    std::atomic<int> specRequests{0};
+    std::atomic<int> inFlightIframe1{0};
+    std::atomic<bool> releaseIframe1{false};
+    std::atomic<int> inFlightIframeAfterHash{0};
+    std::atomic<bool> releaseIframeAfterHash{false};
+    std::atomic<bool> releaseSpec{false};
+    std::atomic<int> inFlightSlowPage{0};
+    std::atomic<bool> releaseSlowPage{false};
+
+    auto waitGate = [&](std::atomic<bool>& gate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+        while (!stopServer.load(std::memory_order_acquire) &&
+               !gate.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+
+    std::thread serverThread([listenFd, &stopServer, &specRequests,
+                              &inFlightIframe1, &releaseIframe1,
+                              &inFlightIframeAfterHash, &releaseIframeAfterHash,
+                              &releaseSpec, &inFlightSlowPage, &releaseSlowPage, waitGate]() {
+        while (!stopServer.load(std::memory_order_acquire)) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(listenFd, &rfds);
+            timeval tv{0, 50000};
+            if (::select(listenFd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+            int clientFd = ::accept(listenFd, nullptr, nullptr);
+            if (clientFd < 0) continue;
+            std::thread([clientFd, &specRequests,
+                         &inFlightIframe1, &releaseIframe1,
+                         &inFlightIframeAfterHash, &releaseIframeAfterHash,
+                         &releaseSpec, &inFlightSlowPage, &releaseSlowPage, waitGate]() {
+                char buf[4096];
+                ssize_t n = ::recv(clientFd, buf, sizeof(buf) - 1, 0);
+                std::string req = (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string{};
+                std::string path = "/";
+                if (auto sp1 = req.find(' '); sp1 != std::string::npos) {
+                    if (auto sp2 = req.find(' ', sp1 + 1); sp2 != std::string::npos) {
+                        path = req.substr(sp1 + 1, sp2 - sp1 - 1);
+                    }
+                }
+                std::string lowerReq = req;
+                for (char& c : lowerReq) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                if (lowerReq.find("sec-purpose:") != std::string::npos) {
+                    specRequests.fetch_add(1, std::memory_order_relaxed);
+                }
+                std::string body;
+                std::string extraHeaders;
+                if (path.starts_with("/main")) {
+                    body = "<!doctype html><html><head><title>MainReady</title></head>"
+                           "<body style='height:3000px;margin:0;padding:24px'>"
+                           "<a id='specLink' href='/spec-target'>Spec Link</a> "
+                           "<a id='hashLink' href='#sec2'>Hash Link</a> "
+                           "<a id='realLink' href='/slow-page'>Slow Link</a>"
+                           "<div id='sec2' style='margin-top:1200px'>Section 2</div>"
+                           "</body></html>";
+                } else if (path.starts_with("/slow-iframe")) {
+                    const bool afterHash = path.find("after-hash") != std::string::npos;
+                    if (afterHash) {
+                        inFlightIframeAfterHash.fetch_add(1, std::memory_order_release);
+                        waitGate(releaseIframeAfterHash);
+                    } else {
+                        inFlightIframe1.fetch_add(1, std::memory_order_release);
+                        waitGate(releaseIframe1);
+                    }
+                    body = std::string("<!doctype html><html><body><script>parent.document.title='") +
+                           (afterHash ? "IframeAfterHash" : "IframeDone") + "';</script></body></html>";
+                } else if (path.starts_with("/spec-")) {
+                    waitGate(releaseSpec);
+                    extraHeaders = "Supports-Loading-Mode: credentialed-prerender\r\n";
+                    body = "<!doctype html><html><head><title>SpecTarget</title></head><body>Spec</body></html>";
+                } else if (path.starts_with("/slow-page")) {
+                    inFlightSlowPage.fetch_add(1, std::memory_order_release);
+                    waitGate(releaseSlowPage);
+                    body = "<!doctype html><html><head><title>SlowPageReady</title></head><body>Loaded</body></html>";
+                } else {
+                    body = "<!doctype html><title>Other</title>";
+                }
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n" +
+                                   extraHeaders +
+                                   "Content-Length: " + std::to_string(body.size()) +
+                                   "\r\nConnection: close\r\n\r\n" + body;
+                (void)::send(clientFd, resp.data(), resp.size(), 0);
+                ::close(clientFd);
+            }).detach();
+        }
+    });
+    struct ServerGuard {
+        int fd;
+        std::atomic<bool>& stop;
+        std::thread& th;
+        ~ServerGuard() {
+            stop.store(true, std::memory_order_release);
+            ::close(fd);
+            if (th.joinable()) th.join();
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+    } guard{listenFd, stopServer, serverThread};
+
+    app.setViewport(1200, 800);
+    auto& bar = app.toolbar();
+    const std::string base = "http://127.0.0.1:" + std::to_string(port);
+    auto pumpOne = [&]() {
+        app.tick(1.f / 60.f);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.003, false);
+        DrawList dl;
+        app.buildDrawList(dl, renderer);
+        std::this_thread::sleep_for(std::chrono::milliseconds(6));
+    };
+    auto waitUntil = [&](auto pred, int timeoutMs = 8000) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            pumpOne();
+            if (pred()) return true;
+        }
+        return false;
+    };
+
+    // 1. Navigate to /main and wait until loading & progress bar fade completely settle.
+    app.navigateActiveTab(base + "/main");
+    if (!waitUntil([&] {
+            return bar.tabs[bar.selected].title == "MainReady" &&
+                   !app.isActiveWebLoading() &&
+                   bar.loadingProgressOpacity() <= 0.001f;
+        })) {
+        return fail("Initial /main load did not settle cleanly");
+    }
+
+    // 2. Small mouse movements + slow dynamic child <iframe> held open across 30 frames (0.50s > 0.14s grace)
+    //    MUST NOT set isActiveWebLoading() or show any progress bar opacity.
+    app.executeActiveTabJs(
+        "(()=>{const f=document.createElement('iframe');f.src='/slow-iframe?1';document.body.appendChild(f);})()");
+    if (!waitUntil([&] { return inFlightIframe1.load(std::memory_order_acquire) > 0; })) {
+        return fail("Child <iframe> request never reached loopback server");
+    }
+    for (int i = 0; i < 30; ++i) {
+        InputEvent mv = InputEvent::signal(InputEvent::MouseMove);
+        mv.x = 180.f + float((i * 7) % 120);
+        mv.y = 160.f + float((i * 5) % 90);
+        app.onInput(mv);
+        pumpOne();
+        if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > 0.001f) {
+            return fail("Dynamic child <iframe> + mouse movement triggered address-bar loading progress!");
+        }
+    }
+    releaseIframe1.store(true, std::memory_order_release);
+    if (!waitUntil([&] {
+            if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > 0.001f) return false;
+            return bar.tabs[bar.selected].title == "IframeDone";
+        })) {
+        return fail("Slow child <iframe> completion failed or flashed progress bar");
+    }
+    for (int i = 0; i < 15; ++i) {
+        pumpOne();
+        if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > 0.001f) {
+            return fail("Post-iframe settle triggered spurious progress bar");
+        }
+    }
+
+    // 3. Speculation Rules prefetch + prerender + link hover MUST NOT trigger progress bar or hijack address.
+    app.executeActiveTabJs(
+        "(()=>{const s=document.createElement('script');s.type='speculationrules';"
+        "s.textContent=JSON.stringify({prerender:[{urls:['/spec-target'],eagerness:'immediate'}],"
+        "prefetch:[{urls:['/spec-prefetch'],eagerness:'immediate'}]});"
+        "document.head.appendChild(s);})()");
+    (void)waitUntil([&] { return specRequests.load(std::memory_order_relaxed) > 0; }, 1200);
+    for (int i = 0; i < 30; ++i) {
+        InputEvent mv = InputEvent::signal(InputEvent::MouseMove);
+        mv.x = 42.f + float(i % 12);
+        mv.y = 92.f;
+        app.onInput(mv);
+        pumpOne();
+        if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > 0.001f) {
+            return fail("Speculation Rules prefetch/prerender triggered address-bar loading progress!");
+        }
+        if (!bar.tabs[bar.selected].address.starts_with(base + "/main")) {
+            return fail("Speculation Rules prerender hijacked visible primary address!");
+        }
+    }
+    releaseSpec.store(true, std::memory_order_release);
+    for (int i = 0; i < 20; ++i) {
+        pumpOne();
+        if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > 0.001f) {
+            return fail("Completed Speculation Rules prerender triggered progress bar!");
+        }
+        if (!bar.tabs[bar.selected].address.starts_with(base + "/main")) {
+            return fail("Completed Speculation Rules prerender changed visible primary address!");
+        }
+    }
+
+    // 4. Same-document #fragment click, pushState, and navigateActiveTab(#anchor) followed by a slow child <iframe>
+    //    MUST NOT leave pendingMainFrameNavigation armed or trigger the progress bar.
+    app.executeActiveTabJs(
+        "(()=>{document.getElementById('hashLink').click();"
+        "history.pushState({}, '', '/main?view=2');"
+        "history.replaceState({}, '', '/main?view=3');})()");
+    for (int i = 0; i < 12; ++i) {
+        pumpOne();
+        if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > 0.001f) {
+            return fail("Same-document hash/pushState navigation triggered progress bar!");
+        }
+    }
+    app.navigateActiveTab(base + "/main?view=3#sec2");
+    for (int i = 0; i < 12; ++i) {
+        pumpOne();
+        if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > 0.001f) {
+            return fail("Browser-initiated same-document #fragment navigation triggered progress bar!");
+        }
+    }
+    app.executeActiveTabJs(
+        "(()=>{const f=document.createElement('iframe');f.src='/slow-iframe?after-hash=1';document.body.appendChild(f);})()");
+    if (!waitUntil([&] { return inFlightIframeAfterHash.load(std::memory_order_acquire) > 0; })) {
+        return fail("Post-hash child <iframe> request never reached loopback server");
+    }
+    for (int i = 0; i < 30; ++i) {
+        pumpOne();
+        if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > 0.001f) {
+            return fail("Subframe load after #fragment jump triggered progress bar (stale pendingMainFrameNavigation)!");
+        }
+    }
+    releaseIframeAfterHash.store(true, std::memory_order_release);
+    if (!waitUntil([&] {
+            if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > 0.001f) return false;
+            return bar.tabs[bar.selected].title == "IframeAfterHash";
+        })) {
+        return fail("Post-hash child <iframe> never completed cleanly");
+    }
+
+    // 5. Real renderer-initiated top-level <a href='/slow-page'> click MUST light up the progress bar during slow TTFB
+    //    and fade cleanly back to 0 once loaded.
+    app.executeActiveTabJs("document.getElementById('realLink').click();");
+    if (!waitUntil([&] { return inFlightSlowPage.load(std::memory_order_acquire) > 0; })) {
+        return fail("Real top-level /slow-page navigation never reached loopback server");
+    }
+    bool sawLoading = false;
+    float peakOpacity = 0.f;
+    for (int i = 0; i < 30; ++i) {
+        pumpOne();
+        if (app.isActiveWebLoading()) sawLoading = true;
+        peakOpacity = std::max(peakOpacity, bar.loadingProgressOpacity());
+    }
+    releaseSlowPage.store(true, std::memory_order_release);
+    bool slowPageLoaded = waitUntil([&] {
+        if (app.isActiveWebLoading()) sawLoading = true;
+        peakOpacity = std::max(peakOpacity, bar.loadingProgressOpacity());
+        return bar.tabs[bar.selected].title == "SlowPageReady" &&
+               !app.isActiveWebLoading() &&
+               bar.loadingProgressOpacity() <= 0.001f;
+    });
+    if (!slowPageLoaded) return fail("Real top-level link navigation to /slow-page did not complete cleanly");
+    if (!sawLoading || peakOpacity < 0.90f) {
+        std::cerr << "[PROGRESS] sawLoading=" << sawLoading << " peakOpacity=" << peakOpacity << '\n';
+        return fail("Real top-level link navigation to slow-TTFB server did not show progress bar!");
+    }
+    std::cout << "[PROGRESS PASS] specRequests=" << specRequests.load() << " peakOpacity=" << peakOpacity << '\n';
+    return 0;
+#endif
+}
+
 static int exerciseDropProbe(SafariumApp& app, Renderer& renderer, const std::string& probeDir) {
     auto& bar = app.toolbar();
     auto pump = [&](int ms) {
@@ -3979,6 +4272,53 @@ static bool exerciseParityRegressions() {
                     return (std::cerr << "Exiting Tab Overview did not restore Sidebar/Share enablement and Back/Forward!\n", 1);
             }
 
+            // Verify animated Tab Overview enter/exit glides Back/Forward smoothly with its standard toolbar curve (never snapping):
+            {
+                lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
+                app.toolbar().setReducedMotion(false);
+                const float fullNavW = app.toolbar().navigationGroup().frame.w;
+                if (fullNavW < 35.f)
+                    return (std::cerr << "Expected full Back button width before animated Tab Overview enter!\n", 1);
+
+                app.setTabOverviewOpen(true, false);
+                if (app.toolbar().navigationGroup().frame.w < fullNavW - 0.5f)
+                    return (std::cerr << "Entering Tab Overview snapped Back/Forward width to 0 on frame 0!\n", 1);
+                float prevW = fullNavW;
+                int shrinkMidFrames = 0;
+                for (int frame = 0; frame < 40; ++frame) {
+                    app.tick(1.f / 120.f);
+                    const float w = app.toolbar().navigationGroup().frame.w;
+                    if (w > prevW + 0.05f)
+                        return (std::cerr << "Back/Forward width jumped backward while hiding into Tab Overview!\n", 1);
+                    if (w > 1.f && w < fullNavW - 1.f) ++shrinkMidFrames;
+                    prevW = w;
+                }
+                if (shrinkMidFrames < 8 || prevW > 0.05f) {
+                    std::cerr << "Abrupt or incomplete Back/Forward hide on Tab Overview enter (midFrames="
+                              << shrinkMidFrames << ", endW=" << prevW << ")\n";
+                    return 1;
+                }
+
+                app.setTabOverviewOpen(false, false);
+                if (app.toolbar().navigationGroup().frame.w > 0.5f)
+                    return (std::cerr << "Exiting Tab Overview snapped Back/Forward to full width on frame 0!\n", 1);
+                prevW = 0.f;
+                int growMidFrames = 0;
+                for (int frame = 0; frame < 40; ++frame) {
+                    app.tick(1.f / 120.f);
+                    const float w = app.toolbar().navigationGroup().frame.w;
+                    if (w < prevW - 0.05f)
+                        return (std::cerr << "Back/Forward width jumped backward while showing out of Tab Overview!\n", 1);
+                    if (w > 1.f && w < fullNavW - 1.f) ++growMidFrames;
+                    prevW = w;
+                }
+                if (growMidFrames < 8 || std::abs(prevW - fullNavW) > 0.1f) {
+                    std::cerr << "Abrupt or incomplete Back/Forward show on Tab Overview exit (midFrames="
+                              << growMidFrames << ", endW=" << prevW << ", fullW=" << fullNavW << ")\n";
+                    return 1;
+                }
+            }
+
             // Verify smooth animated Tab Overview -> Start Page backdrop transition (including in Dark Mode):
             for (bool testDark : {false, true}) {
                 app.setDarkMode(testDark, true);
@@ -4013,6 +4353,8 @@ static bool exerciseParityRegressions() {
                     app.tick(1.f / 120.f);
                     DrawList dl;
                     app.buildDrawList(dl, renderer);
+                    if (app.toolbar().navigationGroup().frame.w > 0.05f)
+                        return (std::cerr << "Exiting Tab Overview into Start Page falsely popped Back/Forward buttons in!\n", 1);
                     float veilAlpha = 0.0f, veilR = 0.0f;
                     sampleFullBackdropVeil(dl, veilAlpha, veilR);
                     if (dl.backdrop.windowBlur < 0.5f)
@@ -4130,6 +4472,145 @@ static bool exerciseParityRegressions() {
                     return (std::cerr << "Middle-clicking the sole remaining tab in Tab Overview closed it!\n", 1);
             }
             app.setTabOverviewOpen(false, true);
+        }
+
+        // 15. Persist & restore per-tab Back/Forward history across browser quit/reopen, menus, duplicate, and reopen closed tab.
+        {
+            WebEngine::shared().enableMockFallback();
+            {
+                auto profile1 = std::make_shared<BrowserProfile>();
+                profile1->tabGroups.updateGroupTabs(0, {}, 0);
+                SafariumApp s1(false, profile1);
+                s1.setViewport(1200, 800);
+                s1.settingsStore().data().restoreSessionOnLaunch = true;
+                s1.settingsStore().save();
+                s1.openInitialTabs(true);
+
+                // Tab 0: Start Page -> apple.com -> youtube.com -> stripe.com, then step Back once to youtube.com.
+                s1.navigateActiveTab("https://apple.com/");
+                s1.navigateActiveTab("https://youtube.com/");
+                s1.navigateActiveTab("https://stripe.com/");
+                s1.toolbar().onAction(BrowserToolbar::Action::Back, -1);
+                if (s1.toolbar().tabs[0].address != "https://youtube.com/" ||
+                    !s1.toolbar().canGoBack || !s1.toolbar().canGoForward) {
+                    std::cerr << "Pre-save Tab 0 unexpected history state (addr=" << s1.toolbar().tabs[0].address << ")!\n";
+                    return 1;
+                }
+
+                // Tab 1: Start Page -> ycombinator.com -> gemini.google.com
+                s1.toolbar().newTab();
+                s1.selectTab(1);
+                s1.navigateActiveTab("https://ycombinator.com/");
+                s1.navigateActiveTab("https://gemini.google.com/");
+                if (s1.toolbar().selected != 1 || !s1.toolbar().canGoBack || s1.toolbar().canGoForward)
+                    return (std::cerr << "Pre-save Tab 1 unexpected history state!\n", 1);
+
+                s1.selectTab(0);
+                // Quit path: closeWebTabs(true) on primaryWindow must auto-persist session + per-tab back/forward stacks.
+                s1.closeWebTabs(true);
+            }
+
+            {
+                auto profile2 = std::make_shared<BrowserProfile>();
+                SafariumApp s2(false, profile2);
+                s2.setViewport(1200, 800);
+                s2.openInitialTabs(true);
+
+                if (s2.toolbar().tabs.size() != 2 || s2.toolbar().selected != 0)
+                    return (std::cerr << "Reopen did not restore 2 tabs with selected=0!\n", 1);
+                if (s2.toolbar().tabs[0].address != "https://youtube.com/" ||
+                    !s2.toolbar().canGoBack || !s2.toolbar().canGoForward) {
+                    std::cerr << "Reopened Tab 0 lost canGoBack/canGoForward on frame 0 (back="
+                              << s2.toolbar().canGoBack << ", fwd=" << s2.toolbar().canGoForward << ")!\n";
+                    return 1;
+                }
+
+                // Verify Back & Forward long-press/right-click history menus after reopen.
+                std::vector<ContextMenu::Item> backItems, fwdItems;
+                s2.toolbar().prepareHistoryMenu(false, true, backItems);
+                s2.toolbar().prepareHistoryMenu(true, true, fwdItems);
+                if (backItems.size() != 2 || backItems[0].label != "https://apple.com/" ||
+                    backItems[1].label != "safarium://start" ||
+                    fwdItems.size() != 1 || fwdItems[0].label != "https://stripe.com/") {
+                    std::cerr << "Reopened Tab 0 history menus mismatch (back=" << backItems.size()
+                              << ", fwd=" << fwdItems.size() << ")!\n";
+                    return 1;
+                }
+
+                // Lazy background Tab 1: select and verify restored Back stack all the way to Start Page.
+                s2.selectTab(1);
+                if (s2.toolbar().tabs[1].address != "https://gemini.google.com/" ||
+                    !s2.toolbar().canGoBack || s2.toolbar().canGoForward)
+                    return (std::cerr << "Reopened lazy Tab 1 lost history flags!\n", 1);
+                s2.toolbar().onAction(BrowserToolbar::Action::Back, -1);
+                if (s2.toolbar().tabs[1].address != "https://ycombinator.com/" ||
+                    !s2.toolbar().canGoBack || !s2.toolbar().canGoForward)
+                    return (std::cerr << "Reopened Tab 1 first Back step failed!\n", 1);
+                s2.toolbar().onAction(BrowserToolbar::Action::Back, -1);
+                if (!s2.toolbar().tabs[1].address.empty() ||
+                    s2.toolbar().canGoBack || !s2.toolbar().canGoForward)
+                    return (std::cerr << "Reopened Tab 1 Back to Start Page failed or looped!\n", 1);
+                s2.toolbar().onAction(BrowserToolbar::Action::Forward, -1);
+                if (s2.toolbar().tabs[1].address != "https://ycombinator.com/" ||
+                    !s2.toolbar().canGoBack || !s2.toolbar().canGoForward)
+                    return (std::cerr << "Reopened Tab 1 Forward from Start Page failed!\n", 1);
+
+                // Return to Tab 0, step Forward to stripe.com, then jump straight to Start Page via Back menu.
+                s2.selectTab(0);
+                s2.toolbar().onAction(BrowserToolbar::Action::Forward, -1);
+                if (s2.toolbar().tabs[0].address != "https://stripe.com/" ||
+                    !s2.toolbar().canGoBack || s2.toolbar().canGoForward)
+                    return (std::cerr << "Reopened Tab 0 Forward to stripe.com failed!\n", 1);
+
+                std::vector<ContextMenu::Item> jumpMenu;
+                s2.toolbar().prepareHistoryMenu(false, false, jumpMenu);
+                if (jumpMenu.size() != 3 || jumpMenu.back().label != "Start Page" || !jumpMenu.back().action)
+                    return (std::cerr << "Expected 3 Back menu entries from stripe.com ending in Start Page!\n", 1);
+                jumpMenu.back().action();
+                if (!s2.toolbar().tabs[0].address.empty() || s2.toolbar().canGoBack || !s2.toolbar().canGoForward)
+                    return (std::cerr << "Multi-step history menu jump to Start Page failed!\n", 1);
+
+                // Step Forward through apple.com -> youtube.com -> stripe.com, then Back twice to apple.com.
+                s2.toolbar().onAction(BrowserToolbar::Action::Forward, -1);
+                if (s2.toolbar().tabs[0].address != "https://apple.com/")
+                    return (std::cerr << "Forward 1 after Start Page jump mismatch: " << s2.toolbar().tabs[0].address << '\n', 1);
+                s2.toolbar().onAction(BrowserToolbar::Action::Forward, -1);
+                if (s2.toolbar().tabs[0].address != "https://youtube.com/")
+                    return (std::cerr << "Forward 2 after Start Page jump mismatch!\n", 1);
+                s2.toolbar().onAction(BrowserToolbar::Action::Forward, -1);
+                if (s2.toolbar().tabs[0].address != "https://stripe.com/" || s2.toolbar().canGoForward)
+                    return (std::cerr << "Forward 3 after Start Page jump mismatch!\n", 1);
+
+                s2.toolbar().onAction(BrowserToolbar::Action::Back, -1);
+                s2.toolbar().onAction(BrowserToolbar::Action::Back, -1);
+                if (s2.toolbar().tabs[0].address != "https://apple.com/" || !s2.toolbar().canGoForward)
+                    return (std::cerr << "Stepping back to apple.com failed!\n", 1);
+
+                // New navigation from apple.com must clear restored forward history while keeping Back history.
+                s2.navigateActiveTab("https://docs.example.com/");
+                if (s2.toolbar().tabs[0].address != "https://docs.example.com/" ||
+                    !s2.toolbar().canGoBack || s2.toolbar().canGoForward)
+                    return (std::cerr << "New forward navigation did not clear restored forward stack!\n", 1);
+
+                // Duplicate tab & close/reopen closed tab must both preserve Back/Forward history.
+                const int dupIdx = s2.duplicateTab(0);
+                if (dupIdx < 0 || s2.toolbar().selected != dupIdx || !s2.toolbar().canGoBack || s2.toolbar().canGoForward)
+                    return (std::cerr << "Duplicated tab did not inherit Back/Forward history!\n", 1);
+                s2.toolbar().onAction(BrowserToolbar::Action::Back, -1);
+                if (s2.toolbar().tabs[dupIdx].address != "https://apple.com/" ||
+                    !s2.toolbar().canGoBack || !s2.toolbar().canGoForward)
+                    return (std::cerr << "Duplicated tab Back step failed!\n", 1);
+
+                s2.closeTab(dupIdx);
+                if (!s2.reopenLastClosedTab())
+                    return (std::cerr << "reopenLastClosedTab failed!\n", 1);
+                const int reopenedIdx = s2.toolbar().selected;
+                if (s2.toolbar().tabs[reopenedIdx].address != "https://apple.com/" ||
+                    !s2.toolbar().canGoBack || !s2.toolbar().canGoForward)
+                    return (std::cerr << "Reopened closed tab lost Back/Forward history!\n", 1);
+
+                s2.closeWebTabs(false);
+            }
         }
         return 0;
     };
@@ -5587,6 +6068,7 @@ int main(int argc, char** argv) {
                 return exerciseZoomScrollFlicker(app, page, renderer, zoomDir);
             if (std::getenv("SAFARIUM_TEST_PINCH_PERF"))
                 return exercisePinchPerf(app, page, renderer);
+            if (std::getenv("SAFARIUM_TEST_PROGRESS_ONLY")) return exerciseProgressBarStability(app, renderer);
             if (std::getenv("SAFARIUM_TEST_NESTED_SCROLL_ONLY")) return exerciseNestedScrolling(app, page, renderer);
             if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL"))
                 return exerciseNotifyLive(app, renderer, url);

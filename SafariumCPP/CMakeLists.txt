@@ -561,6 +561,10 @@ if(BUILD_TESTING)
             set_tests_properties(SafariumNestedScrollTests PROPERTIES TIMEOUT 30
                 ENVIRONMENT "SAFARIUM_TEST_NESTED_SCROLL_ONLY=1"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumProgressBarTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumProgressBarTests PROPERTIES TIMEOUT 30
+                ENVIRONMENT "SAFARIUM_TEST_PROGRESS_ONLY=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             find_package(Python3 COMPONENTS Interpreter QUIET)
             if(Python3_Interpreter_FOUND)
                 add_test(NAME SafariumExtensionTests COMMAND "${Python3_EXECUTABLE}"

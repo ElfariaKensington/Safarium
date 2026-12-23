@@ -211,6 +211,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     private let tabOverviewView = TabOverviewView()
     private var tabOverviewTopConstraint: NSLayoutConstraint?
     private var isOverviewToolbarActive: Bool = false
+    private var pendingOverviewDestinationTabID: String?
     private var pendingActiveCardFrameRefresh = false
     private var lastDeliveredFaviconKey: [String: String] = [:]
     private var pendingOverviewOpenToken: Int = 0
@@ -1917,6 +1918,7 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabOverviewView.onBeginSelectTab = { [weak self] id in
             guard let self else { return }
             self.overviewOpenTarget = false
+            self.pendingOverviewDestinationTabID = id
             self.overviewRefreshToken += 1
             self.overviewResizeRecapture?.cancel()
             self.updateToolbarForTabOverview(false)
@@ -1941,7 +1943,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         tabOverviewView.onSelectTab = { [weak self] id in
             guard let self else { return }
             self.overviewOpenTarget = false
+            self.pendingOverviewDestinationTabID = id
             self.updateToolbarForTabOverview(false)
+            self.pendingOverviewDestinationTabID = nil
             if let idx = self.tabs.firstIndex(where: { $0.tabID == id }), idx != self.activeTabIndex {
                 self.selectTab(at: idx, skipOverviewClose: true)
             }
@@ -1964,11 +1968,18 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         tabOverviewView.onDismiss = { [weak self] in
             self?.overviewOpenTarget = false
+            self?.pendingOverviewDestinationTabID = nil
             self?.updateToolbarForTabOverview(false)
         }
         tabOverviewView.onPresentationStateChanged = { [weak self] active in
             guard let self else { return }
+            if active {
+                self.pendingOverviewDestinationTabID = nil
+            }
             self.updateToolbarForTabOverview(active)
+            if !active {
+                self.pendingOverviewDestinationTabID = nil
+            }
             self.setOverviewSnapshotCapturePaused(active)
             if !active {
                 self.overviewRefreshToken += 1
@@ -5950,22 +5961,10 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func updateToolbarForTabOverview(_ active: Bool) {
-        // Entering: wait for the zoom to land (endZoomTransition reports the presentation again), see toggleTabOverview.
-        if active && tabOverviewView.isTransitioning { return }
         guard isOverviewToolbarActive != active else { return }
         isOverviewToolbarActive = active
-        // Crossfade on the render server instead of animating the tab strip's view frames: AppKit drives
-        // `animator().frame` on the main thread with a layout + redraw of every toolbar control each frame, and that
-        // ran during the overview zoom, dropping its frames.
-        if let layer = tabAddressBar.layer, window?.isVisible == true {
-            let fade = CATransition()
-            fade.type = .fade
-            fade.duration = 0.2
-            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            layer.add(fade, forKey: "safarium.overviewToolbarFade")
-        }
         tabAddressBar.isTabOverviewActive = active
-        refreshToolbarUI(animatedTabBar: false)
+        refreshToolbarUI()
     }
 
     func toggleTabOverview() {
@@ -7453,23 +7452,29 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
             sidebarCapsule.setEnabled(!isOverviewToolbarActive, for: "privateLabel")
         }
         sidebarView.setSidebarToggleEnabled(!isOverviewToolbarActive)
+        let navTab = (!isOverviewToolbarActive ? pendingOverviewDestinationTabID.flatMap { id in tabs.first(where: { $0.tabID == id }) } : nil) ?? activeTab
+        let store = toolbarCustomizationStore
+        let backFwdVisibleInStore = store.isVisibleInToolbar(.backForward)
+        let forceArrows = customizeToolbarSheet.isPresented || (layout != "compact")
+        let canBack = !isOverviewToolbarActive && (navTab?.canGoBack ?? false)
+        let canFwd = !isOverviewToolbarActive && (navTab?.canGoForward ?? false)
+        let effectiveShowBack = !isOverviewToolbarActive && backFwdVisibleInStore && (canBack || canFwd || forceArrows)
+        let effectiveShowFwd = !isOverviewToolbarActive && backFwdVisibleInStore && (canFwd || forceArrows)
+        if let prev = lastAnimatedBackForwardState,
+           (prev.canBack != effectiveShowBack || prev.canForward != effectiveShowFwd),
+           window?.isVisible == true {
+            animateBackForwardPop = true
+        }
+        lastAnimatedBackForwardState = (effectiveShowBack, effectiveShowFwd)
         if isOverviewToolbarActive {
             backForwardCapsule.setEnabled(false, for: "back")
             backForwardCapsule.setEnabled(false, for: "forward")
             rightActionCapsule.setEnabled(false, for: "share")
             leftCustomActionCapsule.setEnabled(false, for: "share")
         } else {
-            let canBack = activeTab?.canGoBack ?? false
-            let canFwd = activeTab?.canGoForward ?? false
-            if let prev = lastAnimatedBackForwardState,
-               (prev.canBack != canBack || prev.canForward != canFwd),
-               window?.isVisible == true {
-                animateBackForwardPop = true
-            }
-            lastAnimatedBackForwardState = (canBack, canFwd)
             backForwardCapsule.setEnabled(canBack, for: "back")
             backForwardCapsule.setEnabled(canFwd, for: "forward")
-            let canShare = !(activeTab?.isNativeInternalPage ?? true)
+            let canShare = !(navTab?.isNativeInternalPage ?? true)
             rightActionCapsule.setEnabled(canShare, for: "share")
             leftCustomActionCapsule.setEnabled(canShare, for: "share")
         }
@@ -7523,8 +7528,9 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
     ) {
         let animated = rawAnimated && !MotionPreference.reduced && (window?.isVisible == true) && toolbarBarView.bounds.width > 1.0
         let store = toolbarCustomizationStore
-        let canBack = !isOverviewToolbarActive && (activeTab?.canGoBack ?? false)
-        let canFwd = !isOverviewToolbarActive && (activeTab?.canGoForward ?? false)
+        let navTab = (!isOverviewToolbarActive ? pendingOverviewDestinationTabID.flatMap { id in tabs.first(where: { $0.tabID == id }) } : nil) ?? activeTab
+        let canBack = !isOverviewToolbarActive && (navTab?.canGoBack ?? false)
+        let canFwd = !isOverviewToolbarActive && (navTab?.canGoForward ?? false)
         let backFwdEnabled = !isOverviewToolbarActive && store.isVisibleInToolbar(.backForward)
         let isStandaloneLayout = BrowserSettings.shared.tabLayout != "compact"
         let forceShowDisabledArrows = customizeToolbarSheet.isPresented || isStandaloneLayout

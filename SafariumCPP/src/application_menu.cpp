@@ -45,8 +45,17 @@ void SafariumApp::unregisterBrowserWindow() {
 
 void SafariumApp::onWindowClosed() {
     unpublishAllDownloadDockProgress();
-    if (primaryWindow_) saveSession();
+    const bool wasPrimary = primaryWindow_;
+    if (wasPrimary) saveSession();
     unregisterBrowserWindow();
+    if (wasPrimary) {
+        for (auto* w : profile_->browserWindows) {
+            if (w && !w->privateMode_ && w->auxiliaryWindow_ == AuxiliaryWindow::None) {
+                w->primaryWindow_ = true;
+                break;
+            }
+        }
+    }
     if (profile_->nativeLifecycle) closeWebTabs(false);
     if (privateMode_) {
         const auto& windows = profile_->browserWindows;
@@ -112,7 +121,20 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
         child->primaryWindow_ = true;
         openApplicationWindow(child);
     };
-    lifecycle.onWillTerminate = [profile] { profile->aiGate->stop(); profile->notifications.stop(); };
+    lifecycle.onWillTerminate = [profile] {
+        SafariumApp* sessionOwner = nullptr;
+        for (auto* w : profile->browserWindows) {
+            if (w && !w->privateMode_ && w->primaryWindow_) { sessionOwner = w; break; }
+        }
+        if (!sessionOwner) {
+            for (auto* w : profile->browserWindows) {
+                if (w && !w->privateMode_ && w->auxiliaryWindow_ == AuxiliaryWindow::None) { sessionOwner = w; break; }
+            }
+        }
+        if (sessionOwner) sessionOwner->saveSession();
+        profile->aiGate->stop();
+        profile->notifications.stop();
+    };
     std::weak_ptr<BrowserProfile> weak = profile;
     setNotificationActivationCallback([weak](DesktopNotificationActivation) {
         if (auto profile = weak.lock()) {

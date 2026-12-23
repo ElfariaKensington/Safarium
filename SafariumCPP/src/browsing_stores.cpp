@@ -2100,12 +2100,28 @@ bool TabGroupStore::load() {
             rec.name = g.has("name") ? g["name"].asString("Group") : "Group";
             rec.selectedIdx = g.has("selectedIdx") ? g["selectedIdx"].asInt(0) : 0;
             if (g.has("tabs") && g["tabs"].isArray()) {
+                auto readHistoryUrls = [](Json& obj, const char* primaryKey, const char* fallbackKey) {
+                    std::vector<std::string> urls;
+                    const Json* arr = nullptr;
+                    if (obj.has(primaryKey) && obj[primaryKey].isArray()) arr = &obj[primaryKey];
+                    else if (obj.has(fallbackKey) && obj[fallbackKey].isArray()) arr = &obj[fallbackKey];
+                    if (!arr) return urls;
+                    for (const auto& item : arr->aval) {
+                        std::string u = item.asString("");
+                        if (u.empty() || u == "about:blank") continue;
+                        urls.push_back(std::move(u));
+                    }
+                    if (urls.size() > 50) urls.erase(urls.begin(), urls.end() - 50);
+                    return urls;
+                };
                 for (auto& t : g["tabs"].aval) {
                     if (!t.isObject()) continue;
                     TabGroupTab tt;
                     tt.title = t.has("title") ? t["title"].asString("Start Page") : "Start Page";
                     tt.url = t.has("url") ? t["url"].asString("") : "";
                     tt.pinned = t.has("pinned") ? t["pinned"].asBool(false) : false;
+                    tt.backUrls = readHistoryUrls(t, "backURLs", "backUrls");
+                    tt.forwardUrls = readHistoryUrls(t, "forwardURLs", "forwardUrls");
                     rec.tabs.push_back(std::move(tt));
                 }
             }
@@ -2122,6 +2138,18 @@ bool TabGroupStore::load() {
 }
 
 bool TabGroupStore::save() const {
+    auto writeHistoryUrls = [](const std::vector<std::string>& urls) {
+        std::vector<std::string> filtered;
+        filtered.reserve(urls.size());
+        for (const auto& u : urls) {
+            if (u.empty() || u == "about:blank") continue;
+            filtered.push_back(u);
+        }
+        const size_t start = filtered.size() > 50 ? filtered.size() - 50 : 0;
+        Json arr = Json::array();
+        for (size_t i = start; i < filtered.size(); ++i) arr.push(filtered[i]);
+        return arr;
+    };
     Json root = Json::object();
     root["activeIndex"] = activeIndex_;
     Json arr = Json::array();
@@ -2136,6 +2164,10 @@ bool TabGroupStore::save() const {
             to["title"] = t.title;
             to["url"] = t.url;
             to["pinned"] = t.pinned;
+            Json backArr = writeHistoryUrls(t.backUrls);
+            if (!backArr.aval.empty()) to["backURLs"] = std::move(backArr);
+            Json fwdArr = writeHistoryUrls(t.forwardUrls);
+            if (!fwdArr.aval.empty()) to["forwardURLs"] = std::move(fwdArr);
             tarr.push(std::move(to));
         }
         go["tabs"] = std::move(tarr);
