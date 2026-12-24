@@ -161,6 +161,15 @@ void SafariumApp::rememberFrame(WebTabSlot& slot) {
     }
 }
 
+// A load completion and a compositor paint can arrive in either order.
+// Never swap a real history preview for Chromium's initial empty surface.
+// The controller's timeout still handles genuinely solid-color documents.
+void SafariumApp::revealSwipeIfReady(const WebTabSlot& slot) {
+    if (!swipe_.isHoldingCommittedSnapshot() || slot.slotId != swipeDestination_.slot ||
+        slot.entryId != swipeDestination_.entry || slot.isLoading || !slot.frame) return;
+    if (isMeaningfulThumbnailFrame(slot.frame)) swipe_.revealCommittedSnapshot();
+}
+
 void SafariumApp::syncPageScroll(const WebTabSlot& slot, bool fresh) {
     if (activeTabIsStartPage() || activeTabIsHistoryPage()) return;
     const auto& v = slot.viewport;
@@ -299,7 +308,7 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
             if (ev.inferredWheelPhase) dy = pageWheelDelta(elastic_, dy);
 #endif
         } else if (pullRefresh_.isScrollingDuringRefresh()) {
-            // The refresh gap remains reserved even at the document edges.
+            // Keep the wheel target under the pointer as the spinner gap closes.
             if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
             y = std::max(0, y - int(std::round(pullRefresh_.overscrollOffset())));
         } else if (v.height > 1 && v.contentHeight > 0) {
@@ -438,6 +447,16 @@ void SafariumApp::configureGestures() {
     swipe_.onBeginSwipe = [this](SwipeDirection direction) {
         if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return;
         auto& slot = webTabs_[bar_.selected];
+#if defined(__APPLE__) || defined(_WIN32)
+        // End the precise wheel sequence sent before horizontal intent was known.
+        if (slot.tab) slot.tab->sendTrackpadScroll(0, 0, 0, 0, ScrollPhase::Cancelled);
+#endif
+#ifdef __APPLE__
+        // Start a fresh capture for the outgoing history entry and the animation.
+        swipeSourceRevision_ = slot.frame.revision();
+        if (slot.tab && slot.tab->hasNativeChildView() && !activeTabIsStartPage() && !activeTabIsHistoryPage())
+            slot.tab->requestBackgroundSnapshot();
+#endif
         if (direction == SwipeDirection::back && !bar_.canGoBack && canSwipeBackToClose(slot)) {
             const int destIdx = swipeBackCloseDestinationTab(bar_.selected);
             swipeDestination_ = {};
@@ -469,6 +488,11 @@ void SafariumApp::configureGestures() {
             (forward ? slot.canGoForward : slot.canGoBack)) {
             for (const auto& s : snapshots_)
                 if (s.slot == slot.slotId && s.entry == entry) swipeDestination_ = s;
+            // A few Retina pages can exhaust the full-size snapshot budget.
+            if (!swipeDestination_.image && !privateMode_ && entry > 0 && entry <= int(slot.navigationEntries.size())) {
+                swipeDestination_.url = slot.navigationEntries[entry - 1].url;
+                swipeDestination_.image = profile_->thumbnailCache.get(swipeDestination_.url);
+            }
         } else if (bar_.selected < int(histories_.size())) {
             // Shell pages and restored entries live outside Chromium's active list.
             const auto& history = histories_[bar_.selected];
@@ -479,6 +503,7 @@ void SafariumApp::configureGestures() {
                 if (url.empty()) swipeDestination_.native = NativePreview::start;
                 else if (url == "safarium://history") swipeDestination_.native = NativePreview::history;
                 else if (url == slot.url) swipeDestination_.image = slot.frame;
+                else if (!privateMode_) swipeDestination_.image = profile_->thumbnailCache.get(url);
             } else {
                 const auto& restored = forward ? history.restoredForward : history.restoredBack;
                 if (restored.empty()) return;
@@ -539,9 +564,13 @@ bool SafariumApp::pageSwipe(const InputEvent& ev) {
     if (!swipe_.isTrackingOrAnimating() && !swipe_.visuals() && !pane.contains({ev.x,ev.y})) return false;
     swipe_.setStageWidth(pane.w);
     auto& slot = webTabs_[bar_.selected];
+    if (swipe_.input(ev, gestureTime())) {
+        wakeDisplay();
+        return true;
+    }
     if (ev.phase == ScrollPhase::Began || ev.phase == ScrollPhase::Ended || ev.phase == ScrollPhase::MomentumEnded)
         updatePageMetrics(slot);
-    return swipe_.input(ev,gestureTime());
+    return false;
 }
 
 bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane, const WebTabSlot& slot) {
@@ -595,6 +624,17 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
         ? slot.pageBackground
         : Vec4::hex(ctx.darkMode ? 0x161618 : 0xffffff);
 
+    auto shadeUnderneath = [&](Rect visible) {
+        out.uiMainRects.push_back(makeRectCmd(ctx,visible,0,Vec4::rgba(0,0,0,v->veilOpacity)));
+        ensureShadowImage();
+        ImageStyle style;
+        style.layer = ImageLayer::Main;
+        style.clipRect = {visible.x,visible.y,visible.w,visible.h};
+        style.opacity = v->shadowOpacity;
+        style.scale = ImageScale::Stretch;
+        const float w = SwipeNavigationController::edgeShadowWidth;
+        out.drawImage(swipeShadowImage_,{visible.right()-w,visible.y,w,visible.h},style);
+    };
     // Native previews contain labels and controls on the main layer.
     // Clip them to their visible side of the moving edge.
     auto drawNative = [&](NativePreview kind, float offset, bool underneath) {
@@ -608,17 +648,7 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
         drawNativePreview(kind,ctx,page,*rendererRef_);
         const Vec4 clip{visible.x,visible.y,visible.w,visible.h};
         appendPage(out,page,body,clip,1.f);
-        if (underneath) {
-            out.uiMainRects.push_back(makeRectCmd(ctx,visible,0,Vec4::rgba(0,0,0,v->veilOpacity)));
-            ensureShadowImage();
-            ImageStyle style;
-            style.layer = ImageLayer::Main;
-            style.clipRect = clip;
-            style.opacity = v->shadowOpacity;
-            style.scale = ImageScale::Stretch;
-            const float w = SwipeNavigationController::edgeShadowWidth;
-            out.drawImage(swipeShadowImage_,{visible.right()-w,visible.y,w,visible.h},style);
-        }
+        if (underneath) shadeUnderneath(visible);
     };
     auto drawDestination = [&]() {
         if (swipeDestination_.native != NativePreview::none)
@@ -644,6 +674,21 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
             return drawNative(activeTabIsStartPage() ? NativePreview::start : NativePreview::history,
                               v->currentX,v->destinationAboveCurrent);
         const Rect curBox{pane.x + v->currentX, pane.y, pane.w, pane.h};
+#ifdef __APPLE__
+        // Show the live child until the new frame arrives. Then composite both
+        // pages together so a fast reversal cannot separate their moving edges.
+        if (!v->committed && slot.frame.revision() == swipeSourceRevision_ && slot.tab &&
+            slot.tab->hasNativeChildView() && tabWindowHandle_) {
+            auto visible = clipRect(curBox);
+            if (v->destinationAboveCurrent)
+                visible.w = std::min(visible.w, pane.x + v->shadowX - visible.x);
+            if (visible.w > .5f && slot.tab->syncNativeChildView(tabWindowHandle_, pane, curBox, true, currentBg)) {
+                out.underlayPunchoutRect = visible;
+                if (v->destinationAboveCurrent) shadeUnderneath(visible);
+                return;
+            }
+        }
+#endif
         drawRectBackdrop(curBox, currentBg);
         drawImageBackdrop(slot.frame, curBox, curBox, 1.f);
     };

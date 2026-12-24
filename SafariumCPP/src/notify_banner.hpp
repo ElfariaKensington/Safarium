@@ -33,6 +33,7 @@ private:
     bool dismissed_ = false, captured_ = false;
     Button pressed_ = Button::None;
     lg::ContextMenu menu_;
+    lg::Renderer* lastRenderer_ = nullptr;
     lg::Rect bounds_, dismissRect_, alertsRect_, editRect_, deleteRect_;
     float viewportW_ = 0, viewportH_ = 0, lastDrawTime_ = 0;
 

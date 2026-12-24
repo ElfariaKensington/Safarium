@@ -45,6 +45,7 @@ void SafariumApp::unregisterBrowserWindow() {
 
 void SafariumApp::onWindowClosed() {
     unpublishAllDownloadDockProgress();
+    recordWindowClosedEntries();
     const bool wasPrimary = primaryWindow_;
     if (wasPrimary) saveSession();
     unregisterBrowserWindow();
@@ -86,10 +87,11 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
     lifecycle.keepAliveWithoutWindows = true;
 #ifdef __APPLE__
     lifecycle.backgroundTickIntervalSeconds = 1.0f;
+    lifecycle.onBackgroundTick = [profile](float) {
 #else
     lifecycle.backgroundTickIntervalSeconds = .05f;
-#endif
     lifecycle.onBackgroundTick = [profile, ranInBackground = false](float) mutable {
+#endif
         if (liveWindowCount() == 0) {
             profile->aiGate->tick({},{});
 #ifndef __APPLE__
@@ -107,7 +109,10 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
             }
 #endif
             WebEngine::shared().pumpMessageLoop();
-        } else ranInBackground = false;
+        }
+#ifndef __APPLE__
+        else ranInBackground = false;
+#endif
         profile->notifications.tick(notificationTime());
     };
     lifecycle.onReopen = [profile](bool visible) {
@@ -295,10 +300,29 @@ void SafariumApp::installApplicationMenu() {
         };
         return result;
     };
-    auto reopen = item("Reopen Last Closed Tab", [](SafariumApp& app) { app.reopenLastClosedTab(); }, key("t", true));
-    reopen.onValidate = [active](AppMenuItemState& state) {
+    AppMenuItem reopen;
+    reopen.title = "Reopen Last Closed Tab";
+    reopen.shortcut = key("t", true);
+    reopen.onAction = [weak, active] {
+        if (auto profile = weak.lock()) {
+            SafariumApp::reopenProfileClosedEntry(profile, 0, -1, active());
+        }
+    };
+    reopen.onValidate = [weak, active](AppMenuItemState& state) {
+        auto profile = weak.lock();
         auto* app = active();
-        state.enabled = app && !app->bar_.recentlyClosed.empty();
+        const bool blockedByPrivate = (app && app->privateMode_);
+        const bool hasEntries = profile && !profile->recentlyClosedEntries.empty() && !blockedByPrivate;
+        state.enabled = hasEntries;
+        if (hasEntries) {
+            switch (profile->recentlyClosedEntries.front().kind) {
+                case RecentlyClosedEntry::Kind::Window:   state.title = "Reopen Last Closed Window"; break;
+                case RecentlyClosedEntry::Kind::TabGroup: state.title = "Reopen Last Closed Tab Group"; break;
+                case RecentlyClosedEntry::Kind::Tab:      state.title = "Reopen Last Closed Tab"; break;
+            }
+        } else {
+            state.title = "Reopen Last Closed Tab";
+        }
     };
     auto website = item("Settings for This Website…", [](SafariumApp& app) { app.setWebsiteSettingsOpen(true); });
     website.onValidate = [active](AppMenuItemState& state) {
@@ -509,7 +533,7 @@ void SafariumApp::installApplicationMenu() {
         std::move(fullscreen)
     }});
     AppMenu history{"history", "History", MenuBarRole::None};
-    history.onWillOpen = [active, item, key, separator, reopen, submenu](auto& items) {
+    history.onWillOpen = [weak, active, item, key, separator, reopen, submenu](auto& items) {
         items = {
             item("Show All History", [](SafariumApp& app) { app.openHistoryPage(); }, key("y")), separator,
             item("Back", [](SafariumApp& app) { app.stepHistory(false); }, key("[")),
@@ -517,10 +541,50 @@ void SafariumApp::installApplicationMenu() {
             item("Home", [](SafariumApp& app) { app.navigateActiveTab(app.settingsStore_.data().homepage); }, key("h", true)), separator
         };
         std::vector<AppMenuItem> closed;
-        if (auto* app = active()) {
-            for (int i = 0; i < int(app->bar_.recentlyClosed.size()); ++i) {
-                const auto& tab = app->bar_.recentlyClosed[i];
-                closed.push_back(item(tab.title.empty() ? tab.address : tab.title, [i](SafariumApp& a) { a.reopenClosedTab(i); }));
+        auto profile = weak.lock();
+        auto* curApp = active();
+        const bool blockedByPrivate = (curApp && curApp->privateMode_);
+        if (profile && !blockedByPrivate) {
+            auto labelFor = [](const ClosedTab& t) -> std::string {
+                if (!t.title.empty()) return t.title;
+                std::string host = BrowserSettingsStore::normalizeHost(t.address);
+                return host.empty() ? t.address : host;
+            };
+            for (int i = 0; i < int(profile->recentlyClosedEntries.size()); ++i) {
+                const auto& entry = profile->recentlyClosedEntries[i];
+                if (entry.tabs.empty()) continue;
+                auto makeClosedAction = [weak, active, i](std::string title, int subIdx = -1) {
+                    AppMenuItem mi;
+                    mi.title = std::move(title);
+                    mi.onAction = [weak, active, i, subIdx] {
+                        if (auto p = weak.lock())
+                            SafariumApp::reopenProfileClosedEntry(p, i, subIdx, active());
+                    };
+                    mi.onValidate = [weak, active](AppMenuItemState& st) {
+                        auto p = weak.lock();
+                        auto* a = active();
+                        st.enabled = p != nullptr && !(a && a->privateMode_);
+                    };
+                    return mi;
+                };
+                if (entry.kind == RecentlyClosedEntry::Kind::Tab) {
+                    closed.push_back(makeClosedAction(labelFor(entry.tabs.front()), -1));
+                } else if (entry.kind == RecentlyClosedEntry::Kind::Window) {
+                    const std::string lead = labelFor(entry.tabs.front());
+                    const size_t extra = entry.tabs.size() > 1 ? (entry.tabs.size() - 1) : 0;
+                    const std::string hdr = extra > 0
+                        ? (lead + " (and " + std::to_string(extra) + (extra == 1 ? " more tab)" : " more tabs)"))
+                        : lead;
+                    closed.push_back(makeClosedAction(hdr, -1));
+                    for (int j = 0; j < int(entry.tabs.size()); ++j) {
+                        closed.push_back(makeClosedAction("    " + labelFor(entry.tabs[j]), j));
+                    }
+                } else {
+                    const std::string gname = entry.groupName.empty() ? "Tab Group" : entry.groupName;
+                    const std::string hdr = gname + " (" + std::to_string(entry.tabs.size()) +
+                                            (entry.tabs.size() == 1 ? " tab)" : " tabs)");
+                    closed.push_back(makeClosedAction(hdr, -1));
+                }
             }
         }
         if (closed.empty()) {

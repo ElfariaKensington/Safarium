@@ -4,6 +4,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace safarium {
@@ -131,11 +132,6 @@ bool dockStackContains(NSURL* folder) {
     NSString* target = folder.URLByStandardizingPath.URLByResolvingSymlinksInPath.path;
     NSUserDefaults* dockDefaults = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.dock"];
     NSArray* others = [dockDefaults arrayForKey:@"persistent-others"];
-    if (!others.count) {
-        NSURL* dl = [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
-        NSString* dlPath = dl.URLByStandardizingPath.URLByResolvingSymlinksInPath.path;
-        return dlPath && [dlPath isEqualToString:target];
-    }
     for (id entry in others) {
         if (![entry isKindOfClass:NSDictionary.class]) continue;
         NSDictionary* td = entry[@"tile-data"];
@@ -149,135 +145,46 @@ bool dockStackContains(NSURL* folder) {
     return false;
 }
 
-struct DockTarget {
-    NSPoint point;
-    CGFloat tileSize;
-};
+NSURL* downloadsFolder() {
+    return [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
+}
 
-DockTarget dockDownloadsTarget(NSScreen* screen) {
-    const NSRect full = screen.frame;
-    const NSRect visible = screen.visibleFrame;
-    NSUserDefaults* dockDefaults = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.dock"];
-    double rawTile = [dockDefaults doubleForKey:@"tilesize"];
-    CGFloat tileSize = std::clamp<CGFloat>(rawTile > 0 ? rawTile : 48.0, 32.0, 96.0);
-
-    if (AXIsProcessTrusted()) {
-        NSRunningApplication* dockApp = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].firstObject;
-        if (dockApp) {
-            AXUIElementRef axApp = AXUIElementCreateApplication(dockApp.processIdentifier);
-            CFTypeRef childrenRef = nullptr;
-            if (AXUIElementCopyAttributeValue(axApp, kAXChildrenAttribute, &childrenRef) == kAXErrorSuccess && childrenRef) {
-                NSArray* children = (__bridge_transfer NSArray*)childrenRef;
-                for (id child in children) {
-                    CFTypeRef listRef = nullptr;
-                    if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)child, kAXChildrenAttribute, &listRef) != kAXErrorSuccess || !listRef)
-                        continue;
-                    NSArray* items = (__bridge_transfer NSArray*)listRef;
-                    for (id item in items) {
-                        AXUIElementRef el = (__bridge AXUIElementRef)item;
-                        CFTypeRef urlRef = nullptr, titleRef = nullptr;
-                        AXUIElementCopyAttributeValue(el, kAXURLAttribute, &urlRef);
-                        AXUIElementCopyAttributeValue(el, kAXTitleAttribute, &titleRef);
-                        NSURL* u = urlRef ? (__bridge_transfer NSURL*)urlRef : nil;
-                        NSString* title = titleRef ? (__bridge_transfer NSString*)titleRef : @"";
-                        NSString* lowerPath = u.path.lowercaseString ?: @"";
-                        NSString* lowerTitle = title.lowercaseString ?: @"";
-                        if (![lowerTitle isEqualToString:@"downloads"] && ![lowerPath hasSuffix:@"/downloads"])
-                            continue;
-                        CFTypeRef posRef = nullptr, sizeRef = nullptr;
-                        if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posRef) == kAXErrorSuccess &&
-                            AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess &&
-                            posRef && sizeRef) {
-                            CGPoint cgPos = CGPointZero;
-                            CGSize cgSize = CGSizeZero;
-                            AXValueGetValue((AXValueRef)posRef, kAXValueTypeCGPoint, &cgPos);
-                            AXValueGetValue((AXValueRef)sizeRef, kAXValueTypeCGSize, &cgSize);
-                            CFRelease(posRef);
-                            CFRelease(sizeRef);
-                            CFRelease(axApp);
-                            CGFloat primaryH = NSScreen.screens.firstObject.frame.size.height;
-                            if (primaryH <= 0) primaryH = full.size.height;
-                            CGFloat cocoaY = primaryH - (cgPos.y + cgSize.height * 0.5);
-                            return {NSMakePoint(cgPos.x + cgSize.width * 0.5, cocoaY), std::min(cgSize.width, cgSize.height)};
-                        }
-                        if (posRef) CFRelease(posRef);
-                        if (sizeRef) CFRelease(sizeRef);
-                    }
-                }
-            }
-            CFRelease(axApp);
+// The Dock can move, magnify icons and display minimized windows. Never infer
+// the position of a stack from the number of applications in preferences.
+std::optional<NSPoint> dockDownloadsTarget(NSScreen* screen) {
+    if (!AXIsProcessTrusted()) return {};
+    NSRunningApplication* dock = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].firstObject;
+    if (!dock) return {};
+    auto attribute = [](AXUIElementRef element, CFStringRef key) -> id {
+        CFTypeRef value = nullptr;
+        if (AXUIElementCopyAttributeValue(element, key, &value) != kAXErrorSuccess) return nil;
+        return CFBridgingRelease(value);
+    };
+    AXUIElementRef app = AXUIElementCreateApplication(dock.processIdentifier);
+    NSArray* lists = attribute(app, kAXChildrenAttribute);
+    CFRelease(app);
+    NSString* path = downloadsFolder().URLByStandardizingPath.URLByResolvingSymlinksInPath.path;
+    for (id list in lists) {
+        NSArray* items = attribute((__bridge AXUIElementRef)list, kAXChildrenAttribute);
+        for (id item in items) {
+            AXUIElementRef el = (__bridge AXUIElementRef)item;
+            NSURL* url = attribute(el, kAXURLAttribute);
+            if (![url isKindOfClass:NSURL.class] ||
+                ![url.URLByStandardizingPath.URLByResolvingSymlinksInPath.path isEqualToString:path]) continue;
+            id position = attribute(el, kAXPositionAttribute);
+            id size = attribute(el, kAXSizeAttribute);
+            CGPoint pt;
+            CGSize bounds;
+            if (!position || !size ||
+                !AXValueGetValue((__bridge AXValueRef)position, kAXValueTypeCGPoint, &pt) ||
+                !AXValueGetValue((__bridge AXValueRef)size, kAXValueTypeCGSize, &bounds) ||
+                bounds.width <= 0 || bounds.height <= 0) continue;
+            const NSPoint center = NSMakePoint(pt.x + bounds.width / 2,
+                NSMaxY(NSScreen.screens.firstObject.frame) - pt.y - bounds.height / 2);
+            if (NSPointInRect(center, screen.frame)) return center;
         }
     }
-
-    NSString* orientation = ([dockDefaults stringForKey:@"orientation"] ?: @"bottom").lowercaseString;
-    NSArray* persistentApps = [dockDefaults arrayForKey:@"persistent-apps"] ?: @[];
-    NSArray* recentApps = [dockDefaults arrayForKey:@"recent-apps"] ?: @[];
-    NSArray* persistentOthers = [dockDefaults arrayForKey:@"persistent-others"] ?: @[];
-    id showRecentsObj = [dockDefaults objectForKey:@"show-recents"];
-    BOOL showRecents = showRecentsObj ? [showRecentsObj boolValue] : YES;
-
-    NSInteger downloadsIdx = std::max<NSInteger>(0, (NSInteger)persistentOthers.count - 1);
-    for (NSUInteger i = 0; i < persistentOthers.count; ++i) {
-        NSDictionary* dict = [persistentOthers[i] isKindOfClass:NSDictionary.class] ? persistentOthers[i] : nil;
-        NSDictionary* td = [dict[@"tile-data"] isKindOfClass:NSDictionary.class] ? dict[@"tile-data"] : nil;
-        if (!td) continue;
-        NSString* rawLabel = [td[@"file-label"] isKindOfClass:NSString.class] ? (NSString*)td[@"file-label"] : @"";
-        NSString* label = rawLabel.lowercaseString;
-        NSDictionary* fd = [td[@"file-data"] isKindOfClass:NSDictionary.class] ? td[@"file-data"] : nil;
-        NSString* rawUrl = [fd[@"_CFURLString"] isKindOfClass:NSString.class] ? (NSString*)fd[@"_CFURLString"] : @"";
-        NSString* cfurl = rawUrl.lowercaseString;
-        if ([label isEqualToString:@"downloads"] || [cfurl containsString:@"/downloads"]) {
-            downloadsIdx = (NSInteger)i;
-            break;
-        }
-    }
-
-    NSMutableSet<NSString*>* seenBundleIDs = [NSMutableSet setWithObject:@"com.apple.finder"];
-    for (id a in persistentApps) {
-        NSDictionary* dict = [a isKindOfClass:NSDictionary.class] ? a : nil;
-        NSDictionary* td = [dict[@"tile-data"] isKindOfClass:NSDictionary.class] ? dict[@"tile-data"] : nil;
-        NSString* bid = [td[@"bundle-identifier"] isKindOfClass:NSString.class] ? td[@"bundle-identifier"] : nil;
-        if (bid.length) [seenBundleIDs addObject:bid];
-    }
-    NSInteger recentCount = 0;
-    if (showRecents) {
-        for (id a in recentApps) {
-            NSDictionary* dict = [a isKindOfClass:NSDictionary.class] ? a : nil;
-            NSDictionary* td = [dict[@"tile-data"] isKindOfClass:NSDictionary.class] ? dict[@"tile-data"] : nil;
-            NSString* bid = [td[@"bundle-identifier"] isKindOfClass:NSString.class] ? td[@"bundle-identifier"] : nil;
-            if (bid.length) [seenBundleIDs addObject:bid];
-            ++recentCount;
-        }
-    }
-    NSInteger extraRunning = 0;
-    for (NSRunningApplication* app in NSWorkspace.sharedWorkspace.runningApplications) {
-        if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
-        NSString* bid = app.bundleIdentifier;
-        if (!bid.length || [seenBundleIDs containsObject:bid]) continue;
-        [seenBundleIDs addObject:bid];
-        ++extraRunning;
-    }
-    NSInteger appCount = (NSInteger)persistentApps.count + 1 + extraRunning;
-    NSInteger otherCount = std::max<NSInteger>(1, (NSInteger)persistentOthers.count) + 1;
-    NSInteger totalIcons = appCount + recentCount + otherCount;
-    CGFloat dividerExtra = recentCount > 0 ? 50.0 : 25.0;
-    CGFloat slotsFromEnd = (CGFloat)(otherCount - downloadsIdx) - 0.5;
-
-    if ([orientation isEqualToString:@"left"] || [orientation isEqualToString:@"right"]) {
-        CGFloat dockW = [orientation isEqualToString:@"left"]
-            ? std::max<CGFloat>(56.0, NSMinX(visible) - NSMinX(full))
-            : std::max<CGFloat>(56.0, NSMaxX(full) - NSMaxX(visible));
-        CGFloat pitch = std::min(tileSize + 4.0, (full.size.height - 80.0 - dividerExtra) / std::max<NSInteger>(1, totalIcons));
-        CGFloat totalH = totalIcons * pitch + dividerExtra;
-        CGFloat bottomOfDock = NSMidY(full) - totalH * 0.5;
-        CGFloat x = [orientation isEqualToString:@"left"] ? NSMinX(full) + dockW * 0.5 : NSMaxX(full) - dockW * 0.5;
-        return {NSMakePoint(x, bottomOfDock + slotsFromEnd * pitch), tileSize};
-    }
-    CGFloat dockH = std::max<CGFloat>(56.0, NSMinY(visible) - NSMinY(full));
-    CGFloat pitch = std::min(tileSize + 4.0, (full.size.width - 80.0 - dividerExtra) / std::max<NSInteger>(1, totalIcons));
-    CGFloat totalW = totalIcons * pitch + dividerExtra;
-    CGFloat rightEdgeOfDock = NSMidX(full) + totalW * 0.5;
-    return {NSMakePoint(rightEdgeOfDock - slotsFromEnd * pitch, NSMinY(full) + dockH * 0.5), tileSize};
+    return {};
 }
 
 void postDownloadFinished(const std::string& finalPath) {
@@ -293,6 +200,7 @@ void postDownloadFinished(const std::string& finalPath) {
 
 struct PendingFlight {
     NSRect originRect;
+    NSPoint toolbarPoint;
     CFAbsoluteTime startedAt;
     DownloadDockItem lastItem;
     __weak NSWindow* hostWindow;
@@ -311,11 +219,21 @@ DockState& state() {
     return s;
 }
 
-void animateFallbackFlight(NSRect originRect, NSWindow* hostWindow) {
+void animateFallbackFlight(const PendingFlight& flight) {
+    NSWindow* hostWindow = flight.hostWindow;
+    if (!hostWindow.isVisible) return;
+    const NSRect originRect = flight.originRect;
     if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
     NSScreen* screen = hostWindow.screen ?: NSScreen.mainScreen;
     if (!screen) return;
-    const DockTarget target = dockDownloadsTarget(screen);
+    auto target = dockDownloadsTarget(screen);
+    if (!target) {
+        if (flight.toolbarPoint.x < 0 || flight.toolbarPoint.y < 0) return;
+        NSView* view = hostWindow.contentView;
+        NSPoint point = flight.toolbarPoint;
+        if (!view.isFlipped) point.y = NSMaxY(view.bounds) - point.y;
+        target = [hostWindow convertPointToScreen:[view convertPoint:point toView:nil]];
+    }
     const NSRect frame = screen.frame;
     const NSWindowLevel level = (NSWindowLevel)(CGWindowLevelForKey(kCGDockWindowLevelKey) - 1);
 
@@ -340,7 +258,7 @@ void animateFallbackFlight(NSRect originRect, NSWindow* hostWindow) {
     overlay.contentView = rootView;
 
     const CGPoint s = CGPointMake(NSMidX(originRect) - NSMinX(frame), NSMidY(originRect) - NSMinY(frame));
-    const CGPoint e = CGPointMake(target.point.x - NSMinX(frame), target.point.y - NSMinY(frame));
+    const CGPoint e = CGPointMake(target->x - NSMinX(frame), target->y - NSMinY(frame));
     const CGFloat dist = std::hypot(e.x - s.x, e.y - s.y);
     CGFloat rise1 = dist * 0.315;
     CGFloat rise2 = dist * 0.93;
@@ -449,8 +367,8 @@ void setDownloadDockCancelHandler(std::function<void(uint32_t)> handler) {
     state().onCancel = std::move(handler);
 }
 
-void beginDownloadDockFlight(const DownloadDockItem& item, float originXPt, float originYPt,
-                             float windowHeightPt, void* nativeWindowHandle) {
+void beginDownloadDockFlight(DownloadDockItem item, float originXPt, float originYPt,
+                             float toolbarXPt, float toolbarYPt, void* nativeWindowHandle) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow* win = nativeWindowHandle
             ? [NSApp windowWithWindowNumber:(NSInteger)(uintptr_t)nativeWindowHandle]
@@ -458,12 +376,14 @@ void beginDownloadDockFlight(const DownloadDockItem& item, float originXPt, floa
         if (!win) win = NSApp.keyWindow;
         if (!win) win = NSApp.mainWindow;
         if (!win) return;
-        NSPoint clickInWin = (originXPt > 0 && originYPt > 0)
-            ? NSMakePoint(originXPt, std::max<CGFloat>(0, windowHeightPt - originYPt))
-            : NSMakePoint(win.frame.size.width * 0.5, win.frame.size.height - 140.0);
-        NSPoint p = [win convertPointToScreen:clickInWin];
-        NSRect originRect = NSMakeRect(p.x, p.y, kFlyCanvas, kFlyCanvas);
-        state().pendingFlights[item.id] = {originRect, CFAbsoluteTimeGetCurrent(), item, win};
+        NSView* view = win.contentView;
+        NSPoint click = (originXPt >= 0 && originYPt >= 0)
+            ? NSMakePoint(originXPt, originYPt)
+            : NSMakePoint(NSMidX(view.bounds), 140.0);
+        if (!view.isFlipped) click.y = NSMaxY(view.bounds) - click.y;
+        NSPoint p = [win convertPointToScreen:[view convertPoint:click toView:nil]];
+        NSRect originRect = NSMakeRect(p.x - kFlyCanvas / 2, p.y - kFlyCanvas / 2, kFlyCanvas, kFlyCanvas);
+        state().pendingFlights[item.id] = {originRect, NSMakePoint(toolbarXPt, toolbarYPt), CFAbsoluteTimeGetCurrent(), item, win};
         pollDownloadDockFlights();
     });
 }
@@ -473,28 +393,30 @@ void pollDownloadDockFlights() {
     if (st.pendingFlights.empty()) return;
     const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     std::vector<uint32_t> done;
-    std::vector<std::tuple<uint32_t, NSRect, NSWindow*, DownloadDockItem, bool>> fallback;
+    std::vector<PendingFlight> fallback;
     for (auto& [id, flight] : st.pendingFlights) {
         NSURL* fileURL = onDiskProgressURL(flight.lastItem.fullPath, flight.startedAt);
-        if (fileURL && dockStackContains(fileURL.URLByDeletingLastPathComponent)) {
+        NSURL* folder = fileURL.URLByDeletingLastPathComponent;
+        if (folder && [folder.URLByResolvingSymlinksInPath.path isEqualToString:downloadsFolder().URLByResolvingSymlinksInPath.path]
+            && dockStackContains(folder)) {
             publishProgress(id, fileURL, flight.lastItem, flyCompassImage(), &flight.originRect);
             done.push_back(id);
             if (!flight.lastItem.inProgress)
                 finishDownloadDockProgress(id, flight.lastItem.fullPath,
                                            flight.lastItem.complete && !flight.lastItem.canceled);
         } else if (now - flight.startedAt > 0.9 || !flight.lastItem.inProgress) {
-            fallback.emplace_back(id, flight.originRect, flight.hostWindow, flight.lastItem, true);
+            fallback.push_back(flight);
             done.push_back(id);
         }
     }
     for (uint32_t id : done) st.pendingFlights.erase(id);
-    for (auto& [id, origin, host, snap, animate] : fallback) {
-        if (animate) animateFallbackFlight(origin, host);
-        syncDownloadDockProgress(snap);
+    for (const auto& flight : fallback) {
+        if (!flight.lastItem.canceled) animateFallbackFlight(flight);
+        syncDownloadDockProgress(flight.lastItem);
     }
 }
 
-void syncDownloadDockProgress(const DownloadDockItem& item) {
+void syncDownloadDockProgress(DownloadDockItem item) {
     dispatch_async(dispatch_get_main_queue(), ^{
         auto& st = state();
         auto pit = st.pendingFlights.find(item.id);
@@ -526,9 +448,10 @@ void syncDownloadDockProgress(const DownloadDockItem& item) {
     });
 }
 
-void finishDownloadDockProgress(uint32_t id, const std::string& finalPath, bool success) {
+void finishDownloadDockProgress(uint32_t id, std::string finalPath, bool success) {
     dispatch_async(dispatch_get_main_queue(), ^{
         auto& st = state();
+        st.pendingFlights.erase(id);
         auto it = st.progresses.find(id);
         if (it == st.progresses.end()) {
             if (success) postDownloadFinished(finalPath);
@@ -538,10 +461,9 @@ void finishDownloadDockProgress(uint32_t id, const std::string& finalPath, bool 
         st.progresses.erase(it);
         p.cancellationHandler = nil;
         if (success && p.totalUnitCount > 0) p.completedUnitCount = p.totalUnitCount;
-        std::string copyPath = finalPath;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [p unpublish];
-            if (success) postDownloadFinished(copyPath);
+            if (success) postDownloadFinished(finalPath);
         });
     });
 }

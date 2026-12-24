@@ -7,6 +7,7 @@ import os
 import json
 import subprocess
 import sys
+import time
 
 
 PAGE = b'''<!doctype html>
@@ -21,6 +22,23 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/attachment")
+            self.end_headers()
+            return
+        if self.path in ("/attachment", "/second"):
+            name = self.path[1:] + ".bin"
+            self.send_response(200)
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(64 * 16384))
+            self.end_headers()
+            for i in range(64):
+                self.wfile.write(bytes([i]) * 16384)
+                # Exercise a paused and resumed transfer with a quiet server.
+                time.sleep(4 if i == 15 and self.path == "/second" else 0.035)
+            return
         if self.path.partition("?")[0] != "/index.html":
             self.send_error(404)
             return

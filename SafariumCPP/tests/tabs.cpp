@@ -1331,7 +1331,7 @@ int main() {
             tb.draw(ctx, light, renderer, nullptr, false);
             check(std::any_of(light.glassOverlay.begin(), light.glassOverlay.end(),
                   [](const auto& g) { return g.menuSurface && !g.darkMode; }),
-                  "A dark page cannot force dark menus in a light window");
+                  "An anchored toolbar popover keeps its explicit window appearance");
         }
 
         {
@@ -1498,6 +1498,31 @@ int main() {
                     group.draw(glassCtx, glassFrame);
                     check(!glassFrame.glassMain.empty() && sameTint(glassFrame.glassMain.at(0).fillColor),
                           "Refractive toolbar glass buttons use uniform SDR white tint");
+                }
+                {
+                    DrawList buttons;
+                    Rect r{10, 20, 100, 24};
+                    auto state = safarium::buttonState(c, r, false);
+                    state.hovered = state.pressed = true;
+                    safarium::drawGlassCapsuleButton(c, buttons, r, "Edit", state, false, false);
+                    state.enabled = false;
+                    safarium::drawGlassCapsuleButton(c, buttons, r, "Next", state, true);
+                    const auto& edit = buttons.glassMain.at(0);
+                    const auto& disabled = buttons.glassOverlay.at(0);
+                    check(sameTint(edit.fillColor) && matches(edit) && edit.shapes[0].radius == 12 &&
+                          edit.pressAmount > 0 && buttons.uiMainRects.empty(),
+                          "Inline actions use the toolbar glass material and press feedback");
+                    check(disabled.transparency > .4f && !disabled.pressAmount && !disabled.hoverAmount &&
+                          buttons.texts.back().color.w < .5f, "Disabled glass actions remain visibly disabled");
+                    PopUpButton picker;
+                    safarium::configureSettingsPopup(picker);
+                    picker.frame = r;
+                    DrawList pickerFrame;
+                    picker.draw(c, pickerFrame);
+                    const auto gray = pickerFrame.uiOverlayRects.at(0).fillColor;
+                    check(pickerFrame.glassOverlay.empty() && gray.x == gray.y && gray.y == gray.z &&
+                          gray.w == 1 && (dark ? gray.x < .5f : gray.x > .5f),
+                          "Dropdowns stay opaque gray in either appearance");
                 }
                 {
                     GlassButton capsule;
@@ -2027,7 +2052,7 @@ int main() {
                           "Right-clicking tab speaker indicator opens Tab context menu for that tab");
                 }
 
-                // Light & Dark DownloadPopover + ContextMenu: bright lifted macOS 27 luminosity glass in light mode, vibrant dark glass in dark mode.
+                // Light & Dark DownloadPopover + ContextMenu share deep blur (menuSurface == 1) and translucent fill alpha <= 0.44.
                 for (bool darkTheme : {false, true}) {
                     ElementContext mc{}; mc.vpW = 800; mc.vpH = 600; mc.darkMode = darkTheme;
                     DownloadPopover dlp;
@@ -2036,35 +2061,24 @@ int main() {
                     for (int s = 0; s < 30; ++s) dlp.tick(1.f / 60.f);
                     DrawList dlOut;
                     dlp.draw(mc, dlOut, dummy);
-                    const bool dlGlassOk = !dlOut.glassOverlay.empty() &&
-                        dlOut.glassOverlay.front().menuSurface == 1u &&
-                        dlOut.glassOverlay.front().blurMix >= .90f && dlOut.glassOverlay.front().blurMix < 1.f &&
-                        (darkTheme
-                            ? (dlOut.glassOverlay.front().fillColor.w <= .23f &&
-                               dlOut.glassOverlay.front().faceBlack <= .19f &&
-                               dlOut.glassOverlay.front().saturation >= 1.45f)
-                            : (dlOut.glassOverlay.front().fillColor.w >= .50f && dlOut.glassOverlay.front().fillColor.w <= .62f &&
-                               dlOut.glassOverlay.front().faceBlack >= .28f && dlOut.glassOverlay.front().faceBlack <= .36f &&
-                               dlOut.glassOverlay.front().saturation >= 1.12f && dlOut.glassOverlay.front().saturation <= 1.25f));
-                    check(dlGlassOk,
-                          "DownloadPopover uses bright lifted menuSurface==1u in light theme and vibrant dark glass in dark theme");
+                    const float expectedMaxFillA = .23f;
+                    check(!dlOut.glassOverlay.empty() && dlOut.glassOverlay.front().menuSurface == 1u &&
+                          dlOut.glassOverlay.front().blurMix >= .90f && dlOut.glassOverlay.front().blurMix < 1.f &&
+                          dlOut.glassOverlay.front().fillColor.w <= expectedMaxFillA &&
+                          dlOut.glassOverlay.front().faceBlack <= .19f &&
+                          dlOut.glassOverlay.front().saturation >= 1.45f,
+                          "DownloadPopover uses vibrant glassy translucent menuSurface==1u in both light and dark themes");
 
                     ContextMenu cm;
                     safarium::openWebMenu(cm, {{"Open Link in New Tab", 1}, {"Copy Link", 2}}, {120, 120}, {800, 600}, darkTheme, &dummy);
                     DrawList cmOut;
                     cm.draw(safarium::contextMenuAppearance(mc), cmOut, &dummy);
-                    const bool cmGlassOk = !cmOut.glassOverlay.empty() &&
-                        cmOut.glassOverlay.front().menuSurface == 1u &&
-                        cmOut.glassOverlay.front().blurMix >= .90f && cmOut.glassOverlay.front().blurMix < 1.f &&
-                        (darkTheme
-                            ? (cmOut.glassOverlay.front().fillColor.w <= .23f &&
-                               cmOut.glassOverlay.front().faceBlack <= .19f &&
-                               cmOut.glassOverlay.front().saturation >= 1.45f)
-                            : (cmOut.glassOverlay.front().fillColor.w >= .52f && cmOut.glassOverlay.front().fillColor.w <= .62f &&
-                               cmOut.glassOverlay.front().faceBlack >= .30f && cmOut.glassOverlay.front().faceBlack <= .36f &&
-                               cmOut.glassOverlay.front().saturation >= 1.12f && cmOut.glassOverlay.front().saturation <= 1.25f));
-                    check(cmGlassOk,
-                          "ContextMenu uses bright lifted menuSurface==1u in light theme and vibrant dark glass in dark theme");
+                    check(!cmOut.glassOverlay.empty() && cmOut.glassOverlay.front().menuSurface == 1u &&
+                          cmOut.glassOverlay.front().blurMix >= .90f && cmOut.glassOverlay.front().blurMix < 1.f &&
+                          cmOut.glassOverlay.front().fillColor.w <= expectedMaxFillA &&
+                          cmOut.glassOverlay.front().faceBlack <= .19f &&
+                          cmOut.glassOverlay.front().saturation >= 1.45f,
+                          "ContextMenu uses vibrant glassy translucent menuSurface==1u in both light and dark themes");
                 }
 
                 // Batch 2 regression: Address bar inline suggestion auto-fill (prefix unselected, remainder + descriptor selected, leading icon override, top restore).
@@ -2548,6 +2562,49 @@ int main() {
                         editBar.setAddressVisualHint("ex-ample.org");
                         check(editBar.addressCaretByte() == 3 && editBar.addressEditorText() == "ex-ample.org",
                               "Typing after collapsing TopHit inserts mid-string rather than jumping to end");
+                    }
+
+                    // 9) ContextMenu & DownloadPopover preserve exact live-glass transparency parameters.
+                    {
+                        ElementContext lightMenuCtx{};
+                        lightMenuCtx.darkMode = false;
+                        ContextMenu cm;
+                        cm.open({120.f, 120.f}, {{"Open Image in New Tab", 1}, {"Copy Image", 2}}, 800.f, 600.f);
+                        DrawList cmDL;
+                        cm.draw(lightMenuCtx, cmDL, &dummy);
+                        check(!cmDL.glassOverlay.empty(), "Light ContextMenu emits glassOverlay command");
+                        if (!cmDL.glassOverlay.empty()) {
+                            const auto& g = cmDL.glassOverlay.front();
+                            check(std::abs(g.fillColor.w - 0.20f) < 0.005f &&
+                                  std::abs(g.faceBlack - 0.18f) < 0.005f &&
+                                  std::abs(g.saturation - 1.54f) < 0.01f &&
+                                  std::abs(g.blurMix - 0.97f) < 0.01f,
+                                  "Light ContextMenu preserves 65.6% live glass transmission (fillAlpha=0.20, faceBlack=0.18, sat=1.54, blurMix=0.97)");
+                        }
+                        DrawList dpDL;
+                        (void)safarium::drawToolbarPopover(lightMenuCtx, dpDL, {280.f, 56.f, 260.f, 180.f}, {400.f, 44.f}, 1.0f);
+                        check(!dpDL.glassOverlay.empty() && dpDL.glassOverlay.front().fillColor.w <= 0.24f,
+                              "Light ToolbarPopover transparency stays untouched (fillAlpha <= 0.23)");
+
+                        DownloadPopover dlPop;
+                        DownloadPopover::Entry doneEntry;
+                        doneEntry.name = "Archive.zip";
+                        doneEntry.detail = "1.1 MB";
+                        doneEntry.progress = 1.0f;
+                        dlPop.entries.push_back(doneEntry);
+                        dlPop.toggle();
+                        dlPop.layout({440.f, 40.f}, 800.f, 600.f);
+                        for (int step = 0; step < 60; ++step) dlPop.tick(1.f / 60.f);
+                        DrawList popDraw;
+                        dlPop.draw(lightMenuCtx, popDraw, dummy);
+                        InputEvent rclick = InputEvent::signal(InputEvent::ContextMenu);
+                        rclick.x = 440.f;
+                        rclick.y = 112.f;
+                        (void)dlPop.input(rclick);
+                        check(dlPop.isContextMenuOpen() &&
+                              dlPop.contextMenuBounds().w >= 122.f &&
+                              dlPop.contextMenuBounds().w <= 160.f,
+                              "Downloads right-click context menu fits 'Remove From List' tightly without 220pt dead whitespace");
                     }
                 }
             }

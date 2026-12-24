@@ -118,7 +118,8 @@ void NotifyBanner::openMenu() {
         item.checked = task.id == selectedId_;
         items.push_back(std::move(item));
     }
-    menu_.open({alertsRect_.x, alertsRect_.bottom() + 4}, std::move(items), viewportW_, viewportH_, false);
+    const float alertMenuW = measureContextMenuWidth(menu_, items, lastRenderer_, 120.f, 280.f);
+    menu_.open({alertsRect_.x, alertsRect_.bottom() + 4}, std::move(items), viewportW_, viewportH_, false, alertMenuW);
 }
 
 bool NotifyBanner::input(const InputEvent& ev) {
@@ -182,6 +183,7 @@ bool NotifyBanner::input(const InputEvent& ev) {
 }
 
 void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& renderer, const ThemeColors& tc, Rect bounds) {
+    lastRenderer_ = &renderer;
     const auto* task = selected();
     if (!height() || !task || bounds.w <= 0) {
         bounds_ = {};
@@ -199,7 +201,9 @@ void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& rend
     out.uiMainRects.push_back(makeRectCmd(ctx, {bounds.x, bounds.bottom() - .5f, bounds.w, .5f}, 0, border));
     const auto cy = bounds.center().y;
     dismissRect_ = {bounds.x + 5, cy - 13, 24, 26};
-    putTextCmd(ctx, out, "sf:xmark", dismissRect_.center().x, cy, 10, FontWeight::Semibold, secondary, 1, 1, clip(bounds));
+    drawGlassButtonFace(ctx, out, dismissRect_.inset(1.f, 2.f),
+                        buttonState(ctx, dismissRect_, pressed_ == Button::Dismiss), true, clip(bounds));
+    putTextCmd(ctx, out, "sf:xmark", dismissRect_.center().x, cy, 10, FontWeight::Semibold, secondary, 1, 2, clip(bounds));
     const Rect bell{dismissRect_.right() + 7, cy - 12.5f, 25, 25};
     out.uiMainRects.push_back(makeRectCmd(ctx, bell, 6.25f, Vec4::rgba(0,0,0,.02f), Vec4::rgba(0,0,0,.075f), .5f, {},0,0,clip(bounds)));
     putTextCmd(ctx, out, "sf:bell", bell.center().x, cy, 15, FontWeight::Regular,
@@ -212,23 +216,14 @@ void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& rend
     deleteRect_ = {bounds.right() - 9 - deleteW, cy - 11.5f, deleteW, 23};
     editRect_ = {deleteRect_.x - 7 - editW, cy - 11.5f, editW, 23};
     alertsRect_ = tasks_.size() > 1 ? Rect{editRect_.x - 7 - alertsW, cy - 11.5f, alertsW, 23} : Rect{};
-    auto button = [&](Rect r, const std::string& label, Button target, bool prominent) {
-        const bool hovered = contains(r, ctx.mouse);
-        const bool pressed = pressed_ == target && hovered;
-        const auto fill = prominent ? Vec4::rgba(.16f,.49f,.98f,hovered ? .90f : 1.0f) :
-            ctx.darkMode ? Vec4::rgba(1,1,1,hovered ? .18f : .13f) : Vec4::rgba(0,0,0,hovered ? .10f : .068f);
-        auto color = fill;
-        if (pressed) { color.x *= .95f; color.y *= .95f; color.z *= .95f; }
-        const auto stroke = prominent ? Vec4{} : ctx.darkMode ? Vec4::rgba(1,1,1,.08f) : Vec4::rgba(0,0,0,.04f);
-        out.uiMainRects.push_back(makeRectCmd(ctx, r, r.h / 2, color, stroke, prominent ? 0 : .5f, {},0,0,clip(bounds)));
-        putTextCmd(ctx, out, label, r.center().x, r.center().y, 13, FontWeight::Medium,
-                   prominent ? Vec4::hex(0xffffff) : ink, 1, 1, clip(bounds));
-    };
-    button(editRect_, "Edit", Button::Edit, true);
-    button(deleteRect_, "Delete", Button::Delete, false);
+    drawGlassCapsuleButton(ctx, out, editRect_, "Edit", buttonState(ctx, editRect_, pressed_ == Button::Edit),
+                           true, true, clip(bounds));
+    drawGlassCapsuleButton(ctx, out, deleteRect_, "Delete", buttonState(ctx, deleteRect_, pressed_ == Button::Delete),
+                           false, true, clip(bounds));
     if (alertsRect_.w > 0) {
-        const auto fill = ctx.darkMode ? Vec4::rgba(1,1,1,.10f) : Vec4::rgba(0,0,0,.05f);
-        out.uiMainRects.push_back(makeRectCmd(ctx, alertsRect_, 5, fill, {},0,{},0,0,clip(bounds)));
+        auto state = buttonState(ctx, alertsRect_, pressed_ == Button::Alerts);
+        state.pressed |= menu_.isOpen();
+        drawPopUpButtonBackground(ctx, out, alertsRect_, nullptr, state, clip(bounds), false);
         putTextCmd(ctx, out, alerts, alertsRect_.x + 7, cy, 12, FontWeight::Regular, ink, 0, 1, clip(bounds));
         putTextCmd(ctx, out, "sf:chevron.down", alertsRect_.right() - 10, cy, 8, FontWeight::Semibold, secondary, 1, 1, clip(bounds));
     }

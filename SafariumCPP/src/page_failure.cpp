@@ -1,4 +1,5 @@
 #include "page_failure.hpp"
+#include "glass_button_style.hpp"
 #include <algorithm>
 #include <sstream>
 
@@ -185,12 +186,12 @@ void PageFailureState::drawBanner(const ElementContext& ctx, DrawList& out, Rend
     const ScopedPopoverTransform fade(out, {{}, 1.f, std::min(1.f, age / .16f)});
     const auto bg = ctx.darkMode ? Vec4::hex(0x29292c) : Vec4::hex(0xffffff);
     const auto ink = ctx.darkMode ? Vec4::hex(0xf2f2f2) : Vec4::hex(0x212121);
-    const auto dim = ctx.darkMode ? Vec4::rgba(1, 1, 1, .38f) : Vec4::hex(0x9e9e9e);
     out.uiMainRects.push_back(makeRectCmd(ctx, bounds, 0, bg));
     out.uiMainRects.push_back(makeRectCmd(ctx, {bounds.x, bounds.bottom() - .5f, bounds.w, .5f}, 0,
                                         ctx.darkMode ? Vec4::rgba(1,1,1,.10f) : Vec4::rgba(0,0,0,.08f)));
     auto close = dismissRect(bounds);
-    putTextCmd(ctx, out, "sf:xmark.circle.fill", close.center().x, close.center().y, 13.5f, FontWeight::Regular, dim, 1, 1);
+    drawGlassButtonFace(ctx, out, close, buttonState(ctx, close, pressed_ == Button::Dismiss), true);
+    putTextCmd(ctx, out, "sf:xmark", close.center().x, close.center().y, 8.f, FontWeight::Semibold, ink, 1, 2);
     auto reload = reloadRect(bounds);
     const float right = kind == Banner::Unresponsive ? reload.x - 10 : bounds.right() - 12;
     const auto label = kind == Banner::Unresponsive ? "This webpage is not responding." : "This webpage was reloaded because a problem occurred.";
@@ -198,9 +199,7 @@ void PageFailureState::drawBanner(const ElementContext& ctx, DrawList& out, Rend
     putTextCmd(ctx, out, label, labelClip.x, bounds.center().y, 12.5f, FontWeight::Regular, ink, 0, 1,
                {labelClip.x, labelClip.y, labelClip.w, labelClip.h});
     if (kind == Banner::Unresponsive) {
-        const auto fill = ctx.darkMode ? Vec4::hex(pressed_ == Button::Reload ? 0x4b4b50 : 0x3a3a3f) : Vec4::hex(pressed_ == Button::Reload ? 0xe5e5e5 : 0xf6f6f6);
-        out.uiMainRects.push_back(makeRectCmd(ctx, reload, 5, fill, dim, .5f));
-        putTextCmd(ctx, out, "Reload", reload.center().x, reload.center().y, 12, FontWeight::Regular, ink, 1, 1);
+        drawGlassCapsuleButton(ctx, out, reload, "Reload", buttonState(ctx, reload, pressed_ == Button::Reload));
     }
 }
 

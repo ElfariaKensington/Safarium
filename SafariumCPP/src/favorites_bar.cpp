@@ -140,8 +140,11 @@ bool SafariumApp::handleFavoritesInput(const InputEvent& ev) {
             if (images_.contains("ico:" + site.domain)) item.artwork = makeDomainArtwork(site.domain);
             items.push_back(std::move(item));
         }
-        if (!items.empty()) favoritesMenu_.open({favoritesOverflow_.x, favoritesOverflow_.bottom() + 4},
-                                                std::move(items), vpW_, vpH_, false);
+        if (!items.empty()) {
+            const float favMenuW = measureContextMenuWidth(favoritesMenu_, items, rendererRef_, 120.f, 280.f);
+            favoritesMenu_.open({favoritesOverflow_.x, favoritesOverflow_.bottom() + 4},
+                                std::move(items), vpW_, vpH_, false, favMenuW);
+        }
     }
     return true;
 }

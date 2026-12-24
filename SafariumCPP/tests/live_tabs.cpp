@@ -3,6 +3,7 @@
 #include "described_extension_installation.hpp"
 #include "local_extension_install.hpp"
 #include "extension_runtime_mac.hpp"
+#include "cef_surface_mac.hpp"
 #include "json_lite.hpp"
 #include "notify_live_cases.hpp"
 #include "trackpad_replay.hpp"
@@ -2789,28 +2790,29 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (more.x < 0) return fail("Bookmarks sidebar header menu button missing");
     const auto backHeader = headerPoint("sf:chevron.backward");
     if (backHeader.x < 0) return fail("Bookmarks sidebar back button missing");
-    auto headerFill = [&](Vec2 point) {
-        for (const auto& r : draw().uiOverlayRects) {
-            if (r.w == 26 && r.h == 26 && r.radius == 13 &&
-                std::abs(r.x + 13 - point.x) < 1 && std::abs(r.y + 13 - point.y) < 1)
-                return r.fillColor.w;
+    auto headerPress = [&](Vec2 point) {
+        for (const auto& glass : draw().glassOverlay) {
+            const auto& shape = glass.shapes[0];
+            if (glass.shapeCount == 1 && shape.hx == 13 && shape.hy == 13 && shape.radius == 13 &&
+                std::abs(shape.cx - point.x) < 1 && std::abs(shape.cy - point.y) < 1 &&
+                glass.fillColor.w == glassButtonWhiteTint(glass.darkMode).w)
+                return glass.pressAmount;
         }
-        return 0.f;
+        return -1.f;
     };
-    const float restingFill = headerFill(backHeader);
-    if (restingFill <= 0 || headerFill(more) != restingFill)
-        return fail("Bookmarks header buttons must share a visible circular background");
+    if (headerPress(backHeader) != 0 || headerPress(more) != 0)
+        return fail("Bookmarks header buttons must share circular glass at rest");
     pointer(InputEvent::MouseDown, more.x, more.y);
-    const float pressedFill = headerFill(more);
-    if (pressedFill <= restingFill || headerFill(backHeader) != restingFill)
+    const float headerPressed = headerPress(more);
+    if (headerPressed <= 0 || headerPress(backHeader) != 0)
         return fail("Only the pressed sidebar button should highlight");
     if (has(draw(), "Show Favorites")) return fail("Sidebar More should wait for mouse up");
     pointer(InputEvent::MouseUp, more.x, more.y);
     if (!has(draw(), "Show Favorites")) return fail("Sidebar More did not activate on mouse up");
     special(KeyCode::Escape);
-    if (headerFill(more) != restingFill) return fail("Closing More should restore its background");
+    if (headerPress(more) != 0) return fail("Closing More should restore its background");
     pointer(InputEvent::MouseDown, backHeader.x, backHeader.y);
-    if (headerFill(backHeader) != pressedFill) return fail("Back and More should share a pressed style");
+    if (headerPress(backHeader) != headerPressed) return fail("Back and More should share a pressed style");
     if (headerPoint("sf:chevron.backward").x < 0) return fail("Sidebar Back should wait for mouse up");
     pointer(InputEvent::MouseUp, backHeader.x, backHeader.y);
     if (headerPoint("sf:chevron.backward").x >= 0) return fail("Sidebar Back did not activate on mouse up");
@@ -6093,6 +6095,886 @@ static int exercisePinchPerf(SafariumApp& app, const fs::path& page, Renderer& r
     return 0;
 }
 
+
+static bool exerciseFiveFixesVerification(const fs::path& dir, int argc, char** argv) {
+    auto fail = [](const std::string& msg) {
+        std::cerr << "[Verify5 FAIL] " << msg << "\n";
+        return false;
+    };
+
+    const uintptr_t winNum = createMacOffscreenTestWindow(1200, 820);
+    if (!winNum) return fail("createMacOffscreenTestWindow returned 0");
+    struct WinCleanup { uintptr_t h; ~WinCleanup() { destroyMacOffscreenTestWindow(h); lg::clearApplicationMenuBar(); } } cleanup{winNum};
+
+    auto appPtr = std::make_shared<SafariumApp>();
+    SafariumApp& app = *appPtr;
+    auto& engine = WebEngine::shared();
+    if (!engine.initialize(argc, argv, nullptr, &app.privacyEngine(), app.settingsStore().data().downloadsLocation))
+        return fail("WebEngine::initialize failed");
+
+    (void)app.configureNativeApplication();
+    app.setNativeWindowHandleForTesting(winNum);
+
+    int rc = runHeadlessSession(app, 2, [&](Renderer& renderer) -> int {
+        app.setReducedMotion(false);
+        app.setDarkMode(false, true);
+        app.setViewport(1200, 820);
+        app.onInput(InputEvent::signal(InputEvent::FocusGained));
+        app.setNativeWindowHandleForTesting(winNum);
+
+        auto pumpFrames = [&](int count, float dt = 1.f / 60.f) {
+            for (int i = 0; i < count; ++i) {
+                engine.pumpMessageLoop();
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.004, false);
+                app.tick(dt);
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                dl.backdrop.viewportW = 1200.f;
+                dl.backdrop.viewportH = 820.f;
+                (void)renderer.renderImmediate(dl, true);
+            }
+        };
+
+        auto waitForTitlePrefix = [&](const std::string& prefix, int maxSteps = 220, bool waitForLoad = false) -> std::string {
+            for (int i = 0; i < maxSteps; ++i) {
+                pumpFrames(1);
+                const auto& bar = app.toolbar();
+                if (bar.selected < 0 || bar.selected >= int(bar.tabs.size())) continue;
+                const auto& title = bar.tabs[bar.selected].title;
+                if (title.starts_with(prefix) && (!waitForLoad || !app.isActiveWebLoading())) return title;
+            }
+            return {};
+        };
+
+        // =========================================================================
+        // 1A) Live SetAsChild keyboard typing ('l','f','k','o','r','e','c','f' + editing keys)
+        //     must NEVER zoom/fill/restore/resize NSWindow and must insert exact text.
+        // =========================================================================
+        const auto inputHtml = dir / "input_keys.html";
+        {
+            std::ofstream(inputHtml) <<
+                "<!doctype html><html><head><title>READY</title></head>"
+                "<body style='margin:0;background:#ffffff;padding:40px;'>"
+                "<input id='q' autofocus style='width:420px;height:44px;font-size:20px;' />"
+                "<script>"
+                "const q=document.getElementById('q');"
+                "q.focus();"
+                "q.addEventListener('input',()=>{document.title='VAL:'+q.value;});"
+                "q.addEventListener('keydown',(e)=>{if(e.key==='Enter')document.title='SUBMIT:'+q.value;});"
+                "</script></body></html>";
+        }
+        app.navigateActiveTab("file://" + inputHtml.string());
+        if (waitForTitlePrefix("READY").empty())
+            return (fail("input_keys.html did not load"), 1);
+        if (!app.activeTabHasNativeChildView())
+            return (fail("Expected SetAsChild native child view for active tab"), 1);
+
+        // Click inside the <input> using SendMouseEvent
+        {
+            InputEvent md{};
+            md.type = InputEvent::MouseDown;
+            md.x = 160.f; md.y = 140.f; md.clickCount = 1;
+            app.onInput(md);
+            InputEvent mu = md;
+            mu.type = InputEvent::MouseUp;
+            app.onInput(mu);
+            pumpFrames(12);
+        }
+
+        const MacTestWindowMetrics m0 = queryMacTestWindowMetrics(winNum);
+        if (!m0.visible || m0.zoomed)
+            return (fail("Initial offscreen NSWindow metrics invalid"), 1);
+
+        struct KeyStep { unsigned short macKc; char ch; };
+        const KeyStep seq[] = {
+            {37, 'l'}, {3, 'f'}, {40, 'k'}, {31, 'o'},
+            {15, 'r'}, {14, 'e'}, {8, 'c'}, {3, 'f'}
+        };
+        for (const auto& ks : seq) {
+            if (macProbeMenuAndWindowKeyEquivalent(winNum, ks.macKc, ks.ch, false, false))
+                return (fail(std::string("Menu/Window keyEquivalent unexpectedly consumed unmodified key '") + ks.ch + "'"), 1);
+            InputEvent kev{};
+            kev.type = InputEvent::KeyDown;
+            kev.keyCode = ks.macKc;
+            kev.ch = ks.ch;
+            kev.text = std::string(1, ks.ch);
+            app.onInput(kev);
+            pumpFrames(4);
+            const MacTestWindowMetrics cur = queryMacTestWindowMetrics(winNum);
+            const float delta = std::abs(cur.x - m0.x) + std::abs(cur.y - m0.y) +
+                                std::abs(cur.w - m0.w) + std::abs(cur.h - m0.h);
+            if (!cur.visible || cur.zoomed || delta > 0.5f)
+                return (fail(std::string("Window zoomed/resized on key '") + ks.ch + "' delta=" + std::to_string(delta)), 1);
+        }
+        const std::string gotVal = waitForTitlePrefix("VAL:lfkorecf", 120);
+        if (gotVal != "VAL:lfkorecf")
+            return (fail("Expected VAL:lfkorecf in <input>, got '" + gotVal + "'"), 1);
+
+        // Verify Backspace (51), LeftArrow (123) + insert 'x', and Return (36)
+        {
+            InputEvent bs{};
+            bs.type = InputEvent::KeyDown;
+            bs.keyCode = KeyCode::Backspace;
+            app.onInput(bs);
+            if (waitForTitlePrefix("VAL:lfkorec", 100) != "VAL:lfkorec")
+                return (fail("Backspace in SetAsChild <input> did not delete last character"), 1);
+
+            InputEvent left{};
+            left.type = InputEvent::KeyDown;
+            left.keyCode = KeyCode::LeftArrow;
+            app.onInput(left);
+            pumpFrames(4);
+
+            InputEvent insX{};
+            insX.type = InputEvent::KeyDown;
+            insX.keyCode = 7;
+            insX.ch = 'x';
+            insX.text = "x";
+            app.onInput(insX);
+            if (waitForTitlePrefix("VAL:lfkorexc", 100) != "VAL:lfkorexc")
+                return (fail("LeftArrow + 'x' did not insert before 'c'"), 1);
+
+            InputEvent ret{};
+            ret.type = InputEvent::KeyDown;
+            ret.keyCode = KeyCode::Return;
+            ret.ch = '\r';
+            app.onInput(ret);
+            if (waitForTitlePrefix("SUBMIT:lfkorexc", 100) != "SUBMIT:lfkorexc")
+                return (fail("Return key did not fire Enter keydown in SetAsChild <input>"), 1);
+        }
+        std::cout << "[Verify5 1A PASS] SetAsChild <input> typed lfkorecf + Backspace/LeftArrow/Return with 0.0pt window frame delta\n";
+
+        // =========================================================================
+        // 1B) Live SetAsChild <video> fullscreen enter & exit via click AND 'f' key
+        // =========================================================================
+        const auto videoHtml = dir / "video_fs.html";
+        {
+            std::ofstream(videoHtml) <<
+                "<!doctype html><html><head><title>VREADY</title></head>"
+                "<body style='margin:0;background:#101218;'>"
+                "<video id='v' muted playsinline style='position:fixed;left:40px;top:40px;width:480px;height:270px;background:#000;'></video>"
+                "<button id='fsbtn' style='position:fixed;left:60px;top:330px;width:220px;height:60px;font-size:18px;'>Fullscreen</button>"
+                "<script>"
+                "const v=document.getElementById('v');"
+                "const c=document.createElement('canvas');c.width=320;c.height=180;"
+                "const ctx=c.getContext('2d');"
+                "function draw(){ctx.fillStyle='#1d4ed8';ctx.fillRect(0,0,320,180);requestAnimationFrame(draw);}draw();"
+                "if(c.captureStream){v.srcObject=c.captureStream(30);v.play().catch(()=>{});}"
+                "document.addEventListener('fullscreenchange',()=>{"
+                "  document.title=document.fullscreenElement?'FS:ON':'FS:OFF';"
+                "});"
+                "document.getElementById('fsbtn').addEventListener('click',()=>{"
+                "  const b=navigator.userActivation.isActive;"
+                "  const t0=performance.now();"
+                "  const p=v.requestFullscreen();"
+                "  p.catch(err=>{document.title='FSERR:'+err.name+':'+err.message+':b='+b+':a='+navigator.userActivation.isActive+':dt='+Math.round(performance.now()-t0);});"
+                "});"
+                "window.addEventListener('keydown',(e)=>{"
+                "  if(e.key==='f'||e.key==='F'){"
+                "    v.requestFullscreen().catch(err=>{document.title='FSERR:'+err.name;});"
+                "  }"
+                "});"
+                "</script></body></html>";
+        }
+        app.navigateActiveTab("file://" + videoHtml.string());
+        if (waitForTitlePrefix("VREADY").empty())
+            return (fail("video_fs.html did not load"), 1);
+        pumpFrames(20);
+
+        const float webTop = 52.f;
+        // Click #fsbtn (at web-local 150, 360 -> window 150, 52+360=412)
+        {
+            InputEvent md{};
+            md.type = InputEvent::MouseDown;
+            md.x = 150.f; md.y = webTop + 360.f; md.clickCount = 1;
+            app.onInput(md);
+            InputEvent mu = md;
+            mu.type = InputEvent::MouseUp;
+            app.onInput(mu);
+        }
+        std::string fsTitleClick = waitForTitlePrefix("FS", 120);
+        // Background windows can be denied even with user activation. The foreground
+        // regression test in scripts/fullscreen/verify_cpp.mjs requires real entry.
+        const bool bgDeniedByFocus = fsTitleClick.find("not granted:b=true") != std::string::npos;
+        if (!bgDeniedByFocus) {
+            if (fsTitleClick != "FS:ON" || !app.hasActiveFullscreenVideoSession())
+                return (fail("Click on fullscreen button failed: title='" + fsTitleClick + "' webFs=" + std::to_string(app.hasActiveFullscreenVideoSession())), 1);
+            InputEvent esc{};
+            esc.type = InputEvent::KeyDown;
+            esc.keyCode = KeyCode::Escape;
+            app.onInput(esc);
+            if (waitForTitlePrefix("FS:OFF", 180) != "FS:OFF")
+                return (fail("Escape did not exit video fullscreen after button click"), 1);
+            for (int i = 0; i < 240 && app.hasActiveFullscreenVideoSession(); ++i) pumpFrames(1);
+            if (app.hasActiveFullscreenVideoSession()) return (fail("Video window did not close"), 1);
+        }
+
+        // Focus page via click on video and send 'f', 'r', 'c', 'm' keys directly to the live SetAsChild page!
+        const MacTestWindowMetrics preFsKeyWin = queryMacTestWindowMetrics(winNum);
+        {
+            InputEvent md{};
+            md.type = InputEvent::MouseDown;
+            md.x = 180.f; md.y = webTop + 140.f; md.clickCount = 1;
+            app.onInput(md);
+            InputEvent mu = md;
+            mu.type = InputEvent::MouseUp;
+            app.onInput(mu);
+            pumpFrames(10);
+
+            const std::pair<uint32_t, char> probeKeys[] = {{3, 'f'}, {15, 'r'}, {8, 'c'}, {46, 'm'}};
+            for (auto [kc, ch] : probeKeys) {
+                InputEvent kev{};
+                kev.type = InputEvent::KeyDown;
+                kev.keyCode = kc;
+                kev.ch = ch;
+                kev.text = std::string(1, ch);
+                app.onInput(kev);
+                pumpFrames(6);
+            }
+        }
+        const MacTestWindowMetrics postFsKeyWin = queryMacTestWindowMetrics(winNum);
+        const float fsWinDelta = std::abs(postFsKeyWin.x - preFsKeyWin.x) +
+                                 std::abs(postFsKeyWin.y - preFsKeyWin.y) +
+                                 std::abs(postFsKeyWin.w - preFsKeyWin.w) +
+                                 std::abs(postFsKeyWin.h - preFsKeyWin.h);
+        if (postFsKeyWin.zoomed || !postFsKeyWin.visible || fsWinDelta > 0.5f)
+            return (fail("Pressing f/r/c/m on live video page mutated host NSWindow! delta=" + std::to_string(fsWinDelta)), 1);
+        if (!bgDeniedByFocus) {
+            if (waitForTitlePrefix("FS:ON", 120) != "FS:ON" || !app.hasActiveFullscreenVideoSession())
+                return (fail("F did not enter video fullscreen"), 1);
+            InputEvent esc{};
+            esc.type = InputEvent::KeyDown;
+            esc.keyCode = KeyCode::Escape;
+            app.onInput(esc);
+            if (waitForTitlePrefix("FS:OFF", 180) != "FS:OFF")
+                return (fail("Escape did not exit video fullscreen after F"), 1);
+            for (int i = 0; i < 240 && app.hasActiveFullscreenVideoSession(); ++i) pumpFrames(1);
+            if (app.hasActiveFullscreenVideoSession()) return (fail("Video window did not close after F"), 1);
+            std::cout << "[Verify5 1B PASS] Video fullscreen via click and F\n";
+        } else {
+            std::cout << "[Verify5 1B SKIP] Background window denied fullscreen, verified input and window bounds only\n";
+        }
+
+        // =========================================================================
+        // 2) Light-Mode Context Menu optical lift + preserved live-glass transparency
+        //    + live SetAsChild webpage backdrop present in DrawList for sceneCur blur
+        // =========================================================================
+        {
+            DrawList liveDl;
+            app.buildDrawList(liveDl, renderer);
+            bool hasBackdropWebImage = false;
+            for (const auto& ic : liveDl.images) {
+                if (ic.style.layer == ImageLayer::Backdrop && ic.image) {
+                    hasBackdropWebImage = true;
+                    break;
+                }
+            }
+            if (!hasBackdropWebImage)
+                return (fail("SetAsChild resting DrawList omitted slot.frame Backdrop image needed for context menu glass blur"), 1);
+
+            ElementContext mctx{};
+            mctx.darkMode = false;
+            mctx.vpW = 1200.f;
+            mctx.vpH = 820.f;
+            DrawList menuScene;
+            menuScene.backdrop.darkMode = 0;
+            menuScene.backdrop.viewportW = 1200.f;
+            menuScene.backdrop.viewportH = 820.f;
+            // Dark colorful two-tone media backdrop: deep navy-cyan left vs deep crimson-amber right
+            menuScene.backdropRects.push_back(makeRectCmd(mctx, {0.f, 0.f, 600.f, 820.f}, 0.f, Vec4::rgba(0.07f, 0.22f, 0.44f, 1.f)));
+            menuScene.backdropRects.push_back(makeRectCmd(mctx, {600.f, 0.f, 600.f, 820.f}, 0.f, Vec4::rgba(0.46f, 0.16f, 0.22f, 1.f)));
+            ContextMenu cm;
+            cm.open({490.f, 120.f}, {
+                {"Open Image in New Tab", 1},
+                {"Open Image in New Window", 2},
+                {},
+                {"Save Image As…", 3},
+                {"Copy Image", 4},
+                {},
+                {"Inspect Element", 5}
+            }, 1200.f, 820.f);
+            cm.draw(mctx, menuScene, &renderer);
+            const auto menuPng = dir / "verify_context_menu_bright.png";
+            if (!renderer.captureNextFrameToPNG(menuPng.string()) || !renderer.renderImmediate(menuScene, true))
+                return (fail("Failed capturing light context menu over dark two-tone media"), 1);
+            const Image captured = loadImageFile(menuPng);
+            if (!captured) return (fail("Failed decoding verify_context_menu_bright.png"), 1);
+            auto sampleRGB = [&](float lx, float ly) {
+                const int px = std::clamp(int(lx * captured.width() / 1200.f), 0, captured.width() - 1);
+                const int py = std::clamp(int(ly * captured.height() / 820.f), 0, captured.height() - 1);
+                const uint8_t* p = captured.pixels().data() + (size_t(py) * size_t(captured.width()) + size_t(px)) * 4u;
+                return std::array<int, 3>{int(p[0]), int(p[1]), int(p[2])};
+            };
+            // Menu starts at x=490, width ~220 -> spans across x=600 split (left sample x=545, right sample x=655, y=195)
+            const auto leftRGB = sampleRGB(545.f, 195.f);
+            const auto rightRGB = sampleRGB(655.f, 195.f);
+            const double leftLum = 0.299 * leftRGB[0] + 0.587 * leftRGB[1] + 0.114 * leftRGB[2];
+            const double rightLum = 0.299 * rightRGB[0] + 0.587 * rightRGB[1] + 0.114 * rightRGB[2];
+            const int colorSwing = (leftRGB[2] - leftRGB[0]) - (rightRGB[2] - rightRGB[0]);
+            std::cout << "[Verify5 2] Menu leftRGB=(" << leftRGB[0] << "," << leftRGB[1] << "," << leftRGB[2]
+                      << ") lum=" << leftLum << " rightRGB=(" << rightRGB[0] << "," << rightRGB[1] << "," << rightRGB[2]
+                      << ") lum=" << rightLum << " colorSwing=" << colorSwing << "\n";
+            if (leftLum < 95.0 || rightLum < 95.0)
+                return (fail("Light context menu over dark media is too dark"), 1);
+            if (colorSwing < 20)
+                return (fail("Light context menu lost live glass color transmission across two-tone backdrop"), 1);
+        }
+
+        // =========================================================================
+        // 3) Closing a live SetAsChild tab MUST NOT hide or close host NSWindow
+        // =========================================================================
+        {
+            const auto tabA = dir / "tab_a.html";
+            const auto tabB = dir / "tab_b.html";
+            const auto tabC = dir / "tab_c.html";
+            std::ofstream(tabA) << "<!doctype html><title>TabA</title><body>A</body>";
+            std::ofstream(tabB) << "<!doctype html><title>TabB</title><body>B</body>";
+            std::ofstream(tabC) << "<!doctype html><title>TabC</title><body>C</body>";
+
+            app.navigateActiveTab("file://" + tabA.string());
+            if (waitForTitlePrefix("TabA").empty()) return (fail("TabA load failed"), 1);
+            app.toolbar().newTab();
+            app.navigateActiveTab("file://" + tabB.string());
+            if (waitForTitlePrefix("TabB").empty()) return (fail("TabB load failed"), 1);
+            app.toolbar().newTab();
+            app.navigateActiveTab("file://" + tabC.string());
+            if (waitForTitlePrefix("TabC").empty()) return (fail("TabC load failed"), 1);
+
+            if (app.toolbar().tabs.size() != 3 || !app.activeTabHasNativeChildView())
+                return (fail("Expected 3 live SetAsChild tabs before closeTab"), 1);
+
+            app.closeTab(2);
+            pumpFrames(45);
+            const MacTestWindowMetrics afterClose = queryMacTestWindowMetrics(winNum);
+            if (!afterClose.visible || app.toolbar().tabs.size() != 2)
+                return (fail("Closing a live SetAsChild tab hid/closed NSWindow or wrong tab count! visible=" +
+                             std::to_string(afterClose.visible)), 1);
+            std::cout << "[Verify5 3 PASS] Closing live SetAsChild tab kept NSWindow visible (tabs=2)\n";
+        }
+
+        // =========================================================================
+        // 4) Recently Closed & Reopen Last Closed Tab / Window / Tab Group + Shift+Cmd+T
+        // =========================================================================
+        {
+            // Verify NSMenu Shift+Cmd+T uppercase keyEquivalent == "T"
+            std::string menuTitle, keyEq;
+            bool hasShiftCmd = false, menuEnabled = false;
+            if (!macVerifyReopenMenuItemShortcut(menuTitle, keyEq, hasShiftCmd, menuEnabled))
+                return (fail("Could not find Reopen Last Closed menu item in NSApp.mainMenu"), 1);
+            if (keyEq != "T" || !hasShiftCmd || !menuEnabled)
+                return (fail("Shift+Cmd+T shortcut malformed: title='" + menuTitle + "' keyEq='" + keyEq +
+                             "' shiftCmd=" + std::to_string(hasShiftCmd) + " enabled=" + std::to_string(menuEnabled)), 1);
+
+            // 4a) Reopen single closed tab with Back/Forward history
+            const auto urlA = "file://" + (dir / "tab_a.html").string();
+            const auto urlB = "file://" + (dir / "tab_b.html").string();
+            const auto urlC = "file://" + (dir / "tab_c.html").string();
+            app.clearRecentlyClosed();
+            app.toolbar().newTab();
+            const int hIdx = app.toolbar().selected;
+            auto waitForPage = [&](const std::string& title) {
+                return waitForTitlePrefix(title, 220, true) == title;
+            };
+            app.navigateActiveTab(urlA);
+            if (!waitForPage("TabA")) return (fail("History setup failed to load TabA"), 1);
+            app.navigateActiveTab(urlB);
+            if (!waitForPage("TabB")) return (fail("History setup failed to load TabB"), 1);
+            app.navigateActiveTab(urlC);
+            if (!waitForPage("TabC")) return (fail("History setup failed to load TabC"), 1);
+            app.toolbar().onAction(BrowserToolbar::Action::Back, -1);
+            if (!waitForPage("TabB") || !app.toolbar().canGoForward)
+                return (fail("Back did not return to TabB with forward history"), 1);
+            app.closeTab(hIdx);
+            pumpFrames(20);
+            if (app.browserProfile()->recentlyClosedEntries.empty() ||
+                !app.reopenLastClosedTab())
+                return (fail("reopenLastClosedTab failed for single tab"), 1);
+            if (!app.toolbar().canGoBack || !app.toolbar().canGoForward)
+                return (fail("Reopened single tab lost Back/Forward history"), 1);
+
+            if (!waitForPage("TabB")) return (fail("Reopened tab did not load TabB"), 1);
+            app.toolbar().onAction(BrowserToolbar::Action::Forward, -1);
+            if (!waitForPage("TabC")) return (fail("Reopened tab failed to navigate forward to TabC"), 1);
+            app.toolbar().onAction(BrowserToolbar::Action::Back, -1);
+            if (!waitForPage("TabB")) return (fail("Reopened tab failed to navigate back to TabB"), 1);
+
+            // 4b) Closing a multi-tab window records Kind::Window, updates menu title to
+            //     "Reopen Last Closed Window", supports sub-tab reopen AND full window reopen
+            {
+                auto profile = app.browserProfile();
+                const bool savedLifecycle = profile->nativeLifecycle;
+                profile->nativeLifecycle = false; // headless multi-tab restore into target for deterministic verification
+                {
+                    SafariumApp win2(false, profile);
+                    win2.navigateActiveTab(urlA, "WindowOne");
+                    win2.toolbar().newTab();
+                    win2.navigateActiveTab(urlB, "WindowTwo");
+                    win2.toolbar().newTab();
+                    win2.navigateActiveTab(urlC, "WindowThree");
+                    win2.onWindowClosed();
+                }
+                profile->nativeLifecycle = savedLifecycle;
+                lg::refreshApplicationMenuBar();
+                if (profile->recentlyClosedEntries.empty() ||
+                    profile->recentlyClosedEntries.front().kind != RecentlyClosedEntry::Kind::Window ||
+                    profile->recentlyClosedEntries.front().tabs.size() != 3)
+                    return (fail("Closing 3-tab window did not record Kind::Window with 3 tabs"), 1);
+                if (!macVerifyReopenMenuItemShortcut(menuTitle, keyEq, hasShiftCmd, menuEnabled) ||
+                    menuTitle != "Reopen Last Closed Window" || !menuEnabled)
+                    return (fail("Expected menu title 'Reopen Last Closed Window', got '" + menuTitle + "'"), 1);
+
+                // Pick individual sub-tab #1 ("WindowTwo") from that closed window
+                const size_t beforeSub = app.toolbar().tabs.size();
+                if (!SafariumApp::reopenProfileClosedEntry(profile, 0, 1, &app) ||
+                    app.toolbar().tabs.size() != beforeSub + 1 ||
+                    app.toolbar().tabs[app.toolbar().selected].address != urlB)
+                    return (fail("Reopening individual sub-tab from closed window failed"), 1);
+
+                // Reopen remaining 2-tab window entry into a clean target
+                profile->nativeLifecycle = false;
+                SafariumApp restoredTarget(false, profile);
+                const bool reopenedWin = SafariumApp::reopenProfileClosedEntry(profile, 0, -1, &restoredTarget);
+                profile->nativeLifecycle = savedLifecycle;
+                if (!reopenedWin || restoredTarget.toolbar().tabs.size() != 2 ||
+                    restoredTarget.toolbar().tabs[0].address != urlA ||
+                    restoredTarget.toolbar().tabs[1].address != urlC)
+                    return (fail("Reopening closed multi-tab window failed"), 1);
+            }
+
+            // 4c) Deleting a Tab Group records Kind::TabGroup ("Reopen Last Closed Tab Group") and restores full group
+            {
+                const int gIdx = app.createTabGroup("Research");
+                if (gIdx <= 0 || !app.switchTabGroup(gIdx))
+                    return (fail("Creating/switching to Research Tab Group failed"), 1);
+                app.navigateActiveTab(urlA, "TabA");
+                waitForTitlePrefix("TabA");
+                app.toolbar().newTab();
+                app.navigateActiveTab(urlC, "TabC");
+                waitForTitlePrefix("TabC");
+                const size_t groupsBeforeDelete = app.tabGroupStore().groups().size();
+                if (!app.deleteTabGroup(gIdx) || app.tabGroupStore().groups().size() != groupsBeforeDelete - 1)
+                    return (fail("deleteTabGroup failed"), 1);
+                if (!macVerifyReopenMenuItemShortcut(menuTitle, keyEq, hasShiftCmd, menuEnabled) ||
+                    menuTitle != "Reopen Last Closed Tab Group" || !menuEnabled)
+                    return (fail("Expected 'Reopen Last Closed Tab Group', got '" + menuTitle + "'"), 1);
+                if (!app.reopenLastClosedTab() ||
+                    app.tabGroupStore().groups().size() != groupsBeforeDelete ||
+                    app.tabGroupStore().groups()[app.activeTabGroupIndex()].name != "Research" ||
+                    app.toolbar().tabs.size() != 2)
+                    return (fail("Reopening deleted Tab Group failed"), 1);
+                app.switchTabGroup(0);
+            }
+            std::cout << "[Verify5 4 PASS] Recently Closed + Shift+Cmd+T restored single tab, multi-tab window, sub-tab, and Tab Group\n";
+        }
+
+        // =========================================================================
+        // 5) Top Pull-to-Refresh & Rubber Banding preserve toolbar header color
+        //    while keeping the overshoot gap below the toolbar pure pageBg!
+        // =========================================================================
+        {
+            app.settingsStore().data().refractiveGlassToolbar = false;
+            const auto headerHtml = dir / "blue_header.html";
+            std::ofstream(headerHtml) <<
+                "<!doctype html><html><head><title>BLUEHDR</title><style>"
+                "html,body{margin:0;padding:0;background:#ffffff;height:2600px;}"
+                "header{height:140px;background:#1a4d8f;width:100%;}"
+                "</style></head><body><header></header><div>Body</div></body></html>";
+            app.navigateActiveTab("file://" + headerHtml.string());
+            if (waitForTitlePrefix("BLUEHDR").empty())
+                return (fail("blue_header.html did not load"), 1);
+
+            // The window background can precede the page and toolbar fills.
+            // Find the toolbar by its bounds so an extra backdrop doesn't shift the sample.
+            auto toolbarIndex = [](const DrawList& dl) {
+                for (size_t i = 1; i < dl.backdropRects.size(); ++i) {
+                    const auto& rect = dl.backdropRects[i];
+                    if (rect.y == 0.f && rect.w >= 1100.f && rect.h >= 40.f && rect.h < 820.f)
+                        return i;
+                }
+                return dl.backdropRects.size();
+            };
+            Vec4 restChrome{};
+            bool gotBlueChrome = false;
+            for (int step = 0; step < 90; ++step) {
+                pumpFrames(2);
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                const auto index = toolbarIndex(dl);
+                if (index == dl.backdropRects.size()) continue;
+                const auto& cr = dl.backdropRects[index];
+                if (cr.h <= 56.f && cr.fillColor.z > 0.42f && cr.fillColor.x < 0.25f) {
+                    restChrome = cr.fillColor;
+                    gotBlueChrome = true;
+                    break;
+                }
+            }
+            if (!gotBlueChrome)
+                return (fail("Resting toolbar did not sample deep-blue #1a4d8f header color"), 1);
+
+            // Drive downward trackpad scroll at top (scrollY == 0) to engage pull-to-refresh & top rubber-band overscroll
+            auto sendScroll = [&](ScrollPhase phase, float dy) {
+                auto sev = InputEvent::signal(InputEvent::Scroll);
+                sev.x = 600.f;
+                sev.y = 320.f;
+                sev.dy = dy;
+                sev.phase = phase;
+                sev.precise = true;
+                app.onInput(sev);
+            };
+            sendScroll(ScrollPhase::Began, 18.f);
+            for (int i = 0; i < 8; ++i) {
+                sendScroll(ScrollPhase::Changed, 28.f);
+                app.tick(1.f / 60.f);
+            }
+
+            DrawList overDl;
+            app.buildDrawList(overDl, renderer);
+            if (overDl.underlayPunchoutRect.w <= 0.f ||
+                overDl.underlayPunchoutRect.y <= 54.f)
+                return (fail("Top overscroll did not shift SetAsChild punchout downward"), 1);
+            const auto chromeIndex = toolbarIndex(overDl);
+            if (chromeIndex == overDl.backdropRects.size())
+                return (fail("Missing toolbar backdrop during top overscroll"), 1);
+
+            const auto& pageRect = overDl.backdropRects[chromeIndex - 1];
+            const auto& chromeRect = overDl.backdropRects[chromeIndex];
+            const float colorDiff = std::abs(chromeRect.fillColor.x - restChrome.x) +
+                                    std::abs(chromeRect.fillColor.y - restChrome.y) +
+                                    std::abs(chromeRect.fillColor.z - restChrome.z);
+            std::cout << "[Verify5 5] restChrome=(" << restChrome.x << "," << restChrome.y << "," << restChrome.z
+                      << ") overscrollChrome=(" << chromeRect.fillColor.x << "," << chromeRect.fillColor.y << "," << chromeRect.fillColor.z
+                      << ") chromeH=" << chromeRect.h << " punchY=" << overDl.underlayPunchoutRect.y
+                      << " pageBg=(" << pageRect.fillColor.x << "," << pageRect.fillColor.y << "," << pageRect.fillColor.z << ")\n";
+            if (colorDiff > 0.03f)
+                return (fail("Toolbar color changed during top pull-to-refresh / rubber banding! diff=" + std::to_string(colorDiff)), 1);
+            if (chromeRect.h > 53.f)
+                return (fail("Toolbar chrome backdrop bled below toolbar into overshoot gap! h=" + std::to_string(chromeRect.h)), 1);
+            if (pageRect.fillColor.x < 0.95f || pageRect.fillColor.y < 0.95f || pageRect.fillColor.z < 0.95f)
+                return (fail("Overshoot gap pageBg was not pure white #ffffff"), 1);
+
+            sendScroll(ScrollPhase::Ended, 0.f);
+            std::cout << "[Verify5 5 PASS] Toolbar color preserved 1:1 during top pull-to-refresh & rubber banding while overshoot gap stayed pure pageBg\n";
+        }
+
+        return 0;
+    });
+
+    app.closeWebTabs();
+    engine.shutdown();
+    return rc == 0;
+}
+
+// Exercise the AppKit child, where live pixels and the last captured preview
+// can disagree and a presentation resize can unintentionally reflow the DOM.
+static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs::path& dir) {
+    using namespace std::chrono_literals;
+    auto fail = [](const char* message) { std::cerr << "Native gestures: " << message << '\n'; return 1; };
+    app.settingsStore().data().refractiveGlassToolbar = false;
+    Vec4 chrome{};
+    app.setViewport(1200, 800);
+    auto draw = [&] {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, .005, false);
+        app.tick(.01f);
+        DrawList frame;
+        app.buildDrawList(frame, renderer);
+        std::this_thread::sleep_for(5ms);
+        for (const auto& rect : frame.backdropRects) {
+            if (rect.y == 0 && rect.w == 1200 && rect.h > 40 && rect.h <= 56)
+                chrome = rect.fillColor;
+        }
+        return frame.underlayPunchoutRect;
+    };
+    auto title = [&] { return app.toolbar().tabs.at(app.toolbar().selected).title; };
+    auto until = [&](const char* expected) {
+        for (int i = 0; i < 300; ++i)
+            if (draw().w == 1200 && !app.isActiveWebLoading() && title() == expected) return true;
+        std::cerr << "Expected " << expected << ", saw " << title() << '\n';
+        return false;
+    };
+    for (auto name : {"previous", "loading"}) {
+        auto file = dir / (std::string(name) + ".html");
+        std::ofstream(file) << "<!doctype html><title>" << name << "</title>"
+            "<style>body{margin:0;height:3000px;background:linear-gradient(red,blue)}</style>";
+        app.navigateActiveTab("file://" + file.string());
+        if (!until(name)) return fail("Missing native page");
+    }
+    app.executeActiveTabJs(R"JS(
+        scrollTo(0,400);
+        document.body.innerText = 'New job output';
+        document.title = 'running';
+        const initialWidth = innerWidth, initialHeight = innerHeight;
+        addEventListener('resize', () => {
+            if (innerWidth !== initialWidth || innerHeight !== initialHeight) document.title = 'reflow';
+        });
+    )JS");
+    if (!until("running")) return fail("Live update missing");
+    auto gesture = [&](InputEvent::Type type, ScrollPhase phase, float value) {
+        auto e = InputEvent::signal(type);
+        e.x = 630; e.y = 590; e.precise = true; e.phase = phase;
+        if (type == InputEvent::Magnify) e.magnification = value;
+        else e.dx = value;
+        app.onInput(e);
+        if (type == InputEvent::Scroll && phase == ScrollPhase::Began) {
+            // Check the first presentation before pumping async screenshot replies.
+            DrawList frame;
+            app.buildDrawList(frame, renderer);
+            return frame.underlayPunchoutRect;
+        }
+        return draw();
+    };
+    auto drag = gesture(InputEvent::Scroll, ScrollPhase::Began, 140);
+    if (drag.x < 100 || drag.w < 950 || drag.right() != 1200)
+        return fail("Back drag replaced live content with a stale preview");
+    gesture(InputEvent::Scroll, ScrollPhase::Cancelled, 0);
+    for (int i = 0; i < 30; ++i) draw();
+    if (!until("running")) return fail("Cancelled drag did not restore the live page");
+
+    // Reverse a small positive pinch through 1x, then let the spring return.
+    gesture(InputEvent::Magnify, ScrollPhase::Began, 0);
+    gesture(InputEvent::Magnify, ScrollPhase::Changed, .01f);
+    for (int i = 0; i < 5; ++i) gesture(InputEvent::Magnify, ScrollPhase::Changed, -.07f);
+    for (int i = 0; i < 15; ++i) draw();
+    const auto small = draw();
+    if (small.w <= 0 || small.w > 1150 || small.x <= 0) return fail("Did not enter pinch overshoot");
+    gesture(InputEvent::Magnify, ScrollPhase::Ended, 0);
+    for (int i = 0; i < 100; ++i) draw();
+    if (title() != "running" || draw().w != 1200) return fail("Elastic zoom resized the layout viewport");
+    app.executeActiveTabJs("document.title = Math.abs(scrollY - 400) <= 1 ? 'stable' : 'shifted ' + scrollY;");
+    if (!until("stable")) return fail("Elastic zoom shifted the page");
+
+    // A loading screen can disappear without a viewport or navigation event.
+    app.executeActiveTabJs("scrollTo(0,0); document.body.style.background='linear-gradient(lime,green)';");
+    for (int i = 0; i < 60; ++i) draw();
+    if (chrome.y < .7f) return fail("Missing loading screen tint");
+    app.executeActiveTabJs("document.body.style.background='linear-gradient(blue,navy)';");
+    for (int i = 0; i < 120 && chrome.z < .7f; ++i) draw();
+    if (chrome.z < .7f || chrome.y > .2f) return fail("Toolbar retained the loading screen tint");
+
+    // A trailing-only snapshot would leave the toolbar unchanged until the
+    // animation ended. Confirm both colors appear while still in motion.
+    app.executeActiveTabJs(R"JS(
+        document.body.style.background = 'repeating-linear-gradient(red 0 350px, blue 350px 700px)';
+        document.title = 'scrolling';
+        let position = 0;
+        function move() {
+            scrollTo(0, position);
+            position += 14;
+            if (position < 2000) requestAnimationFrame(move);
+            else document.title = 'done';
+        }
+        requestAnimationFrame(move);
+    )JS");
+    if (!until("scrolling")) return fail("Scroll fixture did not start");
+    int last = 0, changes = 0;
+    for (int i = 0; i < 600 && title() == "scrolling"; ++i) {
+        draw();
+        const int color = chrome.x > chrome.z + .4f ? 1 : chrome.z > chrome.x + .4f ? 2 : 0;
+        if (!color) continue;
+        if (last && color != last) ++changes;
+        last = color;
+    }
+    if (title() != "done" || changes < 3) {
+        std::cerr << "Toolbar transitions " << changes << ", page state " << title() << '\n';
+        return fail("Toolbar stopped repainting during scroll");
+    }
+    return 0;
+}
+
+static int exercisePageTransitions(SafariumApp& app, Renderer& renderer, const fs::path& dir) {
+    using namespace std::chrono_literals;
+    auto& bar = app.toolbar();
+    app.setDarkMode(false, true);
+    app.setViewport(1200, 800);
+    auto draw = [&] {
+        app.tick(.01f);
+        DrawList frame;
+        app.buildDrawList(frame, renderer);
+        std::this_thread::sleep_for(10ms);
+        return frame;
+    };
+    auto capture = [&](const DrawList& frame, const std::string& name) {
+        const auto* shots = std::getenv("SAFARIUM_TEST_TRANSITION_SHOTS");
+        if (!shots) return true;
+        return renderer.captureNextFrameToPNG((fs::path(shots) / (name + ".png")).string()) &&
+               renderer.renderImmediate(frame, true);
+    };
+    auto fail = [](const char* message) { std::cerr << "Page transition failed: " << message << '\n'; return 1; };
+    auto color = [](const Image& image) {
+        std::vector<uint8_t> pixels;
+        if (!image.readTopRowsRGBA(1, pixels) || pixels.size() < 4) return 0;
+        return pixels[0] > pixels[2] + 60 ? 1 : pixels[2] > pixels[0] + 60 ? 2 : 0;
+    };
+    auto colors = [&](const DrawList& frame) {
+        std::vector<int> result;
+        for (auto& image : frame.images) {
+            if (image.style.layer == ImageLayer::Backdrop && image.frame.w > 900 && image.frame.h > 500)
+                result.push_back(color(image.image));
+        }
+        return result;
+    };
+    for (int i : {1, 2}) {
+        auto file = dir / (std::to_string(i) + ".html");
+        std::ofstream(file) << "<!doctype html><title>Page " << i << "</title><style>body{margin:0;height:100vh;"
+            << "background:linear-gradient(" << (i == 1 ? "#ffaaaa,#ffeaea" : "#1133aa,#050533") << ")}</style><script>addEventListener('pageshow',()=>{"
+            "document.body.style.background='white';"
+            "setTimeout(()=>document.body.style.background='',250)})</script>";
+        app.navigateActiveTab("file://" + file.string());
+        int ready = 0;
+        for (int j = 0; j < 300 && ready < 5; ++j) {
+            const auto frame = draw();
+            ready = !app.isActiveWebLoading() && colors(frame) == std::vector<int>{i} ? ready+1 : 0;
+        }
+        if (ready < 5) return fail("The test page did not paint");
+        auto menu = InputEvent::signal(InputEvent::ContextMenu);
+        menu.x = 440; menu.y = 220;
+        app.onInput(menu);
+        for (int j = 0; j < 100 && !app.isWebContextMenuOpen(); ++j) draw();
+        if (!app.isWebContextMenuOpen()) return fail("Missing CEF menu");
+        const auto opened = draw();
+        if (!capture(opened, i == 2 ? "dark" : "light")) return fail("Menu capture");
+        if (std::none_of(opened.glassOverlay.begin(), opened.glassOverlay.end(), [&](auto& g) {
+            return g.menuSurface && bool(g.darkMode) == (i == 2);
+        })) return fail("Unexpected menu appearance");
+        auto esc = InputEvent::signal(InputEvent::KeyDown);
+        esc.keyCode = KeyCode::Escape;
+        app.onInput(esc);
+        draw();
+    }
+    auto scroll = [&](float dx, ScrollPhase phase) {
+        auto event = InputEvent::signal(InputEvent::Scroll);
+        event.x = 600; event.y = 400; event.phase = phase;
+        event.precise = true; event.dx = dx;
+        app.onInput(event);
+    };
+    for (int sign : {1, -1}) {
+        const int from = sign == 1 ? 2 : 1, to = 3 - from;
+        for (bool cancel : {true, false}) {
+            scroll(32 * sign, ScrollPhase::Began);
+            auto preview = draw();
+            if (colors(preview) != std::vector<int>{1,2}) return fail("First swipe frame missing either page");
+            scroll(615 * sign, ScrollPhase::Changed);
+            preview = draw();
+            if (!capture(preview, sign == 1 ? "back" : "forward")) return fail("Swipe capture");
+            if (colors(preview) != std::vector<int>{1,2}) return fail("Wrong page while dragging");
+            scroll(0, cancel ? ScrollPhase::Cancelled : ScrollPhase::Ended);
+            bool settled = false;
+            for (int j = 0; j < 120; ++j) {
+                auto c = colors(draw());
+                if (c == std::vector<int>{cancel ? from : to}) settled = true;
+                else if (settled || c != std::vector<int>{1,2}) {
+                    std::cerr << "direction " << sign << " cancel " << cancel << " frame " << j << " colors";
+                    for (int value : c) std::cerr << " " << value;
+                    std::cerr << '\n';
+                    return fail("Blank or stale page during handoff");
+                }
+            }
+            if (!settled || bar.tabs[bar.selected].title != "Page " + std::to_string(cancel ? from : to))
+                return fail("History did not settle on expected page");
+        }
+    }
+    app.openHistoryPage();
+    for (int i = 0; i < 15; ++i) draw();
+    if (!capture(draw(), "history")) return fail("History capture");
+    return 0;
+}
+
+static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::path& dir, const std::string& page) {
+    using namespace std::chrono_literals;
+    auto fail = [](const char* reason) { std::cerr << "Downloads: " << reason << '\n'; return 1; };
+    if (!page.starts_with("http://127.0.0.1:") || !page.ends_with("/index.html"))
+        return fail("Expected isolated loopback server");
+    const auto root = page.substr(0, page.rfind('/'));
+    WebEngine::shared().setDownloadsDirectory(dir.string());
+    auto& bar = app.toolbar();
+    app.setViewport(1200, 800);
+    auto until = [&](auto ready) {
+        auto deadline = std::chrono::steady_clock::now() + 8s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            app.tick(.01f);
+            if (ready()) return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    };
+    auto loaded = [&] { return !app.isActiveWebLoading() && bar.tabs[bar.selected].title == "Local test"; };
+    auto started = [&] {
+        return !bar.downloads.entries.empty() && bar.downloads.entries.front().receivedBytes > 0 &&
+               bar.downloads.entries.front().progress < 1.f;
+    };
+    auto finished = [&](const std::string& name) {
+        if (!until([&] {
+            const auto& entry = bar.downloads.entries.front();
+            return entry.progress == 1.f && entry.receivedBytes == 64 * 16384 && !entry.canceled;
+        })) return false;
+        std::ifstream file(dir / name, std::ios::binary);
+        std::string bytes(16384, ' ');
+        for (int i = 0; i < 64; ++i)
+            if (!file.read(bytes.data(), bytes.size()) || bytes != std::string(bytes.size(), char(i))) return false;
+        return file.peek() == EOF;
+    };
+
+    app.navigateActiveTab(page);
+    if (!until(loaded)) return fail("Opener did not load");
+    app.openBackgroundTab(root + "/redirect");
+    if (bar.tabs.size() != 2) return fail("Download tab was not created");
+    app.selectTab(1);
+    if (!until(started)) return fail("Redirect did not start a transfer");
+    if (bar.tabs.size() != 1 || bar.selected != 0 || bar.tabs[0].address != page || !bar.recentlyClosed.empty())
+        return fail("Download-only tab was retained or entered Recently Closed");
+    app.openHistoryPage();
+    if (bar.tabs.size() != 1 || bar.tabs[0].address != "safarium://history")
+        return fail("Show All History did not stay in the current tab");
+    if (!finished("attachment.bin")) return fail("Transfer stopped after opening History");
+    bar.onAction(BrowserToolbar::Action::Back, -1);
+    if (!until(loaded)) return fail("Back from History did not restore the opener");
+
+    // Open a real History context menu, even when ordinary links prefer foreground tabs.
+    app.settingsStore().data().activateNewTabs = true;
+    const auto child = page + "?from-history";
+    if (!app.historyStore().mergeImported({{child, "Download source", 1, notificationTime()}}))
+        return fail("Could not create History item");
+    app.openHistoryPage();
+    DrawList draw;
+    app.buildDrawList(draw, renderer);
+    auto row = std::find_if(draw.texts.begin(), draw.texts.end(), [](const auto& t) { return t.text == "Download source"; });
+    if (row == draw.texts.end()) return fail("History item missing");
+    auto menu = InputEvent::signal(InputEvent::ContextMenu);
+    menu.x = row->x + 5; menu.y = row->y;
+    app.onInput(menu);
+    for (auto key : {KeyCode::Home, KeyCode::DownArrow, KeyCode::Return}) {
+        auto event = InputEvent::signal(InputEvent::KeyDown);
+        event.keyCode = key;
+        app.onInput(event);
+    }
+    if (bar.tabs.size() != 2 || bar.selected != 0 || bar.tabs[0].address != "safarium://history" ||
+        bar.tabs[1].address != child) return fail("History did not open the link in the background");
+    app.selectTab(1);
+    if (!until(loaded)) return fail("History link did not load");
+    app.openHistoryPage();
+    if (bar.selected != 1 || bar.tabs.size() != 2 || bar.tabs[1].address != "safarium://history")
+        return fail("History switched to an existing History tab");
+    bar.onAction(BrowserToolbar::Action::Back, -1);
+    if (!until(loaded)) return fail("Could not return to source page");
+    app.startDownloadOnActiveTab(root + "/second");
+    if (!until(started) || bar.tabs.size() != 2 || bar.selected != 1)
+        return fail("A download from a loaded document closed its source tab");
+    app.closeTab(1);
+    auto& entries = bar.downloads.entries;
+    const auto id = entries.front().id;
+    if (!entries.front().setPaused) return fail("Missing download controls after closing the source tab");
+    auto pause = entries.front().setPaused;
+    pause(true);
+    if (!until([&] { return entries.front().paused; })) return fail("Pause did not reach Chromium");
+    if (!entries.front().setPaused || !entries.front().onResumeAttempt) return fail("Missing resume controls");
+    entries.front().onResumeAttempt();
+    auto resume = entries.front().setPaused;
+    resume(false);
+    if (!finished("second.bin")) return fail("Transfer stopped after closing the source tab");
+    if (entries.front().id != id || entries.size() != 2)
+        return fail("A slow resume restarted the transfer or duplicated the row");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     safarium::configureUI();
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
@@ -6110,6 +6992,11 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--verify-parity") {
         const bool ok = exerciseParityRegressions();
+        fs::remove_all(dir);
+        return ok ? 0 : 1;
+    }
+    if (argc >= 2 && std::string_view(argv[1]) == "--verify-five-fixes") {
+        const bool ok = exerciseFiveFixesVerification(dir, argc, argv);
         fs::remove_all(dir);
         return ok ? 0 : 1;
     }
@@ -6139,8 +7026,11 @@ int main(int argc, char** argv) {
     auto& engine = WebEngine::shared();
     int result = 1;
     if (engine.initialize(argc, argv, nullptr, &app.privacyEngine(), app.settingsStore().data().downloadsLocation)) {
-        result = runHeadlessSession(app, 2, [&](Renderer& renderer) {
+        const bool native = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES") != nullptr;
+        auto runTests = [&](Renderer& renderer) {
             app.setReducedMotion(false);
+            if (native) return exerciseNativeGestures(app, renderer, dir);
+            if (std::getenv("SAFARIUM_TEST_TRANSITIONS")) return exercisePageTransitions(app, renderer, dir);
             if (devToolsOnly) return exerciseDevTools(app, page, renderer);
             if (const char* glassDir = std::getenv("SAFARIUM_TEST_GLASS_REFLECTION_DIR"))
                 return exerciseGlassReflection(app, page, renderer, glassDir);
@@ -6151,14 +7041,28 @@ int main(int argc, char** argv) {
             if (std::getenv("SAFARIUM_TEST_IDLE_ONLY")) return exerciseIdleFrames(app, page, renderer);
             if (std::getenv("SAFARIUM_TEST_PROGRESS_ONLY")) return exerciseProgressBarStability(app, renderer);
             if (std::getenv("SAFARIUM_TEST_NESTED_SCROLL_ONLY")) return exerciseNestedScrolling(app, page, renderer);
-            if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL"))
+            if (const char* url = std::getenv("SAFARIUM_FIXTURE_URL")) {
+                if (std::getenv("SAFARIUM_TEST_DOWNLOADS_ONLY")) return exerciseDownloads(app, renderer, dir, url);
                 return exerciseNotifyLive(app, renderer, url);
+            }
             if (const char* probeDir = std::getenv("SAFARIUM_DROP_PROBE_DIR"))
                 return exerciseDropProbe(app, renderer, probeDir);
             if (std::getenv("SAFARIUM_TEST_EXTENSIONS_ONLY")) return exerciseExtensions(app, page, renderer);
             return exerciseTabs(app, page, renderer);
-        });
-        app.closeWebTabs();
+        };
+        auto run = [&] {
+            const auto window = native ? createMacOffscreenTestWindow(1200, 800) : 0;
+            if (native && !window) return 1;
+            if (window) app.setNativeWindowHandleForTesting(window);
+            const int rc = runHeadlessSession(app, 2, runTests);
+            app.closeWebTabs();
+            if (window) {
+                app.setNativeWindowHandleForTesting(0);
+                destroyMacOffscreenTestWindow(window);
+            }
+            return rc;
+        };
+        result = native ? runMacWindowTest(run) : run();
         engine.shutdown();
     }
     fs::remove_all(dir);

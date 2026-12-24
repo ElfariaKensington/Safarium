@@ -292,6 +292,7 @@ class BrowserToolbar {
     void drawExtensionClusters(const lg::ElementContext& c, const lg::ElementContext& side, lg::DrawList& out) const;
     void layoutCustomizedGroups(float w, float slide, float& left, float& right);
     lg::ContextMenu menu_;
+    lg::Renderer* lastRenderer_ = nullptr;
     lg::TextEditState edit_;
     float dwell_ = 0;
     float width_ = 0, height_ = 0, time_ = 0, hold_ = 0;

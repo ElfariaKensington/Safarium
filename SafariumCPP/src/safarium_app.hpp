@@ -109,6 +109,7 @@ struct WebTabSlot {
     safarium::OverlayChromeKeeper overlayChrome;
     bool pinchMetricsPending = false;
     lg::Vec4 pageBackground{};
+    bool darkPage = false;
     float viewportScale = 1, scrollX = 0, maxScrollX = -1;
     int entryId = 0, backEntryId = 0, forwardEntryId = 0;
     std::vector<NavigationEntry> navigationEntries;
@@ -125,15 +126,13 @@ struct WebTabSlot {
     bool canGoBack = false;
     bool canGoForward = false;
     bool openedFromLink = false;
+    bool awaitingLinkCommit = false;
     bool muted = false;
     bool audible = false;
     double bgSnapshotDueAt = 0.0;
     double bgSnapshotRetryAt = 0.0;
     int bgSnapshotRetries = 0;
     bool bgSnapshotRequested = false;
-    bool liveSnapshotDirty = false;
-    double liveSnapshotDueAt = 0.0;
-    float lastSnapshotScrollY = -1.f;
     int findActive = 0;
     int findTotal = 0;
     int lastResizeW = 0, lastResizeH = 0;
@@ -185,6 +184,14 @@ struct TimedFloat {
     }
 };
 
+struct RecentlyClosedEntry {
+    enum class Kind { Tab, Window, TabGroup };
+    Kind kind = Kind::Tab;
+    std::string groupName;
+    std::vector<ClosedTab> tabs;
+    int selectedIdx = 0;
+};
+
 // Windows within one running browser share the same in-memory saved pages and preferences.
 class SafariumApp;
 struct BrowserProfile {
@@ -226,6 +233,7 @@ struct BrowserProfile {
     DistractionControlStore distractionControl;
     TabGroupStore tabGroups;
     DownloadsStore downloads;
+    std::vector<RecentlyClosedEntry> recentlyClosedEntries;
     uint64_t savedPagesRevision = 0;
 };
 
@@ -296,6 +304,11 @@ public:
     void syncStoresToUi();
 
     bool hasActiveWebFrame() const;
+    bool activeTabHasNativeChildView() const {
+        return bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
+               webTabs_[bar_.selected].tab && webTabs_[bar_.selected].tab->hasNativeChildView();
+    }
+    void setNativeWindowHandleForTesting(uintptr_t h) { tabWindowHandle_ = h; }
     bool isActiveWebLoading() const;
     int activeWebFrameWidth() const;
     int activeWebFrameHeight() const;
@@ -330,6 +343,12 @@ public:
     // Tab reorder, pinning, muting, audio indicator, fullscreen, PDF, context menu, JS & file dialogs
     void closeTab(int idx);
     bool reopenLastClosedTab();
+    void clearRecentlyClosed();
+    const std::shared_ptr<BrowserProfile>& browserProfile() const { return profile_; }
+    static bool reopenProfileClosedEntry(const std::shared_ptr<BrowserProfile>& profile,
+                                         int entryIndex,
+                                         int subTabIndex = -1,
+                                         SafariumApp* preferredTarget = nullptr);
     int duplicateTab(int idx);
     bool moveTabToGroup(int tabIdx, int targetGroupIdx);
     void openShareMenu();
@@ -536,6 +555,7 @@ private:
     void dismissPermission(uint64_t slot, uint64_t id);
     lg::ModalSheet fileDialogSheet_{};
     lg::ContextMenu webContextMenu_{};
+    bool webMenuDark_ = false;
     lg::ContextMenu shareMenu_{};
     std::string lastSharedUrl_;
     WebContextMenuParams webContextParams_{};
@@ -657,12 +677,14 @@ private:
     void drawNativePreview(NativePreview, lg::ElementContext, lg::DrawList&, lg::Renderer&);
     std::vector<PageSnapshot> snapshots_;
     PageSnapshot swipeDestination_{};
+    uint64_t swipeSourceRevision_ = 0;
     lg::Image swipeShadowImage_;
     void resetGestures(bool preserveRefresh = false);
     void configureGestures();
     void updatePageMetrics(WebTabSlot& slot);
     void updateNavigationEntries(WebTabSlot& slot);
     void rememberFrame(WebTabSlot& slot);
+    void revealSwipeIfReady(const WebTabSlot& slot);
     void pageMagnify(const lg::InputEvent&);
     bool pageSwipe(const lg::InputEvent&);
     bool drawSwipe(const lg::ElementContext&, lg::DrawList&, lg::Rect, const WebTabSlot&);
@@ -1046,13 +1068,17 @@ private:
     std::mutex pendingNewTabMu_;
     struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };
     std::vector<PageOpen> pendingNewTabUrls_;
+    std::vector<uint64_t> pendingDownloadTabClosures_;
+    std::unordered_map<uint64_t, std::unique_ptr<WebTab>> downloadBrowsers_;
+    bool hasActiveDownloads(uint64_t slotId) const;
+    void closeOrKeepDownloading(WebTabSlot& slot);
+    void processDownloadTabs();
     std::unordered_map<uint32_t, int> cefDownloadIdx_;
     struct DownloadTrack {
+        uint64_t sourceSlot = 0;
         int64_t lastBytes = 0;
         double lastSampleTime = 0.0;
         double speedBps = 0.0;
-        double resumeWatchdogAt = 0.0;
-        int64_t resumeBaselineBytes = 0;
         bool confirmed = false;
         bool recorded = false;
         bool suppressed = false;
@@ -1088,6 +1114,11 @@ private:
     void syncHistoriesSize();
     void syncWebTabsSize();
     bool reopenClosedTab(int index);
+    bool recordedOnClose_ = false;
+    void syncRecentlyClosedFromProfile();
+    void broadcastRecentlyClosedChanged();
+    void pushRecentlyClosedEntry(RecentlyClosedEntry entry);
+    void recordWindowClosedEntries();
     WebTabCallbacks callbacksForTab(uint64_t sid);
     void moveTabsToWindow(const std::set<int>& indices, bool placeAtCursor = false);
     void removeTab(int idx, bool remember);
@@ -1100,6 +1131,7 @@ private:
     bool canSwipeBackToClose(const WebTabSlot& slot) const;
     int swipeBackCloseDestinationTab(int idx) const;
     void updateTabAudioIndicator(int idx);
+    void showWebMenu(std::vector<lg::ContextMenu::Item> items, lg::Vec2 point);
     void openWebContextMenu(const WebContextMenuParams& params);
     void ensureWebTabFor(int index, const std::string& url);
     const lg::Image& tabThumbnailImage(int index) const;

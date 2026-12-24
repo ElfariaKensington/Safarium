@@ -28,3 +28,11 @@ scripts/exttest/app-stderr.log
 scripts/flicker/.dtdrag
 scripts/flicker/.dtdrag.swift
 scripts/flicker/.pinch
+
+# Local AI project instructions
+/AGENTS.md
+/CLAUDE.md
+/GEMINI.md
+/.github/copilot-instructions.md
+/.cursor/rules/liquidglasscpp.mdc
+/.windsurf/rules/liquidglasscpp.md

@@ -572,6 +572,14 @@ if(BUILD_TESTING)
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumToolbarDragTests COMMAND SafariumLiveTabTests --toolbar-drags)
             add_test(NAME SafariumLiveTabTests COMMAND SafariumLiveTabTests --test-type)
+            add_test(NAME SafariumNativeGestureTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumNativeGestureTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumPageTransitionTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumPageTransitionTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_TRANSITIONS=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumNestedScrollTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumNestedScrollTests PROPERTIES TIMEOUT 30
                 ENVIRONMENT "SAFARIUM_TEST_NESTED_SCROLL_ONLY=1"
@@ -596,6 +604,12 @@ if(BUILD_TESTING)
                 ENVIRONMENT "SAFARIUM_TEST_EXTENSIONS_ONLY=1"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             if(Python3_Interpreter_FOUND)
+                add_test(NAME SafariumDownloadTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
+                    "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+                set_tests_properties(SafariumDownloadTests PROPERTIES TIMEOUT 45
+                    ENVIRONMENT "SAFARIUM_TEST_DOWNLOADS_ONLY=1"
+                    FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
                 add_test(NAME SafariumNotifyLiveTests COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
                     "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)

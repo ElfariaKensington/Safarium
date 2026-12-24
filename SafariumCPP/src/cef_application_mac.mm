@@ -2,6 +2,7 @@
 #import <ImageIO/ImageIO.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
@@ -16,13 +17,16 @@
 #include <string>
 #include <vector>
 #include "cef_surface_mac.hpp"
+#include "web_engine.hpp"
 #include "renderer.hpp"
 #include "include/cef_application_mac.h"
+#include "include/cef_input_event_utils.h"
 
 @interface SXNativeTabContainerView : NSView
 @property (nonatomic, assign) int cefWidthPt;
 @property (nonatomic, assign) int cefHeightPt;
 @property (nonatomic, assign) BOOL hostedInFullscreen;
+@property (nonatomic, assign) BOOL requestingFullscreenFocus;
 @end
 
 @implementation SXNativeTabContainerView
@@ -81,16 +85,17 @@ namespace safarium {
 namespace {
 IMP originalWindowMakeFirstResponder = nullptr;
 
-static bool responderIsInsideNativeTabContainer(NSResponder* responder) {
-    if (!responder || ![responder isKindOfClass:[NSView class]]) return false;
+static SXNativeTabContainerView* nativeContainerForResponder(NSResponder* responder) {
+    if (![responder isKindOfClass:[NSView class]]) return nil;
     for (NSView* v = static_cast<NSView*>(responder); v != nil; v = v.superview) {
-        if ([v isKindOfClass:[SXNativeTabContainerView class]]) return true;
+        if ([v isKindOfClass:[SXNativeTabContainerView class]]) return static_cast<SXNativeTabContainerView*>(v);
     }
-    return false;
+    return nil;
 }
 
 BOOL sxWindowMakeFirstResponder(id self, SEL selector, NSResponder* responder) {
-    if (responderIsInsideNativeTabContainer(responder)) {
+    SXNativeTabContainerView* container = nativeContainerForResponder(responder);
+    if (container && !container.requestingFullscreenFocus) {
         // Keep GlassMetalView / SXFullscreenLiveWebView as AppKit's firstResponder
         // so toolbar editing, custom shortcuts, and gesture routing stay unified.
         return YES;
@@ -126,6 +131,7 @@ void installCefApplicationProtocolHooks() {
     dispatch_once(&once, ^{
         [[NSUserDefaults standardUserDefaults] registerDefaults:@{
             @"NSFullScreenMenuItemEverywhere": @NO,
+            @"NSWindowTilingMenuEnabled": @NO,
             @"NSDisabledDictationMenuItem": @YES,
             @"NSDisabledCharacterPaletteMenuItem": @YES,
         }];
@@ -1274,6 +1280,18 @@ void* macNativeTabContainerNSView(uintptr_t containerHandle) {
     return reinterpret_cast<void*>(containerHandle);
 }
 
+void focusMacNativeTabForFullscreen(WebTab& tab) {
+    auto* container = reinterpret_cast<SXNativeTabContainerView*>(tab.nativeChildViewHandle());
+    if (!container.window.isKeyWindow || container.isHiddenOrHasHiddenAncestor) return;
+    // Allow only this CEF view to take AppKit focus during the synchronous SetFocus call.
+    container.requestingFullscreenFocus = YES;
+    @try {
+        tab.setFocus(true);
+    } @finally {
+        container.requestingFullscreenFocus = NO;
+    }
+}
+
 void syncMacNativeTabChildView(uintptr_t containerHandle) {
     if (!containerHandle) return;
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
@@ -1315,7 +1333,7 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
                                float clipX, float clipY, float clipW, float clipH,
                                float frameX, float frameY, float frameW, float frameH,
                                bool visible,
-                               float bgR, float bgG, float bgB) {
+                               float bgR, float bgG, float bgB, float presentationScale) {
     if (!containerHandle || !hostWindowNumber) return false;
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
     if (container.hostedInFullscreen) return false;
@@ -1339,8 +1357,21 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
     if (container.layer) container.layer.backgroundColor = cgBg;
     const NSRect clipRect = NSMakeRect(clipX, clipY, clipW, clipH);
     if (!NSEqualRects(underlay.frame, clipRect)) underlay.frame = clipRect;
+    // Keep Chromium at its layout size. Pinch overshoot is a visual transform,
+    // otherwise each animation tick fires a resize and can move scroll anchors.
     const NSRect localFrame = NSMakeRect(frameX - clipX, frameY - clipY, frameW, frameH);
     if (!NSEqualRects(container.frame, localFrame)) container.frame = localFrame;
+    CALayer* layer = container.layer;
+    CATransform3D transform = CATransform3DMakeScale(presentationScale, presentationScale, 1);
+    // frameX/Y already include the gesture anchor. Scale around the top left.
+    transform.m41 = (presentationScale - 1) * layer.anchorPoint.x * frameW;
+    transform.m42 = (presentationScale - 1) * layer.anchorPoint.y * frameH;
+    if (!CATransform3DEqualToTransform(layer.sublayerTransform, transform)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.sublayerTransform = transform;
+        [CATransaction commit];
+    }
     syncMacNativeTabChildView(containerHandle);
     if (container.isHidden) container.hidden = NO;
     if (underlay.isHidden) underlay.hidden = NO;
@@ -1363,6 +1394,7 @@ void attachMacNativeTabContainerToFullscreenView(uintptr_t containerHandle, void
     if (!containerHandle || !nsFullscreenView) return;
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
     NSView* host = static_cast<NSView*>(nsFullscreenView);
+    container.layer.sublayerTransform = CATransform3DIdentity;
     container.hostedInFullscreen = YES;
     if (container.superview != host) {
         [container removeFromSuperview];
@@ -1385,6 +1417,281 @@ void detachMacNativeTabContainerFromFullscreenView(uintptr_t containerHandle, vo
     }
     container.autoresizingMask = NSViewNotSizable;
     container.hostedInFullscreen = NO;
+}
+
+bool detachMacNativeTabContainerFromWindow(uintptr_t containerHandle, void* cefWindowHandle) {
+    __block bool stillAttached = false;
+    auto block = ^{
+        NSView* cefView = static_cast<NSView*>(cefWindowHandle);
+        SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+        if (cefView && [cefView superview]) {
+            [cefView removeFromSuperview];
+        }
+        if (container && [container superview]) {
+            [container removeFromSuperview];
+        }
+        stillAttached = (cefView && cefView.window != nil) || (container && container.window != nil);
+    };
+    if ([NSThread isMainThread]) block();
+    else dispatch_sync(dispatch_get_main_queue(), block);
+    return stillAttached;
+}
+
+void macScreenPointForBrowserPoint(uintptr_t containerHandle, int x, int y, float& outScreenX, float& outScreenY) {
+    outScreenX = static_cast<float>(x);
+    outScreenY = static_cast<float>(y);
+    if (!containerHandle) return;
+    auto block = ^(float* sx, float* sy) {
+        SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+        NSWindow* win = container ? container.window : nil;
+        if (!win) return;
+        NSPoint winPt = [container convertPoint:NSMakePoint(x, y) toView:nil];
+        NSPoint appKitScreen = [win convertPointToScreen:winPt];
+        CGFloat primaryH = 0.0;
+        NSArray<NSScreen*>* screens = [NSScreen screens];
+        if (screens.count > 0) primaryH = screens.firstObject.frame.size.height;
+        *sx = static_cast<float>(appKitScreen.x);
+        *sy = static_cast<float>(primaryH > 0.0 ? (primaryH - appKitScreen.y) : appKitScreen.y);
+    };
+    if ([NSThread isMainThread]) {
+        block(&outScreenX, &outScreenY);
+    } else {
+        __block float sx = outScreenX;
+        __block float sy = outScreenY;
+        dispatch_sync(dispatch_get_main_queue(), ^{ block(&sx, &sy); });
+        outScreenX = sx;
+        outScreenY = sy;
+    }
+}
+
+static int canonicalMacKeyCodeForWindowsVk(int vk) {
+    switch (vk) {
+        case 'A': return 0;  case 'S': return 1;  case 'D': return 2;  case 'F': return 3;
+        case 'H': return 4;  case 'G': return 5;  case 'Z': return 6;  case 'X': return 7;
+        case 'C': return 8;  case 'V': return 9;  case 'B': return 11; case 'Q': return 12;
+        case 'W': return 13; case 'E': return 14; case 'R': return 15; case 'Y': return 16;
+        case 'T': return 17; case '1': return 18; case '2': return 19; case '3': return 20;
+        case '4': return 21; case '6': return 22; case '5': return 23; case '9': return 25;
+        case '7': return 26; case '8': return 28; case '0': return 29; case 'O': return 31;
+        case 'U': return 32; case 'I': return 34; case 'P': return 35; case 'L': return 37;
+        case 'J': return 38; case 'K': return 40; case 'N': return 45; case 'M': return 46;
+        case 0x08: return 51;  // Backspace
+        case 0x09: return 48;  // Tab
+        case 0x0D: return 36;  // Return
+        case 0x1B: return 53;  // Escape
+        case 0x20: return 49;  // Space
+        case 0x21: return 116; // PageUp
+        case 0x22: return 121; // PageDown
+        case 0x23: return 119; // End
+        case 0x24: return 115; // Home
+        case 0x25: return 123; // Left
+        case 0x26: return 126; // Up
+        case 0x27: return 124; // Right
+        case 0x28: return 125; // Down
+        case 0x2E: return 117; // ForwardDelete
+        case 0xBA: return 41;  case 0xBB: return 24; case 0xBC: return 43; case 0xBD: return 27;
+        case 0xBE: return 47;  case 0xBF: return 44; case 0xC0: return 50; case 0xDB: return 33;
+        case 0xDC: return 42;  case 0xDD: return 30; case 0xDE: return 39;
+        default: return -1;
+    }
+}
+
+bool buildMacCefKeyboardEvent(int windowsVk, uint32_t charCode, uint32_t cefMods,
+                              int nativeKeyCode, bool isDown, void* outCefKeyboardInputEvent) {
+    if (!outCefKeyboardInputEvent) return false;
+    auto* outEv = static_cast<CefKeyboardInputEvent*>(outCefKeyboardInputEvent);
+    __block bool ok = false;
+    auto block = ^{
+        @autoreleasepool {
+            NSEvent* cur = [NSApp currentEvent];
+            if (cur && (cur.type == NSEventTypeKeyDown || cur.type == NSEventTypeKeyUp) &&
+                static_cast<int>(cur.keyCode) == nativeKeyCode) {
+                if (CefKeyboardInputEventFromMacEvent(cur, *outEv)) {
+                    outEv->type = isDown ? CEF_KEY_EVENT_RAWKEYDOWN : CEF_KEY_EVENT_KEYUP;
+                    if (!isDown) outEv->modifiers &= ~static_cast<uint32_t>(CEF_EVENTFLAG_IS_REPEAT);
+                    if (outEv->windows_key_code == 0 && windowsVk > 0) outEv->windows_key_code = windowsVk;
+                    ok = true;
+                    return;
+                }
+            }
+            int macKc = nativeKeyCode;
+            const int mapped = canonicalMacKeyCodeForWindowsVk(windowsVk);
+            if (mapped >= 0 && (macKc < 0 || macKc > 126 ||
+                (windowsVk >= '0' && macKc == windowsVk) ||
+                (charCode >= 'a' && charCode <= 'z' && macKc == static_cast<int>(charCode)))) {
+                macKc = mapped;
+            }
+            if (macKc < 0 || macKc > 127) macKc = (mapped >= 0) ? mapped : 0;
+            NSEventModifierFlags nsMods = 0;
+            if (cefMods & CEF_EVENTFLAG_SHIFT_DOWN)   nsMods |= NSEventModifierFlagShift;
+            if (cefMods & CEF_EVENTFLAG_CONTROL_DOWN) nsMods |= NSEventModifierFlagControl;
+            if (cefMods & CEF_EVENTFLAG_ALT_DOWN)     nsMods |= NSEventModifierFlagOption;
+            if (cefMods & CEF_EVENTFLAG_COMMAND_DOWN) nsMods |= NSEventModifierFlagCommand;
+            if (cefMods & CEF_EVENTFLAG_CAPS_LOCK_ON) nsMods |= NSEventModifierFlagCapsLock;
+            unichar u = (charCode > 0 && charCode <= 0xFFFFu) ? static_cast<unichar>(charCode) : 0;
+            if (u == 0 && windowsVk >= 'A' && windowsVk <= 'Z') {
+                u = static_cast<unichar>((cefMods & CEF_EVENTFLAG_SHIFT_DOWN) ? windowsVk : (windowsVk + 32));
+            }
+            NSString* chars = (u != 0) ? [NSString stringWithCharacters:&u length:1] : @"";
+            unichar unmodU = u;
+            if (windowsVk >= 'A' && windowsVk <= 'Z') {
+                unmodU = static_cast<unichar>((cefMods & CEF_EVENTFLAG_SHIFT_DOWN) ? windowsVk : (windowsVk + 32));
+            }
+            NSString* unmodChars = (unmodU != 0) ? [NSString stringWithCharacters:&unmodU length:1] : chars;
+            NSEvent* synth = [NSEvent keyEventWithType:(isDown ? NSEventTypeKeyDown : NSEventTypeKeyUp)
+                                              location:NSZeroPoint
+                                         modifierFlags:nsMods
+                                             timestamp:[NSProcessInfo processInfo].systemUptime
+                                          windowNumber:0
+                                               context:nil
+                                            characters:chars
+                           charactersIgnoringModifiers:unmodChars
+                                             isARepeat:NO
+                                               keyCode:static_cast<unsigned short>(macKc)];
+            if (synth && CefKeyboardInputEventFromMacEvent(synth, *outEv)) {
+                outEv->type = isDown ? CEF_KEY_EVENT_RAWKEYDOWN : CEF_KEY_EVENT_KEYUP;
+                if (!isDown) outEv->modifiers &= ~static_cast<uint32_t>(CEF_EVENTFLAG_IS_REPEAT);
+                if (outEv->windows_key_code == 0 && windowsVk > 0) outEv->windows_key_code = windowsVk;
+                ok = true;
+            }
+        }
+    };
+    if ([NSThread isMainThread]) block();
+    else dispatch_sync(dispatch_get_main_queue(), block);
+    return ok;
+}
+
+#ifdef SAFARIUM_HEADLESS_TESTS
+// The headless harness has no NSApplication event loop to drain retained
+// views. Release them before the test asks CEF to finish closing browsers.
+int runMacWindowTest(const std::function<int()>& test) {
+    @autoreleasepool { return test(); }
+}
+#endif
+
+static NSMutableDictionary<NSNumber*, NSWindow*>* testWindowsByNumber() {
+    static NSMutableDictionary<NSNumber*, NSWindow*>* dict = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dict = [[NSMutableDictionary alloc] init]; });
+    return dict;
+}
+
+uintptr_t createMacOffscreenTestWindow(int widthPt, int heightPt) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSRect screenRect = NSScreen.mainScreen ? NSScreen.mainScreen.visibleFrame : NSMakeRect(0.0, 0.0, 1440.0, 900.0);
+        NSRect rect = NSMakeRect(screenRect.origin.x + 40.0, screenRect.origin.y + 40.0,
+                                 std::max(200, widthPt), std::max(200, heightPt));
+        NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+        NSWindow* win = [[NSWindow alloc] initWithContentRect:rect
+                                                    styleMask:style
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        win.releasedWhenClosed = NO;
+        win.alphaValue = 0.0;
+        win.ignoresMouseEvents = YES;
+        win.animationBehavior = NSWindowAnimationBehaviorNone;
+        [win orderBack:nil];
+        NSInteger num = win.windowNumber;
+        if (num > 0) testWindowsByNumber()[@(num)] = win;
+        [win release];
+        return num > 0 ? static_cast<uintptr_t>(num) : 0;
+    }
+}
+
+void destroyMacOffscreenTestWindow(uintptr_t windowNumber) {
+    if (!windowNumber) return;
+    @autoreleasepool {
+        NSNumber* key = @(static_cast<NSInteger>(windowNumber));
+        NSWindow* win = testWindowsByNumber()[key];
+        if (win) {
+            [win orderOut:nil];
+            [win close];
+            [testWindowsByNumber() removeObjectForKey:key];
+        }
+    }
+}
+
+MacTestWindowMetrics queryMacTestWindowMetrics(uintptr_t windowNumber) {
+    MacTestWindowMetrics m{};
+    if (!windowNumber) return m;
+    @autoreleasepool {
+        NSWindow* win = testWindowsByNumber()[@(static_cast<NSInteger>(windowNumber))];
+        if (!win) win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)];
+        if (!win) return m;
+        m.visible = win.isVisible ? true : false;
+        m.zoomed = win.isZoomed ? true : false;
+        NSRect f = win.frame;
+        m.x = static_cast<float>(f.origin.x);
+        m.y = static_cast<float>(f.origin.y);
+        m.w = static_cast<float>(f.size.width);
+        m.h = static_cast<float>(f.size.height);
+    }
+    return m;
+}
+
+bool macProbeMenuAndWindowKeyEquivalent(uintptr_t windowNumber, unsigned short macKeyCode,
+                                        char asciiChar, bool shift, bool cmd) {
+    @autoreleasepool {
+        NSWindow* win = testWindowsByNumber()[@(static_cast<NSInteger>(windowNumber))];
+        if (!win) win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)];
+        NSEventModifierFlags flags = 0;
+        if (shift) flags |= NSEventModifierFlagShift;
+        if (cmd) flags |= NSEventModifierFlagCommand;
+        NSString* chars = asciiChar ? [NSString stringWithFormat:@"%c", asciiChar] : @"";
+        NSString* unmod = asciiChar ? [NSString stringWithFormat:@"%c", shift ? std::toupper((unsigned char)asciiChar) : std::tolower((unsigned char)asciiChar)] : @"";
+        NSEvent* ev = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                       location:NSZeroPoint
+                                  modifierFlags:flags
+                                      timestamp:[NSProcessInfo processInfo].systemUptime
+                                   windowNumber:(win ? win.windowNumber : 0)
+                                        context:nil
+                                     characters:chars
+                    charactersIgnoringModifiers:unmod
+                                      isARepeat:NO
+                                        keyCode:macKeyCode];
+        if (!ev) return false;
+        BOOL handled = NO;
+        if (win) handled = [win performKeyEquivalent:ev];
+        if (!handled && NSApp.mainMenu) {
+            [NSApp.mainMenu update];
+            handled = [NSApp.mainMenu performKeyEquivalent:ev];
+        }
+        return handled ? true : false;
+    }
+}
+
+bool macVerifyReopenMenuItemShortcut(std::string& outTitle, std::string& outKeyEq,
+                                     bool& outHasShiftCmd, bool& outEnabled) {
+    outTitle.clear();
+    outKeyEq.clear();
+    outHasShiftCmd = false;
+    outEnabled = false;
+    @autoreleasepool {
+        NSMenu* main = NSApp.mainMenu;
+        if (!main) return false;
+        [main update];
+        for (NSMenuItem* top in main.itemArray) {
+            NSMenu* sub = top.submenu;
+            if (!sub) continue;
+            [sub update];
+            if ([sub.delegate respondsToSelector:@selector(menuNeedsUpdate:)])
+                [sub.delegate menuNeedsUpdate:sub];
+            for (NSMenuItem* item in sub.itemArray) {
+                if ([item.title hasPrefix:@"Reopen Last Closed"]) {
+                    outTitle = item.title.UTF8String ? item.title.UTF8String : "";
+                    outKeyEq = item.keyEquivalent.UTF8String ? item.keyEquivalent.UTF8String : "";
+                    const NSEventModifierFlags mask = item.keyEquivalentModifierMask;
+                    outHasShiftCmd = ((mask & NSEventModifierFlagCommand) != 0) &&
+                                     ((mask & NSEventModifierFlagShift) != 0);
+                    outEnabled = item.isEnabled ? true : false;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 bool macWindowDisplaySupportsHDR(uintptr_t hostWindowNumber) {

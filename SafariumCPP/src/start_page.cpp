@@ -95,7 +95,7 @@ bool SafariumApp::startInput(const InputEvent& ev) {
     if (p.source == -3) {
         if (ev.type == E::MouseUp) {
             p = {};
-            if (inside && l.closed && l.clearClosedBtn().contains(point)) bar_.recentlyClosed.clear();
+            if (inside && l.closed && l.clearClosedBtn().contains(point)) clearRecentlyClosed();
         }
         return true;
     }
@@ -176,8 +176,9 @@ bool SafariumApp::startInput(const InputEvent& ev) {
             menuIndex_ = i;
             menuUrl_ = favorites_[i].url;
             menuTitle_ = favorites_[i].fullTitle();
-            startMenu_.open(point, {{"Open in New Tab", 1}, {"Open in New Window", 2}, {},
-                                    {"Rename", 3}, {"Edit Address…", 4}, {}, {"Copy", 5}, {"Delete", 6}}, vpW_, vpH_);
+            openWebMenu(startMenu_, {{"Open in New Tab", 1}, {"Open in New Window", 2}, {},
+                                     {"Rename", 3}, {"Edit Address…", 4}, {}, {"Copy", 5}, {"Delete", 6}},
+                        point, {vpW_, vpH_}, darkMode_, rendererRef_);
             return true;
         }
         p.source = p.target = i;
@@ -311,15 +312,9 @@ void SafariumApp::drawFavoriteDialog(const ElementContext& ctx, DrawList& out, R
         favoriteClear_ = drawTextField(c, dl, renderer, tc, editField(r), favoriteEdit_, "", true, {}, -1, 6, -1, -1, 1, true);
         auto cancel = cancelButton(r);
         auto saveBtn = saveButton(r);
-        ControlState cancelSt{}, saveSt{};
-        cancelSt.hovered = cancel.contains(mouse_);
-        cancelSt.pressed = cancelSt.hovered && favoriteDialogPress_ == 1;
-        saveSt.hovered = saveBtn.contains(mouse_);
-        saveSt.pressed = saveSt.hovered && favoriteDialogPress_ == 2;
-        drawPushButton(c, dl, cancel, "Cancel", tc.borderedIdle,
-                       tc.textPrimary, {}, true, 7, nullptr, cancelSt);
-        drawPushButton(c, dl, saveBtn, editingAddress_ ? "Save" : "Rename", tc.accentBlue,
-                       Vec4::rgba(1, 1, 1, 1), {}, true, 7, nullptr, saveSt);
+        drawGlassCapsuleButton(c, dl, cancel, "Cancel", buttonState(c, cancel, favoriteDialogPress_ == 1));
+        drawGlassCapsuleButton(c, dl, saveBtn, editingAddress_ ? "Save" : "Rename",
+                               buttonState(c, saveBtn, favoriteDialogPress_ == 2), true);
     };
     favoriteSheet_.draw(ctx, out);
 }

@@ -7,33 +7,6 @@
 
 namespace safarium {
 
-inline void configureGlassCapsuleButton(lg::GlassButton& btn, const std::string& title,
-                                        bool emphasized = false, float height = 24.f) {
-    btn.overlay = true;
-    btn.interactiveMotion = true;
-    btn.emphasized = emphasized;
-    btn.config.label = title;
-    btn.config.height = height;
-    btn.config.fontWeight = lg::FontWeight::Regular;
-    btn.config.glass.variant = emphasized ? lg::GlassVariant::Tinted : lg::GlassVariant::ControlPill;
-    if (emphasized) {
-        btn.config.glass.tintColor = lg::Vec4::hex(0x007aff);
-        btn.config.labelColor = lg::Vec4::hex(0xffffff);
-        btn.drawOverlay = {};
-    } else {
-        btn.drawOverlay = [](const lg::ElementContext& ctx, lg::DrawList& out,
-                             lg::Rect visualR, lg::ControlState state) {
-            if (!out.glassOverlay.empty())
-                out.glassOverlay.back().fillColor = glassButtonWhiteTint(ctx.darkMode);
-            if (state.focused) {
-                const float radius = visualR.h * 0.5f;
-                out.uiOverlayRects.push_back(lg::makeRectCmd(ctx, visualR.inset(-2.f), radius + 2.f, {},
-                                                             lg::themeFor(ctx).accentBlue, 2.f));
-            }
-        };
-    }
-}
-
 inline void configureSettingsPopup(lg::PopUpButton& popup) {
     popup.overlay = true;
     popup.config.cornerRadius = -1.f;

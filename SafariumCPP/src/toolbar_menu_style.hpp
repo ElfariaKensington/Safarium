@@ -1,20 +1,8 @@
 #pragma once
 #include "context_menu.hpp"
+#include "glass_button_style.hpp"
 
 namespace safarium {
-
-// Uniform SDR white face tint shared by every neutral Liquid Glass button
-// (toolbar pills, popover buttons, downloads close button, settings capsules, and sheets).
-inline lg::Vec4 glassButtonWhiteTint(bool darkMode) {
-    return lg::Vec4::hex(0xffffff, darkMode ? .14f : .36f);
-}
-
-inline void applyGlassButtonWhiteTint(const lg::ElementContext& ctx, lg::DrawList& out,
-                                      size_t before, bool overlay = true) {
-    auto& layer = overlay ? out.glassOverlay : out.glassMain;
-    if (layer.size() > before)
-        layer.back().fillColor = glassButtonWhiteTint(ctx.darkMode);
-}
 
 enum class OverlayMaterial { Panel, Menu };
 
@@ -41,13 +29,13 @@ inline void applyToolbarMenuStyle(lg::ElementContext& ctx, lg::GlassStyleOverrid
     const bool menu = material == OverlayMaterial::Menu;
     if (!ctx.darkMode) {
         glass.blurMix = lg::clampf(.97f * ctx.optBlur, 0.f, 1.f);
-        glass.faceBlack = menu ? .32f : .30f;
+        glass.faceBlack = .18f;
         glass.faceWhite = 1.f;
         glass.maxLuma = 1.f;
-        glass.saturation = (menu ? 1.16f : 1.18f) * ctx.optSaturation;
-        glass.bleedAmount = .22f * ctx.optRefract;
-        glass.rimHighlightAmount = .72f * ctx.optRim;
-        glass.fillColor = lg::Vec4::rgba(.98f, .98f, .99f, lg::clampf((menu ? .56f : .52f) * ctx.optFillAlpha, 0.f, .95f));
+        glass.saturation = 1.54f * ctx.optSaturation;
+        glass.bleedAmount = .26f * ctx.optRefract;
+        glass.rimHighlightAmount = .70f * ctx.optRim;
+        glass.fillColor = lg::Vec4::rgba(1.f, 1.f, 1.f, lg::clampf((menu ? .20f : .22f) * ctx.optFillAlpha, 0.f, .95f));
         return;
     }
     applyDarkOverlayGlass(ctx, glass, material);
@@ -188,9 +176,67 @@ inline void finishMenuOverlays(const lg::ElementContext& ctx, lg::DrawList& out)
     }
 }
 
+inline float measureContextMenuWidth(const lg::ContextMenu& menu,
+                                     std::vector<lg::ContextMenu::Item>& items,
+                                     lg::Renderer* renderer = nullptr,
+                                     float minWidth = 96.f,
+                                     float maxWidth = 320.f) {
+    bool anyChecked = false;
+    for (const auto& it : items) {
+        if (!it.hidden && !it.isSeparator() && (it.checked || it.mixed || !it.offSymbol.empty())) {
+            anyChecked = true;
+            break;
+        }
+    }
+    const bool stateColumn = menu.style.showsStateColumn && anyChecked;
+    const bool showsImages = menu.style.showsImages;
+    float width = minWidth;
+    for (auto& item : items) {
+        if (item.hidden || item.isSeparator()) continue;
+        if (!item.children.empty() && !item.picker) {
+            item.submenuWidth = measureContextMenuWidth(menu, item.children, renderer, minWidth, maxWidth);
+        }
+        const float indent = float(std::max(0, item.indentationLevel)) * std::max(0.f, menu.style.indentWidth);
+        const float iconOrigin = (stateColumn ? 14.f : 0.f) + indent;
+        const bool hasImage = item.imageVisible.value_or(showsImages);
+        float labelLeft = iconOrigin + 14.f;
+        if (hasImage && item.artwork) labelLeft = iconOrigin + 36.f;
+        else if (hasImage && item.reserveIcon) labelLeft = iconOrigin + 35.f;
+        else if (hasImage && !item.symbol.empty()) labelLeft = iconOrigin + (item.prominent ? 38.f : 35.f);
+
+        const auto weight = item.isSectionHeader ? lg::FontWeight::Semibold : menu.style.fontWeight;
+        float labelW = renderer
+            ? renderer->measureTextWidth(item.label, menu.style.fontSize, weight)
+            : float(item.label.size()) * (menu.style.fontSize * 0.54f);
+        if (!item.subtitle.empty()) {
+            const float subW = renderer
+                ? renderer->measureTextWidth(item.subtitle, menu.style.subtitleSize, lg::FontWeight::Regular)
+                : float(item.subtitle.size()) * (menu.style.subtitleSize * 0.54f);
+            labelW = std::max(labelW, subW);
+        }
+
+        float rightPad = item.children.empty() ? 14.f : 34.f;
+        if (!item.badge.empty()) {
+            const float bW = renderer
+                ? renderer->measureTextWidth(item.badge, menu.style.subtitleSize, lg::FontWeight::Medium)
+                : float(item.badge.size()) * (menu.style.subtitleSize * 0.60f);
+            rightPad += std::ceil(std::max(bW + 10.f, menu.style.subtitleSize + 4.f)) + 8.f;
+        }
+        if (item.shortcut.key != 0 || !item.shortcut.label.empty()) {
+            const std::string sc = item.shortcut.display();
+            const float scW = renderer
+                ? renderer->measureTextWidth(sc, menu.style.fontSize, weight)
+                : float(sc.size()) * (menu.style.fontSize * 0.55f);
+            rightPad += 16.f + std::ceil(scW);
+        }
+        width = std::max(width, labelLeft + std::ceil(labelW) + rightPad);
+    }
+    return lg::clampf(width, minWidth, maxWidth);
+}
+
 inline void openWebMenu(lg::ContextMenu& menu, std::vector<lg::ContextMenu::Item> items,
                         lg::Vec2 point, lg::Vec2 viewport, bool dark, lg::Renderer* renderer) {
-    // Size web context menus adaptively to their actual items in both light and dark modes.
+    // Size context menus adaptively to their actual items in both light and dark modes.
     lg::ElementContext appearance{};
     appearance.darkMode = dark;
     applyToolbarMenuStyle(appearance, menu.glassStyle, OverlayMaterial::Menu);
@@ -198,19 +244,12 @@ inline void openWebMenu(lg::ContextMenu& menu, std::vector<lg::ContextMenu::Item
     if (dark) {
         menu.style.indentWidth = .5f;
         menu.style.disabledTextColor = lg::Vec4::hex(0xffffff, .24f);
-    }
-    float width = 178.f;
-    for (auto& item : items) {
-        if (item.isSeparator()) continue;
-        if (dark) item.indentationLevel = 1;
-        if (renderer) {
-            const float label = renderer->measureTextWidth(item.label, menu.style.fontSize, menu.style.fontWeight);
-            width = std::max(width, std::ceil(label) + (item.children.empty() ? 34.f : 52.f));
-        } else {
-            width = std::max(width, float(item.label.size()) * 7.2f + (item.children.empty() ? 34.f : 52.f));
+        for (auto& item : items) {
+            if (!item.isSeparator()) item.indentationLevel = 1;
         }
     }
-    menu.open(point, std::move(items), viewport.x, viewport.y, true, std::min(width, 320.f));
+    const float width = measureContextMenuWidth(menu, items, renderer, 178.f);
+    menu.open(point, std::move(items), viewport.x, viewport.y, true, width);
     menu.style = saved;
 }
 

@@ -1,4 +1,5 @@
 #include "customize_sheet.hpp"
+#include "glass_button_style.hpp"
 #include "safarium_metrics.hpp"
 
 #include <algorithm>
@@ -319,9 +320,7 @@ void CustomizeSheet::drawTile(const ElementContext& c, DrawList& out, Renderer& 
     auto pill = [&](float w, float h) {
         w = std::min(w, r.w - 2);
         Rect b{r.center().x - w / 2, centerY - h / 2, w, h};
-        out.uiOverlayRects.push_back(makeRectCmd(c, b, h / 2,
-            ink(c.darkMode, alpha * (c.darkMode ? .08f : .055f)),
-            ink(c.darkMode, alpha * (c.darkMode ? .14f : .09f)), .5f, {}, 0, 0, clip));
+        drawGlassButtonFace(c, out, b, {}, true, clip, {}, alpha);
         return b;
     };
 
@@ -437,10 +436,7 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
     putTextCmd(c, out, "… or drag the default set into the toolbar.", card_.x + 24, palette_.bottom() + 16,
         13, FontWeight::Semibold, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
     drawDefault(c, out, renderer, defaultStrip_);
-    const Vec4 doneFill = press_.target == Target::done && done_.contains(pointer_) ? Vec4::hex(0x0069D5) : Vec4::hex(0x0A84FF);
-    out.uiOverlayRects.push_back(makeRectCmd(c, done_, 14, doneFill));
-    putTextCmd(c, out, "Done", done_.center().x, done_.center().y, 13, FontWeight::Semibold, Vec4::hex(0xFFFFFF), 1, 2);
-
+    drawGlassCapsuleButton(c, out, done_, "Done", buttonState(c, done_, press_.target == Target::done), true);
 }
 
 void CustomizeSheet::drawDrag(const ElementContext& c, DrawList& out, Renderer& renderer) const {

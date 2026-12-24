@@ -653,11 +653,9 @@ void SafariumApp::drawPrivateLock(const ElementContext& c, DrawList& out, Render
                 privatePassword_.frame.x += std::sin((.36f - privatePasswordShake_) * 70.f) * 10.f * privatePasswordShake_ / .36f;
             privatePassword_.draw(c, out, renderer);
         } else {
-            const bool pressed = privateLockPasswordPressed_ && privateLockAction_.contains(mouse_);
-            const Vec4 fill = dark
-                ? Vec4::rgba(1.f, 1.f, 1.f, (pressed ? 0.22f : 0.14f) * alpha * entrance)
-                : Vec4::hex(pressed ? 0xdadada : 0xececec, alpha * entrance);
-            rect(privateLockAction_, privateLockAction_.h * 0.5f, fill);
+            const DrawList::ScopedOverlayGroup actionGroup(out, DrawList::OverlayLayer::Panel);
+            drawGlassButtonFace(c, out, privateLockAction_, buttonState(c, privateLockAction_, privateLockPasswordPressed_),
+                                true, {}, {}, alpha * entrance);
             putTextCmd(c, out, "Use Password...", privateLockAction_.center().x, privateLockAction_.center().y,
                        13.f * scale, FontWeight::Medium, ink, 1, 2);
         }

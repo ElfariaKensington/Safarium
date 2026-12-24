@@ -33,6 +33,7 @@ struct WebDownloadUpdate {
     bool complete = false;
     bool canceled = false;
     bool paused = false;
+    std::string interruption;
     std::function<void(bool)> setPaused;
     std::function<void()> cancel;
 };
@@ -175,6 +176,7 @@ struct WebTabCallbacks {
     std::function<void(uint64_t id)> onPermissionDismiss;
     std::function<void(const WebFileDialogRequest& req)> onFileDialog;
     std::function<void(bool fullscreen)> onFullscreenChange;
+    std::function<bool()> onFullscreenEscape;
     std::function<void(const NativeVideoEvent& ev)> onNativeVideoEvent;
     std::function<void(bool audible)> onAudioStateChange;
     std::function<void(const std::string& url, OpenDisposition)> onOpenNewTab;
@@ -230,8 +232,8 @@ public:
     virtual bool hasNativeChildView() const { return false; }
     virtual uintptr_t nativeChildViewHandle() const { return 0; }
     virtual bool syncNativeChildView(uintptr_t hostWindowHandle, lg::Rect clipRect, lg::Rect frameRect,
-                                     bool visible, lg::Vec4 pageBg = {}) {
-        (void)hostWindowHandle; (void)clipRect; (void)frameRect; (void)visible; (void)pageBg;
+                                     bool visible, lg::Vec4 pageBg = {}, float presentationScale = 1.f) {
+        (void)hostWindowHandle; (void)clipRect; (void)frameRect; (void)visible; (void)pageBg; (void)presentationScale;
         return false;
     }
     virtual float framePixelStdDev() const = 0;

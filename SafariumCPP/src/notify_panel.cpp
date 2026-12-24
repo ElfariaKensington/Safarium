@@ -468,6 +468,7 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
             for (const auto& value : values) { text(value, x, y + stride / 2, size, weight, color); y += stride; }
         };
         rect(r, 36, Vec4::hex(0xececec), Vec4::rgba(0,0,0,.12f), .75f);
+        dl.beginOverlayGroup(DrawList::OverlayLayer::Panel);
         float y = r.y + 34;
         Rect badge{x, y, 64, 64};
         rect(badge, 16, Vec4::rgba(0,0,0,.02f), Vec4::rgba(0,0,0,.075f), .85f);
@@ -535,14 +536,11 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
                 drawTextField(c, dl, renderer, tc, layout_.interval, interval_, "1", focus_ == Focus::Interval, clip(r), -1, 7, -1, -1, 1, true, "", &pill);
                 const char* label = integer(interval_.text).value_or(1) == 1 ? kUnitsSingular[int(frequencyUnit_)] : kUnitsPlural[int(frequencyUnit_)];
                 PushButtonConfig unitCfg;
-                unitCfg.cornerRadius = 7.f;
+                unitCfg.cornerRadius = -1.f;
                 unitCfg.padX = 8.f;
                 unitCfg.fontSize = 13.5f;
                 unitCfg.fontWeight = FontWeight::Medium;
                 unitCfg.textColor = ink;
-                unitCfg.idleColor = Vec4::rgba(0, 0, 0, .055f);
-                unitCfg.hoverColor = Vec4::rgba(0, 0, 0, .085f);
-                unitCfg.pressedColor = Vec4::rgba(0, 0, 0, .12f);
                 ControlState unitState;
                 unitState.enabled = true;
                 unitState.hovered = layout_.unit.contains(c.mouse);
@@ -577,13 +575,10 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
             layout_.done = {r.right()-94, footerY, 72, 28};
             layout_.cancel = {layout_.done.x-80, footerY, 72, 28};
             const bool enabled = stage_ == Stage::Edit && !trim(promptArea_.value()).empty();
-            const bool cancelPressed = pressed_ == PressTarget::Cancel && layout_.cancel.contains(c.mouse);
-            const bool donePressed = enabled && pressed_ == PressTarget::Done && layout_.done.contains(c.mouse);
-            rect(layout_.cancel, 14, cancelPressed ? Vec4::rgba(0,0,0,.17f) : layout_.cancel.contains(c.mouse) ? Vec4::rgba(0,0,0,.11f) : Vec4::rgba(0,0,0,.075f));
-            rect(layout_.done, 14, donePressed ? Vec4::hex(0x0062cc) : enabled ? Vec4::hex(0x007aff) : Vec4::rgba(0,0,0,.032f));
-            text("Cancel", layout_.cancel.center().x, footerY+14, 13.5f, FontWeight::Medium, ink, 1);
-            text("Done", layout_.done.center().x, footerY+14, 13.5f, FontWeight::Medium,
-                 enabled ? Vec4::hex(0xffffff) : Vec4::rgba(0,0,0,.24f), 1);
+            drawGlassCapsuleButton(c, dl, layout_.cancel, "Cancel",
+                                   buttonState(c, layout_.cancel, pressed_ == PressTarget::Cancel));
+            drawGlassCapsuleButton(c, dl, layout_.done, "Done",
+                                   buttonState(c, layout_.done, pressed_ == PressTarget::Done, enabled), true);
         }
     };
     sheet_.draw(light, out);

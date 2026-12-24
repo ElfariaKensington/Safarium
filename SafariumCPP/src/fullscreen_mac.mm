@@ -1672,7 +1672,8 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     _enterStillCovering = (coverStill != NULL);
     _isFadingOutEnterStill = NO;
 
-    const NSRect picRect = [self contentRectInRoot];
+    const BOOL nativeVideo = _hostedTab && _hostedTab->hasNativeChildView() && self.fillsSourceRect;
+    const NSRect picRect = nativeVideo ? [self fullscreenVideoPictureRectInRootForWindow:win] : [self contentRectInRoot];
     const NSRect localPicRect = NSMakeRect(picRect.origin.x - _zoomView.frame.origin.x,
                                            picRect.origin.y - _zoomView.frame.origin.y,
                                            picRect.size.width,
@@ -1692,7 +1693,9 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         [self configureDynamicRangeOfLayer:_enterStillLayer isHDR:self.enterPlayerStillIsHDR];
         [_enterStillLayer removeAllAnimations];
         [self setStill:coverStill onLayer:_enterStillLayer logicalWidth:NSWidth(localSourceRect)];
-        id destination = _hasEnterPainted ? [self copyFullscreenPlayerStill] : nil;
+        // A native tab animates one video crop. Scale it with the layer bounds.
+        if (nativeVideo) _enterStillLayer.contentsGravity = kCAGravityResizeAspectFill;
+        id destination = !nativeVideo && _hasEnterPainted ? [self copyFullscreenPlayerStill] : nil;
         [self prepareDestinationStill:destination isHDR:NO frame:localSourceRect
                          logicalWidth:NSWidth(localPicRect) above:_enterStillLayer];
         _enterStillLayer.opacity = 1.0f;
@@ -1749,6 +1752,8 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             NSWindow* w = weakWin;
             if (!s || !w || s->_transitionToken != zoomToken || s->_isExiting) return;
             s->_enterAnimationFinished = YES;
+            if (!s->_pendingExitAfterEnter && s->_hasEnterPainted && s->_hostedTab && s->_hostedTab->hasNativeChildView())
+                [s revealLiveContentAfterEnterStill];
             s->_isCustomAnimationActive = YES;
             [w toggleFullScreen:nil];
         }];
@@ -2131,7 +2136,7 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         [self cancelImmediately];
         return;
     }
-    if (_isTransitionInFlight && ![self isShownFullScreen]) {
+    if (_isTransitionInFlight && !_didFinalizeEnter) {
         _pendingExitAfterEnter = YES;
         return;
     }
@@ -2262,7 +2267,9 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         [self restorePresentationOptions];
         showsBrowserBehind = self.browserWindow ? self.browserWindow.isVisible : NO;
     }
-    if (showsBrowserBehind && self.onExitStillAnchored) self.onExitStillAnchored();
+    // The browser slides back underneath the landed frame during a native Space exit.
+    // Hide its copy of the video until the window and the overlay line up.
+    if (self.onExitStillAnchored) self.onExitStillAnchored();
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -2271,6 +2278,8 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     _backdropView.layer.opacity = 1.0f;
     _contentHostView.layer.opacity = 0.0f;
     [self configureDynamicRangeOfLayer:_exitStillLayer isHDR:isHDR];
+    if (!windowedStill && self.fillsSourceRect) _exitStillLayer.contentsGravity = kCAGravityResizeAspectFill;
+    _enterStillLayer.hidden = YES;
     [self setStill:still onLayer:_exitStillLayer logicalWidth:NSWidth(from)];
     [self prepareDestinationStill:windowedStill isHDR:windowedHDR frame:from
                      logicalWidth:NSWidth(to) above:_exitStillLayer];
@@ -2309,8 +2318,9 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         [CATransaction setDisableActions:YES];
         w.opaque = NO;
         w.backgroundColor = NSColor.clearColor;
+        // Keep the backdrop behind the video until AppKit has brought the browser Space back.
         [s->_backdropView.layer removeAnimationForKey:kSXBackdropAnimKey];
-        s->_backdropView.layer.opacity = 0.0f;
+        s->_backdropView.layer.opacity = 1.0f;
         [CATransaction commit];
         [CATransaction flush];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.034 * NSEC_PER_SEC)),
@@ -2578,7 +2588,8 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             _liveWebView.frame = _contentHostView.bounds;
             [_liveWebView syncTabSizeToBounds];
             if (_enterStillCovering) {
-                NSRect picRect = [self contentRectInRoot];
+                NSRect picRect = _hostedTab && _hostedTab->hasNativeChildView() && self.fillsSourceRect
+                    ? [self fullscreenVideoPictureRectInRootForWindow:window] : [self contentRectInRoot];
                 _enterStillLayer.frame = NSMakeRect(picRect.origin.x - _zoomView.frame.origin.x,
                                                     picRect.origin.y - _zoomView.frame.origin.y,
                                                     picRect.size.width, picRect.size.height);
@@ -2624,39 +2635,9 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     _didStartCustomExitAnimation = YES;
     _exitAnimationFinished = NO;
     __weak SXHTMLVideoFullscreenWindowController* weakSelf = self;
-    if (_didPreShrinkExit) {
-        window.opaque = NO;
-        window.backgroundColor = NSColor.clearColor;
-        _transitionToken += 1;
-        const uint64_t token = _transitionToken;
-        const NSTimeInterval fadeDuration = fmax(0.22, duration - 0.10);
-        [CATransaction begin];
-        [CATransaction setAnimationDuration:fadeDuration];
-        [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
-        [CATransaction setCompletionBlock:^{
-            SXHTMLVideoFullscreenWindowController* s = weakSelf;
-            if (!s || s->_transitionToken != token) return;
-            s->_exitAnimationFinished = YES;
-            [s finalizeExitIfReady];
-        }];
-        const float current = _backdropView.layer.presentationLayer
-            ? _backdropView.layer.presentationLayer.opacity
-            : _backdropView.layer.opacity;
-        if (current > 0.001f) {
-            CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
-            SXPreferFullRefreshRate(fade);
-            fade.fromValue = @(current);
-            fade.toValue = @(0.0f);
-            fade.duration = fadeDuration;
-            fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
-            fade.fillMode = kCAFillModeForwards;
-            fade.removedOnCompletion = NO;
-            [_backdropView.layer addAnimation:fade forKey:kSXBackdropAnimKey];
-        }
-        _backdropView.layer.opacity = 0.0f;
-        [CATransaction commit];
-        return;
-    }
+    // The video has already landed. Keep its backdrop opaque until AppKit
+    // finishes moving the desktop Space underneath this window.
+    if (_didPreShrinkExit) return;
 
     NSRect targetRect = [self resolvedSourceScreenRectForWindow:window];
     CATransform3D endTransform = [self transformForFittingContentInScreenRect:targetRect window:window];
@@ -2736,6 +2717,30 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     _isTransitionInFlight = NO;
     _isCustomAnimationActive = NO;
     _didExitFullScreenReceived = YES;
+    if (_didPreShrinkExit && _didStartCustomExitAnimation) {
+        // Fading during the Space switch exposes moving windows and can skip
+        // the last frames of the fade. Reveal the settled desktop instead.
+        const uint64_t token = ++_transitionToken;
+        __weak SXHTMLVideoFullscreenWindowController* weakSelf = self;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [CATransaction setCompletionBlock:^{
+            SXHTMLVideoFullscreenWindowController* s = weakSelf;
+            if (!s || s->_transitionToken != token) return;
+            s->_exitAnimationFinished = YES;
+            [s finalizeExitIfReady];
+        }];
+        CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        SXPreferFullRefreshRate(fade);
+        fade.fromValue = @1.0;
+        fade.toValue = @0.0;
+        fade.duration = kSXRevealFadeDuration;
+        fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        _backdropView.layer.opacity = 0.0f;
+        [_backdropView.layer addAnimation:fade forKey:kSXBackdropAnimKey];
+        [CATransaction commit];
+        return;
+    }
     if (!_didStartCustomExitAnimation) _exitAnimationFinished = YES;
     [self finalizeExitIfReady];
 }
@@ -2897,6 +2902,7 @@ struct FullscreenHost::Impl {
     id exitPlayerStill = nil;
     bool exitPlayerStillIsHDR = false;
     bool launchPending = false;
+    NSTimer* enterFocusTimer = nil;
     uint64_t enterGateToken = 0;
     uint64_t enterGateSlotId = 0;
 
@@ -3178,6 +3184,8 @@ struct FullscreenHost::Impl {
         [placeholderRemovalTimer invalidate];
         placeholderRemovalTimer = nil;
         placeholderTab = nullptr;
+        preEnterSurfaceByTab.erase(placeholderTabSlotId);
+        latestVideoStillByTab.erase(placeholderTabSlotId);
         placeholderTabSlotId = 0;
         CALayer* ph = placeholderLayer;
         enterPlayerStill = nil;
@@ -3478,19 +3486,49 @@ struct FullscreenHost::Impl {
         }
     }
 
+    void restoreEnterFocus() {
+        NSTimer* timer = enterFocusTimer;
+        enterFocusTimer = nil;
+        [timer fire];
+    }
+
+    void focusForFullscreenRequest(WebTab* tab, NSWindow* win) {
+        if (!tab->hasNativeChildView() || !win.isKeyWindow) return;
+        restoreEnterFocus();
+        // Chromium checks native focus when granting fullscreen, even with DOM focus emulation.
+        __weak NSResponder* previous = win.firstResponder;
+        focusMacNativeTabForFullscreen(*tab);
+        __weak NSResponder* temporary = win.firstResponder;
+        if (temporary == previous) return;
+        __weak NSWindow* browser = win;
+        // A rejected request has no OnFullscreenModeChange callback.
+        enterFocusTimer = [NSTimer timerWithTimeInterval:1.0 repeats:NO block:^(NSTimer*) {
+            NSWindow* window = browser;
+            NSResponder* original = previous;
+            if (temporary && window.firstResponder == temporary && original) {
+                [window makeFirstResponder:original];
+                SXFsLog([NSString stringWithFormat:@"restored browser focus=%d", window.firstResponder == original]);
+            }
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:enterFocusTimer forMode:NSRunLoopCommonModes];
+    }
+
     void prepareFullscreenEnter(uint64_t tabSlotId, WebTab* tab) {
-        auto release = [tab] {
+        auto release = [this, tabSlotId, tab](NSWindow* browser) {
+            if (!isHTMLFullscreenActive && (!cb.isSelectedTab || cb.isSelectedTab(tabSlotId)))
+                focusForFullscreenRequest(tab, browser);
             tab->executeJavaScriptInAllFrames("window.__sxProceedEnterFullscreen && window.__sxProceedEnterFullscreen();");
         };
         NSWindow* win = resolveBrowserWindow();
         if (isHTMLFullscreenActive || !win.isVisible || (win.styleMask & NSWindowStyleMaskFullScreen) ||
             (cb.isSelectedTab && !cb.isSelectedTab(tabSlotId))) {
-            release();
+            release(win);
             return;
         }
         auto aliveFlag = alive;
         const uint64_t token = ++enterGateToken;
         enterGateSlotId = tabSlotId;
+        preEnterSurfaceByTab.erase(tabSlotId);
         __weak NSWindow* weakWin = win;
 
         hasSavedSourceLocalRect = false;
@@ -3530,15 +3568,15 @@ struct FullscreenHost::Impl {
                     }
                 });
             }
-            release();
+            release(browser);
         };
 
         // 1:1 Swift SafariWindowController: capture fresh Viz surface + optional HDR window crop BEFORE Blink enters :fullscreen.
         if (tab && tab->hasNativeChildView()) {
             const NSSize hostSize = webLocal.size;
-            tab->captureLiveFrameFast([this, aliveFlag, tabSlotId, hostSize, playerRect, state, finishIfReady](
+            tab->captureLiveFrameFast([this, aliveFlag, token, tabSlotId, hostSize, playerRect, state, finishIfReady](
                 std::shared_ptr<lg::NativeImageSurface> surf, int, int) {
-                if (!aliveFlag->load(std::memory_order_acquire)) return;
+                if (!aliveFlag->load(std::memory_order_acquire) || token != enterGateToken || state->released) return;
                 if (surf && surf->nativeHandle()) {
                     surf->waitReady();
                     id ioSurf = (__bridge id)surf->nativeHandle();
@@ -3701,6 +3739,7 @@ struct FullscreenHost::Impl {
 
     void handleFullscreenModeChange(uint64_t tabSlotId, WebTab* tab, bool fullscreen) {
         if (fullscreen) {
+            restoreEnterFocus();
             if (isHTMLFullscreenActive && fsTabSlotId == tabSlotId) return;
             if (cb.onWillEnterFullscreen) cb.onWillEnterFullscreen();
             isHTMLFullscreenActive = true;
@@ -3795,6 +3834,7 @@ struct FullscreenHost::Impl {
     }
 
     void cancelImmediately() {
+        restoreEnterFocus();
         animToken += 1;
         ++enterGateToken;
         enterGateSlotId = 0;
@@ -3878,6 +3918,7 @@ void FullscreenHost::requestUserExit(WebTab* tab) {
 }
 
 void FullscreenHost::onActiveTabChanged(uint64_t activeSlotId) {
+    impl_->restoreEnterFocus();
     if (!impl_->isHTMLFullscreenActive) return;
     if (impl_->fsController) {
         // Dedicated Space fullscreen: keep playing in its own Space, just show/hide the frosted placeholder
@@ -3904,6 +3945,9 @@ void FullscreenHost::onTabClosing(uint64_t closingSlotId) {
     }
     impl_->lastVideoRectByTab.erase(closingSlotId);
     impl_->sourceFillTabs.erase(closingSlotId);
+    impl_->videoAspectByTab.erase(closingSlotId);
+    impl_->latestVideoStillByTab.erase(closingSlotId);
+    impl_->preEnterSurfaceByTab.erase(closingSlotId);
     if (impl_->placeholderTabSlotId == closingSlotId) {
         impl_->placeholderTab = nullptr;
         impl_->placeholderTabSlotId = 0;

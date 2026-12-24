@@ -135,7 +135,8 @@ class DownloadPopover {
                     items.push_back({"", 0});
                     items.push_back({"Remove From List", Remove});
                 }
-                menu_.open(point, std::move(items), viewport_.x, viewport_.y);
+                const float menuW = measureContextMenuWidth(menu_, items, lastRenderer_);
+                menu_.open(point, std::move(items), viewport_.x, viewport_.y, true, menuW);
             }
             return true;
         }
@@ -274,7 +275,11 @@ class DownloadPopover {
         menu_.tick(dt);
     }
 
+    bool isContextMenuOpen() const { return menu_.isOpen(); }
+    lg::Rect contextMenuBounds() const { return menu_.bounds(); }
+
     void draw(const lg::ElementContext &ctx, lg::DrawList &parent, lg::Renderer &renderer) {
+        lastRenderer_ = &renderer;
         // Reuse the same geometry for hit testing and drawing, including when
         // the window moves to a display with less room beside the anchor.
         rightRoom_ = parent.popupTarget ? std::max(0.f, parent.popupRoom) : 0.f;
@@ -352,7 +357,6 @@ class DownloadPopover {
                 lg::Rect row = visualRowRect(i, key);
                 if (row.bottom() <= body.y || row.y >= body.bottom()) continue;
                 bool selected = selected_ == i;
-                float selT = selected ? 1.f : 0.f;
                 bool active = inProgress(entry);
                 bool showPrimary = hasPrimaryButton(entry);
                 if (selected)
@@ -416,23 +420,22 @@ class DownloadPopover {
                                         lg::FontWeight::Regular, statusColor, 0, labelClip);
                     }
                 }
+                if (selected) out.beginOverlayGroup(lg::DrawList::OverlayLayer::Popover);
                 if (showPrimary) {
                     const char *primarySymbol = active ? "sf:pause.fill" : "sf:play.fill";
                     bool resumeStyle = entry.paused;
                     float hov = (lastHoverId_ == PrimaryBase + i) ? hoverLerp_ : 0.f;
                     float prs = (lastPressId_ == PrimaryBase + i) ? pressLerp_ : 0.f;
-                    drawCircleAction(ctx, out, primaryBtn.center(), primarySymbol, resumeStyle, selT, hov, prs,
-                                     accent, xf, bodyClip);
+                    drawCircleAction(ctx, out, primaryBtn.center(), primarySymbol, resumeStyle, selected, hov, prs, xf, bodyClip);
                 }
                 {
                     float hov = (lastHoverId_ == RevealBase + i) ? hoverLerp_ : 0.f;
                     float prs = (lastPressId_ == RevealBase + i) ? pressLerp_ : 0.f;
-                    drawCircleAction(ctx, out, revealBtn.center(), "sf:magnifyingglass", false, selT, hov, prs,
-                                     accent, xf, bodyClip);
+                    drawCircleAction(ctx, out, revealBtn.center(), "sf:magnifyingglass", false, selected, hov, prs, xf, bodyClip);
                 }
             }
         }
-        if (menu_.isOpen()) menu_.draw(contextMenuAppearance(ctx), out);
+        if (menu_.isOpen()) menu_.draw(contextMenuAppearance(ctx), out, &renderer);
         if (detached)
             for (auto &text : out.texts)
                 text.toolbarCoverage = true;
@@ -480,6 +483,7 @@ class DownloadPopover {
     std::unordered_map<uint32_t, float> rowVisualY_;
     std::unordered_map<uint32_t, float> shownProgress_;
     lg::ContextMenu menu_;
+    lg::Renderer* lastRenderer_ = nullptr;
 
     float computePreferredWidth(lg::Renderer* renderer) const {
         if (entries.empty() && exiting_.empty()) return 292.f;
@@ -610,35 +614,20 @@ class DownloadPopover {
         return inProgress(entry) || entry.paused;
     }
     static void drawCircleAction(const lg::ElementContext &ctx, lg::DrawList &out, lg::Vec2 center, const char *symbol,
-                                 bool resumeStyle, float selT, float hovered, float pressed, lg::Vec4 accent,
+                                 bool resumeStyle, bool selected, float hovered, float pressed,
                                  const lg::PopoverTransform &xf, lg::Vec4 clip) {
-        selT = lg::clampf(selT, 0.f, 1.f);
-        hovered = lg::clampf(hovered, 0.f, 1.f);
-        pressed = lg::clampf(pressed, 0.f, 1.f);
-        auto lc = [](lg::Vec4 a, lg::Vec4 b, float t) -> lg::Vec4 {
-            return {lg::lerpf(a.x, b.x, t), lg::lerpf(a.y, b.y, t), lg::lerpf(a.z, b.z, t), lg::lerpf(a.w, b.w, t)};
-        };
-        lg::Vec4 unselDisc;
-        if (resumeStyle) {
-            const lg::Vec4 base = lg::Vec4::hex(0xff9500);
-            const lg::Vec4 dark = lg::Vec4::hex(0xbf7000);
-            unselDisc = lc(base, dark, pressed);
-        } else if (ctx.darkMode) {
-            const float a = lg::lerpf(lg::lerpf(0.60f, 0.80f, hovered), 0.90f, pressed);
-            unselDisc = lg::Vec4::rgba(1.f, 1.f, 1.f, a);
-        } else {
-            const float a = lg::lerpf(lg::lerpf(0.36f, 0.62f, hovered), 0.75f, pressed);
-            unselDisc = lg::Vec4::rgba(0.f, 0.f, 0.f, a);
-        }
-        lg::Vec4 selDisc = lg::Vec4::rgba(1.f, 1.f, 1.f, lg::lerpf(1.0f, 0.70f, pressed));
-        lg::Vec4 disc = lc(unselDisc, selDisc, selT);
-        lg::drawPopoverRect(ctx, out, xf,
-                        {center.x - kButtonPointSize * 0.5f, center.y - kButtonPointSize * 0.5f, kButtonPointSize,
-                         kButtonPointSize},
-                        kButtonPointSize * 0.5f, disc, clip);
-        lg::Vec4 unselGlyph = ctx.darkMode ? lg::Vec4::hex(0x4c4d52) : lg::Vec4::rgba(1.f, 1.f, 1.f, .96f);
-        lg::drawPopoverText(ctx, out, xf, symbol, center.x, center.y, 7.6f, lg::FontWeight::Bold,
-                        lc(unselGlyph, accent, selT), 1, clip);
+        constexpr float half = kButtonPointSize * .5f;
+        const auto r = xf.rect({center.x - half, center.y - half, kButtonPointSize, kButtonPointSize});
+        if (r.w <= 0 || xf.opacity <= 0) return;
+        const auto tint = resumeStyle ? lg::Vec4::hex(0xff9500) : lg::Vec4{};
+        auto faceCtx = ctx;
+        if (selected) faceCtx.darkMode = true;
+        drawGlassButtonFace(faceCtx, out, r, {}, true, clip, tint, xf.opacity);
+        auto& face = out.glassOverlay.back();
+        face.hoverAmount = ctx.windowActive ? hovered : 0.f;
+        face.pressAmount = ctx.windowActive ? pressed : 0.f;
+        const auto ink = resumeStyle || faceCtx.darkMode ? lg::Vec4::hex(0xffffff) : lg::Vec4::hex(0x333333);
+        lg::drawPopoverText(ctx, out, xf, symbol, center.x, center.y, 7.6f, lg::FontWeight::Bold, ink, 1, clip);
     }
     std::string hoverStatusForRow(int index) const {
         if (!valid(index)) return {};

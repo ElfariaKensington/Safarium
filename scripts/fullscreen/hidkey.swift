@@ -1,5 +1,15 @@
-import CoreGraphics; import Foundation
-let kc = CGKeyCode(Int(CommandLine.arguments[1])!)
-let d = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: true)!; d.post(tap: .cghidEventTap)
-usleep(30000)
-let u = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: false)!; u.post(tap: .cghidEventTap)
+import CoreGraphics
+import Foundation
+
+let key = CGKeyCode(CommandLine.arguments[1])!
+let target = CommandLine.arguments.count > 2 ? Int32(CommandLine.arguments[2])! : nil
+for down in [true, false] {
+    let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)!
+    if let target {
+        event.flags = []
+        event.postToPid(target)
+    } else {
+        event.post(tap: .cghidEventTap)
+    }
+    if down { usleep(30_000) }
+}

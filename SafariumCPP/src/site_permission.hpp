@@ -1,5 +1,5 @@
 #pragma once
-#include "elements.hpp"
+#include "glass_button_style.hpp"
 #include <utility>
 
 namespace safarium {
@@ -221,6 +221,8 @@ public:
             drawCheckbox(c,out,theme,check_.x,check_.y,suppression_->checked,suppression_->title,
                          {check_.x,check_.y,check_.w,check_.h},nullptr,state,false,true,checkProgress);
         }
+        out.beginOverlayGroup(DrawList::OverlayLayer::Alert);
+        const Vec4 buttonClip{box.x, box.y, width, h};
         for (auto& b : buttons_) b = {};
         if (multi3) {
             for (int i = 0; i < multiCount; ++i) {
@@ -231,10 +233,7 @@ public:
                 state.hovered = r.contains(c.mouse) && c.windowActive;
                 state.pressed = state.hovered && down_ == i;
                 const bool primary = i == 0 && actions_[i].role == AlertActionRole::Default;
-                auto bg = primary ? (state.pressed ? theme.accentBlueClicked : theme.accentBlue)
-                                  : (state.pressed ? theme.borderedClicked : theme.borderedIdle);
-                drawPushButton(c, out, r, actions_[i].title, bg, primary ? Vec4::hex(0xffffff) : theme.textPrimary,
-                               {box.x, box.y, width, h}, true, 14, nullptr, state);
+                drawGlassCapsuleButton(c, out, r, actions_[i].title, state, primary, true, buttonClip);
             }
         } else {
             float w = stack || single ? inner : (inner-8)/2;
@@ -245,11 +244,7 @@ public:
                 state.focused = focus_ == i && c.windowActive;
                 state.hovered = r.contains(c.mouse) && c.windowActive;
                 state.pressed = state.hovered && down_ == i;
-                auto bg = i ? (state.pressed ? theme.accentBlueClicked : theme.accentBlue)
-                            : (state.pressed ? theme.borderedClicked : theme.borderedIdle);
-                const auto& label = actions_[1-i].title;
-                drawPushButton(c,out,r,label,bg,i ? Vec4::hex(0xffffff) : theme.textPrimary,
-                               {box.x,box.y,width,h},true,14,nullptr,state);
+                drawGlassCapsuleButton(c, out, r, actions_[1-i].title, state, i == 1, true, buttonClip);
             }
         }
     }

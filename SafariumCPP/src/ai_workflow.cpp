@@ -246,13 +246,10 @@ void SafariumApp::drawDescribedBanner(const ElementContext& c,DrawList& out,cons
         putTextCmd(c,out,describedInstallError_.empty()?subtitle:describedInstallError_,x,r.y+37,11.5f,
                    FontWeight::Regular,describedInstallError_.empty()?tc.textSecondary:Vec4::hex(0xff3b30),0,1,{x,r.y,width,r.h});
     }
-    ControlState editSt{}, saveSt{};
-    editSt.hovered = describedBannerEdit_.contains(c.mouse);
-    editSt.pressed = editSt.hovered && describeBannerPress_ == 2;
-    saveSt.hovered = describedBannerSave_.contains(c.mouse);
-    saveSt.pressed = saveSt.hovered && describeBannerPress_ == 1;
-    drawPushButton(c,out,describedBannerEdit_,"Edit",tc.borderedIdle,tc.textPrimary,{},false,14,nullptr,editSt);
-    drawPushButton(c,out,describedBannerSave_,describedInstallResult_?"Saving…":"Save",tc.accentBlue,Vec4::hex(0xffffff),{},false,14,nullptr,saveSt);
+    drawGlassCapsuleButton(c, out, describedBannerEdit_, "Edit",
+                           buttonState(c, describedBannerEdit_, describeBannerPress_ == 2));
+    drawGlassCapsuleButton(c, out, describedBannerSave_, describedInstallResult_ ? "Saving…" : "Save",
+                           buttonState(c, describedBannerSave_, describeBannerPress_ == 1, !describedInstallResult_), true);
 }
 bool SafariumApp::describePanelInput(const InputEvent& e) {
     if(!describeSheet_.isOpen())return false;
@@ -337,6 +334,7 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
         dl.uiOverlayRects.push_back(makeRectCmd(
             c, r, 24.f, Vec4::hex(0xfbfbfb), Vec4::rgba(0,0,0,.10f), .75f,
             Vec4::rgba(0,0,0,.14f), 18.f, 6.f));
+        dl.beginOverlayGroup(DrawList::OverlayLayer::Panel);
         describeCategoryRects_={};describeExampleRects_={};describeBack_=describeSettingsButton_={};
         const float footerTop=r.bottom()-60.75f;
         fill({r.x,footerTop,r.w,.75f},0,Vec4::rgba(0,0,0,.08f));
@@ -345,7 +343,7 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
         float x=r.x+28.f,w=r.w-56.f,y=r.y+30.f;
         if(describeSubmitted_||describeCategory_>=0) {
             describeBack_={r.x+22.f,r.y+16.f,36.f,36.f};
-            fill(describeBack_,18.f,describeBack_.contains(c.mouse)&&!describedGeneration_?Vec4::rgba(0,0,0,.06f):Vec4{},Vec4::rgba(0,0,0,.11f),1.f);
+            drawGlassButtonFace(c, dl, describeBack_, buttonState(c, describeBack_, c.pointerDown, !describedGeneration_), true);
             text("sf:chevron.left",describeBack_.center().x,describeBack_.center().y,13.5f,FontWeight::Semibold,
                  describedGeneration_?Vec4::rgba(0,0,0,.28f):Vec4::hex(0x242424),1);
         }
@@ -375,9 +373,8 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 float yy=describePrompt_.frame.bottom()+18.f;
                 for(auto& line:wrap(renderer,describeError_,r.w-44.f,12.f)){text(line,r.x+22.f,yy,12.f,FontWeight::Regular,Vec4::hex(0x8a3030));yy+=16.f;}
                 describeSettingsButton_={r.x+22.f,yy+8.f,120.f,26.f};
-                const auto before=dl.glassOverlay.size();
-                drawGlassButton(c,dl,describeSettingsButton_,"AI Settings…",{},GlassVariant::ControlPill,{},ink,{},true);
-                safarium::applyGlassButtonWhiteTint(c,dl,before,true);
+                drawGlassCapsuleButton(c, dl, describeSettingsButton_, "AI Settings…",
+                                       buttonState(c, describeSettingsButton_, c.pointerDown));
             }
         }else if(describeCategory_<0){
             text("Describe an Extension",x,y+12.f,23.f,FontWeight::Bold,ink);
@@ -451,11 +448,9 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
             describePrompt_.draw(c,dl,renderer);
         }
         const bool ready=!describedGeneration_&&nonempty(describePrompt_.value());
-        fill(describeCancel_,15.f,describeCancel_.contains(c.mouse)?Vec4::rgba(0,0,0,.11f):Vec4::rgba(0,0,0,.08f));
-        fill(describeNext_,15.f,ready?Vec4::hex(0x007aff):Vec4::rgba(0,0,0,.036f));
-        text("Cancel",describeCancel_.center().x,describeCancel_.center().y,13.5f,FontWeight::Medium,ink,1);
-        text(describeSubmitted_?"Create":"Next",describeNext_.center().x,describeNext_.center().y,13.5f,FontWeight::Medium,
-             ready?Vec4::hex(0xffffff):Vec4::rgba(0,0,0,.24f),1);
+        drawGlassCapsuleButton(c, dl, describeCancel_, "Cancel", buttonState(c, describeCancel_, c.pointerDown));
+        drawGlassCapsuleButton(c, dl, describeNext_, describeSubmitted_ ? "Create" : "Next",
+                               buttonState(c, describeNext_, c.pointerDown, ready), true);
     };
     describeSheet_.draw(light,out);
     describeSheet_.content={};

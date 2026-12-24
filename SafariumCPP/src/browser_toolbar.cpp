@@ -1652,7 +1652,8 @@ void BrowserToolbar::context(Hit h, bool alternate) {
         items = {{"Manage Extension…"}};
         items.front().action = [this, i = h.i] { send(Action::ManageExtension, i); };
         if (prepareExtensionMenu) prepareExtensionMenu(h.i, items);
-        menu_.open(mouse_, std::move(items), width_, height_, true, 155);
+        const float extW = safarium::measureContextMenuWidth(menu_, items, lastRenderer_);
+        menu_.open(mouse_, std::move(items), width_, height_, true, extW);
         return;
     }
     if (h.part == Part::Tab || h.part == Part::Close || h.part == Part::Page || h.part == Part::Reload ||
@@ -1694,7 +1695,8 @@ void BrowserToolbar::context(Hit h, bool alternate) {
         ContextMenu::Item customize{"Customize Toolbar…", 0, true};
         customize.action = [this] { send(Action::CustomizeToolbar, -1); };
         items = {std::move(customize)};
-        menu_.open(mouse_, std::move(items), width_, height_, true, 162.f);
+        const float custW = safarium::measureContextMenuWidth(menu_, items, lastRenderer_);
+        menu_.open(mouse_, std::move(items), width_, height_, true, custW);
         return;
     } else {
         items = {{"Back", Back, canGoBack},
@@ -1703,7 +1705,8 @@ void BrowserToolbar::context(Hit h, bool alternate) {
                  {},
                  {"Copy Address", Copy, !tabs[selected].address.empty()}};
     }
-    menu_.open(mouse_, std::move(items), width_, height_);
+    const float ctxW = safarium::measureContextMenuWidth(menu_, items, lastRenderer_);
+    menu_.open(mouse_, std::move(items), width_, height_, true, ctxW);
 }
 void BrowserToolbar::command(int id) {
     int i = menuTab_;
@@ -1830,7 +1833,8 @@ void BrowserToolbar::activate(Hit h) {
             std::vector<ContextMenu::Item> items = {{"New Tab", New}, {}};
             for (int i = 0; i < int(tabs.size()); ++i)
                 items.push_back({tabs[i].title, TabBase + i});
-            menu_.open({side_.frame.x, 47}, std::move(items), width_, height_, false);
+            const float sideW = safarium::measureContextMenuWidth(menu_, items, lastRenderer_, 120.f, 280.f);
+            menu_.open({side_.frame.x, 47}, std::move(items), width_, height_, false, sideW);
         }
         break;
     case Part::LeftTools:
@@ -1868,10 +1872,12 @@ void BrowserToolbar::activate(Hit h) {
             const float anchorX = h.part == Part::DistractionBadge ? distractionBadgeX(ui, hasIndicator) : ui.page;
             menu_.openPopover({std::floor(anchorX), 41}, pageItems, width_, height_, 244);
             menu_.style = previousStyle;
-        } else
-            menu_.open({standaloneAddress() ? tabRect(selected).x : tabRect(selected).right() - 220, 47},
-                       {{"Reload Page", Reload}, {"Edit Address", Edit}, {"Copy Address", Copy}}, width_, height_,
-                       false);
+        } else {
+            std::vector<ContextMenu::Item> pageFallback = {{"Reload Page", Reload}, {"Edit Address", Edit}, {"Copy Address", Copy}};
+            const float fbW = safarium::measureContextMenuWidth(menu_, pageFallback, lastRenderer_);
+            menu_.open({standaloneAddress() ? tabRect(selected).x : tabRect(selected).right() - fbW, 47},
+                       std::move(pageFallback), width_, height_, false, fbW);
+        }
         break;
     case Part::Audio:
         if (onAction) onAction(Action::Audio, h.i);
@@ -2077,7 +2083,9 @@ bool BrowserToolbar::input(const InputEvent &e) {
         if (standaloneAddress() && (h.part == Part::Tab || h.part == Part::Page || h.part == Part::Reload)) {
             menuTrigger_ = {};
             menuTab_ = selected;
-            menu_.open(mouse_, {{"Edit Address", Edit}, {"Copy Address", Copy, !tabs[selected].address.empty()}}, width_, height_);
+            std::vector<ContextMenu::Item> addrItems{{"Edit Address", Edit}, {"Copy Address", Copy, !tabs[selected].address.empty()}};
+            const float addrW = safarium::measureContextMenuWidth(menu_, addrItems, lastRenderer_);
+            menu_.open(mouse_, std::move(addrItems), width_, height_, true, addrW);
         } else context(h, e.alt);
         updateButtonTracking(0);
         return true;
@@ -3576,6 +3584,7 @@ void BrowserToolbar::drawWindowLights(const ElementContext& c, DrawList& out) co
 
 void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, const ElementContext* sidebarContext,
                           std::optional<bool> darkWindow) {
+    lastRenderer_ = &renderer;
     updateButtonTracking(0);
     const auto firstText = out.texts.size();
     if (editing_ && active_ && (hover_.part == Part::Editor || down_.part == Part::Editor)) out.textCursor = true;
@@ -3625,7 +3634,7 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
     if (menu_.anchored() || menu_.isAnimatingClose())
         safarium::applyToolbarMenuStyle(menuContext, menu_.glassStyle, safarium::OverlayMaterial::Menu);
     else if (menu_.isOpen())
-        menuContext = safarium::contextMenuAppearance(overlay);
+        menuContext = safarium::contextMenuAppearance(c.darkMode ? c : overlay);
     if (recentMenu_ && menu_.isOpen() && out.popupTarget && menu_.bounds().right() > width_ - 1) {
         DrawList &popup = *out.popupTarget;
         popup.popupFrame = menu_.bounds().inset(-52);

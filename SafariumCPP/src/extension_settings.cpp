@@ -180,7 +180,7 @@ bool SafariumApp::extensionSettingsInput(const InputEvent& ev) {
     if (ev.type == InputEvent::MouseUp && extensionAddPressed_) {
         extensionAddPressed_ = false;
         if (extensionAddRow_.contains(point)) {
-            addExtensionsMenu_.open({extensionAddRow_.x + 8, extensionAddRow_.bottom() + 4}, {
+            std::vector<ContextMenu::Item> addItems = {
                 {"Chrome Web Store…", 1},
                 {"Describe Extension…", 4, !privateMode_ && WebEngine::shared().isAvailable()},
                 {"", 0},
@@ -190,7 +190,10 @@ bool SafariumApp::extensionSettingsInput(const InputEvent& ev) {
                 {"Load Unpacked Extension…", 2},
                 {"Install .crx / .zip Extension…", 3}
 #endif
-            }, vpW_, vpH_, true);
+            };
+            const float addMenuW = measureContextMenuWidth(addExtensionsMenu_, addItems, rendererRef_);
+            addExtensionsMenu_.open({extensionAddRow_.x + 8, extensionAddRow_.bottom() + 4},
+                                    std::move(addItems), vpW_, vpH_, true, addMenuW);
         }
         return true;
     }

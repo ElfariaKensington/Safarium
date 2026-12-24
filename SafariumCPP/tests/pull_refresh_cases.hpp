@@ -190,20 +190,38 @@ inline void runPullRefreshTests() {
             send(0, Phase::Ended, 1.02, top);
             check(send(-6, Phase::MomentumBegan, 1.03, top).kind == Kind::passThrough, "Scroll momentum reaches the page");
         }
-        pull.step(1.04);
-        check(pull.isScrollingDuringRefresh() && near(pull.overscrollOffset(), 64, .25f),
-              "Refresh gap stays reserved while scrolling continues");
+        check(near(pull.overscrollOffset(), 64, .25f), "Scroll handoff keeps the current gap");
+        auto petals = [&](double time) {
+            pull.step(time);
+            frame.clear();
+            pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF));
+            check(frame.images.size() == 1 && frame.backdropRects.size() == 1 &&
+                  pull.displayState().kind == Display::spinning && pull.isScrollingDuringRefresh(),
+                  "Spinner stays visible as the gap recedes");
+            const auto& call = frame.images.front();
+            check(near(call.frame.center().y, 80 + pull.overscrollOffset() * .5f, .51f),
+                  "Receding petals stay centered");
+            const auto pixels = call.image.pixels();
+            const int w = call.image.width();
+            int visible = 0;
+            for (int i = 0; i < PullRefreshController::spokeCount; ++i) {
+                const float angle = pull.displayState().rotationRadians + i * .7853981634f;
+                const int x = int(w * (.5f + std::sin(angle) / 3));
+                const int y = int(w * (.5f - std::cos(angle) / 3));
+                if (pixels[(y * w + x) * 4 + 3]) ++visible;
+            }
+            return visible;
+        };
+        const int full = petals(1.04), middle = petals(1.15), last = petals(1.25);
+        check(full == 8 && middle < full && last > 0 && last < middle,
+              "Spinning petals recede one by one as the gap closes");
         pull.step(2);
-        check(pull.isScrollingDuringRefresh() && near(pull.overscrollOffset(), 64, .25f) && reloads == 1,
-              "Scrolling retains the refresh gap until loading finishes");
-        frame.clear();
-        pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF));
-        check(frame.images.size() == 1 && frame.images[0].style.layer == lg::ImageLayer::Backdrop &&
-              frame.backdropRects.size() == 1, "Spinner draws inside the reserved gap");
+        check(!pull.isActive() && !pull.isScrollingDuringRefresh() && pull.overscrollOffset() == 0 &&
+              pull.displayState().kind == Display::hidden && reloads == 1,
+              "Scrolling closes the gap without waiting for the network");
         pull.notifyPageLoadingStateChanged(false, 2.1);
-        pull.step(2.11);
         pull.step(3);
-        check(!pull.isActive(), "Pinned spinner dismisses when the load finishes");
+        check(!pull.isActive(), "Late load completion cannot reopen the gap");
         reset();
     }
 

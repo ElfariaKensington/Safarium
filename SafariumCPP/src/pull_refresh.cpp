@@ -144,22 +144,23 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
     const bool atTop = metrics.atTop && liveY <= 1 && !innerUp;
     notifyScrollY(liveY);
 
-    // Release the page for scrolling and keep the reserved spinner gap
-    // until the load completes.
+    // Hand the entire scroll to the page. The gap closes independently of
+    // the network load and keeps its current height on the handoff frame.
     if (phase_ == Phase::refreshing || phase_ == Phase::dismissing) {
-        const bool scrollContent = event.dy < -.01f || std::abs(event.dx) > std::max(.01f, std::abs(event.dy)) ||
+        const bool vertical = std::abs(event.dy) >= std::abs(event.dx);
+        const bool scrollDown = vertical && event.dy < -.01f;
+        const bool scrollContent = scrollDown || std::abs(event.dx) > std::max(.01f, std::abs(event.dy)) ||
                                    (!atTop && std::abs(event.dy) > .01f);
-        if (phase_ == Phase::refreshing && (scrollingDuringRefresh_ || scrollContent)) {
-            if (!scrollingDuringRefresh_) {
-                scrollingDuringRefresh_ = true;
-                recoilStart_ = std::max(holdOffsetY, offset_);
-                recoilTime_ = now;
-                recoilToHold_ = true;
-            }
-            fingersDown_ = owning_ = awaitingDirection_ = false;
+        if (scrollDown) {
+            scrollingDuringRefresh_ = true;
+            if (phase_ == Phase::refreshing) beginDismiss();
+        }
+        if (phase_ == Phase::refreshing && scrollContent) {
+            // Horizontal movement releases the pull without hiding the spinner.
+            endTouchGesture(now);
             return {};
         }
-        if (phase_ == Phase::dismissing && (scrollingDuringRefresh_ || scrollContent || delegated_)) {
+        if (phase_ == Phase::dismissing && (scrollingDuringRefresh_ || delegated_ || scrollContent)) {
             owning_ = awaitingDirection_ = dismissedThisGesture_ = recoilToHold_ = false;
             const bool ended = event.phase == Scroll::Ended || event.phase == Scroll::Cancelled ||
                                event.phase == Scroll::MomentumEnded;
@@ -534,6 +535,7 @@ void PullRefreshController::step(double now) {
             // between the toolbar and the returning page.
             auto state = spinningState(now - triggeredAt_);
             state.opacity = std::min(1.f, next / holdOffsetY);
+            if (scrollingDuringRefresh_) state.progress = state.opacity;
             state.shiftUp = centerOffsetBelowToolbar * (1.f - state.opacity);
             state.popScale = std::min(state.popScale, 2 * (centerOffsetBelowToolbar - state.shiftUp) / spinnerSize);
             setVisual(next, state);
@@ -569,7 +571,9 @@ void PullRefreshController::updateSpinnerImage(bool lightInk) {
     for (int s = 0; s < spokeCount; ++s) {
         const float angle = float(2 * pi * s / spokeCount) + display_.rotationRadians;
         axes[s] = {std::sin(angle), -std::cos(angle)};
-        const float relative = display_.kind == DisplayState::Kind::pulling ? spokeRelativeAlpha(s, display_.progress) : 1;
+        const float relative = display_.kind == DisplayState::Kind::pulling
+            ? spokeRelativeAlpha(s, display_.progress)
+            : clampf(display_.progress * spokeCount - s, 0.f, 1.f);
         opacities[s] = relative * display_.opacity * peak;
     }
     for (int y = 0; y < pixels; ++y) {

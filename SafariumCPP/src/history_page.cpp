@@ -155,14 +155,15 @@ void SafariumApp::openHistoryContextMenu(const std::string& id,Vec2 point) {
     std::vector<ContextMenu::Item> items;
     if(id.starts_with("url:")) items={{"Open",1},{"Open in New Tab",2},{"Copy Address",3},{},{"Delete",4}};
     else if(id.starts_with("day:")) items={{"Delete All Items in Group",4}};
-    if(!items.empty()) historyMenu_.open(point,std::move(items),vpW_,vpH_,true);
+    if(!items.empty()) openWebMenu(historyMenu_, std::move(items), point, {vpW_, vpH_}, darkMode_, rendererRef_);
 }
 
 bool SafariumApp::historyPageInput(const InputEvent& ev) {
     using E=InputEvent;
     if(historyMenu_.isOpen()) {
         int action=historyMenu_.input(ev);
-        if(action==1||action==2) openHistorySelection({historyContextId_},action==2);
+        if(action==1) openHistorySelection({historyContextId_},false);
+        else if(action==2) openBackgroundTab(urlFromId(historyContextId_));
         else if(action==3) setClipboardText(urlFromId(historyContextId_));
         else if(action==4) removeHistorySelection(historyOutline_.selectedRowIds());
         return true;
@@ -253,11 +254,8 @@ void SafariumApp::drawHistoryPage(const ElementContext& ctx,DrawList& out,Render
     historySearchRect_={cb.right()-210,center-12,190,24};
     historyClearBtnRect_={historySearchRect_.x-122,center-12,112,24};
     const bool enabled=!historyStore_.entries().empty();
-    auto button=ctx.darkMode?Vec4::hex(0xffffff,.12f):Vec4::hex(0xebebeb);
-    if(historyClearPressed_&&historyClearBtnRect_.contains(ctx.mouse)) button=tc.borderedClicked;
-    auto text=ctx.darkMode?Vec4::hex(0xffffff,.92f):Vec4::hex(0x242424);
-    if(!enabled) text.w*=.42f;
-    drawPushButton(ctx,out,historyClearBtnRect_,"Clear History...",button,text,clip,false,12);
+    drawGlassCapsuleButton(ctx, out, historyClearBtnRect_, "Clear History...",
+                           buttonState(ctx, historyClearBtnRect_, historyClearPressed_, enabled), false, false, clip);
 
     TextFieldConfig cfg;
     cfg.useGlassSurface=true;
