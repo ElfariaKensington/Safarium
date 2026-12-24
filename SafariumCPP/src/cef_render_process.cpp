@@ -798,6 +798,7 @@ public:
                                    role === 'dialog' || role === 'alertdialog' || ariaModal;
                   const isFixedLayer = cs.position === 'fixed' || !!(hostCs && hostCs.position === 'fixed') || isDialog;
                   if (!isFixedLayer) continue;
+)JS" R"JS(
                   const ident = `${el.tagName} ${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ` +
                                 `${host ? host.tagName : ''} ${host ? (host.id || '') : ''} ${host && typeof host.className === 'string' ? host.className : ''}`;
                   const hasModalHint = modalHintRe.test(ident);
@@ -943,6 +944,7 @@ public:
                 }
                 return [lo >>> 0, hi >>> 0];
               }
+)JS" R"JS(
               let cachedFixedMaskLo = 0, cachedFixedMaskHi = 0, fixedMaskDirty = true;
               let lastFixedMaskY = -1e9, lastFixedMaskAt = -1e9;
               function emit() {

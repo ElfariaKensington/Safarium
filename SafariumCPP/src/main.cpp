@@ -39,8 +39,9 @@ int main(int argc, char** argv) {
     safarium::installBrowserFullscreenToolbarHandling();
     SafariumStartFirstLaunchPermissions();
 #endif
+    auto lifecycle = app.configureNativeApplication();
     app.openInitialTabs(true);
-    const int status = lg::runPlatformApp(app, app.configureNativeApplication());
+    const int status = lg::runPlatformApp(app, std::move(lifecycle));
     lg::clearApplicationMenuBar();
     lg::setNotificationActivationCallback({});
     app.closeWebTabs();

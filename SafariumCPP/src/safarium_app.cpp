@@ -13,6 +13,7 @@
 #include "extension_runtime_mac.hpp"
 #include "site_permission_mac.hpp"
 #include "web_scroller_mac.hpp"
+#include "cef_surface_mac.hpp"
 extern "C" void SafariumExtensionPopupSize(const char*, int*, int*, bool);
 #endif
 #include "tab_drop_window.hpp"
@@ -156,14 +157,18 @@ uint64_t slotTopEdgeKey(const SafariumApp* app, uint64_t slotId, uint64_t navRev
 
 Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f,
                      int dirtyMinY = 0, uint64_t slotKey = 0,
-                     bool allowCachedDuringGesture = false) {
+                     bool allowCachedDuringGesture = false,
+                     std::span<const uint8_t> preReadRgba = {}) {
     if (pull >= toolbarRevealDistance) return background;
     if (!frame || frame.width() <= 0 || frame.height() <= 0) return background;
     const int width = frame.width();
     const int height = std::min(frame.height(), 12);
+    const size_t neededBytes = size_t(width) * size_t(height) * 4u;
     static thread_local std::vector<uint8_t> topRows;
     std::span<const uint8_t> pixels;
-    if (frame.hasNativeSurface() || frame.hasNativeBGRAStorage()) {
+    if (preReadRgba.size() >= neededBytes) {
+        pixels = preReadRgba;
+    } else if (frame.hasNativeSurface() || frame.hasNativeBGRAStorage()) {
         static thread_local uint64_t sampledRevision = 0;
         static thread_local uint64_t sampledSlotKey = 0;
         static thread_local int sampledWidth = 0;
@@ -3199,6 +3204,7 @@ void SafariumApp::answerFileDialog(const std::vector<std::string>& paths) {
 WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
     WebTabCallbacks cbs;
     cbs.displayWindow = [this] { return tabWindowHandle_; };
+    cbs.preferNativeChild = (profile_ && profile_->nativeLifecycle && auxiliaryWindow_ == AuxiliaryWindow::None);
     cbs.privateMode = privateMode_;
     cbs.initialDarkMode = darkMode_;
     cbs.onFrameReady = [this] { wakeDisplay(); };
@@ -8746,9 +8752,14 @@ void SafariumApp::applyAddressSuggestionAutoFill(int index, bool explicitMove) {
     if (index < 0 || index >= int(addressRows_.size())) {
         if (!addressUserTyped_.empty()) {
             const bool isUrl = queryLooksLikeDirectURL(addressUserTyped_);
-            bar_.setAddressCompletion(addressUserTyped_, addressUserTyped_.size(),
-                                      isUrl ? std::string{} : searchSuffix, false,
-                                      {}, isUrl ? "sf:globe" : "sf:magnifyingglass");
+            if (explicitMove) {
+                bar_.setAddressCompletion(addressUserTyped_, addressUserTyped_.size(),
+                                          isUrl ? std::string{} : searchSuffix, false,
+                                          {}, isUrl ? "sf:globe" : "sf:magnifyingglass");
+            } else {
+                bar_.setAddressVisualHint(isUrl ? std::string{} : searchSuffix,
+                                          {}, isUrl ? "sf:globe" : "sf:magnifyingglass");
+            }
         } else {
             bar_.clearAddressCompletion();
         }
@@ -8800,17 +8811,23 @@ void SafariumApp::applyAddressSuggestionAutoFill(int index, bool explicitMove) {
 
     const size_t matchBytes = caseInsensitivePrefixBytes(candidate, addressUserTyped_);
     if (!explicitMove) {
-        // Initial typing: auto-fill Top Hit URL completions when prefix-matched;
-        // otherwise keep the user's exact typed query with ghost hint.
-        if (!isSearch && item.kind == SuggestionKind::TopHit && matchBytes > 0 && !addressSuppressAutoTopHit_) {
+        const bool caretAtEnd = !bar_.addressHasSelection() && bar_.addressCaretByte() == addressUserTyped_.size();
+        // Initial typing at end of field: auto-fill Top Hit URL completions when a suffix exists;
+        // otherwise preserve the user's exact caret/scroll state and only update the visual hint.
+        if (caretAtEnd && !isSearch && item.kind == SuggestionKind::TopHit &&
+            matchBytes > 0 && candidate.size() > matchBytes && !addressSuppressAutoTopHit_) {
             std::string display = addressUserTyped_ + candidate.substr(matchBytes);
             bar_.setAddressCompletion(std::move(display), addressUserTyped_.size(),
                                       std::move(suffix), true, std::move(iconArt), std::move(symbol));
         } else {
+            if (!caretAtEnd || (!isSearch && item.kind == SuggestionKind::TopHit &&
+                                (addressSuppressAutoTopHit_ || matchBytes == 0))) {
+                addressSelected_ = -1;
+            }
             const bool isUrl = queryLooksLikeDirectURL(addressUserTyped_);
-            bar_.setAddressCompletion(addressUserTyped_, addressUserTyped_.size(),
-                                      isSearch ? searchSuffix : suffix, false,
-                                      iconArt, iconArt ? std::string{} : (isUrl ? "sf:globe" : "sf:magnifyingglass"));
+            bar_.setAddressVisualHint(isSearch ? searchSuffix : std::move(suffix),
+                                      std::move(iconArt),
+                                      iconArt ? std::string{} : (isUrl ? "sf:globe" : "sf:magnifyingglass"));
         }
         return;
     }
@@ -8828,6 +8845,8 @@ void SafariumApp::applyAddressSuggestionAutoFill(int index, bool explicitMove) {
 }
 
 void SafariumApp::updateAddressSuggestions(const std::string& text) {
+    if (!addressUserTyped_.empty() && text.size() < addressUserTyped_.size())
+        addressSuppressAutoTopHit_ = true;
     addressQuery_ = text;
     addressUserTyped_ = text;
     addressRows_.clear();
@@ -8883,7 +8902,8 @@ void SafariumApp::updateAddressSuggestions(const std::string& text) {
                 }
             }
         }
-        if (addressSuppressAutoTopHit_ && addressRows_[0].item.kind == SuggestionKind::TopHit) {
+        const bool caretAtEnd = !bar_.addressHasSelection() && bar_.addressCaretByte() == text.size();
+        if (!caretAtEnd || (addressSuppressAutoTopHit_ && addressRows_[0].item.kind == SuggestionKind::TopHit)) {
             addressSelected_ = -1;
             applyAddressSuggestionAutoFill(-1, false);
         } else {
@@ -9843,10 +9863,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const bool zooming = pinch_.active() || slot.pinchMetricsPending || slot.viewport.pinching;
             const bool skipTopReadback = zooming || scale < 0.999f || overshoot_.returning;
             const int slotDirtyMinY = (slot.tab && slot.frame.hasNativeSurface()) ? slot.tab->lastPaintDirtyMinY() : 0;
-            Vec4 chromeColor = webFullscreen_ ? pageBg
-                : webTopEdgeColor(slot.frame, pageBg, 0.f, slotDirtyMinY,
-                                  slotTopEdgeKey(this, slot.slotId, slot.navigationRevision),
-                                  skipTopReadback);
+            Vec4 chromeColor = pageBg;
+            bool hasDocumentChromeColor = false;
+            std::span<const uint8_t> preReadTopPixels;
             const size_t chromeIndex = out.backdropRects.size();
             const bool drawChrome = !webFullscreen_ && webR.y > 1.f && scale >= 0.99f;
             if (drawChrome)
@@ -9857,7 +9876,11 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const bool underToolbar = !webFullscreen_ && webR.y == chromeBottom() - underlap;
             const bool preserveOverlayChrome = !webFullscreen_ && slot.viewport.viewportOverlay &&
                 slot.overlayChrome.hasSaved && slot.overlayChrome.navigation == slot.navigationRevision;
-            if (settingsStore_.data().refractiveGlassToolbar) {
+            const float activeVpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
+            const bool useZoomGlassBacking = settingsStore_.data().refractiveGlassToolbar &&
+                                             (zooming || activeVpScale > 1.005f);
+            if (!settingsStore_.data().refractiveGlassToolbar) toolbarGlassBacking_.reset();
+            if (useZoomGlassBacking) {
                 if (toolbarHistory_.width) toolbarHistory_ = {};
                 if (toolbarZoomSource_.page) toolbarZoomSource_ = {};
                 if (!preserveOverlayChrome && underToolbar && !slot.failure.error()) {
@@ -9875,7 +9898,6 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     toolbarGlassBacking_.updateAndDraw(slot.frame, bp, out);
                 }
             } else {
-            toolbarGlassBacking_.reset();
             auto& history = toolbarHistory_;
             const int depth = int(std::round(webR.y * 2));
             auto& source = toolbarZoomSource_;
@@ -10027,12 +10049,14 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                         std::memcpy(previous, pixels.data(), ahead * stride);
                 }
                 history.paintRevision = revision;
+                preReadTopPixels = pixels;
                 const float seam = webR.y + shiftY;
                 const float uncovered = seam - visibleRows * .5f;
                 if (!source.page && uncovered > 0.f && count >= history.offset) {
                     const auto* origin = visibleRows ? rows + (depth - visibleRows) * stride : pixels.data();
                     chromeColor = documentTopColors(origin, width, visibleRows ? visibleRows : pixelHeight,
                                                     pageBg, 0.f, history.headerColors);
+                    hasDocumentChromeColor = true;
                     auto edge = st;
                     edge.clipRect = {webR.x, 0.f, webR.w, uncovered};
                     out.drawImage(history.headerColors, {webR.x, 0.f, frameWidth, uncovered}, edge);
@@ -10067,6 +10091,11 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             }
             } // !refractiveGlassToolbar
             if (!webFullscreen_) {
+                if (!hasDocumentChromeColor) {
+                    chromeColor = webTopEdgeColor(slot.frame, pageBg, 0.f, slotDirtyMinY,
+                                                  slotTopEdgeKey(this, slot.slotId, slot.navigationRevision),
+                                                  skipTopReadback, preReadTopPixels);
+                }
                 const auto resolved = slot.overlayChrome.resolve(
                     {chromeColor.x, chromeColor.y, chromeColor.z, chromeColor.w},
                     slot.navigationRevision, slot.viewport.y, slot.viewport.viewportOverlay, notificationTime());
@@ -10079,11 +10108,28 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             // Only a negative bounce can carry live pixels above the web
             // bounds. Keep the document clipped to the moving Find bar otherwise.
             const float clipTop = underToolbar && shiftY < 0.f ? 0.f : webR.y;
-            st.clipRect = {webR.x, clipTop, webR.w, webR.bottom() - clipTop};
-            out.drawImage(slot.frame, {webR.x + (overshootAnchor_.x-webR.x)*(1-scale),
-                                       webR.y + shiftY
-                                           + (overshootAnchor_.y-webR.y)*(1-scale),
-                                       frameWidth*scale, frameHeight*scale}, st);
+            const Rect frameClip{webR.x, clipTop, webR.w, webR.bottom() - clipTop};
+            const Rect frameDest{webR.x + (overshootAnchor_.x-webR.x)*(1-scale),
+                                 webR.y + shiftY
+                                     + (overshootAnchor_.y-webR.y)*(1-scale),
+                                 frameWidth*scale, frameHeight*scale};
+            st.clipRect = {frameClip.x, frameClip.y, frameClip.w, frameClip.h};
+#ifdef __APPLE__
+            if (slot.tab && slot.tab->hasNativeChildView() && tabWindowHandle_ != 0) {
+                const float punchLeft = std::max(frameClip.x, frameDest.x);
+                const float punchTop = std::max(frameClip.y, frameDest.y);
+                const float punchRight = std::min(frameClip.right(), frameDest.right());
+                const float punchBot = std::min(frameClip.bottom(), frameDest.bottom());
+                const Rect punchRect{punchLeft, punchTop,
+                                     std::max(0.f, punchRight - punchLeft),
+                                     std::max(0.f, punchBot - punchTop)};
+                if (slot.tab->syncNativeChildView(tabWindowHandle_, frameClip, frameDest,
+                                                  punchRect.w > 0.5f && punchRect.h > 0.5f)) {
+                    out.underlayPunchoutRect = punchRect;
+                }
+            }
+#endif
+            out.drawImage(slot.frame, frameDest, st);
             if (!webFullscreen_ && pullRefresh_.isActive()) {
                 pullRefresh_.draw(ctx, out, webR, chromeColor, false);
             }
@@ -10095,6 +10141,37 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
     // Clean native page backdrop while CEF paints its first frame
     Vec4 pageBg = ctx.darkMode ? Vec4::hex(0x161618) : Vec4::hex(0xFFFFFF);
     out.backdropRects.push_back(makeRectCmd(ctx, {webR.x, 0.f, webR.w, vpH_}, 0.0f, pageBg));
+#ifdef __APPLE__
+    if (bar_.selected >= 0 && bar_.selected < (int)webTabs_.size()) {
+        auto& slot = webTabs_[bar_.selected];
+        if (slot.tab && slot.tab->hasNativeChildView() && tabWindowHandle_ != 0 && !slot.failure.error()) {
+            const bool blocked = bar_.menuOpen() || bar_.downloads.isOpen() || sidebarMenu_.isOpen() ||
+                favoritesMenu_.isOpen() || historyMenu_.isOpen() || startMenu_.isOpen() ||
+                webContextMenu_.isOpen() || shareMenu_.isOpen() || privacyPopoverOpen_ ||
+                websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 ||
+                notifyPanel_.isOpen() || customizeSheet_.isOpen() || settingsSheetOpen_ ||
+                privacySheetOpen_ || tabOverviewOpen_ || bar_.editing();
+            if (!blocked && webR.contains(mouse_)) out.cursorShape = slot.cursorShape;
+            const float scale = webFullscreen_ ? 1.f : std::min(1.f, overshoot_.value);
+            const float shiftY = webFullscreen_ ? 0.f : pullRefresh_.overscrollOffset() + elastic_.overscrollY();
+            const Rect frameClip = webR;
+            const Rect frameDest{webR.x + (overshootAnchor_.x - webR.x) * (1.f - scale),
+                                 webR.y + shiftY + (overshootAnchor_.y - webR.y) * (1.f - scale),
+                                 webR.w * scale, webR.h * scale};
+            const float punchLeft = std::max(frameClip.x, frameDest.x);
+            const float punchTop = std::max(frameClip.y, frameDest.y);
+            const float punchRight = std::min(frameClip.right(), frameDest.right());
+            const float punchBot = std::min(frameClip.bottom(), frameDest.bottom());
+            const Rect punchRect{punchLeft, punchTop,
+                                 std::max(0.f, punchRight - punchLeft),
+                                 std::max(0.f, punchBot - punchTop)};
+            if (slot.tab->syncNativeChildView(tabWindowHandle_, frameClip, frameDest,
+                                              punchRect.w > 0.5f && punchRect.h > 0.5f)) {
+                out.underlayPunchoutRect = punchRect;
+            }
+        }
+    }
+#endif
     if (!webFullscreen_ && pullRefresh_.isActive()) pullRefresh_.draw(ctx, out, webR, pageBg);
 }
 
@@ -11471,6 +11548,25 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     out.clear();
     out.backdrop.viewportW = vpW_;
     out.backdrop.viewportH = vpH_;
+#ifdef __APPLE__
+    if (tabWindowHandle_ == 0 && profile_ && profile_->nativeLifecycle && auxiliaryWindow_ == AuxiliaryWindow::None) {
+        if (const auto win = focusedTabWindow()) {
+            tabWindowHandle_ = win;
+        } else {
+            const auto wins = orderedTabWindows();
+            if (wins.size() == 1) tabWindowHandle_ = wins.front();
+        }
+    }
+    struct ScopedMacUnderlaySync {
+        DrawList& dl;
+        uintptr_t winHandle;
+        ~ScopedMacUnderlaySync() {
+            if ((dl.underlayPunchoutRect.w <= 0.f || dl.underlayPunchoutRect.h <= 0.f) && winHandle != 0) {
+                hideMacNativeWebUnderlay(winHandle);
+            }
+        }
+    } macUnderlayGuard{out, tabWindowHandle_};
+#endif
 
     ThemeColors tc = makeThemeColors(darkMix_.value >= 0.5f);
     ElementContext ctx{};

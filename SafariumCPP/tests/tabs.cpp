@@ -2468,6 +2468,71 @@ int main() {
                               std::abs(glassTab->hdrRestingRimStrength - defaultTab->hdrRestingRimStrength) < .001f,
                               "Active tab HDR resting sheen, rim, and exposure in Glass mode match Default mode identically");
                     }
+
+                    // 8) Address bar mid-URL editing preserves caret byte offset without jumping to end.
+                    {
+                        BrowserToolbar editBar;
+                        editBar.tabs = {{"Repo", "https://example.org/user/repo"}};
+                        editBar.selected = 0;
+                        editBar.layout(1120, 760);
+                        editBar.focusAddress();
+
+                        auto sendKey = [&](uint32_t kc) {
+                            auto ev = InputEvent::signal(InputEvent::KeyDown);
+                            ev.keyCode = kc;
+                            (void)editBar.input(ev);
+                        };
+                        auto sendText = [&](std::string s) {
+                            auto ev = InputEvent::signal(InputEvent::KeyDown);
+                            ev.text = std::move(s);
+                            (void)editBar.input(ev);
+                        };
+
+                        // Collapse full selection to end, then step 5 chars left (before "/repo", byte 24).
+                        sendKey(KeyCode::RightArrow);
+                        for (int i = 0; i < 5; ++i) sendKey(KeyCode::LeftArrow);
+                        check(editBar.addressCaretByte() == 24,
+                              "Moving 5 chars left from end of URL places caret right before /repo");
+
+                        // Updating visual suggestion hint must never touch editText or caret position.
+                        editBar.setAddressVisualHint("https://example.org/user/repository");
+                        check(editBar.addressCaretByte() == 24 && editBar.addressEditorText() == "https://example.org/user/repo",
+                              "setAddressVisualHint keeps mid-URL caret and user text untouched");
+
+                        // Typing mid-URL advances caret by 1 byte each keystroke even with visual hints refreshing.
+                        sendText("s");
+                        editBar.setAddressVisualHint("https://example.org/users/repository");
+                        check(editBar.addressCaretByte() == 25 && editBar.addressEditorText() == "https://example.org/users/repo",
+                              "Mid-URL typing inserts at caret without jumping to the end");
+
+                        // Backspace mid-URL deletes before caret and preserves mid-URL caret.
+                        sendKey(KeyCode::Backspace);
+                        editBar.setAddressVisualHint("https://example.org/user/repository");
+                        check(editBar.addressCaretByte() == 24 && editBar.addressEditorText() == "https://example.org/user/repo",
+                              "Mid-URL Backspace keeps caret in place");
+
+                        // ForwardDelete mid-URL deletes after caret ('/') and keeps caret at byte 24.
+                        sendKey(KeyCode::ForwardDelete);
+                        editBar.setAddressVisualHint("https://example.org/userrepo");
+                        check(editBar.addressCaretByte() == 24 && editBar.addressEditorText() == "https://example.org/userrepo",
+                              "Mid-URL ForwardDelete deletes next character without jumping caret");
+
+                        // TopHit completion when typing at end + LeftArrow collapse + mid-word insert.
+                        editBar.tabs[0].address = "";
+                        editBar.focusAddress();
+                        sendText("ex");
+                        editBar.setAddressCompletion("example.org", 2);
+                        check(editBar.addressEditorText() == "example.org",
+                              "TopHit completion appends selected suffix when typing at end");
+                        sendKey(KeyCode::LeftArrow);
+                        editBar.setAddressVisualHint("example.org");
+                        check(editBar.addressCaretByte() == 2,
+                              "LeftArrow collapses TopHit selection to start of suffix without re-selecting");
+                        sendText("-");
+                        editBar.setAddressVisualHint("ex-ample.org");
+                        check(editBar.addressCaretByte() == 3 && editBar.addressEditorText() == "ex-ample.org",
+                              "Typing after collapsing TopHit inserts mid-string rather than jumping to end");
+                    }
                 }
             }
         }

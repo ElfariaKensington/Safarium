@@ -1357,9 +1357,15 @@ void BrowserToolbar::setAddressCompletion(std::string fullText, size_t selectFro
     const size_t selStart = std::min(selectFromByte, edit_.text.size());
     edit_.selAnchor = selStart;
     edit_.caret = edit_.text.size();
-    edit_.scrollX = 0.f;
+    if (selStart == 0) edit_.scrollX = 0.f;
     if (!suffixSelected && selStart == edit_.text.size()) edit_.lastEditTime = time_;
     addressCompletion = {std::move(suffix), suffixSelected, std::move(iconOverride), std::move(symbolOverride)};
+}
+
+void BrowserToolbar::setAddressVisualHint(std::string suffix,
+                                          ToolbarArtwork iconOverride,
+                                          std::string symbolOverride) {
+    addressCompletion = {std::move(suffix), false, std::move(iconOverride), std::move(symbolOverride)};
 }
 
 void BrowserToolbar::scrollAddressRowIntoView(float rowTop, float rowBottom) {

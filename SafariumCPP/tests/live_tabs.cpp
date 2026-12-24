@@ -127,7 +127,48 @@ static bool exerciseAddressBar() {
         !BookmarksStore().isBookmarked(url)) return false;
     type("cancel the edit");
     key(KeyCode::Escape);
-    return !bar.editing() && bar.tabs[1].address == "http://localhost:8080/api";
+    if (bar.editing() || bar.tabs[1].address != "http://localhost:8080/api") return false;
+
+    // Regression: mid-URL editing & TopHit Backspace suppression through SafariumApp::onInput.
+    app.historyStore().recordVisit("https://code.example.org/org/project", "Org Project");
+    app.historyStore().recordVisit("https://code.example.org/org-v2/project-extra", "Org Project V2");
+    app.bookmarksStore().addBookmark("Docs Guide", "https://docs.example.org/guide/getting-started", "Favorites");
+
+    auto typeRaw = [&](const char* ch) {
+        auto ev = InputEvent::signal(InputEvent::KeyDown);
+        ev.text = ch;
+        app.onInput(ev);
+    };
+
+    // (a) TopHit suffix auto-fills when typing prefix at end, and single Backspace deletes suffix without re-appending it.
+    bar.focusAddress();
+    typeRaw("docs");
+    if (bar.addressEditorText() != "docs.example.org/guide/getting-started") return false;
+    key(KeyCode::Backspace);
+    if (bar.addressEditorText() != "docs" || bar.addressCaretByte() != 4) return false;
+    key(KeyCode::Return);
+    if (bar.editing() || bar.tabs[1].address != "https://kagi.com/search?q=docs") return false;
+
+    // (b) Mid-URL editing (typing + Backspace + Return) never jumps caret to the end.
+    app.navigateActiveTab("https://code.example.org/org/project");
+    bar.focusAddress();
+    key(KeyCode::RightArrow); // collapse initial selectAll to end (byte 36)
+    for (int i = 0; i < 8; ++i) key(KeyCode::LeftArrow); // before "/project" (byte 28)
+    if (bar.addressCaretByte() != 28) return false;
+    typeRaw("-");
+    if (bar.addressCaretByte() != 29 || bar.addressEditorText() != "https://code.example.org/org-/project") return false;
+    typeRaw("v");
+    if (bar.addressCaretByte() != 30 || bar.addressEditorText() != "https://code.example.org/org-v/project") return false;
+    typeRaw("2");
+    if (bar.addressCaretByte() != 31 || bar.addressEditorText() != "https://code.example.org/org-v2/project") return false;
+    key(KeyCode::Backspace);
+    key(KeyCode::Backspace);
+    key(KeyCode::Backspace);
+    if (bar.addressCaretByte() != 28 || bar.addressEditorText() != "https://code.example.org/org/project") return false;
+    typeRaw("2");
+    if (bar.addressCaretByte() != 29 || bar.addressEditorText() != "https://code.example.org/org2/project") return false;
+    key(KeyCode::Return);
+    return !bar.editing() && bar.tabs[1].address == "https://code.example.org/org2/project";
 }
 
 static int exerciseNestedScrolling(SafariumApp& app, const fs::path& page, Renderer& renderer) {
@@ -2200,12 +2241,13 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
                            "height:240px;background:repeating-linear-gradient(#1376ed,#ed5213 8px,#1376ed 16px)'");
     if (!scrollAndPaint(2100) || !until([&] { return hasBlueRow(1512, 2); }))
         return fail("Unseen artwork did not reach the toolbar");
+    const int glassStripHeight = int(2 * (Metrics::kToolbarHeight - toolbarGlassUnderlap));
     auto sharpReflection = [&] {
         for (const auto& call : draw().images) {
-            if (call.image.width() != 2400 || call.image.height() != stripHeight) continue;
+            if (call.image.width() != 2400 || call.image.height() != glassStripHeight) continue;
             const auto px = call.image.pixels();
             int low = 255, high = -255;
-            for (int row = 0; row < stripHeight; ++row) {
+            for (int row = 0; row < glassStripHeight; ++row) {
                 const int i = (row * 2400 + 1200) * 4;
                 const int chroma = int(px[i+2]) - px[i];
                 low = std::min(low, chroma);

@@ -7,6 +7,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #include "fullscreen_controller.hpp"
+#include "cef_surface_mac.hpp"
 #include "json_lite.hpp"
 #include "video_script.hpp"
 
@@ -583,6 +584,7 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
 @implementation SXFullscreenLiveWebView {
     IOSurfaceRef _surfaces[2];
     std::shared_ptr<lg::NativeImageSurface> _nativeFrame;
+    uintptr_t _attachedNativeContainer;
     int _surfW;
     int _surfH;
     int _nextIndex;
@@ -613,7 +615,35 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
 }
 
 - (void)dealloc {
+    if (_attachedNativeContainer != 0) {
+        safarium::detachMacNativeTabContainerFromFullscreenView(_attachedNativeContainer, (__bridge void*)self);
+        _attachedNativeContainer = 0;
+    }
     [self clearSurfaces];
+}
+
+- (void)setTab:(safarium::WebTab* _Nullable)tab {
+    if (_tab == tab) {
+        if (_attachedNativeContainer != 0) {
+            safarium::attachMacNativeTabContainerToFullscreenView(_attachedNativeContainer, (__bridge void*)self);
+        }
+        return;
+    }
+    if (_attachedNativeContainer != 0) {
+        safarium::detachMacNativeTabContainerFromFullscreenView(_attachedNativeContainer, (__bridge void*)self);
+        _attachedNativeContainer = 0;
+    }
+    _tab = tab;
+    _lastSentW = 0;
+    _lastSentH = 0;
+    _lastSentScale = 0.0f;
+    if (_tab && _tab->hasNativeChildView()) {
+        _attachedNativeContainer = _tab->nativeChildViewHandle();
+        if (_attachedNativeContainer != 0) {
+            [self clearSurfaces];
+            safarium::attachMacNativeTabContainerToFullscreenView(_attachedNativeContainer, (__bridge void*)self);
+        }
+    }
 }
 
 - (void)clearSurfaces {
@@ -652,7 +682,7 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
 }
 
 - (void)presentNativeFrame:(std::shared_ptr<lg::NativeImageSurface>)frame {
-    if (!_tab || !frame || !frame->nativeHandle()) return;
+    if (!_tab || _attachedNativeContainer != 0 || _tab->hasNativeChildView() || !frame || !frame->nativeHandle()) return;
     frame->waitReady();
     // The CEF pool owns this copy already. Give Core Animation that IOSurface
     // directly instead of reading every pixel back to the CPU and uploading it again.
@@ -661,7 +691,7 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
 }
 
 - (void)presentBGRAFrame:(const uint8_t*)bgra width:(int)width height:(int)height {
-    if (!_tab || !bgra || width <= 0 || height <= 0) return;
+    if (!_tab || _attachedNativeContainer != 0 || _tab->hasNativeChildView() || !bgra || width <= 0 || height <= 0) return;
     _nativeFrame.reset();
     [self ensureSurfacesForWidth:width height:height];
     IOSurfaceRef surface = _surfaces[_nextIndex];
@@ -700,6 +730,9 @@ static uint32_t SXMapCefModifiers(NSEventModifierFlags flags) {
 
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
+    if (_attachedNativeContainer != 0) {
+        safarium::attachMacNativeTabContainerToFullscreenView(_attachedNativeContainer, (__bridge void*)self);
+    }
     [self syncTabSizeToBounds];
 }
 
@@ -2964,7 +2997,9 @@ struct FullscreenHost::Impl {
                 if (!matched && abs(sw - targetWpx) <= 4 && abs(sh - targetHpx) <= 4) {
                     matched = YES;
                 }
-                if (matched && (now - started) >= 0.12) {
+                if (tab->hasNativeChildView() && matched && (now - started) >= 0.06) {
+                    nonBlank = true;
+                } else if (matched && (now - started) >= 0.12) {
                     std::vector<uint8_t> bgra;
                     int bw = 0, bh = 0;
                     if (tab->copyCurrentFrameBGRA(bgra, bw, bh) &&
@@ -3027,7 +3062,8 @@ struct FullscreenHost::Impl {
         };
         ctrl.copyWindowedPlayerStill = ^id {
             if (!aliveFlag->load(std::memory_order_acquire) || placeholderTabSlotId != tabSlotId ||
-                !hasSavedSourceLocalRect || CACurrentMediaTime() - windowedPlayerResizeAt < 0.034) return nil;
+                !hasSavedSourceLocalRect || (tab && tab->hasNativeChildView()) ||
+                CACurrentMediaTime() - windowedPlayerResizeAt < 0.034) return nil;
             NSWindow* browser = resolveBrowserWindow();
             if (!browser) return nil;
             const NSRect webLocal = webContentAppKitRectInWindow(browser);

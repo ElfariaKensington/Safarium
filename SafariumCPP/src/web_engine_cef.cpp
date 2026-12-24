@@ -10,6 +10,7 @@
 #include "json_lite.hpp"
 #include "safarium_web_fonts.hpp"
 #if defined(__APPLE__)
+#include <dispatch/dispatch.h>
 #include "cef_surface_mac.hpp"
 #include "extension_runtime_mac.hpp"
 #include "include/cef_client.h"
@@ -863,6 +864,8 @@ public:
         if (process_type.empty()) {
 #ifdef __APPLE__
             command_line->AppendSwitch("use-mock-keychain");
+            command_line->AppendSwitch("enable-smooth-scrolling");
+            command_line->AppendSwitchWithValue("overscroll-history-navigation", "0");
 #elif defined(__linux__)
             // LiquidGlassCPP hosts an X11/XWayland window; Chromium's Ozone/Wayland
             // windowless OSR ignores GetScreenInfo().device_scale_factor and paints at 1x.
@@ -880,6 +883,7 @@ public:
             command_line->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
             command_line->AppendSwitchWithValue("enable-features", "ThirdPartyStoragePartitioning,PartitionedCookies");
             command_line->AppendSwitchWithValue("disable-features", "PrivacySandboxAdsAPIsOverride,BrowsingTopics,InterestGroupStorage,Fledge,AttributionReportingCrossAppWeb,ConversionMeasurement,OptimizationHints,InterestFeedContentSuggestions,FedCm");
+            command_line->AppendSwitchWithValue("enable-blink-features", "CSSVideoDynamicRangeMediaQueries");
             command_line->AppendSwitchWithValue("disable-blink-features", "FedCm,WebShare,DocumentPictureInPictureAPI");
             // Load persisted MV3 extensions so chrome-extension://<id>/ popups get full chrome.* APIs
 #ifdef __APPLE__
@@ -1603,7 +1607,46 @@ private:
     IMPLEMENT_REFCOUNTING(FaviconDownload);
 };
 
+#if defined(__APPLE__)
+static std::vector<uint8_t> decodeBase64Bytes(std::string_view input) {
+    static const int8_t lut[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    std::vector<uint8_t> out;
+    out.reserve((input.size() * 3) / 4);
+    uint32_t val = 0;
+    int valb = -8;
+    for (unsigned char c : input) {
+        const int8_t d = lut[c];
+        if (d < 0) {
+            if (d == -2) break;
+            continue;
+        }
+        val = (val << 6) | uint32_t(d);
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(uint8_t((val >> valb) & 0xFFu));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+static dispatch_queue_t macSnapshotDecodeQueue() {
+    static dispatch_queue_t q = dispatch_queue_create("com.safarium.backdrop-decode", DISPATCH_QUEUE_SERIAL);
+    return q;
+}
+#endif
+
 class SafariumCefClient : public CefClient,
+                          public CefDevToolsMessageObserver,
                           public CefLifeSpanHandler,
                           public CefRenderHandler,
                           public CefDisplayHandler,
@@ -1636,7 +1679,101 @@ public:
         }
         // A rejected creation request never receives OnBeforeClose.
         if (!closed_) --outstandingBrowsers;
+#if defined(__APPLE__)
+        snapshotObserverReg_ = nullptr;
+        if (nativeContainer_) {
+            destroyMacNativeTabContainer(nativeContainer_);
+            nativeContainer_ = 0;
+        }
+#endif
     }
+
+    bool OnDevToolsMessage(CefRefPtr<CefBrowser>, const void*, size_t) override { return false; }
+    void OnDevToolsEvent(CefRefPtr<CefBrowser>, const CefString&, const void*, size_t) override {}
+    void OnDevToolsMethodResult(CefRefPtr<CefBrowser>, int message_id, bool success,
+                                const void* result, size_t result_size) override {
+#if defined(__APPLE__)
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (message_id == 0 || message_id != pendingSnapshotCmdId_) return;
+            pendingSnapshotCmdId_ = 0;
+            snapshotInFlight_ = false;
+        }
+        if (!success || !result || result_size == 0 || detached_.load(std::memory_order_acquire)) return;
+        std::string payload(static_cast<const char*>(result), result_size);
+        const std::string key = "\"data\":\"";
+        const size_t pos = payload.find(key);
+        if (pos == std::string::npos) return;
+        const size_t start = pos + key.size();
+        const size_t end = payload.find('"', start);
+        if (end == std::string::npos || end <= start) return;
+        std::string b64 = payload.substr(start, end - start);
+        CefRefPtr<SafariumCefClient> self(this);
+        dispatch_async(macSnapshotDecodeQueue(), ^{
+            if (self->detached_.load(std::memory_order_acquire)) return;
+            auto encoded = decodeBase64Bytes(b64);
+            if (encoded.empty()) return;
+            CefSurfaceStats stats{};
+            auto surface = self->surfacePool_.decodeEncodedImageToSurface(
+                encoded.data(), encoded.size(), true, stats);
+            if (!surface || stats.width <= 0 || stats.height <= 0) return;
+            WebTab::FrameObserver observer;
+            {
+                std::lock_guard<std::mutex> lk(self->mu_);
+                self->pendingDirtyMinY_ = 0;
+                self->pendingSurface_ = surface;
+                self->pendingPixels_.clear();
+                self->pendingW_ = stats.width;
+                self->pendingH_ = stats.height;
+                self->frameDirty_ = true;
+                self->lastFrameStdDev_ = stats.stdDev;
+                if (stats.hasBand) {
+                    self->headingBandMeanLum_ = stats.bandMean;
+                    self->headingBandMaxLum_ = stats.bandMax;
+                    self->headingBandMinLum_ = stats.bandMin;
+                    self->hasHeadingBandSample_ = true;
+                }
+                if (stats.stdDev > 2.0f) self->hasCapturedBackgroundFrame_ = true;
+                observer = self->frameObserver_;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->detached_.load(std::memory_order_acquire)) return;
+                if (observer) observer(nullptr, stats.width, stats.height, surface);
+                if (self->callbacks_.onFrameReady) self->callbacks_.onFrameReady();
+            });
+        });
+#else
+        (void)message_id; (void)success; (void)result; (void)result_size;
+#endif
+    }
+
+#if defined(__APPLE__)
+    void setNativeContainer(uintptr_t handle) { nativeContainer_ = handle; }
+    uintptr_t nativeContainer() const { return nativeContainer_; }
+
+    void requestNativeBackdropSnapshot() {
+        if (!nativeContainer_ || detached_.load(std::memory_order_acquire)) return;
+        CefRefPtr<CefBrowser> b;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (snapshotInFlight_ || !browser_) return;
+            b = browser_;
+            snapshotInFlight_ = true;
+        }
+        if (!b || !b->GetHost()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            snapshotInFlight_ = false;
+            return;
+        }
+        auto params = CefDictionaryValue::Create();
+        params->SetString("format", "jpeg");
+        params->SetInt("quality", 82);
+        const int id = b->GetHost()->ExecuteDevToolsMethod(0, "Page.captureScreenshot", params);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (id > 0) pendingSnapshotCmdId_ = id;
+        else snapshotInFlight_ = false;
+    }
+#endif
 
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
     CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
@@ -1715,6 +1852,11 @@ public:
             heightPt_ = h;
             scaleFactor_ = scale;
         }
+#if defined(__APPLE__)
+        if (nativeContainer_) {
+            resizeMacNativeTabContainer(nativeContainer_, w, h);
+        }
+#endif
         if (auto b = browser()) {
             b->GetHost()->NotifyScreenInfoChanged();
             b->GetHost()->WasResized();
@@ -1808,6 +1950,13 @@ public:
 
     void getDisplayedFrameSize(int& outWidthPx, int& outHeightPx) const {
         std::lock_guard<std::mutex> lk(mu_);
+#if defined(__APPLE__)
+        if (nativeContainer_) {
+            outWidthPx = std::max(1, static_cast<int>(std::lround(widthPt_ * scaleFactor_)));
+            outHeightPx = std::max(1, static_cast<int>(std::lround(heightPt_ * scaleFactor_)));
+            return;
+        }
+#endif
         outWidthPx = pendingW_;
         outHeightPx = pendingH_;
     }
@@ -1901,6 +2050,9 @@ public:
 
     void detachCallbacks() {
         detached_.store(true, std::memory_order_release);
+#if defined(__APPLE__)
+        snapshotObserverReg_ = nullptr;
+#endif
         cancelPermissionRequests();
         CefRefPtr<CefJSDialogCallback> jsCb;
         CefRefPtr<CefFileDialogCallback> fileCb;
@@ -2170,10 +2322,12 @@ public:
                 deferredBlankStdDev_ = 0.0f;
             }
         }
+        bool active = false;
         if (browser && callbacks_.backgroundCheck) {
             browser->GetHost()->SetAudioMuted(true);
         } else if (browser) {
-            bool active = true, everActive = true, uMuted = false;
+            active = true;
+            bool everActive = true, uMuted = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 active = tabActive_;
@@ -2192,7 +2346,16 @@ public:
             pushBackgroundMediaGate(browser);
         }
         if (browser) {
-#ifdef __linux__
+#ifdef __APPLE__
+            if (nativeContainer_ && browser->GetHost()) {
+                syncMacNativeTabChildView(nativeContainer_);
+                snapshotObserverReg_ = browser->GetHost()->AddDevToolsMessageObserver(this);
+                auto fp = CefDictionaryValue::Create();
+                fp->SetBool("enabled", active);
+                browser->GetHost()->ExecuteDevToolsMethod(0, "Emulation.setFocusEmulationEnabled", fp);
+                browser->GetHost()->NotifyScreenInfoChanged();
+            }
+#elif defined(__linux__)
             browser->GetHost()->NotifyScreenInfoChanged();
             browser->GetHost()->WasResized();
 #endif
@@ -2210,6 +2373,11 @@ public:
         }
 #ifdef __APPLE__
         extensions::registerBrowser(browser->GetIdentifier(), false);
+        snapshotObserverReg_ = nullptr;
+        if (nativeContainer_) {
+            destroyMacNativeTabContainer(nativeContainer_);
+            nativeContainer_ = 0;
+        }
 #endif
         setInspectedCacheDisabled(false);
         cancelPermissionRequests();
@@ -2388,10 +2556,22 @@ public:
     }
 
     bool GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& screen_info) override {
+        (void)browser;
+        uintptr_t winHandle = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (callbacks_.displayWindow) winHandle = callbacks_.displayWindow();
+        }
+#if defined(__APPLE__)
+        const bool hdrDisplay = macWindowDisplaySupportsHDR(winHandle);
+#else
+        (void)winHandle;
+        const bool hdrDisplay = false;
+#endif
         std::lock_guard<std::mutex> lk(mu_);
         screen_info.device_scale_factor = scaleFactor_;
-        screen_info.depth = 32;
-        screen_info.depth_per_component = 8;
+        screen_info.depth = hdrDisplay ? 30 : 32;
+        screen_info.depth_per_component = hdrDisplay ? 10 : 8;
         screen_info.is_monochrome = false;
         screen_info.rect = CefRect(0, 0, widthPt_, heightPt_);
         screen_info.available_rect = CefRect(0, 0, widthPt_, heightPt_);
@@ -3384,6 +3564,15 @@ public:
                 }
             }
             if (shouldCaptureBg) requestBackgroundSnapshot();
+#if defined(__APPLE__)
+            else if (nativeContainer_) {
+                CefRefPtr<SafariumCefClient> self(this);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(40 * NSEC_PER_MSEC)),
+                               dispatch_get_main_queue(), ^{
+                    self->requestNativeBackdropSnapshot();
+                });
+            }
+#endif
         }
     }
 
@@ -3900,6 +4089,12 @@ private:
     }
 
     void requestBackgroundSnapshot() {
+#if defined(__APPLE__)
+        if (nativeContainer_) {
+            requestNativeBackdropSnapshot();
+            return;
+        }
+#endif
         CefRefPtr<CefBrowser> b;
         bool active = false;
         {
@@ -3989,6 +4184,10 @@ private:
     float deferredBlankStdDev_ = 0.0f;
 #if defined(__APPLE__)
     CefMacSurfacePool surfacePool_;
+    uintptr_t nativeContainer_ = 0;
+    CefRefPtr<CefRegistration> snapshotObserverReg_;
+    int pendingSnapshotCmdId_ = 0;
+    bool snapshotInFlight_ = false;
 #endif
     std::atomic<bool> pinchInteractionActive_{false};
     float lastFrameStdDev_ = 0.0f;
@@ -4359,6 +4558,18 @@ public:
     void getDisplayedFrameSize(int& outWidthPx, int& outHeightPx) const override {
         client_->getDisplayedFrameSize(outWidthPx, outHeightPx);
     }
+#if defined(__APPLE__)
+    bool hasNativeChildView() const override { return client_->nativeContainer() != 0; }
+    uintptr_t nativeChildViewHandle() const override { return client_->nativeContainer(); }
+    bool syncNativeChildView(uintptr_t hostWindowHandle, lg::Rect clipRect, lg::Rect frameRect, bool visible) override {
+        if (const auto c = client_->nativeContainer()) {
+            return syncMacNativeTabContainer(c, hostWindowHandle,
+                                             clipRect.x, clipRect.y, clipRect.w, clipRect.h,
+                                             frameRect.x, frameRect.y, frameRect.w, frameRect.h, visible);
+        }
+        return false;
+    }
+#endif
     float framePixelStdDev() const override {
         return client_->frameStdDev();
     }
@@ -4482,6 +4693,64 @@ public:
 
     void sendKeyEvent(int keyCode, uint32_t charCode, bool isDown, uint32_t modifiers, int nativeKeyCode = 0) override {
         if (auto b = client_->browser()) {
+#if defined(__APPLE__)
+            if (hasNativeChildView() && b->GetHost()) {
+                int cdpMods = 0;
+                if (modifiers & EVENTFLAG_ALT_DOWN)     cdpMods |= 1;
+                if (modifiers & EVENTFLAG_CONTROL_DOWN) cdpMods |= 2;
+                if (modifiers & EVENTFLAG_COMMAND_DOWN) cdpMods |= 4;
+                if (modifiers & EVENTFLAG_SHIFT_DOWN)   cdpMods |= 8;
+                const bool shifted = (modifiers & EVENTFLAG_SHIFT_DOWN) != 0;
+                const char* keyName = nullptr;
+                const char* codeName = nullptr;
+                const char* editCmd = nullptr;
+                switch (keyCode) {
+                    case 0x08: keyName = "Backspace";  codeName = "Backspace";  editCmd = "deleteBackward"; break;
+                    case 0x2E: keyName = "Delete";     codeName = "Delete";     editCmd = "deleteForward"; break;
+                    case 0x09: keyName = "Tab";        codeName = "Tab";        editCmd = shifted ? "insertBacktab" : "insertTab"; break;
+                    case 0x0D: keyName = "Enter";      codeName = "Enter";      editCmd = "insertNewline"; break;
+                    case 0x1B: keyName = "Escape";     codeName = "Escape";     break;
+                    case 0x20: keyName = " ";          codeName = "Space";      break;
+                    case 0x21: keyName = "PageUp";     codeName = "PageUp";     editCmd = "pageUp"; break;
+                    case 0x22: keyName = "PageDown";   codeName = "PageDown";   editCmd = "pageDown"; break;
+                    case 0x23: keyName = "End";        codeName = "End";        editCmd = shifted ? "moveToEndOfLineAndModifySelection" : "moveToEndOfLine"; break;
+                    case 0x24: keyName = "Home";       codeName = "Home";       editCmd = shifted ? "moveToBeginningOfLineAndModifySelection" : "moveToBeginningOfLine"; break;
+                    case 0x25: keyName = "ArrowLeft";  codeName = "ArrowLeft";  editCmd = shifted ? "moveLeftAndModifySelection" : "moveLeft"; break;
+                    case 0x26: keyName = "ArrowUp";    codeName = "ArrowUp";    editCmd = shifted ? "moveUpAndModifySelection" : "moveUp"; break;
+                    case 0x27: keyName = "ArrowRight"; codeName = "ArrowRight"; editCmd = shifted ? "moveRightAndModifySelection" : "moveRight"; break;
+                    case 0x28: keyName = "ArrowDown";  codeName = "ArrowDown";  editCmd = shifted ? "moveDownAndModifySelection" : "moveDown"; break;
+                    default: break;
+                }
+                std::string dynKey, dynCode;
+                if (!keyName) {
+                    if (charCode >= 32 && charCode < 127) {
+                        dynKey.push_back(static_cast<char>(charCode));
+                        keyName = dynKey.c_str();
+                    }
+                    if (keyCode >= 'A' && keyCode <= 'Z') {
+                        dynCode = std::string("Key") + static_cast<char>(keyCode);
+                        codeName = dynCode.c_str();
+                    } else if (keyCode >= '0' && keyCode <= '9') {
+                        dynCode = std::string("Digit") + static_cast<char>(keyCode);
+                        codeName = dynCode.c_str();
+                    }
+                }
+                auto evt = CefDictionaryValue::Create();
+                evt->SetString("type", isDown ? "rawKeyDown" : "keyUp");
+                evt->SetInt("modifiers", cdpMods);
+                evt->SetInt("windowsVirtualKeyCode", keyCode);
+                evt->SetInt("nativeVirtualKeyCode", (nativeKeyCode != 0) ? nativeKeyCode : keyCode);
+                if (keyName) evt->SetString("key", keyName);
+                if (codeName) evt->SetString("code", codeName);
+                if (isDown && editCmd && !(cdpMods & 6)) {
+                    auto cmds = CefListValue::Create();
+                    cmds->SetString(0, editCmd);
+                    evt->SetList("commands", cmds);
+                }
+                b->GetHost()->ExecuteDevToolsMethod(0, "Input.dispatchKeyEvent", evt);
+                return;
+            }
+#endif
             CefKeyEvent ev;
             ev.type = isDown ? KEYEVENT_RAWKEYDOWN : KEYEVENT_KEYUP;
             ev.windows_key_code = keyCode;
@@ -4537,6 +4806,40 @@ public:
 
     void sendCharEvent(uint32_t charCode, uint32_t modifiers) override {
         if (auto b = client_->browser()) {
+#if defined(__APPLE__)
+            if (hasNativeChildView() && b->GetHost()) {
+                if (charCode == 0x0Du) return; // Handled by Enter insertNewline command
+                std::string utf8;
+                if (charCode < 0x80u) {
+                    utf8.push_back(static_cast<char>(charCode));
+                } else if (charCode < 0x800u) {
+                    utf8.push_back(static_cast<char>(0xC0u | (charCode >> 6)));
+                    utf8.push_back(static_cast<char>(0x80u | (charCode & 0x3Fu)));
+                } else if (charCode < 0x10000u) {
+                    utf8.push_back(static_cast<char>(0xE0u | (charCode >> 12)));
+                    utf8.push_back(static_cast<char>(0x80u | ((charCode >> 6) & 0x3Fu)));
+                    utf8.push_back(static_cast<char>(0x80u | (charCode & 0x3Fu)));
+                } else if (charCode <= 0x10FFFFu) {
+                    utf8.push_back(static_cast<char>(0xF0u | (charCode >> 18)));
+                    utf8.push_back(static_cast<char>(0x80u | ((charCode >> 12) & 0x3Fu)));
+                    utf8.push_back(static_cast<char>(0x80u | ((charCode >> 6) & 0x3Fu)));
+                    utf8.push_back(static_cast<char>(0x80u | (charCode & 0x3Fu)));
+                }
+                if (utf8.empty()) return;
+                int cdpMods = 0;
+                if (modifiers & EVENTFLAG_ALT_DOWN)     cdpMods |= 1;
+                if (modifiers & EVENTFLAG_CONTROL_DOWN) cdpMods |= 2;
+                if (modifiers & EVENTFLAG_COMMAND_DOWN) cdpMods |= 4;
+                if (modifiers & EVENTFLAG_SHIFT_DOWN)   cdpMods |= 8;
+                auto evt = CefDictionaryValue::Create();
+                evt->SetString("type", "char");
+                evt->SetInt("modifiers", cdpMods);
+                evt->SetString("text", utf8);
+                evt->SetString("unmodifiedText", utf8);
+                b->GetHost()->ExecuteDevToolsMethod(0, "Input.dispatchKeyEvent", evt);
+                return;
+            }
+#endif
             CefKeyEvent ev;
             ev.type = KEYEVENT_CHAR;
             ev.windows_key_code = static_cast<int>(charCode);
@@ -4551,6 +4854,10 @@ public:
     void dragTargetEnter(const lg::DragData& data, int x, int y, uint32_t allowedOps, uint32_t modifiers) override {
         auto b = client_->browser();
         if (!b || !b->GetHost()) return;
+        if (hasNativeChildView()) {
+            client_->setCurrentDragOperation(allowedOps & lg::DragOperation::Copy ? lg::DragOperation::Copy : allowedOps);
+            return;
+        }
         CefRefPtr<CefDragData> dd = CefDragData::Create();
         if (!dd) return;
         for (const auto& path : data.filePaths) {
@@ -4578,7 +4885,7 @@ public:
 
     void dragTargetOver(int x, int y, uint32_t allowedOps, uint32_t modifiers) override {
         auto b = client_->browser();
-        if (!b || !b->GetHost()) return;
+        if (!b || !b->GetHost() || hasNativeChildView()) return;
         CefMouseEvent ev;
         ev.x = x;
         ev.y = y;
@@ -4588,19 +4895,23 @@ public:
 
     void dragTargetLeave() override {
         client_->setCurrentDragOperation(lg::DragOperation::None);
-        if (auto b = client_->browser(); b && b->GetHost()) {
-            b->GetHost()->DragTargetDragLeave();
+        if (!hasNativeChildView()) {
+            if (auto b = client_->browser(); b && b->GetHost()) {
+                b->GetHost()->DragTargetDragLeave();
+            }
         }
     }
 
     void dragTargetDrop(int x, int y, uint32_t modifiers) override {
         auto b = client_->browser();
         if (!b || !b->GetHost()) return;
-        CefMouseEvent ev;
-        ev.x = x;
-        ev.y = y;
-        ev.modifiers = modifiers;
-        b->GetHost()->DragTargetDrop(ev);
+        if (!hasNativeChildView()) {
+            CefMouseEvent ev;
+            ev.x = x;
+            ev.y = y;
+            ev.modifiers = modifiers;
+            b->GetHost()->DragTargetDrop(ev);
+        }
         client_->setCurrentDragOperation(lg::DragOperation::None);
     }
 
@@ -4960,7 +5271,16 @@ public:
 
     void setFocus(bool focused) override {
         if (auto b = client_->browser()) {
-            if (auto h = b->GetHost()) h->SetFocus(focused);
+            if (auto h = b->GetHost()) {
+#if defined(__APPLE__)
+                if (hasNativeChildView()) {
+                    auto fp = CefDictionaryValue::Create();
+                    fp->SetBool("enabled", focused);
+                    h->ExecuteDevToolsMethod(0, "Emulation.setFocusEmulationEnabled", fp);
+                }
+#endif
+                h->SetFocus(focused);
+            }
         }
     }
 
@@ -5474,14 +5794,32 @@ std::unique_ptr<WebTab> WebEngine::createTab(const std::string& initialUrl,
     } else if (auto snap = sx::privacy::SXPrivacyEngine::Shared().Snapshot()) {
         populatePrivacyExtraInfo(extraInfo, *snap, callbacks.privateMode);
     }
-    const int displayHz = tabWindowRefreshRate(callbacks.displayWindow ? callbacks.displayWindow() : 0);
+    const uintptr_t hostWin = callbacks.displayWindow ? callbacks.displayWindow() : 0;
+    const int displayHz = tabWindowRefreshRate(hostWin);
+#if defined(__APPLE__)
+    const bool useNativeChild = (hostWin != 0 || callbacks.preferNativeChild) &&
+                                !callbacks.extensionPopup &&
+                                !callbacks.backgroundCheck && !std::getenv("SAFARIUM_FORCE_OSR");
+#endif
     CefRefPtr<SafariumCefClient> client =
         new SafariumCefClient(widthPt, heightPt, scaleFactor, std::move(callbacks));
 
     CefWindowInfo windowInfo;
-    windowInfo.SetAsWindowless(kNullWindowHandle);
 #if defined(__APPLE__)
-    windowInfo.shared_texture_enabled = useMacAcceleratedPaint();
+    if (useNativeChild) {
+        const int initW = std::max(1, widthPt);
+        const int initH = std::max(1, heightPt);
+        uintptr_t container = createMacNativeTabContainer(initW, initH);
+        attachMacNativeTabContainerForInit(container, hostWin, initW, initH);
+        client->setNativeContainer(container);
+        windowInfo.SetAsChild(static_cast<CefWindowHandle>(macNativeTabContainerNSView(container)),
+                              CefRect(0, 0, initW, initH));
+    } else {
+        windowInfo.SetAsWindowless(kNullWindowHandle);
+        windowInfo.shared_texture_enabled = useMacAcceleratedPaint();
+    }
+#else
+    windowInfo.SetAsWindowless(kNullWindowHandle);
 #endif
 
     CefBrowserSettings browserSettings;

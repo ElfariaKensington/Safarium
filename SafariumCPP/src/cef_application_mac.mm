@@ -6,6 +6,9 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #include <algorithm>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <cmath>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -15,6 +18,69 @@
 #include "cef_surface_mac.hpp"
 #include "renderer.hpp"
 #include "include/cef_application_mac.h"
+
+@interface SXNativeTabContainerView : NSView
+@property (nonatomic, assign) int cefWidthPt;
+@property (nonatomic, assign) int cefHeightPt;
+@property (nonatomic, assign) BOOL hostedInFullscreen;
+@end
+
+@implementation SXNativeTabContainerView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.masksToBounds = YES;
+        _cefWidthPt = std::max(1, (int)std::lround(frameRect.size.width));
+        _cefHeightPt = std::max(1, (int)std::lround(frameRect.size.height));
+    }
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+@end
+
+@interface SXNativeWebUnderlayView : NSView
+@end
+
+@implementation SXNativeWebUnderlayView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.masksToBounds = YES;
+    }
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+@end
+
+namespace safarium {
+namespace {
+IMP originalWindowMakeFirstResponder = nullptr;
+
+static bool responderIsInsideNativeTabContainer(NSResponder* responder) {
+    if (!responder || ![responder isKindOfClass:[NSView class]]) return false;
+    for (NSView* v = static_cast<NSView*>(responder); v != nil; v = v.superview) {
+        if ([v isKindOfClass:[SXNativeTabContainerView class]]) return true;
+    }
+    return false;
+}
+
+BOOL sxWindowMakeFirstResponder(id self, SEL selector, NSResponder* responder) {
+    if (responderIsInsideNativeTabContainer(responder)) {
+        // Keep GlassMetalView / SXFullscreenLiveWebView as AppKit's firstResponder
+        // so toolbar editing, custom shortcuts, and gesture routing stay unified.
+        return YES;
+    }
+    return reinterpret_cast<BOOL (*)(id, SEL, NSResponder*)>(originalWindowMakeFirstResponder)(
+        self, selector, responder);
+}
+} // namespace
+} // namespace safarium
 
 namespace safarium {
 namespace {
@@ -55,6 +121,11 @@ void installCefApplicationProtocolHooks() {
             originalSendEvent = method_getImplementation(method);
             if (originalSendEvent != reinterpret_cast<IMP>(sendEvent))
                 method_setImplementation(method, reinterpret_cast<IMP>(sendEvent));
+        }
+        if (Method mfr = class_getInstanceMethod([NSWindow class], @selector(makeFirstResponder:))) {
+            originalWindowMakeFirstResponder = method_getImplementation(mfr);
+            if (originalWindowMakeFirstResponder != reinterpret_cast<IMP>(sxWindowMakeFirstResponder))
+                method_setImplementation(mfr, reinterpret_cast<IMP>(sxWindowMakeFirstResponder));
         }
     });
 }
@@ -526,9 +597,19 @@ id<MTLCommandQueue> sharedCefMetalQueue(bool* outOnRendererQueue = nullptr) {
 }
 
 static inline void swapBgraRowToRgba(const uint8_t* src, uint8_t* dst, int width) {
+    int x = 0;
+#if defined(__aarch64__)
+    for (; x + 16 <= width; x += 16) {
+        uint8x16x4_t px = vld4q_u8(src + size_t(x) * 4u);
+        const uint8x16_t b = px.val[0];
+        px.val[0] = px.val[2];
+        px.val[2] = b;
+        vst4q_u8(dst + size_t(x) * 4u, px);
+    }
+#endif
     const auto* s32 = reinterpret_cast<const uint32_t*>(src);
     auto* d32 = reinterpret_cast<uint32_t*>(dst);
-    for (int x = 0; x < width; ++x) {
+    for (; x < width; ++x) {
         const uint32_t v = s32[x];
         d32[x] = (v & 0xFF00FF00u) | ((v & 0x00FF0000u) >> 16) | ((v & 0x000000FFu) << 16);
     }
@@ -540,6 +621,7 @@ public:
     id<MTLTexture> texture = nil;
     mutable std::mutex blitMu;
     mutable id<MTLCommandBuffer> pendingBlit = nil;
+    mutable IOSurfaceRef pendingSrc = nullptr;
     bool onRendererQueue = false;
     int width = 0;
     int height = 0;
@@ -556,27 +638,66 @@ public:
         if (surface) { CFRelease(surface); surface = nullptr; }
     }
 
-    void setPendingBlit(id<MTLCommandBuffer> cb, bool sharedQueue) {
-        std::lock_guard<std::mutex> lk(blitMu);
-        onRendererQueue = sharedQueue;
-        if (pendingBlit) {
-            if (!sharedQueue && pendingBlit.status < MTLCommandBufferStatusCompleted)
-                [pendingBlit waitUntilCompleted];
-            [pendingBlit release];
-            pendingBlit = nil;
+    void releasePendingSrcLocked() const {
+        if (pendingSrc) {
+            IOSurfaceDecrementUseCount(pendingSrc);
+            CFRelease(pendingSrc);
+            pendingSrc = nullptr;
         }
-        if (cb) pendingBlit = [cb retain];
+    }
+
+    void setPendingBlit(id<MTLCommandBuffer> cb, IOSurfaceRef srcSurf, bool sharedQueue) {
+        id<MTLCommandBuffer> oldCb = nil;
+        {
+            std::lock_guard<std::mutex> lk(blitMu);
+            onRendererQueue = sharedQueue;
+            oldCb = pendingBlit;
+            pendingBlit = cb ? [cb retain] : nil;
+            releasePendingSrcLocked();
+            if (cb && srcSurf) {
+                CFRetain(srcSurf);
+                IOSurfaceIncrementUseCount(srcSurf);
+                pendingSrc = srcSurf;
+            }
+        }
+        if (oldCb) {
+            if (!sharedQueue && oldCb.status < MTLCommandBufferStatusCompleted)
+                [oldCb waitUntilCompleted];
+            [oldCb release];
+        }
+    }
+
+    void onBlitCompleted(id<MTLCommandBuffer> completedCb) const {
+        id<MTLCommandBuffer> toRelease = nil;
+        {
+            std::lock_guard<std::mutex> lk(blitMu);
+            if (pendingBlit == completedCb) {
+                toRelease = pendingBlit;
+                pendingBlit = nil;
+                releasePendingSrcLocked();
+            }
+        }
+        if (toRelease) [toRelease release];
     }
 
     bool isBlitComplete() const {
-        std::lock_guard<std::mutex> lk(blitMu);
-        if (!pendingBlit) return true;
-        if (pendingBlit.status >= MTLCommandBufferStatusCompleted) {
-            [pendingBlit release];
-            pendingBlit = nil;
-            return true;
+        id<MTLCommandBuffer> toRelease = nil;
+        bool done = false;
+        {
+            std::lock_guard<std::mutex> lk(blitMu);
+            if (!pendingBlit) {
+                releasePendingSrcLocked();
+                return true;
+            }
+            if (pendingBlit.status >= MTLCommandBufferStatusCompleted) {
+                toRelease = pendingBlit;
+                pendingBlit = nil;
+                releasePendingSrcLocked();
+                done = true;
+            }
         }
-        return false;
+        if (toRelease) [toRelease release];
+        return done;
     }
 
     bool serializedOnRendererQueue() const override { return onRendererQueue; }
@@ -585,6 +706,7 @@ public:
         id<MTLCommandBuffer> cb = nil;
         {
             std::lock_guard<std::mutex> lk(blitMu);
+            releasePendingSrcLocked();
             if (!pendingBlit) return;
             cb = pendingBlit;
             pendingBlit = nil;
@@ -594,25 +716,73 @@ public:
         [cb release];
     }
 
+    // While the GPU blit into `surface` is still queued behind the renderer on
+    // the shared MTLCommandQueue, Chromium's already-rendered `pendingSrc`
+    // IOSurface remains pinned in unified memory and can be read directly on
+    // the CPU without stalling the main thread on `[cb waitUntilCompleted]`.
+    IOSurfaceRef acquireCpuReadSurface(bool& outBorrowedSrc) const {
+        outBorrowedSrc = false;
+        id<MTLCommandBuffer> completedCb = nil;
+        IOSurfaceRef fastSrc = nullptr;
+        bool needWait = false;
+        {
+            std::lock_guard<std::mutex> lk(blitMu);
+            if (pendingBlit) {
+                if (pendingBlit.status >= MTLCommandBufferStatusCompleted) {
+                    completedCb = pendingBlit;
+                    pendingBlit = nil;
+                    releasePendingSrcLocked();
+                } else if (pendingSrc) {
+                    CFRetain(pendingSrc);
+                    IOSurfaceIncrementUseCount(pendingSrc);
+                    fastSrc = pendingSrc;
+                } else {
+                    needWait = true;
+                }
+            }
+        }
+        if (completedCb) [completedCb release];
+        if (fastSrc) {
+            outBorrowedSrc = true;
+            return fastSrc;
+        }
+        if (needWait) waitReady();
+        return surface;
+    }
+
+    static void releaseCpuReadSurface(IOSurfaceRef surf, bool borrowedSrc) {
+        if (borrowedSrc && surf) {
+            IOSurfaceDecrementUseCount(surf);
+            CFRelease(surf);
+        }
+    }
+
     void* metalTexture() const override { return (void*)texture; }
     void* nativeHandle() const override { return (void*)surface; }
 
     bool readTopRowsRGBA(int maxRows, std::vector<uint8_t>& outRgba) const override {
         if (!surface || width <= 0 || height <= 0 || maxRows <= 0) return false;
-        waitReady();
+        bool borrowedSrc = false;
+        IOSurfaceRef readSurf = acquireCpuReadSurface(borrowedSrc);
+        if (!readSurf) return false;
         const int rows = std::min(maxRows, height);
         const size_t dstRow = size_t(width) * 4u;
         outRgba.resize(dstRow * size_t(rows));
-        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+        if (IOSurfaceLock(readSurf, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+            releaseCpuReadSurface(readSurf, borrowedSrc);
             return false;
-        const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
-        const size_t srcStride = IOSurfaceGetBytesPerRow(surface);
-        if (base && srcStride >= dstRow) {
+        }
+        const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(readSurf));
+        const size_t srcStride = IOSurfaceGetBytesPerRow(readSurf);
+        const bool valid = (base != nullptr && srcStride >= dstRow &&
+                            static_cast<int>(IOSurfaceGetHeight(readSurf)) >= rows);
+        if (valid) {
             for (int y = 0; y < rows; ++y)
                 swapBgraRowToRgba(base + size_t(y) * srcStride, outRgba.data() + size_t(y) * dstRow, width);
         }
-        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
-        return base != nullptr && srcStride >= dstRow;
+        IOSurfaceUnlock(readSurf, kIOSurfaceLockReadOnly, nullptr);
+        releaseCpuReadSurface(readSurf, borrowedSrc);
+        return valid;
     }
 
     bool readPixelsRGBA(std::vector<uint8_t>& outRgba) const override {
@@ -621,14 +791,19 @@ public:
 
     bool sampleMeaningful() const override {
         if (!surface || width < 4 || height < 4) return false;
-        waitReady();
-        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+        bool borrowedSrc = false;
+        IOSurfaceRef readSurf = acquireCpuReadSurface(borrowedSrc);
+        if (!readSurf) return false;
+        if (IOSurfaceLock(readSurf, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+            releaseCpuReadSurface(readSurf, borrowedSrc);
             return false;
-        const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(surface));
-        const size_t srcStride = IOSurfaceGetBytesPerRow(surface);
+        }
+        const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(readSurf));
+        const size_t srcStride = IOSurfaceGetBytesPerRow(readSurf);
         double sum = 0.0, sumSq = 0.0;
         int count = 0;
-        if (base && srcStride >= size_t(width) * 4u) {
+        if (base && srcStride >= size_t(width) * 4u &&
+            static_cast<int>(IOSurfaceGetHeight(readSurf)) >= height) {
             const int stepX = std::max(1, width / 28);
             const int stepY = std::max(1, height / 28);
             for (int y = 0; y < height; y += stepY) {
@@ -642,7 +817,8 @@ public:
                 }
             }
         }
-        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+        IOSurfaceUnlock(readSurf, kIOSurfaceLockReadOnly, nullptr);
+        releaseCpuReadSurface(readSurf, borrowedSrc);
         if (count < 4) return false;
         const double mean = sum / count;
         const double var = std::max(0.0, (sumSq / count) - (mean * mean));
@@ -858,21 +1034,171 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
             return env && env[0] == '1';
         }();
         if (syncMode) {
-            dst->setPendingBlit(nil, false);
+            dst->setPendingBlit(nil, nullptr, false);
             [cb commit];
             [cb waitUntilCompleted];
         } else {
             CFRetain(src);
             IOSurfaceIncrementUseCount(src);
-            [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+            std::weak_ptr<MacIOSurfaceFrame> weakDst = dst;
+            dst->setPendingBlit(cb, src, onRendererQueue);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> completedCb) {
+                if (auto locked = weakDst.lock())
+                    locked->onBlitCompleted(completedCb);
                 IOSurfaceDecrementUseCount(src);
                 CFRelease(src);
             }];
-            dst->setPendingBlit(cb, onRendererQueue);
             [cb commit];
         }
         [srcTex release];
         return dst;
+    }
+}
+
+std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToSurface(
+    const uint8_t* bytes, size_t length, bool sampleBand, CefSurfaceStats& outStats) {
+    outStats = {};
+    if (!bytes || length == 0) return nullptr;
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)lg::sharedMetalDeviceHandle();
+        bool onRendererQueue = (dev != nil);
+        if (!dev) dev = [MTLCreateSystemDefaultDevice() autorelease];
+        if (!dev) return nullptr;
+
+        CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, static_cast<CFIndex>(length), kCFAllocatorNull);
+        if (!data) return nullptr;
+        CGImageSourceRef src = CGImageSourceCreateWithData(data, nullptr);
+        CFRelease(data);
+        if (!src) return nullptr;
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        CFRelease(src);
+        if (!img) return nullptr;
+
+        const int sw = static_cast<int>(CGImageGetWidth(img));
+        const int sh = static_cast<int>(CGImageGetHeight(img));
+        if (sw <= 0 || sh <= 0) {
+            CGImageRelease(img);
+            return nullptr;
+        }
+        const size_t bpr = ((size_t(sw) * 4u) + 63u) & ~size_t(63u);
+        std::shared_ptr<MacIOSurfaceFrame> dst;
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            if (impl_->width != sw || impl_->height != sh || impl_->bytesPerRow != bpr) {
+                impl_->slots.clear();
+                impl_->clearSrcCacheLocked();
+                impl_->width = sw;
+                impl_->height = sh;
+                impl_->bytesPerRow = bpr;
+            }
+            for (auto& slot : impl_->slots) {
+                if (slot && slot.use_count() == 1 && slot->isBlitComplete() && !IOSurfaceIsInUse(slot->surface)) {
+                    dst = slot;
+                    break;
+                }
+            }
+            if (!dst) {
+                NSDictionary* props = @{
+                    (id)kIOSurfaceWidth: @(sw),
+                    (id)kIOSurfaceHeight: @(sh),
+                    (id)kIOSurfaceBytesPerElement: @4,
+                    (id)kIOSurfaceBytesPerRow: @(bpr),
+                    (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')
+                };
+                IOSurfaceRef owned = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+                if (!owned) {
+                    CGImageRelease(img);
+                    return nullptr;
+                }
+                MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                              width:static_cast<NSUInteger>(sw)
+                                                                                             height:static_cast<NSUInteger>(sh)
+                                                                                          mipmapped:NO];
+                dd.usage = MTLTextureUsageShaderRead;
+                id<MTLTexture> dstTex = [dev newTextureWithDescriptor:dd iosurface:owned plane:0];
+                if (!dstTex) {
+                    CFRelease(owned);
+                    CGImageRelease(img);
+                    return nullptr;
+                }
+                dst = std::make_shared<MacIOSurfaceFrame>(owned, dstTex, sw, sh, bpr, onRendererQueue);
+                [dstTex release];
+                CFRelease(owned);
+                if (impl_->slots.size() < 6) impl_->slots.push_back(dst);
+            }
+        }
+
+        if (IOSurfaceLock(dst->surface, 0, nullptr) != kIOReturnSuccess) {
+            CGImageRelease(img);
+            return nullptr;
+        }
+        void* baseAddr = IOSurfaceGetBaseAddress(dst->surface);
+        const size_t surfaceBpr = IOSurfaceGetBytesPerRow(dst->surface);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+        const CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                                static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+        CGContextRef ctx = CGBitmapContextCreate(baseAddr, size_t(sw), size_t(sh), 8, surfaceBpr, cs, bi);
+        CGColorSpaceRelease(cs);
+        if (ctx) {
+            CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+            CGContextDrawImage(ctx, CGRectMake(0, 0, sw, sh), img);
+            CGContextRelease(ctx);
+        }
+        CGImageRelease(img);
+
+        outStats.width = sw;
+        outStats.height = sh;
+        const auto* base = static_cast<const uint8_t*>(baseAddr);
+        if (base && ctx) {
+            const int stepX = std::max(1, sw / 48);
+            const int stepY = std::max(1, sh / 48);
+            double sum = 0.0, sumSq = 0.0;
+            int cnt = 0;
+            for (int y = 0; y < sh; y += stepY) {
+                const uint8_t* row = base + size_t(y) * surfaceBpr;
+                for (int x = 0; x < sw; x += stepX) {
+                    const uint8_t* p = row + size_t(x) * 4u;
+                    const double lum = 0.114 * p[0] + 0.587 * p[1] + 0.299 * p[2];
+                    sum += lum;
+                    sumSq += lum * lum;
+                    ++cnt;
+                }
+            }
+            if (cnt > 1) {
+                const double mean = sum / cnt;
+                outStats.stdDev = static_cast<float>(std::sqrt(std::max(0.0, (sumSq / cnt) - mean * mean)));
+            }
+            if (sampleBand) {
+                const int y0 = std::clamp(sh / 10, 0, sh - 1);
+                const int y1 = std::clamp(sh / 3, y0 + 1, sh);
+                const int x0 = std::clamp(sw / 10, 0, sw - 1);
+                const int x1 = std::clamp(sw - sw / 10, x0 + 1, sw);
+                double bSum = 0.0;
+                float bMax = 0.0f, bMin = 255.0f;
+                int bCnt = 0;
+                for (int y = y0; y < y1; y += std::max(1, (y1 - y0) / 16)) {
+                    const uint8_t* row = base + size_t(y) * surfaceBpr;
+                    for (int x = x0; x < x1; x += std::max(1, (x1 - x0) / 32)) {
+                        const uint8_t* p = row + size_t(x) * 4u;
+                        const float lum = 0.114f * p[0] + 0.587f * p[1] + 0.299f * p[2];
+                        bSum += lum;
+                        bMax = std::max(bMax, lum);
+                        bMin = std::min(bMin, lum);
+                        ++bCnt;
+                    }
+                }
+                if (bCnt > 0) {
+                    outStats.bandMean = static_cast<float>(bSum / bCnt);
+                    outStats.bandMax = bMax;
+                    outStats.bandMin = bMin;
+                    outStats.hasBand = true;
+                }
+            }
+        }
+        IOSurfaceUnlock(dst->surface, 0, nullptr);
+        dst->setPendingBlit(nil, nullptr, onRendererQueue);
+        return ctx ? dst : nullptr;
     }
 }
 
@@ -882,6 +1208,177 @@ bool useMacAcceleratedPaint() {
         return !(env && env[0] == '1');
     }();
     return enabled;
+}
+
+static SXNativeWebUnderlayView* ensureUnderlayForWindow(NSWindow* window) {
+    if (!window || !window.contentView) return nil;
+    NSView* root = window.contentView;
+    for (NSView* sub in root.subviews) {
+        if ([sub isKindOfClass:[SXNativeWebUnderlayView class]])
+            return static_cast<SXNativeWebUnderlayView*>(sub);
+    }
+    SXNativeWebUnderlayView* underlay = [[[SXNativeWebUnderlayView alloc] initWithFrame:root.bounds] autorelease];
+    underlay.hidden = YES;
+    NSView* metalSurface = nil;
+    for (NSView* sub in root.subviews) {
+        if ([NSStringFromClass([sub class]) containsString:@"MetalSurface"]) {
+            metalSurface = sub;
+            break;
+        }
+    }
+    if (metalSurface) {
+        [root addSubview:underlay positioned:NSWindowBelow relativeTo:metalSurface];
+    } else {
+        [root addSubview:underlay];
+    }
+    return underlay;
+}
+
+uintptr_t createMacNativeTabContainer(int widthPt, int heightPt) {
+    SXNativeTabContainerView* v = [[SXNativeTabContainerView alloc]
+        initWithFrame:NSMakeRect(0, 0, std::max(1, widthPt), std::max(1, heightPt))];
+    return reinterpret_cast<uintptr_t>(v); // +1 retained
+}
+
+void destroyMacNativeTabContainer(uintptr_t containerHandle) {
+    if (!containerHandle) return;
+    auto releaseBlock = ^{
+        SXNativeTabContainerView* v = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+        [v removeFromSuperview];
+        [v release];
+    };
+    if ([NSThread isMainThread]) releaseBlock();
+    else dispatch_async(dispatch_get_main_queue(), releaseBlock);
+}
+
+void* macNativeTabContainerNSView(uintptr_t containerHandle) {
+    return reinterpret_cast<void*>(containerHandle);
+}
+
+void syncMacNativeTabChildView(uintptr_t containerHandle) {
+    if (!containerHandle) return;
+    SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+    const NSRect target = NSMakeRect(0, 0, std::max(1, container.cefWidthPt), std::max(1, container.cefHeightPt));
+    for (NSView* sub in container.subviews) {
+        if (!NSEqualRects(sub.frame, target)) sub.frame = target;
+        sub.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        if (sub.isHidden) sub.hidden = NO;
+        if (sub.alphaValue < 1.0) sub.alphaValue = 1.0;
+        if (sub.layer && sub.layer.isHidden) sub.layer.hidden = NO;
+    }
+}
+
+void attachMacNativeTabContainerForInit(uintptr_t containerHandle, uintptr_t hostWindowNumber, int widthPt, int heightPt) {
+    if (!containerHandle || !hostWindowNumber) return;
+    SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+    container.cefWidthPt = std::max(1, widthPt);
+    container.cefHeightPt = std::max(1, heightPt);
+    NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+    SXNativeWebUnderlayView* underlay = ensureUnderlayForWindow(win);
+    if (!underlay) return;
+    container.frame = NSMakeRect(0, 0, container.cefWidthPt, container.cefHeightPt);
+    container.hidden = YES;
+    if (container.superview != underlay) [underlay addSubview:container];
+}
+
+void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int heightPt) {
+    if (!containerHandle) return;
+    SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+    const int w = std::max(1, widthPt);
+    const int h = std::max(1, heightPt);
+    container.cefWidthPt = w;
+    container.cefHeightPt = h;
+    if (container.hostedInFullscreen && container.superview) {
+        if (!NSEqualRects(container.frame, container.superview.bounds))
+            container.frame = container.superview.bounds;
+    }
+    const NSSize targetSize = NSMakeSize(w, h);
+    if (!NSEqualSizes(container.bounds.size, targetSize))
+        [container setBoundsSize:targetSize];
+    syncMacNativeTabChildView(containerHandle);
+}
+
+bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNumber,
+                               float clipX, float clipY, float clipW, float clipH,
+                               float frameX, float frameY, float frameW, float frameH,
+                               bool visible) {
+    if (!containerHandle || !hostWindowNumber) return false;
+    SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+    if (container.hostedInFullscreen) return false;
+    NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+    SXNativeWebUnderlayView* underlay = ensureUnderlayForWindow(win);
+    if (!underlay) return false;
+    if (!visible || clipW <= 0.5f || clipH <= 0.5f || frameW <= 0.5f || frameH <= 0.5f) {
+        container.hidden = YES;
+        return false;
+    }
+    if (container.superview != underlay) [underlay addSubview:container];
+    for (NSView* sibling in underlay.subviews) {
+        if (sibling != container && !sibling.isHidden) sibling.hidden = YES;
+    }
+    const NSRect clipRect = NSMakeRect(clipX, clipY, clipW, clipH);
+    if (!NSEqualRects(underlay.frame, clipRect)) underlay.frame = clipRect;
+    const NSRect localFrame = NSMakeRect(frameX - clipX, frameY - clipY, frameW, frameH);
+    if (!NSEqualRects(container.frame, localFrame)) container.frame = localFrame;
+    const NSSize logicalSize = NSMakeSize(std::max(1, container.cefWidthPt), std::max(1, container.cefHeightPt));
+    if (!NSEqualSizes(container.bounds.size, logicalSize))
+        [container setBoundsSize:logicalSize];
+    syncMacNativeTabChildView(containerHandle);
+    if (container.isHidden) container.hidden = NO;
+    if (underlay.isHidden) underlay.hidden = NO;
+    return true;
+}
+
+void hideMacNativeWebUnderlay(uintptr_t hostWindowNumber) {
+    if (!hostWindowNumber) return;
+    NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+    if (!win || !win.contentView) return;
+    for (NSView* sub in win.contentView.subviews) {
+        if ([sub isKindOfClass:[SXNativeWebUnderlayView class]]) {
+            if (!sub.isHidden) sub.hidden = YES;
+            break;
+        }
+    }
+}
+
+void attachMacNativeTabContainerToFullscreenView(uintptr_t containerHandle, void* nsFullscreenView) {
+    if (!containerHandle || !nsFullscreenView) return;
+    SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+    NSView* host = static_cast<NSView*>(nsFullscreenView);
+    container.hostedInFullscreen = YES;
+    if (container.superview != host) {
+        [container removeFromSuperview];
+        [host addSubview:container];
+    }
+    container.frame = host.bounds;
+    container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    container.cefWidthPt = std::max(1, (int)std::lround(host.bounds.size.width));
+    container.cefHeightPt = std::max(1, (int)std::lround(host.bounds.size.height));
+    [container setBoundsSize:NSMakeSize(container.cefWidthPt, container.cefHeightPt)];
+    container.hidden = NO;
+    syncMacNativeTabChildView(containerHandle);
+}
+
+void detachMacNativeTabContainerFromFullscreenView(uintptr_t containerHandle, void* nsFullscreenView) {
+    if (!containerHandle) return;
+    SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+    NSView* host = static_cast<NSView*>(nsFullscreenView);
+    if (!host || container.superview == host) {
+        [container removeFromSuperview];
+    }
+    container.autoresizingMask = NSViewNotSizable;
+    container.hostedInFullscreen = NO;
+}
+
+bool macWindowDisplaySupportsHDR(uintptr_t hostWindowNumber) {
+    NSScreen* screen = nil;
+    if (hostWindowNumber) {
+        if (NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)])
+            screen = win.screen;
+    }
+    if (!screen) screen = [NSScreen mainScreen];
+    if (!screen) return false;
+    return screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.02;
 }
 
 } // namespace safarium

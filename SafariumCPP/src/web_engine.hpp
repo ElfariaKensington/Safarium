@@ -186,6 +186,7 @@ struct WebTabCallbacks {
     bool backgroundCheck = false;
     bool initialDarkMode = false;
     bool startActive = true;
+    bool preferNativeChild = false;
 };
 
 class WebTab {
@@ -222,6 +223,12 @@ public:
             "if(typeof fn==='function'){var p=fn.call(document);if(p&&p.catch)p.catch(function(){});}}");
     }
     virtual bool drawNativePage(const lg::ElementContext&,lg::DrawList&,lg::Renderer&,lg::Rect) { return false; }
+    virtual bool hasNativeChildView() const { return false; }
+    virtual uintptr_t nativeChildViewHandle() const { return 0; }
+    virtual bool syncNativeChildView(uintptr_t hostWindowHandle, lg::Rect clipRect, lg::Rect frameRect, bool visible) {
+        (void)hostWindowHandle; (void)clipRect; (void)frameRect; (void)visible;
+        return false;
+    }
     virtual float framePixelStdDev() const = 0;
     virtual bool sampleHeadingBandContrast(float& meanLum, float& maxLum, float& minLum) const {
         meanLum = maxLum = minLum = 0.0f; return false;

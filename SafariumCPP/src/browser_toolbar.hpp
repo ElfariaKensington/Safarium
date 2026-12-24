@@ -149,8 +149,11 @@ class BrowserToolbar {
     void setAddressCompletion(std::string fullText, size_t selectFromByte,
                               std::string suffix = {}, bool suffixSelected = false,
                               ToolbarArtwork iconOverride = {}, std::string symbolOverride = {});
+    void setAddressVisualHint(std::string suffix = {},
+                              ToolbarArtwork iconOverride = {}, std::string symbolOverride = {});
     void clearAddressCompletion() { addressCompletion = {}; }
     const std::string& addressEditorText() const { return edit_.text; }
+    size_t addressCaretByte() const { return edit_.caret; }
     size_t addressSelectionStart() const { return edit_.selMin(); }
     size_t addressSelectionEnd() const { return edit_.selMax(); }
     bool addressHasSelection() const { return edit_.hasSelection(); }

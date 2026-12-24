@@ -29,6 +29,10 @@ public:
                                                               bool sampleBand,
                                                               CefSurfaceStats& outStats,
                                                               bool computeStats = true);
+    std::shared_ptr<lg::NativeImageSurface> decodeEncodedImageToSurface(const uint8_t* bytes,
+                                                                        size_t length,
+                                                                        bool sampleBand,
+                                                                        CefSurfaceStats& outStats);
     void clear();
 
 private:
@@ -38,6 +42,21 @@ private:
 
 // Returns true when macOS accelerated IOSurface paint should be enabled.
 bool useMacAcceleratedPaint();
+
+uintptr_t createMacNativeTabContainer(int widthPt, int heightPt);
+void destroyMacNativeTabContainer(uintptr_t containerHandle);
+void* macNativeTabContainerNSView(uintptr_t containerHandle);
+void attachMacNativeTabContainerForInit(uintptr_t containerHandle, uintptr_t hostWindowNumber, int widthPt, int heightPt);
+void syncMacNativeTabChildView(uintptr_t containerHandle);
+void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int heightPt);
+bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNumber,
+                               float clipX, float clipY, float clipW, float clipH,
+                               float frameX, float frameY, float frameW, float frameH,
+                               bool visible);
+void hideMacNativeWebUnderlay(uintptr_t hostWindowNumber);
+void attachMacNativeTabContainerToFullscreenView(uintptr_t containerHandle, void* nsFullscreenView);
+void detachMacNativeTabContainerFromFullscreenView(uintptr_t containerHandle, void* nsFullscreenView);
+bool macWindowDisplaySupportsHDR(uintptr_t hostWindowNumber);
 
 #endif
 
