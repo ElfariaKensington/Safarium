@@ -17,6 +17,9 @@ public:
     void reset(AIProviderStore&, const BrowserSettingsData* prefs = nullptr);
     void close();
     void tick(float dt, bool reducedMotion);
+    bool isAnimating() const {
+        return gateEnabledCheck_.isAnimating() || allowPrivateCheck_.isAnimating() || allowScriptsCheck_.isAnimating();
+    }
     float preferredContentHeight(const AIGate&) const;
     bool input(const lg::InputEvent&, const lg::ElementContext&, AIProviderStore&, AIGate&, BrowserSettingsStore&);
     void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const lg::ThemeColors&, lg::Rect,

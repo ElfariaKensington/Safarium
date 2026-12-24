@@ -52,7 +52,8 @@ void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int hei
 bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNumber,
                                float clipX, float clipY, float clipW, float clipH,
                                float frameX, float frameY, float frameW, float frameH,
-                               bool visible);
+                               bool visible,
+                               float bgR = 0.086f, float bgG = 0.086f, float bgB = 0.094f);
 void hideMacNativeWebUnderlay(uintptr_t hostWindowNumber);
 void attachMacNativeTabContainerToFullscreenView(uintptr_t containerHandle, void* nsFullscreenView);
 void detachMacNativeTabContainerFromFullscreenView(uintptr_t containerHandle, void* nsFullscreenView);

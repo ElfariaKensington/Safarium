@@ -2022,7 +2022,7 @@ int main() {
                           "Right-clicking tab speaker indicator opens Tab context menu for that tab");
                 }
 
-                // Light & Dark DownloadPopover + ContextMenu share deep blur (menuSurface == 1) and translucent fill alpha <= 0.44.
+                // Light & Dark DownloadPopover + ContextMenu: bright lifted macOS 27 luminosity glass in light mode, vibrant dark glass in dark mode.
                 for (bool darkTheme : {false, true}) {
                     ElementContext mc{}; mc.vpW = 800; mc.vpH = 600; mc.darkMode = darkTheme;
                     DownloadPopover dlp;
@@ -2031,24 +2031,35 @@ int main() {
                     for (int s = 0; s < 30; ++s) dlp.tick(1.f / 60.f);
                     DrawList dlOut;
                     dlp.draw(mc, dlOut, dummy);
-                    const float expectedMaxFillA = .23f;
-                    check(!dlOut.glassOverlay.empty() && dlOut.glassOverlay.front().menuSurface == 1u &&
-                          dlOut.glassOverlay.front().blurMix >= .90f && dlOut.glassOverlay.front().blurMix < 1.f &&
-                          dlOut.glassOverlay.front().fillColor.w <= expectedMaxFillA &&
-                          dlOut.glassOverlay.front().faceBlack <= .19f &&
-                          dlOut.glassOverlay.front().saturation >= 1.45f,
-                          "DownloadPopover uses vibrant glassy translucent menuSurface==1u in both light and dark themes");
+                    const bool dlGlassOk = !dlOut.glassOverlay.empty() &&
+                        dlOut.glassOverlay.front().menuSurface == 1u &&
+                        dlOut.glassOverlay.front().blurMix >= .90f && dlOut.glassOverlay.front().blurMix < 1.f &&
+                        (darkTheme
+                            ? (dlOut.glassOverlay.front().fillColor.w <= .23f &&
+                               dlOut.glassOverlay.front().faceBlack <= .19f &&
+                               dlOut.glassOverlay.front().saturation >= 1.45f)
+                            : (dlOut.glassOverlay.front().fillColor.w >= .50f && dlOut.glassOverlay.front().fillColor.w <= .62f &&
+                               dlOut.glassOverlay.front().faceBlack >= .28f && dlOut.glassOverlay.front().faceBlack <= .36f &&
+                               dlOut.glassOverlay.front().saturation >= 1.12f && dlOut.glassOverlay.front().saturation <= 1.25f));
+                    check(dlGlassOk,
+                          "DownloadPopover uses bright lifted menuSurface==1u in light theme and vibrant dark glass in dark theme");
 
                     ContextMenu cm;
                     safarium::openWebMenu(cm, {{"Open Link in New Tab", 1}, {"Copy Link", 2}}, {120, 120}, {800, 600}, darkTheme, &dummy);
                     DrawList cmOut;
                     cm.draw(safarium::contextMenuAppearance(mc), cmOut, &dummy);
-                    check(!cmOut.glassOverlay.empty() && cmOut.glassOverlay.front().menuSurface == 1u &&
-                          cmOut.glassOverlay.front().blurMix >= .90f && cmOut.glassOverlay.front().blurMix < 1.f &&
-                          cmOut.glassOverlay.front().fillColor.w <= expectedMaxFillA &&
-                          cmOut.glassOverlay.front().faceBlack <= .19f &&
-                          cmOut.glassOverlay.front().saturation >= 1.45f,
-                          "ContextMenu uses vibrant glassy translucent menuSurface==1u in both light and dark themes");
+                    const bool cmGlassOk = !cmOut.glassOverlay.empty() &&
+                        cmOut.glassOverlay.front().menuSurface == 1u &&
+                        cmOut.glassOverlay.front().blurMix >= .90f && cmOut.glassOverlay.front().blurMix < 1.f &&
+                        (darkTheme
+                            ? (cmOut.glassOverlay.front().fillColor.w <= .23f &&
+                               cmOut.glassOverlay.front().faceBlack <= .19f &&
+                               cmOut.glassOverlay.front().saturation >= 1.45f)
+                            : (cmOut.glassOverlay.front().fillColor.w >= .52f && cmOut.glassOverlay.front().fillColor.w <= .62f &&
+                               cmOut.glassOverlay.front().faceBlack >= .30f && cmOut.glassOverlay.front().faceBlack <= .36f &&
+                               cmOut.glassOverlay.front().saturation >= 1.12f && cmOut.glassOverlay.front().saturation <= 1.25f));
+                    check(cmGlassOk,
+                          "ContextMenu uses bright lifted menuSurface==1u in light theme and vibrant dark glass in dark theme");
                 }
 
                 // Batch 2 regression: Address bar inline suggestion auto-fill (prefix unselected, remainder + descriptor selected, leading icon override, top restore).

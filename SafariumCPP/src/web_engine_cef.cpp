@@ -1684,33 +1684,69 @@ public:
 
     bool OnDevToolsMessage(CefRefPtr<CefBrowser>, const void*, size_t) override { return false; }
     void OnDevToolsEvent(CefRefPtr<CefBrowser>, const CefString&, const void*, size_t) override {}
-    void OnDevToolsMethodResult(CefRefPtr<CefBrowser>, int message_id, bool success,
+    void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int message_id, bool success,
                                 const void* result, size_t result_size) override {
 #if defined(__APPLE__)
+        std::vector<WebTab::LiveFrameCallback> waiters;
+        bool queuedFollowUp = false;
+        bool rehideAfterCapture = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (message_id == 0 || message_id != pendingSnapshotCmdId_) return;
             pendingSnapshotCmdId_ = 0;
             snapshotInFlight_ = false;
+            waiters = std::move(activeSnapshotWaiters_);
+            activeSnapshotWaiters_.clear();
+            queuedFollowUp = snapshotQueuedAfterInFlight_ || !queuedSnapshotWaiters_.empty();
+            snapshotQueuedAfterInFlight_ = false;
+            if (!queuedFollowUp && nativeTempUnhidden_ && !tabActive_ && !frameObserver_) {
+                nativeTempUnhidden_ = false;
+                rehideAfterCapture = true;
+            }
         }
-        if (!success || !result || result_size == 0 || detached_.load(std::memory_order_acquire)) return;
+        if (rehideAfterCapture && browser && browser->GetHost()) {
+            browser->GetHost()->WasHidden(true);
+        }
+        auto failWaiters = [waiters](CefRefPtr<SafariumCefClient> self, bool runFollowUp) {
+            if (!waiters.empty()) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    for (const auto& cb : waiters) if (cb) cb(nullptr, 0, 0);
+                });
+            }
+            if (runFollowUp && self && !self->detached_.load(std::memory_order_acquire)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!self->detached_.load(std::memory_order_acquire))
+                        self->requestNativeBackdropSnapshot(nullptr, true);
+                });
+            }
+        };
+        CefRefPtr<SafariumCefClient> self(this);
+        if (!success || !result || result_size == 0 || detached_.load(std::memory_order_acquire)) {
+            failWaiters(self, queuedFollowUp);
+            return;
+        }
         std::string payload(static_cast<const char*>(result), result_size);
         const std::string key = "\"data\":\"";
         const size_t pos = payload.find(key);
-        if (pos == std::string::npos) return;
+        if (pos == std::string::npos) { failWaiters(self, queuedFollowUp); return; }
         const size_t start = pos + key.size();
         const size_t end = payload.find('"', start);
-        if (end == std::string::npos || end <= start) return;
+        if (end == std::string::npos || end <= start) { failWaiters(self, queuedFollowUp); return; }
         std::string b64 = payload.substr(start, end - start);
-        CefRefPtr<SafariumCefClient> self(this);
         dispatch_async(macSnapshotDecodeQueue(), ^{
-            if (self->detached_.load(std::memory_order_acquire)) return;
+            if (self->detached_.load(std::memory_order_acquire)) {
+                failWaiters(self, false);
+                return;
+            }
             auto encoded = decodeBase64Bytes(b64);
-            if (encoded.empty()) return;
+            if (encoded.empty()) { failWaiters(self, queuedFollowUp); return; }
             CefSurfaceStats stats{};
             auto surface = self->surfacePool_.decodeEncodedImageToSurface(
                 encoded.data(), encoded.size(), true, stats);
-            if (!surface || stats.width <= 0 || stats.height <= 0) return;
+            if (!surface || stats.width <= 0 || stats.height <= 0) {
+                failWaiters(self, queuedFollowUp);
+                return;
+            }
             WebTab::FrameObserver observer;
             {
                 std::lock_guard<std::mutex> lk(self->mu_);
@@ -1731,13 +1767,16 @@ public:
                 observer = self->frameObserver_;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (self->detached_.load(std::memory_order_acquire)) return;
-                if (observer) observer(nullptr, stats.width, stats.height, surface);
-                if (self->callbacks_.onFrameReady) self->callbacks_.onFrameReady();
+                for (const auto& cb : waiters) if (cb) cb(surface, stats.width, stats.height);
+                if (!self->detached_.load(std::memory_order_acquire)) {
+                    if (observer) observer(nullptr, stats.width, stats.height, surface);
+                    if (self->callbacks_.onFrameReady) self->callbacks_.onFrameReady();
+                    if (queuedFollowUp) self->requestNativeBackdropSnapshot(nullptr, true);
+                }
             });
         });
 #else
-        (void)message_id; (void)success; (void)result; (void)result_size;
+        (void)browser; (void)message_id; (void)success; (void)result; (void)result_size;
 #endif
     }
 
@@ -1745,27 +1784,84 @@ public:
     void setNativeContainer(uintptr_t handle) { nativeContainer_ = handle; }
     uintptr_t nativeContainer() const { return nativeContainer_; }
 
-    void requestNativeBackdropSnapshot() {
-        if (!nativeContainer_ || detached_.load(std::memory_order_acquire)) return;
-        CefRefPtr<CefBrowser> b;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (snapshotInFlight_ || !browser_) return;
-            b = browser_;
-            snapshotInFlight_ = true;
-        }
-        if (!b || !b->GetHost()) {
-            std::lock_guard<std::mutex> lk(mu_);
-            snapshotInFlight_ = false;
+    void requestNativeBackdropSnapshot(WebTab::LiveFrameCallback done = nullptr, bool highQuality = false) {
+        if (!nativeContainer_ || detached_.load(std::memory_order_acquire)) {
+            if (done) done(nullptr, 0, 0);
             return;
         }
-        auto params = CefDictionaryValue::Create();
-        params->SetString("format", "jpeg");
-        params->SetInt("quality", 82);
-        const int id = b->GetHost()->ExecuteDevToolsMethod(0, "Page.captureScreenshot", params);
-        std::lock_guard<std::mutex> lk(mu_);
-        if (id > 0) pendingSnapshotCmdId_ = id;
-        else snapshotInFlight_ = false;
+        auto invokeStart = [self = CefRefPtr<SafariumCefClient>(this), done = std::move(done), highQuality]() mutable {
+            if (self->detached_.load(std::memory_order_acquire)) {
+                if (done) done(nullptr, 0, 0);
+                return;
+            }
+            CefRefPtr<CefBrowser> b;
+            bool needTempUnhide = false;
+            {
+                std::lock_guard<std::mutex> lk(self->mu_);
+                if (!self->browser_) {
+                    if (done) done(nullptr, 0, 0);
+                    return;
+                }
+                if (self->snapshotInFlight_) {
+                    self->snapshotQueuedAfterInFlight_ = true;
+                    if (done) self->queuedSnapshotWaiters_.push_back(std::move(done));
+                    return;
+                }
+                b = self->browser_;
+                self->snapshotInFlight_ = true;
+                self->activeSnapshotWaiters_ = std::move(self->queuedSnapshotWaiters_);
+                self->queuedSnapshotWaiters_.clear();
+                if (done) self->activeSnapshotWaiters_.push_back(std::move(done));
+                if (!self->tabActive_ && !self->frameObserver_ && !self->nativeTempUnhidden_) {
+                    self->nativeTempUnhidden_ = true;
+                    needTempUnhide = true;
+                }
+            }
+            if (!b || !b->GetHost()) {
+                std::vector<WebTab::LiveFrameCallback> failed;
+                {
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    self->snapshotInFlight_ = false;
+                    self->nativeTempUnhidden_ = false;
+                    failed = std::move(self->activeSnapshotWaiters_);
+                    self->activeSnapshotWaiters_.clear();
+                }
+                for (const auto& cb : failed) if (cb) cb(nullptr, 0, 0);
+                return;
+            }
+            if (needTempUnhide) {
+                b->GetHost()->WasHidden(false);
+            }
+            // Mirror Swift SXBrowserClient::CaptureFreezeFrameFast: read directly from Viz GPU surface.
+            auto params = CefDictionaryValue::Create();
+            params->SetString("format", "jpeg");
+            params->SetInt("quality", highQuality ? 92 : 88);
+            params->SetBool("fromSurface", true);
+            params->SetBool("captureBeyondViewport", false);
+            const int id = b->GetHost()->ExecuteDevToolsMethod(0, "Page.captureScreenshot", params);
+            std::vector<WebTab::LiveFrameCallback> failed;
+            {
+                std::lock_guard<std::mutex> lk(self->mu_);
+                if (id > 0) {
+                    self->pendingSnapshotCmdId_ = id;
+                } else {
+                    self->snapshotInFlight_ = false;
+                    if (needTempUnhide) self->nativeTempUnhidden_ = false;
+                    failed = std::move(self->activeSnapshotWaiters_);
+                    self->activeSnapshotWaiters_.clear();
+                }
+            }
+            if (id <= 0) {
+                if (needTempUnhide) b->GetHost()->WasHidden(true);
+                for (const auto& cb : failed) if (cb) cb(nullptr, 0, 0);
+            }
+        };
+        if (CefCurrentlyOn(TID_UI)) {
+            invokeStart();
+        } else {
+            auto runner = std::make_shared<decltype(invokeStart)>(std::move(invokeStart));
+            dispatch_async(dispatch_get_main_queue(), ^{ (*runner)(); });
+        }
     }
 #endif
 
@@ -4038,13 +4134,48 @@ private:
         if (b && b->GetHost()) {
             if (shouldUnmuteAuto) b->GetHost()->SetAudioMuted(false);
             if (shouldUnhide) {
+#if defined(__APPLE__)
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    nativeTempUnhidden_ = false;
+                }
+#endif
                 b->GetHost()->WasHidden(false);
                 b->GetHost()->Invalidate(PET_VIEW);
             }
             if (shouldHide) {
-                b->GetHost()->WasHidden(true);
                 if (shouldAutoMute && !b->GetHost()->IsAudioMuted()) {
                     b->GetHost()->SetAudioMuted(true);
+                }
+#if defined(__APPLE__)
+                if (nativeContainer_ && hasEverBeenActivated_) {
+                    // 1:1 Swift captureStandbyBeforeHideWithCompletion: read the outgoing tab's final
+                    // scrolled GPU surface while Viz still holds it unhidden, then mark WasHidden(true).
+                    CefRefPtr<SafariumCefClient> self(this);
+                    auto hiddenFlag = std::make_shared<std::atomic<bool>>(false);
+                    auto finishHide = [self, b, hiddenFlag]() {
+                        if (hiddenFlag->exchange(true)) return;
+                        bool stillInactive = false;
+                        {
+                            std::lock_guard<std::mutex> lk(self->mu_);
+                            stillInactive = !self->tabActive_ && !self->frameObserver_;
+                            if (stillInactive) self->nativeTempUnhidden_ = false;
+                        }
+                        if (stillInactive && !self->detached_.load(std::memory_order_acquire) && b && b->GetHost()) {
+                            b->GetHost()->WasHidden(true);
+                        }
+                    };
+                    requestNativeBackdropSnapshot([finishHide](std::shared_ptr<lg::NativeImageSurface>, int, int) {
+                        finishHide();
+                    }, true);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(250 * NSEC_PER_MSEC)),
+                                   dispatch_get_main_queue(), ^{
+                        finishHide();
+                    });
+                } else
+#endif
+                {
+                    b->GetHost()->WasHidden(true);
                 }
             }
             pushBackgroundMediaGate(b);
@@ -4179,6 +4310,10 @@ private:
     CefRefPtr<CefRegistration> snapshotObserverReg_;
     int pendingSnapshotCmdId_ = 0;
     bool snapshotInFlight_ = false;
+    bool snapshotQueuedAfterInFlight_ = false;
+    bool nativeTempUnhidden_ = false;
+    std::vector<WebTab::LiveFrameCallback> activeSnapshotWaiters_;
+    std::vector<WebTab::LiveFrameCallback> queuedSnapshotWaiters_;
 #endif
     std::atomic<bool> pinchInteractionActive_{false};
     float lastFrameStdDev_ = 0.0f;
@@ -4550,13 +4685,25 @@ public:
         client_->getDisplayedFrameSize(outWidthPx, outHeightPx);
     }
 #if defined(__APPLE__)
+    void captureLiveFrameFast(LiveFrameCallback done) override {
+        if (client_->nativeContainer() != 0) {
+            client_->requestNativeBackdropSnapshot(std::move(done), true);
+            return;
+        }
+        if (done) done(nullptr, 0, 0);
+    }
     bool hasNativeChildView() const override { return client_->nativeContainer() != 0; }
     uintptr_t nativeChildViewHandle() const override { return client_->nativeContainer(); }
-    bool syncNativeChildView(uintptr_t hostWindowHandle, lg::Rect clipRect, lg::Rect frameRect, bool visible) override {
+    bool syncNativeChildView(uintptr_t hostWindowHandle, lg::Rect clipRect, lg::Rect frameRect,
+                             bool visible, lg::Vec4 pageBg = {}) override {
         if (const auto c = client_->nativeContainer()) {
+            const float bgR = pageBg.w > 0.f ? pageBg.x : 0.086f;
+            const float bgG = pageBg.w > 0.f ? pageBg.y : 0.086f;
+            const float bgB = pageBg.w > 0.f ? pageBg.z : 0.094f;
             return syncMacNativeTabContainer(c, hostWindowHandle,
                                              clipRect.x, clipRect.y, clipRect.w, clipRect.h,
-                                             frameRect.x, frameRect.y, frameRect.w, frameRect.h, visible);
+                                             frameRect.x, frameRect.y, frameRect.w, frameRect.h, visible,
+                                             bgR, bgG, bgB);
         }
         return false;
     }

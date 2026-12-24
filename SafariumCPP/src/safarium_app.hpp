@@ -127,6 +127,9 @@ struct WebTabSlot {
     double bgSnapshotRetryAt = 0.0;
     int bgSnapshotRetries = 0;
     bool bgSnapshotRequested = false;
+    bool liveSnapshotDirty = false;
+    double liveSnapshotDueAt = 0.0;
+    float lastSnapshotScrollY = -1.f;
     int findActive = 0;
     int findTotal = 0;
     int lastResizeW = 0, lastResizeH = 0;
@@ -923,6 +926,8 @@ private:
     std::shared_ptr<ExtensionImportJob> importJob_;
     bool importScanning_ = false;
     bool importSelection_[4] = {};
+    float importCheckAnim_[4] = {};
+    float editCheckAnim_[5] = {1.f, 1.f, 1.f, 1.f, 1.f};
     void beginProfileImport(const std::filesystem::path& path);
     void finishProfileImport();
     void openImportAccessSettings();
@@ -1000,6 +1005,8 @@ private:
     int zoomPercent_ = 100;
     bool wsContentBlockers_ = true;
     bool wsAdaptiveDark_ = false;
+    float wsCheckAnim_[2] = {1.f, 0.f};
+    bool hasActiveCheckboxAnimations() const;
 
     // Per-tab navigation history & live CEF OSR web tabs (parallel to bar_.tabs)
     std::vector<TabHistory> histories_;

@@ -11,7 +11,7 @@ index 6ea8ee2..80c6bf5 100644
      for (const auto& text : list.texts) if (text.tier <= int(main)) return false;
      for (const auto& image : list.images)
 diff --git a/src/control_elements.inl b/src/control_elements.inl
-index 5b583fe..89bfab2 100644
+index f3a0481..3aea679 100644
 --- a/src/control_elements.inl
 +++ b/src/control_elements.inl
 @@ -450,10 +450,9 @@ class GlassButton {
@@ -155,49 +155,45 @@ index f1801b2..93903c1 100644
          size_t i = 0;
          auto skip = [&] {
 diff --git a/src/glass_params.hpp b/src/glass_params.hpp
-index 9c6ae19..8106335 100644
+index 6ee7d2e..e65ad58 100644
 --- a/src/glass_params.hpp
 +++ b/src/glass_params.hpp
-@@ -87,24 +87,24 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
+@@ -87,23 +87,23 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
              break;
  
          case GlassVariant::Menu:
--            // Calibrated 1:1 to reference Liquid Glass menu (CD7B951B):
--            // Deep 32x Gaussian blur, rich background color transmission, airy translucent glass veil, delicate specular rim.
+-            // Calibrated 1:1 to macOS 27 Liquid Glass Menus:
+-            // Deep frosted blur, bright airy light-mode luminance floor, restrained saturation, delicate specular rim.
 -            p.refractionAmount   = 22.0f;
 -            p.refractionHeight   = 12.0f;
 -            p.blurMix            = 1.00f;
--            p.saturation         = darkMode ? 1.50f : 1.48f;
--            p.faceWhite          = darkMode ? 0.96f : 1.00f;
--            p.faceBlack          = darkMode ? 0.08f : 0.16f;
--            p.maxLuma            = darkMode ? 0.56f : 0.99f;
--            p.rimHighlightAmount = darkMode ? 0.52f : 0.72f;
 +            // Translucent vibrant Liquid Glass for context menus and popovers:
-+            // full smooth popover blur (no sharp text leakage), low fill alpha, and rich color transmission.
++            // full smooth popover blur (no sharp text leakage), bright macOS 27 light-mode luminance floor.
 +            p.refractionAmount   = 24.0f;
 +            p.refractionHeight   = 11.5f;
 +            p.blurMix            = 0.97f;
-+            p.saturation         = darkMode ? 1.50f : 1.54f;
+             p.saturation         = darkMode ? 1.50f : 1.16f;
+-            p.faceWhite          = darkMode ? 0.96f : 1.00f;
+-            p.faceBlack          = darkMode ? 0.08f : 0.32f;
+-            p.maxLuma            = darkMode ? 0.56f : 1.00f;
+-            p.rimHighlightAmount = darkMode ? 0.52f : 0.72f;
 +            p.faceWhite          = darkMode ? 0.80f : 1.00f;
-+            p.faceBlack          = darkMode ? 0.06f : 0.18f;
++            p.faceBlack          = darkMode ? 0.06f : 0.32f;
 +            p.maxLuma            = darkMode ? 0.46f : 1.00f;
-+            p.rimHighlightAmount = darkMode ? 0.50f : 0.70f;
++            p.rimHighlightAmount = darkMode ? 0.50f : 0.72f;
              p.rimSpreadRad       = 2.0943951f;
 -            p.bleedAmount        = 0.18f;
-+            p.bleedAmount        = darkMode ? 0.30f : 0.26f;
++            p.bleedAmount        = darkMode ? 0.30f : 0.22f;
              p.dispersion         = 0.0f;
              p.shadowOffsetY      = 8.0f;
 -            p.shadowBlur         = 26.0f;
--            p.shadowAlpha        = darkMode ? 0.30f : 0.12f;
--            p.fillColor          = darkMode ? Vec4::rgba(0.15f, 0.16f, 0.19f, 0.30f)
--                                            : Vec4::rgba(0.99f, 0.99f, 1.00f, 0.40f);
 +            p.shadowBlur         = 24.0f;
-+            p.shadowAlpha        = darkMode ? 0.30f : 0.11f;
+             p.shadowAlpha        = darkMode ? 0.30f : 0.12f;
+-            p.fillColor          = darkMode ? Vec4::rgba(0.15f, 0.16f, 0.19f, 0.30f)
 +            p.fillColor          = darkMode ? Vec4::rgba(0.13f, 0.14f, 0.17f, 0.18f)
-+                                            : Vec4::rgba(1.00f, 1.00f, 1.00f, 0.20f);
+                                             : Vec4::rgba(0.98f, 0.98f, 0.99f, 0.56f);
              break;
  
-         case GlassVariant::Dock:
 diff --git a/src/image_renderer.inl b/src/image_renderer.inl
 index b09dee6..bb3efda 100644
 --- a/src/image_renderer.inl
@@ -216,54 +212,52 @@ index b09dee6..bb3efda 100644
  
  template<class Split>
 diff --git a/src/menu_elements.inl b/src/menu_elements.inl
-index 2bfa325..ecf41b8 100644
+index 096a749..387ac79 100644
 --- a/src/menu_elements.inl
 +++ b/src/menu_elements.inl
 @@ -522,7 +522,9 @@ class ContextMenu {
              auto &surface = out.glassOverlay.back();
              surface.menuSurface = 1;
              applyMenuShadow(ctx, surface);
--            if (!ctx.darkMode) surface.fillColor = Vec4::rgba(0.99f, 0.99f, 1.00f, panel.picker ? .44f : .40f);
+-            if (!ctx.darkMode) surface.fillColor = Vec4::rgba(0.98f, 0.98f, 0.99f, panel.picker ? .58f : .56f);
 +            if (!ctx.darkMode)
-+                surface.fillColor = Vec4::rgba(1.0f, 1.0f, 1.0f,
-+                                               clampf((panel.picker ? .23f : .20f) * ctx.optFillAlpha, 0.f, .95f));
++                surface.fillColor = Vec4::rgba(0.98f, 0.98f, 0.99f,
++                                               clampf((panel.picker ? .58f : .56f) * ctx.optFillAlpha, 0.f, .95f));
              applyGlassOverride(out.glassOverlay.back(), glassStyle);
              float left = frame.x + active_.menuPaddingX;
              float right = frame.right() - active_.menuPaddingX;
 diff --git a/src/popover_elements.inl b/src/popover_elements.inl
-index 3b43ce6..62d7ed9 100644
+index 444022f..092527a 100644
 --- a/src/popover_elements.inl
 +++ b/src/popover_elements.inl
-@@ -12,17 +12,18 @@ inline PopoverTransform drawFloatingPopover(const ElementContext &ctx, DrawList
+@@ -12,16 +12,17 @@ inline PopoverTransform drawFloatingPopover(const ElementContext &ctx, DrawList
      if (!local.glassOverlay.empty()) {
          auto &panel = local.glassOverlay.back();
          panel.menuSurface = 1u;
 -        panel.blurMix = clampf(1.00f * ctx.optBlur, 0.0f, 1.0f);
 -        panel.refractionAmount = 22.0f * xf.scale * ctx.optRefract;
--        panel.saturation = (ctx.darkMode ? 1.50f : 1.48f) * ctx.optSaturation;
+-        panel.saturation = (ctx.darkMode ? 1.50f : 1.18f) * ctx.optSaturation;
 -        panel.faceWhite = ctx.darkMode ? 0.96f : 1.00f;
--        panel.faceBlack = ctx.darkMode ? 0.08f : 0.16f;
--        panel.maxLuma = ctx.darkMode ? 0.56f : 0.99f;
+-        panel.faceBlack = ctx.darkMode ? 0.08f : 0.30f;
+-        panel.maxLuma = ctx.darkMode ? 0.56f : 1.00f;
 -        panel.bleedAmount = 0.18f * ctx.optRefract;
 -        panel.rimHighlightAmount = (ctx.darkMode ? 0.52f : 0.72f) * ctx.optRim;
 -        panel.fillColor = ctx.darkMode ? Vec4::rgba(0.15f, 0.16f, 0.19f, 0.30f)
--                                       : Vec4::rgba(0.99f, 0.99f, 1.00f, 0.40f);
--        panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.12f) * ctx.optShadow * xf.opacity;
+-                                       : Vec4::rgba(0.98f, 0.98f, 0.99f, 0.52f);
 +        panel.blurMix = clampf(0.97f * ctx.optBlur, 0.0f, 1.0f);
 +        panel.refractionAmount = 24.0f * xf.scale * ctx.optRefract;
-+        panel.saturation = (ctx.darkMode ? 1.48f : 1.54f) * ctx.optSaturation;
++        panel.saturation = (ctx.darkMode ? 1.48f : 1.18f) * ctx.optSaturation;
 +        panel.faceWhite = ctx.darkMode ? 0.78f : 1.00f;
-+        panel.faceBlack = ctx.darkMode ? 0.06f : 0.18f;
++        panel.faceBlack = ctx.darkMode ? 0.06f : 0.30f;
 +        panel.maxLuma = ctx.darkMode ? 0.44f : 1.00f;
-+        panel.bleedAmount = (ctx.darkMode ? 0.30f : 0.26f) * ctx.optRefract;
-+        panel.rimHighlightAmount = (ctx.darkMode ? 0.50f : 0.70f) * ctx.optRim;
++        panel.bleedAmount = (ctx.darkMode ? 0.30f : 0.22f) * ctx.optRefract;
++        panel.rimHighlightAmount = (ctx.darkMode ? 0.50f : 0.72f) * ctx.optRim;
 +        panel.fillColor = ctx.darkMode
 +            ? Vec4::rgba(0.12f, 0.13f, 0.16f, clampf(0.19f * ctx.optFillAlpha, 0.f, 0.95f))
-+            : Vec4::rgba(1.00f, 1.00f, 1.00f, clampf(0.22f * ctx.optFillAlpha, 0.f, 0.95f));
-+        panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.11f) * ctx.optShadow * xf.opacity;
++            : Vec4::rgba(0.98f, 0.98f, 0.99f, clampf(0.52f * ctx.optFillAlpha, 0.f, 0.95f));
+         panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.12f) * ctx.optShadow * xf.opacity;
          applyMenuShadow(ctx, panel, xf.scale);
          applyGlassOverride(panel, glassStyle);
-         if (glassStyle.cornerRadius)
 @@ -53,7 +54,6 @@ inline void drawGlassCloseButton(const ElementContext &ctx, DrawList &local, Rec
      Rect disk = xf.rect(clear.inset(-press));
      auto button =
@@ -715,7 +709,7 @@ index f36a809..0ea9c66 100644
                  return false;
              };
 diff --git a/src/shaders.metal b/src/shaders.metal
-index c888032..1365e0d 100644
+index 001a8ab..e8085b1 100644
 --- a/src/shaders.metal
 +++ b/src/shaders.metal
 @@ -103,8 +103,11 @@ fragment float4 popup_source_frag(FullscreenOut in [[stage_in]],
@@ -1150,7 +1144,7 @@ index c888032..1365e0d 100644
          outwardCol = adjustSaturation(outwardCol, 1.50);
          refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
      }
-@@ -942,28 +981,23 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
+@@ -951,28 +990,23 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
              spec *= mix(0.89, 0.32 * (1.0 - lower), localPress);
          }
      }
@@ -1184,7 +1178,7 @@ index c888032..1365e0d 100644
      } else if (cmd.shapeCount == 1u && !dark) {
          float h = max(1.0, cmd.shapes[0].hy * 2.0);
          float yNorm = clamp((pt.y - (cmd.shapes[0].cy - cmd.shapes[0].hy)) / h, 0.0, 1.0);
-@@ -977,16 +1011,14 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
+@@ -986,16 +1020,14 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
              lipMask += (1.0 - lipMask) * side * 0.68;
              trough += wall * 0.035 + 0.005 * smoothstep(0.36, 0.75, yNorm);
          }
@@ -1204,7 +1198,7 @@ index c888032..1365e0d 100644
      float effHoverAmt = cmd.hoverAmount * (cmd.hdrHoverShine > 0.0005 ? 1.0 : 0.0);
      float effPressAmt = localPress * (cmd.hdrPressShine > 0.0005 ? 1.0 : 0.0);
      if (effHoverAmt > 0.005 || effPressAmt > 0.005) {
-@@ -1098,73 +1130,22 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
+@@ -1107,73 +1139,22 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
          glassCol += min(float3(emission), max(float3(0.0), float3(ceiling) - glassCol));
      }
  
@@ -1288,7 +1282,7 @@ index c888032..1365e0d 100644
  }
  
  // ============================================================================
-@@ -1374,8 +1355,10 @@ fragment float4 image_frag(FullscreenOut in [[stage_in]], texture2d<float> pixel
+@@ -1383,8 +1364,10 @@ fragment float4 image_frag(FullscreenOut in [[stage_in]], texture2d<float> pixel
      float2 sizePt = u.imageFrame.zw;
      float coverage = 1.0;
      if (u.imageViewport.z > 0.0) {
@@ -1343,7 +1337,7 @@ index 6ca6a15..84233c4 100644
      // be composed first. The selected tab then samples the recessed track.
      auto surface = makeGlassCmd(c, track, 18, GlassVariant::Inactive);
 diff --git a/src/toolbar_elements.inl b/src/toolbar_elements.inl
-index 2417b46..9e0b2f4 100644
+index 20aeb13..85ea86f 100644
 --- a/src/toolbar_elements.inl
 +++ b/src/toolbar_elements.inl
 @@ -11,6 +11,38 @@ inline constexpr float toolbarGlassUnderlap = 8.f;
@@ -1394,312 +1388,3 @@ index 2417b46..9e0b2f4 100644
      applyGlassOverride(cmd, panelStyle);
      out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
      out.glassOverlay.push_back(cmd);
-diff --git a/src/toolbar_reflection.hpp b/src/toolbar_reflection.hpp
-new file mode 100644
-index 0000000..65405f2
---- /dev/null
-+++ b/src/toolbar_reflection.hpp
-@@ -0,0 +1,303 @@
-+#pragma once
-+
-+namespace lg::detail {
-+
-+// Metal toolbar reflection and scroll-edge blur for Safarium.
-+inline constexpr const char* kToolbarReflectionMetalSource = R"METAL(
-+#include <metal_stdlib>
-+using namespace metal;
-+
-+struct ToolbarReflVertOut {
-+    float4 pos [[position]];
-+    float2 uv;
-+};
-+
-+struct ToolbarReflectionCmd {
-+    float x, y, w, h;
-+    float fadeBottom;
-+    float lipHeight;
-+    float frost;
-+    float opacity;
-+
-+    float refractionDepth;
-+    float dispersion;
-+    float cornerRadius;
-+    float saturation;
-+
-+    float4 tintColor;
-+    float4 clipRect;
-+
-+    float viewportW;
-+    float viewportH;
-+    uint darkMode;
-+    uint mode; // 0 = horizontal top toolbar glass, 1 = vertical rail glass
-+
-+    float hdrHeadroom;
-+    float pad0, pad1, pad2;
-+};
-+
-+vertex ToolbarReflVertOut toolbar_refl_vert(uint vid [[vertex_id]]) {
-+    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
-+    ToolbarReflVertOut out;
-+    out.pos = float4(p[vid], 0.0, 1.0);
-+    out.uv = float2(p[vid].x * 0.5 + 0.5, 0.5 - p[vid].y * 0.5);
-+    return out;
-+}
-+
-+static inline float4 sampleGaussian9(
-+    texture2d<float> tex,
-+    sampler linSamp,
-+    float2 uv,
-+    float2 uvMin,
-+    float2 uvMax,
-+    float2 invVp,
-+    float radiusPt)
-+{
-+    float2 dx = float2(radiusPt, 0.0) * invVp;
-+    float2 dy = float2(0.0, radiusPt) * invVp;
-+    return tex.sample(linSamp, uv) * 0.25
-+         + (tex.sample(linSamp, clamp(uv + dx, uvMin, uvMax))
-+          + tex.sample(linSamp, clamp(uv - dx, uvMin, uvMax))
-+          + tex.sample(linSamp, clamp(uv + dy, uvMin, uvMax))
-+          + tex.sample(linSamp, clamp(uv - dy, uvMin, uvMax))) * 0.125
-+         + (tex.sample(linSamp, clamp(uv + dx + dy, uvMin, uvMax))
-+          + tex.sample(linSamp, clamp(uv - dx + dy, uvMin, uvMax))
-+          + tex.sample(linSamp, clamp(uv + dx - dy, uvMin, uvMax))
-+          + tex.sample(linSamp, clamp(uv - dx - dy, uvMin, uvMax))) * 0.0625;
-+}
-+
-+static inline float4 sampleProgressiveBlur(
-+    texture2d<float> sharpTex,
-+    texture2d<float> medTex,
-+    texture2d<float> heavyTex,
-+    sampler linSamp,
-+    float2 pt,
-+    float2 invVp,
-+    float2 clampMinPt,
-+    float2 clampMaxPt,
-+    float blurPt)
-+{
-+    float2 cPt = clamp(pt, clampMinPt, clampMaxPt);
-+    float2 uv = cPt * invVp;
-+
-+    if (blurPt <= 0.08) {
-+        return sharpTex.sample(linSamp, uv);
-+    }
-+
-+    float2 uvMin = clampMinPt * invVp;
-+    float2 uvMax = clampMaxPt * invVp;
-+
-+    if (blurPt <= 3.6) {
-+        float4 g9 = sampleGaussian9(sharpTex, linSamp, uv, uvMin, uvMax, invVp, min(blurPt * 0.55, 1.25));
-+        if (blurPt <= 0.9) {
-+            float4 s0 = sharpTex.sample(linSamp, uv);
-+            return mix(s0, g9, smoothstep(0.08, 0.90, blurPt));
-+        }
-+        float4 med = medTex.sample(linSamp, uv);
-+        return mix(g9, med, smoothstep(0.90, 3.60, blurPt));
-+    }
-+
-+    float4 med = medTex.sample(linSamp, uv);
-+    if (blurPt <= 5.0) return med;
-+
-+    float4 hvy = heavyTex.sample(linSamp, uv);
-+    if (blurPt <= 11.5) {
-+        return mix(med, hvy, smoothstep(5.0, 11.5, blurPt));
-+    }
-+
-+    // Wide frost (12..24pt): smooth 9-tap spread over QuarterB so heavy frost softens continuously.
-+    float extraR = clamp((blurPt - 11.5) * 0.85, 0.0, 9.5);
-+    float4 ultra = sampleGaussian9(heavyTex, linSamp, uv, uvMin, uvMax, invVp, extraR);
-+    return mix(hvy, ultra, smoothstep(11.5, 20.0, blurPt));
-+}
-+
-+fragment float4 toolbar_refl_frag(
-+    ToolbarReflVertOut in [[stage_in]],
-+    constant ToolbarReflectionCmd& cmd [[buffer(0)]],
-+    texture2d<float> sharpTex [[texture(0)]],
-+    texture2d<float> medTex [[texture(1)]],
-+    texture2d<float> heavyTex [[texture(2)]])
-+{
-+    constexpr sampler linSamp(filter::linear, address::clamp_to_edge);
-+
-+    float2 vp = float2(max(cmd.viewportW, 1.0), max(cmd.viewportH, 1.0));
-+    float2 invVp = 1.0 / vp;
-+    float2 P = in.uv * vp;
-+
-+    if (cmd.clipRect.z > 0.0 && cmd.clipRect.w > 0.0) {
-+        if (P.x < cmd.clipRect.x || P.y < cmd.clipRect.y ||
-+            P.x > cmd.clipRect.x + cmd.clipRect.z || P.y > cmd.clipRect.y + cmd.clipRect.w) {
-+            discard_fragment();
-+        }
-+    }
-+
-+    float lx = P.x - cmd.x;
-+    float rx = (cmd.x + cmd.w) - P.x;
-+    float ly = P.y - cmd.y;
-+    float totalH = cmd.h + max(cmd.fadeBottom, 0.0);
-+
-+    if (lx < 0.0 || rx < 0.0 || ly < 0.0 || ly > totalH || cmd.opacity <= 0.001) {
-+        discard_fragment();
-+    }
-+
-+    float2 clampMinPt = float2(cmd.x + 0.5, 0.5);
-+    float2 clampMaxPt = float2(cmd.x + cmd.w - 0.5, vp.y - 0.5);
-+
-+    // Broadband optical crown-glass spectral weights (exact sum = (1, 1, 1) -> zero neutral tint)
-+    const float lambdas[5] = { -1.0, -0.5, 0.0, 0.5, 1.0 };
-+    const float3 weights[5] = {
-+        float3(0.36, 0.10, 0.00),
-+        float3(0.32, 0.28, 0.04),
-+        float3(0.20, 0.36, 0.20),
-+        float3(0.10, 0.20, 0.36),
-+        float3(0.02, 0.06, 0.40)
-+    };
-+
-+    // Mode 1: Vertical glass rail
-+    if (cmd.mode == 1u) {
-+        float edgeR = clamp(cmd.cornerRadius, 8.0, min(cmd.w * 0.45, 24.0));
-+        float uL = clamp(1.0 - lx / edgeR, 0.0, 1.0);
-+        float uR = clamp(1.0 - rx / edgeR, 0.0, 1.0);
-+        float dx = (pow(uL, 2.0) - pow(uR, 2.0)) * 9.0;
-+        float blurPt = cmd.frost * 0.85;
-+
-+        float3 accumRgb = float3(0.0);
-+        float accumA = 0.0;
-+        float2 D = float2(dx, 0.0);
-+        float dispMag = abs(dx);
-+        float2 dispVec = (dispMag > 0.001) ? float2((dx / dispMag) * min(dispMag * 0.095, 2.0), 0.0) : float2(0.0);
-+        for (int i = 0; i < 5; ++i) {
-+            float2 sp = P + D + dispVec * lambdas[i];
-+            float4 s4 = sampleProgressiveBlur(sharpTex, medTex, heavyTex, linSamp, sp, invVp, clampMinPt, clampMaxPt, blurPt);
-+            accumRgb += s4.rgb * weights[i];
-+            accumA += s4.a * 0.20;
-+        }
-+        float4 orig4 = sharpTex.sample(linSamp, in.uv);
-+        if (accumA >= 0.995 && orig4.a >= 0.995) {
-+            float luma = dot(accumRgb, float3(0.2126, 0.7152, 0.0722));
-+            accumRgb = max(float3(0.0), mix(float3(luma), accumRgb, cmd.saturation));
-+            accumRgb = mix(accumRgb, cmd.tintColor.rgb, clamp(cmd.tintColor.a, 0.0, 1.0));
-+            return float4(mix(orig4.rgb, accumRgb, clamp(cmd.opacity, 0.0, 1.0)), 1.0);
-+        }
-+        float a = clamp(accumA, 0.0, 1.0);
-+        float3 rgb = (a > 1e-4) ? (accumRgb / a) : float3(0.0);
-+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-+        rgb = max(float3(0.0), mix(float3(luma), rgb, cmd.saturation));
-+        float tintA = clamp(cmd.tintColor.a, 0.0, 1.0);
-+        float3 premul = cmd.tintColor.rgb * tintA + (rgb * a) * (1.0 - tintA);
-+        float outA = tintA + a * (1.0 - tintA);
-+        return mix(orig4, float4(premul, outA), clamp(cmd.opacity, 0.0, 1.0));
-+    }
-+
-+    // Mode 0: Horizontal Top Toolbar Liquid Glass Reflection
-+    float lipH = max(cmd.lipHeight, 1.0);
-+    float fadeB = max(cmd.fadeBottom, 1.0);
-+
-+    // Smooth bottom scroll-edge fade envelope: 1.0 across toolbar, fading monotonically to 0 at h + fadeBottom
-+    float edgeMask = 1.0 - smoothstep(cmd.h - 8.0, cmd.h + fadeB, ly);
-+    if (edgeMask <= 0.001) {
-+        discard_fragment();
-+    }
-+
-+    // 1. Curved top refractive meniscus lip (ly in [0, lipH]):
-+    // Smooth C1 turnaround at ly = lipH; bends rays downward from y_src = lipH..lipH+refractionDepth
-+    // producing exact vertical reflection + convex compression matching macOS 27 Safari glass.
-+    float dFold = ly - lipH;
-+    float uTop = clamp(-dFold / lipH, 0.0, 1.0);
-+    float lipPull = cmd.refractionDepth * (0.95 * uTop + 0.05 * uTop * uTop);
-+    float yFolded = (dFold < 0.0)
-+        ? (lipH + lipPull)
-+        : (lipH + sqrt(dFold * dFold + 2.25) - 1.5);
-+    float foldBlend = 1.0 - smoothstep(lipH + 4.0, lipH + 24.0, ly);
-+    float ySrc = ly + (yFolded - ly) * foldBlend;
-+    float dy = ySrc - ly;
-+
-+    // 2. Curved left/right window-corner horizontal refraction
-+    float cornerR = max(cmd.cornerRadius, 1.0);
-+    float uLeft = clamp(1.0 - lx / cornerR, 0.0, 1.0);
-+    float uRight = clamp(1.0 - rx / cornerR, 0.0, 1.0);
-+    float dx = (pow(uLeft, 2.15) - pow(uRight, 2.15)) * 10.5 * edgeMask * (0.45 + 0.55 * uTop);
-+
-+    float2 D = float2(dx, dy);
-+
-+    // 3. Progressive glass blur profile:
-+    //  - Crystal-clear liquid glass at frost = 0 (retains ~92% contrast in top reflection lip as measured in video)
-+    //  - Smoothly softens both the reflected lip and toolbar body as user frost rises (0..24pt)
-+    //  - Always tapers cleanly to 0pt sharp page content by h + fadeBottom
-+    float blurPt = cmd.frost * 0.88 * edgeMask;
-+
-+    // 4. 5-band optical crown-glass chromatic dispersion
-+    float dispScale = clamp(cmd.dispersion, 0.0, 0.35) / 0.145;
-+    float dispMag = length(D);
-+    // Longitudinal dispersion along the refraction vector (gently capped for organic glass fringes)
-+    float2 dispLongBase = (dispMag > 0.001)
-+        ? (D / dispMag) * min(dispMag * 0.080 * dispScale, 1.95 * dispScale)
-+        : float2(0.0);
-+
-+    // Lateral prism dispersion across the steep curved top meniscus (cyan left / warm red right)
-+    float lipSlope = pow(uTop, 1.35);
-+    float dispLatBase = -1.35 * lipSlope * dispScale;
-+
-+    float3 accum = float3(0.0);
-+    float accumA = 0.0;
-+    bool needsDispersion = (dispScale > 0.001) && (dispMag > 0.6 || lipSlope > 0.01);
-+    if (needsDispersion) {
-+        for (int i = 0; i < 5; ++i) {
-+            float lam = lambdas[i];
-+            float2 dispOffset = dispLongBase * lam + float2(dispLatBase * lam, 0.0);
-+            float2 sp = P + D + dispOffset;
-+            float4 s4 = sampleProgressiveBlur(sharpTex, medTex, heavyTex, linSamp, sp, invVp, clampMinPt, clampMaxPt, blurPt);
-+            accum += s4.rgb * weights[i];
-+            accumA += s4.a * 0.20;
-+        }
-+    } else {
-+        float4 s4 = sampleProgressiveBlur(sharpTex, medTex, heavyTex, linSamp, P + D, invVp, clampMinPt, clampMaxPt, blurPt);
-+        accum = s4.rgb;
-+        accumA = s4.a;
-+    }
-+
-+    float4 sharpOrig4 = sharpTex.sample(linSamp, in.uv);
-+    float bodySat = mix(cmd.saturation, 1.12, lipSlope);
-+    float vibScale = mix(1.0, bodySat, edgeMask);
-+    float topGlint = pow(1.0 - clamp(ly / 2.4, 0.0, 1.0), 2.0);
-+    float tintStrength = clamp(cmd.tintColor.a, 0.0, 1.0);
-+    float tintAlpha = tintStrength * edgeMask;
-+    float finalMix = clamp(cmd.opacity * edgeMask, 0.0, 1.0);
-+    float ceiling = max(cmd.hdrHeadroom, 1.0);
-+
-+    if (accumA < 0.995 || sharpOrig4.a < 0.995) {
-+        float a = clamp(accumA, 0.0, 1.0);
-+        float3 rgb = (a > 1e-4) ? (accum / a) : float3(0.0);
-+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-+        rgb = max(float3(0.0), mix(float3(luma), rgb, vibScale));
-+        float3 premul = rgb * a;
-+        premul = cmd.tintColor.rgb * tintAlpha + premul * (1.0 - tintAlpha);
-+        float outA = tintAlpha + a * (1.0 - tintAlpha);
-+        float4 res = mix(sharpOrig4, float4(premul, outA), finalMix);
-+        return float4(min(res.rgb, float3(ceiling)), clamp(res.a, 0.0, 1.0));
-+    }
-+
-+    // 5. Vibrancy preservation: rich body glow, restrained optical crown-glass dispersion in the curved lip
-+    float luma = dot(accum, float3(0.2126, 0.7152, 0.0722));
-+    accum = max(float3(0.0), mix(float3(luma), accum, vibScale));
-+
-+    // 6. Subtle top-edge luminous bevel glint & adaptive light/dark tint
-+    if (cmd.darkMode == 0u) {
-+        float lightLift = (0.018 * (1.0 - smoothstep(0.0, cmd.h, ly)) * step(0.001, tintStrength)
-+                         + 0.030 * topGlint) * edgeMask;
-+        accum = mix(accum, float3(1.0), clamp(lightLift, 0.0, 0.10));
-+    } else {
-+        accum += float3(0.045 * topGlint * edgeMask);
-+    }
-+
-+    accum = mix(accum, cmd.tintColor.rgb, tintAlpha);
-+
-+    float3 result = mix(sharpOrig4.rgb, accum, finalMix);
-+    if (cmd.darkMode == 0u && ceiling > 1.001) {
-+        result *= mix(1.0, ceiling, finalMix);
-+    }
-+    return float4(min(result, float3(ceiling)), 1.0);
-+}
-+)METAL";
-+
-+} // namespace lg::detail

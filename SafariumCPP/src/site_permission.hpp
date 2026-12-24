@@ -16,6 +16,7 @@ class SitePermissionDialog {
     lg::Rect buttons_[4]{}, body_{};
     int down_ = -1, focus_ = -1;
     float offset_ = 0, limit_ = 0;
+    float suppressionAnim_ = 0.f, prevDrawTime_ = -1.f;
 
     void finishActionIndex(size_t index) {
         auto reply = std::move(reply_);
@@ -48,6 +49,11 @@ class SitePermissionDialog {
 
 public:
     bool isRendered() const { return bool(reply_); }
+    bool isAnimating() const {
+        if (!reply_ || !suppression_) return false;
+        const float target = suppression_->checked ? 1.f : 0.f;
+        return std::abs(suppressionAnim_ - target) > 0.001f;
+    }
     std::string promptText() const { return field_ ? field_->value() : std::string{}; }
     void dismiss() { *this = {}; }
     void present(lg::Image icon, std::string question, std::string detail, std::function<void(bool)> reply) {
@@ -66,6 +72,8 @@ public:
         question_ = options.headline;
         detail_ = options.informativeText;
         suppression_ = options.suppression;
+        suppressionAnim_ = (suppression_ && suppression_->checked) ? 1.f : 0.f;
+        prevDrawTime_ = -1.f;
         if (options.prompt) {
             field_ = std::make_unique<lg::TextField>();
             field_->overlay = true;
@@ -138,6 +146,9 @@ public:
     void draw(const lg::ElementContext& c, lg::DrawList& out, lg::Renderer& renderer) {
         using namespace lg;
         if (!reply_) return;
+        const float dt = (prevDrawTime_ >= 0.f && c.time >= prevDrawTime_)
+            ? std::min(0.1f, c.time - prevDrawTime_) : 0.f;
+        prevDrawTime_ = c.time;
         const float width = std::min(260.f, c.vpW - 16), inner = width - 32;
         if (inner <= 0 || c.vpH < 100) { for (auto& b : buttons_) b = {}; return; }
         auto wrap = [&](const std::string& text, float size, FontWeight weight) {
@@ -206,8 +217,9 @@ public:
             check_ = {body_.x,body_.bottom()+8,inner,20};
             ControlState state;
             state.focused = focus_ == 2;
+            const float checkProgress = stepCheckboxAnim(suppressionAnim_, suppression_->checked, dt, 0.14f, true);
             drawCheckbox(c,out,theme,check_.x,check_.y,suppression_->checked,suppression_->title,
-                         {check_.x,check_.y,check_.w,check_.h},nullptr,state,false,true);
+                         {check_.x,check_.y,check_.w,check_.h},nullptr,state,false,true,checkProgress);
         }
         for (auto& b : buttons_) b = {};
         if (multi3) {

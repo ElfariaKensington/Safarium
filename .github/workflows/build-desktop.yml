@@ -67,7 +67,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: 54b047342ae39d44db8f417c7c0e41672b923efe
+          ref: ab4295d793a89fd5b3d08e0214d44135e4a48ee7
           path: LiquidGlassCPP
 
       - name: Apply Safarium desktop integration
@@ -156,7 +156,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: 54b047342ae39d44db8f417c7c0e41672b923efe
+          ref: ab4295d793a89fd5b3d08e0214d44135e4a48ee7
           path: LiquidGlassCPP
 
       - name: Apply Safarium desktop integration
@@ -287,7 +287,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ElfariaKensington/LiquidGlassCPP
-          ref: 54b047342ae39d44db8f417c7c0e41672b923efe
+          ref: ab4295d793a89fd5b3d08e0214d44135e4a48ee7
           path: LiquidGlassCPP
 
       - name: Apply Safarium desktop integration

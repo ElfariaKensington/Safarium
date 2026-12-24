@@ -29,6 +29,7 @@ public:
     ~BrowserAlert() { if (cancel_) cancel_(); }
     bool isOpen() const { return bool(reply_); }
     bool isRendered() const { return portable_.isRendered(); }
+    bool isAnimating() const { return portable_.isAnimating(); }
     std::string promptText() const {
         if (isRendered()) return portable_.promptText();
         return options_.prompt ? options_.prompt->initialText : std::string{};

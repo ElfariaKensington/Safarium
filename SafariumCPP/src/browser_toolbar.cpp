@@ -234,7 +234,8 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
             ink.w *= b.opacity * (b.enabled ? 1.f : .32f);
             putTextCmd(c, out, label, pt.x, pt.y, b.size, b.weight, ink, 1, 1, {}, transform.scale);
         } else {
-            const bool hot = i == hovered_, down = i == pressed_;
+            const bool hot = c.windowActive && i == hovered_;
+            const bool down = c.windowActive && i == pressed_;
             Vec2 center;
             if (frostedPill && !c.darkMode && (hot || down) && !b.highlightColor) {
                 ToolbarIcon icon = b;
@@ -245,7 +246,7 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
             } else {
                 center = drawToolbarIcon(c, out, r, b, hot, down, transform);
             }
-            float emphasis = transform.interactive && b.enabled && (i == hovered_ || i == pressed_) ? 1.f : 0.f;
+            float emphasis = c.windowActive && transform.interactive && b.enabled && (hot || down) ? 1.f : 0.f;
             drawToolbarBadge(c, out, center, b.badge, b.badgeColor, emphasis, b.enabled ? 1.f : .32f);
         }
     }
@@ -2169,9 +2170,9 @@ bool BrowserToolbar::input(const InputEvent &e) {
             }
             updateDrag();
         }
-        hover_ = h;
+        hover_ = active_ ? h : Hit{};
         updateButtonTracking(0);
-        return down_.part != Part::Empty || h.part != Part::Empty;
+        return down_.part != Part::Empty || (active_ && h.part != Part::Empty);
     }
     if (e.type == E::MouseUp) {
         auto pressed = down_;
@@ -2563,7 +2564,7 @@ void BrowserToolbar::tick(float dt) {
     if (!menu_.isOpen()) recentMenu_ = false;
     downloads.tick(dt);
     auto previousHover = hover_;
-    hover_ = menu_.isOpen() || downloads.isOpen() ? Hit{} : hit(mouse_);
+    hover_ = (!active_ || menu_.isOpen() || downloads.isOpen()) ? Hit{} : hit(mouse_);
     updateTabPreview(dt);
 
     if (editing_ || addressSlide_.elapsed > .005f)

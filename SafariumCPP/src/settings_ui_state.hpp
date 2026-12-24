@@ -62,13 +62,25 @@ inline float settingsPopupContentWidth(const lg::PopUpButton& popup, lg::Rendere
 }
 
 inline void drawSettingsGlassPanel(const lg::ElementContext& ctx, lg::DrawList& out,
-                                   lg::Rect frame, float radius = 14.f) {
+                                   lg::Rect frame, float radius = 14.f, bool hdrBrightness = false) {
+    lg::ElementContext panelCtx = ctx;
     lg::GlassEffect panel;
     panel.overlay = true;
     panel.radius = radius;
     panel.style.variant = lg::GlassVariant::Regular;
     panel.style.effectIsInteractive = false;
-    panel.draw(ctx, out, frame);
+    if (hdrBrightness && ctx.windowActive && ctx.displayHeadroom > 1.02f) {
+        const float lin = std::min(ctx.displayHeadroom, ctx.darkMode ? 1.18f : 1.36f);
+        const float enc = 1.055f * std::pow(lin, 1.f / 2.4f) - 0.055f;
+        panelCtx.hdrMaxHeadroom = std::max(panelCtx.hdrMaxHeadroom, enc);
+        panelCtx.hdrRestingExposure = lin;
+        panelCtx.hdrRestingRimStrength = ctx.darkMode ? 0.24f : 0.20f;
+        panelCtx.hdrRestingSheenOpacity = ctx.darkMode ? 0.045f : 0.45f;
+        panel.style.hdrRestingExposure = lin;
+        panel.style.hdrRestingRimStrength = panelCtx.hdrRestingRimStrength;
+        panel.style.hdrRestingSheenOpacity = panelCtx.hdrRestingSheenOpacity;
+    }
+    panel.draw(panelCtx, out, frame);
 }
 
 // Shared settings and Privacy Report controls use the interactive LiquidGlassCPP surfaces.

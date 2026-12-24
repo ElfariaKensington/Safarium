@@ -651,6 +651,25 @@ public:
         invokeWithFn(fullscreenHooksScript(), "reportNativeVideo", offscreenShell);
         if (frame->IsMain()) {
             invokeWithFn(webElementsScript(), "reportNativeVideo");
+#if defined(__APPLE__)
+            if (extensionPopupBrowsers_.find(browser->GetIdentifier()) == extensionPopupBrowsers_.end()) {
+                constexpr auto kSuppressRootOverscrollJS = R"JS((function() {
+                  function apply() {
+                    const root = document.documentElement;
+                    if (!root || document.getElementById('__sx-overscroll-lock')) return;
+                    const st = document.createElement('style');
+                    st.id = '__sx-overscroll-lock';
+                    st.textContent = ':where(:root, body) { overscroll-behavior-y: none; }';
+                    (document.head || root).appendChild(st);
+                  }
+                  if (document.documentElement) apply();
+                  else document.addEventListener('DOMContentLoaded', apply, { once: true });
+                })())JS";
+                CefRefPtr<CefV8Value> rv;
+                CefRefPtr<CefV8Exception> rex;
+                context->Eval(kSuppressRootOverscrollJS, CefString(), 0, rv, rex);
+            }
+#endif
             constexpr auto scrollTelemetry = R"JS((function(report) {
               let target = null, pending = false, previous = '', inner = [], activeOverlayEl = null;
               const documentRoot = () => document.scrollingElement || document.documentElement;

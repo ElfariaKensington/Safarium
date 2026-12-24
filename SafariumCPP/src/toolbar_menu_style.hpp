@@ -41,13 +41,13 @@ inline void applyToolbarMenuStyle(lg::ElementContext& ctx, lg::GlassStyleOverrid
     const bool menu = material == OverlayMaterial::Menu;
     if (!ctx.darkMode) {
         glass.blurMix = lg::clampf(.97f * ctx.optBlur, 0.f, 1.f);
-        glass.faceBlack = .18f;
+        glass.faceBlack = menu ? .32f : .30f;
         glass.faceWhite = 1.f;
         glass.maxLuma = 1.f;
-        glass.saturation = 1.54f * ctx.optSaturation;
-        glass.bleedAmount = .26f * ctx.optRefract;
-        glass.rimHighlightAmount = .70f * ctx.optRim;
-        glass.fillColor = lg::Vec4::rgba(1.f, 1.f, 1.f, lg::clampf((menu ? .20f : .22f) * ctx.optFillAlpha, 0.f, .95f));
+        glass.saturation = (menu ? 1.16f : 1.18f) * ctx.optSaturation;
+        glass.bleedAmount = .22f * ctx.optRefract;
+        glass.rimHighlightAmount = .72f * ctx.optRim;
+        glass.fillColor = lg::Vec4::rgba(.98f, .98f, .99f, lg::clampf((menu ? .56f : .52f) * ctx.optFillAlpha, 0.f, .95f));
         return;
     }
     applyDarkOverlayGlass(ctx, glass, material);

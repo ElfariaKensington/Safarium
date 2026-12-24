@@ -216,6 +216,56 @@ static CGImageRef _Nullable SXMakeFullCGImageFromBGRA(const uint8_t* bgra, int p
     return SXCropBGRAToCGImage(bgra, pw, ph, CGSizeMake(pw, ph), NSMakeRect(0, 0, pw, ph));
 }
 
+static CGImageRef _Nullable SXCropIOSurfaceToCGImage(IOSurfaceRef _Nullable surface,
+                                                     CGSize logicalHostSize,
+                                                     NSRect localAppKitRect) CF_RETURNS_RETAINED {
+    if (!surface || logicalHostSize.width <= 4 || logicalHostSize.height <= 4) return NULL;
+    const int pw = (int)IOSurfaceGetWidth(surface);
+    const int ph = (int)IOSurfaceGetHeight(surface);
+    if (pw <= 4 || ph <= 4 || IOSurfaceGetBytesPerElement(surface) != 4) return NULL;
+    const CGFloat sx = (CGFloat)pw / logicalHostSize.width;
+    const CGFloat sy = (CGFloat)ph / logicalHostSize.height;
+    const int rawX = (int)llround(localAppKitRect.origin.x * sx);
+    const int rawY = (int)llround((logicalHostSize.height - NSMaxY(localAppKitRect)) * sy);
+    const int rawW = (int)llround(localAppKitRect.size.width * sx);
+    const int rawH = (int)llround(localAppKitRect.size.height * sy);
+    const int px = std::clamp(rawX, 0, pw - 1);
+    const int py = std::clamp(rawY, 0, ph - 1);
+    const int cw = std::clamp(rawW, 0, pw - px);
+    const int ch = std::clamp(rawH, 0, ph - py);
+    if (cw <= 4 || ch <= 4) return NULL;
+    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return NULL;
+
+    CGColorSpaceRef cs = NULL;
+    CFTypeRef csProp = IOSurfaceCopyValue(surface, kIOSurfaceColorSpace);
+    if (csProp) {
+        cs = CGColorSpaceCreateWithPropertyList(csProp);
+        CFRelease(csProp);
+    }
+    if (!cs) cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+
+    const CGBitmapInfo bitmapInfo = (CGBitmapInfo)kCGBitmapByteOrder32Little |
+                                    (CGBitmapInfo)kCGImageAlphaPremultipliedFirst;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)cw, (size_t)ch, 8, (size_t)cw * 4, cs, bitmapInfo);
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+        return NULL;
+    }
+    const uint8_t* base = (const uint8_t*)IOSurfaceGetBaseAddress(surface);
+    const size_t srcBpr = IOSurfaceGetBytesPerRow(surface);
+    uint8_t* dst = (uint8_t*)CGBitmapContextGetData(ctx);
+    const size_t dstBpr = (size_t)cw * 4;
+    for (int row = 0; row < ch; ++row) {
+        memcpy(dst + (size_t)row * dstBpr, base + (size_t)(py + row) * srcBpr + (size_t)px * 4, dstBpr);
+    }
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return img;
+}
+
 static CGImageRef _Nullable SXDecodeDataURLToCGImage(const std::string& dataUrl) CF_RETURNS_RETAINED {
     if (dataUrl.rfind("data:image/", 0) != 0) return NULL;
     const size_t comma = dataUrl.find(',');
@@ -1018,6 +1068,7 @@ static NSRect SXFullScreenFrameForScreen(NSScreen* screen) {
 
 @interface SXHTMLVideoFullscreenWindowController : NSWindowController <NSWindowDelegate>
 @property (nonatomic, assign) BOOL fillsSourceRect;
+@property (nonatomic, assign) CGFloat videoAspectRatio;
 @property (nonatomic, strong, nullable) id enterPlayerStill;
 @property (nonatomic, assign) BOOL enterPlayerStillIsHDR;
 @property (nonatomic, assign) float pageZoomFactor;
@@ -1028,6 +1079,8 @@ static NSRect SXFullScreenFrameForScreen(NSScreen* screen) {
 @property (nonatomic, copy, nullable) void (^onExitStillAnchored)(void);
 @property (nonatomic, copy, nullable) void (^onExitStillLanded)(void);
 @property (nonatomic, copy, nullable) void (^onWillStartLiveExit)(void);
+@property (nonatomic, copy, nullable) void (^onExitHDRStillCaptured)(CGImageRef image, BOOL isHDR);
+@property (nonatomic, copy, nullable) void (^onRequestFallbackExitStill)(void);
 @property (nonatomic, copy, nullable) id (^copyWindowedPlayerStill)(void);
 @property (nonatomic, copy, nullable) void (^onWindowedPlayerStillCaptured)(id image, BOOL isHDR);
 @property (nonatomic, copy, nullable) void (^onDidFinishEnter)(void);
@@ -1038,6 +1091,7 @@ static NSRect SXFullScreenFrameForScreen(NSScreen* screen) {
 @property (nonatomic, copy, nullable) void (^onDidFinishExit)(void);
 
 - (instancetype)initWithScreen:(NSScreen*)screen;
+- (void)receiveVideoStill:(CGImageRef)image isHDR:(BOOL)isHDR;
 - (void)notePagePaintedAtFullscreenSize;
 - (void)hideExitOverlay;
 - (void)beginEnterWithTab:(safarium::WebTab*)tab
@@ -1092,6 +1146,11 @@ static NSRect SXFullScreenFrameForScreen(NSScreen* screen) {
     BOOL _isPresented;
     BOOL _hasSavedPresentationOptions;
     NSApplicationPresentationOptions _savedPresentationOptions;
+
+    id _latestStill;
+    BOOL _latestStillIsHDR;
+    CFTimeInterval _latestStillAt;
+    void (^_stillWaiter)(CGImageRef _Nullable image);
 }
 
 static NSString* const kSXTransformAnimKey = @"sxVideoFSTransform";
@@ -1300,6 +1359,46 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     NSWindow* win = self.window;
     if (!win) return _rootView.bounds;
     return [_rootView convertRect:[win convertRectFromScreen:_fullScreenTargetFrame] fromView:nil];
+}
+
+- (void)receiveVideoStill:(CGImageRef)image isHDR:(BOOL)isHDR {
+    if (!image) return;
+    const CFTimeInterval now = CACurrentMediaTime();
+    if (!_latestStill || isHDR || !_latestStillIsHDR || (now - _latestStillAt) >= 2.0) {
+        _latestStill = (__bridge id)image;
+        _latestStillIsHDR = isHDR;
+        _latestStillAt = now;
+    }
+    if (!self.enterPlayerStill || isHDR || !self.enterPlayerStillIsHDR) {
+        self.enterPlayerStill = (__bridge id)image;
+        self.enterPlayerStillIsHDR = isHDR;
+    }
+    if (_stillWaiter) {
+        auto waiter = _stillWaiter;
+        _stillWaiter = nil;
+        waiter(image);
+    }
+}
+
+- (NSRect)fullscreenVideoPictureRectInRootForWindow:(NSWindow*)win {
+    const NSRect full = [self contentRectInRoot];
+    if (full.size.width <= 4 || full.size.height <= 4) return full;
+    CGFloat aspect = self.videoAspectRatio;
+    if (aspect <= 0.05 && self.fillsSourceRect) {
+        NSRect src = [self resolvedSourceScreenRectForWindow:win];
+        if (src.size.width > 10.0 && src.size.height > 10.0) {
+            aspect = src.size.width / src.size.height;
+        }
+    }
+    if (aspect <= 0.05) return full;
+    const CGFloat containerAspect = full.size.width / full.size.height;
+    if (fabs(aspect - containerAspect) < 0.01) return full;
+    if (aspect > containerAspect) {
+        const CGFloat h = full.size.width / aspect;
+        return NSMakeRect(full.origin.x, full.origin.y + (full.size.height - h) * 0.5, full.size.width, h);
+    }
+    const CGFloat w = full.size.height * aspect;
+    return NSMakeRect(full.origin.x + (full.size.width - w) * 0.5, full.origin.y, w, full.size.height);
 }
 
 - (void)applyFullscreenPresentationOptions {
@@ -1892,7 +1991,7 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     _transitionToken += 1;
     const uint64_t token = _transitionToken;
 
-    const NSRect fromRoot = [self contentRectInRoot];
+    const NSRect fromRoot = [self fullscreenVideoPictureRectInRootForWindow:win];
     const NSRect fromScreen = [win convertRectToScreen:[_rootView convertRect:fromRoot toView:nil]];
     const CGFloat scale = win.backingScaleFactor;
 
@@ -1905,12 +2004,23 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             if (afterFreeze) afterFreeze();
             return;
         }
-        if (captured) {
+        CGImageRef stillRef = captured;
+        BOOL stillIsHDR = isHDR;
+        if (!stillRef && s->_latestStill && (CACurrentMediaTime() - s->_latestStillAt) < 1.5) {
+            stillRef = (__bridge CGImageRef)s->_latestStill;
+            stillIsHDR = s->_latestStillIsHDR;
+        }
+        if (stillRef) {
+            s->_latestStill = (__bridge id)stillRef;
+            s->_latestStillIsHDR = stillIsHDR;
+            s->_latestStillAt = CACurrentMediaTime();
+            if (s.onExitHDRStillCaptured) s.onExitHDRStillCaptured(stillRef, stillIsHDR);
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            [s configureDynamicRangeOfLayer:s->_exitStillLayer isHDR:isHDR];
+            [s configureDynamicRangeOfLayer:s->_exitStillLayer isHDR:stillIsHDR];
             [s->_exitStillLayer removeAllAnimations];
-            [s setStill:(__bridge id)captured onLayer:s->_exitStillLayer logicalWidth:NSWidth(fromRoot)];
+            s->_exitStillLayer.contentsGravity = kCAGravityResizeAspectFill;
+            [s setStill:(__bridge id)stillRef onLayer:s->_exitStillLayer logicalWidth:NSWidth(fromRoot)];
             s->_exitStillLayer.frame = fromRoot;
             s->_exitStillLayer.opacity = 1.0f;
             s->_exitStillLayer.hidden = NO;
@@ -1924,7 +2034,8 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             if (s->_hostedTab && s.onPrepareTabForWindowedReturn) {
                 s.onPrepareTabForWindowedReturn(s->_hostedTab);
             }
-            [s waitForWindowedStillAndShrink:w fullscreenStill:(__bridge id)captured isHDR:isHDR token:token];
+            [s preShrinkExitForWindow:w still:(__bridge id)stillRef isHDR:stillIsHDR
+                        windowedStill:nil windowedHDR:NO token:token];
         } else {
             if (afterFreeze) afterFreeze();
             if (s->_sameSpace) {
@@ -1943,19 +2054,57 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
             if (afterFreeze) afterFreeze();
             return;
         }
-        SXFsLog([NSString stringWithFormat:@"exit capture hdr=%d window=%@ picture=%@ host=%@",
-                 hdrImage != NULL, NSStringFromRect(win.frame), NSStringFromRect(fromScreen),
-                 NSStringFromRect(s->_contentHostView.bounds)]);
         if (hdrImage) {
             freezeAndShrink(hdrImage, YES);
             return;
         }
-        id player = [s copyFullscreenPlayerStill];
-        if (player) {
-            freezeAndShrink((__bridge CGImageRef)player, NO);
-            return;
-        }
-        freezeAndShrink(NULL, NO);
+        // 1:1 Swift HTMLVideoFullscreenWindowController fallback 1 (JS canvas grab) + fallback 2 (Viz CopyFromSurface crop)
+        __block BOOL fired = NO;
+        void (^finishFallback)(CGImageRef _Nullable) = ^(CGImageRef _Nullable img) {
+            if (fired) return;
+            fired = YES;
+            SXHTMLVideoFullscreenWindowController* sInner = weakSelf;
+            if (sInner) sInner->_stillWaiter = nil;
+            freezeAndShrink(img, NO);
+        };
+        __block BOOL surfaceStarted = NO;
+        void (^triggerSurfaceFallback)(void) = ^{
+            SXHTMLVideoFullscreenWindowController* sInner = weakSelf;
+            if (!sInner || fired || surfaceStarted || sInner->_transitionToken != token || !sInner->_isExiting) return;
+            surfaceStarted = YES;
+            safarium::WebTab* tab = sInner->_hostedTab;
+            if (!tab) {
+                finishFallback(NULL);
+                return;
+            }
+            if (!tab->hasNativeChildView()) {
+                id player = [sInner copyFullscreenPlayerStill];
+                finishFallback((__bridge CGImageRef)player);
+                return;
+            }
+            const NSSize hostSize = sInner->_contentHostView.bounds.size;
+            const NSRect localCrop = NSMakeRect(fromRoot.origin.x - sInner->_zoomView.frame.origin.x,
+                                                fromRoot.origin.y - sInner->_zoomView.frame.origin.y,
+                                                fromRoot.size.width, fromRoot.size.height);
+            tab->captureLiveFrameFast([finishFallback, hostSize, localCrop](
+                std::shared_ptr<lg::NativeImageSurface> surf, int, int) {
+                CGImageRef cropped = NULL;
+                if (surf && surf->nativeHandle()) {
+                    surf->waitReady();
+                    cropped = SXCropIOSurfaceToCGImage((IOSurfaceRef)surf->nativeHandle(), hostSize, localCrop);
+                }
+                finishFallback(cropped);
+                if (cropped) CGImageRelease(cropped);
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                finishFallback(NULL);
+            });
+        };
+        s->_stillWaiter = finishFallback;
+        if (s.onRequestFallbackExitStill) s.onRequestFallbackExitStill();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), triggerSurfaceFallback);
     });
 }
 
@@ -2001,10 +2150,70 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     }
 
     const uint64_t token = _transitionToken;
-    id player = [self copyFullscreenPlayerStill];
-    if (player) {
-        if (self.onPrepareTabForWindowedReturn) self.onPrepareTabForWindowedReturn(_hostedTab);
-        [self waitForWindowedStillAndShrink:win fullscreenStill:player isHDR:NO token:token];
+    if (_latestStill && (CACurrentMediaTime() - _latestStillAt) < 1.5) {
+        if (self.onExitHDRStillCaptured) {
+            self.onExitHDRStillCaptured((__bridge CGImageRef)_latestStill, _latestStillIsHDR);
+        }
+        if (self.onPrepareTabForWindowedReturn && _hostedTab) {
+            self.onPrepareTabForWindowedReturn(_hostedTab);
+        }
+        [self preShrinkExitForWindow:win still:_latestStill isHDR:_latestStillIsHDR
+                       windowedStill:nil windowedHDR:NO token:token];
+        return;
+    }
+    if (_hostedTab && !_hostedTab->hasNativeChildView()) {
+        id player = [self copyFullscreenPlayerStill];
+        if (player) {
+            if (self.onPrepareTabForWindowedReturn) self.onPrepareTabForWindowedReturn(_hostedTab);
+            [self waitForWindowedStillAndShrink:win fullscreenStill:player isHDR:NO token:token];
+            return;
+        }
+    }
+    if (_hostedTab && _hostedTab->hasNativeChildView()) {
+        const NSRect fromRoot = [self fullscreenVideoPictureRectInRootForWindow:win];
+        const NSSize hostSize = _contentHostView.bounds.size;
+        const NSRect localCrop = NSMakeRect(fromRoot.origin.x - _zoomView.frame.origin.x,
+                                            fromRoot.origin.y - _zoomView.frame.origin.y,
+                                            fromRoot.size.width, fromRoot.size.height);
+        __weak SXHTMLVideoFullscreenWindowController* weakSelf = self;
+        __weak NSWindow* weakWin = win;
+        __block BOOL done = NO;
+        auto finishExitCapture = ^(CGImageRef _Nullable cropped) {
+            if (done) return;
+            done = YES;
+            SXHTMLVideoFullscreenWindowController* s = weakSelf;
+            NSWindow* w = weakWin;
+            if (!s || !w || s->_transitionToken != token || !s->_isExiting) return;
+            if (cropped) {
+                if (s.onExitHDRStillCaptured) s.onExitHDRStillCaptured(cropped, NO);
+                if (s.onPrepareTabForWindowedReturn && s->_hostedTab) {
+                    s.onPrepareTabForWindowedReturn(s->_hostedTab);
+                }
+                [s preShrinkExitForWindow:w still:(__bridge id)cropped isHDR:NO
+                            windowedStill:nil windowedHDR:NO token:token];
+                return;
+            }
+            if (s->_sameSpace) [s sameSpaceLiveExitForWindow:w token:token];
+            else {
+                [s prepareExitTransitionState];
+                s->_isCustomAnimationActive = YES;
+                [w toggleFullScreen:nil];
+            }
+        };
+        _hostedTab->captureLiveFrameFast([finishExitCapture, hostSize, localCrop](
+            std::shared_ptr<lg::NativeImageSurface> surf, int, int) {
+            CGImageRef cropped = NULL;
+            if (surf && surf->nativeHandle()) {
+                surf->waitReady();
+                cropped = SXCropIOSurfaceToCGImage((IOSurfaceRef)surf->nativeHandle(), hostSize, localCrop);
+            }
+            finishExitCapture(cropped);
+            if (cropped) CGImageRelease(cropped);
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            finishExitCapture(NULL);
+        });
         return;
     }
     if (_sameSpace) {
@@ -2033,18 +2242,16 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         if (!windowed && CACurrentMediaTime() < deadline) return;
         [timer invalidate];
         s->_prepareTimer = nil;
-        const BOOL windowedHDR = !windowed && s.enterPlayerStillIsHDR;
-        windowed = windowed ?: s.enterPlayerStill;
-        if (windowed && s.onWindowedPlayerStillCaptured) s.onWindowedPlayerStillCaptured(windowed, windowedHDR);
+        if (windowed && s.onWindowedPlayerStillCaptured) s.onWindowedPlayerStillCaptured(windowed, NO);
         [s preShrinkExitForWindow:w still:fullscreenStill isHDR:isHDR
-                   windowedStill:windowed windowedHDR:windowedHDR token:token];
+                   windowedStill:windowed windowedHDR:NO token:token];
     }];
     [[NSRunLoop mainRunLoop] addTimer:_prepareTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)preShrinkExitForWindow:(NSWindow*)win still:(id)still isHDR:(BOOL)isHDR
                  windowedStill:(id)windowedStill windowedHDR:(BOOL)windowedHDR token:(uint64_t)token {
-    const NSRect from = [self contentRectInRoot];
+    const NSRect from = [self fullscreenVideoPictureRectInRootForWindow:win];
     const NSRect to = [_rootView convertRect:[win convertRectFromScreen:[self resolvedSourceScreenRectForWindow:win]] fromView:nil];
     SXFsLog([NSString stringWithFormat:@"pre-shrink exit from=%@ to=%@", NSStringFromRect(from), NSStringFromRect(to)]);
     _didPreShrinkExit = YES;
@@ -2270,6 +2477,10 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
     self.onExitStillAnchored = nil;
     self.onExitStillLanded = nil;
     self.onWillStartLiveExit = nil;
+    self.onExitHDRStillCaptured = nil;
+    self.onRequestFallbackExitStill = nil;
+    _stillWaiter = nil;
+    _latestStill = nil;
     self.copyWindowedPlayerStill = nil;
     self.onWindowedPlayerStillCaptured = nil;
     self.enterPlayerStill = nil;
@@ -2669,7 +2880,13 @@ struct FullscreenHost::Impl {
 
     // Per-tab cached source rect (CSS top-down coords in web page viewport) & aspect ratio.
     struct TimedRect { NSRect rect; CFTimeInterval updatedAt; };
+    struct TimedAspect { CGFloat aspect; CFTimeInterval updatedAt; };
+    struct TimedStill { id image; bool isHDR; CFTimeInterval at; };
+    struct TimedSurface { id ioSurface; CFTimeInterval at; };
     std::unordered_map<uint64_t, TimedRect> lastVideoRectByTab;
+    std::unordered_map<uint64_t, TimedAspect> videoAspectByTab;
+    std::unordered_map<uint64_t, TimedStill> latestVideoStillByTab;
+    std::unordered_map<uint64_t, TimedSurface> preEnterSurfaceByTab;
     std::unordered_set<uint64_t> sourceFillTabs;
 
     bool hasSavedSourceLocalRect = false;
@@ -2766,7 +2983,7 @@ struct FullscreenHost::Impl {
             placeholderStillLayer = [CALayer layer];
             placeholderStillLayer.actions = @{ @"position": [NSNull null], @"bounds": [NSNull null],
                                                @"contents": [NSNull null], @"opacity": [NSNull null] };
-            placeholderStillLayer.contentsGravity = kCAGravityResizeAspect;
+            placeholderStillLayer.contentsGravity = kCAGravityResizeAspectFill;
             placeholderStillLayer.masksToBounds = YES;
             placeholderStillLayer.backgroundColor = NSColor.blackColor.CGColor;
         }
@@ -2808,7 +3025,18 @@ struct FullscreenHost::Impl {
         ph.contentsGravity = kCAGravityResizeAspectFill;
         ph.backgroundColor = [NSColor colorWithSRGBRed:0.08 green:0.08 blue:0.08 alpha:1.0].CGColor;
         ph.zPosition = kSXBrowserPlaceholderZ;
-        if (tab) {
+        const CFTimeInterval now = CACurrentMediaTime();
+        auto sit = preEnterSurfaceByTab.find(tabSlotId);
+        const bool haveFreshSurface = (sit != preEnterSurfaceByTab.end() && sit->second.ioSurface != nil &&
+                                       (now - sit->second.at) < 3.0);
+        if (haveFreshSurface) {
+            ph.contents = sit->second.ioSurface;
+            const NSRect playerRect = hasSavedSourceLocalRect
+                ? NSOffsetRect(savedSourceLocalRect, -NSMinX(webLocal), -NSMinY(webLocal))
+                : NSMakeRect(0, 0, NSWidth(webLocal), NSHeight(webLocal));
+            enterPlayerStill = CFBridgingRelease(
+                SXCropIOSurfaceToCGImage((__bridge IOSurfaceRef)sit->second.ioSurface, webLocal.size, playerRect));
+        } else if (tab && !tab->hasNativeChildView()) {
             std::vector<uint8_t> bgra;
             int fw = 0, fh = 0;
             if (tab->copyCurrentFrameBGRA(bgra, fw, fh)) {
@@ -2816,17 +3044,21 @@ struct FullscreenHost::Impl {
                     ? NSOffsetRect(savedSourceLocalRect, -NSMinX(webLocal), -NSMinY(webLocal))
                     : NSMakeRect(0, 0, NSWidth(webLocal), NSHeight(webLocal));
                 enterPlayerStill = CFBridgingRelease(SXCropBGRAToCGImage(bgra.data(), fw, fh, webLocal.size, playerRect));
-                if (enterPlayerStill) {
-                    auto image = (__bridge CGImageRef)enterPlayerStill;
-                    SXFsLog([NSString stringWithFormat:@"captured windowed player %zux%zu",
-                             CGImageGetWidth(image), CGImageGetHeight(image)]);
-                }
                 CGImageRef pageImg = SXMakeFullCGImageFromBGRA(bgra.data(), fw, fh);
                 if (pageImg) {
                     ph.contents = (__bridge id)pageImg;
                     CGImageRelease(pageImg);
                 }
             }
+        }
+        auto vit = latestVideoStillByTab.find(tabSlotId);
+        if (vit != latestVideoStillByTab.end() && vit->second.image != nil && (now - vit->second.at) < 2.5) {
+            if (!enterPlayerStill || vit->second.isHDR || !enterPlayerStillIsHDR) {
+                enterPlayerStill = vit->second.image;
+                enterPlayerStillIsHDR = vit->second.isHDR;
+            }
+            exitPlayerStill = vit->second.image;
+            exitPlayerStillIsHDR = vit->second.isHDR;
         }
         [win.contentView.layer addSublayer:ph];
         placeholderLayer = ph;
@@ -2835,6 +3067,33 @@ struct FullscreenHost::Impl {
         placeholderStillLayer = nil;
         placeholderStillBlanked = false;
         applyPlaceholderVideoStill();
+        if (!haveFreshSurface && tab && tab->hasNativeChildView()) {
+            auto aliveFlag = alive;
+            const NSSize hostSize = webLocal.size;
+            const NSRect playerRect = hasSavedSourceLocalRect
+                ? NSOffsetRect(savedSourceLocalRect, -NSMinX(webLocal), -NSMinY(webLocal))
+                : NSMakeRect(0, 0, NSWidth(webLocal), NSHeight(webLocal));
+            tab->captureLiveFrameFast([this, aliveFlag, tabSlotId, hostSize, playerRect](
+                std::shared_ptr<lg::NativeImageSurface> surf, int, int) {
+                if (!aliveFlag->load(std::memory_order_acquire) || !surf || !surf->nativeHandle()) return;
+                surf->waitReady();
+                id ioSurf = (__bridge id)surf->nativeHandle();
+                preEnterSurfaceByTab[tabSlotId] = { ioSurf, CACurrentMediaTime() };
+                if (placeholderLayer && placeholderTabSlotId == tabSlotId && placeholderLayer.contents == nil) {
+                    [CATransaction begin];
+                    [CATransaction setDisableActions:YES];
+                    placeholderLayer.contents = ioSurf;
+                    [CATransaction commit];
+                }
+                if (!enterPlayerStill) {
+                    CGImageRef cropped = SXCropIOSurfaceToCGImage((__bridge IOSurfaceRef)ioSurf, hostSize, playerRect);
+                    if (cropped) {
+                        receiveCapturedVideoStill(tabSlotId, cropped, false);
+                        CGImageRelease(cropped);
+                    }
+                }
+            });
+        }
         [CATransaction commit];
         [CATransaction flush];
     }
@@ -3044,6 +3303,10 @@ struct FullscreenHost::Impl {
             ctrl.window.title = win.title;
         }
         ctrl.fillsSourceRect = hasSavedSourceLocalRect && (sourceFillTabs.count(tabSlotId) > 0);
+        auto ait = videoAspectByTab.find(tabSlotId);
+        if (ait != videoAspectByTab.end() && (CACurrentMediaTime() - ait->second.updatedAt) < 15.0) {
+            ctrl.videoAspectRatio = ait->second.aspect;
+        }
         ctrl.pageZoomFactor = cb.pageZoomFactor ? cb.pageZoomFactor() : 1.f;
         ctrl.browserWindow = win;
         fsController = ctrl;
@@ -3059,6 +3322,16 @@ struct FullscreenHost::Impl {
             if (!aliveFlag->load(std::memory_order_acquire)) return;
             placeholderStillBlanked = false;
             applyPlaceholderVideoStill();
+        };
+        ctrl.onExitHDRStillCaptured = ^(CGImageRef image, BOOL isHDR) {
+            if (!aliveFlag->load(std::memory_order_acquire) || !image) return;
+            receiveCapturedVideoStill(tabSlotId, image, isHDR ? true : false);
+        };
+        ctrl.onRequestFallbackExitStill = ^{
+            if (!aliveFlag->load(std::memory_order_acquire)) return;
+            if (fsTab) {
+                fsTab->executeJavaScriptInAllFrames("window.__sxFsFrameGrab && window.__sxFsFrameGrab(2500);");
+            }
         };
         ctrl.copyWindowedPlayerStill = ^id {
             if (!aliveFlag->load(std::memory_order_acquire) || placeholderTabSlotId != tabSlotId ||
@@ -3086,8 +3359,18 @@ struct FullscreenHost::Impl {
             exitPlayerStillIsHDR = isHDR;
             tab->executeJavaScriptInAllFrames("window.__sxRestorePlayerCorners?.();");
         };
+        auto vit = latestVideoStillByTab.find(tabSlotId);
+        if (vit != latestVideoStillByTab.end() && vit->second.image != nil &&
+            (CACurrentMediaTime() - vit->second.at) < 2.5 &&
+            (!enterPlayerStill || vit->second.isHDR || !enterPlayerStillIsHDR)) {
+            enterPlayerStill = vit->second.image;
+            enterPlayerStillIsHDR = vit->second.isHDR;
+        }
         ctrl.enterPlayerStill = enterPlayerStill;
         ctrl.enterPlayerStillIsHDR = enterPlayerStillIsHDR;
+        if (enterPlayerStill) {
+            [ctrl receiveVideoStill:(__bridge CGImageRef)enterPlayerStill isHDR:enterPlayerStillIsHDR];
+        }
         ctrl.onWillStartEnterZoom = ^{
             if (!aliveFlag->load(std::memory_order_acquire)) return;
             if (fsTab) fsTab->executeJavaScriptInAllFrames("window.__sxFsStillStop && window.__sxFsStillStop();");
@@ -3095,6 +3378,9 @@ struct FullscreenHost::Impl {
         __weak SXHTMLVideoFullscreenWindowController* weakCtrl = ctrl;
         ctrl.onDidFinishEnter = ^{
             if (!aliveFlag->load(std::memory_order_acquire)) return;
+            if (fsTab) {
+                fsTab->executeJavaScript("window.__sxFsStillPeriodic && window.__sxFsStillPeriodic(true);");
+            }
             if (fsController == weakCtrl) {
                 NSWindow* bw = resolveBrowserWindow();
                 if (bw) showTabOverlayIfEligible(bw);
@@ -3104,6 +3390,7 @@ struct FullscreenHost::Impl {
             if (!aliveFlag->load(std::memory_order_acquire)) return;
             hideTabOverlay();
             if (fsTab) {
+                fsTab->executeJavaScriptInAllFrames("window.__sxFsFrameGrab && window.__sxFsFrameGrab(2500);");
                 fsTab->exitHTMLFullscreen();
             }
             isHTMLFullscreenActive = false;
@@ -3170,6 +3457,27 @@ struct FullscreenHost::Impl {
         }];
     }
 
+    void receiveCapturedVideoStill(uint64_t tabSlotId, CGImageRef image, bool isHDR) {
+        if (!image) return;
+        const CFTimeInterval now = CACurrentMediaTime();
+        auto it = latestVideoStillByTab.find(tabSlotId);
+        if (it != latestVideoStillByTab.end() && it->second.isHDR && !isHDR && (now - it->second.at) < 2.0) {
+            return;
+        }
+        latestVideoStillByTab[tabSlotId] = { (__bridge id)image, isHDR, now };
+        if (placeholderTabSlotId == tabSlotId || fsTabSlotId == tabSlotId || activeControllerSlotId == tabSlotId) {
+            if (!enterPlayerStill || isHDR || !enterPlayerStillIsHDR) {
+                enterPlayerStill = (__bridge id)image;
+                enterPlayerStillIsHDR = isHDR;
+            }
+            exitPlayerStill = (__bridge id)image;
+            exitPlayerStillIsHDR = isHDR;
+            if (fsController) [fsController receiveVideoStill:image isHDR:(isHDR ? YES : NO)];
+            if (tabOverlay && !tabOverlay.isHidden) [tabOverlay updateVideoFrame:image];
+            applyPlaceholderVideoStill();
+        }
+    }
+
     void prepareFullscreenEnter(uint64_t tabSlotId, WebTab* tab) {
         auto release = [tab] {
             tab->executeJavaScriptInAllFrames("window.__sxProceedEnterFullscreen && window.__sxProceedEnterFullscreen();");
@@ -3184,17 +3492,35 @@ struct FullscreenHost::Impl {
         const uint64_t token = ++enterGateToken;
         enterGateSlotId = tabSlotId;
         __weak NSWindow* weakWin = win;
-        auto coverAndRelease = ^(CGImageRef hdrPlayer) {
+
+        hasSavedSourceLocalRect = false;
+        const NSRect screenVideoRect = sourceScreenRectForTab(tabSlotId, win);
+        const NSRect webLocal = webContentAppKitRectInWindow(win);
+        const NSRect playerRect = hasSavedSourceLocalRect
+            ? NSOffsetRect(savedSourceLocalRect, -NSMinX(webLocal), -NSMinY(webLocal))
+            : NSMakeRect(0, 0, NSWidth(webLocal), NSHeight(webLocal));
+
+        struct GateState {
+            bool released = false;
+            bool hdrDone = false;
+            bool surfaceDone = false;
+            id hdrImage = nil;
+        };
+        auto state = std::make_shared<GateState>();
+
+        auto finishIfReady = [this, aliveFlag, token, tabSlotId, tab, weakWin, state, release](bool forceTimeout) {
+            if (state->released) return;
+            if (!forceTimeout && (!state->hdrDone || !state->surfaceDone)) return;
+            state->released = true;
             if (!aliveFlag->load(std::memory_order_acquire) || token != enterGateToken) return;
             enterGateSlotId = 0;
             NSWindow* browser = weakWin;
-            if (!isHTMLFullscreenActive && browser.isVisible &&
+            if (!isHTMLFullscreenActive && browser && browser.isVisible &&
                 !(browser.styleMask & NSWindowStyleMaskFullScreen) &&
                 (!cb.isSelectedTab || cb.isSelectedTab(tabSlotId))) {
                 installBrowserPlaceholder(tabSlotId, tab, browser);
-                if (hdrPlayer && placeholderTabSlotId == tabSlotId) {
-                    enterPlayerStill = (__bridge id)hdrPlayer;
-                    enterPlayerStillIsHDR = true;
+                if (state->hdrImage && placeholderTabSlotId == tabSlotId) {
+                    receiveCapturedVideoStill(tabSlotId, (__bridge CGImageRef)state->hdrImage, true);
                 }
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
@@ -3206,17 +3532,59 @@ struct FullscreenHost::Impl {
             }
             release();
         };
-        // Keep Blink windowed until the original page and its player are frozen, as in Swift.
-        // Try the native capture first while the browser still shows its composited HDR player.
-        if (sourceFillTabs.count(tabSlotId) && CGPreflightScreenCaptureAccess()) {
-            hasSavedSourceLocalRect = false;
-            const NSRect rect = sourceScreenRectForTab(tabSlotId, win);
-            if (hasSavedSourceLocalRect) {
-                SXCaptureHDRWindowFrame(win.windowNumber, win.frame, rect, win.backingScaleFactor, 0.10, coverAndRelease);
-                return;
-            }
+
+        // 1:1 Swift SafariWindowController: capture fresh Viz surface + optional HDR window crop BEFORE Blink enters :fullscreen.
+        if (tab && tab->hasNativeChildView()) {
+            const NSSize hostSize = webLocal.size;
+            tab->captureLiveFrameFast([this, aliveFlag, tabSlotId, hostSize, playerRect, state, finishIfReady](
+                std::shared_ptr<lg::NativeImageSurface> surf, int, int) {
+                if (!aliveFlag->load(std::memory_order_acquire)) return;
+                if (surf && surf->nativeHandle()) {
+                    surf->waitReady();
+                    id ioSurf = (__bridge id)surf->nativeHandle();
+                    preEnterSurfaceByTab[tabSlotId] = { ioSurf, CACurrentMediaTime() };
+                    if (placeholderLayer && placeholderTabSlotId == tabSlotId) {
+                        [CATransaction begin];
+                        [CATransaction setDisableActions:YES];
+                        placeholderLayer.contents = ioSurf;
+                        [CATransaction commit];
+                    }
+                    auto vit = latestVideoStillByTab.find(tabSlotId);
+                    const bool haveHdr = (state->hdrImage != nil) ||
+                        (vit != latestVideoStillByTab.end() && vit->second.isHDR && (CACurrentMediaTime() - vit->second.at) < 2.0);
+                    if (!haveHdr) {
+                        CGImageRef cropped = SXCropIOSurfaceToCGImage((__bridge IOSurfaceRef)ioSurf, hostSize, playerRect);
+                        if (cropped) {
+                            receiveCapturedVideoStill(tabSlotId, cropped, false);
+                            CGImageRelease(cropped);
+                        }
+                    }
+                }
+                state->surfaceDone = true;
+                finishIfReady(false);
+            });
+        } else {
+            state->surfaceDone = true;
         }
-        coverAndRelease(NULL);
+
+        if (sourceFillTabs.count(tabSlotId) && hasSavedSourceLocalRect && CGPreflightScreenCaptureAccess()) {
+            SXCaptureHDRWindowFrame(win.windowNumber, win.frame, screenVideoRect, win.backingScaleFactor, 0.10,
+                                    ^(CGImageRef _Nullable hdrPlayer) {
+                if (hdrPlayer) state->hdrImage = (__bridge id)hdrPlayer;
+                state->hdrDone = true;
+                finishIfReady(false);
+            });
+        } else {
+            state->hdrDone = true;
+        }
+
+        finishIfReady(false);
+        if (!state->released) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                finishIfReady(true);
+            });
+        }
     }
 
     void handleNativeVideoEvent(uint64_t tabSlotId, WebTab* tab, const NativeVideoEvent& ev) {
@@ -3266,7 +3634,51 @@ struct FullscreenHost::Impl {
             }
             return;
         }
-        if (ev.id == "fullscreen-frame" || ev.id == "fullscreen-aspect") return;
+        if (ev.id == "fullscreen-frame") {
+            CGImageRef img = SXDecodeDataURLToCGImage(ev.srcUrl);
+            if (img) {
+                receiveCapturedVideoStill(tabSlotId, img, false);
+                CGImageRelease(img);
+            }
+            return;
+        }
+        if (ev.id == "fullscreen-aspect") {
+            if (ev.w > 1.f && ev.h > 1.f) {
+                const CGFloat aspect = (CGFloat)ev.w / (CGFloat)ev.h;
+                videoAspectByTab[tabSlotId] = { aspect, CACurrentMediaTime() };
+                if (fsController && (fsTabSlotId == tabSlotId || activeControllerSlotId == tabSlotId)) {
+                    fsController.videoAspectRatio = aspect;
+                }
+            }
+            return;
+        }
+        if (ev.id == "fullscreen-tainted") {
+            if (tab->hasNativeChildView()) {
+                NSWindow* win = resolveBrowserWindow();
+                if (win) {
+                    const NSRect webLocal = webContentAppKitRectInWindow(win);
+                    if (!hasSavedSourceLocalRect) (void)sourceScreenRectForTab(tabSlotId, win);
+                    const NSRect playerRect = hasSavedSourceLocalRect
+                        ? NSOffsetRect(savedSourceLocalRect, -NSMinX(webLocal), -NSMinY(webLocal))
+                        : NSMakeRect(0, 0, NSWidth(webLocal), NSHeight(webLocal));
+                    const NSSize hostSize = webLocal.size;
+                    auto aliveFlag = alive;
+                    tab->captureLiveFrameFast([this, aliveFlag, tabSlotId, hostSize, playerRect](
+                        std::shared_ptr<lg::NativeImageSurface> surf, int, int) {
+                        if (!aliveFlag->load(std::memory_order_acquire) || !surf || !surf->nativeHandle()) return;
+                        surf->waitReady();
+                        id ioSurf = (__bridge id)surf->nativeHandle();
+                        preEnterSurfaceByTab[tabSlotId] = { ioSurf, CACurrentMediaTime() };
+                        CGImageRef cropped = SXCropIOSurfaceToCGImage((__bridge IOSurfaceRef)ioSurf, hostSize, playerRect);
+                        if (cropped) {
+                            receiveCapturedVideoStill(tabSlotId, cropped, false);
+                            CGImageRelease(cropped);
+                        }
+                    });
+                }
+            }
+            return;
+        }
         if (ev.id == "fullscreen-source") {
             if (ev.w <= 40.0f || ev.h <= 40.0f) return;
             if (!isHTMLFullscreenActive) hasSavedSourceLocalRect = false;

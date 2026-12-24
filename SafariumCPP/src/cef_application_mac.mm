@@ -39,6 +39,25 @@
 - (BOOL)isFlipped { return YES; }
 - (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)syncChildSubviews {
+    const NSRect b = self.bounds;
+    if (b.size.width < 1.0 || b.size.height < 1.0) return;
+    for (NSView* sub in self.subviews) {
+        sub.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        if (!NSEqualRects(sub.frame, b)) sub.frame = b;
+        if (sub.isHidden) sub.hidden = NO;
+        if (sub.alphaValue < 1.0) sub.alphaValue = 1.0;
+        if (sub.layer && sub.layer.isHidden) sub.layer.hidden = NO;
+    }
+}
+- (void)didAddSubview:(NSView*)subview {
+    [super didAddSubview:subview];
+    [self syncChildSubviews];
+}
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    [self syncChildSubviews];
+}
 @end
 
 @interface SXNativeWebUnderlayView : NSView
@@ -1258,14 +1277,7 @@ void* macNativeTabContainerNSView(uintptr_t containerHandle) {
 void syncMacNativeTabChildView(uintptr_t containerHandle) {
     if (!containerHandle) return;
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
-    const NSRect target = NSMakeRect(0, 0, std::max(1, container.cefWidthPt), std::max(1, container.cefHeightPt));
-    for (NSView* sub in container.subviews) {
-        if (!NSEqualRects(sub.frame, target)) sub.frame = target;
-        sub.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        if (sub.isHidden) sub.hidden = NO;
-        if (sub.alphaValue < 1.0) sub.alphaValue = 1.0;
-        if (sub.layer && sub.layer.isHidden) sub.layer.hidden = NO;
-    }
+    [container syncChildSubviews];
 }
 
 void attachMacNativeTabContainerForInit(uintptr_t containerHandle, uintptr_t hostWindowNumber, int widthPt, int heightPt) {
@@ -1291,17 +1303,19 @@ void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int hei
     if (container.hostedInFullscreen && container.superview) {
         if (!NSEqualRects(container.frame, container.superview.bounds))
             container.frame = container.superview.bounds;
+    } else {
+        const NSRect cur = container.frame;
+        const NSRect next = NSMakeRect(cur.origin.x, cur.origin.y, w, h);
+        if (!NSEqualRects(cur, next)) container.frame = next;
     }
-    const NSSize targetSize = NSMakeSize(w, h);
-    if (!NSEqualSizes(container.bounds.size, targetSize))
-        [container setBoundsSize:targetSize];
     syncMacNativeTabChildView(containerHandle);
 }
 
 bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNumber,
                                float clipX, float clipY, float clipW, float clipH,
                                float frameX, float frameY, float frameW, float frameH,
-                               bool visible) {
+                               bool visible,
+                               float bgR, float bgG, float bgB) {
     if (!containerHandle || !hostWindowNumber) return false;
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
     if (container.hostedInFullscreen) return false;
@@ -1316,13 +1330,17 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
     for (NSView* sibling in underlay.subviews) {
         if (sibling != container && !sibling.isHidden) sibling.hidden = YES;
     }
+    NSColor* nsBg = [NSColor colorWithSRGBRed:std::clamp(bgR, 0.f, 1.f)
+                                        green:std::clamp(bgG, 0.f, 1.f)
+                                         blue:std::clamp(bgB, 0.f, 1.f)
+                                        alpha:1.0];
+    CGColorRef cgBg = nsBg.CGColor;
+    if (underlay.layer) underlay.layer.backgroundColor = cgBg;
+    if (container.layer) container.layer.backgroundColor = cgBg;
     const NSRect clipRect = NSMakeRect(clipX, clipY, clipW, clipH);
     if (!NSEqualRects(underlay.frame, clipRect)) underlay.frame = clipRect;
     const NSRect localFrame = NSMakeRect(frameX - clipX, frameY - clipY, frameW, frameH);
     if (!NSEqualRects(container.frame, localFrame)) container.frame = localFrame;
-    const NSSize logicalSize = NSMakeSize(std::max(1, container.cefWidthPt), std::max(1, container.cefHeightPt));
-    if (!NSEqualSizes(container.bounds.size, logicalSize))
-        [container setBoundsSize:logicalSize];
     syncMacNativeTabChildView(containerHandle);
     if (container.isHidden) container.hidden = NO;
     if (underlay.isHidden) underlay.hidden = NO;
@@ -1354,7 +1372,6 @@ void attachMacNativeTabContainerToFullscreenView(uintptr_t containerHandle, void
     container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     container.cefWidthPt = std::max(1, (int)std::lround(host.bounds.size.width));
     container.cefHeightPt = std::max(1, (int)std::lround(host.bounds.size.height));
-    [container setBoundsSize:NSMakeSize(container.cefWidthPt, container.cefHeightPt)];
     container.hidden = NO;
     syncMacNativeTabChildView(containerHandle);
 }

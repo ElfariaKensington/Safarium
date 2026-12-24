@@ -209,7 +209,11 @@ public:
     virtual int lastPaintDirtyMinY() const { return 0; }
     using FrameObserver = std::function<void(const uint8_t* bgra, int widthPx, int heightPx,
                                              std::shared_ptr<lg::NativeImageSurface> surface)>;
+    using LiveFrameCallback = std::function<void(std::shared_ptr<lg::NativeImageSurface> surface, int widthPx, int heightPx)>;
     virtual void setFrameObserver(FrameObserver) {}
+    virtual void captureLiveFrameFast(LiveFrameCallback done) {
+        if (done) done(nullptr, 0, 0);
+    }
     virtual bool copyCurrentFrameBGRA(std::vector<uint8_t>& outBgra, int& outWidthPx, int& outHeightPx) const {
         outBgra.clear(); outWidthPx = outHeightPx = 0; return false;
     }
@@ -225,8 +229,9 @@ public:
     virtual bool drawNativePage(const lg::ElementContext&,lg::DrawList&,lg::Renderer&,lg::Rect) { return false; }
     virtual bool hasNativeChildView() const { return false; }
     virtual uintptr_t nativeChildViewHandle() const { return 0; }
-    virtual bool syncNativeChildView(uintptr_t hostWindowHandle, lg::Rect clipRect, lg::Rect frameRect, bool visible) {
-        (void)hostWindowHandle; (void)clipRect; (void)frameRect; (void)visible;
+    virtual bool syncNativeChildView(uintptr_t hostWindowHandle, lg::Rect clipRect, lg::Rect frameRect,
+                                     bool visible, lg::Vec4 pageBg = {}) {
+        (void)hostWindowHandle; (void)clipRect; (void)frameRect; (void)visible; (void)pageBg;
         return false;
     }
     virtual float framePixelStdDev() const = 0;
