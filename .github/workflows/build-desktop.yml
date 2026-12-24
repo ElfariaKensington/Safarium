@@ -125,8 +125,11 @@ jobs:
         run: |
           security delete-keychain "$RUNNER_TEMP/safarium-signing.keychain-db" >/dev/null 2>&1 || true
 
+  # Run macOS first. A failed Mac build should still leave us results for
+  # the other platforms, and Windows-only dispatches skip the Mac job.
   windows:
-    if: inputs.renderer_diagnostic_run == ''
+    needs: macos-arm64
+    if: ${{ !cancelled() && inputs.renderer_diagnostic_run == '' }}
     name: Windows ${{ matrix.arch }} (Safarium)
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -238,7 +241,8 @@ jobs:
           gh release upload "${{ inputs.release_tag }}" dist/Safarium-windows-${{ matrix.arch }}.zip --clobber
 
   linux:
-    if: inputs.renderer_diagnostic_run == '' && !inputs.windows_arm64_only
+    needs: macos-arm64
+    if: ${{ !cancelled() && inputs.renderer_diagnostic_run == '' && !inputs.windows_arm64_only }}
     name: Linux ${{ matrix.arch }} (Safarium)
     runs-on: ${{ matrix.runner }}
     strategy:
