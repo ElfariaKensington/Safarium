@@ -1,6 +1,7 @@
 #pragma once
 #include "context_menu.hpp"
 #include "glass_button_style.hpp"
+#include <cmath>
 
 namespace safarium {
 
@@ -181,6 +182,16 @@ inline float measureContextMenuWidth(const lg::ContextMenu& menu,
                                      lg::Renderer* renderer = nullptr,
                                      float minWidth = 96.f,
                                      float maxWidth = 320.f) {
+    // A headless renderer can exist before its font faces are ready.
+    const auto textWidth = [renderer](const std::string& text, float size, lg::FontWeight weight,
+                                      float averageAdvance = .54f) {
+        if (text.empty()) return 0.f;
+        if (renderer) {
+            const float measured = renderer->measureTextWidth(text, size, weight);
+            if (measured > 0.f && std::isfinite(measured)) return measured;
+        }
+        return float(text.size()) * (size * averageAdvance);
+    };
     bool anyChecked = false;
     for (const auto& it : items) {
         if (!it.hidden && !it.isSeparator() && (it.checked || it.mixed || !it.offSymbol.empty())) {
@@ -205,28 +216,20 @@ inline float measureContextMenuWidth(const lg::ContextMenu& menu,
         else if (hasImage && !item.symbol.empty()) labelLeft = iconOrigin + (item.prominent ? 38.f : 35.f);
 
         const auto weight = item.isSectionHeader ? lg::FontWeight::Semibold : menu.style.fontWeight;
-        float labelW = renderer
-            ? renderer->measureTextWidth(item.label, menu.style.fontSize, weight)
-            : float(item.label.size()) * (menu.style.fontSize * 0.54f);
+        float labelW = textWidth(item.label, menu.style.fontSize, weight);
         if (!item.subtitle.empty()) {
-            const float subW = renderer
-                ? renderer->measureTextWidth(item.subtitle, menu.style.subtitleSize, lg::FontWeight::Regular)
-                : float(item.subtitle.size()) * (menu.style.subtitleSize * 0.54f);
+            const float subW = textWidth(item.subtitle, menu.style.subtitleSize, lg::FontWeight::Regular);
             labelW = std::max(labelW, subW);
         }
 
         float rightPad = item.children.empty() ? 14.f : 34.f;
         if (!item.badge.empty()) {
-            const float bW = renderer
-                ? renderer->measureTextWidth(item.badge, menu.style.subtitleSize, lg::FontWeight::Medium)
-                : float(item.badge.size()) * (menu.style.subtitleSize * 0.60f);
+            const float bW = textWidth(item.badge, menu.style.subtitleSize, lg::FontWeight::Medium, .60f);
             rightPad += std::ceil(std::max(bW + 10.f, menu.style.subtitleSize + 4.f)) + 8.f;
         }
         if (item.shortcut.key != 0 || !item.shortcut.label.empty()) {
             const std::string sc = item.shortcut.display();
-            const float scW = renderer
-                ? renderer->measureTextWidth(sc, menu.style.fontSize, weight)
-                : float(sc.size()) * (menu.style.fontSize * 0.55f);
+            const float scW = textWidth(sc, menu.style.fontSize, weight, .55f);
             rightPad += 16.f + std::ceil(scW);
         }
         width = std::max(width, labelLeft + std::ceil(labelW) + rightPad);
