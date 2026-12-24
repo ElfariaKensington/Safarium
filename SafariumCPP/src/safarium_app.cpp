@@ -2266,6 +2266,14 @@ void SafariumApp::ensureFullscreenHost() {
         return bar_.selected >= 0 && bar_.selected < int(webTabs_.size()) &&
                webTabs_[bar_.selected].slotId == slotId;
     };
+    cbs.tabTitle = [this](uint64_t slotId) -> std::string {
+        int idx = findTabIndexBySlotId(slotId);
+        if (idx >= 0 && idx < int(bar_.tabs.size()) && !bar_.tabs[idx].title.empty())
+            return bar_.tabs[idx].title;
+        if (idx >= 0 && idx < int(webTabs_.size()) && !webTabs_[idx].pageTitle.empty())
+            return webTabs_[idx].pageTitle;
+        return settingsStore_.data().effectiveAppName();
+    };
     cbs.onInWindowFullscreenChanged = [this](bool active) { setWebFullscreen(active); };
     cbs.setWindowFullscreen = [this](bool fs) { setWindowFullscreen(fs); };
     cbs.isWindowFullscreen = [this]() { return isWindowFullscreen(); };
@@ -2321,7 +2329,7 @@ void SafariumApp::onWindowFullscreenChanged(bool fullscreen) {
         fullscreenHost_->requestUserExit(tab);
     }
 #else
-    (void)fullscreen;
+    windowCfg_.macOSNativeWindowButtons = !webFullscreen_ || fullscreen;
 #endif
 }
 
@@ -2348,7 +2356,7 @@ void SafariumApp::setWebFullscreen(bool fs) {
     webFullscreen_ = fs;
     privateResignTime_.reset();
 #ifdef __APPLE__
-    windowCfg_.macOSNativeWindowButtons = !fs;
+    windowCfg_.macOSNativeWindowButtons = !fs || isWindowFullscreen();
 #endif
     if (fs) {
         findMatchPopup_.blur();

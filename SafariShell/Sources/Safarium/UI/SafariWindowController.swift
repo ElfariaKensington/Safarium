@@ -8847,7 +8847,8 @@ final class SafariWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions) -> NSApplication.PresentationOptions {
         if isHTMLFullscreenActive || useCustomHTMLFullscreenAnimation {
-            return [.fullScreen, .autoHideMenuBar, .autoHideDock]
+            return proposedOptions.union([.fullScreen, .autoHideMenuBar, .autoHideDock, .autoHideToolbar])
+                .subtracting([.hideDock, .hideMenuBar])
         }
         return proposedOptions
     }

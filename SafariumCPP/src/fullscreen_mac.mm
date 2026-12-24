@@ -429,7 +429,7 @@ static BOOL SXFrameLooksUnpainted(const uint8_t* bgra, int w, int h, NSRect vide
 @interface SXHTMLVideoFullscreenWindow : NSWindow
 @property (nonatomic, copy, nullable) void (^onEscapeKeyPressed)(void);
 @property (nonatomic, copy, nullable) BOOL (^eventInterceptor)(NSEvent* event);
-@property (nonatomic, copy, nullable) BOOL (^onToggleFullScreen)(void);
+@property (nonatomic, copy, nullable) BOOL (^onToggleFullScreen)(id _Nullable sender);
 @end
 
 @implementation SXHTMLVideoFullscreenWindow
@@ -460,8 +460,13 @@ static BOOL SXFrameLooksUnpainted(const uint8_t* bgra, int w, int h, NSRect vide
     if (self.onEscapeKeyPressed) self.onEscapeKeyPressed();
 }
 
+- (void)performClose:(id)sender {
+    (void)sender;
+    if (self.onEscapeKeyPressed) self.onEscapeKeyPressed();
+}
+
 - (void)toggleFullScreen:(id)sender {
-    if (self.onToggleFullScreen && self.onToggleFullScreen()) return;
+    if (self.onToggleFullScreen && self.onToggleFullScreen(sender)) return;
     [super toggleFullScreen:sender];
 }
 @end
@@ -1075,13 +1080,27 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
            (_sameSpace && self.window.isVisible);
 }
 
+- (void)setFullScreenTitlebarControlsVisible:(BOOL)visible {
+    NSWindow* win = self.window;
+    if (!win || _sameSpace) return;
+    NSButton* closeBtn = [win standardWindowButton:NSWindowCloseButton];
+    NSButton* miniBtn = [win standardWindowButton:NSWindowMiniaturizeButton];
+    NSButton* zoomBtn = [win standardWindowButton:NSWindowZoomButton];
+    [closeBtn.superview setHidden:!visible];
+    [closeBtn setHidden:!visible];
+    [miniBtn setHidden:!visible];
+    [zoomBtn setHidden:!visible];
+    win.titlebarAppearsTransparent = !visible;
+    win.titleVisibility = visible ? NSWindowTitleVisible : NSWindowTitleHidden;
+}
+
 - (instancetype)initWithScreen:(NSScreen*)screen {
     const BOOL sameSpace = SXFullscreenSameSpaceEnabled();
     const BOOL nativeSpace = !sameSpace;
     const NSRect initialFrame = SXFullScreenFrameForScreen(screen);
     const NSRect initialWindowFrame = nativeSpace ? initialFrame : screen.frame;
     const NSWindowStyleMask styleMask = nativeSpace
-        ? (NSWindowStyleMaskTitled | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
+        ? (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
         : NSWindowStyleMaskBorderless;
 
     SXHTMLVideoFullscreenWindow* win = [[SXHTMLVideoFullscreenWindow alloc]
@@ -1090,7 +1109,8 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
                     backing:NSBackingStoreBuffered
                       defer:NO
                      screen:screen];
-    win.title = @"Safarium Fullscreen";
+    win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    win.title = @"Safarium";
     win.titleVisibility = NSWindowTitleHidden;
     win.titlebarAppearsTransparent = YES;
     if (@available(macOS 11.0, *)) {
@@ -1141,12 +1161,20 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         win.onEscapeKeyPressed = ^{
             [weakSelf userRequestedExit];
         };
-        if (!nativeSpace) {
-            win.onToggleFullScreen = ^BOOL {
+        win.onToggleFullScreen = ^BOOL(id _Nullable sender) {
+            if (!nativeSpace) {
                 [weakSelf userRequestedExit];
                 return YES;
-            };
-        }
+            }
+            if (sender != nil) {
+                SXHTMLVideoFullscreenWindowController* s = weakSelf;
+                if (s && [s isShownFullScreen] && !s->_isExiting) {
+                    [s userRequestedExit];
+                    return YES;
+                }
+            }
+            return NO;
+        };
 
         _rootView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, initialWindowFrame.size.width, initialWindowFrame.size.height)];
         _rootView.wantsLayer = YES;
@@ -1822,6 +1850,7 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         return;
     }
     _isExiting = YES;
+    [self setFullScreenTitlebarControlsVisible:NO];
     _isFadingOutEnterStill = NO;
     [_videoZoom resetAnimated:NO];
     _didStartCustomExitAnimation = NO;
@@ -1925,6 +1954,7 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         return;
     }
     _isExiting = YES;
+    [self setFullScreenTitlebarControlsVisible:NO];
     [_videoZoom resetAnimated:NO];
     _didStartCustomExitAnimation = NO;
     _exitAnimationFinished = NO;
@@ -2256,12 +2286,24 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
 
 // MARK: NSWindowDelegate (Custom Space Fullscreen Animations)
 
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    (void)sender;
+    if (!_isExiting) {
+        [self userRequestedExit];
+        return NO;
+    }
+    return YES;
+}
+
 - (NSApplicationPresentationOptions)window:(NSWindow*)window
       willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions {
-    (void)window; (void)proposedOptions;
-    return NSApplicationPresentationFullScreen |
-           NSApplicationPresentationAutoHideMenuBar |
-           NSApplicationPresentationAutoHideDock;
+    (void)window;
+    return (proposedOptions |
+            NSApplicationPresentationFullScreen |
+            NSApplicationPresentationAutoHideMenuBar |
+            NSApplicationPresentationAutoHideDock |
+            NSApplicationPresentationAutoHideToolbar) &
+           ~(NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar);
 }
 
 - (NSArray<NSWindow*>*)customWindowsToEnterFullScreenForWindow:(NSWindow*)window onScreen:(NSScreen*)screen {
@@ -2414,6 +2456,9 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
         _contentHostView.frame = _zoomView.bounds;
         _liveWebView.frame = _contentHostView.bounds;
         [_liveWebView syncTabSizeToBounds];
+        if (!_isExiting) {
+            [self setFullScreenTitlebarControlsVisible:YES];
+        }
     }
     _enterAnimationFinished = YES;
     [self finalizeEnterIfReady];
@@ -2429,6 +2474,7 @@ static const NSTimeInterval kSXSameSpaceExitDuration = 0.38;
 - (void)windowWillExitFullScreen:(NSNotification*)note {
     (void)note;
     _isTransitionInFlight = YES;
+    [self setFullScreenTitlebarControlsVisible:NO];
     if (!_isExiting) {
         _isExiting = YES;
         _didStartCustomExitAnimation = NO;
@@ -2953,6 +2999,15 @@ struct FullscreenHost::Impl {
             fsController = nil;
         }
         SXHTMLVideoFullscreenWindowController* ctrl = [[SXHTMLVideoFullscreenWindowController alloc] initWithScreen:screen];
+        if (cb.tabTitle) {
+            std::string title = cb.tabTitle(tabSlotId);
+            if (!title.empty()) {
+                NSString* nsTitle = [NSString stringWithUTF8String:title.c_str()];
+                if (nsTitle.length > 0) ctrl.window.title = nsTitle;
+            }
+        } else if (win.title.length > 0) {
+            ctrl.window.title = win.title;
+        }
         ctrl.fillsSourceRect = hasSavedSourceLocalRect && (sourceFillTabs.count(tabSlotId) > 0);
         ctrl.pageZoomFactor = cb.pageZoomFactor ? cb.pageZoomFactor() : 1.f;
         ctrl.browserWindow = win;

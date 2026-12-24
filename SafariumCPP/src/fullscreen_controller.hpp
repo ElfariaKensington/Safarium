@@ -21,6 +21,7 @@ struct FullscreenHostCallbacks {
     // Returns the current page zoom factor for the active tab (default 1.0).
     std::function<float()> pageZoomFactor;
     std::function<bool(uint64_t)> isSelectedTab;
+    std::function<std::string(uint64_t)> tabTitle;
     // Called when entering/exiting in-window or monitor fullscreen inside the owning window.
     std::function<void(bool active)> onInWindowFullscreenChanged;
     // Calls LiquidGlassCPP PlatformApp::setWindowFullscreen(bool) on Linux/Windows (or macOS in-window).

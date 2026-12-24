@@ -164,10 +164,14 @@ final class HTMLVideoFullscreenWindow: NSWindow {
         onEscapeKeyPressed?()
     }
 
-    /// Same-Space mode: ^⌘F / the Full Screen menu item leave the video fullscreen instead of making a Space.
-    var onToggleFullScreen: (() -> Bool)?
+    override func performClose(_ sender: Any?) {
+        onEscapeKeyPressed?()
+    }
+
+    /// Same-Space mode or user rollover green button: leave video fullscreen cleanly via pre-shrink.
+    var onToggleFullScreen: ((Any?) -> Bool)?
     override func toggleFullScreen(_ sender: Any?) {
-        if let onToggleFullScreen, onToggleFullScreen() { return }
+        if let onToggleFullScreen, onToggleFullScreen(sender) { return }
         super.toggleFullScreen(sender)
     }
 }
@@ -455,12 +459,13 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         let initialWindowFrame = nativeSpace ? initialFrame : screen.frame
         let win = HTMLVideoFullscreenWindow(
             contentRect: initialWindowFrame,
-            styleMask: nativeSpace ? [.titled, .resizable, .fullSizeContentView] : [.borderless],
+            styleMask: nativeSpace ? [.titled, .closable, .resizable, .fullSizeContentView] : [.borderless],
             backing: .buffered,
             defer: false,
             screen: screen
         )
-        win.title = "\(BrowserSettings.shared.effectiveAppDisplayName) Fullscreen"
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.title = BrowserSettings.shared.effectiveAppDisplayName
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.titlebarSeparatorStyle = .none
@@ -501,11 +506,16 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
         win.onEscapeKeyPressed = { [weak self] in
             self?.userRequestedExit()
         }
-        if !nativeSpace {
-            win.onToggleFullScreen = { [weak self] in
+        win.onToggleFullScreen = { [weak self] sender in
+            if !nativeSpace {
                 self?.userRequestedExit()
                 return true
             }
+            if sender != nil, let self, self.isShownFullScreen, !self.isExiting {
+                self.userRequestedExit()
+                return true
+            }
+            return false
         }
 
         rootView.wantsLayer = true
@@ -781,6 +791,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             return
         }
         isExiting = true
+        setFullScreenTitlebarControlsVisible(false)
         isFadingOutEnterStill = false
         videoZoom.reset()
         didStartCustomExitAnimation = false
@@ -917,6 +928,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
             return
         }
         isExiting = true
+        setFullScreenTitlebarControlsVisible(false)
         // The exit shrinks a still of the whole frame: drop the zoom first so the picture doesn't jump.
         videoZoom.reset()
         didStartCustomExitAnimation = false
@@ -1528,8 +1540,28 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     // MARK: - NSWindowDelegate (Custom Space Fullscreen Animations)
 
+    private func setFullScreenTitlebarControlsVisible(_ visible: Bool) {
+        guard let win = window, !sameSpace else { return }
+        let closeBtn = win.standardWindowButton(.closeButton)
+        closeBtn?.superview?.isHidden = !visible
+        closeBtn?.isHidden = !visible
+        win.standardWindowButton(.miniaturizeButton)?.isHidden = !visible
+        win.standardWindowButton(.zoomButton)?.isHidden = !visible
+        win.titlebarAppearsTransparent = !visible
+        win.titleVisibility = visible ? .visible : .hidden
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if !isExiting {
+            userRequestedExit()
+            return false
+        }
+        return true
+    }
+
     func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions) -> NSApplication.PresentationOptions {
-        [.fullScreen, .autoHideMenuBar, .autoHideDock]
+        proposedOptions.union([.fullScreen, .autoHideMenuBar, .autoHideDock, .autoHideToolbar])
+            .subtracting([.hideDock, .hideMenuBar])
     }
 
     func customWindowsToEnterFullScreen(for window: NSWindow, on screen: NSScreen) -> [NSWindow]? {
@@ -1703,6 +1735,12 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
                 Self.observedFullScreenFrames[Self.screenKey(scr)] = win.frame
             }
             fullScreenTargetFrame = win.frame
+            if !isExiting {
+                if let tabTitle = hostedTab?.title, !tabTitle.isEmpty {
+                    win.title = tabTitle
+                }
+                setFullScreenTitlebarControlsVisible(true)
+            }
         }
         // Finalize immediately when AppKit finishes the Space transition so WindowServer never
         // holds a lingering fillMode=.forwards animation on the live video layer (which caused black frames).
@@ -1718,6 +1756,7 @@ final class HTMLVideoFullscreenWindowController: NSWindowController, NSWindowDel
 
     func windowWillExitFullScreen(_ notification: Notification) {
         isTransitionInFlight = true
+        setFullScreenTitlebarControlsVisible(false)
         if !isExiting {
             isExiting = true
             didStartCustomExitAnimation = false
