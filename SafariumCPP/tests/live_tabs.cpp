@@ -1,3 +1,4 @@
+#include "../resources/fonts/ui_fonts.hpp"
 #include "safarium_app.hpp"
 #include "described_extension_installation.hpp"
 #include "local_extension_install.hpp"
@@ -27,7 +28,7 @@ namespace fs = std::filesystem;
 
 static bool exerciseBackgroundInsertion(bool reduceMotion) {
     SafariumApp app(true);
-    lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = reduceMotion});
+    app.setReducedMotion(reduceMotion);
     app.settingsStore().data().tabLayout = "compact";
     app.setViewport(1200, 800);
     auto& bar = app.toolbar();
@@ -600,7 +601,7 @@ static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& 
 }
 
 // Exercise actual CEF callbacks using a local document and a second window
-// model. WindowAccess supplies the platform boundary without showing a window.
+// model. The headless host records window requests without opening native windows.
 static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& renderer) {
     auto fail = [](const char* message) { std::cerr << message << '\n'; return 1; };
 #ifdef __APPLE__
@@ -1250,12 +1251,12 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     app.selectTab(0);
     bar.onTabDetach(1, {});
     if (bar.tabs.size() != 3) return fail("Failed window creation must leave the tab intact");
-    lg::detail::WindowAccess::attach(app, [&](std::shared_ptr<PlatformApp> ptr, WindowKind) {
+    app.onOpenWindow = [&](std::shared_ptr<PlatformApp> ptr, WindowKind) {
         child = std::static_pointer_cast<SafariumApp>(ptr);
         return true;
-    }, [] {});
+    };
     bar.onTabDetach(1, {});
-    lg::detail::WindowAccess::detach(app);
+    app.onOpenWindow = {};
     if (!child || child->toolbar().tabs.size() != 1 || !child->isTabMuted(0) ||
         bar.tabs.size() != 2 || bar.selected != 0) return fail("Incorrect state after tear-off");
     child->executeActiveTabJs("document.title = window.liveMarker === 42 ? 'Preserved' : 'Lost'");
@@ -2522,28 +2523,17 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         privateWindow.buildDrawList(priv, renderer);
         if (!has(priv, "Private Browsing") || has(priv, "Recently Viewed") || has(priv, "Privacy Report") ||
             !has(priv, "Background Image")) return fail("Private Start Page and Edit controls leaked regular sections");
-        DeviceAuthCompletion authCompletion;
-        std::string submitted;
-        detail::WindowAccess::attachDeviceAuth(privateWindow,
-            [&](DeviceAuthRequest, DeviceAuthCompletion done) { authCompletion=std::move(done); return true; },
-            []{}, [](std::optional<lg::Rect>) { return false; });
-        detail::WindowAccess::attachPasswordVerification(privateWindow,
-            [&](std::string password, DeviceAuthCompletion done) {
-                submitted=std::move(password);
-                authCompletion=std::move(done);
-                return true;
-            }, []{});
+        auto& auth = privateWindow.authentication.emplace();
+        auto& authCompletion = auth.password;
         privateWindow.toolbar().tabs[0].title="Private fixture page";
         bool synchronousLockedFrame=false;
-        detail::WindowAccess::attachImmediateFrame(privateWindow,[&](FrameSubmissionOptions options,FrameSubmissionCompletion completion) {
+        privateWindow.onFrame = [&](FrameSubmissionOptions options) {
             DrawList submitted;
             privateWindow.buildDrawList(submitted,renderer);
             synchronousLockedFrame=options.waitForCompletion&&privateWindow.isPrivateWindowLocked()&&
                 has(submitted,"Private Browsing Is Locked")&&!has(submitted,"Private fixture page");
-            FrameSubmissionResult result{FrameSubmissionStatus::Presented,FrameSubmissionGuarantee::CompositorHandedOff,{}};
-            if(completion) completion(result);
-            return result;
-        });
+            return FrameSubmissionResult{FrameSubmissionStatus::Presented, FrameSubmissionGuarantee::CompositorHandedOff, {}};
+        };
         privateWindow.onSystemSessionEvent(SystemSessionEvent::ScreenLocked);
         if(!synchronousLockedFrame) return fail("Session lock did not request a synchronous locked frame");
         privateWindow.buildDrawList(priv, renderer);
@@ -2566,7 +2556,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             privateWindow.onInput(enter);
             enter.text.clear(); enter.ch=0; enter.keyCode=KeyCode::Return;
             privateWindow.onInput(enter);
-            if (!authCompletion || submitted!="fixture-password")
+            if (!authCompletion || auth.submitted!="fixture-password")
                 return fail("Private password must use the OS verification adapter");
             auto denied=std::exchange(authCompletion,{});
             denied({DeviceAuthStatus::Failed,{}});
@@ -2587,7 +2577,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
             verified({DeviceAuthStatus::Matched,{}});
             if (privateWindow.isPrivateWindowLocked()) return fail("Verified owner did not unlock Private Browsing");
         }
-        detail::WindowAccess::detach(privateWindow);
+        privateWindow.onFrame = {};
     }
 
     constexpr float x = 271, y = 185;
@@ -2858,33 +2848,27 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     special(KeyCode::Escape);
     // Native settings/report windows are independent and retain their identity on reopening.
     std::shared_ptr<SafariumApp> preferenceWindow, privacyWindow;
-    lg::WindowResizeOptions resizeOptions{};
-    float resizedHeight = 0;
-    bool raised = false;
-    std::string currentTitle;
-    lg::detail::WindowAccess::attach(app, [&](std::shared_ptr<PlatformApp> ptr, WindowKind kind) {
+    app.onOpenWindow = [&](std::shared_ptr<PlatformApp> ptr, WindowKind kind) {
         if (kind != WindowKind::Independent) return false;
         auto window = std::static_pointer_cast<SafariumApp>(ptr);
         if (window->windowConfig().title == "Privacy Report") privacyWindow = window;
         else {
             preferenceWindow = window;
-            lg::detail::WindowAccess::attachWindowManagement(*window,
-                [&](float w, float h, WindowResizeOptions options) {
-                    resizeOptions = options; resizedHeight = h; preferenceWindow->setViewport(w,h); return true;
-                }, [&](const std::string& title) { currentTitle = title; }, [&](bool) { raised = true; });
+            window->recordedWindow.emplace();
         }
         return true;
-    }, [] {});
+    };
     app.setSettingsTab(0);
     app.setSettingsSheetOpen(true);
     if (!preferenceWindow || preferenceWindow->windowConfig().defaultWidth != 820 ||
         preferenceWindow->windowConfig().resizable || app.isSettingsSheetOpen())
         return fail("Settings did not create the source independent preferences window");
     preferenceWindow->setSettingsTab(1);
-    if (currentTitle != "Search" || resizedHeight != 414 || !resizeOptions.preserveTopEdge)
+    const auto& windowState = *preferenceWindow->recordedWindow;
+    if (windowState.title != "Search" || windowState.height != 414 || !windowState.resize.preserveTopEdge)
         return fail("Settings pane did not request native resizing with a fixed top edge");
     app.setSettingsSheetOpen(true);
-    if (!raised) return fail("Settings did not activate the existing window");
+    if (!windowState.activated) return fail("Settings did not activate the existing window");
     app.setPrivacySheetOpen(true);
     if (!privacyWindow || privacyWindow->windowConfig().defaultWidth != 820 ||
         privacyWindow->windowConfig().defaultHeight != 580)
@@ -2893,19 +2877,11 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     privacyWindow->buildDrawList(windowDraw, renderer);
     if (!has(windowDraw, "Privacy Report") || !has(windowDraw, "Privacy Settings…") || has(windowDraw, "Done"))
         return fail("Privacy Report rendered the altered modal header/footer");
-    lg::detail::WindowAccess::detach(app);
+    app.onOpenWindow = {};
     preferenceWindow.reset();
     privacyWindow.reset();
     // The file-panel adapter is exercised with a headless native-service backend.
-    FileDialogOptions requestedFileDialog;
-    FileDialogCompletion fileCompletion;
-    lg::detail::WindowAccess::attachDialogs(app, [&](FileDialogOptions options, FileDialogCompletion done) {
-        requestedFileDialog = std::move(options);
-        fileCompletion = std::move(done);
-        return true;
-    }, [&] {
-        if (fileCompletion) { auto done = std::move(fileCompletion); done({FileDialogStatus::Cancelled, {}, {}}); }
-    });
+    auto& [requestedFileDialog, fileCompletion] = app.filePanel.emplace();
     auto clickLabel = [&](const std::string& prefix, float maxX = 10000.f) {
         for (const auto& label : draw().texts) if (label.text.starts_with(prefix) && label.x < maxX) {
             hit(label.x + 2, label.y);
@@ -2920,7 +2896,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (!clickLabel("sf:ellipsis", 240) || !clickLabel("Import Browsing") || !fileCompletion ||
         requestedFileDialog.mode != FileDialogMode::OpenFilesAndFolders || requestedFileDialog.acceptLabel != "Import")
         return fail("Source import native file-panel routing");
-    { auto done = std::move(fileCompletion); done({FileDialogStatus::Accepted, {importFile.string()}, {}}); }
+    { auto done = std::exchange(fileCompletion, {}); done({FileDialogStatus::Accepted, {importFile.string()}, {}}); }
     if (app.isFileDialogOpen() || !app.bookmarksStore().isBookmarked("https://file-dialog.example.test/"))
         return fail("Native file-panel import callback did not save bookmarks");
     const auto exportFile = page.parent_path() / "native-export.html";
@@ -2928,16 +2904,16 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (!clickLabel("sf:ellipsis", 240) || !clickLabel("Export Bookmarks") || !fileCompletion ||
         requestedFileDialog.mode != FileDialogMode::SaveFile || requestedFileDialog.suggestedName != "Safarium Bookmarks.html")
         return fail("Source export native save-panel routing");
-    { auto done = std::move(fileCompletion); done({FileDialogStatus::Accepted, {exportFile.string()}, {}}); }
+    { auto done = std::exchange(fileCompletion, {}); done({FileDialogStatus::Accepted, {exportFile.string()}, {}}); }
     std::ifstream exported(exportFile);
     if (std::string(std::istreambuf_iterator<char>(exported), {}).find("File fixture") == std::string::npos)
         return fail("Native save-panel callback did not write the accepted export");
-    lg::detail::WindowAccess::detachDialogs(app);
-    lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = true});
+    app.filePanel.reset();
+    app.setReducedMotion(true);
     app.setSidebarOpen(false);
     draw();
     if (bar.sidebarInset > .01f) return fail("Reduce Motion sidebar closure did not snap");
-    lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
+    app.setReducedMotion(false);
 
     // The actual CEF prompt is presented by the library alert, preserving its input/result path.
     const auto dialogFile = page.parent_path() / "dialog-fixture.html";
@@ -3964,7 +3940,7 @@ static bool exerciseParityRegressions() {
         {
             SafariumApp app(false);
             app.setViewport(1200, 800);
-            lg::detail::WindowAccess::updateDisplayHeadroom(app, 2.5f);
+            app.setDisplayHeadroom(2.5f);
             app.bookmarksStore().addBookmark("Example Top Hit", "https://example.com/", "Favorites");
             app.bookmarksStore().addBookmark("Example Docs", "https://example.com/docs", "Favorites");
             app.onInput(InputEvent::signal(InputEvent::FocusGained));
@@ -4376,7 +4352,7 @@ static bool exerciseParityRegressions() {
 
             // Verify animated Tab Overview enter/exit glides Back/Forward smoothly with its standard toolbar curve (never snapping):
             {
-                lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
+                app.setReducedMotion(false);
                 app.toolbar().setReducedMotion(false);
                 const float fullNavW = app.toolbar().navigationGroup().frame.w;
                 if (fullNavW < 35.f)
@@ -4459,10 +4435,7 @@ static bool exerciseParityRegressions() {
                         return (std::cerr << "Exiting Tab Overview into Start Page falsely popped Back/Forward buttons in!\n", 1);
                     float veilAlpha = 0.0f, veilR = 0.0f;
                     sampleFullBackdropVeil(dl, veilAlpha, veilR);
-                    const bool blurActive = []<class Style = lg::BackdropStyle>(const auto& backdrop) {
-                        if constexpr (requires { backdrop.windowBlur; }) return backdrop.windowBlur > .5f;
-                        else return backdrop.style == uint32_t(Style::BehindWindowBlur);
-                    }(dl.backdrop);
+                    const bool blurActive = dl.backdrop.style == uint32_t(lg::BackdropStyle::BehindWindowBlur);
                     if (!blurActive)
                         return (std::cerr << "windowBlur was not pre-warmed/active during Tab Overview -> Start Page exit!\n", 1);
                     if (veilAlpha > 0.01f && veilR < 0.70f)
@@ -4767,7 +4740,7 @@ static bool exerciseFollowupVerification(const fs::path& shotDir, int argc, char
         return (std::cerr << "WebEngine init failed\n", false);
 
     int rc = runHeadlessSession(app, 2, [&](Renderer& renderer) -> int {
-        lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
+        app.setReducedMotion(false);
         app.setViewport(1200, 820);
         app.onInput(InputEvent::signal(InputEvent::FocusGained));
         for (int i = 0; i < 30; ++i) app.tick(1.f / 60.f);
@@ -6121,6 +6094,7 @@ static int exercisePinchPerf(SafariumApp& app, const fs::path& page, Renderer& r
 }
 
 int main(int argc, char** argv) {
+    safarium::configureUI();
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
     if (argc == 2 && std::string_view(argv[1]) == "--toolbar-drags") {
@@ -6166,7 +6140,7 @@ int main(int argc, char** argv) {
     int result = 1;
     if (engine.initialize(argc, argv, nullptr, &app.privacyEngine(), app.settingsStore().data().downloadsLocation)) {
         result = runHeadlessSession(app, 2, [&](Renderer& renderer) {
-            lg::detail::WindowAccess::updatePreferences(app, {.reduceMotion = false});
+            app.setReducedMotion(false);
             if (devToolsOnly) return exerciseDevTools(app, page, renderer);
             if (const char* glassDir = std::getenv("SAFARIUM_TEST_GLASS_REFLECTION_DIR"))
                 return exerciseGlassReflection(app, page, renderer, glassDir);

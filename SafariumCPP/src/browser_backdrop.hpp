@@ -4,18 +4,8 @@
 
 namespace safarium {
 
-// Local desktop builds use a separate blur flag. Current LiquidGlassCPP
-// expresses the same native material as a backdrop style.
-template<class Style = lg::BackdropStyle, class Uniforms>
-void configureBrowserBackdrop(Uniforms& backdrop, bool blur, float reveal, float time) {
-    if constexpr (requires { backdrop.windowBlur; }) {
-        backdrop.style = uint32_t(Style::PureSurface);
-        backdrop.windowBlur = blur ? 1.f : 0.f;
-    } else {
-        // Earlier desktop headers called shader mode 3 PureSurface. Keep
-        // that same underlay at the antialiased edges of the page fill.
-        backdrop.style = uint32_t(blur ? Style::BehindWindowBlur : Style::SunsetPhoto);
-    }
+inline void configureBrowserBackdrop(lg::BackdropUniforms& backdrop, bool blur, float reveal, float time) {
+    backdrop.style = uint32_t(blur ? lg::BackdropStyle::BehindWindowBlur : lg::BackdropStyle::SunsetPhoto);
 
     // Native blur bypasses the wallpaper shader. The opaque page fill also
     // hides it. Advancing a hidden wallpaper keeps the display link running.

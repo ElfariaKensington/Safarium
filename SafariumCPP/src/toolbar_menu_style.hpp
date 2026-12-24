@@ -191,6 +191,9 @@ inline void finishMenuOverlays(const lg::ElementContext& ctx, lg::DrawList& out)
 inline void openWebMenu(lg::ContextMenu& menu, std::vector<lg::ContextMenu::Item> items,
                         lg::Vec2 point, lg::Vec2 viewport, bool dark, lg::Renderer* renderer) {
     // Size web context menus adaptively to their actual items in both light and dark modes.
+    lg::ElementContext appearance{};
+    appearance.darkMode = dark;
+    applyToolbarMenuStyle(appearance, menu.glassStyle, OverlayMaterial::Menu);
     const auto saved = menu.style;
     if (dark) {
         menu.style.indentWidth = .5f;

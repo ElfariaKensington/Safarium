@@ -49,6 +49,10 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef SAFARIUM_HEADLESS_TESTS
+#include "../tests/headless_platform.hpp"
+#endif
+
 namespace safarium {
 
 class ExtensionImportJob;
@@ -225,7 +229,13 @@ struct BrowserProfile {
     uint64_t savedPagesRevision = 0;
 };
 
-class SafariumApp final : public lg::PlatformApp {
+#ifdef SAFARIUM_HEADLESS_TESTS
+using BrowserPlatform = test::HeadlessPlatform;
+#else
+using BrowserPlatform = lg::PlatformApp;
+#endif
+
+class SafariumApp final : public BrowserPlatform {
 public:
     explicit SafariumApp(bool privateMode = false, std::shared_ptr<BrowserProfile> profile = {});
     ~SafariumApp() override;
@@ -272,7 +282,7 @@ public:
     void openHistoryPage();
     void selectTab(int index);
     void navigateActiveTab(const std::string& urlOrQuery, const std::string& titleHint = "");
-    lg::BrowserToolbar& toolbar() { return bar_; }
+    BrowserToolbar& toolbar() { return bar_; }
 
     BrowserSettingsStore& settingsStore() { return settingsStore_; }
     PrivacyEngine& privacyEngine() { return privacyEngine_; }
@@ -568,7 +578,7 @@ private:
                             const std::string& theme, bool fromTab);
     bool cacheFavicon(const std::string& domain, const std::vector<uint8_t>& png);
     void buildSidebarModel(const lg::ElementContext& ctx, lg::Renderer& renderer);
-    lg::BrowserToolbar bar_;
+    BrowserToolbar bar_;
     SeparateStrip separateStrip_;
     VerticalRail verticalRail_;
     float stripHeight_ = 0, railWidth_ = 0;
@@ -677,7 +687,7 @@ private:
     lg::Spring1D overviewSearchFocusAnim_{0.0f, 0.22f, 0.85f};
     lg::Rect overviewClearBtnRect_{};
     struct OverviewClosingGhost {
-        lg::BrowserTab tab;
+        BrowserTab tab;
         lg::Image thumbnail;
         lg::Rect rect{};
         float scrollAtCapture = 0.0f;

@@ -10,10 +10,10 @@ public:
     static constexpr float rowSize = 32.0f;
     static constexpr float rowSpacing = 4.0f;
 
-    void layout(lg::Rect, lg::BrowserToolbar&);
+    void layout(lg::Rect, BrowserToolbar&);
     void tick(float dt);
-    bool input(const lg::InputEvent&, lg::BrowserToolbar&);
-    void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::BrowserToolbar&);
+    bool input(const lg::InputEvent&, BrowserToolbar&);
+    void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, BrowserToolbar&);
     lg::Rect tabRect(int index) const;
     bool dragging() const { return dragging_; }
     bool detached() const { return dragging_ && detached_; }
@@ -56,13 +56,13 @@ private:
     void rebuildRows(bool animate);
     int hit(lg::Vec2) const;
     void clearCapture();
-    void updateDrag(lg::BrowserToolbar&);
+    void updateDrag(BrowserToolbar&);
     void updatePreview(float dt);
     lg::Rect previewTarget(int index) const;
     lg::Rect closePreviewRect() const;
-    void drawRow(const lg::ElementContext&, lg::DrawList&, const lg::BrowserToolbar&, int index,
+    void drawRow(const lg::ElementContext&, lg::DrawList&, const BrowserToolbar&, int index,
                  lg::Rect, bool elevated) const;
-    void drawPreview(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::BrowserToolbar&) const;
+    void drawPreview(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, BrowserToolbar&) const;
 };
 
 } // namespace safarium

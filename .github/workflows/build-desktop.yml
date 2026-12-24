@@ -63,16 +63,6 @@ jobs:
           xcodebuild -version || true
           swift --version
 
-      - name: Checkout LiquidGlassCPP
-        uses: actions/checkout@v4
-        with:
-          repository: ElfariaKensington/LiquidGlassCPP
-          ref: ab4295d793a89fd5b3d08e0214d44135e4a48ee7
-          path: LiquidGlassCPP
-
-      - name: Apply Safarium desktop integration
-        run: git -C LiquidGlassCPP apply ../SafariumCPP/patches/liquidglass-desktop.patch
-
       - name: Cache patched macOS CEF
         uses: actions/cache@v4
         with:
@@ -101,7 +91,6 @@ jobs:
           cmake -S SafariumCPP -B build-macos -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
-            -DSAFARIUM_LIQUIDGLASS_DIR="$PWD/LiquidGlassCPP" \
             -DSAFARIUM_CEF_ROOT="$PWD/build/ci-cef" \
             -DSAFARIUM_CEF_WRAPPER="$PWD/build/ci-wrapper/libcef_dll_wrapper/libcef_dll_wrapper.a"
           cmake --build build-macos --target SafariumCPP SafariumTabTests SafariumStoreTests SafariumAIGateTests --parallel 3
@@ -152,16 +141,6 @@ jobs:
       - name: Checkout Safarium
         uses: actions/checkout@v4
 
-      - name: Checkout LiquidGlassCPP
-        uses: actions/checkout@v4
-        with:
-          repository: ElfariaKensington/LiquidGlassCPP
-          ref: ab4295d793a89fd5b3d08e0214d44135e4a48ee7
-          path: LiquidGlassCPP
-
-      - name: Apply Safarium desktop integration
-        run: git -C LiquidGlassCPP apply ../SafariumCPP/patches/liquidglass-desktop.patch
-
       - name: Cache Windows CEF
         uses: actions/cache@v4
         with:
@@ -184,7 +163,6 @@ jobs:
           cmake -S SafariumCPP -B build-win -A ${{ matrix.cmake_arch }} `
             -DVCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DSAFARIUM_LIQUIDGLASS_DIR="$PWD/LiquidGlassCPP" `
             -DLG_BUILD_TESTS=ON `
             -DSAFARIUM_CEF_ROOT="$PWD/build/ci-cef"
 
@@ -283,16 +261,6 @@ jobs:
       - name: Checkout Safarium
         uses: actions/checkout@v4
 
-      - name: Checkout LiquidGlassCPP
-        uses: actions/checkout@v4
-        with:
-          repository: ElfariaKensington/LiquidGlassCPP
-          ref: ab4295d793a89fd5b3d08e0214d44135e4a48ee7
-          path: LiquidGlassCPP
-
-      - name: Apply Safarium desktop integration
-        run: git -C LiquidGlassCPP apply ../SafariumCPP/patches/liquidglass-desktop.patch
-
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -320,7 +288,6 @@ jobs:
           set -euo pipefail
           cmake -S SafariumCPP -B build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DSAFARIUM_LIQUIDGLASS_DIR="$PWD/LiquidGlassCPP" \
             -DSAFARIUM_CEF_ROOT="$PWD/build/ci-cef"
 
       - name: Build Safarium (Release)

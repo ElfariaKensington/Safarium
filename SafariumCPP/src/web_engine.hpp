@@ -3,7 +3,7 @@
 #include "image.hpp"
 #include "platform.hpp"
 #include "renderer.hpp"
-namespace lg { struct ElementContext; }
+#include "elements.hpp"
 #include "browser_settings.hpp"
 #include "privacy_engine.hpp"
 #include "touch_artwork.hpp"

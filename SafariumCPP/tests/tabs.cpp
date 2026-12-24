@@ -1,3 +1,4 @@
+#include "../resources/fonts/ui_fonts.hpp"
 #include "site_permission.hpp"
 #include "sf_icons.hpp"
 #include "trackpad_replay_cases.hpp"
@@ -27,6 +28,7 @@
 #include <iostream>
 
 int main() {
+    safarium::configureUI();
     runPagePinchTests();
     runPullRefreshTests();
     runElasticScrollTests();
@@ -37,6 +39,9 @@ int main() {
     runWebsiteDataTests();
     runSwipeNavigationTests();
     using namespace lg;
+    using safarium::BrowserTab;
+    using safarium::BrowserToolbar;
+    using safarium::DownloadPopover;
     BrowserToolbar bar;
     bar.canGoBack = false;
     int failures = 0;

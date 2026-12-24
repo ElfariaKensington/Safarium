@@ -1,3 +1,4 @@
+#include "../resources/fonts/ui_fonts.hpp"
 #include "fullscreen_controller.hpp"
 #include "safarium_app.hpp"
 #include "web_engine.hpp"
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
     auto& engine = safarium::WebEngine::shared();
     const int result = engine.executeSubprocess(argc, argv, sandbox);
     if (result >= 0) return result;
+    safarium::configureUI();
 
 #ifdef _WIN32
     // The windowed browser/UI thread owns native OLE drag sessions.

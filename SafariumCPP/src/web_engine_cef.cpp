@@ -4411,8 +4411,8 @@ public:
 #endif
         frame->ExecuteJavaScript(kSXDevToolsThemeJS, frame->GetURL(), 0);
         static const std::string fonts =
-            installPageFont("SafariumInspector", lg::embedded_font::Inter_Regular_otf, "400") +
-            installPageFont("SafariumCode", lg::embedded_font::RobotoMono_Variable_ttf, "100 700") +
+            installPageFont("SafariumInspector", safarium::embedded_font::Inter_Regular_otf, "400") +
+            installPageFont("SafariumCode", safarium::embedded_font::RobotoMono_Variable_ttf, "100 700") +
             "document.documentElement.style.setProperty('--default-font-family','SafariumInspector,sans-serif','important');"
             "document.documentElement.style.setProperty('--monospace-font-family','SafariumCode,monospace','important');"
             "document.documentElement.style.setProperty('--source-code-font-family','SafariumCode,monospace','important');";
@@ -5453,7 +5453,7 @@ private:
 } // namespace
 
 const std::string& readerFontScript() {
-    static const auto fonts = installPageFont("SafariumReader", lg::embedded_font::NotoSerif_Variable_ttf, "100 900");
+    static const auto fonts = installPageFont("SafariumReader", safarium::embedded_font::NotoSerif_Variable_ttf, "100 900");
     return fonts;
 }
 

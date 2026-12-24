@@ -363,7 +363,7 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
         if (!protectionSwitch_.state().pressed && protectionSwitch_.value() != enabled)
             protectionSwitch_.setValue(enabled);
         protectionSwitch_.continuous = false;
-        protectionSwitch_.onCommit = [this](bool active) {
+        protectionSwitch_.onChange = [this](bool active) {
             if (bar_.selected < 0 || bar_.selected >= int(bar_.tabs.size())) return;
             const auto host = BrowserSettingsStore::normalizeHost(bar_.tabs[bar_.selected].address);
             if (host.empty() || !bar_.tabs[bar_.selected].isWebPage()) return;

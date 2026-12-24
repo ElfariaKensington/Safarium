@@ -1,4 +1,5 @@
 #include "safarium_app.hpp"
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -6,6 +7,14 @@
 namespace safarium {
 using namespace lg;
 namespace {
+// Clear rejected or abandoned input before releasing its storage.
+void erasePassword(std::string& password) {
+    volatile char* bytes = password.data();
+    for (size_t i = 0; i < password.size(); ++i) bytes[i] = 0;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    password.clear();
+}
+
 double privateAutoLockDelay() {
     if (const char* raw = std::getenv("SAFARIUM_PRIVATE_LOCK_DELAY")) {
         char* end = nullptr;
@@ -332,12 +341,12 @@ void SafariumApp::authenticatePrivateWindow() {
 
 void SafariumApp::submitPrivatePassword(std::string password) {
     if(!privateLocked_ || !privatePasswordMode_ || passwordVerificationPending()) {
-        lg::detail::secureZeroString(password);
+        erasePassword(password);
         return;
     }
     if(password.empty()) { privatePasswordShake_=.36f; return; }
     if(!privateAuthCaps_.inlinePasswordVerification) {
-        lg::detail::secureZeroString(password);
+        erasePassword(password);
         return;
     }
     const uint64_t generation=++privateAuthGeneration_;
@@ -552,7 +561,7 @@ void SafariumApp::togglePrivateLockPreference() {
             if(!answer.promptText) return;
             if(answer.kind==AlertResultKind::Action && answer.actionID==1 && !answer.promptText->empty())
                 verifyCurrentUserPassword(std::move(*answer.promptText),std::move(result));
-            else lg::detail::secureZeroString(*answer.promptText);
+            else erasePassword(*answer.promptText);
         });
     } else announceAccessibility("Authentication unavailable");
 }

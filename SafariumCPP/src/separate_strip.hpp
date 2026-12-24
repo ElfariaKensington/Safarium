@@ -16,10 +16,10 @@ public:
     std::optional<lg::Vec4> toolbarColor;
     std::function<void(int, lg::Rect, bool)> onHoverChanged;
 
-    void layout(lg::Rect bounds, lg::BrowserToolbar& toolbar);
+    void layout(lg::Rect bounds, BrowserToolbar& toolbar);
     void tick(float dt);
-    bool input(const lg::InputEvent&, lg::BrowserToolbar&);
-    void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::BrowserToolbar&);
+    bool input(const lg::InputEvent&, BrowserToolbar&);
+    void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, BrowserToolbar&);
     lg::Rect tabRect(int index) const;
     bool dragging() const { return dragging_; }
     bool detached() const { return dragging_ && outside_; }
@@ -55,8 +55,8 @@ private:
     void updateHover(int index);
     void cancelDrag();
     void retarget();
-    void updateDrag(lg::BrowserToolbar&);
-    void drawSlot(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::BrowserToolbar&, int index, bool raised);
+    void updateDrag(BrowserToolbar&);
+    void drawSlot(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, BrowserToolbar&, int index, bool raised);
 };
 
 } // namespace safarium

@@ -10,7 +10,7 @@
 
 ## Reproduction
 
-With the local CEF distribution and LiquidGlassCPP available, run from SafariumCPP.
+With the local CEF distribution available, run from SafariumCPP. CMake downloads and verifies LiquidGlassCPP on the first build. For offline builds, set `SAFARIUM_LIQUIDGLASS_DIR` to a clean checkout at the revision pinned in `SafariumCPP/CMakeLists.txt`.
 
 ```sh
 cmake -S . -B build -DSAFARIUM_TEST_CEF=ON -DBUILD_TESTING=ON

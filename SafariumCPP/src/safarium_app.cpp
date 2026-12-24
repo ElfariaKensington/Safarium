@@ -44,6 +44,14 @@ using A = BrowserToolbar::Action;
 
 namespace {
 
+Vec4 sidebarClip(Rect bounds, Vec4 parent) {
+    if (parent.z <= 0 || parent.w <= 0) return {bounds.x, bounds.y, bounds.w, bounds.h};
+    const float left = std::max(bounds.x, parent.x);
+    const float top = std::max(bounds.y, parent.y);
+    return {left, top, std::min(parent.x + parent.z, bounds.right()) - left,
+                       std::min(parent.y + parent.w, bounds.bottom()) - top};
+}
+
 // The Windows Swift bridge is loaded from the application directory. Keep the
 // module alive for the lifetime of the process, since its runtime owns state.
 std::string resolveShellInput(SearchEngineId engine, const std::string& input) {
@@ -630,6 +638,7 @@ SafariumApp::SafariumApp(bool privateMode, std::shared_ptr<BrowserProfile> profi
 #endif
     }
     windowCfg_.forwardCloseShortcut = true;
+    windowCfg_.macOSDropURLScheme = "safarium";
     windowCfg_.animateWindowVisibility = false;
     windowCfg_.title = settingsStore_.data().effectiveAppName();
     windowCfg_.showTitle = false;
@@ -10593,7 +10602,7 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
             sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, field, 13.5f, fill, {}, 0, {}, 0, 0, sc.clip));
             putTextCmd(ctx, sc.drawList, "sf:magnifyingglass", field.x + 20, field.center().y,
                        14, FontWeight::Regular, primaryInk, 1, sc.tier, sc.clip);
-            Vec4 clip = sidebar_detail::clip({field.x + 32, field.y, field.w - 40, field.h}, sc.clip);
+            Vec4 clip = sidebarClip({field.x + 32, field.y, field.w - 40, field.h}, sc.clip);
             if (clip.z > 0 && clip.w > 0)
                 drawEditableTextContent(ctx, sc.drawList, renderer, tc, field, bookmarkSearchEdit_,
                     "Search Bookmarks", bookmarkSearchFocused_, field.x + 34, 12.5f, FontWeight::Regular,
@@ -10622,7 +10631,7 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
             item.style.padRight = 0;
             item.customContent = [this, &ctx, &renderer, &strip, topics, tile, card, ink, muted, dark](const SidebarCustomContext& sc) {
                 strip.layout({sc.rect.x, sc.rect.y, sc.rect.w, topics ? 35.f : 98.f}, topics ? 132.f : 90.f, 8);
-                const auto clip = sidebar_detail::clip(strip.frame, sc.clip);
+                const auto clip = sidebarClip(strip.frame, sc.clip);
                 if (clip.z <= 0 || clip.w <= 0) return;
                 for (const auto& link : strip.links) {
                     if (link.entry < 0 || link.entry >= int(bookmarks_.size())) continue;
@@ -10653,7 +10662,7 @@ void SafariumApp::buildSidebarModel(const ElementContext& ctx, Renderer& rendere
                     tint.w = dark ? .28f : .15f;
                     if (b.domain == "github.com") tint = Vec4::hex(0x252930);
                     if (b.domain == "reddit.com") tint = dark ? Vec4::hex(0x4C3530) : Vec4::hex(0xFFE8D6);
-                    auto bannerClip = sidebar_detail::clip({r.x, r.y, r.w, 42}, clip);
+                    auto bannerClip = sidebarClip({r.x, r.y, r.w, 42}, clip);
                     if (bannerClip.z > 0 && bannerClip.w > 0) {
                         sc.drawList.uiOverlayRects.push_back(makeRectCmd(ctx, {r.x,r.y,r.w,54}, 10, tint, {}, 0, {}, 0, 0, bannerClip));
                         tile(sc, b.domain, b.color, {r.center().x-13, r.y+8, 26, 26}, 6, bannerClip);
@@ -11920,8 +11929,10 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         const Rect cb = contentBounds();
         const float topBarH = describedBannerBounds().bottom();
         auto drawChrome = [&](Vec4 tint, float opacity) {
-            drawToolbarBackdrop(toolbarCtx, out, {cb.x, 0.f, cb.w, topBarH}, refractiveGlass, frost, tint, opacity);
-            if (rail.w > 0) drawToolbarBackdrop(toolbarCtx, out, rail, refractiveGlass, frost, tint, opacity);
+            drawToolbarBackdrop(toolbarCtx, out, {cb.x, 0.f, cb.w, topBarH}, refractiveGlass, frost, tint,
+                                opacity, ToolbarReflection::Top);
+            if (rail.w > 0)
+                drawToolbarBackdrop(toolbarCtx, out, rail, refractiveGlass, frost, tint, opacity, ToolbarReflection::Side);
         };
         const float barFade = 1.0f - overviewBlend;
         if (sampleIsWeb) {

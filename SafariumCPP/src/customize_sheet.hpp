@@ -25,7 +25,7 @@ public:
     std::function<void(const std::string&, lg::Vec2)> endExtensionPreview;
     bool animatingDrag() const { return press_.dragging || removal_.running(); }
     bool commandActive() const { return !open_ && press_.fromToolbar; }
-    bool beginCommandDrag(const lg::InputEvent&, lg::BrowserToolbar&, float width);
+    bool beginCommandDrag(const lg::InputEvent&, BrowserToolbar&, float width);
     void drawDrag(const lg::ElementContext&, lg::DrawList&, lg::Renderer&) const;
     std::function<void(const std::string&, std::optional<lg::Vec2>)> previewExtensionDrop;
 
@@ -34,8 +34,8 @@ public:
     void tick(float dt, bool reduced);
     bool isOpen() const { return open_ || reveal_.running(); }
     bool presented() const { return open_; }
-    bool input(const lg::InputEvent&, lg::BrowserToolbar&);
-    void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::BrowserToolbar&, lg::Rect pane);
+    bool input(const lg::InputEvent&, BrowserToolbar&);
+    void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, BrowserToolbar&, lg::Rect pane);
 
 private:
     struct Tile {
@@ -70,9 +70,9 @@ private:
 
     void layout(const lg::ElementContext&, lg::Rect);
     bool overToolbar(lg::Vec2) const;
-    bool pressExtension(lg::BrowserToolbar&);
+    bool pressExtension(BrowserToolbar&);
     void clearPress();
-    void applyReset(lg::BrowserToolbar&);
+    void applyReset(BrowserToolbar&);
     void drawTile(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const Tile&,
                   bool visible, lg::Vec4 clip, bool label = true, bool compact = false) const;
     void drawDefault(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::Rect) const;

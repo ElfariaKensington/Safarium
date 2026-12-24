@@ -1,11 +1,11 @@
 #pragma once
+#include "image.hpp"
 #include <functional>
 #include <string>
 #include <vector>
 #include <cstdint>
 
 class CefFrame;
-namespace lg { class Image; }
 namespace safarium { class WebTab; }
 namespace safarium::extensions {
 std::string unpackLocalArchive(const std::vector<uint8_t>& bytes, const std::string& destination,

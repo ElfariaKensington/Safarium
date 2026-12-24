@@ -5,9 +5,9 @@
 #include <cctype>
 #include <numeric>
 
-namespace lg {
-using CustomToolbarItem = safarium::ToolbarItem;
-using safarium::ToolbarSide;
+namespace safarium {
+using namespace lg;
+using CustomToolbarItem = ToolbarItem;
 namespace {
 // GlassToolbarControls and ExtensionsToolbarView use the same CA keyframes.
 float customizeWiggle(float seconds) {
@@ -3647,4 +3647,4 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
         out.texts[i].toolbarCoverage = c.windowActive || out.texts[i].color.w < .999f;
 }
 
-} // namespace lg
+} // namespace safarium

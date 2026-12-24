@@ -5,50 +5,50 @@
 #include "toolbar_customization.hpp"
 #include <set>
 
-namespace lg {
+namespace safarium {
 
-struct ToolbarButton : ToolbarIcon {
+struct ToolbarButton : lg::ToolbarIcon {
     ToolbarButton() { pressedTint = hoverTint; }
     bool placeholder = false;
     // Keep hit testing at the destination while drawing the remaining travel.
     struct Movement {
-        Vec2 delta{};
+        lg::Vec2 delta{};
         float remaining = 0;
-        Vec2 offset() const { return delta * (remaining * remaining); }
-        void start(Vec2 distance) { delta = distance; remaining = 1; }
+        lg::Vec2 offset() const { return delta * (remaining * remaining); }
+        void start(lg::Vec2 distance) { delta = distance; remaining = 1; }
     } movement;
     std::string toolTip;
     std::string badge;
-    Vec4 badgeColor = Vec4::hex(0x344D5D);
+    lg::Vec4 badgeColor = lg::Vec4::hex(0x344D5D);
 };
 // One continuous glass surface, with individual hover and capture targets.
 class ToolbarGroup {
   public:
-    GlassStyleOverride glassStyle;
+    lg::GlassStyleOverride glassStyle;
     std::vector<ToolbarButton> buttons;
-    Rect frame;
+    lg::Rect frame;
     bool separators = false;
-    Rect cell(int i) const;
-    int hit(Vec2 p) const;
-    void tick(float dt, int hovered, int pressed, std::optional<Vec2> pointer = {}, bool reducedMotion = false);
-    void draw(const ElementContext &, DrawList &, float wiggleTime = -1.f,
+    lg::Rect cell(int i) const;
+    int hit(lg::Vec2 p) const;
+    void tick(float dt, int hovered, int pressed, std::optional<lg::Vec2> pointer = {}, bool reducedMotion = false);
+    void draw(const lg::ElementContext &, lg::DrawList &, float wiggleTime = -1.f,
               int extensionStart = -1, float extensionTime = -1.f) const;
 
   private:
     friend class BrowserToolbar;
     float leadingWidth_ = 0, surfaceOpacity_ = 1;
-    std::vector<Rect> customCells_;
-    ToolbarPress press_;
-    GlassInteractionState dragMotion_;
+    std::vector<lg::Rect> customCells_;
+    lg::ToolbarPress press_;
+    lg::GlassInteractionState dragMotion_;
     int hovered_ = -1, pressed_ = -1, shineCell_ = -1;
 };
 
 struct BrowserTab {
     std::string title, address;
-    ToolbarArtwork favicon{};
+    lg::ToolbarArtwork favicon{};
     bool pinned = false;
     bool isWebPage() const { return address.starts_with("https://") || address.starts_with("http://"); }
-    ToolbarArtwork pageIndicator{}; // Optional page status artwork.
+    lg::ToolbarArtwork pageIndicator{}; // Optional page status artwork.
 };
 
 struct ClosedTab : BrowserTab {
@@ -82,20 +82,20 @@ class BrowserToolbar {
         Audio
     };
     std::function<void(Action, int)> onAction;
-    safarium::ToolbarCustomizationStore* customization = nullptr;
+    ToolbarCustomizationStore* customization = nullptr;
     bool customizing = false;
-    std::optional<safarium::ToolbarItem> draggedItem;
-    std::optional<Vec2> dragDestination;
-    void moveSpacer(Vec2 source, std::optional<Vec2> destination);
-    std::function<void(safarium::ToolbarItem)> onCustomAction;
-    std::optional<safarium::ToolbarItem> customizableItemAt(Vec2 point) const;
-    void placeCustomItem(safarium::ToolbarItem, Vec2 point);
+    std::optional<ToolbarItem> draggedItem;
+    std::optional<lg::Vec2> dragDestination;
+    void moveSpacer(lg::Vec2 source, std::optional<lg::Vec2> destination);
+    std::function<void(ToolbarItem)> onCustomAction;
+    std::optional<ToolbarItem> customizableItemAt(lg::Vec2 point) const;
+    void placeCustomItem(ToolbarItem, lg::Vec2 point);
     std::function<void(int)> windowAction;
     std::vector<BrowserTab> tabs;
     std::vector<ClosedTab> recentlyClosed;
     std::function<void(const std::vector<int>&)> onReorder;
     int selected = 0;
-    TabTransition transition;
+    lg::TabTransition transition;
     ToolbarGroup extensions;
     std::vector<std::string> extensionZones;
     std::string extensionDropZone(float x, const std::string& previous) const;
@@ -103,15 +103,15 @@ class BrowserToolbar {
     ToolbarGroup &navigationGroup() { return nav_; }
     ToolbarGroup &actionGroup() { return tools_; }
     std::function<void()> preparePageMenu;
-    std::vector<ContextMenu::Item> pageItems;
+    std::vector<lg::ContextMenu::Item> pageItems;
     std::function<void(int)> onPageItem;
     std::function<void(bool)> onDistractionControlFinished;
     void setDistractionControlMode(bool active, size_t sessionHiddenCount = 0);
     void setHiddenDistractingItemsCount(size_t count) { hiddenDistractingItemsCount_ = count; }
     // Hosts can insert their own actions, groups and submenus at open time.
-    using MenuBuilder = std::function<void(int, std::vector<ContextMenu::Item> &)>;
+    using MenuBuilder = std::function<void(int, std::vector<lg::ContextMenu::Item> &)>;
     MenuBuilder prepareTabMenu, prepareExtensionMenu;
-    std::function<void(bool, bool, std::vector<ContextMenu::Item>&)> prepareHistoryMenu;
+    std::function<void(bool, bool, std::vector<lg::ContextMenu::Item>&)> prepareHistoryMenu;
     bool sidebarVisible = false;
     bool privateMode = false;
     // Set to the right edge of the docked sidebar in window coordinates.
@@ -120,10 +120,10 @@ class BrowserToolbar {
     float contentLeft() const { return contentLeft_; }
     // Hosts supply the optional focus panel content. Its coordinate space is
     // the same as the toolbar. Put labels and icons on the overlay tier.
-    std::function<void(const ElementContext &, DrawList &, Rect)> drawAddressContent;
-    std::function<void(const InputEvent &, Rect)> addressInput;
+    std::function<void(const lg::ElementContext &, lg::DrawList &, lg::Rect)> drawAddressContent;
+    std::function<void(const lg::InputEvent &, lg::Rect)> addressInput;
     std::function<void(const std::string&)> onAddressEdited;
-    std::function<bool(const InputEvent&)> addressKey;
+    std::function<bool(const lg::InputEvent&)> addressKey;
     bool showFullWebsiteAddress = false;
     bool overviewActive = false;
     void setOverviewActive(bool active, bool snapNavigation = false);
@@ -135,22 +135,22 @@ class BrowserToolbar {
     void beginImmediateReloadFeedback(uint64_t tabID) { immediateProgressTab_ = tabID; }
     float loadingProgressFraction() const { return loadProgressWidth_.value(); }
     float loadingProgressOpacity() const { return loadProgressOpacity_.value(); }
-    std::function<Rect(int)> separateTabRect;
+    std::function<lg::Rect(int)> separateTabRect;
     std::string displayAddress(const BrowserTab& tab) const;
-    Rect addressPanel() const;
+    lg::Rect addressPanel() const;
     float addressPanelScrollY() const;
     struct AddressInlineCompletion {
         std::string suffix;
         bool suffixSelected = false;
-        ToolbarArtwork iconOverride{};
+        lg::ToolbarArtwork iconOverride{};
         std::string symbolOverride;
     };
     AddressInlineCompletion addressCompletion;
     void setAddressCompletion(std::string fullText, size_t selectFromByte,
                               std::string suffix = {}, bool suffixSelected = false,
-                              ToolbarArtwork iconOverride = {}, std::string symbolOverride = {});
+                              lg::ToolbarArtwork iconOverride = {}, std::string symbolOverride = {});
     void setAddressVisualHint(std::string suffix = {},
-                              ToolbarArtwork iconOverride = {}, std::string symbolOverride = {});
+                              lg::ToolbarArtwork iconOverride = {}, std::string symbolOverride = {});
     void clearAddressCompletion() { addressCompletion = {}; }
     const std::string& addressEditorText() const { return edit_.text; }
     size_t addressCaretByte() const { return edit_.caret; }
@@ -160,64 +160,64 @@ class BrowserToolbar {
     void scrollAddressRowIntoView(float rowTop, float rowBottom);
 
     // The host can supply its system text selection color.
-    std::optional<Vec4> addressSelectionColor;
+    std::optional<lg::Vec4> addressSelectionColor;
     float addressPanelHeight = 560;
     bool showTabPreviews = true;
     void setReducedMotion(bool reduced);
     // Paint optional host content inside the detached tab card on the overlay tier.
-    std::function<void(const ElementContext &, DrawList &, int, Rect)> drawDragPreview;
-    void drawSingleTabDragPreview(const ElementContext&, DrawList&, Renderer&, int index, Vec2 pointer);
+    std::function<void(const lg::ElementContext &, lg::DrawList &, int, lg::Rect)> drawDragPreview;
+    void drawSingleTabDragPreview(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Vec2 pointer);
     // Paint the full top-anchored snapshot behind the preview footer.
-    std::function<void(const ElementContext &, DrawList &, int, Rect)> drawHoverPreview;
+    std::function<void(const lg::ElementContext &, lg::DrawList &, int, lg::Rect)> drawHoverPreview;
     int previewTab() const { return previewTab_; }
-    Rect previewRect() const { return previewFrame_; }
+    lg::Rect previewRect() const { return previewFrame_; }
     void dismissTabPreview();
     // The host owns the drop, including moving the existing single-tab window.
-    std::function<void(int, Vec2)> onTabDetach;
+    std::function<void(int, lg::Vec2)> onTabDetach;
     std::function<bool()> privacyPopoverOpen;
-    std::function<std::optional<Vec4>()> privacyShieldTint;
+    std::function<std::optional<lg::Vec4>()> privacyShieldTint;
     std::function<std::string()> privacyShieldToolTip;
     bool favoritesBarVisible = false;
-    GlassStyleOverride panelStyle;
+    lg::GlassStyleOverride panelStyle;
     float toolTipDelay = .65f;
     DownloadPopover downloads;
     void triggerDownloadBounce();
     bool canGoBack = true, canGoForward = false, canShare = true;
     bool showDownloads = true;
-    TrafficLightsConfig lights;
+    lg::TrafficLightsConfig lights;
 
     BrowserToolbar();
     // Call after changing the public model or resizing. Coordinates are in points.
     void layout(float width, float height);
-    bool input(const InputEvent &);
+    bool input(const lg::InputEvent &);
     bool capturesPointer() const { return down_.part != Part::Empty || previewPressed_; }
     bool dragging() const { return dragging_; }
     bool dragDetached() const { return dragging_ && drag_.outside; }
     int draggedTab() const { return dragging_ ? down_.i : -1; }
-    Rect visualTrackRect() const { return (dragging_ && dragTrack_.w > 0.f) ? dragTrack_ : track_; }
+    lg::Rect visualTrackRect() const { return (dragging_ && dragTrack_.w > 0.f) ? dragTrack_ : track_; }
     void setExternalDragHover(bool hovered, float targetPillWidth = 0.f, float targetPillHeight = 30.f);
     float externalDragMorph() const { return externalMorph_; }
     void setExternalDrop(int insertionIndex, bool pinned = false);
     void clearExternalDrop(bool animateClose = true);
     int externalDropIndex() const { return externalDropIndex_; }
-    Rect externalDropSlotRect() const;
-    Rect detachedPreviewAt(Vec2 pointer) const;
-    std::vector<Rect> captureVisualTabRects() const;
-    void beginDropReflow(std::vector<Rect> fromSlots, int insertedIndex = -1, Rect incomingStart = {});
+    lg::Rect externalDropSlotRect() const;
+    lg::Rect detachedPreviewAt(lg::Vec2 pointer) const;
+    std::vector<lg::Rect> captureVisualTabRects() const;
+    void beginDropReflow(std::vector<lg::Rect> fromSlots, int insertedIndex = -1, lg::Rect incomingStart = {});
     bool isDropReflowActive() const { return !dropFromSlots_.empty(); }
     void tick(float dt);
     void advanceIdleClock(float extraSeconds) { if (extraSeconds > 0.f) time_ += extraSeconds; }
     bool hasActiveAnimation() const;
     double nextIdleWakeSeconds(float currentTime) const;
-    void draw(ElementContext, DrawList &, Renderer &, const ElementContext* sidebarContext = nullptr,
+    void draw(lg::ElementContext, lg::DrawList &, lg::Renderer &, const lg::ElementContext* sidebarContext = nullptr,
               std::optional<bool> darkWindow = {});
     bool isEmptyTitlebar(float x, float y) const;
     bool active() const { return active_; }
     bool editing() const { return editing_; }
     bool menuOpen() const { return menu_.isOpen(); }
-    Rect tabRect(int i) const;
-    Rect downloadButton() const;
-    Rect actionButtonFrame(safarium::ToolbarItem item) const;
+    lg::Rect tabRect(int i) const;
+    lg::Rect downloadButton() const;
+    lg::Rect actionButtonFrame(ToolbarItem item) const;
     void select(int i);
     void newTab();
     void moveTab(int from, int to);
@@ -228,7 +228,7 @@ class BrowserToolbar {
     void closeSelection();
     void clearSelection();
     void modifyTabSelection(int index, bool range);
-    void openTabContextMenu(int index, Vec2 point);
+    void openTabContextMenu(int index, lg::Vec2 point);
     const std::set<int>& multiSelection() const { return selection_; }
     // The host calls this when removing a tab and its corresponding engine state.
     void eraseTab(int index);
@@ -241,9 +241,9 @@ class BrowserToolbar {
     bool loadProgressActive_ = false, loadProgressVisible_ = false;
     float loadProgressTarget_ = 0, loadProgressRaw_ = 0;
     float loadProgressGrace_ = 0, loadProgressTrickle_ = 0;
-    Animated<float> loadProgressWidth_{0.f}, loadProgressOpacity_{0.f};
+    lg::Animated<float> loadProgressWidth_{0.f}, loadProgressOpacity_{0.f};
     void stepLoadingProgress(float dt);
-    void drawLoadingProgress(const ElementContext&, DrawList&, Rect pill) const;
+    void drawLoadingProgress(const lg::ElementContext&, lg::DrawList&, lg::Rect pill) const;
     enum class SelectionGesture { None, Toggle, Range };
     SelectionGesture gesture_ = SelectionGesture::None;
     std::set<int> selection_;
@@ -258,7 +258,7 @@ class BrowserToolbar {
     std::string previousTabLayout_ = "compact";
     bool snapOverviewNavigation_ = false;
     bool standaloneAddress() const { return tabLayout == "separate" || tabLayout == "vertical"; }
-    const safarium::ToolbarCustomizationStore* lastCustomization_ = nullptr;
+    const ToolbarCustomizationStore* lastCustomization_ = nullptr;
     uint64_t customizationRevision_ = 0;
     float contentLeft_ = 0;
     enum class Part { Empty, Light, Side, Nav, Extension, LeftTools, Tools, Privacy, Tab, MiddleClose, Close, Page, Audio, Reload, Editor, DistractionStatus, DistractionCancel, DistractionDone, DistractionBadge };
@@ -270,38 +270,38 @@ class BrowserToolbar {
     ToolbarGroup side_, nav_, leftTools_, tools_, privacy_;
     int navigationButtonCount() const;
     int navigationTarget_ = -1;
-    Animated<float> navigationReveal_{0}, forwardReveal_{0}, navigationOpacity_{0};
-    std::vector<safarium::ToolbarItem> leftActionItems_, rightActionItems_;
-    std::vector<std::pair<safarium::ToolbarItem, Rect>> spacerFrames_;
+    lg::Animated<float> navigationReveal_{0}, forwardReveal_{0}, navigationOpacity_{0};
+    std::vector<ToolbarItem> leftActionItems_, rightActionItems_;
+    std::vector<std::pair<ToolbarItem, lg::Rect>> spacerFrames_;
     bool addressVisible() const;
     const ToolbarGroup* actionGroupFor(Part) const;
-    std::optional<safarium::ToolbarItem> actionItem(Hit) const;
-    Hit actionHit(safarium::ToolbarItem) const;
+    std::optional<ToolbarItem> actionItem(Hit) const;
+    Hit actionHit(ToolbarItem) const;
     Hit popupTrigger() const;
-    void drawButtonPress(const ElementContext&, DrawList&, Hit, Vec2 center) const;
-    Rect clusterFrame(safarium::ToolbarItem) const;
-    float buildActions(ToolbarGroup&, const std::vector<safarium::ToolbarItem>&);
-    void activateToolbarItem(safarium::ToolbarItem);
+    void drawButtonPress(const lg::ElementContext&, lg::DrawList&, Hit, lg::Vec2 center) const;
+    lg::Rect clusterFrame(ToolbarItem) const;
+    float buildActions(ToolbarGroup&, const std::vector<ToolbarItem>&);
+    void activateToolbarItem(ToolbarItem);
     struct ExtensionCluster {
-        Rect frame;
+        lg::Rect frame;
         Part merged;
         std::vector<int> slots;
     };
     std::vector<ExtensionCluster> extensionClusters_;
     void layoutExtensionClusters(float& left, float& right, float defaultWidth, float gap);
-    void drawExtensionClusters(const ElementContext& c, const ElementContext& side, DrawList& out) const;
+    void drawExtensionClusters(const lg::ElementContext& c, const lg::ElementContext& side, lg::DrawList& out) const;
     void layoutCustomizedGroups(float w, float slide, float& left, float& right);
-    ContextMenu menu_;
-    TextEditState edit_;
+    lg::ContextMenu menu_;
+    lg::TextEditState edit_;
     float dwell_ = 0;
     float width_ = 0, height_ = 0, time_ = 0, hold_ = 0;
-    Rect track_;
-    std::vector<Rect> slots_;
-    Vec2 mouse_{-100, -100}, origin_;
+    lg::Rect track_;
+    std::vector<lg::Rect> slots_;
+    lg::Vec2 mouse_{-100, -100}, origin_;
     Hit down_, hover_, menuTrigger_;
     bool active_ = true, editing_ = false, dragging_ = false;
     float lightGlyphs_ = 0;
-    void drawWindowLights(const ElementContext&, DrawList&) const;
+    void drawWindowLights(const lg::ElementContext&, lg::DrawList&) const;
     bool recentMenu_ = false;
     bool reducedMotion_ = false;
     float customizeTime_ = 0;
@@ -314,80 +314,80 @@ class BrowserToolbar {
     float downloadRingProgress_ = 0.f;
     bool downloadUnknownSize_ = false;
     bool downloadWasActive_ = false;
-    void drawDownloadsProgressRing(const ElementContext &c, DrawList &out) const;
+    void drawDownloadsProgressRing(const lg::ElementContext &c, lg::DrawList &out) const;
     void openRecent();
     bool openHistory(Hit hit, bool alternate, bool openingPress);
     int target_ = -1, menuTab_ = -1, first_ = 0, visible_ = 0;
     // Only placement interpolates. Input and text switch immediately.
-    AddressSlide addressSlide_;
-    safarium::ElasticScrollEngine addressScroll_;
+    lg::AddressSlide addressSlide_;
+    ElasticScrollEngine addressScroll_;
     std::optional<bool> scrollInAddressPanel_;
     float wheelReleaseTime_ = 0;
-    bool scrollAddressPanel(const InputEvent &);
+    bool scrollAddressPanel(const lg::InputEvent &);
     void resetAddressScroll();
-    void syncAddressScroll(Rect panel);
-    Spring1D focus_{0, .18f, .93f};
-    Rect previousPill_{};
-    Rect selectionRect() const;
+    void syncAddressScroll(lg::Rect panel);
+    lg::Spring1D focus_{0, .18f, .93f};
+    lg::Rect previousPill_{};
+    lg::Rect selectionRect() const;
     int departing_ = -1;
     float switchTime_ = 0;
-    std::vector<Rect> previousSlots_;
+    std::vector<lg::Rect> previousSlots_;
     void beginSwitch(int i);
-    TabDrag drag_;
-    std::vector<Rect> dragSlots_;
+    lg::TabDrag drag_;
+    std::vector<lg::Rect> dragSlots_;
     std::vector<float> dragStartWidths_;
-    std::vector<Rect> detachSlots_;
-    Rect dragPreHome_{};
-    Rect dragTargetHome_{};
-    Rect dragHomeRect_{};
-    Rect dragTrack_{};
+    std::vector<lg::Rect> detachSlots_;
+    lg::Rect dragPreHome_{};
+    lg::Rect dragTargetHome_{};
+    lg::Rect dragHomeRect_{};
+    lg::Rect dragTrack_{};
     float dragMorphElapsed_ = 0.f;
     int dragDepartingTab_ = -1;
     float dragEdgeScrollAccum_ = 0.f;
-    std::vector<Rect> dropFromSlots_;
+    std::vector<lg::Rect> dropFromSlots_;
     float dropElapsed_ = 0, dropDuration_ = .27f;
-    Rect detachedPreviewRelative_{};
+    lg::Rect detachedPreviewRelative_{};
     bool externalTargetHovered_ = false;
     float externalTargetPillW_ = 0.f, externalTargetPillH_ = 30.f;
     float externalPillW_ = 0.f, externalMorph_ = 1.f;
     int externalDropIndex_ = -1;
     bool externalDropPinned_ = false;
-    Rect externalDropSlot_{};
-    std::vector<Rect> externalDropSlots_, externalDropTargets_;
+    lg::Rect externalDropSlot_{};
+    std::vector<lg::Rect> externalDropSlots_, externalDropTargets_;
     void recomputeExternalDropTargets();
-    Rect visualTabRect(int index) const;
+    lg::Rect visualTabRect(int index) const;
     void updateDrag();
     void updateButtonTracking(float dt);
-    void drawDrag(const ElementContext &, DrawList &, Renderer &);
-    void drawDragCard(const ElementContext&, DrawList&, Renderer&, int index, Rect card, float morph);
+    void drawDrag(const lg::ElementContext &, lg::DrawList &, lg::Renderer &);
+    void drawDragCard(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Rect card, float morph);
     int hoveredTab_ = -1;
     int previewTab_ = -1, pendingPreview_ = -1, suppressedPreview_ = -1;
     float previewDelay_ = 0, previewExit_ = 0, previewGlide_ = 0;
-    Rect previewFrame_{}, previewOrigin_{};
+    lg::Rect previewFrame_{}, previewOrigin_{};
     bool previewPressed_ = false;
     void updateTabPreview(float dt);
-    Rect tabPreviewAnchor(int index) const;
-    Rect tabPreviewTarget(int index) const;
-    void drawTabPreview(const ElementContext &, DrawList &, Renderer &) const;
+    lg::Rect tabPreviewAnchor(int index) const;
+    lg::Rect tabPreviewTarget(int index) const;
+    void drawTabPreview(const lg::ElementContext &, lg::DrawList &, lg::Renderer &) const;
     // Title measurements are available at draw time. Keep the matching hit
     // center even when the favicon is currently visible instead of Close.
     std::vector<float> closeOffsets_;
-    TabControls controls(Rect r, bool editor, bool hasIndicator, bool hasDistractionBadge = false) const;
-    float distractionBadgeX(const TabControls&, bool hasIndicator) const;
+    lg::TabControls controls(lg::Rect r, bool editor, bool hasIndicator, bool hasDistractionBadge = false) const;
+    float distractionBadgeX(const lg::TabControls&, bool hasIndicator) const;
     bool actionsVisible_ = false;
-    Hit hit(Vec2) const;
+    Hit hit(lg::Vec2) const;
     void cancel();
     void activate(Hit);
     void context(Hit, bool alternate = false);
     void command(int);
     void send(Action, int);
     void applyOrder(const std::vector<int>& order);
-    void drawToolTip(const ElementContext &, DrawList &, Renderer &) const;
-    void drawStandaloneAddress(const ElementContext &, DrawList &, Renderer &);
-    void drawDistractionControls(const ElementContext&, DrawList&, Renderer&, Rect pill) const;
-    Rect distractionButtonRect(Rect pill, bool done) const;
-    void drawTabs(const ElementContext &, DrawList &, Renderer &);
-    void drawTab(const ElementContext &, DrawList &, Renderer &, int, Rect, bool moving, bool current);
+    void drawToolTip(const lg::ElementContext &, lg::DrawList &, lg::Renderer &) const;
+    void drawStandaloneAddress(const lg::ElementContext &, lg::DrawList &, lg::Renderer &);
+    void drawDistractionControls(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::Rect pill) const;
+    lg::Rect distractionButtonRect(lg::Rect pill, bool done) const;
+    void drawTabs(const lg::ElementContext &, lg::DrawList &, lg::Renderer &);
+    void drawTab(const lg::ElementContext &, lg::DrawList &, lg::Renderer &, int, lg::Rect, bool moving, bool current);
 };
 
-} // namespace lg
+} // namespace safarium

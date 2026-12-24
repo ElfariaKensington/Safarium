@@ -8,12 +8,11 @@ controllers have not yet been ported to Swift on Windows.
 
 On Windows, use a Swift toolchain matching the target architecture and a
 Visual Studio developer environment. Reuse the existing Windows CEF distribution
-and matching libraries, along with the LiquidGlassCPP checkout.
+and matching libraries. CMake downloads and verifies the pinned LiquidGlassCPP archive.
 
 ```powershell
 cmake -S SafariumCPP -B build-win -A x64 `
   -DSAFARIUM_CEF_ROOT="$env:CEF_ROOT" `
-  -DSAFARIUM_LIQUIDGLASS_DIR="$env:LIQUIDGLASS_ROOT" `
   -DSAFARIUM_SWIFT_BRIDGE=ON
 cmake --build build-win --config Release --target SafariumCPP
 ```
