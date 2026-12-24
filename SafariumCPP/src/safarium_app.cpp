@@ -8399,7 +8399,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
             if (!web.contains({pageEvent.x, pageEvent.y}) && !elastic_.isElasticInteractionActive() &&
                 !pullRefresh_.isOwningGesture() &&
                 (pullRefresh_.isScrollingDuringRefresh() || pullRefresh_.overscrollOffset() == 0)) {
-#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
+#if defined(__APPLE__) || defined(_WIN32)
                 if (ev.precise) webTab->sendTrackpadScroll(0, 0, 0, 0, ScrollPhase::Cancelled);
 #endif
                 return;

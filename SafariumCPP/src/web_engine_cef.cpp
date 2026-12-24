@@ -866,12 +866,6 @@ public:
             command_line->AppendSwitch("use-mock-keychain");
             command_line->AppendSwitch("enable-smooth-scrolling");
             command_line->AppendSwitchWithValue("overscroll-history-navigation", "0");
-#elif defined(__linux__)
-            // LiquidGlassCPP hosts an X11/XWayland window; Chromium's Ozone/Wayland
-            // windowless OSR ignores GetScreenInfo().device_scale_factor and paints at 1x.
-            if (!command_line->HasSwitch("ozone-platform") && std::getenv("DISPLAY")) {
-                command_line->AppendSwitchWithValue("ozone-platform", "x11");
-            }
 #endif
             command_line->AppendSwitch("no-first-run");
             command_line->AppendSwitch("no-default-browser-check");
@@ -1898,10 +1892,10 @@ public:
         }
     }
 
-    // Under mu_, a consumed Windows/Linux paint belongs to the displayed image.
+    // Under mu_, a consumed Windows paint belongs to the displayed image.
     // pendingPixels_ is then spare capacity, never the source of a snapshot.
     std::span<const uint8_t> currentPixelsLocked() const {
-#if (defined(_WIN32) || defined(__linux__)) && defined(LG_HAS_IMAGE_REVISION)
+#if defined(_WIN32) && defined(LG_HAS_IMAGE_REVISION)
         if (!frameDirty_) return displayedFrame_.bgraPixels();
 #endif
         return pendingPixels_;
@@ -1992,7 +1986,7 @@ public:
                 pendingDirtyMinY_ = 1000000;
                 frameDirty_ = false;
             } else {
-#if (defined(_WIN32) || defined(__linux__)) && defined(LG_HAS_IMAGE_REVISION)
+#if defined(_WIN32) && defined(LG_HAS_IMAGE_REVISION)
                 if (!frameDirty_) {
                     if (!needsHydrate || !displayedFrame_) return false;
                     outImage = displayedFrame_;
@@ -2355,9 +2349,6 @@ public:
                 browser->GetHost()->ExecuteDevToolsMethod(0, "Emulation.setFocusEmulationEnabled", fp);
                 browser->GetHost()->NotifyScreenInfoChanged();
             }
-#elif defined(__linux__)
-            browser->GetHost()->NotifyScreenInfoChanged();
-            browser->GetHost()->WasResized();
 #endif
             applyColorScheme(browser, dark);
         }
@@ -4615,7 +4606,7 @@ public:
         }
     }
 
-#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
+#if defined(__APPLE__) || defined(_WIN32)
     void sendTrackpadScroll(int x, int y, float dx, float dy, lg::ScrollPhase phase) override {
         using Phase = lg::ScrollPhase;
         auto browser = client_->browser();
@@ -5297,7 +5288,7 @@ public:
     }
 
 private:
-#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
+#if defined(__APPLE__) || defined(_WIN32)
     bool directScroll_ = false;
     bool momentumScroll_ = false;
 #endif
