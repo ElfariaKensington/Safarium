@@ -68,7 +68,7 @@ index 5b583fe..89bfab2 100644
 -        applyGlassButtonMaterial(ctx, layer.back(), &effect.style, false);
 -    }
  }
-
+ 
  // Content-area push button: compact rounded rectangle, steady on hover,
 diff --git a/src/elements.hpp b/src/elements.hpp
 index 36c9d40..94223ef 100644
@@ -88,7 +88,7 @@ index 36c9d40..94223ef 100644
 @@ -284,35 +282,6 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float
      return cmd;
  }
-
+ 
 -// Uniform SDR-at-rest white tint shared by all glass buttons across the app.
 -inline void applyGlassButtonMaterial(const ElementContext& ctx, GlassCmdGPU& cmd,
 -                                     const GlassStyleOverride* explicitStyle = nullptr,
@@ -140,7 +140,7 @@ index 36c9d40..94223ef 100644
 -    const bool tintedToggle = (variant == GlassVariant::Tinted) || (tb.glass.tintColor && tb.glass.tintColor->w > 0.001f);
 -    applyGlassButtonMaterial(ctx, g, &tb.glass, tintedToggle);
      out.glassOverlay.push_back(g);
-
+ 
      if (tb.customRender) {
 diff --git a/src/frame_history.hpp b/src/frame_history.hpp
 index b265073..29a8db8 100644
@@ -160,7 +160,7 @@ index 9c6ae19..8106335 100644
 +++ b/src/glass_params.hpp
 @@ -87,24 +87,24 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
              break;
-
+ 
          case GlassVariant::Menu:
 -            // Calibrated 1:1 to reference Liquid Glass menu (CD7B951B):
 -            // Deep 32x Gaussian blur, rich background color transmission, airy translucent glass veil, delicate specular rim.
@@ -196,7 +196,7 @@ index 9c6ae19..8106335 100644
 +            p.fillColor          = darkMode ? Vec4::rgba(0.13f, 0.14f, 0.17f, 0.18f)
 +                                            : Vec4::rgba(1.00f, 1.00f, 1.00f, 0.20f);
              break;
-
+ 
          case GlassVariant::Dock:
 diff --git a/src/image_renderer.inl b/src/image_renderer.inl
 index b09dee6..bb3efda 100644
@@ -213,7 +213,7 @@ index b09dee6..bb3efda 100644
 +        return std::any_of(glass.begin(), glass.end(), [](const GlassCmdGPU& g) { return g.menuSurface != 0u; });
 +    }
  };
-
+ 
  template<class Split>
 diff --git a/src/menu_elements.inl b/src/menu_elements.inl
 index 2bfa325..ecf41b8 100644
@@ -292,13 +292,13 @@ index 80da657..6a30a4a 100644
          float pad = clampf(config.padX, 0, r.w * .5f);
          float width = drawIndicator || !indicator.empty() ? std::min(16.f, r.w - pad) : 0;
 diff --git a/src/renderer.hpp b/src/renderer.hpp
-index 16d660b..e9d8947 100644
+index e8cbc84..a16beae 100644
 --- a/src/renderer.hpp
 +++ b/src/renderer.hpp
 @@ -97,6 +97,30 @@ struct alignas(16) GlassCmdGPU {
      float hdrRestingSheenOpacity = 0.0f; // Optional low-opacity panel-wide exposure lift
  };
-
+ 
 +struct alignas(16) ToolbarReflectionCmdGPU {
 +    float x, y, w, h;           // Toolbar glass region in logical pt
 +    float fadeBottom;           // Scroll-edge progressive blur tail below y + h
@@ -343,19 +343,154 @@ index 16d660b..e9d8947 100644
          glassMain.clear();
          uiMainRects.clear();
          glassChrome.clear();
+diff --git a/src/renderer_gl.cpp b/src/renderer_gl.cpp
+index 9384fc7..0a80e5b 100644
+--- a/src/renderer_gl.cpp
++++ b/src/renderer_gl.cpp
+@@ -469,6 +469,7 @@ struct MetalRenderer::Impl {
+     GLuint progKawaseDown = 0;
+     GLuint progKawaseUp = 0;
+     GLuint progGlass = 0;
++    GLuint progToolbarReflection = 0;
+     GLuint progUIRect = 0;
+     GLuint progText = 0;
+     GLuint progBlit = 0;
+@@ -1041,6 +1042,26 @@ struct MetalRenderer::Impl {
+         glDisable(GL_SCISSOR_TEST);
+     }
+ 
++    void drawToolbarReflections(const std::vector<ToolbarReflectionCmdGPU>& cmds,
++                                const FBO2D& sharp, const FBO2D& blurMed, const FBO2D& blurHeavy) {
++        if (cmds.empty() || !progToolbarReflection) return;
++        size_t stride = 0;
++        const size_t baseOff = uploadUniformArray<ToolbarReflectionCmdGPU>(cmds, stride);
++        glDisable(GL_BLEND);
++        gl.UseProgram(progToolbarReflection);
++        gl.ActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, sharp.tex);
++        gl.ActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, blurMed.tex);
++        gl.ActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, blurHeavy.tex);
++        gl.BindVertexArray(vaoEmpty);
++        for (size_t i = 0; i < cmds.size(); ++i) {
++            const auto& cmd = cmds[i];
++            if (cmd.opacity <= 0.001f || cmd.w <= 0.f || cmd.h <= 0.f) continue;
++            if (!setScissorBounds(cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h + std::max(cmd.fadeBottom, 0.f), cmd.clipRect)) continue;
++            gl.BindBufferRange(GL_UNIFORM_BUFFER, 0, uboStream, (GLintptr)(baseOff + i * stride), sizeof(ToolbarReflectionCmdGPU));
++            glDrawArrays(GL_TRIANGLES, 0, 3);
++        }
++        glDisable(GL_SCISSOR_TEST);
++    }
+ 
+     void clearAtlasTexture() {
+         if (!atlasTex) return;
+@@ -1303,7 +1324,7 @@ struct MetalRenderer::Impl {
+         if (vboText) gl.DeleteBuffers(1, &vboText);
+         if (vaoEmpty) gl.DeleteVertexArrays(1, &vaoEmpty);
+         if (vaoText) gl.DeleteVertexArrays(1, &vaoText);
+-        for (GLuint p : {progBackdrop, progKawaseDown, progKawaseUp, progGlass,
++        for (GLuint p : {progBackdrop, progKawaseDown, progKawaseUp, progGlass, progToolbarReflection,
+                          progImage, progUIRect, progText, progBlit, progWindowPresent}) {
+             if (p) gl.DeleteProgram(p);
+         }
+@@ -1350,6 +1371,8 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
+     GLuint fsUr   = impl_->compileShader(GL_FRAGMENT_SHADER, sections["ui_rect_frag"],     "ui_rect_frag");
+     GLuint fsTx   = impl_->compileShader(GL_FRAGMENT_SHADER, sections["text_frag"],        "text_frag");
+     GLuint fsBl   = impl_->compileShader(GL_FRAGMENT_SHADER, sections["blit_frag"],        "blit_frag");
++    GLuint fsTr   = sections.count("toolbar_refl_frag")
++                  ? impl_->compileShader(GL_FRAGMENT_SHADER, sections["toolbar_refl_frag"], "toolbar_refl_frag") : 0;
+     GLuint fsWp   = sections.count("window_present_frag")
+                   ? impl_->compileShader(GL_FRAGMENT_SHADER, sections["window_present_frag"], "window_present_frag") : 0;
+ 
+@@ -1361,9 +1384,10 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
+     impl_->progUIRect            = impl_->linkProgram(vsFull, fsUr, "ui_rect");
+     impl_->progText              = impl_->linkProgram(vsText, fsTx, "text");
+     impl_->progBlit              = impl_->linkProgram(vsFull, fsBl, "blit");
++    if (fsTr) impl_->progToolbarReflection = impl_->linkProgram(vsFull, fsTr, "toolbar_refl");
+     if (fsWp) impl_->progWindowPresent     = impl_->linkProgram(vsFull, fsWp, "window_present");
+ 
+-    GLuint shaders[] = {vsFull, vsText, fsBg, fsKd, fsKu, fsGl, fsImg, fsUr, fsTx, fsBl, fsWp};
++    GLuint shaders[] = {vsFull, vsText, fsBg, fsKd, fsKu, fsGl, fsImg, fsUr, fsTx, fsBl, fsTr, fsWp};
+     for (GLuint s : shaders) if (s) gl.DeleteShader(s);
+ 
+     if (!impl_->progBackdrop || !impl_->progKawaseDown || !impl_->progKawaseUp ||
+@@ -1380,6 +1404,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
+     bindUBO(impl_->progKawaseDown,        "BlurParams");
+     bindUBO(impl_->progKawaseUp,          "BlurParams");
+     bindUBO(impl_->progGlass,             "GlassCmdGPU");
++    bindUBO(impl_->progToolbarReflection, "ToolbarReflectionCmdGPU");
+     bindUBO(impl_->progImage,             "ImageUniforms");
+     bindUBO(impl_->progUIRect,            "UIRectCmdGPU");
+     bindUBO(impl_->progText,              "TextUniforms");
+@@ -1401,6 +1426,9 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
+     setTexUnit(impl_->progGlass,             "sharpTex", 0);
+     setTexUnit(impl_->progGlass,             "blurMedTex", 1);
+     setTexUnit(impl_->progGlass,             "blurHeavyTex", 2);
++    setTexUnit(impl_->progToolbarReflection, "sharpTex", 0);
++    setTexUnit(impl_->progToolbarReflection, "medTex", 1);
++    setTexUnit(impl_->progToolbarReflection, "heavyTex", 2);
+ 
+     impl_->locBgDesktopRect = gl.GetUniformLocation(impl_->progBackdrop, "uDesktopRect");
+     impl_->locBgDesktopCrop = gl.GetUniformLocation(impl_->progBackdrop, "uDesktopCrop");
+@@ -1606,7 +1634,10 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+     auto backdrop = [&](bool, detail::GlassInput input) {
+         if (impl_->inputCache.begin(input, reuseInput)) return true;
+ 
+-        gl.BindFramebuffer(GL_FRAMEBUFFER, current->fbo);
++        const bool hasRefl = !list.toolbarReflections.empty() && impl_->progToolbarReflection != 0;
++        FBO2D* baseTarget = hasRefl ? &impl_->chromeSceneRT : current;
++
++        gl.BindFramebuffer(GL_FRAMEBUFFER, baseTarget->fbo);
+         glDisable(GL_BLEND);
+         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+         gl.UseProgram(impl_->progBackdrop);
+@@ -1644,7 +1675,35 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
+         gl.BindVertexArray(impl_->vaoEmpty);
+         glDrawArrays(GL_TRIANGLES, 0, 3);
+ 
++        FBO2D* prevCur = current;
++        current = baseTarget;
+         ui(list.backdropRects, list.images, list.texts, ImageLayer::Backdrop, 0, 0);
++        current = prevCur;
++
++        if (hasRefl) {
++            detail::BlurRegion reflRegion{1.f, 1.f, 0.f, 0.f, false};
++            const float invW = vpW > 0.f ? 1.f / vpW : 0.f;
++            const float invH = vpH > 0.f ? 1.f / vpH : 0.f;
++            for (const auto& cmd : list.toolbarReflections) {
++                const float pad = 28.f + cmd.refractionDepth + cmd.frost;
++                reflRegion.left   = std::min(reflRegion.left,   std::clamp((cmd.x - pad) * invW, 0.f, 1.f));
++                reflRegion.top    = std::min(reflRegion.top,    std::clamp((cmd.y - pad) * invH, 0.f, 1.f));
++                reflRegion.right  = std::max(reflRegion.right,  std::clamp((cmd.x + cmd.w + pad) * invW, 0.f, 1.f));
++                reflRegion.bottom = std::max(reflRegion.bottom, std::clamp((cmd.y + cmd.h + cmd.fadeBottom + pad) * invH, 0.f, 1.f));
++                if (cmd.frost > 4.0f) reflRegion.deep = true;
++            }
++            if (!reflRegion.empty()) {
++                impl_->runBlurPyramid(*baseTarget, reflRegion, false);
++            }
++            impl_->blitRT(*baseTarget, current->fbo, impl_->pixelW, impl_->pixelH);
++            const auto& medRT = reflRegion.empty() ? *baseTarget : impl_->blurHalfB;
++            const auto& hvyRT = (reflRegion.deep && !reflRegion.empty()) ? impl_->blurQuarterB : medRT;
++            gl.BindFramebuffer(GL_FRAMEBUFFER, current->fbo);
++            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
++            impl_->drawToolbarReflections(list.toolbarReflections, *baseTarget, medRT, hvyRT);
++            // Invalidate blur cache since we overwrote blurHalfB/blurQuarterB with baseTarget blur.
++            impl_->inputCache.coverage = {1, 1, 0, 0, false};
++        }
+         return false;
+     };
+ 
 diff --git a/src/renderer_metal.mm b/src/renderer_metal.mm
 index 0f03b18..8a911a1 100644
 --- a/src/renderer_metal.mm
 +++ b/src/renderer_metal.mm
 @@ -6,6 +6,7 @@
  #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-
+ 
  #include "renderer.hpp"
 +#include "toolbar_reflection.hpp"
  #include "text_metrics.hpp"
  #include "image_renderer.inl"
  #include "frame_history.hpp"
-@@ -215,6 +216,7 @@ void grow(id<MTLDevice> device, int needed) {
+@@ -215,6 +216,7 @@ struct SharedMetalState {
      id<MTLRenderPipelineState> pipeImage = nil;
      id<MTLRenderPipelineState> pipeUIRect = nil;
      id<MTLRenderPipelineState> pipeBlit = nil;
@@ -363,15 +498,15 @@ index 0f03b18..8a911a1 100644
      id<MTLRenderPipelineState> pipeColorText = nil;
      id<MTLRenderPipelineState> pipeText = nil;
      std::unordered_map<int, std::shared_ptr<SharedTextAtlas>> textAtlases;
-@@ -265,6 +267,7 @@ void grow(id<MTLDevice> device, int needed) {
+@@ -265,6 +267,7 @@ struct MetalRenderer::Impl {
      id<MTLRenderPipelineState> pipeColorText = nil;
      id<MTLRenderPipelineState> pipePopupSource = nil;
      id<MTLRenderPipelineState> pipeBlit = nil;
 +    id<MTLRenderPipelineState> pipeToolbarReflection = nil;
-
+ 
      // midSceneTex holds the input of the final pass. sceneTex can serve as a
      // second target for deep scenes, a parent snapshot or toolbar scratch.
-@@ -742,10 +745,12 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+@@ -742,10 +745,12 @@ struct MetalRenderer::Impl {
                      if (peak > 1.0f) ++stats.pixelsAboveSDR;
                      if (rgba.empty()) continue;
                      const size_t j = size_t(y) * w * 4 + i;
@@ -388,7 +523,7 @@ index 0f03b18..8a911a1 100644
                  }
              }
              if (std::getenv("LG_LOG_HDR")) {
-@@ -846,7 +851,24 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+@@ -846,7 +851,24 @@ static SharedMetalState& sharedMetalState() {
      s.pipeKawaseDown  = makePipe(@"fullscreen_vert", @"kawase_down_frag", false);
      s.pipeKawaseUp    = makePipe(@"fullscreen_vert", @"kawase_up_frag", false);
      s.pipePopupSource = makePipe(@"fullscreen_vert", @"popup_source_frag", false);
@@ -413,8 +548,8 @@ index 0f03b18..8a911a1 100644
 +    }
      s.pipeImage       = makePipe(@"fullscreen_vert", @"image_frag", true);
      s.pipeUIRect      = makePipe(@"fullscreen_vert", @"ui_rect_frag", true);
-
-@@ -863,6 +885,23 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+ 
+@@ -863,6 +885,23 @@ static SharedMetalState& sharedMetalState() {
          d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
          s.pipeBlit = [s.device newRenderPipelineStateWithDescriptor:d error:nil];
      }
@@ -435,19 +570,19 @@ index 0f03b18..8a911a1 100644
 +                fprintf(stderr, "ToolbarReflection pipeline error: %s\n", [[pe localizedDescription] UTF8String]);
 +        }
 +    }
-
+ 
      MTLVertexDescriptor* tvd = [[MTLVertexDescriptor alloc] init];
      tvd.attributes[0].format = MTLVertexFormatFloat2;
-@@ -879,7 +918,7 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+@@ -879,7 +918,7 @@ static SharedMetalState& sharedMetalState() {
      s.pipeText = makePipe(@"text_vert", @"text_frag", true, tvd);
-
+ 
      s.initialized = s.pipeBackdrop && s.pipePopupSource && s.pipeGlass && s.pipeImage &&
 -                    s.pipeUIRect && s.pipeText && s.pipeColorText;
 +                    s.pipeUIRect && s.pipeText && s.pipeColorText && s.pipeToolbarReflection;
      return s;
  }
-
-@@ -918,11 +957,13 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+ 
+@@ -918,11 +957,13 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
      impl_->pipeGlass       = shared.pipeGlass;
      impl_->pipeImage       = shared.pipeImage;
      impl_->pipeUIRect      = shared.pipeUIRect;
@@ -458,14 +593,14 @@ index 0f03b18..8a911a1 100644
 +    impl_->pipeToolbarReflection = shared.pipeToolbarReflection;
 +    impl_->pipeColorText         = shared.pipeColorText;
 +    impl_->pipeText              = shared.pipeText;
-
+ 
 -    return impl_->pipeBackdrop && impl_->pipePopupSource && impl_->pipeGlass && impl_->pipeImage && impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText;
 +    return impl_->pipeBackdrop && impl_->pipePopupSource && impl_->pipeGlass && impl_->pipeImage &&
 +           impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText && impl_->pipeToolbarReflection;
  }
-
+ 
  void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
-@@ -975,25 +1016,40 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+@@ -975,25 +1016,40 @@ bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
  // the silhouette. The window and child share the command queue and glyph atlas.
  void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
      const Rect b = popup.popupFrame;
@@ -521,7 +656,7 @@ index 0f03b18..8a911a1 100644
      rp.colorAttachments[0].loadAction = MTLLoadActionClear;
      rp.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-@@ -1012,14 +1068,14 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+@@ -1012,14 +1068,14 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
      for (auto& t : labels) { t.x -= b.x; t.y -= b.y; clip(t.clipRect); }
      const Vec4 parentRect{b.x, b.y, oldW / impl_->scale, oldH / impl_->scale};
      bool failed = false;
@@ -539,7 +674,7 @@ index 0f03b18..8a911a1 100644
              impl_->popupSource = impl_->makeTexture(pw, ph);
              impl_->popupBlur = {};
              if (!impl_->popupSource) return false;
-@@ -1032,11 +1088,11 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+@@ -1032,11 +1088,11 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
          Vec4 crop{b.x / parentRect.z, b.y / parentRect.w, b.w / parentRect.z, b.h / parentRect.w};
          [copy setRenderPipelineState:impl_->pipePopupSource];
          [copy setFragmentTexture:impl_->sceneTex atIndex:0];
@@ -553,7 +688,7 @@ index 0f03b18..8a911a1 100644
      };
      auto glass = [&](std::span<const GlassCmdGPU> commands) {
          for (auto& batch : detail::splitIntoDepthLayers(commands)) {
-@@ -1049,14 +1105,16 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+@@ -1049,14 +1105,16 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
                  }
              }
              const bool local = enc != nil;
@@ -572,7 +707,7 @@ index 0f03b18..8a911a1 100644
                      failed = true;
                      return;
                  }
-@@ -1098,6 +1156,15 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+@@ -1098,6 +1156,15 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
      impl_->pixelH = oldH;
      [enc endEncoding];
      if (failed) return;
@@ -588,7 +723,7 @@ index 0f03b18..8a911a1 100644
      [cb presentDrawable:target];
      [cb commit];
  }
-@@ -1233,11 +1300,59 @@ HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
+@@ -1233,11 +1300,59 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
          bool usedScratch = false;
          auto backdrop = [&](bool, detail::GlassInput input) {
              if (impl_->inputCache.begin(input, reuse)) return true;
@@ -649,6 +784,235 @@ index 0f03b18..8a911a1 100644
              return false;
          };
          auto glass = [&](const std::vector<GlassCmdGPU>& layer, const detail::ToolbarFrost* frost,
+diff --git a/src/shaders.glsl b/src/shaders.glsl
+index fc8ccb5..74f6a0e 100644
+--- a/src/shaders.glsl
++++ b/src/shaders.glsl
+@@ -1121,6 +1121,224 @@ void main() {
+ }
+ 
+ 
++// === SHADER: toolbar_refl_frag ===
++#version 330 core
++in vec2 vTexUV;
++in vec2 vPtUV;
++out vec4 fragColor;
++
++uniform sampler2D sharpTex;
++uniform sampler2D medTex;
++uniform sampler2D heavyTex;
++
++layout(std140) uniform ToolbarReflectionCmdGPU {
++    float x, y, w, h;
++    float fadeBottom;
++    float lipHeight;
++    float frost;
++    float opacity;
++
++    float refractionDepth;
++    float dispersion;
++    float cornerRadius;
++    float saturation;
++
++    vec4 tintColor;
++    vec4 clipRect;
++
++    float viewportW;
++    float viewportH;
++    uint darkMode;
++    uint mode; // 0 = horizontal top toolbar glass, 1 = vertical rail glass
++
++    float hdrHeadroom;
++    float pad0, pad1, pad2;
++} cmd;
++
++vec2 ptToGLUV(vec2 pt, vec2 invVp) {
++    vec2 u = pt * invVp;
++    return vec2(u.x, 1.0 - u.y);
++}
++
++vec4 sampleGaussian9(sampler2D tex, vec2 uv, vec2 uvMin, vec2 uvMax, vec2 invVp, float radiusPt) {
++    vec2 dx = vec2(radiusPt, 0.0) * invVp;
++    vec2 dy = vec2(0.0, radiusPt) * invVp;
++    return texture(tex, uv) * 0.25
++         + (texture(tex, clamp(uv + dx, uvMin, uvMax))
++          + texture(tex, clamp(uv - dx, uvMin, uvMax))
++          + texture(tex, clamp(uv + dy, uvMin, uvMax))
++          + texture(tex, clamp(uv - dy, uvMin, uvMax))) * 0.125
++         + (texture(tex, clamp(uv + dx + dy, uvMin, uvMax))
++          + texture(tex, clamp(uv - dx + dy, uvMin, uvMax))
++          + texture(tex, clamp(uv + dx - dy, uvMin, uvMax))
++          + texture(tex, clamp(uv - dx - dy, uvMin, uvMax))) * 0.0625;
++}
++
++vec4 sampleProgressiveBlur(vec2 pt, vec2 invVp, vec2 clampMinPt, vec2 clampMaxPt, float blurPt) {
++    vec2 cPt = clamp(pt, clampMinPt, clampMaxPt);
++    vec2 uv = ptToGLUV(cPt, invVp);
++    if (blurPt <= 0.08) {
++        return texture(sharpTex, uv);
++    }
++    vec2 uvA = ptToGLUV(clampMinPt, invVp);
++    vec2 uvB = ptToGLUV(clampMaxPt, invVp);
++    vec2 uvMin = min(uvA, uvB);
++    vec2 uvMax = max(uvA, uvB);
++
++    if (blurPt <= 3.6) {
++        vec4 g9 = sampleGaussian9(sharpTex, uv, uvMin, uvMax, invVp, min(blurPt * 0.55, 1.25));
++        if (blurPt <= 0.9) {
++            vec4 s0 = texture(sharpTex, uv);
++            return mix(s0, g9, smoothstep(0.08, 0.90, blurPt));
++        }
++        vec4 med = texture(medTex, uv);
++        return mix(g9, med, smoothstep(0.90, 3.60, blurPt));
++    }
++
++    vec4 med = texture(medTex, uv);
++    if (blurPt <= 5.0) return med;
++
++    vec4 hvy = texture(heavyTex, uv);
++    if (blurPt <= 11.5) {
++        return mix(med, hvy, smoothstep(5.0, 11.5, blurPt));
++    }
++
++    float extraR = clamp((blurPt - 11.5) * 0.85, 0.0, 9.5);
++    vec4 ultra = sampleGaussian9(heavyTex, uv, uvMin, uvMax, invVp, extraR);
++    return mix(hvy, ultra, smoothstep(11.5, 20.0, blurPt));
++}
++
++void main() {
++    vec2 vp = vec2(max(cmd.viewportW, 1.0), max(cmd.viewportH, 1.0));
++    vec2 invVp = 1.0 / vp;
++    vec2 P = vPtUV * vp;
++
++    if (cmd.clipRect.z > 0.0 && cmd.clipRect.w > 0.0) {
++        if (P.x < cmd.clipRect.x || P.y < cmd.clipRect.y ||
++            P.x > cmd.clipRect.x + cmd.clipRect.z || P.y > cmd.clipRect.y + cmd.clipRect.w) {
++            discard;
++        }
++    }
++
++    float lx = P.x - cmd.x;
++    float rx = (cmd.x + cmd.w) - P.x;
++    float ly = P.y - cmd.y;
++    float totalH = cmd.h + max(cmd.fadeBottom, 0.0);
++
++    if (lx < 0.0 || rx < 0.0 || ly < 0.0 || ly > totalH || cmd.opacity <= 0.001) {
++        discard;
++    }
++
++    vec2 clampMinPt = vec2(cmd.x + 0.5, 0.5);
++    vec2 clampMaxPt = vec2(cmd.x + cmd.w - 0.5, vp.y - 0.5);
++
++    const float lambdas[5] = float[5](-1.0, -0.5, 0.0, 0.5, 1.0);
++    const vec3 weights[5] = vec3[5](
++        vec3(0.36, 0.10, 0.00),
++        vec3(0.32, 0.28, 0.04),
++        vec3(0.20, 0.36, 0.20),
++        vec3(0.10, 0.20, 0.36),
++        vec3(0.02, 0.06, 0.40)
++    );
++
++    if (cmd.mode == 1u) {
++        float edgeR = clamp(cmd.cornerRadius, 8.0, min(cmd.w * 0.45, 24.0));
++        float uL = clamp(1.0 - lx / edgeR, 0.0, 1.0);
++        float uR = clamp(1.0 - rx / edgeR, 0.0, 1.0);
++        float dx = (pow(uL, 2.0) - pow(uR, 2.0)) * 9.0;
++        float blurPt = cmd.frost * 0.85;
++
++        vec3 accumRgb = vec3(0.0);
++        vec2 D = vec2(dx, 0.0);
++        float dispMag = abs(dx);
++        vec2 dispVec = (dispMag > 0.001) ? vec2((dx / dispMag) * min(dispMag * 0.095, 2.0), 0.0) : vec2(0.0);
++        for (int i = 0; i < 5; ++i) {
++            vec2 sp = P + D + dispVec * lambdas[i];
++            vec4 s4 = sampleProgressiveBlur(sp, invVp, clampMinPt, clampMaxPt, blurPt);
++            accumRgb += s4.rgb * weights[i];
++        }
++        vec4 orig4 = texture(sharpTex, vTexUV);
++        float luma = dot(accumRgb, vec3(0.2126, 0.7152, 0.0722));
++        accumRgb = max(vec3(0.0), mix(vec3(luma), accumRgb, cmd.saturation));
++        accumRgb = mix(accumRgb, cmd.tintColor.rgb, clamp(cmd.tintColor.a, 0.0, 1.0));
++        fragColor = vec4(mix(orig4.rgb, accumRgb, clamp(cmd.opacity, 0.0, 1.0)), 1.0);
++        return;
++    }
++
++    float lipH = max(cmd.lipHeight, 1.0);
++    float fadeB = max(cmd.fadeBottom, 1.0);
++    float edgeMask = 1.0 - smoothstep(cmd.h - 8.0, cmd.h + fadeB, ly);
++    if (edgeMask <= 0.001) discard;
++
++    float dFold = ly - lipH;
++    float uTop = clamp(-dFold / lipH, 0.0, 1.0);
++    float lipPull = cmd.refractionDepth * (0.95 * uTop + 0.05 * uTop * uTop);
++    float yFolded = (dFold < 0.0)
++        ? (lipH + lipPull)
++        : (lipH + sqrt(dFold * dFold + 2.25) - 1.5);
++    float foldBlend = 1.0 - smoothstep(lipH + 4.0, lipH + 24.0, ly);
++    float ySrc = ly + (yFolded - ly) * foldBlend;
++    float dy = ySrc - ly;
++
++    float cornerR = max(cmd.cornerRadius, 1.0);
++    float uLeft = clamp(1.0 - lx / cornerR, 0.0, 1.0);
++    float uRight = clamp(1.0 - rx / cornerR, 0.0, 1.0);
++    float dx = (pow(uLeft, 2.15) - pow(uRight, 2.15)) * 10.5 * edgeMask * (0.45 + 0.55 * uTop);
++
++    vec2 D = vec2(dx, dy);
++    float blurPt = cmd.frost * 0.88 * edgeMask;
++
++    float dispScale = clamp(cmd.dispersion, 0.0, 0.35) / 0.145;
++    float dispMag = length(D);
++    vec2 dispLongBase = (dispMag > 0.001)
++        ? (D / dispMag) * min(dispMag * 0.080 * dispScale, 1.95 * dispScale)
++        : vec2(0.0);
++    float lipSlope = pow(uTop, 1.35);
++    float dispLatBase = -1.35 * lipSlope * dispScale;
++
++    vec3 accum = vec3(0.0);
++    bool needsDispersion = (dispScale > 0.001) && (dispMag > 0.6 || lipSlope > 0.01);
++    if (needsDispersion) {
++        for (int i = 0; i < 5; ++i) {
++            float lam = lambdas[i];
++            vec2 dispOffset = dispLongBase * lam + vec2(dispLatBase * lam, 0.0);
++            vec2 sp = P + D + dispOffset;
++            vec4 s4 = sampleProgressiveBlur(sp, invVp, clampMinPt, clampMaxPt, blurPt);
++            accum += s4.rgb * weights[i];
++        }
++    } else {
++        vec4 s4 = sampleProgressiveBlur(P + D, invVp, clampMinPt, clampMaxPt, blurPt);
++        accum = s4.rgb;
++    }
++
++    vec4 sharpOrig4 = texture(sharpTex, vTexUV);
++    float bodySat = mix(cmd.saturation, 1.12, lipSlope);
++    float vibScale = mix(1.0, bodySat, edgeMask);
++    float topGlint = pow(1.0 - clamp(ly / 2.4, 0.0, 1.0), 2.0);
++    float tintStrength = clamp(cmd.tintColor.a, 0.0, 1.0);
++    float tintAlpha = tintStrength * edgeMask;
++    float finalMix = clamp(cmd.opacity * edgeMask, 0.0, 1.0);
++    float ceiling = max(cmd.hdrHeadroom, 1.0);
++
++    float luma = dot(accum, vec3(0.2126, 0.7152, 0.0722));
++    accum = max(vec3(0.0), mix(vec3(luma), accum, vibScale));
++
++    if (cmd.darkMode == 0u) {
++        float lightLift = (0.018 * (1.0 - smoothstep(0.0, cmd.h, ly)) * step(0.001, tintStrength)
++                         + 0.030 * topGlint) * edgeMask;
++        accum = mix(accum, vec3(1.0), clamp(lightLift, 0.0, 0.10));
++    } else {
++        accum += vec3(0.045 * topGlint * edgeMask);
++    }
++
++    accum = mix(accum, cmd.tintColor.rgb, tintAlpha);
++    vec3 result = mix(sharpOrig4.rgb, accum, finalMix);
++    if (cmd.darkMode == 0u && ceiling > 1.001) {
++        result *= mix(1.0, ceiling, finalMix);
++    }
++    fragColor = vec4(min(result, vec3(ceiling)), 1.0);
++}
++
+ // === SHADER: window_present_frag ===
+ #version 330 core
+ in vec2 vTexUV;
 diff --git a/src/shaders.metal b/src/shaders.metal
 index c888032..1365e0d 100644
 --- a/src/shaders.metal
@@ -665,7 +1029,7 @@ index c888032..1365e0d 100644
 +    float3 backFlat = back.rgb + (1.0 - clamp(back.a, 0.0, 1.0)) * float3(0.86, 0.86, 0.88);
 +    return float4(front.rgb + (1.0 - front.a) * backFlat, 1.0);
  }
-
+ 
  // ============================================================================
 @@ -199,12 +202,11 @@ static inline float2 evalGlassNormal(float2 pt, constant GlassCmdGPU& cmd) {
  // ============================================================================
@@ -679,13 +1043,13 @@ index c888032..1365e0d 100644
      }
 +    float2 pt = in.uv * float2(u.viewportW, u.viewportH);
 +    bool dark = (u.darkMode != 0u);
-
+ 
      if (u.style == 0u) {
          // Authentic macOS 27 Window Content Background (#FFFFFF Light / #1E1E1E Dark)
 @@ -309,11 +311,19 @@ static inline float3 adjustSaturation(float3 c, float sat) {
      return mix(float3(l), c, sat);
  }
-
+ 
 -static inline float4 sampleDualBlurRGBA(texture2d<float> sharpTex,
 -                                        texture2d<float> blurMedTex,
 -                                        texture2d<float> blurHeavyTex,
@@ -714,7 +1078,7 @@ index c888032..1365e0d 100644
 -    return sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, uv, blurMix).rgb;
 +    return sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, uv, blurMix).rgb;
  }
-
+ 
 -static inline float4 gaussianFrostRGBA(texture2d<float> tex, float2 uv, float2 axis, float2 viewport, float radiusPt) {
 -    constexpr sampler s(filter::linear, address::clamp_to_edge);
 -    float2 sizePx = float2(tex.get_width(), tex.get_height());
@@ -782,7 +1146,7 @@ index c888032..1365e0d 100644
 +    o.erase = float4(0.0, 0.0, 0.0, mix(outsideCol.a, 1.0, insideMask) * keep);
 +    return o;
  }
-
+ 
  // Separable Gaussian, truncated at three sigma. Pair adjacent taps using
  // bilinear filtering. The Default toolbar radius is in points.
 -static inline float3 gaussianFrost(texture2d<float> tex, float2 uv, float2 axis, float2 viewport, float radiusPt) {
@@ -808,7 +1172,7 @@ index c888032..1365e0d 100644
      }
      return sum / total;
  }
-
+ 
 -fragment float4 glass_frag(FullscreenOut in [[stage_in]],
 -                           texture2d<float> sharpTex     [[texture(0)]],
 -                           texture2d<float> blurMedTex   [[texture(1)]],
@@ -823,7 +1187,7 @@ index c888032..1365e0d 100644
 +                                 constant float4& sourceRect   [[buffer(1)]]) {
      float2 viewport = float2(cmd.viewportW, cmd.viewportH);
      float2 pt = in.uv * viewport;
-
+ 
      float2 sourceUV = in.uv;
 -    if (sourceRect.z > 0.0 && sourceRect.w > 0.0) {
 +    bool isDetachedPopup = (sourceRect.z > 0.0 && sourceRect.w > 0.0);
@@ -864,7 +1228,7 @@ index c888032..1365e0d 100644
 +        o.erase = float4(0.0, 0.0, 0.0, 1.0);
 +        return o;
      }
-
+ 
      // The recessed track samples the composed toolbar underneath it.
 @@ -439,21 +468,23 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
              float2 normal = evalGlassNormal(pt, cmd);
@@ -900,7 +1264,7 @@ index c888032..1365e0d 100644
 -        return float4(track.rgb, track.a * coverage * (1.0 - cmd.transparency));
 +        return glassStraightOut(float4(track.rgb, track.a * coverage * (1.0 - cmd.transparency)));
      }
-
+ 
      if (cmd.refractionHeight < 0.5 && cmd.shapeCount == 1u) {
 @@ -480,7 +511,9 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
              float lower = 1.0 - smoothstep(0.0, 13.0, abs(pt.y - seam));
@@ -955,7 +1319,7 @@ index c888032..1365e0d 100644
 -        return float4(premult / outA, outA * (1.0 - cmd.transparency));
 +        return glassStraightOut(float4(bCol, (lens ? 1.0 : topFade) * (1.0 - cmd.transparency)));
      }
-
+ 
      float d = evalGlassGroupSDF(pt, cmd);
 @@ -549,7 +578,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
      if ((toolbarButton || pressedControl) && !dark) {
@@ -967,13 +1331,13 @@ index c888032..1365e0d 100644
          brightButton = smoothstep(0.78, 0.96, backdropLuma);
      }
 @@ -638,7 +667,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
-
+ 
      if (d > aa) {
          if (outsideCol.a < 0.002) discard_fragment();
 -        outsideCol.a *= 1.0 - cmd.transparency; return outsideCol;
 +        outsideCol.a *= 1.0 - cmd.transparency; return glassStraightOut(outsideCol);
      }
-
+ 
      // 2. Inside Liquid Glass Body
 @@ -683,19 +712,22 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
          float dispBandU = clamp(distIn / max(1.0, H * 1.65), 0.0, 1.0);
@@ -1002,7 +1366,7 @@ index c888032..1365e0d 100644
 -            glassCol = sharpTex.sample(lensSamp, clamp(baseUV, float2(0.0005), float2(0.9995))).rgb;
 +            glassCol = flattenPremul(c0Raw, vbg);
          }
-
+ 
          // Pass B (Apple @1 displacementMap secondary curved-cap meniscus echo):
 @@ -706,9 +738,9 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
              float2 echoUV = clamp(sourceUV - n * (2.5 * sH) / viewport, float2(0.0005), float2(0.9995));
@@ -1019,7 +1383,7 @@ index c888032..1365e0d 100644
              float echoL = dot(echoCol,  float3(0.2126, 0.7152, 0.0722));
 @@ -814,15 +846,19 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
          }
-
+ 
          glassCol = clamp(glassCol, 0.0, 1.0);
 -        float4 outCol;
          float effInside = insideMask * smoothstep(0.0, 0.22, lensFade);
@@ -1037,12 +1401,12 @@ index c888032..1365e0d 100644
 -        outCol.a *= 1.0 - cmd.transparency; return outCol;
 +        outCol.a *= 1.0 - cmd.transparency; return glassStraightOut(outCol);
      }
-
+ 
      float bevelSlope = (cmd.blurMix < 0.05) ? pow(1.0 - u, 2.35) : pow(1.0 - u, 1.80);
 @@ -836,29 +872,32 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
      float dispScale = cmd.dispersion * bevelSlope * (1.0 + localPress * pressGate * 0.35);
      float2 dispUV = (-n * dispScale) / viewport;
-
+ 
 -    // Heavy frosted glass (Regular/Menu/Popover) stays 100% creamy blur with zero sharp ghosting;
 -    // lighter pills/dock stay crisper at the rim so lensing is legible
 -    float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
@@ -1050,7 +1414,7 @@ index c888032..1365e0d 100644
 +    // glassy menus/popovers (blurMix ~ 0.97) stay creamy inside with subtle refractive rim lensing.
 +    float rimBlurFloor = (cmd.blurMix > 0.99) ? 1.0 : ((menu || popover || cmd.blurMix > 0.75) ? 0.84 : 0.32);
      float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
-
+ 
      // With zero dispersion the three color channels have identical UVs.
 -    float4 refracted4 = sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV, localBlur);
 -    float sceneAlpha = clamp(refracted4.a, 0.0, 1.0);
@@ -1071,7 +1435,7 @@ index c888032..1365e0d 100644
 +        refracted.r = colR.r;
 +        refracted.b = colB.b;
      }
-
+ 
      // True outward optical rim bleed (matches CCD5257C bottom: soft colorful bevel glow blooming 4-6pt inward!)
      float3 outwardCol = refracted;
      if (cmd.bleedAmount > 0.001) {
@@ -1093,7 +1457,7 @@ index c888032..1365e0d 100644
 -    glassCol += rimEmission;
 -    float troughShade = 0.0;
 +    glassCol += lipWeight * rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
-
+ 
      // Subtle vertical glass trough for frosted pills / cards (isLens returned early above)
      if (selectedTab) {
          // Preserve the translucent face and lift only the two horizontal lips.
@@ -1132,7 +1496,7 @@ index c888032..1365e0d 100644
 +        float botShade = smoothstep(2.4, 0.0, distIn) * max(0.0, n.y) * (dark ? 0.025 : 0.015);
 +        glassCol -= float3(botShade);
      }
-
+ 
      // 4. Interactive Pointer-Following HDR/EDR Shining (independently controllable for hover & mouse-down touch)
      glassCol = clamp(glassCol, 0.0, 1.0);
 -    float3 preShineCol = glassCol;
@@ -1142,7 +1506,7 @@ index c888032..1365e0d 100644
 @@ -1098,73 +1130,22 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
          glassCol += min(float3(emission), max(float3(0.0), float3(ceiling) - glassCol));
      }
-
+ 
 -    float4 insideCol = float4(glassCol, 1.0);
 -    if (sceneAlpha < 0.999) {
 -        float k = 1.0;
@@ -1221,7 +1585,7 @@ index c888032..1365e0d 100644
 -    outCol.a *= 1.0 - cmd.transparency; return outCol;
 +    outCol.a *= 1.0 - cmd.transparency; return glassStraightOut(outCol);
  }
-
+ 
  // ============================================================================
 @@ -1374,8 +1355,10 @@ fragment float4 image_frag(FullscreenOut in [[stage_in]], texture2d<float> pixel
      float2 sizePt = u.imageFrame.zw;
@@ -1302,14 +1666,14 @@ index 6ca6a15..7491698 100644
      surface.shadowAlpha = 0.f;
      surface.shadowBlur = 0.f;
 diff --git a/src/toolbar_elements.inl b/src/toolbar_elements.inl
-index 2417b46..9e0b2f4 100644
+index 2417b46..39b522f 100644
 --- a/src/toolbar_elements.inl
 +++ b/src/toolbar_elements.inl
 @@ -11,6 +11,38 @@ inline constexpr float toolbarGlassUnderlap = 8.f;
  inline void drawToolbarBackdrop(const ElementContext& ctx, DrawList& out, Rect chrome,
                                  bool refractive, float frost, Vec4 tint, float opacity = 1.f) {
      if (chrome.w <= 0.f || chrome.h <= 0.f || opacity <= .002f) return;
-+#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__linux__)
 +    if (refractive) {
 +        const bool isVerticalRail = chrome.h > chrome.w && chrome.h > 140.f;
 +        ToolbarReflectionCmdGPU cmd{};
@@ -1353,7 +1717,7 @@ index 2417b46..9e0b2f4 100644
      applyGlassOverride(cmd, panelStyle);
      out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
      out.glassOverlay.push_back(cmd);
-diff --git b/src/toolbar_reflection.hpp b/src/toolbar_reflection.hpp
+diff --git a/src/toolbar_reflection.hpp b/src/toolbar_reflection.hpp
 new file mode 100644
 index 0000000..65405f2
 --- /dev/null

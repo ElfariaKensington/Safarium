@@ -12,8 +12,8 @@ namespace {
 double gestureTime() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-#ifdef _WIN32
-// The Win32 host normalizes a wheel detent to 40 points. The browser
+#if defined(_WIN32) || defined(__linux__)
+// The Win32/Linux host normalizes a wheel detent to 40 points. The browser
 // scrolls 100 CSS pixels at default zoom. Only accelerate bounded travel:
 // first retract any stretch, and leave excess at the far edge unscaled.
 float pageWheelDelta(const ElasticScrollEngine& engine, float dy) {
@@ -243,7 +243,7 @@ void SafariumApp::startPageScroll(const InputEvent& ev) {
         event.dx *= 40.f;
         event.dy *= 40.f;
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (event.inferredWheelPhase || !event.precise) event.dy = pageWheelDelta(elastic_, event.dy);
 #endif
     const auto result = elastic_.handle(event, now);
@@ -262,7 +262,7 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
     if (begins) wheelRemainder_ = {};
     elastic_.reducedMotion = prefersReducedMotion();
     float dy = ev.dy;
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
     const auto cancelTrackpadScroll = [&] {
         if (ev.precise) slot.tab->sendTrackpadScroll(x, y, 0, 0, ScrollPhase::Cancelled);
     };
@@ -289,13 +289,13 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
             if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
             if (pull.snapToTop) slot.tab->executeJavaScript("window.scrollTo({top:0,behavior:'instant'})");
             if (pull.kind != Kind::forwardResidual) {
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
                 cancelTrackpadScroll();
 #endif
                 return;
             }
             dy = pull.deltaY;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
             if (ev.inferredWheelPhase) dy = pageWheelDelta(elastic_, dy);
 #endif
         } else if (pullRefresh_.isScrollingDuringRefresh()) {
@@ -309,7 +309,7 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
             const float wheelScale = event.precise ? 1.f : 40.f;
             event.dx *= wheelScale;
             event.dy *= wheelScale;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
             if (ev.inferredWheelPhase || !ev.precise) {
                 event.dy = pageWheelDelta(elastic_, event.dy);
                 dy = event.dy / wheelScale;
@@ -317,7 +317,7 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
 #endif
             const auto elastic = elastic_.handle(event,now);
             if (elastic.consumed) {
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
                 cancelTrackpadScroll();
 #endif
                 return;
@@ -325,7 +325,7 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
             if (elastic.residualDeltaY) dy = *elastic.residualDeltaY / wheelScale;
         }
     }
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
     if (ev.precise && !webFullscreen_) {
         // Chromium selects its scroll target at gesture begin and latches it.
         // Once the inner chain is exhausted, restart delivery so the same
@@ -336,8 +336,8 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
         if (!begins && dy && pageCanScroll && innerReachedEdge) cancelTrackpadScroll();
         trackpadInnerUp_ = v.innerUp;
         trackpadInnerDown_ = v.innerDown;
-#ifdef _WIN32
-        // Win32 wheel streams start with an empty synthetic Began. Let the
+#if defined(_WIN32) || defined(__linux__)
+        // Inferred wheel streams start with an empty synthetic Began. Let the
         // first real delta begin delivery so pages don't see an empty wheel.
         if (begins && ev.dx == 0 && dy == 0) return;
 #endif
@@ -512,7 +512,7 @@ void SafariumApp::resetGestures(bool preserveRefresh) {
     elastic_.resetImmediately();
     scrollRemainder_ = 0;
     wheelRemainder_ = {};
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
     trackpadInnerUp_ = trackpadInnerDown_ = false;
 #endif
     swipe_.cancelImmediately();
@@ -520,7 +520,7 @@ void SafariumApp::resetGestures(bool preserveRefresh) {
     pinch_.reset();
     for (auto& slot : webTabs_) {
         if (!slot.tab) continue;
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__) || defined(_WIN32) || defined(__linux__)
         slot.tab->sendTrackpadScroll(0, 0, 0, 0, ScrollPhase::Cancelled);
 #endif
         slot.tab->sendPinch(WebPinchPhase::End, 0, 0);

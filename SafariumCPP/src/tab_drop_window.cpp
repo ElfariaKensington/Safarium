@@ -10,6 +10,10 @@
 #include <X11/extensions/Xrandr.h>
 #include <cmath>
 #endif
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #endif
 
@@ -93,6 +97,61 @@ std::vector<TabWindowHandle> orderedTabWindows() {
     return result;
 }
 
+#ifdef __linux__
+namespace {
+struct GtkFrameExtents { int left = 0, right = 0, top = 0, bottom = 0; };
+GtkFrameExtents readGtkFrameExtents(Display* display, Window window) {
+    GtkFrameExtents ext{};
+    if (!display || !window) return ext;
+    Atom propAtom = XInternAtom(display, "_GTK_FRAME_EXTENTS", True);
+    if (propAtom == None) return ext;
+    Atom actualType = None;
+    int actualFormat = 0;
+    unsigned long nitems = 0, bytesAfter = 0;
+    unsigned char* prop = nullptr;
+    if (XGetWindowProperty(display, window, propAtom, 0, 4, False, XA_CARDINAL,
+                           &actualType, &actualFormat, &nitems, &bytesAfter, &prop) == Success && prop) {
+        if (nitems >= 4 && actualFormat == 32) {
+            const auto* vals = reinterpret_cast<const unsigned long*>(prop);
+            ext.left = int(vals[0]);
+            ext.right = int(vals[1]);
+            ext.top = int(vals[2]);
+            ext.bottom = int(vals[3]);
+        }
+        XFree(prop);
+    }
+    return ext;
+}
+float readLinuxDisplayScale(Display* display) {
+    if (const char* gdk = std::getenv("GDK_SCALE")) {
+        float v = std::strtof(gdk, nullptr);
+        if (v >= 1.f && v <= 4.f) return v;
+    }
+    if (const char* qt = std::getenv("QT_SCALE_FACTOR")) {
+        float v = std::strtof(qt, nullptr);
+        if (v >= 1.f && v <= 4.f) return v;
+    }
+    if (display) {
+        if (const char* rms = XResourceManagerString(display)) {
+            const char* p = rms;
+            while (*p) {
+                const char* s = p;
+                while (*p && *p != '\n') ++p;
+                const char* e = p;
+                if (*p == '\n') ++p;
+                while (s < e && std::isspace(static_cast<unsigned char>(*s))) ++s;
+                if (size_t(e - s) > 8 && std::strncmp(s, "Xft.dpi:", 8) == 0) {
+                    float dpi = std::strtof(s + 8, nullptr);
+                    if (dpi >= 48.f && dpi <= 768.f) return std::clamp(dpi / 96.f, 1.f, 4.f);
+                }
+            }
+        }
+    }
+    return 1.f;
+}
+} // namespace
+#endif
+
 std::optional<lg::Vec2> tabDropPointInWindow(TabWindowHandle handle) {
     if (!handle) return {};
     std::optional<lg::Vec2> point;
@@ -113,9 +172,17 @@ std::optional<lg::Vec2> tabDropPointInWindow(TabWindowHandle handle) {
     int x{}, y{}, localX{}, localY{};
     unsigned int mask{};
     if (XGetWindowAttributes(display, handle, &frame) && frame.map_state == IsViewable &&
-        XQueryPointer(display, handle, &root, &child, &x, &y, &localX, &localY, &mask) &&
-        localX >= 0 && localY >= 0 && localX < frame.width && localY < frame.height)
-        point = lg::Vec2{float(localX), float(localY)};
+        XQueryPointer(display, handle, &root, &child, &x, &y, &localX, &localY, &mask)) {
+        const auto ext = readGtkFrameExtents(display, handle);
+        const int contentW = std::max(0, frame.width - ext.left - ext.right);
+        const int contentH = std::max(0, frame.height - ext.top - ext.bottom);
+        const int cx = localX - ext.left;
+        const int cy = localY - ext.top;
+        if (cx >= 0 && cy >= 0 && cx < contentW && cy < contentH) {
+            const float scale = readLinuxDisplayScale(display);
+            point = lg::Vec2{float(cx) / scale, float(cy) / scale};
+        }
+    }
     XCloseDisplay(display);
 #endif
     return point;
@@ -197,10 +264,18 @@ void moveWindowToTabDrop(TabWindowHandle handle) {
         int x{}, y{}, localX{}, localY{};
         unsigned int mask{};
         if (XQueryPointer(display, frame.root, &root, &child, &x, &y, &localX, &localY, &mask)) {
-            const auto target = tabDropWindowFrame({float(x), float(y)}, {float(frame.width), float(frame.height)},
-                {0, 0, float(WidthOfScreen(frame.screen)), float(HeightOfScreen(frame.screen))}, 12, 26);
-            XMoveResizeWindow(display, window, int(std::lround(target.x)), int(std::lround(target.y)),
-                              unsigned(std::lround(target.w)), unsigned(std::lround(target.h)));
+            const auto ext = readGtkFrameExtents(display, window);
+            const float scale = readLinuxDisplayScale(display);
+            const float contentW = float(std::max(1, frame.width - ext.left - ext.right));
+            const float contentH = float(std::max(1, frame.height - ext.top - ext.bottom));
+            const auto target = tabDropWindowFrame({float(x), float(y)}, {contentW, contentH},
+                {0, 0, float(WidthOfScreen(frame.screen)), float(HeightOfScreen(frame.screen))},
+                12.f * scale, 26.f * scale);
+            XMoveResizeWindow(display, window,
+                              int(std::lround(target.x)) - ext.left,
+                              int(std::lround(target.y)) - ext.top,
+                              unsigned(std::lround(target.w)) + unsigned(ext.left + ext.right),
+                              unsigned(std::lround(target.h)) + unsigned(ext.top + ext.bottom));
         }
     }
     XCloseDisplay(display);
