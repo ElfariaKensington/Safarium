@@ -528,6 +528,40 @@ static BOOL SXIsSecondaryOrBackWebAuthnButtonTitle(NSString *title) {
          [low containsString:@"other options"];
 }
 
+// Keep each mechanism a single accessible button, including the icon and arrow.
+@interface SXPasskeyOption : NSButton
+@property(nonatomic) BOOL hovered;
+@property(nonatomic) BOOL showsDivider;
+@property(nonatomic, strong) NSTrackingArea *hoverArea;
+@end
+
+@implementation SXPasskeyOption
+- (NSView *)hitTest:(NSPoint)point {
+  return [super hitTest:point] ? self : nil;
+}
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  if (_hoverArea) [self removeTrackingArea:_hoverArea];
+  _hoverArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+      options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+      owner:self userInfo:nil];
+  [self addTrackingArea:_hoverArea];
+}
+- (void)mouseEntered:(NSEvent *)event { _hovered = YES; self.needsDisplay = YES; }
+- (void)mouseExited:(NSEvent *)event { _hovered = NO; self.needsDisplay = YES; }
+- (void)drawRect:(NSRect)dirtyRect {
+  CGFloat alpha = self.highlighted ? .15 : _hovered ? .09 : .045;
+  [[NSColor.labelColor colorWithAlphaComponent:alpha] setFill];
+  NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
+  if (_showsDivider) {
+    [NSColor.separatorColor setFill];
+    CGFloat line = 1.0 / MAX(1.0, self.window.backingScaleFactor);
+    NSRectFillUsingOperation(NSMakeRect(46, self.isFlipped ? 0 : NSHeight(self.bounds)-line,
+                                       NSWidth(self.bounds)-58, line), NSCompositingOperationSourceOver);
+  }
+}
+@end
+
 @interface SXPasskeySheetController : NSObject
 @property (nonatomic, weak) NSWindow *chromeWindow;
 @property (nonatomic, weak) NSWindow *hostWindow;
@@ -693,9 +727,9 @@ static NSMutableArray<SXPasskeySheetController *> *SXActivePasskeySheets(void) {
   titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
   [titleLabel setAccessibilityIdentifier:@"passkeySheetTitle"];
   [rootStack addArrangedSubview:titleLabel];
-  [rootStack setCustomSpacing:6.0 afterView:titleLabel];
 
   if (state.bodyText.length > 0) {
+    [rootStack setCustomSpacing:6.0 afterView:titleLabel];
     NSTextField *bodyLabel = [NSTextField wrappingLabelWithString:state.bodyText];
     bodyLabel.font = [NSFont preferredFontForTextStyle:NSFontTextStyleSubheadline options:@{}];
     bodyLabel.textColor = NSColor.secondaryLabelColor;
@@ -775,27 +809,65 @@ static NSMutableArray<SXPasskeySheetController *> *SXActivePasskeySheets(void) {
   }
 
   if (optionBtns.count > 0) {
-    NSStackView *listStack = [[NSStackView alloc] init];
-    listStack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    listStack.alignment = NSLayoutAttributeWidth;
-    listStack.spacing = 6.0;
-    listStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [rootStack setCustomSpacing:16.0 afterView:rootStack.arrangedSubviews.lastObject];
+    NSStackView *group = [[NSStackView alloc] init];
+    group.orientation = NSUserInterfaceLayoutOrientationVertical;
+    group.alignment = NSLayoutAttributeCenterX;
+    group.spacing = 0;
+    group.wantsLayer = YES;
+    group.layer.cornerRadius = 14;
+    group.layer.cornerCurve = kCACornerCurveContinuous;
+    group.layer.masksToBounds = YES;
+    [rootStack addArrangedSubview:group];
+    [group.widthAnchor constraintEqualToAnchor:rootStack.widthAnchor].active = YES;
     for (NSDictionary *b in optionBtns) {
       NSInteger tag = (NSInteger)_boundButtonElements.count;
       [_boundButtonElements addObject:b[@"element"]];
-      NSButton *optBtn = [NSButton buttonWithTitle:(b[@"title"] ?: @"Option")
-                                            target:self
-                                            action:@selector(handleMirroredButtonClick:)];
+      NSString *title = b[@"title"] ?: @"Option";
+      NSString *low = title.lowercaseString;
+      NSString *symbol = @"person.badge.key.fill";
+      if ([low containsString:@"phone"] || [low containsString:@"tablet"]) symbol = @"ipad.and.iphone";
+      else if ([low containsString:@"usb"] || [low containsString:@"security key"]) symbol = @"key.fill";
+      SXPasskeyOption *optBtn = [[SXPasskeyOption alloc] init];
+      optBtn.title = @"";
+      optBtn.bordered = NO;
+      optBtn.target = self;
+      optBtn.action = @selector(handleMirroredButtonClick:);
       optBtn.tag = tag;
-      optBtn.bezelStyle = NSBezelStylePush;
-      optBtn.controlSize = NSControlSizeLarge;
+      optBtn.showsDivider = tag > 0;
       optBtn.translatesAutoresizingMaskIntoConstraints = NO;
+      [optBtn setAccessibilityLabel:title];
       [optBtn setAccessibilityIdentifier:[NSString stringWithFormat:@"passkeyOptionButton_%ld", (long)tag]];
-      [optBtn.heightAnchor constraintEqualToConstant:30.0].active = YES;
-      [listStack addArrangedSubview:optBtn];
+      [group addArrangedSubview:optBtn];
+
+      NSImageView *icon = [[NSImageView alloc] init];
+      icon.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] ?: [NSImage imageWithSystemSymbolName:@"key.fill" accessibilityDescription:nil];
+      icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightMedium];
+      icon.contentTintColor = NSColor.controlAccentColor;
+      NSTextField *label = [NSTextField wrappingLabelWithString:title];
+      label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+      label.preferredMaxLayoutWidth = innerW - 82;
+      NSImageView *arrow = [NSImageView imageViewWithImage:
+          [NSImage imageWithSystemSymbolName:@"chevron.right" accessibilityDescription:nil]];
+      arrow.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightSemibold];
+      arrow.contentTintColor = NSColor.tertiaryLabelColor;
+      NSStackView *row = [NSStackView stackViewWithViews:@[icon, label, arrow]];
+      row.spacing = 10;
+      row.alignment = NSLayoutAttributeCenterY;
+      row.translatesAutoresizingMaskIntoConstraints = NO;
+      [label setContentHuggingPriority:NSLayoutPriorityDefaultLow - 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+      [optBtn addSubview:row];
+      [NSLayoutConstraint activateConstraints:@[
+        [optBtn.widthAnchor constraintEqualToAnchor:group.widthAnchor],
+        [optBtn.heightAnchor constraintGreaterThanOrEqualToConstant:46],
+        [icon.widthAnchor constraintEqualToConstant:22],
+        [arrow.widthAnchor constraintEqualToConstant:12],
+        [row.leadingAnchor constraintEqualToAnchor:optBtn.leadingAnchor constant:14],
+        [row.trailingAnchor constraintEqualToAnchor:optBtn.trailingAnchor constant:-14],
+        [row.centerYAnchor constraintEqualToAnchor:optBtn.centerYAnchor],
+        [row.topAnchor constraintGreaterThanOrEqualToAnchor:optBtn.topAnchor constant:10],
+      ]];
     }
-    [rootStack addArrangedSubview:listStack];
-    [listStack.widthAnchor constraintEqualToConstant:innerW].active = YES;
   }
 
   // 5. Native macOS 27 action button row (Cancel on left / Escape, Primary on right / Return)
@@ -854,9 +926,12 @@ static NSMutableArray<SXPasskeySheetController *> *SXActivePasskeySheets(void) {
   btnStack.spacing = stackVertically ? 6.0 : 8.0;
   btnStack.translatesAutoresizingMaskIntoConstraints = NO;
   if (stackVertically) {
+    btnStack.alignment = NSLayoutAttributeCenterX;
     // Stacked macOS 27 alerts place secondary/primary above Cancel
     for (NSInteger i = (NSInteger)bottomButtons.count - 1; i >= 0; --i) {
-      [btnStack addArrangedSubview:bottomButtons[(NSUInteger)i]];
+      NSButton *button = bottomButtons[(NSUInteger)i];
+      [btnStack addArrangedSubview:button];
+      [button.widthAnchor constraintEqualToAnchor:btnStack.widthAnchor].active = YES;
     }
   } else {
     for (NSButton *b in bottomButtons) {

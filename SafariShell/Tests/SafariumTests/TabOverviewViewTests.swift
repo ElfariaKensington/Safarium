@@ -39,7 +39,10 @@ final class TabOverviewViewTests: HermeticTestCase {
         XCTAssertFalse(cover.isHidden)
         for progress in [0.01, 0.5, 1.0] {
             overview.setTransitionProgress(progress)
-            XCTAssertEqual(cover.layer?.opacity, grid.layer?.opacity)
+            // The grid hides the live page before the toolbar finishes fading in.
+            let travel = overview.transitionProgress
+            XCTAssertEqual(try XCTUnwrap(grid.layer).opacity, Float(min(1, travel * 30)), accuracy: 0.001)
+            XCTAssertEqual(try XCTUnwrap(cover.layer).opacity, Float(min(1, travel * 3)), accuracy: 0.001)
         }
         overview.endZoomTransition(keepPresented: true)
         XCTAssertEqual(cover.layer?.opacity, 1)
@@ -332,13 +335,17 @@ final class TabOverviewViewTests: HermeticTestCase {
     }
 
     func testTabIDAtWindowPointResolvesCardCentre() {
+        overview.isHidden = false
         layoutCards([card("a"), card("b")])
         let r = overview.cardRect(for: "b")
         let win = overview.convert(NSPoint(x: r.midX, y: r.midY), to: nil)
         XCTAssertEqual(overview.tabId(atWindowPoint: win), "b")
+        overview.isHidden = true
+        XCTAssertNil(overview.tabId(atWindowPoint: win))
     }
 
     func testTabIDAtWindowPointOutsideCardsIsNil() {
+        overview.isHidden = false
         layoutCards([card("a")])
         XCTAssertNil(overview.tabId(atWindowPoint: NSPoint(x: 1, y: 1)))
     }
@@ -424,6 +431,7 @@ final class TabOverviewViewTests: HermeticTestCase {
     }
 
     func testReleaseCachedCardsRemovesHitTargets() {
+        overview.isHidden = false
         layoutCards([card("a")])
         let r = overview.cardRect(for: "a")
         let win = overview.convert(NSPoint(x: r.midX, y: r.midY), to: nil)

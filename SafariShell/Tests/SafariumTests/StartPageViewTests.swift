@@ -797,13 +797,14 @@ final class StartPageViewTests: HermeticTestCase {
 
     // MARK: - Safari mouse-down press states
 
-    func testFavoriteTilesStayShadowFreeDuringDrag() {
+    func testFavoriteTileCastsOneShadowOnlyWhileDragging() {
         let tile = FavoriteTileView(title: "Example", urlString: "https://example.com/", size: 72) {}
         for raised in [false, true, false] {
             tile.setDragElevated(raised, animated: false)
-            for view in descendants(NSView.self, in: tile) {
-                XCTAssertEqual(view.layer?.shadowOpacity ?? 0, 0)
-            }
+            let shadows = descendants(NSView.self, in: tile)
+                .compactMap { $0.layer?.shadowOpacity }
+                .filter { $0 > 0 }
+            XCTAssertEqual(shadows, raised ? [0.28] : [])
         }
     }
 
