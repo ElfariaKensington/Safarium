@@ -319,7 +319,11 @@ class BrowserToolbar {
     void openRecent();
     bool openHistory(Hit hit, bool alternate, bool openingPress);
     int target_ = -1, menuTab_ = -1, first_ = 0, visible_ = 0;
-    // Only placement interpolates. Input and text switch immediately.
+    // Input changes immediately. Presentation can reverse while the field is moving.
+    float addressProgress() const;
+    bool showAddressEditor(const BrowserTab &) const;
+    void drawAddressEditor(const lg::ElementContext &, lg::DrawList &, lg::Renderer &, lg::Rect,
+                           const std::string &label);
     lg::AddressSlide addressSlide_;
     ElasticScrollEngine addressScroll_;
     std::optional<bool> scrollInAddressPanel_;
@@ -327,7 +331,6 @@ class BrowserToolbar {
     bool scrollAddressPanel(const lg::InputEvent &);
     void resetAddressScroll();
     void syncAddressScroll(lg::Rect panel);
-    lg::Spring1D focus_{0, .18f, .93f};
     lg::Rect previousPill_{};
     lg::Rect selectionRect() const;
     int departing_ = -1;

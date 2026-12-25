@@ -40,10 +40,6 @@ std::vector<ToolbarButton> sidebarButtons() {
     buttons[1].opticalOffset = {-2, 0};
     return buttons;
 }
-void animate(Spring1D &s, float target, float dt) {
-    s.target = target;
-    s.step(dt);
-}
 ElementContext selectedAddressContext(ElementContext context, bool focused) {
     if (focused) {
         context.enableHoverHdrShine = false;
@@ -924,7 +920,6 @@ void BrowserToolbar::setDistractionControlMode(bool active, size_t sessionHidden
     distractionControlActive_ = active;
     editing_ = false;
     departing_ = -1;
-    focus_.snap(0);
     addressSlide_.elapsed = 0;
     dismissTabPreview();
     menu_.close();
@@ -1316,7 +1311,6 @@ void BrowserToolbar::beginSwitch(int i) {
         departing_ = selected;
         switchTime_ = 0;
     }
-    focus_.snap(0);
     addressSlide_.elapsed = 0;
     selected = i;
     actionsVisible_ = false;
@@ -1330,7 +1324,6 @@ void BrowserToolbar::setReducedMotion(bool reduced) {
     loadProgressOpacity_.snap(loadProgressVisible_ ? 1.f : 0.f);
     departing_ = -1;
     addressSlide_.elapsed = editing_ ? AddressSlide::duration : 0.f;
-    focus_.snap(editing_ && active_ ? 1.f : 0.f);
     if (previewTab_ >= 0) previewFrame_ = tabPreviewTarget(previewTab_);
     previewGlide_ = .15f;
 }
@@ -1351,6 +1344,66 @@ static std::string editableAddress(const std::string &url) {
         return url.substr(0, url.size() - 1);
     return url;
 }
+float BrowserToolbar::addressProgress() const {
+    if (!active_) return 0.f;
+    if (reducedMotion_) return editing_ ? 1.f : 0.f;
+    const float p = addressSlide_.progress();
+    return p * p * (3.f - 2.f * p);
+}
+
+bool BrowserToolbar::showAddressEditor(const BrowserTab &tab) const {
+    if (!active_) return false;
+    if (editing_) return true;
+    // Keep the outgoing URL visible, but never bring back a discarded draft.
+    return addressProgress() > 0 && !overviewActive && !edit_.empty() &&
+           edit_.text == editableAddress(tab.address);
+}
+
+void BrowserToolbar::drawAddressEditor(const ElementContext &c, DrawList &out, Renderer &renderer,
+                                       Rect field, const std::string &label) {
+    const float p = addressProgress();
+    const auto &url = edit_.text;
+    if (p < 1 && !label.empty() && !url.empty() && addressCompletion.suffix.empty() &&
+        url == editableAddress(tabs[selected].address) && (!editing_ || (edit_.caret == 0 && edit_.selAnchor == url.size()))) {
+        // Make room for the complete scheme before fading it in. The hostname
+        // reaches its position in the editable URL before the two runs overlap.
+        const auto scheme = url.find("://");
+        size_t prefix = 0;
+        if (!showFullWebsiteAddress && scheme != std::string::npos) {
+            prefix = scheme + 3;
+            const auto end = url.find_first_of("/?#", prefix);
+            const auto user = url.rfind('@', end);
+            if (user != std::string::npos && user >= prefix) prefix = user + 1;
+            if (url.compare(prefix, 4, "www.") == 0) prefix += 4;
+        }
+        const float scale = c.custom ? clampf(c.custom->theme.fontScale, .5f, 2.5f) : 1.f;
+        const float prefixWidth = renderer.measureTextWidth(url.substr(0, prefix), 13 * scale, regular);
+        const float x = field.x - 2.f;
+        constexpr float aligned = .6f;
+        const float reveal = std::max(0.f, (p - aligned) / (1.f - aligned));
+        const float hostX = x + prefixWidth * std::min(1.f, p / aligned);
+        const float origin = hostX - prefixWidth;
+        const float labelEnd = hostX + renderer.measureTextWidth(label, 13 * scale, regular) + 2.f;
+        const float left = lerpf(x, field.x, p);
+        const float right = lerpf(std::min(labelEnd, field.right()), field.right(), p);
+        const Vec4 clip{left, field.center().y - 8, std::max(1.f, right - left), 16};
+        auto selection = addressSelectionColor.value_or(c.darkMode ? Vec4::hex(0x345b94) : Vec4::hex(0xb4d7ff));
+        selection.w *= p;
+        field.y -= .5f;
+        const auto first = out.texts.size();
+        drawEditableTextContent(c, out, renderer, makeThemeColors(c.darkMode), field, edit_, {},
+                                c.windowActive && edit_.hasSelection(), origin, 13, regular,
+                                toolbarInk(c, reveal), {}, clip, 1, false, &selection);
+        putTextCmd(c, out, label, hostX, field.center().y, 13, regular,
+                   toolbarInk(c, (c.darkMode ? .90f : .715f) * (1.f - reveal)), 0, 1,
+                   {left, clip.y, std::max(1.f, field.right() - left), clip.w});
+        for (size_t i = first; i < out.texts.size(); ++i) out.texts[i].snapToPixels = false;
+        return;
+    }
+    drawAddressText(c, out, renderer, field, edit_, "Search or enter website name",
+                    addressSelectionColor, addressCompletion.suffix, addressCompletion.suffixSelected);
+}
+
 void BrowserToolbar::setAddressCompletion(std::string fullText, size_t selectFromByte,
                                           std::string suffix, bool suffixSelected,
                                           ToolbarArtwork iconOverride, std::string symbolOverride) {
@@ -1411,7 +1464,6 @@ void BrowserToolbar::closeTab(int i) {
     if (selected == i) {
         editing_ = false;
         addressSlide_.elapsed = 0;
-        focus_.snap(0);
     }
     departing_ = -1;
     send(Action::Close, i);
@@ -1911,7 +1963,6 @@ bool BrowserToolbar::input(const InputEvent &e) {
         if (e.type == E::FocusLost) {
             active_ = false;
             if (!editing_) addressSlide_.elapsed = 0;
-            focus_.snap(0);
         }
         cancel();
         menu_.close();
@@ -2173,7 +2224,6 @@ bool BrowserToolbar::input(const InputEvent &e) {
                 dragging_ = true;
                 target_ = down_.i;
                 addressSlide_.elapsed = 0;
-                focus_.snap(0);
                 departing_ = -1;
             }
             updateDrag();
@@ -2506,12 +2556,8 @@ bool BrowserToolbar::hasActiveAnimation() const {
                                 addressScroll_.isAnimatingKeyboardScroll() ||
                                 addressScroll_.isOverscrolling()))
         return true;
-    if (!reducedMotion_) {
-        if (editing_ ? (addressSlide_.elapsed < AddressSlide::duration - 1e-4f) : (addressSlide_.elapsed > 1e-4f))
-            return true;
-        if (focus_.value != focus_.target || std::fabs(focus_.velocity) > 1e-4f)
-            return true;
-    }
+    if (!reducedMotion_ && (editing_ ? addressSlide_.elapsed < AddressSlide::duration : addressSlide_.elapsed > 0))
+        return true;
     if (downloadWasActive_ || downloadBounceElapsed_ < .36f ||
         (downloadRingOpacity_ > .005f && downloadRingOpacity_ < .995f))
         return true;
@@ -2645,10 +2691,8 @@ void BrowserToolbar::tick(float dt) {
     actionsVisible_ = hoveredTab_ == selected;
     if (reducedMotion_) {
         addressSlide_.elapsed = editing_ ? AddressSlide::duration : 0.f;
-        focus_.snap(editing_ && active_ ? 1.f : 0.f);
     } else {
         addressSlide_.tick(dt * (AddressSlide::duration / addressEditDuration), editing_);
-        animate(focus_, editing_ && active_ && addressSlide_.progress() >= .9f, dt);
     }
     if (externalDropIndex_ >= 0 && externalDropSlots_.size() == externalDropTargets_.size()) {
         const float follow = reducedMotion_ ? 1.f : (1.f - std::exp(-18.f * std::min(dt, .1f)));
@@ -2927,7 +2971,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         return;
     }
     const bool address = current && !moving && c.windowActive && i == selected;
-    const bool editor = address && active_ && editing_;
+    const bool editor = address && showAddressEditor(tab);
     const bool badge = current && !editor && !overviewActive && tab.isWebPage() && hiddenDistractingItemsCount_ > 0;
     const auto resting = controls(r, false, bool(tab.pageIndicator),badge);
     const auto ui = editor ? controls(r, true, bool(tab.pageIndicator)) : resting;
@@ -2963,7 +3007,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     const bool hasAccessory = bool(tab.pageIndicator) || badge;
     auto layout = layoutTabLabel(renderer, r, label, current, !start, i == first_, current && !editor && hasAccessory,
                                  selected > first_ && selected + 1 < first_ + visible_, hasAccessory,
-                                 address ? addressSlide_.progress() : 0);
+                                 address ? addressProgress() : 0);
     if (layout.icon.w == 0) return;
     label = std::move(layout.label);
     auto icon = layout.icon;
@@ -2999,8 +3043,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
             if (pageLoading) putTextCmd(c,out,"sf:xmark",reloadX,cy,13,FontWeight::Regular,toolbarInk(c,reloadHot ? .96f : .74f),1);
             else if (hot > .001f) drawTabReload(c, out, {reloadX, cy}, reloadHot ? (privateCurrent ? .96f : .88f) : hot * (privateCurrent ? .74f : .52f));
         }
-        drawAddressText(c, out, renderer, {start, r.y, end - start, r.h}, edit_, "Search or enter website name",
-                        addressSelectionColor, addressCompletion.suffix, addressCompletion.suffixSelected);
+        drawAddressEditor(c, out, renderer, {start, r.y, end - start, r.h}, label);
         return;
     }
     if (moving) over = 1;
@@ -3056,7 +3099,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     const Rect r = tabRect(selected);
     if (r.w <= 1 || r.h <= 0) return;
     const auto& tab = tabs[selected];
-    const bool editor = active_ && editing_;
+    const bool editor = showAddressEditor(tab);
     const bool page = !overviewActive && !tab.address.empty() && !tab.address.starts_with("safarium://");
     const bool indicator = page && !editor && bool(tab.pageIndicator);
     const bool badge = page && !editor && tab.isWebPage() && hiddenDistractingItemsCount_ > 0;
@@ -3074,7 +3117,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     drawLoadingProgress(addressContext, out, r);
     if (selection_.contains(selected))
         out.uiMainRects.push_back(makeRectCmd(c, r, 18, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
-    drawFocusRing(c, out, r, focus_.value);
+    drawFocusRing(c, out, r, addressProgress());
     if (page) {
         if (indicator) drawButtonPress(addressContext, out, {Part::Audio, selected}, {controls.indicator, cy});
         if (badge) drawButtonPress(addressContext, out, {Part::DistractionBadge, selected}, {distractionBadgeX(controls, indicator), cy});
@@ -3113,18 +3156,14 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     const float total = label.empty() ? 16.f : 22.f + labelWidth;
     const float restingIcon = clampf(r.center().x - total / 2, left, std::max(left, right - total));
     if (available < 16 && !editor) return;
-    float iconX = restingIcon;
-    float titleX = restingIcon + 22.f;
+    const float p = addressProgress();
+    const float iconX = lerpf(restingIcon, r.x + (page ? 34.f : 10.5f), p);
+    const float titleX = lerpf(restingIcon + 22.f, r.x + (page ? 52.f : 30.f), p);
     bool urlContext = page;
     if (editor) {
         const auto& input = edit_.text;
         urlContext = !input.empty() && (input.starts_with("http://") || input.starts_with("https://") ||
             input.starts_with("chrome-extension://") || input == editableAddress(tab.address));
-    }
-    if (active_ && addressSlide_.elapsed > 0) {
-        const float p = addressSlide_.progress();
-        iconX = lerpf(restingIcon, r.x + (page ? 34.f : 10.5f), p);
-        titleX = lerpf(titleX, r.x + (page ? 54.f : 32.f), p);
     }
     const Rect icon{iconX, cy - 8, 16, 16};
     if (editor && addressCompletion.iconOverride)
@@ -3139,9 +3178,9 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
                    13.5f, FontWeight::Regular, toolbarInk(addressContext, privateMode ? .76f : .51f), 1);
     if (editor) {
         const float end = r.right() - (reload ? 38.f : 14.f);
-        if (end > titleX)
-            drawAddressText(addressContext, out, renderer, {titleX, r.y, end - titleX, r.h}, edit_, "Search or enter website name",
-                            addressSelectionColor, addressCompletion.suffix, addressCompletion.suffixSelected);
+        const float start = titleX + 2.f;
+        if (end > start)
+            drawAddressEditor(addressContext, out, renderer, {start, r.y, end - start, r.h}, label);
     } else {
         drawTabLabel(addressContext, out, label, titleX, cy, left, right, true);
     }
@@ -3236,7 +3275,7 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         if (privateMode) applyPrivatePillSurface(c, out, firstGlass, firstRect);
         if (selection_.contains(selected))
             out.uiMainRects.push_back(makeRectCmd(c, pill, 15, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
-        drawFocusRing(c, out, pill, focus_.value);
+        drawFocusRing(c, out, pill, addressProgress());
         drawLoadingProgress(addressContext, out, pill);
     } else if (!drag_.outside && dragDepartingTab_ >= first_ && dragDepartingTab_ < first_ + visible_ &&
                dragDepartingTab_ != down_.i && dragMorphElapsed_ < .15f) {
@@ -3611,11 +3650,10 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
     auto overlay = c;
     overlay.darkMode = darkWindow.value_or(c.darkMode);
     overlay.blackBackdrop = false;
-    if (addressVisible() && active_ && addressSlide_.elapsed > .005f && drawAddressContent && !menu_.isOpen() && !downloads.isOpen()) {
+    if (addressVisible() && addressProgress() > .001f && drawAddressContent && !menu_.isOpen() && !downloads.isOpen()) {
         Rect box = addressPanel();
         if (box.w > 0 && box.h > 0) {
-            const float raw = clampf(addressSlide_.progress(), 0.f, 1.f);
-            const float ease = raw * raw * (3.f - 2.f * raw);
+            const float ease = addressProgress();
             box.y -= (1.f - ease) * 6.f;
             const DrawList::ScopedOverlayGroup popover(out, DrawList::OverlayLayer::Popover);
             out.glassOverlay.push_back(addressPopoverGlass(overlay, box, panelStyle, ease));

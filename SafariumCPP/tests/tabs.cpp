@@ -1731,6 +1731,69 @@ int main() {
             check(y() == 0, "Reopened panel starts at rest");
         }
 
+        for (const auto layout : {"compact", "separate", "vertical"}) {
+            BrowserToolbar bar;
+            bar.tabLayout = layout;
+            bar.tabs = {{"Example", "https://www.example.org/guide/project"}};
+            bar.addressSelectionColor = Vec4::rgba(.25f, .5f, .75f, 1.f);
+            bar.layout(1200, 800);
+            ElementContext dc{};
+            dc.vpW = 1200;
+            dc.vpH = 800;
+            dc.windowActive = true;
+            Renderer dummy;
+            struct Frame {
+                float ring = 0, selection = 0, origin = 0, clip = 0, ink = 0;
+                bool host = false;
+            };
+            auto frame = [&] {
+                DrawList dl;
+                bar.draw(dc, dl, dummy);
+                Frame f;
+                for (const auto &r : dl.uiMainRects) {
+                    if (r.isCircleOrSoft == 11) f.ring = r.fillColor.w;
+                    if (r.fillColor.x == .25f && r.fillColor.y == .5f && r.fillColor.z == .75f)
+                        f.selection = r.fillColor.w;
+                }
+                for (const auto &text : dl.texts) {
+                    if (text.text == "example.org") f.host = true;
+                    if (text.text != bar.tabs[0].address) continue;
+                    f.origin = text.x;
+                    f.clip = text.clipRect.x;
+                    f.ink = text.color.w;
+                }
+                return f;
+            };
+            auto escape = InputEvent::signal(InputEvent::KeyDown);
+            escape.keyCode = KeyCode::Escape;
+            bar.focusAddress();
+            bar.tick(.095f);
+            const auto opening = frame();
+            check(opening.ring > 0 && opening.ring < .59f &&
+                  std::abs(opening.selection * .59f - opening.ring) < .001f && opening.host && opening.ink > 0 && opening.ink < 1,
+                  "Address selection and focus ring emerge during entry");
+            bar.tick(.06f);
+            const auto focused = frame();
+            check(focused.ring == .59f && focused.ink == 1, "Address focus settles with the slide");
+            bar.input(escape);
+            bar.tick(.06f);
+            const auto closing = frame();
+            check(!bar.editing() && closing.host && std::abs(closing.ring - opening.ring) < .001f &&
+                  std::abs(closing.selection - opening.selection) < .001f &&
+                  std::abs(closing.ink - opening.ink) < .001f && std::abs(closing.origin - opening.origin) < .01f &&
+                  std::abs(closing.clip - opening.clip) < .01f, "Address exit retraces the same URL and focus ring");
+            bar.focusAddress();
+            check(std::abs(frame().origin - closing.origin) < .01f, "Refocus preserves the displayed address position");
+            bar.setAddressCompletion("discarded draft", 15);
+            bar.input(escape);
+            check(frame().host, "Dismissed input immediately restores the page identity");
+            bar.setReducedMotion(true);
+            bar.focusAddress();
+            check(frame().ring == .59f, "Reduced motion focuses immediately");
+            bar.input(escape);
+            check(frame().ring == 0 && frame().host, "Reduced motion dismisses immediately");
+        }
+
         // Regression: Address bar panel passes dark toolbar context, translucent Liquid Glass, and wheel scroll to content.
         BrowserToolbar popBar;
         popBar.tabs = {{"GitHub", "https://github.com"}};
@@ -1825,6 +1888,22 @@ int main() {
                   "Clicking empty toolbar space closes the address popover");
             check(popBar.isEmptyTitlebar(blankTitlebar.x, blankTitlebar.y),
                   "Toolbar window dragging resumes after dismissal");
+            popBar.setReducedMotion(false);
+            const Vec2 center = popBar.tabRect(0).center();
+            auto click = InputEvent::signal(InputEvent::MouseDown);
+            click.x = center.x;
+            click.y = center.y;
+            popBar.input(click);
+            click.type = InputEvent::MouseUp;
+            popBar.input(click);
+            popBar.tick(.08f);
+            const float clicked = panelOpacity();
+            check(popBar.editing() && clicked > .4f && clicked < .6f, "Clicking the hostname animates entry");
+            popBar.input(dismiss);
+            check(!popBar.editing() && std::abs(panelOpacity() - clicked) < .001f,
+                  "An outside click reverses entry without jumping");
+            popBar.tick(.08f);
+            check(panelOpacity() == 0, "Click dismissal reaches the resting state");
         }
 
         // Regression: Tab thumbnail meaningfulness, downscaling, disk PNG persistence, and Overview card title fitting.
