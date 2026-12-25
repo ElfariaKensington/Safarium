@@ -1878,7 +1878,6 @@ public:
 
     void setNativeContainer(uintptr_t handle) { nativeContainer_ = handle; }
     uintptr_t nativeContainer() const { return nativeContainer_; }
-    bool isEditableFocused() const { return editableFocused_.load(std::memory_order_acquire); }
 
     // A native child paints directly to its window. LoadEnd can precede its
     // first useful paint, leaving the swipe preview blank until another capture.
@@ -1980,6 +1979,8 @@ public:
         }
     }
 #endif
+
+    bool isEditableFocused() const { return editableFocused_.load(std::memory_order_acquire); }
 
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
     CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
