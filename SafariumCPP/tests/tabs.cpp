@@ -130,7 +130,27 @@ int main() {
             auto event = InputEvent::signal(InputEvent::MouseDown);
             auto target = narrow ? no : yes;
             event.x = target.x; event.y = target.y;
-            sheet.input(event);
+            auto send = [&](InputEvent::Type type, Vec2 pt) {
+                event.type = type;
+                event.x = pt.x; event.y = pt.y;
+                ctx.mouse = pt;
+                sheet.input(event);
+                frame.clear();
+                sheet.draw(ctx, frame, renderer);
+                return frame.glassOverlay.at(frame.glassOverlay.size() - (narrow ? 2 : 1));
+            };
+            send(InputEvent::MouseDown, target);
+            auto edge = send(InputEvent::MouseMove, target + Vec2{0, 48});
+            auto far = send(InputEvent::MouseMove, target + Vec2{100, 80});
+            check(edge.pressAmount > 0 && far.pressAmount > 0 && edge.pointerX == target.x &&
+                  edge.pointerY == target.y + 14 && far.pointerX == edge.pointerX && far.pointerY == edge.pointerY,
+                  "Permission sheet holds the first exit point for a captured drag");
+            auto released = send(InputEvent::MouseUp, target + Vec2{100, 80});
+            check(released.pressAmount == 0 && sheet.isRendered(), "Outside release neither lights nor accepts");
+            send(InputEvent::MouseDown, target);
+            send(InputEvent::MouseMove, target + Vec2{0, 60});
+            auto back = send(InputEvent::MouseMove, target + Vec2{4, 2});
+            check(back.pointerX == target.x + 4 && back.pointerY == target.y + 2, "Captured shine resumes inside");
             event.type = InputEvent::MouseUp;
             sheet.input(event);
             sheet.input(event);
@@ -238,9 +258,9 @@ int main() {
             auto draw = [&](int tick, bool dark) {
                 frame.clear();
                 top = Vec4::hex(dark ? 0 : 0xffffff);
-                fill = DefaultToolbarReflection::tint(top, dark);
-                reflection.update(float(tick) / hz, top, fill, dark ? swapped : initial,
+                reflection.update(float(tick) / hz, top, dark ? swapped : initial,
                                   {0, 0, 16, 8}, frame);
+                fill = reflection.fill();
             };
             draw(0, false);
             check(frame.images.empty() && top.x == 1, "Default starts at the page color");
@@ -266,13 +286,34 @@ int main() {
             check(frame.images.empty() && !top.x && fill.w == .82f,
                   "Returning from Glass starts fresh with the current colors");
             reflection.stripChanged();
-            reflection.update(float(hz/2 + 2) / hz, top, fill, {}, {0, 0, 16, 8}, frame);
+            reflection.update(float(hz/2 + 2) / hz, top, {}, {0, 0, 16, 8}, frame);
             check(!reflection.animating(), "A partial scroll strip should let the display sleep");
             reflection.stripChanged();
             reflection.reset();
             check(!reflection.animating(), "Switching toolbar modes should end reflection work");
             return after100ms;
         };
+        // A changing video near the contrast threshold must not toggle
+        // toolbar ink or snap the color on a zoom-induced strip reset.
+        DefaultToolbarReflection video;
+        DrawList frame;
+        auto sample = [&](float time, float gray) {
+            Vec4 color{gray, gray, gray, 1.f};
+            video.update(time, color, {}, {}, frame);
+            return color.x;
+        };
+        video.beginDocument(1);
+        sample(0, .6f);
+        for (int i = 1; i <= 40; ++i) {
+            video.beginDocument(1);
+            sample(i * .05f, i % 2 ? .44f : .49f);
+            check(!video.dark() && video.fill().w < .67f, "Small video luminance changes preserve toolbar contrast");
+        }
+        check(sample(3.f, 0.f) > .25f, "A paint arriving after idle still fades");
+        for (int i = 1; i <= 20; ++i) sample(3.f + i / 60.f, 0.f);
+        check(video.dark(), "Sustained dark content changes the toolbar contrast");
+        video.beginDocument(2);
+        check(sample(4.f, 1.f) == 1.f && !video.dark(), "A different page starts with its own tint");
         const float at60 = transition(60), at120 = transition(120);
         check(at60 > .1f && at60 < .3f && std::abs(at60 - at120) < .0001f,
               "Default reflection timing is independent of display refresh rate");
@@ -1364,6 +1405,35 @@ int main() {
                   panel.glassOverlay.front().maxLuma > .43f &&
                   panel.glassOverlay.front().fillColor.w <= .20f &&
                   panel.images.size() >= 5, "Downloads uses proportional glassy transparent panel width and five 52-point rows");
+            // Track both the header control and the small row actions through
+            // the same off-axis drag. No action should fire on an outside release.
+            int actions = 0;
+            downloads.onAction = [&](int, const auto&) { ++actions; };
+            downloads.entries.front().progress = .5f;
+            auto actionFrame = [&](InputEvent::Type type, Vec2 pt, size_t index) {
+                auto e = InputEvent::signal(type);
+                e.x = pt.x; e.y = pt.y;
+                dark.mouse = pt;
+                downloads.input(e);
+                for (int i = 0; i < 40; ++i) downloads.tick(1.f / 60);
+                panel.clear();
+                downloads.draw(dark, panel, renderer);
+                return panel.glassOverlay.at(index);
+            };
+            for (size_t i : {1, 2, 3}) {
+                auto face = actionFrame(InputEvent::MouseMove, {}, i).shapes[0];
+                Vec2 point{face.cx, face.cy};
+                actionFrame(InputEvent::MouseDown, point, i);
+                auto edge = actionFrame(InputEvent::MouseMove, point + Vec2{0, -35}, i);
+                auto far = actionFrame(InputEvent::MouseMove, point + Vec2{80, -80}, i);
+                check(far.pressAmount > .95f && far.pointerX == edge.pointerX && far.pointerY == edge.pointerY &&
+                      std::abs(edge.pointerY - point.y + face.hy) < .1f, "Download control holds shine at its visible edge");
+                auto back = actionFrame(InputEvent::MouseMove, point + Vec2{1, 2}, i);
+                check(std::abs(back.pointerX - point.x - 1) < .01f && std::abs(back.pointerY - point.y - 2) < .01f,
+                      "Download shine follows re-entry");
+                check(actionFrame(InputEvent::MouseUp, point + Vec2{120, 0}, i).pressAmount < .01f &&
+                      !actions && downloads.entries.size() == 5, "Release outside Downloads disarms the action");
+            }
             downloads.layout({150, 40}, 300, 600);
             DrawList narrow;
             downloads.draw(dark, narrow, renderer);

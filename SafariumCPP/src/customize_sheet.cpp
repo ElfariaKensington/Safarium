@@ -188,6 +188,7 @@ bool CustomizeSheet::beginCommandDrag(const InputEvent& event, BrowserToolbar& t
 }
 
 bool CustomizeSheet::input(const InputEvent& event, BrowserToolbar& toolbar) {
+    glassPress_.input(event);
     if (!open_ && !commandActive()) return false;
     using E = InputEvent;
     if (event.type == E::FocusLost || event.type == E::Cancel) {
@@ -436,7 +437,7 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
     putTextCmd(c, out, "… or drag the default set into the toolbar.", card_.x + 24, palette_.bottom() + 16,
         13, FontWeight::Semibold, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
     drawDefault(c, out, renderer, defaultStrip_);
-    drawGlassCapsuleButton(c, out, done_, "Done", buttonState(c, done_, press_.target == Target::done), true);
+    drawGlassCapsuleButton(c, out, done_, "Done", glassPress_.button(c, done_, press_.target == Target::done), true);
 }
 
 void CustomizeSheet::drawDrag(const ElementContext& c, DrawList& out, Renderer& renderer) const {

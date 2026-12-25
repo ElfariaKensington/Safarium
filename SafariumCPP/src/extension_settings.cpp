@@ -764,7 +764,7 @@ void SafariumApp::drawDescribedEditor(const ElementContext& ctx, DrawList& out, 
         field.focusBorderWidth = 1.5f;
         field.borderColor = c.darkMode ? Vec4::hex(0xffffff, .12f) : Vec4::hex(0, .12f);
         field.focusBorderColor = Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, .68f);
-        drawTextField(c, dl, renderer, tc, describedNameRect_, describedName_, "Extension name", describedNameFocused_, {},
+        drawTextField(glassPress_.field(c, describedNameRect_), dl, renderer, tc, describedNameRect_, describedName_, "Extension name", describedNameFocused_, {},
                       -1, 12, -1, -1, 1, true, "", &field);
         auto summary = describedEditorDraft_->plan.summary;
         float y = describedNameRect_.bottom() + 16.f;

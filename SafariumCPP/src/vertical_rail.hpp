@@ -15,6 +15,7 @@ public:
     bool input(const lg::InputEvent&, BrowserToolbar&);
     void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, BrowserToolbar&);
     lg::Rect tabRect(int index) const;
+    int hit(lg::Vec2) const;
     bool dragging() const { return dragging_; }
     bool detached() const { return dragging_ && detached_; }
     int draggedTab() const { return dragging_ ? pressed_ : -1; }
@@ -54,7 +55,6 @@ private:
     float windowWidth_ = 1200, windowHeight_ = 800;
 
     void rebuildRows(bool animate);
-    int hit(lg::Vec2) const;
     void clearCapture();
     void updateDrag(BrowserToolbar&);
     void updatePreview(float dt);

@@ -1,4 +1,5 @@
 #pragma once
+#include "glass_button_style.hpp"
 #include <span>
 
 #include "browser_settings.hpp"
@@ -270,6 +271,7 @@ public:
     bool isMaximizeButton(float x, float y) const override;
 
     void openInitialTabs(bool restore, std::string sourcePage = {});
+    void openExternalURLs(const std::vector<std::string>& urls);
     void openDefaultPage(const std::string& choice, const std::string& sourcePage = {});
     static std::string safariumHomeDir();
     bool loadTabGroup(int groupIdx);
@@ -431,6 +433,8 @@ private:
     float singleTabFade_ = 0;
     void syncSingleTabDrag(float dt);
     void syncCrossWindowTabDrag();
+    bool blocksContentDrop() const;
+    int dropTabAt(lg::Vec2 point) const;
     void clearHoveredDropTarget(bool animateClose = true);
     void restoreSingleTabWindow();
     void dropSingleTab();
@@ -468,6 +472,7 @@ private:
     bool privacyPopoverOpen_ = false;
     lg::Spring1D privacyPopoverAnim_{0.0f, 0.27f, 0.56f};
     lg::Switch protectionSwitch_{};
+    lg::GlassShineAnchor protectionShine_;
     lg::Vec2 privacyAnchor_{};
     float privacyScroll_ = 0;
     lg::Rect privacyPopup_{}, privacyPopupHit_{}, privacyTrackerList_{};
@@ -621,6 +626,7 @@ private:
     float scrollY_ = 0.0f;
     lg::Vec2 mouse_{0.0f, 0.0f};
     bool pointerDown_ = false;
+    GlassPress glassPress_;
     uint64_t webHoverSlot_ = 0, webLeftPressSlot_ = 0, webMiddlePressSlot_ = 0;
 
     // Theme
@@ -675,7 +681,7 @@ private:
         NativePreview native = NativePreview::none;
     };
     void appendPage(lg::DrawList&, const lg::DrawList&, lg::Rect, lg::Vec4, float) const;
-    void drawNativePreview(NativePreview, lg::ElementContext, lg::DrawList&, lg::Renderer&);
+    void drawNativePreview(NativePreview, lg::ElementContext, lg::DrawList&, lg::Renderer&, float startReveal = 0.f);
     std::vector<PageSnapshot> snapshots_;
     PageSnapshot swipeDestination_{};
     int swipeSourceEntry_ = 0;
@@ -700,8 +706,7 @@ private:
     float overviewKCur_ = 1.0f;
     float overviewFullK_ = 1.0f;
     float overviewCardProgress_ = 0.0f;
-    TimedFloat startBackdropReveal_{1.0f};
-    bool startPreviewPass_ = false;
+    std::optional<bool> overviewDark_;
     lg::Rect overviewAnchorDoc_{};
     lg::Rect overviewStartRect_{};
     lg::Rect overviewTargetRect_{};
@@ -918,6 +923,11 @@ private:
 
     // Pointer-capture press targets (all push buttons / checkboxes / cards trigger on MouseUp inside bounds)
     uint64_t webDragSlot_ = 0;
+    struct DropNavigation {
+        uint64_t slot = 0;
+        std::string url;
+        std::chrono::steady_clock::time_point expires{};
+    } pendingDrop_;
     int uiPressKind_ = 0;      // Main-window button press target (FindBar, Sidebar, Overview, StartPage)
     int uiPressIndex_ = -1;
     int popoverPressKind_ = 0; // Transient popover press target (WebsiteSettings, ExtensionPopover, EditPopover)
@@ -1056,17 +1066,9 @@ private:
         int fixedLeft = 0, fixedRight = 0;
         ToolbarRows retained;
         lg::Image headerColors;
-        DefaultToolbarReflection defaultReflection;
         std::vector<uint8_t> previousPaint;
         uint64_t paintRevision = 0;
     } toolbarHistory_;
-    // A pinch can move content above the CEF viewport without a scroll paint.
-    struct ToolbarZoomSource {
-        uint64_t slot = 0, navigation = 0;
-        int zoomPercent = 100;
-        float x = 0, y = 0, pixelsPerCSS = 1;
-        lg::Image page;
-    } toolbarZoomSource_;
     struct ToolbarEdgeColor {
         uint64_t slot = 0, navigation = 0;
         lg::Vec4 displayed{};
@@ -1074,6 +1076,8 @@ private:
         uint64_t lastDisplacedPaint = 0;
         float refreshDeadline = 0;
     } toolbarEdge_;
+    // Keep the color response when zoom invalidates the scanline cache.
+    DefaultToolbarReflection toolbarReflection_;
     ToolbarGlassBacking toolbarGlassBacking_;
     std::mutex pendingNewTabMu_;
     struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };
@@ -1206,7 +1210,7 @@ private:
                         const lg::Rect& r, float radius, int tier = 1, lg::Vec4 clip = {},
                         float alpha = 1.0f, bool useTouchArtwork = false);
     void drawBackdrop(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer);
-    void drawStartPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
+    void drawStartPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc, float startReveal);
     void drawHistoryPage(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);
     void drawWebView(const lg::ElementContext& ctx, lg::DrawList& out, std::optional<lg::Vec4>& topColor);
     void drawSidebar(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer, const lg::ThemeColors& tc);

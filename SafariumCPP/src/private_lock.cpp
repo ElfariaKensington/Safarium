@@ -654,7 +654,7 @@ void SafariumApp::drawPrivateLock(const ElementContext& c, DrawList& out, Render
             privatePassword_.draw(c, out, renderer);
         } else {
             const DrawList::ScopedOverlayGroup actionGroup(out, DrawList::OverlayLayer::Panel);
-            drawGlassButtonFace(c, out, privateLockAction_, buttonState(c, privateLockAction_, privateLockPasswordPressed_),
+            drawGlassButtonFace(c, out, privateLockAction_, glassPress_.button(c, privateLockAction_, privateLockPasswordPressed_),
                                 true, {}, {}, alpha * entrance);
             putTextCmd(c, out, "Use Password...", privateLockAction_.center().x, privateLockAction_.center().y,
                        13.f * scale, FontWeight::Medium, ink, 1, 2);

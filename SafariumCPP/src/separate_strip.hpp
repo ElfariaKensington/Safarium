@@ -21,6 +21,7 @@ public:
     bool input(const lg::InputEvent&, BrowserToolbar&);
     void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, BrowserToolbar&);
     lg::Rect tabRect(int index) const;
+    int tabAt(lg::Vec2 point) const;
     bool dragging() const { return dragging_; }
     bool detached() const { return dragging_ && outside_; }
     int draggedTab() const { return dragging_ ? pressed_ : -1; }
@@ -50,7 +51,6 @@ private:
     bool shift_ = false, command_ = false;
     float hoverOpacity_ = 0;
 
-    int tabAt(lg::Vec2 point) const;
     lg::Rect closeRect(int index) const;
     void updateHover(int index);
     void cancelDrag();

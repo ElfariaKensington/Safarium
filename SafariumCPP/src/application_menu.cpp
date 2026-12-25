@@ -67,6 +67,37 @@ void SafariumApp::onWindowClosed() {
     }
 }
 
+void SafariumApp::openExternalURLs(const std::vector<std::string>& urls) {
+    if (urls.empty()) return;
+    auto usable = [](const SafariumApp* w) {
+        return w && !w->privateMode_ && w->auxiliaryWindow_ == AuxiliaryWindow::None;
+    };
+    auto* target = profile_->activeBrowserWindow;
+    if (!usable(target)) {
+        const auto& windows = profile_->browserWindows;
+        auto it = std::find_if(windows.begin(), windows.end(), usable);
+        target = it == windows.end() ? nullptr : *it;
+    }
+    if (!target) {
+        auto child = std::make_shared<SafariumApp>(false, profile_);
+        child->primaryWindow_ = true;
+        if (!openApplicationWindow(child)) return;
+        target = child.get();
+    }
+    if (target->tabOverviewOpen_ || target->overviewAnimating_) target->setTabOverviewOpen(false, true);
+    for (const auto& url : urls) {
+        if (target->bar_.tabs.empty() || target->activeTabIsStartPage()) {
+            if (target->bar_.tabs.empty()) target->bar_.newTab();
+            target->navigateActiveTab(url);
+        } else {
+            target->syncWebTabsSize();
+            target->openLinkInTab(target->webTabs_[target->bar_.selected].slotId, url, true);
+        }
+    }
+    target->activateWindow();
+    target->wakeDisplay();
+}
+
 AppLifecycleConfig SafariumApp::configureNativeApplication() {
     profile_->nativeLifecycle = true;
     registerBrowserWindow();

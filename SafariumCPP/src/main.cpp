@@ -4,6 +4,7 @@
 #include "web_engine.hpp"
 
 #ifdef __APPLE__
+#include "external_open_mac.hpp"
 extern "C" void SafariumStartFirstLaunchPermissions();
 #endif
 
@@ -43,7 +44,13 @@ int main(int argc, char** argv) {
 #endif
     auto lifecycle = app.configureNativeApplication();
     app.openInitialTabs(true);
+#ifdef __APPLE__
+    safarium::installExternalOpenHandler([&app](const auto& urls) { app.openExternalURLs(urls); }, argc, argv);
+#endif
     const int status = lg::runPlatformApp(app, std::move(lifecycle));
+#ifdef __APPLE__
+    safarium::removeExternalOpenHandler();
+#endif
     lg::clearApplicationMenuBar();
     lg::setNotificationActivationCallback({});
     app.closeWebTabs();

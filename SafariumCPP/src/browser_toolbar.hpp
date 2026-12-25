@@ -216,6 +216,7 @@ class BrowserToolbar {
     bool editing() const { return editing_; }
     bool menuOpen() const { return menu_.isOpen(); }
     lg::Rect tabRect(int i) const;
+    int tabAt(lg::Vec2 point) const;
     lg::Rect downloadButton() const;
     lg::Rect actionButtonFrame(ToolbarItem item) const;
     void select(int i);

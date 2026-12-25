@@ -123,6 +123,7 @@ void NotifyBanner::openMenu() {
 }
 
 bool NotifyBanner::input(const InputEvent& ev) {
+    glassPress_.input(ev);
     using E = InputEvent;
     if (menu_.isOpen()) {
         const int id = menu_.input(ev);
@@ -132,7 +133,7 @@ bool NotifyBanner::input(const InputEvent& ev) {
         }
         return true;
     }
-    if (ev.type == E::Cancel || ev.type == E::FocusLost || ev.type == E::PointerLeave) {
+    if (ev.type == E::Cancel || ev.type == E::FocusLost) {
         clearPress();
         return false;
     }
@@ -202,7 +203,7 @@ void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& rend
     const auto cy = bounds.center().y;
     dismissRect_ = {bounds.x + 5, cy - 13, 24, 26};
     drawGlassButtonFace(ctx, out, dismissRect_.inset(1.f, 2.f),
-                        buttonState(ctx, dismissRect_, pressed_ == Button::Dismiss), true, clip(bounds));
+                        glassPress_.button(ctx, dismissRect_, pressed_ == Button::Dismiss), true, clip(bounds));
     putTextCmd(ctx, out, "sf:xmark", dismissRect_.center().x, cy, 10, FontWeight::Semibold, secondary, 1, 2, clip(bounds));
     const Rect bell{dismissRect_.right() + 7, cy - 12.5f, 25, 25};
     out.uiMainRects.push_back(makeRectCmd(ctx, bell, 6.25f, Vec4::rgba(0,0,0,.02f), Vec4::rgba(0,0,0,.075f), .5f, {},0,0,clip(bounds)));
@@ -216,9 +217,9 @@ void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& rend
     deleteRect_ = {bounds.right() - 9 - deleteW, cy - 11.5f, deleteW, 23};
     editRect_ = {deleteRect_.x - 7 - editW, cy - 11.5f, editW, 23};
     alertsRect_ = tasks_.size() > 1 ? Rect{editRect_.x - 7 - alertsW, cy - 11.5f, alertsW, 23} : Rect{};
-    drawGlassCapsuleButton(ctx, out, editRect_, "Edit", buttonState(ctx, editRect_, pressed_ == Button::Edit),
+    drawGlassCapsuleButton(ctx, out, editRect_, "Edit", glassPress_.button(ctx, editRect_, pressed_ == Button::Edit),
                            true, true, clip(bounds));
-    drawGlassCapsuleButton(ctx, out, deleteRect_, "Delete", buttonState(ctx, deleteRect_, pressed_ == Button::Delete),
+    drawGlassCapsuleButton(ctx, out, deleteRect_, "Delete", glassPress_.button(ctx, deleteRect_, pressed_ == Button::Delete),
                            false, true, clip(bounds));
     if (alertsRect_.w > 0) {
         auto state = buttonState(ctx, alertsRect_, pressed_ == Button::Alerts);

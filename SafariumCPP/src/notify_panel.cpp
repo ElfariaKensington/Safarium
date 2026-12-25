@@ -322,6 +322,7 @@ void NotifyPanel::saveResolved(NotifyMeTask task) {
 }
 
 bool NotifyPanel::input(const InputEvent& e, double now) {
+    glassPress_.input(e);
     tick(now);
     if (!isOpen()) return false;
     using E = InputEvent;
@@ -533,7 +534,7 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
             } else {
                 layout_.interval = {segment.right() + 6, y, 38, kControlHeight};
                 layout_.unit = {layout_.interval.right()+6, y, right-(layout_.interval.right()+6), kControlHeight};
-                drawTextField(c, dl, renderer, tc, layout_.interval, interval_, "1", focus_ == Focus::Interval, clip(r), -1, 7, -1, -1, 1, true, "", &pill);
+                drawTextField(glassPress_.field(c, layout_.interval), dl, renderer, tc, layout_.interval, interval_, "1", focus_ == Focus::Interval, clip(r), -1, 7, -1, -1, 1, true, "", &pill);
                 const char* label = integer(interval_.text).value_or(1) == 1 ? kUnitsSingular[int(frequencyUnit_)] : kUnitsPlural[int(frequencyUnit_)];
                 PushButtonConfig unitCfg;
                 unitCfg.cornerRadius = -1.f;
@@ -576,9 +577,9 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
             layout_.cancel = {layout_.done.x-80, footerY, 72, 28};
             const bool enabled = stage_ == Stage::Edit && !trim(promptArea_.value()).empty();
             drawGlassCapsuleButton(c, dl, layout_.cancel, "Cancel",
-                                   buttonState(c, layout_.cancel, pressed_ == PressTarget::Cancel));
+                                   glassPress_.button(c, layout_.cancel, pressed_ == PressTarget::Cancel));
             drawGlassCapsuleButton(c, dl, layout_.done, "Done",
-                                   buttonState(c, layout_.done, pressed_ == PressTarget::Done, enabled), true);
+                                   glassPress_.button(c, layout_.done, pressed_ == PressTarget::Done, enabled), true);
         }
     };
     sheet_.draw(light, out);

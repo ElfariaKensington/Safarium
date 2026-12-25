@@ -309,12 +309,12 @@ void SafariumApp::drawFavoriteDialog(const ElementContext& ctx, DrawList& out, R
         auto prompt = editingAddress_ ? "Enter the web address for “" + menuTitle_ + "”." : "Enter a new name for this favorite.";
         putTextCmd(c, dl, prompt, r.x + 24, r.y + 54, 12, FontWeight::Regular, tc.textSecondary, 0, 2,
                    {r.x + 24, r.y + 40, r.w - 48, 30});
-        favoriteClear_ = drawTextField(c, dl, renderer, tc, editField(r), favoriteEdit_, "", true, {}, -1, 6, -1, -1, 1, true);
+        favoriteClear_ = drawTextField(glassPress_.field(c, editField(r)), dl, renderer, tc, editField(r), favoriteEdit_, "", true, {}, -1, 6, -1, -1, 1, true);
         auto cancel = cancelButton(r);
         auto saveBtn = saveButton(r);
-        drawGlassCapsuleButton(c, dl, cancel, "Cancel", buttonState(c, cancel, favoriteDialogPress_ == 1));
+        drawGlassCapsuleButton(c, dl, cancel, "Cancel", glassPress_.button(c, cancel, favoriteDialogPress_ == 1));
         drawGlassCapsuleButton(c, dl, saveBtn, editingAddress_ ? "Save" : "Rename",
-                               buttonState(c, saveBtn, favoriteDialogPress_ == 2), true);
+                               glassPress_.button(c, saveBtn, favoriteDialogPress_ == 2), true);
     };
     favoriteSheet_.draw(ctx, out);
 }

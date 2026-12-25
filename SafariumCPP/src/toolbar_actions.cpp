@@ -229,7 +229,13 @@ bool SafariumApp::privacyPopoverInput(const InputEvent& ev) {
         privacyScroll_ -= ev.dy * (ev.precise ? 1.f : 40.f);
         return true;
     }
-    if (protectionSwitch_.frame.w > 0 && protectionSwitch_.input(localEv)) return true;
+    if (protectionSwitch_.frame.w > 0 && protectionSwitch_.input(localEv)) {
+        if (ev.type == E::MouseDown) protectionShine_ = {};
+        if (protectionSwitch_.state().pressed &&
+            (ev.type == E::MouseDown || ev.type == E::MouseMove || ev.type == E::PointerLeave))
+            protectionShine_.update(protectionSwitch_.bounds(), {localEv.x, localEv.y});
+        return true;
+    }
     if (privacyReportButton_.input(localEv) || privacyWebsiteButton_.input(localEv)) return true;
     if ((ev.type == E::MouseDown || ev.type == E::MiddleMouseDown || ev.type == E::ContextMenu) &&
         !privacyPopupHit_.contains({ev.x, ev.y})) {
@@ -381,6 +387,8 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
             // The switch track is overlay UI. Composite the library's lens
             // after it so it refracts the track instead of sitting underneath.
             auto lens = out.glassOverlay.back();
+            if (lens.pressAmount > 0)
+                protectionShine_.apply(lens, xf.rect(protectionSwitch_.bounds()));
             out.glassOverlay.pop_back();
             DrawList::ScopedOverlayGroup aboveTrack(out, DrawList::OverlayLayer::Popover);
             out.glassOverlay.push_back(lens);

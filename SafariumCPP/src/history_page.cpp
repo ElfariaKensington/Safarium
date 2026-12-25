@@ -181,10 +181,10 @@ bool SafariumApp::historyPageInput(const InputEvent& ev) {
         return true;
     }
     if(ev.type==E::Cancel||ev.type==E::FocusLost) {
-        historySearchClearPressed_=false;
+        historyClearPressed_=historySearchClearPressed_=false;
     }
     if(ev.type==E::MouseDown) {
-        historySearchClearPressed_=false;
+        historyClearPressed_=historySearchClearPressed_=false;
         if(historySearchClear_.w>0&&historySearchClear_.contains(point)) {
             historySearchClearPressed_=true;
             return true;
@@ -255,7 +255,7 @@ void SafariumApp::drawHistoryPage(const ElementContext& ctx,DrawList& out,Render
     historyClearBtnRect_={historySearchRect_.x-122,center-12,112,24};
     const bool enabled=!historyStore_.entries().empty();
     drawGlassCapsuleButton(ctx, out, historyClearBtnRect_, "Clear History...",
-                           buttonState(ctx, historyClearBtnRect_, historyClearPressed_, enabled), false, false, clip);
+                           glassPress_.button(ctx, historyClearBtnRect_, historyClearPressed_, enabled), false, false, clip);
 
     TextFieldConfig cfg;
     cfg.useGlassSurface=true;
@@ -264,7 +264,7 @@ void SafariumApp::drawHistoryPage(const ElementContext& ctx,DrawList& out,Render
     cfg.fontSize=12.5f;
     cfg.fontWeight=FontWeight::Regular;
     cfg.padX=8;
-    historySearchClear_=drawTextField(ctx,out,renderer,tc,historySearchRect_,historySearchEdit_,"Search",
+    historySearchClear_=drawTextField(glassPress_.field(ctx, historySearchRect_),out,renderer,tc,historySearchRect_,historySearchEdit_,"Search",
         historySearchFocused_,clip,-1,12,-1,-1,1,false,"sf:magnifyingglass",&cfg);
     Rect frame{cb.x,top+54,cb.w,std::max(0.f,vpH_-top-54)};
     auto& config=historyOutline_.config;

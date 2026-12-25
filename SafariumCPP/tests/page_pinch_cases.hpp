@@ -169,8 +169,7 @@ inline void runPagePinchTests() {
     check(result.resetPageScaleOnRelease, "Lagged scale is reset at overshoot release");
     ctx.pageScale = 1;
 
-    // Native pinch routing must also enter overshoot on the tick after crossing
-    // without stalling for delayed renderer telemetry.
+    // Native updates have known factors even while renderer reports lag.
     ctx.nativePinchRouting = true;
     ctx.pageScale = 1.3f;
     step(ScrollPhase::Began, 0);
@@ -178,11 +177,30 @@ inline void runPagePinchTests() {
     ctx.pageScale = 1.15f;
     step(ScrollPhase::Changed, -.1f);
     result = step(ScrollPhase::Changed, -.2f);
-    check(result.forwardToPage && !result.overshootScale, "Native crossing tick is forwarded once to the compositor");
+    const float remainder = 1.3f * .96f * .9f * .8f - 1.f;
+    check(result.forwardToPage && near(result.forwardMagnification, -.2f) && result.overshootScale &&
+          near(*result.overshootScale, PagePinchCoordinator::overshootScale(remainder)),
+          "Native crossing forwards once and uses only the remainder for overshoot");
     result = step(ScrollPhase::Changed, -.03f);
     check(result.overshootScale && *result.overshootScale < 1.f, "Native routing enters overshoot without waiting for lagged telemetry");
     result = step(ScrollPhase::Ended, 0);
     check(result.resetPageScaleOnRelease, "Native lagged scale is reset at overshoot release");
+    // Reverse quickly through 1x while the page still reports the peak zoom.
+    ctx.pageScale = 1;
+    step(ScrollPhase::Began, 0);
+    step(ScrollPhase::Changed, .5f);
+    step(ScrollPhase::Changed, .5f);
+    ctx.pageScale = 2.25f;
+    result = step(ScrollPhase::Changed, -.45f);
+    check(result.forwardToPage && !result.overshootScale, "Keep native zoom above 1x");
+    result = step(ScrollPhase::Changed, -.25f);
+    const float residual = 2.25f * .55f * .75f - 1.f;
+    check(result.overshootScale && near(*result.overshootScale, PagePinchCoordinator::overshootScale(residual)),
+          "A stale high scale cannot hold the page at 1x");
+    result = step(ScrollPhase::Changed, .1f);
+    check(result.forwardToPage && near(result.forwardMagnification, residual + .1f - .008f),
+          "Reversal spends only the unused part of the event on native zoom");
+    step(ScrollPhase::Ended, 0);
     ctx.nativePinchRouting = false;
     ctx.pageScale = 1;
 

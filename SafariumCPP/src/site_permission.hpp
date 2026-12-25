@@ -15,6 +15,7 @@ class SitePermissionDialog {
     lg::AlertCompletion reply_;
     lg::Rect buttons_[4]{}, body_{};
     int down_ = -1, focus_ = -1;
+    GlassPress glassPress_;
     float offset_ = 0, limit_ = 0;
     float suppressionAnim_ = 0.f, prevDrawTime_ = -1.f;
 
@@ -91,6 +92,7 @@ public:
         using namespace lg;
         if (!reply_) return;
         using E = InputEvent;
+        glassPress_.input(e);
         Vec2 point{e.x, e.y};
         int hit = -1;
         const int maxBtns = std::min(4, std::max(2, int(actions_.size())));
@@ -228,10 +230,8 @@ public:
             for (int i = 0; i < multiCount; ++i) {
                 auto& r = buttons_[i];
                 r = {body_.x, box.bottom() - 44.f - (multiCount - 1 - i) * 34.f, inner, 28.f};
-                ControlState state;
+                auto state = glassPress_.button(c, r, down_ == i);
                 state.focused = focus_ == i && c.windowActive;
-                state.hovered = r.contains(c.mouse) && c.windowActive;
-                state.pressed = state.hovered && down_ == i;
                 const bool primary = i == 0 && actions_[i].role == AlertActionRole::Default;
                 drawGlassCapsuleButton(c, out, r, actions_[i].title, state, primary, true, buttonClip);
             }
@@ -240,10 +240,8 @@ public:
             for (int i=single ? 1 : 0;i<2;++i) {
                 auto& r = buttons_[i];
                 r = {body_.x+(stack || single ? 0 : i*(w+8)),box.bottom()-44-(stack && !i ? 34 : 0),w,28};
-                ControlState state;
+                auto state = glassPress_.button(c, r, down_ == i);
                 state.focused = focus_ == i && c.windowActive;
-                state.hovered = r.contains(c.mouse) && c.windowActive;
-                state.pressed = state.hovered && down_ == i;
                 drawGlassCapsuleButton(c, out, r, actions_[1-i].title, state, i == 1, true, buttonClip);
             }
         }

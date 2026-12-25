@@ -358,6 +358,7 @@ void WebsiteDataSheet::draw(const ElementContext& ctx, DrawList& out, Renderer& 
         field.useGlassSurface = true; field.padX=9; field.showFocusRing = false;
         field.fontSize=12.5f; field.fontWeight=FontWeight::Regular;
         ElementContext editing=c; editing.time=time_;
+        editing.pointerDown &= search_.mouseSelecting || clearPressed_;
         clearRect_ = drawTextField(editing,dl,renderer,tc,searchRect_,search_,"Search",searchFocused_,boundsClip,-1,7,-1,-1,1,true,"sf:magnifyingglass",&field);
         const float buttonY = r.bottom() - 16.f - 24.f;
         removeBtn_.frame = {x, buttonY, 78.f, 24.f};

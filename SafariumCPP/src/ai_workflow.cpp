@@ -247,9 +247,9 @@ void SafariumApp::drawDescribedBanner(const ElementContext& c,DrawList& out,cons
                    FontWeight::Regular,describedInstallError_.empty()?tc.textSecondary:Vec4::hex(0xff3b30),0,1,{x,r.y,width,r.h});
     }
     drawGlassCapsuleButton(c, out, describedBannerEdit_, "Edit",
-                           buttonState(c, describedBannerEdit_, describeBannerPress_ == 2));
+                           glassPress_.button(c, describedBannerEdit_, describeBannerPress_ == 2));
     drawGlassCapsuleButton(c, out, describedBannerSave_, describedInstallResult_ ? "Saving…" : "Save",
-                           buttonState(c, describedBannerSave_, describeBannerPress_ == 1, !describedInstallResult_), true);
+                           glassPress_.button(c, describedBannerSave_, describeBannerPress_ == 1, !describedInstallResult_), true);
 }
 bool SafariumApp::describePanelInput(const InputEvent& e) {
     if(!describeSheet_.isOpen())return false;
@@ -343,7 +343,7 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
         float x=r.x+28.f,w=r.w-56.f,y=r.y+30.f;
         if(describeSubmitted_||describeCategory_>=0) {
             describeBack_={r.x+22.f,r.y+16.f,36.f,36.f};
-            drawGlassButtonFace(c, dl, describeBack_, buttonState(c, describeBack_, c.pointerDown, !describedGeneration_), true);
+            drawGlassButtonFace(c, dl, describeBack_, glassPress_.button(c, describeBack_, describePanelPressKind_ == 3, !describedGeneration_), true);
             text("sf:chevron.left",describeBack_.center().x,describeBack_.center().y,13.5f,FontWeight::Semibold,
                  describedGeneration_?Vec4::rgba(0,0,0,.28f):Vec4::hex(0x242424),1);
         }
@@ -374,7 +374,7 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 for(auto& line:wrap(renderer,describeError_,r.w-44.f,12.f)){text(line,r.x+22.f,yy,12.f,FontWeight::Regular,Vec4::hex(0x8a3030));yy+=16.f;}
                 describeSettingsButton_={r.x+22.f,yy+8.f,120.f,26.f};
                 drawGlassCapsuleButton(c, dl, describeSettingsButton_, "AI Settings…",
-                                       buttonState(c, describeSettingsButton_, c.pointerDown));
+                                       glassPress_.button(c, describeSettingsButton_, describePanelPressKind_ == 2));
             }
         }else if(describeCategory_<0){
             text("Describe an Extension",x,y+12.f,23.f,FontWeight::Bold,ink);
@@ -448,9 +448,9 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
             describePrompt_.draw(c,dl,renderer);
         }
         const bool ready=!describedGeneration_&&nonempty(describePrompt_.value());
-        drawGlassCapsuleButton(c, dl, describeCancel_, "Cancel", buttonState(c, describeCancel_, c.pointerDown));
+        drawGlassCapsuleButton(c, dl, describeCancel_, "Cancel", glassPress_.button(c, describeCancel_, describePanelPressKind_ == 1));
         drawGlassCapsuleButton(c, dl, describeNext_, describeSubmitted_ ? "Create" : "Next",
-                               buttonState(c, describeNext_, c.pointerDown, ready), true);
+                               glassPress_.button(c, describeNext_, describePanelPressKind_ == 6, ready), true);
     };
     describeSheet_.draw(light,out);
     describeSheet_.content={};

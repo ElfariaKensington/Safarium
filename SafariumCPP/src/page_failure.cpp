@@ -178,7 +178,7 @@ void PageFailureState::drawError(const ElementContext& ctx, DrawList& out, Rende
     }
 }
 
-void PageFailureState::drawBanner(const ElementContext& ctx, DrawList& out, Renderer&, Rect bounds) const {
+void PageFailureState::drawBanner(const ElementContext& ctx, DrawList& out, Renderer&, Rect bounds) {
     const auto kind = visibleBanner();
     if (kind == Banner::None || bounds.w <= 0) return;
     bounds.h = kBannerHeight;
@@ -190,7 +190,7 @@ void PageFailureState::drawBanner(const ElementContext& ctx, DrawList& out, Rend
     out.uiMainRects.push_back(makeRectCmd(ctx, {bounds.x, bounds.bottom() - .5f, bounds.w, .5f}, 0,
                                         ctx.darkMode ? Vec4::rgba(1,1,1,.10f) : Vec4::rgba(0,0,0,.08f)));
     auto close = dismissRect(bounds);
-    drawGlassButtonFace(ctx, out, close, buttonState(ctx, close, pressed_ == Button::Dismiss), true);
+    drawGlassButtonFace(ctx, out, close, glassPress_.button(ctx, close, pressed_ == Button::Dismiss), true);
     putTextCmd(ctx, out, "sf:xmark", close.center().x, close.center().y, 8.f, FontWeight::Semibold, ink, 1, 2);
     auto reload = reloadRect(bounds);
     const float right = kind == Banner::Unresponsive ? reload.x - 10 : bounds.right() - 12;
@@ -199,11 +199,12 @@ void PageFailureState::drawBanner(const ElementContext& ctx, DrawList& out, Rend
     putTextCmd(ctx, out, label, labelClip.x, bounds.center().y, 12.5f, FontWeight::Regular, ink, 0, 1,
                {labelClip.x, labelClip.y, labelClip.w, labelClip.h});
     if (kind == Banner::Unresponsive) {
-        drawGlassCapsuleButton(ctx, out, reload, "Reload", buttonState(ctx, reload, pressed_ == Button::Reload));
+        drawGlassCapsuleButton(ctx, out, reload, "Reload", glassPress_.button(ctx, reload, pressed_ == Button::Reload));
     }
 }
 
 PageBannerAction PageFailureState::bannerInput(const InputEvent& e, Rect bounds) {
+    glassPress_.input(e);
     auto kind = visibleBanner();
     if (kind == Banner::None) return PageBannerAction::None;
     bounds.h = kBannerHeight;

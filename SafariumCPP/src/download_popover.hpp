@@ -97,6 +97,8 @@ class DownloadPopover {
         lg::Vec2 point{ev.x, ev.y};
         lg::Rect box = frame();
         bool inside = box.contains(point);
+        if (ev.type == lg::InputEvent::MouseMove || ev.type == lg::InputEvent::PointerLeave ||
+            ev.type == lg::InputEvent::MouseUp) trackShine(point);
         switch (ev.type) {
         case lg::InputEvent::MouseMove:
             hovered_ = hit(point);
@@ -151,6 +153,9 @@ class DownloadPopover {
                 return true;
             }
             hovered_ = pressed_ = hit(point);
+            if (pressed_ == ClearHit) clearShine_ = {};
+            if (pressed_ >= PrimaryBase) actionShine_ = {};
+            trackShine(point);
             if (pressed_ != ClearHit) selected_ = rowAt(point);
             return true;
         case lg::InputEvent::MouseUp: {
@@ -197,7 +202,7 @@ class DownloadPopover {
         int steps = std::clamp(int(std::ceil(dt * 240)), 1, 12);
         for (int i = 0; i < steps; ++i)
             reveal_.step(dt / steps);
-        clearPress_.target = open_ && hovered_ == ClearHit && pressed_ == ClearHit ? 1.f : 0.f;
+        clearPress_.target = open_ && pressed_ == ClearHit ? 1.f : 0.f;
         clearPress_.step(dt);
 
         // Smooth popover height resize on add/remove/clear.
@@ -226,7 +231,7 @@ class DownloadPopover {
             hoverLerp_ *= (1.f - btnEase);
             if (hoverLerp_ < 0.01f) { hoverLerp_ = 0.f; lastHoverId_ = -1; }
         }
-        if (pressed_ >= PrimaryBase && pressed_ == hovered_) {
+        if (pressed_ >= PrimaryBase) {
             if (lastPressId_ != pressed_) { lastPressId_ = pressed_; pressLerp_ = 0.f; }
             pressLerp_ += (1.f - pressLerp_) * btnEase;
         } else {
@@ -319,6 +324,8 @@ class DownloadPopover {
             const auto before = out.glassOverlay.size();
             lg::drawGlassCloseButton(ctx, out, clear, canClear, hover > 0, press, xf);
             applyGlassButtonWhiteTint(ctx, out, before, true);
+            if (press > 0 && out.glassOverlay.size() > before)
+                clearShine_.apply(out.glassOverlay.back(), xf.rect(clear));
         }
         lg::Rect body = bodyRect();
         lg::Rect scaledBody = xf.rect(body);
@@ -470,6 +477,7 @@ class DownloadPopover {
     };
     bool open_ = false;
     bool animHeightInitialized_ = false;
+    lg::GlassShineAnchor clearShine_, actionShine_;
     lg::Spring1D clearPress_{0, .15f, .78f};
     lg::Spring1D reveal_{0.0f, 0.27f, 0.56f};
     lg::Spring1D animHeight_{kHeaderHeight + kBottomPadding + kRowHeight, .24f, .86f};
@@ -613,9 +621,9 @@ class DownloadPopover {
     static bool hasPrimaryButton(const Entry &entry) {
         return inProgress(entry) || entry.paused;
     }
-    static void drawCircleAction(const lg::ElementContext &ctx, lg::DrawList &out, lg::Vec2 center, const char *symbol,
+    void drawCircleAction(const lg::ElementContext &ctx, lg::DrawList &out, lg::Vec2 center, const char *symbol,
                                  bool resumeStyle, bool selected, float hovered, float pressed,
-                                 const lg::PopoverTransform &xf, lg::Vec4 clip) {
+                                 const lg::PopoverTransform &xf, lg::Vec4 clip) const {
         constexpr float half = kButtonPointSize * .5f;
         const auto r = xf.rect({center.x - half, center.y - half, kButtonPointSize, kButtonPointSize});
         if (r.w <= 0 || xf.opacity <= 0) return;
@@ -626,6 +634,7 @@ class DownloadPopover {
         auto& face = out.glassOverlay.back();
         face.hoverAmount = ctx.windowActive ? hovered : 0.f;
         face.pressAmount = ctx.windowActive ? pressed : 0.f;
+        if (face.pressAmount > 0) actionShine_.apply(face, r);
         const auto ink = resumeStyle || faceCtx.darkMode ? lg::Vec4::hex(0xffffff) : lg::Vec4::hex(0x333333);
         lg::drawPopoverText(ctx, out, xf, symbol, center.x, center.y, 7.6f, lg::FontWeight::Bold, ink, 1, clip);
     }
@@ -697,6 +706,16 @@ class DownloadPopover {
         if (!body.contains(p)) return -1;
         int index = static_cast<int>((p.y - body.y + scroll_) / kRowHeight);
         return valid(index) ? index : -1;
+    }
+    void trackShine(lg::Vec2 point) {
+        if (pressed_ == ClearHit) {
+            clearShine_.update(clearRect(), point);
+        } else if (pressed_ >= PrimaryBase) {
+            // The hit target has extra padding. Stop the light at the visible disk.
+            const auto hit = pressed_ >= RevealBase ? revealButtonRect(pressed_ - RevealBase)
+                                                    : primaryButtonRect(pressed_ - PrimaryBase);
+            actionShine_.update(hit.inset((kButtonHitSize - kButtonPointSize) * .5f), point);
+        }
     }
     int hit(lg::Vec2 point) const {
         lg::Rect clear = clearRect();

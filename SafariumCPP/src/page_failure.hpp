@@ -1,4 +1,5 @@
 #pragma once
+#include "glass_button_style.hpp"
 
 #include "context_menu.hpp"
 #include "web_engine.hpp"
@@ -28,10 +29,11 @@ public:
 
     void drawError(const lg::ElementContext&, lg::DrawList&, lg::Renderer&,
                    lg::Rect bounds, const std::string& appName = "Safarium") const;
-    void drawBanner(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::Rect bounds) const;
+    void drawBanner(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, lg::Rect bounds);
     PageBannerAction bannerInput(const lg::InputEvent&, lg::Rect bounds);
 
 private:
+    GlassPress glassPress_;
     using Clock = std::chrono::steady_clock;
     enum class Banner { None, CrashReload, Unresponsive };
     enum class Button { None, Dismiss, Reload };

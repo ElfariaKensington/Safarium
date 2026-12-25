@@ -12,6 +12,7 @@
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
 #include "cef_surface_mac.hpp"
+#include "external_open_mac.hpp"
 #include "extension_runtime_mac.hpp"
 #include "include/cef_client.h"
 namespace safarium::extensions { CefRefPtr<CefClient> makeWindowClient(); }
@@ -805,7 +806,14 @@ class SafariumCefApp : public CefApp, public CefBrowserProcessHandler {
 public:
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
 
-    bool OnAlreadyRunningAppRelaunch(CefRefPtr<CefCommandLine>, const CefString&) override {
+    bool OnAlreadyRunningAppRelaunch(CefRefPtr<CefCommandLine> command, const CefString&) override {
+#ifdef __APPLE__
+        CefCommandLine::ArgumentList args;
+        if (command) command->GetArguments(args);
+        std::vector<std::string> urls;
+        for (const auto& arg : args) urls.push_back(arg.ToString());
+        if (openExternalArguments(urls)) return true;
+#endif
         lg::triggerApplicationReopen();
         return true;
     }
@@ -4383,6 +4391,9 @@ private:
     void requestBackgroundSnapshot() {
 #if defined(__APPLE__)
         if (nativeContainer_) {
+            // Native zoom is already composited. Avoid a full JPEG capture
+            // on each scale update and refresh once when the gesture ends.
+            if (pinchInteractionActive_.load()) return;
             // Keep at most one viewport capture in flight through JPEG decode.
             // Collapse any intervening scroll events into one latest-frame read.
             if (backdropCapturePending_) {
@@ -5204,10 +5215,9 @@ public:
     void dragTargetEnter(const lg::DragData& data, int x, int y, uint32_t allowedOps, uint32_t modifiers) override {
         auto b = client_->browser();
         if (!b || !b->GetHost()) return;
-        if (hasNativeChildView()) {
-            client_->setCurrentDragOperation(allowedOps & lg::DragOperation::Copy ? lg::DragOperation::Copy : allowedOps);
-            return;
-        }
+        // Only UpdateDragCursor can confirm that the renderer accepted this drag.
+        client_->setCurrentDragOperation(lg::DragOperation::None);
+        if (hasNativeChildView()) return;
         CefRefPtr<CefDragData> dd = CefDragData::Create();
         if (!dd) return;
         for (const auto& path : data.filePaths) {
@@ -5229,7 +5239,6 @@ public:
         ev.x = x;
         ev.y = y;
         ev.modifiers = modifiers;
-        client_->setCurrentDragOperation(allowedOps & lg::DragOperation::Copy ? lg::DragOperation::Copy : allowedOps);
         b->GetHost()->DragTargetDragEnter(dd, ev, SafariumCefClient::toCefDragOps(allowedOps));
     }
 
@@ -5349,6 +5358,7 @@ public:
                 send(CEF_GESTURE_EVENT_PINCH_END, 1);
                 pinchActive_ = false;
                 client_->setPinchInteractionActive(false);
+                if (hasNativeChildView()) client_->requestBackgroundSnapshot();
             }
             return;
         }

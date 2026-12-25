@@ -251,7 +251,7 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
     if (event.type != InputEvent::Magnify || (!active() && !ctx.mainPane.contains({event.x, event.y}))) return result;
     const bool began = event.phase == ScrollPhase::Began || event.phase == ScrollPhase::MayBegin;
     const bool ended = event.phase == ScrollPhase::Ended || event.phase == ScrollPhase::Cancelled;
-    const float mag = event.magnification;
+    float mag = event.magnification;
     const Vec2 point{event.x, event.y};
     // AppKit may split one held pinch into several magnify sequences.
     // Keep the original card and scale through pauses and reversals.
@@ -276,7 +276,7 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
                     tracker_.resume(excess,time);
                     mode_ = PagePinchMode::ChromiumZoom;
                     beganPassed_ = true;
-                    forward(result,ctx.nativePinchRouting ? mag : excess);
+                    forward(result,excess);
                 } else overshootTick(mag,time,result);
             }
             return result;
@@ -345,8 +345,10 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
             mode_ = PagePinchMode::ChromiumZoom;
             tracker_.begin(scaleFor(ctx));
             tracker_.cumulativeMag = accum_;
-            forward(result, mag);
-            return result;
+            if (!ctx.nativePinchRouting) {
+                forward(result, mag);
+                return result;
+            }
         }
         if (beginOverview) {
             page_ = ctx.fullPage;
@@ -374,14 +376,26 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
             result.refreshPageScale = true;
         }
         const float reported = scaleFor(ctx);
-        const bool crossing = tracker_.inwardCrossing(mag, reported, time);
-        if (!crossing || ctx.nativeInternalPage || ctx.pageConsumesPinchZoom) {
+        if (ctx.nativePinchRouting) {
+            // The compositor multiplies the factors we send. Its asynchronous
+            // viewport report can be several gestures behind on a busy page.
+            // Count each update once, including the first one after Begin.
+            if (reported == 1.f && tracker_.reported > 1.f && mag < 0)
+                tracker_.estimated = 1.f;
+            tracker_.reported = reported;
+            const float next = tracker_.estimated * std::clamp(1.f + mag, .5f, 2.f);
+            tracker_.estimated = std::clamp(next, 1.f, 5.f);
             forward(result, mag);
-            return result;
+            if (next >= 1.f || ctx.nativeInternalPage || ctx.pageConsumesPinchZoom) return result;
+            // Apply only the part below 1x to the elastic surface. Waiting for
+            // another event here loses motion during a fast reversal.
+            mag = next - 1.f;
+        } else {
+            if (!tracker_.inwardCrossing(mag, reported, time) || ctx.nativeInternalPage || ctx.pageConsumesPinchZoom) {
+                forward(result, mag);
+                return result;
+            }
         }
-        // Swift routes the exact floor-crossing event once to the native
-        // widget before starting its sub-1x elastic transform.
-        if (ctx.nativePinchRouting) forward(result, mag);
         resetScaleOnEnd_ = reported > 1.001f;
         mode_ = PagePinchMode::PageOvershoot;
         overshootAccum_ = overshootVelocity_ = 0;
@@ -414,9 +428,8 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
             resetScaleOnEnd_ = false;
             tracker_.resume(excess, time);
             mode_ = PagePinchMode::ChromiumZoom;
-            // A native host receives the original gesture event. A synthetic
-            // page-scale host only needs the portion past the hysteresis band.
-            forward(result, ctx.nativePinchRouting ? mag : excess);
+            // The rest of the update already went into unwinding the spring.
+            forward(result, excess);
             return result;
         }
         if (next >= 0) {

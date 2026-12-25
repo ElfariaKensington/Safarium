@@ -1,4 +1,5 @@
 #pragma once
+#include "glass_button_style.hpp"
 
 #include "browsing_stores.hpp"
 #include "context_menu.hpp"
@@ -25,6 +26,7 @@ public:
     void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const lg::ThemeColors&, lg::Rect bounds);
 
 private:
+    GlassPress glassPress_;
     enum class Button { None, Dismiss, Alerts, Edit, Delete };
     NotifyMeStore* store_ = nullptr;
     std::string url_, selectedId_, pressedId_, error_;

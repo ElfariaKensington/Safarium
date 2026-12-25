@@ -39,7 +39,9 @@ class DefaultToolbarReflection {
             channel(value.w, velocity.w, target.w);
         }
     };
+    uint64_t document_ = 0;
     float lastTime_ = -1.f;
+    bool dark_ = false;
     bool stripDirty_ = false;
     bool colorAnimating_ = false;
     Sample top_, tint_;
@@ -55,15 +57,40 @@ public:
         return result;
     }
 
+    // Rebuilding the scroll strip during zoom must not discard the tint.
+    // A new tab or navigation must never inherit the previous page's color.
+    void beginDocument(uint64_t key) {
+        if (document_ != key) {
+            reset();
+            document_ = key;
+        }
+    }
+    bool active() const { return lastTime_ >= 0; }
+    Color fill() const { return tint_.value; }
+    bool dark() const { return dark_; }
+
     void reset() { lastTime_ = -1.f; colorAnimating_ = stripDirty_ = false; }
     void stripChanged() { stripDirty_ = true; }
     bool animating() const { return stripDirty_ || colorAnimating_; }
 
-    void update(float now, Color& top, Color& fill, const lg::Image& strip,
+    void update(float now, Color& top, const lg::Image& strip,
                 lg::Rect bounds, lg::DrawList& out) {
         const float dt = now - lastTime_;
-        const bool snap = lastTime_ < 0 || dt < 0 || dt > .25f;
-        const float decay = snap ? 0.f : std::exp(-dt / tau);
+        const bool snap = lastTime_ < 0 || dt < 0;
+        // Time asleep before a new sample arrived is not animation time.
+        const float deltaTime = std::clamp(dt, 0.f, 1.f / 30.f);
+        const float decay = snap ? 0.f : std::exp(-deltaTime / tau);
+        // Video and text crossing the top edge often straddle the ink
+        // threshold. Require a small change past it before switching back.
+        auto linear = [](float v) {
+            return v <= .04045f ? v / 12.92f : std::pow((v + .055f) / 1.055f, 2.4f);
+        };
+        auto useDarkAppearance = [&](Color value) {
+            const float luma = .2126f * linear(value.x) + .7152f * linear(value.y) + .0722f * linear(value.z);
+            return luma < (snap ? .18f : dark_ ? .22f : .145f);
+        };
+        const Color fill = tint(top, useDarkAppearance(top));
+
         lastTime_ = now;
         if (snap) {
             top_ = {top};
@@ -71,12 +98,13 @@ public:
             colorAnimating_ = false;
         } else {
             const Color topGoal = top, fillGoal = fill;
-            top_.step(topGoal, dt, decay);
-            tint_.step(fillGoal, dt, decay);
+            top_.step(topGoal, deltaTime, decay);
+            tint_.step(fillGoal, deltaTime, decay);
             colorAnimating_ = !top_.settled(topGoal) || !tint_.settled(fillGoal);
             top = top_.value;
-            fill = tint_.value;
         }
+
+        dark_ = useDarkAppearance(top);
 
         // The 18 pt Gaussian needs only a coarse color field for the
         // transition. At rest the original full-resolution strip draws alone.
@@ -116,7 +144,7 @@ public:
                     s = {target};
                     continue;
                 }
-                s.step(target, dt, decay);
+                s.step(target, deltaTime, decay);
                 const auto& c = s.value;
                 if (std::max({std::abs(c.x-target.x), std::abs(c.y-target.y),
                               std::abs(c.z-target.z)}) <= 1.f)

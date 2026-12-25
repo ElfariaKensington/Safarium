@@ -1,4 +1,5 @@
 #pragma once
+#include "glass_button_style.hpp"
 
 #include "context_menu.hpp"
 #include "browsing_stores.hpp"
@@ -28,6 +29,7 @@ public:
     void resolveError(uint64_t generation, std::string message);
 
 private:
+    GlassPress glassPress_;
     enum class Stage { Edit, Analyzing, Saved };
     enum class Focus { None, Prompt, Interval, Date, Time };
     enum class PressTarget { None, Cancel, Done, Edit, At, Every };

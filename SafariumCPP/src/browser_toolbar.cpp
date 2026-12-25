@@ -934,6 +934,15 @@ Rect BrowserToolbar::distractionButtonRect(Rect pill, bool done) const {
 Rect BrowserToolbar::tabRect(int i) const {
     return i >= first_ && i - first_ < int(slots_.size()) ? slots_[i - first_] : Rect{};
 }
+int BrowserToolbar::tabAt(Vec2 point) const {
+    if (!addressVisible()) return -1;
+    for (int i = first_; i < first_ + visible_ && i < int(tabs.size()); ++i) {
+        const auto r = visualTabRect(i);
+        if (r.w > 0 && r.h > 0 && r.contains(point)) return i;
+    }
+    return -1;
+}
+
 Rect BrowserToolbar::visualTabRect(int index) const {
     if (dragging_ && index != down_.i && index >= first_ && index - first_ < int(dragSlots_.size())) {
         const Rect slot = dragSlots_[index - first_];

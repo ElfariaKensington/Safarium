@@ -1738,7 +1738,8 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     wheel(ScrollPhase::Ended, 0);
     if (!until([&] { return std::abs(pageOffset()) < .01f; })) return fail("Compact bottom stretch did not settle");
     app.executeActiveTabJs("bounceBand.remove();");
-    // Edge sampling selects the dominant color. Keep the light stripe
+    // At the document origin, the toolbar samples across the whole width.
+    // Keep the light stripe
     // distinct from the white canvas so the pull test detects a lost fill.
     app.executeActiveTabJs("const pullFixture = document.createElement('div'); pullFixture.id = 'pullFixture';"
                            "pullFixture.style.cssText='position:fixed;right:18px;top:30px;width:85px;height:40px;"
@@ -1768,6 +1769,29 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     })) {
         std::cerr << "Toolbar band samples " << lightSample << ", " << darkSample << '\n';
         return fail("Timed out waiting for the striped toolbar fixture to paint");
+    }
+    // The same fill must reach from the top of the window to the first
+    // live document pixel, including every fractional position on recoil.
+    auto chromeColor = [&](const DrawList& frame) -> Vec4 {
+        for (const auto& image : frame.images) {
+            if (image.image.width() != 2400 || image.image.height() != int(2 * (800 - gesturePageTop))) continue;
+            for (const auto& rect : frame.backdropRects)
+                if (rect.x == 0.f && rect.y == 0.f && rect.w == 1200.f &&
+                    std::abs(rect.h - image.frame.y) < .01f) return rect.fillColor;
+        }
+        return {};
+    };
+    // The first paint starts the transition. Wait for the width-weighted
+    // color of the three light quarters and one dark quarter at the origin.
+    if (!until([&] {
+        const auto top = chromeColor(draw());
+        const float gray = (3 * lightSample + darkSample) / (4.f * 255.f);
+        return std::abs(top.x - gray) + std::abs(top.y - gray) + std::abs(top.z - gray) < .0005f;
+    })) {
+        const auto top = chromeColor(draw());
+        std::cerr << "Rest color " << top.x << ", " << top.y << ", " << top.z
+                  << " from bands " << lightSample << ", " << darkSample << '\n';
+        return fail("Toolbar did not settle on the striped header color");
     }
     const auto restFrame = draw();
     const auto actionCenter = bar.actionGroup().frame.center();
@@ -1808,17 +1832,6 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         return std::any_of(frame.images.begin(), frame.images.end(), [](const auto& image) {
             return image.frame.y == 0.f && image.style.source.h > 0.f && image.style.source.h <= 2.f;
         });
-    };
-    // The same fill must reach from the top of the window to the first
-    // live document pixel, including every fractional position on recoil.
-    auto chromeColor = [&](const DrawList& frame) -> Vec4 {
-        for (const auto& image : frame.images) {
-            if (image.image.width() != 2400 || image.image.height() != int(2 * (800 - gesturePageTop))) continue;
-            for (const auto& rect : frame.backdropRects)
-                if (rect.x == 0.f && rect.y == 0.f && rect.w == 1200.f &&
-                    std::abs(rect.h - image.frame.y) < .01f) return rect.fillColor;
-        }
-        return {};
     };
     auto difference = [](Vec4 a, Vec4 b) {
         return std::abs(a.x - b.x) + std::abs(a.y - b.y) + std::abs(a.z - b.z);
@@ -2486,6 +2499,26 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     auto start = draw();
     if (!has(start, "Recently Viewed") || !has(start, "Show All") ||
         !has(start, "No trackers prevented in the last 30 days")) return fail("Empty standard Start Page sections");
+    {
+        ClosedTab closed;
+        closed.title = "Closed document";
+        closed.address = "https://example.test/document";
+        bar.recentlyClosed.insert(bar.recentlyClosed.begin(), closed);
+        const auto page = draw();
+        bar.recentlyClosed.erase(bar.recentlyClosed.begin());
+        for (const char* label : {"Edit", "Closed document"}) {
+            const auto text = std::find_if(page.texts.begin(), page.texts.end(),
+                [&](const auto& call) { return call.text == label; });
+            if (text == page.texts.end()) return fail("Missing Start Page action");
+            for (auto* layer : {&page.glassOverlay, &page.glassMain}) {
+                for (const auto& glass : *layer) {
+                    const auto& r = glass.shapes[0];
+                    if (std::abs(r.cx - text->x) < r.hx && std::abs(r.cy - text->y) < r.hy)
+                        return fail("Start Page label covered by glass");
+                }
+            }
+        }
+    }
     auto editContentAnimating = [&] {
         for (int i = 0; i < 90; ++i) {
             app.tick(1.f/120);
@@ -2752,8 +2785,11 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     magnify(ScrollPhase::Began,0);
     magnify(ScrollPhase::Changed,-.02f);
     magnify(ScrollPhase::Changed,-.65f);
-    if (!bar.overviewActive || has(draw(), "Search Tabs"))
+    const auto heldGrid = draw();
+    if (!bar.overviewActive || has(heldGrid, "Search Tabs"))
         return fail("Search Tabs should stay hidden while holding the grid");
+    if (heldGrid.backdrop.style != uint32_t(BackdropStyle::BehindWindowBlur))
+        return fail("Pinching the Start Page into overview disabled window blur");
     magnify(ScrollPhase::Ended,0);
     if (!app.isTabOverviewOpen()) return fail("Inward pinch on Start Page should commit overview");
     for (int i=0;i<20;++i) app.tick(.016f);
@@ -2773,7 +2809,10 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     if (!overviewAddCard(draw())) return fail("Clearing overview search should restore the add-card");
     magnify(ScrollPhase::Began,0);
     magnify(ScrollPhase::Changed,.02f);
-    if (has(draw(), "Search Tabs")) return fail("Spreading the selected card should hide Search Tabs immediately");
+    const auto heldCard = draw();
+    if (has(heldCard, "Search Tabs")) return fail("Spreading the selected card should hide Search Tabs immediately");
+    if (heldCard.backdrop.style != uint32_t(BackdropStyle::BehindWindowBlur))
+        return fail("Spreading the Start Page out of overview disabled window blur");
     magnify(ScrollPhase::Changed,.85f);
     magnify(ScrollPhase::Ended,0);
     if (app.isTabOverviewOpen()) return fail("Outward pinch should exit overview");
@@ -2999,6 +3038,31 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         return fail("History day grouping or initial collapsed state");
     historyView.openHistoryPage();
     if(historyView.toolbar().tabs.size()!=1) return fail("History action did not reuse the existing history tab");
+    {
+        const auto button = std::find_if(history.texts.begin(), history.texts.end(),
+            [](const auto& t) { return t.text == "Clear History..."; });
+        if (button == history.texts.end()) return fail("Missing history clear button");
+        const Vec2 p{button->x,button->y};
+        auto send = [&](InputEvent::Type type, float dx, float dy) {
+            auto e = InputEvent::signal(type);
+            e.x = p.x + dx; e.y = p.y + dy;
+            historyView.onInput(e);
+            historyDraw();
+            std::vector<GlassCmdGPU> pressed;
+            for (const auto& g : history.glassMain)
+                if (g.pressAmount > .5f && g.hdrPressShine > 0) pressed.push_back(g);
+            return pressed;
+        };
+        const auto down = send(InputEvent::MouseDown, 0, 0);
+        const auto edge = send(InputEvent::MouseMove, 90, 0);
+        const auto far = send(InputEvent::MouseMove, 120, 90);
+        if (down.size()!=1 || edge.size()!=1 || far.size()!=1 ||
+            std::abs(edge[0].pointerX - p.x - down[0].shapes[0].hx) > .01f ||
+            edge[0].pointerX!=far[0].pointerX || edge[0].pointerY!=far[0].pointerY)
+            return fail("History drag lost the first exit point or lit the search field");
+        if (!send(InputEvent::MouseUp, 120, 90).empty() || has(history, "Last Hour"))
+            return fail("Outside release retained the press or opened Clear History");
+    }
     if(!historyClick("Search")) return fail("History search field missing");
     auto historyFilter=InputEvent::signal(InputEvent::KeyDown);
     historyFilter.text="Older matching";historyFilter.ch='O';
@@ -3748,6 +3812,57 @@ static int exerciseDropProbe(SafariumApp& app, Renderer& renderer, const std::st
     return 0;
 }
 
+static bool exerciseContentDrops(const fs::path& dir) {
+    auto fail = [](const char* message) { std::cerr << "Content drop: " << message << '\n'; return false; };
+    for (std::string layout : {"compact", "separate", "vertical"}) {
+        SafariumApp app;
+        auto& bar = app.toolbar();
+        app.settingsStore().data().tabLayout = layout;
+        app.setViewport(1200, 800);
+        bar.newTab();
+        auto settle = [&] { for (int i = 0; i < 35; ++i) app.tick(.016f); };
+        settle();
+        auto drop = [&](Vec2 point, const DragData& data) {
+            DragEvent e{};
+            e.x = point.x; e.y = point.y;
+            return app.onDragEntered(e, data) != DragOperation::None && app.onDragPerformed(e, data);
+        };
+        DragData link;
+        link.isLink = true;
+        link.url = "https://example.test/target?x=1#anchor";
+        const Vec2 first = layout == "vertical" ? Vec2{26, 78} :
+            layout == "separate" ? bar.separateTabRect(0).center() : bar.tabRect(0).center();
+        if (!drop(first, link) || bar.selected != 0 || bar.tabs.size() != 2 ||
+            bar.tabs[0].address != link.url || !bar.tabs[1].address.empty())
+            return fail("Dropping on an inactive tab missed the destination");
+        settle();
+        DragData text;
+        text.text = "  https://example.test/address  ";
+        if (!drop(bar.tabRect(0).center(), text) || bar.tabs.size() != 2 ||
+            bar.tabs[0].address != "https://example.test/address")
+            return fail("Address pill did not reuse the tab");
+        if (!drop({1, 2}, link) || bar.tabs.size() != 3 || bar.selected != 0 ||
+            bar.tabs[1].address != link.url || bar.tabs[0].address != "https://example.test/address")
+            return fail("Empty toolbar space must add a background tab");
+        app.selectTab(2);
+        settle();
+        DragData files;
+        files.isFile = true;
+        files.filePaths = {(dir / "one #1.html").string(), (dir / "two.html").string(), (dir / "three.html").string()};
+        if (!drop({580, 400}, files) || bar.tabs.size() != 5 || bar.selected != 2 ||
+            !bar.tabs[2].address.ends_with("/one%20%231.html") ||
+            !bar.tabs[3].address.ends_with("/two.html") || !bar.tabs[4].address.ends_with("/three.html"))
+            return fail("Start Page did not open the first file and preserve the order of the rest");
+        app.openHistoryPage();
+        if (!drop({580, 400}, link) || bar.selected != 2 || bar.tabs.size() != 5 || bar.tabs[2].address != link.url)
+            return fail("History drop did not reuse the current tab");
+        app.setTabOverviewOpen(true, true);
+        if (drop({580, 400}, link) || app.onDragPerformed(DragEvent{}, link) || bar.tabs.size() != 5)
+            return fail("Ignored a blocked drop destination");
+    }
+    return true;
+}
+
 static bool exerciseToolbarDrags(const fs::path& dir) {
     auto profile = std::make_shared<BrowserProfile>();
     for (std::string id : {"first", "second"}) {
@@ -4399,12 +4514,40 @@ static bool exerciseParityRegressions() {
                 }
             }
 
-            // Verify smooth animated Tab Overview -> Start Page backdrop transition (including in Dark Mode):
+            // The native blur must stay visible behind the grid and the moving
+            // Start Page. Check both passes, since an opaque fill can hide live blur.
+            auto overviewTint = [&]() -> float {
+                DrawList dl;
+                app.buildDrawList(dl, renderer);
+                if (dl.backdrop.style != uint32_t(lg::BackdropStyle::BehindWindowBlur)) return -1.f;
+                for (const auto& rc : dl.backdropRects) {
+                    if (rc.w >= 1199.f && rc.h >= 799.f && rc.fillColor.w >= .999f) return -1.f;
+                }
+                for (const auto& rc : dl.uiMainRects) {
+                    if (rc.w >= 1199.f && rc.h >= 650.f) return rc.fillColor.w;
+                }
+                return 0.f;
+            };
             for (bool testDark : {false, true}) {
                 app.setDarkMode(testDark, true);
-                app.selectTab(1); // start from web tab so selecting Start Page card tests cross-tab overview exit too
+                app.selectTab(0);
+                app.setTabOverviewOpen(true, false);
+                float prev = 0.f;
+                for (int frame = 0; frame < 32; ++frame) {
+                    const float tint = overviewTint();
+                    if (tint < prev - .001f || tint >= .999f || (!frame && tint > .001f))
+                        return (std::cerr << "Start Page backdrop interrupted opening Tab Overview\n", 1);
+                    prev = tint;
+                    app.tick(1.f / 120.f);
+                }
+                if (prev <= .1f) return (std::cerr << "Missing Tab Overview tint\n", 1);
+                app.setTabOverviewOpen(false, true);
+                app.selectTab(1);
                 app.setTabOverviewOpen(true, true);
                 app.tick(1.f / 120.f);
+                prev = overviewTint();
+                if (prev <= 0.f || prev >= 1.f)
+                    return (std::cerr << "Overview from web tab lost live backdrop\n", 1);
                 // Click Start Page card (slot 0 in grid):
                 InputEvent cardDown = InputEvent::signal(InputEvent::MouseDown);
                 cardDown.x = 260.f; cardDown.y = 180.f;
@@ -4412,48 +4555,20 @@ static bool exerciseParityRegressions() {
                 cardDown.type = InputEvent::MouseUp;
                 app.onInput(cardDown);
 
-                auto sampleFullBackdropVeil = [&](const DrawList& dl, float& outAlpha, float& outR) -> bool {
-                    for (const auto& rc : dl.backdropRects) {
-                        if (rc.x <= 0.5f && rc.y <= 0.5f && rc.w >= 1199.f && rc.h >= 799.f) {
-                            outAlpha = rc.fillColor.w;
-                            outR = rc.fillColor.x;
-                            return true;
-                        }
-                    }
-                    outAlpha = 0.0f;
-                    outR = 0.875f;
-                    return false;
-                };
-
-                // Step through the 180ms card zoom + 240ms backdrop settle at 120Hz and verify monotonic, non-abrupt fade.
-                float prevVeilAlpha = 1.0f;
-                float maxSingleFrameDrop = 0.0f;
-                int midVeilFrames = 0;
-                for (int frame = 0; frame < 70; ++frame) {
+                int intermediate = 0;
+                for (int frame = 0; frame < 40; ++frame) {
                     app.tick(1.f / 120.f);
-                    DrawList dl;
-                    app.buildDrawList(dl, renderer);
+                    const float tint = overviewTint();
                     if (app.toolbar().navigationGroup().frame.w > 0.05f)
                         return (std::cerr << "Exiting Tab Overview into Start Page falsely popped Back/Forward buttons in!\n", 1);
-                    float veilAlpha = 0.0f, veilR = 0.0f;
-                    sampleFullBackdropVeil(dl, veilAlpha, veilR);
-                    const bool blurActive = dl.backdrop.style == uint32_t(lg::BackdropStyle::BehindWindowBlur);
-                    if (!blurActive)
-                        return (std::cerr << "windowBlur was not pre-warmed/active during Tab Overview -> Start Page exit!\n", 1);
-                    if (veilAlpha > 0.01f && veilR < 0.70f)
-                        return (std::cerr << "Dark backdrop flashed during Tab Overview -> Start Page exit (r=" << veilR << ")!\n", 1);
-                    const float drop = prevVeilAlpha - veilAlpha;
-                    if (drop > maxSingleFrameDrop) maxSingleFrameDrop = drop;
-                    if (veilAlpha > 0.05f && veilAlpha < 0.95f) ++midVeilFrames;
-                    prevVeilAlpha = veilAlpha;
+                    if (tint < 0.f || tint > prev + .001f || prev - tint > .22f)
+                        return (std::cerr << "Start Page backdrop interrupted closing Tab Overview: "
+                                          << prev << " -> " << tint << "\n", 1);
+                    if (tint > .01f && tint < prev) ++intermediate;
+                    prev = tint;
                 }
-                if (midVeilFrames < 8 || maxSingleFrameDrop > 0.22f || prevVeilAlpha > 0.005f) {
-                    std::cerr << "Abrupt or incomplete Start Page backdrop transition (dark=" << testDark
-                              << ", midFrames=" << midVeilFrames
-                              << ", maxDrop=" << maxSingleFrameDrop
-                              << ", endAlpha=" << prevVeilAlpha << ")\n";
-                    return 1;
-                }
+                if (intermediate < 8 || prev > .005f)
+                    return (std::cerr << "Abrupt or incomplete Start Page backdrop transition\n", 1);
             }
             app.setDarkMode(false, true);
 
@@ -6811,7 +6926,13 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
     // Reverse a small positive pinch through 1x, then let the spring return.
     gesture(InputEvent::Magnify, ScrollPhase::Began, 0);
     gesture(InputEvent::Magnify, ScrollPhase::Changed, .01f);
-    for (int i = 0; i < 5; ++i) gesture(InputEvent::Magnify, ScrollPhase::Changed, -.07f);
+    float preceding = 1200.f;
+    for (int i = 0; i < 5; ++i) {
+        const auto rect = gesture(InputEvent::Magnify, ScrollPhase::Changed, -.07f);
+        if (rect.w >= preceding || rect.w < preceding - 50.f)
+            return fail("Overshoot paused or jumped at the native zoom boundary");
+        preceding = rect.w;
+    }
     for (int i = 0; i < 15; ++i) draw();
     const auto small = draw();
     if (small.w <= 0 || small.w > 1150 || small.x <= 0) return fail("Did not enter pinch overshoot");
@@ -6826,8 +6947,18 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
     for (int i = 0; i < 60; ++i) draw();
     if (chrome.y < .7f) return fail("Missing loading screen tint");
     app.executeActiveTabJs("document.body.style.background='linear-gradient(blue,navy)';");
-    for (int i = 0; i < 120 && chrome.z < .7f; ++i) draw();
-    if (chrome.z < .7f || chrome.y > .2f) return fail("Toolbar retained the loading screen tint");
+    bool intermediate = false;
+    for (int i = 0; i < 120 && (chrome.z < .7f || chrome.y > .2f); ++i) {
+        const auto previous = chrome;
+        draw();
+        if (std::abs(chrome.z - previous.z) > .25f) return fail("Toolbar flashed between paints");
+        if (chrome.z > .2f && chrome.z < .7f) intermediate = true;
+    }
+    if (!intermediate || chrome.z < .7f || chrome.y > .2f) {
+        std::cerr << "Toolbar tint " << chrome.x << " " << chrome.y << " " << chrome.z
+                  << " intermediate " << intermediate << '\n';
+        return fail("Toolbar did not fade away from the loading screen tint");
+    }
 
     // A trailing-only snapshot would leave the toolbar unchanged until the
     // animation ended. Confirm both colors appear while still in motion.
@@ -6865,7 +6996,7 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         document.title = 'edge';
     )JS");
     if (!until("edge")) return fail("Missing overscroll fixture");
-    for (int i = 0; i < 125 && std::max(chrome.x, chrome.z) > .09f; ++i) draw();
+    for (int i = 0; i < 125 && std::max(chrome.x,chrome.z) > .09f; ++i) draw();
     if (chrome.x > .09f || chrome.z > .09f) return fail("Missing dark header before overscroll");
     gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 2);
     if (gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 40).y < 70)
@@ -6884,6 +7015,16 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
     app.executeActiveTabJs("document.querySelector('header').style.background = '#eee'; document.body.style.background = 'linear-gradient(#eee,white)'");
     for (int i = 0; i < 100 && chrome.x < .85f; ++i) draw();
     if (chrome.x < .85f) return fail("Toolbar stopped updating after overscroll");
+    DragData data;
+    data.isFile = true;
+    data.filePaths = {(dir / "previous.html").string()};
+    DragEvent event{};
+    event.x = 520;
+    event.y = 320;
+    const auto count = app.toolbar().tabs.size();
+    if (!app.onDragEntered(event, data) || !app.onDragPerformed(event, data) ||
+        !until("previous") || app.toolbar().tabs.size() != count)
+        return fail("Native page swallowed a file or opened it in a new tab");
     return 0;
 }
 
@@ -6979,6 +7120,53 @@ static int exercisePageTransitions(SafariumApp& app, Renderer& renderer, const f
                 return fail("History did not settle on expected page");
         }
     }
+    // Give the offscreen renderer time to respond before releasing. Upload
+    // targets own accepted drops, while plain page space navigates in place.
+    const auto count = bar.tabs.size();
+    DragEvent drop{};
+    drop.x = 480;
+    drop.y = 350;
+    DragData payload;
+    payload.isFile = true;
+    payload.filePaths = {(dir / "1.html").string()};
+    auto performDrop = [&] {
+        if (!app.onDragEntered(drop, payload)) return false;
+        for (int i = 0; i < 12; ++i) {
+            draw();
+            app.onDragUpdated(drop, payload);
+        }
+        return app.onDragPerformed(drop, payload);
+    };
+    auto waitTitle = [&](const char* title) {
+        for (int i = 0; i < 200; ++i) {
+            draw();
+            if (bar.tabs[bar.selected].title == title && !app.isActiveWebLoading())
+                return bar.tabs.size() == count;
+        }
+        return false;
+    };
+    if (!performDrop() || !waitTitle("Page 1")) {
+        std::cerr << "After file drop, tab " << bar.selected << " of " << bar.tabs.size()
+                  << " has title " << bar.tabs[bar.selected].title << "\n";
+        return fail("File drop did not navigate the live tab");
+    }
+    payload = {};
+    payload.isLink = true;
+    payload.url = "file://" + (dir / "2.html").string();
+    if (!performDrop() || !waitTitle("Page 2")) return fail("Link drop did not reuse the live tab");
+    payload = {};
+    payload.isFile = true;
+    app.executeActiveTabJs(R"JS(
+        addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+        addEventListener('drop', e => {
+            e.preventDefault();
+            document.title = 'Received ' + e.dataTransfer.files[0].name;
+        }, {once:true});
+        document.title = 'Drop ready';
+    )JS");
+    payload.filePaths = {(dir / "1.html").string()};
+    if (!waitTitle("Drop ready") || !performDrop() || !waitTitle("Received 1.html"))
+        return fail("Browser took a drop intended for an upload target");
     app.openHistoryPage();
     for (int i = 0; i < 15; ++i) draw();
     if (!capture(draw(), "history")) return fail("History capture");
@@ -7087,7 +7275,7 @@ int main(int argc, char** argv) {
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
     if (argc == 2 && std::string_view(argv[1]) == "--toolbar-drags") {
-        const bool ok = exerciseToolbarDrags(dir);
+        const bool ok = exerciseToolbarDrags(dir) && exerciseContentDrops(dir);
         fs::remove_all(dir);
         return ok ? 0 : 1;
     }

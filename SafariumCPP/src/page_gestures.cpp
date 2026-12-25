@@ -871,8 +871,7 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
     ctx.nativeInternalPage = activeTabIsStartPage() || activeTabIsHistoryPage();
     ctx.pageScale = slot.viewportScale;
     ctx.pageConsumesPinchZoom = slot.viewport.consumesPinch;
-    // SendGestureEvent enters Chromium's gesture compositor. Let its reported
-    // scale reach 1x before applying the source's elastic floor transform.
+    // Only compositor zoom has a predictable scale for each input event.
     ctx.nativePinchRouting = !ctx.pageConsumesPinchZoom;
     ctx.currentOvershootScale = overshoot_.value;
     auto result = pinch_.handle(event,ctx,gestureTime());
@@ -894,29 +893,6 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
                     bp.pinching = true;
                     bp.viewport = slot.viewport;
                     toolbarGlassBacking_.beginPinch(slot.frame, bp);
-                } else if (slot.viewportScale <= 1.001f) {
-                    // Default frosted mode retains its existing CPU zoom snapshot path.
-                    const int width = slot.frame.width(), height = slot.frame.height();
-                    const float ratio = slot.viewport.height > 0 ? height / slot.viewport.height : 2.f;
-                    const auto& history = toolbarHistory_;
-                    const int above = history.slot == slot.slotId && history.navigation == slot.navigationRevision &&
-                        history.width == width && history.height == height && history.strip
-                        ? std::min(history.available, history.strip.height()) : 0;
-                    const size_t stride = size_t(width) * 4;
-                    auto pixels = slot.frame.pixels();
-                    std::vector<uint8_t> joined;
-                    if (above) {
-                        auto strip = history.strip.pixels();
-                        if (strip.size() >= size_t(above) * stride) {
-                            joined.reserve(stride * (above + height));
-                            joined.insert(joined.end(), strip.end() - above * stride, strip.end());
-                            joined.insert(joined.end(), pixels.begin(), pixels.end());
-                            pixels = std::span<const uint8_t>(joined);
-                        }
-                    }
-                    toolbarZoomSource_ = {slot.slotId, slot.navigationRevision, zoomPercent_,
-                        slot.viewport.x, slot.viewport.y - above / ratio, ratio,
-                        Image::fromPixels(width, height + above, pixels, PixelFormat::PremultipliedRGBA8)};
                 }
             }
             // AppKit's native view ignores mayBegin, and a begin primes the

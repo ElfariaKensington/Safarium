@@ -528,7 +528,9 @@ void AISettingsPane::draw(const ElementContext& c, DrawList& out, Renderer& rend
         auto field = [&](const char* title, Rect& rect, TextEditState& editor, int id, const char* placeholder) {
             labelAt(title, y);
             rect = {ctrl, y, w, 24.f};
-            drawTextField(c, out, renderer, tc, rect, editor, placeholder, form.focus == id,
+            auto editing = c;
+            editing.pointerDown &= editor.mouseSelecting;
+            drawTextField(editing, out, renderer, tc, rect, editor, placeholder, form.focus == id,
                           {}, -1, 7, -1, -1, 1, true, "", &config);
             y += 34.f;
         };

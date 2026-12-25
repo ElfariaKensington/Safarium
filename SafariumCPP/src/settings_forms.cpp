@@ -1,4 +1,7 @@
 #include "safarium_app.hpp"
+#ifdef __APPLE__
+#include "external_open_mac.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -266,9 +269,24 @@ void SafariumApp::configureSettingsForms() {
     };
     styleBtn(settingsUI_.setDefaultBtn, "Set Default…");
     settingsUI_.setDefaultBtn.config.onClick = [this] {
-        (void)this;
 #ifdef __APPLE__
-        openSystemTarget("x-apple.systempreferences:com.apple.Desktop-Settings.extension", nullptr);
+        if (settingsUI_.defaultBrowserPending || settingsUI_.defaultBrowser) return;
+        settingsUI_.defaultBrowserPending = true;
+        requestDefaultBrowser([weak = profile_->settingsWindow](std::string error) {
+            auto window = weak.lock();
+            if (!window) return;
+            auto& ui = window->settingsUI_;
+            ui.defaultBrowserPending = false;
+            ui.defaultBrowser = isDefaultBrowser();
+            if (!error.empty() && !ui.defaultBrowser) {
+                AlertOptions opts;
+                opts.headline = "The default browser was not changed";
+                opts.informativeText = error;
+                opts.actions = {{1, "OK", AlertActionRole::Default}};
+                ui.helpAlert.present(std::move(opts), [](AlertResult) {});
+            }
+            window->wakeDisplay();
+        });
 #else
         AlertOptions opts;
         opts.severity = AlertSeverity::Informational;
@@ -519,14 +537,16 @@ void SafariumApp::layoutSettingsForms(Rect sheet) {
             return item == std::end(openOptions) ? 1 : int(item - std::begin(openOptions)) + 1;
         };
         const std::string appName = prefs.effectiveAppName();
-        const std::string defText = appName + " is not your default web browser.";
+        const std::string defText = appName + (settingsUI_.defaultBrowser
+            ? " is your default web browser." : " is not your default web browser.");
         const float defTextW = rendererRef_
             ? rendererRef_->measureTextWidth(defText, 13.f, FontWeight::Regular)
             : float(defText.size()) * 6.8f;
         const float defBtnW = btnWidth(rendererRef_, "Set Default…", 104.f);
         const float totalDefW = defTextW + 12.f + defBtnW;
-        settingsUI_.setDefaultBtn.frame = {sheet.center().x - totalDefW * .5f + defTextW + 12.f,
-                                           sheet.y + 114.f, defBtnW, 24.f};
+        settingsUI_.setDefaultBtn.setEnabled(!settingsUI_.defaultBrowser && !settingsUI_.defaultBrowserPending);
+        settingsUI_.setDefaultBtn.frame = settingsUI_.defaultBrowser ? Rect{} :
+            Rect{sheet.center().x - totalDefW * .5f + defTextW + 12.f, sheet.y + 114.f, defBtnW, 24.f};
 
         const int dlOpt = downloadOption(prefs.downloadsLocation);
         if (settingsDownloadsPopup_.contextMenu.items.size() > 3) {
@@ -695,7 +715,7 @@ bool SafariumApp::settingsFormsInput(const InputEvent& event, const ElementConte
                           &settingsUI_.removeDownloadsPopup, &settingsUI_.appIconPopup,
                           &settingsUI_.appNamePopup})) return true;
         if (settingsHomepage_.input(event, time_)) return true;
-        if (settingsUI_.setDefaultBtn.input(event)) return true;
+        if (!settingsUI_.defaultBrowser && settingsUI_.setDefaultBtn.input(event)) return true;
         if (settingsUI_.setHomepageBtn.input(event)) return true;
         if (settingsUI_.openSafeFilesCheck.input(event)) return true;
     } else if (settingsTab_ == 1) {
@@ -763,11 +783,12 @@ void SafariumApp::drawSettingsForms(const ElementContext& ctx, DrawList& out, co
 
     if (settingsTab_ == 0) {
         // Default browser centered row
-        const std::string defText = appName + " is not your default web browser.";
-        putTextCmd(ctx, out, defText, settingsUI_.setDefaultBtn.frame.x - 12.f,
-                   settingsUI_.setDefaultBtn.frame.center().y, 13.f, FontWeight::Regular,
-                   colors.textPrimary, 2, 2);
-        settingsUI_.setDefaultBtn.draw(ctx, out);
+        const std::string defText = appName + (settingsUI_.defaultBrowser
+            ? " is your default web browser." : " is not your default web browser.");
+        const bool current = settingsUI_.defaultBrowser;
+        putTextCmd(ctx, out, defText, current ? sheet.center().x : settingsUI_.setDefaultBtn.frame.x - 12.f,
+                   sheet.y + 126.f, 13.f, FontWeight::Regular, colors.textPrimary, current ? 1 : 2, 2);
+        if (!current) settingsUI_.setDefaultBtn.draw(ctx, out);
 
         label(166.f, appName + " opens with:");
         label(200.f, "New windows open with:");

@@ -59,6 +59,8 @@ inline void drawSettingsGlassPanel(const lg::ElementContext& ctx, lg::DrawList& 
 // Shared settings and Privacy Report controls use the interactive LiquidGlassCPP surfaces.
 struct SettingsUIState {
     // General pane (0)
+    bool defaultBrowser = false;
+    bool defaultBrowserPending = false;
     lg::GlassButton setDefaultBtn{};
     lg::GlassButton setHomepageBtn{};
     lg::PopUpButton removeHistoryPopup{};
