@@ -1752,6 +1752,22 @@ public:
     void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int message_id, bool success,
                                 const void* result, size_t result_size) override {
 #if defined(__APPLE__)
+        finishNativeSnapshot(browser, message_id, success, result, result_size);
+#else
+        (void)browser; (void)message_id; (void)success; (void)result; (void)result_size;
+#endif
+    }
+
+#if defined(__APPLE__)
+    // Navigation can discard a pending capture without a reply. Complete
+    // its waiters and let the queued capture run for the new document.
+    void expireNativeSnapshot() {
+        if (pendingSnapshotCmdId_ && std::chrono::steady_clock::now() >= snapshotDeadline_)
+            finishNativeSnapshot(browser(), pendingSnapshotCmdId_, false, nullptr, 0);
+    }
+
+    void finishNativeSnapshot(CefRefPtr<CefBrowser> browser, int message_id, bool success,
+                              const void* result, size_t result_size) {
         std::vector<WebTab::LiveFrameCallback> waiters;
         bool queuedFollowUp = false;
         bool rehideAfterCapture = false;
@@ -1842,12 +1858,8 @@ public:
                 }
             });
         });
-#else
-        (void)browser; (void)message_id; (void)success; (void)result; (void)result_size;
-#endif
     }
 
-#if defined(__APPLE__)
     void watchNativePaints(CefRefPtr<CefBrowser> browser, bool active) {
         active = active && !nativeFullscreen_;
         if (!nativeContainer_ || watchNativePaints_ == active || !browser || !browser->GetHost()) return;
@@ -1938,6 +1950,7 @@ public:
                 std::lock_guard<std::mutex> lk(self->mu_);
                 if (id > 0) {
                     self->pendingSnapshotCmdId_ = id;
+                    self->snapshotDeadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
                 } else {
                     self->snapshotInFlight_ = false;
                     if (needTempUnhide) self->nativeTempUnhidden_ = false;
@@ -4482,6 +4495,7 @@ private:
     uint64_t nativePageRevision_ = 0;
     CefRefPtr<CefRegistration> snapshotObserverReg_;
     int pendingSnapshotCmdId_ = 0;
+    std::chrono::steady_clock::time_point snapshotDeadline_{};
     bool watchNativePaints_ = false;
     bool nativeFullscreen_ = false;
     bool paintRefreshPending_ = false;
@@ -5295,7 +5309,12 @@ public:
         if (id > 0) replies_->add(id,std::move(done));
         else done({});
     }
-    void expirePageRequests() override { if (replies_) replies_->expire(); }
+    void expirePageRequests() override {
+        if (replies_) replies_->expire();
+#if defined(__APPLE__)
+        client_->expireNativeSnapshot();
+#endif
+    }
 
     void setPageScale(float scale) override {
         if (auto b = client_->browser()) {

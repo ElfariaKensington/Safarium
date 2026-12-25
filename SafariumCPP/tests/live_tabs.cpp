@@ -6691,6 +6691,94 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         std::cerr << "Expected " << expected << ", saw " << title() << '\n';
         return false;
     };
+    auto gesture = [&](InputEvent::Type type, ScrollPhase phase, float value) {
+        auto e = InputEvent::signal(type);
+        e.x = 630; e.y = 590; e.precise = true; e.phase = phase;
+        if (type == InputEvent::Magnify) e.magnification = value;
+        else e.dx = value;
+        app.onInput(e);
+        if (type == InputEvent::Scroll && phase == ScrollPhase::Began) {
+            // Check the first presentation before pumping async screenshot replies.
+            DrawList frame;
+            app.buildDrawList(frame, renderer);
+            return frame.underlayPunchoutRect;
+        }
+        return draw();
+    };
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "history") {
+        // History can commit while an SPA still paints the departing view. A
+        // progress strip and an updated URL do not mean the destination is ready.
+        const auto spa = dir / "history.html";
+        std::ofstream(spa) << R"HTML(<!doctype html><title>list</title>
+            <style>
+                body { margin:0; height:100vh; background:repeating-linear-gradient(white 0 30px, #ccc 30px 44px) }
+                .detail { background:linear-gradient(110deg,#fff,#eee) }
+                .loading::before { content:""; position:fixed; inset:0 0 auto; height:3px; background:#2684ff }
+            </style>
+            <body class="loading"><script>
+            addEventListener('popstate', () => {
+                const back = !location.hash;
+                document.title = 'pending';
+                document.body.classList.add('loading');
+                setTimeout(() => {
+                    document.body.className = back ? '' : 'detail';
+                    document.title = back ? 'list' : 'detail';
+                }, 1100);
+            });
+            </script>)HTML";
+        app.navigateActiveTab("file://" + spa.string());
+        if (!until("list")) return fail("List did not load");
+        // The native child can report its new title before its first capture.
+        int neutralFrames = 0;
+        for (int i = 0; i < 180 && neutralFrames < 8; ++i) {
+            draw();
+            neutralFrames = chrome.x > .9f && chrome.y > .9f && chrome.z > .9f ? neutralFrames + 1 : 0;
+        }
+        if (neutralFrames < 8) {
+            std::cerr << "List tint " << chrome.x << " " << chrome.y << " " << chrome.z << '\n';
+            return fail("A thin progress strip tinted the toolbar");
+        }
+        // Chromium can skip script-created entries without user activation.
+        auto activate = InputEvent::signal(InputEvent::MouseDown);
+        activate.x = activate.y = 300;
+        app.onInput(activate);
+        activate.type = InputEvent::MouseUp;
+        app.onInput(activate);
+        app.executeActiveTabJs(R"JS(
+            history.pushState({}, '', '#detail');
+            document.body.className = 'detail';
+            document.title = 'detail';
+        )JS");
+        if (!until("detail")) return fail("Detail view did not load");
+        for (int i = 0; i < 35; ++i) draw();
+        for (int direction : {1, -1}) {
+            gesture(InputEvent::Scroll, ScrollPhase::Began, direction * 80);
+            gesture(InputEvent::Scroll, ScrollPhase::Changed, direction * 650);
+            gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+            bool pending = false, revealed = false;
+            int updatedFrames = 0;
+            for (int i = 0; i < 300; ++i) {
+                const auto live = draw().w > 0;
+                if (title() == "pending") {
+                    pending = true;
+                    if (live) return fail("Swipe exposed departing content after the SPA history commit");
+                } else if (pending && title() == (direction > 0 ? "list" : "detail")) {
+                    if (live) {
+                        revealed = true;
+                        break;
+                    }
+                    if (++updatedFrames > 40) return fail("Swipe kept the snapshot over an updated SPA view");
+                }
+            }
+            if (!pending || !revealed) {
+                std::cerr << "Direction " << direction << " saw pending " << pending << " title " << title()
+                          << " URL " << app.toolbar().tabs.at(app.toolbar().selected).address << '\n';
+                return fail("Swipe did not hand off to the updated SPA view");
+            }
+        }
+        return 0;
+    }
+
     for (auto name : {"previous", "loading"}) {
         auto file = dir / (std::string(name) + ".html");
         std::ofstream(file) << "<!doctype html><title>" << name << "</title>"
@@ -6708,20 +6796,6 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         });
     )JS");
     if (!until("running")) return fail("Live update missing");
-    auto gesture = [&](InputEvent::Type type, ScrollPhase phase, float value) {
-        auto e = InputEvent::signal(type);
-        e.x = 630; e.y = 590; e.precise = true; e.phase = phase;
-        if (type == InputEvent::Magnify) e.magnification = value;
-        else e.dx = value;
-        app.onInput(e);
-        if (type == InputEvent::Scroll && phase == ScrollPhase::Began) {
-            // Check the first presentation before pumping async screenshot replies.
-            DrawList frame;
-            app.buildDrawList(frame, renderer);
-            return frame.underlayPunchoutRect;
-        }
-        return draw();
-    };
     auto drag = gesture(InputEvent::Scroll, ScrollPhase::Began, 140);
     if (drag.x < 100 || drag.w < 950 || drag.right() != 1200)
         return fail("Back drag replaced live content with a stale preview");

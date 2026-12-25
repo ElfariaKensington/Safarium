@@ -53,6 +53,7 @@ public:
     void cancelImmediately();
     void finishTransitionRevealIfNeeded();
     void revealCommittedSnapshot();
+    void waitForPageUpdate();
 
 private:
     enum class State { idle, tracking, animating };

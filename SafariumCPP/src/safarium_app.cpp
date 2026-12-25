@@ -163,6 +163,8 @@ uint64_t slotTopEdgeKey(const SafariumApp* app, uint64_t slotId, uint64_t navRev
     return (reinterpret_cast<uintptr_t>(app) * 11400714819323198485ull) ^ (slotId << 16) ^ (navRevision & 0xFFFFull);
 }
 
+// Sample below the first few points where pages draw thin loading strips.
+constexpr int toolbarSampleInset = 8;
 Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f,
                      int dirtyMinY = 0, uint64_t slotKey = 0,
                      bool allowCachedDuringGesture = false,
@@ -210,8 +212,9 @@ Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f,
     int count = 0;
     Vec4 allSum{};
     float allChromaSq = 0.f;
+    const int firstRow = height >= toolbarSampleInset + rows ? toolbarSampleInset : 0;
     for (int y = 0; y < rows; ++y) {
-        const int row = std::min((2 * y + 1) * height / (2 * rows), height - 1);
+        const int row = firstRow + (2 * y + 1) * (height - firstRow) / (2 * rows);
         for (int x = 0; x < columns; ++x) {
             const int column = std::min((2 * x + 1) * width / (2 * columns), width - 1);
             const size_t i = (size_t(row) * size_t(width) + size_t(column)) * 4u;
@@ -272,8 +275,8 @@ Vec4 webTopEdgeColor(const Image& frame, Vec4 background, float pull = 0.f,
     return lerpVec4(background, sampled, (1.f - mixed) * (1.f - reveal));
 }
 
-// At the document origin there are no scroll rows above the header. Sample
-// its first four points locally, before navigation labels and search fields.
+// At the document origin, sample below thin loading strips but above the
+// header's navigation labels and search fields.
 // Keep a small color profile instead of extending individual glyph pixels.
 Vec4 documentTopColors(const uint8_t* page, int width, int rows, Vec4 canvas,
                        float pull, Image& colors) {
@@ -287,7 +290,7 @@ Vec4 documentTopColors(const uint8_t* page, int width, int rows, Vec4 canvas,
         uint8_t channels[3][5];
         for (int i = 0; i < 5; ++i) {
             const int sx = ((10*x + 2*i + 1) * width) / (10 * columns);
-            const int sy = std::min(rows - 1, 2 + i);
+            const int sy = std::min(rows - 1, toolbarSampleInset + i);
             const auto* pixel = page + (size_t(sy) * width + sx) * 4;
             const float a = pixel[3] / 255.f;
             const float base[3] = {canvas.x * 255.f, canvas.y * 255.f, canvas.z * 255.f};

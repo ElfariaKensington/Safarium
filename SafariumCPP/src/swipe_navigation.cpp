@@ -66,6 +66,12 @@ void SwipeNavigationController::finishTransitionRevealIfNeeded() {
     holdRemaining_ = fadeRemaining_ = 0;
 }
 
+void SwipeNavigationController::waitForPageUpdate() {
+    // A same-document history change can precede an asynchronous view update.
+    // Set this once at commit so continuing paints cannot extend it forever.
+    if (isHoldingCommittedSnapshot()) holdRemaining_ = 2.5f;
+}
+
 void SwipeNavigationController::revealCommittedSnapshot() {
     // Like Swift, swap on the destination paint. Only a timeout fades
     // the overlay, so the cached and live documents never ghost together.

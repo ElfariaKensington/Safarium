@@ -4,6 +4,7 @@
 #include "web_scroller_mac.hpp"
 #endif
 #include <algorithm>
+#include <array>
 #include <chrono>
 
 namespace safarium {
@@ -11,6 +12,46 @@ using namespace lg;
 namespace {
 double gestureTime() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Compare broad regions, ignoring small repaints such as a progress strip,
+// spinner or scrollbar. A new paint can still be the departing SPA view.
+bool stillShowsSource(const Image& live, const Image& source, const Image& destination) {
+    if (!live || !source || !destination) return false;
+    const auto a = source.pixels(), b = destination.pixels(), current = live.pixels();
+    if (a.empty() || b.empty() || current.empty()) return false;
+    constexpr int columns = 32, rows = 24, samples = 5;
+    auto region = [&](const Image& image, std::span<const uint8_t> pixels, int x, int y) {
+        std::array<int, 3> sum{};
+        for (int j = 0; j < samples; ++j) {
+            const int sy = ((y * samples + j) * 2 + 1) * image.height() / (2 * rows * samples);
+            for (int i = 0; i < samples; ++i) {
+                const int sx = ((x * samples + i) * 2 + 1) * image.width() / (2 * columns * samples);
+                const auto offset = (size_t(sy) * image.width() + sx) * 4;
+                for (int c = 0; c < 3; ++c) sum[c] += pixels[offset + c];
+            }
+        }
+        return sum;
+    };
+    // Compare only areas that distinguish the two pages. Require a clear
+    // preference for the old view so dynamic or identical pages can resume.
+    int fromSource = 0, fromDestination = 0, changedRegions = 0;
+    for (int y = 1; y < rows; ++y) {
+        for (int x = 0; x < columns; ++x) {
+            const auto old = region(source, a, x, y);
+            const auto target = region(destination, b, x, y);
+            const auto now = region(live, current, x, y);
+            bool changed = false;
+            for (int c = 0; c < 3; ++c) {
+                if (std::abs(old[c] - target[c]) < 5 * samples * samples) continue;
+                changed = true;
+                fromSource += std::abs(now[c] - old[c]);
+                fromDestination += std::abs(now[c] - target[c]);
+            }
+            if (changed) ++changedRegions;
+        }
+    }
+    return changedRegions >= 8 && fromSource * 3 < fromDestination * 2;
 }
 #ifdef _WIN32
 // The Win32 host normalizes a wheel detent to 40 points. The browser
@@ -167,7 +208,12 @@ void SafariumApp::rememberFrame(WebTabSlot& slot) {
 void SafariumApp::revealSwipeIfReady(const WebTabSlot& slot) {
     if (!swipe_.isHoldingCommittedSnapshot() || slot.slotId != swipeDestination_.slot ||
         slot.entryId != swipeDestination_.entry || slot.isLoading || !slot.frame) return;
-    if (isMeaningfulThumbnailFrame(slot.frame)) swipe_.revealCommittedSnapshot();
+    if (!isMeaningfulThumbnailFrame(slot.frame)) return;
+    for (const auto& source : snapshots_) {
+        if (source.slot == slot.slotId && source.entry == swipeSourceEntry_ &&
+            stillShowsSource(slot.frame, source.image, swipeDestination_.image)) return;
+    }
+    swipe_.revealCommittedSnapshot();
 }
 
 void SafariumApp::syncPageScroll(const WebTabSlot& slot, bool fresh) {
@@ -185,6 +231,21 @@ void SafariumApp::loadingChanged(bool loading) {
 
 void SafariumApp::stepScroll() {
     const auto now = gestureTime();
+#ifdef __APPLE__
+    // Native CEF paints under the preview. Same-document history changes
+    // need not emit a load-end, viewport or layer-tree update.
+    if (swipe_.isHoldingCommittedSnapshot() && time_ >= swipeNextCapture_ &&
+        bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+        auto& current = webTabs_[bar_.selected];
+        swipeNextCapture_ = time_ + .15f;
+        if (current.slotId == swipeDestination_.slot && current.tab && current.tab->hasNativeChildView() &&
+            !current.isLoading) {
+            if (current.entryId != swipeDestination_.entry && current.url == swipeDestination_.url)
+                updateNavigationEntries(current);
+            if (current.entryId == swipeDestination_.entry) current.tab->requestBackgroundSnapshot();
+        }
+    }
+#endif
     if (activeTabIsStartPage()) {
         elastic_.reducedMotion = prefersReducedMotion();
         elastic_.updateMetrics({.scrollY = startScroll_.offset().y,
@@ -523,6 +584,10 @@ void SafariumApp::configureGestures() {
             return;
         }
         const bool cached = swipeDestination_.entry && swipeDestination_.image;
+        swipeSourceEntry_ = cached && bar_.selected >= 0 && bar_.selected < int(webTabs_.size())
+            ? webTabs_[bar_.selected].entryId : 0;
+        swipeNextCapture_ = time_ + .06f;
+        if (swipeSourceEntry_) swipe_.waitForPageUpdate();
         stepHistory(direction == SwipeDirection::forward);
         if (!cached || activeTabIsStartPage() || activeTabIsHistoryPage())
             swipe_.finishTransitionRevealIfNeeded();

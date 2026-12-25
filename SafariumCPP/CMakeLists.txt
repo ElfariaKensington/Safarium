@@ -576,6 +576,10 @@ if(BUILD_TESTING)
             set_tests_properties(SafariumNativeGestureTests PROPERTIES TIMEOUT 35
                 ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=1"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumNativeHistoryTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumNativeHistoryTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=history"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumPageTransitionTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumPageTransitionTests PROPERTIES TIMEOUT 35
                 ENVIRONMENT "SAFARIUM_TEST_TRANSITIONS=1"

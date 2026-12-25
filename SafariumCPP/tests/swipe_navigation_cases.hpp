@@ -98,6 +98,10 @@ inline void runSwipeNavigationTests() {
           !swipe.isTrackingOrAnimating() && swipe.isHoldingCommittedSnapshot(),
           "Commit exactly once and hold snapshot for destination paint");
     check(scroll(20, 0, 1.3, Phase::MomentumChanged), "Residual momentum stays owned after commit");
+    swipe.waitForPageUpdate();
+    swipe.tick(1.1f);
+    check(swipe.isHoldingCommittedSnapshot() && swipe.visuals()->opacity == 1,
+          "Delayed same-document updates keep the preview opaque");
     swipe.revealCommittedSnapshot();
     check(!swipe.visuals() && !swipe.isHoldingCommittedSnapshot(),
           "Destination paint replaces the snapshot in the same frame");

@@ -677,6 +677,8 @@ private:
     void drawNativePreview(NativePreview, lg::ElementContext, lg::DrawList&, lg::Renderer&);
     std::vector<PageSnapshot> snapshots_;
     PageSnapshot swipeDestination_{};
+    int swipeSourceEntry_ = 0;
+    float swipeNextCapture_ = 0;
     uint64_t swipeSourceRevision_ = 0;
     lg::Image swipeShadowImage_;
     void resetGestures(bool preserveRefresh = false);
