@@ -46,8 +46,7 @@ bool SwipeNavigationController::isHoldingCommittedSnapshot() const {
 void SwipeNavigationController::clearTouch() {
     directTouchActive_ = false;
     gestureBlocked_ = false;
-    accumulatedX_ = 0;
-    accumulatedAbsY_ = 0;
+    accumulatedX_ = accumulatedY_ = travel_ = 0;
 }
 
 void SwipeNavigationController::cancelImmediately() {
@@ -81,6 +80,16 @@ void SwipeNavigationController::revealCommittedSnapshot() {
 bool SwipeNavigationController::canNavigate(Direction direction) const {
     const auto& available = direction == Direction::back ? canGoBack : canGoForward;
     return available && available();
+}
+
+bool SwipeNavigationController::horizontalIntent() const {
+    const float x = std::abs(accumulatedX_);
+    return x >= horizontalStartThreshold && x >= std::abs(accumulatedY_) * horizontalDominanceRatio;
+}
+
+bool SwipeNavigationController::awaitingDirection() const {
+    return directTouchActive_ && !gestureBlocked_ && state_ == State::idle && !committedDirection_ &&
+           !useCompositorOverscrollStart && (canNavigate(Direction::back) || canNavigate(Direction::forward));
 }
 
 bool SwipeNavigationController::beginSwipe(Direction direction, float initialDelta, double timestamp) {
@@ -156,19 +165,19 @@ bool SwipeNavigationController::input(const lg::InputEvent& event, double timest
     }
 
     if (gestureBlocked_ || (phase != Phase::Began && phase != Phase::Changed)) return false;
-    const float dx = event.dx, dy = event.dy;
-    accumulatedX_ += dx;
-    accumulatedAbsY_ += std::abs(dy);
-
-    if (accumulatedAbsY_ >= verticalHardLockDistance ||
-        (accumulatedAbsY_ >= verticalLockDistance && std::abs(accumulatedX_) <= accumulatedAbsY_ * 1.6f) ||
-        (std::abs(dy) > 2.5f && std::abs(dy) > std::abs(dx) * .9f)) {
-        gestureBlocked_ = true;
+    // Decide from net movement. Small corrections cancel out and a fast,
+    // slanted swipe can cross both distance thresholds in one event.
+    accumulatedX_ += event.dx;
+    accumulatedY_ += event.dy;
+    travel_ += std::abs(event.dx) + std::abs(event.dy);
+    if (!horizontalIntent()) {
+        const float y = std::abs(accumulatedY_);
+        // Give an undecided diagonal a little more room than a vertical
+        // scroll. Bound the wait even when the fingers keep reversing.
+        if ((y >= verticalLockDistance && y >= std::abs(accumulatedX_)) ||
+            y >= diagonalLockDistance || travel_ >= 24.f) gestureBlocked_ = true;
         return false;
     }
-    if (std::abs(accumulatedX_) < horizontalStartThreshold ||
-        std::abs(accumulatedX_) <= accumulatedAbsY_ * horizontalDominanceRatio ||
-        std::abs(dx) < std::abs(dy)) return false;
     if (useCompositorOverscrollStart && !recognizedSwipe) return false;
 
     const auto direction = accumulatedX_ > 0 ? Direction::back : Direction::forward;
@@ -182,11 +191,7 @@ bool SwipeNavigationController::input(const lg::InputEvent& event, double timest
 void SwipeNavigationController::handleCompositorHorizontalOverscroll(float accumulatedX, float deltaX, double timestamp) {
     if (!useCompositorOverscrollStart || !directTouchActive_ || gestureBlocked_ || state_ != State::idle) return;
     const float signal = std::abs(accumulatedX) >= std::abs(deltaX) ? accumulatedX : deltaX;
-    if (std::abs(signal) < horizontalStartThreshold ||
-        accumulatedAbsY_ >= verticalHardLockDistance ||
-        std::abs(accumulatedX_) < horizontalStartThreshold ||
-        std::abs(accumulatedX_) <= accumulatedAbsY_ * horizontalDominanceRatio ||
-        signal * accumulatedX_ <= 0) return;
+    if (std::abs(signal) < horizontalStartThreshold || !horizontalIntent() || signal * accumulatedX_ <= 0) return;
     const auto direction = signal > 0 ? Direction::back : Direction::forward;
     if (!canNavigate(direction)) {
         gestureBlocked_ = true;

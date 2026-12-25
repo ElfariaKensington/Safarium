@@ -654,6 +654,7 @@ private:
     void loadingChanged(bool loading);
     void webGlide(int direction, bool repeat, float x, float y, bool line);
     SwipeNavigationController swipe_;
+    std::optional<lg::InputEvent> deferredScroll_;
     PageOvershootSpring overshoot_;
     lg::Vec2 overshootAnchor_{};
     bool interactiveOverview_ = false;
@@ -1066,6 +1067,13 @@ private:
         float x = 0, y = 0, pixelsPerCSS = 1;
         lg::Image page;
     } toolbarZoomSource_;
+    struct ToolbarEdgeColor {
+        uint64_t slot = 0, navigation = 0;
+        lg::Vec4 displayed{};
+        bool displaced = false;
+        uint64_t lastDisplacedPaint = 0;
+        float refreshDeadline = 0;
+    } toolbarEdge_;
     ToolbarGlassBacking toolbarGlassBacking_;
     std::mutex pendingNewTabMu_;
     struct PageOpen { uint64_t opener; std::string url; OpenDisposition disposition; };

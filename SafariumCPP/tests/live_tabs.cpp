@@ -6691,9 +6691,10 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         std::cerr << "Expected " << expected << ", saw " << title() << '\n';
         return false;
     };
-    auto gesture = [&](InputEvent::Type type, ScrollPhase phase, float value) {
+    auto gesture = [&](InputEvent::Type type, ScrollPhase phase, float value, float dy = 0) {
         auto e = InputEvent::signal(type);
         e.x = 630; e.y = 590; e.precise = true; e.phase = phase;
+        e.dy = dy;
         if (type == InputEvent::Magnify) e.magnification = value;
         else e.dx = value;
         app.onInput(e);
@@ -6752,7 +6753,11 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         if (!until("detail")) return fail("Detail view did not load");
         for (int i = 0; i < 35; ++i) draw();
         for (int direction : {1, -1}) {
-            gesture(InputEvent::Scroll, ScrollPhase::Began, direction * 80);
+            // At the top edge, initial finger drift must not start a pull
+            // before the slanted Back or Forward gesture becomes clear.
+            gesture(InputEvent::Scroll, ScrollPhase::Began, direction, 3);
+            gesture(InputEvent::Scroll, ScrollPhase::Changed, direction * 5, -1);
+            gesture(InputEvent::Scroll, ScrollPhase::Changed, direction * 15, 10);
             gesture(InputEvent::Scroll, ScrollPhase::Changed, direction * 650);
             gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
             bool pending = false, revealed = false;
@@ -6851,6 +6856,34 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         std::cerr << "Toolbar transitions " << changes << ", page state " << title() << '\n';
         return fail("Toolbar stopped repainting during scroll");
     }
+    // A fixed dark header over a white canvas can produce a transient
+    // canvas-colored capture when the native child moves down at the edge.
+    app.executeActiveTabJs(R"JS(
+        scrollTo(0, 0);
+        document.body.style.background = 'white';
+        document.body.innerHTML = '<header style="position:fixed;inset:0 0 auto;height:60px;background:#111"></header>';
+        document.title = 'edge';
+    )JS");
+    if (!until("edge")) return fail("Missing overscroll fixture");
+    for (int i = 0; i < 125 && std::max(chrome.x, chrome.z) > .09f; ++i) draw();
+    if (chrome.x > .09f || chrome.z > .09f) return fail("Missing dark header before overscroll");
+    gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 2);
+    if (gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 40).y < 70)
+        return fail("Small vertical start failed to reach pull-to-refresh");
+    app.executeActiveTabJs("document.querySelector('header').style.top = '26px'; document.body.style.background = '#fafafa'");
+    for (int i = 0; i < 25; ++i) {
+        draw();
+        if (chrome.x > .1f || chrome.z > .1f) return fail("Canvas replaced the toolbar during overscroll");
+    }
+    app.executeActiveTabJs("document.querySelector('header').style.top = '0'");
+    gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+    for (int i = 0; i < 60; ++i) {
+        draw();
+        if (chrome.x > .1f || chrome.z > .1f) return fail("Toolbar flashed during overscroll return");
+    }
+    app.executeActiveTabJs("document.querySelector('header').style.background = '#eee'; document.body.style.background = 'linear-gradient(#eee,white)'");
+    for (int i = 0; i < 100 && chrome.x < .85f; ++i) draw();
+    if (chrome.x < .85f) return fail("Toolbar stopped updating after overscroll");
     return 0;
 }
 

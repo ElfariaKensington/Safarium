@@ -50,7 +50,26 @@ inline void runSwipeNavigationTests() {
     check(!swipe.isTrackingOrAnimating() && !swipe.visuals(), "Idle swipe state");
     check(!scroll(30, 0, 1, Phase::Began, false), "Discrete wheel stays with page");
     check(!scroll(6, 0, 1, Phase::Began), "Jitter below horizontal start");
-    check(!scroll(14, 9, 1, Phase::Began), "Diagonal gesture stays with page");
+    check(!scroll(14, 13, 1, Phase::Began) && !scroll(80, 0, 1.01, Phase::Changed),
+          "Sustained diagonal motion stays with the page");
+    for (int sign : {1, -1}) {
+        reset();
+        check(!scroll(1 * sign, 3, 1, Phase::Began) &&
+              !scroll(4 * sign, -2, 1.01, Phase::Changed) &&
+              scroll(3 * sign, 2, 1.02, Phase::Changed),
+              "Small vertical wobble can settle into a horizontal swipe");
+        check(starts == std::vector<Direction>{sign > 0 ? Direction::back : Direction::forward} &&
+              near(swipe.visuals()->progress, 8.f / 800), "Swipe includes the opening motion");
+        reset();
+        check(scroll(14 * sign, 9, 1, Phase::Began), "A slanted horizontal swipe starts on the first sample");
+        reset();
+        check(scroll(36 * sign, -17, 1, Phase::Began), "Fast horizontal start tolerates vertical travel");
+        reset();
+        check(!scroll(2 * sign, -3, 1, Phase::Began) &&
+              !scroll(2 * sign, -4, 1.01, Phase::Changed) &&
+              !scroll(85 * sign, 2, 1.02, Phase::Changed), "Vertical scrolling cannot turn into history navigation");
+    }
+    reset();
     check(!scroll(0, 12, 1, Phase::Began) &&
           !scroll(40, 0, 1.02, Phase::Changed), "Vertical lockout persists throughout touch");
     check(!scroll(30, 0, 1.03, Phase::MomentumChanged), "Momentum alone cannot start swipe");
@@ -78,6 +97,11 @@ inline void runSwipeNavigationTests() {
     swipe.handleCompositorHorizontalOverscroll(12, 7, 2.01);
     check(swipe.isTrackingOrAnimating() && starts == std::vector<Direction>{Direction::back},
           "Confirmed unconsumed root overscroll starts swipe");
+    reset();
+    swipe.useCompositorOverscrollStart = true;
+    check(!scroll(-35, 16, 1, Phase::Began), "Slanted swipe waits for compositor confirmation");
+    swipe.handleCompositorHorizontalOverscroll(-24, -12, 1.01);
+    check(starts == std::vector<Direction>{Direction::forward}, "Compositor uses the same horizontal intent");
     reset();
 
     check(scroll(10, 0, 1, Phase::Began) && scroll(300, 0, 1.1, Phase::Changed),

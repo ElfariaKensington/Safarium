@@ -606,6 +606,7 @@ void SafariumApp::resetGestures(bool preserveRefresh) {
     trackpadInnerUp_ = trackpadInnerDown_ = false;
 #endif
     swipe_.cancelImmediately();
+    deferredScroll_.reset();
     swipeDestination_ = {};
     pinch_.reset();
     for (auto& slot : webTabs_) {
@@ -624,17 +625,40 @@ void SafariumApp::resetGestures(bool preserveRefresh) {
 }
 
 bool SafariumApp::pageSwipe(const InputEvent& ev) {
+    if (ev.phase == ScrollPhase::MayBegin || ev.phase == ScrollPhase::Began)
+        deferredScroll_.reset();
     if (!ev.precise || bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return false;
     auto pane = webBounds();
-    if (!swipe_.isTrackingOrAnimating() && !swipe_.visuals() && !pane.contains({ev.x,ev.y})) return false;
+    if (!deferredScroll_ && !swipe_.isTrackingOrAnimating() && !swipe_.visuals() && !pane.contains({ev.x,ev.y})) return false;
     swipe_.setStageWidth(pane.w);
     auto& slot = webTabs_[bar_.selected];
     if (swipe_.input(ev, gestureTime())) {
+        deferredScroll_.reset();
         wakeDisplay();
         return true;
     }
     if (ev.phase == ScrollPhase::Began || ev.phase == ScrollPhase::Ended || ev.phase == ScrollPhase::MomentumEnded)
         updatePageMetrics(slot);
+    // At a page edge even a tiny first delta can start pull-to-refresh or
+    // rubber banding. Keep the opening motion until the axis is known.
+    if (ev.type == InputEvent::Scroll && !ev.inferredWheelPhase && !activeTabIsHistoryPage() &&
+        (ev.phase == ScrollPhase::Began || (deferredScroll_ && ev.phase == ScrollPhase::Changed)) &&
+        swipe_.awaitingDirection()) {
+        if (!deferredScroll_) deferredScroll_ = ev;
+        else {
+            deferredScroll_->dx += ev.dx;
+            deferredScroll_->dy += ev.dy;
+        }
+        return true;
+    }
+    if (deferredScroll_) {
+        auto opening = std::move(*deferredScroll_);
+        deferredScroll_.reset();
+        if (ev.phase != ScrollPhase::Cancelled) {
+            if (activeTabIsStartPage()) startPageScroll(opening);
+            else if (slot.tab) pageScroll(opening, int(std::round(opening.x - pane.x)), int(std::round(opening.y - pane.y)));
+        }
+    }
     return false;
 }
 

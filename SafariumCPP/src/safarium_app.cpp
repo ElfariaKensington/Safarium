@@ -10127,6 +10127,21 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             std::span<const uint8_t> preReadTopPixels;
             const size_t chromeIndex = out.backdropRects.size();
             const bool drawChrome = !webFullscreen_ && webR.y > 1.f && scale >= 0.99f;
+            // The exposed canvas belongs to the gap, not the toolbar. Leave
+            // both the displayed tint and the backing rows at the page edge.
+            auto& edgeColor = toolbarEdge_;
+            if (!drawChrome || edgeColor.slot != slot.slotId || edgeColor.navigation != slot.navigationRevision)
+                edgeColor = {slot.slotId, slot.navigationRevision};
+            const bool displaced = drawChrome && pull > 0 && !pullRefresh_.isScrollingDuringRefresh();
+            const bool recapture = nativeChild && edgeColor.displaced && !displaced && shiftY == 0;
+            edgeColor.displaced = displaced;
+            if (recapture) {
+                edgeColor.lastDisplacedPaint = paintRevision(slot.frame);
+                edgeColor.refreshDeadline = time_ + .35f;
+            }
+            if (displaced || shiftY < 0 || edgeColor.lastDisplacedPaint != paintRevision(slot.frame))
+                edgeColor.refreshDeadline = 0;
+            const bool keepEdge = edgeColor.displayed.w > 0 && (displaced || time_ < edgeColor.refreshDeadline);
             const float chromeBackdropH = nativeChild ? webR.y : (webR.y + pull);
             if (drawChrome)
                 out.backdropRects.push_back(makeRectCmd(ctx, {webR.x, 0.f, webR.w, chromeBackdropH}, 0.f, chromeColor));
@@ -10134,8 +10149,8 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const float underlap = compact && applicationMenuBarInset() == 0 &&
                 settingsStore_.data().refractiveGlassToolbar ? toolbarGlassUnderlap : 0.f;
             const bool underToolbar = !webFullscreen_ && webR.y == chromeBottom() - underlap;
-            const bool preserveOverlayChrome = !webFullscreen_ && slot.viewport.viewportOverlay &&
-                slot.overlayChrome.hasSaved && slot.overlayChrome.navigation == slot.navigationRevision;
+            const bool preserveOverlayChrome = keepEdge || (!webFullscreen_ && slot.viewport.viewportOverlay &&
+                slot.overlayChrome.hasSaved && slot.overlayChrome.navigation == slot.navigationRevision);
             const float activeVpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
             const bool useZoomGlassBacking = settingsStore_.data().refractiveGlassToolbar &&
                                              (zooming || activeVpScale > 1.005f);
@@ -10333,7 +10348,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 if (history.slot == slot.slotId && history.navigation == slot.navigationRevision &&
                     history.width > 0) {
                     const int visibleRows = std::clamp(history.offset, 0, depth);
-                    const float rawSeam = webR.y + shiftY;
+                    const float rawSeam = webR.y + (keepEdge ? 0.f : shiftY);
                     const float seam = nativeChild ? std::min(webR.y, rawSeam) : rawSeam;
                     const float uncovered = seam - visibleRows * .5f;
                     if (uncovered > 0.f && history.headerColors) {
@@ -10341,18 +10356,20 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                         edge.clipRect = {webR.x, 0.f, webR.w, uncovered};
                         out.drawImage(history.headerColors, {webR.x, 0.f, frameWidth, uncovered}, edge);
                     }
-                    if (visibleRows > 0 && shiftY <= 0.f && seam > 0.f && history.strip) {
+                    if (visibleRows > 0 && (keepEdge || shiftY <= 0.f) && seam > 0.f && history.strip) {
                         auto glass = st;
                         const float visible = std::min(seam, visibleRows * .5f);
                         glass.clipRect = {webR.x, seam - visible, webR.w, visible};
-                        out.drawImage(history.strip, {webR.x, shiftY, frameWidth, webR.y}, glass);
+                        out.drawImage(history.strip, {webR.x, keepEdge ? 0.f : shiftY, frameWidth, webR.y}, glass);
                     }
                 }
             } else if (history.width) {
                 history = {};
             }
             } // !refractiveGlassToolbar
-            if (!webFullscreen_) {
+            if (keepEdge) {
+                chromeColor = edgeColor.displayed;
+            } else if (!webFullscreen_) {
                 if (!hasDocumentChromeColor) {
                     chromeColor = webTopEdgeColor(slot.frame, pageBg, 0.f, slotDirtyMinY,
                                                   slotTopEdgeKey(this, slot.slotId, slot.navigationRevision),
@@ -10364,6 +10381,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 chromeColor = Vec4::rgba(resolved.r, resolved.g, resolved.b, resolved.a);
             }
             if (drawChrome) {
+                edgeColor.displayed = chromeColor;
                 topColor = chromeColor;
                 out.backdropRects[chromeIndex].fillColor = chromeColor;
             }
@@ -10379,6 +10397,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             bool punchedNative = false;
 #ifdef __APPLE__
             if (nativeChild) punchedNative = presentNativePage(*slot.tab, frameClip, frameDest, scale, pageBg);
+            // A fixed header can settle without repainting the document layer.
+            // Sample after restoring the child, even when the page goes idle.
+            if (recapture) slot.tab->requestBackgroundSnapshot();
 #endif
             if (!punchedNative || !nativeOvershootActive) {
                 out.drawImage(slot.frame, frameDest, st);
@@ -11931,6 +11952,9 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         }
     }
 
+    if (!webChromeColor || swipe_.visuals()) {
+        toolbarEdge_ = {};
+    }
     ElementContext pageToolbarCtx = ctx;
     if (!webFullscreen_ && sampledTop) {
         pageToolbarCtx.adaptToBackdrop(rawPageTop);

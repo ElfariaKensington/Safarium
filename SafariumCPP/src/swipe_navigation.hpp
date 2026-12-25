@@ -25,10 +25,10 @@ class SwipeNavigationController {
 public:
     using Direction = SwipeDirection;
 
-    static constexpr float horizontalStartThreshold = 10;
-    static constexpr float horizontalDominanceRatio = 2.2f;
-    static constexpr float verticalLockDistance = 4;
-    static constexpr float verticalHardLockDistance = 10;
+    static constexpr float horizontalStartThreshold = 8;
+    static constexpr float horizontalDominanceRatio = 1.3f;
+    static constexpr float verticalLockDistance = 6;
+    static constexpr float diagonalLockDistance = 10;
     static constexpr float commitProgressThreshold = .35f;
     static constexpr float flickCommitVelocity = 680;
     static constexpr float flickCommitMinProgress = .10f;
@@ -45,6 +45,7 @@ public:
 
     void setStageWidth(float width);
     bool input(const lg::InputEvent&, double timestamp);
+    bool awaitingDirection() const;
     void handleCompositorHorizontalOverscroll(float accumulatedX, float deltaX, double timestamp);
     void tick(float dt);
     bool isTrackingOrAnimating() const;
@@ -64,13 +65,14 @@ private:
     double lastEventTime_ = 0;
     bool gestureBlocked_ = false, directTouchActive_ = false;
     bool swipeOwnsMomentum_ = false;
-    float accumulatedX_ = 0, accumulatedAbsY_ = 0;
+    float accumulatedX_ = 0, accumulatedY_ = 0, travel_ = 0;
     bool committing_ = false;
     float animationElapsed_ = 0, animationDuration_ = 0, animationStart_ = 0, animationSlope_ = 0;
     std::optional<Direction> committedDirection_;
     float holdRemaining_ = 0, fadeRemaining_ = 0;
 
     bool canNavigate(Direction direction) const;
+    bool horizontalIntent() const;
     bool beginSwipe(Direction direction, float initialDelta, double timestamp);
     void endSwipe(bool cancelled = false, bool recognized = false);
     void finalizeCommit();
