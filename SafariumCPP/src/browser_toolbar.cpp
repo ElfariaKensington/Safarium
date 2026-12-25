@@ -160,10 +160,13 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
     if (standardPill && !material.fillColor)
         material.fillColor = safarium::glassButtonWhiteTint(c.darkMode);
     if (frostedPill) {
-        if (!material.rimHighlightAmount) material.rimHighlightAmount = (c.darkMode ? .18f : .095f) * c.optRim;
+        if (!material.rimHighlightAmount) material.rimHighlightAmount = (c.darkMode ? .22f : .095f) * c.optRim;
         if (!c.darkMode) {
             if (!material.faceBlack) material.faceBlack = .07f;
             if (!material.shadowAlpha) material.shadowAlpha = .012f * c.optShadow;
+        } else {
+            if (!material.faceBlack) material.faceBlack = .04f;
+            if (!material.faceWhite) material.faceWhite = .76f;
         }
     } else if (lightPill) {
         // Lift the light face without adding an opaque white layer over the page.
@@ -196,6 +199,9 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
         } else if (lightPill && !material.suppressOutline.value_or(false)) {
             shape.hy += .08f;
         }
+        const auto stretch = dragMotion_.effectiveStretch(c.windowActive, interactive);
+        shape.stretchX *= stretch.x;
+        shape.stretchY *= stretch.y;
         // Pill and circle toolbar controls must stay round under unequal press scales.
         if (!material.cornerRadius && shape.stretchX > 0 && shape.stretchY > 0)
             shape.radius = std::min(shape.hx * shape.stretchX, shape.hy * shape.stretchY) /
@@ -345,8 +351,9 @@ float BrowserToolbar::buildActions(ToolbarGroup& group, const std::vector<Custom
         case CustomToolbarItem::tabOverview:
             b.size = 15.5f; b.opticalOffset = {-1.15f, .25f}; b.toolTip = "Show tab overview"; break;
         case CustomToolbarItem::privacyReport:
+            b.enabled = !overviewActive || customizing;
             b.size = 15.f; b.opticalOffset = {.5f, .5f};
-            if (privacyShieldTint) {
+            if (b.enabled && privacyShieldTint) {
                 b.foreground = privacyShieldTint();
                 if (b.foreground) b.opacity = 1.f;
             }
@@ -522,9 +529,10 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
     side_.frame.w = 0;
     nav_.frame.w = 0;
     privacy_.buttons = {symbol("shield.lefthalf.filled", 15)};
+    privacy_.buttons.front().enabled = !overviewActive || customizing;
     privacy_.buttons.front().opticalOffset = {.5f, .5f};
     privacy_.buttons.front().toolTip = privacyShieldToolTip ? privacyShieldToolTip() : "Privacy Report";
-    if (privacyW > 0 && privacyShieldTint) {
+    if (privacyW > 0 && privacy_.buttons.front().enabled && privacyShieldTint) {
         auto& shield = privacy_.buttons.front();
         shield.foreground = privacyShieldTint();
         if (shield.foreground) shield.opacity = 1.f;
@@ -1396,7 +1404,7 @@ void BrowserToolbar::drawAddressEditor(const ElementContext &c, DrawList &out, R
         const float left = lerpf(x, field.x, p);
         const float right = lerpf(std::min(labelEnd, field.right()), field.right(), p);
         const Vec4 clip{left, field.center().y - 8, std::max(1.f, right - left), 16};
-        auto selection = addressSelectionColor.value_or(c.darkMode ? Vec4::hex(0x345b94) : Vec4::hex(0xb4d7ff));
+        auto selection = addressSelectionColor.value_or(c.darkMode ? Vec4::hex(0x2e587d) : Vec4::hex(0xb4d7ff));
         selection.w *= p;
         field.y -= .5f;
         const auto first = out.texts.size();
@@ -1680,8 +1688,9 @@ void BrowserToolbar::openRecent() {
     items.push_back(std::move(customize));
     recentMenu_ = true;
     menuTrigger_ = plus;
+    const float recentW = safarium::measureContextMenuWidth(menu_, items, lastRenderer_, 187.f, 360.f);
     menu_.openPullDown({std::round(cell.x), cell.bottom() - 1}, std::move(items), width_ + popupRoom_, height_,
-                       recentlyClosed.empty() ? 187.f : 453.f);
+                       recentW);
     menu_.trackOpeningPress(mouse_);
 }
 bool BrowserToolbar::openHistory(Hit h, bool alternate, bool openingPress) {
@@ -1695,7 +1704,8 @@ bool BrowserToolbar::openHistory(Hit h, bool alternate, bool openingPress) {
     customize.action = [this] { send(Action::CustomizeToolbar, -1); };
     items.push_back(std::move(customize));
     const auto cell = nav_.cell(h.i);
-    menu_.openPullDown({cell.x, cell.bottom() - 1}, std::move(items), width_, height_, 360);
+    const float histW = safarium::measureContextMenuWidth(menu_, items, lastRenderer_, 160.f, 340.f);
+    menu_.openPullDown({cell.x, cell.bottom() - 1}, std::move(items), width_, height_, histW);
     if (openingPress) menu_.trackOpeningPress(mouse_);
     return true;
 }
@@ -1717,7 +1727,17 @@ void BrowserToolbar::context(Hit h, bool alternate) {
         menu_.open(mouse_, std::move(items), width_, height_, true, extW);
         return;
     }
-    if (h.part == Part::Tab || h.part == Part::Close || h.part == Part::Page || h.part == Part::Reload ||
+    if (h.part == Part::Reload) {
+        menuTab_ = h.i;
+        menuTrigger_ = h;
+        items = {{"Reload Page"}, {}, {"Reload Without Content Blockers"}};
+        items[0].action = [this, i = h.i] { send(Action::Reload, i); };
+        items[2].action = [this, i = h.i] { send(Action::ReloadWithoutContentBlockers, i); };
+        const float relW = safarium::measureContextMenuWidth(menu_, items, lastRenderer_);
+        menu_.open(mouse_, std::move(items), width_, height_, true, relW);
+        return;
+    }
+    if (h.part == Part::Tab || h.part == Part::Close || h.part == Part::Page ||
         h.part == Part::Audio || h.part == Part::DistractionBadge) {
         menuTab_ = h.i;
         menuTrigger_ = {Part::Tab, h.i};
@@ -1894,7 +1914,7 @@ void BrowserToolbar::activate(Hit h) {
             std::vector<ContextMenu::Item> items = {{"New Tab", New}, {}};
             for (int i = 0; i < int(tabs.size()); ++i)
                 items.push_back({tabs[i].title, TabBase + i});
-            const float sideW = safarium::measureContextMenuWidth(menu_, items, lastRenderer_, 120.f, 280.f);
+            const float sideW = safarium::measureContextMenuWidth(menu_, items, lastRenderer_, 120.f, 320.f);
             menu_.open({side_.frame.x, 47}, std::move(items), width_, height_, false, sideW);
         }
         break;
@@ -3121,12 +3141,21 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     if (privateMode) addressContext.darkMode = true;
     const auto firstGlass = out.glassMain.size();
     const auto firstRect = out.uiMainRects.size();
-    drawToolbarSurface(addressContext, out, r, hover > 0);
+    GlassStyleOverride standaloneStyle;
+    if (!privateMode && addressContext.windowActive && !c.custom) {
+        standaloneStyle.fillColor = safarium::glassButtonWhiteTint(addressContext.darkMode);
+        if (addressContext.darkMode) {
+            standaloneStyle.faceBlack = .04f;
+            standaloneStyle.faceWhite = .76f;
+            standaloneStyle.rimHighlightAmount = .22f * addressContext.optRim;
+        }
+    }
+    drawToolbarSurface(addressContext, out, r, hover > 0, 0.f, standaloneStyle);
     if (privateMode) applyPrivatePillSurface(c, out, firstGlass, firstRect);
     drawLoadingProgress(addressContext, out, r);
     if (selection_.contains(selected))
         out.uiMainRects.push_back(makeRectCmd(c, r, 18, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
-    drawFocusRing(c, out, r, addressProgress());
+    safarium::drawSafariAddressFocusRing(c, out, r, addressProgress());
     if (page) {
         if (indicator) drawButtonPress(addressContext, out, {Part::Audio, selected}, {controls.indicator, cy});
         if (badge) drawButtonPress(addressContext, out, {Part::DistractionBadge, selected}, {distractionBadgeX(controls, indicator), cy});
@@ -3226,14 +3255,17 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
     auto drawTrack = [&](Rect bounds) {
         const auto first = out.glassMain.size();
         drawTabTrack(c, out, bounds);
-        if (darkFrost && out.glassMain.size() > first)
-            out.glassMain.back().fillColor = Vec4::hex(0xffffff, .10f);
+        if (out.glassMain.size() > first) {
+            auto& trackGlass = out.glassMain.back();
+            if (darkFrost) {
+                trackGlass.fillColor = Vec4::hex(0xffffff, .085f);
+            } else if (c.darkMode && !c.custom) {
+                trackGlass.faceBlack = .07f;
+                trackGlass.fillColor = Vec4::hex(c.blackBackdrop ? 0x1a1a1c : 0x242426, .54f);
+            }
+        }
     };
-    GlassStyleOverride selectionStyle;
-    if (darkFrost) {
-        selectionStyle.fillColor = Vec4::hex(0xffffff, .20f);
-        selectionStyle.rimHighlightAmount = .28f * c.optRim;
-    }
+    GlassStyleOverride selectionStyle = safarium::darkTabSelectionStyle(c);
     if (distractionControlActive_) {
         const auto pill = tabRect(selected).inset(standaloneAddress() ? 0.f : 3.f);
         auto context = selectedAddressContext(c,false);
@@ -3281,10 +3313,26 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         const auto firstRect = out.uiMainRects.size();
         drawTabSurface(addressContext, out, pill, !dragging_ && departing_ < 0 && actionsVisible_, editing_, compactHover,
                        (overviewActive || tabs[selected].address.empty()), selectionStyle);
+        if (!privateMode && !editing_ && c.windowActive && out.glassMain.size() > firstGlass) {
+            auto& g = out.glassMain.back();
+            // Keep the active tab translucent with visible bevel/rim depth (never an opaque flat-white block).
+            if (!c.darkMode) {
+                g.fillColor = Vec4::rgba(1.f, 1.f, 1.f, std::max(g.fillColor.w, 0.62f));
+            }
+            if (c.displayHeadroom > 1.02f && g.hdrRestingExposure > 1.f) {
+                // Calibrated from real macOS 27 Safari HDR capture (body 1.058 linear / 1.025 encoded,
+                // top/bottom specular rim 1.2015 linear / 1.084 encoded).
+                const float targetExposure = c.darkMode ? 1.14f : 1.205f;
+                g.hdrRestingExposure = std::min(c.displayHeadroom, targetExposure);
+                g.hdrMaxHeadroom = std::min(c.displayHeadroom, std::max(g.hdrMaxHeadroom, c.darkMode ? 1.08f : 1.10f));
+                g.hdrRestingSheenOpacity = c.darkMode ? 0.f : 0.40f;
+                g.hdrRestingRimStrength = c.darkMode ? 0.24f : 0.68f;
+            }
+        }
         if (privateMode) applyPrivatePillSurface(c, out, firstGlass, firstRect);
         if (selection_.contains(selected))
             out.uiMainRects.push_back(makeRectCmd(c, pill, 15, {}, toolbarInk(c, c.darkMode ? .36f : .26f), 1.5f));
-        drawFocusRing(c, out, pill, addressProgress());
+        safarium::drawSafariAddressFocusRing(c, out, pill, addressProgress());
         drawLoadingProgress(addressContext, out, pill);
     } else if (!drag_.outside && dragDepartingTab_ >= first_ && dragDepartingTab_ < first_ + visible_ &&
                dragDepartingTab_ != down_.i && dragMorphElapsed_ < .15f) {

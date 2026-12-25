@@ -79,7 +79,11 @@ float PullRefreshController::popScale(double elapsed) {
 
 float PullRefreshController::spinAngleRadians(double elapsed) {
     const double t = std::max(0.0, elapsed);
-    return float(spinTargetRadians * (1.0 - (1.0 + spinSpringOmega * t) * std::exp(-spinSpringOmega * t)));
+    // Smooth ease-in from rest followed by continuous steady rotation so the
+    // spinner never stalls during long page reloads.
+    constexpr double steadyOmega = 5.2; // ~0.83 revolutions/sec
+    constexpr double rampRate = 6.0;
+    return float(steadyOmega * (t - (1.0 - std::exp(-rampRate * t)) / rampRate));
 }
 
 float PullRefreshController::spokeRelativeAlpha(int index, float progress) {
@@ -498,11 +502,17 @@ void PullRefreshController::beginDismiss() {
 
 void PullRefreshController::step(double now) {
     switch (phase_) {
+    case Phase::pulling: {
+        if (!inferredPull_ && lastTouchTime_ > 0 && now - lastTouchTime_ > 1.5 && offset_ > settleEpsilon) {
+            endTouchGesture(now);
+        }
+        break;
+    }
     case Phase::recoiling: {
         const double elapsed = std::max(0.0, now - recoilTime_);
         const float maxOffset = holdOffsetY + std::max(minViewportLength, viewportHeight_) * maxExcessFraction;
         const float next = clampf(recoilOffset(recoilStart_, 0, recoilVelocity_, elapsed), 0, maxOffset);
-        if (next <= settleEpsilon && (recoilVelocity_ <= .01f || elapsed > .08)) {
+        if ((next <= settleEpsilon && (recoilVelocity_ <= .01f || elapsed > .08)) || elapsed > 2.5) {
             phase_ = Phase::idle;
             setVisual(0, {});
         } else setVisual(next, pullingState(next));
@@ -573,7 +583,8 @@ void PullRefreshController::updateSpinnerImage(bool lightInk) {
         axes[s] = {std::sin(angle), -std::cos(angle)};
         const float relative = display_.kind == DisplayState::Kind::pulling
             ? spokeRelativeAlpha(s, display_.progress)
-            : clampf(display_.progress * spokeCount - s, 0.f, 1.f);
+            : clampf(display_.progress * spokeCount - s, 0.f, 1.f) *
+                  (0.32f + 0.68f * (float(s) / float(std::max(1, spokeCount - 1))));
         opacities[s] = relative * display_.opacity * peak;
     }
     for (int y = 0; y < pixels; ++y) {

@@ -480,7 +480,7 @@ bool BrowserSettingsStore::load() {
             if (val.has("location")) s.location = val.get("location").asString("Ask");
             if (val.has("screenSharing")) s.screenSharing = val.get("screenSharing").asString("Ask");
             if (val.has("notifications")) s.notifications = val.get("notifications").asString("Ask");
-            if (val.has("downloads")) s.downloads = val.get("downloads").asString("Allow");
+            if (val.has("downloads")) s.downloads = val.get("downloads").asString("Ask");
             if (val.has("autoplay")) s.autoplay = val.get("autoplay").asString("Stop Media with Sound");
             data_.perSite[normalizeHost(host)] = s;
         }

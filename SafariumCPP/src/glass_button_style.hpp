@@ -6,7 +6,41 @@ namespace safarium {
 // Uniform SDR white face tint shared by every neutral Liquid Glass button
 // (toolbar pills, popover buttons, downloads close button, settings capsules, and sheets).
 inline lg::Vec4 glassButtonWhiteTint(bool darkMode) {
-    return lg::Vec4::hex(0xffffff, darkMode ? .14f : .36f);
+    return lg::Vec4::hex(0xffffff, darkMode ? .095f : .36f);
+}
+
+// Richer, non-washed-out Safari dark-mode active tab pill surface (shared across
+// compact, separate, and vertical tab layouts on all platforms).
+inline lg::GlassStyleOverride darkTabSelectionStyle(const lg::ElementContext& ctx) {
+    lg::GlassStyleOverride style;
+    if (ctx.darkMode && !ctx.custom) {
+        style.fillColor = lg::Vec4::hex(0x363638, .66f);
+        style.faceBlack = .03f;
+        style.faceWhite = .82f;
+        style.maxLuma = .42f;
+        style.rimHighlightAmount = .28f * ctx.optRim;
+    }
+    return style;
+}
+
+inline constexpr float kSafariAddressFocusRingAlphaDark = .50f;
+inline constexpr float kSafariAddressFocusRingAlphaLight = .48f;
+
+// Safari-calibrated outside capsule focus ring across all platforms (uses
+// LiquidGlassCPP shader mode 11 on Metal, D3D11, and OpenGL).
+inline void drawSafariAddressFocusRing(const lg::ElementContext& ctx, lg::DrawList& out,
+                                       lg::Rect pill, float amount = 1.f) {
+    if (amount <= .001f) return;
+    const float f = lg::clampf(amount, 0.f, 1.f);
+    const lg::Rect ring = pill.inset(-2.5f * (1.f - f));
+    const float alpha = ctx.darkMode ? kSafariAddressFocusRingAlphaDark : kSafariAddressFocusRingAlphaLight;
+    lg::Vec4 ink = ctx.darkMode ? lg::Vec4::hex(0x2eaaff, alpha) : lg::Vec4::hex(0x0067f4, alpha);
+    if (ctx.custom && ctx.custom->theme.accentColor) {
+        ink = *ctx.custom->theme.accentColor;
+        ink.w = alpha;
+    }
+    ink.w *= f;
+    out.uiMainRects.push_back(lg::makeRectCmd(ctx, ring, ring.h * .5f, ink, {}, 0, {}, 0, 0, {}, 11));
 }
 
 inline void applyGlassButtonWhiteTint(const lg::ElementContext& ctx, lg::DrawList& out,
@@ -46,6 +80,9 @@ inline void configureGlassCapsuleButton(lg::GlassButton& btn, const std::string&
 // A drag can disarm the action while its original surface still owns the light.
 struct GlassButtonState : lg::ControlState {
     std::optional<lg::Vec2> shine;
+    lg::Vec2 offset{};
+    lg::Vec2 stretch{1.f, 1.f};
+    float scale = 1.f;
 };
 
 inline GlassButtonState buttonState(const lg::ElementContext& ctx, lg::Rect r, bool down, bool enabled = true) {
@@ -63,6 +100,13 @@ class GlassPress {
     lg::Vec2 pointer_{};
     lg::Rect bounds_{};
     lg::GlassShineAnchor anchor_;
+    lg::GlassInteractionState motion_;
+    float lastTime_ = -1.f;
+
+    static bool sameRect(lg::Rect a, lg::Rect b) {
+        return std::abs(a.x - b.x) < 1.f && std::abs(a.y - b.y) < 1.f &&
+               std::abs(a.w - b.w) < 1.f && std::abs(a.h - b.h) < 1.f;
+    }
 
 public:
     void input(const lg::InputEvent& event) {
@@ -71,13 +115,18 @@ public:
             anchor_ = {};
             pointer_ = {event.x, event.y};
             origin_ = pointer_;
+            motion_.onPointerDown(pointer_);
         } else if (event.type == E::MouseUp || event.type == E::FocusLost || event.type == E::Cancel ||
                    (event.type == E::KeyDown && event.keyCode == lg::KeyCode::Escape)) {
+            if (motion_.captured) motion_.onPointerUp(pointer_, bounds_.contains(pointer_), bounds_);
             origin_.reset();
             anchor_ = {};
         } else if (origin_ && (event.type == E::MouseMove || event.type == E::PointerLeave)) {
             pointer_ = {event.x, event.y};
-            if (anchor_.tracking) anchor_.update(bounds_, pointer_);
+            if (anchor_.tracking) {
+                anchor_.update(bounds_, pointer_);
+                motion_.onPointerMove(pointer_, bounds_.contains(pointer_), bounds_);
+            }
         }
     }
 
@@ -89,15 +138,35 @@ public:
 
     GlassButtonState button(const lg::ElementContext& ctx, lg::Rect r, bool owner, bool enabled = true) {
         auto state = buttonState(ctx, r, false, enabled);
-        if (!owner || !origin_ || !enabled || !ctx.windowActive) return state;
+        const bool active = enabled && ctx.windowActive;
+        const bool releasing = !origin_ && motion_.moving() && sameRect(bounds_, r);
+        if (releasing && active) {
+            const float dt = lastTime_ >= 0.f ? lg::clampf(ctx.time - lastTime_, 0.f, 0.05f) : 0.f;
+            lastTime_ = ctx.time;
+            motion_.step(dt, true);
+            state.offset = motion_.effectiveOffset(true, true);
+            state.stretch = motion_.effectiveStretch(true, true);
+            state.scale = motion_.effectiveScale(true, true);
+            return state;
+        }
+        if (!owner || !origin_ || !active) return state;
         if (!anchor_.tracking) {
             if (!r.contains(*origin_)) return state;
             anchor_.update(r, *origin_);
+            motion_.onPointerDown(*origin_);
+            lastTime_ = ctx.time;
         }
         bounds_ = r;
         anchor_.update(r, pointer_);
+        motion_.onPointerMove(pointer_, r.contains(pointer_), r);
+        const float dt = lastTime_ >= 0.f ? lg::clampf(ctx.time - lastTime_, 0.f, 0.05f) : 0.f;
+        lastTime_ = ctx.time;
+        motion_.step(dt, true);
         state.pressed = state.hovered;
         state.shine = anchor_.point(r);
+        state.offset = motion_.effectiveOffset(true, true);
+        state.stretch = motion_.effectiveStretch(true, true);
+        state.scale = motion_.effectiveScale(true, true);
         return state;
     }
 };
@@ -109,19 +178,31 @@ inline void drawGlassButtonFace(const lg::ElementContext& ctx, lg::DrawList& out
     const bool tinted = tint.w > 0;
     const bool active = state.enabled && ctx.windowActive;
     const auto variant = tinted ? lg::GlassVariant::Tinted : lg::GlassVariant::ControlPill;
-    auto face = lg::makeGlassCmd(ctx, r, r.h * .5f, variant, tint, clip,
+    const lg::Rect visualR{r.x + (active ? state.offset.x : 0.f),
+                           r.y + (active ? state.offset.y : 0.f), r.w, r.h};
+    auto face = lg::makeGlassCmd(ctx, visualR, visualR.h * .5f, variant, tint, clip,
                                  active && state.hovered, active && (state.pressed || state.shine.has_value()));
     if (active && state.shine) {
-        face.pointerX = state.shine->x;
-        face.pointerY = state.shine->y;
+        face.pointerX = state.shine->x + state.offset.x;
+        face.pointerY = state.shine->y + state.offset.y;
     }
     lg::applyGlassButtonMaterial(ctx, face, nullptr, tinted);
     if (!tinted) face.fillColor = glassButtonWhiteTint(ctx.darkMode);
+    if (active && face.shapeCount > 0) {
+        auto& shape = face.shapes[0];
+        shape.scale = state.scale;
+        shape.stretchX = state.stretch.x;
+        shape.stretchY = state.stretch.y;
+        if (shape.radius >= std::min(shape.hx, shape.hy) - .5f &&
+            shape.stretchX > 0 && shape.stretchY > 0)
+            shape.radius = std::min(shape.hx * shape.stretchX, shape.hy * shape.stretchY) /
+                           std::min(shape.stretchX, shape.stretchY);
+    }
     face.transparency = 1.f - opacity * (state.enabled ? 1.f : .5f);
     (overlay ? out.glassOverlay : out.glassMain).push_back(face);
     if (active && state.focused && ctx.showButtonFocusRings) {
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
-        rects.push_back(lg::makeRectCmd(ctx, r.inset(-2.f), r.h * .5f + 2.f, {},
+        rects.push_back(lg::makeRectCmd(ctx, visualR.inset(-2.f), visualR.h * .5f + 2.f, {},
                                        lg::themeFor(ctx).accentBlue, 2.f, {}, 0, 0, clip));
     }
 }
@@ -134,7 +215,9 @@ inline void drawGlassCapsuleButton(const lg::ElementContext& ctx, lg::DrawList& 
     auto ink = primary ? lg::Vec4::hex(0xffffff) : lg::themeFor(ctx).textPrimary;
     if (!state.enabled || !ctx.windowActive) ink.w *= .42f;
     else if (state.pressed) ink.w *= .78f;
-    lg::putTextCmd(ctx, out, title, r.center().x, r.center().y, 13.f, lg::FontWeight::Regular,
+    const bool active = state.enabled && ctx.windowActive;
+    lg::putTextCmd(ctx, out, title, r.center().x + (active ? state.offset.x : 0.f),
+                   r.center().y + (active ? state.offset.y : 0.f), 13.f, lg::FontWeight::Regular,
                    ink, 1, overlay ? 2 : 1, clip);
 }
 

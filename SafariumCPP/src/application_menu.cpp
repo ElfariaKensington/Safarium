@@ -32,6 +32,11 @@ void SafariumApp::registerBrowserWindow() {
     auto& windows = profile_->browserWindows;
     if (std::find(windows.begin(), windows.end(), this) == windows.end()) windows.push_back(this);
     if (!profile_->activeBrowserWindow) profile_->activeBrowserWindow = this;
+    if (windows.size() > 1 && !privateMode_ && auxiliaryWindow_ == AuxiliaryWindow::None && !profile_->terminating) {
+        for (auto* w : windows) {
+            if (w && w->primaryWindow_) { w->saveSecondaryWindowsSession(); break; }
+        }
+    }
 }
 
 void SafariumApp::unregisterBrowserWindow() {
@@ -47,8 +52,13 @@ void SafariumApp::onWindowClosed() {
     unpublishAllDownloadDockProgress();
     recordWindowClosedEntries();
     const bool wasPrimary = primaryWindow_;
-    if (wasPrimary) saveSession();
+    if (wasPrimary && !(profile_ && profile_->terminating)) saveSession();
     unregisterBrowserWindow();
+    if (!wasPrimary && !(profile_ && profile_->terminating)) {
+        for (auto* w : profile_->browserWindows) {
+            if (w && w->primaryWindow_) { w->saveSecondaryWindowsSession(); break; }
+        }
+    }
     if (wasPrimary) {
         for (auto* w : profile_->browserWindows) {
             if (w && !w->privateMode_ && w->auxiliaryWindow_ == AuxiliaryWindow::None) {
@@ -168,6 +178,7 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
             }
         }
         if (sessionOwner) sessionOwner->saveSession();
+        profile->terminating = true;
         profile->aiGate->stop();
         profile->notifications.stop();
     };
@@ -557,7 +568,8 @@ void SafariumApp::installApplicationMenu() {
         overview, item("Show Downloads", [](SafariumApp& app) { app.setDownloadsPopoverOpen(!app.bar_.downloads.isOpen()); }, key("l", false, true)), separator,
         item("Stop", [](SafariumApp& app) { app.bar_.onAction(BrowserToolbar::Action::Stop, app.bar_.selected); }, key(".")),
         item("Reload Page", [](SafariumApp& app) { app.reloadTabs(); }, key("r")),
-        item("Reload Page From Origin", [](SafariumApp& app) { app.reloadTabs(true); }, key("r", true)), separator,
+        item("Reload Page From Origin", [](SafariumApp& app) { app.reloadTabs(true); }, key("r", false, true)), separator,
+        item("Show Reader", [](SafariumApp& app) { app.toggleReaderMode(); }, key("r", true)), separator,
         item("Actual Size", [](SafariumApp& app) { app.applyZoomToActiveTab(100); }, key("0")),
         item("Zoom In", [](SafariumApp& app) { app.stepZoom(true); }, key("+")),
         item("Zoom Out", [](SafariumApp& app) { app.stepZoom(false); }, key("-")), separator,

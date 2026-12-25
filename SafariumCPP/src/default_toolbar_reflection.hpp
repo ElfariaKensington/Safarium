@@ -51,7 +51,7 @@ class DefaultToolbarReflection {
 
 public:
     static Color tint(Color top, bool dark) {
-        auto result = dark ? lg::lerp4(top, Color::hex(0x1b1b1d), .5f)
+        auto result = dark ? lg::lerp4(top, Color::hex(0x141416), .32f)
                            : lg::lerp4(top, Color::hex(0xf8f8fa), .35f);
         result.w = dark ? .82f : .66f;
         return result;

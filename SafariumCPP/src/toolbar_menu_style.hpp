@@ -222,7 +222,7 @@ inline float measureContextMenuWidth(const lg::ContextMenu& menu,
             labelW = std::max(labelW, subW);
         }
 
-        float rightPad = item.children.empty() ? 14.f : 34.f;
+        float rightPad = item.children.empty() ? 24.f : 40.f;
         if (!item.badge.empty()) {
             const float bW = textWidth(item.badge, menu.style.subtitleSize, lg::FontWeight::Medium, .60f);
             rightPad += std::ceil(std::max(bW + 10.f, menu.style.subtitleSize + 4.f)) + 8.f;

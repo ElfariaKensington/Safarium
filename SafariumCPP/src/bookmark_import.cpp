@@ -175,14 +175,19 @@ WebURL parseWebURL(const std::string& url) {
 
 class ImportCollector {
 public:
-    void add(const std::string& rawTitle, const std::string& rawURL, bool readingList) {
+    void add(const std::string& rawTitle, const std::string& rawURL, bool readingList, const std::string& rawDesc = {}) {
         std::string url = trim(rawURL);
         const auto parsed = parseWebURL(url);
         if (parsed.host.empty()) return;
         const std::string folder = readingList ? "Reading List" : "Bookmarks";
         if (!seen_.insert(folder + "|" + parsed.key).second) return;
         auto title = trim(rawTitle);
-        result.push_back({title.empty() ? parsed.host : title, std::move(url), folder});
+        BookmarkRecord rec;
+        rec.title = title.empty() ? parsed.host : title;
+        rec.url = std::move(url);
+        rec.folder = folder;
+        rec.description = trim(rawDesc);
+        result.push_back(std::move(rec));
     }
     std::vector<BookmarkRecord> result;
 private:
@@ -640,11 +645,19 @@ bool parseSafariBookmarksPlist(const fs::path& file, ImportCollector& collector)
         if (type == "WebBookmarkTypeLeaf") {
             std::string url = trim(getStr(node, CFSTR("URLString")));
             if (url.empty()) return;
-            std::string title;
+            std::string title, desc;
             CFTypeRef uriVal = CFDictionaryGetValue(node, CFSTR("URIDictionary"));
-            if (uriVal && CFGetTypeID(uriVal) == CFDictionaryGetTypeID())
-                title = trim(getStr(static_cast<CFDictionaryRef>(uriVal), CFSTR("title")));
-            collector.add(title, url, inReadingList);
+            if (uriVal && CFGetTypeID(uriVal) == CFDictionaryGetTypeID()) {
+                auto* uriDict = static_cast<CFDictionaryRef>(uriVal);
+                title = trim(getStr(uriDict, CFSTR("title")));
+                desc = trim(getStr(uriDict, CFSTR("description")));
+            }
+            if (desc.empty()) {
+                CFTypeRef rlVal = CFDictionaryGetValue(node, CFSTR("ReadingList"));
+                if (rlVal && CFGetTypeID(rlVal) == CFDictionaryGetTypeID())
+                    desc = trim(getStr(static_cast<CFDictionaryRef>(rlVal), CFSTR("PreviewText")));
+            }
+            collector.add(title, url, inReadingList, desc);
             return;
         }
         CFTypeRef childrenVal = CFDictionaryGetValue(node, CFSTR("Children"));

@@ -35,6 +35,25 @@ bool attributeNameChar(char ch) {
     return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '-';
 }
 
+void appendUTF8(std::string& out, uint32_t cp) {
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return;
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
 std::string decodeEntities(std::string_view value) {
     std::string output;
     for (size_t i = 0; i < value.size(); ++i) {
@@ -47,7 +66,26 @@ std::string decodeEntities(std::string_view value) {
                 else if (entity == "apos" || entity == "#39") output += '\'';
                 else if (entity == "lt") output += '<';
                 else if (entity == "gt") output += '>';
-                else {
+                else if (entity == "nbsp") output += ' ';
+                else if (entity == "mdash") output += "\xE2\x80\x94";
+                else if (entity == "ndash") output += "\xE2\x80\x93";
+                else if (entity == "hellip") output += "\xE2\x80\xA6";
+                else if (entity == "rsquo") output += "\xE2\x80\x99";
+                else if (entity == "lsquo") output += "\xE2\x80\x98";
+                else if (entity == "rdquo") output += "\xE2\x80\x9D";
+                else if (entity == "ldquo") output += "\xE2\x80\x9C";
+                else if (entity.size() >= 2 && entity[0] == '#') {
+                    uint32_t cp = 0;
+                    const bool hex = entity.size() >= 3 && (entity[1] == 'x' || entity[1] == 'X');
+                    const auto num = entity.substr(hex ? 2 : 1);
+                    auto res = std::from_chars(num.data(), num.data() + num.size(), cp, hex ? 16 : 10);
+                    if (res.ec == std::errc{} && res.ptr == num.data() + num.size() && cp > 0 && cp <= 0x10FFFF) {
+                        appendUTF8(output, cp);
+                    } else {
+                        output += value[i];
+                        continue;
+                    }
+                } else {
                     output += value[i];
                     continue;
                 }
@@ -58,6 +96,30 @@ std::string decodeEntities(std::string_view value) {
         output += value[i];
     }
     return output;
+}
+
+std::string normalizeDescription(std::string_view raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 280));
+    bool lastSpace = true;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!lastSpace) { out += ' '; lastSpace = true; }
+        } else {
+            out += static_cast<char>(c);
+            lastSpace = false;
+        }
+        if (out.size() >= 280) break;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    // Never split a multi-byte UTF-8 sequence when capped.
+    while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
+    if (!out.empty()) {
+        unsigned char lead = static_cast<unsigned char>(out.back());
+        if (lead >= 0xC0) out.pop_back();
+    }
+    return out;
 }
 
 Attributes parseAttributes(std::string_view raw) {
@@ -326,6 +388,7 @@ TouchDiscovery discoverTouchIcons(const std::string& html, const std::string& fi
             }
         }
     }
+    result.description = discoverPageDescription(html);
 
     sortBySize(apple);
     sortBySize(standard);
@@ -349,6 +412,24 @@ TouchDiscovery discoverTouchIcons(const std::string& html, const std::string& fi
         appendUnique(result.probes, seen, squareMeta[i], true);
     if (!apple.empty()) result.manifestURL.clear();
     return result;
+}
+
+std::string discoverPageDescription(const std::string& html) {
+    const auto tags = headTags(html);
+    std::string primary, og, tw;
+    for (const auto& tag : tags) {
+        if (tag.name != "meta") continue;
+        auto content = normalizeDescription(attribute(tag.attrs, "content"));
+        if (content.empty()) continue;
+        const auto name = lower(attribute(tag.attrs, "name"));
+        const auto prop = lower(attribute(tag.attrs, "property"));
+        if (name == "description" && primary.empty()) primary = std::move(content);
+        else if ((prop == "og:description" || name == "og:description") && og.empty()) og = std::move(content);
+        else if ((name == "twitter:description" || prop == "twitter:description") && tw.empty()) tw = std::move(content);
+    }
+    if (!primary.empty()) return primary;
+    if (!og.empty()) return og;
+    return tw;
 }
 
 std::vector<TouchCandidate> discoverTabFavicons(const std::string& html, const std::string& finalURL,

@@ -26,9 +26,12 @@ Rect SafariumApp::StartLayout::clearClosedBtn() const {
     return {x + width - 74.0f, closedY, 74.0f, 24.0f};
 }
 
-Rect SafariumApp::recentPill(Rect card) const {
-    const float w = rendererRef_ ? rendererRef_->measureTextWidth("1 Tab", 10.5f, FontWeight::Semibold) : 24;
-    return {card.x + 14.5f, card.bottom() - 34, w + 26.5f, 22};
+Rect SafariumApp::recentPill(Rect card, int tabCount) const {
+    const int cnt = std::max(1, tabCount);
+    const std::string label = std::to_string(cnt) + (cnt == 1 ? " Tab" : " Tabs");
+    const float w = rendererRef_ ? rendererRef_->measureTextWidth(label, 10.5f, FontWeight::Semibold) : 24.f;
+    const float pillW = std::min(card.w - 29.f, w + 26.5f);
+    return {card.x + 14.5f, card.bottom() - 34.f, pillW, 22.f};
 }
 
 SafariumApp::StartLayout SafariumApp::startLayout(float offsetY) const {
@@ -216,7 +219,7 @@ bool SafariumApp::startInput(const InputEvent& ev) {
         p = {};
         p.source = i;
         p.recent = true;
-        p.pill = recentPill(l.card(i)).contains(point);
+        p.pill = recentPill(l.card(i), recents_[i].tabCount).contains(point);
         p.url = recents_[i].url;
         return true;
     }
@@ -320,7 +323,7 @@ void SafariumApp::drawFavoriteDialog(const ElementContext& ctx, DrawList& out, R
 }
 
 namespace {
-constexpr float kStartFavFontPt = 11.8f;
+constexpr float kStartFavFontPt = 11.0f;
 constexpr FontWeight kStartFavFontWeight = FontWeight::Regular;
 
 std::string fitStartFavLine(Renderer& renderer, const std::string& text, float maxW) {
@@ -342,7 +345,7 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
                                  const StartLayout& l, Vec4 clip) {
     const bool wallpaper = bool(startWallpaper());
     const bool dark = wallpaper || ctx.darkMode;
-    const Vec4 ink = dark ? Vec4::rgba(1.f, 1.f, 1.f, .88f) : Vec4::rgba(0.11f, 0.11f, 0.12f, 0.92f);
+    const Vec4 ink = dark ? Vec4::rgba(1.f, 1.f, 1.f, .90f) : Vec4::hex(0x1d1d1f);
     const auto& press = startPress_;
     tileMotion_.resize(favorites_.size());
     const int dragged = press.dragging ? press.source : -1;
@@ -406,9 +409,12 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
         const Vec4 labelColor = Vec4::rgba(ink.x, ink.y, ink.z, ink.w * alpha);
         const float maxLabelW = std::max(cell.w, size + 10.0f);
         const std::string full = f.fullTitle();
+        auto emitLabel = [&](const std::string& txt, float ly) {
+            putTextCmd(ctx, out, txt, icon.center().x, ly, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, effClip);
+            out.texts.back().toolbarCoverage = true;
+        };
         if (renderer.measureTextWidth(full, kStartFavFontPt, kStartFavFontWeight) <= maxLabelW) {
-            putTextCmd(ctx, out, full, icon.center().x, icon.bottom() + 14.0f,
-                       kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, effClip);
+            emitLabel(full, icon.bottom() + 14.0f);
         } else {
             size_t bestSpace = std::string::npos;
             for (size_t sp = full.find(' '); sp != std::string::npos; sp = full.find(' ', sp + 1)) {
@@ -419,11 +425,11 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
             if (bestSpace != std::string::npos) {
                 const std::string l1 = full.substr(0, bestSpace);
                 const std::string l2 = fitStartFavLine(renderer, full.substr(bestSpace + 1), maxLabelW);
-                putTextCmd(ctx, out, l1, icon.center().x, icon.bottom() + 14.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, effClip);
-                putTextCmd(ctx, out, l2, icon.center().x, icon.bottom() + 28.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, effClip);
+                emitLabel(l1, icon.bottom() + 14.0f);
+                emitLabel(l2, icon.bottom() + 28.0f);
             } else {
                 const std::string l1 = fitStartFavLine(renderer, full, maxLabelW);
-                putTextCmd(ctx, out, l1, icon.center().x, icon.bottom() + 14.0f, kStartFavFontPt, kStartFavFontWeight, labelColor, 1, layer, effClip);
+                emitLabel(l1, icon.bottom() + 14.0f);
             }
         }
     };

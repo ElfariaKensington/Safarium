@@ -7270,6 +7270,238 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
     return 0;
 }
 
+int exerciseUiFixes(SafariumApp& app, const fs::path& page, Renderer& renderer, const fs::path& outDir) {
+    fs::create_directories(outDir);
+    app.setViewport(1200, 800);
+    app.onInput(InputEvent::signal(InputEvent::FocusGained));
+    auto pump = [&](int frames) {
+        for (int i = 0; i < frames; ++i) {
+            app.tick(1.f / 60.f);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.004, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+        }
+    };
+    auto title = [&]() -> std::string {
+        return app.toolbar().tabs.empty() ? std::string{} : app.toolbar().tabs[app.toolbar().selected].title;
+    };
+    auto shot = [&](const std::string& name) -> bool {
+        DrawList dl;
+        app.buildDrawList(dl, renderer);
+        dl.backdrop.viewportW = 1200.f;
+        dl.backdrop.viewportH = 800.f;
+        if (!renderer.renderImmediate(dl, true)) return false;
+        const auto path = (outDir / name).string();
+        return renderer.captureNextFrameToPNG(path) && renderer.renderImmediate(dl, true) && fs::exists(path);
+    };
+
+    // Use http://127.0.0.1 via SAFARIUM_VERIFY_UI_BASE_URL if provided, otherwise file://.
+    const char* baseEnv = std::getenv("SAFARIUM_VERIFY_UI_BASE_URL");
+    const std::string base = baseEnv ? std::string(baseEnv) : std::string{};
+    const fs::path p1 = page.parent_path() / "ui_verify_p1.html";
+    const fs::path p2 = page.parent_path() / "ui_verify_p2.html";
+    {
+        std::ofstream f(p1);
+        f << "<!doctype html><html><head><title>Reddit - The heart of the internet</title>"
+          << "<style>html,body{margin:0;padding:0;background:#f6f7f8;color:#111;font-family:-apple-system,sans-serif;}"
+          << "header{position:fixed;top:0;left:0;right:0;height:56px;background:#ff4500;color:#fff;display:flex;align-items:center;padding:0 20px;font-weight:700;}"
+          << "main{padding:80px 24px 2400px 24px;} input{font-size:18px;padding:6px 10px;width:320px;}</style></head><body>"
+          << "<header>TOP HEADER y=0..56</header><main><input id='inp' value='hello world'></main>"
+          << "<script>window.addEventListener('scroll',()=>{document.title='SCROLL:'+Math.round(window.scrollY);});"
+          << "document.getElementById('inp').addEventListener('input',e=>{document.title='INP:'+e.target.value;});</script>"
+          << "</body></html>";
+    }
+    {
+        std::ofstream f(p2);
+        f << "<!doctype html><html><head><title>safari for windows : r/Safari</title></head>"
+          << "<body style='margin:0;background:#1e3a5f;color:#fff;padding:30px'><h1>Page 2</h1></body></html>";
+    }
+    const std::string url1 = base.empty() ? ("file://" + p1.string()) : (base + "/page1");
+    const std::string url2 = base.empty() ? ("file://" + p2.string()) : (base + "/page2");
+
+    app.navigateActiveTab(url1);
+    for (int i = 0; i < 80 && title().find("Reddit") == std::string::npos; ++i) pump(6);
+
+    auto click = [&](float x, float y) {
+        auto mv = InputEvent::signal(InputEvent::MouseMove); mv.x = x; mv.y = y; app.onInput(mv);
+        auto dn = InputEvent::signal(InputEvent::MouseDown); dn.x = x; dn.y = y; app.onInput(dn);
+        auto up = InputEvent::signal(InputEvent::MouseUp); up.x = x; up.y = y; app.onInput(up);
+    };
+
+    // 1. Sidebar chevron dropdown (compare directly to user Image 1)
+    {
+        app.toolbar().layout(1200.f, 800.f);
+        // Sidebar pill sits at x≈88..154, y=26; chevron is on the right half.
+        click(142.f, 26.f);
+        pump(25);
+        if (!shot("01_sidebar_menu.png")) return 1;
+        auto esc = InputEvent::signal(InputEvent::KeyDown); esc.keyCode = KeyCode::Escape; app.onInput(esc);
+        pump(10);
+    }
+
+    // 2. Downloads popover (light & dark) with active, paused, and completed rows
+    {
+        app.toolbar().downloads.entries.clear();
+        DownloadPopover::Entry e1; e1.name = "Safarium-Release.dmg"; e1.detail = "14.2 MB of 42.0 MB"; e1.progress = 0.34f; e1.totalBytes = 42000000; e1.receivedBytes = 14200000;
+        DownloadPopover::Entry e2; e2.name = "Paused-Build.zip"; e2.detail = "Paused"; e2.progress = 0.55f; e2.paused = true;
+        DownloadPopover::Entry e3; e3.name = "Archive.zip"; e3.detail = "1.1 MB"; e3.progress = 1.0f;
+        app.toolbar().downloads.entries = {e1, e2, e3};
+        app.setDownloadsPopoverOpen(true);
+        pump(35);
+        if (!shot("02_downloads_light.png")) return 1;
+        app.setDarkMode(true);
+        pump(45);
+        if (!shot("03_downloads_dark.png")) return 1;
+        app.setDownloadsPopoverOpen(false);
+        app.setDarkMode(false);
+        pump(45);
+    }
+
+    // 3. Website Settings popover (light & dark) + verify scroll behind is blocked
+    {
+        app.setWebsiteSettingsOpen(true, true);
+        pump(25);
+        if (!shot("04_website_settings_light.png")) return 1;
+        for (int i = 0; i < 6; ++i) {
+            auto sc = InputEvent::signal(InputEvent::Scroll);
+            sc.x = 120.f; sc.y = 500.f; sc.dy = -120.f;
+            app.onInput(sc);
+        }
+        pump(15);
+        std::cout << "WS_SCROLL_TITLE=" << title() << "\n";
+        if (title().starts_with("SCROLL:")) {
+            std::cerr << "FAIL: Page scrolled behind Website Settings popup (" << title() << ")\n";
+            return 2;
+        }
+        app.setDarkMode(true);
+        pump(45);
+        if (!shot("05_website_settings_dark.png")) return 1;
+        app.setWebsiteSettingsOpen(false, true);
+        app.setDarkMode(false);
+        pump(45);
+    }
+
+    // 4. Cmd+Left/Right text editing + History menu + Cmd+Left/Right back/forward
+    {
+        // Click directly into the <input> so CEF browser gets focus and fires OnFocusedNodeChanged
+        click(120.f, 150.f);
+        pump(20);
+        app.executeActiveTabJs("var el=document.getElementById('inp'); el.focus(); el.setSelectionRange(5,5);");
+        pump(20);
+        std::cout << "BEFORE_CMD_KEYS_TITLE=" << title() << "\n";
+        auto sendKey = [&](uint32_t code, char ch, bool cmd) {
+            auto k = InputEvent::signal(InputEvent::KeyDown);
+            k.keyCode = code; k.ch = ch; k.cmd = cmd;
+            if (ch && !cmd) k.text = std::string(1, ch);
+            app.onInput(k);
+        };
+        sendKey(KeyCode::LeftArrow, 0, true);
+        pump(20);
+        sendKey(7, 'X', false); // kVK_ANSI_X = 7
+        pump(20);
+        std::cout << "AFTER_X_TITLE=" << title() << "\n";
+        sendKey(KeyCode::RightArrow, 0, true);
+        pump(20);
+        sendKey(16, 'Y', false); // kVK_ANSI_Y = 16
+        pump(20);
+        std::cout << "CMD_EDIT_TITLE=" << title() << "\n";
+        if (title() != "INP:Xhello worldY") {
+            std::cerr << "FAIL: Cmd+Left/Right text editing produced '" << title() << "' instead of 'INP:Xhello worldY'\n";
+            return 3;
+        }
+        app.executeActiveTabJs("document.getElementById('inp').blur();");
+        pump(15);
+
+        app.navigateActiveTab(url2);
+        for (int i = 0; i < 80 && title().find("safari for windows") == std::string::npos; ++i) pump(6);
+        const lg::Rect nav = app.toolbar().actionButtonFrame(safarium::ToolbarItem::backForward);
+        const float backX = nav.w > 0 ? nav.x + 16.f : 185.f;
+        const float backY = nav.h > 0 ? nav.center().y : 26.f;
+        auto rc = InputEvent::signal(InputEvent::ContextMenu);
+        rc.x = backX; rc.y = backY;
+        app.onInput(rc);
+        pump(20);
+        if (!shot("06_history_menu.png")) return 1;
+        auto esc = InputEvent::signal(InputEvent::KeyDown); esc.keyCode = KeyCode::Escape; app.onInput(esc);
+        pump(10);
+
+        auto cmdLeft = InputEvent::signal(InputEvent::KeyDown); cmdLeft.keyCode = KeyCode::LeftArrow; cmdLeft.cmd = true;
+        app.onInput(cmdLeft);
+        for (int i = 0; i < 80 && app.toolbar().tabs[0].address.find("page1") == std::string::npos &&
+             app.toolbar().tabs[0].address.find("ui_verify_p1.html") == std::string::npos; ++i) pump(6);
+        const std::string afterBack = app.toolbar().tabs[0].address;
+        std::cout << "AFTER_CMD_LEFT_URL=" << afterBack << "\n";
+        if (afterBack.find("page1") == std::string::npos && afterBack.find("ui_verify_p1.html") == std::string::npos) {
+            std::cerr << "FAIL: Cmd+Left did not go back, url=" << afterBack << "\n";
+            return 4;
+        }
+        auto cmdRight = InputEvent::signal(InputEvent::KeyDown); cmdRight.keyCode = KeyCode::RightArrow; cmdRight.cmd = true;
+        app.onInput(cmdRight);
+        for (int i = 0; i < 80 && app.toolbar().tabs[0].address.find("page2") == std::string::npos &&
+             app.toolbar().tabs[0].address.find("ui_verify_p2.html") == std::string::npos; ++i) pump(6);
+        const std::string afterFwd = app.toolbar().tabs[0].address;
+        std::cout << "AFTER_CMD_RIGHT_URL=" << afterFwd << "\n";
+        if (afterFwd.find("page2") == std::string::npos && afterFwd.find("ui_verify_p2.html") == std::string::npos) {
+            std::cerr << "FAIL: Cmd+Right did not go forward, url=" << afterFwd << "\n";
+            return 5;
+        }
+    }
+
+    // 5. Find bar < | > drag-stretch visual check (chevrons & divider move with glass pill!)
+    {
+        auto cmdF = InputEvent::signal(InputEvent::KeyDown);
+        cmdF.cmd = true; cmdF.ch = 'f';
+        app.onInput(cmdF);
+        pump(25);
+        // Find bar < | > nav pill sits right of the centered search field (x≈855..895, y≈73)
+        const float cx = 878.f, cy = 73.f;
+        auto mv0 = InputEvent::signal(InputEvent::MouseMove); mv0.x = cx; mv0.y = cy; app.onInput(mv0);
+        auto dn = InputEvent::signal(InputEvent::MouseDown); dn.x = cx; dn.y = cy; app.onInput(dn);
+        pump(6);
+        auto mv1 = InputEvent::signal(InputEvent::MouseMove); mv1.x = cx + 42.f; mv1.y = cy - 18.f; app.onInput(mv1);
+        pump(12);
+        if (!shot("07_findbar_drag.png")) return 6;
+        auto up = InputEvent::signal(InputEvent::MouseUp); up.x = cx + 42.f; up.y = cy - 18.f; app.onInput(up);
+        auto esc = InputEvent::signal(InputEvent::KeyDown); esc.keyCode = KeyCode::Escape; app.onInput(esc);
+        pump(15);
+    }
+
+    // 6. Mid-swipe back gesture visual check (Page 2 -> Page 1: no squishing, no black flash)
+    {
+        auto sw = [&](ScrollPhase phase, float dx) {
+            auto e = InputEvent::signal(InputEvent::Scroll);
+            e.precise = true; e.phase = phase;
+            e.x = 400.f; e.y = 400.f; e.dx = dx; e.dy = 0.f;
+            app.onInput(e);
+            pump(2);
+        };
+        sw(ScrollPhase::Began, 0.f);
+        for (int i = 0; i < 12; ++i) sw(ScrollPhase::Changed, 28.f);
+        if (!shot("08_swipe_mid.png")) return 7;
+        sw(ScrollPhase::Cancelled, 0.f);
+        pump(30);
+    }
+
+    // 7. Fast upward scroll overshoot -> verify pull-to-refresh spinner clears cleanly
+    {
+        auto sc = [&](ScrollPhase phase, float dy) {
+            auto e = InputEvent::signal(InputEvent::Scroll);
+            e.precise = true; e.phase = phase;
+            e.x = 500.f; e.y = 300.f; e.dy = dy;
+            app.onInput(e);
+            pump(1);
+        };
+        sc(ScrollPhase::Began, 0.f);
+        sc(ScrollPhase::Changed, 18.f);
+        sc(ScrollPhase::Ended, 0.f);
+        sc(ScrollPhase::MomentumBegan, 45.f);
+        for (int i = 0; i < 6; ++i) sc(ScrollPhase::MomentumChanged, 38.f);
+        sc(ScrollPhase::MomentumEnded, 0.f);
+        pump(75);
+        if (!shot("09_after_overshoot.png")) return 8;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     safarium::configureUI();
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
@@ -7342,6 +7574,8 @@ int main(int argc, char** argv) {
             }
             if (const char* probeDir = std::getenv("SAFARIUM_DROP_PROBE_DIR"))
                 return exerciseDropProbe(app, renderer, probeDir);
+            if (const char* uiDir = std::getenv("SAFARIUM_VERIFY_UI_FIXES_DIR"))
+                return exerciseUiFixes(app, page, renderer, uiDir);
             if (std::getenv("SAFARIUM_TEST_EXTENSIONS_ONLY")) return exerciseExtensions(app, page, renderer);
             return exerciseTabs(app, page, renderer);
         };

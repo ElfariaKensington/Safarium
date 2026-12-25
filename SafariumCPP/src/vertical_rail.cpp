@@ -1,4 +1,5 @@
 #include "vertical_rail.hpp"
+#include "glass_button_style.hpp"
 #include "safarium_metrics.hpp"
 
 #include <algorithm>
@@ -487,7 +488,7 @@ void VerticalRail::drawRow(const ElementContext& c, DrawList& out, const Browser
     const int tier = elevated ? 2 : 1;
     if (pressed || (index == toolbar.selected && !toolbar.multiSelection().contains(index))) {
         drawTabSurface(c, out, circle, !dragging_ && index == hovered_, false, false,
-                       isStart(tab), {}, false, elevated, clip);
+                       isStart(tab), safarium::darkTabSelectionStyle(c), false, elevated, clip);
     } else {
         auto& rects = elevated ? out.uiOverlayRects : out.uiMainRects;
         rects.push_back(makeRectCmd(c, circle, 15, fill, border, stroke, {}, 0, 0, clip));

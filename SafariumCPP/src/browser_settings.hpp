@@ -47,7 +47,7 @@ struct SiteSettings {
     std::string location = "Ask";
     std::string screenSharing = "Ask";
     std::string notifications = "Ask";
-    std::string downloads = "Allow";
+    std::string downloads = "Ask";
     std::string autoplay = "Stop Media with Sound";
     uint16_t configuredPolicies = 0;
     int policyIndex(WebsitePolicy policy) const;

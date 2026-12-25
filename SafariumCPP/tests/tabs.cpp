@@ -98,6 +98,27 @@ int main() {
         recent.layout({12, 100, 218, 98}, 90, 8);
         check(recent.offset == 68 && recent.hit({12, 105}) == 2 &&
               recent.hit({60, 105}) == 3, "Horizontal scrolling keeps card targets aligned");
+        // Verify hover-revealed left/right scroll arrow capsules and smooth step easing.
+        recent.scrollImmediate(-100);
+        recent.layout({12, 100, 218, 98}, 90, 8);
+        check(recent.offset == 0 && !recent.canScrollLeft() && recent.canScrollRight(),
+              "Shelf starts at offset 0 with only right scroll arrow available");
+        recent.tick(0.2f, true, true);
+        check(recent.hoverAlpha == 1.f && recent.hitArrow(recent.rightArrowRect.center()) == 1 &&
+              recent.hitArrow(recent.leftArrowRect.center()) == 0,
+              "Hovered shelf exposes right arrow and hides left arrow at start");
+        recent.stepBy(recent.stepSize);
+        recent.tick(0.05f, true, false);
+        check(recent.offset > 0 && recent.offset < recent.limit,
+              "Stepping shelf arrow animates scroll offset smoothly");
+        recent.tick(0.5f, true, true);
+        check(recent.offset == recent.limit && recent.canScrollLeft() && !recent.canScrollRight() &&
+              recent.hitArrow(recent.leftArrowRect.center()) == -1 &&
+              recent.hitArrow(recent.rightArrowRect.center()) == 0,
+              "Shelf reaches end with left arrow active and right arrow hidden");
+        recent.tick(0.2f, false, true);
+        check(recent.hoverAlpha == 0.f && recent.hitArrow(recent.leftArrowRect.center()) == 0,
+              "Leaving shelf hides scroll arrows");
         indexBookmarkShelves({}, topics, recent);
         check(topics.entries.empty() && recent.hit({60, 105}) == -1,
               "Rebuilding bookmarks clears stale links");
@@ -1420,19 +1441,25 @@ int main() {
                 downloads.draw(dark, panel, renderer);
                 return panel.glassOverlay.at(index);
             };
-            for (size_t i : {1, 2, 3}) {
+            {
+                const size_t i = 1; // Clear glass button
                 auto face = actionFrame(InputEvent::MouseMove, {}, i).shapes[0];
                 Vec2 point{face.cx, face.cy};
                 actionFrame(InputEvent::MouseDown, point, i);
                 auto edge = actionFrame(InputEvent::MouseMove, point + Vec2{0, -35}, i);
                 auto far = actionFrame(InputEvent::MouseMove, point + Vec2{80, -80}, i);
-                check(far.pressAmount > .95f && far.pointerX == edge.pointerX && far.pointerY == edge.pointerY &&
-                      std::abs(edge.pointerY - point.y + face.hy) < .1f, "Download control holds shine at its visible edge");
+                check(far.pressAmount > .95f &&
+                      std::abs(edge.pointerY - (edge.shapes[0].cy - face.hy)) < .15f &&
+                      far.shapes[0].stretchY > 1.0f,
+                      "Download Clear glass button holds shine at its edge and stretches on drag");
                 auto back = actionFrame(InputEvent::MouseMove, point + Vec2{1, 2}, i);
-                check(std::abs(back.pointerX - point.x - 1) < .01f && std::abs(back.pointerY - point.y - 2) < .01f,
-                      "Download shine follows re-entry");
+                check(std::abs(back.pointerX - back.shapes[0].cx - 1) < .5f &&
+                      std::abs(back.pointerY - back.shapes[0].cy - 2) < .5f,
+                      "Download Clear shine follows re-entry");
                 check(actionFrame(InputEvent::MouseUp, point + Vec2{120, 0}, i).pressAmount < .01f &&
                       !actions && downloads.entries.size() == 5, "Release outside Downloads disarms the action");
+                check(panel.glassOverlay.size() == 2,
+                      "Download row controls use restored circular discs instead of glass pills");
             }
             downloads.layout({150, 40}, 300, 600);
             DrawList narrow;
@@ -1553,6 +1580,12 @@ int main() {
                 check(matches(controls.glassOverlay.at(0)) && matches(controls.glassOverlay.at(1)),
                       "Glass controls share toolbar shine configuration in both appearances");
                 const auto expectedTint = safarium::glassButtonWhiteTint(dark);
+                if (dark) {
+                    check(expectedTint.w < .11f, "Dark mode glass button tint stays rich rather than washed out");
+                    const auto tabSel = safarium::darkTabSelectionStyle(c);
+                    check(tabSel.fillColor.has_value() && tabSel.fillColor->x < .25f,
+                          "Dark mode active tab pill uses a rich dark surface override");
+                }
                 auto sameTint = [&](const Vec4& actual) {
                     return std::abs(actual.x - expectedTint.x) < .0001f &&
                            std::abs(actual.y - expectedTint.y) < .0001f &&
@@ -1611,8 +1644,12 @@ int main() {
                     for (int s = 0; s < 30; ++s) downloads.tick(1.f / 60.f);
                     DrawList dlFrame;
                     downloads.draw(c, dlFrame, dummy);
-                    check(dlFrame.glassOverlay.size() >= 2 && sameTint(dlFrame.glassOverlay.back().fillColor),
-                          "Downloads popover close glass button uses uniform SDR white tint");
+                    check(dlFrame.glassOverlay.size() >= 2 &&
+                          dlFrame.glassOverlay.back().fillColor.x > 0.99f &&
+                          dlFrame.glassOverlay.back().fillColor.y > 0.99f &&
+                          dlFrame.glassOverlay.back().fillColor.z > 0.99f &&
+                          dlFrame.glassOverlay.back().fillColor.w >= (c.darkMode ? 0.13f : 0.70f),
+                          "Downloads popover Clear glass button uses white tint that lifts from popover background");
                 }
             }
             c.darkMode = false;
@@ -1836,15 +1873,17 @@ int main() {
             };
             auto escape = InputEvent::signal(InputEvent::KeyDown);
             escape.keyCode = KeyCode::Escape;
+            const float expectedRing = dc.darkMode ? safarium::kSafariAddressFocusRingAlphaDark
+                                                   : safarium::kSafariAddressFocusRingAlphaLight;
             bar.focusAddress();
             bar.tick(.095f);
             const auto opening = frame();
-            check(opening.ring > 0 && opening.ring < .59f &&
-                  std::abs(opening.selection * .59f - opening.ring) < .001f && opening.host && opening.ink > 0 && opening.ink < 1,
+            check(opening.ring > 0 && opening.ring < expectedRing &&
+                  std::abs(opening.selection * expectedRing - opening.ring) < .001f && opening.host && opening.ink > 0 && opening.ink < 1,
                   "Address selection and focus ring emerge during entry");
             bar.tick(.06f);
             const auto focused = frame();
-            check(focused.ring == .59f && focused.ink == 1, "Address focus settles with the slide");
+            check(focused.ring == expectedRing && focused.ink == 1, "Address focus settles with the slide");
             bar.input(escape);
             bar.tick(.06f);
             const auto closing = frame();
@@ -1859,7 +1898,7 @@ int main() {
             check(frame().host, "Dismissed input immediately restores the page identity");
             bar.setReducedMotion(true);
             bar.focusAddress();
-            check(frame().ring == .59f, "Reduced motion focuses immediately");
+            check(frame().ring == expectedRing, "Reduced motion focuses immediately");
             bar.input(escape);
             check(frame().ring == 0 && frame().host, "Reduced motion dismisses immediately");
         }
@@ -2624,9 +2663,12 @@ int main() {
                         hdrBar.draw(defCtx, defaultDL, dummy);
                         const GlassCmdGPU* defaultTab = findActiveTabCmd(defaultDL);
                         check(defaultTab != nullptr &&
-                              std::abs(defaultTab->hdrRestingSheenOpacity - 0.025f) < .005f &&
-                              std::abs(defaultTab->hdrRestingRimStrength - 0.16f) < .005f,
-                              "Default toolbar mode uses restrained 0.025 resting HDR sheen and 0.16 rim on active tab");
+                              defaultTab->fillColor.w <= 0.72f &&
+                              std::abs(defaultTab->hdrRestingExposure - 1.205f) < .01f &&
+                              std::abs(defaultTab->hdrRestingSheenOpacity - 0.40f) < .02f &&
+                              std::abs(defaultTab->hdrRestingRimStrength - 0.68f) < .02f &&
+                              defaultTab->hdrMaxHeadroom >= 1.09f,
+                              "Default toolbar mode matches real Safari HDR active-tab body (1.058 linear) and rim (1.2015 linear)");
 
                         // Glass (Refractive) Mode on HDR display
                         ElementContext glassCtx = defCtx;
@@ -2752,8 +2794,51 @@ int main() {
                         (void)dlPop.input(rclick);
                         check(dlPop.isContextMenuOpen() &&
                               dlPop.contextMenuBounds().w >= 122.f &&
-                              dlPop.contextMenuBounds().w <= 160.f,
+                              dlPop.contextMenuBounds().w <= 165.f,
                               "Downloads right-click context menu fits 'Remove From List' tightly without 220pt dead whitespace");
+
+                        // Privacy button is inactive in Tab Overview, and history/recent menus size to content.
+                        BrowserToolbar ovBar;
+                        ovBar.layout(1200.f, 700.f);
+                        ovBar.setOverviewActive(true, true);
+                        ovBar.layout(1200.f, 700.f);
+                        const Rect privBtn = ovBar.actionButtonFrame(safarium::ToolbarItem::privacyReport);
+                        int privClicks = 0;
+                        ovBar.onCustomAction = [&](safarium::ToolbarItem item) {
+                            if (item == safarium::ToolbarItem::privacyReport) ++privClicks;
+                        };
+                        if (privBtn.w > 0.f) {
+                            InputEvent down = InputEvent::signal(InputEvent::MouseDown);
+                            down.x = privBtn.center().x; down.y = privBtn.center().y;
+                            ovBar.input(down);
+                            InputEvent up = InputEvent::signal(InputEvent::MouseUp);
+                            up.x = privBtn.center().x; up.y = privBtn.center().y;
+                            ovBar.input(up);
+                        }
+                        check(privClicks == 0, "Privacy button is inactive in Tab Overview");
+
+                        // GlassPress applies gelatinous drag stretch and elastic offset to glass capsule buttons.
+                        safarium::GlassPress gp;
+                        const Rect gpRect{100.f, 100.f, 96.f, 28.f};
+                        InputEvent gpDown = InputEvent::signal(InputEvent::MouseDown);
+                        gpDown.x = gpRect.center().x; gpDown.y = gpRect.center().y;
+                        gp.input(gpDown);
+                        InputEvent gpDrag = InputEvent::signal(InputEvent::MouseMove);
+                        gpDrag.x = gpRect.center().x + 48.f; gpDrag.y = gpRect.center().y;
+                        gp.input(gpDrag);
+                        ElementContext gpCtx = lightMenuCtx;
+                        gpCtx.mouse = {gpDrag.x, gpDrag.y};
+                        gpCtx.time = 0.0f;
+                        auto st0 = gp.button(gpCtx, gpRect, true, true);
+                        gpCtx.time = 0.05f;
+                        auto st1 = gp.button(gpCtx, gpRect, true, true);
+                        (void)st0;
+                        DrawList gpDL;
+                        safarium::drawGlassCapsuleButton(gpCtx, gpDL, gpRect, "Import", st1);
+                        check(!gpDL.glassOverlay.empty() &&
+                              gpDL.glassOverlay.back().shapes[0].stretchX > 1.0f &&
+                              gpDL.glassOverlay.back().shapes[0].cx > gpRect.center().x,
+                              "GlassPress applies elastic drag offset and stretch to glass capsule buttons");
                     }
                 }
             }

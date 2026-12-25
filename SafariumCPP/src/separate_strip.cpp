@@ -1,5 +1,6 @@
 #include "separate_strip.hpp"
 #include "browser_settings.hpp"
+#include "glass_button_style.hpp"
 #include "safarium_metrics.hpp"
 
 #include <algorithm>
@@ -458,7 +459,10 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
         out.glassMain.push_back(glass);
         if (hdrDisabled) out.uiMainRects.push_back(makeRectCmd(ctx,track_,radius,{},toolbarInk(ctx,dark ? .16f : .12f),.5f));
     } else {
+        const auto firstTrack = out.glassMain.size();
         drawTabTrack(ctx, out, track_);
+        if (ctx.darkMode && ctx.frostedToolbar && !ctx.custom && out.glassMain.size() > firstTrack)
+            out.glassMain.back().fillColor = Vec4::hex(0xffffff, .085f);
     }
     const auto active = tabRect(toolbar.selected);
     // Thin separators vanish on either side of the active or hovered tab.
@@ -469,10 +473,11 @@ void SeparateStrip::draw(const ElementContext& ctx, DrawList& out, Renderer& ren
         const float y = track_.y + std::floor((track_.h - 14)*.5f);
         out.uiMainRects.push_back(makeRectCmd(ctx,{x,y,1,14},0,toolbarInk(ctx,dark ? .16f : .12f),{},0,{},0,0,clip(track_)));
     }
+    const auto selectionStyle = safarium::darkTabSelectionStyle(ctx);
     auto pill = [&](int index, Rect r, bool raised) {
         if (!valid(r)) return;
         drawTabSurface(ctx, out, r.inset(2.5f, 3.f), !dragging_ && hovered_ == index, false, false,
-                       toolbar.tabs[index].address.empty(), {}, false, raised, clip(track_));
+                       toolbar.tabs[index].address.empty(), selectionStyle, false, raised, clip(track_));
     };
     if (!dragging_ || pressed_ != toolbar.selected) pill(toolbar.selected, active, false);
     if (captured_ && pressed_ >= 0 && pressed_ != toolbar.selected && !dragging_)

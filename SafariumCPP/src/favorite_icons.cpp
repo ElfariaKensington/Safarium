@@ -95,12 +95,28 @@ void SafariumApp::requestDomainFavicon(const std::string& url, const std::string
     }, true);
 }
 
+void SafariumApp::requestBookmarkDescription(const std::string& url) {
+    if (privateMode_ || !WebEngine::shared().isAvailable() ||
+        (!url.starts_with("http://") && !url.starts_with("https://")) ||
+        !requestedDescriptions_.insert(url).second) return;
+    touchFetcher_.requestDescription(url, [this, url](std::string desc) {
+        if (!desc.empty() && bookmarksStore_.updateDescription(url, desc)) {
+            savedPagesChanged();
+            wakeDisplay();
+        }
+    });
+}
+
 void SafariumApp::loadFavoriteIcons() {
     touchIconsDirty_ = false;
     auto dir = iconDir("TouchIcons");
     const auto legacy = fs::path(BrowserSettingsStore::appSupportDir()) / "Cache" / "TouchIcons";
     for (const auto& recent : recents_) requestDomainFavicon(recent.url, recent.domain);
-    for (const auto& bookmark : bookmarks_) requestDomainFavicon(bookmark.url, bookmark.domain);
+    for (const auto& bookmark : bookmarks_) {
+        requestDomainFavicon(bookmark.url, bookmark.domain);
+        if (bookmark.description.empty() && bookmarkSnippet(bookmark).empty())
+            requestBookmarkDescription(bookmark.url);
+    }
     for (const auto& favorite : favorites_) {
         const auto& host = favorite.domain;
         requestDomainFavicon(favorite.url, host);

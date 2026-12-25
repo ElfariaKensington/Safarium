@@ -1,6 +1,7 @@
 #include "cef_render_process.hpp"
 #include "web_elements_scripts.hpp"
 #include "include/cef_browser.h"
+#include "include/cef_dom.h"
 #include "include/cef_frame.h"
 #include "include/cef_process_message.h"
 #include "include/cef_render_process_handler.h"
@@ -470,6 +471,36 @@ public:
             return true;
         }
         return false;
+    }
+
+    void OnFocusedNodeChanged(CefRefPtr<CefBrowser> browser,
+                              CefRefPtr<CefFrame> frame,
+                              CefRefPtr<CefDOMNode> node) override {
+        if (!browser) return;
+        auto targetFrame = (frame && frame->IsValid()) ? frame : browser->GetMainFrame();
+        if (!targetFrame || !targetFrame->IsValid()) return;
+        bool editable = false;
+        if (node) {
+            if (node->IsEditable()) {
+                editable = true;
+            } else if (node->IsElement()) {
+                std::string tag = node->GetElementTagName().ToString();
+                std::transform(tag.begin(), tag.end(), tag.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (tag == "textarea") {
+                    editable = true;
+                } else if (tag == "input") {
+                    std::string type = node->GetElementAttribute("type").ToString();
+                    std::transform(type.begin(), type.end(), type.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    editable = type.empty() || type == "text" || type == "search" || type == "url" ||
+                               type == "tel" || type == "email" || type == "password" || type == "number";
+                }
+            }
+        }
+        auto msg = CefProcessMessage::Create("sx.editable_focus");
+        msg->GetArgumentList()->SetBool(0, editable);
+        targetFrame->SendProcessMessage(PID_BROWSER, msg);
     }
 
     void OnContextReleased(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,

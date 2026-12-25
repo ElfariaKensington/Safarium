@@ -4,6 +4,7 @@
 // Safari rubber-band overscroll + pull-to-refresh + momentum bounce physics.
 
 #include "include/cef_app.h"
+#include "include/cef_dom.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_render_process_handler.h"
 #include "include/cef_sandbox_mac.h"
@@ -787,6 +788,36 @@ class SXHelperApp : public CefApp,
 
   CefRefPtr<CefLoadHandler> GetLoadHandler() override {
     return this;
+  }
+
+  void OnFocusedNodeChanged(CefRefPtr<CefBrowser> browser,
+                            CefRefPtr<CefFrame> frame,
+                            CefRefPtr<CefDOMNode> node) override {
+    if (!browser) return;
+    auto targetFrame = (frame && frame->IsValid()) ? frame : browser->GetMainFrame();
+    if (!targetFrame || !targetFrame->IsValid()) return;
+    bool editable = false;
+    if (node) {
+      if (node->IsEditable()) {
+        editable = true;
+      } else if (node->IsElement()) {
+        std::string tag = node->GetElementTagName().ToString();
+        std::transform(tag.begin(), tag.end(), tag.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (tag == "textarea") {
+          editable = true;
+        } else if (tag == "input") {
+          std::string type = node->GetElementAttribute("type").ToString();
+          std::transform(type.begin(), type.end(), type.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          editable = type.empty() || type == "text" || type == "search" || type == "url" ||
+                     type == "tel" || type == "email" || type == "password" || type == "number";
+        }
+      }
+    }
+    auto msg = CefProcessMessage::Create("sx.editable_focus");
+    msg->GetArgumentList()->SetBool(0, editable);
+    targetFrame->SendProcessMessage(PID_BROWSER, msg);
   }
 
   void OnLoadStart(CefRefPtr<CefBrowser> browser,

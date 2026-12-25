@@ -202,9 +202,10 @@ void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& rend
     out.uiMainRects.push_back(makeRectCmd(ctx, {bounds.x, bounds.bottom() - .5f, bounds.w, .5f}, 0, border));
     const auto cy = bounds.center().y;
     dismissRect_ = {bounds.x + 5, cy - 13, 24, 26};
-    drawGlassButtonFace(ctx, out, dismissRect_.inset(1.f, 2.f),
-                        glassPress_.button(ctx, dismissRect_, pressed_ == Button::Dismiss), true, clip(bounds));
-    putTextCmd(ctx, out, "sf:xmark", dismissRect_.center().x, cy, 10, FontWeight::Semibold, secondary, 1, 2, clip(bounds));
+    const auto dismissState = glassPress_.button(ctx, dismissRect_, pressed_ == Button::Dismiss);
+    const Vec2 dismissOff = (dismissState.enabled && ctx.windowActive) ? dismissState.offset : Vec2{};
+    drawGlassButtonFace(ctx, out, dismissRect_.inset(1.f, 2.f), dismissState, true, clip(bounds));
+    putTextCmd(ctx, out, "sf:xmark", dismissRect_.center().x + dismissOff.x, cy + dismissOff.y, 10, FontWeight::Semibold, secondary, 1, 2, clip(bounds));
     const Rect bell{dismissRect_.right() + 7, cy - 12.5f, 25, 25};
     out.uiMainRects.push_back(makeRectCmd(ctx, bell, 6.25f, Vec4::rgba(0,0,0,.02f), Vec4::rgba(0,0,0,.075f), .5f, {},0,0,clip(bounds)));
     putTextCmd(ctx, out, "sf:bell", bell.center().x, cy, 15, FontWeight::Regular,

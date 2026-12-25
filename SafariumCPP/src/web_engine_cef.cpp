@@ -1878,6 +1878,7 @@ public:
 
     void setNativeContainer(uintptr_t handle) { nativeContainer_ = handle; }
     uintptr_t nativeContainer() const { return nativeContainer_; }
+    bool isEditableFocused() const { return editableFocused_.load(std::memory_order_acquire); }
 
     // A native child paints directly to its window. LoadEnd can precede its
     // first useful paint, leaving the swipe preview blank until another capture.
@@ -2573,6 +2574,7 @@ public:
             dark = darkMode_;
             hasCapturedBackgroundFrame_ = false;
             navigationPendingCommit_ = false;
+            editableFocused_.store(false, std::memory_order_release);
             if ((!currentPixelsLocked().empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
                 holdDepartingFrame_ = true;
                 paintHoldStartedAt_ = std::chrono::steady_clock::now();
@@ -2864,6 +2866,10 @@ public:
         auto args = message->GetArgumentList();
         if (!args) return false;
         const auto name = message->GetName().ToString();
+        if (name == "sx.editable_focus" && args->GetSize() >= 1) {
+            editableFocused_.store(args->GetBool(0), std::memory_order_release);
+            return true;
+        }
         if (name == "sx.audible" && args->GetSize() >= 1) {
             const auto id = frame->GetIdentifier().ToString();
             if (args->GetBool(0)) audibleFrames_.insert(id);
@@ -3602,6 +3608,10 @@ public:
             callback->Continue(accepted ? CEF_PERMISSION_RESULT_ACCEPT : CEF_PERMISSION_RESULT_DENY);
         };
         if (denied || !ask) { reply(!denied); return true; }
+        if (ask == CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS && callbacks_.onDownloadPermissionRequest) {
+            callbacks_.onDownloadPermissionRequest(host, std::move(reply));
+            return true;
+        }
         requestPermission(false, prompt, host, requested & ~automatic, std::move(reply));
         return true;
     }
@@ -3731,6 +3741,7 @@ public:
             dark = darkMode_;
             hasCapturedBackgroundFrame_ = false;
             navigationPendingCommit_ = false;
+            editableFocused_.store(false, std::memory_order_release);
             if ((!currentPixelsLocked().empty() || pendingSurface_) && lastFrameStdDev_ > 1.8f) {
                 holdDepartingFrame_ = true;
                 paintHoldStartedAt_ = std::chrono::steady_clock::now();
@@ -4035,7 +4046,8 @@ public:
             host = BrowserSettingsStore::normalizeHost(browser->GetMainFrame()->GetURL().ToString());
         if (host.empty() && download_item)
             host = BrowserSettingsStore::normalizeHost(download_item->GetURL().ToString());
-        if (permissionSettings(host).downloads == "Deny") return true;
+        const std::string dlPolicy = permissionSettings(host).downloads;
+        if (dlPolicy == "Deny") return true;
         std::string dir;
         {
             auto& cfg = engineConfig();
@@ -4056,6 +4068,12 @@ public:
         std::string name = suggested_name.ToString();
         if (name.empty()) name = "download";
         std::string fullPath = dir + "/" + name;
+        if (dlPolicy == "Ask" && !host.empty() && callbacks_.onDownloadPermissionRequest) {
+            callbacks_.onDownloadPermissionRequest(host, [callback, fullPath, ask](bool allow) {
+                if (allow && callback) callback->Continue(fullPath, ask);
+            });
+            return true;
+        }
         if (callback) callback->Continue(fullPath, ask);
         return true;
     }
@@ -4477,6 +4495,7 @@ private:
     std::string pendingMainFrameUrl_;
     std::string lastMainAddress_;
     std::set<std::string> audibleFrames_;
+    std::atomic<bool> editableFocused_{false};
     std::atomic<bool> detached_{false};
     std::atomic<uint32_t> currentDragOp_{lg::DragOperation::None};
     bool closed_ = false;
@@ -5165,6 +5184,8 @@ public:
         b->GetHost()->ExecuteDevToolsMethod(0, "Input.dispatchKeyEvent", up);
     }
 
+    bool isEditableFocused() const override { return client_->isEditableFocused(); }
+
     void sendCharEvent(uint32_t charCode, uint32_t modifiers) override {
         if (auto b = client_->browser()) {
 #if defined(__APPLE__)
@@ -5509,9 +5530,29 @@ public:
         }
     }
 
-    void copyImageAt(int x, int y) override {
+    void copyImageAt(int x, int y, const std::string& sourceUrl = {}) override {
         auto b = client_->browser();
-        if (!b) return;
+        if (!b || !b->GetHost()) return;
+#if defined(__APPLE__)
+        if (!sourceUrl.empty()) {
+            class CopyImageCallback final : public CefDownloadImageCallback {
+            public:
+                void OnDownloadImageFinished(const CefString&, int, CefRefPtr<CefImage> image) override {
+                    if (!image || image->IsEmpty()) return;
+                    int w = 0, h = 0;
+                    auto png = image->GetAsPNG(1.0f, true, w, h);
+                    if (!png || !png->GetSize()) png = image->GetAsPNG(2.0f, true, w, h);
+                    if (!png || !png->GetSize()) return;
+                    std::vector<uint8_t> bytes(png->GetSize());
+                    png->GetData(bytes.data(), bytes.size(), 0);
+                    copyImagePngToMacPasteboard(bytes.data(), bytes.size());
+                }
+                IMPLEMENT_REFCOUNTING(CopyImageCallback);
+            };
+            b->GetHost()->DownloadImage(sourceUrl, false, 0, false, new CopyImageCallback());
+            return;
+        }
+#endif
         auto f = b->GetFocusedFrame() ? b->GetFocusedFrame() : b->GetMainFrame();
         if (!f) return;
         char js[640];

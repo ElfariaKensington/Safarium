@@ -66,6 +66,7 @@ struct FavoriteSite {
     std::string url;
     uint32_t brandColor = 0x007AFF;
     std::string monogram;
+    std::string description;
     std::string fullTitle() const { return line2.empty() ? title : title + " " + line2; }
 };
 
@@ -145,9 +146,24 @@ struct WebTabSlot {
     lg::CursorShape cursorShape = lg::CursorShape::Arrow;
     std::string pickerHost;
     std::vector<std::string> pendingSelectors;
+    lg::Image reloadHoldFrame;
+    float reloadHoldStartedAt = 0.f;
+    float reloadHoldNextCapture = 0.f;
+    uint64_t reloadHoldStartNavRev = 0;
+    uint64_t reloadHoldCommitPaintRev = 0;
+    bool reloadHold = false;
+    bool reloadHoldCommitted = false;
 };
 
-enum class SidebarMode { Tabs, Bookmarks, FavoritesFolder, ReadingList };
+enum class SidebarMode {
+    Tabs,
+    Bookmarks,
+    TopicsFolder,
+    RecentlySavedFolder,
+    FavoritesFolder,
+    TabGroupFavoritesFolder,
+    ReadingList
+};
 
 struct TimedFloat {
     float value = 0.0f;
@@ -225,6 +241,7 @@ struct BrowserProfile {
     std::unordered_set<std::string> sharedMissingTouchArtwork;
     NotifyService notifications;
     bool nativeLifecycle = false;
+    bool terminating = false;
     std::vector<SafariumApp*> browserWindows;
     SafariumApp* activeBrowserWindow = nullptr;
     SafariumApp* activeKeyWindow = nullptr;
@@ -493,6 +510,14 @@ private:
     TabGroupStore& tabGroupStore_;
     DownloadsStore& downloadsStore_;
     bool primaryWindow_ = false;
+    struct RestoredWindowSession {
+        std::vector<TabGroupTab> tabs;
+        int selected = 0;
+    };
+    std::vector<RestoredWindowSession> pendingRestoredWindows_;
+    void saveSecondaryWindowsSession();
+    void loadSecondaryWindowsSession();
+    void restorePendingSecondaryWindows();
     bool privateMode_ = false;
     bool privateLocked_ = false, privatePasswordMode_ = false;
     bool privateLockFocused_ = true, privateLockPasswordPressed_ = false, privateLockBadgePressed_ = false;
@@ -595,7 +620,9 @@ private:
     std::unordered_map<std::string, TouchArtwork> touchArtwork_;
     std::set<std::string> requestedTouchIcons_;
     std::set<std::string> requestedFavicons_;
+    std::set<std::string> requestedDescriptions_;
     void requestDomainFavicon(const std::string& url, const std::string& domain);
+    void requestBookmarkDescription(const std::string& url);
     TouchFetcher touchFetcher_;
     bool touchIconsDirty_ = true;
     void loadFavoriteIcons();
@@ -699,6 +726,10 @@ private:
     bool drawSwipe(const lg::ElementContext&, lg::DrawList&, lg::Rect, const WebTabSlot&);
     bool tabOverviewOpen_ = false;
     bool overviewAnimating_ = false;
+    bool overviewWasActive_ = false;
+    bool prevHadUnderlayPunchout_ = false;
+    int overviewEnterUnderlayHoldFrames_ = 0;
+    int overviewExitCoverFrames_ = 0;
     float overviewElapsed_ = 1.0f;
     float overviewDuration_ = 0.165f;
     float overviewKStart_ = 1.0f;
@@ -741,6 +772,25 @@ private:
     int hitOverviewCardAt(lg::Vec2 pt) const;
     void clearOverviewCloseAnimations();
 
+    // Safari-style per-website Download Permission Dialog
+    struct DownloadPermissionPrompt {
+        uint64_t slot = 0;
+        std::string host;
+        std::function<void(bool)> respond;
+    };
+    std::optional<DownloadPermissionPrompt> activeDownloadPrompt_;
+    std::vector<DownloadPermissionPrompt> pendingDownloadPrompts_;
+    std::unordered_set<std::string> sessionAllowedDownloadHosts_;
+    lg::Rect downloadPromptCancelRect_{};
+    lg::Rect downloadPromptAllowRect_{};
+    int downloadPromptHover_ = 0; // 1 = Cancel, 2 = Allow
+    int downloadPromptPress_ = 0;
+    bool isDownloadPromptOpen() const { return activeDownloadPrompt_.has_value(); }
+    void requestDownloadPermission(uint64_t slot, const std::string& host, std::function<void(bool)> respond);
+    void resolveDownloadPermission(bool allow);
+    bool handleDownloadPromptInput(const lg::InputEvent& ev);
+    void drawDownloadPermissionDialog(const lg::ElementContext& ctx, lg::DrawList& out, lg::Renderer& renderer);
+
     // Find-on-Page Bar
     bool findBarOpen_ = false;
     bool findBarHiding_ = false;
@@ -754,6 +804,15 @@ private:
     bool bookmarkSearchFocused_ = false;
     lg::Rect bookmarkSearchRect_{};
     BookmarkShelf bookmarkTopics_, bookmarkRecent_;
+    struct SidebarTopicCardHit { lg::Rect bounds; int entry = -1; };
+    std::vector<SidebarTopicCardHit> sidebarTopicCards_;
+    bool isBookmarkSidebarMode() const {
+        return sidebarMode_ == SidebarMode::Bookmarks ||
+               sidebarMode_ == SidebarMode::TopicsFolder ||
+               sidebarMode_ == SidebarMode::RecentlySavedFolder ||
+               sidebarMode_ == SidebarMode::FavoritesFolder ||
+               sidebarMode_ == SidebarMode::TabGroupFavoritesFolder;
+    }
     std::vector<std::pair<int, lg::Rect>> sidebarCloseBtnRects_;
     std::vector<std::pair<int, lg::Rect>> sidebarAudioBtnRects_;
     lg::Rect sidebarBackBtnRect_{};
@@ -872,10 +931,21 @@ private:
     };
     lg::ModalSheet describeSheet_;
     lg::TextArea describePrompt_,describedChange_;
+    std::array<lg::TextArea,4> describeExampleFields_;
     std::array<lg::Rect,4> describeCategoryRects_,describeExampleRects_;
     lg::Rect describeNext_,describeCancel_,describeBack_,describeSettingsButton_;
     std::vector<std::string> describeExamples_;
     int describeCategory_=-1;
+    int describeTransitionCategory_=-1;
+    int describeDetailTarget_=-1; // -1 none, 0..3 suggested prompt, 4 custom field
+    lg::Spring1D describeScreenAnim_{0.f, 0.32f, 0.88f}; // 0=Home, 1=Category Detail
+    std::array<float,4> describeHomeHover_{};
+    std::array<float,5> describePillRing_{};
+    std::array<float,4> describePillDim_{};
+    std::array<float,5> describePillHover_{};
+    std::array<float,4> describePillHeight_{};
+    float describeHomeFocus_ = 0.f;
+    float describeNextReady_ = 0.f;
     bool describeSubmitted_=false,describedEditingPreview_=false;
     std::shared_ptr<AICompletion> describedGeneration_;
     std::shared_ptr<AIGenerationResult> describedResult_,describedInstallResult_;
@@ -885,6 +955,8 @@ private:
     lg::Rect describedBannerSave_,describedBannerEdit_;
     void openDescribePanel();
     bool describePanelInput(const lg::InputEvent&);
+    void tickDescribePanel(float dt);
+    bool describePanelAnimating() const;
     void drawDescribePanel(const lg::ElementContext&,lg::DrawList&,lg::Renderer&);
     void beginDescribedGeneration(std::string, bool edit);
     void tickDescribedGeneration();
@@ -973,6 +1045,8 @@ private:
     bool importSelection_[4] = {};
     float importCheckAnim_[4] = {};
     float editCheckAnim_[5] = {1.f, 1.f, 1.f, 1.f, 1.f};
+    void beginReloadHold(WebTabSlot& slot);
+    void clearReloadHold(WebTabSlot& slot);
     void beginProfileImport(const std::filesystem::path& path);
     void finishProfileImport();
     void openImportAccessSettings();
@@ -1011,7 +1085,7 @@ private:
     bool editingAddress_ = false;
     StartLayout startLayout(float offsetY) const;
     float startPageVisualScrollY() const;
-    lg::Rect recentPill(lg::Rect card) const;
+    lg::Rect recentPill(lg::Rect card, int tabCount = 1) const;
     bool startInput(const lg::InputEvent&);
     bool favoriteDialogInput(const lg::InputEvent&);
     void drawFavoriteDialog(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const lg::ThemeColors&);

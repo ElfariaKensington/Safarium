@@ -59,6 +59,7 @@ struct BookmarkRecord {
     uint32_t colorHex = 0x007AFF;
     double addedUnix = 0.0;
     bool builtIn = false;
+    std::string description;
 };
 
 class BookmarksStore {
@@ -68,9 +69,11 @@ public:
     bool load();
     bool save() const;
 
-    void addBookmark(const std::string& title, const std::string& url, const std::string& folder = "Favorites");
+    void addBookmark(const std::string& title, const std::string& url,
+                     const std::string& folder = "Favorites", const std::string& description = "");
     bool updateBookmark(const std::string& oldUrl, const std::string& newTitle,
                         const std::string& newUrl, const std::string& newFolder = "");
+    bool updateDescription(const std::string& url, const std::string& description);
     bool removeBookmark(const std::string& url, const std::string& folder = "");
     // The Start Page indexes the ordered Favorites and legacy empty-folder records.
     bool moveFavorite(int from, int to, const std::string& expectedUrl);

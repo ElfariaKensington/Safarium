@@ -456,6 +456,7 @@ bool BookmarksStore::load() {
         r.colorHex = parseHexColor(v.get("color").asString(), 0x007AFF);
         r.addedUnix = v.get("addedUnix").asDouble();
         r.builtIn = v.get("builtIn").asBool();
+        r.description = trimStoreText(v.get("description").asString());
         if (!r.url.empty()) items_.push_back(std::move(r));
     }
     return true;
@@ -473,6 +474,7 @@ bool BookmarksStore::save() const {
         obj["color"] = Json(formatHexColor(r.colorHex));
         obj["addedUnix"] = Json(r.addedUnix);
         if (r.builtIn) obj["builtIn"] = Json(true);
+        if (!r.description.empty()) obj["description"] = Json(r.description);
         arr.push(std::move(obj));
     }
     const auto temporary = filePath_ + ".tmp";
@@ -541,7 +543,18 @@ bool BookmarksStore::mergeImported(const std::vector<BookmarkRecord>& incoming) 
         if (!isWebUrl(item.url)) continue;
         const bool read = item.folder=="Reading List";
         item.folder = read ? "Reading List" : "Favorites";
-        if ((read ? reading : exact).count(storeUrlKey(item.url))) continue;
+        if ((read ? reading : exact).count(storeUrlKey(item.url))) {
+            if (!item.description.empty()) {
+                const auto k = storeUrlKey(item.url);
+                for (auto& existing : next) {
+                    if (storeUrlKey(existing.url) == k && existing.description.empty()) {
+                        existing.description = trimStoreText(item.description);
+                        changed = true;
+                    }
+                }
+            }
+            continue;
+        }
         item.addedUnix = nowUnix();
         item.builtIn = false;
         std::set<size_t> matches;
@@ -591,12 +604,20 @@ std::string BookmarksStore::netscapeHTML() const {
     return html+"\n</DL><p>";
 }
 
-void BookmarksStore::addBookmark(const std::string& title, const std::string& url, const std::string& folder) {
+void BookmarksStore::addBookmark(const std::string& title, const std::string& url,
+                                 const std::string& folder, const std::string& description) {
     if (!isWebUrl(url)) return;
     auto actualFolder = folder.empty() ? "Favorites" : folder;
     auto key = storeUrlKey(url);
-    for (const auto& r : items_) {
-        if (r.folder == actualFolder && storeUrlKey(r.url) == key) return;
+    auto cleanDesc = trimStoreText(description);
+    for (auto& r : items_) {
+        if (r.folder == actualFolder && storeUrlKey(r.url) == key) {
+            if (!cleanDesc.empty() && r.description.empty()) {
+                r.description = cleanDesc;
+                save();
+            }
+            return;
+        }
     }
     auto cleanTitle = trimStoreText(title);
     BookmarkRecord r;
@@ -604,6 +625,7 @@ void BookmarksStore::addBookmark(const std::string& title, const std::string& ur
     r.url = url;
     r.folder = actualFolder;
     r.addedUnix = nowUnix();
+    r.description = std::move(cleanDesc);
     if (actualFolder == "Reading List") {
         auto first = std::find_if(items_.begin(), items_.end(), [](const BookmarkRecord& item) {
             return item.folder == "Reading List";
@@ -613,6 +635,21 @@ void BookmarksStore::addBookmark(const std::string& title, const std::string& ur
         items_.push_back(std::move(r));
     }
     save();
+}
+
+bool BookmarksStore::updateDescription(const std::string& url, const std::string& description) {
+    auto clean = trimStoreText(description);
+    if (clean.empty()) return false;
+    auto key = storeUrlKey(url);
+    bool changed = false;
+    for (auto& b : items_) {
+        if (storeUrlKey(b.url) == key && b.description != clean) {
+            b.description = clean;
+            changed = true;
+        }
+    }
+    if (changed) save();
+    return changed;
 }
 
 bool BookmarksStore::updateBookmark(const std::string& oldUrl, const std::string& newTitle,

@@ -39,9 +39,10 @@ inline void runPullRefreshTests() {
           near(PullRefreshController::popScale(.068), 1.22f) &&
           near(PullRefreshController::popScale(.20), 1) &&
           near(PullRefreshController::spinAngleRadians(0), 0, .001f) &&
-          near(PullRefreshController::spinAngleRadians(1.0) * 180 / 3.14159265f, 117.07f, .5f) &&
-          near(PullRefreshController::spinAngleRadians(2.55) * 180 / 3.14159265f, 175.84f, .5f),
-          "Pop animation and Safari critically damped spinner rotation");
+          PullRefreshController::spinAngleRadians(1.0) > 2.0f &&
+          PullRefreshController::spinAngleRadians(5.0) - PullRefreshController::spinAngleRadians(2.5) > 10.0f &&
+          PullRefreshController::spinAngleRadians(15.0) - PullRefreshController::spinAngleRadians(10.0) > 20.0f,
+          "Pop animation and continuous pull-to-refresh spinner rotation");
 
     PullRefreshController pull;
     int reloads = 0;
@@ -125,20 +126,20 @@ inline void runPullRefreshTests() {
               "Refresh hold recoils monotonically toward 64");
         previous = pull.overscrollOffset();
     }
-    check(pull.displayState().rotationRadians > earlyAngle + .5f &&
-          pull.displayState().rotationRadians < 3.14159265f,
-          "Spinner rotates smoothly with Safari critically damped spring");
+    check(pull.displayState().rotationRadians > earlyAngle + .5f,
+          "Spinner rotates smoothly during refresh hold");
     check(near(pull.overscrollOffset(), 64, .25f), "Refresh holds at 64 points");
     pull.step(3.25);
     check(std::string(pull.phaseNameForTesting()) == "refreshing" &&
           near(pull.overscrollOffset(), 64, .25f) && pull.displayState().kind == Display::spinning,
           "Waiting for delayed load keeps spinner and gap");
+    const float midAngle = pull.displayState().rotationRadians;
     pull.notifyPageLoadingStateChanged(true, 3.30);
     pull.step(8.125);
     check(std::string(pull.phaseNameForTesting()) == "refreshing" &&
           near(pull.overscrollOffset(), 64, .25f) &&
-          near(pull.displayState().rotationRadians, 3.14159265f, .05f),
-          "Slow reload holds refreshing gap with spring settled at pi");
+          pull.displayState().rotationRadians > midAngle + 2.f,
+          "Slow reload holds refreshing gap with continuous spinner rotation");
     frame.clear();
     pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF));
     check(frame.images.size() == 1 && frame.backdropRects.size() == 1 &&

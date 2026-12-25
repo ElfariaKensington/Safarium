@@ -65,6 +65,9 @@ bool detachMacNativeTabContainerFromWindow(uintptr_t containerHandle, void* cefW
 void macScreenPointForBrowserPoint(uintptr_t containerHandle, int x, int y, float& outScreenX, float& outScreenY);
 bool buildMacCefKeyboardEvent(int windowsVk, uint32_t charCode, uint32_t cefMods, int nativeKeyCode, bool isDown, void* outCefKeyboardInputEvent);
 bool macWindowDisplaySupportsHDR(uintptr_t hostWindowNumber);
+bool macSystemTextSelectionColor(bool darkMode, float& outR, float& outG, float& outB);
+std::vector<uint8_t> macRenderThinMonogramRGBA(const std::string& text, int sizePx);
+bool copyImagePngToMacPasteboard(const uint8_t* pngData, size_t pngSize);
 
 #ifdef SAFARIUM_HEADLESS_TESTS
 int runMacWindowTest(const std::function<int()>& test);

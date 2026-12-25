@@ -654,9 +654,10 @@ void SafariumApp::drawPrivateLock(const ElementContext& c, DrawList& out, Render
             privatePassword_.draw(c, out, renderer);
         } else {
             const DrawList::ScopedOverlayGroup actionGroup(out, DrawList::OverlayLayer::Panel);
-            drawGlassButtonFace(c, out, privateLockAction_, glassPress_.button(c, privateLockAction_, privateLockPasswordPressed_),
-                                true, {}, {}, alpha * entrance);
-            putTextCmd(c, out, "Use Password...", privateLockAction_.center().x, privateLockAction_.center().y,
+            const auto lockState = glassPress_.button(c, privateLockAction_, privateLockPasswordPressed_);
+            const Vec2 lockOff = (lockState.enabled && c.windowActive) ? lockState.offset : Vec2{};
+            drawGlassButtonFace(c, out, privateLockAction_, lockState, true, {}, {}, alpha * entrance);
+            putTextCmd(c, out, "Use Password...", privateLockAction_.center().x + lockOff.x, privateLockAction_.center().y + lockOff.y,
                        13.f * scale, FontWeight::Medium, ink, 1, 2);
         }
         std::vector<AccessibilityNode> nodes;

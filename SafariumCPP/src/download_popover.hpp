@@ -2,6 +2,7 @@
 #include "toolbar_menu_style.hpp"
 #include <cctype>
 #include <functional>
+#include <set>
 #include <unordered_map>
 
 namespace safarium {
@@ -51,7 +52,7 @@ class DownloadPopover {
             close();
         else {
             open_ = true;
-            selected_ = -1;
+            clearSelection();
             hovered_ = -1;
             scroll_ = scrollTarget_ = 0.0f;
             exiting_.clear();
@@ -97,8 +98,13 @@ class DownloadPopover {
         lg::Vec2 point{ev.x, ev.y};
         lg::Rect box = frame();
         bool inside = box.contains(point);
-        if (ev.type == lg::InputEvent::MouseMove || ev.type == lg::InputEvent::PointerLeave ||
-            ev.type == lg::InputEvent::MouseUp) trackShine(point);
+        if (ev.type == lg::InputEvent::MouseMove || ev.type == lg::InputEvent::PointerLeave) {
+            trackShine(point);
+            clearMotion_.onPointerMove(point, clearRect().contains(point), clearRect());
+        } else if (ev.type == lg::InputEvent::MouseUp) {
+            trackShine(point);
+            clearMotion_.onPointerUp(point, clearRect().contains(point), clearRect());
+        }
         switch (ev.type) {
         case lg::InputEvent::MouseMove:
             hovered_ = hit(point);
@@ -113,29 +119,40 @@ class DownloadPopover {
             }
             int index = rowAt(point);
             if (valid(index)) {
-                selected_ = menuRow_ = index;
+                menuRow_ = index;
+                if (!isSelected(index)) {
+                    selectedRows_.clear();
+                    selectedRows_.insert(index);
+                    selected_ = selectionAnchor_ = index;
+                } else {
+                    selected_ = index;
+                }
                 const auto &e = entries[index];
                 std::vector<lg::ContextMenu::Item> items;
-                if (complete(e)) items.push_back({"Open", Open});
+                if (selectedRows_.size() <= 1) {
+                    if (complete(e)) items.push_back({"Open", Open});
 #if defined(__APPLE__)
-                items.push_back({"Show in Finder", Reveal});
+                    items.push_back({"Show in Finder", Reveal});
 #else
-                items.push_back({"Show in Folder", Reveal});
+                    items.push_back({"Show in Folder", Reveal});
 #endif
-                if (inProgress(e)) {
-                    items.push_back({"Pause", TogglePause});
-                    items.push_back({"Stop", Cancel});
-                } else if (e.paused) {
-                    items.push_back({"Resume", TogglePause});
-                    items.push_back({"Stop", Cancel});
-                } else if (e.canceled && e.retry) {
-                    items.push_back({"Retry Download", Retry});
-                }
-                if (e.retry) items.push_back({"Restart", Retry});
-                if (!e.url.empty()) items.push_back({"Copy Address", CopyAddress});
-                if (!inProgress(e)) {
-                    items.push_back({"", 0});
-                    items.push_back({"Remove From List", Remove});
+                    if (inProgress(e)) {
+                        items.push_back({"Pause", TogglePause});
+                        items.push_back({"Stop", Cancel});
+                    } else if (e.paused) {
+                        items.push_back({"Resume", TogglePause});
+                        items.push_back({"Stop", Cancel});
+                    } else if (e.canceled && e.retry) {
+                        items.push_back({"Retry Download", Retry});
+                    }
+                    if (e.retry) items.push_back({"Restart", Retry});
+                    if (!e.url.empty()) items.push_back({"Copy Address", CopyAddress});
+                    if (!inProgress(e)) {
+                        items.push_back({"", 0});
+                        items.push_back({"Remove From List", Remove});
+                    }
+                } else {
+                    items.push_back({"Remove " + std::to_string(selectedRows_.size()) + " Items From List", RemoveSelected});
                 }
                 const float menuW = measureContextMenuWidth(menu_, items, lastRenderer_);
                 menu_.open(point, std::move(items), viewport_.x, viewport_.y, true, menuW);
@@ -153,10 +170,43 @@ class DownloadPopover {
                 return true;
             }
             hovered_ = pressed_ = hit(point);
-            if (pressed_ == ClearHit) clearShine_ = {};
+            if (pressed_ == ClearHit) {
+                clearShine_ = {};
+                clearMotion_.onPointerDown(point);
+            }
             if (pressed_ >= PrimaryBase) actionShine_ = {};
             trackShine(point);
-            if (pressed_ != ClearHit) selected_ = rowAt(point);
+            if (pressed_ != ClearHit) {
+                const int row = rowAt(point);
+                if (valid(row)) {
+#if defined(__APPLE__)
+                    const bool toggleMod = ev.cmd;
+#else
+                    const bool toggleMod = ev.ctrl;
+#endif
+                    if (toggleMod) {
+                        if (selectedRows_.count(row)) {
+                            selectedRows_.erase(row);
+                            selected_ = selectedRows_.empty() ? -1 : *selectedRows_.rbegin();
+                        } else {
+                            selectedRows_.insert(row);
+                            selected_ = selectionAnchor_ = row;
+                        }
+                    } else if (ev.shift && valid(selectionAnchor_)) {
+                        selectedRows_.clear();
+                        const int lo = std::min(selectionAnchor_, row);
+                        const int hi = std::max(selectionAnchor_, row);
+                        for (int r = lo; r <= hi; ++r) selectedRows_.insert(r);
+                        selected_ = row;
+                    } else {
+                        selectedRows_.clear();
+                        selectedRows_.insert(row);
+                        selected_ = selectionAnchor_ = row;
+                    }
+                } else {
+                    clearSelection();
+                }
+            }
             return true;
         case lg::InputEvent::MouseUp: {
             int target = hit(point);
@@ -184,9 +234,24 @@ class DownloadPopover {
                 hovered_ = -1;
             }
             return true;
-        case lg::InputEvent::KeyDown:
-            if (ev.text == " " || ev.keyCode == 49) return keyInput(49);
-            return keyInput(ev.keyCode);
+        case lg::InputEvent::KeyDown: {
+#if defined(__APPLE__)
+            const bool mod = ev.cmd;
+#else
+            const bool mod = ev.ctrl;
+#endif
+            if (mod && (ev.text == "a" || ev.text == "A" || ev.keyCode == 0)) {
+                selectedRows_.clear();
+                for (int i = 0; i < static_cast<int>(entries.size()); ++i) selectedRows_.insert(i);
+                if (!entries.empty()) {
+                    selectionAnchor_ = 0;
+                    selected_ = static_cast<int>(entries.size()) - 1;
+                }
+                return true;
+            }
+            if (ev.text == " " || ev.keyCode == 49) return keyInput(49, ev.shift);
+            return keyInput(ev.keyCode, ev.shift);
+        }
         default:
             return false;
         }
@@ -204,6 +269,7 @@ class DownloadPopover {
             reveal_.step(dt / steps);
         clearPress_.target = open_ && pressed_ == ClearHit ? 1.f : 0.f;
         clearPress_.step(dt);
+        clearMotion_.step(dt, open_ && std::any_of(entries.begin(), entries.end(), complete));
 
         // Smooth popover height resize on add/remove/clear.
         const float th = targetHeight();
@@ -321,11 +387,43 @@ class DownloadPopover {
         if (clear.w > 0 && progress > .05f) {
             float hover = canClear && hovered_ == ClearHit ? 1.f : 0.f;
             float press = canClear ? lg::clampf(clearPress_.value, 0, 1) : 0;
+            const bool activeClear = canClear && ctx.windowActive;
+            const auto off = clearMotion_.effectiveOffset(activeClear, true);
+            const auto stretch = clearMotion_.effectiveStretch(activeClear, true);
+            const float scale = clearMotion_.effectiveScale(activeClear, true);
+            lg::Rect visualClear{clear.x + off.x, clear.y + off.y, clear.w, clear.h};
             const auto before = out.glassOverlay.size();
-            lg::drawGlassCloseButton(ctx, out, clear, canClear, hover > 0, press, xf);
+            lg::Rect pill = xf.rect(visualClear.inset(-press));
+            auto button = lg::makeGlassCmd(ctx, pill, pill.h * 0.5f, lg::GlassVariant::ControlPill, {}, {}, hover, press);
+            lg::applyGlassButtonMaterial(ctx, button);
+            button.shadowAlpha *= .42f * xf.opacity;
+            button.shadowBlur = 6.f * xf.scale;
+            button.shadowOffsetY = 2.f * xf.scale;
+            button.hoverRimBias = .97f;
+            out.glassOverlay.push_back(button);
             applyGlassButtonWhiteTint(ctx, out, before, true);
-            if (press > 0 && out.glassOverlay.size() > before)
-                clearShine_.apply(out.glassOverlay.back(), xf.rect(clear));
+            if (out.glassOverlay.size() > before) {
+                auto& face = out.glassOverlay.back();
+                face.fillColor = ctx.darkMode
+                    ? lg::Vec4::rgba(1.f, 1.f, 1.f, std::max(face.fillColor.w, 0.14f))
+                    : lg::Vec4::rgba(1.f, 1.f, 1.f, std::max(face.fillColor.w, 0.72f));
+                if (press > 0) clearShine_.apply(face, xf.rect(visualClear));
+                if (face.shapeCount > 0) {
+                    auto& shape = face.shapes[0];
+                    shape.scale = scale;
+                    shape.stretchX = stretch.x;
+                    shape.stretchY = stretch.y;
+                }
+            }
+            if (press > 0) {
+                lg::drawPopoverRect(ctx, out, xf, visualClear.inset(-press), visualClear.h * 0.5f + press,
+                                    lg::Vec4::hex(ctx.darkMode ? 0xffffff : 0, .09f * press));
+            }
+            lg::Vec4 clearInk = canClear
+                ? (ctx.darkMode ? lg::Vec4::rgba(1.f, 1.f, 1.f, .90f) : lg::Vec4::rgba(0.f, 0.f, 0.f, .80f))
+                : theme.textDisabled;
+            lg::drawPopoverText(ctx, out, xf, "Clear", visualClear.center().x, visualClear.center().y,
+                                12.0f, lg::FontWeight::Medium, clearInk, 1);
         }
         lg::Rect body = bodyRect();
         lg::Rect scaledBody = xf.rect(body);
@@ -363,12 +461,12 @@ class DownloadPopover {
                 const uint32_t key = entry.id != 0 ? entry.id : (0x80000000u + uint32_t(i));
                 lg::Rect row = visualRowRect(i, key);
                 if (row.bottom() <= body.y || row.y >= body.bottom()) continue;
-                bool selected = selected_ == i;
+                bool selected = isSelected(i);
                 bool active = inProgress(entry);
                 bool showPrimary = hasPrimaryButton(entry);
                 if (selected)
                     lg::drawPopoverRect(ctx, out, xf, row.inset(kSelectionInsetX, 0.0f), kSelectionRadius, accent, bodyClip);
-                if (i > 0 && selected_ != i - 1 && selected_ != i) {
+                if (i > 0 && !isSelected(i - 1) && !isSelected(i)) {
                     float sepX = box.x + kSeparatorX;
                     float sepW = std::max(0.0f, box.w - kSeparatorX - kSeparatorRightInset);
                     lg::drawPopoverRect(ctx, out, xf, {sepX, row.y + 0.1f, sepW, 1.0f}, 0, sepColor, bodyClip);
@@ -427,18 +525,18 @@ class DownloadPopover {
                                         lg::FontWeight::Regular, statusColor, 0, labelClip);
                     }
                 }
-                if (selected) out.beginOverlayGroup(lg::DrawList::OverlayLayer::Popover);
+                const float selT = selected ? 1.f : 0.f;
                 if (showPrimary) {
                     const char *primarySymbol = active ? "sf:pause.fill" : "sf:play.fill";
                     bool resumeStyle = entry.paused;
                     float hov = (lastHoverId_ == PrimaryBase + i) ? hoverLerp_ : 0.f;
                     float prs = (lastPressId_ == PrimaryBase + i) ? pressLerp_ : 0.f;
-                    drawCircleAction(ctx, out, primaryBtn.center(), primarySymbol, resumeStyle, selected, hov, prs, xf, bodyClip);
+                    drawCircleAction(ctx, out, primaryBtn.center(), primarySymbol, resumeStyle, selT, hov, prs, accent, xf, bodyClip);
                 }
                 {
                     float hov = (lastHoverId_ == RevealBase + i) ? hoverLerp_ : 0.f;
                     float prs = (lastPressId_ == RevealBase + i) ? pressLerp_ : 0.f;
-                    drawCircleAction(ctx, out, revealBtn.center(), "sf:magnifyingglass", false, selected, hov, prs, xf, bodyClip);
+                    drawCircleAction(ctx, out, revealBtn.center(), "sf:magnifyingglass", false, selT, hov, prs, accent, xf, bodyClip);
                 }
             }
         }
@@ -449,7 +547,7 @@ class DownloadPopover {
     }
 
   private:
-    enum Action { Reveal = 1, TogglePause, Remove, Open, Cancel, Retry, CopyAddress };
+    enum Action { Reveal = 1, TogglePause, Remove, RemoveSelected, Open, Cancel, Retry, CopyAddress };
     static constexpr int ClearHit = -2;
     static constexpr int PrimaryBase = 1000000;
     static constexpr int RevealBase = 2000000;
@@ -461,8 +559,8 @@ class DownloadPopover {
     static constexpr float kTextX = 60.5f;
     static constexpr float kSeparatorX = 60.5f;
     static constexpr float kSeparatorRightInset = 17.0f;
-    static constexpr float kPrimaryButtonRightInset = 68.5f;
-    static constexpr float kRevealButtonRightInset = 45.5f;
+    static constexpr float kPrimaryButtonRightInset = 49.0f;
+    static constexpr float kRevealButtonRightInset = 26.0f;
     static constexpr float kButtonCenterY = 26.0f;
     static constexpr float kButtonPointSize = 14.5f;
     static constexpr float kButtonHitSize = 20.0f;
@@ -478,12 +576,16 @@ class DownloadPopover {
     bool open_ = false;
     bool animHeightInitialized_ = false;
     lg::GlassShineAnchor clearShine_, actionShine_;
+    lg::GlassInteractionState clearMotion_;
     lg::Spring1D clearPress_{0, .15f, .78f};
     lg::Spring1D reveal_{0.0f, 0.27f, 0.56f};
     lg::Spring1D animHeight_{kHeaderHeight + kBottomPadding + kRowHeight, .24f, .86f};
     lg::Vec2 anchor_, viewport_;
     float preferredWidth_ = 292.f;
-    int selected_ = -1, hovered_ = -1, pressed_ = -1, menuRow_ = -1;
+    int selected_ = -1, selectionAnchor_ = -1, hovered_ = -1, pressed_ = -1, menuRow_ = -1;
+    std::set<int> selectedRows_;
+    bool isSelected(int index) const { return selectedRows_.count(index) > 0; }
+    void clearSelection() { selectedRows_.clear(); selected_ = selectionAnchor_ = -1; }
     int lastHoverId_ = -1, lastPressId_ = -1;
     float hoverLerp_ = 0.0f, pressLerp_ = 0.0f;
     float scroll_ = 0.0f, scrollTarget_ = 0.0f, rightRoom_ = 0;
@@ -621,22 +723,36 @@ class DownloadPopover {
     static bool hasPrimaryButton(const Entry &entry) {
         return inProgress(entry) || entry.paused;
     }
-    void drawCircleAction(const lg::ElementContext &ctx, lg::DrawList &out, lg::Vec2 center, const char *symbol,
-                                 bool resumeStyle, bool selected, float hovered, float pressed,
-                                 const lg::PopoverTransform &xf, lg::Vec4 clip) const {
-        constexpr float half = kButtonPointSize * .5f;
-        const auto r = xf.rect({center.x - half, center.y - half, kButtonPointSize, kButtonPointSize});
-        if (r.w <= 0 || xf.opacity <= 0) return;
-        const auto tint = resumeStyle ? lg::Vec4::hex(0xff9500) : lg::Vec4{};
-        auto faceCtx = ctx;
-        if (selected) faceCtx.darkMode = true;
-        drawGlassButtonFace(faceCtx, out, r, {}, true, clip, tint, xf.opacity);
-        auto& face = out.glassOverlay.back();
-        face.hoverAmount = ctx.windowActive ? hovered : 0.f;
-        face.pressAmount = ctx.windowActive ? pressed : 0.f;
-        if (face.pressAmount > 0) actionShine_.apply(face, r);
-        const auto ink = resumeStyle || faceCtx.darkMode ? lg::Vec4::hex(0xffffff) : lg::Vec4::hex(0x333333);
-        lg::drawPopoverText(ctx, out, xf, symbol, center.x, center.y, 7.6f, lg::FontWeight::Bold, ink, 1, clip);
+    static void drawCircleAction(const lg::ElementContext &ctx, lg::DrawList &out, lg::Vec2 center, const char *symbol,
+                                 bool resumeStyle, float selT, float hovered, float pressed, lg::Vec4 accent,
+                                 const lg::PopoverTransform &xf, lg::Vec4 clip) {
+        selT = lg::clampf(selT, 0.f, 1.f);
+        hovered = lg::clampf(hovered, 0.f, 1.f);
+        pressed = lg::clampf(pressed, 0.f, 1.f);
+        auto lc = [](lg::Vec4 a, lg::Vec4 b, float t) -> lg::Vec4 {
+            return {lg::lerpf(a.x, b.x, t), lg::lerpf(a.y, b.y, t), lg::lerpf(a.z, b.z, t), lg::lerpf(a.w, b.w, t)};
+        };
+        lg::Vec4 unselDisc;
+        if (resumeStyle) {
+            const lg::Vec4 base = lg::Vec4::hex(0xff9500);
+            const lg::Vec4 dark = lg::Vec4::hex(0xbf7000);
+            unselDisc = lc(base, dark, pressed);
+        } else if (ctx.darkMode) {
+            const float a = lg::lerpf(lg::lerpf(0.60f, 0.80f, hovered), 0.90f, pressed);
+            unselDisc = lg::Vec4::rgba(1.f, 1.f, 1.f, a);
+        } else {
+            const float a = lg::lerpf(lg::lerpf(0.36f, 0.62f, hovered), 0.75f, pressed);
+            unselDisc = lg::Vec4::rgba(0.f, 0.f, 0.f, a);
+        }
+        lg::Vec4 selDisc = lg::Vec4::rgba(1.f, 1.f, 1.f, lg::lerpf(1.0f, 0.70f, pressed));
+        lg::Vec4 disc = lc(unselDisc, selDisc, selT);
+        lg::drawPopoverRect(ctx, out, xf,
+                        {center.x - kButtonPointSize * 0.5f, center.y - kButtonPointSize * 0.5f, kButtonPointSize,
+                         kButtonPointSize},
+                        kButtonPointSize * 0.5f, disc, clip);
+        lg::Vec4 unselGlyph = ctx.darkMode ? lg::Vec4::hex(0x4c4d52) : lg::Vec4::rgba(1.f, 1.f, 1.f, .96f);
+        lg::drawPopoverText(ctx, out, xf, symbol, center.x, center.y, 7.6f, lg::FontWeight::Bold,
+                        lc(unselGlyph, accent, selT), 1, clip);
     }
     std::string hoverStatusForRow(int index) const {
         if (!valid(index)) return {};
@@ -671,8 +787,9 @@ class DownloadPopover {
     }
     lg::Rect clearRect() const {
         lg::Rect box = frame();
-        if (box.w < 112 || box.h < 35) return {};
-        return {box.right() - 34.0f, box.y + 11.0f, 24.0f, 24.0f};
+        if (box.w < 130 || box.h < 35) return {};
+        constexpr float kClearW = 52.0f;
+        return {box.right() - kClearW - 10.0f, box.y + 11.0f, kClearW, 24.0f};
     }
     lg::Rect bodyRect() const {
         lg::Rect box = frame();
@@ -719,7 +836,7 @@ class DownloadPopover {
     }
     int hit(lg::Vec2 point) const {
         lg::Rect clear = clearRect();
-        if (clear.w > 0 && (point - clear.center()).lenSq() <= 144 &&
+        if (clear.w > 0 && clear.contains(point) &&
             std::any_of(entries.begin(), entries.end(), complete))
             return ClearHit;
         int index = rowAt(point);
@@ -794,6 +911,10 @@ class DownloadPopover {
                 if (cancelFn) cancelFn();
             }
             break;
+        case RemoveSelected: {
+            removeSelected();
+            break;
+        }
         case Remove: {
             if (!complete(entries[index]) && !entries[index].canceled && entries[index].cancel) {
                 auto cancelFn = entries[index].cancel;
@@ -809,7 +930,8 @@ class DownloadPopover {
             shownProgress_.erase(remKey);
             notify(index, "remove");
             entries.erase(entries.begin() + index);
-            selected_ = hovered_ = -1;
+            clearSelection();
+            hovered_ = -1;
             break;
         }
         }
@@ -820,11 +942,23 @@ class DownloadPopover {
             animHeightInitialized_ = true;
         }
     }
+    void removeSelected() {
+        if (selectedRows_.empty()) {
+            if (valid(selected_)) perform(selected_, Remove);
+            return;
+        }
+        std::vector<int> indices(selectedRows_.rbegin(), selectedRows_.rend());
+        clearSelection();
+        for (int idx : indices) {
+            if (valid(idx)) perform(idx, Remove);
+        }
+    }
     void clearCompleted() {
         for (int i = static_cast<int>(entries.size()) - 1; i >= 0; --i) {
             if (complete(entries[i])) perform(i, Remove);
         }
-        selected_ = hovered_ = -1;
+        clearSelection();
+        hovered_ = -1;
         scrollTarget_ = lg::clampf(scrollTarget_, 0.0f, maxScroll());
         scroll_ = lg::clampf(scroll_, 0.0f, maxScroll());
         if (!animHeightInitialized_ || !open_) {
@@ -832,9 +966,19 @@ class DownloadPopover {
             animHeightInitialized_ = true;
         }
     }
-    void select(int index) {
+    void select(int index, bool extend = false) {
         if (!valid(index)) return;
-        selected_ = index;
+        if (extend && valid(selectionAnchor_)) {
+            selectedRows_.clear();
+            const int lo = std::min(selectionAnchor_, index);
+            const int hi = std::max(selectionAnchor_, index);
+            for (int r = lo; r <= hi; ++r) selectedRows_.insert(r);
+            selected_ = index;
+        } else {
+            selectedRows_.clear();
+            selectedRows_.insert(index);
+            selected_ = selectionAnchor_ = index;
+        }
         float top = kRowHeight * index;
         if (top < scrollTarget_)
             scrollTarget_ = top;
@@ -842,23 +986,23 @@ class DownloadPopover {
             scrollTarget_ = top + kRowHeight - bodyRect().h;
         scrollTarget_ = lg::clampf(scrollTarget_, 0.0f, maxScroll());
     }
-    bool keyInput(uint32_t code) {
+    bool keyInput(uint32_t code, bool shift = false) {
         int count = static_cast<int>(entries.size());
         switch (code) {
         case lg::KeyCode::Escape:
             close();
             return true;
         case lg::KeyCode::DownArrow:
-            if (count > 0) select(std::min(count - 1, selected_ + 1));
+            if (count > 0) select(std::min(count - 1, selected_ + 1), shift);
             return true;
         case lg::KeyCode::UpArrow:
-            if (count > 0) select(selected_ < 0 ? count - 1 : std::max(0, selected_ - 1));
+            if (count > 0) select(selected_ < 0 ? count - 1 : std::max(0, selected_ - 1), shift);
             return true;
         case lg::KeyCode::Home:
-            select(0);
+            select(0, shift);
             return true;
         case lg::KeyCode::End:
-            select(count - 1);
+            select(count - 1, shift);
             return true;
         case lg::KeyCode::Return:
         case lg::KeyCode::KeypadEnter:
@@ -879,7 +1023,7 @@ class DownloadPopover {
             return true;
         case lg::KeyCode::Backspace:
         case lg::KeyCode::ForwardDelete:
-            if (valid(selected_)) perform(selected_, Remove);
+            removeSelected();
             return true;
         default:
             return true;

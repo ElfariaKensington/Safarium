@@ -181,6 +181,7 @@ void SafariumApp::toolbarAction(ToolbarItem item) {
     case T::print: printActivePage(); break;
     case T::webInspector: openDevToolsForActiveTab(); break;
     case T::privacyReport:
+        if (tabOverviewOpen_) break;
         if (privacyPopoverOpen_) { privacyPopoverOpen_ = false; break; }
         dismissPopovers();
         {
@@ -377,8 +378,10 @@ void SafariumApp::drawPrivacyPopover(const ElementContext& c, DrawList& out, con
             site.contentBlockers = active;
             settingsStore_.setSiteSettingsForHost(host, site);
             WebEngine::shared().applySettings(settingsStore_.data());
-            if (bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab)
+            if (bar_.selected < int(webTabs_.size()) && webTabs_[bar_.selected].tab) {
+                beginReloadHold(webTabs_[bar_.selected]);
                 webTabs_[bar_.selected].tab->reload();
+            }
             privacyScroll_ = 0;
         };
         const auto glassStart = out.glassOverlay.size();

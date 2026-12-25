@@ -245,6 +245,19 @@ void SafariumApp::stepScroll() {
             if (current.entryId == swipeDestination_.entry) current.tab->requestBackgroundSnapshot();
         }
     }
+    if (bar_.selected >= 0 && bar_.selected < int(webTabs_.size())) {
+        auto& current = webTabs_[bar_.selected];
+        if (current.reloadHold) {
+            if (time_ - current.reloadHoldStartedAt >= 2.0f || current.failure.error() ||
+                webFullscreen_ || swipe_.visuals()) {
+                clearReloadHold(current);
+            } else if (current.reloadHoldCommitted && time_ >= current.reloadHoldNextCapture &&
+                       current.tab && current.tab->hasNativeChildView()) {
+                current.reloadHoldNextCapture = time_ + 0.06f;
+                current.tab->requestBackgroundSnapshot();
+            }
+        }
+    }
 #endif
     if (activeTabIsStartPage()) {
         elastic_.reducedMotion = prefersReducedMotion();
@@ -456,6 +469,7 @@ void SafariumApp::configureGestures() {
         if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return false;
         auto& slot = webTabs_[bar_.selected];
         if (!slot.tab) return false;
+        beginReloadHold(slot);
         return slot.tab->reload(false);
     };
     elastic_.onSyntheticScroll = [this](float delta,ScrollPhase phase) {
@@ -745,14 +759,23 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
         const Rect destBox{pane.x + v->destinationX, pane.y, pane.w, pane.h};
         if (swipeDestination_.image) {
             if (!v->committed) drawRectBackdrop(destBox, fallbackBg);
-            // Match SwipeSnapshotLayerView. Absorb rounding differences,
-            // otherwise pin the original logical image to the top left.
+            // Match SwipeSnapshotLayerView. Preserve the snapshot's natural
+            // aspect ratio so a window resize never squishes the preview.
             Rect imageBox = destBox;
+            const float imgW = float(swipeDestination_.image.width());
+            const float imgH = float(swipeDestination_.image.height());
             const auto size = swipeDestination_.size;
             if (size.x >= 32 && size.y >= 32 &&
-                (std::abs(size.x-pane.w) > 2 || std::abs(size.y-pane.h) > 2)) {
+                (std::abs(size.x - pane.w) > 2 || std::abs(size.y - pane.h) > 2)) {
                 imageBox.w = size.x;
                 imageBox.h = size.y;
+            } else if (imgW > 1.f && imgH > 1.f) {
+                const float imgAspect = imgW / imgH;
+                const float boxAspect = destBox.w / std::max(1.f, destBox.h);
+                if (std::abs(imgAspect - boxAspect) > 0.03f) {
+                    imageBox.w = destBox.h * imgAspect;
+                    imageBox.h = destBox.h;
+                }
             }
             drawImageBackdrop(swipeDestination_.image, imageBox, destBox, v->opacity);
         } else
@@ -764,9 +787,11 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
                               v->currentX,v->destinationAboveCurrent);
         const Rect curBox{pane.x + v->currentX, pane.y, pane.w, pane.h};
 #ifdef __APPLE__
-        // Show the live child until the new frame arrives. Then composite both
-        // pages together so a fast reversal cannot separate their moving edges.
-        if (!v->committed && slot.frame.revision() == swipeSourceRevision_ && slot.tab &&
+        // Composite the outgoing snapshot on Metal when available so both pages
+        // move on the exact same GPU frame without AppKit/Metal edge twitching
+        // or black punchout flashes. Only fall back to the live child if no
+        // snapshot exists yet.
+        if (!slot.frame && !v->committed && slot.frame.revision() == swipeSourceRevision_ && slot.tab &&
             slot.tab->hasNativeChildView() && tabWindowHandle_) {
             auto visible = clipRect(curBox);
             if (v->destinationAboveCurrent)
@@ -780,6 +805,11 @@ bool SafariumApp::drawSwipe(const ElementContext& ctx, DrawList& out, Rect pane,
 #endif
         drawRectBackdrop(curBox, currentBg);
         drawImageBackdrop(slot.frame, curBox, curBox, 1.f);
+        if (v->destinationAboveCurrent) {
+            auto visible = clipRect(curBox);
+            visible.w = std::min(visible.w, pane.x + v->shadowX - visible.x);
+            if (visible.w > .5f) shadeUnderneath(visible);
+        }
     };
     auto drawVeil = [&](Rect overRect) {
         if (v->veilOpacity > .001f)

@@ -719,6 +719,48 @@ int main() {
               legacy.groups().front().tabs[0].forwardUrls.empty(),
               "TabGroupStore loads legacy JSON without backURLs/forwardURLs");
     }
+    {
+        // Bookmark description HTML meta discovery + entity decoding + store persistence.
+        const std::string htmlPrimary =
+            "<html><head><meta name=\"description\" content=\"  Crafted &amp; tested &#x2014; "
+            "it&#39;s   fast &nbsp; for\n\tFran&#231;ais readers. \">"
+            "<meta property=\"og:description\" content=\"Fallback OG\"></head></html>";
+        check(discoverPageDescription(htmlPrimary) == "Crafted & tested \xE2\x80\x94 it's fast for Fran\xC3\xA7" "ais readers.",
+              "discoverPageDescription extracts meta description, decodes named/numeric UTF-8 entities, and normalizes whitespace");
+        const std::string htmlOG =
+            "<html><head><meta property=\"og:description\" content=\"Open Graph summary\"></head></html>";
+        check(discoverPageDescription(htmlOG) == "Open Graph summary",
+              "discoverPageDescription falls back to og:description");
+        const std::string htmlTw =
+            "<html><head><meta name=\"twitter:description\" content=\"Twitter card summary\"></head></html>";
+        check(discoverPageDescription(htmlTw) == "Twitter card summary",
+              "discoverPageDescription falls back to twitter:description");
+
+        BookmarksStore bm;
+        const std::string descUrl = "https://descriptions.example/article/1";
+        bm.addBookmark("Article 1", descUrl, "Favorites", "Initial summary text.");
+        check(bm.updateDescription(descUrl, "Updated real page description."),
+              "BookmarksStore::updateDescription updates matching bookmark");
+        BookmarksStore bmReloaded;
+        auto it = std::find_if(bmReloaded.all().begin(), bmReloaded.all().end(),
+                               [&](const BookmarkRecord& r) { return r.url == descUrl; });
+        check(it != bmReloaded.all().end() && it->description == "Updated real page description.",
+              "BookmarksStore persists and reloads bookmark descriptions");
+
+        const std::string backfillUrl = "https://descriptions.example/article/2";
+        bmReloaded.addBookmark("Article 2", backfillUrl, "Favorites");
+        BookmarkRecord imported;
+        imported.title = "Article 2";
+        imported.url = backfillUrl;
+        imported.folder = "Favorites";
+        imported.description = "Imported preview text.";
+        check(bmReloaded.mergeImported({imported}), "mergeImported accepts backfill description");
+        BookmarksStore bmAfterImport;
+        auto it2 = std::find_if(bmAfterImport.all().begin(), bmAfterImport.all().end(),
+                                [&](const BookmarkRecord& r) { return r.url == backfillUrl; });
+        check(it2 != bmAfterImport.all().end() && it2->description == "Imported preview text.",
+              "mergeImported backfills missing description on existing bookmark");
+    }
     fs::remove_all(dir);
     std::cout << "Store tests: " << failed << " failures\n";
     return failed ? 1 : 0;

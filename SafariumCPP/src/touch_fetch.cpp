@@ -217,10 +217,11 @@ Bytes encodePNG(CefRefPtr<CefImage> image, bool colorOnly = false) {
 struct TouchFetcher::State : std::enable_shared_from_this<State> {
     struct Job : std::enable_shared_from_this<Job> {
         std::weak_ptr<State> owner;
-        std::string root, page, finalRoot, themeColor, manifest;
-        bool favicon = false, probedRoot = false;
+        std::string root, page, finalRoot, themeColor, manifest, description;
+        bool favicon = false, descriptionOnly = false, probedRoot = false;
         std::vector<TouchCandidate> pageFallback;
         std::vector<Callback> callbacks;
+        std::vector<DescriptionCallback> descCallbacks;
         std::vector<TouchCandidate> probes;
         std::set<std::string> seen;
         CefRefPtr<CefURLRequest> request;
@@ -237,6 +238,7 @@ struct TouchFetcher::State : std::enable_shared_from_this<State> {
             ++token;
             if (request) { auto active = request; request = nullptr; active->Cancel(); }
             callbacks.clear();
+            descCallbacks.clear();
         }
         void begin();
         void fetch(std::string url, bool redirect = false);
@@ -268,10 +270,15 @@ struct TouchFetcher::State : std::enable_shared_from_this<State> {
         if (found == active.end()) return;
         active.erase(found);
         auto callbacks = std::move(job->callbacks);
+        auto descCallbacks = std::move(job->descCallbacks);
         auto generation = epoch;
         for (auto& callback : callbacks) {
             if (generation != epoch) break;
             if (callback) callback(png, job->themeColor);
+        }
+        for (auto& callback : descCallbacks) {
+            if (generation != epoch) break;
+            if (callback) callback(job->description);
         }
         pump();
     }
@@ -287,7 +294,7 @@ struct TouchFetcher::State : std::enable_shared_from_this<State> {
 
 void TouchFetcher::State::Job::begin() {
     deadline = Clock::now() + std::chrono::milliseconds(kJobTimeoutMs);
-    fetch(favicon ? page : root);
+    fetch((favicon || descriptionOnly) ? page : root);
 }
 
 void TouchFetcher::State::Job::fetch(std::string url, bool redirect) {
@@ -351,6 +358,11 @@ void TouchFetcher::State::Job::received(int expected, Response response) {
     const std::string finalURL = response.finalURL.empty() ? currentURL : response.finalURL;
     if (phase == Phase::HTML) {
         finalRoot = rootURL(finalURL);
+        if (descriptionOnly) {
+            description = discoverPageDescription(std::string(response.data.begin(), response.data.end()));
+            finish();
+            return;
+        }
         if (favicon) {
             bool hasDeclared = false;
             probes = discoverTabFavicons(std::string(response.data.begin(), response.data.end()), finalURL, root, &hasDeclared);
@@ -456,10 +468,10 @@ void TouchFetcher::request(std::string pageURL, Callback callback, bool favicon)
         return;
     }
     for (const auto& job : state_->active) {
-        if (job->root == root && job->favicon == favicon) { job->callbacks.push_back(std::move(callback)); return; }
+        if (!job->descriptionOnly && job->root == root && job->favicon == favicon) { job->callbacks.push_back(std::move(callback)); return; }
     }
     for (const auto& job : state_->pending) {
-        if (job->root == root && job->favicon == favicon) { job->callbacks.push_back(std::move(callback)); return; }
+        if (!job->descriptionOnly && job->root == root && job->favicon == favicon) { job->callbacks.push_back(std::move(callback)); return; }
     }
     auto job = std::make_shared<State::Job>();
     job->owner = state_;
@@ -467,6 +479,33 @@ void TouchFetcher::request(std::string pageURL, Callback callback, bool favicon)
     job->page = std::move(pageURL);
     job->favicon = favicon;
     job->callbacks.push_back(std::move(callback));
+    state_->pending.push_back(std::move(job));
+    state_->pump();
+}
+
+void TouchFetcher::requestDescription(std::string pageURL, DescriptionCallback callback) {
+    if (!callback || !CefCurrentlyOn(TID_UI)) return;
+    CefURLParts parts;
+    if (!safeURL(pageURL, parts) || state_->pending.size() >= kMaxQueued) {
+        const auto weak = std::weak_ptr<State>(state_);
+        const auto generation = state_->epoch;
+        CefPostTask(TID_UI, new Task([weak, generation, cb = std::move(callback)] {
+            if (auto state = weak.lock(); state && state->epoch == generation) cb({});
+        }));
+        return;
+    }
+    for (const auto& job : state_->active) {
+        if (job->descriptionOnly && job->page == pageURL) { job->descCallbacks.push_back(std::move(callback)); return; }
+    }
+    for (const auto& job : state_->pending) {
+        if (job->descriptionOnly && job->page == pageURL) { job->descCallbacks.push_back(std::move(callback)); return; }
+    }
+    auto job = std::make_shared<State::Job>();
+    job->owner = state_;
+    job->root = rootURL(pageURL, true);
+    job->page = std::move(pageURL);
+    job->descriptionOnly = true;
+    job->descCallbacks.push_back(std::move(callback));
     state_->pending.push_back(std::move(job));
     state_->pump();
 }

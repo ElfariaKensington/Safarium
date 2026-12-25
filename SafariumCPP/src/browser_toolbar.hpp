@@ -68,6 +68,7 @@ class BrowserToolbar {
         Overview,
         Navigate,
         Reload,
+        ReloadWithoutContentBlockers,
         Duplicate,
         DuplicateSelection,
         Select,

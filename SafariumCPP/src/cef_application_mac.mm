@@ -1355,6 +1355,12 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
     CGColorRef cgBg = nsBg.CGColor;
     if (underlay.layer) underlay.layer.backgroundColor = cgBg;
     if (container.layer) container.layer.backgroundColor = cgBg;
+    for (NSView* sub in container.subviews) {
+        if (sub.layer) sub.layer.backgroundColor = cgBg;
+    }
+    if (!win.backgroundColor || ![win.backgroundColor isEqual:nsBg]) {
+        win.backgroundColor = nsBg;
+    }
     const NSRect clipRect = NSMakeRect(clipX, clipY, clipW, clipH);
     if (!NSEqualRects(underlay.frame, clipRect)) underlay.frame = clipRect;
     // Keep Chromium at its layout size. Pinch overshoot is a visual transform,
@@ -1703,6 +1709,92 @@ bool macWindowDisplaySupportsHDR(uintptr_t hostWindowNumber) {
     if (!screen) screen = [NSScreen mainScreen];
     if (!screen) return false;
     return screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.02;
+}
+
+bool macSystemTextSelectionColor(bool darkMode, float& outR, float& outG, float& outB) {
+    @autoreleasepool {
+        NSAppearance* app = [NSAppearance appearanceNamed:(darkMode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+        if (!app) return false;
+        __block bool ok = false;
+        __block float r = 0.f, g = 0.f, b = 0.f;
+        [app performAsCurrentDrawingAppearance:^{
+            NSColor* srgb = [[NSColor selectedTextBackgroundColor] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            if (srgb) {
+                r = static_cast<float>(srgb.redComponent);
+                g = static_cast<float>(srgb.greenComponent);
+                b = static_cast<float>(srgb.blueComponent);
+                ok = true;
+            }
+        }];
+        if (!ok) return false;
+        outR = r;
+        outG = g;
+        outB = b;
+        return true;
+    }
+}
+
+std::vector<uint8_t> macRenderThinMonogramRGBA(const std::string& text, int sizePx) {
+    if (text.empty() || sizePx <= 4) return {};
+    @autoreleasepool {
+        std::vector<uint8_t> rgba(size_t(sizePx) * size_t(sizePx) * 4u, 0);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) return {};
+        CGContextRef ctx = CGBitmapContextCreate(
+            rgba.data(), sizePx, sizePx, 8, sizePx * 4, cs,
+            static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+        if (!ctx) {
+            CGColorSpaceRelease(cs);
+            return {};
+        }
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+        CGContextSetAllowsFontSmoothing(ctx, true);
+        CGContextSetShouldSmoothFonts(ctx, false);
+        const CGFloat fontPx = static_cast<CGFloat>(sizePx) * (text.size() > 1 ? 0.44 : 0.605);
+        // Calibrated to macOS Safari Favorites monogram stroke width (6px @ 145px icon = 4.14%).
+        NSFont* font = [NSFont systemFontOfSize:fontPx weight:-0.36];
+        NSString* str = [NSString stringWithUTF8String:text.c_str()];
+        if (font && str) {
+            NSDictionary* attrs = @{
+                NSFontAttributeName: font,
+                NSForegroundColorAttributeName: NSColor.whiteColor,
+            };
+            NSAttributedString* astr = [[NSAttributedString alloc] initWithString:str attributes:attrs];
+            CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)astr);
+            if (line) {
+                CGRect bounds = CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
+                const CGFloat x = (static_cast<CGFloat>(sizePx) - bounds.size.width) * 0.5 - bounds.origin.x;
+                const CGFloat y = (static_cast<CGFloat>(sizePx) - bounds.size.height) * 0.5 - bounds.origin.y;
+                CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+                CGContextSetTextPosition(ctx, x, y);
+                CTLineDraw(line, ctx);
+                CFRelease(line);
+            }
+        }
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(cs);
+        return rgba;
+    }
+}
+
+bool copyImagePngToMacPasteboard(const uint8_t* pngData, size_t pngSize) {
+    if (!pngData || pngSize == 0) return false;
+    @autoreleasepool {
+        NSData* data = [NSData dataWithBytes:pngData length:pngSize];
+        if (!data) return false;
+        NSImage* img = [[[NSImage alloc] initWithData:data] autorelease];
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        NSPasteboardItem* item = [[[NSPasteboardItem alloc] init] autorelease];
+        [item setData:data forType:NSPasteboardTypePNG];
+        if (img) {
+            if (NSData* tiff = [img TIFFRepresentation]) {
+                [item setData:tiff forType:NSPasteboardTypeTIFF];
+            }
+        }
+        return [pb writeObjects:@[item]] == YES;
+    }
 }
 
 } // namespace safarium

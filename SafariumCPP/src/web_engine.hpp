@@ -160,6 +160,7 @@ struct WebTabCallbacks {
     std::function<void(float progress)> onLoadingProgress;
     std::function<void(int activeMatch, int totalMatches)> onFindResult;
     std::function<void(const WebDownloadUpdate& dl)> onDownloadUpdated;
+    std::function<void(const std::string& host, std::function<void(bool allow)> respond)> onDownloadPermissionRequest;
     std::function<void()> onFrameReady;
     std::function<void(const std::string& url)> onLoadStart;
     std::function<void(int httpStatus)> onLoadEnd;
@@ -259,6 +260,7 @@ public:
         sendKeyEvent(keyCode, charCode, false, modifiers, nativeKeyCode);
     }
     virtual void sendCharEvent(uint32_t charCode, uint32_t modifiers) = 0;
+    virtual bool isEditableFocused() const { return false; }
 
     // Off-screen browser drag-and-drop forwarding (inbound DragTarget* + outbound DragSource* completion).
     virtual void dragTargetEnter(const lg::DragData&, int, int, uint32_t, uint32_t) {}
@@ -293,7 +295,7 @@ public:
     virtual void copySelection() = 0;
     virtual void pasteClipboard() = 0;
     virtual void pasteAndMatchStyle() { pasteClipboard(); }
-    virtual void copyImageAt(int, int) {}
+    virtual void copyImageAt(int, int, const std::string& = {}) {}
     virtual void executeContextMenuCommand(int) {}
     virtual void cancelContextMenu() {}
     virtual void cutSelection() {}
