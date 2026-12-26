@@ -143,6 +143,9 @@ static int liveWindows;
             _liveLoader->Uninstall(arg.UTF8String, finish);
             break;
         }
+        case Op::Details:
+            _liveLoader->ExtensionDetails(arg.UTF8String, reply);
+            break;
         case Op::RemoveDescribed: {
             auto finish = [self, arg, reply](bool ok, const std::string& result) {
                 if (ok) {

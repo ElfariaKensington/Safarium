@@ -253,6 +253,7 @@ struct RecentlyClosedEntry {
 
 // Windows within one running browser share the same in-memory saved pages and preferences.
 class SafariumApp;
+class MenuDismissal;
 struct BrowserProfile {
     std::weak_ptr<SafariumApp> settingsWindow, privacyReportWindow;
     std::string settingsCurrentPage;
@@ -387,6 +388,7 @@ public:
     void setNativeWindowHandleForTesting(uintptr_t h) { tabWindowHandle_ = h; }
     uintptr_t nativeWindowHandleForTesting() const { return tabWindowHandle_; }
 #ifdef SAFARIUM_HEADLESS_TESTS
+    NotifyService& notificationsForTesting() { return profile_->notifications; }
     const WebTabSlot& activeWebSlotForTesting() const { return webTabs_.at(bar_.selected); }
     void openDescribedDraftForTesting(DescribedExtensionDraft draft, std::string id = "test-described") {
         openDescribedDraft(std::move(draft), std::move(id), false);
@@ -588,6 +590,7 @@ private:
     float lastNotifyHeight_ = 0;
     void showNotifyMe(const NotifyMeTask* task = nullptr);
     void updateNotifications();
+    void syncNotifyBanner();
     void configureNotifications();
     lg::Rect notifyBounds() const;
     TabGroupStore& tabGroupStore_;
@@ -650,6 +653,7 @@ private:
     int sidebarSelectedIdx_ = -1;
     lg::ScrollView startScroll_{};
     lg::OutlineView historyOutline_{};
+    std::unique_ptr<MenuDismissal> menuDismissal_;
     lg::ContextMenu historyMenu_;
     lg::Rect historySearchClear_{};
     lg::ModalSheet privacySheet_{};
@@ -853,6 +857,7 @@ private:
     bool tabOverviewOpen_ = false;
     bool overviewAnimating_ = false;
     bool overviewWasActive_ = false;
+    uintptr_t nativePreviewWindow_ = 0;
     bool prevHadUnderlayPunchout_ = false;
     bool nativeLiveToolbarActive_ = false;
     bool nativeLiveToolbarOverlay_ = false;
@@ -1050,6 +1055,8 @@ private:
     bool websiteSettingsPaneInput(const lg::InputEvent&, const lg::ElementContext&, lg::Rect);
     void applyWebsitePolicyChange(WebsitePolicy policy);
     void resetWebsitePolicyControls();
+    std::shared_ptr<ExtensionDetailState> extensionDetailsFor(const std::string& id);
+    void updateExtensionAccess(const std::string& host, bool allow);
     int settingsSelectedExtIdx_ = 0;
     std::string settingsSelectedExtID_;
     lg::ScrollView extensionSettingsScroll_, extensionDetailScroll_;
@@ -1063,8 +1070,9 @@ private:
     };
     lg::ModalSheet describeSheet_;
     lg::ScrollView describeDetailScroll_;
-    lg::TextArea describePrompt_,describedChange_;
-    std::array<lg::TextArea,4> describeExampleFields_;
+    PromptField describePrompt_;
+    lg::TextArea describedChange_;
+    std::array<PromptField,4> describeExampleFields_;
     std::array<lg::Rect,4> describeCategoryRects_,describeExampleRects_;
     lg::Rect describeNext_,describeCancel_,describeBack_,describeSettingsButton_;
     lg::GlassButton describeCancelBtn_{}, describeNextBtn_{};
@@ -1077,7 +1085,7 @@ private:
     std::array<float,5> describePillRing_{};
     std::array<float,4> describePillDim_{};
     std::array<float,5> describePillHover_{};
-    std::array<float,4> describePillHeight_{};
+    bool describeRevealField_ = false;
     float describeHomeFocus_ = 0.f;
     float describeNextReady_ = 0.f;
     float describeBackHover_ = 0.f;
@@ -1107,7 +1115,7 @@ private:
     std::string describedEditorID_;
     lg::TextEditState describedName_;
     bool describedNameFocused_ = false;
-    lg::Rect describedNameRect_, describedSaveRect_, describedCancelRect_, describedDeleteRect_, extensionEditRect_;
+    lg::Rect describedNameRect_, describedSaveRect_, describedCancelRect_, describedDeleteRect_;
     lg::ScrollView describedEditorScroll_;
     std::vector<lg::PopUpButton> describedSiteControls_;
     void openDescribedEditor(const InstalledExtension&);
@@ -1115,7 +1123,7 @@ private:
     void drawDescribedEditor(const lg::ElementContext&,lg::DrawList&,lg::Renderer&,const lg::ThemeColors&);
     lg::ContextMenu addExtensionsMenu_;
     BrowserAlert extensionManagementAlert_;
-    lg::Rect extensionAddRow_, extensionUninstallRect_, extensionClearStorageRect_, extensionPrivateRect_;
+    lg::Rect extensionAddRow_;
     std::vector<std::pair<std::string, lg::Rect>> extensionSettingsRows_;
     bool extensionAddPressed_ = false;
     void promptLocalExtension(bool archive);
@@ -1391,6 +1399,7 @@ private:
     float applicationMenuBarTop() const override;
     float chromeBottom() const;
     float pageTop() const;
+    float toolbarBackdropBottom() const;
     lg::Rect webBounds(bool targetLayout = false) const;
     lg::Rect fullWebBounds(bool targetLayout = false) const;
     lg::Rect devToolsBounds(const WebTabSlot&, lg::Rect) const;

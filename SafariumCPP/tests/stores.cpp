@@ -25,9 +25,14 @@
 using namespace safarium;
 namespace fs = std::filesystem;
 
-int main() {
+int main(int argc, char** argv) {
+    const std::string suite = argc > 1 ? argv[1] : "";
+    if (suite == "--described-extension") {
+        runDescribedExtensionTests();
+        return 0;
+    }
     runNotifyPlanTests();
-    runDescribedExtensionTests();
+    if (suite != "--notify") runDescribedExtensionTests();
     auto dir = fs::temp_directory_path() / ("Safarium-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir)) return 1;
 #ifdef _WIN32
@@ -35,6 +40,11 @@ int main() {
 #else
     if (setenv("SAFARIUM_PROFILE_DIR", dir.string().c_str(), 1)) return 1;
 #endif
+    if (suite == "--notify") {
+        runNotifyStoreTests();
+        fs::remove_all(dir);
+        return 0;
+    }
     runBookmarkImportTests();
     runExtensionCompatibilityTests();
     runNotifyStoreTests();
@@ -696,8 +706,9 @@ int main() {
         check(registry.registerInstalled(id, path.string(), std::string(32, 'b')) && registry.extensions().size() == 1 &&
               registry.extensions().front().name == "Fixture", "Register installed extension and load manifest metadata");
         const auto& shortcuts = registry.extensions().front().shortcuts;
-        check(shortcuts.size() == 3 && shortcuts[0].label == "Ouvrir" && shortcuts[1].label == "Autofill login" &&
-              shortcuts[2].label == "Generate password" && shortcuts[2].key == "Ctrl+9",
+        check(shortcuts.size() == 4 && shortcuts[0].label == "Ouvrir" && shortcuts[1].label == "Autofill login" &&
+              shortcuts[2].label == "Generate password" && shortcuts[2].key == "Ctrl+9" &&
+              shortcuts[3].label == "No binding" && shortcuts[3].key.empty(),
               "Shortcut labels resolve the manifest locale, English fallback and readable command names");
         check(registry.setEnabled(id, false) && registry.setAllowInPrivate(id, true), "Persist extension preferences");
         ExtensionRegistryStore reloaded;

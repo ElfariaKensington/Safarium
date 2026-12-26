@@ -7,7 +7,7 @@
 
 namespace safarium {
 
-enum class NotifyOperation { changes, contains, doesNotContain, equals, above, atLeast, below, atMost };
+enum class NotifyOperation { changes, contains, doesNotContain, equals, above, atLeast, below, atMost, clockAtLeast, clockAtMost };
 enum class NotifyFrequency { minutes, hours, days, weeks, months };
 
 struct NotifyTarget {
@@ -25,6 +25,10 @@ struct NotifyCondition {
     std::optional<std::string> text;
     std::optional<double> number;
     bool isValid() const;
+    bool isMinuteClock() const;
+    bool isClockThreshold() const {
+        return operation == NotifyOperation::clockAtLeast || operation == NotifyOperation::clockAtMost;
+    }
     std::optional<bool> matches(const NotifySample& sample, const std::string& previousDigest) const;
     bool operator==(const NotifyCondition&) const = default;
 };
@@ -55,6 +59,7 @@ struct NotifySchedule {
 struct NotifyEvaluation { bool notify = false, matching = false; };
 std::optional<NotifyEvaluation> evaluateNotify(const NotifyCondition& condition, const NotifySample& sample,
                                                const std::string& previousDigest, bool wasMatching, bool isOneOff);
+std::string notifyNextCheckLabel(double nextCheck, double now);
 bool isNotifyPageURL(const std::string& url);
 
 } // namespace safarium

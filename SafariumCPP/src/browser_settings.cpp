@@ -426,10 +426,6 @@ bool BrowserSettingsStore::load() {
     readBool("activateNewTabs",data_.activateNewTabs);
     readBool("cmdNumberSwitch",data_.cmdNumberSwitch);
     readBool("alwaysShowTabTitles",data_.alwaysShowTabTitles);
-    readBool("refractiveGlassToolbar", data_.refractiveGlassToolbar);
-    readNum("refractiveGlassFrost", data_.refractiveGlassFrost);
-    data_.refractiveGlassFrost = std::clamp(data_.refractiveGlassFrost, 0.0f, 24.0f);
-    readBool("disableToolbarGlassHDR", data_.disableToolbarGlassHDR);
     readBool("showFavoritesBar", data_.showFavoritesBar);
     readBool("showFullWebsiteAddress", data_.showFullWebsiteAddress);
     readBool("showColorInCompactTabBar", data_.showColorInCompactTabBar);
@@ -560,9 +556,6 @@ bool BrowserSettingsStore::save() const {
     root["activateNewTabs"] = data_.activateNewTabs;
     root["cmdNumberSwitch"] = data_.cmdNumberSwitch;
     root["alwaysShowTabTitles"] = data_.alwaysShowTabTitles;
-    root["refractiveGlassToolbar"] = Json(data_.refractiveGlassToolbar);
-    root["refractiveGlassFrost"] = Json(static_cast<double>(data_.refractiveGlassFrost));
-    root["disableToolbarGlassHDR"] = Json(data_.disableToolbarGlassHDR);
     root["showFavoritesBar"] = Json(data_.showFavoritesBar);
     root["showFullWebsiteAddress"] = Json(data_.showFullWebsiteAddress);
     root["showColorInCompactTabBar"] = Json(data_.showColorInCompactTabBar);

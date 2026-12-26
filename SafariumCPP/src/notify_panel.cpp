@@ -85,15 +85,8 @@ void NotifyPanel::open(std::string url, NotifyMeStore& store, double now) {
     expanded_ = oneOff_ = false;
     editing_.reset();
     error_.clear(); submittedPrompt_.clear();
-    promptArea_ = TextArea{};
-    promptArea_.overlay = true;
+    promptArea_ = PromptField{};
     promptArea_.placeholder = "Describe a change…";
-    promptArea_.config.useGlassSurface = false;
-    promptArea_.config.cornerRadius = -1.f;
-    promptArea_.config.fontSize = 14.f;
-    promptArea_.config.lineHeight = 19.f;
-    promptArea_.config.padX = 16.f;
-    promptArea_.config.padY = 9.5f;
     promptArea_.config.fillColor = Vec4::rgba(0.f, 0.f, 0.f, 0.f);
     promptArea_.config.borderColor = Vec4{};
     promptArea_.config.borderWidth = 0.f;
@@ -101,7 +94,7 @@ void NotifyPanel::open(std::string url, NotifyMeStore& store, double now) {
     promptArea_.config.focusBorderWidth = 0.f;
     promptArea_.config.focusHaloWidth = 0.f;
     promptArea_.config.showFocusRing = false;
-    promptArea_.config.textColor = Vec4::rgba(0.13f, 0.13f, 0.13f, 1.f);
+    promptArea_.config.textColor = Vec4::hex(0x262626);
     promptArea_.config.placeholderColor = Vec4::rgba(0.45f, 0.45f, 0.45f, 1.f);
     promptArea_.onChange = [this](std::string) { error_.clear(); };
     expandSpring_.snap(0.f);
@@ -177,6 +170,7 @@ void NotifyPanel::dismiss(bool notifyClosed) {
     store_ = nullptr;
     focus_ = Focus::None;
     editing_.reset();
+    methodAlert_.dismiss();
     url_.clear();
     if (notifyClosed && wasOpen && onDismiss) onDismiss();
 }
@@ -283,12 +277,6 @@ void NotifyPanel::submit() {
     setFocus(Focus::None);
     if (!readSchedule(true)) return;
     submittedPrompt_ = std::move(prompt);
-    if (editing_ && editing_->prompt == submittedPrompt_ && editing_->isValid() && !editing_->aiDestination) {
-        auto task = *editing_;
-        task.schedule = schedule_;
-        saveResolved(std::move(task));
-        return;
-    }
     stage_ = Stage::Analyzing;
     ++generation_;
     if (onAnalyze) onAnalyze(submittedPrompt_);
@@ -324,13 +312,29 @@ void NotifyPanel::resolveReview(uint64_t generation,std::string summary,NotifyAI
     task.schedule=schedule_;
     saveResolved(std::move(task));
 }
-void NotifyPanel::resolveExistingAI(uint64_t generation,NotifyAIDestination destination) {
-    if(generation!=generation_||!isOpen()||stage_!=Stage::Analyzing||!editing_||!editing_->aiDestination)return;
-    auto task=*editing_;
-    task.schedule=schedule_;
-    task.aiDestination=std::move(destination);
-    saveResolved(std::move(task));
+void NotifyPanel::offerMethods(std::string localRule, std::string provider,
+                               std::function<void(Method)> choose) {
+    if (!isOpen() || stage_ != Stage::Analyzing) return;
+    stage_ = Stage::Choosing;
+    AlertOptions alert;
+    alert.headline = "Set Up Alert";
+    alert.informativeText = localRule.empty() ? "Local Parser couldn’t identify an exact rule on this page." : localRule;
+    alert.informativeText += provider.empty() ? " Set up AI in Settings to use it."
+        : " AI sends your request, site name and relevant page text to " + provider + " for setup and any AI checks.";
+    alert.actions = {{2, "AI", AlertActionRole::Default, !provider.empty()},
+                     {1, "Local Parser", AlertActionRole::Normal, !localRule.empty()}};
+    methodAlert_.presentAlert(notifyBellGlyphImage(92.f), alert, [this, choose = std::move(choose)](AlertResult result) {
+        if (result.kind != AlertResultKind::Action) {
+            stage_ = Stage::Edit;
+            setFocus(Focus::Prompt);
+            return;
+        }
+        stage_ = Stage::Analyzing;
+        choose(result.actionID == 1 ? Method::Local : Method::AI);
+    }, "Local Parser checks exact text, numbers and times on your device. It is disabled when the rule or page element is unclear. "
+       "AI can interpret more complex requests. It can create a local rule or send page text to your provider at each check.");
 }
+
 void NotifyPanel::resolveError(std::string message) {
     if (!isOpen() || stage_ != Stage::Analyzing) return;
     stage_ = Stage::Edit;
@@ -363,6 +367,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     tick(now);
     if (!isOpen()) return false;
     using E = InputEvent;
+    if (methodAlert_.isRendered()) { methodAlert_.input(e, editTime()); return true; }
     if (e.type == E::FocusGained) {
         return false;
     }
@@ -385,7 +390,8 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     }
     if (e.type == E::KeyDown) {
         if (e.keyCode == KeyCode::Escape) { dismiss(true); return true; }
-        if (e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter) { submit(); return true; }
+        if ((e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter) &&
+            !(e.shift && focus_ == Focus::Prompt)) { submit(); return true; }
         if (stage_ != Stage::Edit) return true;
         if (focus_ == Focus::Date && date_.input(e)) return true;
         if (focus_ == Focus::Time && timeField_.input(e)) return true;
@@ -449,7 +455,7 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
                 if (target == PressTarget::At && layout_.at.w && layout_.at.contains(mouse)) { chooseOneOff(true); return true; }
                 if (target == PressTarget::Every && layout_.every.w && layout_.every.contains(mouse)) { chooseOneOff(false); return true; }
             }
-        } else if (focus_ == Focus::Prompt) {
+        } else if (layout_.prompt.contains({e.x, e.y})) {
             promptArea_.input(e, editTime());
         }
         if (focus_ == Focus::Date) date_.input(e);
@@ -557,7 +563,9 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
     const auto summary = wrap(renderer, (readSchedule(false), schedule_.summary(now_)), textWidth - (expanded ? 0 : 31), 14, FontWeight::Regular, 3);
     const float rowsHeight = expT * (40.f + 40.f * timeT);
     const float extraError = errors.empty() ? 0.f : (8.f + 16.f * errors.size()) * errorAnim_;
-    const float desiredHeight = 348.f + description.size() * 20.f + summary.size() * 18.f + rowsHeight + extraError;
+    const float spinnerWidth = spinnerAnim_ > 0.01f ? 24.f : 0.f;
+    const float promptHeight = 5.f + promptArea_.fitHeight(light, renderer, textWidth - 5.f - spinnerWidth);
+    const float desiredHeight = 305.f + promptHeight + description.size() * 20.f + summary.size() * 18.f + rowsHeight + extraError;
     sheet_.size = {kPanelWidth, desiredHeight};
     sheet_.margin = std::max(8.f, std::min(52.f, (height_ - desiredHeight) / 2));
     sheet_.content = [&](const ElementContext& c, DrawList& dl, Rect r, ControlState) {
@@ -578,30 +586,35 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
         };
         rect(r, 36, Vec4::rgba(0.925f, 0.925f, 0.925f, 1.f), Vec4::rgba(0,0,0,.12f), .75f);
         dl.beginOverlayGroup(DrawList::OverlayLayer::Panel);
-        float y = r.y + 34;
-        Rect badge{x, y, 64, 64};
-        drawNotifyMeBellBadge(c, dl, badge, clip(r), true);
-        y += 85;
+        const float shortage = std::max(0.f, desiredHeight - r.h);
+        float y = r.y + 34.f - std::min(18.f, shortage);
+        if (shortage <= 18.f) {
+            drawNotifyMeBellBadge(c, dl, {x, y, 64, 64}, clip(r), true);
+            y += 85;
+        }
         text("Notify Me", x, y + 15, 24, FontWeight::Bold, ink); y += 36;
-        lines(description, y, 15.5f, 20, FontWeight::Medium, descInk);
+        if (shortage <= 103.f) lines(description, y, 15.5f, 20, FontWeight::Medium, descInk);
         y += 22;
         text("What should Safari look for?", x, y + 9, 15, FontWeight::Semibold, muted); y += 32;
 
-        // Prompt capsule field matching NotifyMeView.swift (43pt outer focus ring + 2.5pt inset inner capsule).
-        layout_.prompt = {x, y, available, 43};
-        if (promptFocusAnim_ > 0.01f) {
-            rect(layout_.prompt, 21.5f, {}, Vec4::rgba(0.56f, 0.75f, 0.98f, 0.65f * promptFocusAnim_), 2.75f);
+        layout_.prompt = {x, y, available, promptHeight};
+        if (promptFocusedNow) {
+            rect(layout_.prompt, 20.f, {}, Vec4::rgba(0.51f, 0.70f, 1.f, 0.46f), 2.75f);
         }
         Rect innerPrompt = layout_.prompt.inset(2.5f);
         const Vec4 innerBorder = lerp4(Vec4::rgba(0.f, 0.f, 0.f, 0.13f),
-                                       Vec4::rgba(0.42f, 0.66f, 0.96f, 0.85f), promptFocusAnim_);
-        rect(innerPrompt, innerPrompt.h * 0.5f, Vec4::rgba(0.f, 0.f, 0.f, 0.022f), innerBorder, 0.95f);
+                                       Vec4::rgba(0.44f, 0.61f, 0.87f, 0.33f), promptFocusAnim_);
+        const Vec4 innerFill = lerp4(Vec4::hex(0xe7e7e7), Vec4::hex(0xfafafa), promptFocusAnim_);
+        rect(innerPrompt, promptArea_.config.cornerRadius, innerFill, innerBorder, 0.95f);
         promptArea_.frame = {innerPrompt.x, innerPrompt.y,
-                             innerPrompt.w - (spinnerAnim_ > 0.01f ? 24.f : 0.f), innerPrompt.h};
+                             innerPrompt.w - spinnerWidth, innerPrompt.h};
         promptArea_.setEnabled(stage_ == Stage::Edit);
         if (promptFocusedNow) promptArea_.focus();
         else promptArea_.blur();
-        promptArea_.draw(c, dl, renderer);
+        // The caret blink epoch must match the timestamps passed to TextArea::input.
+        auto promptContext = c;
+        promptContext.time = editTime();
+        promptArea_.draw(promptContext, dl, renderer);
         if (spinnerAnim_ > 0.01f) {
             const float spinScale = lerpf(0.85f, 1.f, spinnerAnim_);
             const float cx = innerPrompt.right() - 18.f, cy = innerPrompt.center().y;
@@ -619,7 +632,7 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
                      Vec4::rgba(0.20f, 0.20f, 0.22f, spokeA));
             }
         }
-        y += 43;
+        y += layout_.prompt.h;
         if (!errors.empty() && errorAnim_ > 0.01f) {
             y += 8.f * errorAnim_;
             float errY = y - (1.f - errorAnim_) * 4.f;
@@ -757,6 +770,7 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
     sheet_.draw(light, out);
     sheet_.content = {};
     if (unitPopup_.isOpen()) unitPopup_.draw(light, out, &renderer);
+    if (methodAlert_.isRendered()) methodAlert_.draw(ctx, out, renderer);
 }
 
 } // namespace safarium

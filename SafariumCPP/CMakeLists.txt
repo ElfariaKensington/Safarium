@@ -543,6 +543,8 @@ if(BUILD_TESTING)
         endif()
     endif()
     add_test(NAME SafariumStoreTests COMMAND SafariumStoreTests)
+    add_test(NAME SafariumNotifyTests COMMAND SafariumStoreTests --notify)
+    add_test(NAME SafariumDescribedExtensionTests COMMAND SafariumStoreTests --described-extension)
 
     add_executable(SafariumTabTests tests/tabs.cpp src/trackpad_replay.cpp src/website_data.cpp src/distraction_dust.cpp src/video_overlay.cpp src/pip_overlay.cpp src/page_translate_core.cpp src/reader_mode.cpp src/page_pinch.cpp src/pull_refresh.cpp src/elastic_scroll.cpp src/swipe_navigation.cpp src/fullscreen_zoom.cpp src/browser_toolbar.cpp src/separate_strip.cpp src/vertical_rail.cpp src/toolbar_customization.cpp src/tab_thumbnail_cache.cpp
         src/browser_settings.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
@@ -563,7 +565,12 @@ if(BUILD_TESTING)
     if(APPLE)
         option(SAFARIUM_TEST_CEF "Test live tabs with the local Safarium.app framework and helper" OFF)
         if(SAFARIUM_TEST_CEF)
-            add_executable(SafariumLiveTabTests tests/live_tabs.cpp ${SAFARIUM_RUNTIME_SOURCES})
+            add_executable(SafariumLiveTabTests tests/live_tabs.cpp tests/context_menu_mac.mm ${SAFARIUM_RUNTIME_SOURCES})
+            set_source_files_properties(tests/context_menu_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+            add_test(NAME SafariumNativeContextMenuTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumNativeContextMenuTests PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_CONTEXT_MENU=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown;ObserverListReentrancyPolicy")
             target_compile_definitions(SafariumLiveTabTests PRIVATE SAFARIUM_HEADLESS_TESTS=1)
             target_include_directories(SafariumLiveTabTests PRIVATE src "${BROWSER_CORE}"
                 "${SAFARIUM_CEF_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}")
@@ -577,12 +584,25 @@ if(BUILD_TESTING)
                 "-framework Security" "-framework CoreImage" "-framework ImageIO" "-framework IOSurface" "-framework ApplicationServices" "-weak_framework ScreenCaptureKit")
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumToolbarDragTests COMMAND SafariumLiveTabTests --toolbar-drags)
+            add_test(NAME SafariumCustomizationTests COMMAND SafariumLiveTabTests --verify-described-editor)
+            add_test(NAME SafariumExtensionDetailTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumExtensionDetailTests PROPERTIES ENVIRONMENT "SAFARIUM_TEST_EXTENSIONS_ONLY=1;SAFARIUM_TEST_EXTENSION_DETAILS=1" TIMEOUT 60)
+            add_test(NAME SafariumSettingsPreviewTests COMMAND SafariumLiveTabTests --verify-settings-previews)
+            add_test(NAME SafariumMenuDismissalTests COMMAND SafariumLiveTabTests --verify-menu-fade)
             add_test(NAME SafariumLiveTabTests COMMAND SafariumLiveTabTests --test-type)
             add_test(NAME SafariumToolbarScrollTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumToolbarScrollTests PROPERTIES TIMEOUT 35
                 ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=toolbar"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumNativeGestureTests COMMAND SafariumLiveTabTests --test-type)
+            add_test(NAME SafariumTabPreviewTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumTabPreviewTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=previews"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumLightboxPinchTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumLightboxPinchTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=lightbox"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             set_tests_properties(SafariumNativeGestureTests PROPERTIES TIMEOUT 35
                 ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=1"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
@@ -639,6 +659,12 @@ if(BUILD_TESTING)
                 add_test(NAME SafariumNotifyLiveTests COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
                     "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+                add_test(NAME SafariumPageWorkflowTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
+                    "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+                set_tests_properties(SafariumPageWorkflowTests PROPERTIES TIMEOUT 60
+                    ENVIRONMENT "SAFARIUM_TEST_PAGE_WORKFLOWS=1"
+                    FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
                 set_tests_properties(SafariumNotifyLiveTests PROPERTIES TIMEOUT 60
                     FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             endif()

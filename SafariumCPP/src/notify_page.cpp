@@ -77,6 +77,21 @@ std::vector<NotifyCandidate> snapshotCandidates(const Json& rows) {
     }
     return candidates;
 }
+void sampleTask(WebTab& tab, const std::string& url, const NotifyMeTask& task,
+                std::function<void(std::optional<NotifySample>)> done) {
+    if (!task.condition->isClockThreshold() || *task.target != NotifyPlan::pageTarget) {
+        samplePage(tab, url, *task.target, std::move(done));
+        return;
+    }
+    // Rebind migrated clock thresholds using the same ranked elements as setup.
+    // Never compare against arbitrary numbers or a time elsewhere in the body.
+    evaluatePage(tab, url, Json::object(), [prompt = task.prompt, done = std::move(done)](Json rows) {
+        const auto candidates = snapshotCandidates(rows);
+        auto plan = NotifyPlan::make(prompt, candidates);
+        if (!plan || !plan->elementIndex || !plan->condition.isClockThreshold()) { done({}); return; }
+        done(NotifySample{candidates[*plan->elementIndex].text, {}});
+    });
+}
 std::string candidateDigest(const NotifyCandidate& candidate){return NotifySample::digest(candidate.context+"\n"+candidate.text);}
 std::vector<std::string> candidateDigests(const std::vector<NotifyCandidate>& candidates) {
     std::vector<std::string> result;
@@ -319,6 +334,7 @@ void analyzeNotification(WebTab& tab, std::string url, std::string prompt, Notif
         auto plan = NotifyPlan::make(prompt,candidates);
         if (!plan) { done({},simpler); return; }
         if (plan->elementIndex && *plan->elementIndex >= candidates.size()) { done({},missing); return; }
+        if (plan->condition.isClockThreshold() && !plan->elementIndex) { done({},missing); return; }
         auto target = plan->elementIndex ? candidates[*plan->elementIndex].target : NotifyPlan::pageTarget;
         samplePage(tab,url,target,[plan,target,done](std::optional<NotifySample> sample) {
             if (!sample || !plan->condition.matches(*sample,sample->digest()).has_value()) { done({},missing); return; }
@@ -327,10 +343,12 @@ void analyzeNotification(WebTab& tab, std::string url, std::string prompt, Notif
     });
 }
 
-void NotifyService::enableNativeNotifications() {
+void NotifyService::enableNativeNotifications(PermissionAction query, PermissionAction request) {
     // A desktop service may not be ready at launch. Keep the native
     // delivery path installed and query it again for each scheduled alert.
     nativePermission_ = std::make_shared<NativePermission>();
+    nativePermission_->query = std::move(query);
+    nativePermission_->request = std::move(request);
     lg::setForegroundNotificationPolicy({true,true,true});
 #ifdef __APPLE__
     macEnsureNotificationForegroundDelegate();
@@ -339,23 +357,30 @@ void NotifyService::enableNativeNotifications() {
 }
 
 void NotifyService::refreshNotificationPermission(bool requestIfNeeded) {
-    if (!nativePermission_ || nativePermission_->pending) return;
+    if (!nativePermission_) return;
+    // A save can arrive while the initial status query is in flight. Promote
+    // that query to a request instead of dropping the user's action.
+    nativePermission_->requestIfNeeded |= requestIfNeeded;
+    if (nativePermission_->pending) return;
     nativePermission_->pending = true;
     std::weak_ptr<NativePermission> weak = nativePermission_;
-    lg::queryNotificationPermission([weak,requestIfNeeded](lg::NotificationPermission permission, std::string) {
+    nativePermission_->query([weak](lg::NotificationPermission permission, std::string error) {
         auto state = weak.lock();
         if (!state) return;
-        auto finish = [weak](lg::NotificationPermission value, std::string) {
-            if (auto current = weak.lock()) {
-                current->value = value;
-                current->error = notificationError(value);
-                current->pending = false;
-            }
+        auto finish = [weak](lg::NotificationPermission value, std::string error) {
+            auto current = weak.lock();
+            if (!current) return;
+            current->value = value;
+            current->error = notificationError(value);
+            current->pending = current->requestIfNeeded = false;
+            auto ready = std::move(current->onResolved);
+            current->onResolved = {};
+            if (ready) ready(value, std::move(error));
         };
-        if (permission == lg::NotificationPermission::NotDetermined && requestIfNeeded)
-            lg::requestNotificationPermission(finish);
+        if (permission == lg::NotificationPermission::NotDetermined && state->requestIfNeeded)
+            state->request(std::move(finish));
         else
-            finish(permission, {});
+            finish(permission, std::move(error));
     });
 }
 
@@ -380,8 +405,6 @@ void NotifyService::deliverNative(const NotifyMeTask& task, const std::string& m
     auto post = [attempt,weak,host,message](lg::NotificationPermission permission, std::string) {
         auto state = weak.lock();
         if (attempt->cancelled || !state) return;
-        state->value = permission;
-        state->error = notificationError(permission);
         if (permission != lg::NotificationPermission::Authorized && permission != lg::NotificationPermission::Provisional) {
             logNotifyEvent("deliver: " + (state->error.empty() ? "permission pending" : state->error));
             attempt->result = false;
@@ -406,19 +429,10 @@ void NotifyService::deliverNative(const NotifyMeTask& task, const std::string& m
                 attempt->result = posted;
             });
     };
-    lg::queryNotificationPermission([weak,attempt,post](lg::NotificationPermission permission, std::string error) {
-        auto state = weak.lock();
-        if (attempt->cancelled || !state) return;
-        if (permission == lg::NotificationPermission::NotDetermined && !state->pending) {
-            state->pending = true;
-            lg::requestNotificationPermission([weak,post](lg::NotificationPermission updated, std::string error) {
-                if (auto current = weak.lock()) current->pending = false;
-                post(updated, error);
-            });
-        } else {
-            post(permission, error);
-        }
-    });
+    // There is only one in-flight delivery. Join an open permission
+    // dialog rather than treating its undecided result as a failed post.
+    nativePermission_->onResolved = std::move(post);
+    refreshNotificationPermission(true);
 }
 
 void NotifyService::completeRun(bool sent, double now) {
@@ -448,6 +462,7 @@ void NotifyService::close() {
     }
     if (tab_) tab_->close();
     tab_.reset();
+    clockRead_.reset();
     run_.reset();
     result_.reset();
     lastSample_.reset();
@@ -458,20 +473,6 @@ void NotifyService::close() {
     url_.clear();
     previous_.clear();
 }
-
-namespace {
-bool notifyUrlsCompatible(const std::string& loaded, const std::string& expected) {
-    if (loaded == expected) return true;
-    auto stripQuery = [](const std::string& u) -> std::string {
-        const size_t cut = u.find_first_of("?#");
-        std::string base = (cut == std::string::npos) ? u : u.substr(0, cut);
-        while (base.size() > 8 && base.back() == '/') base.pop_back();
-        return base;
-    };
-    const std::string a = stripQuery(loaded), b = stripQuery(expected);
-    return !a.empty() && a == b;
-}
-} // namespace
 
 void NotifyService::stop() {
     store.cancelCheck();
@@ -492,6 +493,34 @@ void NotifyService::tick(double now) {
     if (!run_) {
         run_ = store.beginDueCheck(now);
         if (!run_) return;
+        const auto& task = run_->task;
+        if (findOpenClock && !task.pendingNotice && task.condition && task.condition->isMinuteClock() &&
+            task.target && (*task.target != NotifyPlan::pageTarget || task.condition->isClockThreshold())) {
+            // Give the page a moment to roll over before sampling near a minute boundary.
+            nextPoll_ = std::max(now, task.nextCheck + 2);
+            deadline_ = nextPoll_ + 3;
+            clockRead_ = std::make_shared<ClockRead>();
+        }
+    }
+    if (clockRead_) {
+        if (now < nextPoll_) return;
+        if (!pending_) {
+            std::string actual;
+            if (auto* tab = findOpenClock(run_->task.url, actual)) {
+                pending_ = true;
+                // Navigation, closing the tab or cancelling this run can outlive the callback.
+                sampleTask(*tab, actual, run_->task, [read = clockRead_](std::optional<NotifySample> sample) {
+                    read->sample = std::move(sample);
+                    read->finished = true;
+                });
+            }
+        }
+        if (pending_ && !clockRead_->finished && now < deadline_) return;
+        if (clockRead_->sample) result_ = store.evaluate(*run_, *clockRead_->sample);
+        pending_ = false;
+        clockRead_.reset();
+    }
+    if (!result_ && !tab_) {
         const auto& task = run_->task;
         deadline_ = now;
         if (!task.pendingNotice && (task.target || task.aiDestination) && isNotifyPageURL(task.url)) {
@@ -524,7 +553,7 @@ void NotifyService::tick(double now) {
     }
     if (!tab_ || pending_ || now < nextPoll_) return;
     nextPoll_ = now+1;
-    if (loading_ || !notifyUrlsCompatible(url_, run_->task.url)) {
+    if (loading_ || !sameNotifyPage(url_, run_->task.url)) {
         previous_.clear();
         lastSample_.reset();
         sampleCount_ = 0;
@@ -572,9 +601,9 @@ void NotifyService::tick(double now) {
         });
         return;
     }
-    samplePage(*tab_,url_,*run_->task.target,[this](std::optional<NotifySample> sample) {
+    sampleTask(*tab_,url_,run_->task,[this](std::optional<NotifySample> sample) {
         pending_ = false;
-        if (!sample || !run_ || !store.isCurrent(*run_) || loading_ || !notifyUrlsCompatible(url_, run_->task.url)) {
+        if (!sample || !run_ || !store.isCurrent(*run_) || loading_ || !sameNotifyPage(url_, run_->task.url)) {
             previous_.clear();
             lastSample_.reset();
             sampleCount_ = 0;
@@ -584,11 +613,12 @@ void NotifyService::tick(double now) {
         lastSample_ = *sample;
         auto digest = sample->digest();
         auto evaluated = store.evaluate(*run_, *sample);
-        // Always require at least a second poll so transient loading text cannot trigger early;
-        // on live-updating elements (e.g. clocks/tickers), accept once a second poll confirms the match.
-        const bool settled = (*run_->task.target == NotifyPlan::pageTarget)
-            ? !previous_.empty()
-            : (previous_ == digest || (sampleCount_ >= 2 && evaluated && evaluated->notify));
+        // A clock changes every second, including when it does not match.
+        // Waiting for identical text would block every other alert until timeout.
+        const bool clock = run_->task.condition && run_->task.condition->isMinuteClock();
+        const bool settled = sampleCount_ >= 2 &&
+            (*run_->task.target == NotifyPlan::pageTarget || previous_ == digest ||
+             clock || (evaluated && evaluated->notify));
         previous_ = std::move(digest);
         if (settled && evaluated) result_ = std::move(*evaluated);
     });

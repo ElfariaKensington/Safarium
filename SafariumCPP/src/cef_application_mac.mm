@@ -122,7 +122,45 @@ static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 @end
 
+// Persistent, non-interactive sibling of the web underlay. The compositor
+// resamples the page even when Safarium has no toolbar frames to submit.
+@interface SXTabPreviewGlassView : SXNativePassthroughView
+@end
+@implementation SXTabPreviewGlassView
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.wantsLayer = YES;
+    self.layer.shadowOpacity = .22f;
+    self.layer.shadowRadius = 8;
+    self.layer.shadowOffset = CGSizeMake(0, -3);
+    NSView* material = nil;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        NSGlassEffectView* glass = [[[NSGlassEffectView alloc] initWithFrame:self.bounds] autorelease];
+        glass.style = NSGlassEffectViewStyleRegular;
+        glass.cornerRadius = 18;
+        glass.contentView = [[[NSView alloc] initWithFrame:self.bounds] autorelease];
+        material = glass;
+    }
+#endif
+    if (!material) {
+        NSVisualEffectView* frost = [[[NSVisualEffectView alloc] initWithFrame:self.bounds] autorelease];
+        frost.material = NSVisualEffectMaterialPopover;
+        frost.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        frost.state = NSVisualEffectStateActive;
+        frost.wantsLayer = YES;
+        frost.layer.cornerRadius = 18;
+        frost.layer.masksToBounds = YES;
+        material = frost;
+    }
+    material.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [self addSubview:material];
+    return self;
+}
+@end
+
 @interface SXNativeToolbarBackdropView : NSView
+@property(nonatomic) uint64_t slotId;
 @property (nonatomic, retain) CALayer* backdropLayer;
 @property (nonatomic, retain) SXNativePassthroughView* tintOverlayView;
 @property (nonatomic, retain) CAGradientLayer* tintLayer;
@@ -483,7 +521,9 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
         (p.refractive && std::fabs(_lastFrost - p.frost) > 0.05f) ||
         (p.refractive && _lastDisableHDR != p.disableHDR);
     const BOOL sizeChanged = !NSEqualSizes(_builtSize, nextFrame.size) || std::fabs(_lastTopBarH - p.topBarH) > 0.5f;
-    const BOOL visualChanged = !_initialized || filterChanged || sizeChanged ||
+    const BOOL tabChanged = self.slotId != p.slotId;
+    self.slotId = p.slotId;
+    const BOOL visualChanged = tabChanged || !_initialized || filterChanged || sizeChanged ||
         _lastDarkMode != p.darkMode || _lastHasFixed != p.hasFixedHeader ||
         _lastOverlayOpaque != p.overlayOpaque ||
         std::fabs(_lastR - p.r) > 0.004f || std::fabs(_lastG - p.g) > 0.004f || std::fabs(_lastB - p.b) > 0.004f ||
@@ -501,7 +541,14 @@ static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd)
     if (self.isHidden) self.hidden = NO;
     if (!visualChanged && !wasHidden) return;
 
-    const BOOL animate = _initialized && !wasHidden && !p.reducedMotion && !filterChanged && !sizeChanged;
+    // The page switches atomically. A running tint animation belongs to the outgoing tab.
+    if (tabChanged) {
+        [_tintLayer removeAnimationForKey:@"colors"];
+        [_tintLayer removeAnimationForKey:@"locations"];
+        [_liquidGlassLightView.layer removeAnimationForKey:@"opacity"];
+        [_liquidGlassDarkView.layer removeAnimationForKey:@"opacity"];
+    }
+    const BOOL animate = _initialized && !tabChanged && !wasHidden && !p.reducedMotion && !filterChanged && !sizeChanged;
     if (filterChanged) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -2123,6 +2170,34 @@ void setMacNativeTabTopInset(uintptr_t containerHandle, int topInsetPt) {
     else dispatch_async(dispatch_get_main_queue(), block);
 }
 
+bool syncMacNativePreviewGlass(uintptr_t hostWindowNumber, lg::Rect box, bool dark) {
+    if (!hostWindowNumber) return false;
+    NSView* root = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)].contentView;
+    NSView* page = nil;
+    NSView* toolbar = nil;
+    NSView* preview = nil;
+    for (NSView* child in root.subviews) {
+        if ([child isKindOfClass:[SXNativeWebUnderlayView class]]) page = child;
+        if ([child isKindOfClass:[SXNativeToolbarBackdropView class]]) toolbar = child;
+        if ([child isKindOfClass:[SXTabPreviewGlassView class]]) preview = child;
+    }
+    if (!page || page.hidden || box.w <= 0 || box.h <= 0) {
+        preview.hidden = YES;
+        return false;
+    }
+    const NSRect frame = NSMakeRect(box.x, root.isFlipped ? box.y : NSHeight(root.bounds) - box.bottom(),
+                                    box.w, box.h);
+    if (!preview) {
+        preview = [[[SXTabPreviewGlassView alloc] initWithFrame:frame] autorelease];
+        [root addSubview:preview positioned:NSWindowAbove relativeTo:toolbar ?: page];
+    }
+    NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+    if (![preview.appearance.name isEqualToString:name]) preview.appearance = [NSAppearance appearanceNamed:name];
+    if (!NSEqualRects(preview.frame, frame)) preview.frame = frame;
+    if (preview.hidden) preview.hidden = NO;
+    return true;
+}
+
 void syncMacNativeToolbarBackdrop(uintptr_t hostWindowNumber, const MacToolbarBackdropParams& params) {
     if (!hostWindowNumber) return;
     NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
@@ -2277,7 +2352,7 @@ void hideMacNativeWebUnderlay(uintptr_t hostWindowNumber) {
     NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
     if (!win || !win.contentView) return;
     for (NSView* sub in win.contentView.subviews) {
-        if ([sub isKindOfClass:[SXNativeWebUnderlayView class]]) {
+        if ([sub isKindOfClass:[SXNativeWebUnderlayView class]] || [sub isKindOfClass:[SXTabPreviewGlassView class]]) {
             if (!sub.isHidden) sub.hidden = YES;
         } else if ([sub isKindOfClass:[SXNativeToolbarBackdropView class]]) {
             if (!sub.isHidden) sub.hidden = YES;
@@ -2330,6 +2405,25 @@ bool detachMacNativeTabContainerFromWindow(uintptr_t containerHandle, void* cefW
     if ([NSThread isMainThread]) block();
     else dispatch_sync(dispatch_get_main_queue(), block);
     return stillAttached;
+}
+
+void macFinishWebContextPress(uintptr_t hostWindowNumber) {
+    // We forward a complete click to Chromium on mouse-down. Its native menu
+    // may consume the physical up, leaving the original view tracking a press.
+    // Balance only the initiating responder, without posting another OS click.
+    NSEvent* down = NSApp.currentEvent;
+    const bool right = down.type == NSEventTypeRightMouseDown;
+    if (!right && !(down.type == NSEventTypeLeftMouseDown &&
+                    (down.modifierFlags & NSEventModifierFlagControl))) return;
+    NSWindow* window = down.window;
+    if (!hostWindowNumber || window.windowNumber != static_cast<NSInteger>(hostWindowNumber)) return;
+    NSResponder* target = window.firstResponder;
+    if (![target isKindOfClass:NSView.class] || [(NSView*)target window] != window) return;
+    NSEvent* up = [NSEvent mouseEventWithType:right ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp
+        location:down.locationInWindow modifierFlags:down.modifierFlags timestamp:down.timestamp
+        windowNumber:down.windowNumber context:nil eventNumber:down.eventNumber clickCount:down.clickCount pressure:0];
+    if (right) [target rightMouseUp:up];
+    else [target mouseUp:up];
 }
 
 void macScreenPointForBrowserPoint(uintptr_t containerHandle, int x, int y, float& outScreenX, float& outScreenY) {
@@ -2457,6 +2551,19 @@ bool buildMacCefKeyboardEvent(int windowsVk, uint32_t charCode, uint32_t cefMods
 }
 
 #ifdef SAFARIUM_HEADLESS_TESTS
+uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box) {
+    NSView* root = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)].contentView;
+    for (NSView* child in root.subviews) {
+        if (![child isKindOfClass:[SXTabPreviewGlassView class]] || child.hidden) continue;
+        if ([child hitTest:NSMakePoint(NSMidX(child.frame), NSMidY(child.frame))]) return 0;
+        NSRect r = child.frame;
+        box = {float(NSMinX(r)), float(root.isFlipped ? NSMinY(r) : NSHeight(root.bounds) - NSMaxY(r)),
+               float(NSWidth(r)), float(NSHeight(r))};
+        return reinterpret_cast<uintptr_t>(child);
+    }
+    return 0;
+}
+
 // The headless harness has no NSApplication event loop to drain retained
 // views. Release them before the test asks CEF to finish closing browsers.
 int runMacWindowTest(const std::function<int()>& test) {

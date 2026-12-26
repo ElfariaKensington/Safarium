@@ -115,6 +115,23 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
     auto profile = profile_;
     profile->notifications.enableNativeNotifications();
     std::weak_ptr<BrowserProfile> weakProfile = profile;
+    profile->notifications.findOpenClock = [weakProfile](const std::string& url, std::string& actual) -> WebTab* {
+        auto profile = weakProfile.lock();
+        if (!profile) return nullptr;
+        auto selected = [&](SafariumApp* window) -> WebTab* {
+            if (!window || window->privateMode_ || window->auxiliaryWindow_ != AuxiliaryWindow::None) return nullptr;
+            const int i = window->bar_.selected;
+            if (i < 0 || i >= int(window->webTabs_.size())) return nullptr;
+            const auto& slot = window->webTabs_[i];
+            if (!slot.tab || slot.isLoading || !sameNotifyPage(slot.url, url)) return nullptr;
+            actual = slot.url;
+            return slot.tab.get();
+        };
+        if (auto* tab = selected(profile->activeBrowserWindow)) return tab;
+        for (auto* window : profile->browserWindows)
+            if (auto* tab = selected(window)) return tab;
+        return nullptr;
+    };
     profile->aiGate->setOnRequest([weakProfile]() {
         if (auto p = weakProfile.lock()) {
             for (auto* w : p->browserWindows) {

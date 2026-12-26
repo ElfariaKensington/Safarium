@@ -1,22 +1,16 @@
 #include "safarium_app.hpp"
 #include <algorithm>
-#include <cmath>
-#include <cstdio>
 
 namespace safarium {
 using namespace lg;
 namespace {
 constexpr const char* layouts[] = {"separate", "compact", "vertical"};
 constexpr const char* names[] = {"Separate", "Compact", "Vertical"};
-constexpr const char* glassNames[] = {"Default", "Liquid Glass"};
 constexpr float settingsLabelX = 336.f;
 constexpr float settingsControlX = settingsLabelX + 12.f;
 
 Rect layoutCardRect(Rect sheet, int index) {
     return {sheet.x + settingsControlX + float(index) * 102.f, sheet.y + 186.f, 88.f, 82.f};
-}
-Rect glassCardRect(Rect sheet, int index) {
-    return {sheet.x + settingsControlX + float(index) * 102.f, sheet.y + 280.f, 88.f, 82.f};
 }
 } // namespace
 
@@ -89,7 +83,7 @@ void SafariumApp::layoutAlternateTabs() {
 }
 
 float SafariumApp::tabsSettingsContentHeight() const {
-    return settingsStore_.data().refractiveGlassToolbar ? 580.f : 522.f;
+    return 430.f;
 }
 
 bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& ctx, Rect sh) {
@@ -105,8 +99,6 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
 
     if (ev.type == InputEvent::Cancel || ev.type == InputEvent::FocusLost) {
         settingsUI_.tabCardPressed = -1;
-        settingsUI_.glassCardPressed = -1;
-        settingsUI_.frostDragging = false;
     }
 
     auto wakeToolbarWindows = [this]() {
@@ -123,38 +115,6 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
         }
     };
 
-    // Glass frost slider drag (using LiquidGlassCPP sliderNormFromX + LensKnob animation)
-    auto updateFrost = [&](float mouseX) {
-        const Rect sr = settingsUI_.frostSliderRect;
-        if (sr.w <= 1.f) return;
-        float t = sliderValueFromX(sr, mouseX);
-        float val = std::round(t * 24.f);
-        if (sd.refractiveGlassFrost != val) {
-            sd.refractiveGlassFrost = val;
-            settingsStore_.save();
-            wakeToolbarWindows();
-        }
-    };
-    if (settingsUI_.frostDragging) {
-        if (ev.type == InputEvent::MouseMove) { updateFrost(pt.x); return true; }
-        if (ev.type == InputEvent::MouseUp) { updateFrost(pt.x); settingsUI_.frostDragging = false; return true; }
-    }
-    if (sd.refractiveGlassToolbar && ev.type == InputEvent::MouseDown &&
-        settingsUI_.frostSliderRect.w > 0 && settingsUI_.frostSliderRect.inset(-6.f, -8.f).contains(pt)) {
-        settingsUI_.frostDragging = true;
-        updateFrost(pt.x);
-        return true;
-    }
-
-    // Stateful animated checkboxes (MouseDown capture -> MouseUp commit inside)
-    if (sd.refractiveGlassToolbar) {
-        settingsUI_.disableHDRCheck.onChange = [this, wakeToolbarWindows](bool v) {
-            settingsStore_.data().disableToolbarGlassHDR = v;
-            settingsStore_.save();
-            wakeToolbarWindows();
-        };
-        if (settingsUI_.disableHDRCheck.input(ev)) return true;
-    }
     settingsUI_.alwaysShowTitlesCheck.onChange = [this, wakeToolbarWindows](bool v) {
         settingsStore_.data().alwaysShowTabTitles = v;
         settingsStore_.save();
@@ -173,7 +133,7 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
     if (settingsUI_.activateNewTabsCheck.input(ev)) return true;
     if (settingsUI_.cmdNumberSwitchCheck.input(ev)) return true;
 
-    // Tab layout & Toolbar glass cards: capture on MouseDown, commit on MouseUp inside
+    // Tab layout cards: capture on MouseDown, commit on MouseUp inside
     if (settingsUI_.tabCardPressed >= 0) {
         if (ev.type == InputEvent::MouseMove) return true;
         if (ev.type == InputEvent::MouseUp) {
@@ -187,34 +147,10 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
             return true;
         }
     }
-    if (settingsUI_.glassCardPressed >= 0) {
-        if (ev.type == InputEvent::MouseMove) return true;
-        if (ev.type == InputEvent::MouseUp) {
-            int idx = settingsUI_.glassCardPressed;
-            settingsUI_.glassCardPressed = -1;
-            if (idx >= 0 && idx < 2 && glassCardRect(sh, idx).contains(pt)) {
-                bool enableGlass = (idx == 1);
-                if (sd.refractiveGlassToolbar != enableGlass) {
-                    sd.refractiveGlassToolbar = enableGlass;
-                    settingsStore_.save();
-                    wakeToolbarWindows();
-                    syncSettingsWindowHeight();
-                }
-            }
-            return true;
-        }
-    }
-
     if (ev.type == InputEvent::MouseDown) {
         for (int i = 0; i < 3; ++i) {
             if (layoutCardRect(sh, i).contains(pt)) {
                 settingsUI_.tabCardPressed = i;
-                return true;
-            }
-        }
-        for (int i = 0; i < 2; ++i) {
-            if (glassCardRect(sh, i).contains(pt)) {
-                settingsUI_.glassCardPressed = i;
                 return true;
             }
         }
@@ -234,25 +170,19 @@ void SafariumApp::drawTabSettings(const ElementContext& c, DrawList& dl, const T
     label(128.f, "Open pages in tabs instead of windows:");
     label(162.f, "Automatically close tabs:");
     label(218.f, "Tab layout:");
-    label(312.f, "Toolbar glass:");
 
-    // Paint all five miniatures in the same passes. The glass samples the
-    // completed artwork, then the address pills sample the finished toolbars.
     struct Preview {
         Rect card;
         const char* name;
-        bool selected, pressed, refractive;
+        bool selected, pressed;
         int layout;
         Rect box() const { return {card.x, card.y, card.w, 62.f}; }
         Rect window() const { return {card.x + 7.f, card.y + 9.f, card.w - 14.f, 46.f}; }
     };
-    Preview previews[5];
+    Preview previews[3];
     for (int i = 0; i < 3; ++i)
         previews[i] = {layoutCardRect(sh, i), names[i], sd.tabLayout == layouts[i],
-                       settingsUI_.tabCardPressed == i, sd.refractiveGlassToolbar, i};
-    for (int i = 0; i < 2; ++i)
-        previews[3+i] = {glassCardRect(sh, i), glassNames[i], (i == 1) == sd.refractiveGlassToolbar,
-                         settingsUI_.glassCardPressed == i, i == 1, 1};
+                       settingsUI_.tabCardPressed == i, i};
 
     const auto paper = Vec4::hex(c.darkMode ? 0x252529 : 0xffffff);
     const auto ink = toolbarInk(c, .22f);
@@ -272,40 +202,21 @@ void SafariumApp::drawTabSettings(const ElementContext& c, DrawList& dl, const T
             for (int row = 0; row < 3; ++row)
                 fill({win.x+3, win.y+16+row*9, 14, 6}, 3, row == 0 ? tc.accentBlue : ink);
         }
-        const Rect hero{left, p.refractive ? win.y : top, win.right()-left, win.bottom()-12-(p.refractive ? win.y : top)};
-        fill(hero, p.refractive ? 5 : 0, Vec4::hex(0x2389d5));
-        fill({hero.right()-26, hero.y, 26, hero.h}, p.refractive ? 5 : 0, Vec4::hex(0xf47654));
+        const Rect hero{left, top, win.right()-left, win.bottom()-12-top};
+        fill(hero, 0, Vec4::hex(0x2389d5));
+        fill({hero.right()-26, hero.y, 26, hero.h}, 0, Vec4::hex(0xf47654));
         fill({hero.right()-20, hero.y+2, 9, 9}, 4.5f, Vec4::hex(0xffdd7a));
         fill({left+5, win.bottom()-9, 24, 2}, 1, ink);
         fill({left+5, win.bottom()-5, 16, 1.5f}, .75f, ink);
     }
-    ElementContext glassContext = c;
-    if (sd.disableToolbarGlassHDR) {
-        glassContext.hdrMaxHeadroom = glassContext.displayHeadroom = 1.f;
-        glassContext.hdrRestingExposure = 1.f;
-        glassContext.hdrRestingSheenOpacity = glassContext.hdrRestingRimStrength = 0.f;
-    }
     {
         DrawList::ScopedOverlayGroup group(dl, DrawList::OverlayLayer::Panel);
-        for (const auto& p : previews) {
-            if (!p.refractive) continue;
-            const auto win = p.window();
-            const float rail = p.layout == 2 ? 21.f : 0.f;
-            const Rect bar{win.x + rail, win.y, win.w - rail, 16};
-            auto surface = makeGlassCmd(glassContext, bar, 5, GlassVariant::Regular);
-            surface.blurMix = clampf(sd.refractiveGlassFrost / 24.f * c.optBlur, 0, 1);
-            surface.refractionHeight = 3.f * c.optBevel;
-            surface.refractionAmount = 3.f * c.optRefract;
-            surface.shadowAlpha = 0;
-            surface.fillColor = Vec4::hex(c.darkMode ? 0x19191d : 0xffffff, .16f);
-            dl.glassOverlay.push_back(surface);
-        }
         dl.beginOverlayGroup();
         for (const auto& p : previews) {
             const auto box = p.box(), win = p.window();
             const bool hover = p.card.contains(c.mouse);
             const Rect pill{win.x+25, win.y+4, win.w-32, 8};
-            auto lens = makeTabGlassCmd(p.refractive ? glassContext : c, pill, 1.f);
+            auto lens = makeTabGlassCmd(c, pill, 1.f);
             lens.shapes[0].radius = 4;
             lens.shadowBlur = 2;
             lens.shadowOffsetY = 1;
@@ -325,41 +236,7 @@ void SafariumApp::drawTabSettings(const ElementContext& c, DrawList& dl, const T
         }
     }
 
-    float y = 372.f;
-
-    // 3. Conditional Glass frost LensSlider & Disable HDR checkbox (when Liquid Glass is selected)
-    settingsUI_.frostSliderRect = {};
-    settingsUI_.disableHDRCheck.frame = {};
-    if (sd.refractiveGlassToolbar) {
-        label(y + 11.f, "Glass frost:");
-        Rect trackR{sh.x + settingsControlX, sh.y + y + 8.5f, 180.f, 5.f};
-        settingsUI_.frostSliderRect = trackR;
-        const float frac = clampf(sd.refractiveGlassFrost / 24.f, 0.f, 1.f);
-        // The idle thumb and the pressed glass lens crossfade on separate layers.
-        const auto rectStart = dl.uiOverlayRects.size();
-        const auto lensStart = dl.glassOverlay.size();
-        drawLensSlider(c, dl, tc, trackR, frac, settingsUI_.frostLensAnim.value, 0, false, {}, /*overlay=*/true);
-        for (auto i = rectStart; i < dl.uiOverlayRects.size(); ++i) {
-            dl.uiOverlayRects[i].shadowColor = {};
-            dl.uiOverlayRects[i].shadowBlur = 0.f;
-        }
-        for (auto i = lensStart; i < dl.glassOverlay.size(); ++i)
-            dl.glassOverlay[i].shadowAlpha = 0.f;
-        char frostBuf[24];
-        std::snprintf(frostBuf, sizeof(frostBuf), "%.0f pt", std::round(sd.refractiveGlassFrost));
-        putTextCmd(c, dl, frostBuf, trackR.right() + 10.f, trackR.center().y, 11.5f, FontWeight::Medium, tc.textSecondary, 0, 2);
-        y += 28.f;
-
-        settingsUI_.disableHDRCheck.overlay = true;
-        settingsUI_.disableHDRCheck.config.animate = !prefersReducedMotion();
-        settingsUI_.disableHDRCheck.label = "Disable HDR on toolbar glass";
-        settingsUI_.disableHDRCheck.frame = {sh.x + settingsControlX, sh.y + y, sh.w - settingsControlX - 24.f, 20.f};
-        settingsUI_.disableHDRCheck.setChecked(sd.disableToolbarGlassHDR, false);
-        settingsUI_.disableHDRCheck.draw(c, dl);
-        y += 29.f;
-    }
-
-    // 4. Always show website titles + Navigation checkboxes (animated lg::Checkbox!)
+    float y = 280.f;
     const float checkW = sh.w - settingsControlX - 24.f;
     settingsUI_.alwaysShowTitlesCheck.overlay = true;
     settingsUI_.alwaysShowTitlesCheck.config.animate = !prefersReducedMotion();
@@ -390,7 +267,7 @@ void SafariumApp::drawTabSettings(const ElementContext& c, DrawList& dl, const T
     settingsUI_.cmdNumberSwitchCheck.draw(c, dl);
     y += 34.f;
 
-    // 5. Classic right-aligned Safari shortcut legend (exact Swift wording lines 898-903)
+    // Right-aligned shortcut legend.
     struct Shortcut { const char* mac; const char* other; const char* description; };
     constexpr Shortcut shortcuts[] = {
         {"⌘-click:", "Ctrl+click:", "Opens a link in a new tab."},

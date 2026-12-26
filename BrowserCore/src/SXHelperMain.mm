@@ -6420,6 +6420,9 @@ class SXHelperApp : public CefApp,
         }
         let lastSentCanUp = false, lastSentCanDown = false, lastSentCanLeft = false, lastSentCanRight = false;
         let lastSentViewportOverlay = false, cachedViewportOverlay = false, overlayDirty = true, activeOverlayEl = null;
+        // Read scale from the same viewport that emits the scroll and resize
+        // events, even if a page later replaces window.visualViewport.
+        const sxVisualViewport = window.visualViewport;
         const sxModalHintRe = /(lightbox|modal|viewer|gallery|fancybox|pswp|dialog|backdrop|scrim|overlay)/i;
         function sxParseBgAlpha(bg) {
           if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') return 0;
@@ -6546,7 +6549,7 @@ class SXHelperApp : public CefApp,
           }
           if (!overlayDirty) return cachedViewportOverlay;
           overlayDirty = false;
-          const vv = window.visualViewport;
+          const vv = sxVisualViewport;
           const vw = Math.max(1, (vv && vv.width) || window.innerWidth || 1);
           const vh = Math.max(1, (vv && vv.height) || window.innerHeight || 1);
           const topChain = sxCollectHitChain(vw * 0.5, Math.min(12, vh * 0.05));
@@ -6818,7 +6821,7 @@ class SXHelperApp : public CefApp,
             return;
           }
           const se = document.scrollingElement || document.documentElement || document.body;
-          const vv = window.visualViewport;
+          const vv = sxVisualViewport;
           const vvScale = (vv && vv.scale) || 1.0;
           // Use the same viewport read for pan and resize, with one trailing
           // idle timer rather than forcing layout in every resize listener.
@@ -6901,6 +6904,7 @@ class SXHelperApp : public CefApp,
               canLeft === lastSentCanLeft &&
               canRight === lastSentCanRight &&
               consumesPinch === lastSentConsumesPinch &&
+              pinchOnImage === lastSentPinchOnImage &&
               viewportOverlay === lastSentViewportOverlay &&
               fixedLo === lastSentFixedMaskLo &&
               fixedHi === lastSentFixedMaskHi &&
@@ -6911,6 +6915,7 @@ class SXHelperApp : public CefApp,
           lastSentCanUp = lastCanUp; lastSentCanDown = lastCanDown;
           lastSentCanLeft = canLeft; lastSentCanRight = canRight;
           lastSentConsumesPinch = consumesPinch;
+          lastSentPinchOnImage = pinchOnImage;
           lastSentViewportOverlay = viewportOverlay;
           lastSentFixedMaskLo = fixedLo; lastSentFixedMaskHi = fixedHi; lastSentFixedHeaderH = fixedHeaderH;
           reportMetrics(y, h, s, !!isPinching, vh, lastCanUp, lastCanDown, canLeft, canRight, consumesPinch, x, pinchOnImage, viewportOverlay, fixedLo, fixedHi, fixedHeaderH);
@@ -6918,11 +6923,12 @@ class SXHelperApp : public CefApp,
 
         let lastCtrlWheelPreventedAt = -1e9;
         let lastSurfaceConsumesPinch = false;
-        let pinchOnImage = false;
+        let pinchOnImage = false, lastSentPinchOnImage = false;
         let lastSentConsumesPinch = false;
 
         function updatePinchSurface(target) {
           let el = (target && target.nodeType === 1) ? target : null;
+          pinchOnImage = !!(el && el.tagName === 'IMG' && el.complete && el.naturalWidth >= 320);
           let consumes = false;
           let hops = 0;
           while (el && hops < 12) {
@@ -7035,6 +7041,7 @@ class SXHelperApp : public CefApp,
             lastOverscrollTarget = t;
             syncInnerScrollerOverscroll(t);
             computeInnerScrollState(t, false);
+            updatePinchSurface(t);
             scheduleMetrics();
           } else {
             pendingPointerOverTarget = t;
@@ -7048,6 +7055,7 @@ class SXHelperApp : public CefApp,
                   lastOverscrollTarget = next;
                   syncInnerScrollerOverscroll(next);
                   computeInnerScrollState(next, false);
+                  updatePinchSurface(next);
                   scheduleMetrics();
                 }
               }, 45);
@@ -7072,8 +7080,7 @@ class SXHelperApp : public CefApp,
               lastOverscrollTarget = t;
               syncInnerScrollerOverscroll(t);
               computeInnerScrollState(t, true);
-              pinchOnImage = !!(t && t.tagName === 'IMG' && t.complete && t.naturalWidth >= 320);
-            updatePinchSurface(t);
+              updatePinchSurface(t);
               scheduleMetrics();
             }
           }
@@ -7086,7 +7093,6 @@ class SXHelperApp : public CefApp,
             const t = deepEventTarget(e);
             if (t !== lastPinchWheelTarget) {
               lastPinchWheelTarget = t;
-              pinchOnImage = !!(t && t.tagName === 'IMG' && t.complete && t.naturalWidth >= 320);
               updatePinchSurface(t);
             }
             scheduleMetrics();
@@ -7123,8 +7129,9 @@ class SXHelperApp : public CefApp,
           }
         }, { passive: true, capture: false });
 
-        if (window.visualViewport) {
-          window.visualViewport.addEventListener('scroll', function() { scheduleMetrics(); }, { passive: true });
+        if (sxVisualViewport) {
+          sxVisualViewport.addEventListener('scroll', scheduleMetrics, { passive: true });
+          sxVisualViewport.addEventListener('resize', scheduleMetrics, { passive: true });
         }
 
         window.addEventListener('scroll', function(e) {
@@ -7242,10 +7249,6 @@ class SXHelperApp : public CefApp,
             requestAnimationFrame(function() { emitMetrics(false, true); });
           });
         }, { passive: true });
-
-        if (window.visualViewport) {
-          window.visualViewport.addEventListener('resize', scheduleMetrics, { passive: true });
-        }
 
         window.addEventListener('load', function() {
           disableRootBlinkOverscroll();

@@ -73,6 +73,7 @@ void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int hei
 bool macSupportsNativeTopContentInset();
 void setMacNativeTabTopInset(uintptr_t containerHandle, int topInsetPt);
 struct MacToolbarBackdropParams {
+    uint64_t slotId = 0;
     float x = 0.f, y = 0.f, w = 0.f, topBarH = 52.f;
     float r = 1.f, g = 1.f, b = 1.f;
     float fixedR = 1.f, fixedG = 1.f, fixedB = 1.f, fixedA = 1.f;
@@ -85,6 +86,7 @@ struct MacToolbarBackdropParams {
     bool reducedMotion = false;
 };
 void syncMacNativeToolbarBackdrop(uintptr_t hostWindowNumber, const MacToolbarBackdropParams& params);
+bool syncMacNativePreviewGlass(uintptr_t hostWindowNumber, lg::Rect box, bool dark);
 void hideMacNativeToolbarBackdrop(uintptr_t hostWindowNumber);
 void syncMacNativeViewsForResize(uintptr_t hostWindowNumber,
                                  float clipX, float clipY, float clipW, float clipH,
@@ -100,6 +102,7 @@ void attachMacNativeTabContainerToFullscreenView(uintptr_t containerHandle, void
 void detachMacNativeTabContainerFromFullscreenView(uintptr_t containerHandle, void* nsFullscreenView);
 bool detachMacNativeTabContainerFromWindow(uintptr_t containerHandle, void* cefWindowHandle);
 void macScreenPointForBrowserPoint(uintptr_t containerHandle, int x, int y, float& outScreenX, float& outScreenY);
+void macFinishWebContextPress(uintptr_t hostWindowNumber);
 bool buildMacCefKeyboardEvent(int windowsVk, uint32_t charCode, uint32_t cefMods, int nativeKeyCode, bool isDown, void* outCefKeyboardInputEvent);
 bool macWindowDisplaySupportsHDR(uintptr_t hostWindowNumber);
 bool macSystemTextSelectionColor(bool darkMode, float& outR, float& outG, float& outB);
@@ -152,6 +155,7 @@ bool macTextMenuPref(int kind);
 bool macToggleTextMenuPref(int kind);
 
 #ifdef SAFARIUM_HEADLESS_TESTS
+uintptr_t visibleMacPreviewForTesting(uintptr_t windowNumber, lg::Rect& box);
 int runMacWindowTest(const std::function<int()>& test);
 #endif
 struct MacTestWindowMetrics {

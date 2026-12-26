@@ -190,10 +190,13 @@ class BrowserToolbar {
     // Paint optional host content inside the detached tab card on the overlay tier.
     std::function<void(const lg::ElementContext &, lg::DrawList &, int, lg::Rect)> drawDragPreview;
     void drawSingleTabDragPreview(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Vec2 pointer);
-    // Paint the full top-anchored snapshot behind the preview footer.
+    // The host can place live glass between a native page and the overlay text.
+    std::function<bool(lg::Rect, bool dark)> showPreviewGlass;
+    // Paint the top-anchored snapshot, clipped above the footer.
     std::function<void(const lg::ElementContext &, lg::DrawList &, int, lg::Rect)> drawHoverPreview;
     void drawPreviewCard(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index,
                          lg::Rect box, bool reserveCloseButton = false) const;
+    bool addressPreviewVisible() const { return addressPreview_ >= 0 && addressPreview_ == selected; }
     int previewTab() const { return previewTab_; }
     lg::Rect previewRect() const { return previewFrame_; }
     void dismissTabPreview();
@@ -407,6 +410,7 @@ class BrowserToolbar {
     int hoveredTab_ = -1;
     int readerHintTab_ = -1;
     float readerHintElapsed_ = 0.f;
+    int addressPreview_ = -1;
     int previewTab_ = -1, pendingPreview_ = -1, suppressedPreview_ = -1;
     float previewDelay_ = 0, previewExit_ = 0, previewGlide_ = 0;
     lg::Rect previewFrame_{}, previewOrigin_{};
@@ -414,6 +418,8 @@ class BrowserToolbar {
     void updateTabPreview(float dt);
     lg::Rect tabPreviewAnchor(int index) const;
     lg::Rect tabPreviewTarget(int index) const;
+    std::string previewHost(const BrowserTab&) const;
+    void drawPreviewGlass(const lg::ElementContext&, lg::DrawList&, lg::Rect box) const;
     void drawTabPreview(const lg::ElementContext &, lg::DrawList &, lg::Renderer &) const;
     // Title measurements are available at draw time. Keep the matching hit
     // center even when the favicon is currently visible instead of Close.

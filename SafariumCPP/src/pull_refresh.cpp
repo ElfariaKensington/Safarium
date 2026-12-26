@@ -21,6 +21,7 @@ constexpr float momentumScale = .55f;
 // Absorb part of the impact before the velocity clamp, so fast flicks
 // no longer all produce the same maximum bounce.
 constexpr float edgeImpactTransfer = .70f;
+constexpr double wheelIdleSeconds = .12;
 constexpr double pi = std::numbers::pi_v<double>;
 
 PullRefreshDelta inferredPullDelta(float current, float deltaY, float viewportHeight) {
@@ -138,6 +139,11 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
     const bool atTop = metrics.atTop && liveY <= 1 && !innerUp;
     notifyScrollY(liveY);
 
+    const bool wheel = event.phase == Scroll::Unspecified;
+    if (wheelDeadline_ && !wheel && owning_) resetImmediately();
+    if (wheelDeadline_ && (!wheel || now >= wheelDeadline_))
+        finishWheel(now, atTop && metrics.reloadable);
+
     // Hand the entire scroll to the page. The gap closes independently of
     // the network load and keeps its current height on the handoff frame.
     if (phase_ == Phase::refreshing || phase_ == Phase::dismissing) {
@@ -158,12 +164,43 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
             owning_ = awaitingDirection_ = dismissedThisGesture_ = recoilToHold_ = false;
             const bool ended = event.phase == Scroll::Ended || event.phase == Scroll::Cancelled ||
                                event.phase == Scroll::MomentumEnded;
-            fingersDown_ = event.precise && !ended && !momentum(event.phase);
+            fingersDown_ = !wheel && event.precise && !ended && !momentum(event.phase);
             chromiumSawStart_ = delegated_ = fingersDown_;
             momentumBounceConsumed_ = true;
             syncInteractionState();
             return {};
         }
+    }
+    if (wheel) {
+        // No native begin/end phases. Latch where the burst started, including
+        // bursts delegated to the page, so an overshoot cannot arm a refresh.
+        if (phase_ == Phase::refreshing || phase_ == Phase::dismissing)
+            return atTop && event.dy > 0 ? ScrollResult{Kind::consume} : ScrollResult{};
+        if (fingersDown_ && !wheelDeadline_) return {};
+        const bool first = !wheelDeadline_;
+        wheelDeadline_ = now + wheelIdleSeconds;
+        const bool vertical = std::abs(event.dy) >= std::abs(event.dx);
+        if (!atTop || !metrics.reloadable || !vertical) {
+            if (owning_) endTouchGesture(now);
+            return {};
+        }
+        // Match pageScroll's wheel units for residuals. Limit accelerated
+        // detents so one large notch can reveal the spinner without reloading.
+        const float scale = event.precise ? 1.f : 40.f;
+        const float dy = event.precise ? event.dy : std::min(event.dy * scale, 2 * holdOffsetY);
+        if (first) {
+            if (dy <= .01f) return {};
+            smoothedWheelPull_ = false;
+            fingersDown_ = true;
+            chromiumSawStart_ = triggeredThisGesture_ = dismissedThisGesture_ = false;
+            if (display_.kind == DisplayState::Kind::hidden) offset_ = 0;
+            beginOwnedPull(dy, true, now);
+            return {Kind::consume};
+        }
+        if (!owning_) return {};
+        auto result = consumeActiveDelta(dy, now);
+        result.deltaY /= scale;
+        return result;
     }
     if (!event.precise) return {};
     const auto evPhase = event.phase;
@@ -177,6 +214,7 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
     const float dy = event.dy, dx = event.dx;
 
     if (evPhase == Scroll::MayBegin) {
+        smoothedWheelPull_ = false;
         fingersDown_ = true;
         innerScroller_ = innerUp;
         triggeredThisGesture_ = dismissedThisGesture_ = delegated_ = false;
@@ -198,6 +236,16 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
     }
 
     if (evPhase == Scroll::Began) {
+        // A smoothing utility starts a new gesture for fresh wheel input
+        // even while its previous momentum is still stretching the page.
+        // Retain only the unassisted part of a prior visible wheel pull.
+        const bool freshWheel = metrics.smoothedWheel && atTop && dy > .01f &&
+                                std::abs(dy) >= std::abs(dx);
+        if (freshWheel && phase_ == Phase::recoiling) {
+            offset_ = smoothedWheelPull_ && display_.kind == DisplayState::Kind::pulling
+                ? recoilOffset(recoilStart_, 0, 0, now - recoilTime_) : 0.f;
+        }
+        smoothedWheelPull_ = freshWheel;
         fingersDown_ = true;
         if (innerUp) innerScroller_ = true;
         if (!owning_) {
@@ -208,7 +256,7 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
             lastMomentumTime_ = 0;
         }
         lastTouchTime_ = now;
-        if (offset_ > .05f) {
+        if (offset_ > .05f && !(freshWheel && phase_ == Phase::recoiling)) {
             owning_ = true;
             awaitingDirection_ = false;
             inferredPull_ = event.inferredWheelPhase;
@@ -349,7 +397,7 @@ PullRefreshController::ScrollResult PullRefreshController::consumeActiveDelta(fl
         return {Kind::forwardResidual, delta.residualDownScrollDY, needBegan};
     }
     if (phase_ == Phase::pulling) {
-        if (!inferredPull_ && offset_ >= triggerOffsetY && !triggeredThisGesture_) {
+        if (!wheelDeadline_ && !inferredPull_ && offset_ >= triggerOffsetY && !triggeredThisGesture_) {
             triggerRefresh(now);
             return {Kind::consume};
         }
@@ -507,7 +555,16 @@ void PullRefreshController::beginDismiss() {
     syncInteractionState();
 }
 
+void PullRefreshController::finishWheel(double now, bool allowRefresh) {
+    wheelDeadline_ = 0;
+    if (!fingersDown_) return;
+    if (allowRefresh && owning_ && offset_ >= triggerOffsetY && !triggeredThisGesture_)
+        triggerRefresh(now);
+    endTouchGesture(now);
+}
+
 void PullRefreshController::step(double now) {
+    if (wheelDeadline_ && now >= wheelDeadline_) finishWheel(now, lastReportedScrollY_ <= 1);
     switch (phase_) {
     case Phase::pulling: {
         if (!inferredPull_ && lastTouchTime_ > 0 && now - lastTouchTime_ > 1.5 && offset_ > settleEpsilon) {
@@ -523,9 +580,10 @@ void PullRefreshController::step(double now) {
             phase_ = Phase::idle;
             setVisual(0, {});
         } else if (display_.kind == DisplayState::Kind::pulling) {
-            // Momentum can stretch the page further, but the released
-            // indicator should only unwind from the finger's last position.
-            const float reveal = recoilVelocity_ > 0 ? recoilOffset(recoilStart_, 0, 0, elapsed) : next;
+            // A smoothed wheel delivers part of each notch as momentum.
+            // Reveal that travel visually, without counting it toward reload.
+            const float reveal = recoilVelocity_ > 0 && !smoothedWheelPull_
+                ? recoilOffset(recoilStart_, 0, 0, elapsed) : next;
             setVisual(next, pullingState(reveal));
         } else setVisual(next, {});
         break;
@@ -580,9 +638,10 @@ void PullRefreshController::resetImmediately() {
     momentumBounceConsumed_ = sawMomentumBegan_ = triggeredThisGesture_ = dismissedThisGesture_ = false;
     observedLoad_ = recoilToHold_ = dismissStarted_ = false;
     scrollingDuringRefresh_ = false;
-    inferredPull_ = false;
+    inferredPull_ = smoothedWheelPull_ = false;
     recoilStart_ = recoilVelocity_ = 0;
     recoilTime_ = triggeredAt_ = lastTouchTime_ = lastMomentumTime_ = 0;
+    wheelDeadline_ = 0;
     touchInterval_ = momentumInterval_ = defaultEventInterval;
     setVisual(0, {});
 }
@@ -638,8 +697,9 @@ void PullRefreshController::updateSpinnerImage(bool lightInk) {
             }
         }
     }
-    if (!spinner_) spinner_ = Image::fromPixels(pixels, pixels, image, PixelFormat::PremultipliedRGBA8);
-    else spinner_.update(image, PixelFormat::PremultipliedRGBA8);
+    // Draw lists retain their image handles. A previous frame can still
+    // need its original spokes, opacity and ink while this one is built.
+    spinner_ = Image::fromPixels(pixels, pixels, image, PixelFormat::PremultipliedRGBA8);
     cachedDisplay_ = display_;
     cachedLightInk_ = lightInk;
 }

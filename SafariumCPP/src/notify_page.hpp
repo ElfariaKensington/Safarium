@@ -23,6 +23,15 @@ void analyzeNotificationAI(WebTab&,std::string url,std::string prompt,const AIPr
 double notificationTime();
 
 class NotifyService {
+public:
+    using PermissionResult = std::function<void(lg::NotificationPermission, std::string)>;
+    using PermissionAction = std::function<void(PermissionResult)>;
+private:
+    struct ClockRead {
+        bool finished = false;
+        std::optional<NotifySample> sample;
+    };
+    std::shared_ptr<ClockRead> clockRead_;
     std::unique_ptr<WebTab> tab_;
     std::optional<NotifyRun> run_;
     std::optional<NotifyCheckResult> result_;
@@ -34,7 +43,9 @@ class NotifyService {
     bool loading_ = true, pending_ = false, aiPageReady_ = false;
     struct NativePermission {
         lg::NotificationPermission value = lg::NotificationPermission::NotDetermined;
-        bool pending = false;
+        PermissionAction query, request;
+        PermissionResult onResolved;
+        bool pending = false, requestIfNeeded = false;
         std::string error;
     };
     struct DeliveryAttempt {
@@ -50,8 +61,11 @@ class NotifyService {
 public:
     ~NotifyService() { stop(); }
     NotifyMeStore store;
+    // Return a loaded document and its exact URL for an isolated-world read.
+    std::function<WebTab*(const std::string&, std::string&)> findOpenClock;
     std::function<bool(const NotifyMeTask&,const std::string&)> deliver;
-    void enableNativeNotifications();
+    void enableNativeNotifications(PermissionAction query = lg::queryNotificationPermission,
+                                   PermissionAction request = lg::requestNotificationPermission);
     void refreshNotificationPermission(bool requestIfNeeded);
     bool deliveryAvailable() const;
     std::string permissionError() const;

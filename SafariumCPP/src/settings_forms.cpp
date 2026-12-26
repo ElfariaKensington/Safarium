@@ -458,12 +458,10 @@ void SafariumApp::configureSettingsForms() {
     settingsUI_.alwaysShowTitlesCheck.config.borderColor = noBorder;
     settingsUI_.activateNewTabsCheck.config.borderColor = noBorder;
     settingsUI_.cmdNumberSwitchCheck.config.borderColor = noBorder;
-    settingsUI_.disableHDRCheck.config.borderColor = noBorder;
     settingsUI_.extPrivateCheck.config.borderColor = noBorder;
     settingsUI_.alwaysShowTitlesCheck.setChecked(settingsStore_.data().alwaysShowTabTitles, true);
     settingsUI_.activateNewTabsCheck.setChecked(settingsStore_.data().activateNewTabs, true);
     settingsUI_.cmdNumberSwitchCheck.setChecked(settingsStore_.data().cmdNumberSwitch, true);
-    settingsUI_.disableHDRCheck.setChecked(settingsStore_.data().disableToolbarGlassHDR, true);
 
     aiSettingsPane_.onLayoutChanged = [this] {
         if (auxiliaryWindow_ == AuxiliaryWindow::Settings && settingsTab_ == 10) {
@@ -483,6 +481,7 @@ void SafariumApp::tickSettingsAnimations(float dt) {
         &settingsUI_.privacyReportBtn, &settingsUI_.advancedJumpBtn,
         &settingsUI_.websiteRemoveBtn, &settingsUI_.extUninstallBtn,
         &settingsUI_.extClearStorageBtn, &settingsUI_.extEditBtn,
+        &settingsUI_.extProfilesBtn, &settingsUI_.extWebsitesBtn, &settingsUI_.extRestoreBtn,
         &settingsUI_.describedDeleteBtn, &settingsUI_.describedCancelBtn,
         &settingsUI_.describedSaveBtn, &settingsUI_.proxiesBtn,
         &settingsUI_.passwordsBtn, &settingsUI_.devInspectBtn,
@@ -497,7 +496,7 @@ void SafariumApp::tickSettingsAnimations(float dt) {
         &settingsUI_.advFingerprintCheck, &settingsUI_.gpcCheck, &settingsUI_.blockCookiesCheck,
         &settingsUI_.showDevCheck, &settingsUI_.alwaysShowTitlesCheck,
         &settingsUI_.activateNewTabsCheck, &settingsUI_.cmdNumberSwitchCheck,
-        &settingsUI_.disableHDRCheck, &settingsUI_.warnFraudulentCheck,
+        &settingsUI_.warnFraudulentCheck,
         &settingsUI_.enableJSCheck, &settingsUI_.httpsOnlyCheck, &settingsUI_.warnHTTPCheck,
         &settingsUI_.autofillPasswordsCheck, &settingsUI_.autofillAddressesCheck,
         &settingsUI_.autofillCardsCheck, &settingsUI_.devAllowUnsignedCheck,
@@ -511,11 +510,6 @@ void SafariumApp::tickSettingsAnimations(float dt) {
         auto it = settingsUI_.extCheckAnim.find(ext.id);
         if (it != settingsUI_.extCheckAnim.end())
             stepCheckboxAnim(it->second, ext.enabled, dt, 0.14f, anim);
-    }
-    if (settingsTab_ == 6) {
-        settingsUI_.frostLensAnim.target = settingsUI_.frostDragging ? 1.f : 0.f;
-        if (!anim) settingsUI_.frostLensAnim.snap(settingsUI_.frostLensAnim.target);
-        else settingsUI_.frostLensAnim.step(dt);
     }
     if (settingsTab_ == 10) aiSettingsPane_.tick(dt, !anim);
 }

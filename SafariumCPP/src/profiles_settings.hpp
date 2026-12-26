@@ -22,6 +22,10 @@ public:
     std::function<void()> onLayoutChanged;
 
     void reset(ProfileStore& store, const BookmarksStore& bookmarks);
+    void showExtensions() {
+        detailTab_ = 1;
+        detailTabSpring_.snap(1.f);
+    }
     void close();
     void tick(float dt, bool reducedMotion);
     bool isAnimating() const;

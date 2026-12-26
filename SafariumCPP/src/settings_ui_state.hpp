@@ -7,6 +7,33 @@
 
 namespace safarium {
 
+struct ExtensionDetailState {
+    std::string id, access, recording, pressed;
+    uint64_t revision = 0;
+    bool pending = false, available = false;
+    std::unordered_map<std::string, std::string> bindings;
+    struct Host { std::string pattern; bool granted; };
+    std::vector<Host> hosts;
+    struct Feedback {
+        lg::Animated<float> focus{0}, hover{0}, clear{0};
+        bool hovered = false, clearHovered = false;
+    };
+    std::unordered_map<std::string, Feedback> feedback;
+    void record(std::string command, bool reduced) {
+        if (recording == command) return;
+        if (!recording.empty()) feedback[recording].focus.animateTo(0, {.14f, lg::Animation::easeOut()}, reduced);
+        recording = std::move(command);
+        if (!recording.empty()) feedback[recording].focus.animateTo(1, {.12f, lg::Animation::easeOut()}, reduced);
+    }
+    bool animating() const {
+        for (const auto& [_, f] : feedback)
+            if (f.focus.running() || f.hover.running() || f.clear.running()) return true;
+        return false;
+    }
+    struct Row { lg::Rect field, clear; std::string command, defaultKey; };
+    std::vector<Row> rows;
+};
+
 inline void configureSettingsPopup(lg::PopUpButton& popup) {
     popup.overlay = true;
     popup.config.cornerRadius = -1.f;
@@ -92,6 +119,11 @@ struct SettingsUIState {
     lg::GlassButton extUninstallBtn{};
     lg::GlassButton extClearStorageBtn{};
     lg::GlassButton extEditBtn{};
+    lg::GlassButton extProfilesBtn{}, extWebsitesBtn{}, extRestoreBtn{};
+    std::shared_ptr<ExtensionDetailState> extDetails;
+    lg::ScrollView websiteSidebar;
+    std::string websiteExtensionID;
+    bool revealWebsiteExtension = false;
     lg::Checkbox extPrivateCheck{};
     std::unordered_map<std::string, float> extCheckAnim{};
     std::string extCheckPressedId{};
@@ -115,12 +147,7 @@ struct SettingsUIState {
     lg::Checkbox alwaysShowTitlesCheck{};
     lg::Checkbox activateNewTabsCheck{};
     lg::Checkbox cmdNumberSwitchCheck{};
-    lg::Checkbox disableHDRCheck{};
     int tabCardPressed = -1;
-    int glassCardPressed = -1;
-    bool frostDragging = false;
-    lg::Spring1D frostLensAnim{0.f, 0.22f, 0.80f};
-    lg::Rect frostSliderRect{};
 
     // Security pane (7)
     lg::Checkbox warnFraudulentCheck{};

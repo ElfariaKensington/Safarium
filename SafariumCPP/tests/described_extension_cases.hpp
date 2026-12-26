@@ -49,7 +49,49 @@ inline void runDescribedExtensionTests() {
           !DescribedExtension::parse("Here is your extension")&&!DescribedExtension::parse(R"({"unsupported":"Not supported"})"),
           "Malformed plans, invalid MV3 packages, path conflicts, and size limits rejected");
 
+    auto malformed=example.toJson();
+    malformed["sites"]="example.com";
+    check(!DescribedExtension::parse(malformed.dump(0)), "Malformed scope must not become all websites");
+    malformed["sites"]=Json::array();
+    malformed["sites"].push("example.com");
+    malformed["sites"].push(42);
+    check(!DescribedExtension::parse(malformed.dump(0),"example.org"), "Mixed site types cannot use fallback scope");
+    malformed.oval.erase("sites");
+    auto inherited=DescribedExtension::parse(malformed.dump(0),"example.org");
+    check(inherited && inherited->sites==std::vector<std::string>{"example.org"}, "Omitted sites inherit current website");
+    malformed["files"]["./popup.html"]="second popup";
+    check(!DescribedExtension::parse(malformed.dump(0)), "Duplicate paths after normalization");
+
+    auto limits=fixture();
+    limits.name.assign(60,'n');
+    limits.summary.assign(180,'s');
+    while (limits.sites.size()<12) limits.sites.push_back("site"+std::to_string(limits.sites.size())+".test");
+    while (limits.files.size()<DescribedExtension::maxFileCount)
+        limits.files["file"+std::to_string(limits.files.size())+".css"]="body {}";
+    check(limits.validate(),"Maximum name, summary, site and file counts accepted");
+    auto excessive=limits; excessive.name+='n';
+    check(!excessive.validate(),"Name too long");
+    excessive=limits; excessive.summary+='s';
+    check(!excessive.validate(),"Summary too long");
+    excessive=limits; excessive.sites.push_back("extra.test");
+    check(!excessive.validate(),"Too many websites");
+    excessive=limits; excessive.files["extra.css"]="body {}";
+    check(!excessive.validate(),"Too many files");
+    for (const auto* ref : {R"("background":{"service_worker":"worker.js"})", R"("options_ui":{"page":"options.html"})"}) {
+        auto incomplete=example;
+        incomplete.files["manifest.json"]=std::string(R"({"manifest_version":3,"action":{"default_popup":"popup.html"},)")+ref+"}";
+        check(!incomplete.validate(),"Missing referenced file accepted");
+        incomplete.files["worker.js"]="void 0";
+        incomplete.files["options.html"]="<title>Options</title>";
+        check(incomplete.validate(),"Valid referenced file rejected");
+    }
     DescribedExtensionDraft draft(example); draft.allowedSites={"example.com"};
+    auto bad=draft.toJson(); bad["revision"]=1.5;
+    check(!DescribedExtensionDraft::fromJson(bad),"Fractional draft revision");
+    bad=draft.toJson(); bad["id"]="invalid";
+    check(!DescribedExtensionDraft::fromJson(bad),"Invalid draft identifier");
+    bad=draft.toJson(); bad["allowedSites"].push("*");
+    check(!DescribedExtensionDraft::fromJson(bad),"Metadata cannot expand site approval");
     auto revision=fixture(); revision.name="Updated Red"; revision.sites.push_back("example.net");
     DescribedExtensionDraft next(revision,&draft);
     next.revision=2;

@@ -1,9 +1,11 @@
 #pragma once
 #include "glass_button_style.hpp"
+#include "prompt_field.hpp"
 
 #include "context_menu.hpp"
 #include "browsing_stores.hpp"
 #include "notify_plan.hpp"
+#include "site_permission.hpp"
 
 namespace safarium {
 
@@ -14,7 +16,7 @@ public:
     void openEditing(const NotifyMeTask& task, NotifyMeStore& store, double now);
     bool isOpen() const { return sheet_.isOpen(); }
     bool isAnimating() const {
-        return sheet_.animating() || expandSpring_.moving() || timeRowSpring_.moving() ||
+        return methodAlert_.isAnimating() || sheet_.animating() || expandSpring_.moving() || timeRowSpring_.moving() ||
                modeThumbSpring_.moving() || animMoving_ ||
                (sheet_.isOpen() && (stage_ == Stage::Analyzing || stage_ == Stage::Saved));
     }
@@ -24,7 +26,8 @@ public:
     void dismiss(bool notifyClosed = false);
 
     const std::string& url() const { return url_; }
-    const std::optional<NotifyMeTask>& editingTask() const { return editing_; }
+    enum class Method { Local, AI };
+    void offerMethods(std::string localRule, std::string provider, std::function<void(Method)> choose);
     uint64_t analysisGeneration() const { return generation_; }
     std::function<void(std::string)> onAnalyze;
     std::function<void(const NotifyMeTask&)> onSaved;
@@ -32,13 +35,13 @@ public:
     void resolve(const NotifyPlan&, const NotifyTarget&, const NotifySample&);
     void resolveError(std::string message);
     void resolveReview(uint64_t generation,std::string summary,NotifyAIDestination,std::vector<std::string> evidence);
-    void resolveExistingAI(uint64_t generation,NotifyAIDestination);
     void resolve(uint64_t generation, const NotifyPlan&, const NotifyTarget&, const NotifySample&);
     void resolveError(uint64_t generation, std::string message);
 
 private:
     GlassPress glassPress_;
-    enum class Stage { Edit, Analyzing, Saved };
+    enum class Stage { Edit, Analyzing, Choosing, Saved };
+    SitePermissionDialog methodAlert_;
     enum class Focus { None, Prompt, Interval, Date, Time };
     enum class PressTarget { None, Cancel, Done, Edit, At, Every };
     struct Layout {
@@ -46,7 +49,7 @@ private:
     } layout_;
     lg::ModalSheet sheet_;
     lg::PopUpButton unitPopup_;
-    lg::TextArea promptArea_;
+    PromptField promptArea_;
     lg::GlassButton cancelBtn_{}, doneBtn_{};
     lg::TextEditState interval_;
     lg::DatePicker date_{lg::DatePickerElements::YearMonthDay};

@@ -350,7 +350,9 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
         if (ev.precise) slot.tab->sendTrackpadScroll(x, y, 0, 0, ScrollPhase::Cancelled);
     };
 #endif
-    if (!webFullscreen_ && !pinch_.active()) {
+    // While magnified, the visual viewport owns both pan axes. The layout
+    // viewport can be at its edge while the image still has room to pan.
+    if (!webFullscreen_ && !pinch_.active() && slot.viewportScale <= 1.01f) {
         using Kind = PullRefreshResult::Kind;
         auto isNonRefreshUrl = [](const std::string& u) {
             return u.starts_with("chrome-extension://") || u.starts_with("safari-web-extension://") ||
@@ -364,10 +366,14 @@ void SafariumApp::pageScroll(const InputEvent& ev, int x, int y) {
         // A whole detent can be followed by a precision stream. Regrab
         // the same elastic surface instead of resetting it for refresh.
         const bool resumeEdge = ev.inferredWheelPhase && elastic_.isOverscrolling();
+        PullRefreshMetrics metrics{hasScrollMetrics && v.y<=1 && !v.innerUp && !resumeEdge,
+                                   v.y,v.innerUp,hasScrollMetrics,webBounds().h};
+#ifdef __APPLE__
+        if (ev.phase == ScrollPhase::Began) metrics.smoothedWheel = SafariumIsSmoothedWheel();
+#endif
         const auto pull = isExtensionPage
             ? PullRefreshController::ScrollResult{}
-            : pullRefresh_.input(ev,{hasScrollMetrics && v.y<=1 && !v.innerUp && !resumeEdge,
-                v.y,v.innerUp,hasScrollMetrics,webBounds().h},now);
+            : pullRefresh_.input(ev, metrics, now);
         if (pull.kind != Kind::passThrough) {
             if (elastic_.isElasticInteractionActive()) elastic_.resetImmediately();
             if (pull.snapToTop) slot.tab->executeJavaScript("window.scrollTo({top:0,behavior:'instant'})");
@@ -921,8 +927,9 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
         const float x = event.x - pane.x, y = event.y - pane.y;
         const bool ended = event.phase == ScrollPhase::Ended || event.phase == ScrollPhase::Cancelled;
         if (result.forwardToPage) {
+            const bool overlay = slot.viewport.viewportOverlay || slot.domFixedOverlay;
             if (event.phase == ScrollPhase::Began && ctx.nativePinchRouting && slot.frame &&
-                !webFullscreen_ && !bar_.favoritesBarVisible && !stripHeight_) {
+                !overlay && !webFullscreen_ && !bar_.favoritesBarVisible && !stripHeight_) {
                 if (settingsStore_.data().refractiveGlassToolbar) {
                     ToolbarGlassBacking::FrameParams bp;
                     bp.slotId = slot.slotId;
@@ -937,17 +944,22 @@ void SafariumApp::pageMagnify(const InputEvent& event) {
                     toolbarGlassBacking_.beginPinch(slot.frame, bp);
                 }
             }
-            // AppKit's native view ignores mayBegin, and a begin primes the
-            // compositor without applying its magnification as an update.
+            // Lightbox images can zoom directly on the compositor without
+            // waiting for the feed's wheel handlers on every sample.
+            const bool direct = slot.viewport.pinchOnImage && overlay;
+            const auto route = ctx.pageConsumesPinchZoom ? WebPinchRoute::PageHandled :
+                direct ? WebPinchRoute::Direct : WebPinchRoute::WheelFirst;
             if (event.phase == ScrollPhase::Began)
-                slot.tab->sendPinch(WebPinchPhase::Begin, x, y, 1.f, ctx.nativePinchRouting);
-            else if (!ended && event.phase != ScrollPhase::MayBegin && result.forwardMagnification != 0)
+                slot.tab->sendPinch(WebPinchPhase::Begin, x, y, 1.f, route);
+            if (!ended && event.phase != ScrollPhase::MayBegin && result.forwardMagnification != 0)
                 slot.tab->sendPinch(WebPinchPhase::Update, x, y,
-                                    std::clamp(1.f + result.forwardMagnification, .5f, 2.f), ctx.nativePinchRouting);
+                                    std::clamp(1.f + result.forwardMagnification, .5f, 2.f), route);
         }
         if (ended)
             slot.tab->sendPinch(WebPinchPhase::End, x, y);
-        if (result.resetPageScaleOnRelease) slot.tab->setPageScale(1);
+        // The compositor already received the crossing delta. Issuing a
+        // second scale change while its end event is in flight can race it.
+        if (result.resetPageScaleOnRelease && !ctx.nativePinchRouting) slot.tab->setPageScale(1);
         if (result.refreshPageScale && !slot.viewport.hasInnerMetrics) updatePageMetrics(slot);
         if (result.overshootScale) {
             overshootAnchor_ = result.overshootAnchor;

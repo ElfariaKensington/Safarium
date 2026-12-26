@@ -2,6 +2,7 @@
 // Persistent Chrome Web Store MV3 extension manager + real Chromium chrome-extension:// popup host.
 
 #import "SXExtensionManager.h"
+#include "SXExtensionDetails.hpp"
 #import "SXInternal.h"
 
 #include "include/base/cef_callback.h"
@@ -1837,7 +1838,7 @@ class SXLiveExtensionLoader : public CefClient,
  public:
   using ResultCallback = std::function<void(bool success, const std::string& loadedId)>;
 
-  enum class Op { kLoadUnpacked, kUninstall, kSetEnabled, kSetIncognitoAccess, kSyncIncognito, kReload, kRemoveDescribed };
+  enum class Op { kLoadUnpacked, kUninstall, kSetEnabled, kSetIncognitoAccess, kSyncIncognito, kReload, kRemoveDescribed, kDetails };
 
   struct Task {
     int reqId = 0;
@@ -1872,6 +1873,10 @@ class SXLiveExtensionLoader : public CefClient,
 
   void SetIncognitoAccess(const std::string& extId, bool allowed, ResultCallback cb) {
     Enqueue(Op::kSetIncognitoAccess, extId, allowed, std::move(cb));
+  }
+
+  void ExtensionDetails(const std::string& request, ResultCallback cb) {
+    Enqueue(Op::kDetails, request, false, std::move(cb));
   }
 
   void Reload(const std::string& extId, ResultCallback cb) {
@@ -2298,6 +2303,11 @@ class SXLiveExtensionLoader : public CefClient,
            "    console.log('__SX_LIVE_EXT__:' + JSON.stringify({ reqId, op: 'setEnabled', ok: false, err: String(e) }));"
            "  }"
            "})();";
+    } else if (active_task_->op == Op::kDetails) {
+      js = "(async()=>{const report=r=>console.log('__SX_LIVE_EXT__:'+JSON.stringify({reqId:" +
+           std::to_string(reqId) + ",...r}));try{const details=await (" + kSXExtensionDetails +
+           ")(" + active_task_->arg + ");report({ok:true,...details});}"
+           "catch(e){report({ok:false,err:String(e)});}})();";
     } else if (active_task_->op == Op::kSetIncognitoAccess) {
       std::string extId = active_task_->arg;
       std::string flag = active_task_->boolVal ? "true" : "false";
@@ -2400,6 +2410,8 @@ class SXLiveExtensionLoader : public CefClient,
           }
         }
       }
+    } else if (active_task_->op == Op::kDetails && ok) {
+      matchedId = jsonStr;
     } else if (active_task_->op == Op::kSyncIncognito) {
       matchedId = jsonStr;
       ok = true;  // partial failures are reported inside the JSON; the caller decides

@@ -1479,10 +1479,10 @@ bool ExtensionRegistryStore::load() {
                 auto shortcut = key.get("linux").asString();
 #endif
                 if (shortcut.empty()) shortcut = key.get("default").asString(key.asString());
-                if (shortcut.empty()) continue;
+                // A command with no suggested key is still available for assignment.
                 auto label = resolveLocaleMsg(def.get("description").asString());
                 if (label.empty() || label.starts_with("__MSG_")) label = commandLabel(command);
-                ext.shortcuts.push_back({std::move(label), std::move(shortcut)});
+                ext.shortcuts.push_back({std::move(label), std::move(shortcut), command});
             }
 
             // Parse real host_permissions, content_scripts[].matches, permissions (SafariSettingsWindowController.swift)
@@ -1679,7 +1679,7 @@ bool ExtensionRegistryStore::setAllowInPrivate(const std::string& id, bool allow
 namespace {
 
 constexpr const char* notifyFrequencies[] = {"Minutes", "Hours", "Days", "Weeks", "Months"};
-constexpr const char* notifyOperations[] = {"changes", "contains", "doesNotContain", "equals", "above", "atLeast", "below", "atMost"};
+constexpr const char* notifyOperations[] = {"changes", "contains", "doesNotContain", "equals", "above", "atLeast", "below", "atMost", "clockAtLeast", "clockAtMost"};
 
 std::string notifyUUID() {
     std::array<unsigned char, 16> bytes{};
@@ -1920,7 +1920,55 @@ std::string notifyNotMetMessage(const NotifyMeTask& task, double now) {
     return "Checked at " + std::string(label) + " — not met: " + task.summary;
 }
 
+// Keep checks for a minute on the displayed clock near the start of the
+// minute, even if the alert was created just before the clock rolled over.
+bool checkOnMinute(const NotifyMeTask& task) {
+    return !task.schedule.isOneOff() && task.schedule.unit == NotifyFrequency::minutes &&
+           task.schedule.interval == 1 && task.condition && task.condition->isMinuteClock();
+}
+
+double nextNotifyCheck(const NotifyMeTask& task, double now) {
+    if (checkOnMinute(task)) return (std::floor(now / 60) + 1) * 60;
+    return task.schedule.nextCheck(now, task.scheduleStart);
+}
+
+std::vector<std::string> notifyQuery(const std::string& url, bool googleSearch) {
+    // Search result links carry per-visit and viewport metadata. Keep the
+    // actual query, result mode, filters, pagination and unknown parameters.
+    static const std::unordered_set<std::string> googleMetadata = {
+        "client", "channel", "sca_esv", "sxsrf", "source", "sourceid", "ei", "sei", "iflsig",
+        "uact", "oq", "gs_lp", "gs_lcp", "gs_lcrp", "sclient", "fbs", "ved", "ictx", "biw", "bih", "dpr"
+    };
+    auto params = usageParams(url);
+    std::erase_if(params, [googleSearch](const auto& part) {
+        auto name = decodeUsageParam(part.substr(0, part.find('=')));
+        return name.starts_with("utm_") || name == "gclid" || name == "fbclid" || name == "msclkid" ||
+               (googleSearch && googleMetadata.contains(name));
+    });
+    for (auto& part : params)
+        if (googleSearch && part.starts_with("q=")) part = "q=" + decodeUsageParam(part.substr(2));
+    std::stable_sort(params.begin(), params.end(), [](std::string_view a, std::string_view b) {
+        return a.substr(0, a.find('=')) < b.substr(0, b.find('='));
+    });
+    return params;
+}
+
 } // namespace
+
+bool sameNotifyPage(const std::string& a, const std::string& b) {
+    if (a == b) return true;
+    auto base = [](const std::string& url) {
+        auto path = std::string_view(url).substr(0, url.find_first_of("?#"));
+        if (path.ends_with('/')) path.remove_suffix(1);
+        return path;
+    };
+    auto fragment = [](const std::string& url) {
+        return std::string_view(url).substr(std::min(url.size(), url.find('#')));
+    };
+    if (base(a) != base(b) || fragment(a) != fragment(b)) return false;
+    const bool googleSearch = BrowserSettingsStore::normalizeHost(a) == "google.com" && base(a).ends_with("/search");
+    return notifyQuery(a, googleSearch) == notifyQuery(b, googleSearch);
+}
 
 bool NotifyMeTask::isValid() const {
     if (!notifyFrequencyValid(schedule.unit) || !schedule.isValid() || !isNotifyPageURL(url) ||
@@ -1945,6 +1993,7 @@ NotifyMeStore::NotifyMeStore() {
 
 bool NotifyMeStore::load() {
     cancelCheck();
+    ++revision_;
     std::error_code ec;
     if (!std::filesystem::exists(filePath_, ec) && !ec) {
         tasks_.clear();
@@ -1969,6 +2018,21 @@ bool NotifyMeStore::load() {
             storageError_ = true;
             return false;
         }
+        // Earlier builds read "12:13 or above" as a numeric threshold of 13.
+        // Discard the unrelated numeric selector and reselect a clock at check time.
+        if (task.condition && task.condition->number && !task.pendingNotice && !task.aiDestination &&
+            task.prompt.find(':') != std::string::npos) {
+            if (auto plan = NotifyPlan::make(task.prompt, {}); plan && plan->condition.isClockThreshold() &&
+                plan->condition.isValid()) {
+                task.condition = plan->condition;
+                task.summary = plan->summary;
+                task.target = NotifyPlan::pageTarget;
+                task.wasMatching = false;
+                task.previousDigest.clear();
+            }
+        }
+        // Bring older alerts anchored at the second of creation onto the same cadence.
+        if (checkOnMinute(task)) task.nextCheck = std::floor(task.nextCheck / 60) * 60;
         loaded.push_back(std::move(task));
     }
     tasks_ = std::move(loaded);
@@ -2013,7 +2077,7 @@ bool NotifyMeStore::save() const {
 std::vector<NotifyMeTask> NotifyMeStore::tasksForURL(const std::string& url) const {
     std::vector<NotifyMeTask> result;
     if (isNotifyPageURL(url))
-        for (const auto& task : tasks_) if (task.url == url) result.push_back(task);
+        for (const auto& task : tasks_) if (sameNotifyPage(task.url, url)) result.push_back(task);
     return result;
 }
 
@@ -2026,7 +2090,9 @@ void NotifyMeStore::addTask(const std::string& url, const std::string& prompt) {
     task.createdAt = nowUnix();
     auto updated = tasks_;
     updated.push_back(std::move(task));
-    if (persist(updated)) tasks_ = std::move(updated);
+    if (!persist(updated)) return;
+    tasks_ = std::move(updated);
+    ++revision_;
 }
 
 std::optional<NotifyMeTask> NotifyMeStore::saveTask(NotifyMeTask task, double now) {
@@ -2039,19 +2105,18 @@ std::optional<NotifyMeTask> NotifyMeStore::saveTask(NotifyMeTask task, double no
     const bool samePrompt = editing && current->isValid() && current->prompt == task.prompt;
     const bool sameSchedule = editing && current->isValid() && current->schedule == task.schedule;
     if (task.schedule.onceAt && *task.schedule.onceAt <= now + 30 && !sameSchedule) return std::nullopt;
-    if (samePrompt) {
-        task.summary = current->summary;
-        task.target = current->target;
-        task.condition = current->condition;
+    // A different method can produce a different rule for an unchanged prompt.
+    if (samePrompt && task.condition == current->condition && task.target == current->target &&
+        task.aiDestination == current->aiDestination) {
         task.previousDigest = current->previousDigest;
         task.wasMatching = current->wasMatching;
-        if (!current->aiDestination || !task.aiDestination) task.aiDestination = current->aiDestination;
         task.priorEvidence = current->priorEvidence;
     }
     task.pendingNotice.reset();
     task.createdAt = editing ? current->createdAt : now;
     task.scheduleStart = sameSchedule ? current->scheduleStart : now;
-    task.nextCheck = sameSchedule ? current->nextCheck : task.schedule.nextCheck(now, task.scheduleStart);
+    task.nextCheck = sameSchedule && checkOnMinute(task) == checkOnMinute(*current)
+        ? current->nextCheck : nextNotifyCheck(task, now);
     if (!task.isValid()) return std::nullopt;
     if (editing) {
         *current = task;
@@ -2061,6 +2126,7 @@ std::optional<NotifyMeTask> NotifyMeStore::saveTask(NotifyMeTask task, double no
     }
     if (!persist(updated)) return std::nullopt;
     tasks_ = std::move(updated);
+    ++revision_;
     if (inFlight_ && inFlight_->task.id == task.id) cancelCheck();
     return task;
 }
@@ -2070,6 +2136,7 @@ bool NotifyMeStore::removeTask(const std::string& id) {
     if (!std::erase_if(updated, [&](const NotifyMeTask& task) { return task.id == id; })) return false;
     if (!persist(updated)) return false;
     tasks_ = std::move(updated);
+    ++revision_;
     if (inFlight_ && inFlight_->task.id == id) cancelCheck();
     return true;
 }
@@ -2140,13 +2207,14 @@ bool NotifyMeStore::finishCheck(const NotifyRun& run, const std::optional<Notify
             if ((result && delivered) || expired) all.erase(index);
             else updated.nextCheck = now + (result ? 60 : 300);
         } else {
-            updated.nextCheck = task.schedule.nextCheck(now, task.scheduleStart);
+            updated.nextCheck = nextNotifyCheck(task, now);
         }
     }
     const bool saved = persist(all);
     // Match the service: retain completed run state in memory even if storage fails,
     // so a failed write cannot immediately repeat a delivered notification.
     tasks_ = std::move(all);
+    ++revision_;
     cancelCheck();
     return saved;
 }

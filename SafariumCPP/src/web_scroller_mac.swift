@@ -1,5 +1,13 @@
 import AppKit
 
+@_cdecl("SafariumIsSmoothedWheel")
+public func isSmoothedWheel() -> Bool {
+    // LinearMouse marks its generated wheel events with "SMOOTH". They
+    // otherwise carry the same precise deltas and phases as trackpad input.
+    guard let event = NSApp?.currentEvent, event.type == .scrollWheel else { return false }
+    return event.cgEvent?.getIntegerValueField(.eventSourceUserData) == 0x534D_4F4F_5448
+}
+
 private final class ScrollerEntry {
     let view = WebViewportScrollerView(frame: .zero)
     var tabID: UInt64 = 0

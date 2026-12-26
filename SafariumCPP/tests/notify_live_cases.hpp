@@ -73,6 +73,17 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         app.onInput(event);
     };
     auto persisted = [&] { return NotifyMeStore().tasksForURL(url); };
+    auto choicesVisible = [&] {
+        return visible("Set Up Alert") && visible("AI") && visible("Local Parser") && visible("?");
+    };
+    auto chooseLocal = [&] { return until(choicesVisible) && hit("Local Parser"); };
+    auto captureChoice = [&](const char* name) {
+        const char* path = std::getenv(name);
+        if (!path) return true;
+        pumpFor(300ms);
+        auto frame = draw();
+        return renderer.captureNextFrameToPNG(path) && renderer.renderImmediate(frame, true);
+    };
     auto waitForPanelClose = [&] { return until([&] { return !visible("Notify Me"); }); };
 
     app.navigateActiveTab(url);
@@ -80,6 +91,269 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         return fail("Loopback document did not finish loading");
     pumpFor(400ms);
     if (!bar.onPageItem) return fail("Page menu dispatch is unavailable");
+
+    auto pointer = [&](auto type, float x, float y) {
+        auto ev = InputEvent::signal(type);
+        ev.x = x;
+        ev.y = y;
+        app.onInput(ev);
+    };
+    auto openMenu = [&] {
+        const auto tab = bar.tabRect(bar.selected);
+        const float x = bar.tabLayout == "compact" ? tab.right() - 20.f : tab.x + 20.f;
+        for (auto type : {InputEvent::MouseMove, InputEvent::MouseDown, InputEvent::MouseUp})
+            pointer(type, x, tab.center().y);
+        for (int i = 0; i < 90; ++i) app.tick(1.f / 60);
+        return bar.menuOpen();
+    };
+
+    if (std::getenv("SAFARIUM_TEST_PAGE_WORKFLOWS")) {
+        auto multiline = [&](const char* name) {
+            auto rows = [&](const std::string& label) {
+                const auto frame = draw();
+                for (const auto& t : frame.texts)
+                    if (t.text == label) return int(std::round(t.clipRect.w / 16.f));
+                return 0;
+            };
+            auto checkFocus = [&](const DrawList& frame, const std::string& lastLine) {
+                int rings = 0;
+                Rect ring{};
+                for (const auto& r : frame.uiOverlayRects) {
+                    if (r.radius != 20.f || r.w < 280 || r.borderColor.w < .25f || r.borderColor.z - r.borderColor.x < .35f) continue;
+                    ring = {r.x, r.y, r.w, r.h};
+                    ++rings;
+                }
+                if (rings != 1) return false;
+                for (const auto& t : frame.texts)
+                    if (t.text.ends_with(lastLine) && ring.contains({t.x, t.y}))
+                        return std::abs(ring.h - t.clipRect.w - (t.clipRect.w > 16.f ? 21.f : 25.f)) < 1.f;
+                return false;
+            };
+            enterPrompt("First line", true);
+            if (!checkFocus(draw(), "First line")) return fail("Expected a single focus ring immediately on focus");
+            if (rows("First line") != 1) return fail("Prompt did not start with one row");
+            auto newline = InputEvent::signal(InputEvent::KeyDown);
+            newline.keyCode = KeyCode::Return;
+            newline.shift = true;
+            app.onInput(newline);
+            enterPrompt("Second line");
+            if (rows("Second line") != 2) return fail("Shift+Return did not grow the prompt");
+            enterPrompt("\nThird line\nFourth line");
+            if (rows("Fourth line") != 3 || visible("First line") || !visible("Second line"))
+                return fail("Prompt did not scroll to its final three rows");
+            auto wheel = InputEvent::signal(InputEvent::Scroll);
+            const auto frame = draw();
+            for (const auto& t : frame.texts)
+                if (t.text == "Third line") { wheel.x = t.x + 8; wheel.y = t.y; }
+            wheel.dy = 32;
+            app.onInput(wheel);
+            if (!visible("First line") || visible("Fourth line")) return fail("Prompt did not scroll up");
+            enterPrompt("!");
+            if (rows("Fourth line!") != 3) return fail("Typing did not reveal the caret after scrolling");
+            for (int i = 0; i < 40; ++i) { app.tick(1.f / 60); draw(); }
+            enterPrompt("Highlight new posts from the people I follow and show a small blue marker next to each title until I have read the article", true);
+            const auto wrapped = draw();
+            if (!checkFocus(wrapped, "article")) return fail("Focus ring did not follow the multiline field");
+            int count = 0;
+            for (const auto& t : wrapped.texts)
+                if (std::abs(t.clipRect.w - 48.f) < .1f && t.x > 0 && t.sizePt == 13.5f) ++count;
+            if (count != 3) return fail("Soft wraps did not fit three rows");
+            auto capture = [&](const DrawList& frame, const char* suffix) {
+                const auto* shots = std::getenv("SAFARIUM_PROMPT_SHOTS");
+                if (!shots) return true;
+                renderer.resize(int(frame.backdrop.viewportW * 2), int(frame.backdrop.viewportH * 2), 2);
+                return renderer.captureNextFrameToPNG(std::string(shots) + "/" + name + suffix + ".png") &&
+                       renderer.renderImmediate(frame, true);
+            };
+            if (!capture(wrapped, "")) return fail("Prompt capture failed");
+            app.setViewport(834, 460);
+            enterPrompt("!");
+            const auto compact = draw();
+            float lastLine = 0, footer = 0;
+            for (const auto& t : compact.texts) {
+                if (t.text.ends_with("article!")) lastLine = t.y;
+                if (t.text == "Cancel") footer = t.y;
+            }
+            if (!lastLine || lastLine + 24 > footer || footer + 14 > 460)
+                return fail("Compact prompt or footer clipped");
+            if (!capture(compact, "-compact")) return fail("Compact prompt capture failed");
+            app.setViewport(wrapped.backdrop.viewportW, wrapped.backdrop.viewportH);
+            draw();
+            enterPrompt("Short", true);
+            return rows("Short") == 1 ? 0 : fail("Prompt did not shrink after replacement");
+        };
+        // Exercise the actual anchored popup, including the hit targets and the rendered padding.
+        if (!openMenu()) return fail("Page menu button did not open");
+        const auto menu = draw();
+        const auto surface = std::find_if(menu.glassOverlay.begin(), menu.glassOverlay.end(),
+            [](const auto& g) { return g.menuSurface && g.shapeCount == 2; });
+        if (surface == menu.glassOverlay.end()) return fail("Missing page menu surface");
+        const auto& body = surface->shapes[0];
+        const float left = body.cx - body.hx, top = body.cy - body.hy;
+        pointer(InputEvent::MouseMove, left + 50, top + 30);
+        pumpFor(250ms);
+        auto hover = draw();
+        if (const char* path = std::getenv("SAFARIUM_PAGE_MENU_CAPTURE"))
+            if (!renderer.captureNextFrameToPNG(path) || !renderer.renderImmediate(hover, true))
+                return fail("Menu capture failed");
+        if (body.hx != 132 || body.hy != 123) return fail("Expected 264 by 246 point popup");
+        struct Row { const char* label; const char* icon; float size, center; };
+        const Row rows[] = {
+            {"Hide Distracting Items…", "sf:eye.slash", 10, 30},
+            {"Describe Extension…", "sf:plus.square", 12, 58},
+            {"Notify Me…", "sf:bell", 13, 86},
+            {"Zoom", "sf:plus.magnifyingglass", 12, 132},
+            {"Find on Page…", "sf:doc.text.magnifyingglass", 13, 160},
+            {"Reload Page", "sf:arrow.clockwise", 12, 188},
+            {"Website Settings…", "sf:gear", 12, 216}
+        };
+        for (const auto& row : rows) {
+            auto hasText = [&](const char* value, float x, float size) {
+                return std::any_of(hover.texts.begin(), hover.texts.end(), [&](const auto& t) {
+                    return t.text == value && std::abs(t.x - left - x) < 1 &&
+                           std::abs(t.y - top - row.center) < 1 && t.sizePt == size;
+                });
+            };
+            if (!hasText(row.label, 44, 13) || !hasText(row.icon, 28.5f, row.size)) return fail(row.label);
+        }
+        if (std::none_of(hover.uiOverlayRects.begin(), hover.uiOverlayRects.end(), [&](const auto& r) {
+                return std::abs(r.x - left - 16) < 1 && std::abs(r.y - top - 16) < 1 &&
+                       r.w == 232 && r.h == 28 && r.radius == 6 && r.fillColor.z > .8f;
+            })) return fail("Missing inset page menu highlight");
+
+        if (!hit("Notify Me…") || !until([&] { return visible("Notify Me") && !bar.menuOpen(); }))
+            return fail("Notify Me row did not open its panel");
+        key(KeyCode::Return);
+        if (!visible("Notify Me") || !persisted().empty() || !hit("Edit"))
+            return fail("Empty prompt unexpectedly submitted");
+        pumpFor(400ms);
+        if (!visible("Frequency") || !hit("At") || !visible("Date") || !hit("Every") || !visible("Frequency"))
+            return fail("Switching between one-time and recurring schedules failed");
+        if (!hit("Describe a change…") || multiline("notify")) return fail("Notify Me multiline input failed");
+        if (!hit("Cancel") || !waitForPanelClose() || !persisted().empty())
+            return fail("Cancel persisted a schedule");
+
+        std::string error;
+        auto& providers = app.aiProviderStore();
+        const auto endpoint = url.substr(0, url.rfind('/')) + "/v1/chat/completions";
+        if (!providers.save(AIFeature::DescribedExtension, {AIProvider::Local,"fixture",endpoint}, "", error))
+            return fail(error.c_str());
+        if (!openMenu() || !hit("Notify Me…") || !until([&] { return visible("Notify Me"); }))
+            return fail("Reopening Notify Me failed");
+        enterPrompt("Notify me when the listing looks appealing");
+        draw();
+        key(KeyCode::Return);
+        if (!until(choicesVisible) || !hit("Local Parser") || !choicesVisible() || !persisted().empty())
+            return fail("An unsupported request enabled the local parser");
+        if (!captureChoice("SAFARIUM_NOTIFY_DISABLED_CAPTURE") || !hit("?") || !visible("How it works") ||
+            !captureChoice("SAFARIUM_NOTIFY_HELP_CAPTURE") || !hit("?") || !choicesVisible())
+            return fail("Help did not return to the alert");
+        key(KeyCode::Escape);
+        if (!visible("Notify Me") || !persisted().empty())
+            return fail("Method help or Back lost the unsaved prompt");
+        enterPrompt("when the price drops", true);
+        draw(); key(KeyCode::Return);
+        if (!until(choicesVisible) || !hit("Local Parser") || !choicesVisible() || !persisted().empty())
+            return fail("A loose price-change guess enabled the local parser");
+        key(KeyCode::Escape);
+        if (!visible("Notify Me")) return fail("Escape did not return to editing");
+        app.navigateActiveTab(url + "?other=1");
+        if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[bar.selected].address == url + "?other=1" &&
+                                !visible("Notify Me"); })) return fail("Navigation left the old setup open");
+        app.executeActiveTabJs("history.back()");
+        if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[bar.selected].address == url; }) ||
+            visible("Notify Me") || !persisted().empty()) return fail("Back restored a cancelled alert");
+
+        auto describe = [&] {
+            return openMenu() && hit("Describe Extension…") && until([&] { return visible("Describe an Extension"); });
+        };
+        if (!describe() || !hit("Improve Focus") || !until([&] { return visible("Make the web page grayscale"); }))
+            return fail("Describe Extension category did not expose its suggestions");
+        pumpFor(350ms);
+        if (!hit("Make the web page grayscale") || multiline("example"))
+            return fail("Suggestion multiline input failed");
+        if (!hit("Describe something else…") || multiline("custom"))
+            return fail("Custom multiline input failed");
+        key(KeyCode::Escape);
+        if (!until([&] { return !visible("Describe an Extension"); })) return fail("Escape did not dismiss Describe");
+        const auto installed = app.extensionStore().extensions().size();
+        if (!describe() || !hit("Describe something else…")) return fail("Could not open custom description");
+        pumpFor(350ms);
+        if (multiline("describe")) return fail("Describe multiline input failed");
+        enterPrompt("Malformed fixture", true);
+        if (!hit("Next") || !hit("Create") || !until([&] { return visible("AI Settings…"); }) ||
+            visible("Reviewed fixture") || app.extensionStore().extensions().size() != installed)
+            return fail("Invalid provider output was not rejected before review");
+        key(KeyCode::Escape);
+        if (!until([&] { return !visible("Describe an Extension"); }) ||
+            !describe() || !hit("Describe something else…")) return fail("Could not retry a failed description");
+        enterPrompt("Show a local stylesheet");
+        if (!hit("Next") || !hit("Create") || !until([&] { return visible("Reviewed fixture") && !visible("Cancel"); }))
+            return fail("Custom description did not reach review");
+        if (app.extensionStore().extensions().size() != installed ||
+            !openMenu() || !hit("Describe Extension…") || !visible("Website Access"))
+            return fail("Describe Extension did not reopen the pending review");
+        if (!hit("Delete") ||
+            !until([&] { return visible("Delete Extension"); }) || !hit("Delete Extension") ||
+            !until([&] { return !visible("Reviewed fixture") && !visible("Website Access"); }) ||
+            app.extensionStore().extensions().size() != installed)
+            return fail("Discarding an unsaved draft left a preview or registered an extension");
+        if (!describe() || !visible("Improve Focus")) return fail("Discarded draft blocked a new description");
+        key(KeyCode::Escape);
+        if (!until([&] { return !visible("Describe an Extension"); })) return fail("Describe stayed open");
+
+        // Check the provider response against the real DOM in the isolated world.
+        for (const std::string prompt : {"Automatic fixture", "Missing fixture", "Unknown element fixture"}) {
+            auto request = std::make_shared<NotifyAIRequest>();
+            bool done = false;
+            std::optional<NotifyAnalysis> analysis;
+            error.clear();
+            analyzeNotificationAI(*app.activeWebSlotForTesting().tab, url, prompt, providers, request,
+                [&](std::optional<NotifyAnalysis> result, std::string reason) {
+                    analysis = std::move(result);
+                    error = std::move(reason);
+                    done = true;
+                });
+            if (!until([&] { return done; })) return fail("AI analysis timed out");
+            if (prompt == "Automatic fixture") {
+                if (!analysis || !error.empty() || analysis->destination ||
+                    analysis->plan.condition.operation != NotifyOperation::below ||
+                    analysis->plan.condition.number != 50 ||
+                    analysis->plan.condition.matches(analysis->sample, "") != false)
+                    return fail("Automatic AI rule did not become an independent local check");
+            } else if (analysis || error.empty()) return fail("Accepted missing or invented evidence");
+        }
+        // Use a separate scheduler, with real background tabs and a local provider.
+        // Inject delivery so this test cannot create a system notification.
+        NotifyService service;
+        struct Stop { NotifyService& service; ~Stop() { service.stop(); } } stop{service};
+        int sent = 0;
+        service.deliver = [&](const NotifyMeTask&, const std::string&) { ++sent; return true; };
+        for (const std::string prompt : {"Bad quote fixture", "Unmet fixture", "Met fixture"}) {
+            NotifyMeTask task;
+            task.url = url;
+            task.prompt = prompt;
+            task.summary = "Review the listing";
+            task.aiDestination = configuredNotifyAI(providers);
+            task.priorEvidence = std::vector<std::string>{"previous"};
+            task.schedule = {1, NotifyFrequency::minutes};
+            const double start = notificationTime();
+            auto saved = service.store.saveTask(task, start);
+            if (!saved) return fail("Reviewed alert could not be scheduled");
+            const auto began = Clock::now();
+            service.tick(start + 61);
+            if (!service.isBusy() || !until([&] {
+                    service.tick(start + 61 + std::chrono::duration<double>(Clock::now() - began).count());
+                    return !service.isBusy();
+                })) return fail("Scheduled AI review did not finish");
+            const bool met = prompt == "Met fixture";
+            const auto stored = persisted();
+            if (stored.size() != 1 || stored[0].wasMatching != met || sent != int(met) ||
+                (stored[0].priorEvidence == task.priorEvidence) != (prompt == "Bad quote fixture") ||
+                !service.store.removeTask(saved->id)) return fail(prompt.c_str());
+        }
+        return 0;
+    }
 
     // Exercise the source picker on a disposable element of the live page.
     app.executeActiveTabJs("window.distractionFixture=document.createElement('aside');"
@@ -159,15 +433,49 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if (!until([&] { return websiteSettingsScale()[0] == 0; }))
         return fail("Website Settings did not finish closing");
 
+    auto bannerAction = [&](const std::string& label) {
+        return hit("sf:bell") && until([&] { return visible(label); }) && hit(label);
+    };
+    // Hold the startup status query open across the first save. A save must
+    // request authorization immediately when that query reports no decision.
+    auto& notifications = app.notificationsForTesting();
+    struct Permissions {
+        int queries = 0, requests = 0;
+        NotificationPermission status = NotificationPermission::NotDetermined;
+        NotificationPermission decision = NotificationPermission::Authorized;
+        NotifyService::PermissionResult startup;
+    };
+    auto permissions = std::make_shared<Permissions>();
+    notifications.enableNativeNotifications(
+        [permissions](NotifyService::PermissionResult reply) {
+            if (++permissions->queries == 1) permissions->startup = std::move(reply);
+            else reply(permissions->status, {});
+        },
+        [permissions](NotifyService::PermissionResult reply) {
+            ++permissions->requests;
+            permissions->status = permissions->decision;
+            reply(permissions->status, {});
+        });
+
     // Create an exact numeric condition using actual isolated-world CEF analysis.
-    const std::string originalPrompt = "Notify me when the price drops below 50";
+    const std::string originalPrompt = "when the price drops below 50";
     bar.onPageItem(3);
     if (!visible("Notify Me")) return fail("Page menu did not open Notify Me");
     enterPrompt(originalPrompt);
     // Draw the actual sheet before keyboard submission as the platform does.
     draw();
-    key(KeyCode::Return);
+    pumpFor(350ms);
+    if (!hit("Done")) return fail("Done is missing");
+    if (!until(choicesVisible) || !persisted().empty()) return fail("Done did not present a choice before saving");
+    if (!configuredNotifyAI(app.aiProviderStore()) && (!hit("AI") || !choicesVisible()))
+        return fail("AI could be selected without a configured provider");
+    if (!hit("Local Parser")) return fail("Local Parser is missing");
     if (!until([&] { return persisted().size() == 1; })) return fail("Local page analysis did not save an alert");
+    if (!permissions->startup || permissions->requests) return fail("Unexpected permission state before query completion");
+    permissions->startup(NotificationPermission::NotDetermined, {});
+    permissions->startup = {};
+    if (permissions->requests != 1 || !notifications.deliveryAvailable())
+        return fail("Saving an alert lost the permission request during startup");
     const auto original = persisted().front();
     if (!original.target || original.target->selector.empty() || original.target->tag != "p" ||
         !original.condition || original.condition->operation != NotifyOperation::below || original.condition->number != 50 ||
@@ -175,12 +483,100 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         return fail("Saved alert does not describe the price element and its baseline");
     if (!waitForPanelClose()) return fail("Saved confirmation did not close");
 
+    const auto bannerTitle = "Notify Me: " + originalPrompt;
+    if (!visible("sf:bell") || !visible(bannerTitle) || visible("sf:exclamationmark.bubble") || !visible("Edit") ||
+        !visible(notifyNextCheckLabel(original.nextCheck, notificationTime())) || visible("Delete"))
+        return fail("Notify banner is missing the prompt, next check or controls");
+    const bool originalGlass = app.settingsStore().data().refractiveGlassToolbar;
+    for (bool glass : {false, true}) {
+        app.settingsStore().data().refractiveGlassToolbar = glass;
+        const auto frame = draw();
+        const auto edit = std::find_if(frame.texts.begin(), frame.texts.end(), [](const auto& t) { return t.text == "Edit"; });
+        if (edit == frame.texts.end()) return fail("Missing banner Edit button");
+        const float bottom = edit->y + NotifyBanner::kHeight * .5f;
+        bool button = false, backdrop = false;
+        for (const auto& g : frame.glassMain) {
+            const auto& box = g.shapes[0];
+            if (std::abs(box.cx - edit->x) < 1 && std::abs(box.cy - edit->y) < 1) button = true;
+            if (!glass && g.toolbarSurface && std::abs(box.cy - box.hy) < 1 &&
+                std::abs(box.cy + box.hy - bottom) < 1) backdrop = true;
+        }
+        if (glass) for (const auto& r : frame.toolbarReflections)
+            if (r.mode == 0 && r.y == 0 && std::abs(r.h - bottom) < 1) backdrop = true;
+        if (!backdrop) return fail("Notify Me did not share the toolbar surface");
+        if (!button) return fail("Missing glass banner Edit button");
+        for (const auto& r : frame.uiMainRects)
+            if (r.w > frame.backdrop.viewportW * .8f && r.y < edit->y && r.y + r.h > edit->y && r.fillColor.w > .95f)
+                return fail("Opaque banner obscured the toolbar backdrop");
+    }
+    app.settingsStore().data().refractiveGlassToolbar = originalGlass;
+    // Native tab selection can present before the next application tick.
+    const int alertTab = bar.selected;
+    bar.newTab();
+    const int plainTab = bar.selected;
+    app.navigateActiveTab(url + "?no-alert=1");
+    if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[plainTab].address == url + "?no-alert=1"; }))
+        return fail("Could not load second tab for banner switch");
+    for (int i = 0; i < 2; ++i) {
+        app.selectTab(alertTab);
+        if (!visible(bannerTitle)) return fail("First frame omitted the incoming notification row");
+        app.selectTab(plainTab);
+        if (visible(bannerTitle)) return fail("First frame retained the outgoing notification row");
+    }
+    app.selectTab(alertTab);
+    app.closeTab(plainTab);
+    if (!until([&] { return bar.selected == alertTab && visible(bannerTitle); }))
+        return fail("Switching back lost the saved alert");
+    if (const char* path = std::getenv("SAFARIUM_NOTIFY_CAPTURE")) {
+        auto frame = draw();
+        if (!renderer.captureNextFrameToPNG(path) || !renderer.renderImmediate(frame, true))
+            return fail("Could not capture the Notify Me banner");
+    }
+    auto leaveAndReturn = [&](const std::string& banner, bool staysVisible) {
+        app.navigateActiveTab(url + "?other=1");
+        if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[bar.selected].address == url + "?other=1" &&
+                                visible(banner) == staysVisible; })) return false;
+        app.executeActiveTabJs("history.back()");
+        return until([&] { return !app.isActiveWebLoading() && bar.tabs[bar.selected].address == url && visible(banner); });
+    };
+    if (!leaveAndReturn(bannerTitle, false)) return fail("Notify banner did not follow history navigation");
+    app.executeActiveTabJs("history.replaceState(null, '', '?utm_source=return')");
+    if (!until([&] { return bar.tabs[bar.selected].address == url + "?utm_source=return" && visible(bannerTitle); }))
+        return fail("Tracking parameters hid the active alert");
+
+    // Simulate an older profile with two alerts. Opening Notify Me from
+    // the page menu must edit the first even after selecting the second.
+    auto legacy = original;
+    legacy.id.clear();
+    legacy.prompt = "Second alert";
+    auto second = notifications.store.saveTask(legacy, notificationTime());
+    if (!second || !until([&] { return visible(bannerTitle); }) || !bannerAction(legacy.prompt) ||
+        !visible("Notify Me: Second alert")) return fail("Could not select an older additional alert");
+    for (const auto& t : draw().texts)
+        if (t.text == "Notify Me: Second alert") pointer(InputEvent::ContextMenu, t.x, t.y);
+    if (!until([&] { return visible("Hide Banner"); }) || !hit("Hide Banner") || visible("Notify Me: Second alert"))
+        return fail("Could not hide the banner through its context menu");
+    if (!openMenu() || visible("Notify Me…") || !hit("Edit Notify Me…") ||
+        !visible("Notify Me") || !visible(bannerTitle)) return fail("Page menu did not restore the first alert");
+    enterPrompt("when the price drops below 60", true);
+    draw(); key(KeyCode::Return);
+    if (!chooseLocal()) return fail("Missing local choice on page menu edit");
+    if (!until([&] {
+        const auto tasks = persisted();
+        return tasks.size() == 2 && tasks[0].id == original.id && tasks[0].condition &&
+               tasks[0].condition->number == 60 && tasks[1].id == second->id && tasks[1].prompt == legacy.prompt;
+    }) || !waitForPanelClose() || permissions->requests != 1)
+        return fail("Page menu added an alert, changed the wrong one or repeated permission");
+    if (!bannerAction(legacy.prompt) || !bannerAction("Delete") || persisted().size() != 1)
+        return fail("Could not delete the additional alert");
+
     // Change the condition through the banner's Edit button, preserving the task identity.
     const std::string editedPrompt = "Notify me when the price drops below 100";
     if (!hit("Edit") || !visible("Notify Me")) return fail("Banner edit did not open the saved alert");
     enterPrompt(editedPrompt, true);
     draw();
     key(KeyCode::Return);
+    if (!chooseLocal()) return fail("Missing local choice on banner edit");
     if (!until([&] {
         const auto rows = persisted();
         return rows.size() == 1 && rows.front().id == original.id && rows.front().condition && rows.front().condition->number == 100;
@@ -202,8 +598,11 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if (visible("Notify Me") || rows.size() != 1 || rows.front().id != edited.id ||
         rows.front().prompt != editedPrompt || !rows.front().condition || rows.front().condition->number != 100)
         return fail("Cancel before analysis completion changed the saved alert");
-    if (!hit("Delete") || !persisted().empty()) return fail("Banner deletion did not clear the saved alert");
-    if (visible("Delete")) return fail("Deleted alert still has a banner");
+    if (!bannerAction("Delete") || !persisted().empty()) return fail("Banner deletion did not clear the saved alert");
+    if (visible("sf:bell") || visible("Notify Me: " + editedPrompt)) return fail("Deleted alert still has a banner");
+
+    app.executeActiveTabJs("history.replaceState(null, '', location.pathname)");
+    if (!until([&] { return bar.tabs[bar.selected].address == url; })) return fail("Fixture URL did not reset");
 
     // Cancel new setup too, exercising the no-existing-task completion path.
     bar.onPageItem(3);
@@ -272,27 +671,81 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if(!until([&]{return providerDone;})||!error.empty()||
        !DescribedExtension::parse(answer,std::string("example.test"),&error))
         return fail("Live local model completion did not return a valid reviewed draft");
-    // Deterministic prompt ("time hits 00:30") must run locally without requesting AI consent even when AI is configured.
+    permissions->status = NotificationPermission::NotDetermined;
+    permissions->decision = NotificationPermission::Denied;
+    // Set up the clock through the UI, then run two competing alerts against a ticking background page.
     bar.onPageItem(3);
-    if(!visible("Notify Me"))return fail("Notify Me panel did not open for local time-target check");
-    enterPrompt("time hits 00:30");
-    draw();key(KeyCode::Return);
-    if(!until([&]{return visible("Alert scheduled");})||visible("Allow AI to check this alert?"))
-        return fail("Deterministic prompt (time hits 00:30) unexpectedly delegated to AI");
-    {
-        auto tasks=persisted();
-        if(tasks.size()!=1||tasks.front().aiDestination.has_value()||
-           !tasks.front().condition||tasks.front().condition->operation!=NotifyOperation::contains||
-           tasks.front().condition->text!=std::optional<std::string>("00:30"))
-            return fail("Deterministic time-target alert did not persist as local contains 00:30 check");
-    }
-    if(!waitForPanelClose())return fail("Local time-target alert panel did not auto-close after save");
-    if(!hit("Delete")||!persisted().empty())return fail("Failed to clean up local time-target alert");
+    if (!visible("Notify Me")) return fail("Notify Me panel did not open for clock alert");
+    enterPrompt("time in page hitting 10:17");
+    draw(); key(KeyCode::Return);
+    if (!until(choicesVisible) || !captureChoice("SAFARIUM_NOTIFY_CHOICE_CAPTURE") || !hit("Local Parser") ||
+        !until([&] { return visible("Alert scheduled"); }))
+        return fail("Clock alert unexpectedly delegated to AI");
+    auto clocks = persisted();
+    if (clocks.size() != 1 || clocks.front().aiDestination || !clocks.front().target ||
+        clocks.front().target->selector != "#clock" || !clocks.front().condition ||
+        clocks.front().condition->text != "10:17" || clocks.front().wasMatching)
+        return fail("Clock alert did not bind to the displayed time");
+    if (!waitForPanelClose() || permissions->requests != 2 || notifications.deliveryAvailable() ||
+        notifications.permissionError().empty() || !visible(notifications.permissionError()))
+        return fail("Saving did not request permission or display the denied state");
+    permissions->status = NotificationPermission::Authorized;
+    notifications.refreshNotificationPermission(false);
+    if (!until([&] { return visible(notifyNextCheckLabel(clocks.front().nextCheck, notificationTime())); }) ||
+        !bannerAction("Delete") || !persisted().empty()) return fail("Clock setup cleanup failed");
+    auto clock = clocks.front();
+    clock.id.clear();
+    clock.url = url + "?clock=live";
+    clock.schedule = {1, NotifyFrequency::minutes};
+    const double minute = std::floor(now / 60) * 60 + 60;
+    auto other = clock;
+    other.condition->text = "19:09";
+    other.summary = "Other clock";
+    auto earlier = service.store.saveTask(other, minute - 43);
+    clock.condition->text = "10:17:"; // Also exercise existing provider-generated rules.
+    auto target = service.store.saveTask(clock, minute - 7);
+    if (!earlier || !target || target->nextCheck != minute) return fail("Missed next minute boundary");
+    delivered = 0;
+    service.deliver = [&](const NotifyMeTask& task, const std::string& message) {
+        ++delivered;
+        correctNotice = task.id == target->id && message == target->summary;
+        return correctNotice;
+    };
+    const auto started = Clock::now();
+    if (!until([&] {
+        service.tick(minute + std::chrono::duration<double>(Clock::now() - started).count());
+        return delivered && !service.isBusy();
+    }, 12000ms) || !correctNotice || delivered != 1) return fail("Ticking clock blocked or missed the matching alert");
+    service.tick(minute + 30);
+    if (service.isBusy() || delivered != 1 || !service.store.removeTask(earlier->id) ||
+        !service.store.removeTask(target->id)) return fail("Clock alert repeated inside the same minute");
+    // Only the open document shows the new time. Reloading this URL resets it to 10:16.
+    app.executeActiveTabJs("document.querySelector('#clock').textContent='10:17:04'");
+    clock.url = url;
+    clock.prompt = "when the time in page hits 10:17 or above";
+    clock.condition = NotifyCondition{NotifyOperation::atLeast, {}, 17};
+    clock.target = NotifyTarget{"#faq", "span", ""};
+    clock.wasMatching = true;
+    target = service.store.saveTask(clock, minute - 7);
+    if (!target || !service.store.load()) return fail("Could not reload legacy clock rule");
+    target = service.store.tasks().front();
+    delivered = 0;
+    service.findOpenClock = [&](const std::string& requested, std::string& actual) -> WebTab* {
+        const auto& slot = app.activeWebSlotForTesting();
+        actual = slot.url;
+        return requested == actual ? slot.tab.get() : nullptr;
+    };
+    if (!until([&] {
+        service.tick(minute + 3);
+        return delivered == 1 && !service.isBusy();
+    }, 3000ms) || !correctNotice) return fail("Migrated alert missed the clock in the open document");
+    if (!service.store.removeTask(target->id)) return fail("Could not remove migrated clock alert");
+    service.findOpenClock = {};
     bar.onPageItem(3);
     if(!visible("Notify Me"))return fail("AI alert setup did not open");
-    enterPrompt("Notify me when the listing looks appealing");
+    enterPrompt(originalPrompt); // The local parser could handle this, but the user chose AI.
     draw();key(KeyCode::Return);
-    if(!until([&]{return visible("Allow AI to check this alert?");})||!hit("Allow"))
+    if (!until(choicesVisible) || !hit("AI"))
         return fail("AI page interpretation did not request consent");
     if(!until([&]{auto tasks=persisted();return tasks.size()==1&&tasks.front().aiDestination.has_value();}))
         return fail("AI interpretation did not save a reviewed notification");
@@ -302,11 +755,11 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if(notifyAIDisplayName(*reviewed.aiDestination).find("Local model (")!=0)
         return fail("notifyAIDisplayName did not include authority for local endpoint");
     if(!waitForPanelClose())return fail("AI notification panel did not auto-close after save");
-    // Editing an existing AI alert with the same prompt & same provider must save without re-asking consent.
+    // Every submission offers a choice, including edits with an unchanged prompt.
     if(!hit("Edit")||!visible("Notify Me"))return fail("Banner Edit did not open AI alert");
     draw();key(KeyCode::Return);
-    if(!until([&]{return visible("Alert scheduled");})||visible("Allow AI to check this alert?"))
-        return fail("Re-saving unchanged AI alert unexpectedly requested consent again");
+    if (!until(choicesVisible) || !hit("AI") || !until([&]{return visible("Alert scheduled");}))
+        return fail("Re-saving an unchanged AI alert skipped the choice");
     if(!waitForPanelClose())return fail("Re-saved AI alert panel did not close");
     // Switching NotifyMe provider to another endpoint must surface provider-changed warning in the banner.
     const auto otherEndpoint=url.substr(0,url.rfind('/'))+"/v1/other";
@@ -319,7 +772,14 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         });
     })) return fail("Notify banner did not warn when AI provider changed");
     if(!providers.useSharedSettings(providerError))return fail("Failed to restore shared AI settings");
-    if(!hit("Delete")||!persisted().empty())return fail("AI notification cleanup failed");
+    if (!hit("Edit") || !visible("Notify Me")) return fail("Cannot switch saved alert to local");
+    draw(); key(KeyCode::Return);
+    if (!chooseLocal() || !waitForPanelClose()) return fail("Cannot choose local on unchanged AI alert");
+    const auto switched = persisted();
+    if (switched.size() != 1 || switched[0].id != reviewed.id || switched[0].aiDestination ||
+        !switched[0].condition || switched[0].condition->number != 50)
+        return fail("Local choice kept the previously saved AI method");
+    if(!bannerAction("Delete")||!persisted().empty())return fail("AI notification cleanup failed");
     // Verify CLI argument separation (Describe Extension vs Notify Me) and friendly error formatting.
     {
         AIProviderConfiguration agyCfg{AIProvider::Antigravity,"gemini-4-neon-high","",""};
@@ -347,6 +807,7 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if(!hit("Next")||!hit("Create"))return fail("Describe extension prompt progression failed");
     // Wait for the outgoing sheet to release its Cancel button before opening the editor.
     if(!until([&]{return visible("Reviewed fixture") && !visible("Cancel");}))return fail("Generation did not produce a visible review");
+    if (!leaveAndReturn("Reviewed fixture", true)) return fail("Describe review banner lost during navigation");
     if(!hit("Edit")||!visible("Website Access"))return fail("Review editor did not open");
     // Deleting a preview draft must ask for confirmation first; cancelling preserves the editor & preview.
     if(!hit("Delete")||!until([&]{return visible("Delete Extension");}))
@@ -468,6 +929,6 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
             return fail("Confirming Delete and Stop Using Profiles did not remove profile and exit Profiles mode");
     }
     app.setSettingsSheetOpen(false);
-    std::cout << "Notify Me live: local analysis, edit, cancelled analysis, deletion, stable reads, and one-off delivery passed\n";
+    std::cout << "Notify Me live: banner navigation, analysis, editing, cancellation, deletion, one-off and ticking clock delivery passed\n";
     return 0;
 }

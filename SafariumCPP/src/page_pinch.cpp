@@ -317,8 +317,16 @@ PagePinchResult PagePinchCoordinator::handle(const InputEvent& event, const Page
         overshootAnchor_ = point;
         resetScaleOnEnd_ = false;
         beganPassed_ = !ctx.overviewPresented;
-        if (beganPassed_) forward(result, mag);
-        return result;
+        // Began can carry the entire zoom. Run that sample through the
+        // same tracker as Changed so a reversal uses the actual sent scale.
+        if (beganPassed_ && !ctx.nativeInternalPage && ctx.nativePinchRouting &&
+            event.phase == ScrollPhase::Began && (mag > 0 || (!startedAtBase_ && mag < 0))) {
+            mode_ = PagePinchMode::ChromiumZoom;
+            accum_ = 0;
+        } else {
+            if (beganPassed_) forward(result, ctx.pageConsumesPinchZoom ? mag : 0.f);
+            return result;
+        }
     }
     if (!active()) return result;
     result.handled = true;

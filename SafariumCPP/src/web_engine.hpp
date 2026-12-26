@@ -19,6 +19,7 @@ namespace safarium {
 
 struct Json;
 enum class WebPinchPhase { Begin, Update, End };
+enum class WebPinchRoute { WheelFirst, PageHandled, Direct };
 enum class DevToolsDock { Bottom, Left, Right, Separate };
 
 struct WebDownloadUpdate {
@@ -129,6 +130,7 @@ struct PageViewport {
     bool innerUp = false, innerDown = false, left = false, right = false;
     bool consumesPinch = false, pinching = false, hasInnerMetrics = false;
     bool viewportOverlay = false;
+    bool pinchOnImage = false;
     uint64_t fixedTopMask = 0;
     float fixedHeaderHeight = 0;
 };
@@ -304,7 +306,7 @@ public:
     virtual void setZoomFactor(float zoomFactor) = 0;
     virtual void setPageScale(float scale) = 0;
     virtual void sendPinch(WebPinchPhase phase, float x, float y, float factor = 1.f,
-                           bool bypassZoomThreshold = true) = 0;
+                           WebPinchRoute route = WebPinchRoute::WheelFirst) = 0;
     virtual void requestPageInfo(const std::string& method, const Json& args, std::function<void(Json)> done) = 0;
     virtual void expirePageRequests() = 0;
     virtual void setColorScheme(bool dark) = 0;
@@ -374,6 +376,10 @@ public:
     void loadUnpackedExtension(const std::string& directory, ExtensionCompletion done);
     void setExtensionEnabled(const std::string& id, bool enabled, ExtensionCompletion done);
     void setExtensionPrivateAccess(const std::string& id, bool enabled, ExtensionCompletion done);
+    // Empty access and bindings read the current values without changing them.
+    void extensionDetails(const std::string& id, const std::string& access,
+                          const std::vector<std::pair<std::string, std::string>>& bindings, ExtensionCompletion done,
+                          const std::string& host = {});
     void uninstallExtension(const std::string& id, ExtensionCompletion done);
     void removeDescribedExtension(const std::string& id, ExtensionCompletion done);
 

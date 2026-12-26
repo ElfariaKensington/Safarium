@@ -171,6 +171,15 @@ inline void runPagePinchTests() {
 
     // Native updates have known factors even while renderer reports lag.
     ctx.nativePinchRouting = true;
+    result = step(ScrollPhase::Began, .25f);
+    check(result.forwardToPage && near(result.forwardMagnification, .25f), "Forward initial pinch delta");
+    result = step(ScrollPhase::Changed, -.15f);
+    check(result.forwardToPage && !result.overshootScale, "Initial delta keeps a quick reversal above 1x");
+    result = step(ScrollPhase::Changed, -.10f);
+    check(result.overshootScale && near(*result.overshootScale,
+          PagePinchCoordinator::overshootScale(1.25f * .85f * .90f - 1)),
+          "Crossing accounts for the first pinch sample exactly once");
+    step(ScrollPhase::Ended, 0);
     ctx.pageScale = 1.3f;
     step(ScrollPhase::Began, 0);
     step(ScrollPhase::Changed, -.04f);

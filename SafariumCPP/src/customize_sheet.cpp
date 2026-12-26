@@ -17,20 +17,17 @@ double dragTime() {
 constexpr double removalDelay = .22;
 
 constexpr Item firstItems[] = {
-    Item::sidebar, Item::backForward, Item::share, Item::newTab, Item::tabOverview,
-    Item::startPage, Item::home, Item::history, Item::bookmarks, Item::zoom, Item::reload,
-    Item::settings, Item::print, Item::webInspector, Item::privacyReport, Item::downloads,
-    Item::addressBar
+    Item::backForward, Item::share, Item::newTab, Item::sidebar, Item::tabOverview,
+    Item::startPage, Item::home, Item::history, Item::bookmarks, Item::zoom, Item::downloads
 };
+constexpr Item secondItems[] = {
+    Item::settings, Item::reload, Item::print, Item::webInspector, Item::privacyReport, Item::addressBar
+};
+constexpr float rowPitch = 70.f;
+constexpr float addressWidth = 338.f;
 
 float itemWidth(Item item) {
-    switch (item) {
-        case Item::addressBar: return 248;
-        case Item::backForward: return 86;
-        case Item::flexibleSpace: return 88;
-        case Item::fixedSpace: return 64;
-        default: return 82;
-    }
+    return item == Item::addressBar ? addressWidth : 88.f;
 }
 
 Vec4 clipOf(Rect rect) {
@@ -39,20 +36,6 @@ Vec4 clipOf(Rect rect) {
 
 Vec4 ink(bool dark, float alpha = 1) {
     return Vec4::hex(dark ? 0xFFFFFF : 0x242424, alpha);
-}
-
-void dashedBox(const ElementContext& c, DrawList& out, Rect r, Vec4 stroke, Vec4 clip) {
-    constexpr float dash = 3, stride = 5;
-    for (float x = r.x + 4; x < r.right() - 4; x += stride) {
-        float w = std::min(dash, r.right() - 4 - x);
-        out.uiOverlayRects.push_back(makeRectCmd(c, {x, r.y, w, 1}, 0, stroke, {}, 0, {}, 0, 0, clip));
-        out.uiOverlayRects.push_back(makeRectCmd(c, {x, r.bottom() - 1, w, 1}, 0, stroke, {}, 0, {}, 0, 0, clip));
-    }
-    for (float y = r.y + 4; y < r.bottom() - 4; y += stride) {
-        float h = std::min(dash, r.bottom() - 4 - y);
-        out.uiOverlayRects.push_back(makeRectCmd(c, {r.x, y, 1, h}, 0, stroke, {}, 0, {}, 0, 0, clip));
-        out.uiOverlayRects.push_back(makeRectCmd(c, {r.right() - 1, y, 1, h}, 0, stroke, {}, 0, {}, 0, 0, clip));
-    }
 }
 
 } // namespace
@@ -124,37 +107,47 @@ bool CustomizeSheet::overToolbar(Vec2 point) const {
 void CustomizeSheet::layout(const ElementContext& c, Rect pane) {
     toolbar_ = {0, 0, c.vpW, Metrics::kToolbarHeight};
     const float top = std::max(pane.y, toolbar_.bottom());
-    const float width = std::min(1360.0f, std::max(0.0f, pane.w - 12));
+    const float width = std::clamp(pane.w - 24.f, 0.f, 1432.f);
     card_ = {pane.x + (pane.w - width) * .5f, top, width, 0};
     extensions_ = extensions ? extensions() : std::vector<Extension>{};
     tiles_.clear();
-    float x = 8, y = 4;
-    const float avail = std::max(1.0f, width - 32);
-    auto add = [&](Tile tile, float w) {
-        if (x + w > avail - 8 && x > 8) {
-            x = 8;
-            y += 82;
-        }
-        tile.frame = {x, y, std::min(w, std::max(1.0f, avail - 16)), 66};
-        x += w + 14;
+    const float inset = std::min(24.f, width * .08f);
+    const float avail = std::max(1.f, width - 2 * inset);
+    const int capacity = std::max(1, int(avail / 92.f));
+    int columns = std::min(capacity, int(std::size(firstItems)));
+    int row = 0, col = 0;
+    auto add = [&](Tile tile) {
+        const int span = tile.native == Item::addressBar ? std::min(4, columns) : 1;
+        if (col + span > columns) { ++row; col = 0; }
+        const float pitch = avail / columns;
+        tile.frame = {col * pitch, row * rowPitch, span * pitch, rowPitch - 4};
+        col += span;
         tiles_.push_back(std::move(tile));
     };
-    for (auto item : firstItems) add({item, {}, {}}, itemWidth(item));
-    for (const auto& extension : extensions_) add({{}, extension, {}}, 82);
-    for (auto item : {Item::flexibleSpace, Item::fixedSpace}) add({item, {}, {}}, itemWidth(item));
+    for (auto item : firstItems) add({item, {}, {}});
+    // On wide windows keep related groups together. Narrow windows reflow.
+    if (col == columns) {
+        ++row;
+        col = 0;
+        columns = std::min(capacity, int(std::size(secondItems) + 3 + extensions_.size() + 2));
+    }
+    for (auto item : secondItems) add({item, {}, {}});
+    for (const auto& extension : extensions_) add({{}, extension, {}});
+    for (auto item : {Item::flexibleSpace, Item::fixedSpace}) add({item, {}, {}});
 
-    paletteContentHeight_ = std::max(144.0f, y + 70);
-    const float availableHeight = std::max(0.0f, pane.bottom() - top - 20);
-    card_.h = std::min(availableHeight, std::max(356.0f, 220 + paletteContentHeight_));
-    const float paletteHeight = std::max(0.0f, std::min(paletteContentHeight_, card_.h - 220));
-    palette_ = {card_.x + 16, card_.y + 48, avail, paletteHeight};
-    paletteOffset_ = clampf(paletteOffset_, 0, std::max(0.0f, paletteContentHeight_ - palette_.h));
+    paletteContentHeight_ = (row + 1) * rowPitch;
+    const float availableHeight = std::max(0.f, pane.bottom() - top - 12);
+    card_.h = std::min(availableHeight, 236.f + paletteContentHeight_);
+    const float tighten = std::clamp(236.f + paletteContentHeight_ - card_.h, 0.f, 50.f);
+    palette_ = {card_.x + inset, top + 45.f - tighten * .16f, avail,
+                std::max(0.f, card_.h - 236.f + tighten)};
+    paletteOffset_ = clampf(paletteOffset_, 0.f, std::max(0.f, paletteContentHeight_ - palette_.h));
     for (auto& tile : tiles_) {
         tile.frame.x += palette_.x;
         tile.frame.y += palette_.y - paletteOffset_;
     }
-    defaultStrip_ = {card_.x + 20, palette_.bottom() + 40, std::max(0.0f, card_.w - 40), 70};
-    done_ = {card_.right() - 94, card_.bottom() - 44, 72, 28};
+    defaultStrip_ = {palette_.x, card_.bottom() - 138.f + tighten * .28f, avail, 70.f};
+    done_ = {defaultStrip_.right() - 64.f, card_.bottom() - 39.f + tighten * .1f, 64.f, 22.f};
 }
 
 void CustomizeSheet::applyReset(BrowserToolbar& toolbar) {
@@ -314,80 +307,109 @@ void CustomizeSheet::drawTile(const ElementContext& c, DrawList& out, Renderer& 
                               const Tile& tile, bool visible, Vec4 clip, bool label, bool compact) const {
     const Rect r = tile.frame;
     const bool spacer = tile.native && isSpacer(*tile.native);
-    const float alpha = visible && !spacer ? .34f : 1.0f;
-    const float centerY = r.y + 18;
-    const float font = compact ? 16 : 21;
-    auto color = ink(c.darkMode, alpha * .94f);
-    auto pill = [&](float w, float h) {
+    const float alpha = visible && !spacer ? .41f : 1.f;
+    const float cx = r.center().x, cy = r.y + 18;
+    const auto color = ink(c.darkMode, alpha * .96f);
+    auto pill = [&](float w, float h = 33.f) {
         w = std::min(w, r.w - 2);
-        Rect b{r.center().x - w / 2, centerY - h / 2, w, h};
-        drawGlassButtonFace(c, out, b, {}, true, clip, {}, alpha);
+        Rect b{cx - w / 2, cy - h / 2, w, h};
+        const auto face = c.darkMode ? Vec4::hex(0x121213, .84f * alpha) : Vec4::hex(0xffffff, .90f * alpha);
+        out.uiOverlayRects.push_back(makeRectCmd(c, b, h / 2, face, ink(c.darkMode, .055f * alpha), .5f,
+                                                 {}, 0, 0, clip));
         return b;
     };
-
-    if (tile.native == Item::backForward) {
-        auto b = pill(compact ? 50 : 62, 28);
-        putTextCmd(c, out, "sf:chevron.left", b.center().x - b.w / 4, centerY, 13, FontWeight::Medium, color, 1, 2, clip);
-        putTextCmd(c, out, "sf:chevron.right", b.center().x + b.w / 4, centerY, 13, FontWeight::Medium, color, 1, 2, clip);
+    auto glyph = [&](const std::string& symbol, float x, float size) {
+        putTextCmd(c, out, symbol, x, cy, size, FontWeight::Regular, color, 1, 2, clip);
+    };
+    if (tile.native == Item::backForward || tile.native == Item::zoom) {
+        const auto b = pill(66);
+        out.uiOverlayRects.push_back(makeRectCmd(c, {cx, cy-9, 1, 18}, 0, ink(c.darkMode, .32f*alpha), {}, 0, {}, 0, 0, clip));
+        const bool zoom = tile.native == Item::zoom;
+        glyph(zoom ? "A" : "sf:chevron.left", cx - b.w / 4, zoom ? 11 : 14);
+        glyph(zoom ? "A" : "sf:chevron.right", cx + b.w / 4, 14);
     } else if (tile.native == Item::addressBar) {
-        auto b = pill(234, 28);
-        putTextCmd(c, out, "sf:magnifyingglass", b.x + 13, centerY, 11, FontWeight::Medium, color, 1, 2, clip);
-        Vec4 textClip{std::max(clip.x, b.x + 24), std::max(clip.y, b.y),
-            std::max(0.0f, std::min(clip.x + clip.z, b.right() - 7) - std::max(clip.x, b.x + 24)),
-            std::max(0.0f, std::min(clip.y + clip.w, b.bottom()) - std::max(clip.y, b.y))};
-        if (textClip.z > 0 && textClip.w > 0)
-            putTextCmd(c, out, "Search or enter website name", b.x + 25, centerY,
-                11, FontWeight::Regular, ink(c.darkMode, alpha * .58f), 0, 2, textClip);
+        const auto b = pill(addressWidth, compact ? 33 : 29);
+        const bool split = b.w >= 260;
+        const float leading = split ? 30.f : 14.f;
+        glyph("sf:globe", b.x + leading, 11);
+        const auto text = renderer.fitText("Search or enter website name", b.w - leading - (split ? 98 : 22),
+                                           12, FontWeight::Regular);
+        putTextCmd(c, out, text, b.x + leading + 9, cy, 12, FontWeight::Regular, color, 0, 2, clip);
+        if (split) {
+            glyph("sf:apple.logo", b.right() - 75, 11);
+            glyph("Apple", b.right() - 45, 12);
+        }
     } else if (spacer) {
-        const float w = std::min(r.w - 2, tile.native == Item::flexibleSpace ? 62.f : 30.f);
-        Rect b{r.center().x - w / 2, centerY - 11, w, 22};
-        dashedBox(c, out, b, ink(c.darkMode, .28f), clip);
-        putTextCmd(c, out, tile.native == Item::flexibleSpace ? "←  →" : "↔",
-            b.center().x, b.center().y, 11, FontWeight::Medium, ink(c.darkMode, .68f), 1, 2, clip);
-    } else if (tile.extension && tile.extension->icon) {
-        float size = compact ? 18 : 22;
-        ImageStyle style;
-        style.layer = ImageLayer::Overlay;
-        style.radius = 4.5f;
-        style.opacity = alpha;
-        style.clipRect = clip;
-        out.drawImage(tile.extension->icon, {r.center().x - size / 2, centerY - size / 2, size, size}, style);
+        const Rect b{cx - 14, cy - 13, 28, 26};
+        out.uiOverlayRects.push_back(makeRectCmd(c, b, 0, {}, ink(c.darkMode,.24f), 1, {}, 0, 0, clip));
+        if (tile.native == Item::flexibleSpace)
+            putTextCmd(c, out, "sf:arrow.left.and.right", cx, cy, 14, FontWeight::Regular,
+                       ink(c.darkMode, .55f), 1, 2, clip);
     } else {
-        std::string symbol = tile.native ? toolbarItemSymbol(*tile.native) : "puzzlepiece.extension.fill";
-        putTextCmd(c, out, "sf:" + symbol, r.center().x, centerY, font, FontWeight::Regular, color, 1, 2, clip);
+        pill(34);
+        if (tile.extension && tile.extension->icon) {
+            ImageStyle style;
+            style.layer = ImageLayer::Overlay;
+            style.radius = 4;
+            style.opacity = alpha;
+            style.clipRect = clip;
+            out.drawImage(tile.extension->icon, {cx - 9, cy - 9, 18, 18}, style);
+        } else {
+            std::string symbol = tile.native ? toolbarItemSymbol(*tile.native) : "puzzlepiece.extension.fill";
+            if (tile.native == Item::history) symbol = "clock";
+            if (tile.native == Item::bookmarks) symbol = "star";
+            if (tile.native == Item::webInspector) symbol = "info.circle";
+            if (tile.native == Item::startPage) symbol = "circle.grid.3x3.fill";
+            glyph("sf:" + symbol, cx, 16);
+        }
     }
     if (!label) return;
-    std::string title = tile.native ? toolbarItemLabel(*tile.native) : tile.extension->name;
-    const float size = compact ? 9.5f : 10.5f;
+    const std::string title = tile.native == Item::addressBar ? "Address, Search, and Tabs"
+        : tile.native ? toolbarItemLabel(*tile.native) : tile.extension->name;
     const auto weight = FontWeight::Regular;
-    const Vec4 titleColor = ink(c.darkMode, alpha * .86f);
-    Vec4 titleClip{std::max(clip.x, r.x + 1), std::max(clip.y, r.y + 36),
-        std::max(0.0f, std::min(clip.x + clip.z, r.right() - 1) - std::max(clip.x, r.x + 1)),
-        std::max(0.0f, std::min(clip.y + clip.w, r.bottom()) - std::max(clip.y, r.y + 36))};
-    if (titleClip.z <= 0 || titleClip.w <= 0) return;
-    auto split = title.find(' ');
-    if (!compact && split != std::string::npos && renderer.measureTextWidth(title, size, weight) > r.w - 2) {
-        putTextCmd(c, out, title.substr(0, split), r.center().x, r.y + 45, size, weight, titleColor, 1, 2, titleClip);
-        putTextCmd(c, out, title.substr(split + 1), r.center().x, r.y + 57, size, weight, titleColor, 1, 2, titleClip);
-    } else {
-        putTextCmd(c, out, title, r.center().x, r.y + 45, size, weight, titleColor, 1, 2, titleClip);
-    }
+    constexpr float size = 10.5f;
+    auto line = [&](const std::string& text, float y) {
+        putTextCmd(c, out, renderer.fitText(text, r.w - 4, size, weight), cx, y, size, weight,
+                   ink(c.darkMode, alpha * .68f), 1, 2, clip);
+    };
+    const auto split = title.rfind(' ');
+    if (!compact && split != std::string::npos && renderer.measureTextWidth(title, size, weight) > std::min(86.f, r.w - 4) &&
+        tile.native != Item::addressBar) {
+        line(title.substr(0, split), r.y + 44);
+        line(title.substr(split + 1), r.y + 57);
+    } else line(title, r.y + 44);
 }
 
 void CustomizeSheet::drawDefault(const ElementContext& c, DrawList& out, Renderer& renderer, Rect r) const {
-    out.uiOverlayRects.push_back(makeRectCmd(c, r, 14, ink(c.darkMode, .02f), ink(c.darkMode, .12f), 1));
-    std::vector<Tile> items = {{Item::sidebar, {}, {}}, {Item::backForward, {}, {}}, {Item::flexibleSpace, {}, {}}};
-    for (size_t i = 0; i < std::min<size_t>(3, extensions_.size()); ++i) items.push_back({{}, extensions_[i], {}});
-    for (auto item : {Item::addressBar, Item::flexibleSpace, Item::downloads, Item::share, Item::newTab, Item::tabOverview})
+    out.uiOverlayRects.push_back(makeRectCmd(c, r, 10, ink(c.darkMode, c.darkMode ? .042f : .05f)));
+    std::vector<Tile> items = {{Item::sidebar, {}, {}}, {Item::backForward, {}, {}}, {Item::privacyReport, {}, {}}};
+    for (const auto& extension : extensions_) items.push_back({{}, extension, {}});
+    for (auto item : {Item::addressBar, Item::downloads, Item::share, Item::newTab, Item::tabOverview})
         items.push_back({item, {}, {}});
-    const float addressWidth = std::min(234.0f, r.w * .24f);
-    const float cellWidth = std::max(24.0f, (r.w - 24 - addressWidth) / (items.size() - 1));
-    float x = r.x + 12;
+    const float addr = std::min(addressWidth, r.w * .28f);
+    const float available = r.w - addr - 20;
+    const int slots = std::max(1, int(available / 77));
+    const bool overflow = int(items.size()) - 1 > slots;
+    const float cell = available / std::min(slots, int(items.size()) - 1);
+    float x = r.x + 10;
+    int remaining = slots - (overflow ? 1 : 0);
+    const Vec4 clip = clipOf(r);
     for (auto& tile : items) {
-        float w = tile.native == Item::addressBar ? addressWidth : cellWidth;
-        tile.frame = {x, r.y + 5, w, r.h - 10};
-        drawTile(c, out, renderer, tile, false, clipOf(r), true, true);
+        const bool address = tile.native == Item::addressBar;
+        if (!address && remaining <= 0) continue;
+        // Keep the address field and primary controls visible when there are many extensions.
+        if (tile.extension && remaining <= 4) continue;
+        if (!address) --remaining;
+        const float w = address ? addr : cell;
+        tile.frame = {x, r.y + (r.h - 54) * .5f, w, 54};
+        drawTile(c, out, renderer, tile, false, clip, true, true);
         x += w;
+    }
+    if (overflow) {
+        const Vec2 center{r.right() - 34, r.center().y - 9};
+        out.uiOverlayRects.push_back(makeRectCmd(c, {center.x-16, center.y-16, 32, 32}, 16,
+            Vec4::hex(c.darkMode ? 0x171718 : 0xffffff, .85f)));
+        putTextCmd(c, out, "sf:chevron.right.2", center.x, center.y, 14, FontWeight::Regular, ink(c.darkMode), 1, 2, clip);
     }
 }
 
@@ -406,20 +428,23 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
     clip.y += 12.f * (1.f - progress) / scale;
     const ScopedPopoverTransform transition(out, xf, reveal_.running() ? clip : Rect{});
 
-    // Square joining edge at the toolbar and continuous lower sheet corners.
-    // Only clip above card_.y so the rounded lower corners and drop shadow feather cleanly.
-    Rect glassBox = {card_.x, card_.y - 22, card_.w, card_.h + 22};
-    const Vec4 topOnlyClip = {card_.x - 64.f, card_.y, card_.w + 128.f, card_.h + 64.f};
-    auto glass = makeGlassCmd(c, glassBox, 22, GlassVariant::Menu, {}, topOnlyClip);
+    const DrawList::ScopedOverlayGroup panel(out, DrawList::OverlayLayer::Panel);
+    auto glass = makeGlassCmd(c, card_, 22, GlassVariant::Menu);
     glass.menuSurface = 1u;
-    glass.fillColor = c.darkMode ? Vec4::rgba(.11f, .12f, .15f, .16f) : Vec4::rgba(1.0f, 1.0f, 1.0f, .15f);
-    glass.shadowAlpha *= .6f;
+    glass.blurMix = 1.f;
+    glass.refractionAmount = 0.f;
+    glass.rimHighlightAmount = .08f;
+    glass.faceBlack = c.darkMode ? .08f : .56f;
+    glass.faceWhite = c.darkMode ? .70f : 1.f;
+    glass.saturation = 1.1f;
+    glass.fillColor = c.darkMode ? Vec4::hex(0x232325, .34f) : Vec4::hex(0xf6f6f8, .45f);
+    glass.shadowAlpha = .24f;
     glass.shadowBlur = 28;
     glass.shadowOffsetY = 10;
     out.glassOverlay.push_back(glass);
-    out.uiOverlayRects.push_back(makeRectCmd(c, glassBox, 22, {}, ink(c.darkMode, .11f), .75f, {}, 0, 0, topOnlyClip));
-    putTextCmd(c, out, "Drag your favorite items into the toolbar…", card_.x + 24, card_.y + 24,
-        13, FontWeight::Semibold, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
+    out.uiOverlayRects.push_back(makeRectCmd(c, card_, 22, {}, ink(c.darkMode, .10f), .75f));
+    putTextCmd(c, out, "Drag your favorite items into the toolbar…", palette_.x, card_.y + 22,
+        12, FontWeight::Regular, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
 
     for (const auto& tile : tiles_) {
         if (tile.frame.bottom() <= palette_.y || tile.frame.y >= palette_.bottom()) continue;
@@ -436,10 +461,16 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
         float thumbY = palette_.y + (palette_.h - thumbHeight) * paletteOffset_ / (paletteContentHeight_ - palette_.h);
         out.uiOverlayRects.push_back(makeRectCmd(c, {palette_.right() - 3, thumbY, 3, thumbHeight}, 1.5f, ink(c.darkMode, .25f)));
     }
-    putTextCmd(c, out, "… or drag the default set into the toolbar.", card_.x + 24, palette_.bottom() + 16,
-        13, FontWeight::Semibold, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
+    putTextCmd(c, out, "… or drag the default set into the toolbar.", palette_.x, defaultStrip_.y - 20,
+        12, FontWeight::Regular, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
     drawDefault(c, out, renderer, defaultStrip_);
-    drawGlassCapsuleButton(c, out, done_, "Done", glassPress_.button(c, done_, press_.target == Target::done), true);
+    const float divider = std::round((defaultStrip_.bottom() + done_.y) / 2);
+    out.uiOverlayRects.push_back(makeRectCmd(c, {palette_.x, divider, palette_.w, 1}, 0, ink(c.darkMode, .08f)));
+    const auto state = glassPress_.button(c, done_, press_.target == Target::done);
+    out.uiOverlayRects.push_back(makeRectCmd(c, done_, 5,
+        Vec4::hex(state.pressed ? 0x1551c7 : state.hovered ? 0x387bff : 0x306cf4)));
+    putTextCmd(c, out, "Done", done_.center().x, done_.center().y, 12, FontWeight::Regular,
+               Vec4::hex(0xffffff), 1, 2);
 }
 
 void CustomizeSheet::drawDrag(const ElementContext& c, DrawList& out, Renderer& renderer) const {

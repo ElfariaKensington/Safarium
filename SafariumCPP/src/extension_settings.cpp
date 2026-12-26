@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <ctime>
+#include <sstream>
 
 namespace safarium {
 using namespace lg;
@@ -14,9 +16,30 @@ bool isLocal(const InstalledExtension& ext) {
     return !name.starts_with("crx-") && !name.starts_with("cws-");
 }
 
+bool isDescribedExtension(const InstalledExtension& ext) {
+    std::error_code ec;
+    return fs::is_regular_file(fs::path(std::u8string(ext.path.begin(), ext.path.end())) /
+                               DescribedExtensionDraft::metadataFilename, ec);
+}
+
+std::string extensionCreationDate(double installedAt) {
+    if (installedAt <= 0) return {};
+    const auto time = static_cast<std::time_t>(installedAt);
+    std::tm date{};
+#ifdef _WIN32
+    if (localtime_s(&date, &time)) return {};
+#else
+    if (!localtime_r(&time, &date)) return {};
+#endif
+    char month[32]{};
+    if (!std::strftime(month, sizeof(month), "%B %Y", &date)) return {};
+    return "Created on " + std::to_string(date.tm_mday) + " " + month;
+}
+
 std::string formatShortcutDisplay(const std::string& raw) {
 #ifdef __APPLE__
-    std::string mods, key;
+    bool control = false, option = false, shift = false, command = false;
+    std::string key;
     size_t start = 0;
     while (start < raw.size()) {
         size_t plus = raw.find('+', start);
@@ -25,10 +48,10 @@ std::string formatShortcutDisplay(const std::string& raw) {
         while (!part.empty() && std::isspace(static_cast<unsigned char>(part.back()))) part.pop_back();
         std::string low = part;
         for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
-        if (low == "ctrl" || low == "control" || low == "macctrl") mods += "⌃";
-        else if (low == "alt" || low == "option") mods += "⌥";
-        else if (low == "shift") mods += "⇧";
-        else if (low == "command" || low == "cmd") mods += "⌘";
+        if (low == "macctrl" || low == "control") control = true;
+        else if (low == "alt" || low == "option") option = true;
+        else if (low == "shift") shift = true;
+        else if (low == "command" || low == "cmd" || low == "ctrl") command = true;
         else {
             key = part;
             for (char& c : key) c = char(std::toupper(static_cast<unsigned char>(c)));
@@ -36,10 +59,61 @@ std::string formatShortcutDisplay(const std::string& raw) {
         if (plus == std::string::npos) break;
         start = plus + 1;
     }
-    return mods.empty() && key.empty() ? raw : (mods + key);
+    std::string mods;
+    if (control) mods += "⌃";
+    if (option) mods += "⌥";
+    if (shift) mods += "⇧";
+    if (command) mods += "⌘";
+    return mods + key;
 #else
     return raw;
 #endif
+}
+
+using Bindings = std::vector<std::pair<std::string, std::string>>;
+
+void syncExtensionDetails(const std::shared_ptr<ExtensionDetailState>& state,
+                          const std::shared_ptr<BrowserProfile>& profile,
+                          std::string access = {}, Bindings bindings = {}, const std::string& host = {}) {
+    if (!state || state->pending || !WebEngine::shared().isAvailable()) return;
+    state->pending = true;
+    const bool writing = !access.empty() || !bindings.empty();
+    WebEngine::shared().extensionDetails(state->id, access, bindings,
+        [state, profile, writing](bool ok, std::string result) {
+            state->pending = false;
+            Json details;
+            if (!ok || !Json::parse(result, details)) {
+                if (writing) {
+                    profile->extensionManagementError = ok || result.empty() ? "Could not update extension settings." : result;
+                    // A multi-command restore may have partially completed.
+                    syncExtensionDetails(state, profile);
+                }
+                return;
+            }
+            state->access = details.get("access").asString();
+            state->hosts.clear();
+            for (const auto& site : details.get("hosts").aval)
+                state->hosts.push_back({site.get("host").asString(), site.get("granted").asBool()});
+            state->bindings.clear();
+            for (const auto& pair : details.get("bindings").aval)
+                if (pair.aval.size() == 2) state->bindings[pair.aval[0].asString()] = pair.aval[1].asString();
+            state->available = true;
+        }, host);
+}
+
+std::string shortcutFromKey(const InputEvent& ev) {
+    const auto ch = static_cast<unsigned char>(ev.ch);
+    if (!std::isalnum(ch) || !(ev.cmd || ev.ctrl || ev.alt)) return {};
+    std::string key;
+#ifdef __APPLE__
+    if (ev.cmd) key += "Command+";
+    if (ev.ctrl) key += "MacCtrl+";
+#else
+    if (ev.ctrl || ev.cmd) key += "Ctrl+";
+#endif
+    if (ev.alt) key += "Alt+";
+    if (ev.shift) key += "Shift+";
+    return key + char(std::toupper(ch));
 }
 
 float extBtnWidth(Renderer* renderer, const std::string& label, float minW = 72.f) {
@@ -111,7 +185,7 @@ void SafariumApp::tickExtensionInstall() {
 
 void SafariumApp::confirmExtensionAction(const InstalledExtension& ext, bool clearStorage) {
     if (isPermissionDialogOpen() || extensionManagementAlert_.isOpen() || profile_->pendingExtensionChanges.contains(ext.id)) return;
-    const std::string action = clearStorage ? "Clear Storage" : "Uninstall";
+    const std::string action = clearStorage ? "Clear Storage" : isDescribedExtension(ext) ? "Delete" : "Uninstall";
     const auto question = action + (clearStorage ? " for “" : " “") + ext.name + "”?";
     const std::string detail = clearStorage
         ? "All locally stored preferences, cached data, and IndexedDB storage for this extension will be removed."
@@ -163,6 +237,38 @@ void SafariumApp::confirmExtensionAction(const InstalledExtension& ext, bool cle
     });
 }
 
+std::shared_ptr<ExtensionDetailState> SafariumApp::extensionDetailsFor(const std::string& id) {
+    auto& state = settingsUI_.extDetails;
+    if (!state || state->id != id || state->revision != profile_->extensionsRevision) {
+        state = std::make_shared<ExtensionDetailState>();
+        state->id = id;
+        state->revision = profile_->extensionsRevision;
+        syncExtensionDetails(state, profile_);
+    }
+    return state;
+}
+
+void SafariumApp::updateExtensionAccess(const std::string& host, bool allow) {
+    const auto state = settingsUI_.extDetails;
+    if (!state || state->id != settingsUI_.websiteExtensionID || state->pending || state->access.empty()) return;
+    if (host.empty() && (state->access == "ON_ALL_SITES") == allow) return;
+    if (!host.empty() && state->access == "ON_ALL_SITES") {
+        if (allow) return;
+        // Chromium cannot withhold just one host while granting every other host.
+        AlertOptions alert;
+        alert.headline = "Change access to Ask for all websites?";
+        alert.informativeText = "To ask before accessing " + host +
+            ", this extension must first ask on every website. You can then allow individual sites.";
+        alert.actions = {{1, "Change to Ask", AlertActionRole::Default}, {2, "Cancel", AlertActionRole::Cancel}};
+        extensionManagementAlert_.present(std::move(alert), [state, profile = profile_](AlertResult result) {
+            if (result.kind == AlertResultKind::Action && result.actionID == 1)
+                syncExtensionDetails(state, profile, "ON_CLICK");
+        });
+        return;
+    }
+    syncExtensionDetails(state, profile_, allow ? "ON_ALL_SITES" : "ON_CLICK", {}, host);
+}
+
 bool SafariumApp::extensionSettingsInput(const InputEvent& ev) {
     if (addExtensionsMenu_.isOpen()) {
         int action = addExtensionsMenu_.input(ev);
@@ -209,16 +315,88 @@ bool SafariumApp::extensionSettingsInput(const InputEvent& ev) {
     // Stateful native .glass capsule buttons & Checkbox in the detail pane
     if (selected != exts.end()) {
         const auto ext = *selected;
+        const auto state = settingsUI_.extDetails;
+        if (!state || state->id != ext.id) return false;
+        if (ev.type == InputEvent::FocusLost || ev.type == InputEvent::Cancel ||
+            ev.type == InputEvent::Scroll || ev.type == InputEvent::MouseDown) {
+            state->record({}, prefersReducedMotion());
+            state->pressed.clear();
+        }
         settingsUI_.extUninstallBtn.config.onClick = [this, ext] { confirmExtensionAction(ext, false); };
         settingsUI_.extClearStorageBtn.config.onClick = [this, ext] { confirmExtensionAction(ext, true); };
         settingsUI_.extEditBtn.config.onClick = [this, ext] { openDescribedEditor(ext); };
         if (settingsUI_.extUninstallBtn.frame.w > 0 && settingsUI_.extUninstallBtn.input(ev)) return true;
         if (settingsUI_.extClearStorageBtn.frame.w > 0 && settingsUI_.extClearStorageBtn.input(ev)) return true;
-        if (settingsUI_.extEditBtn.frame.w > 0 &&
-            (ev.type != InputEvent::MouseDown || extensionDetailScroll_.frame.contains(point)) &&
-            settingsUI_.extEditBtn.input(ev)) return true;
+        if (settingsUI_.extEditBtn.frame.w > 0 && settingsUI_.extEditBtn.input(ev)) return true;
+        settingsUI_.extProfilesBtn.config.onClick = [this] {
+            setSettingsTab(11);
+            profilesSettingsPane_.showExtensions();
+        };
+        const bool inBody = extensionDetailScroll_.frame.contains(point);
+        settingsUI_.extWebsitesBtn.config.onClick = [this, id = ext.id] {
+            settingsUI_.websiteExtensionID = id;
+            settingsUI_.revealWebsiteExtension = true;
+            resetWebsitePolicyControls();
+            setSettingsTab(3);
+        };
+        if (ev.type == InputEvent::MouseMove || ev.type == InputEvent::PointerLeave ||
+            ev.type == InputEvent::Scroll || ev.type == InputEvent::Cancel || ev.type == InputEvent::FocusLost) {
+            const bool inside = inBody && ev.type == InputEvent::MouseMove;
+            for (const auto& row : state->rows) {
+                auto& f = state->feedback[row.command];
+                const bool hovered = inside && row.field.contains(point) && state->bindings.contains(row.command);
+                const bool clear = inside && row.clear.contains(point) && state->bindings.contains(row.command) &&
+                                   !state->bindings.at(row.command).empty();
+                if (hovered != f.hovered) f.hover.animateTo(hovered, {.13f, Animation::easeOut()}, prefersReducedMotion());
+                if (clear != f.clearHovered) f.clear.animateTo(clear, {.13f, Animation::easeOut()}, prefersReducedMotion());
+                f.hovered = hovered;
+                f.clearHovered = clear;
+            }
+        }
+        settingsUI_.extRestoreBtn.config.onClick = [this, state] {
+            Bindings reset;
+            for (const auto& row : state->rows) {
+                auto current = state->bindings.find(row.command);
+                if (current != state->bindings.end() &&
+                    formatShortcutDisplay(current->second) != formatShortcutDisplay(row.defaultKey))
+                    reset.emplace_back(row.command, row.defaultKey);
+            }
+            if (!reset.empty()) syncExtensionDetails(state, profile_, {}, std::move(reset));
+        };
+        if (!state->recording.empty() && ev.type == InputEvent::KeyDown) {
+            if (ev.keyCode == KeyCode::Escape) state->record({}, prefersReducedMotion());
+            else {
+                auto key = shortcutFromKey(ev);
+                if (!key.empty() || ev.keyCode == KeyCode::Backspace || ev.keyCode == KeyCode::ForwardDelete) {
+                    syncExtensionDetails(state, profile_, {}, {{state->recording, key}});
+                    state->record({}, prefersReducedMotion());
+                }
+            }
+            return true;
+        }
+        if (inBody && !state->pending && ev.type == InputEvent::MouseDown) {
+            for (const auto& row : state->rows) {
+                if (!state->bindings.contains(row.command)) continue;
+                if (row.field.contains(point)) { state->record(row.command, prefersReducedMotion()); return true; }
+                if (row.clear.contains(point) && !state->bindings.at(row.command).empty()) {
+                    state->pressed = row.command;
+                    return true;
+                }
+            }
+        }
+        if (!state->pressed.empty() && ev.type == InputEvent::MouseUp) {
+            for (const auto& row : state->rows)
+                if (inBody && row.command == state->pressed && row.clear.contains(point))
+                    syncExtensionDetails(state, profile_, {}, {{row.command, ""}});
+            state->pressed.clear();
+            return true;
+        }
+        if (inBody || ev.type != InputEvent::MouseDown) {
+            for (auto* button : {&settingsUI_.extProfilesBtn, &settingsUI_.extWebsitesBtn, &settingsUI_.extRestoreBtn})
+                if (button->frame.w > 0 && button->input(ev)) return true;
+        }
         settingsUI_.extPrivateCheck.onChange = [this, ext](bool allowed) {
-            const bool isDescribed = std::filesystem::exists(std::filesystem::path(ext.path) / "safarium-described-extension.json");
+            const bool isDescribed = isDescribedExtension(ext);
             if (!ext.supportsPrivate && !isDescribed) return;
             if (!profile_->pendingExtensionChanges.insert(ext.id).second) return;
             if (allowed && isDescribed && !ext.supportsPrivate) {
@@ -238,7 +416,7 @@ bool SafariumApp::extensionSettingsInput(const InputEvent& ev) {
                 });
         };
         if (settingsUI_.extPrivateCheck.frame.w > 0 &&
-            (ev.type != InputEvent::MouseDown || extensionDetailScroll_.frame.contains(point)) &&
+            (ev.type != InputEvent::MouseDown || inBody) &&
             settingsUI_.extPrivateCheck.input(ev)) return true;
     }
 
@@ -281,6 +459,8 @@ bool SafariumApp::extensionSettingsInput(const InputEvent& ev) {
         }
         if (settingsSelectedExtID_ != id) extensionDetailScroll_.scrollTo({});
         settingsSelectedExtID_ = id;
+        settingsSelectedExtIdx_ = int(std::find_if(exts.begin(), exts.end(),
+            [&](const auto& entry) { return entry.id == id; }) - exts.begin());
         return true;
     }
     return false;
@@ -330,7 +510,9 @@ void SafariumApp::drawExtensionSettingsPane(const ElementContext& ctx, DrawList&
     extensionSettingsScroll_.frame = {left.x + 6.f, left.y + 51.f, left.w - 12.f, left.h - 57.f};
     extensionSettingsScroll_.showsIndicators = true;
     extensionSettingsRows_.clear();
-    extensionUninstallRect_ = extensionClearStorageRect_ = extensionPrivateRect_ = extensionEditRect_ = {};
+    settingsUI_.extProfilesBtn.frame = {};
+    settingsUI_.extWebsitesBtn.frame = {};
+    settingsUI_.extRestoreBtn.frame = {};
     settingsUI_.extUninstallBtn.frame = {};
     settingsUI_.extClearStorageBtn.frame = {};
     settingsUI_.extEditBtn.frame = {};
@@ -341,6 +523,7 @@ void SafariumApp::drawExtensionSettingsPane(const ElementContext& ctx, DrawList&
     auto selected = std::find_if(exts.begin(), exts.end(),
                                  [&](const auto& ext) { return ext.id == settingsSelectedExtID_; });
     if (selected == exts.end()) {
+        extensionDetailScroll_.scrollTo({});
         selected = exts.begin();
         settingsSelectedExtID_ = selected == exts.end() ? "" : selected->id;
     }
@@ -408,159 +591,282 @@ void SafariumApp::drawExtensionSettingsPane(const ElementContext& ctx, DrawList&
     extensionSettingsScroll_.content = {};
 
     if (selected == exts.end()) {
+        settingsUI_.extDetails.reset();
         text("Select an extension to view details and permissions.",
              right.center().x, right.center().y, 13.f, FontWeight::Regular, tc.textSecondary, 1);
         return;
     }
 
     const auto& ext = *selected;
-    Rect artwork{right.x + 18.f, right.y + 16.f, 46.f, 46.f};
-    icon(ext, artwork, 11.f);
-    const float contentX = artwork.right() + 14.f;
-    const float endX = right.right() - 16.f;
-    const float textW = std::max(80.f, endX - contentX);
-
-    // Inline Title + Version/Author (exact Swift lines 1883-1897)
-    const float nameW = rendererRef_ ? rendererRef_->measureTextWidth(ext.name, 14.f, FontWeight::Bold)
-                                     : float(ext.name.size()) * 8.f;
-    text(ext.name, contentX, right.y + 23.f, 14.f, FontWeight::Bold, tc.textPrimary, 0,
-         {contentX, right.y + 10.f, textW, 26.f});
-    std::string version = ext.version + (ext.author.empty() ? "" : " from " + ext.author);
-    if (contentX + nameW + 8.f < endX - 24.f) {
-        text(version, contentX + nameW + 8.f, right.y + 23.5f, 12.5f, FontWeight::Regular, tc.textSecondary, 0,
-             {contentX + nameW + 8.f, right.y + 10.f, endX - (contentX + nameW + 8.f), 26.f});
-    }
-
-    auto wrap = [&](std::string value, float maxWidth, float size, FontWeight weight) {
+    const bool described = isDescribedExtension(ext);
+    auto state = extensionDetailsFor(ext.id);
+    state->rows.clear();
+    auto width = [&](const std::string& value, float size, FontWeight weight = FontWeight::Regular) {
+        return rendererRef_ ? rendererRef_->measureTextWidth(value, size, weight) : float(value.size()) * size * .55f;
+    };
+    auto wrap = [&](const std::string& value, float maxWidth, float size,
+                    FontWeight weight = FontWeight::Regular, size_t limit = 0) {
         std::vector<std::string> lines;
-        while (!value.empty()) {
-            size_t n = value.size();
-            while (rendererRef_ && n > 1 && rendererRef_->measureTextWidth(value.substr(0, n), size, weight) > maxWidth) {
-                auto space = value.rfind(' ', n - 1);
-                if (space == std::string::npos || !space) break;
-                n = space;
+        std::istringstream words(value);
+        std::string line, word;
+        while (words >> word) {
+            if (!line.empty() && width(line + " " + word, size, weight) > maxWidth) {
+                if (limit && lines.size() + 1 == limit) {
+                    line += "…";
+                    break;
+                }
+                lines.push_back(std::move(line));
+                line.clear();
             }
-            lines.push_back(value.substr(0, n));
-            value.erase(0, std::min(value.size(), n + (n < value.size() && value[n] == ' ' ? 1u : 0u)));
+            if (!line.empty()) line += " ";
+            line += word;
         }
+        if (!line.empty()) lines.push_back(std::move(line));
         return lines;
     };
 
-    std::string desc = ext.description.empty() ? "Installed browser extension." : ext.description;
-    auto descLines = wrap(desc, textW, 12.5f, FontWeight::Regular);
-    if (descLines.size() > 3) descLines.resize(3);
-    float y = right.y + 42.f;
-    for (const auto& line : descLines) {
-        text(line, contentX, y, 12.5f, FontWeight::Regular, tc.textPrimary, 0, {contentX, y - 9.f, textW, 18.f});
-        y += 16.f;
+    // Keep identity and actions pinned while the permissions and shortcut list scroll.
+    const Rect artwork{right.x + 16, right.y + 15, 48, 48};
+    if (described && !images_.contains("ext_ico:" + ext.id)) {
+        rect(artwork, 11, Vec4::hex(0x008aff));
+        icon(ext, artwork, 11, 1, Vec4::hex(0xffffff));
+    } else {
+        icon(ext, artwork, 11);
     }
-
-    // Native macOS 27 .glass capsule buttons aligned with title/description (exact Swift lines 1909-2031)
-    const float btnY = std::max(artwork.bottom() - 20.f, y + 6.f);
-    const float uninstallW = extBtnWidth(rendererRef_, "Uninstall", 82.f);
-    const float clearW = extBtnWidth(rendererRef_, "Clear Storage…", 122.f);
-    extensionUninstallRect_ = {contentX, btnY, uninstallW, 24.f};
-    extensionClearStorageRect_ = {extensionUninstallRect_.right() + 10.f, btnY, clearW, 24.f};
-
-    configureGlassCapsuleButton(settingsUI_.extUninstallBtn, "Uninstall");
-    settingsUI_.extUninstallBtn.frame = extensionUninstallRect_;
-    settingsUI_.extUninstallBtn.draw(ctx, out);
-
-    configureGlassCapsuleButton(settingsUI_.extClearStorageBtn, "Clear Storage…");
-    settingsUI_.extClearStorageBtn.frame = extensionClearStorageRect_;
-    settingsUI_.extClearStorageBtn.draw(ctx, out);
-
-    const float divY = extensionUninstallRect_.bottom() + 14.f;
-    rect({right.x + 12.f, divY, right.w - 24.f, 1.f}, 0.f, tc.separator);
-
-    extensionDetailScroll_.frame = {right.x + 18.f, divY + 1.f, right.w - 36.f,
-                                    std::max(1.f, right.bottom() - 8.f - (divY + 1.f))};
+    const float x = artwork.right() + 15;
+    const float textW = right.right() - x - 16;
+    float y = right.y + 23;
+    auto headerLine = [&](const std::string& label, float size, FontWeight weight, Vec4 color, float indent = 0.f) {
+        const float available = textW - indent;
+        text(rendererRef_ ? rendererRef_->fitText(label, available, size, weight) : label,
+             x + indent, y, size, weight, color, 0, {x + indent, y - 10, available, 20});
+    };
+    headerLine(ext.name, 14, FontWeight::Bold, tc.textPrimary);
+    if (!described) {
+        std::string metadata = ext.version;
+        if (!ext.author.empty()) metadata += (metadata.empty() ? "from " : " from ") + ext.author;
+        if (!metadata.empty()) {
+            float indent = width(ext.name, 14, FontWeight::Bold) + 5;
+            if (indent + width(metadata, 12) > textW) {
+                indent = 0;
+                y += 17;
+            }
+            headerLine(metadata, 12, FontWeight::Regular, tc.textSecondary, indent);
+        }
+    }
+    y += 20;
+    for (const auto& line : wrap(ext.description, textW, 13, FontWeight::Regular, 3)) {
+        headerLine(line, 13, FontWeight::Regular, tc.textPrimary);
+        y += 16;
+    }
+    if (described) {
+        if (auto date = extensionCreationDate(ext.installedAt); !date.empty()) {
+            y += 3;
+            headerLine(date, 11.5f, FontWeight::Regular, tc.textSecondary);
+            y += 16;
+        }
+    }
+    const float btnY = std::max(artwork.bottom() - 12, y + 3);
+    auto headerButton = [&](GlassButton& button, const std::string& label, float left, bool destructive = false) {
+        configureGlassCapsuleButton(button, label);
+        button.config.labelColor = destructive ? Vec4::hex(0xff3b30) : tc.textPrimary;
+        if (destructive) {
+            button.config.glass.variant = GlassVariant::Tinted;
+            button.config.glass.tintColor = Vec4::hex(0xff3b30, .20f);
+            button.drawOverlay = {};
+        }
+        button.frame = {left, btnY, extBtnWidth(rendererRef_, label, 54), 25};
+        button.setEnabled(!profile_->pendingExtensionChanges.contains(ext.id));
+        button.draw(ctx, out);
+        return button.frame.right() + 8;
+    };
+    if (described) {
+        const float next = headerButton(settingsUI_.extEditBtn, "Edit", x);
+        headerButton(settingsUI_.extUninstallBtn, "Delete", next, true);
+    } else {
+        const float next = headerButton(settingsUI_.extUninstallBtn, "Uninstall", x);
+        headerButton(settingsUI_.extClearStorageBtn, "Clear Storage…", next);
+    }
+    const float divider = btnY + 37;
+    rect({right.x, divider, right.w, 1}, 0, tc.separator);
+    const Rect body{right.x + 15, divider + 1, right.w - 30, std::max(1.f, right.bottom() - divider - 9)};
+    extensionDetailScroll_.frame = body;
     extensionDetailScroll_.showsIndicators = true;
 
-    const bool described = fs::is_regular_file(
-        fs::path(std::u8string(ext.path.begin(), ext.path.end())) / DescribedExtensionDraft::metadataFilename);
-    auto headline = wrap(ext.permissionHeadline, std::max(120.f, extensionDetailScroll_.frame.w - 74.f),
-                         12.5f, FontWeight::Semibold);
-    auto details = wrap(ext.permissionDetail, std::max(120.f, extensionDetailScroll_.frame.w - 74.f),
-                        12.f, FontWeight::Regular);
-    const float warningH = 28.f + 15.f * float(headline.size() + details.size());
-
-    const auto& shortcuts = ext.shortcuts;
-    extensionDetailScroll_.contentSize = {extensionDetailScroll_.frame.w,
-                                          106.f + (described ? 34.f : 0.f) + warningH +
-                                          (shortcuts.empty() ? 0.f : 38.f + 28.f * float(shortcuts.size()))};
-
-    extensionDetailScroll_.content = [&](const ElementContext&, DrawList&, Rect content, ControlState) {
-        const Vec4 detailClip{extensionDetailScroll_.frame.x, extensionDetailScroll_.frame.y,
-                              extensionDetailScroll_.frame.w, extensionDetailScroll_.frame.h};
-        float cursor = content.y + 14.f;
-        text("Private Browsing:", content.x, cursor, 12.5f, FontWeight::Regular, tc.textPrimary, 0, detailClip);
-        extensionPrivateRect_ = {content.x + 16.f, cursor + 12.f, content.w - 16.f, 22.f};
-        settingsUI_.extPrivateCheck.overlay = true;
-        settingsUI_.extPrivateCheck.config.animate = !prefersReducedMotion();
-        settingsUI_.extPrivateCheck.config.labelFontSize = 12.5f;
-        settingsUI_.extPrivateCheck.label = "Allow in Private Browsing";
-        settingsUI_.extPrivateCheck.frame = extensionPrivateRect_;
-        settingsUI_.extPrivateCheck.setEnabled(ext.supportsPrivate || described);
-        settingsUI_.extPrivateCheck.setChecked(ext.allowInPrivate, false);
-        settingsUI_.extPrivateCheck.draw(ctx, out, detailClip);
-
-        cursor += 52.f;
-        text("Permissions:", content.x, cursor, 12.5f, FontWeight::Regular, tc.textPrimary, 0, detailClip);
-        cursor += 16.f;
-        if (described) {
-            const float editW = extBtnWidth(rendererRef_, "Edit Extension…", 126.f);
-            extensionEditRect_ = {content.x, cursor, editW, 24.f};
-            configureGlassCapsuleButton(settingsUI_.extEditBtn, "Edit Extension…");
-            settingsUI_.extEditBtn.frame = extensionEditRect_;
-            settingsUI_.extEditBtn.draw(ctx, out, detailClip);
-            cursor += 34.f;
-        }
-        Rect warning{content.x, cursor, content.w - 2.f, warningH};
-        auto ink = ext.hasBroadWebAccess
-            ? (ctx.darkMode ? Vec4::rgba(.98f, .89f, .62f, 1.f) : Vec4::rgba(.345f, .275f, .067f, 1.f))
-            : tc.textPrimary;
-        auto detailInk = ext.hasBroadWebAccess ? ink : tc.textSecondary;
-        if (ext.hasBroadWebAccess) detailInk.w *= ctx.darkMode ? .84f : .90f;
-        Vec4 fill = ext.hasBroadWebAccess
-            ? (ctx.darkMode ? Vec4::rgba(.36f, .28f, .08f, .55f) : Vec4::rgba(.992f, .945f, .776f, .92f))
-            : (ctx.darkMode ? Vec4::hex(0xffffff, .07f) : Vec4::hex(0, .04f));
-        Vec4 border = ext.hasBroadWebAccess
-            ? (ctx.darkMode ? Vec4::rgba(.96f, .80f, .36f, .25f) : Vec4::rgba(.82f, .68f, .24f, .35f))
-            : tc.separator;
-        out.uiOverlayRects.push_back(makeRectCmd(ctx, warning, 11.f, fill, border, .5f, {}, 0, 0, detailClip));
-        text(ext.hasBroadWebAccess ? "sf:hand.raised.fill" : "sf:checkmark.shield.fill",
-             warning.x + 29.f, warning.center().y, 24.f, FontWeight::Regular,
-             ext.hasBroadWebAccess ? ink : tc.textSecondary, 1, detailClip);
-        float lineY = warning.y + 18.f;
-        for (const auto& line : headline) {
-            text(line, warning.x + 56.f, lineY, 12.5f, FontWeight::Semibold, ink, 0, detailClip);
-            lineY += 15.f;
-        }
-        lineY += 4.f;
-        for (const auto& line : details) {
-            text(line, warning.x + 56.f, lineY, 12.f, FontWeight::Regular, detailInk, 0, detailClip);
-            lineY += 15.f;
-        }
-        cursor = warning.bottom() + 20.f;
-        if (!shortcuts.empty()) {
-            text("Shortcuts", content.x, cursor, 12.5f, FontWeight::Semibold, tc.textPrimary, 0, detailClip);
-            cursor += 16.f;
-            for (const auto& [label, rawKey] : shortcuts) {
-                const auto key = formatShortcutDisplay(rawKey);
-                float w = std::max(56.f, rendererRef_ ? rendererRef_->measureTextWidth(key, 12.f, FontWeight::Medium) + 16.f : 56.f);
-                Rect badge{content.right() - w - 2.f, cursor, w, 22.f};
-                out.uiOverlayRects.push_back(makeRectCmd(ctx, badge, 6.f,
-                    ctx.darkMode ? Vec4::hex(0xffffff, .08f) : Vec4::hex(0, .045f),
-                    ctx.darkMode ? Vec4::hex(0xffffff, .14f) : Vec4::hex(0, .10f), .5f, {}, 0, 0, detailClip));
-                text(key, badge.center().x, badge.center().y, 12.f, FontWeight::Medium, tc.textPrimary, 1, detailClip);
-                const float labelWidth = std::max(1.f, badge.x - content.x - 12.f);
-                text(rendererRef_ ? fitToolbarLabel(*rendererRef_, label, labelWidth) : label,
-                     content.x, badge.center().y, 12.5f, FontWeight::Regular, tc.textPrimary, 0,
-                     {content.x, detailClip.y, labelWidth, detailClip.w});
-                cursor += 28.f;
+    const auto& profiles = profile_->profiles;
+    std::vector<std::string> profileLines;
+    std::vector<std::pair<size_t, std::string>> profileNames;
+    if (profiles.isEnabled()) {
+        std::vector<std::string> names;
+        for (const auto& profile : profiles.profiles())
+            if (ext.enabled && profiles.isExtensionEnabled(profile.id, ext.id)) names.push_back(profile.name);
+        std::string summary = "“" + ext.name + "” is ";
+        if (names.empty()) summary += "inactive in all profiles.";
+        else {
+            summary += "active in the ";
+            for (size_t i = 0; i < names.size(); ++i) {
+                if (i) summary += i + 1 == names.size() ? " and " : ", ";
+                profileNames.emplace_back(summary.size(), names[i]);
+                summary += names[i];
             }
+            summary += names.size() == 1 ? " profile." : " profiles.";
         }
+        profileLines = wrap(summary, body.w - 16, 12.5f);
+    }
+    const auto headline = wrap(ext.permissionHeadline, body.w - 76, 13, FontWeight::Bold);
+    const auto details = wrap(ext.permissionDetail, body.w - 76, 12.5f);
+    const float warningH = 34 + 16 * float(headline.size()) + 15 * float(details.size());
+    const bool siteAccess = described || ext.hasBroadWebAccess;
+    const auto hint = wrap(state->available && state->access.empty() ? "This extension does not offer website access controls."
+                         : state->access == "ON_CLICK" ? "This extension can access a website when you click its toolbar button."
+                         : state->access == "ON_SPECIFIC_SITES" ? "This extension can access selected websites."
+                         : "You can change which websites this extension can access.", body.w, 12.5f);
+
+    // Reserve a column even for commands with no suggested binding.
+    std::vector<ExtensionShortcut> shortcuts = ext.shortcuts;
+    if (described && shortcuts.empty()) shortcuts.push_back({ext.name, {}, "_execute_action"});
+    float labelW = 0, keyW = 76;
+    bool modified = false;
+    for (const auto& [label, key, command] : shortcuts) {
+        auto it = state->bindings.find(command);
+        const auto display = formatShortcutDisplay(it == state->bindings.end() ? key : it->second);
+        modified |= display != formatShortcutDisplay(key);
+        keyW = std::max(keyW, std::ceil(width(display, 12, FontWeight::Medium)) + 20);
+        labelW = std::max(labelW, width(label, 12.5f));
+    }
+    keyW = std::min(keyW, body.w * .4f);
+    labelW = std::min(labelW, body.w - keyW - 56);
+
+    // All offsets are relative to the top of the scrolling content.
+    const float privateY = 23 + (profileLines.empty() ? 0 : 73 + 16 * float(profileLines.size()));
+    const float permissionsY = privateY + 54;
+    const float cardY = permissionsY + 22;
+    const float hintY = cardY + warningH + 24;
+    const float websitesY = hintY + 16 * float(hint.size());
+    const float shortcutsY = siteAccess ? websitesY + 50 : hintY;
+    const float rowsY = shortcutsY + 31;
+    const float footerY = rowsY + 27 * float(shortcuts.size()) + 7;
+    const float bottom = !shortcuts.empty() ? footerY + 24 : siteAccess ? websitesY + 24 : cardY + warningH;
+    extensionDetailScroll_.contentSize = {body.w, bottom + 18};
+    extensionDetailScroll_.content = [&](const ElementContext&, DrawList&, Rect content, ControlState) {
+        const Vec4 clip{body.x, body.y, body.w, body.h};
+        const float left = content.x, top = content.y;
+        auto bodyText = [&](const std::string& value, float indent, float offset, Vec4 color,
+                            FontWeight weight = FontWeight::Regular, float size = 12.5f) {
+            text(value, left + indent, top + offset, size, weight, color, 0, clip);
+        };
+        auto bodyButton = [&](GlassButton& button, const std::string& label, float indent, float offset) {
+            configureGlassCapsuleButton(button, label);
+            button.frame = {left + indent, top + offset, extBtnWidth(rendererRef_, label), 24};
+            button.draw(ctx, out, clip);
+        };
+        if (!profileLines.empty()) {
+            bodyText("Profiles:", 0, 23, tc.textPrimary);
+            float offset = 46;
+            size_t start = 0;
+            for (const auto& line : profileLines) {
+                size_t last = 0;
+                auto span = [&](size_t end, Vec4 color) {
+                    if (end > last) bodyText(line.substr(last, end - last), 15 + width(line.substr(0, last), 12.5f), offset, color);
+                    last = end;
+                };
+                for (const auto& [pos, name] : profileNames) {
+                    if (pos >= start + line.size()) break;
+                    if (pos + name.size() <= start) continue;
+                    span(pos > start ? pos - start : 0, tc.textSecondary);
+                    span(std::min(line.size(), pos + name.size() - start), tc.textPrimary);
+                }
+                span(line.size(), tc.textSecondary);
+                start += line.size() + 1;
+                offset += 16;
+            }
+            bodyButton(settingsUI_.extProfilesBtn, "Manage Profiles…", 15, offset + 5);
+        }
+        bodyText("Private Browsing:", 0, privateY, tc.textPrimary);
+        auto& check = settingsUI_.extPrivateCheck;
+        check.overlay = true;
+        check.config.animate = !prefersReducedMotion();
+        check.config.labelFontSize = 12.5f;
+        check.label = "Allow in Private Browsing";
+        check.frame = {left + 15, top + privateY + 11, body.w - 15, 22};
+        check.setEnabled((ext.supportsPrivate || described) && !profile_->pendingExtensionChanges.contains(ext.id));
+        check.setChecked(ext.allowInPrivate, false);
+        check.draw(ctx, out, clip);
+
+        bodyText("Permissions:", 0, permissionsY, tc.textPrimary);
+        const Rect warning{left, top + cardY, body.w, warningH};
+        const auto ink = ext.hasBroadWebAccess
+            ? (ctx.darkMode ? Vec4::hex(0xffe5a0) : Vec4::hex(0x605324)) : tc.textPrimary;
+        const auto fill = ext.hasBroadWebAccess
+            ? (ctx.darkMode ? Vec4::hex(0x755716, .6f) : Vec4::hex(0xfbefb7, .95f))
+            : (ctx.darkMode ? Vec4::hex(0xffffff, .07f) : Vec4::hex(0, .04f));
+        out.uiOverlayRects.push_back(makeRectCmd(ctx, warning, 11, fill, {}, 0, {}, 0, 0, clip));
+        text(ext.hasBroadWebAccess ? "sf:hand.raised.fill" : "sf:checkmark.shield.fill",
+             left + 32, warning.center().y, 32, FontWeight::Regular, ink, 1, clip);
+        float offset = cardY + 23;
+        for (const auto& line : headline) {
+            bodyText(line, 60, offset, ink, FontWeight::Bold, 13);
+            offset += 16;
+        }
+        offset += 4;
+        for (const auto& line : details) {
+            bodyText(line, 60, offset, ext.hasBroadWebAccess ? ink : tc.textSecondary);
+            offset += 15;
+        }
+        if (siteAccess) {
+            offset = hintY;
+            for (const auto& line : hint) {
+                bodyText(line, 0, offset, tc.textPrimary);
+                offset += 16;
+            }
+            settingsUI_.extWebsitesBtn.setEnabled(true);
+            bodyButton(settingsUI_.extWebsitesBtn, "Edit Websites…", 0, websitesY);
+        }
+        if (shortcuts.empty()) return;
+        bodyText("•", 3, shortcutsY, tc.textPrimary, FontWeight::Bold);
+        bodyText("Shortcuts", 15, shortcutsY, tc.textPrimary, FontWeight::Bold);
+        bodyText("Offers keyboard shortcuts:", 15, shortcutsY + 20, tc.textSecondary);
+        offset = rowsY;
+        for (const auto& [label, defaultKey, command] : shortcuts) {
+            auto it = state->bindings.find(command);
+            const auto& feedback = state->feedback[command];
+            const float focus = feedback.focus.value();
+            const auto key = formatShortcutDisplay(it == state->bindings.end() ? defaultKey : it->second);
+            const Rect badge{left + 18 + labelW + 9, top + offset, keyW, 22};
+            const Rect clear{badge.right() + 2, badge.y, 18, badge.h};
+            state->rows.push_back({badge, clear, command, defaultKey});
+            auto color = tc.textSecondary;
+            if (key.empty() || state->pending) color.w *= .55f;
+            else color.w += (1.f - color.w) * feedback.clear.value();
+            const float size = state->pressed == command ? 10.5f : 12.f + feedback.clear.value();
+            text("sf:xmark.circle.fill", clear.center().x, clear.center().y, size, FontWeight::Regular, color, 1, clip);
+            auto border = tc.separator;
+            border.w += .16f * feedback.hover.value();
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, badge, 6,
+                ctx.darkMode ? Vec4::hex(0xffffff, .08f) : Vec4::hex(0xffffff, .42f),
+                border, .75f, {}, 0, 0, clip));
+            if (focus > 0) {
+                auto ring = tc.accentBlue;
+                ring.w *= .42f * focus;
+                out.uiOverlayRects.push_back(makeRectCmd(ctx, badge.inset(-1.5f, -1.5f), 7.5f, {},
+                    ring, 2.f, {}, 0, 0, clip));
+            }
+            const auto fieldText = [&](const std::string& value, float opacity, Vec4 ink) {
+                if (value.empty() || opacity <= 0) return;
+                ink.w *= opacity;
+                const auto fitted = rendererRef_ ? rendererRef_->fitText(value, badge.w - 16, 12, FontWeight::Medium) : value;
+                text(fitted, badge.x + 8, badge.center().y, 12, FontWeight::Medium, ink, 0,
+                     {badge.x + 4, badge.y + 1, badge.w - 8, badge.h - 2});
+            };
+            fieldText(key, 1 - 2 * focus, tc.textPrimary);
+            fieldText("Type…", 2 * focus - 1, tc.textSecondary);
+            text(rendererRef_ ? rendererRef_->fitText(label, labelW + 1, 12.5f, FontWeight::Regular) : label,
+                 left + 18, badge.center().y, 12.5f, FontWeight::Regular, tc.textPrimary, 0,
+                 {left + 18, clip.y, labelW + 2, clip.w});
+            offset += 27;
+        }
+        settingsUI_.extRestoreBtn.setEnabled(modified && !state->pending);
+        bodyButton(settingsUI_.extRestoreBtn, "Restore Default Shortcuts", 15, footerY);
     };
     extensionDetailScroll_.draw(ctx, out);
     extensionDetailScroll_.content = {};
@@ -595,14 +901,15 @@ void SafariumApp::openDescribedDraft(DescribedExtensionDraft draft, std::string 
     describedChange_.overlay = true;
     describedChange_.config.wrap = true;
     describedChange_.config.cornerRadius = 18.f;
-    describedChange_.config.useGlassSurface = true;
-    describedChange_.config.padX = 14.f;
+    describedChange_.config.useGlassSurface = false;
+    describedChange_.config.fillColor = Vec4{};
+    describedChange_.config.padX = 10.f;
     describedChange_.config.padY = 9.f;
     describedChange_.config.fontSize = 13.f;
     describedChange_.config.lineHeight = 18.f;
     describedChange_.config.borderWidth = 0.75f;
     describedChange_.config.focusBorderWidth = 1.5f;
-    describedChange_.config.showFocusRing = false;
+    describedChange_.config.showFocusRing = true;
     describedChange_.placeholder = "Describe a change…";
     describedName_.setText(describedEditorDraft_->plan.name);
     describedName_.alignment = TextEditState::Alignment::Center;
@@ -614,8 +921,20 @@ void SafariumApp::openDescribedDraft(DescribedExtensionDraft draft, std::string 
     for (size_t i = 0; i < describedSiteControls_.size(); ++i) {
         auto& popup = describedSiteControls_[i];
         configureSettingsPopup(popup);
-        popup.config.fontSize = 12.f;
-        popup.glassStyle = lg::GlassStyleOverride{.variant = lg::GlassVariant::ControlPill};
+        popup.config.fontSize = 13.f;
+        popup.config.padX = 7.f;
+        popup.hitTest = [this](Rect r, Vec2 p) {
+            return describedEditorScroll_.frame.contains(p) && r.contains(p);
+        };
+        popup.drawBackground = [](const ElementContext&, DrawList&, Rect, ControlState) {};
+        popup.drawIndicator = [](const ElementContext& c, DrawList& dl, Rect arrow, ControlState state) {
+            auto center = arrow.center();
+            const float opacity = state.pressed ? .16f : state.hovered ? .10f : .055f;
+            dl.uiOverlayRects.push_back(makeRectCmd(c, {center.x-15, center.y-15, 30, 30}, 15,
+                Vec4::hex(c.darkMode ? 0xffffff : 0, opacity)));
+            putTextCmd(c, dl, "sf:chevron.up.chevron.down", center.x, center.y, 11, FontWeight::Semibold,
+                       themeFor(c).textPrimary, 1, 2);
+        };
         popup.addItem("Allow", 1);
         popup.addItem("Deny", 2);
         const auto site = describedEditorDraft_->plan.sites[i];
@@ -626,32 +945,20 @@ void SafariumApp::openDescribedDraft(DescribedExtensionDraft draft, std::string 
             else describedEditorDraft_->allowedSites.erase(site);
         };
     }
-    auto styleEditorGlassButton = [](lg::GlassButton& btn, const std::string& label, int emphasis) {
-        // emphasis: 0 = regular glass, 1 = primary accent glass, 2 = destructive red glass
-        configureGlassCapsuleButton(btn, label, emphasis == 1, 30.f);
-        btn.config.fontSize = 13.f;
-        btn.config.fontWeight = lg::FontWeight::Medium;
-        btn.config.padX = 0.f;
-        if (emphasis == 2) {
-            btn.config.glass.variant = lg::GlassVariant::Tinted;
-            btn.config.glass.tintColor = Vec4::hex(0xff3b30, .22f);
-            btn.config.labelColor = Vec4::hex(0xff3b30);
-            btn.drawOverlay = {};
-        }
-    };
-    styleEditorGlassButton(settingsUI_.describedDeleteBtn, "Delete", 2);
-    settingsUI_.describedDeleteBtn.blur();
-    styleEditorGlassButton(settingsUI_.describedCancelBtn, "Cancel", 0);
-    settingsUI_.describedCancelBtn.blur();
-    styleEditorGlassButton(settingsUI_.describedSaveBtn, "Done", 1);
-    settingsUI_.describedSaveBtn.blur();
-    describedEditorSheet_.size = {410.f, 475.f};
+    auto& remove = settingsUI_.describedDeleteBtn;
+    configureGlassCapsuleButton(remove, "Delete", false, 28);
+    remove.config.glass.variant = GlassVariant::Tinted;
+    remove.config.glass.tintColor = Vec4::hex(0xff3b30, .22f);
+    remove.drawOverlay = {};
+    configureGlassCapsuleButton(settingsUI_.describedCancelBtn, "Cancel", false, 28);
+    configureGlassCapsuleButton(settingsUI_.describedSaveBtn, "Done", true, 28);
+    for (auto* button : {&remove, &settingsUI_.describedCancelBtn, &settingsUI_.describedSaveBtn}) {
+        button->config.padX = 0;
+        button->config.fontSize = 13;
+        button->blur();
+    }
+    describedEditorSheet_.margin = 12.f;
     describedEditorSheet_.drawGlassBacking = false;
-    describedEditorSheet_.verticalAlignment = 0.50f;
-    describedEditorSheet_.style.cornerRadius = 24.f;
-    describedEditorSheet_.style.shadowAlpha = .18f;
-    describedEditorSheet_.style.shadowBlur = 22.f;
-    describedEditorSheet_.style.shadowOffsetY = 8.f;
     describedEditorSheet_.dismissOnOutsideClick = false;
     describedEditorSheet_.open();
 }
@@ -787,10 +1094,13 @@ bool SafariumApp::describedEditorInput(const InputEvent& ev) {
         }
     }
     const auto point = Vec2{ev.x, ev.y};
-    if (ev.type == InputEvent::MouseDown && describedChange_.frame.contains(point)) {
-        describedNameFocused_ = false;
+    const bool insideBody = describedEditorScroll_.frame.contains(point);
+    if (ev.type == InputEvent::MouseDown) {
+        describedNameFocused_ = insideBody && describedNameRect_.contains(point);
+        if (!insideBody) describedChange_.blur();
     }
-    if (describedChange_.input(ev, time_)) return true;
+    if ((insideBody || (ev.type != InputEvent::MouseDown && ev.type != InputEvent::Scroll)) &&
+        describedChange_.input(ev, time_)) return true;
     for (auto& popup : describedSiteControls_) if (popup.input(ev, ctx)) return true;
 
     settingsUI_.describedCancelBtn.config.onClick = dismiss;
@@ -800,11 +1110,11 @@ bool SafariumApp::describedEditorInput(const InputEvent& ev) {
     if (!trimStr(describedName_.text).empty() && settingsUI_.describedSaveBtn.input(ev)) return true;
     if (settingsUI_.describedDeleteBtn.input(ev)) return true;
 
-    if (describedEditorScroll_.input(ev)) return true;
-
-    if (ev.type == InputEvent::KeyDown) {
-        if (describedNameFocused_) { describedName_.handleKey(ev, time_); return true; }
+    if (ev.type == InputEvent::KeyDown && describedNameFocused_) {
+        describedName_.handleKey(ev, time_);
+        return true;
     }
+    if (describedEditorScroll_.input(ev)) return true;
     if (ev.type == InputEvent::MouseMove && describedName_.mouseSelecting) {
         describedName_.handleMouseDrag(ev.x, time_);
         return true;
@@ -813,7 +1123,7 @@ bool SafariumApp::describedEditorInput(const InputEvent& ev) {
         describedName_.handleMouseUp();
     }
     if (ev.type == InputEvent::MouseDown) {
-        if (describedNameRect_.contains(point)) {
+        if (insideBody && describedNameRect_.contains(point)) {
             describedChange_.blur();
             describedNameFocused_ = true;
             describedName_.handleMouseDown(point.x, ev.clickCount, ev.shift, time_);
@@ -841,94 +1151,94 @@ void SafariumApp::drawDescribedEditor(const ElementContext& ctx, DrawList& out, 
     const bool busy = describedGeneration_ != nullptr || describedEditorSaveResult_ != nullptr;
     const bool hasChange = !trimStr(describedChange_.value()).empty();
     const bool nameValid = !trimStr(describedName_.text).empty();
-    describedEditorSheet_.margin = std::max(8.f, std::min(52.f, (ctx.vpH - describedEditorSheet_.size.y) * .5f));
-    describedEditorSheet_.style.fillColor = ctx.darkMode
-        ? Vec4::rgba(0.145f, 0.145f, 0.155f, 1.f)
-        : Vec4::rgba(0.985f, 0.985f, 0.985f, 1.f);
+    // Size the scrollable body from the text and site list. The actions stay
+    // outside the scroll view, even at the minimum browser window height.
+    const float width = std::min(360.f, ctx.vpW - 2 * describedEditorSheet_.margin);
+    const float column = std::max(1.f, width - 40.f);
+    const auto& plan = describedEditorDraft_->plan;
+    std::vector<std::string> lines;
+    std::string summary = plan.summary;
+    for (auto& ch : summary) if (ch == '\n' || ch == '\t' || ch == '\r') ch = ' ';
+    while (!summary.empty()) {
+        auto line = renderer.fitText(summary, column - 20, 13, FontWeight::Regular);
+        if (line == summary) { lines.push_back(line); break; }
+        if (line.ends_with("…")) line.resize(line.size() - std::string_view("…").size());
+        if (line.empty()) break;
+        auto end = summary.rfind(' ', line.size());
+        if (!end || end == std::string::npos) end = line.size();
+        lines.push_back(summary.substr(0, end));
+        summary.erase(0, summary.find_first_not_of(' ', end));
+    }
+    const auto rows = describedChange_.value().empty() ? 1 : std::clamp<size_t>(describedChange_.lineCount(), 1, 5);
+    const float changeH = 18.f * (1 + rows);
+    const float changeY = 226.f + 16.f * lines.size();
+    constexpr float rowHeight = 52.f, footerH = 69.f;
+    const float accessY = changeY + changeH + 40.f;
+    const float bodyHeight = accessY + rowHeight * plan.sites.size() + 20;
+    const float statusH = (busy || !describeError_.empty()) ? 30.f : 0.f;
+    describedEditorSheet_.size = {width, std::min(bodyHeight + footerH + statusH, 660.f)};
     describedEditorSheet_.content = [&](const ElementContext& c, DrawList& dl, Rect r, ControlState) {
-        // Sheet card fill, hairline border, elevation shadow, then child panel group so glass controls sample the card.
-        dl.uiOverlayRects.push_back(makeRectCmd(
-            c, r, 24.f,
-            c.darkMode ? Vec4::rgba(0.145f, 0.145f, 0.155f, 1.f) : Vec4::rgba(0.985f, 0.985f, 0.985f, 1.f),
-            c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .14f) : Vec4::rgba(0.f, 0.f, 0.f, .10f), .75f,
-            Vec4::rgba(0.f, 0.f, 0.f, c.darkMode ? .38f : .18f), 22.f, 8.f));
-        dl.beginOverlayGroup(DrawList::OverlayLayer::Panel);
-        const float footerDividerY = r.bottom() - 62.f;
-        const float footerBtnY = r.bottom() - 46.f;
-        float x = r.x + 24.f, w = r.w - 48.f;
-        const Rect icon{r.center().x - 38.f, r.y + 24.f, 76.f, 76.f};
-        dl.uiOverlayRects.push_back(makeRectCmd(c, icon, 19.f, Vec4::hex(0x5856d6)));
-        putTextCmd(c, dl, "sf:puzzlepiece.extension.fill", icon.center().x, icon.center().y,
-                   35.f, FontWeight::Medium, Vec4::hex(0xffffff), 1, 2);
-        describedNameRect_ = {x, icon.bottom() + 16.f, w, 44.f};
-        TextFieldConfig field;
-        field.useGlassSurface = true;
-        field.cornerRadius = 18.f;
-        field.padX = 14.f;
-        field.fontSize = 20.f;
-        field.fontWeight = FontWeight::Semibold;
-        field.showClearButton = false;
-        field.borderWidth = .75f;
-        field.focusBorderWidth = 1.5f;
-        field.borderColor = c.darkMode ? Vec4::hex(0xffffff, .12f) : Vec4::hex(0, .12f);
-        field.focusBorderColor = Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, .68f);
-        drawTextField(glassPress_.field(c, describedNameRect_), dl, renderer, tc, describedNameRect_, describedName_, "Extension name", describedNameFocused_ && !busy, {},
-                      -1, 12, -1, -1, 1, true, "", &field);
-        auto summary = describedEditorDraft_->plan.summary;
-        float y = describedNameRect_.bottom() + 16.f;
-        while (!summary.empty() && y < r.y + 236.f) {
-            size_t n = summary.size();
-            while (renderer.measureTextWidth(summary.substr(0, n), 13.f, FontWeight::Regular) > w) {
-                auto space = summary.rfind(' ', n - 1);
-                if (space == std::string::npos || !space) break;
-                n = space;
-            }
-            putTextCmd(c, dl, summary.substr(0, n), x, y, 13.f, FontWeight::Regular, tc.textSecondary, 0, 2);
-            summary.erase(0, std::min(summary.size(), n + (n < summary.size() && summary[n] == ' ' ? 1u : 0u)));
-            y += 17.f;
-        }
-        y += 6.f;
-        describedChange_.config.borderColor = c.darkMode ? Vec4::hex(0xffffff, .12f) : Vec4::hex(0, .12f);
-        describedChange_.config.focusBorderColor = Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, .68f);
-        size_t changeLines = 1;
-        {
-            const std::string val = describedChange_.value();
-            size_t pos = 0;
-            while (pos < val.size() && changeLines < 5) {
-                const size_t nl = val.find('\n', pos);
-                const std::string seg = val.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-                const float segW = renderer.measureTextWidth(seg, 13.f, FontWeight::Regular);
-                const size_t wrapped = std::max<size_t>(1, size_t(std::ceil(segW / std::max(40.f, w - 28.f))));
-                if (pos == 0) changeLines = wrapped;
-                else changeLines += wrapped;
-                if (nl == std::string::npos) break;
-                pos = nl + 1;
-            }
-            changeLines = std::clamp<size_t>(changeLines, 1, 5);
-        }
-        const float changeH = std::max(38.f, 18.f * float(changeLines) + 20.f);
-        describedChange_.frame = {x, y, w, changeH};
-        describedChange_.setEnabled(!busy);
-        describedChange_.draw(c, dl, renderer);
-        y += changeH + 16.f;
-        putTextCmd(c, dl, "Website Access", x, y, 14.f, FontWeight::Semibold, tc.textPrimary, 0, 2);
-        const float statusReserve = (busy || !describeError_.empty()) ? 26.f : 0.f;
-        const float accessHeight = 24.f + std::max(24.f, 33.f * float(describedSiteControls_.size()) - 9.f);
-        const Rect access{x, y + 13.f, w, std::min(accessHeight, std::max(28.f, footerDividerY - 12.f - statusReserve - y - 13.f))};
-        dl.uiOverlayRects.push_back(makeRectCmd(c, access, 10.f, c.darkMode ? Vec4::hex(0xffffff, .05f) : Vec4::hex(0, .05f)));
-        describedEditorScroll_.frame = access.inset(12.f, 12.f);
-        describedEditorScroll_.showsIndicators = true;
-        describedEditorScroll_.contentSize = {describedEditorScroll_.frame.w,
-                                              std::max(24.f, 33.f * float(describedSiteControls_.size()) - 9.f)};
+        const auto lineColor = Vec4::hex(c.darkMode ? 0xffffff : 0, c.darkMode ? .14f : .10f);
+        dl.uiOverlayRects.push_back(makeRectCmd(c, r, 26, Vec4::hex(c.darkMode ? 0x252527 : 0xffffff),
+            lineColor, .5f, Vec4::rgba(0,0,0,c.darkMode ? .4f : .22f), 28, 10));
+        const float footerDividerY = r.bottom() - footerH;
+        const float footerBtnY = footerDividerY + 20.f;
+        const float x = r.x + 20, w = r.w - 40;
+        describedEditorScroll_.frame = {r.x, r.y + 8, r.w, std::max(0.f, r.h - footerH - statusH - 8)};
+        describedEditorScroll_.contentSize = {r.w, bodyHeight - 8};
         describedEditorScroll_.content = [&](const ElementContext&, DrawList&, Rect body, ControlState) {
+            const float top = body.y - 8;
+            const Rect icon{r.center().x - 48, top + 32, 96, 96};
+            auto image = images_.find("ext_ico:" + describedEditorID_);
+            if (image != images_.end() && image->second) {
+                ImageStyle style;
+                style.layer = ImageLayer::Overlay;
+                style.radius = 23;
+                dl.drawImage(image->second, icon, style);
+            } else {
+                dl.uiOverlayRects.push_back(makeRectCmd(c, icon, 23, Vec4::hex(0x008aff)));
+                putTextCmd(c, dl, "sf:puzzlepiece.extension.fill", icon.center().x, icon.center().y,
+                           44, FontWeight::Medium, Vec4::hex(0xffffff), 1, 2);
+            }
+            describedNameRect_ = {x, icon.bottom() + 20, w, 46};
+            TextFieldConfig field;
+            field.useGlassSurface = false;
+            field.fillColor = Vec4{};
+            field.cornerRadius = 12;
+            field.padX = 10;
+            field.fontSize = 22;
+            field.fontWeight = FontWeight::Semibold;
+            field.showClearButton = false;
+            field.borderWidth = 1;
+            field.focusBorderWidth = 1.5f;
+            field.borderColor = lineColor;
+            field.focusBorderColor = tc.accentBlue;
+            drawTextField(c, dl, renderer, tc, describedNameRect_, describedName_, "Extension name",
+                          describedNameFocused_ && !busy, {}, -1, -1, -1, -1, 1, true, "", &field);
+            float lineY = describedNameRect_.bottom() + 24;
+            for (const auto& line : lines) {
+                putTextCmd(c, dl, line, x + 10, lineY, 13, FontWeight::Regular, tc.textPrimary, 0, 2);
+                lineY += 16;
+            }
+            describedChange_.frame = {x, top + changeY, w, changeH};
+            describedChange_.config.placeholderColor = Vec4::hex(c.darkMode ? 0xababaf : 0x808080);
+            describedChange_.config.borderColor = lineColor;
+            describedChange_.config.focusBorderColor = tc.accentBlue;
+            describedChange_.setEnabled(!busy);
+            describedChange_.draw(c, dl, renderer);
+            putTextCmd(c, dl, "Website Access", x + 10, top + accessY - 16, 13, FontWeight::Regular, tc.textPrimary, 0, 2);
+            const Rect access{x, top + accessY, w, rowHeight * plan.sites.size()};
+            dl.uiOverlayRects.push_back(makeRectCmd(c, access, 9,
+                Vec4::hex(c.darkMode ? 0xffffff : 0, c.darkMode ? .045f : .012f),
+                Vec4::hex(c.darkMode ? 0xffffff : 0, .045f), .75f));
             for (size_t i = 0; i < describedSiteControls_.size(); ++i) {
                 auto& popup = describedSiteControls_[i];
-                const float pw = settingsPopupContentWidth(popup, &renderer, 72.f, std::max(72.f, body.w * 0.45f));
-                popup.frame = {body.right() - pw, body.y + float(i) * 33.f, pw, 22.f};
-                const Rect label{body.x, popup.frame.y, std::max(0.f, body.w - pw - 12.f), 22.f};
-                putTextCmd(c, dl, DescribedExtension::displayLabel(describedEditorDraft_->plan.sites[i]),
-                           label.x, label.center().y, 13.f, FontWeight::Regular, tc.textPrimary, 0, 2,
-                           {label.x, label.y, label.w, label.h});
+                const float y = access.y + i * rowHeight;
+                if (i) dl.uiOverlayRects.push_back(makeRectCmd(c, {x + 10, y, w - 20, 1}, 0,
+                    Vec4::hex(c.darkMode ? 0xffffff : 0, .065f)));
+                popup.frame = {access.right() - 88, y + 10, 78, 32};
+                auto host = renderer.fitText(DescribedExtension::displayLabel(plan.sites[i]), w - 102, 13, FontWeight::Regular);
+                putTextCmd(c, dl, host, x + 10, y + rowHeight / 2, 13, FontWeight::Regular, tc.textPrimary, 0, 2);
                 if (!popup.isOpen()) popup.draw(c, dl, &renderer);
             }
         };
@@ -956,25 +1266,20 @@ void SafariumApp::drawDescribedEditor(const ElementContext& ctx, DrawList& out, 
                        Vec4::hex(0xff3b30), 0, 2, {x, footerDividerY - 28.f, w, 24.f});
         }
 
-        dl.uiOverlayRects.push_back(makeRectCmd(c, {r.x, footerDividerY, r.w, 1.f}, 0.f, tc.separator));
-        describedDeleteRect_ = {r.x + 16.f, footerBtnY, 76.f, 30.f};
-        const float saveWidth = hasChange ? 124.f : 74.f;
-        describedSaveRect_ = {r.right() - 16.f - saveWidth, footerBtnY, saveWidth, 30.f};
-        describedCancelRect_ = {describedSaveRect_.x - 86.f, footerBtnY, 76.f, 30.f};
+        dl.uiOverlayRects.push_back(makeRectCmd(c, {r.x, footerDividerY, r.w, 1}, 0, lineColor));
+        dl.beginOverlayGroup(DrawList::OverlayLayer::Panel);
+        describedDeleteRect_ = {x, footerBtnY, 70, 28};
+        const float saveWidth = hasChange ? 116.f : 70.f;
+        describedSaveRect_ = {r.right() - 20 - saveWidth, footerBtnY, saveWidth, 28};
+        describedCancelRect_ = {describedSaveRect_.x - 78, footerBtnY, 70, 28};
 
         settingsUI_.describedDeleteBtn.frame = describedDeleteRect_;
-        settingsUI_.describedDeleteBtn.config.labelColor = c.darkMode ? Vec4::hex(0xff453a) : Vec4::hex(0xff3b30);
+        settingsUI_.describedDeleteBtn.config.labelColor = c.darkMode ? Vec4::hex(0xff6961) : Vec4::hex(0xff3b30);
         settingsUI_.describedDeleteBtn.setEnabled(!busy);
         settingsUI_.describedCancelBtn.frame = describedCancelRect_;
         settingsUI_.describedCancelBtn.setEnabled(!busy || describedGeneration_ != nullptr);
         const bool saveEmph = !busy && nameValid;
-        const std::string saveLbl = hasChange ? "Build Changes" : "Done";
-        if (settingsUI_.describedSaveBtn.emphasized != saveEmph || settingsUI_.describedSaveBtn.config.label != saveLbl) {
-            configureGlassCapsuleButton(settingsUI_.describedSaveBtn, saveLbl, saveEmph, 30.f);
-            settingsUI_.describedSaveBtn.config.fontSize = 13.f;
-            settingsUI_.describedSaveBtn.config.fontWeight = FontWeight::Medium;
-            settingsUI_.describedSaveBtn.config.padX = 0.f;
-        }
+        settingsUI_.describedSaveBtn.config.label = hasChange ? "Build Changes" : "Done";
         settingsUI_.describedSaveBtn.frame = describedSaveRect_;
         settingsUI_.describedSaveBtn.setEnabled(saveEmph);
         settingsUI_.describedDeleteBtn.draw(c, dl);

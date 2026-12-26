@@ -21,6 +21,7 @@ float customizeWiggle(float seconds) {
 }
 constexpr auto regular = FontWeight::Regular;
 constexpr float longPressDelay = .35f;
+constexpr float compactTabLabelMinWidth = 84.f;
 constexpr float addressEditDuration = .155f;
 ToolbarButton symbol(std::string name, float size = 16) {
     ToolbarButton b;
@@ -1337,8 +1338,9 @@ BrowserToolbar::Hit BrowserToolbar::hit(Vec2 p) const {
         const bool badge = j == selected && !editor && !overviewActive && hiddenDistractingItemsCount_ > 0;
         auto ui = controls(r, editor, bool(tabs[j].pageIndicator),badge);
         if (!editor && closeOffsets_[j] > 0) ui.close = r.x + closeOffsets_[j];
-        if (j != selected && r.w < 84) ui.close = r.w >= 58 ? r.x + 12 : -100;
-        if (!standaloneAddress() && !overviewActive && tabs.size() > 1 && !tabs[j].pinned && std::abs(p.x - ui.close) < 9 && std::abs(p.y - 26) < 10)
+        if (!standaloneAddress() && !overviewActive && tabs.size() > 1 && !tabs[j].pinned &&
+            (j == selected || r.w >= compactTabLabelMinWidth) &&
+            std::abs(p.x - ui.close) < 9 && std::abs(p.y - 26) < 10)
             return {Part::Close, j};
         const bool typedAway = editor && (!addressCompletion.suffix.empty() || bool(addressCompletion.iconOverride) ||
                                           !addressCompletion.symbolOverride.empty() || edit_.text != editableAddress(tabs[j].address));
@@ -2143,20 +2145,20 @@ void BrowserToolbar::activate(Hit h) {
         if (preparePageMenu) preparePageMenu();
         if (!pageItems.empty()) {
             const auto previousStyle = menu_.style;
-            menu_.style.rowHeight = 26;
-            menu_.style.separatorHeight = 8;
-            menu_.style.popoverPadding = 6;
-            menu_.style.popoverPaddingY = 7;
-            menu_.style.separatorInset = 8;
-            menu_.style.separatorThickness = .5f;
-            menu_.style.selectionInsetY = 1;
-            menu_.style.selectionRadius = 7;
+            menu_.style.rowHeight = 28;
+            menu_.style.separatorHeight = 18;
+            menu_.style.popoverPadding = 16;
+            menu_.style.popoverPaddingY = 16;
+            menu_.style.separatorInset = 0;
+            menu_.style.separatorThickness = 1;
+            menu_.style.selectionInsetY = 0;
+            menu_.style.selectionRadius = 6;
             const bool hasIndicator = selected >= 0 && selected < int(tabs.size()) && bool(tabs[selected].pageIndicator);
             const bool hasBadge = !overviewActive && hiddenDistractingItemsCount_ > 0;
             const Rect r = visualTabRect(selected);
             const auto ui = controls(r, false, hasIndicator, hasBadge);
             const float anchorX = h.part == Part::DistractionBadge ? distractionBadgeX(ui, hasIndicator) : ui.page;
-            menu_.openPopover({std::floor(anchorX), 41}, pageItems, width_, height_, 244);
+            menu_.openPopover({std::floor(anchorX), 41}, pageItems, width_, height_, 264);
             menu_.style = previousStyle;
         } else {
             std::vector<ContextMenu::Item> pageFallback = {{"Reload Page", Reload}, {"Edit Address", Edit}, {"Copy Address", Copy}};
@@ -2594,7 +2596,8 @@ void BrowserToolbar::updateDrag() {
 void BrowserToolbar::dismissTabPreview() {
     if (pendingPreview_ >= 0) suppressedPreview_ = pendingPreview_;
     else if (previewTab_ >= 0) suppressedPreview_ = previewTab_;
-    previewTab_ = pendingPreview_ = -1;
+    else if (addressPreview_ >= 0) suppressedPreview_ = addressPreview_;
+    addressPreview_ = previewTab_ = pendingPreview_ = -1;
     previewDelay_ = previewExit_ = previewGlide_ = 0;
     previewPressed_ = false;
     previewFrame_ = {};
@@ -2620,21 +2623,42 @@ void BrowserToolbar::updateTabPreview(float dt) {
         return index >= 0 && index < int(tabs.size()) && index != selected &&
                !selection_.contains(index) && tabPreviewAnchor(index).w > 0;
     };
-    if ((tabLayout != "separate" && !addressVisible()) || tabLayout == "vertical" || customizing || !active_ || !showTabPreviews || toolTipDelay < 0 || editing_ || dragging_ || down_.part != Part::Empty ||
+    if ((tabLayout != "separate" && !addressVisible()) || overviewActive || customizing || !active_ || !showTabPreviews || toolTipDelay < 0 || editing_ || dragging_ || down_.part != Part::Empty ||
         menu_.isOpen() || downloads.isOpen() || (previewTab_ >= 0 && !eligible(previewTab_))) {
         dismissTabPreview();
         return;
     }
     if (previewPressed_) return;
+    const auto field = hit(mouse_);
+    const bool overAddress = field.part == Part::Tab && field.i == selected &&
+        selected >= 0 && selected < int(tabs.size()) && !tabs[selected].address.empty() &&
+        !tabs[selected].address.starts_with("safarium://");
+    if (overAddress) {
+        // The address field has a passive title tip, never a selectable thumbnail.
+        if (previewTab_ >= 0) dismissTabPreview();
+        if (suppressedPreview_ == selected || addressPreviewVisible()) return;
+        suppressedPreview_ = addressPreview_ = -1;
+        if (pendingPreview_ != selected) {
+            pendingPreview_ = selected;
+            previewDelay_ = 0;
+        }
+        previewDelay_ += dt;
+        if (previewDelay_ >= toolTipDelay) {
+            addressPreview_ = selected;
+            pendingPreview_ = -1;
+            previewDelay_ = 0;
+        }
+        return;
+    }
+    addressPreview_ = -1;
     int underPointer = -1;
     if (tabLayout == "separate" && separateTabRect) {
         for (int i = 0; i < int(tabs.size()); ++i) {
             const Rect anchor = tabPreviewAnchor(i);
             if (anchor.w > 0 && anchor.contains(mouse_)) { underPointer = i; break; }
         }
-    } else if (!standaloneAddress()) {
-        const auto h = hit(mouse_);
-        if (h.part == Part::Tab) underPointer = h.i;
+    } else if (!standaloneAddress() && field.part == Part::Tab) {
+        underPointer = field.i;
     }
     int candidate = eligible(underPointer) ? underPointer : -1;
     if (candidate != suppressedPreview_) suppressedPreview_ = -1;
@@ -2820,7 +2844,7 @@ float BrowserToolbar::readerAvailableHintAlpha(int tabIndex) const {
 }
 
 bool BrowserToolbar::hasActiveAnimation() const {
-    if (readerHintTab_ >= 0) return true;
+    if (readerHintTab_ >= 0 || menu_.isAnimatingClose()) return true;
     if (customizing && !reducedMotion_) return true;
     if (dragging_ || down_.part != Part::Empty || previewPressed_) return true;
     if (navigationTarget_ >= 0 && navigationTarget_ != navigationButtonCount()) return true;
@@ -3297,12 +3321,9 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     } else if (!moving && !current && over > .001f) {
         out.uiMainRects.push_back(makeRectCmd(c, r.inset(3, 3), 15, toolbarInk(c, .05f * over)));
     }
-    if (!current && (tab.pinned || r.w < 84)) {
+    if (!current && (tab.pinned || r.w < compactTabLabelMinWidth)) {
         const float size = std::min(16.f, r.w - 2);
         Rect icon{r.center().x - size / 2, cy - size / 2, size, size};
-        if (over && !tab.pinned && !moving && r.w >= 58)
-            drawTabClose(c, out, {r.x + 12, cy}, down_ == Hit{Part::Close, i} && hover_ == down_,
-                         hover_ == Hit{Part::Close, i});
         if (tab.favicon)
             drawToolbarArtwork(c, out, tab.favicon, icon, alpha, 0);
         else
@@ -3739,9 +3760,9 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
     };
     GlassStyleOverride selectionStyle = safarium::darkTabSelectionStyle(c);
     if (darkWebTab && !editing_) {
-        // The recessed track already tints the page. Keep the glass rim, but
-        // transmit the live backdrop without a second gray veil or black lift.
-        selectionStyle.fillColor = Vec4::hex(0x000000, .16f);
+        // The refractive track is darker. Match the same #363839 face on a
+        // #17191a page in both modes while keeping backdrop transmission equal.
+        selectionStyle.fillColor = Vec4::hex(c.frostedToolbar ? 0x868686 : 0xd1d1cb, .16f);
         selectionStyle.faceBlack = 0.f;
         selectionStyle.faceWhite = .96f;
         selectionStyle.maxLuma = .36f;
@@ -3812,18 +3833,26 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
                 g.hdrRestingSheenOpacity = 0.f;
                 g.hdrRestingRimStrength = c.displayHeadroom > 1.02f ? 0.20f : 0.f;
                 g.hdrMaxHeadroom = std::min(g.hdrMaxHeadroom, 1.03f);
-            } else {
-                // Keep the active tab translucent with restrained HDR boost and visible bevel/rim depth.
-                if (!c.darkMode) {
-                    g.fillColor = Vec4::rgba(1.f, 1.f, 1.f, std::max(g.fillColor.w, 0.48f));
+            } else if (!c.darkMode) {
+                if (!c.custom) {
+                    // Keep the reflection on the horizontal lips of the control pill.
+                    g.blurMix = std::min(g.blurMix, .45f);
+                    g.rimHighlightAmount = .26f * c.optRim;
+                    if (g.hdrDisplayHeadroom > 1.02f && g.hdrMaxHeadroom > 1.f) {
+                        // On a white page the PQ reference measures 214 nits across
+                        // the face and 262 at both lips relative to 203-nit white.
+                        g.faceWhite = 1.16f;
+                        g.maxLuma = 1.f;
+                        g.hdrRestingExposure = std::min(g.hdrDisplayHeadroom, 1.29f);
+                        g.hdrRestingSheenOpacity = .20f;
+                        g.hdrRestingRimStrength = .96f;
+                    }
                 }
-                if (c.displayHeadroom > 1.02f && g.hdrRestingExposure > 1.f) {
-                    const float targetExposure = 1.08f;
-                    g.hdrRestingExposure = std::min(c.displayHeadroom, targetExposure);
-                    g.hdrMaxHeadroom = std::min(c.displayHeadroom, std::min(g.hdrMaxHeadroom, 1.05f));
-                    g.hdrRestingSheenOpacity = c.darkMode ? 0.f : 0.18f;
-                    g.hdrRestingRimStrength = c.darkMode ? 0.20f : 0.40f;
-                }
+            } else if (c.displayHeadroom > 1.02f && g.hdrRestingExposure > 1.f) {
+                g.hdrRestingExposure = std::min(c.displayHeadroom, 1.08f);
+                g.hdrMaxHeadroom = std::min({c.displayHeadroom, g.hdrMaxHeadroom, 1.05f});
+                g.hdrRestingSheenOpacity = 0.f;
+                g.hdrRestingRimStrength = .20f;
             }
         }
         if (privateMode) applyPrivatePillSurface(c, out, firstGlass, firstRect);
@@ -4107,34 +4136,7 @@ void BrowserToolbar::drawToolTip(const ElementContext &c, DrawList &out, Rendere
     drawToolTipLabel(c, out, box, label);
 }
 
-void BrowserToolbar::drawTabPreview(const ElementContext &c, DrawList &out, Renderer &renderer) const {
-    if (!showTabPreviews || !active_ || editing_ || menu_.isOpen() || downloads.isOpen() ||
-        previewTab_ < 0 || previewTab_ >= int(tabs.size()) || previewFrame_.h < 60) return;
-    drawPreviewCard(c, out, renderer, previewTab_, previewFrame_);
-}
-
-void BrowserToolbar::drawPreviewCard(const ElementContext& c, DrawList& out, Renderer& renderer,
-                                     int index, Rect box, bool reserveCloseButton) const {
-    const auto& tab = tabs[index];
-    ElementContext preview = c;
-    if (preview.blackBackdrop) preview.darkMode = false;
-    auto style = panelStyle;
-    style.cornerRadius = 18.f;
-    drawFloatingPanel(preview, out, box, style);
-    if (drawHoverPreview) drawHoverPreview(preview, out, index, box);
-    else if (drawDragPreview) drawDragPreview(preview, out, index, {box.x, box.y, box.w, box.h - 60});
-
-    // Composite the thumbnail first so the frost samples this tab's pixels.
-    // Extend the lens above its clip for a straight seam and rounded base.
-    out.beginOverlayGroup();
-    const Rect footer{box.x, box.bottom() - 60, box.w, 60};
-    auto glass = addressPopoverGlass(preview, {footer.x, footer.y - 18, footer.w, footer.h + 18}, style, 1.f);
-    glass.clipRect = {footer.x, footer.y, footer.w, footer.h};
-    glass.shadowAlpha = 0;
-    out.glassOverlay.push_back(glass);
-    out.uiOverlayRects.push_back(makeRectCmd(preview, {footer.x, footer.y, footer.w, .5f}, 0, toolbarInk(preview, .08f)));
-    out.uiOverlayRects.push_back(makeRectCmd(preview, box, 18, {}, toolbarInk(preview, .15f), .5f));
-    const Vec4 clip{box.x + 15, footer.y, box.w - (reserveCloseButton ? 59.f : 30.f), footer.h};
+std::string BrowserToolbar::previewHost(const BrowserTab& tab) const {
     const bool start = tab.address.empty() || tab.address == "safarium://start";
     std::string host = displayAddress(tab);
     if (start) host = "Favorites & Recently Viewed";
@@ -4149,12 +4151,95 @@ void BrowserToolbar::drawPreviewCard(const ElementContext& c, DrawList& out, Ren
             if (!authority.empty()) host = authority;
         }
     }
+    return host;
+}
+
+void BrowserToolbar::drawPreviewGlass(const ElementContext& c, DrawList& out, Rect box) const {
+    out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
+    const Rect page = out.underlayPunchoutRect;
+    // A thumbnail can overlap the toolbar by a few points. Only its exposed
+    // caption needs the native page beneath it.
+    if (showPreviewGlass && page.x <= box.x && page.y <= std::max(box.y, box.bottom() - 60.f) && page.right() >= box.right() &&
+        page.bottom() >= box.bottom() && showPreviewGlass(box, c.darkMode)) return;
+
+    // Composited pages and the Start Page are already in the renderer's backdrop.
+    auto style = panelStyle;
+    style.cornerRadius = 18.f;
+    auto glass = addressPopoverGlass(c, box, style, 1.f);
+    glass.shadowBlur = 18.f;
+    glass.shadowOffsetY = 6.f;
+    out.glassOverlay.push_back(glass);
+}
+
+void BrowserToolbar::drawTabPreview(const ElementContext &c, DrawList &out, Renderer &renderer) const {
+    if (!showTabPreviews || !active_ || editing_ || menu_.isOpen() || downloads.isOpen()) return;
+    if (previewTab_ >= 0 && previewTab_ < int(tabs.size()) && previewFrame_.h >= 60) {
+        drawPreviewCard(c, out, renderer, previewTab_, previewFrame_);
+        return;
+    }
+    if (!addressPreviewVisible() || selected >= int(tabs.size())) return;
+    const Rect anchor = tabRect(selected);
+    const float width = std::min(280.f, width_ - 20.f);
+    if (anchor.w <= 0 || width < 60) return;
+    const auto& tab = tabs[selected];
+    const std::string host = previewHost(tab);
+    std::string remaining = tab.title.empty() ? host : tab.title;
+    for (auto& ch : remaining) if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+    constexpr float size = 13.5f;
+    const float textWidth = width - 24.f;
+    std::vector<std::string> lines;
+    while (!remaining.empty() && lines.size() < 3) {
+        auto line = renderer.fitText(remaining, textWidth, size, regular);
+        if (line == remaining || lines.size() == 2) {
+            lines.push_back(line);
+            break;
+        }
+        // Use the renderer's UTF-8-safe prefix for unbroken titles. Only the
+        // final line needs an ellipsis, so prefer a whole word when wrapping.
+        if (line.ends_with("…")) line.resize(line.size() - std::string_view("…").size());
+        if (line.empty()) break;
+        auto split = remaining.rfind(' ', line.size());
+        if (!split || split == std::string::npos) split = line.size();
+        lines.push_back(remaining.substr(0, split));
+        remaining.erase(0, remaining.find_first_not_of(' ', split));
+    }
+    const Rect box{clampf(std::round(anchor.center().x - width * .5f), 10.f, width_ - width - 10.f),
+                   std::max(anchor.bottom() + 6.f, out.underlayPunchoutRect.y),
+                   width, 40.f + 16.f * lines.size()};
+    if (box.bottom() > height_) return;
+    auto preview = c;
+    preview.darkMode = false;
+    drawPreviewGlass(preview, out, box);
+    const Vec4 clip{box.x + 12.f, box.y, textWidth, box.h};
+    float y = box.y + 20.f;
+    for (const auto& line : lines) {
+        putTextCmd(preview, out, line, clip.x, y, size, regular, Vec4::rgba(.1f,.1f,.1f,1.f), 0, 2, clip);
+        y += 16.f;
+    }
+    putTextCmd(preview, out, renderer.fitText(host, textWidth, 12.f, regular), clip.x, y + 1.f, 12.f,
+               regular, Vec4::rgba(0,0,0,.52f), 0, 2, clip);
+}
+
+void BrowserToolbar::drawPreviewCard(const ElementContext& c, DrawList& out, Renderer& renderer,
+                                     int index, Rect box, bool reserveCloseButton) const {
+    const auto& tab = tabs[index];
+    ElementContext preview = c;
+    if (preview.blackBackdrop) preview.darkMode = false;
+    drawPreviewGlass(preview, out, box);
+    if (drawHoverPreview) drawHoverPreview(preview, out, index, box);
+    else if (drawDragPreview) drawDragPreview(preview, out, index, {box.x, box.y, box.w, box.h - 60});
+    const Rect footer{box.x, box.bottom() - 60, box.w, 60};
+    out.uiOverlayRects.push_back(makeRectCmd(preview, {footer.x, footer.y, footer.w, .5f}, 0, toolbarInk(preview, .08f)));
+    out.uiOverlayRects.push_back(makeRectCmd(preview, box, 18, {}, toolbarInk(preview, .15f), .5f));
+    const Vec4 clip{box.x + 15, footer.y, box.w - (reserveCloseButton ? 59.f : 30.f), footer.h};
+    const bool start = tab.address.empty() || tab.address == "safarium://start";
+    const auto host = previewHost(tab);
     std::string title = start ? "Start Page" : tab.title.empty() ? host : tab.title;
     const Vec4 titleInk = preview.darkMode ? Vec4::rgba(1, 1, 1, .95f) : Vec4::rgba(.10f, .10f, .10f, 1.f);
     const Vec4 domainInk = preview.darkMode ? Vec4::rgba(1, 1, 1, .78f) : Vec4::rgba(.25f, .25f, .27f, 1.f);
-    putTextCmd(preview, out, fitToolbarLabel(renderer, title, clip.z), clip.x, footer.y + 20, 13.5f,
+    putTextCmd(preview, out, renderer.fitText(title, clip.z, 13.5f, FontWeight::Medium), clip.x, footer.y + 20, 13.5f,
                FontWeight::Medium, titleInk, 0, 2, clip);
-    putTextCmd(preview, out, fitToolbarLabel(renderer, host, clip.z), clip.x, footer.y + 39, 12,
+    putTextCmd(preview, out, renderer.fitText(host, clip.z, 12.f, regular), clip.x, footer.y + 39, 12,
                regular, domainInk, 0, 2, clip);
 }
 void BrowserToolbar::drawWindowLights(const ElementContext& c, DrawList& out) const {

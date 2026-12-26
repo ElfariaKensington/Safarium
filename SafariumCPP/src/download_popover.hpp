@@ -1,4 +1,5 @@
 #pragma once
+#include "glass_button_style.hpp"
 #include "toolbar_menu_style.hpp"
 #include <cctype>
 #include <functional>
@@ -65,6 +66,7 @@ class DownloadPopover {
     }
     void close() {
         open_ = false;
+        clearMotion_ = {};
         menu_.close();
         menuRow_ = -1;
         dragPath_.clear();
@@ -73,6 +75,7 @@ class DownloadPopover {
     }
     void layout(lg::Vec2 anchor, float vpW, float vpH) {
         if (viewport_.x != vpW || viewport_.y != vpH) {
+            clearMotion_ = {};
             menu_.close();
             dragPath_.clear();
             pressed_ = -1;
@@ -285,8 +288,6 @@ class DownloadPopover {
         int steps = std::clamp(int(std::ceil(dt * 240)), 1, 12);
         for (int i = 0; i < steps; ++i)
             reveal_.step(dt / steps);
-        clearPress_.target = open_ && pressed_ == ClearHit ? 1.f : 0.f;
-        clearPress_.step(dt);
         clearMotion_.step(dt, open_ && std::any_of(entries.begin(), entries.end(), complete));
 
         // Smooth popover height resize on add/remove/clear.
@@ -403,44 +404,29 @@ class DownloadPopover {
         lg::Rect clear = clearRect();
         bool canClear = std::any_of(entries.begin(), entries.end(), complete);
         if (clear.w > 0 && progress > .05f) {
-            float hover = canClear && hovered_ == ClearHit ? 1.f : 0.f;
-            float press = canClear ? lg::clampf(clearPress_.value, 0, 1) : 0;
-            const bool activeClear = canClear && ctx.windowActive;
-            const auto off = clearMotion_.effectiveOffset(activeClear, true);
-            const auto stretch = clearMotion_.effectiveStretch(activeClear, true);
-            const float scale = clearMotion_.effectiveScale(activeClear, true);
-            lg::Rect visualClear{clear.x + off.x, clear.y + off.y, clear.w, clear.h};
+            const bool active = canClear && ctx.windowActive;
+            const auto offset = clearMotion_.effectiveOffset(active, true);
+            const auto pill = xf.rect(clear);
+            GlassButtonState state;
+            state.enabled = canClear;
+            state.hovered = hovered_ == ClearHit;
+            state.pressed = pressed_ == ClearHit;
+            // The press owns the highlight even after dragging outside the hit area.
+            if (state.pressed) state.shine = clearShine_.point(pill);
+            state.offset = offset * xf.scale;
+            state.stretch = clearMotion_.effectiveStretch(active, true);
+            state.scale = clearMotion_.effectiveScale(active, true);
             const auto before = out.glassOverlay.size();
-            lg::Rect pill = xf.rect(visualClear.inset(-press));
-            auto button = lg::makeGlassCmd(ctx, pill, pill.h * 0.5f, lg::GlassVariant::ControlPill, {}, {}, hover, press);
-            lg::applyGlassButtonMaterial(ctx, button);
-            button.shadowAlpha *= .42f * xf.opacity;
-            button.shadowBlur = 6.f * xf.scale;
-            button.shadowOffsetY = 2.f * xf.scale;
-            button.hoverRimBias = .97f;
-            out.glassOverlay.push_back(button);
-            applyGlassButtonWhiteTint(ctx, out, before, true);
-            if (out.glassOverlay.size() > before) {
-                auto& face = out.glassOverlay.back();
-                face.fillColor = ctx.darkMode
-                    ? lg::Vec4::rgba(1.f, 1.f, 1.f, std::max(face.fillColor.w, 0.14f))
-                    : lg::Vec4::rgba(1.f, 1.f, 1.f, std::max(face.fillColor.w, 0.72f));
-                if (press > 0) clearShine_.apply(face, xf.rect(visualClear));
-                if (face.shapeCount > 0) {
-                    auto& shape = face.shapes[0];
-                    shape.scale = scale;
-                    shape.stretchX = stretch.x;
-                    shape.stretchY = stretch.y;
-                }
-            }
-            if (press > 0) {
-                lg::drawPopoverRect(ctx, out, xf, visualClear.inset(-press), visualClear.h * 0.5f + press,
-                                    lg::Vec4::hex(ctx.darkMode ? 0xffffff : 0, .09f * press));
-            }
+            drawGlassButtonFace(ctx, out, pill, state, true, {}, {}, xf.opacity);
+            // Lift the resting face off the popover. During capture the standard
+            // glass tint leaves room for the pointer highlight.
+            if (!state.pressed && out.glassOverlay.size() > before)
+                out.glassOverlay.back().fillColor.w = ctx.darkMode ? .14f : .72f;
+            const auto label = clear.center() + offset;
             lg::Vec4 clearInk = canClear
                 ? (ctx.darkMode ? lg::Vec4::rgba(1.f, 1.f, 1.f, .90f) : lg::Vec4::rgba(0.f, 0.f, 0.f, .80f))
                 : theme.textDisabled;
-            lg::drawPopoverText(ctx, out, xf, "Clear", visualClear.center().x, visualClear.center().y,
+            lg::drawPopoverText(ctx, out, xf, "Clear", label.x, label.y,
                                 12.0f, lg::FontWeight::Medium, clearInk, 1);
         }
         lg::Rect body = bodyRect();
@@ -596,7 +582,6 @@ class DownloadPopover {
     bool animHeightInitialized_ = false;
     lg::GlassShineAnchor clearShine_, actionShine_;
     lg::GlassInteractionState clearMotion_;
-    lg::Spring1D clearPress_{0, .15f, .78f};
     lg::Spring1D reveal_{0.0f, 0.27f, 0.56f};
     lg::Spring1D animHeight_{kHeaderHeight + kBottomPadding + kRowHeight, .24f, .86f};
     lg::Vec2 anchor_, viewport_;

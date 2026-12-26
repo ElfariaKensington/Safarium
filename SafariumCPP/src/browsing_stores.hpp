@@ -199,6 +199,7 @@ private:
 struct ExtensionShortcut {
     std::string label;
     std::string key;
+    std::string command;
 };
 
 struct InstalledExtension {
@@ -254,6 +255,8 @@ struct NotifyCheckResult {
     std::optional<std::vector<std::string>> evidence;
 };
 
+bool sameNotifyPage(const std::string& a, const std::string& b);
+
 struct NotifyMeTask {
     std::string id;
     std::string url;
@@ -288,6 +291,7 @@ public:
     bool load();
     bool save() const;
 
+    uint64_t revision() const { return revision_; }
     const std::vector<NotifyMeTask>& tasks() const { return tasks_; }
     std::vector<NotifyMeTask> tasksForURL(const std::string& url) const;
     void addTask(const std::string& url, const std::string& prompt);
@@ -307,7 +311,7 @@ private:
     std::string filePath_;
     std::vector<NotifyMeTask> tasks_;
     bool storageError_ = false;
-    uint64_t nextToken_ = 1;
+    uint64_t revision_ = 0, nextToken_ = 1;
     std::optional<NotifyRun> inFlight_;
     bool persist(const std::vector<NotifyMeTask>& tasks) const;
 };

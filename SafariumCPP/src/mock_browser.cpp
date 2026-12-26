@@ -128,7 +128,7 @@ public:
     void sendCharEvent(uint32_t,uint32_t)override{}
     void setZoomFactor(float factor)override{zoom_=std::clamp(factor,.25f,5.f);metrics();}
     void setPageScale(float factor)override{scale_=std::clamp(factor,1.f,5.f);metrics();}
-    void sendPinch(WebPinchPhase phase,float,float,float factor,bool)override{if(phase==WebPinchPhase::Update)setPageScale(scale_*factor);}
+    void sendPinch(WebPinchPhase phase,float,float,float factor,WebPinchRoute)override{if(phase==WebPinchPhase::Update)setPageScale(scale_*factor);}
     void requestPageInfo(const std::string& method,const Json& args,std::function<void(Json)> done)override {
         Json value;
         if(method=="Page.getLayoutMetrics"){

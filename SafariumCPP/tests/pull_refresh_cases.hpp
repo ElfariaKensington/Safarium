@@ -64,6 +64,99 @@ inline void runPullRefreshTests() {
     inner.canInnerScrollUp = true;
     check(send(30, Phase::Began, .2, inner).kind == Kind::passThrough, "Inner scroller retains upward gesture");
     reset();
+    auto drawsSpinner = [&] {
+        lg::DrawList frame;
+        lg::ElementContext context{};
+        context.vpW = 810;
+        context.vpH = 540;
+        pull.draw(context, frame, {0, 44, 810, 496}, lg::Vec4::hex(0xffffff));
+        return frame.images.size() == 1;
+    };
+    // A smoothed wheel can emit a new Began while the previous impact
+    // is still recoiling. Only fresh input at the top can arm a refresh.
+    auto smoothTop = top;
+    smoothTop.smoothedWheel = true;
+    auto belowTop = smoothTop;
+    belowTop.atTop = false;
+    belowTop.scrollY = 40;
+    send(10, Phase::Began, 1, belowTop);
+    send(480, Phase::Changed, 1.02, smoothTop);
+    send(0, Phase::Ended, 1.04, smoothTop);
+    pull.step(1.05);
+    check(pull.overscrollOffset() > 104 && !drawsSpinner() && !reloads,
+          "Wheel overshoot remains hidden");
+    send(36, Phase::Began, 1.06, smoothTop);
+    check(near(pull.overscrollOffset(), 36) && drawsSpinner() && !reloads,
+          "A fresh smoothed wheel pull starts without inheriting the previous impact");
+    send(0, Phase::Ended, 1.09, smoothTop);
+    send(100, Phase::MomentumBegan, 1.10, smoothTop);
+    pull.step(1.16);
+    check(pull.displayState().progress > .35f && !reloads,
+          "Smoothed wheel reveals the spinner during recoil without momentum reloading");
+    send(12, Phase::Began, 1.17, smoothTop);
+    check(pull.overscrollOffset() <= 48 && pull.displayState().kind == Display::pulling && !reloads,
+          "Repeated wheel pulls rearm without counting inertial travel");
+    send(400, Phase::Changed, 1.20, smoothTop);
+    send(0, Phase::Ended, 1.21, smoothTop);
+    check(reloads == 1, "Deliberate smoothed wheel pull refreshes once");
+    reset();
+    send(5, Phase::Began, 2, smoothTop);
+    send(0, Phase::Ended, 2.02, smoothTop);
+    send(100, Phase::MomentumBegan, 2.03, smoothTop);
+    pull.step(2.09);
+    check(drawsSpinner() && !reloads, "A notch delivered mostly as momentum still reveals the spinner");
+    reset();
+    // Plain macOS wheels have no touch phases. A burst starting at the top
+    // reveals the spinner, but scrolling into the edge stays ordinary bounce.
+    for (bool precise : {false, true}) {
+        const float tick = precise ? 96.f : 12.f;
+        auto wheel = [&](float dy, double time, const PullRefreshMetrics& metrics) {
+            return send(dy, Phase::Unspecified, time, metrics, 0, precise);
+        };
+        auto below = top;
+        below.atTop = false;
+        below.scrollY = 30;
+        wheel(tick, 1, below);
+        for (int i = 1; i <= 6; ++i)
+            check(wheel(tick, 1 + i * .03, top).kind == Kind::passThrough && !pull.isActive(),
+                  "Wheel overshoot cannot turn into a pull");
+        check(wheel(tick, 1.4, top).kind == Kind::consume && pull.overscrollOffset() > 20 &&
+              pull.displayState().kind == Display::pulling && !reloads,
+              "Fresh mouse wheel at the top must reveal the pull spinner");
+        check(drawsSpinner(), "Mouse pull draws a spinner before release");
+        for (int i = 1; i <= 5; ++i) wheel(tick, 1.4 + i * .03, top);
+        pull.step(1.75);
+        check(reloads == 1 && pull.displayState().kind == Display::spinning && !pull.isOwningGesture(),
+              "Wheel release triggers one refresh without a touch end event");
+        wheel(tick, 1.8, top);
+        pull.step(2);
+        check(reloads == 1, "Wheel during a reload cannot retrigger");
+        reset();
+        wheel(tick, 3, top);
+        pull.step(3.2);
+        check(!reloads && !pull.isOwningGesture(), "A short wheel pull releases without refreshing");
+        pull.step(4);
+        check(!pull.isActive(), "Wheel pull recoil settled");
+        wheel(tick, 5, inner);
+        wheel(tick, 5.04, top);
+        check(!pull.isActive(), "A wheel exiting a nested scroller stays with the document");
+        wheel(tick, 6, top);
+        auto reverse = wheel(-tick, 6.02, top);
+        check(!pull.isActive() && !reloads && reverse.kind == Kind::forwardResidual &&
+              reverse.deltaY < 0 && reverse.deltaY > -tick, "Wheel reversal returns remaining travel in wheel units");
+        reset();
+        for (int i = 0; i < 5; ++i) wheel(tick, 7 + i * .03, top);
+        pull.notifyScrollY(50);
+        pull.step(7.3);
+        check(!reloads && !pull.isOwningGesture(), "Leaving the top before wheel release cancels refresh");
+        reset();
+        wheel(tick, 8, top);
+        send(30, Phase::Began, 8.02, top);
+        check(near(pull.overscrollOffset(), 30), "Trackpad starts independently of a pending wheel pull");
+        send(500, Phase::Changed, 8.04, top);
+        check(reloads == 1, "Trackpad still triggers immediately at the threshold");
+        reset();
+    }
     send(22, Phase::Began, .21, top);
     auto handoff = send(18, Phase::Changed, .22, inner);
     check(handoff.kind == Kind::forwardResidual && near(handoff.deltaY, 18) && !pull.isActive(),
@@ -110,8 +203,16 @@ inline void runPullRefreshTests() {
         }
     };
     checkPull(32.f / 104);
+    const auto previousSpinner = frame.images.front().image;
+    const auto previousRevision = previousSpinner.revision();
     send(20, Phase::Changed, .02, top);
     checkPull(.5f);
+    check(previousSpinner.revision() == previousRevision,
+          "A later spinner update must not change an already submitted frame");
+    frame.clear();
+    pull.draw(ctx, frame, {52, 80, 800, 12}, lg::Vec4::hex(0xffffff));
+    check(frame.images.empty() && frame.backdropRects.size() == 1 && near(frame.backdropRects[0].h, 12),
+          "A closing page clips the spinner and its backing to the visible gap");
     send(12, Phase::Changed, .03, top);
     checkPull(64.f / 104);
     send(-32, Phase::Changed, .04, top);

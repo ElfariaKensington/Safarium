@@ -19,6 +19,13 @@ inline void runNotifyStoreTests() {
     const double anchor = 1700000000.125;
     const std::string url = "https://notify.example/status";
     NotifyMeStore store;
+    check(sameNotifyPage(url + "/?b=1&a=2&utm_campaign=test", url + "?a=2&b=1") &&
+          !sameNotifyPage(url + "#one", url + "#two") &&
+          !sameNotifyPage(url + "?q=x&q=y", url + "?q=y&q=x") &&
+          !sameNotifyPage(url + "?client=a", url + "?client=b") &&
+          !sameNotifyPage(url, "http://notify.example/status") &&
+          !sameNotifyPage(url, "https://notify.example:8080/status"),
+          "Ignore marketing and parameter ordering without conflating distinct alert pages");
     store.addTask(url, "Legacy");
     check(store.tasks().size() == 1 && !store.nextDue(anchor + 86400),
           "Legacy drafts remain visible without scheduling unconfigured checks");
@@ -91,6 +98,44 @@ inline void runNotifyStoreTests() {
           edited->previousDigest == before.digest(), "Changing cadence starts a new anchor, keeps baseline");
     check(store.removeTask(edited->id), "Remove repeating notification");
 
+    NotifyMeTask clock = repeating;
+    clock.url = "https://www.google.com/search?q=time&client=safari&sca_esv=abc&channel=test&sxsrf=first&source=hp&ei=x&iflsig=y&uact=5&oq=time&gs_lp=z&sclient=test";
+    clock.condition = NotifyCondition{NotifyOperation::contains, "10:17:", {}};
+    clock.schedule.interval = 1;
+    const double minute = std::floor(anchor / 60) * 60 + 60;
+    auto alert = store.saveTask(clock, minute - 7);
+    check(alert && alert->nextCheck == minute && !store.nextDue(minute - 1),
+          "Clock created at :53 starts checking at the next minute");
+    const std::string search = "https://www.google.com/search?";
+    check(NotifyMeStore().tasksForURL(search + "client=safari&sca_esv=def&channel=test&sxsrf=second&q=time&source=hp&fbs=x&ved=z&ictx=1&biw=1200&bih=800&dpr=2").size() == 1 &&
+          store.tasksForURL(search + "q=time").size() == 1 &&
+          store.tasksForURL(search + "q=time&sei=another-visit").size() == 1 &&
+          store.tasksForURL(search + "q=time&start=10").empty() &&
+          store.tasksForURL(search + "q=timer").empty() &&
+          store.tasksForURL(search + "q=time&tbm=isch").empty() &&
+          store.tasksForURL("https://example.com/search?q=time").empty(),
+          "Search alerts survive tracking changes without crossing queries, modes or hosts");
+    run = store.beginDueCheck(minute);
+    matching = store.evaluate(*run, {"10:17:04", "en"});
+    check(matching && matching->notify && store.finishCheck(*run, matching, true, minute + 4) &&
+          store.tasks().front().nextCheck == minute + 60 && store.removeTask(alert->id),
+          "A matching clock stays on minute boundaries after delivery");
+
+    auto misparsed = clock;
+    misparsed.prompt = "when the time in page hits 12:13 or above";
+    misparsed.condition = NotifyCondition{NotifyOperation::atLeast, {}, 13};
+    misparsed.wasMatching = true;
+    auto old = store.saveTask(misparsed, minute - 7);
+    check(old && store.load(), "Reload numeric rule from earlier clock setup");
+    run = store.beginDueCheck(minute);
+    check(run && run->task.id == old->id && run->task.target == NotifyPlan::pageTarget &&
+          run->task.condition->isClockThreshold() && !run->task.wasMatching,
+          "Rebind old numeric selector and discard unrelated baseline");
+    matching = store.evaluate(*run, {"12:14:01", "en"});
+    check(matching && matching->notify && store.finishCheck(*run, matching, true, minute + 2) &&
+          store.load() && store.tasks().front().wasMatching && store.removeTask(old->id),
+          "Repaired clock threshold survives reload without sending a duplicate");
+
     NotifyMeTask once = repeating;
     once.summary = "One-time check";
     once.schedule.onceAt = anchor + 120;
@@ -135,6 +180,17 @@ inline void runNotifyStoreTests() {
     check(store.finishCheck(*run, external, true, anchor + 301) &&
           store.tasks()[0].priorEvidence == external.evidence, "Successful external result updates evidence");
     check(store.removeTask(aiTask->id), "Remove AI metadata task");
+
+    auto later = store.saveTask(repeating, anchor + 30);
+    auto first = store.saveTask(repeating, anchor);
+    run = store.beginDueCheck(anchor + 331);
+    check(later && first && run && store.isCurrent(*run) && store.removeTask(first->id) &&
+          !store.isCurrent(*run) && !store.finishCheck(*run, fresh, true, anchor + 332),
+          "Deleting the earliest overdue alert rejects its in-flight completion");
+    run = store.beginDueCheck(anchor + 333);
+    check(run && store.finishCheck(*run, fresh, true, anchor + 333) &&
+          NotifyMeStore().tasksForURL(url).size() == 1 && store.tasks().front().wasMatching &&
+          store.removeTask(later->id), "Next overdue task proceeds without reviving the deleted one");
 
     // A corrupt profile is not overwritten by an attempted edit.
     std::ofstream(path, std::ios::trunc) << "[corrupt";

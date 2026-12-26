@@ -13,6 +13,7 @@ struct PullRefreshMetrics {
     bool canInnerScrollUp = false;
     bool reloadable = false;
     float viewportHeight = 800;
+    bool smoothedWheel = false;
 };
 
 struct PullRefreshResult {
@@ -111,8 +112,10 @@ private:
     bool observedLoad_ = false, recoilToHold_ = false, dismissStarted_ = false, lastReportedActive_ = false;
     bool scrollingDuringRefresh_ = false;
     bool inferredPull_ = false;
+    bool smoothedWheelPull_ = false;
     float recoilStart_ = 0, recoilVelocity_ = 0;
     double recoilTime_ = 0, triggeredAt_ = 0, lastTouchTime_ = 0, lastMomentumTime_ = 0;
+    double wheelDeadline_ = 0;
     double touchInterval_ = defaultEventInterval, momentumInterval_ = defaultEventInterval;
     DisplayState display_, cachedDisplay_;
     bool cachedLightInk_ = false;
@@ -127,6 +130,7 @@ private:
     ScrollResult consumeActiveDelta(float deltaY, double now);
     void triggerRefresh(double now);
     void endTouchGesture(double now);
+    void finishWheel(double now, bool allowRefresh);
     ScrollResult handleMomentum(float deltaY, lg::ScrollPhase, bool atTop, float liveScrollY,
                                 bool innerUp, bool reloadable, double now);
     void beginDismiss();

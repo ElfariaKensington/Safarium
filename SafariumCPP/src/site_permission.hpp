@@ -5,7 +5,20 @@
 namespace safarium {
 // Portable counterpart to the AppKit site permission sheet.
 class SitePermissionDialog {
-    std::string question_, detail_;
+    std::string question_, detail_, help_;
+    bool showingHelp_ = false;
+    lg::Rect helpButton_{}, closeButton_{};
+    static constexpr int helpIndex = 4, closeIndex = 5;
+
+    void toggleHelp() {
+        showingHelp_ = !showingHelp_;
+        offset_ = 0;
+    }
+    bool enabled(int button) const {
+        if (button == helpIndex || button == closeIndex) return !help_.empty();
+        const int index = actions_.size() <= 2 ? 1 - button : button;
+        return index >= 0 && index < int(actions_.size()) && actions_[index].enabled;
+    }
     std::vector<lg::AlertAction> actions_;
     std::unique_ptr<lg::TextField> field_;
     std::optional<lg::AlertSuppression> suppression_;
@@ -20,6 +33,7 @@ class SitePermissionDialog {
     float suppressionAnim_ = 0.f, prevDrawTime_ = -1.f;
 
     void finishActionIndex(size_t index) {
+        if (index < actions_.size() && !actions_[index].enabled) return;
         auto reply = std::move(reply_);
         lg::AlertResult result;
         if (index < actions_.size()) {
@@ -45,7 +59,7 @@ class SitePermissionDialog {
                 return;
             }
         }
-        finishActionIndex(actions_.size() > 1 ? actions_.size() - 1 : actions_.size());
+        finishActionIndex(actions_.size());
     }
 
 public:
@@ -66,9 +80,11 @@ public:
             reply(result.kind == lg::AlertResultKind::Action);
         });
     }
-    void presentAlert(lg::Image icon, const lg::AlertOptions& options, lg::AlertCompletion reply) {
+    void presentAlert(lg::Image icon, const lg::AlertOptions& options, lg::AlertCompletion reply,
+                      std::string help = {}) {
         dismiss();
         actions_ = options.actions;
+        help_ = std::move(help);
         icon_ = std::move(icon);
         question_ = options.headline;
         detail_ = options.informativeText;
@@ -97,7 +113,13 @@ public:
         int hit = -1;
         const int maxBtns = std::min(4, std::max(2, int(actions_.size())));
         for (int i = 0; i < maxBtns; ++i) {
-            if (buttons_[i].w > 0 && buttons_[i].contains(point)) { hit = i; break; }
+            if (enabled(i) && buttons_[i].w > 0 && buttons_[i].contains(point)) { hit = i; break; }
+        }
+        if (!help_.empty()) {
+            if (helpButton_.contains(point)) hit = helpIndex;
+            if (closeButton_.contains(point)) hit = closeIndex;
+            if (e.type == E::KeyDown && e.ch == '?') return toggleHelp();
+            if (e.type == E::KeyDown && e.keyCode == KeyCode::Escape && showingHelp_) return toggleHelp();
         }
         if (suppression_ && check_.contains(point) && e.type == E::MouseDown) {
             suppression_->checked = !suppression_->checked;
@@ -106,8 +128,9 @@ public:
         if (e.type == E::FocusLost || e.type == E::Cancel) down_ = -1;
         if (e.type == E::MouseDown) down_ = hit;
         if (e.type == E::MouseUp && std::exchange(down_, -1) == hit && hit >= 0) {
-            if (actions_.size() >= 3) finishActionIndex(size_t(hit));
-            else finish(hit == 1);
+            if (hit == helpIndex) return toggleHelp();
+            if (hit == closeIndex) return finish(false);
+            return finishActionIndex(actions_.size() >= 3 ? size_t(hit) : size_t(1 - hit));
         }
         if (e.type == E::Scroll && body_.contains(point))
             offset_ = clampf(offset_ - e.dy * (e.precise ? 1.f : 30.f), 0, limit_);
@@ -123,14 +146,21 @@ public:
         if (e.keyCode == KeyCode::Tab) {
             const int count = int(actions_.size()) + int(bool(field_ || suppression_));
             const int start = actions_.size() == 1 ? 1 : 0;
-            if (focus_ < start) focus_ = e.shift ? start + count - 1 : start;
-            else focus_ = start + (focus_ - start + (e.shift ? count - 1 : 1)) % count;
+            for (int n = 0; n < count; ++n) {
+                if (focus_ < start) focus_ = e.shift ? start + count - 1 : start;
+                else focus_ = start + (focus_ - start + (e.shift ? count - 1 : 1)) % count;
+                if (enabled(focus_) || focus_ >= start + int(actions_.size())) break;
+            }
+            if (!enabled(focus_) && !field_ && !suppression_) focus_ = -1;
             if (field_) {
                 if (focus_ == 2) { focus_ = -1; field_->focus(); }
                 else field_->blur();
             }
             return;
         }
+        if (actions_.size() == 2 && focus_ >= 0 && focus_ <= 1 &&
+            (e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter || e.ch == ' '))
+            return finishActionIndex(size_t(1 - focus_));
         if (focus_ == 2 && suppression_ && e.ch == ' ') {
             suppression_->checked = !suppression_->checked;
             return;
@@ -172,8 +202,8 @@ public:
             }
             return lines;
         };
-        auto title = wrap(question_, 13, FontWeight::Semibold);
-        auto detail = wrap(detail_, 12, FontWeight::Regular);
+        auto title = wrap(showingHelp_ ? "How it works" : question_, 13, FontWeight::Semibold);
+        auto detail = wrap(showingHelp_ ? help_ : detail_, 12, FontWeight::Regular);
         float height = 80 + 16 * title.size() + (detail.empty() ? 0 : 8 + 15 * detail.size());
         const bool single = actions_.size() == 1;
         const bool multi3 = actions_.size() >= 3;
@@ -227,12 +257,18 @@ public:
         }
         out.beginOverlayGroup(DrawList::OverlayLayer::Alert);
         const Vec4 buttonClip{box.x, box.y, width, h};
+        if (!help_.empty()) {
+            helpButton_ = {box.right() - 44, box.y + 16, 26, 26};
+            closeButton_ = {helpButton_.x - 34, helpButton_.y, 26, 26};
+            drawGlassCapsuleButton(c, out, helpButton_, "?", glassPress_.button(c, helpButton_, down_ == helpIndex), false, true, buttonClip);
+            drawGlassCapsuleButton(c, out, closeButton_, "sf:xmark", glassPress_.button(c, closeButton_, down_ == closeIndex), false, true, buttonClip);
+        }
         for (auto& b : buttons_) b = {};
         if (multi3) {
             for (int i = 0; i < multiCount; ++i) {
                 auto& r = buttons_[i];
                 r = {body_.x, box.bottom() - 44.f - (multiCount - 1 - i) * 34.f, inner, 28.f};
-                auto state = glassPress_.button(c, r, down_ == i);
+                auto state = glassPress_.button(c, r, down_ == i, enabled(i));
                 state.focused = focus_ == i && c.windowActive;
                 const bool primary = i == 0 && actions_[i].role == AlertActionRole::Default;
                 drawGlassCapsuleButton(c, out, r, actions_[i].title, state, primary, true, buttonClip);
@@ -242,9 +278,9 @@ public:
             for (int i=single ? 1 : 0;i<2;++i) {
                 auto& r = buttons_[i];
                 r = {body_.x+(stack || single ? 0 : i*(w+8)),box.bottom()-44-(stack && !i ? 34 : 0),w,28};
-                auto state = glassPress_.button(c, r, down_ == i);
+                auto state = glassPress_.button(c, r, down_ == i, enabled(i));
                 state.focused = focus_ == i && c.windowActive;
-                drawGlassCapsuleButton(c, out, r, actions_[1-i].title, state, i == 1, true, buttonClip);
+                drawGlassCapsuleButton(c, out, r, actions_[1-i].title, state, i == 1 && state.enabled, true, buttonClip);
             }
         }
     }

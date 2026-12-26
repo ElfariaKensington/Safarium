@@ -7,6 +7,7 @@
 #include "SXPrivacyEngine.h"
 #include "browser_ui_fonts.hpp"
 #include "toolbar_menu_style.hpp"
+#include "menu_dismissal.hpp"
 #include "bookmark_import.hpp"
 #include "extension_import_job.hpp"
 #ifdef __APPLE__
@@ -1595,7 +1596,7 @@ void SafariumApp::setupToolbar() {
         {"Times New Roman",         418, true},
         {"Hide Distracting Items…", 1, true, {}, "sf:eye.slash"},
         {"Show Hidden Items",       12, true, {}, "sf:arrow.uturn.backward"},
-        {"Describe Extension…",     2, true, {}, "sf:puzzlepiece.extension"},
+        {"Describe Extension…",     2, true, {}, "sf:plus.square"},
         {"Notify Me…",              3, true, {}, "sf:bell"},
         {"Enter Picture in Picture", 15, true, {}, "sf:pip.enter"},
         {},
@@ -1605,8 +1606,7 @@ void SafariumApp::setupToolbar() {
          "sf:plus.magnifyingglass", "100%", true},
         {"Find on Page…",     7, true, {}, "sf:doc.text.magnifyingglass"},
         {"Reload Page",       8, true, {}, "sf:arrow.clockwise"},
-        {},
-        {"Website Settings…", 10, true, {}, "sf:gearshape"},
+        {"Website Settings…", 10, true, {}, "sf:gear"},
         {"Cancel", 13},
 
     };
@@ -1634,10 +1634,8 @@ void SafariumApp::setupToolbar() {
                 if (sepIndex == 0) {
                     // Separator immediately below "Hide Reader" in Reader mode only.
                     item.hidden = !readerActive;
-                } else if (sepIndex == 1) {
-                    item.hidden = readerActive ? false : (!web && !canDescribe && !canNotify && !canPip);
                 } else {
-                    item.hidden = readerActive;
+                    item.hidden = !readerActive && !web && !canDescribe && !canNotify && !canPip;
                 }
                 ++sepIndex;
                 continue;
@@ -1645,7 +1643,8 @@ void SafariumApp::setupToolbar() {
             item.onInput = {};
             item.isSectionHeader = false;
             item.height.reset();
-            if (!item.symbol.empty()) item.symbolSize = 13.5f;
+            // SF Symbols have different optical widths at the same point size.
+            item.symbolSize = item.id == 1 ? 10.f : item.id == 3 || item.id == 7 ? 13.f : 12.f;
             if (item.id == 14) {
                 item.label = readerActive ? "Hide Reader" : "Show Reader";
                 item.hidden = !web || picking || !readerAvailable;
@@ -1785,18 +1784,17 @@ void SafariumApp::setupToolbar() {
             item.customContent = [](const ContextMenu::RowContext& row) {
                 const auto& c = row.context;
                 const auto& item = row.item;
-                const auto r = row.rect; // inset 6pt horizontally from the 244pt popover
+                const auto r = row.rect;
                 const bool active = row.highlighted || (item.picker && row.transform.rect(r).contains(c.mouse));
                 const auto ink = active ? Vec4::hex(0xffffff) :
-                    c.darkMode ? Vec4::hex(0xffffff, .925f) : Vec4::rgba(0,0,0,.86f);
+                    c.darkMode ? Vec4::hex(0xffffff, .925f) : Vec4::hex(0x48484a);
                 const auto secondary = active ? Vec4::rgba(1,1,1,.85f) :
                     c.darkMode ? Vec4::rgba(1,1,1,.55f) : Vec4::rgba(0,0,0,.45f);
                 if (active && item.picker)
-                    drawPopoverRect(c, row.drawList, row.transform, r.inset(0, 1), 11, themeFor(c).accentBlue, row.clip);
-                const float y = r.center().y - (c.darkMode ? .5f : 0.f);
-                const float labelX = r.x + 30.f;
-                const float symbolSize = c.darkMode && item.symbol == "sf:eye.slash" ? 10.5f : 13.5f;
-                drawPopoverText(c, row.drawList, row.transform, item.symbol, r.x + (c.darkMode ? 15.5f : 14.f), y, symbolSize,
+                    drawPopoverRect(c, row.drawList, row.transform, r, 6, themeFor(c).accentBlue, row.clip);
+                const float y = r.center().y;
+                const float labelX = r.x + 28.f;
+                drawPopoverText(c, row.drawList, row.transform, item.symbol, r.x + 12.5f, y, item.symbolSize,
                                 FontWeight::Regular, ink, 1, row.clip);
                 float right = r.right() - 6;
                 if (item.picker) {
@@ -1825,7 +1823,8 @@ void SafariumApp::setupToolbar() {
             if (item.id == 2) item.hidden = !canDescribe || readerActive;
             if (item.id == 3) {
                 item.hidden = !canNotify || readerActive;
-                item.label = notifyBanner_.dismissed() ? "Show Notify Me Banner" : "Notify Me…";
+                item.label = canNotify && !profile_->notifications.store.tasksForURL(bar_.tabs[idx].address).empty()
+                    ? "Edit Notify Me…" : "Notify Me…";
             }
             if (item.id == 15) {
                 item.hidden = !canPip || picking || readerActive;
@@ -1864,8 +1863,7 @@ void SafariumApp::setupToolbar() {
         } else if (id == 2) {
             openDescribePanel();
         } else if (id == 3) {
-            if (notifyBanner_.dismissed()) notifyBanner_.show();
-            else showNotifyMe();
+            showNotifyMe();
         } else if (id == 15) {
             dismissPopovers();
             togglePictureInPictureForActiveTab();
@@ -2035,6 +2033,13 @@ void SafariumApp::setupToolbar() {
         handleAddressPanelInput(ev, b);
     };
 
+#ifdef __APPLE__
+    bar_.showPreviewGlass = [this](Rect box, bool dark) {
+        if (!syncMacNativePreviewGlass(tabWindowHandle_, box, dark)) return false;
+        nativePreviewWindow_ = tabWindowHandle_;
+        return true;
+    };
+#endif
     bar_.drawHoverPreview = [this](const ElementContext& c, DrawList& out, int index, Rect b) {
         if (index < 0 || index >= int(bar_.tabs.size())) return;
         const auto& tab = bar_.tabs[index];
@@ -2055,7 +2060,7 @@ void SafariumApp::setupToolbar() {
             }
             const Image& previewImg = tabThumbnailImage(index);
             if (previewImg && !slot.failure.error()) {
-                // Top-align the page and extend it behind the glass caption.
+                // Preserve the page crop while leaving the caption open to the live page.
                 const float iw = float(previewImg.width()), ih = float(previewImg.height());
                 const float scale = std::max(b.w / iw, b.h / ih);
                 const float srcW = std::min(iw, b.w / scale);
@@ -2064,6 +2069,7 @@ void SafariumApp::setupToolbar() {
                 st.scale = ImageScale::Stretch;
                 st.source = {(iw - srcW) * .5f, 0, srcW, std::min(ih, b.h / scale)};
                 st.radius = 18.f;
+                st.clipRect = cardClip;
                 out.drawImage(previewImg, b, st);
                 return;
             }
@@ -2084,12 +2090,14 @@ void SafariumApp::setupToolbar() {
                 st.layer = ImageLayer::Overlay;
                 st.scale = ImageScale::Fill;
                 st.radius = 18;
+                st.clipRect = cardClip;
                 out.drawImage(wp, b, st);
                 return;
             }
         }
         out.uiOverlayRects.push_back(makeRectCmd(c, b, 18,
             c.darkMode ? Vec4::rgba(.16f, .165f, .18f, .96f) : Vec4::rgba(.95f, .955f, .97f, .96f)));
+        out.uiOverlayRects.back().clipRect = cardClip;
         const float iconY = b.center().y - 27.f;
         if (tab.favicon && !tab.address.empty()) {
             DrawList favDL;
@@ -2105,7 +2113,7 @@ void SafariumApp::setupToolbar() {
         } else {
             putTextCmd(c, out, tab.address.empty() ? "sf:safari" : "sf:globe", b.center().x, iconY,
                        30, FontWeight::Regular,
-                       c.darkMode ? Vec4::rgba(1, 1, 1, .42f) : Vec4::rgba(0, 0, 0, .32f), 1, 2);
+                       c.darkMode ? Vec4::rgba(1, 1, 1, .42f) : Vec4::rgba(0, 0, 0, .32f), 1, 2, cardClip);
         }
     };
     bar_.drawDragPreview = [this](const ElementContext& c, DrawList& out, int index, Rect b) {
@@ -2210,6 +2218,10 @@ void SafariumApp::setupToolbar() {
             historyMenu_.close();
             historyOutline_.setFocused(false);
             historySearchFocused_=false;
+            // Selection presents an immediate frame before the next tick. Size the
+            // destination with its own notification row from the first frame.
+            syncNotifyBanner();
+            lastNotifyHeight_ = notifyBanner_.height();
             syncWebTabsSize();
             for (int i = 0; i < int(webTabs_.size()); ++i) {
                 if (i != bar_.selected && !webTabs_[i].pickerHost.empty()) finishDistractionControlForTab(i,false);
@@ -5651,6 +5663,11 @@ WebTabCallbacks SafariumApp::callbacksForTab(uint64_t sid) {
             slot.tab->requestBackgroundSnapshot();
         }
 #endif
+        // A new compositor zoom can arrive while the previous below-1x
+        // spring is settling. Never stack that spring on the new zoom.
+        if (index == bar_.selected && overshoot_.returning && !pinch_.active() &&
+            slot.viewportScale <= 1.001f && view.scale > 1.001f)
+            overshoot_.snap(1.f);
         slot.viewport = view;
         slot.scrollX = view.x;
         slot.viewportScale = view.scale <= 1.001f ? 1.f : view.scale;
@@ -7852,6 +7869,7 @@ void SafariumApp::setSettingsSelectedExtIdx(int idx) {
     const auto& exts = extensionStore_.extensions();
     if (exts.empty()) { settingsSelectedExtIdx_ = 0; settingsSelectedExtID_.clear(); return; }
     settingsSelectedExtIdx_ = std::clamp(idx, 0, (int)exts.size() - 1);
+    if (settingsSelectedExtID_ != exts[settingsSelectedExtIdx_].id) extensionDetailScroll_.scrollTo({});
     settingsSelectedExtID_ = exts[settingsSelectedExtIdx_].id;
 }
 
@@ -8340,6 +8358,7 @@ float SafariumApp::settingsPaneHeightFor(int pane) const {
 
 void SafariumApp::setSettingsTab(int tab) {
     if (settingsTab_ != tab) {
+        settingsUI_.extDetails.reset();
         settingsHomepage_.blur();
         settingsUI_.setHomepageBtn.blur();
         settingsUI_.setDefaultBtn.blur();
@@ -8881,7 +8900,7 @@ void SafariumApp::setViewport(float widthPt, float heightPt) {
         const bool useNativeTopInset = macSupportsNativeTopContentInset();
         const Rect clip = useNativeTopInset ? Rect{web.x, 0.f, web.w, web.bottom()} : web;
         syncMacNativeViewsForResize(tabWindowHandle_, clip.x, clip.y, clip.w, clip.h,
-                                    web.x, web.w, describedBannerBounds().bottom());
+                                    web.x, web.w, toolbarBackdropBottom());
     }
 #endif
 }
@@ -8895,6 +8914,12 @@ float SafariumApp::chromeBottom() const {
 }
 float SafariumApp::pageTop() const {
     return notifyBounds().bottom();
+}
+
+float SafariumApp::toolbarBackdropBottom() const {
+    // Find has its own sliding material. Extend the shared toolbar surface
+    // underneath it only when the notification row follows it.
+    return !tabOverviewOpen_ && notifyBanner_.height() > 0 ? pageTop() : describedBannerBounds().bottom();
 }
 
 Rect SafariumApp::pageBannerBounds() const {
@@ -9072,7 +9097,7 @@ bool SafariumApp::isEmptyTitlebar(float x, float y) const {
     if (privateLocked_) return y < Metrics::kToolbarHeight && (!bar_.lights.visible || lg::hitTestTrafficLights({x,y},bar_.lights) < 0);
     if (auxiliaryWindow_ != AuxiliaryWindow::None) return y < 34 && lg::hitTestTrafficLights({x,y}, 9, 9, &windowCfg_.trafficLights) < 0;
     if (privacyPopoverOpen_ || websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 ||
-        notifyPanel_.isOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
+        notifyPanel_.isOpen() || notifyBanner_.menuOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
         extensionManagementAlert_.isOpen() || customizeSheet_.isOpen() || bar_.menuOpen() || bar_.downloads.isOpen() ||
         webContextMenu_.isOpen() || sidebarMenu_.isOpen() || favoritesMenu_.isOpen() || historyMenu_.isOpen() ||
         startMenu_.isOpen() || shareMenu_.isOpen() || addExtensionsMenu_.isOpen())
@@ -9088,7 +9113,7 @@ bool SafariumApp::isMaximizeButton(float x, float y) const {
         return windowCfg_.trafficLights.visible && windowCfg_.trafficLights.showZoom &&
                lg::hitTestTrafficLights({x, y}, windowCfg_.trafficLights.offsetX, windowCfg_.trafficLights.offsetY, &windowCfg_.trafficLights) == 2;
     if (privacyPopoverOpen_ || websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 ||
-        notifyPanel_.isOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
+        notifyPanel_.isOpen() || notifyBanner_.menuOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
         extensionManagementAlert_.isOpen() || customizeSheet_.isOpen() || settingsSheetOpen_ || privacySheetOpen_ ||
         favoriteSheet_.isOpen() || clearHistorySheetOpen_ || isFileDialogOpen() || jsAlert_.isOpen() ||
         isPermissionDialogOpen() || bar_.menuOpen() || bar_.downloads.isOpen() ||
@@ -9654,7 +9679,7 @@ bool SafariumApp::hasActiveGlassOverlay() const {
         sidebarMenu_.isOpen() || favoritesMenu_.isOpen() || historyMenu_.isOpen() ||
         startMenu_.isOpen() || webContextMenu_.isOpen() || shareMenu_.isOpen() ||
         privacyPopoverOpen_ || websiteSettingsOpen_ || editPopoverOpen_ ||
-        activeExtensionPopoverIdx_ >= 0 || notifyPanel_.isOpen() ||
+        activeExtensionPopoverIdx_ >= 0 || notifyPanel_.isOpen() || notifyBanner_.menuOpen() ||
         describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
         extensionManagementAlert_.isRendered() ||
         customizeSheet_.isOpen() || settingsSheetOpen_ || privacySheetOpen_ ||
@@ -9696,7 +9721,10 @@ void SafariumApp::tick(float dt) {
     if (settingsSheet_.isOpen()) {
         settingsToolbar_.tick(dt, prefersReducedMotion());
         tickSettingsAnimations(dt);
-        if (settingsTab_ == 3) settingsWebsiteScroll_.tick(dt);
+        if (settingsTab_ == 3) {
+            settingsWebsiteScroll_.tick(dt);
+            settingsUI_.websiteSidebar.tick(dt);
+        }
         if (settingsTab_ == 11) profilesSettingsPane_.tick(dt, prefersReducedMotion());
         syncSettingsWindowPane();
         settingsPaneOpacity_.step(dt, easeOut);
@@ -9791,7 +9819,17 @@ void SafariumApp::tick(float dt) {
     tickExtensionInstall();
     tickDescribedGeneration();
     tickDescribePanel(dt);
-    if (settingsSheet_.isOpen() && settingsTab_ == 4) { extensionSettingsScroll_.tick(dt); extensionDetailScroll_.tick(dt); }
+    if ((settingsSheet_.isOpen() || auxiliaryWindow_ == AuxiliaryWindow::Settings) && settingsTab_ == 4) {
+        extensionSettingsScroll_.tick(dt);
+        extensionDetailScroll_.tick(dt);
+        if (auto state = settingsUI_.extDetails) {
+            for (auto& [_, f] : state->feedback) {
+                f.focus.tick(dt);
+                f.hover.tick(dt);
+                f.clear.tick(dt);
+            }
+        }
+    }
     if (describedEditorSheet_.isOpen()) {
         describedEditorScroll_.tick(dt);
         const bool reduced = prefersReducedMotion();
@@ -10690,6 +10728,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
         window_shadow::attach(GetFocus());
 #endif
         profile_->activeKeyWindow = this;
+        if (!privateMode_ && notifyBanner_.currentTask()) profile_->notifications.refreshNotificationPermission(false);
 #ifdef __APPLE__
         if (settingsSheetOpen_) settingsUI_.defaultBrowser = isDefaultBrowser();
 #endif
@@ -10709,7 +10748,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
     const bool toolbarPopupOpen = bar_.menuOpen() || bar_.downloads.isOpen();
     const bool blocksWebPointer = toolbarPopupOpen || sidebarMenu_.isOpen() || favoritesMenu_.isOpen() ||
         historyMenu_.isOpen() || startMenu_.isOpen() || webContextMenu_.isOpen() || shareMenu_.isOpen() ||
-        privacyPopoverOpen_ || websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 || notifyPanel_.isOpen() ||
+        privacyPopoverOpen_ || websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 || notifyPanel_.isOpen() || notifyBanner_.menuOpen() ||
         describeSheet_.isOpen() || describedEditorSheet_.isOpen() || extensionManagementAlert_.isOpen() ||
         settingsSheet_.isOpen() || privacySheet_.isOpen() || clearHistorySheet_.isOpen() ||
         fileDialogSheet_.isOpen() || customizeSheet_.isOpen() || websiteData_.isOpen() ||
@@ -10780,6 +10819,10 @@ void SafariumApp::onInput(const InputEvent& ev) {
         if (!open && (released || (popoverRelease_ && ev.type == E::MouseMove))) return;
     }
     if (auxiliaryWindow_ != AuxiliaryWindow::None) {
+        if (settingsTab_ == 4 && settingsUI_.extDetails && !settingsUI_.extDetails->recording.empty()) {
+            if (ev.type == InputEvent::KeyDown && extensionSettingsInput(ev)) return;
+            if (ev.type == InputEvent::FocusLost) settingsUI_.extDetails->record({}, prefersReducedMotion());
+        }
         if (ev.type == InputEvent::FocusLost || ev.type == InputEvent::FocusGained) {
             auxiliaryTrafficPress_ = -1;
             bar_.input(ev);
@@ -10878,6 +10921,7 @@ void SafariumApp::onInput(const InputEvent& ev) {
     if (isDownloadPromptOpen()) { handleDownloadPromptInput(ev); return; }
     if (websiteData_.isOpen()) { websiteData_.input(ev); return; }
     if (notifyPanel_.isOpen() && notifyPanel_.input(ev,notificationTime())) return;
+    if (notifyBanner_.menuOpen() && notifyBanner_.input(ev)) return;
     if (customizeSheet_.isOpen()) {
         customizeSheet_.input(ev, bar_);
         bar_.customizing = customizeSheet_.isOpen();
@@ -11329,6 +11373,9 @@ void SafariumApp::onInput(const InputEvent& ev) {
     const int webY = int(std::round(pointer.y - web.y));
     if (ev.type == E::ContextMenu) {
         if (webTab && !blocksWebPointer && web.contains(pointer)) {
+#ifdef __APPLE__
+            if (webTab->hasNativeChildView()) macFinishWebContextPress(tabWindowHandle_);
+#endif
             webTab->setFocus(true);
             webTab->sendMouseMove(webX, webY, false);
             webHoverSlot_ = webSlot;
@@ -13171,6 +13218,13 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
     nativeLiveToolbarOverlay_ = false;
     nativeLiveToolbarBounds_ = {};
     const Rect webR = webBounds();
+    auto drawRefreshGap = [&](float shiftY, Vec4 background) {
+        if (webFullscreen_ || !pullRefresh_.isActive() || shiftY <= 0.f) return;
+        // Paint over any retained page pixels before the spinner. Clip both
+        // to the same pixel-aligned edge as the page, including elastic travel.
+        const Rect gap{webR.x, webR.y, webR.w, std::min(webR.h, shiftY)};
+        pullRefresh_.draw(ctx, out, gap, background);
+    };
     const auto divider = devToolsDivider();
     if (divider.w > 0) {
         out.uiMainRects.push_back(makeRectCmd(ctx, divider, 0,
@@ -13287,7 +13341,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 favoritesMenu_.isOpen() || historyMenu_.isOpen() || startMenu_.isOpen() ||
                 webContextMenu_.isOpen() || shareMenu_.isOpen() || privacyPopoverOpen_ ||
                 websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 ||
-                notifyPanel_.isOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
+                notifyPanel_.isOpen() || notifyBanner_.menuOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
                 extensionManagementAlert_.isOpen() || customizeSheet_.isOpen() || settingsSheetOpen_ ||
                 privacySheetOpen_ || tabOverviewOpen_ || bar_.editing();
             if (!blocked && webR.contains(mouse_)) out.cursorShape = slot.cursorShape;
@@ -13356,7 +13410,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             const bool compact = !bar_.favoritesBarVisible && !stripHeight_;
             const float underlap = compact && applicationMenuBarInset() == 0 &&
                 settingsStore_.data().refractiveGlassToolbar ? toolbarGlassUnderlap : 0.f;
-            const bool underToolbar = !webFullscreen_ && webR.y == chromeBottom() - underlap;
+            const bool underToolbar = !webFullscreen_ && (notifyBanner_.height() > 0
+                ? webR.y == toolbarBackdropBottom() && !findBarOpen_ && !findBarHiding_
+                : webR.y == chromeBottom() - underlap);
             const bool overlayActive = !webFullscreen_ && (slot.viewport.viewportOverlay || slot.domFixedOverlay);
             const float activeVpScale = slot.viewport.scale > .01f ? slot.viewport.scale : slot.viewportScale;
             const bool freezeChromeColor = overlayActive || zooming || activeVpScale > 1.005f;
@@ -13784,9 +13840,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
             if (!punchedNative || !nativeOvershootActive) {
                 out.drawImage(presentedFrame, frameDest, st);
             }
-            if (!webFullscreen_ && pullRefresh_.isActive() && pull > 1.f) {
-                pullRefresh_.draw(ctx, out, webR, nativeChild ? pageBg : chromeColor, false);
-            }
+            drawRefreshGap(shiftY, nativeChild ? pageBg : chromeColor);
             if (dust_.active()) dust_.draw(ctx,out,webR,time_);
             return;
         }
@@ -13803,7 +13857,7 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                 favoritesMenu_.isOpen() || historyMenu_.isOpen() || startMenu_.isOpen() ||
                 webContextMenu_.isOpen() || shareMenu_.isOpen() || privacyPopoverOpen_ ||
                 websiteSettingsOpen_ || editPopoverOpen_ || activeExtensionPopoverIdx_ >= 0 ||
-                notifyPanel_.isOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
+                notifyPanel_.isOpen() || notifyBanner_.menuOpen() || describeSheet_.isOpen() || describedEditorSheet_.isOpen() ||
                 extensionManagementAlert_.isOpen() || customizeSheet_.isOpen() || settingsSheetOpen_ ||
                 privacySheetOpen_ || tabOverviewOpen_ || bar_.editing();
             if (!blocked && webR.contains(mouse_)) out.cursorShape = slot.cursorShape;
@@ -13867,7 +13921,9 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     st.scale = ImageScale::Stretch;
                     st.opacity = 1.0f;
                     st.clipRect = {webR.x, webR.y, webR.w, webR.h};
-                    out.drawImage(thumb, webR, st);
+                    // The live frame can disappear during a reload. Keep its
+                    // replacement attached to the same moving page edge.
+                    out.drawImage(thumb, {webR.x, webR.y + shiftY, webR.w, webR.h}, st);
                 }
             } else {
                 const bool punched = presentNativePage(*slot.tab, frameClip, frameDest,
@@ -13880,10 +13936,12 @@ void SafariumApp::drawWebView(const ElementContext& ctx, DrawList& out, std::opt
                     configureLiveToolbarBackdropRects(initChromeColor, pageBg);
                 }
             }
+            drawRefreshGap(shiftY, pageBg);
+            return;
         }
     }
 #endif
-    if (!webFullscreen_ && pullRefresh_.isActive()) pullRefresh_.draw(ctx, out, webR, pageBg);
+    drawRefreshGap(pullRefresh_.overscrollOffset() + elastic_.overscrollY(), pageBg);
 }
 
 // Measure visible labels only. Keep UTF-8 boundaries intact when wrapping or
@@ -15604,7 +15662,12 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         DrawList& dl;
         uintptr_t winHandle;
         bool& prevPunchout;
+        uintptr_t previousPreview;
+        uintptr_t& currentPreview;
         ~ScopedMacUnderlaySync() {
+            // Also retire the view on frames that skip drawing the toolbar entirely.
+            if (previousPreview && previousPreview != currentPreview)
+                syncMacNativePreviewGlass(previousPreview, {}, false);
             const bool hasPunchout = dl.underlayPunchoutRect.w > 0.f && dl.underlayPunchoutRect.h > 0.f;
             if (!hasPunchout && winHandle != 0) {
                 hideMacNativeWebUnderlay(winHandle);
@@ -15635,7 +15698,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     ScopedMacUnderlaySync macUnderlayGuard{
         out,
         (auxiliaryWindow_ != AuxiliaryWindow::None || swipe_.visuals() || holdingReloadCover || holdOverviewUnderlay) ? 0 : tabWindowHandle_,
-        prevHadUnderlayPunchout_};
+        prevHadUnderlayPunchout_, std::exchange(nativePreviewWindow_, 0), nativePreviewWindow_};
 #endif
 
     ThemeColors tc = makeThemeColors(darkMix_.value >= 0.5f);
@@ -15655,6 +15718,12 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 #endif
     ctx.displayHeadroom = displayHeadroom();
     const auto& popoverCtx = ctx;
+    auto finishMenus = [&] {
+        const size_t firstBorder = out.uiOverlayRects.size();
+        finishMenuOverlays(popoverCtx, out);
+        if (!menuDismissal_) menuDismissal_ = std::make_unique<MenuDismissal>();
+        menuDismissal_->finish(ctx, out, firstBorder);
+    };
     const auto menuCtx = contextMenuAppearance(popoverCtx);
     auto drawWebMenu = [&] {
         if (!webContextMenu_.isOpen()) return;
@@ -15663,6 +15732,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         webContextMenu_.draw(contextMenuAppearance(webCtx), out, &renderer);
     };
     if (privateLocked_) {
+        if (menuDismissal_) menuDismissal_->clear();
         drawPrivateLock(ctx, out, renderer);
         finishMenuOverlays(popoverCtx, out);
         updateDisplayIdleState();
@@ -15685,7 +15755,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         if (privatePreferenceAlert_.isRendered()) privatePreferenceAlert_.draw(ctx, out, renderer);
         if (settingsUI_.helpAlert.isRendered()) settingsUI_.helpAlert.draw(ctx, out, renderer);
         drawTrafficLights(ctx, out, windowCfg_.trafficLights, mouse_.x < 80 && mouse_.y < 34, auxiliaryTrafficPress_);
-        finishMenuOverlays(popoverCtx, out);
+        finishMenus();
         return;
     }
 
@@ -15723,7 +15793,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
         drawFileDialogSheet(ctx, out, tc);
         drawWebMenu();
         if (isPermissionDialogOpen()) permissionAlert_.draw(ctx, out, renderer);
-        finishMenuOverlays(popoverCtx, out);
+        finishMenus();
         return;
     }
 
@@ -15883,7 +15953,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 #endif
         bar_.addressSelectionColor = selColor;
     }
-    bar_.showTabPreviews = !notifyPanel_.isOpen() && !describeSheet_.isOpen() && !describedEditorSheet_.isOpen() &&
+    bar_.showTabPreviews = !notifyPanel_.isOpen() && !notifyBanner_.menuOpen() && !describeSheet_.isOpen() && !describedEditorSheet_.isOpen() &&
         !extensionManagementAlert_.isOpen() && !customizeSheet_.isOpen() && !privacyPopoverOpen_ && !tabOverviewOpen_ && !settingsSheetOpen_ && !privacySheetOpen_ &&
         !favoriteSheet_.isOpen() && !isFileDialogOpen() && !jsAlert_.isOpen() && !isPermissionDialogOpen() &&
         !clearHistorySheetOpen_ && !startMenu_.isOpen() && !editPopoverOpen_ && !websiteSettingsOpen_;
@@ -15911,12 +15981,13 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     if (useNativeLiveToolbar) {
         const auto& activeSlot = webTabs_[sampleIdx];
         const Rect cb = contentBounds();
-        const float topBarH = describedBannerBounds().bottom();
+        const float topBarH = toolbarBackdropBottom();
         MacToolbarBackdropParams params;
         params.x = nativeLiveToolbarBounds_.x;
         params.y = 0.f;
         params.w = nativeLiveToolbarBounds_.w;
         params.topBarH = topBarH;
+        params.slotId = activeSlot.slotId;
         params.r = topColor.x;
         params.g = topColor.y;
         params.b = topColor.z;
@@ -15953,7 +16024,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 #endif
     if (!useNativeLiveToolbar && !webFullscreen_ && overviewBlend < 0.995f) {
         const Rect cb = contentBounds();
-        const float topBarH = describedBannerBounds().bottom();
+        const float topBarH = toolbarBackdropBottom();
         auto drawChrome = [&](Vec4 tint, float opacity) {
             drawToolbarBackdrop(toolbarCtx, out, {cb.x, 0.f, cb.w, topBarH}, refractiveGlass, frost, tint,
                                 opacity, ToolbarReflection::Top);
@@ -16022,8 +16093,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
     const auto toolbarPopoverTheme = themeFor(toolbarPopoverCtx);
     drawFindBar(toolbarPopoverCtx, out, renderer, toolbarPopoverTheme);
     if (!tabOverviewOpen_ && !webFullscreen_ && notifyBanner_.height() > 0) {
-        notifyBanner_.toolbarColor = topColor;
-        notifyBanner_.draw(toolbarCtx, out, renderer, toolbarPopoverTheme, notifyBounds());
+        notifyBanner_.draw(toolbarCtx, out, renderer, toolbarPopoverTheme, notifyBounds(), glassPress_);
     }
     if (!tabOverviewOpen_ && !overviewAnimating_ && !webFullscreen_) drawDescribedBanner(ctx,out,tc);
     if (privacyPopoverAnim_.value > .02f) drawPrivacyPopover(toolbarPopoverCtx, out, toolbarPopoverTheme);
@@ -16066,7 +16136,7 @@ void SafariumApp::buildDrawList(DrawList& out, Renderer& renderer) {
 #endif
     singleTabPopupReady_ = out.popupTarget && out.popupTarget->popupIgnoresMouse &&
         out.popupTarget->popupFrame.w > 0.f;
-    finishMenuOverlays(popoverCtx, out);
+    finishMenus();
 
     // Legacy frame histories compare every command byte. Moving across
     // the page cannot affect the lighting of a resting glass control.
@@ -16110,7 +16180,7 @@ bool SafariumApp::hasActiveCheckboxAnimations() const {
             &settingsUI_.advFingerprintCheck, &settingsUI_.gpcCheck, &settingsUI_.blockCookiesCheck,
             &settingsUI_.showDevCheck, &settingsUI_.alwaysShowTitlesCheck,
             &settingsUI_.activateNewTabsCheck, &settingsUI_.cmdNumberSwitchCheck,
-            &settingsUI_.disableHDRCheck, &settingsUI_.warnFraudulentCheck,
+            &settingsUI_.warnFraudulentCheck,
             &settingsUI_.enableJSCheck, &settingsUI_.httpsOnlyCheck, &settingsUI_.warnHTTPCheck,
             &settingsUI_.autofillPasswordsCheck, &settingsUI_.autofillAddressesCheck,
             &settingsUI_.autofillCardsCheck, &settingsUI_.devAllowUnsignedCheck,
@@ -16152,7 +16222,7 @@ void SafariumApp::updateDisplayIdleState() {
                   time_ < webTabs_[bar_.selected].nativeRevealUntil)) ||
                 closeAfterTabDrop_ || pointerDown_ || singleTabGhosted_ ||
                 hoveredDropTarget_ != nullptr || webDragSlot_ != 0 || devToolsDividerDragging_;
-    busy = busy || bar_.hasActiveAnimation() ||
+    busy = busy || (menuDismissal_ && menuDismissal_->animating()) || bar_.hasActiveAnimation() ||
            separateStrip_.dragging() || separateStrip_.capturesPointer() ||
            verticalRail_.dragging() || verticalRail_.capturesPointer() || verticalRail_.isAnimatingRows() ||
            (customizeSheet_.isOpen() && (bar_.customizing || customizeSheet_.animatingDrag())) ||
@@ -16180,6 +16250,9 @@ void SafariumApp::updateDisplayIdleState() {
            spActive(extensionPopoverAnim_) || spActive(overviewSearchFocusAnim_) ||
            spActive(findBarFocusAnim_);
     busy = busy || startScroll_.animating() || settingsWebsiteScroll_.animating() ||
+           (settingsTab_ == 3 && settingsUI_.websiteSidebar.animating()) ||
+           ((settingsTab_ == 3 || settingsTab_ == 4) && settingsUI_.extDetails &&
+            (settingsUI_.extDetails->pending || settingsUI_.extDetails->animating())) ||
            extensionSettingsScroll_.animating() || extensionDetailScroll_.animating() ||
            describedEditorScroll_.animating();
     busy = busy || privacySheet_.animating() || settingsSheet_.animating() ||

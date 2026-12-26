@@ -162,8 +162,48 @@ std::optional<size_t> numericCandidate(const std::string& lower, const std::stri
         for (const auto& term : terms) if (haystack.find(term) != std::string::npos) score += 3;
         if (price && hasCurrency(c.text)) score += 4;
         if (score > bestScore) { best = i; bestScore = score; }
+        else if (score == bestScore) best.reset();
     }
     return best;
+}
+
+const std::regex timeLiteral(R"(^\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?$)", std::regex::icase);
+const std::regex hasTimeToken(R"(\b\d{1,2}:\d{2}\b)");
+std::optional<size_t> clockCandidate(const std::string& subjectLower, const CandidateList& candidates) {
+    const auto subjectTerms = significantTerms(subjectLower);
+    int bestScore = 0;
+    std::optional<size_t> best;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& c = candidates[i];
+        if (charCount(c.text) > 80) continue;
+        if (!std::regex_search(c.text, hasTimeToken)) continue;
+        const auto haystack = safarium::lower(c.context + " " + c.text);
+        int score = 4;
+        if (std::regex_match(trim(c.text), timeLiteral)) {
+            score += 6;
+            // Prefer a running clock over short video durations in search results.
+            if (std::count(c.text.begin(), c.text.end(), ':') == 2) score += 2;
+        }
+        else if (charCount(c.text) <= 16) score += 2;
+        for (const auto& term : subjectTerms) if (haystack.find(term) != std::string::npos) score += 3;
+        if (score > bestScore) { bestScore = score; best = i; }
+        else if (score == bestScore) best.reset();
+    }
+    return best;
+}
+
+// Parse the entire time before the numeric grammar can take just the minutes.
+std::optional<NotifyPlan> clockThresholdPlan(const std::string& request, const CandidateList& candidates) {
+    static const std::regex threshold(R"(\b([01]?\d|2[0-3]):([0-5]\d)\s*(am|pm)?\s+or\s+(above|later|higher|more|below|earlier|lower|less)[.!?]*$)");
+    std::smatch m;
+    if (!std::regex_search(request, m, threshold) || matches(negativePattern, request)) return {};
+    const auto subject = trim(m.prefix().str());
+    if (!matches(R"(\b(time|clock|hits?|reaches?|hitting|at)\b)", subject)) return {};
+    const bool later = m[4] == "above" || m[4] == "later" || m[4] == "higher" || m[4] == "more";
+    const auto target = m[1].str() + ":" + m[2].str() + (m[3].matched ? " " + m[3].str() : "");
+    NotifyCondition condition{later ? Op::clockAtLeast : Op::clockAtMost, target, {}};
+    return NotifyPlan{"Notify when the time is " + target + (later ? " or later." : " or earlier."),
+                      condition, clockCandidate(subject, candidates), true};
 }
 
 std::optional<NotifyPlan> valueTargetPlan(const std::string& request, const std::string& lowered, const CandidateList& candidates) {
@@ -172,7 +212,7 @@ std::optional<NotifyPlan> valueTargetPlan(const std::string& request, const std:
     std::smatch match;
     static const std::array<std::regex, 2> patterns = {
         std::regex(R"(\b(?:hits?|reaches?|equals?|becomes?|turns?|changes?\s+to|updates?\s+to|switches?\s+to|reads?)\s+(.{1,120}?)\s*(?:on\s+(?:the|this)\s+(?:page|site|website))?[.!?]*$)", std::regex::icase),
-        std::regex(R"(\b(?:is|at|shows?|displays?)\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?)\s*(?:on\s+(?:the|this)\s+(?:page|site|website))?[.!?]*$)", std::regex::icase),
+        std::regex(R"(\b(?:is|at|shows?|displays?|time|clock|hitting?|reaching)\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?)\s*(?:on\s+(?:the|this)\s+(?:page|site|website))?[.!?]*$)", std::regex::icase),
     };
     bool matched = false;
     for (const auto& re : patterns) {
@@ -192,28 +232,13 @@ std::optional<NotifyPlan> valueTargetPlan(const std::string& request, const std:
     const std::string targetLower = lower(rawTarget);
 
     // 1. Time / clock literal (e.g. "time hits 00:30", "clock reaches 12:00 PM").
-    static const std::regex timeLiteral(R"(^\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?$)", std::regex::icase);
-    static const std::regex hasTimeToken(R"(\b\d{1,2}:\d{2}\b)");
     if (std::regex_match(rawTarget, timeLiteral)) {
-        const auto subjectTerms = significantTerms(subjectLower);
-        int bestScore = 0;
-        std::optional<size_t> best;
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            const auto& c = candidates[i];
-            if (charCount(c.text) > 80) continue;
-            if (!std::regex_search(c.text, hasTimeToken)) continue;
-            const auto haystack = safarium::lower(c.context + " " + c.text);
-            int score = 4;
-            if (std::regex_match(trim(c.text), timeLiteral)) score += 6;
-            else if (charCount(c.text) <= 16) score += 2;
-            for (const auto& term : subjectTerms) if (haystack.find(term) != std::string::npos) score += 3;
-            if (score > bestScore) { bestScore = score; best = i; }
-        }
+        auto best = clockCandidate(subjectLower, candidates);
         NotifyCondition cond{Op::contains, rawTarget, std::nullopt};
         if (best) {
             return NotifyPlan{"Notify when the time reaches " + rawTarget + ".", cond, best, true};
         }
-        return NotifyPlan{"Notify when “" + rawTarget + "” appears on this page.", cond, std::nullopt, true};
+        return NotifyPlan{"Notify when “" + rawTarget + "” appears on this page.", cond, std::nullopt, false};
     }
 
     // 2. Pure numeric target (e.g. "price hits $50", "score reaches 100", "count equals 5").
@@ -258,7 +283,7 @@ std::optional<NotifyPlan> valueTargetPlan(const std::string& request, const std:
     }
     const bool hasDigit = std::any_of(rawTarget.begin(), rawTarget.end(), [](unsigned char ch) { return std::isdigit(ch); });
     if (hasDigit) {
-        return textPlan(rawTarget, false, true);
+        return textPlan(rawTarget, false, false);
     }
     return std::nullopt;
 }
@@ -408,6 +433,13 @@ std::optional<NotifyPlan> NotifyPlan::make(const std::string& prompt, const std:
     if (request.empty()) return std::nullopt;
     if (auto quote = quotedPhrase(request)) return textPlan(quote->phrase, matches(negativePattern, normalizeQuotes(lower(quote->rest))), true);
     const auto lowered = normalizeQuotes(lower(request));
+    if (auto clock = clockThresholdPlan(lowered, candidates)) return clock;
+    // Never treat part of an unrecognized clock phrase as a standalone number.
+    if (std::regex_search(lowered, hasTimeToken)) {
+        if (auto plan = valueTargetPlan(request, lowered, candidates); plan && plan->condition.text && std::regex_match(*plan->condition.text, timeLiteral))
+            return plan;
+        return {};
+    }
     if (auto comp = comparison(lowered)) {
         auto index = numericCandidate(lowered, comp->text, candidates);
         if (!index) return std::nullopt;
@@ -454,40 +486,66 @@ std::optional<double> NotifySample::numericValue() const {
 
 bool NotifyCondition::isValid() const {
     switch (operation) {
+    case Op::clockAtLeast: case Op::clockAtMost: return isMinuteClock();
     case Op::changes: return true;
     case Op::contains: case Op::doesNotContain: case Op::equals: return text && !trim(*text).empty() && text->size() <= 600;
     case Op::above: case Op::atLeast: case Op::below: case Op::atMost: return number && std::isfinite(*number);
     }
     return false;
 }
+namespace {
+// Older automatic rules used "HH:MM:" to match a clock displaying seconds.
+const std::regex clockNeedle(R"(^([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d)?)?(?:\s*(am|pm))?$)", std::regex::icase);
+const std::regex clockToken(R"(\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?:\s*(am|pm))?\b)");
+
+std::optional<int> clockMinutes(const std::smatch& clock) {
+    int hour = std::stoi(clock[1]);
+    if (clock[4].matched) {
+        if (hour < 1 || hour > 12) return {};
+        hour = hour % 12 + (clock[4] == "pm" ? 12 : 0);
+    }
+    return hour * 60 + std::stoi(clock[2]);
+}
+
+bool containsClock(const std::string& value, const std::smatch& needle) {
+    for (auto it = std::sregex_iterator(value.begin(), value.end(), clockToken); it != std::sregex_iterator(); ++it) {
+        const auto& clock = *it;
+        const auto minutes = clockMinutes(clock);
+        if (minutes && minutes == clockMinutes(needle) &&
+            (!needle[3].matched || clock[3] == needle[3])) return true;
+    }
+    return false;
+}
+}
+
+bool NotifyCondition::isMinuteClock() const {
+    std::smatch clock;
+    if ((operation != Op::contains && !isClockThreshold()) || !text) return false;
+    const auto value = lower(*text);
+    return std::regex_match(value, clock, clockNeedle) && !clock[3].matched && clockMinutes(clock).has_value();
+}
+
 std::optional<bool> NotifyCondition::matches(const NotifySample& sample, const std::string& previousDigest) const {
     switch (operation) {
+    case Op::clockAtLeast: case Op::clockAtMost: {
+        if (!text) return {};
+        const auto value = lower(normalizeSpaces(sample.text)), target = lower(*text);
+        std::smatch needle, clock;
+        if (!std::regex_match(target, needle, clockNeedle) || !std::regex_search(value, clock, clockToken)) return {};
+        const auto threshold = clockMinutes(needle), observed = clockMinutes(clock);
+        if (!threshold || !observed || std::regex_search(clock.suffix().first, value.cend(), clockToken)) return {};
+        return operation == Op::clockAtLeast ? *observed >= *threshold : *observed <= *threshold;
+    }
     case Op::changes: return sample.digest() != previousDigest;
     case Op::contains: case Op::doesNotContain: case Op::equals: {
         if (!text) return std::nullopt;
         auto value = lower(sample.text), needle = lower(*text);
         if (operation == Op::equals) return value == needle;
-        bool present = value.find(needle) != std::string::npos;
-        if (!present && operation == Op::contains) {
-            static const std::regex clockNeedle(R"(^0?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?$)");
-            std::smatch nm;
-            if (std::regex_match(needle, nm, clockNeedle)) {
-                const int nh = std::stoi(nm[1].str());
-                const std::string nmin = nm[2].str();
-                const std::string nsec = nm[3].matched ? nm[3].str() : std::string();
-                const std::string nampm = nm[4].matched ? nm[4].str() : std::string();
-                static const std::regex clockSample(R"(\b0?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?\b)");
-                for (auto it = std::sregex_iterator(value.begin(), value.end(), clockSample), end = std::sregex_iterator();
-                     it != end; ++it) {
-                    if (std::stoi((*it)[1].str()) == nh && (*it)[2].str() == nmin &&
-                        (nsec.empty() || ((*it)[3].matched && (*it)[3].str() == nsec)) &&
-                        (nampm.empty() || ((*it)[4].matched && (*it)[4].str() == nampm))) {
-                        present = true;
-                        break;
-                    }
-                }
-            }
-        }
+        // Consume complete clock tokens so 11:10:17 cannot satisfy 10:17.
+        std::smatch clock;
+        if (operation == Op::contains && std::regex_match(needle, clock, clockNeedle))
+            return containsClock(value, clock);
+        const bool present = value.find(needle) != std::string::npos;
         return operation == Op::contains ? present : !present;
     }
     default:
@@ -561,6 +619,20 @@ double NotifySchedule::nextCheck(double after, double anchor) const {
     const auto candidate = occurrence(index);
     return candidate > after ? candidate : occurrence(index + 1);
 }
+std::string notifyNextCheckLabel(double nextCheck, double now) {
+    const auto local = localCalendar(nextCheck);
+    const auto today = localDay(now), day = localDay(nextCheck);
+    std::string date;
+    if (day == today) date = "Today";
+    else if (std::chrono::sys_days(day) == std::chrono::sys_days(today) + std::chrono::days(1)) date = "Tomorrow";
+    else {
+        char label[48]{};
+        std::strftime(label, sizeof(label), today.year() == day.year() ? "%a, %b %d" : "%b %d, %Y", &local);
+        date = label;
+    }
+    return "Next Check: " + date + " at " + timeLabel(local.tm_hour, local.tm_min);
+}
+
 std::string NotifySchedule::summary(double relativeTo) const {
     if (!isValid()) return {};
     if (relativeTo < 0) relativeTo = double(std::time(nullptr));

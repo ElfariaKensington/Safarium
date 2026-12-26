@@ -798,8 +798,18 @@ int main() {
     check(previews.previewTab() == -1, "Focus loss dismisses hover preview");
     previews.input(InputEvent::signal(InputEvent::FocusGained));
     previewPointer(previews.tabRect(1).center());
+    previews.tick(.64f);
+    check(!previews.addressPreviewVisible(), "Address preview waits for hover");
+    previews.tick(.02f);
+    check(previews.addressPreviewVisible() && previews.previewTab() == -1,
+          "Active compact address shows only a passive title preview");
+    previewPointer({20, 600});
+    check(!previews.addressPreviewVisible(), "Title preview disappears on pointer exit");
+    previewPointer(previews.tabRect(1).center());
     previews.tick(.7f);
-    check(previews.previewTab() == -1, "Active compact tab has no preview");
+    previewPointer(previews.tabRect(1).center(), InputEvent::MouseDown);
+    check(!previews.addressPreviewVisible(), "Pressing the address dismisses the title preview");
+    previewPointer(previews.tabRect(1).center(), InputEvent::MouseUp);
     {
         BrowserToolbar nav;
         safarium::ToolbarCustomizationStore store(false, false);
@@ -1046,6 +1056,39 @@ int main() {
         hoverBar.draw(hc, hoverOut, dummyRenderer);
         check(hoverOut.uiMainRects.size() > idleOut.uiMainRects.size(),
               "Hovering Downloads button emits hover highlight rect");
+    }
+    // Both sides of the compact icon-only breakpoint, including the old close hit target.
+    for (float width : {58.f, 83.f, 84.f}) {
+        BrowserToolbar compact;
+        compact.tabs.assign(7, {"Example", "https://example.org"});
+        ElementContext ctx{};
+        ctx.vpH = 700;
+        for (ctx.vpW = 800; ctx.vpW <= 1400; ++ctx.vpW) {
+            compact.layout(ctx.vpW, ctx.vpH);
+            if (compact.tabRect(1).w == width) break;
+        }
+        const Rect slot = compact.tabRect(1);
+        check(slot.w == width, "Compact tab reaches the requested width");
+        auto pointer = [&](InputEvent::Type type) {
+            auto e = InputEvent::signal(type);
+            e.x = slot.x + 12; e.y = slot.center().y;
+            compact.input(e);
+        };
+        pointer(InputEvent::MouseMove);
+        compact.tick(.05f);
+        Renderer renderer;
+        DrawList frame;
+        compact.draw(ctx, frame, renderer);
+        const bool hasClose = std::any_of(frame.texts.begin(), frame.texts.end(), [&](const auto& cmd) {
+            return cmd.text == "sf:xmark.circle.fill" && slot.contains({cmd.x, cmd.y});
+        });
+        check(hasClose == (width >= 84), "Only labeled inactive tabs show the hover close button");
+        if (width < 84) {
+            pointer(InputEvent::MouseDown);
+            pointer(InputEvent::MouseUp);
+            check(compact.selected == 1 && compact.tabs.size() == 7,
+                  "Clicking the leading edge of an icon-only tab selects it");
+        }
     }
     // Cross-window tab drag: external drop slot gap animation, pill morph, and 0.27s drop insertion reflow.
     {
@@ -1395,6 +1438,17 @@ int main() {
                     check(button.pressedTint == button.hoverTint, "Toolbar presses match hover");
             const auto tab = tb.tabRect(0);
             float x = tb.tabLayout == "compact" ? tabControls(tab).reload : tab.right() - 20;
+            auto hoverAddress = [&](float px) {
+                auto e = InputEvent::signal(InputEvent::MouseMove);
+                e.x = px; e.y = tab.center().y;
+                tb.input(e);
+                tb.tick(.7f);
+                return tb.addressPreviewVisible();
+            };
+            check(hoverAddress(tab.center().x), "Address hover works in every tab layout");
+            check(!hoverAddress(x), "Reload keeps its own tooltip");
+            check(!hoverAddress(tb.tabLayout == "compact" ? tabControls(tab).page : tab.x + 20),
+                  "Page Menu keeps its own tooltip");
             ElementContext ctx{}; ctx.vpW = 1200; ctx.vpH = 800; ctx.windowActive = true;
             Renderer renderer;
             auto pressed = [&](auto type, float px) {
@@ -1426,7 +1480,8 @@ int main() {
             tb.draw(ctx, page, renderer, nullptr, true);
             const auto surface = std::find_if(page.glassOverlay.begin(), page.glassOverlay.end(),
                 [](const auto& g) { return g.menuSurface && g.shapeCount == 2; });
-            check(surface != page.glassOverlay.end() && surface->darkMode && surface->shapes[0].hx == 122 &&
+            check(surface != page.glassOverlay.end() && surface->darkMode && surface->shapes[0].hx == 132 &&
+                  surface->shapes[0].hy == 30 &&
                   surface->blurMix >= .90f && surface->blurMix < 1.f && surface->maxLuma > .43f &&
                   surface->fillColor.w <= .20f,
                   "A dark window keeps the translucent glassy page menu on a light toolbar");
@@ -1500,6 +1555,31 @@ int main() {
                       "Download Clear shine follows re-entry");
                 check(actionFrame(InputEvent::MouseUp, point + Vec2{120, 0}, i).pressAmount < .01f &&
                       !actions && downloads.entries.size() == 5, "Release outside Downloads disarms the action");
+                ElementContext light = dark;
+                light.darkMode = false;
+                light.displayHeadroom = 2.f;
+                auto clearFrame = [&](InputEvent::Type type, Vec2 pt) {
+                    auto event = InputEvent::signal(type);
+                    event.x = pt.x; event.y = pt.y;
+                    light.mouse = pt;
+                    downloads.input(event);
+                    panel.clear();
+                    downloads.draw(light, panel, renderer);
+                    return panel.glassOverlay.at(i);
+                };
+                auto down = clearFrame(InputEvent::MouseDown, point);
+                auto drag = clearFrame(InputEvent::MouseMove, point + Vec2{70, 0});
+                check(down.pressAmount == 1.f && drag.pressAmount == 1.f &&
+                      drag.hdrPressShine == GlassShine::defaults(false).press &&
+                      drag.hdrMaxHeadroom == toolbarGlassCeiling(drag, GlassShine::pressedExposure) &&
+                      drag.hdrMaxHeadroom > 1.f && drag.fillColor.w == safarium::glassButtonWhiteTint(false).w &&
+                      std::abs(drag.pointerX - drag.shapes[0].cx - face.hx) < .15f,
+                      "Light Clear uses default glass shine from first press through an outside drag");
+                light.enablePressHdrShine = false;
+                check(clearFrame(InputEvent::MouseMove, point).hdrPressShine == 0.f &&
+                      clearFrame(InputEvent::MouseUp, point + Vec2{70, 0}).pressAmount == 0.f &&
+                      !actions && downloads.entries.size() == 5,
+                      "Clear honors disabled HDR and releases immediately without clearing outside");
                 check(panel.glassOverlay.size() == 2,
                       "Download row controls use restored circular discs instead of glass pills");
             }
@@ -2716,11 +2796,10 @@ int main() {
                                                std::abs(g.shapes[0].cx - center.x) < 1.f &&
                                                std::abs(g.shapes[0].cy - center.y) < 1.f;
                                     });
-                                check(tab != list.glassMain.end() && tab->fillColor.x == 0.f &&
-                                      tab->fillColor.y == 0.f && tab->fillColor.z == 0.f &&
-                                      tab->faceBlack == 0.f && tab->rimHighlightAmount > 0.f &&
-                                      tab->faceWhite * (1.f - tab->fillColor.w) >= .8f,
-                                      "Dark web tab retains a glass rim and transmits page color without gray lift");
+                                check(tab != list.glassMain.end() && tab->rimHighlightAmount > 0.f &&
+                                      tab->fillColor.x * tab->fillColor.w + tab->faceBlack > .05f &&
+                                      (tab->faceWhite - tab->faceBlack) * (1.f - tab->fillColor.w) >= .8f,
+                                      "Dark active web tab lifts the face while retaining the rim and page color");
                             }
                         }
                         hdrBar.nativeToolbarBackdrop = false;
@@ -2736,12 +2815,29 @@ int main() {
                         hdrBar.draw(defCtx, defaultDL, dummy);
                         const GlassCmdGPU* defaultTab = findActiveTabCmd(defaultDL);
                         check(defaultTab != nullptr &&
+                              defaultTab->rimHighlightAmount > .22f &&
                               defaultTab->fillColor.w <= 0.72f &&
-                              std::abs(defaultTab->hdrRestingExposure - 1.205f) < .01f &&
-                              std::abs(defaultTab->hdrRestingSheenOpacity - 0.40f) < .02f &&
-                              std::abs(defaultTab->hdrRestingRimStrength - 0.68f) < .02f &&
-                              defaultTab->hdrMaxHeadroom >= 1.09f,
-                              "Default toolbar mode matches real Safari HDR active-tab body (1.058 linear) and rim (1.2015 linear)");
+                              std::abs(defaultTab->hdrRestingExposure - 262.f / 203.f) < .005f &&
+                              defaultTab->hdrRestingSheenOpacity == .20f &&
+                              defaultTab->hdrRestingRimStrength >= .90f &&
+                              defaultTab->hdrMaxHeadroom >= 1.118f,
+                              "Light active tab reserves HDR headroom for both horizontal reflections");
+                        auto limited = defCtx;
+                        limited.displayHeadroom = 1.12f;
+                        DrawList limitedDL;
+                        hdrBar.draw(limited, limitedDL, dummy);
+                        const auto* limitedTab = findActiveTabCmd(limitedDL);
+                        check(limitedTab && limitedTab->hdrRestingExposure == limited.displayHeadroom &&
+                              limitedTab->hdrMaxHeadroom <= toolbarGlassCeiling(*limitedTab, limited.displayHeadroom),
+                              "Active tab reflections stay within the display's available headroom");
+                        auto sdr = defCtx;
+                        sdr.displayHeadroom = 1.f;
+                        DrawList sdrDL;
+                        hdrBar.draw(sdr, sdrDL, dummy);
+                        const auto* sdrTab = findActiveTabCmd(sdrDL);
+                        check(sdrTab && defaultTab && sdrTab->rimHighlightAmount == defaultTab->rimHighlightAmount &&
+                              sdrTab->hdrMaxHeadroom == 1.f && sdrTab->hdrRestingExposure == 1.f,
+                              "Light active tab retains the bevel with no HDR headroom");
 
                         // Glass (Refractive) Mode on HDR display
                         ElementContext glassCtx = defCtx;

@@ -13,7 +13,15 @@ import time
 PAGE = b'''<!doctype html>
 <html lang="en">
 <head><title>Local test</title></head>
-<body><main><h1>Store</h1><p id="price">Price: $79.00</p></main></body>
+<body><main><h1>Store</h1><p id="price">Price: $79.00</p><span id="clock">10:16:53</span></main>
+<script>
+if (location.search === "?clock=live") {
+    const tick = () => document.getElementById("clock").textContent =
+        "10:17:" + String(new Date().getSeconds()).padStart(2, "0");
+    tick();
+    setInterval(tick, 100);
+}
+</script></body>
 </html>'''
 
 
@@ -63,12 +71,25 @@ class Handler(BaseHTTPRequestHandler):
         data = json.loads(messages[-1]["content"])
         if "read-only website notification" in instruction:
             elements = data["elements"]
-            result = {"mode": "review", "evidenceIDs": [elements[0]["id"]],
-                      "summary": "Notify when the local store listing is appealing."}
+            if data["request"] == "Automatic fixture":
+                price = next(x for x in elements if "Price" in x["text"])
+                result = {"mode": "automatic", "elementID": price["id"],
+                          "summary": "Alert when price goes below 50.",
+                          "condition": {"operation": "below", "number": 50}}
+            elif data["request"] == "Missing fixture":
+                result = {"mode": "missing"}
+            else:
+                evidence = -1 if data["request"] == "Unknown element fixture" else elements[0]["id"]
+                result = {"mode": "review", "evidenceIDs": [evidence],
+                          "summary": "Notify when the local store listing is appealing."}
         elif "Verify the user's alert" in instruction:
             elements = data["elements"]
             item = next(x for x in elements if "Price" in x["text"])
-            result = {"status": "met", "evidence": [{"id": item["id"], "quote": "Price"}]}
+            quote = "Invented quote" if data["request"] == "Bad quote fixture" else "Price"
+            status = "unmet" if data["request"] == "Unmet fixture" else "met"
+            result = {"status": status, "evidence": [{"id": item["id"], "quote": quote}]}
+        elif data.get("description") == "Malformed fixture":
+            result = {"unsupported": "Fixture unavailable"}
         else:
             result = {"name": "Reviewed fixture", "summary": "A local stylesheet.",
                       "sites": ["example.test"],

@@ -308,7 +308,9 @@ std::optional<DescribedExtension> DescribedExtension::parse(const std::string& r
         if (!result.files.emplace(path,content.sval).second) return fail<DescribedExtension>(error,invalidPath);
     }
     std::set<std::string> seen;
-    if (auto sites=strings(object.get("sites"))) for (auto site:*sites) {
+    const auto sites=strings(object.get("sites"));
+    if (object.has("sites") && !sites) return fail<DescribedExtension>(error,invalidSites);
+    if (sites) for (auto site:*sites) {
         site=asciiLower(trim(site));
         if (site.empty()) continue;
         if (site=="<all_urls>"||site=="*://*/*"||site=="all") site=allWebsitesToken;

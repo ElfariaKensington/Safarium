@@ -1,9 +1,11 @@
 #include "web_engine.hpp"
+#include "described_extension.hpp"
 #include "pip_page_script.hpp"
 #include "tab_drop_window.hpp"
 #include "mock_browser.hpp"
 #include "site_storage.hpp"
 #include "SXDevToolsTheme.h"
+#include "SXExtensionDetails.hpp"
 #include "devtools_window.hpp"
 #include "SXPrivacyEngine.h"
 #include "browser_settings.hpp"
@@ -330,7 +332,7 @@ class ExtensionAdminClient final : public ChromeToolClient, public CefDialogHand
                                     public CefDisplayHandler, public CefLoadHandler,
                                     public CefLifeSpanHandler {
 public:
-    enum class Operation { Load, Enable, PrivateAccess, Uninstall };
+    enum class Operation { Load, Enable, PrivateAccess, Uninstall, Details };
     using Clock = std::chrono::steady_clock;
     struct Task {
         int request;
@@ -516,7 +518,8 @@ public:
             }
             const bool success = !matched.empty();
             complete(success, success ? std::move(matched) : "Chromium did not report the selected extension as enabled.");
-        } else complete(true, active_->argument);
+        } else if (active_->operation == Operation::Details) complete(true, text.substr(prefix.size()));
+        else complete(true, active_->argument);
         return true;
     }
 
@@ -596,6 +599,8 @@ private:
                    "const err=await chrome.developerPrivate.loadUnpacked({failQuietly:true,populateError:true});"
                    "const list=await chrome.developerPrivate.getExtensionsInfo({includeDisabled:true});"
                    "report({ok:!err,err:err||null,items:(list||[]).map(x=>({id:x.id,path:x.path,state:x.state}))});";
+        } else if (task.operation == Operation::Details) {
+            body = std::string("const details=await (") + kSXExtensionDetails + ")(" + task.argument + ");report({ok:true,...details});";
         } else {
             const auto id = Json::escape(task.argument, true);
             const std::string value = task.value ? "true" : "false";
@@ -1737,10 +1742,19 @@ public:
             if (const size_t sp = payload.find("\"sessionId\":"); sp != std::string::npos) {
                 sessionId = std::atoi(payload.c_str() + sp + 12);
             }
-            if (browser && browser->GetHost() && sessionId > 0) {
-                auto ack = CefDictionaryValue::Create();
-                ack->SetInt("sessionId", sessionId);
-                browser->GetHost()->ExecuteDevToolsMethod(0, "Page.screencastFrameAck", ack);
+            CefRefPtr<SafariumCefClient> self(this);
+            if (sessionId > 0) {
+                // A synchronous reply can re-enter Chromium's observer list. Acknowledge
+                // every frame after this callback returns, including skipped decodes.
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self->detached_.load(std::memory_order_acquire) || !self->liveBackdropStreaming_) return;
+                    auto current = self->browser();
+                    auto host = current ? current->GetHost() : nullptr;
+                    if (!host) return;
+                    auto ack = CefDictionaryValue::Create();
+                    ack->SetInt("sessionId", sessionId);
+                    host->ExecuteDevToolsMethod(0, "Page.screencastFrameAck", ack);
+                });
             }
             if (screencastDecodeInFlight_.exchange(true, std::memory_order_acq_rel)) return;
             const std::string key = "\"data\":\"";
@@ -1756,7 +1770,6 @@ public:
                 return;
             }
             std::string b64 = payload.substr(start, end - start);
-            CefRefPtr<SafariumCefClient> self(this);
             const auto pageRevision = nativePageRevision_;
             dispatch_async(macSnapshotDecodeQueue(), ^{
                 auto release = [&] { self->screencastDecodeInFlight_.store(false, std::memory_order_release); };
@@ -2409,7 +2422,15 @@ public:
         return true;
     }
 
-    void setPinchInteractionActive(bool active) { pinchInteractionActive_.store(active); }
+    void setPinchInteractionActive(bool active) {
+        pinchInteractionActive_.store(active);
+#if defined(__APPLE__)
+        // The last compositor update is asynchronous. A screenshot issued
+        // at pinch end can still capture the preceding viewport.
+        if (!active && nativeContainer_)
+            deferCaptureUntil_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+#endif
+    }
 
     void setFrameObserver(WebTab::FrameObserver observer) {
         CefRefPtr<CefBrowser> changed;
@@ -3324,6 +3345,7 @@ public:
             }
             if (args->GetSize() >= 10) v.consumesPinch = args->GetBool(9);
             if (args->GetSize() >= 11) v.x = args->GetDouble(10);
+            if (args->GetSize() >= 12) v.pinchOnImage = args->GetBool(11);
             if (args->GetSize() >= 13) v.viewportOverlay = args->GetBool(12);
             if (args->GetSize() >= 15) {
                 const auto lo = uint32_t(std::clamp(args->GetDouble(13), 0.0, 4294967295.0));
@@ -3341,8 +3363,8 @@ public:
                 if (nativeContainer_ && (v.x != lastViewportX_ || v.y != lastViewportY_)) {
                     lastViewportX_ = v.x;
                     lastViewportY_ = v.y;
-                    if (hasPlayableVideo())
-                        videoScrollUntil_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+                    if (v.pinching || v.scale > 1.001f || hasPlayableVideo())
+                        deferCaptureUntil_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
                 }
 #endif
                 callbacks_.onViewport(v);
@@ -5148,17 +5170,17 @@ private:
             // Native zoom is already composited. Avoid a full JPEG capture
             // on each scale update and refresh once when the gesture ends.
             if (pinchInteractionActive_.load()) return;
-            // The live child already composites video. Defer only automatic
+            // The live child composites zoom and video. Defer only automatic
             // full-page readbacks until movement stops. Explicit swipe and
             // overview captures still use requestNativeBackdropSnapshot directly.
             const auto now = std::chrono::steady_clock::now();
-            if (now < videoScrollUntil_) {
-                if (videoCaptureScheduled_) return;
-                videoCaptureScheduled_ = true;
-                const auto delay = std::chrono::duration_cast<std::chrono::nanoseconds>(videoScrollUntil_ - now);
+            if (now < deferCaptureUntil_) {
+                if (deferredCaptureScheduled_) return;
+                deferredCaptureScheduled_ = true;
+                const auto delay = std::chrono::duration_cast<std::chrono::nanoseconds>(deferCaptureUntil_ - now);
                 CefRefPtr<SafariumCefClient> self(this);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay.count()), dispatch_get_main_queue(), ^{
-                    self->videoCaptureScheduled_ = false;
+                    self->deferredCaptureScheduled_ = false;
                     if (self->detached_.load() || !self->nativeContainer_) return;
                     {
                         std::lock_guard<std::mutex> lock(self->mu_);
@@ -5301,8 +5323,8 @@ private:
     std::string documentLayer_;
     int documentPaints_ = 0;
     float lastViewportX_ = 0, lastViewportY_ = 0;
-    std::chrono::steady_clock::time_point videoScrollUntil_{};
-    bool videoCaptureScheduled_ = false;
+    std::chrono::steady_clock::time_point deferCaptureUntil_{};
+    bool deferredCaptureScheduled_ = false;
     bool backdropCapturePending_ = false;
     bool backdropCaptureAgain_ = false;
     bool snapshotInFlight_ = false;
@@ -6164,12 +6186,13 @@ public:
         if (auto b = client_->browser()) {
             auto params = CefDictionaryValue::Create();
             params->SetDouble("pageScaleFactor",std::clamp(scale,1.f,5.f));
-            b->GetHost()->ExecuteDevToolsMethod(0, scale <= 1 ? "Emulation.resetPageScaleFactor" : "Emulation.setPageScaleFactor",
-                                              scale <= 1 ? nullptr : params);
+            // Request 1x explicitly too. Reset can leave the live viewport
+            // magnified when a pinch crosses into the elastic region.
+            b->GetHost()->ExecuteDevToolsMethod(0, "Emulation.setPageScaleFactor", params);
         }
     }
 
-    void sendPinch(WebPinchPhase phase, float x, float y, float factor, bool bypassZoomThreshold) override {
+    void sendPinch(WebPinchPhase phase, float x, float y, float factor, WebPinchRoute route) override {
         auto browser = client_->browser();
         if (!browser || closed_) return;
         auto host = browser->GetHost();
@@ -6188,7 +6211,7 @@ public:
 #endif
             event.source_device = CEF_GESTURE_DEVICE_TOUCHPAD;
             event.primary_pointer_type = CEF_POINTER_TYPE_UNKNOWN;
-            event.needs_wheel_event = 1;
+            event.needs_wheel_event = pinchNeedsWheel_;
             if (type == CEF_GESTURE_EVENT_PINCH_UPDATE) {
                 event.scale = scale;
                 event.zoom_disabled = !pinchReachedZoomThreshold_;
@@ -6206,9 +6229,10 @@ public:
         }
         if (!pinchActive_) {
             client_->setPinchInteractionActive(true);
-            // RenderWidgetHostViewMac::PinchEvent applies this native
-            // threshold unless the begin was injected by the Swift shell.
-            pinchReachedZoomThreshold_ = bypassZoomThreshold;
+            // Keep begin, updates and end on one route even when zooming
+            // changes the element under the pointer.
+            pinchNeedsWheel_ = route != WebPinchRoute::Direct;
+            pinchReachedZoomThreshold_ = route != WebPinchRoute::PageHandled;
             pinchUnusedAmount_ = 1.f;
             send(CEF_GESTURE_EVENT_PINCH_BEGIN, 1);
             pinchActive_ = true;
@@ -6609,6 +6633,7 @@ private:
     bool closed_ = false;
     bool suppressViewportOverlay_ = false;
     bool pinchActive_ = false;
+    bool pinchNeedsWheel_ = true;
     bool pinchReachedZoomThreshold_ = false;
     float pinchUnusedAmount_ = 1.f;
 };
@@ -6936,6 +6961,35 @@ void WebEngine::setExtensionPrivateAccess(const std::string& id, bool enabled, E
 #else
     if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
     extensionAdmin->enqueue(ExtensionAdminClient::Operation::PrivateAccess, id, enabled, std::move(done));
+#endif
+}
+
+void WebEngine::extensionDetails(const std::string& id, const std::string& access,
+                                 const std::vector<std::pair<std::string, std::string>>& bindings, ExtensionCompletion done,
+                                 const std::string& host) {
+    if (!initialized_ || id.size() != 32 || id.find_first_not_of("abcdefghijklmnop") != std::string::npos ||
+        (!host.empty() && !DescribedExtension::isValidHost(host)) ||
+        (!access.empty() && access != "ON_CLICK" && access != "ON_ALL_SITES")) {
+        if (done) done(false, "Extension settings unavailable.");
+        return;
+    }
+    Json request = Json::object();
+    request["id"] = id;
+    request["access"] = access;
+    request["host"] = host;
+    request["bindings"] = Json::array();
+    for (const auto& [command, key] : bindings) {
+        Json pair = Json::array();
+        pair.push(command);
+        pair.push(key);
+        request["bindings"].push(std::move(pair));
+    }
+    auto argument = Json::escape(request.dump(0), true);
+#ifdef __APPLE__
+    extensions::perform(extensions::Operation::Details, argument, false, std::move(done));
+#else
+    if (!extensionAdmin) extensionAdmin = new ExtensionAdminClient();
+    extensionAdmin->enqueue(ExtensionAdminClient::Operation::Details, std::move(argument), false, std::move(done));
 #endif
 }
 

@@ -33,42 +33,6 @@ void SafariumApp::configureNotifications() {
         }
         auto rev = webTabs_[idx].navigationRevision;
         auto url=notifyPanel_.url();
-        // Editing an existing AI alert with the same prompt reuses its summary and baseline
-        // evidence without re-analyzing the page, only asking for consent if the AI provider changed.
-        if (const auto& editing = notifyPanel_.editingTask();
-            editing && editing->prompt == prompt && editing->isValid() && editing->aiDestination) {
-            auto destination = configuredNotifyAI(profile_->aiProviders);
-            if (!destination) {
-                notifyPanel_.resolveError(generation,
-                    "Without an AI provider, describe text in quotes (“Sold out” disappears), a number (price drops below 50), or a change (this page changes). Set up AI in Settings for anything else.");
-                return;
-            }
-            if (*destination == *editing->aiDestination) {
-                notifyPanel_.resolveExistingAI(generation, *destination);
-                return;
-            }
-            const auto host = BrowserSettingsStore::extractHost(url);
-            lg::AlertOptions alert;
-            alert.headline="Allow AI to check this alert?";
-            alert.informativeText="This alert requires AI to interpret the page. Each scheduled check will send your alert description and relevant page text from "+
-                (host.empty() ? std::string("this website") : host)+" to "+notifyAIDisplayName(*destination)+".";
-            alert.actions={{1,"Allow",lg::AlertActionRole::Default},{2,"Don’t Allow",lg::AlertActionRole::Cancel}};
-            extensionManagementAlert_.present(std::move(alert),[this,id,generation,rev,destination](lg::AlertResult approval){
-                int index=findTabIndexBySlotId(id);
-                if(!notifyPanel_.isOpen()||notifyPanel_.analysisGeneration()!=generation||index!=bar_.selected||
-                   index<0||!webTabs_[index].tab||webTabs_[index].navigationRevision!=rev)return;
-                if(approval.kind!=lg::AlertResultKind::Action||approval.actionID!=1){
-                    notifyPanel_.resolveError(generation,"AI checking was cancelled.");
-                    return;
-                }
-                if(configuredNotifyAI(profile_->aiProviders)!=destination){
-                    notifyPanel_.resolveError(generation,"The AI provider changed. Edit this alert to approve the new provider.");
-                    return;
-                }
-                notifyPanel_.resolveExistingAI(generation,*destination);
-            });
-            return;
-        }
         auto finish=[this,id,generation,rev](std::optional<NotifyAnalysis> result,std::string error) {
             int index=findTabIndexBySlotId(id);
             if(!notifyPanel_.isOpen()||notifyPanel_.analysisGeneration()!=generation)return;
@@ -80,29 +44,39 @@ void SafariumApp::configureNotifications() {
             }else if(result)notifyPanel_.resolve(generation,result->plan,result->target,result->sample);
             else notifyPanel_.resolveError(generation,std::move(error));
         };
-        analyzeNotification(*webTabs_[idx].tab,url,prompt,
-            [this,id,generation,rev,url,prompt,finish](std::optional<NotifyAnalysis> result,std::string error) {
-                auto destination=configuredNotifyAI(profile_->aiProviders);
-                // Keep automation-capable alerts local; only delegate to AI when local planning cannot handle the request.
-                if(result||!destination){finish(std::move(result),std::move(error));return;}
-                int index=findTabIndexBySlotId(id);
-                if(!notifyPanel_.isOpen()||notifyPanel_.analysisGeneration()!=generation||index!=bar_.selected||
-                   index<0||webTabs_[index].navigationRevision!=rev){return;}
-                const auto host = BrowserSettingsStore::extractHost(url);
-                lg::AlertOptions alert;
-                alert.headline="Allow AI to check this alert?";
-                alert.informativeText="This alert requires AI to interpret the page. Each scheduled check will send your alert description and relevant page text from "+
-                    (host.empty() ? std::string("this website") : host)+" to "+notifyAIDisplayName(*destination)+".";
-                alert.actions={{1,"Allow",lg::AlertActionRole::Default},{2,"Don’t Allow",lg::AlertActionRole::Cancel}};
-                extensionManagementAlert_.present(std::move(alert),[this,id,generation,rev,url,prompt,finish,destination](lg::AlertResult approval){
-                    int index=findTabIndexBySlotId(id);
-                    if(!notifyPanel_.isOpen()||notifyPanel_.analysisGeneration()!=generation||index!=bar_.selected||
-                       index<0||!webTabs_[index].tab||webTabs_[index].navigationRevision!=rev)return;
-                    if(approval.kind!=lg::AlertResultKind::Action||approval.actionID!=1){finish({},"AI checking was cancelled.");return;}
-                    if(configuredNotifyAI(profile_->aiProviders)!=destination){finish({},"The AI provider changed. Edit this alert to approve the new provider.");return;}
-                    notifyAIRequest_=std::make_shared<NotifyAIRequest>();
-                    analyzeNotificationAI(*webTabs_[index].tab,url,prompt,profile_->aiProviders,notifyAIRequest_,finish);
-                });
+        // Preview only on device. Choosing AI is the sole path to a provider request.
+        analyzeNotification(*webTabs_[idx].tab, url, prompt,
+            [this,id,generation,rev,url,prompt,finish](std::optional<NotifyAnalysis> local, std::string) {
+                if (!notifyPanel_.isOpen() || notifyPanel_.analysisGeneration() != generation) return;
+                const int index = findTabIndexBySlotId(id);
+                if (index < 0 || index != bar_.selected || webTabs_[index].navigationRevision != rev ||
+                    !webTabs_[index].tab || webTabs_[index].isLoading || webTabs_[index].url != url) {
+                    finish({}, "The page changed during setup. Try again.");
+                    return;
+                }
+                if (local && !local->plan.isExact) local.reset();
+                const auto destination = configuredNotifyAI(profile_->aiProviders);
+                const auto summary = local ? local->plan.summary : std::string{};
+                notifyPanel_.offerMethods(summary, destination ? notifyAIDisplayName(*destination) : "",
+                    [this,id,generation,rev,url,prompt,finish,destination,local=std::move(local)](NotifyPanel::Method method) {
+                        if (!notifyPanel_.isOpen() || notifyPanel_.analysisGeneration() != generation) return;
+                        const int i = findTabIndexBySlotId(id);
+                        if (i < 0 || i != bar_.selected || !webTabs_[i].tab || webTabs_[i].isLoading ||
+                            webTabs_[i].navigationRevision != rev || webTabs_[i].url != url) {
+                            finish({}, "The page changed during setup. Try again.");
+                            return;
+                        }
+                        if (method == NotifyPanel::Method::Local) {
+                            finish(local, "This page has no exact local rule.");
+                            return;
+                        }
+                        if (!destination || configuredNotifyAI(profile_->aiProviders) != destination) {
+                            finish({}, "The AI provider changed. Choose a provider again.");
+                            return;
+                        }
+                        notifyAIRequest_ = std::make_shared<NotifyAIRequest>();
+                        analyzeNotificationAI(*webTabs_[i].tab, url, prompt, profile_->aiProviders, notifyAIRequest_, finish);
+                    });
             });
     };
 }
@@ -112,11 +86,21 @@ void SafariumApp::showNotifyMe(const NotifyMeTask* task) {
     if (privateMode_ || idx < 0 || idx >= int(webTabs_.size()) || idx >= int(bar_.tabs.size()) ||
         notifyPanel_.isOpen() || !webTabs_[idx].tab || !isNotifyPageURL(bar_.tabs[idx].address)) return;
     const auto url = bar_.tabs[idx].address;
-    if (task && url != task->url) return;
+    auto& store = profile_->notifications.store;
+    // A page can still have multiple alerts from older versions. The page
+    // menu edits the first one, while the banner edits the selected one.
+    auto tasks = store.tasksForURL(url);
+    if (!task && !tasks.empty()) task = &tasks.front();
+    if (task && !sameNotifyPage(url, task->url)) return;
     dismissPopovers();
     notifySlot_ = webTabs_[idx].slotId;
-    if (task) notifyPanel_.openEditing(*task,profile_->notifications.store,notificationTime());
-    else notifyPanel_.open(url,profile_->notifications.store,notificationTime());
+    if (task) {
+        notifyBanner_.update(url, store);
+        notifyBanner_.select(task->id);
+        auto editing = *task;
+        editing.url = url; // Analysis must read the exact current document, including its query.
+        notifyPanel_.openEditing(editing,store,notificationTime());
+    } else notifyPanel_.open(url,store,notificationTime());
 }
 
 void SafariumApp::updateNotifications() {
@@ -134,6 +118,18 @@ void SafariumApp::updateNotifications() {
         if(notifyAIRequest_->completion)notifyAIRequest_->completion->cancel();
         notifyAIRequest_.reset();
     }
+    syncNotifyBanner();
+    if (lastNotifyHeight_ != notifyBanner_.height()) {
+        lastNotifyHeight_ = notifyBanner_.height();
+        resizeWebTabs();
+    }
+}
+
+void SafariumApp::syncNotifyBanner() {
+    if (privateMode_) return;
+    auto& service = profile_->notifications;
+    const int idx = bar_.selected;
+    const auto url = idx < 0 || idx >= int(bar_.tabs.size()) ? std::string{} : bar_.tabs[idx].address;
     notifyBanner_.deliveryAvailable = service.deliveryAvailable();
     notifyBanner_.update(url,service.store);
     if (const auto* task = notifyBanner_.currentTask()) {
@@ -144,10 +140,6 @@ void SafariumApp::updateNotifications() {
             : service.permissionError();
     } else {
         notifyBanner_.alertError.clear();
-    }
-    if (lastNotifyHeight_ != notifyBanner_.height()) {
-        lastNotifyHeight_ = notifyBanner_.height();
-        resizeWebTabs();
     }
 }
 } // namespace safarium
