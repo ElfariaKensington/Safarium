@@ -1,4 +1,6 @@
 #include "notify_panel.hpp"
+#include "notify_bell_badge.hpp"
+#include "settings_ui_state.hpp"
 #include "toolbar_menu_style.hpp"
 #include <algorithm>
 #include <cmath>
@@ -88,21 +90,30 @@ void NotifyPanel::open(std::string url, NotifyMeStore& store, double now) {
     promptArea_.placeholder = "Describe a change…";
     promptArea_.config.useGlassSurface = false;
     promptArea_.config.cornerRadius = -1.f;
-    promptArea_.config.fontSize = 13.5f;
+    promptArea_.config.fontSize = 14.f;
     promptArea_.config.lineHeight = 19.f;
-    promptArea_.config.padX = 15.f;
-    promptArea_.config.padY = 8.5f;
-    promptArea_.config.fillColor = Vec4::rgba(0.f, 0.f, 0.f, 0.045f);
+    promptArea_.config.padX = 16.f;
+    promptArea_.config.padY = 9.5f;
+    promptArea_.config.fillColor = Vec4::rgba(0.f, 0.f, 0.f, 0.f);
     promptArea_.config.borderColor = Vec4{};
     promptArea_.config.borderWidth = 0.f;
-    promptArea_.config.focusBorderColor = Vec4::rgba(0.24f, 0.55f, 0.96f, 0.58f);
-    promptArea_.config.focusBorderWidth = 0.9f;
-    promptArea_.config.focusHaloWidth = 3.0f;
-    promptArea_.config.focusHaloColor = Vec4::rgba(0.35f, 0.64f, 0.98f, 0.55f);
-    promptArea_.config.showFocusRing = true;
-    promptArea_.config.textColor = Vec4::hex(0x1a1a1a);
-    promptArea_.config.placeholderColor = Vec4::hex(0x808080);
+    promptArea_.config.focusBorderColor = Vec4{};
+    promptArea_.config.focusBorderWidth = 0.f;
+    promptArea_.config.focusHaloWidth = 0.f;
+    promptArea_.config.showFocusRing = false;
+    promptArea_.config.textColor = Vec4::rgba(0.13f, 0.13f, 0.13f, 1.f);
+    promptArea_.config.placeholderColor = Vec4::rgba(0.45f, 0.45f, 0.45f, 1.f);
     promptArea_.onChange = [this](std::string) { error_.clear(); };
+    expandSpring_.snap(0.f);
+    timeRowSpring_.snap(1.f);
+    modeThumbSpring_.snap(1.f);
+    promptFocusAnim_ = 1.f;
+    canSubmitAnim_ = 0.f;
+    errorAnim_ = 0.f;
+    spinnerAnim_ = 0.f;
+    savedToastAnim_ = 0.f;
+    animMoving_ = false;
+    lastDrawTime_ = -1.f;
     interval_ = TextEditState{};
     interval_.alignment = TextEditState::Alignment::Center;
     interval_.maximumCharacters = 3;
@@ -148,24 +159,32 @@ void NotifyPanel::openEditing(const NotifyMeTask& task, NotifyMeStore& store, do
     schedule_ = task.schedule;
     frequencyUnit_ = task.schedule.unit;
     oneOff_ = task.schedule.isOneOff();
+    modeThumbSpring_.snap(oneOff_ ? 0.f : 1.f);
+    timeRowSpring_.snap((oneOff_ || usesTime(frequencyUnit_)) ? 1.f : 0.f);
+    canSubmitAnim_ = trim(task.prompt).empty() ? 0.f : 1.f;
     synchronizeScheduleFields();
 }
 
-void NotifyPanel::dismiss() {
+void NotifyPanel::dismiss(bool notifyClosed) {
+    const bool wasOpen = sheet_.isOpen();
     ++generation_;
-    unitMenu_.close();
+    unitPopup_.close();
     sheet_.dismiss();
+    pressed_ = PressTarget::None;
+    cancelBtn_.blur();
+    cancelBtn_.setEnabled(true);
+    doneBtn_.blur();
     store_ = nullptr;
     focus_ = Focus::None;
     editing_.reset();
     url_.clear();
+    if (notifyClosed && wasOpen && onDismiss) onDismiss();
 }
 
 void NotifyPanel::tick(double now) {
     if (!isOpen()) return;
-    unitMenu_.tick(float(std::clamp(now - now_, 0., .05)));
     now_ = now;
-    if (stage_ == Stage::Saved && now - savedAt_ >= 1.8) dismiss();
+    if (stage_ == Stage::Saved && now - savedAt_ >= 1.8) dismiss(true);
 }
 
 float NotifyPanel::editTime() const { return float(std::max(0., now_ - openedAt_)); }
@@ -239,10 +258,21 @@ void NotifyPanel::chooseOneOff(bool oneOff) {
 }
 
 void NotifyPanel::openUnitMenu() {
-    std::vector<ContextMenu::Item> options;
+    configureSettingsPopup(unitPopup_);
+    unitPopup_.config.cornerRadius = 7.f;
+    unitPopup_.config.fontSize = 13.5f;
+    unitPopup_.contextMenu.items.clear();
     const int interval = integer(interval_.text).value_or(1);
-    for (int i = 0; i < 5; ++i) options.push_back({interval == 1 ? kUnitsSingular[i] : kUnitsPlural[i], i + 1});
-    unitMenu_.open({layout_.unit.x, layout_.unit.bottom()}, std::move(options), width_, height_, false, 113);
+    for (int i = 0; i < 5; ++i)
+        unitPopup_.addItem(interval == 1 ? kUnitsSingular[i] : kUnitsPlural[i], i + 1);
+    unitPopup_.setValue(int(frequencyUnit_) + 1);
+    unitPopup_.onCommit = [this](int id) {
+        if (id >= 1 && id <= 5) {
+            frequencyUnit_ = static_cast<NotifyFrequency>(id - 1);
+            error_.clear();
+            readSchedule(false);
+        }
+    };
 }
 
 void NotifyPanel::submit() {
@@ -294,6 +324,13 @@ void NotifyPanel::resolveReview(uint64_t generation,std::string summary,NotifyAI
     task.schedule=schedule_;
     saveResolved(std::move(task));
 }
+void NotifyPanel::resolveExistingAI(uint64_t generation,NotifyAIDestination destination) {
+    if(generation!=generation_||!isOpen()||stage_!=Stage::Analyzing||!editing_||!editing_->aiDestination)return;
+    auto task=*editing_;
+    task.schedule=schedule_;
+    task.aiDestination=std::move(destination);
+    saveResolved(std::move(task));
+}
 void NotifyPanel::resolveError(std::string message) {
     if (!isOpen() || stage_ != Stage::Analyzing) return;
     stage_ = Stage::Edit;
@@ -326,23 +363,28 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     tick(now);
     if (!isOpen()) return false;
     using E = InputEvent;
-    if (unitMenu_.isOpen()) {
-        int id = unitMenu_.input(e);
-        if (id >= 1 && id <= 5) {
-            frequencyUnit_ = static_cast<NotifyFrequency>(id - 1);
-            error_.clear();
-            readSchedule(false);
-        }
-        return true;
+    if (e.type == E::FocusGained) {
+        return false;
     }
     if (e.type == E::FocusLost || e.type == E::Cancel) {
+        unitPopup_.close();
         pressed_ = PressTarget::None;
+        cancelBtn_.input(e);
+        doneBtn_.input(e);
         if (auto* field = focusedField()) field->handleMouseUp();
         date_.input(e); timeField_.input(e);
         return false;
     }
+    if (unitPopup_.isOpen()) {
+        ElementContext popupCtx{};
+        popupCtx.vpW = width_;
+        popupCtx.vpH = height_;
+        popupCtx.mouse = {e.x, e.y};
+        unitPopup_.input(e, popupCtx);
+        return true;
+    }
     if (e.type == E::KeyDown) {
-        if (e.keyCode == KeyCode::Escape) { dismiss(); return true; }
+        if (e.keyCode == KeyCode::Escape) { dismiss(true); return true; }
         if (e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter) { submit(); return true; }
         if (stage_ != Stage::Edit) return true;
         if (focus_ == Focus::Date && date_.input(e)) return true;
@@ -373,7 +415,15 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
         }
         return true;
     }
+    if (e.type == E::PointerLeave) {
+        cancelBtn_.input(e);
+        doneBtn_.input(e);
+        date_.input(e); timeField_.input(e);
+        return true;
+    }
     if (e.type == E::MouseMove) {
+        cancelBtn_.input(e);
+        doneBtn_.input(e);
         date_.input(e); timeField_.input(e);
         if (focus_ == Focus::Prompt) promptArea_.input(e, editTime());
         else if (auto* field = focusedField(); field && field->mouseSelecting) field->handleMouseDrag(e.x, editTime());
@@ -384,9 +434,16 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
             if (focus_ == Focus::Prompt) promptArea_.input(e, editTime());
             if (auto* field = focusedField()) field->handleMouseUp();
             const Vec2 mouse{e.x, e.y};
+            const bool canSubmit = stage_ == Stage::Edit && !trim(promptArea_.value()).empty();
+            cancelBtn_.config.onClick = [this] { dismiss(true); };
+            cancelBtn_.setEnabled(true);
+            doneBtn_.config.onClick = [this] { submit(); };
+            doneBtn_.setEnabled(canSubmit);
+            if (cancelBtn_.input(e)) { pressed_ = PressTarget::None; return true; }
+            if (canSubmit && doneBtn_.input(e)) { pressed_ = PressTarget::None; return true; }
             auto target = std::exchange(pressed_, PressTarget::None);
-            if (target == PressTarget::Cancel && layout_.cancel.w && layout_.cancel.contains(mouse)) { dismiss(); return true; }
-            if (target == PressTarget::Done && layout_.done.w && layout_.done.contains(mouse)) { submit(); return true; }
+            if (target == PressTarget::Cancel && layout_.cancel.w && layout_.cancel.contains(mouse)) { dismiss(true); return true; }
+            if (target == PressTarget::Done && canSubmit && layout_.done.w && layout_.done.contains(mouse)) { submit(); return true; }
             if (stage_ == Stage::Edit) {
                 if (target == PressTarget::Edit && layout_.edit.w && layout_.edit.contains(mouse)) { expanded_ = true; return true; }
                 if (target == PressTarget::At && layout_.at.w && layout_.at.contains(mouse)) { chooseOneOff(true); return true; }
@@ -401,9 +458,14 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     }
     if (e.type != E::MouseDown) return true;
     const Vec2 mouse{e.x, e.y};
+    const bool canSubmit = stage_ == Stage::Edit && !trim(promptArea_.value()).empty();
     pressed_ = PressTarget::None;
-    if (layout_.cancel.w && layout_.cancel.contains(mouse)) { pressed_ = PressTarget::Cancel; return true; }
-    if (layout_.done.w && layout_.done.contains(mouse)) { pressed_ = PressTarget::Done; return true; }
+    cancelBtn_.config.onClick = [this] { dismiss(true); };
+    cancelBtn_.setEnabled(true);
+    doneBtn_.config.onClick = [this] { submit(); };
+    doneBtn_.setEnabled(canSubmit);
+    if (layout_.cancel.w && layout_.cancel.contains(mouse)) { cancelBtn_.input(e); pressed_ = PressTarget::Cancel; return true; }
+    if (canSubmit && layout_.done.w && layout_.done.contains(mouse)) { doneBtn_.input(e); pressed_ = PressTarget::Done; return true; }
     if (stage_ != Stage::Edit) return true;
     if (layout_.prompt.w && layout_.prompt.contains(mouse)) {
         setFocus(Focus::Prompt);
@@ -431,7 +493,15 @@ bool NotifyPanel::input(const InputEvent& e, double now) {
     if (layout_.edit.w && layout_.edit.contains(mouse)) pressed_ = PressTarget::Edit;
     else if (layout_.at.w && layout_.at.contains(mouse)) pressed_ = PressTarget::At;
     else if (layout_.every.w && layout_.every.contains(mouse)) pressed_ = PressTarget::Every;
-    else if (layout_.unit.w && layout_.unit.contains(mouse)) openUnitMenu();
+    else if (layout_.unit.w && layout_.unit.contains(mouse)) {
+        openUnitMenu();
+        unitPopup_.frame = layout_.unit;
+        ElementContext popupCtx{};
+        popupCtx.vpW = width_;
+        popupCtx.vpH = height_;
+        popupCtx.mouse = mouse;
+        unitPopup_.input(e, popupCtx);
+    }
     return true;
 }
 
@@ -443,21 +513,59 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
     light.darkMode = false;
     // Use the live app clock so ModalSheet's close animation continues advancing after dismiss().
     light.time = ctx.time;
+    const float dt = lastDrawTime_ < 0.f ? 0.f : std::clamp(ctx.time - lastDrawTime_, 0.f, 1.f / 30.f);
+    lastDrawTime_ = ctx.time;
+
+    const bool expanded = expanded_;
+    const bool showsTime = oneOff_ || usesTime(frequencyUnit_);
+    const bool canSubmitNow = stage_ == Stage::Edit && !trim(promptArea_.value()).empty();
+    const bool promptFocusedNow = focus_ == Focus::Prompt && stage_ == Stage::Edit;
+    expandSpring_.target = expanded ? 1.f : 0.f;
+    timeRowSpring_.target = showsTime ? 1.f : 0.f;
+    modeThumbSpring_.target = oneOff_ ? 0.f : 1.f;
+    if (dt > 0.f) {
+        expandSpring_.step(dt);
+        timeRowSpring_.step(dt);
+        modeThumbSpring_.step(dt);
+        cancelBtn_.tick(dt, false);
+        doneBtn_.tick(dt, false);
+    }
+    auto stepEase = [&](float& val, float goal, float dur) {
+        if (dt <= 0.f || dur <= 0.f) { val = goal; return; }
+        const float step = dt / dur;
+        if (val < goal) val = std::min(goal, val + step);
+        else if (val > goal) val = std::max(goal, val - step);
+    };
+    stepEase(promptFocusAnim_, promptFocusedNow ? 1.f : 0.f, 0.15f);
+    stepEase(canSubmitAnim_, canSubmitNow ? 1.f : 0.f, 0.15f);
+    stepEase(errorAnim_, error_.empty() ? 0.f : 1.f, error_.empty() ? 0.15f : 0.18f);
+    stepEase(spinnerAnim_, stage_ == Stage::Analyzing ? 1.f : 0.f, stage_ == Stage::Analyzing ? 0.12f : 0.20f);
+    stepEase(savedToastAnim_, stage_ == Stage::Saved ? 1.f : 0.f, 0.20f);
+    animMoving_ = cancelBtn_.needsAnimation() || doneBtn_.needsAnimation() ||
+                  (std::abs(promptFocusAnim_ - (promptFocusedNow ? 1.f : 0.f)) > 1e-3f) ||
+                  (std::abs(canSubmitAnim_ - (canSubmitNow ? 1.f : 0.f)) > 1e-3f) ||
+                  (std::abs(errorAnim_ - (error_.empty() ? 0.f : 1.f)) > 1e-3f) ||
+                  (std::abs(spinnerAnim_ - (stage_ == Stage::Analyzing ? 1.f : 0.f)) > 1e-3f) ||
+                  (std::abs(savedToastAnim_ - (stage_ == Stage::Saved ? 1.f : 0.f)) > 1e-3f);
+
+    const float expT = clampf(expandSpring_.value, 0.f, 1.f);
+    const float timeT = clampf(timeRowSpring_.value, 0.f, 1.f);
     const auto tc = makeThemeColors(false);
     const float textWidth = std::max(120.f, std::min(kPanelWidth, ctx.vpW - 16) - 64);
     const auto description = wrap(renderer, "Safari can let you know when a website updates the content you’re interested in.", textWidth, 15.5f, FontWeight::Medium);
-    const auto errors = wrap(renderer, error_, textWidth - 8, 13, FontWeight::Regular);
-    const auto summary = wrap(renderer, (readSchedule(false), schedule_.summary(now_)), textWidth - (expanded_ ? 0 : 31), 14, FontWeight::Regular, 3);
-    const bool expanded = expanded_;
-    const bool showsTime = oneOff_ || usesTime(frequencyUnit_);
-    const float rowsHeight = expanded ? (showsTime ? 80.f : 40.f) : 0.f;
-    const float extraError = errors.empty() ? 0 : 8 + 17 * errors.size();
-    const float desiredHeight = 346.f + description.size() * 20 + summary.size() * 18 + rowsHeight + extraError;
+    const auto errors = wrap(renderer, error_, textWidth - 8, 12.f, FontWeight::Regular);
+    const auto summary = wrap(renderer, (readSchedule(false), schedule_.summary(now_)), textWidth - (expanded ? 0 : 31), 14, FontWeight::Regular, 3);
+    const float rowsHeight = expT * (40.f + 40.f * timeT);
+    const float extraError = errors.empty() ? 0.f : (8.f + 16.f * errors.size()) * errorAnim_;
+    const float desiredHeight = 348.f + description.size() * 20.f + summary.size() * 18.f + rowsHeight + extraError;
     sheet_.size = {kPanelWidth, desiredHeight};
     sheet_.margin = std::max(8.f, std::min(52.f, (height_ - desiredHeight) / 2));
     sheet_.content = [&](const ElementContext& c, DrawList& dl, Rect r, ControlState) {
         layout_ = {};
-        const auto ink = Vec4::hex(0x212121), muted = Vec4::hex(0x666666), blue = Vec4::hex(0x007af5);
+        const auto ink = Vec4::rgba(0.13f, 0.13f, 0.13f, 1.f);
+        const auto muted = Vec4::rgba(0.40f, 0.40f, 0.40f, 1.f);
+        const auto descInk = Vec4::rgba(0.43f, 0.43f, 0.43f, 1.f);
+        const auto blue = Vec4::rgba(0.00f, 0.46f, 0.96f, 1.f);
         const float x = r.x + 32, right = r.right() - 32, available = r.w - 64;
         auto rect = [&](Rect box, float radius, Vec4 fill, Vec4 border = {}, float stroke = 0.f) {
             dl.uiOverlayRects.push_back(makeRectCmd(c, box, radius, fill, border, stroke, {}, 0, 0, clip(r)));
@@ -465,126 +573,190 @@ void NotifyPanel::draw(const ElementContext& ctx, DrawList& out, Renderer& rende
         auto text = [&](const std::string& value, float tx, float y, float size, FontWeight weight, Vec4 color, int align = 0) {
             putTextCmd(c, dl, value, tx, y, size, weight, color, align, 2, clip(r));
         };
-        auto lines = [&](const std::vector<std::string>& values, float& y, float size, float stride, FontWeight weight, Vec4 color) {
-            for (const auto& value : values) { text(value, x, y + stride / 2, size, weight, color); y += stride; }
+        auto lines = [&](const std::vector<std::string>& values, float& y, float size, float stride, FontWeight weight, Vec4 color, float ox = 0.f) {
+            for (const auto& value : values) { text(value, x + ox, y + stride / 2, size, weight, color); y += stride; }
         };
-        rect(r, 36, Vec4::hex(0xececec), Vec4::rgba(0,0,0,.12f), .75f);
+        rect(r, 36, Vec4::rgba(0.925f, 0.925f, 0.925f, 1.f), Vec4::rgba(0,0,0,.12f), .75f);
         dl.beginOverlayGroup(DrawList::OverlayLayer::Panel);
         float y = r.y + 34;
         Rect badge{x, y, 64, 64};
-        rect(badge, 16, Vec4::rgba(0,0,0,.02f), Vec4::rgba(0,0,0,.075f), .85f);
-        // Match NotifyMeBellBadge's 4-stop gradient across the bell glyph via horizontal clip bands.
-        const std::pair<float, Vec4> bellStops[4] = {
-            {0.00f, Vec4::rgba(.14f, .16f, .21f, 1.f)},
-            {0.34f, Vec4::rgba(.26f, .43f, .65f, 1.f)},
-            {0.64f, Vec4::rgba(.70f, .42f, .44f, 1.f)},
-            {0.84f, Vec4::rgba(.55f, .71f, .53f, 1.f)},
-        };
-        for (int b = 0; b < 4; ++b) {
-            float y0 = badge.y + badge.h * bellStops[b].first;
-            float y1 = badge.y + badge.h * (b + 1 < 4 ? bellStops[b + 1].first : 1.f);
-            putTextCmd(c, dl, "sf:bell", badge.center().x, badge.center().y, 38, FontWeight::Regular,
-                       bellStops[b].second, 1, 2, {badge.x, y0, badge.w, y1 - y0});
-        }
+        drawNotifyMeBellBadge(c, dl, badge, clip(r), true);
         y += 85;
         text("Notify Me", x, y + 15, 24, FontWeight::Bold, ink); y += 36;
-        lines(description, y, 15.5f, 20, FontWeight::Medium, Vec4::hex(0x6d6d6d));
+        lines(description, y, 15.5f, 20, FontWeight::Medium, descInk);
         y += 22;
-        text("What should Safari look for?", x, y+9, 15, FontWeight::Semibold, muted); y += 32;
-        layout_.prompt = {x, y, available, 41};
-        const bool promptFocused = focus_ == Focus::Prompt && stage_ == Stage::Edit;
+        text("What should Safari look for?", x, y + 9, 15, FontWeight::Semibold, muted); y += 32;
+
+        // Prompt capsule field matching NotifyMeView.swift (43pt outer focus ring + 2.5pt inset inner capsule).
+        layout_.prompt = {x, y, available, 43};
+        if (promptFocusAnim_ > 0.01f) {
+            rect(layout_.prompt, 21.5f, {}, Vec4::rgba(0.56f, 0.75f, 0.98f, 0.65f * promptFocusAnim_), 2.75f);
+        }
         Rect innerPrompt = layout_.prompt.inset(2.5f);
-        promptArea_.frame = innerPrompt;
+        const Vec4 innerBorder = lerp4(Vec4::rgba(0.f, 0.f, 0.f, 0.13f),
+                                       Vec4::rgba(0.42f, 0.66f, 0.96f, 0.85f), promptFocusAnim_);
+        rect(innerPrompt, innerPrompt.h * 0.5f, Vec4::rgba(0.f, 0.f, 0.f, 0.022f), innerBorder, 0.95f);
+        promptArea_.frame = {innerPrompt.x, innerPrompt.y,
+                             innerPrompt.w - (spinnerAnim_ > 0.01f ? 24.f : 0.f), innerPrompt.h};
         promptArea_.setEnabled(stage_ == Stage::Edit);
-        if (promptFocused) promptArea_.focus();
+        if (promptFocusedNow) promptArea_.focus();
         else promptArea_.blur();
         promptArea_.draw(c, dl, renderer);
-        if (stage_ == Stage::Analyzing) {
-            const float cx = innerPrompt.right() - 18, cy = innerPrompt.center().y;
+        if (spinnerAnim_ > 0.01f) {
+            const float spinScale = lerpf(0.85f, 1.f, spinnerAnim_);
+            const float cx = innerPrompt.right() - 18.f, cy = innerPrompt.center().y;
+            const int head = int(std::floor(light.time * 10.f)) % 8;
             for (int i = 0; i < 8; ++i) {
-                float angle = i * 0.785398f + light.time * 6;
-                rect({cx + std::cos(angle)*6-1, cy + std::sin(angle)*6-1, 2, 2}, 1, Vec4::rgba(.25f,.25f,.25f,.25f+i*.09f));
+                const float angle = float(i) * 0.78539816f;
+                const int lag = (head - i + 8) % 8;
+                const float spokeA = (0.18f + 0.62f * std::pow(1.f - float(lag) / 8.f, 1.8f)) * spinnerAnim_;
+                const float r0 = 3.2f * spinScale, r1 = 6.2f * spinScale;
+                const float mx = cx + std::cos(angle) * (r0 + r1) * 0.5f;
+                const float my = cy + std::sin(angle) * (r0 + r1) * 0.5f;
+                const float w = (std::abs(std::cos(angle)) > 0.5f ? 3.2f : 1.7f) * spinScale;
+                const float h = (std::abs(std::sin(angle)) > 0.5f ? 3.2f : 1.7f) * spinScale;
+                rect({mx - w * 0.5f, my - h * 0.5f, w, h}, std::min(w, h) * 0.5f,
+                     Vec4::rgba(0.20f, 0.20f, 0.22f, spokeA));
             }
         }
-        y += 41;
-        if (!errors.empty()) { y += 8; lines(errors, y, 13, 17, FontWeight::Regular, tc.destructiveRed); }
+        y += 43;
+        if (!errors.empty() && errorAnim_ > 0.01f) {
+            y += 8.f * errorAnim_;
+            float errY = y - (1.f - errorAnim_) * 4.f;
+            lines(errors, errY, 12.f, 16.f, FontWeight::Regular,
+                  Vec4::rgba(0.54f, 0.19f, 0.19f, errorAnim_), 4.f);
+            y += 16.f * errors.size() * errorAnim_;
+        }
         y += 18;
-        TextFieldConfig pill;
-        pill.useGlassSurface = true; pill.showClearButton = false;
-        pill.padX = 4; pill.fontSize = 13.5f; pill.fontWeight = FontWeight::Regular;
-        pill.textColor = ink; pill.placeholderColor = Vec4::hex(0x737373);
-        auto drawPicker = [&](DatePicker& picker, Rect frame) {
-            rect(frame, 7, Vec4::rgba(0,0,0,.055f));
-            picker.draw(c, dl, renderer, frame, true);
+        auto drawPicker = [&](DatePicker& picker, Rect frame, float alpha) {
+            rect(frame, 7, Vec4::rgba(0,0,0,.055f * alpha));
+            if (alpha > 0.25f) picker.draw(c, dl, renderer, frame, true);
         };
-        if (expanded) {
-            text(oneOff_ ? "Date" : "Frequency", x, y + 13, 14, FontWeight::Regular, ink);
-            float controlsWidth = oneOff_ ? 220.f : 213.f;
-            float left = right - controlsWidth;
-            Rect segment{left, y, 83, kControlHeight};
+        if (expT > 0.01f) {
+            const float a = expT;
+            const Vec4 pillFill = Vec4::rgba(0.f, 0.f, 0.f, 0.055f * a);
+            const Vec4 pillInk = Vec4::rgba(0.22f, 0.22f, 0.22f, a);
+            const Vec4 rowInk = Vec4::rgba(0.13f, 0.13f, 0.13f, a);
+            const Vec4 rowMuted = Vec4::rgba(0.42f, 0.42f, 0.42f, a);
+
+            text(oneOff_ ? "Date" : "Frequency", x, y + 13, 14, FontWeight::Regular, rowInk);
+            constexpr float kSegW = 83.f;
+            constexpr float kIntervalW = 38.f;
+            constexpr float kGap = 6.f;
+            const char* unitLabel = integer(interval_.text).value_or(1) == 1
+                ? kUnitsSingular[int(frequencyUnit_)]
+                : kUnitsPlural[int(frequencyUnit_)];
+            const float unitTextW = renderer.measureTextWidth(unitLabel, 13.5f, FontWeight::Regular);
+            const float unitW = std::ceil(std::max(64.f, 10.f + unitTextW + 6.f + 10.f + 10.f));
+            const float controlsWidth = oneOff_ ? 220.f : (kSegW + kGap + kIntervalW + kGap + unitW);
+            const float left = right - controlsWidth;
+
+            Rect segment{left, y, kSegW, kControlHeight};
             layout_.at = {segment.x + 2, y + 2, 33, 22};
             layout_.every = {segment.x + 35, y + 2, 46, 22};
-            rect(segment, 7, Vec4::rgba(0,0,0,.055f));
-            rect(oneOff_ ? layout_.at : layout_.every, 5, Vec4::hex(0xffffff));
-            text("At", layout_.at.center().x, y+13, 13.5f, oneOff_ ? FontWeight::Medium : FontWeight::Regular, oneOff_ ? ink : muted, 1);
-            text("Every", layout_.every.center().x, y+13, 13.5f, oneOff_ ? FontWeight::Regular : FontWeight::Medium, oneOff_ ? muted : ink, 1);
+            rect(segment, 7, pillFill);
+            // Smooth spring-animated sliding thumb (Swift matchedGeometryEffect id: "mode")
+            const float mt = clampf(modeThumbSpring_.value, 0.f, 1.f);
+            const Rect activeSeg{lerpf(layout_.at.x, layout_.every.x, mt), y + 2,
+                                 lerpf(layout_.at.w, layout_.every.w, mt), 22};
+            dl.uiOverlayRects.push_back(makeRectCmd(c, activeSeg, 5, Vec4::rgba(1.f, 1.f, 1.f, a), {}, 0,
+                Vec4::rgba(0.f, 0.f, 0.f, 0.12f * a), 1.f, 0.5f, clip(r)));
+            text("At", layout_.at.center().x, y + 13, 13.5f, oneOff_ ? FontWeight::Medium : FontWeight::Regular,
+                 lerp4(rowInk, rowMuted, mt), 1);
+            text("Every", layout_.every.center().x, y + 13, 13.5f, oneOff_ ? FontWeight::Regular : FontWeight::Medium,
+                 lerp4(rowMuted, rowInk, mt), 1);
             if (oneOff_) {
-                layout_.date = {segment.right() + 6, y, right-(segment.right()+6), kControlHeight};
-                drawPicker(date_, layout_.date);
+                layout_.date = {segment.right() + kGap, y, right - (segment.right() + kGap), kControlHeight};
+                drawPicker(date_, layout_.date, a);
             } else {
-                layout_.interval = {segment.right() + 6, y, 38, kControlHeight};
-                layout_.unit = {layout_.interval.right()+6, y, right-(layout_.interval.right()+6), kControlHeight};
-                drawTextField(glassPress_.field(c, layout_.interval), dl, renderer, tc, layout_.interval, interval_, "1", focus_ == Focus::Interval, clip(r), -1, 7, -1, -1, 1, true, "", &pill);
-                const char* label = integer(interval_.text).value_or(1) == 1 ? kUnitsSingular[int(frequencyUnit_)] : kUnitsPlural[int(frequencyUnit_)];
-                PushButtonConfig unitCfg;
-                unitCfg.cornerRadius = -1.f;
-                unitCfg.padX = 8.f;
-                unitCfg.fontSize = 13.5f;
-                unitCfg.fontWeight = FontWeight::Medium;
-                unitCfg.textColor = ink;
-                ControlState unitState;
-                unitState.enabled = true;
-                unitState.hovered = layout_.unit.contains(c.mouse);
-                unitState.pressed = unitMenu_.isOpen();
-                drawPopUpButton(c, dl, tc, layout_.unit, label, unitMenu_.isOpen(), clip(r), &unitCfg, unitState,
-                                "sf:chevron.up.chevron.down", true);
+                layout_.interval = {segment.right() + kGap, y, kIntervalW, kControlHeight};
+                layout_.unit = {layout_.interval.right() + kGap, y, unitW, kControlHeight};
+
+                // Interval pill: flat NotifyMePill matching Swift (no glass bezel)
+                TextFieldConfig intervalPill;
+                intervalPill.useGlassSurface = false;
+                intervalPill.showClearButton = false;
+                intervalPill.padX = 4.f;
+                intervalPill.fontSize = 13.5f;
+                intervalPill.fontWeight = FontWeight::Regular;
+                intervalPill.textColor = pillInk;
+                intervalPill.placeholderColor = Vec4::rgba(0.45f, 0.45f, 0.45f, a);
+                intervalPill.fillColor = pillFill;
+                intervalPill.borderColor = Vec4::rgba(0.f, 0.f, 0.f, 0.f);
+                intervalPill.focusBorderColor = Vec4::rgba(0.42f, 0.66f, 0.96f, 0.85f * a);
+                intervalPill.borderWidth = 0.f;
+                intervalPill.focusBorderWidth = 1.f;
+                if (a > 0.25f) {
+                    drawTextField(c, dl, renderer, tc, layout_.interval, interval_, "1", focus_ == Focus::Interval,
+                                  clip(r), -1, 7, -1, -1, 1, true, "", &intervalPill);
+                }
+
+                // Frequency unit dropdown: flat NotifyMePill matching NotifyMeView.swift
+                if (!unitPopup_.isOpen()) openUnitMenu();
+                unitPopup_.frame = layout_.unit;
+                const bool unitHover = layout_.unit.contains(c.mouse);
+                rect(layout_.unit, 7.f, Vec4::rgba(0.f, 0.f, 0.f, (unitHover ? 0.085f : 0.055f) * a));
+                text(unitLabel, layout_.unit.x + 10.f, layout_.unit.center().y, 13.5f, FontWeight::Regular, pillInk);
+                text("sf:chevron.up.chevron.down", layout_.unit.right() - 12.f, layout_.unit.center().y,
+                     9.f, FontWeight::Semibold, rowMuted, 1);
             }
-            y += 40;
-            if (showsTime) {
-                text("Time", x, y+13, 14, FontWeight::Regular, ink);
+            y += 40.f * expT;
+            if (timeT > 0.01f) {
+                const float ta = expT * timeT;
+                const float timeY = y - (1.f - timeT) * 6.f;
+                text("Time", x, timeY + 13, 14, FontWeight::Regular, Vec4::rgba(0.13f, 0.13f, 0.13f, ta));
                 float pickerWidth = timeField_.measureIntrinsicSize(renderer).x;
-                layout_.time = {right-pickerWidth, y, pickerWidth, kControlHeight};
-                drawPicker(timeField_, layout_.time);
-                y += 40;
+                layout_.time = {right - pickerWidth, timeY, pickerWidth, kControlHeight};
+                drawPicker(timeField_, layout_.time, ta);
+                y += 40.f * expT * timeT;
             }
         }
         const float summaryStartY = y;
-        lines(summary, y, 14, 18, FontWeight::Regular, muted);
-        if (!expanded) {
+        lines(summary, y, 14, 18, FontWeight::Regular, lerp4(muted, Vec4::rgba(0.42f, 0.42f, 0.42f, 1.f), expT));
+        if (!expanded && expT < 0.5f) {
             float lastW = summary.empty() ? 0.f : renderer.measureTextWidth(summary.back(), 14, FontWeight::Regular);
             float editX = std::min(right - 29.f, x + lastW + 7.f);
             float editY = summary.empty() ? summaryStartY : (y - 18.f);
             layout_.edit = {editX, editY, 29, 18};
-            text("Edit", layout_.edit.x, layout_.edit.y + 9, 14, FontWeight::Medium, blue);
+            text("Edit", layout_.edit.x, layout_.edit.y + 9, 14, FontWeight::Medium,
+                 Vec4::rgba(blue.x, blue.y, blue.z, 1.f - expT * 2.f));
         }
         const float footerY = std::max(y + 26, r.bottom() - 50);
-        if (stage_ == Stage::Saved) {
-            const auto savedInk = Vec4::hex(0x4d4d4d);
-            text("sf:checkmark.circle.fill", r.right()-144, footerY+14, 14, FontWeight::Medium, savedInk, 1);
-            text("Alert scheduled", r.right()-130, footerY+14, 13.5f, FontWeight::Medium, savedInk);
-        } else {
-            layout_.done = {r.right()-94, footerY, 72, 28};
-            layout_.cancel = {layout_.done.x-80, footerY, 72, 28};
-            const bool enabled = stage_ == Stage::Edit && !trim(promptArea_.value()).empty();
-            drawGlassCapsuleButton(c, dl, layout_.cancel, "Cancel",
-                                   glassPress_.button(c, layout_.cancel, pressed_ == PressTarget::Cancel));
-            drawGlassCapsuleButton(c, dl, layout_.done, "Done",
-                                   glassPress_.button(c, layout_.done, pressed_ == PressTarget::Done, enabled), true);
+        if (savedToastAnim_ > 0.01f) {
+            const auto savedInk = Vec4::rgba(0.30f, 0.30f, 0.30f, savedToastAnim_);
+            text("sf:checkmark.circle.fill", r.right() - 144, footerY + 14, 14, FontWeight::Medium, savedInk, 1);
+            text("Alert scheduled", r.right() - 130, footerY + 14, 13.5f, FontWeight::Medium, savedInk);
+        }
+        if (savedToastAnim_ < 0.99f) {
+            const float btnA = 1.f - savedToastAnim_;
+            layout_.done = {r.right() - 94, footerY, 72, 28};
+            layout_.cancel = {layout_.done.x - 80, footerY, 72, 28};
+            if (cancelBtn_.config.label != "Cancel") {
+                configureGlassCapsuleButton(cancelBtn_, "Cancel", false, 28.f);
+                cancelBtn_.config.fontWeight = FontWeight::Medium;
+            }
+            cancelBtn_.frame = layout_.cancel;
+            cancelBtn_.setEnabled(true);
+            if (doneBtn_.config.label != "Done" || doneBtn_.emphasized != canSubmitNow) {
+                configureGlassCapsuleButton(doneBtn_, "Done", canSubmitNow, 28.f);
+                doneBtn_.config.fontWeight = FontWeight::Medium;
+            }
+            doneBtn_.frame = layout_.done;
+            doneBtn_.setEnabled(canSubmitNow);
+            const size_t g0 = dl.glassOverlay.size(), t0 = dl.texts.size();
+            cancelBtn_.draw(c, dl);
+            doneBtn_.draw(c, dl);
+            if (btnA < 0.999f) {
+                for (size_t i = g0; i < dl.glassOverlay.size(); ++i)
+                    dl.glassOverlay[i].transparency = 1.f - (1.f - dl.glassOverlay[i].transparency) * btnA;
+                for (size_t i = t0; i < dl.texts.size(); ++i)
+                    dl.texts[i].color.w *= btnA;
+            }
         }
     };
     sheet_.draw(light, out);
     sheet_.content = {};
-    if (unitMenu_.isOpen()) unitMenu_.draw(contextMenuAppearance(ctx), out, &renderer);
+    if (unitPopup_.isOpen()) unitPopup_.draw(light, out, &renderer);
 }
 
 } // namespace safarium

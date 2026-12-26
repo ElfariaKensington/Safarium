@@ -129,7 +129,7 @@ public:
     void setZoomFactor(float factor)override{zoom_=std::clamp(factor,.25f,5.f);metrics();}
     void setPageScale(float factor)override{scale_=std::clamp(factor,1.f,5.f);metrics();}
     void sendPinch(WebPinchPhase phase,float,float,float factor,bool)override{if(phase==WebPinchPhase::Update)setPageScale(scale_*factor);}
-    void requestPageInfo(const std::string& method,const Json&,std::function<void(Json)> done)override {
+    void requestPageInfo(const std::string& method,const Json& args,std::function<void(Json)> done)override {
         Json value;
         if(method=="Page.getLayoutMetrics"){
             value["cssVisualViewport"]["scale"]=double(scale_);
@@ -142,6 +142,16 @@ public:
             value["currentIndex"]=index_;Json entries=Json::array();
             for(size_t i=0;i<history_.size();++i){Json entry;entry["index"]=int(i);entry["id"]=int(i+1);entry["url"]=history_[i];entry["title"]=preset(history_[i]).get("title").sval;entries.push(entry);}
             value["entries"]=std::move(entries);
+        }else if(method=="Runtime.evaluate"){
+            const auto expr=args.get("expression").asString();
+            if(expr.find("findReaderCandidate")!=std::string::npos){
+                const std::string url=(index_>=0&&index_<int(history_.size()))?history_[index_]:"";
+                const bool nonArticle=url.find("/search")!=std::string::npos||url.find("/login")!=std::string::npos||
+                                      url.find("youtube.com")!=std::string::npos;
+                const auto& sections=page_.get("sections");
+                const bool readable=!nonArticle&&sections.isArray()&&sections.aval.size()>=2;
+                value["result"]["value"]=readable;
+            }
         }
         if(done)done(std::move(value));
     }

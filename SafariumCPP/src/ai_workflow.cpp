@@ -50,11 +50,11 @@ std::vector<std::string> wrap(Renderer& renderer,std::string value,float width,f
     return lines;
 }
 bool nonempty(const std::string& text){return text.find_first_not_of(" \t\r\n")!=std::string::npos;}
-// Calibrated to the light-mode Describe Extension reference (#ccddfd outer focus ring, #f8f8f8 idle pill, #7c7c7c dimmed text).
-constexpr float kDescribeFocusHaloW = 2.75f;
-inline Vec4 describeFocusHaloColor() { return Vec4::hex(0xccddfd); }
-inline Vec4 describeFocusBorderColor() { return Vec4::hex(0xa8c7fa); }
-inline Vec4 describeCaretColor() { return Vec4::hex(0x5b97f7); }
+// Exact DescribeExtensionView.swift light-mode palette & focus rings.
+constexpr float kDescribeFocusHaloW = 3.0f;
+inline Vec4 describeFocusHaloColor() { return Vec4::rgba(0.35f, 0.64f, 0.98f, 0.55f); }
+inline Vec4 describeFocusBorderColor() { return Vec4::rgba(0.24f, 0.55f, 0.96f, 0.58f); }
+inline Vec4 describeCaretColor() { return Vec4::rgba(0.00f, 0.48f, 1.00f, 1.00f); }
 void styleDescribePillField(TextArea& field, float cornerRadius, float padY, float hoverAmt, float ringAmt, float dimAmt) {
     field.overlay = true;
     field.config.wrap = true;
@@ -62,22 +62,49 @@ void styleDescribePillField(TextArea& field, float cornerRadius, float padY, flo
     field.config.cornerRadius = cornerRadius;
     field.config.fontSize = 13.5f;
     field.config.lineHeight = 18.f;
-    field.config.padX = 16.f;
+    field.config.padX = 15.f;
     field.config.padY = padY;
-    const Vec4 idleBg = lerp4(Vec4::hex(0xf8f8f8), Vec4::hex(0xf2f2f4), clampf(hoverAmt, 0.f, 1.f));
-    field.config.fillColor = lerp4(idleBg, Vec4::hex(0xfafafa), clampf(ringAmt, 0.f, 1.f));
+    const float fillAlpha = lerpf(lerpf(0.045f, 0.055f, clampf(hoverAmt, 0.f, 1.f)),
+                                  0.035f, clampf(ringAmt, 0.f, 1.f));
+    field.config.fillColor = Vec4::rgba(0.f, 0.f, 0.f, fillAlpha);
     Vec4 border = describeFocusBorderColor();
     border.w *= clampf(ringAmt, 0.f, 1.f);
     field.config.borderColor = border;
-    field.config.borderWidth = ringAmt > 0.005f ? 0.85f : 0.f;
+    field.config.borderWidth = ringAmt > 0.005f ? 0.9f : 0.f;
     field.config.focusBorderColor = border;
-    field.config.focusBorderWidth = ringAmt > 0.005f ? 0.85f : 0.f;
+    field.config.focusBorderWidth = ringAmt > 0.005f ? 0.9f : 0.f;
     field.config.focusHaloWidth = 0.f;
     field.config.focusHaloColor = describeFocusHaloColor();
     field.config.caretColor = describeCaretColor();
     field.config.showFocusRing = false;
-    field.config.textColor = lerp4(Vec4::hex(0x262626), Vec4::hex(0x7c7c7c), clampf(dimAmt, 0.f, 1.f));
-    field.config.placeholderColor = Vec4::hex(0x808080);
+    field.config.textColor = lerp4(Vec4::rgba(0.11f, 0.11f, 0.11f, 1.f),
+                                   Vec4::rgba(0.36f, 0.36f, 0.36f, 1.f), clampf(dimAmt, 0.f, 1.f));
+    field.config.placeholderColor = Vec4::rgba(0.50f, 0.50f, 0.50f, 1.f);
+}
+const Image& describedOrangeBadgeImage() {
+    static Image badge;
+    if (badge) return badge;
+    constexpr int kPx = 64;
+    constexpr float kR = 16.f;
+    std::vector<uint8_t> rgba(size_t(kPx) * size_t(kPx) * 4u, 0);
+    const Vec4 top = Vec4::rgba(1.00f, 0.62f, 0.20f, 1.f);
+    const Vec4 bot = Vec4::rgba(0.95f, 0.52f, 0.14f, 1.f);
+    for (int y = 0; y < kPx; ++y) {
+        const Vec4 col = lerp4(top, bot, float(y) / float(kPx - 1));
+        for (int x = 0; x < kPx; ++x) {
+            const float dx = std::max(0.f, std::fabs(float(x) + 0.5f - kPx * 0.5f) - (kPx * 0.5f - kR));
+            const float dy = std::max(0.f, std::fabs(float(y) + 0.5f - kPx * 0.5f) - (kPx * 0.5f - kR));
+            const float d = std::sqrt(dx * dx + dy * dy) - kR;
+            const float a = clampf(0.5f - d, 0.f, 1.f);
+            const size_t i = (size_t(y) * size_t(kPx) + size_t(x)) * 4u;
+            rgba[i + 0] = uint8_t(std::clamp(col.x * a * 255.f + 0.5f, 0.f, 255.f));
+            rgba[i + 1] = uint8_t(std::clamp(col.y * a * 255.f + 0.5f, 0.f, 255.f));
+            rgba[i + 2] = uint8_t(std::clamp(col.z * a * 255.f + 0.5f, 0.f, 255.f));
+            rgba[i + 3] = uint8_t(std::clamp(a * 255.f + 0.5f, 0.f, 255.f));
+        }
+    }
+    badge = Image::fromPixels(kPx, kPx, rgba, PixelFormat::PremultipliedRGBA8);
+    return badge;
 }
 bool stepDescribeEase(float& value, float target, float duration, float dt, bool reduced) {
     if (reduced || duration <= 0.f || std::fabs(value - target) <= 0.001f) {
@@ -108,8 +135,9 @@ void SafariumApp::openDescribePanel() {
     dismissPopovers();
     describeCategory_=-1;describeTransitionCategory_=-1;describeDetailTarget_=-1;
     describeScreenAnim_.snap(0.f);
+    describeDetailScroll_.scrollTo({});
     describeHomeHover_={};describePillRing_={};describePillDim_={};describePillHover_={};describePillHeight_={};
-    describeHomeFocus_=0.f;describeNextReady_=0.f;
+    describeHomeFocus_=0.f;describeNextReady_=0.f;describeBackHover_=0.f;describeBuildAnim_=0.f;
     describeSubmitted_=false;describeError_.clear();describeExamples_.clear();
     describePrompt_.setValue("");
     describePrompt_.blur();
@@ -120,10 +148,10 @@ void SafariumApp::openDescribePanel() {
     describeSheet_.drawGlassBacking=false;
     describeSheet_.verticalAlignment=0.50f;
     describeSheet_.style.cornerRadius=24.f;
-    describeSheet_.style.fillColor=Vec4::hex(0xffffff);
-    describeSheet_.style.shadowAlpha=.14f;
-    describeSheet_.style.shadowBlur=18.f;
-    describeSheet_.style.shadowOffsetY=6.f;
+    describeSheet_.style.fillColor=Vec4::rgba(0.985f,0.985f,0.985f,1.f);
+    describeSheet_.style.shadowAlpha=.18f;
+    describeSheet_.style.shadowBlur=22.f;
+    describeSheet_.style.shadowOffsetY=8.f;
     describeSheet_.dismissOnOutsideClick=false;
     describeSheet_.open();
 }
@@ -145,10 +173,15 @@ void SafariumApp::beginDescribedGeneration(std::string instruction,bool edit) {
     // never page contents, login data or browser history.
     std::string instructions(describedExtensionInstructions());
     instructions+="\nCreate only benign browser customization packages. Do not collect credentials, transmit browsing data, bypass access controls, or automate attacks.";
+    std::weak_ptr<BrowserProfile> weakProfile=profile_;
     describedGeneration_=AICompletion::start(profile_->aiProviders,AIFeature::DescribedExtension,
         describedExtensionInput(std::move(instruction),host,prior),std::move(instructions),
-        [weak](std::string answer,std::string error){
+        [weak,weakProfile](std::string answer,std::string error){
             if(auto result=weak.lock()){result->result=std::move(answer);result->error=std::move(error);result->done=true;}
+            if(auto p=weakProfile.lock()){
+                for(auto* w:p->browserWindows) if(w) w->wakeDisplay();
+                if(auto sw=p->settingsWindow.lock()) sw->wakeDisplay();
+            }
         });
 }
 
@@ -166,7 +199,18 @@ void SafariumApp::tickDescribedGeneration() {
         // Generated code stays a draft until the user explicitly saves it.
         DescribedExtensionDraft draft(std::move(*plan),describedGeneratingEdit_&&describedEditorDraft_?&*describedEditorDraft_:nullptr);
         auto installed=describedGeneratingEdit_&&!describedEditorID_.empty()?std::optional<std::string>(describedEditorID_):std::nullopt;
-        previewDescribed(std::move(draft),std::move(installed));
+        SafariumApp* previewTarget = this;
+        if (auxiliaryWindow_ != AuxiliaryWindow::None && profile_) {
+            if (profile_->activeBrowserWindow && profile_->activeBrowserWindow->auxiliaryWindow_ == AuxiliaryWindow::None)
+                previewTarget = profile_->activeBrowserWindow;
+            else {
+                for (auto* w : profile_->browserWindows) {
+                    if (w && !w->privateMode_ && w->auxiliaryWindow_ == AuxiliaryWindow::None) { previewTarget = w; break; }
+                }
+            }
+        }
+        previewTarget->previewDescribed(std::move(draft),std::move(installed));
+        if (previewTarget != this) previewTarget->activateWindow();
         describeSheet_.dismiss();describedEditorSheet_.dismiss();
         describePrompt_.blur();describedChange_.blur();describedSiteControls_.clear();
     }
@@ -178,8 +222,25 @@ void SafariumApp::tickDescribedGeneration() {
         refreshExtensionButtons();
         for(int i=0;i<int(bar_.extensions.buttons.size());++i) {
             auto* item=toolbarExtensionForSlot(i);
-            if(item&&item->id==result->result){setExtensionPopoverIdx(i);break;}
+            if(item&&item->id==result->result&&item->enabled){setExtensionPopoverIdx(i);break;}
         }
+    }
+    if(describedEditorSaveResult_&&describedEditorSaveResult_->done){
+        auto result=std::exchange(describedEditorSaveResult_,{});
+        const bool wasDeleting=std::exchange(describedEditorDeleting_,false);
+        if(!result->error.empty()){
+            describeError_=std::move(result->error);
+            return;
+        }
+        if(wasDeleting&&describedPreview_&&describedPreview_->installedID==describedEditorID_){
+            describedPreview_.reset();
+            resizeWebTabs();
+        }
+        describedEditorSheet_.dismiss();
+        describedChange_.blur();
+        describedNameFocused_=false;
+        describedSiteControls_.clear();
+        refreshExtensionButtons();
     }
 }
 
@@ -235,8 +296,9 @@ void SafariumApp::drawDescribedBanner(const ElementContext& c,DrawList& out,cons
     if(!describedPreview_)return;
     auto r=describedBannerBounds();if(r.h==0)return;
     const auto& draft=describedPreview_->draft;
-    out.uiMainRects.push_back(makeRectCmd(c,r,0,c.darkMode?Vec4::hex(0x252525):Vec4::hex(0xffffff)));
-    out.uiMainRects.push_back(makeRectCmd(c,{r.x,r.bottom()-.5f,r.w,.5f},0,tc.separator));
+    out.uiMainRects.push_back(makeRectCmd(c,r,0,c.darkMode?Vec4::hex(0x1e1e1e):Vec4::hex(0xffffff)));
+    out.uiMainRects.push_back(makeRectCmd(c,{r.x,r.bottom()-.5f,r.w,.5f},0,
+                                          c.darkMode?Vec4::rgba(1,1,1,.10f):Vec4::rgba(0,0,0,.08f)));
     Rect badge{r.x+14,r.center().y-16,32,32};
     std::string description = draft.plan.name + " " + draft.plan.summary;
     for (char& ch : description) ch = char(std::tolower(static_cast<unsigned char>(ch)));
@@ -246,11 +308,19 @@ void SafariumApp::drawDescribedBanner(const ElementContext& c,DrawList& out,cons
     const bool media = mentions({"play", "media", "audio", "video", "music"});
     const auto icon = media ? "sf:play.fill" : mentions({"color", "background", "theme", "dark", "red", "style"})
         ? "sf:paintbrush.fill" : "sf:puzzlepiece.extension.fill";
-    out.uiMainRects.push_back(makeRectCmd(c, badge, 8, Vec4::rgba(.98f,.57f,.17f,1),
-        Vec4::rgba(1,1,1,c.darkMode?.16f:.28f), .5f, Vec4::rgba(.95f,.52f,.14f,.22f), 2, 1));
+    // Drop shadow + exact Swift vertical orange gradient badge + crisp white border.
+    out.uiMainRects.push_back(makeRectCmd(c, badge, 8, {}, {}, 0.f, Vec4::rgba(.95f,.52f,.14f,.22f), 2.f, 1.f));
+    ImageStyle badgeSt;
+    badgeSt.layer = ImageLayer::Main;
+    badgeSt.scale = ImageScale::Stretch;
+    out.drawImage(describedOrangeBadgeImage(), badge, badgeSt);
+    out.uiMainRects.push_back(makeRectCmd(c, badge, 8, {}, Vec4::rgba(1,1,1,c.darkMode?.16f:.28f), .5f));
     putTextCmd(c,out,icon,badge.center().x + (media ? 1.f : 0.f),badge.center().y,15,FontWeight::Semibold,Vec4::hex(0xffffff),1);
-    describedBannerSave_={r.right()-84,r.center().y-14,72,28};
-    describedBannerEdit_={describedBannerSave_.x-68,r.center().y-14,60,28};
+    const std::string saveLabel = describedInstallResult_ ? "Saving…" : "Save";
+    const float saveW = std::ceil(std::max(64.f, (rendererRef_ ? rendererRef_->measureTextWidth(saveLabel, 13.f, FontWeight::Medium) : 40.f) + 32.f));
+    const float editW = std::ceil(std::max(56.f, (rendererRef_ ? rendererRef_->measureTextWidth("Edit", 13.f, FontWeight::Medium) : 28.f) + 32.f));
+    describedBannerSave_={r.right()-12.f-saveW,r.center().y-14.f,saveW,28.f};
+    describedBannerEdit_={describedBannerSave_.x-8.f-editW,r.center().y-14.f,editW,28.f};
     const float x = badge.right() + 12;
     const float width = describedBannerEdit_.x - 14 - x;
     if (width > 16) {
@@ -258,7 +328,7 @@ void SafariumApp::drawDescribedBanner(const ElementContext& c,DrawList& out,cons
         putTextCmd(c,out,draft.plan.name,x,r.y+20,13.5f,FontWeight::Semibold,tc.textPrimary,0,1,{x,r.y,titleWidth,r.h});
         const Rect title{x,r.y+11,titleWidth+14,18};
         putTextCmd(c,out,"sf:chevron.right",x+titleWidth+9,r.y+20.5f,10.5f,FontWeight::Semibold,
-                   title.contains(c.mouse) ? tc.textPrimary : tc.textSecondary,1,1);
+                   (!describedInstallResult_ && title.contains(c.mouse)) ? tc.textPrimary : tc.textSecondary,1,1);
         auto subtitle = draft.plan.summary;
         const auto first = subtitle.find_first_not_of(" \t\r\n");
         if (first != std::string::npos) {
@@ -276,10 +346,33 @@ void SafariumApp::drawDescribedBanner(const ElementContext& c,DrawList& out,cons
         putTextCmd(c,out,describedInstallError_.empty()?subtitle:describedInstallError_,x,r.y+37,11.5f,
                    FontWeight::Regular,describedInstallError_.empty()?tc.textSecondary:Vec4::hex(0xff3b30),0,1,{x,r.y,width,r.h});
     }
-    drawGlassCapsuleButton(c, out, describedBannerEdit_, "Edit",
-                           glassPress_.button(c, describedBannerEdit_, describeBannerPress_ == 2));
-    drawGlassCapsuleButton(c, out, describedBannerSave_, describedInstallResult_ ? "Saving…" : "Save",
-                           glassPress_.button(c, describedBannerSave_, describeBannerPress_ == 1, !describedInstallResult_), true);
+    auto drawBannerBtn = [&](Rect br, const std::string& label, bool prominent, bool pressed) {
+        const bool disabled = describedInstallResult_ != nullptr;
+        const bool hov = !disabled && br.contains(c.mouse);
+        const bool act = !disabled && pressed && hov;
+        const Rect scaled = act ? br.inset(br.w * 0.01f, br.h * 0.01f) : br;
+        const float alphaMul = disabled ? 0.55f : 1.f;
+        Vec4 bg{};
+        Vec4 bdr{};
+        float stroke = 0.f;
+        if (prominent) {
+            bg = Vec4::rgba(0.16f, 0.49f, 0.98f, (hov ? 0.90f : 1.f) * alphaMul);
+            if (act) { bg.x *= 0.92f; bg.y *= 0.92f; bg.z *= 0.92f; }
+        } else {
+            bg = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, (hov ? 0.18f : 0.13f) * alphaMul)
+                            : Vec4::rgba(0.f, 0.f, 0.f, (hov ? 0.10f : 0.068f) * alphaMul);
+            if (act) bg.w += 0.04f * alphaMul;
+            bdr = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, 0.08f * alphaMul)
+                             : Vec4::rgba(0.f, 0.f, 0.f, 0.04f * alphaMul);
+            stroke = 0.5f;
+        }
+        out.uiMainRects.push_back(makeRectCmd(c, scaled, scaled.h * 0.5f, bg, bdr, stroke));
+        Vec4 fg = prominent ? Vec4::hex(0xffffff) : tc.textPrimary;
+        fg.w *= alphaMul;
+        putTextCmd(c, out, label, scaled.center().x, scaled.center().y, 13.f, FontWeight::Medium, fg, 1, 1);
+    };
+    drawBannerBtn(describedBannerEdit_, "Edit", false, describeBannerPress_ == 2);
+    drawBannerBtn(describedBannerSave_, saveLabel, true, describeBannerPress_ == 1);
 }
 bool SafariumApp::describePanelInput(const InputEvent& e) {
     if(!describeSheet_.isOpen())return false;
@@ -325,46 +418,58 @@ bool SafariumApp::describePanelInput(const InputEvent& e) {
     if(e.type==InputEvent::KeyDown&&e.keyCode==KeyCode::Return&&!e.shift&&submitActive()) return true;
     if(e.type==InputEvent::Cancel||e.type==InputEvent::FocusLost) {
         describePanelPressKind_ = 0; describePanelPressIndex_ = -1;
+        describeCancelBtn_.input(e);
+        describeNextBtn_.input(e);
+    }
+    if(e.type==InputEvent::MouseMove) {
+        describeCancelBtn_.input(e);
+        describeNextBtn_.input(e);
     }
     if(e.type==InputEvent::MouseDown) {
         describePanelPressKind_ = 0; describePanelPressIndex_ = -1;
-        if(describeCancel_.contains(point)){ describePanelPressKind_ = 1; return true; }
+        if(describeCancel_.contains(point)){ describeCancelBtn_.input(e); describePanelPressKind_ = 1; return true; }
         if(describedGeneration_)return true;
         if(describeSettingsButton_.contains(point)){ describePanelPressKind_ = 2; return true; }
         if(describeBack_.w>0&&describeBack_.contains(point)){ describePanelPressKind_ = 3; return true; }
         if(!describeSubmitted_&&describeCategory_<0)for(size_t i=0;i<categories.size();++i)
             if(describeCategoryRects_[i].contains(point)){ describePanelPressKind_ = 4; describePanelPressIndex_ = int(i); return true; }
-        if(describeNext_.contains(point)&&nonempty(activePromptValue())){ describePanelPressKind_ = 6; return true; }
+        if(describeNext_.contains(point)&&nonempty(activePromptValue())){ describeNextBtn_.input(e); describePanelPressKind_ = 6; return true; }
         if(!describeSubmitted_&&describeCategory_>=0) {
-            for(size_t i=0;i<describeExamples_.size()&&i<describeExampleFields_.size();++i) {
-                if(describeExampleRects_[i].contains(point)) {
-                    // Exact DescribeExtensionView.swift: clicking a suggestion pill focuses it
-                    // for inline editing (e.g. "Highlight this word: |") and clears customPrompt.
-                    describeDetailTarget_=int(i);
-                    describePrompt_.setValue("");
-                    describePrompt_.blur();
-                    for(size_t j=0;j<describeExampleFields_.size();++j)
-                        if(j!=i) describeExampleFields_[j].blur();
-                    describeExampleFields_[i].input(e,time_);
-                    describeExamples_[i]=describeExampleFields_[i].value();
+            const bool inDetailViewport = describeDetailScroll_.frame.w <= 0.f || describeDetailScroll_.frame.contains(point);
+            if(inDetailViewport) {
+                for(size_t i=0;i<describeExamples_.size()&&i<describeExampleFields_.size();++i) {
+                    if(describeExampleRects_[i].contains(point)) {
+                        // Exact DescribeExtensionView.swift: clicking a suggestion pill focuses it
+                        // for inline editing (e.g. "Highlight this word: |") and clears customPrompt.
+                        describeDetailTarget_=int(i);
+                        describePrompt_.setValue("");
+                        describePrompt_.blur();
+                        for(size_t j=0;j<describeExampleFields_.size();++j)
+                            if(j!=i) describeExampleFields_[j].blur();
+                        describeExampleFields_[i].input(e,time_);
+                        describeExamples_[i]=describeExampleFields_[i].value();
+                        return true;
+                    }
+                }
+                if(describePrompt_.frame.inset(-2.5f).contains(point)) {
+                    describeDetailTarget_=4;
+                    for(auto& f:describeExampleFields_) f.blur();
+                    describePrompt_.input(e,time_);
                     return true;
                 }
-            }
-            if(describePrompt_.frame.inset(-2.5f).contains(point)) {
-                describeDetailTarget_=4;
-                for(auto& f:describeExampleFields_) f.blur();
-                describePrompt_.input(e,time_);
-                return true;
             }
         }
     }
     if(e.type==InputEvent::MouseUp && describePanelPressKind_ != 0) {
+        describeCancelBtn_.input(e);
+        describeNextBtn_.input(e);
         int kind = std::exchange(describePanelPressKind_, 0);
         int idx = std::exchange(describePanelPressIndex_, -1);
         if(kind == 1 && describeCancel_.contains(point)){ cancel(); return true; }
         if(describedGeneration_) return true;
         if(kind == 2 && describeSettingsButton_.contains(point)) {
-            cancel(); setSettingsTab(10); setSettingsSheetOpen(true); return true;
+            if (!profile_->nativeLifecycle) cancel();
+            setSettingsTab(10); setSettingsSheetOpen(true); return true;
         }
         if(kind == 3 && describeBack_.w>0 && describeBack_.contains(point)) {
             describeError_.clear();
@@ -391,11 +496,12 @@ bool SafariumApp::describePanelInput(const InputEvent& e) {
             describeDetailTarget_=-1;
             describeExamples_=categories[idx].prompts;
             describePrompt_.setValue("");
+            describeDetailScroll_.scrollTo({});
             describePillRing_={};describePillDim_={};describePillHover_={};describePillHeight_={};
             blurAll();
             for(size_t i=0;i<describeExampleFields_.size();++i) {
                 describeExampleFields_[i].setValue(i<describeExamples_.size()?describeExamples_[i]:"");
-                styleDescribePillField(describeExampleFields_[i], 17.5f, 10.5f, 0.f, 0.f, 0.f);
+                styleDescribePillField(describeExampleFields_[i], 17.5f, 7.5f, 0.f, 0.f, 0.f);
             }
             if(prefersReducedMotion()) describeScreenAnim_.snap(1.f);
             else describeScreenAnim_.target=1.f;
@@ -409,6 +515,7 @@ bool SafariumApp::describePanelInput(const InputEvent& e) {
     }
     if(!describedGeneration_) {
         if(!describeSubmitted_&&describeCategory_>=0) {
+            if(e.type==InputEvent::Scroll && describeDetailScroll_.input(e)) return true;
             bool handled=false;
             for(size_t i=0;i<describeExamples_.size()&&i<describeExampleFields_.size();++i) {
                 if(describeExampleFields_[i].state().focused||describeExampleFields_[i].state().pressed) {
@@ -422,6 +529,7 @@ bool SafariumApp::describePanelInput(const InputEvent& e) {
                 }
             }
             if(!handled) {
+                if(describeDetailScroll_.input(e)) return true;
                 describePrompt_.input(e,time_);
                 if(describePrompt_.state().focused) describeDetailTarget_=4;
             }
@@ -434,6 +542,7 @@ bool SafariumApp::describePanelInput(const InputEvent& e) {
 
 void SafariumApp::tickDescribePanel(float dt) {
     if (!describeSheet_.isRendered()) return;
+    if (!describeSubmitted_ && describeCategory_ >= 0) describeDetailScroll_.tick(dt);
     const bool reduced = prefersReducedMotion();
     const float screenTarget = describeCategory_ >= 0 ? 1.f : 0.f;
     if (reduced) {
@@ -475,7 +584,7 @@ void SafariumApp::tickDescribePanel(float dt) {
         if (describeCategory_ >= 0 && i < describeExamples_.size() && rendererRef_) {
             const auto lines = wrap(*rendererRef_, describeExampleFields_[i].value(), 382.f - 56.f - 32.f, 13.5f);
             const size_t lc = std::max<size_t>(1, lines.size());
-            const float tgtH = lc == 1 ? 40.f : (18.f * float(lc) + 26.f);
+            const float tgtH = lc == 1 ? 42.f : (18.f * float(lc) + 26.f);
             if (describePillHeight_[i] <= 0.f || reduced) describePillHeight_[i] = tgtH;
             else stepDescribeEase(describePillHeight_[i], tgtH, 0.15f, dt, false);
         }
@@ -487,6 +596,9 @@ void SafariumApp::tickDescribePanel(float dt) {
 
     const float homeFocusTgt = (!describeSubmitted_ && describeCategory_ < 0 && describePrompt_.state().focused) ? 1.f : 0.f;
     stepDescribeEase(describeHomeFocus_, homeFocusTgt, 0.15f, dt, reduced);
+    const float backHovTgt = (!describedGeneration_ && describeBack_.w > 0.f && describeBack_.contains(mouse_)) ? 1.f : 0.f;
+    stepDescribeEase(describeBackHover_, backHovTgt, 0.12f, dt, reduced);
+    stepDescribeEase(describeBuildAnim_, describeSubmitted_ ? 1.f : 0.f, 0.18f, dt, reduced);
 
     bool ready = false;
     if (!describedGeneration_) {
@@ -496,10 +608,13 @@ void SafariumApp::tickDescribePanel(float dt) {
         else if (activeTarget == 4) ready = nonempty(describePrompt_.value());
     }
     stepDescribeEase(describeNextReady_, ready ? 1.f : 0.f, 0.15f, dt, reduced);
+    describeCancelBtn_.tick(dt, reduced);
+    describeNextBtn_.tick(dt, reduced);
 }
 
 bool SafariumApp::describePanelAnimating() const {
     if (!describeSheet_.isRendered()) return false;
+    if (describeCancelBtn_.needsAnimation() || describeNextBtn_.needsAnimation()) return true;
     if (std::fabs(describeScreenAnim_.value - describeScreenAnim_.target) > 0.001f ||
         std::fabs(describeScreenAnim_.velocity) > 0.002f) return true;
     auto inFlight = [](float v) { return v > 0.002f && v < 0.998f; };
@@ -507,15 +622,17 @@ bool SafariumApp::describePanelAnimating() const {
     for (float v : describePillRing_) if (inFlight(v)) return true;
     for (float v : describePillDim_) if (inFlight(v)) return true;
     for (float v : describePillHover_) if (inFlight(v)) return true;
-    if (inFlight(describeHomeFocus_) || inFlight(describeNextReady_)) return true;
+    if (inFlight(describeHomeFocus_) || inFlight(describeNextReady_) ||
+        inFlight(describeBackHover_) || inFlight(describeBuildAnim_)) return true;
     if (describeCategory_ >= 0 && rendererRef_) {
         for (size_t i = 0; i < describeExamples_.size() && i < 4; ++i) {
             const auto lines = wrap(*rendererRef_, describeExampleFields_[i].value(), 382.f - 56.f - 32.f, 13.5f);
             const size_t lc = std::max<size_t>(1, lines.size());
-            const float tgtH = lc == 1 ? 40.f : (18.f * float(lc) + 26.f);
+            const float tgtH = lc == 1 ? 42.f : (18.f * float(lc) + 26.f);
             if (describePillHeight_[i] > 0.f && std::fabs(describePillHeight_[i] - tgtH) > 0.25f) return true;
         }
     }
+    if (describeDetailScroll_.animating()) return true;
     return false;
 }
 
@@ -525,7 +642,7 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
     auto tc=makeThemeColors(false);
     describeSheet_.margin=std::max(8.f,std::min(52.f,(ctx.vpH-describeSheet_.size.y)*.5f));
     describeSheet_.content=[&](const ElementContext& c,DrawList& dl,Rect r,ControlState){
-        const auto ink=Vec4::hex(0x272727),secondary=Vec4::hex(0x808080);
+        const auto ink=Vec4::rgba(0.10f,0.10f,0.10f,1.f),secondary=Vec4::rgba(0.38f,0.38f,0.38f,1.f);
         const float footerTop=r.bottom()-60.75f;
         const Vec4 clipR{r.x,r.y,r.w,r.h};
         const Vec4 contentClip{std::max(0.f, r.x), std::max(0.f, r.y), r.w, std::max(0.f, footerTop - r.y)};
@@ -534,6 +651,14 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
         };
         auto text=[&](const std::string& value,float x,float y,float size,FontWeight weight,Vec4 color,int align=0){
             putTextCmd(c,dl,value,x,y,size,weight,color,align,2,clipR);
+        };
+        auto drawSwiftBackButton=[&](Rect br, bool disabled){
+            const float hov = disabled ? 0.f : clampf(describeBackHover_, 0.f, 1.f);
+            const bool down = !disabled && describePanelPressKind_ == 3 && br.contains(c.mouse);
+            const float fillA = down ? 0.10f : (0.06f * hov);
+            fill(br, br.h * 0.5f, Vec4::rgba(0.f, 0.f, 0.f, fillA), Vec4::rgba(0.f, 0.f, 0.f, 0.11f), 1.f);
+            text("sf:chevron.left", br.center().x, br.center().y, 13.5f, FontWeight::Semibold,
+                 disabled ? Vec4::rgba(0.f, 0.f, 0.f, 0.28f) : Vec4::rgba(0.14f, 0.14f, 0.14f, 1.f), 1);
         };
         auto drawFocusCapsule=[&](Rect outer,float radius,float strength){
             if(strength <= 0.005f) return;
@@ -588,10 +713,10 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 }
             }
         };
-        // Exact DescribeExtensionView.swift card fill, border, clean sheet elevation shadow, and footer hairline.
+        // Exact DescribeExtensionView.swift card fill (0.985), border, elevation shadow, and footer hairline.
         dl.uiOverlayRects.push_back(makeRectCmd(
-            c, r, 24.f, Vec4::hex(0xffffff), Vec4::rgba(0,0,0,.10f), .75f,
-            Vec4::rgba(0,0,0,.14f), 18.f, 6.f));
+            c, r, 24.f, Vec4::rgba(0.985f,0.985f,0.985f,1.f), Vec4::rgba(0,0,0,.10f), .75f,
+            Vec4::rgba(0,0,0,.18f), 22.f, 8.f));
         dl.beginOverlayGroup(DrawList::OverlayLayer::Panel);
         describeCategoryRects_={};describeExampleRects_={};describeBack_=describeSettingsButton_={};
         fill({r.x,footerTop,r.w,.75f},0,Vec4::rgba(0,0,0,.08f));
@@ -599,14 +724,14 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
         describeNext_={r.right()-94.f,footer,74.f,30.f};describeCancel_={describeNext_.x-83.f,footer,74.f,30.f};
         bool ready=false;
         if(describeSubmitted_){
-            describeBack_={r.x+22.f,r.y+16.f,36.f,36.f};
-            const auto backState = glassPress_.button(c, describeBack_, describePanelPressKind_ == 3, !describedGeneration_);
-            const Vec2 backOff = (backState.enabled && c.windowActive) ? backState.offset : Vec2{};
-            drawGlassButtonFace(c, dl, describeBack_, backState, true);
-            text("sf:chevron.left",describeBack_.center().x + backOff.x,describeBack_.center().y + backOff.y,13.5f,FontWeight::Semibold,
-                 describedGeneration_?Vec4::rgba(0,0,0,.28f):Vec4::hex(0x242424),1);
-            text("Describe an Extension",r.center().x,r.y+34.f,13.5f,FontWeight::Semibold,ink,1);
-            Rect fieldBox{r.x+22.f,r.y+72.f,r.w-44.f,104.f};
+            const size_t br0 = dl.uiOverlayRects.size(), bt0 = dl.texts.size(), bg0 = dl.glassOverlay.size();
+            describeBack_={r.x+22.f,r.y+20.f,36.f,36.f};
+            drawSwiftBackButton(describeBack_, describedGeneration_ != nullptr);
+            text("Describe an Extension",r.center().x,r.y+38.f,13.5f,FontWeight::Semibold,ink,1);
+            const auto buildLines = wrap(renderer, describePrompt_.value(), r.w - 44.f - 26.f, 13.5f);
+            const size_t clampedLines = std::clamp<size_t>(std::max<size_t>(1, buildLines.size()), 1, 6);
+            const float buildFieldH = std::max(38.f, 18.f * float(clampedLines) + 20.f);
+            Rect fieldBox{r.x+22.f,r.y+72.f,r.w-44.f,buildFieldH};
             describePrompt_.config.useGlassSurface=false;
             describePrompt_.config.cornerRadius=17.5f;
             describePrompt_.config.padX=13.f;
@@ -614,28 +739,46 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
             describePrompt_.config.fillColor=Vec4::rgba(0.f,0.f,0.f,0.035f);
             describePrompt_.config.borderColor=Vec4::rgba(0.f,0.f,0.f,0.11f);
             describePrompt_.config.borderWidth=1.f;
-            describePrompt_.config.focusBorderColor=describeFocusBorderColor();
-            describePrompt_.config.focusBorderWidth=1.5f;
-            describePrompt_.config.focusHaloWidth=kDescribeFocusHaloW;
-            describePrompt_.config.focusHaloColor=describeFocusHaloColor();
+            describePrompt_.config.focusBorderColor=Vec4::rgba(tc.accentBlue.x,tc.accentBlue.y,tc.accentBlue.z,0.55f);
+            describePrompt_.config.focusBorderWidth=2.f;
+            describePrompt_.config.focusHaloWidth=0.f;
+            describePrompt_.config.showFocusRing=false;
             describePrompt_.config.caretColor=describeCaretColor();
+            describePrompt_.config.textColor=Vec4::rgba(0.11f,0.11f,0.11f,1.f);
             describePrompt_.frame=fieldBox;
             describePrompt_.placeholder="Description";
+            describePrompt_.setEnabled(!describedGeneration_);
             describePrompt_.draw(c,dl,renderer);
             ready=!describedGeneration_&&nonempty(describePrompt_.value());
             if(describedGeneration_){
-                ProgressTrack spinner;spinner.style=ProgressTrack::Style::Spinning;spinner.indeterminate=true;spinner.animating=true;
-                spinner.frame={r.center().x-12.f,r.center().y-12.f,24.f,24.f};spinner.phase=std::fmod(time_,1.f);
-                spinner.drawFill=[&](const ElementContext&,DrawList&,Rect dot,ControlState){fill(dot,dot.w*.5f,tc.textSecondary);};
-                spinner.draw(c,dl);
+                const float cx = r.center().x, cy = (fieldBox.bottom() + footerTop) * 0.5f;
+                const int head = int(std::floor(time_ * 10.f)) % 8;
+                for (int i = 0; i < 8; ++i) {
+                    const float angle = float(i) * 0.78539816f;
+                    const int lag = (head - i + 8) % 8;
+                    const float spokeA = 0.18f + 0.65f * std::pow(1.f - float(lag) / 8.f, 1.8f);
+                    const float mx = cx + std::cos(angle) * 7.5f;
+                    const float my = cy + std::sin(angle) * 7.5f;
+                    const float sw = std::abs(std::cos(angle)) > 0.5f ? 4.4f : 2.1f;
+                    const float sh = std::abs(std::sin(angle)) > 0.5f ? 4.4f : 2.1f;
+                    fill({mx - sw * 0.5f, my - sh * 0.5f, sw, sh}, std::min(sw, sh) * 0.5f,
+                         Vec4::rgba(0.22f, 0.22f, 0.24f, spokeA));
+                }
             }
             if(!describeError_.empty()){
-                float yy=describePrompt_.frame.bottom()+18.f;
-                for(auto& line:wrap(renderer,describeError_,r.w-44.f,12.f)){text(line,r.x+22.f,yy,12.f,FontWeight::Regular,Vec4::hex(0x8a3030));yy+=16.f;}
-                describeSettingsButton_={r.x+22.f,yy+8.f,120.f,26.f};
-                drawGlassCapsuleButton(c, dl, describeSettingsButton_, "AI Settings…",
-                                       glassPress_.button(c, describeSettingsButton_, describePanelPressKind_ == 2));
+                float yy=describePrompt_.frame.bottom()+16.f;
+                for(auto& line:wrap(renderer,describeError_,r.w-44.f,12.f)){
+                    text(line,r.x+22.f,yy,12.f,FontWeight::Regular,Vec4::rgba(0.54f,0.19f,0.19f,1.f));
+                    yy+=16.f;
+                }
+                describeSettingsButton_={r.x+22.f,yy+8.f,112.f,28.f};
+                const bool sHov = describeSettingsButton_.contains(c.mouse);
+                const bool sDown = describePanelPressKind_ == 2 && sHov;
+                fill(describeSettingsButton_, 14.f, Vec4::rgba(0.f,0.f,0.f, sDown ? 0.13f : (sHov ? 0.10f : 0.075f)));
+                text("AI Settings…", describeSettingsButton_.center().x, describeSettingsButton_.center().y,
+                     13.f, FontWeight::Medium, ink, 1);
             }
+            finalizeSlideLayer(br0, bt0, bg0, std::max(0.05f, describeBuildAnim_));
         }else{
             const float slide = describeScreenAnim_.value;
             const float homeAlpha = clampf(1.f - slide, 0.f, 1.f);
@@ -664,11 +807,11 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                     text("sf:chevron.right",row.right()-16.f,row.center().y,11.f,FontWeight::Regular,Vec4::rgba(0,0,0,.30f),1);
                     y+=84.f;
                 }
-                Rect outer{r.x+25.5f+dx,y+8.f,r.w-51.f,40.f};
+                Rect outer{r.x+25.5f+dx,y+8.f,r.w-51.f,41.f};
                 if(describeCategory_<0) {
                     const float focusAmt = clampf(describeHomeFocus_, 0.f, 1.f);
                     const bool hov = outer.contains(c.mouse);
-                    styleDescribePillField(describePrompt_, -1.f, 8.5f, hov ? 1.f : 0.f, focusAmt, 0.f);
+                    styleDescribePillField(describePrompt_, -1.f, 9.f, hov ? 1.f : 0.f, focusAmt, 0.f);
                     describePrompt_.frame=outer.inset(2.5f);
                     describePrompt_.placeholder="Describe something else…";
                     drawFocusCapsule(outer, outer.h * 0.5f, focusAmt);
@@ -677,8 +820,8 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 } else {
                     // Static outgoing pill shell while Detail owns describePrompt_.
                     Rect inner = outer.inset(2.5f);
-                    fill(inner, inner.h * 0.5f, Vec4::hex(0xf8f8f8));
-                    text("Describe something else…", inner.x + 16.f, inner.center().y, 13.5f, FontWeight::Regular, Vec4::hex(0x808080));
+                    fill(inner, inner.h * 0.5f, Vec4::rgba(0.f,0.f,0.f,0.045f));
+                    text("Describe something else…", inner.x + 15.f, inner.center().y, 13.5f, FontWeight::Regular, Vec4::rgba(0.50f,0.50f,0.50f,1.f));
                 }
                 finalizeSlideLayer(r0, t0, g0, homeAlpha);
             }
@@ -689,60 +832,86 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 const float dx = (1.f - slide) * r.w;
                 Rect backRect{r.x + 22.f + dx, r.y + 16.f, 36.f, 36.f};
                 if(describeCategory_>=0) describeBack_ = {r.x + 22.f, r.y + 16.f, 36.f, 36.f};
-                const auto backState = glassPress_.button(c, backRect, describePanelPressKind_ == 3, !describedGeneration_);
-                const Vec2 backOff = (backState.enabled && c.windowActive) ? backState.offset : Vec2{};
-                drawGlassButtonFace(c, dl, backRect, backState, true);
-                text("sf:chevron.left",backRect.center().x + backOff.x,backRect.center().y + backOff.y,13.5f,FontWeight::Semibold,
-                     describedGeneration_?Vec4::rgba(0,0,0,.28f):Vec4::hex(0x242424),1);
+                drawSwiftBackButton(backRect, describedGeneration_ != nullptr);
 
                 const auto& category=categories[detailCat];
-                float x = r.x + 28.f + dx, w = r.w - 56.f, y = r.y + 66.f;
-                text(category.symbol,x+18.f,y+18.f,36.f,FontWeight::Medium,category.color,1);
-                text(category.title,x,y+58.f,23.f,FontWeight::Bold,ink);
-                text(category.detailSubtitle1,x,y+86.f,15.5f,FontWeight::Regular,secondary);
-                if(category.detailSubtitle2[0]) { text(category.detailSubtitle2,x,y+106.f,15.5f,FontWeight::Regular,secondary); y+=128.f; }
-                else y+=108.f;
+                const float scrollTop = backRect.bottom() + 4.f;
+                const float scrollH = std::max(1.f, footerTop - scrollTop);
+                const size_t promptCount = std::min(describeExamples_.size(), describeExampleFields_.size());
+                const float w = r.w - 56.f;
+                float contentH = 14.f + (category.detailSubtitle2[0] ? 128.f : 108.f);
+                for (size_t i = 0; i < promptCount; ++i) {
+                    auto lines = wrap(renderer, describeExampleFields_[i].value(), w - 32.f, 13.5f);
+                    const size_t lineCount = std::max<size_t>(1, lines.size());
+                    const float targetH = lineCount == 1 ? 42.f : (18.f * float(lineCount) + 26.f);
+                    if (describePillHeight_[i] <= 0.f) describePillHeight_[i] = targetH;
+                    contentH += describePillHeight_[i] + 6.f;
+                }
+                contentH += 12.f + 41.f + 18.f;
 
                 int activeTarget = describeDetailTarget_;
-                for(size_t i=0;i<describeExamples_.size()&&i<describeExampleFields_.size();++i)
+                for(size_t i=0;i<promptCount;++i)
                     if(describeExampleFields_[i].state().focused) activeTarget=int(i);
                 if(describePrompt_.state().focused) activeTarget=4;
 
-                const size_t promptCount = std::min(describeExamples_.size(), describeExampleFields_.size());
-                for(size_t i=0;i<promptCount;++i) {
-                    auto& field=describeExampleFields_[i];
-                    auto lines=wrap(renderer,field.value(),w-32.f,13.5f);
-                    const size_t lineCount=std::max<size_t>(1,lines.size());
-                    const float targetH = lineCount == 1 ? 40.f : (18.f * float(lineCount) + 26.f);
-                    if(describePillHeight_[i] <= 0.f) describePillHeight_[i] = targetH;
-                    const float height = describePillHeight_[i];
-                    Rect outer{r.x+25.5f+dx,y,r.w-51.f,height};
-                    if(describeCategory_>=0) describeExampleRects_[i]=Rect{r.x+25.5f,y,r.w-51.f,height};
-                    const float ringAmt = clampf(describePillRing_[i], 0.f, 1.f);
-                    const float dimAmt = clampf(describePillDim_[i], 0.f, 1.f);
-                    const float hovAmt = clampf(describePillHover_[i], 0.f, 1.f);
-                    const float padY = lineCount == 1 ? 8.5f : 9.5f;
-                    const float pillRadius = lineCount == 1 ? -1.f : 24.5f;
-                    styleDescribePillField(field, pillRadius, padY, hovAmt, ringAmt, dimAmt);
-                    field.frame=outer.inset(2.5f);
-                    drawFocusCapsule(outer, lineCount == 1 ? outer.h * 0.5f : (pillRadius + 2.5f), ringAmt);
-                    field.draw(c,dl,renderer);
-                    y+=height+7.f;
-                }
-                Rect outer{r.x+25.5f+dx,std::min(y+10.f,footerTop-52.f),r.w-51.f,40.f};
-                if(describeCategory_>=0) {
-                    const float customRing = clampf(describePillRing_[4], 0.f, 1.f);
-                    const float customHov = clampf(describePillHover_[4], 0.f, 1.f);
-                    styleDescribePillField(describePrompt_, -1.f, 8.5f, customHov, customRing, 0.f);
-                    describePrompt_.frame=outer.inset(2.5f);
-                    describePrompt_.placeholder="Describe something else…";
-                    drawFocusCapsule(outer, outer.h * 0.5f, customRing);
-                    describePrompt_.draw(c,dl,renderer);
-                } else {
-                    Rect inner = outer.inset(2.5f);
-                    fill(inner, inner.h * 0.5f, Vec4::hex(0xf8f8f8));
-                    text("Describe something else…", inner.x + 16.f, inner.center().y, 13.5f, FontWeight::Regular, Vec4::hex(0x808080));
-                }
+                describeDetailScroll_.frame = {r.x + dx, scrollTop, r.w, scrollH};
+                describeDetailScroll_.showsIndicators = true;
+                describeDetailScroll_.contentSize = {r.w, contentH};
+                describeDetailScroll_.content = [&](const ElementContext&, DrawList&, Rect body, ControlState) {
+                    const Vec4 scrollClip{describeDetailScroll_.frame.x, describeDetailScroll_.frame.y,
+                                          describeDetailScroll_.frame.w, describeDetailScroll_.frame.h};
+                    auto sText = [&](const std::string& value, float tx, float ty, float size, FontWeight weight, Vec4 color, int align = 0) {
+                        putTextCmd(c, dl, value, tx, ty, size, weight, color, align, 2, scrollClip);
+                    };
+                    auto sFill = [&](Rect rect, float radius, Vec4 color, Vec4 border = {}, float stroke = 0.f) {
+                        dl.uiOverlayRects.push_back(makeRectCmd(c, rect, radius, color, border, stroke, {}, 0, 0, scrollClip));
+                    };
+                    auto sFocusCapsule = [&](Rect outer, float radius, float strength) {
+                        if (strength <= 0.005f) return;
+                        Vec4 halo = describeFocusHaloColor();
+                        halo.w *= clampf(strength, 0.f, 1.f);
+                        sFill(outer, radius, {}, halo, kDescribeFocusHaloW);
+                    };
+                    float x = body.x + 28.f, y = body.y + 14.f;
+                    sText(category.symbol, x + 18.f, y + 18.f, 36.f, FontWeight::Medium, category.color, 1);
+                    sText(category.title, x, y + 58.f, 23.f, FontWeight::Bold, ink);
+                    sText(category.detailSubtitle1, x, y + 86.f, 15.5f, FontWeight::Regular, secondary);
+                    if (category.detailSubtitle2[0]) { sText(category.detailSubtitle2, x, y + 106.f, 15.5f, FontWeight::Regular, secondary); y += 128.f; }
+                    else y += 108.f;
+
+                    for (size_t i = 0; i < promptCount; ++i) {
+                        auto& field = describeExampleFields_[i];
+                        const float height = describePillHeight_[i];
+                        Rect outer{body.x + 25.5f, y, body.w - 51.f, height};
+                        if (describeCategory_ >= 0) describeExampleRects_[i] = {r.x + 25.5f, y, r.w - 51.f, height};
+                        const float ringAmt = clampf(describePillRing_[i], 0.f, 1.f);
+                        const float dimAmt = clampf(describePillDim_[i], 0.f, 1.f);
+                        const float hovAmt = clampf(describePillHover_[i], 0.f, 1.f);
+                        const float padY = 7.5f;
+                        const float pillRadius = 17.5f;
+                        styleDescribePillField(field, pillRadius, padY, hovAmt, ringAmt, dimAmt);
+                        field.frame = outer.inset(2.5f);
+                        sFocusCapsule(outer, 20.f, ringAmt);
+                        field.draw(c, dl, renderer);
+                        y += height + 6.f;
+                    }
+                    Rect outer{body.x + 25.5f, y + 12.f, body.w - 51.f, 41.f};
+                    if (describeCategory_ >= 0) {
+                        const float customRing = clampf(describePillRing_[4], 0.f, 1.f);
+                        const float customHov = clampf(describePillHover_[4], 0.f, 1.f);
+                        styleDescribePillField(describePrompt_, -1.f, 9.f, customHov, customRing, 0.f);
+                        describePrompt_.frame = outer.inset(2.5f);
+                        describePrompt_.placeholder = "Describe something else…";
+                        sFocusCapsule(outer, outer.h * 0.5f, customRing);
+                        describePrompt_.draw(c, dl, renderer);
+                    } else {
+                        Rect inner = outer.inset(2.5f);
+                        sFill(inner, inner.h * 0.5f, Vec4::rgba(0.f,0.f,0.f,0.045f));
+                        sText("Describe something else…", inner.x + 15.f, inner.center().y, 13.5f, FontWeight::Regular, Vec4::rgba(0.50f,0.50f,0.50f,1.f));
+                    }
+                };
+                describeDetailScroll_.draw(c, dl);
+                describeDetailScroll_.content = {};
                 if(describeCategory_>=0 && !describedGeneration_) {
                     if(activeTarget>=0&&activeTarget<int(promptCount))
                         ready=nonempty(describeExampleFields_[size_t(activeTarget)].value());
@@ -752,24 +921,24 @@ void SafariumApp::drawDescribePanel(const ElementContext& ctx,DrawList& out,Rend
                 finalizeSlideLayer(r0, t0, g0, detailAlpha);
             }
         }
-        drawGlassCapsuleButton(c, dl, describeCancel_, "Cancel", glassPress_.button(c, describeCancel_, describePanelPressKind_ == 1));
+        // Liquid Glass capsule footer buttons (74x30) matching macOS 27 Safari sheets.
         {
-            const auto nextState = glassPress_.button(c, describeNext_, describePanelPressKind_ == 6, ready);
-            const float readyT = clampf(describeNextReady_, 0.f, 1.f);
-            GlassButtonState visualNext = nextState;
-            if (!ready) { visualNext.hovered = false; visualNext.pressed = false; visualNext.offset = {}; }
-            visualNext.enabled = true;
-            const Vec4 nextTint = readyT > 0.01f ? Vec4::hex(0x007aff, readyT) : Vec4{};
-            drawGlassButtonFace(c, dl, describeNext_, visualNext, true, {}, nextTint, 0.5f + 0.5f * readyT);
-            Vec4 disInk = tc.textPrimary; disInk.w *= 0.42f;
-            Vec4 actInk = Vec4::hex(0xffffff);
-            if (nextState.enabled && nextState.pressed) actInk.w *= 0.78f;
-            const Vec4 nextInk = lerp4(disInk, actInk, readyT);
-            const bool active = nextState.enabled && c.windowActive;
-            putTextCmd(c, dl, describeSubmitted_ ? "Create" : "Next",
-                       describeNext_.center().x + (active ? nextState.offset.x : 0.f),
-                       describeNext_.center().y + (active ? nextState.offset.y : 0.f),
-                       13.f, FontWeight::Regular, nextInk, 1, 2);
+            if (describeCancelBtn_.config.label != "Cancel") {
+                configureGlassCapsuleButton(describeCancelBtn_, "Cancel", false, 30.f);
+                describeCancelBtn_.config.fontWeight = FontWeight::Medium;
+            }
+            describeCancelBtn_.frame = describeCancel_;
+            describeCancelBtn_.setEnabled(true);
+            describeCancelBtn_.draw(c, dl);
+
+            const std::string nextLbl = describeSubmitted_ ? "Create" : "Next";
+            if (describeNextBtn_.config.label != nextLbl || describeNextBtn_.emphasized != ready) {
+                configureGlassCapsuleButton(describeNextBtn_, nextLbl, ready, 30.f);
+                describeNextBtn_.config.fontWeight = FontWeight::Medium;
+            }
+            describeNextBtn_.frame = describeNext_;
+            describeNextBtn_.setEnabled(ready);
+            describeNextBtn_.draw(c, dl);
         }
     };
     describeSheet_.draw(light,out);

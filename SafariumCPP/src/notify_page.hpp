@@ -17,6 +17,7 @@ using NotifyAnalysisCallback = std::function<void(std::optional<NotifyAnalysis>,
 void analyzeNotification(WebTab& tab, std::string url, std::string prompt, NotifyAnalysisCallback done);
 struct NotifyAIRequest { std::shared_ptr<AICompletion> completion; };
 std::optional<NotifyAIDestination> configuredNotifyAI(const AIProviderStore&);
+std::string notifyAIDisplayName(const NotifyAIDestination&);
 void analyzeNotificationAI(WebTab&,std::string url,std::string prompt,const AIProviderStore&,
                            std::shared_ptr<NotifyAIRequest>,NotifyAnalysisCallback);
 double notificationTime();
@@ -25,13 +26,16 @@ class NotifyService {
     std::unique_ptr<WebTab> tab_;
     std::optional<NotifyRun> run_;
     std::optional<NotifyCheckResult> result_;
+    std::optional<NotifySample> lastSample_;
     std::shared_ptr<AICompletion> aiRequest_;
     std::string url_, previous_;
     double nextPoll_ = 0, deadline_ = 0, retryAfter_ = 0;
-    bool loading_ = true, pending_ = false;
+    int sampleCount_ = 0;
+    bool loading_ = true, pending_ = false, aiPageReady_ = false;
     struct NativePermission {
         lg::NotificationPermission value = lg::NotificationPermission::NotDetermined;
         bool pending = false;
+        std::string error;
     };
     struct DeliveryAttempt {
         std::optional<bool> result;
@@ -50,6 +54,8 @@ public:
     void enableNativeNotifications();
     void refreshNotificationPermission(bool requestIfNeeded);
     bool deliveryAvailable() const;
+    std::string permissionError() const;
+    bool isBusy() const { return run_.has_value() || deliveryAttempt_ != nullptr; }
     void tick(double now);
     void stop();
 };

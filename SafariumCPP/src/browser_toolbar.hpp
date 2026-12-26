@@ -20,6 +20,9 @@ struct ToolbarButton : lg::ToolbarIcon {
     std::string toolTip;
     std::string badge;
     lg::Vec4 badgeColor = lg::Vec4::hex(0x344D5D);
+    std::string leadingSymbol;
+    std::optional<lg::Vec4> leadingColor;
+    std::string trailingSymbol;
 };
 // One continuous glass surface, with individual hover and capture targets.
 class ToolbarGroup {
@@ -31,6 +34,7 @@ class ToolbarGroup {
     lg::Rect cell(int i) const;
     int hit(lg::Vec2 p) const;
     void tick(float dt, int hovered, int pressed, std::optional<lg::Vec2> pointer = {}, bool reducedMotion = false);
+    bool isAnimating() const { return press_.lift.value > .001f || dragMotion_.moving(); }
     void draw(const lg::ElementContext &, lg::DrawList &, float wiggleTime = -1.f,
               int extensionStart = -1, float extensionTime = -1.f) const;
 
@@ -47,6 +51,7 @@ struct BrowserTab {
     std::string title, address;
     lg::ToolbarArtwork favicon{};
     bool pinned = false;
+    bool readerActive = false;
     bool isWebPage() const { return address.starts_with("https://") || address.starts_with("http://"); }
     lg::ToolbarArtwork pageIndicator{}; // Optional page status artwork.
 };
@@ -106,6 +111,17 @@ class BrowserToolbar {
     std::function<void()> preparePageMenu;
     std::vector<lg::ContextMenu::Item> pageItems;
     std::function<void(int)> onPageItem;
+    std::function<void()> prepareTranslateMenu;
+    std::vector<lg::ContextMenu::Item> translateItems;
+    std::function<void(int)> onTranslateItem;
+    void setTranslateState(bool available, bool active, bool busy = false) {
+        translateAvailable_ = available;
+        translateActive_ = active;
+        translateBusy_ = busy;
+    }
+    bool translateAvailable() const { return translateAvailable_; }
+    bool translateActive() const { return translateActive_; }
+    lg::Rect translateButtonRect() const;
     std::function<void(bool)> onDistractionControlFinished;
     void setDistractionControlMode(bool active, size_t sessionHiddenCount = 0);
     void setHiddenDistractingItemsCount(size_t count) { hiddenDistractingItemsCount_ = count; }
@@ -127,11 +143,16 @@ class BrowserToolbar {
     std::function<bool(const lg::InputEvent&)> addressKey;
     bool showFullWebsiteAddress = false;
     bool overviewActive = false;
+    bool nativeFullScreen = false;
+    float fullScreenTitlebarReveal = 0.f;
     void setOverviewActive(bool active, bool snapNavigation = false);
     bool alwaysShowTabTitles = false;
     bool cmdNumberSwitch = true;
     std::string tabLayout = "compact";
     bool pageLoading = false;
+    void showReaderAvailableHint(int tabIndex);
+    void clearReaderAvailableHint();
+    float readerAvailableHintAlpha(int tabIndex) const;
     void updateLoadingProgress(uint64_t tabID, float rawProgress, bool loading, const std::string& url);
     void beginImmediateReloadFeedback(uint64_t tabID) { immediateProgressTab_ = tabID; }
     float loadingProgressFraction() const { return loadProgressWidth_.value(); }
@@ -164,12 +185,15 @@ class BrowserToolbar {
     std::optional<lg::Vec4> addressSelectionColor;
     float addressPanelHeight = 560;
     bool showTabPreviews = true;
+    bool nativeToolbarBackdrop = false;
     void setReducedMotion(bool reduced);
     // Paint optional host content inside the detached tab card on the overlay tier.
     std::function<void(const lg::ElementContext &, lg::DrawList &, int, lg::Rect)> drawDragPreview;
     void drawSingleTabDragPreview(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Vec2 pointer);
     // Paint the full top-anchored snapshot behind the preview footer.
     std::function<void(const lg::ElementContext &, lg::DrawList &, int, lg::Rect)> drawHoverPreview;
+    void drawPreviewCard(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index,
+                         lg::Rect box, bool reserveCloseButton = false) const;
     int previewTab() const { return previewTab_; }
     lg::Rect previewRect() const { return previewFrame_; }
     void dismissTabPreview();
@@ -185,6 +209,15 @@ class BrowserToolbar {
     void triggerDownloadBounce();
     bool canGoBack = true, canGoForward = false, canShare = true;
     bool showDownloads = true;
+    struct ProfileBadge {
+        bool visible = false;
+        std::string name;
+        std::string symbol = "sf:person.fill";
+        uint32_t colorHex = 0x007AFF;
+    } profileBadge;
+    std::vector<lg::ContextMenu::Item> profileItems;
+    std::function<void()> prepareProfileMenu;
+    lg::Rect profileButtonRect() const { return profile_.frame; }
     lg::TrafficLightsConfig lights;
 
     BrowserToolbar();
@@ -257,22 +290,27 @@ class BrowserToolbar {
     bool sidebarPrivateLabel_ = false;
     bool distractionControlActive_ = false;
     size_t distractionHiddenSessionCount_ = 0, hiddenDistractingItemsCount_ = 0;
+    bool translateAvailable_ = false, translateActive_ = false, translateBusy_ = false;
     std::string previousTabLayout_ = "compact";
     bool snapOverviewNavigation_ = false;
     bool standaloneAddress() const { return tabLayout == "separate" || tabLayout == "vertical"; }
     const ToolbarCustomizationStore* lastCustomization_ = nullptr;
     uint64_t customizationRevision_ = 0;
     float contentLeft_ = 0;
-    enum class Part { Empty, Light, Side, Nav, Extension, LeftTools, Tools, Privacy, Tab, MiddleClose, Close, Page, Audio, Reload, Editor, DistractionStatus, DistractionCancel, DistractionDone, DistractionBadge };
+    enum class Part { Empty, Light, Side, Profile, Nav, Extension, LeftTools, Tools, Privacy, Tab, MiddleClose, Close, Page, Audio, Reload, Editor, DistractionStatus, DistractionCancel, DistractionDone, DistractionBadge, Translate };
     struct Hit {
         Part part = Part::Empty;
         int i = -1;
         bool operator==(const Hit &) const = default;
     };
-    ToolbarGroup side_, nav_, leftTools_, tools_, privacy_;
+    ToolbarGroup side_, profile_, nav_, leftTools_, tools_, privacy_;
     int navigationButtonCount() const;
     int navigationTarget_ = -1;
     lg::Animated<float> navigationReveal_{0}, forwardReveal_{0}, navigationOpacity_{0};
+    int profileTarget_ = -1;
+    lg::Animated<float> profileReveal_{0};
+    int translateTarget_ = -1;
+    lg::Animated<float> translateReveal_{0};
     std::vector<ToolbarItem> leftActionItems_, rightActionItems_;
     std::vector<std::pair<ToolbarItem, lg::Rect>> spacerFrames_;
     bool addressVisible() const;
@@ -367,6 +405,8 @@ class BrowserToolbar {
     void drawDrag(const lg::ElementContext &, lg::DrawList &, lg::Renderer &);
     void drawDragCard(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, int index, lg::Rect card, float morph);
     int hoveredTab_ = -1;
+    int readerHintTab_ = -1;
+    float readerHintElapsed_ = 0.f;
     int previewTab_ = -1, pendingPreview_ = -1, suppressedPreview_ = -1;
     float previewDelay_ = 0, previewExit_ = 0, previewGlide_ = 0;
     lg::Rect previewFrame_{}, previewOrigin_{};
@@ -380,6 +420,8 @@ class BrowserToolbar {
     std::vector<float> closeOffsets_;
     lg::TabControls controls(lg::Rect r, bool editor, bool hasIndicator, bool hasDistractionBadge = false) const;
     float distractionBadgeX(const lg::TabControls&, bool hasIndicator) const;
+    bool hasTranslateButton(lg::Rect r, bool editor) const;
+    float translateButtonX(const lg::TabControls& ui, bool hasIndicator, bool hasDistractionBadge) const;
     bool actionsVisible_ = false;
     Hit hit(lg::Vec2) const;
     void cancel();

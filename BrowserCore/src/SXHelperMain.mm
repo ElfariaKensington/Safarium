@@ -8,8 +8,13 @@
 #include "include/cef_load_handler.h"
 #include "include/cef_render_process_handler.h"
 #include "include/cef_sandbox_mac.h"
+#include "include/cef_shared_process_message_builder.h"
 #include "include/cef_v8.h"
 #include "include/wrapper/cef_library_loader.h"
+#if __has_include("pip_page_script.hpp")
+#include "pip_page_script.hpp"
+#define SX_HAS_PIP_SCRIPT 1
+#endif
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -524,6 +529,9 @@ class SXTelemetryV8Handler : public CefV8Handler {
         args->SetDouble(13, arguments[13]->GetDoubleValue());
         args->SetDouble(14, arguments[14]->GetDoubleValue());
       }
+      if (arguments.size() >= 16) {
+        args->SetDouble(15, arguments[15]->GetDoubleValue());
+      }
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
@@ -642,6 +650,45 @@ class SXTelemetryV8Handler : public CefV8Handler {
       frame_->SendProcessMessage(PID_BROWSER, msg);
       return true;
     }
+#if defined(SX_HAS_PIP_SCRIPT)
+    if (name == "reportPipEvent" && arguments.size() >= 2) {
+      CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.pip_event");
+      CefRefPtr<CefListValue> args = msg->GetArgumentList();
+      args->SetString(0, arguments[0]->GetStringValue());
+      args->SetString(1, arguments[1]->GetStringValue());
+      args->SetString(2, frame_->GetIdentifier());
+      frame_->SendProcessMessage(PID_BROWSER, msg);
+      return true;
+    }
+    if (name == "pushPipFrame" && arguments.size() >= 4 && arguments[0]->IsArrayBuffer()) {
+      const int w = arguments[1]->GetIntValue();
+      const int h = arguments[2]->GetIntValue();
+      const uint64_t seq = static_cast<uint64_t>(std::max(0.0, arguments[3]->GetDoubleValue()));
+      const size_t byteLen = arguments[0]->GetArrayBufferByteLength();
+      const void* src = arguments[0]->GetArrayBufferData();
+      if (src && w > 0 && h > 0 && w <= 1920 && h <= 1080) {
+        const size_t expected = size_t(w) * size_t(h) * 4u;
+        if (byteLen >= expected) {
+          const size_t total = sizeof(safarium::PipFramePacketHeader) + expected;
+          CefRefPtr<CefSharedProcessMessageBuilder> builder =
+              CefSharedProcessMessageBuilder::Create("sx.pip_frame", total);
+          if (builder && builder->IsValid()) {
+            uint8_t* dst = static_cast<uint8_t*>(builder->Memory());
+            safarium::PipFramePacketHeader hdr{};
+            hdr.magic = safarium::kPipFrameMagic;
+            hdr.width = static_cast<uint32_t>(w);
+            hdr.height = static_cast<uint32_t>(h);
+            hdr.flags = 0u;
+            hdr.seq = seq;
+            std::memcpy(dst, &hdr, sizeof(hdr));
+            std::memcpy(dst + sizeof(hdr), src, expected);
+            frame_->SendProcessMessage(PID_BROWSER, builder->Build());
+          }
+        }
+      }
+      return true;
+    }
+#endif
     if (name == "sendCopyImageData" && arguments.size() >= 1) {
       CefRefPtr<CefProcessMessage> msg = CefProcessMessage::Create("sx.copy_image_data");
       CefRefPtr<CefListValue> args = msg->GetArgumentList();
@@ -2167,6 +2214,34 @@ class SXHelperApp : public CefApp,
     context->Exit();
   }
 
+  void InstallPictureInPictureHooksIfNeeded(CefRefPtr<CefBrowser> browser,
+                                            CefRefPtr<CefFrame> frame,
+                                            CefRefPtr<CefV8Context> context) {
+#if defined(SX_HAS_PIP_SCRIPT)
+    if (!browser || !frame || !context) return;
+    if (popup_contexts_.find(browser->GetIdentifier()) != popup_contexts_.end()) return;
+    const std::string url = frame->GetURL().ToString();
+    if (url.rfind("chrome://", 0) == 0 || url.rfind("devtools://", 0) == 0 ||
+        url.rfind("chrome-extension://", 0) == 0) {
+      return;
+    }
+    if (!context->Enter()) return;
+    CefRefPtr<CefV8Value> installer;
+    CefRefPtr<CefV8Exception> ex;
+    if (context->Eval(safarium::pipPageControllerScript(), CefString(), 0, installer, ex) &&
+        installer && installer->IsFunction()) {
+      CefRefPtr<SXTelemetryV8Handler> handler = new SXTelemetryV8Handler(browser, frame);
+      CefV8ValueList args;
+      args.push_back(CefV8Value::CreateFunction("reportPipEvent", handler));
+      args.push_back(CefV8Value::CreateFunction("pushPipFrame", handler));
+      installer->ExecuteFunction(nullptr, args);
+    }
+    context->Exit();
+#else
+    (void)browser; (void)frame; (void)context;
+#endif
+  }
+
   void OnContextCreated(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefV8Context> context) override {
@@ -2187,6 +2262,7 @@ class SXHelperApp : public CefApp,
       InstallBackgroundTabMediaGateIfNeeded(browser, frame, context);
       InstallAudibleTrackerIfNeeded(browser, frame, context);
       InstallFullscreenHooksIfNeeded(browser, frame, context);
+      InstallPictureInPictureHooksIfNeeded(browser, frame, context);
     }
 
     if (!frame->IsMain()) {
@@ -4052,14 +4128,22 @@ class SXHelperApp : public CefApp,
             if (lastMovement - lastScrollProbeAt >= 40) queueProbe(false);
             if (!scrollSettleTimer) scrollSettleTimer = setTimeout(settleProbe, 80);
           }
+          let headerHiddenDirty = false;
           function scheduleMutationProbe() {
+            if (document.hidden) { headerHiddenDirty = true; return; }
             if (sxTopInset.isScrolling()) return;
             if (mutDebounceTimer) return;
             mutDebounceTimer = setTimeout(function() {
               mutDebounceTimer = 0;
-              if (!sxTopInset.isScrolling()) scheduleProbe();
+              if (!document.hidden && !sxTopInset.isScrolling()) scheduleProbe();
             }, 300);
           }
+          document.addEventListener('visibilitychange', function() {
+            if (!document.hidden && headerHiddenDirty) {
+              headerHiddenDirty = false;
+              scheduleProbe();
+            }
+          }, { passive: true });
           sxTopInset.probeNow = function() { probeFixedHeader(false); };
           // A page restored from the back/forward cache keeps this closure's dedupe state, but the toolbar has
           // shown other pages since: report its colours again.
@@ -5898,6 +5982,7 @@ class SXHelperApp : public CefApp,
 
         function parentOrShadowHost(el) {
           if (!el) return null;
+          if (el.assignedSlot) return el.assignedSlot;
           if (el.parentElement) return el.parentElement;
           const rn = el.getRootNode ? el.getRootNode() : null;
           return (rn && rn.host) ? rn.host : null;
@@ -5975,7 +6060,13 @@ class SXHelperApp : public CefApp,
             if (!el) return;
 
             const root = document.scrollingElement || document.documentElement;
-            const sc = (pageScroller && pageScroller.isConnected) ? pageScroller : root;
+            // A single-page layout can move scrolling back to the document
+            // without detaching the former page container.
+            if (pageScroller && (!pageScroller.isConnected ||
+                pageScroller.scrollHeight <= pageScroller.clientHeight + 2 ||
+                !/^(auto|scroll|overlay)$/.test(getComputedStyle(pageScroller).overflowY)))
+              pageScroller = null;
+            const sc = pageScroller || root;
             const body = document.body;
             const chain = [];
             let cur = el;
@@ -6215,7 +6306,10 @@ class SXHelperApp : public CefApp,
           let hasElasticInnerVertical = false;
           const root = document.scrollingElement || document.documentElement;
           let hops = 0;
-          while (el && el !== root && el !== document.body && el !== document.documentElement && hops < 48) {
+          while (el && el !== root && el !== document.documentElement && hops < 48) {
+            // Body can be an independent scroller when its overflow is not
+            // propagated to the viewport.
+            if (el === document.body && getComputedStyle(root).overflowY === 'visible') break;
             const isLeaf = (hops === 0);
             hops++;
             if (el.nodeType === 1) {
@@ -6294,6 +6388,13 @@ class SXHelperApp : public CefApp,
             }
             el = parentOrShadowHost(el);
           }
+          // Scroll does not cross a shadow boundary. Only listen on the
+          // active chain, and let the normal capture listener handle light DOM.
+          for (const rec of activeInnerScrollers) rec.el.removeEventListener('scroll', onShadowScroll);
+          for (const rec of nextScrollers) {
+            if (rec.el.getRootNode() !== document)
+              rec.el.addEventListener('scroll', onShadowScroll, {passive:true});
+          }
           activeInnerScrollers = nextScrollers;
           lastCanUp = canUp;
           lastCanDown = canDown;
@@ -6362,8 +6463,7 @@ class SXHelperApp : public CefApp,
           const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
           if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
           const r = el.getBoundingClientRect();
-          const minDim = el.tagName === 'DIALOG' ? 60 : 120;
-          return r.width >= minDim && r.height >= minDim;
+          return r.width >= 60 && r.height >= 60;
         }
         function sxCollectHitChain(x, y) {
           const out = [];
@@ -6446,64 +6546,73 @@ class SXHelperApp : public CefApp,
           }
           if (!overlayDirty) return cachedViewportOverlay;
           overlayDirty = false;
-          if (scale > 1.05) {
-            cachedViewportOverlay = false;
-            return false;
-          }
-          const vw = Math.max(1, window.innerWidth || 1);
-          const vh = Math.max(1, window.innerHeight || 1);
+          const vv = window.visualViewport;
+          const vw = Math.max(1, (vv && vv.width) || window.innerWidth || 1);
+          const vh = Math.max(1, (vv && vv.height) || window.innerHeight || 1);
           const topChain = sxCollectHitChain(vw * 0.5, Math.min(12, vh * 0.05));
           const midChain = sxCollectHitChain(vw * 0.5, vh * 0.5);
           const sideChain = sxCollectHitChain(Math.min(120, vw * 0.2), Math.min(180, vh * 0.3));
-          for (let i = 0; i < topChain.length; i++) {
-            const el = topChain[i];
-            if (!el || el.nodeType !== 1 || el === document.documentElement || el === document.body) continue;
-            const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
-            if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
-            const r = el.getBoundingClientRect();
-            const isOpenDialogEl = (el.tagName === 'DIALOG' && el.open);
-            let dialogBackdropTinted = false;
-            if (isOpenDialogEl && window.getComputedStyle) {
-              try {
-                const bcs = window.getComputedStyle(el, '::backdrop');
-                if (bcs) {
-                  dialogBackdropTinted = sxParseBgAlpha(bcs.backgroundColor) > 0.08 ||
-                    (bcs.backdropFilter && bcs.backdropFilter !== 'none') ||
-                    (bcs.webkitBackdropFilter && bcs.webkitBackdropFilter !== 'none');
+          const seenCandidates = new Set();
+          function checkHitList(chain) {
+            for (let i = 0; i < chain.length; i++) {
+              const hitEl = chain[i];
+              if (!hitEl || hitEl.nodeType !== 1 || hitEl === document.documentElement || hitEl === document.body) continue;
+              let cur = hitEl;
+              let childPaints = false;
+              let childModalHint = false;
+              for (let hop = 0; cur && cur.nodeType === 1 && cur !== document.documentElement && cur !== document.body && hop < 16; hop++) {
+                const cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+                if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) break;
+                const r = cur.getBoundingClientRect();
+                const bgA = sxParseBgAlpha(cs.backgroundColor);
+                const hasBF = (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+                              (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none');
+                const hasBgImg = !!(cs.backgroundImage && cs.backgroundImage !== 'none');
+                const isMediaBackdrop = /^(IMG|VIDEO|CANVAS)$/.test(cur.tagName || '') &&
+                                        (r.width >= vw * 0.40 || r.height >= vh * 0.40);
+                if (bgA > 0.08 || hasBF || hasBgImg || isMediaBackdrop) childPaints = true;
+                const ident = cur.tagName + ' ' + (cur.id || '') + ' ' + (typeof cur.className === 'string' ? cur.className : '');
+                if (sxModalHintRe.test(ident)) childModalHint = true;
+                if (!seenCandidates.has(cur)) {
+                  const isOpenDialogEl = (cur.tagName === 'DIALOG' && cur.open);
+                  let dialogBackdropTinted = false;
+                  if (isOpenDialogEl && window.getComputedStyle) {
+                    try {
+                      const bcs = window.getComputedStyle(cur, '::backdrop');
+                      if (bcs) {
+                        dialogBackdropTinted = sxParseBgAlpha(bcs.backgroundColor) > 0.08 ||
+                          (bcs.backdropFilter && bcs.backdropFilter !== 'none') ||
+                          (bcs.webkitBackdropFilter && bcs.webkitBackdropFilter !== 'none');
+                      }
+                    } catch (_) {}
+                  }
+                  const role = String(cur.getAttribute('role') || '').toLowerCase();
+                  const ariaModal = cur.getAttribute('aria-modal') === 'true';
+                  const isDialog = isOpenDialogEl || role === 'dialog' || role === 'alertdialog' || ariaModal;
+                  const isFixedLayer = cs.position === 'fixed' || isDialog;
+                  if (isFixedLayer) {
+                    seenCandidates.add(cur);
+                    const coversViewport = (r.top <= 24 && r.left <= 36 && r.width >= vw * 0.72 && r.height >= vh * 0.65);
+                    if ((coversViewport || (isOpenDialogEl && dialogBackdropTinted)) &&
+                        (childPaints || dialogBackdropTinted || isDialog || childModalHint)) {
+                      const behindInHits = sxHasContentBehindInChain(cur, topChain) ||
+                                           sxHasContentBehindInChain(cur, midChain) ||
+                                           sxHasContentBehindInChain(cur, sideChain);
+                      const behindInDom = sxHasSiblingPageContent(cur, isDialog || childModalHint);
+                      if (behindInHits || behindInDom) {
+                        activeOverlayEl = cur;
+                        cachedViewportOverlay = true;
+                        return true;
+                      }
+                    }
+                  }
                 }
-              } catch (_) {}
+                cur = sxComposedParent(cur);
+              }
             }
-            const coversViewport = (r.top <= 12 && r.left <= 24 && r.width >= vw - 48 && r.height >= vh * 0.72);
-            if (!coversViewport && !(isOpenDialogEl && dialogBackdropTinted)) continue;
-            let host = sxComposedParent(el);
-            if (host === document.body || host === document.documentElement) host = null;
-            const hostCs = (host && window.getComputedStyle) ? window.getComputedStyle(host) : null;
-            const role = String(el.getAttribute('role') || (host && host.getAttribute('role')) || '').toLowerCase();
-            const ariaModal = el.getAttribute('aria-modal') === 'true' || !!(host && host.getAttribute('aria-modal') === 'true');
-            const isDialog = isOpenDialogEl || !!(host && host.tagName === 'DIALOG' && host.open) ||
-                             role === 'dialog' || role === 'alertdialog' || ariaModal;
-            const isFixedLayer = cs.position === 'fixed' || !!(hostCs && hostCs.position === 'fixed') || isDialog;
-            if (!isFixedLayer) continue;
-            const ident = el.tagName + ' ' + (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '') + ' ' +
-                          (host ? (host.tagName + ' ' + (host.id || '') + ' ' + (typeof host.className === 'string' ? host.className : '')) : '');
-            const hasModalHint = sxModalHintRe.test(ident);
-            const bgAlpha = Math.max(sxParseBgAlpha(cs.backgroundColor), hostCs ? sxParseBgAlpha(hostCs.backgroundColor) : 0);
-            const hasBackdropFilter = (cs.backdropFilter && cs.backdropFilter !== 'none') ||
-                                      (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none') ||
-                                      !!(hostCs && ((hostCs.backdropFilter && hostCs.backdropFilter !== 'none') ||
-                                                    (hostCs.webkitBackdropFilter && hostCs.webkitBackdropFilter !== 'none')));
-            const paintsBackdrop = bgAlpha > 0.08 || hasBackdropFilter || (cs.backgroundImage && cs.backgroundImage !== 'none') || dialogBackdropTinted;
-            if (!paintsBackdrop && !isDialog) continue;
-            const behindInHits = sxHasContentBehindInChain(el, topChain) ||
-                                 sxHasContentBehindInChain(el, midChain) ||
-                                 sxHasContentBehindInChain(el, sideChain);
-            const behindInDom = sxHasSiblingPageContent(el, isDialog || hasModalHint);
-            if (behindInHits || behindInDom) {
-              activeOverlayEl = el;
-              cachedViewportOverlay = true;
-              return true;
-            }
+            return false;
           }
+          if (checkHitList(topChain) || checkHitList(midChain)) return true;
           cachedViewportOverlay = false;
           return false;
         }
@@ -6574,22 +6683,22 @@ class SXHelperApp : public CefApp,
           }
           return false;
         }
-        function sxIsFixedOrPinnedHeader(el, cs, vw, vh) {
+        function sxIsFixedOrPinnedHeader(el, cs, vw, vh, maxTop) {
           if (!el || !cs) return false;
           const pos = cs.position;
           if (pos !== 'fixed' && pos !== 'sticky') return false;
           if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
           const r = el.getBoundingClientRect();
-          if (r.width < 12 || r.height < 12 || r.bottom <= 4 || r.top > 46) return false;
+          if (r.width < 12 || r.height < 12 || r.bottom <= 4 || r.top > maxTop) return false;
           if (r.width >= vw * 0.85 && r.height >= vh * 0.72) return false;
           if (pos === 'fixed') return true;
           const stTop = parseFloat(cs.top);
-          if (!Number.isFinite(stTop) || stTop < -2 || stTop > 46) return false;
+          if (!Number.isFinite(stTop) || stTop < -2 || stTop > maxTop) return false;
           if (r.top < stTop - 3 || r.top > stTop + 3) return false;
           let container = sxComposedParent(el);
           while (container && container !== document.body && container !== document.documentElement) {
             const pcs = window.getComputedStyle ? window.getComputedStyle(container) : null;
-            if (pcs && pcs.display !== 'contents') {
+            if (pcs && pcs.display !== 'contents' && pcs.display !== 'inline') {
               const pr = container.getBoundingClientRect();
               if (pr.bottom <= r.bottom + 3 && pr.height <= r.height + 6) return false;
               break;
@@ -6598,13 +6707,13 @@ class SXHelperApp : public CefApp,
           }
           return true;
         }
-        function sxFindFixedRectFromNode(el, vw, vh) {
+        function sxFindFixedRectFromNode(el, vw, vh, maxTop) {
           let cur = el, hops = 0, paintEl = null;
           while (cur && cur !== document.body && cur !== document.documentElement && hops++ < 28) {
             const cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
             if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return null;
             if (sxElementPaints(cur, cs)) paintEl = cur;
-            if (sxIsFixedOrPinnedHeader(cur, cs, vw, vh)) {
+            if (sxIsFixedOrPinnedHeader(cur, cs, vw, vh, maxTop)) {
               const target = sxElementPaints(cur, cs) ? cur : paintEl;
               return target ? target.getBoundingClientRect() : null;
             }
@@ -6612,7 +6721,7 @@ class SXHelperApp : public CefApp,
           }
           return null;
         }
-        function sxHitTestFixedRect(root, x, y, vw, vh, seen) {
+        function sxHitTestFixedRect(root, x, y, vw, vh, seen, maxTop = 46) {
           if (!root || typeof root.elementsFromPoint !== 'function') return {state: 0};
           let list;
           try { list = root.elementsFromPoint(x, y); } catch (_) { return {state: 0}; }
@@ -6623,10 +6732,10 @@ class SXHelperApp : public CefApp,
             const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
             if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
             if (el.shadowRoot) {
-              const sub = sxHitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen);
+              const sub = sxHitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen, maxTop);
               if (sub.state !== 0) return sub;
             }
-            const fixedRect = sxFindFixedRectFromNode(el, vw, vh);
+            const fixedRect = sxFindFixedRectFromNode(el, vw, vh, maxTop);
             if (fixedRect) return {state: 1, rect: fixedRect};
             if (sxElementPaints(el, cs)) return {state: -1};
           }
@@ -6635,10 +6744,10 @@ class SXHelperApp : public CefApp,
         function detectFixedTopMask() {
           const vw = Math.max(1, window.innerWidth || 1);
           const vh = Math.max(1, window.innerHeight || 1);
-          let lo = 0, hi = 0;
+          let lo = 0, hi = 0, fixedH = 0;
           if (pageScroller && pageScroller.isConnected && (pageScroller.scrollTop || 0) > 0.5 && (window.scrollY || 0) < 0.5) {
             const psr = pageScroller.getBoundingClientRect();
-            if (psr.top >= 12) return [0xFFFFFFFF, 0xFFFFFFFF];
+            if (psr.top >= 12) return [0xFFFFFFFF, 0xFFFFFFFF, Math.round(Math.min(180, psr.top))];
             if (psr.left > 4) {
               const cEnd = Math.max(0, Math.min(63, Math.floor(((psr.left - 0.5) / vw) * 64)));
               for (let c = 0; c <= cEnd; ++c) {
@@ -6672,19 +6781,42 @@ class SXHelperApp : public CefApp,
                   if (c < 32) lo = (lo | (1 << c)) >>> 0;
                   else hi = (hi | (1 << (c - 32))) >>> 0;
                 }
-                if (lo === 0xFFFFFFFF && hi === 0xFFFFFFFF) return [lo, hi];
+                if (res.rect.top <= 16 && res.rect.width >= vw * 0.5 && res.rect.bottom >= 16 && res.rect.bottom <= 180) {
+                  if (res.rect.bottom > fixedH) fixedH = res.rect.bottom;
+                }
+                if (lo === 0xFFFFFFFF && hi === 0xFFFFFFFF) {
+                  // Full horizontal coverage can be just the first navigation row.
+                  // Follow adjoining wide pinned rows, never the scrolling card below.
+                  for (let n = 0; n < 2 && fixedH > 0 && fixedH + 4 < Math.min(vh, 180); ++n) {
+                    const next = sxHitTestFixedRect(document, vw / 2, fixedH + 4, vw, vh, new Set(), fixedH + 1);
+                    const r = next.rect;
+                    if (!r || r.width < vw * 0.5 || r.top > fixedH + 1 || r.bottom <= fixedH || r.bottom > 180) break;
+                    fixedH = r.bottom;
+                  }
+                  return [lo, hi, Math.round(fixedH)];
+                }
               }
             }
           }
-          return [lo >>> 0, hi >>> 0];
+          return [lo >>> 0, hi >>> 0, Math.round(fixedH)];
         }
-        let lastSentFixedMaskLo = 0, lastSentFixedMaskHi = 0;
-        let cachedFixedMaskLo = 0, cachedFixedMaskHi = 0;
+        let lastSentFixedMaskLo = 0, lastSentFixedMaskHi = 0, lastSentFixedHeaderH = 0;
+        let cachedFixedMaskLo = 0, cachedFixedMaskHi = 0, cachedFixedHeaderH = 0;
         let fixedMaskDirty = true;
+        let fixedMaskForce = true;
         let lastFixedMaskScrollY = -1e9, lastFixedMaskAt = -1e9;
         let lastPinchWheelTarget = null;
+        let metricsHiddenDirty = false;
+        let overlayThrottleTimer = 0;
+        let lastPointerOverAt = -1e9;
+        let pointerOverTimer = 0;
+        let pendingPointerOverTarget = null;
 
         function emitMetrics(isPinching, force) {
+          if (document.hidden && !force) {
+            metricsHiddenDirty = true;
+            return;
+          }
           const se = document.scrollingElement || document.documentElement || document.body;
           const vv = window.visualViewport;
           const vvScale = (vv && vv.scale) || 1.0;
@@ -6737,21 +6869,26 @@ class SXHelperApp : public CefApp,
           const consumesPinch = lastSurfaceConsumesPinch || ((performance.now() - lastCtrlWheelPreventedAt) < 8000);
 
           const x = docScrollLeft + vvOffsetLeft;
-          if (force) overlayDirty = true;
+          if (force) { overlayDirty = true; fixedMaskForce = true; }
           if (overlayDirty) fixedMaskDirty = true;
           const viewportOverlay = detectViewportOverlay(vvScale);
-          let fixedLo = cachedFixedMaskLo, fixedHi = cachedFixedMaskHi;
+          let fixedLo = cachedFixedMaskLo, fixedHi = cachedFixedMaskHi, fixedHeaderH = cachedFixedHeaderH;
           if (!isPinching && vvScale <= 1.005 && !viewportOverlay) {
             const nowMask = performance.now();
-            const scrollMoved = Math.abs(y - lastFixedMaskScrollY) >= 12 && (nowMask - lastFixedMaskAt) >= 60;
-            if (fixedMaskDirty || scrollMoved) {
+            const scrollMoved = Math.abs(y - lastFixedMaskScrollY) >= 12 && (nowMask - lastFixedMaskAt) >= 80;
+            const dirtyReady = fixedMaskDirty && (fixedMaskForce || (nowMask - lastFixedMaskAt) >= 180);
+            if (dirtyReady || scrollMoved) {
               const fixedMask = detectFixedTopMask();
               fixedLo = cachedFixedMaskLo = fixedMask[0];
               fixedHi = cachedFixedMaskHi = fixedMask[1];
+              fixedHeaderH = cachedFixedHeaderH = fixedMask[2] || 0;
               fixedMaskDirty = false;
+              fixedMaskForce = false;
               lastFixedMaskScrollY = y;
               lastFixedMaskAt = nowMask;
             }
+          } else {
+            fixedHeaderH = 0;
           }
           if (!force &&
               Math.abs(x - lastX) < 0.25 && Math.abs(y - lastY) < 0.25 &&
@@ -6766,7 +6903,8 @@ class SXHelperApp : public CefApp,
               consumesPinch === lastSentConsumesPinch &&
               viewportOverlay === lastSentViewportOverlay &&
               fixedLo === lastSentFixedMaskLo &&
-              fixedHi === lastSentFixedMaskHi) {
+              fixedHi === lastSentFixedMaskHi &&
+              Math.abs(fixedHeaderH - lastSentFixedHeaderH) < 0.5) {
             return;
           }
           lastX = x; lastY = y; lastH = h; lastVH = vh; lastS = s; lastPinch = !!isPinching;
@@ -6774,8 +6912,8 @@ class SXHelperApp : public CefApp,
           lastSentCanLeft = canLeft; lastSentCanRight = canRight;
           lastSentConsumesPinch = consumesPinch;
           lastSentViewportOverlay = viewportOverlay;
-          lastSentFixedMaskLo = fixedLo; lastSentFixedMaskHi = fixedHi;
-          reportMetrics(y, h, s, !!isPinching, vh, lastCanUp, lastCanDown, canLeft, canRight, consumesPinch, x, pinchOnImage, viewportOverlay, fixedLo, fixedHi);
+          lastSentFixedMaskLo = fixedLo; lastSentFixedMaskHi = fixedHi; lastSentFixedHeaderH = fixedHeaderH;
+          reportMetrics(y, h, s, !!isPinching, vh, lastCanUp, lastCanDown, canLeft, canRight, consumesPinch, x, pinchOnImage, viewportOverlay, fixedLo, fixedHi, fixedHeaderH);
         }
 
         let lastCtrlWheelPreventedAt = -1e9;
@@ -6803,6 +6941,7 @@ class SXHelperApp : public CefApp,
 
         let metricsRafPending = false;
         function scheduleMetrics() {
+          if (document.hidden) { metricsHiddenDirty = true; return; }
           if (metricsRafPending) return;
           metricsRafPending = true;
           requestAnimationFrame(function() {
@@ -6810,6 +6949,14 @@ class SXHelperApp : public CefApp,
             emitMetrics(false, false);
           });
         }
+        document.addEventListener('visibilitychange', function() {
+          if (!document.hidden && metricsHiddenDirty) {
+            metricsHiddenDirty = false;
+            overlayDirty = true;
+            fixedMaskForce = true;
+            scheduleMetrics();
+          }
+        }, { passive: true });
 
         let lastOverscrollTarget = null;
         let innerOverscrollSettleTimer = 0;
@@ -6844,7 +6991,15 @@ class SXHelperApp : public CefApp,
           }, 120);
         }
 
+        function onShadowScroll() {
+          rootScrollLatched = false;
+          refreshCachedInnerScrollState();
+          scheduleInnerOverscrollSettle();
+          scheduleMetrics();
+        }
+
         function onProbePoint(x, y) {
+          pendingPointerOverTarget = null;
           rootScrollLatched = false;
           const nx = Number(x);
           const ny = Number(y);
@@ -6867,16 +7022,36 @@ class SXHelperApp : public CefApp,
         }
 
         window.addEventListener('pointerover', function(e) {
-          if (sxTopInset.isScrolling() && !rootAllowInnerElasticity) return;
+          if (document.hidden || (sxTopInset.isScrolling() && !rootAllowInnerElasticity)) return;
           rootScrollLatched = false;
           lastPtrX = e.clientX;
           lastPtrY = e.clientY;
           const t = deepEventTarget(e);
-          if (t !== lastOverscrollTarget) {
+          if (t === lastOverscrollTarget) { pendingPointerOverTarget = null; return; }
+          const now = performance.now();
+          if (now - lastPointerOverAt >= 45) {
+            pendingPointerOverTarget = null;
+            lastPointerOverAt = now;
             lastOverscrollTarget = t;
             syncInnerScrollerOverscroll(t);
             computeInnerScrollState(t, false);
             scheduleMetrics();
+          } else {
+            pendingPointerOverTarget = t;
+            if (!pointerOverTimer) {
+              pointerOverTimer = setTimeout(function() {
+                pointerOverTimer = 0;
+                const next = pendingPointerOverTarget;
+                pendingPointerOverTarget = null;
+                if (next && next !== lastOverscrollTarget && !document.hidden) {
+                  lastPointerOverAt = performance.now();
+                  lastOverscrollTarget = next;
+                  syncInnerScrollerOverscroll(next);
+                  computeInnerScrollState(next, false);
+                  scheduleMetrics();
+                }
+              }, 45);
+            }
           }
         }, { passive: true, capture: true });
 
@@ -6980,8 +7155,12 @@ class SXHelperApp : public CefApp,
               refreshCachedInnerScrollState();
               scheduleInnerOverscrollSettle();
             } else {
-              syncInnerScrollerOverscroll(e.target);
-              computeInnerScrollState(e.target, false);
+              // A delayed scroll from a former container must not overwrite
+              // the newer probe for the content under a stationary pointer.
+              const target = lastOverscrollTarget && lastOverscrollTarget.isConnected
+                ? lastOverscrollTarget : e.target;
+              syncInnerScrollerOverscroll(target);
+              computeInnerScrollState(target, false);
               scheduleInnerOverscrollSettle();
             }
           } else {
@@ -6998,10 +7177,13 @@ class SXHelperApp : public CefApp,
 
         function scheduleOverlayCheck(withFollowUp) {
           overlayDirty = true;
+          fixedMaskForce = true;
+          if (document.hidden) { metricsHiddenDirty = true; return; }
+          if (overlayThrottleTimer) { clearTimeout(overlayThrottleTimer); overlayThrottleTimer = 0; }
           scheduleMetrics();
           if (withFollowUp) {
-            setTimeout(function() { overlayDirty = true; scheduleMetrics(); }, 60);
-            setTimeout(function() { overlayDirty = true; scheduleMetrics(); }, 200);
+            setTimeout(function() { overlayDirty = true; fixedMaskForce = true; scheduleMetrics(); }, 60);
+            setTimeout(function() { overlayDirty = true; fixedMaskForce = true; scheduleMetrics(); }, 200);
           }
         }
         window.addEventListener('click', function() { scheduleOverlayCheck(true); }, { passive: true, capture: true });
@@ -7015,9 +7197,28 @@ class SXHelperApp : public CefApp,
           const attachOverlayMO = function() {
             try {
               if (!document.documentElement) return;
-              const mo = new MutationObserver(function() {
+              const mo = new MutationObserver(function(mutations) {
                 overlayDirty = true;
-                scheduleMetrics();
+                if (document.hidden) { metricsHiddenDirty = true; return; }
+                let urgent = false;
+                for (let i = 0; i < mutations.length; ++i) {
+                  const m = mutations[i];
+                  if (m.attributeName === 'open' || m.attributeName === 'aria-modal' ||
+                      (m.target && m.target.tagName === 'DIALOG')) {
+                    urgent = true;
+                    break;
+                  }
+                }
+                if (urgent) {
+                  fixedMaskForce = true;
+                  if (overlayThrottleTimer) { clearTimeout(overlayThrottleTimer); overlayThrottleTimer = 0; }
+                  scheduleMetrics();
+                } else if (!overlayThrottleTimer) {
+                  overlayThrottleTimer = setTimeout(function() {
+                    overlayThrottleTimer = 0;
+                    scheduleMetrics();
+                  }, 180);
+                }
               });
               mo.observe(document.documentElement, {
                 childList: true,

@@ -1436,7 +1436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         viewMenu.addItem(makeMenuItem("Stop", action: #selector(stopOrEscapeAction), keyEquivalent: "."))
         viewMenu.addItem(makeMenuItem("Reload Page", action: #selector(reloadAction), keyEquivalent: "r"))
-        viewMenu.addItem(makeMenuItem("Reload Page From Origin", action: #selector(reloadIgnoringCacheAction), keyEquivalent: "R", modifiers: [.command, .shift]))
+        viewMenu.addItem(makeMenuItem("Reload Page From Origin", action: #selector(reloadIgnoringCacheAction), keyEquivalent: "r", modifiers: [.command, .option]))
         viewMenu.addItem(.separator())
 
         viewMenu.addItem(makeMenuItem("Actual Size", action: #selector(zoomResetAction), keyEquivalent: "0"))

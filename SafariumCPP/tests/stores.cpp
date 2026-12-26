@@ -6,6 +6,7 @@
 #include "notify_plan_cases.hpp"
 #include "browser_settings.hpp"
 #include "browsing_stores.hpp"
+#include "profile_store.hpp"
 #include "privacy_engine.hpp"
 #include "toolbar_customization.hpp"
 #include "touch_discovery.hpp"
@@ -678,11 +679,26 @@ int main() {
     {
         const auto path = dir / "installed-extension";
         fs::create_directory(path);
-        std::ofstream(path / "manifest.json") << R"({"manifest_version":3,"name":"Fixture","version":"1.0"})";
+        fs::create_directories(path / "_locales/fr");
+        fs::create_directories(path / "_locales/en");
+        std::ofstream(path / "_locales/fr/messages.json") << R"({"commandOpenPopup":{"message":"Ouvrir"}})";
+        std::ofstream(path / "_locales/en/messages.json") << R"({"commandOpenPopup":{"message":"Open"},
+            "commandAutofillLoginDesc":{"message":"Autofill login"}})";
+        std::ofstream(path / "manifest.json") << R"({"manifest_version":3,"name":"Fixture","version":"1.0",
+            "default_locale":"fr","commands":{
+              "_execute_action":{"description":"__MSG_COMMANDOPENPOPUP__","suggested_key":{"default":"Ctrl+Y"}},
+              "autofill":{"description":"__MSG_commandAutofillLoginDesc__","suggested_key":{"default":"Ctrl+L"}},
+              "generate-password":{"description":"__MSG_missing__","suggested_key":{"default":"Ctrl+9"}},
+              "unassigned":{"description":"No binding"}
+            }})";
         ExtensionRegistryStore registry;
         const std::string id(32, 'a');
         check(registry.registerInstalled(id, path.string(), std::string(32, 'b')) && registry.extensions().size() == 1 &&
               registry.extensions().front().name == "Fixture", "Register installed extension and load manifest metadata");
+        const auto& shortcuts = registry.extensions().front().shortcuts;
+        check(shortcuts.size() == 3 && shortcuts[0].label == "Ouvrir" && shortcuts[1].label == "Autofill login" &&
+              shortcuts[2].label == "Generate password" && shortcuts[2].key == "Ctrl+9",
+              "Shortcut labels resolve the manifest locale, English fallback and readable command names");
         check(registry.setEnabled(id, false) && registry.setAllowInPrivate(id, true), "Persist extension preferences");
         ExtensionRegistryStore reloaded;
         check(reloaded.extensions().size() == 1 && !reloaded.extensions().front().enabled &&
@@ -760,6 +776,49 @@ int main() {
                                 [&](const BookmarkRecord& r) { return r.url == backfillUrl; });
         check(it2 != bmAfterImport.all().end() && it2->description == "Imported preview text.",
               "mergeImported backfills missing description on existing bookmark");
+    }
+    // Native Safari 27 Profiles store & per-profile isolated storage tests
+    {
+        ProfileStore ps(dir.string());
+        check(!ps.isEnabled() && ps.profiles().empty(), "Profiles start disabled before onboarding");
+        const std::string personalId = ps.startUsingProfiles();
+        check(ps.isEnabled() && personalId == ProfileStore::kPersonalId && ps.profiles().size() == 1 &&
+              ps.dataDirectoryFor(personalId) == dir.string(),
+              "startUsingProfiles creates Personal mapped to base directory");
+        const std::string workId = ps.createProfile("Work", "sf:briefcase.fill", 0xAF52DE, "Work Favorites");
+        check(!workId.empty() && workId != personalId && ps.profiles().size() == 2 &&
+              ps.dataDirectoryFor(workId) != dir.string(),
+              "Secondary profile gets isolated storage directory");
+        check(ps.setExtensionEnabled(workId, "ext.test", false) &&
+              !ps.isExtensionEnabled(workId, "ext.test") &&
+              ps.isExtensionEnabled(personalId, "ext.test"),
+              "Extensions can be toggled independently per profile");
+
+        // Isolated per-profile HistoryStore & TabGroupStore
+        {
+            HistoryStore personalHist(ps.dataDirectoryFor(personalId));
+            HistoryStore workHist(ps.dataDirectoryFor(workId));
+            personalHist.recordVisit("https://personal.example/", "Personal Site");
+            workHist.recordVisit("https://work.example/", "Work Portal");
+            personalHist.save();
+            workHist.save();
+        }
+        {
+            HistoryStore workHistReloaded(ps.dataDirectoryFor(workId));
+            check(workHistReloaded.entries().size() == 1 &&
+                  workHistReloaded.entries().front().url == "https://work.example/",
+                  "Secondary profile history stays isolated from Personal");
+        }
+        // Persistence round-trip + deletion
+        ProfileStore psReloaded(dir.string());
+        check(psReloaded.isEnabled() && psReloaded.profiles().size() == 2 &&
+              psReloaded.find(workId) && psReloaded.find(workId)->favoritesFolder == "Work Favorites" &&
+              !psReloaded.isExtensionEnabled(workId, "ext.test"),
+              "ProfileStore persists profiles, favorites folder, and extension state");
+        check(!psReloaded.deleteProfile(personalId), "Personal profile cannot be deleted");
+        check(psReloaded.deleteProfile(workId) && psReloaded.profiles().size() == 1 &&
+              !fs::exists(psReloaded.dataDirectoryFor(workId)),
+              "Deleting secondary profile removes its isolated directory");
     }
     fs::remove_all(dir);
     std::cout << "Store tests: " << failed << " failures\n";

@@ -30,6 +30,24 @@ std::string toLower(std::string s) {
     return s;
 }
 
+std::string commandLabel(const std::string& command) {
+    if (command == "_execute_action" || command == "_execute_browser_action" || command == "_execute_page_action")
+        return "Open extension popup";
+    std::string label;
+    bool space = false;
+    for (unsigned char ch : command) {
+        if (ch == '-' || ch == '_' || ch == '.' || std::isspace(ch)) {
+            space = true;
+            continue;
+        }
+        if (!label.empty() && (space || (std::isupper(ch) && std::islower(static_cast<unsigned char>(label.back())))))
+            label += ' ';
+        label += label.empty() ? char(std::toupper(ch)) : char(ch);
+        space = false;
+    }
+    return label.empty() ? "Extension command" : label;
+}
+
 double nowUnix() {
     return static_cast<double>(std::time(nullptr));
 }
@@ -170,8 +188,9 @@ std::string foldedBrowserText(const std::string& trimmed) {
 // HistoryStore
 // ============================================================================
 
-HistoryStore::HistoryStore() {
-    filePath_ = BrowserSettingsStore::appSupportDir() + "/browsing-history.json";
+HistoryStore::HistoryStore(const std::string& storageDir) {
+    const std::string dir = storageDir.empty() ? BrowserSettingsStore::appSupportDir() : storageDir;
+    filePath_ = dir + "/browsing-history.json";
     load();
 }
 
@@ -1311,8 +1330,9 @@ std::vector<OmniboxSuggestion> SuggestionEngine::suggest(
 // DistractionControlStore
 // ============================================================================
 
-DistractionControlStore::DistractionControlStore() {
-    filePath_ = BrowserSettingsStore::appSupportDir() + "/distraction-control.json";
+DistractionControlStore::DistractionControlStore(const std::string& storageDir) {
+    const std::string dir = storageDir.empty() ? BrowserSettingsStore::appSupportDir() : storageDir;
+    filePath_ = dir + "/distraction-control.json";
     load();
 }
 
@@ -1418,21 +1438,28 @@ bool ExtensionRegistryStore::load() {
             ext.description = mv.get("description").asString();
             std::string defLocale = mv.get("default_locale").asString("en");
             if (defLocale.empty()) defLocale = "en";
+            // Load each catalog at most once, even for extensions with many commands.
+            std::unordered_map<std::string, std::string> messages;
+            bool loadedMessages = false;
             auto resolveLocaleMsg = [&](const std::string& val) -> std::string {
-                if (val.size() > 8 && val.rfind("__MSG_", 0) == 0 && val.substr(val.size() - 2) == "__") {
-                    std::string keyLow = toLower(val.substr(6, val.size() - 8));
-                    for (const std::string& locName : {defLocale, std::string("en")}) {
+                if (!val.starts_with("__MSG_") || !val.ends_with("__") || val.size() <= 8) return val;
+                if (!loadedMessages) {
+                    loadedMessages = true;
+                    auto loadCatalog = [&](const std::string& locale) {
+                        if (locale.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+                            != std::string::npos) return;
                         Json loc;
-                        if (Json::loadFile(ext.path + "/_locales/" + locName + "/messages.json", loc) && loc.isObject()) {
-                            for (const auto& [k, v] : loc.oval) {
-                                if (toLower(k) == keyLow && v.isObject() && v.has("message")) {
-                                    return v.get("message").asString();
-                                }
-                            }
+                        if (!Json::loadFile(ext.path + "/_locales/" + locale + "/messages.json", loc)) return;
+                        for (const auto& [key, entry] : loc.oval) {
+                            const auto message = entry.get("message").asString();
+                            if (!message.empty()) messages.try_emplace(toLower(key), message);
                         }
-                    }
+                    };
+                    loadCatalog(defLocale);
+                    if (defLocale != "en") loadCatalog("en");
                 }
-                return val;
+                auto it = messages.find(toLower(val.substr(6, val.size() - 8)));
+                return it == messages.end() ? std::string{} : it->second;
             };
             ext.name = resolveLocaleMsg(ext.name);
             ext.description = resolveLocaleMsg(ext.description);
@@ -1440,6 +1467,22 @@ bool ExtensionRegistryStore::load() {
                 const Json& a = mv.get("author");
                 if (a.isString()) ext.author = resolveLocaleMsg(a.asString());
                 else if (a.isObject() && a.has("email")) ext.author = a.get("email").asString();
+            }
+
+            for (const auto& [command, def] : mv.get("commands").oval) {
+                const auto& key = def.get("suggested_key");
+#ifdef _WIN32
+                auto shortcut = key.get("windows").asString();
+#elif defined(__APPLE__)
+                auto shortcut = key.get("mac").asString();
+#else
+                auto shortcut = key.get("linux").asString();
+#endif
+                if (shortcut.empty()) shortcut = key.get("default").asString(key.asString());
+                if (shortcut.empty()) continue;
+                auto label = resolveLocaleMsg(def.get("description").asString());
+                if (label.empty() || label.starts_with("__MSG_")) label = commandLabel(command);
+                ext.shortcuts.push_back({std::move(label), std::move(shortcut)});
             }
 
             // Parse real host_permissions, content_scripts[].matches, permissions (SafariSettingsWindowController.swift)
@@ -2112,8 +2155,9 @@ void NotifyMeStore::cancelCheck() {
     inFlight_.reset();
 }
 
-TabGroupStore::TabGroupStore() {
-    filePath_ = BrowserSettingsStore::appSupportDir() + "/tab-groups-cpp.json";
+TabGroupStore::TabGroupStore(const std::string& storageDir) {
+    const std::string dir = storageDir.empty() ? BrowserSettingsStore::appSupportDir() : storageDir;
+    filePath_ = dir + "/tab-groups-cpp.json";
     load();
     if (groups_.empty()) {
         groups_.push_back({"default", "Default", {}, 0});

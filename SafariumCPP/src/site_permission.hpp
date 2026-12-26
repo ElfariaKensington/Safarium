@@ -220,8 +220,10 @@ public:
             ControlState state;
             state.focused = focus_ == 2;
             const float checkProgress = stepCheckboxAnim(suppressionAnim_, suppression_->checked, dt, 0.14f, true);
+            lg::CheckboxRadioConfig cbCfg;
+            cbCfg.borderColor = lg::Vec4::rgba(0.f, 0.f, 0.f, 0.f);
             drawCheckbox(c,out,theme,check_.x,check_.y,suppression_->checked,suppression_->title,
-                         {check_.x,check_.y,check_.w,check_.h},nullptr,state,false,true,checkProgress);
+                         {check_.x,check_.y,check_.w,check_.h},&cbCfg,state,false,true,checkProgress);
         }
         out.beginOverlayGroup(DrawList::OverlayLayer::Alert);
         const Vec4 buttonClip{box.x, box.y, width, h};

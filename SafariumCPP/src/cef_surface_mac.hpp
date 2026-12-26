@@ -30,11 +30,11 @@ public:
                                                               bool sampleBand,
                                                               CefSurfaceStats& outStats,
                                                               bool computeStats = true);
-    std::shared_ptr<lg::NativeImageSurface> decodeEncodedImageToSurface(const uint8_t* bytes,
-                                                                        size_t length,
-                                                                        bool sampleBand,
-                                                                        CefSurfaceStats& outStats);
+    std::shared_ptr<lg::NativeImageSurface> decodeEncodedImageToSurface(
+        const uint8_t* bytes, size_t length, bool sampleBand, CefSurfaceStats& outStats,
+        std::shared_ptr<const std::vector<uint8_t>> navigationData = {});
     void clear();
+    void trimIdle();
 
 private:
     struct Impl;
@@ -43,6 +43,22 @@ private:
 
 // Returns true when macOS accelerated IOSurface paint should be enabled.
 bool useMacAcceleratedPaint();
+std::shared_ptr<const std::vector<uint8_t>> macNavigationData(const lg::NativeImageSurface& surface);
+
+// Downscales a MacIOSurfaceFrame directly from its locked BGRA IOSurface without
+// materializing a full-resolution RGBA CPU copy inside lg::Image.
+bool downscaleMacNativeSurfaceRGBA(const lg::NativeImageSurface& surface,
+                                   int maxWidth,
+                                   std::vector<uint8_t>& outRgba,
+                                   int& outWidth,
+                                   int& outHeight);
+
+// Decodes an encoded background thumbnail JPEG/PNG directly into a CPU BGRA buffer
+// without allocating an IOSurface or MTLTexture.
+bool decodeMacEncodedImageToBGRA(const uint8_t* bytes,
+                                 size_t length,
+                                 std::vector<uint8_t>& outBgra,
+                                 CefSurfaceStats& outStats);
 
 uintptr_t createMacNativeTabContainer(int widthPt, int heightPt);
 void destroyMacNativeTabContainer(uintptr_t containerHandle);
@@ -51,7 +67,28 @@ void attachMacNativeTabContainerForInit(uintptr_t containerHandle, uintptr_t hos
 class WebTab;
 void focusMacNativeTabForFullscreen(WebTab& tab);
 void syncMacNativeTabChildView(uintptr_t containerHandle);
+void setMacNavigationCover(uintptr_t containerHandle, const std::shared_ptr<lg::NativeImageSurface>& surface);
+void notifyMacNativeTabHidden(uintptr_t containerHandle);
 void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int heightPt);
+bool macSupportsNativeTopContentInset();
+void setMacNativeTabTopInset(uintptr_t containerHandle, int topInsetPt);
+struct MacToolbarBackdropParams {
+    float x = 0.f, y = 0.f, w = 0.f, topBarH = 52.f;
+    float r = 1.f, g = 1.f, b = 1.f;
+    float fixedR = 1.f, fixedG = 1.f, fixedB = 1.f, fixedA = 1.f;
+    bool hasFixedHeader = false;
+    bool darkMode = false;
+    bool refractive = false;
+    float frost = 0.f;
+    bool disableHDR = false;
+    bool overlayOpaque = false;
+    bool reducedMotion = false;
+};
+void syncMacNativeToolbarBackdrop(uintptr_t hostWindowNumber, const MacToolbarBackdropParams& params);
+void hideMacNativeToolbarBackdrop(uintptr_t hostWindowNumber);
+void syncMacNativeViewsForResize(uintptr_t hostWindowNumber,
+                                 float clipX, float clipY, float clipW, float clipH,
+                                 float toolbarX, float toolbarW, float toolbarTopBarH);
 bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNumber,
                                float clipX, float clipY, float clipW, float clipH,
                                float frameX, float frameY, float frameW, float frameH,
@@ -67,7 +104,52 @@ bool buildMacCefKeyboardEvent(int windowsVk, uint32_t charCode, uint32_t cefMods
 bool macWindowDisplaySupportsHDR(uintptr_t hostWindowNumber);
 bool macSystemTextSelectionColor(bool darkMode, float& outR, float& outG, float& outB);
 std::vector<uint8_t> macRenderThinMonogramRGBA(const std::string& text, int sizePx);
+std::vector<uint8_t> macRenderProfilePatternBackdropRGBA(const std::string& symbol,
+                                                         int widthPt, int heightPt, float scale,
+                                                         float bgR, float bgG, float bgB, bool darkMode,
+                                                         int& outW, int& outH);
 bool copyImagePngToMacPasteboard(const uint8_t* pngData, size_t pngSize);
+void macRegisterOptionFlagsCallback(void* token, std::function<void(bool)> callback);
+void macUnregisterOptionFlagsCallback(void* token);
+struct MacLookUpHit {
+    std::string term;
+    std::string linkUrl;
+    std::string documentUrl;
+    float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+};
+void macShowLookUp(uintptr_t hostWindowNumber, const std::string& text,
+                   float rectX, float rectY, float rectW, float rectH,
+                   float fallbackX, float fallbackY);
+void macShowLookUpLink(uintptr_t hostWindowNumber, const std::string& linkUrl,
+                       const std::string& documentUrl,
+                       float rectX, float rectY, float rectW, float rectH,
+                       float pointerX, float pointerY);
+void macDismissLookUp();
+void macClearLookUpMouseSuppression(uintptr_t hostWindowNumber);
+void macRegisterQuickLookCallback(
+    void* token, std::function<uintptr_t()> windowNumberProvider,
+    std::function<void(float winX, float winY)> quickLookCallback,
+    std::function<void(float winX, float winY, std::function<void(MacLookUpHit)>)> forcePrepareCallback,
+    std::function<void(bool suppress)> suppressPageClickCallback = {});
+void macUnregisterQuickLookCallback(void* token);
+void macRegisterFullScreenTitlebar(void* token, std::function<uintptr_t()> windowNumberProvider,
+                                   std::function<void()> wakeCallback);
+void macUnregisterFullScreenTitlebar(void* token);
+void macRegisterWindowResizeCallback(void* token, std::function<uintptr_t()> windowNumberProvider,
+                                     std::function<void()> onResize);
+void macUnregisterWindowResizeCallback(void* token);
+bool macWindowIsFullScreen(uintptr_t hostWindowNumber);
+float macSyncFullScreenTitlebar(uintptr_t hostWindowNumber, bool allowToolbar);
+std::string macEnsureNotificationForegroundDelegate();
+bool macIsSpeechSpeaking();
+void macStartSpeakingText(const std::string& text);
+void macStopSpeakingText();
+void macShowSpellingPanel(const std::string& text);
+void macShowSubstitutionsPanel();
+void macShowFontsPanel();
+void macShowColorsPanel();
+bool macTextMenuPref(int kind);
+bool macToggleTextMenuPref(int kind);
 
 #ifdef SAFARIUM_HEADLESS_TESTS
 int runMacWindowTest(const std::function<int()>& test);
@@ -79,6 +161,8 @@ struct MacTestWindowMetrics {
 };
 uintptr_t createMacOffscreenTestWindow(int widthPt, int heightPt);
 void destroyMacOffscreenTestWindow(uintptr_t windowNumber);
+void setMacOffscreenTestWindowTitle(uintptr_t windowNumber, const std::string& title);
+std::string macOffscreenTestWindowTitle(uintptr_t windowNumber);
 MacTestWindowMetrics queryMacTestWindowMetrics(uintptr_t windowNumber);
 bool macProbeMenuAndWindowKeyEquivalent(uintptr_t windowNumber, unsigned short macKeyCode, char asciiChar, bool shift, bool cmd);
 bool macVerifyReopenMenuItemShortcut(std::string& outTitle, std::string& outKeyEq, bool& outHasShiftCmd, bool& outEnabled);

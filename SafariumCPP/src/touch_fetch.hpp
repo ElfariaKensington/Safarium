@@ -15,12 +15,14 @@ class TouchFetcher {
 public:
     using Callback = std::function<void(std::vector<uint8_t>, std::string)>;
     using DescriptionCallback = std::function<void(std::string)>;
+    using PreviewCallback = std::function<void(std::vector<uint8_t>, std::string)>;
     TouchFetcher();
     ~TouchFetcher();
     TouchFetcher(const TouchFetcher&) = delete;
     TouchFetcher& operator=(const TouchFetcher&) = delete;
     void request(std::string pageURL, Callback callback, bool favicon = false);
     void requestDescription(std::string pageURL, DescriptionCallback callback);
+    void requestPagePreview(std::string pageURL, PreviewCallback callback);
     void cancelAll();
 
 private:

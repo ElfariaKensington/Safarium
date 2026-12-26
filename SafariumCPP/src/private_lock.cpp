@@ -229,6 +229,7 @@ void SafariumApp::lockPrivateWindow(bool animated) {
     privateResignTime_.reset();
     if (!privateLockEnabled() || privateLocked_ || bar_.tabs.empty()) return;
     privateLocked_=true;
+    closePictureInPicture(true, true, false, false);
     privateAuthCaps_=queryDeviceAuthCapabilities();
     const float centerX=vpW_/2, centerY=(vpH_+Metrics::kToolbarHeight)/2-5;
     privateLockBadge_={centerX+13,centerY-71,36,36};
@@ -268,6 +269,7 @@ void SafariumApp::lockPrivateWindow(bool animated) {
     customizeSheet_.dismiss(true);
     bar_.customizing = false;
     httpWarningAlert_.dismiss();
+    formResubmitAlert_.dismiss();
     if (isPermissionDialogOpen()) permissionAlert_.dismiss();
     if (jsAlert_.isOpen()) answerJsDialog(false);
     if (fileDialogPending()) cancelFileDialog();

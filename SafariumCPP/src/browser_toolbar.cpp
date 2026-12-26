@@ -143,7 +143,7 @@ void ToolbarGroup::tick(float dt, int hovered, int pressed, std::optional<Vec2> 
         const auto bounds = cell(shineCell_);
         const auto release = pointer.value_or(dragMotion_.pointer);
         dragMotion_.onPointerUp(release, bounds.contains(release), bounds);
-    } else if (held || shineCell_ < 0) {
+    } else if (held || (shineCell_ < 0 && !dragMotion_.moving())) {
         dragMotion_.reset();
     }
     dragMotion_.step(dt, true, reducedMotion);
@@ -211,6 +211,12 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
             glass.shadowAlpha *= surfaceOpacity_;
         }
     } else if (out.uiMainRects.size() > rects) {
+        if (!c.windowActive && !c.custom) {
+            out.uiMainRects.back().fillColor = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .09f)
+                                                          : Vec4::rgba(1.f, 1.f, 1.f, .18f);
+            out.uiMainRects.back().borderColor = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .14f)
+                                                            : Vec4::rgba(0.f, 0.f, 0.f, .15f);
+        }
         out.uiMainRects.back().fillColor.w *= surfaceOpacity_;
         out.uiMainRects.back().borderColor.w *= surfaceOpacity_;
     }
@@ -229,12 +235,45 @@ void ToolbarGroup::draw(const ElementContext &c, DrawList &out, float wiggleTime
         const float base = extension ? extensionTime : wiggleTime;
         if (base >= 0) r.x += customizeWiggle(base + .14f * (extension ? i - extensionStart : i));
         if (!b.symbol.empty() && b.symbol.rfind("text:", 0) == 0) {
+            const bool hot = c.windowActive && i == hovered_;
+            const bool down = c.windowActive && i == pressed_;
+            if (b.enabled && (hot || down)) {
+                const bool tintedActive = c.windowActive && material.variant && *material.variant == GlassVariant::Tinted;
+                const float alpha = down ? (tintedActive ? .16f : (c.darkMode ? .14f : .08f))
+                                         : (tintedActive ? .10f : (c.darkMode ? .09f : .05f));
+                const Vec4 tint = (c.darkMode || tintedActive) ? Vec4::rgba(1.f, 1.f, 1.f, alpha)
+                                                               : Vec4::rgba(0.f, 0.f, 0.f, alpha);
+                const Rect pillR = r.inset(2.f);
+                out.uiMainRects.push_back(makeRectCmd(c, pillR, pillR.h * .5f, tint));
+            }
             const std::string label = b.symbol.substr(5);
-            Vec2 pt = r.center() + b.opticalOffset;
-            pt.x = surfaceFrame.center().x + (pt.x - surfaceFrame.center().x) * transform.scale;
-            auto ink = b.foreground.value_or(toolbarInk(c, 1));
+            auto ink = b.foreground.value_or(toolbarInk(c, c.windowActive ? 1.f : .52f));
             ink.w *= b.opacity * (b.enabled ? 1.f : .32f);
-            putTextCmd(c, out, label, pt.x, pt.y, b.size, b.weight, ink, 1, 1, {}, transform.scale);
+            const auto scalePt = [&](float px) {
+                return surfaceFrame.center().x + (px - surfaceFrame.center().x) * transform.scale;
+            };
+            const float cy = r.center().y + b.opticalOffset.y;
+            if (!b.leadingSymbol.empty() || !b.trailingSymbol.empty()) {
+                const bool tintedActive = c.windowActive && material.variant && *material.variant == GlassVariant::Tinted;
+                const Vec4 fgInk = tintedActive ? Vec4::hex(0xffffff) : ink;
+                if (!b.leadingSymbol.empty()) {
+                    Vec4 leadInk = tintedActive ? Vec4::hex(0xffffff)
+                                 : ((c.windowActive && b.leadingColor) ? *b.leadingColor : ink);
+                    putTextCmd(c, out, b.leadingSymbol, scalePt(r.x + 17.f), cy, 13.f,
+                               FontWeight::Semibold, leadInk, 1, 1, {}, transform.scale);
+                }
+                putTextCmd(c, out, label, scalePt(r.x + (b.leadingSymbol.empty() ? 14.f : 29.f)), cy, b.size, b.weight, fgInk, 0, 1, {}, transform.scale);
+                if (!b.trailingSymbol.empty()) {
+                    Vec4 chevInk = tintedActive ? Vec4::rgba(1.f, 1.f, 1.f, .82f)
+                                                : toolbarInk(c, c.windowActive ? .55f : .35f);
+                    putTextCmd(c, out, b.trailingSymbol, scalePt(r.right() - 12.f), cy + .5f, 8.5f,
+                               FontWeight::Semibold, chevInk, 1, 1, {}, transform.scale);
+                }
+            } else {
+                Vec2 pt = r.center() + b.opticalOffset;
+                pt.x = scalePt(pt.x);
+                putTextCmd(c, out, label, pt.x, pt.y, b.size, b.weight, ink, 1, 1, {}, transform.scale);
+            }
         } else {
             const bool hot = c.windowActive && i == hovered_;
             const bool down = c.windowActive && i == pressed_;
@@ -273,6 +312,7 @@ bool BrowserToolbar::addressVisible() const {
 const ToolbarGroup* BrowserToolbar::actionGroupFor(Part part) const {
     switch (part) {
     case Part::Side: return &side_;
+    case Part::Profile: return &profile_;
     case Part::Nav: return &nav_;
     case Part::Extension: return &extensions;
     case Part::LeftTools: return &leftTools_;
@@ -489,7 +529,7 @@ void BrowserToolbar::layoutExtensionClusters(float& left, float& right, float de
 
 void BrowserToolbar::drawExtensionClusters(const ElementContext& c, const ElementContext& side, DrawList& out) const {
     auto phase = [&](Part part) { return wiggleTime(part == Part::Side ? 0.f : part == Part::Nav ? .14f : .30f); };
-    for (auto part : {Part::Side, Part::Nav, Part::Tools}) {
+    for (auto part : {Part::Side, Part::Profile, Part::Nav, Part::Tools}) {
         if (std::none_of(extensionClusters_.begin(), extensionClusters_.end(),
             [part](const auto& cluster) { return cluster.merged == part; }))
             actionGroupFor(part)->draw(part == Part::Side ? side : c, out, phase(part));
@@ -543,7 +583,8 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
     leftTools_.frame = {};
     tools_.frame = {};
 
-    left = lerpf(95, safarium::Metrics::kSidebarWidth + 8, slide);
+    const float leadingInset = nativeFullScreen ? lerpf(12.f, 95.f, clampf(fullScreenTitlebarReveal, 0.f, 1.f)) : 95.f;
+    left = lerpf(leadingInset, safarium::Metrics::kSidebarWidth + 8, slide);
     right = w - 8.5f;
     auto widthFor = [&](CustomToolbarItem item) {
         switch (item) {
@@ -557,7 +598,8 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
         return item == CustomToolbarItem::backForward ? spacing * navigationReveal_.value() : spacing;
     };
     // In a narrow window reserve the minimum active slot before allocating action capsules.
-    float fixed = 0;
+    const float profileW = profile_.frame.w > 1.f ? profile_.frame.w : 0.f;
+    float fixed = profileW > 0.f ? (profileW + spacing) : 0.f;
     for (auto item : customization->leftClusters) {
         if (item == CustomToolbarItem::sidebar && sidebarHeader) continue;
         if (const float width = widthFor(item); width > 0) fixed += width + gapFor(item);
@@ -579,6 +621,7 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
         default: break;
         }
     };
+    bool placedProfile = (profileW <= 0.f);
     for (auto item : customization->leftClusters) {
         float width = widthFor(item);
         if (width <= 0) continue;
@@ -586,13 +629,22 @@ void BrowserToolbar::layoutCustomizedGroups(float w, float slide, float& left, f
             // The leading sidebar control moves inside the docked pane.
             const float openX = safarium::Metrics::kSidebarWidth - safarium::Metrics::kSidebarHeaderPadR
                                 - safarium::Metrics::kSidebarHeaderCapW;
-            setFrame(item, {lerpf(95, openX, slide), 8, width, 36});
+            setFrame(item, {lerpf(leadingInset, openX, slide), 8, width, 36});
             // Keep the track clear of a pane that is still sliding in.
             left = std::max(left, side_.frame.right() + spacing);
         } else {
             setFrame(item, {left, 8, width, 36});
             left += width + gapFor(item);
         }
+        if (!placedProfile && item == CustomToolbarItem::sidebar) {
+            profile_.frame = {left, 8, profileW, 36};
+            left = profile_.frame.right() + spacing;
+            placedProfile = true;
+        }
+    }
+    if (!placedProfile) {
+        profile_.frame = {left, 8, profileW, 36};
+        left = profile_.frame.right() + spacing;
     }
     if (leftW > 0) {
         leftTools_.frame = {left, 8, leftW, 36};
@@ -665,8 +717,11 @@ void BrowserToolbar::layout(float w, float h) {
     const bool sidebarOnLeft = !customization || std::find(customization->leftClusters.begin(), customization->leftClusters.end(),
                                                             CustomToolbarItem::sidebar) != customization->leftClusters.end();
     const bool header = sidebarOnLeft && cross >= .5f;
+    const bool wantProfilePill = profileBadge.visible && !profileBadge.name.empty() && !privateMode && !overviewActive;
     const bool wantPrivateLabel = privateMode && !header;
-    if (sidebarHeader_ != header || sidebarPrivateLabel_ != wantPrivateLabel) {
+    if (sidebarHeader_ != header || sidebarPrivateLabel_ != wantPrivateLabel ||
+        (wantProfilePill && !header && side_.buttons.size() != 1) ||
+        (!wantProfilePill && !wantPrivateLabel && !header && side_.buttons.size() != 2)) {
         sidebarHeader_ = header;
         sidebarPrivateLabel_ = wantPrivateLabel;
         if (sidebarHeader_) {
@@ -688,6 +743,15 @@ void BrowserToolbar::layout(float w, float h) {
             labelBtn.toolTip = "Private Browsing";
             side_.buttons = {std::move(sb), std::move(labelBtn)};
             side_.leadingWidth_ = 38.f;
+        } else if (wantProfilePill) {
+            ToolbarButton sb = symbol("sidebar.left", 16.8f);
+            sb.weight = FontWeight::Medium;
+            sb.opticalOffset = {0.f, -.5f};
+            sb.opacity = 1.f;
+            sb.highlightDiameter = 34.f;
+            sb.toolTip = "Show sidebar";
+            side_.buttons = {std::move(sb)};
+            side_.leadingWidth_ = 0;
         } else {
             side_.buttons = sidebarButtons();
             side_.leadingWidth_ = 0;
@@ -702,10 +766,58 @@ void BrowserToolbar::layout(float w, float h) {
     }
     const float openX = safarium::Metrics::kSidebarWidth - safarium::Metrics::kSidebarHeaderPadR
                         - safarium::Metrics::kSidebarHeaderCapW;
-    const float closedSideW = wantPrivateLabel ? 104.f : 64.f;
-    side_.frame = {lerpf(95, openX, slide), 8, sidebarOnLeft ? lerpf(closedSideW, 72, cross) : closedSideW, 36};
-    float left = wantPrivateLabel ? (95.f + 104.f + 7.5f) : 166.5f;
+    const float closedSideW = wantPrivateLabel ? 104.f : (wantProfilePill ? 36.f : 64.f);
+    const float leadingInset = nativeFullScreen ? lerpf(12.f, 95.f, clampf(fullScreenTitlebarReveal, 0.f, 1.f)) : 95.f;
+    side_.frame = {lerpf(leadingInset, openX, slide), 8, sidebarOnLeft ? lerpf(closedSideW, 72, cross) : closedSideW, 36};
+    float left = leadingInset + closedSideW + 7.5f;
     left = lerpf(left, safarium::Metrics::kSidebarWidth + 8, slide);
+    profile_.frame = {};
+    profile_.buttons.clear();
+    const bool wantProfile = profileBadge.visible && !profileBadge.name.empty() && !privateMode && !overviewActive;
+    const int pTarget = wantProfile ? 1 : 0;
+    const bool snapProf = profileTarget_ < 0 || reducedMotion_ || tabLayoutChanged ||
+                          customizationChanged || customizing || !active_;
+    if (snapProf || pTarget != profileTarget_) {
+        const Playback pb = wantProfile
+            ? Playback{.22f, Animation::timingCurve(.16f, 1.f, .30f, 1.f)}
+            : Playback{.18f, Animation::easeOut()};
+        profileReveal_.animateTo(wantProfile ? 1.f : 0.f, pb, snapProf);
+        profileTarget_ = pTarget;
+    }
+    const float profReveal = clampf(profileReveal_.value(), 0.f, 1.f);
+    profile_.surfaceOpacity_ = profReveal;
+    if (profReveal > 0.01f && !profileBadge.name.empty()) {
+        const float textW = lastRenderer_
+            ? lastRenderer_->measureTextWidth(profileBadge.name, 12.5f, FontWeight::Medium)
+            : float(profileBadge.name.size()) * 7.f;
+        const float iconPad = profileBadge.symbol.empty() ? 38.f : 54.f;
+        const float fullPillW = std::clamp(std::ceil(textW + iconPad), 60.f, 156.f);
+        // Keep full pill width while fading opacity so the icon, label, and chevron never squish.
+        profile_.frame = {left, 8, fullPillW, 36};
+        const float textMaxW = std::max(0.f, fullPillW - (profileBadge.symbol.empty() ? 32.f : 48.f));
+        std::string label = profileBadge.name;
+        if (lastRenderer_ && textMaxW > 10.f) {
+            while (label.size() > 2 && lastRenderer_->measureTextWidth(label, 12.5f, FontWeight::Medium) > textMaxW)
+                label.pop_back();
+        }
+        ToolbarButton btn;
+        btn.symbol = "text:" + label;
+        btn.size = 12.5f;
+        btn.weight = FontWeight::Medium;
+        btn.opacity = profReveal;
+        btn.enabled = wantProfile && profReveal > 0.5f;
+        btn.leadingSymbol = profileBadge.symbol;
+        Vec4 lc = Vec4::hex(profileBadge.colorHex);
+        lc.w *= profReveal;
+        btn.leadingColor = lc;
+        btn.trailingSymbol = "sf:chevron.down";
+        btn.hoverTint = 0.f;
+        btn.pressedTint = 0.f;
+        btn.toolTip = "Profile: " + profileBadge.name;
+        profile_.glassStyle = {};
+        profile_.buttons.push_back(std::move(btn));
+        left += (fullPillW + 7.5f) * (overviewActive ? 0.f : profReveal);
+    }
     nav_.buttons.clear();
     nav_.separators = true;
     const int target = navigationButtonCount();
@@ -911,13 +1023,18 @@ void BrowserToolbar::layout(float w, float h) {
     const auto* group = actionGroupFor(download.part);
     if (group && button.w > 0)
         downloads.layout({button.center().x + group->buttons[download.i].opticalOffset.x, 46}, w, h);
-    if (menu_.anchored() && (menuTrigger_.part == Part::Page || menuTrigger_.part == Part::DistractionBadge)) {
+    if (menu_.anchored() && menuTrigger_.part == Part::Profile && profile_.frame.w > 1.f) {
+        menu_.setPopoverAnchor({std::floor(profile_.frame.center().x), 41.f}, width_, height_);
+    }
+    if (menu_.anchored() && (menuTrigger_.part == Part::Page || menuTrigger_.part == Part::DistractionBadge || menuTrigger_.part == Part::Translate)) {
         const bool hasIndicator = selected >= 0 && selected < int(tabs.size()) && bool(tabs[selected].pageIndicator);
         const bool hasBadge = !overviewActive && hiddenDistractingItemsCount_ > 0;
         const Rect r = visualTabRect(selected);
         if (r.w > 0) {
             const auto ui = controls(r, false, hasIndicator, hasBadge);
-            const float anchorX = menuTrigger_.part == Part::DistractionBadge ? distractionBadgeX(ui, hasIndicator) : ui.page;
+            const float anchorX = menuTrigger_.part == Part::DistractionBadge ? distractionBadgeX(ui, hasIndicator)
+                                : menuTrigger_.part == Part::Translate ? translateButtonX(ui, hasIndicator, hasBadge)
+                                : ui.page;
             menu_.setPopoverAnchor({std::floor(anchorX), 41}, width_, height_);
         }
     }
@@ -1124,19 +1241,68 @@ Rect BrowserToolbar::detachedPreviewAt(Vec2 pointer) const {
     rect.y += pointer.y;
     return rect;
 }
-TabControls BrowserToolbar::controls(Rect r, bool editor, bool hasIndicator, bool hasDistractionBadge) const {
+bool BrowserToolbar::hasTranslateButton(Rect r, bool editor) const {
+    if (editor || overviewActive || distractionControlActive_) return false;
+    // Reserve the slot for every frame in which the glyph can be drawn,
+    // including the fade after a navigation resets language detection.
+    if (!(translateAvailable_ || translateActive_) && translateReveal_.value() <= .01f) return false;
+    if (selected < 0 || selected >= int(tabs.size())) return false;
+    const auto& tab = tabs[selected];
+    if (tab.readerActive || tab.address.empty() || tab.address.starts_with("safarium://")) return false;
+    return r.w >= (standaloneAddress() ? 160.f : 150.f);
+}
+
+float BrowserToolbar::translateButtonX(const TabControls& ui, bool hasIndicator, bool hasDistractionBadge) const {
     if (standaloneAddress()) {
+        return ui.reload - 24.f;
+    }
+    const int slots = 1 + (hasIndicator ? 1 : 0) + (hasDistractionBadge ? 1 : 0);
+    return ui.page - 24.f * float(slots);
+}
+
+Rect BrowserToolbar::translateButtonRect() const {
+    if (!addressVisible() || selected < 0 || selected >= int(tabs.size())) return {};
+    const Rect r = visualTabRect(selected);
+    const bool editor = active_ && editing_;
+    if (!hasTranslateButton(r, editor)) return {};
+    const bool hasIndicator = bool(tabs[selected].pageIndicator);
+    const bool hasBadge = !overviewActive && hiddenDistractingItemsCount_ > 0;
+    const auto ui = controls(r, false, hasIndicator, hasBadge);
+    const float tx = translateButtonX(ui, hasIndicator, hasBadge);
+    return {tx - 10.f, 15.f, 20.f, 22.f};
+}
+
+TabControls BrowserToolbar::controls(Rect r, bool editor, bool hasIndicator, bool hasDistractionBadge) const {
+    const bool activeReader = !editor && !overviewActive && selected >= 0 && selected < int(tabs.size()) &&
+                              tabs[selected].readerActive;
+    const bool hasTranslate = hasTranslateButton(r, editor);
+    if (standaloneAddress()) {
+        if (activeReader) {
+            const float page = r.right() - 18.f;
+            return {-100, -100, r.x + 20.f, page, r.x + (hasIndicator ? 44.f : 14.f), r.right() - 38.f, false};
+        }
         const float page = r.x + 20;
         const float reload = r.right() - 20;
-        return {-100, reload, page + 24, page, r.x + 54, r.right() - 38, false};
+        return {-100, reload, page + 24, page, r.x + 54, reload - (hasTranslate ? 42.f : 18.f), false};
     }
-    auto result = tabControls(r, (hasIndicator || hasDistractionBadge) && !editor,
-                              selected > first_ && selected + 1 < first_ + visible_, editor, hasIndicator || hasDistractionBadge);
-    if (hasDistractionBadge && !editor) {
-        result.page = r.right() - 23.f;
+    const bool hasRightAccessory = (hasIndicator || hasDistractionBadge || hasTranslate) && !editor;
+    auto result = tabControls(r, hasRightAccessory,
+                              selected > first_ && selected + 1 < first_ + visible_, editor, hasRightAccessory);
+    if (activeReader) {
+        result.page = r.right() - 18.f;
+        result.reload = -100.f;
+        result.indicator = result.page - 26.f;
+        result.trailing = r.right() - 38.f;
+        result.disclosure = true;
+        return result;
+    }
+    if ((hasDistractionBadge || hasTranslate) && !editor) {
+        result.page = r.right() - 22.f;
         result.indicator = result.page - 24.f;
-        const float badge = distractionBadgeX(result,hasIndicator);
-        result.reload = badge - 26.f;
+        const float leftmostAccessory = hasTranslate
+            ? translateButtonX(result, hasIndicator, hasDistractionBadge)
+            : distractionBadgeX(result, hasIndicator);
+        result.reload = leftmostAccessory - 25.f;
         result.trailing = result.reload - 9.f;
         result.disclosure = true;
     }
@@ -1150,6 +1316,7 @@ BrowserToolbar::Hit BrowserToolbar::hit(Vec2 p) const {
     int i = hitTestTrafficLights(p, lights.offsetX, lights.offsetY, &lights);
     if (i >= 0) return {Part::Light, i};
     if ((i = side_.hit(p)) >= 0) return {Part::Side, i};
+    if ((i = profile_.hit(p)) >= 0) return {Part::Profile, i};
     if ((i = nav_.hit(p)) >= 0) return {Part::Nav, i};
     if ((i = extensions.hit(p)) >= 0) return {Part::Extension, i};
     if ((i = leftTools_.hit(p)) >= 0) return {Part::LeftTools, i};
@@ -1178,13 +1345,19 @@ BrowserToolbar::Hit BrowserToolbar::hit(Vec2 p) const {
         const bool webAddress = !overviewActive && !tabs[j].address.empty() && !tabs[j].address.starts_with("safarium://") && !typedAway;
         if (j == selected && std::abs(p.y - 26) <= 11) {
             const bool indicator = !editor && bool(tabs[j].pageIndicator) && (ui.disclosure || standaloneAddress() || r.w >= 112.f);
+            const bool translate = webAddress && hasTranslateButton(r, editor);
+            if (translate && std::abs(p.x - translateButtonX(ui, indicator, badge)) <= 10)
+                return {Part::Translate, j};
             if (webAddress && badge && std::abs(p.x - distractionBadgeX(ui,indicator)) <= 9)
                 return {Part::DistractionBadge,j};
             if (webAddress && indicator && std::abs(p.x - ui.indicator) <= 10)
                 return {Part::Audio, j};
+            if (webAddress && !editor && tabs[j].readerActive && p.x >= r.right() - 36.f && p.x <= r.right())
+                return {Part::Page, j};
             if (webAddress && std::abs(p.x - ui.page) <= 11)
                 return {Part::Page, j};
-            if ((webAddress || (!overviewActive && standaloneAddress() && pageLoading)) && std::abs(p.x - ui.reload) <= 10)
+            if (!tabs[j].readerActive &&
+                (webAddress || (!overviewActive && standaloneAddress() && pageLoading)) && std::abs(p.x - ui.reload) <= 10)
                 return {Part::Reload, j};
         }
         if (!standaloneAddress() && !overviewActive && j != selected && bool(tabs[j].pageIndicator) &&
@@ -1282,7 +1455,7 @@ void BrowserToolbar::placeCustomItem(CustomToolbarItem item, Vec2 point) {
 
 bool BrowserToolbar::isEmptyTitlebar(float x, float y) const {
     return y < 52 && !editing_ && !menu_.isOpen() && !downloads.isOpen() && hit({x, y}).part == Part::Empty &&
-           !tools_.frame.contains({x, y}) && !leftTools_.frame.contains({x, y}) &&
+           !profile_.frame.contains({x, y}) && !tools_.frame.contains({x, y}) && !leftTools_.frame.contains({x, y}) &&
            !privacy_.frame.contains({x, y}) && !nav_.frame.contains({x, y});
 }
 void BrowserToolbar::send(Action a, int i) {
@@ -1455,6 +1628,7 @@ void BrowserToolbar::scrollAddressRowIntoView(float rowTop, float rowBottom) {
 
 void BrowserToolbar::focusAddress() {
     if (!addressVisible() || distractionControlActive_) return;
+    clearReaderAvailableHint();
     dismissTabPreview();
     clearSelection();
     departing_ = -1;
@@ -1738,7 +1912,7 @@ void BrowserToolbar::context(Hit h, bool alternate) {
         return;
     }
     if (h.part == Part::Tab || h.part == Part::Close || h.part == Part::Page ||
-        h.part == Part::Audio || h.part == Part::DistractionBadge) {
+        h.part == Part::Audio || h.part == Part::DistractionBadge || h.part == Part::Translate) {
         menuTab_ = h.i;
         menuTrigger_ = {Part::Tab, h.i};
         if (selection_.contains(h.i)) {
@@ -1918,6 +2092,14 @@ void BrowserToolbar::activate(Hit h) {
             menu_.open({side_.frame.x, 47}, std::move(items), width_, height_, false, sideW);
         }
         break;
+    case Part::Profile:
+        menuTrigger_ = h;
+        if (prepareProfileMenu) prepareProfileMenu();
+        if (!profileItems.empty()) {
+            const float profW = safarium::measureContextMenuWidth(menu_, profileItems, lastRenderer_, 210.f, 340.f) + 28.f;
+            menu_.openPullDown({std::round(profile_.frame.x), profile_.frame.bottom() + 4.f}, profileItems, width_, height_, profW);
+        }
+        break;
     case Part::LeftTools:
     case Part::Tools:
     case Part::Privacy:
@@ -1931,6 +2113,29 @@ void BrowserToolbar::activate(Hit h) {
         break;
     case Part::DistractionDone:
         if (distractionHiddenSessionCount_ > 0 && onDistractionControlFinished) onDistractionControlFinished(true);
+        break;
+    case Part::Translate:
+        menuTrigger_ = h;
+        if (prepareTranslateMenu) prepareTranslateMenu();
+        if (!translateItems.empty()) {
+            const auto previousStyle = menu_.style;
+            menu_.style.rowHeight = 26;
+            menu_.style.separatorHeight = 8;
+            menu_.style.popoverPadding = 6;
+            menu_.style.popoverPaddingY = 7;
+            menu_.style.separatorInset = 8;
+            menu_.style.separatorThickness = .5f;
+            menu_.style.selectionInsetY = 1;
+            menu_.style.selectionRadius = 7;
+            const bool hasIndicator = selected >= 0 && selected < int(tabs.size()) && bool(tabs[selected].pageIndicator);
+            const bool hasBadge = !overviewActive && hiddenDistractingItemsCount_ > 0;
+            const Rect r = visualTabRect(selected);
+            const auto ui = controls(r, false, hasIndicator, hasBadge);
+            const float anchorX = translateButtonX(ui, hasIndicator, hasBadge);
+            const float menuW = std::clamp(safarium::measureContextMenuWidth(menu_, translateItems, lastRenderer_) + 12.f, 200.f, 260.f);
+            menu_.openPopover({std::floor(anchorX), 41}, translateItems, width_, height_, menuW);
+            menu_.style = previousStyle;
+        }
         break;
     case Part::DistractionBadge:
     case Part::Page:
@@ -2045,13 +2250,16 @@ bool BrowserToolbar::input(const InputEvent &e) {
         recentMenu_ = false;
     }
     if (menu_.isOpen()) {
-        bool page = menu_.anchored();
+        const bool wasTranslate = (menuTrigger_.part == Part::Translate);
+        const bool page = menu_.anchored() && !wasTranslate;
         int id = menu_.input(e);
         if (!menu_.isOpen()) {
             recentMenu_ = false;
             menuTrigger_ = {};
         }
-        if (id && page) {
+        if (id && wasTranslate) {
+            if (onTranslateItem) onTranslateItem(id);
+        } else if (id && page) {
             if (onPageItem) onPageItem(id);
         } else if (id)
             command(id);
@@ -2160,7 +2368,7 @@ bool BrowserToolbar::input(const InputEvent &e) {
         cancel();
         // In Separate and Vertical modes the address pill is not a tab handle.
         if (h.part == Part::DistractionStatus || h.part == Part::DistractionCancel || h.part == Part::DistractionDone) return true;
-        if (standaloneAddress() && (h.part == Part::Tab || h.part == Part::Page || h.part == Part::Reload)) {
+        if (standaloneAddress() && (h.part == Part::Tab || h.part == Part::Page || h.part == Part::Reload || h.part == Part::Translate)) {
             menuTrigger_ = {};
             menuTab_ = selected;
             std::vector<ContextMenu::Item> addrItems{{"Edit Address", Edit}, {"Copy Address", Copy, !tabs[selected].address.empty()}};
@@ -2184,6 +2392,13 @@ bool BrowserToolbar::input(const InputEvent &e) {
             else if (e.cmd || e.ctrl) gesture_ = SelectionGesture::Toggle;
         }
         if ((h.part == Part::Page || h.part == Part::DistractionBadge) && !pageItems.empty()) {
+            editing_ = false;
+            activate(h);
+            menu_.trackOpeningPress(mouse_);
+            updateButtonTracking(0);
+            return true;
+        }
+        if (h.part == Part::Translate && (prepareTranslateMenu || !translateItems.empty())) {
             editing_ = false;
             activate(h);
             menu_.trackOpeningPress(mouse_);
@@ -2556,7 +2771,9 @@ void BrowserToolbar::stepLoadingProgress(float dt) {
 
 void BrowserToolbar::drawLoadingProgress(const ElementContext& c, DrawList& out, Rect pill) const {
     if (overviewActive) return;
-    const float progress = loadProgressWidth_.value(), opacity = loadProgressOpacity_.value();
+    const float editFade = clampf(1.f - addressProgress() * 2.f, 0.f, 1.f);
+    const float progress = loadProgressWidth_.value();
+    const float opacity = loadProgressOpacity_.value() * editFade;
     if (progress <= 0 || opacity <= .001f || pill.w <= 1 || pill.h <= 2.5f) return;
     auto color = themeFor(c).accentBlue;
     color.w *= .92f * opacity;
@@ -2572,11 +2789,49 @@ void BrowserToolbar::drawLoadingProgress(const ElementContext& c, DrawList& out,
     }
 }
 
+void BrowserToolbar::showReaderAvailableHint(int tabIndex) {
+    if (editing_ || overviewActive || tabIndex < 0 || tabIndex >= int(tabs.size())) return;
+    if (tabs[tabIndex].readerActive || !tabs[tabIndex].isWebPage()) return;
+    readerHintTab_ = tabIndex;
+    readerHintElapsed_ = 0.f;
+}
+
+void BrowserToolbar::clearReaderAvailableHint() {
+    readerHintTab_ = -1;
+    readerHintElapsed_ = 0.f;
+}
+
+float BrowserToolbar::readerAvailableHintAlpha(int tabIndex) const {
+    if (tabIndex < 0 || tabIndex != readerHintTab_ || tabIndex != selected || editing_ || overviewActive) return 0.f;
+    if (tabIndex >= int(tabs.size()) || tabs[tabIndex].readerActive || !tabs[tabIndex].isWebPage()) return 0.f;
+    constexpr float kFadeIn = 0.22f;
+    constexpr float kHoldEnd = 2.05f;
+    constexpr float kTotal = 2.35f;
+    if (readerHintElapsed_ < 0.f || readerHintElapsed_ >= kTotal) return 0.f;
+    if (reducedMotion_) return readerHintElapsed_ < kHoldEnd ? 1.f : 0.f;
+    if (readerHintElapsed_ < kFadeIn) {
+        const float t = clampf(readerHintElapsed_ / kFadeIn, 0.f, 1.f);
+        const float inv = 1.f - t;
+        return 1.f - inv * inv * inv;
+    }
+    if (readerHintElapsed_ <= kHoldEnd) return 1.f;
+    const float t = clampf((readerHintElapsed_ - kHoldEnd) / (kTotal - kHoldEnd), 0.f, 1.f);
+    return 1.f - (t * t * (3.f - 2.f * t));
+}
+
 bool BrowserToolbar::hasActiveAnimation() const {
+    if (readerHintTab_ >= 0) return true;
     if (customizing && !reducedMotion_) return true;
     if (dragging_ || down_.part != Part::Empty || previewPressed_) return true;
     if (navigationTarget_ >= 0 && navigationTarget_ != navigationButtonCount()) return true;
     if (navigationReveal_.running() || forwardReveal_.running() || navigationOpacity_.running()) return true;
+    const bool wantProfileNow = profileBadge.visible && !profileBadge.name.empty() && !privateMode && !overviewActive;
+    if (profileTarget_ >= 0 && profileTarget_ != (wantProfileNow ? 1 : 0)) return true;
+    const bool activeReaderNow = selected >= 0 && selected < int(tabs.size()) && tabs[selected].readerActive;
+    const bool wantTranslateNow = (translateAvailable_ || translateActive_) &&
+                                  !activeReaderNow && !overviewActive && !distractionControlActive_;
+    if (translateTarget_ >= 0 && translateTarget_ != (wantTranslateNow ? 1 : 0)) return true;
+    if (profileReveal_.running() || translateReveal_.running() || translateBusy_) return true;
     if (!dropFromSlots_.empty() || departing_ >= 0) return true;
     if (loadProgressActive_ || loadProgressVisible_ || loadProgressWidth_.running() || loadProgressOpacity_.running())
         return true;
@@ -2599,6 +2854,9 @@ bool BrowserToolbar::hasActiveAnimation() const {
     if (std::fabs(externalMorph_ - targetMorph) > .002f) return true;
     if (externalDropIndex_ >= 0 && externalDropSlots_ != externalDropTargets_) return true;
     if (lights.visible && lightGlyphs_ > 1e-4f && lightGlyphs_ < 1.f - 1e-4f) return true;
+    for (const auto* g : {&side_, &profile_, &nav_, &extensions, &leftTools_, &tools_, &privacy_}) {
+        if (g->isAnimating()) return true;
+    }
     return false;
 }
 
@@ -2624,6 +2882,19 @@ void BrowserToolbar::tick(float dt) {
         navigationOpacity_.tick(dt);
         layout(width_, height_);
     }
+    if (profileReveal_.running()) {
+        profileReveal_.tick(dt);
+        layout(width_, height_);
+    }
+    const bool activeReaderNow = selected >= 0 && selected < int(tabs.size()) && tabs[selected].readerActive;
+    const int trTarget = ((translateAvailable_ || translateActive_) &&
+                          !activeReaderNow && !overviewActive && !distractionControlActive_) ? 1 : 0;
+    if (translateTarget_ != trTarget) {
+        const bool snapTr = translateTarget_ < 0 || reducedMotion_ || activeReaderNow;
+        translateReveal_.animateTo(float(trTarget), {.22f, Animation::timingCurve(.16f, 1.f, .30f, 1.f)}, snapTr);
+        translateTarget_ = trTarget;
+    }
+    if (translateReveal_.running()) translateReveal_.tick(dt);
     if (editing_ && active_ && addressPanelHeight > 0) {
         syncAddressScroll(addressPanel());
         if (wheelReleaseTime_ > 0 && time_ >= wheelReleaseTime_) {
@@ -2639,6 +2910,15 @@ void BrowserToolbar::tick(float dt) {
         if (dropElapsed_ >= dropDuration_) dropFromSlots_.clear();
     }
     stepLoadingProgress(dt);
+    if (readerHintTab_ >= 0) {
+        if (readerHintTab_ != selected || editing_ || overviewActive ||
+            readerHintTab_ >= int(tabs.size()) || tabs[readerHintTab_].readerActive) {
+            clearReaderAvailableHint();
+        } else {
+            readerHintElapsed_ += dt;
+            if (readerHintElapsed_ >= 2.35f) clearReaderAvailableHint();
+        }
+    }
     if (departing_ >= 0) {
         switchTime_ += dt;
         if (switchTime_ >= .246f || previousSlots_.size() != size_t(visible_)) departing_ = -1;
@@ -2706,7 +2986,8 @@ void BrowserToolbar::tick(float dt) {
     const bool menuOnTab = menu_.isOpen() &&
         (menuTrigger_.part == Part::Tab || menuTrigger_.part == Part::Close ||
          menuTrigger_.part == Part::Page || menuTrigger_.part == Part::Reload ||
-         menuTrigger_.part == Part::Audio || menuTrigger_.part == Part::DistractionBadge);
+         menuTrigger_.part == Part::Audio || menuTrigger_.part == Part::DistractionBadge ||
+         menuTrigger_.part == Part::Translate);
     if (menuOnTab && !dragging_ && departing_ < 0 && menuTrigger_.i >= 0 && menuTrigger_.i < int(tabs.size())) {
         hoveredTab_ = menuTrigger_.i;
     } else if (!dragging_ && departing_ < 0 && down_.part == Part::Tab && down_.i >= 0 && down_.i < int(tabs.size())) {
@@ -2714,7 +2995,7 @@ void BrowserToolbar::tick(float dt) {
     } else {
         const bool overTab = hover_.part == Part::Tab || hover_.part == Part::Editor || hover_.part == Part::Close ||
                              hover_.part == Part::Page || hover_.part == Part::Reload || hover_.part == Part::Audio ||
-                             hover_.part == Part::DistractionBadge;
+                             hover_.part == Part::DistractionBadge || hover_.part == Part::Translate;
         hoveredTab_ = overTab && !dragging_ && departing_ < 0 && !menu_.isOpen() && !downloads.isOpen() ? hover_.i : -1;
     }
     actionsVisible_ = hoveredTab_ == selected;
@@ -2883,6 +3164,7 @@ void BrowserToolbar::updateButtonTracking(float dt) {
             g.tick(dt, i, pressed, mouse_, reducedMotion_);
     };
     group(side_, Part::Side);
+    group(profile_, Part::Profile);
     group(nav_, Part::Nav);
     group(extensions, Part::Extension);
     group(leftTools_, Part::LeftTools);
@@ -2972,6 +3254,35 @@ void applyPrivatePillSurface(const ElementContext &toolbarTheme, DrawList &out, 
 
 void BrowserToolbar::drawButtonPress(const ElementContext&, DrawList&, Hit, Vec2) const {}
 
+static void drawReaderCap(const ElementContext& c, DrawList& out, Rect pill, bool hot, float alpha) {
+    const Rect inner = pill.inset(1.f);
+    const float capW = std::min(34.f, inner.w * 0.35f);
+    if (capW <= 4.f || inner.h <= 4.f) return;
+    const float capLeft = inner.right() - capW;
+    const Vec4 capFill = c.darkMode
+        ? Vec4::hex(0x636366, (hot ? .96f : .84f) * alpha)
+        : Vec4::hex(0x7c7c80, (hot ? .96f : .88f) * alpha);
+    auto capCmd = makeRectCmd(c, inner, inner.h * 0.5f, capFill);
+    capCmd.clipRect = {capLeft, inner.y, capW + 0.5f, inner.h};
+    out.uiMainRects.push_back(capCmd);
+    const float gx = capLeft + capW * 0.46f;
+    const float gy = inner.center().y;
+    const Vec4 pageFill = Vec4::hex(0xffffff, alpha);
+    const Vec4 lineFill = c.darkMode ? Vec4::hex(0x636366, alpha) : Vec4::hex(0x7c7c80, alpha);
+    out.uiMainRects.push_back(makeRectCmd(c, {gx - 5.25f, gy - 6.5f, 10.5f, 13.f}, 2.2f, pageFill));
+    out.uiMainRects.push_back(makeRectCmd(c, {gx - 3.0f, gy - 3.3f, 6.0f, 1.15f}, 0.55f, lineFill));
+    out.uiMainRects.push_back(makeRectCmd(c, {gx - 3.0f, gy - 0.9f, 6.0f, 1.15f}, 0.55f, lineFill));
+    out.uiMainRects.push_back(makeRectCmd(c, {gx - 3.0f, gy + 1.5f, 3.3f, 1.15f}, 0.55f, lineFill));
+}
+
+static void drawReaderOutlineGlyph(const ElementContext& c, DrawList& out, Vec2 center, Vec4 ink) {
+    if (ink.w <= 0.005f) return;
+    out.uiMainRects.push_back(makeRectCmd(c, {center.x - 5.25f, center.y - 6.5f, 10.5f, 13.f}, 2.2f, {}, ink, 1.25f));
+    out.uiMainRects.push_back(makeRectCmd(c, {center.x - 2.9f, center.y - 3.1f, 5.8f, 1.0f}, 0.5f, ink));
+    out.uiMainRects.push_back(makeRectCmd(c, {center.x - 2.9f, center.y - 0.7f, 5.8f, 1.0f}, 0.5f, ink));
+    out.uiMainRects.push_back(makeRectCmd(c, {center.x - 2.9f, center.y + 1.7f, 3.2f, 1.0f}, 0.5f, ink));
+}
+
 void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &renderer, int i, Rect r, bool moving,
                              bool current) {
     const auto &tab = tabs[i];
@@ -3005,9 +3316,11 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     const auto resting = controls(r, false, bool(tab.pageIndicator),badge);
     const auto ui = editor ? controls(r, true, bool(tab.pageIndicator)) : resting;
     bool disclosure = ui.disclosure;
+    const bool translate = current && hasTranslateButton(r, editor);
     if (address) {
         drawButtonPress(c, out, {Part::Reload, i}, {ui.reload, cy});
         if (badge) drawButtonPress(c, out, {Part::DistractionBadge, i}, {distractionBadgeX(ui, bool(tab.pageIndicator)), cy});
+        if (translate) drawButtonPress(c, out, {Part::Translate, i}, {translateButtonX(ui, bool(tab.pageIndicator), badge), cy});
     }
     if (tab.pageIndicator && !editor)
         drawButtonPress(c, out, {Part::Audio, i}, {current ? ui.indicator : r.right() - 15.f, cy});
@@ -3015,9 +3328,20 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     const bool reloadHot = hover_ == Hit{Part::Reload, i};
     const bool badgeHot = hover_ == Hit{Part::DistractionBadge, i} ||
                           (menu_.isOpen() && menuTrigger_ == Hit{Part::DistractionBadge, i});
+    const bool translateHot = hover_ == Hit{Part::Translate, i} ||
+                              (menu_.isOpen() && menuTrigger_ == Hit{Part::Translate, i});
+    const float hintAlpha = current && !editor ? readerAvailableHintAlpha(i) : 0.f;
     auto pageIcon = [&](float opacity) {
+        if (tab.readerActive && !editor) {
+            drawReaderCap(c, out, r, pageHot, alpha);
+            return;
+        }
         const float boosted = pageHot ? (privateCurrent ? .98f : (dark ? 1.f : std::max(opacity, .82f))) : opacity;
-        drawMoreOptions(c, out, {ui.page, cy}, alpha * boosted);
+        const float effAlpha = alpha * boosted;
+        if (hintAlpha < 0.995f)
+            drawMoreOptions(c, out, {ui.page, cy}, effAlpha * (1.f - hintAlpha));
+        if (hintAlpha > 0.005f)
+            drawReaderOutlineGlyph(c, out, {ui.page, cy}, toolbarInk(c, effAlpha * hintAlpha));
     };
     const bool start = (current && overviewActive) || tab.address.empty() || tab.address.starts_with("safarium://");
     if (current && start && !c.windowActive) {
@@ -3033,11 +3357,25 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     bool page = current && !start;
     std::string label = current ? (overviewActive ? "Search or enter website name" : displayAddress(tab)) : tab.title;
     if (current && !overviewActive && tab.address.starts_with("chrome-extension://") && !tab.title.empty()) label = tab.title;
-    const bool hasAccessory = bool(tab.pageIndicator) || badge;
+    const bool hasAccessory = bool(tab.pageIndicator) || badge || translate;
     auto layout = layoutTabLabel(renderer, r, label, current, !start, i == first_, current && !editor && hasAccessory,
                                  selected > first_ && selected + 1 < first_ + visible_, hasAccessory,
                                  address ? addressProgress() : 0);
     if (layout.icon.w == 0) return;
+    if (page && !editor && (translate || badge)) {
+        // The generic tab label reserves one indicator. Fit the whole
+        // favicon + domain group against the actual accessory cluster.
+        const float gap = layout.titleX - layout.icon.x;
+        layout.right = ui.trailing;
+        const float left = std::max(layout.left, r.x + 10.f);
+        layout.label = fitToolbarLabel(renderer, label, layout.right - left - gap - 1.5f);
+        const float width = renderer.measureTextWidth(layout.label, 13, FontWeight::Regular);
+        layout.icon.x = clampf(r.center().x - (gap + width) * .5f, left,
+                               std::max(left, layout.right - gap - width - 1.5f));
+        layout.titleX = layout.icon.x + gap;
+        layout.shared = layout.icon.x < ui.close + 8.f;
+        layout.closeX = layout.shared ? layout.icon.center().x : ui.close;
+    }
     label = std::move(layout.label);
     auto icon = layout.icon;
     float titleX = layout.titleX, left = layout.left, right = layout.right;
@@ -3077,7 +3415,7 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     }
     if (moving) over = 1;
     bool close = !overviewActive && tabs.size() > 1 && !tab.pinned && over > .02f;
-    bool reload = page && (over > .1f || pageLoading);
+    bool reload = page && !tab.readerActive && (over > .1f || pageLoading);
     if (page) {
         if (reload) {
             if (pageLoading) putTextCmd(c,out,"sf:xmark",ui.reload,cy,13,FontWeight::Regular,toolbarInk(c,(reloadHot ? .96f : .74f)*alpha),1);
@@ -3091,6 +3429,19 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
             putTextCmd(c,out,"sf:eye.slash",distractionBadgeX(ui,bool(tab.pageIndicator)),cy,
                        13.f,FontWeight::Medium,bc,1);
         }
+        if (translate) {
+            const float trAlpha = clampf(translateReveal_.value(), 0.f, 1.f);
+            if (trAlpha > 0.01f) {
+                const float tx = translateButtonX(ui, bool(tab.pageIndicator), badge);
+                const float pulse = translateBusy_ ? (0.55f + 0.35f * std::sin(time_ * 6.5f)) : 1.f;
+                Vec4 tc = translateActive_ ? themeFor(c).accentBlue
+                        : toolbarInk(c, (translateHot ? (privateCurrent ? .98f : (dark ? 1.f : .84f))
+                                                      : (privateCurrent ? .74f : (dark && (c.windowActive || c.blackBackdrop) ? .82f : .56f))) * alpha);
+                if (translateActive_ && translateHot) { tc.x *= .82f; tc.y *= .82f; tc.z *= .82f; }
+                tc.w *= pulse * trAlpha;
+                putTextCmd(c, out, "sf:translate", tx, cy, 13.5f, FontWeight::Medium, tc, 1);
+            }
+        }
         pageIcon(privateCurrent ? .74f : (dark && (c.windowActive || c.blackBackdrop) ? .82f : disclosure ? .51f : .41f));
     }
     bool shared = layout.shared;
@@ -3102,16 +3453,22 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
     }
     const bool narrowAudio = !current && !overviewActive && tab.pageIndicator && (tab.pinned || r.w < 54.f) && !(close && r.w < 52.f);
     if (!close || !shared) {
-        if (narrowAudio)
-            tab.pageIndicator(c, out, {icon.center().x - 9.f, cy - 9.f, 18.f, 18.f}, alpha);
-        else if (tab.favicon && !(current && start))
-            drawToolbarArtwork(c, out, tab.favicon, icon, alpha, dark && current ? 1.f : 0.f);
-        else
-            putTextCmd(c, out, start ? (current ? "sf:magnifyingglass" : "sf:star") : "sf:globe",
-                       icon.center().x + (tab.address.empty() ? 1.f : 0.f), cy - (tab.address.empty() ? 1.5f : .5f),
-                       13, regular, toolbarInk(c, privateCurrent ? .76f : (tab.address.empty() ? .5f : .51f * alpha)), 1);
+        const float iconAlpha = alpha * (1.f - hintAlpha);
+        if (iconAlpha > 0.005f) {
+            if (narrowAudio)
+                tab.pageIndicator(c, out, {icon.center().x - 9.f, cy - 9.f, 18.f, 18.f}, iconAlpha);
+            else if (tab.favicon && !(current && start))
+                drawToolbarArtwork(c, out, tab.favicon, icon, iconAlpha, dark && current ? 1.f : 0.f);
+            else
+                putTextCmd(c, out, start ? (current ? "sf:magnifyingglass" : "sf:star") : "sf:globe",
+                           icon.center().x + (tab.address.empty() ? 1.f : 0.f), cy - (tab.address.empty() ? 1.5f : .5f),
+                           13, regular, toolbarInk(c, privateCurrent ? .76f * (1.f - hintAlpha) : (tab.address.empty() ? .5f : .51f * iconAlpha)), 1);
+        }
     }
-    if (reload || badge) {
+    if (tab.readerActive) {
+        right = std::min(right, r.right() - 40.f);
+        label = fitToolbarLabel(renderer, label, right - titleX - 1.5f);
+    } else if (reload && !badge && !translate) {
         right = std::min(right, ui.reload - 8);
         label = fitToolbarLabel(renderer, label, right - titleX - 1.5f);
     }
@@ -3121,7 +3478,23 @@ void BrowserToolbar::drawTab(const ElementContext &c, DrawList &out, Renderer &r
         right = std::min(right, audioX - 11.f);
         label = fitToolbarLabel(renderer, label, right - titleX - 1.5f);
     }
-    drawTabLabel(c, out, label, titleX, cy, left, right, current);
+    if (hintAlpha < 0.995f) {
+        const size_t beforeTxt = out.texts.size();
+        drawTabLabel(c, out, label, titleX, cy, left, right, current);
+        if (hintAlpha > 0.005f) {
+            for (size_t ti = beforeTxt; ti < out.texts.size(); ++ti) out.texts[ti].color.w *= (1.f - hintAlpha);
+        }
+    }
+    if (hintAlpha > 0.005f) {
+        const std::string hint = "Reader Available";
+        const float hintLeft = close ? closeX + 12.f : r.x + 12.f;
+        const float hintRight = std::min(right, ui.page - 14.f);
+        const float hintW = renderer.measureTextWidth(hint, 13, FontWeight::Regular);
+        const float hintX = clampf(r.center().x - hintW * 0.5f, hintLeft, std::max(hintLeft, hintRight - hintW));
+        putTextCmd(c, out, hint, hintX, cy - .5f, 13, FontWeight::Regular,
+                   toolbarInk(c, (privateCurrent ? .92f : .84f) * alpha * hintAlpha), 0, 1,
+                   {hintLeft, r.y, std::max(0.f, hintRight - hintLeft), r.h});
+    }
 }
 
 void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &out, Renderer &renderer) {
@@ -3132,7 +3505,8 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
     const bool page = !overviewActive && !tab.address.empty() && !tab.address.starts_with("safarium://");
     const bool indicator = page && !editor && bool(tab.pageIndicator);
     const bool badge = page && !editor && tab.isWebPage() && hiddenDistractingItemsCount_ > 0;
-    const bool reload = page || (!overviewActive && pageLoading);
+    const bool reload = !tab.readerActive && (page || (!overviewActive && pageLoading));
+    const float hintAlpha = !editor ? readerAvailableHintAlpha(selected) : 0.f;
     const float cy = r.center().y;
     const auto controls = this->controls(r, editor, indicator);
     const float hover = hoveredTab_ == selected && !editor ? 1.f : 0.f;
@@ -3151,6 +3525,14 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
         }
     }
     drawToolbarSurface(addressContext, out, r, hover > 0, 0.f, standaloneStyle);
+    if (!privateMode && !addressContext.windowActive && !c.custom && out.uiMainRects.size() > firstRect) {
+        out.uiMainRects[firstRect].fillColor = addressContext.darkMode
+            ? Vec4::rgba(1.f, 1.f, 1.f, .10f)
+            : Vec4::rgba(1.f, 1.f, 1.f, .24f);
+        out.uiMainRects[firstRect].borderColor = addressContext.darkMode
+            ? Vec4::rgba(1.f, 1.f, 1.f, .16f)
+            : Vec4::rgba(0.f, 0.f, 0.f, .18f);
+    }
     if (privateMode) applyPrivatePillSurface(c, out, firstGlass, firstRect);
     drawLoadingProgress(addressContext, out, r);
     if (selection_.contains(selected))
@@ -3164,7 +3546,14 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
                               (menu_.isOpen() && menuTrigger_ == Hit{Part::DistractionBadge, selected});
         const float pageAlpha = pageHot ? (privateMode ? .98f : (addressContext.darkMode ? 1.f : .82f))
                                         : (privateMode ? .74f : (addressContext.darkMode && c.windowActive ? .82f : .51f));
-        drawMoreOptions(addressContext, out, {controls.page, cy}, pageAlpha);
+        if (tab.readerActive && !editor) {
+            drawReaderCap(addressContext, out, r, pageHot, 1.f);
+        } else {
+            if (hintAlpha < 0.995f)
+                drawMoreOptions(addressContext, out, {controls.page, cy}, pageAlpha * (1.f - hintAlpha));
+            if (hintAlpha > 0.005f)
+                drawReaderOutlineGlyph(addressContext, out, {controls.page, cy}, toolbarInk(addressContext, pageAlpha * hintAlpha));
+        }
         if (indicator)
             tab.pageIndicator(addressContext, out, {controls.indicator - 9, cy - 9, 18, 18}, 1);
         if (badge) {
@@ -3174,6 +3563,7 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
                        13.f,FontWeight::Medium,bc,1);
         }
     }
+    const bool translate = page && hasTranslateButton(r, editor);
     if (reload) {
         const bool reloadHot = hover_ == Hit{Part::Reload, selected};
         drawButtonPress(addressContext, out, {Part::Reload, selected}, {controls.reload, cy});
@@ -3183,9 +3573,25 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
             drawTabReload(addressContext, out, {controls.reload, cy}, reloadHot ? (privateMode ? .96f : .88f) : (privateMode ? .74f : .62f));
         }
     }
+    if (translate) {
+        const float trAlpha = clampf(translateReveal_.value(), 0.f, 1.f);
+        if (trAlpha > 0.01f) {
+            const float tx = translateButtonX(controls, indicator, badge);
+            const bool translateHot = hover_ == Hit{Part::Translate, selected} ||
+                                      (menu_.isOpen() && menuTrigger_ == Hit{Part::Translate, selected});
+            drawButtonPress(addressContext, out, {Part::Translate, selected}, {tx, cy});
+            const float pulse = translateBusy_ ? (0.55f + 0.35f * std::sin(time_ * 6.5f)) : 1.f;
+            Vec4 tc = translateActive_ ? themeFor(addressContext).accentBlue
+                    : toolbarInk(addressContext, translateHot ? (privateMode ? .98f : (addressContext.darkMode ? 1.f : .84f))
+                                                              : (privateMode ? .74f : (addressContext.darkMode && c.windowActive ? .82f : .56f)));
+            if (translateActive_ && translateHot) { tc.x *= .82f; tc.y *= .82f; tc.z *= .82f; }
+            tc.w *= pulse * trAlpha;
+            putTextCmd(addressContext, out, "sf:translate", tx, cy, 13.5f, FontWeight::Medium, tc, 1);
+        }
+    }
     // accessories. On focus, the favicon glides to the leading editing slot.
-    const float left = r.x + (page ? 34.f + (indicator ? 24.f : 0.f) + (badge ? 24.f : 0.f) : 10.f);
-    const float right = r.right() - (reload ? 34.f : 12.f);
+    const float left = r.x + (page && !tab.readerActive ? 34.f + (indicator ? 24.f : 0.f) + (badge ? 24.f : 0.f) : (indicator ? 34.f : 12.f));
+    const float right = r.right() - (tab.readerActive ? 40.f : (reload ? (translate ? 58.f : 34.f) : 12.f));
     const float available = right - left;
     const std::string title = (overviewActive || (!page && !c.windowActive)) ? "Search or enter website name" :
         (tab.address.starts_with("chrome-extension://") && !tab.title.empty() ? tab.title : displayAddress(tab));
@@ -3204,23 +3610,40 @@ void BrowserToolbar::drawStandaloneAddress(const ElementContext &c, DrawList &ou
             input.starts_with("chrome-extension://") || input == editableAddress(tab.address));
     }
     const Rect icon{iconX, cy - 8, 16, 16};
-    if (editor && addressCompletion.iconOverride)
-        drawToolbarArtwork(addressContext, out, addressCompletion.iconOverride, icon, 1, addressContext.darkMode ? 1.f : 0.f);
-    else if (editor && !addressCompletion.symbolOverride.empty())
-        putTextCmd(addressContext, out, addressCompletion.symbolOverride, icon.center().x, cy - .5f,
-                   13.5f, FontWeight::Regular, toolbarInk(addressContext, privateMode ? .76f : .51f), 1);
-    else if (tab.favicon && urlContext)
-        drawToolbarArtwork(addressContext, out, tab.favicon, icon, 1, addressContext.darkMode ? 1.f : 0.f);
-    else
-        putTextCmd(addressContext, out, urlContext ? "sf:globe" : "sf:magnifyingglass", icon.center().x, cy - .5f,
-                   13.5f, FontWeight::Regular, toolbarInk(addressContext, privateMode ? .76f : .51f), 1);
+    if (hintAlpha < 0.995f) {
+        const float contentAlpha = 1.f - hintAlpha;
+        if (editor && addressCompletion.iconOverride)
+            drawToolbarArtwork(addressContext, out, addressCompletion.iconOverride, icon, contentAlpha, addressContext.darkMode ? 1.f : 0.f);
+        else if (editor && !addressCompletion.symbolOverride.empty())
+            putTextCmd(addressContext, out, addressCompletion.symbolOverride, icon.center().x, cy - .5f,
+                       13.5f, FontWeight::Regular, toolbarInk(addressContext, (privateMode ? .76f : .51f) * contentAlpha), 1);
+        else if (tab.favicon && urlContext)
+            drawToolbarArtwork(addressContext, out, tab.favicon, icon, contentAlpha, addressContext.darkMode ? 1.f : 0.f);
+        else
+            putTextCmd(addressContext, out, urlContext ? "sf:globe" : "sf:magnifyingglass", icon.center().x, cy - .5f,
+                       13.5f, FontWeight::Regular, toolbarInk(addressContext, (privateMode ? .76f : .51f) * contentAlpha), 1);
+    }
     if (editor) {
         const float end = r.right() - (reload ? 38.f : 14.f);
         const float start = titleX + 2.f;
         if (end > start)
             drawAddressEditor(addressContext, out, renderer, {start, r.y, end - start, r.h}, label);
     } else {
-        drawTabLabel(addressContext, out, label, titleX, cy, left, right, true);
+        if (hintAlpha < 0.995f) {
+            const size_t beforeTxt = out.texts.size();
+            drawTabLabel(addressContext, out, label, titleX, cy, left, right, true);
+            if (hintAlpha > 0.005f) {
+                for (size_t ti = beforeTxt; ti < out.texts.size(); ++ti) out.texts[ti].color.w *= (1.f - hintAlpha);
+            }
+        }
+        if (hintAlpha > 0.005f) {
+            const std::string hint = "Reader Available";
+            const float hintW = renderer.measureTextWidth(hint, 13, FontWeight::Regular);
+            const float hintX = clampf(r.center().x - hintW * 0.5f, left, std::max(left, right - hintW));
+            putTextCmd(addressContext, out, hint, hintX, cy - .5f, 13, FontWeight::Regular,
+                       toolbarInk(addressContext, (privateMode ? .92f : .84f) * hintAlpha), 0, 1,
+                       {left, r.y, std::max(0.f, right - left), r.h});
+        }
     }
 }
 
@@ -3252,20 +3675,77 @@ void BrowserToolbar::drawDistractionControls(const ElementContext& c, DrawList& 
 
 void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &renderer) {
     const bool darkFrost = c.darkMode && c.frostedToolbar && !c.custom;
+    const bool darkWebTab = c.darkMode && !c.custom && !privateMode && !overviewActive &&
+                            !tabs[selected].address.empty();
     auto drawTrack = [&](Rect bounds) {
         const auto first = out.glassMain.size();
+        const auto firstBackdrop = out.backdropRects.size();
         drawTabTrack(c, out, bounds);
+        if (nativeToolbarBackdrop && out.glassMain.size() == first && out.backdropRects.size() > firstBackdrop) {
+            // Native macOS toolbar backdrop leaves toolbarReflections empty; keep the
+            // recessed track in glassMain so the live punchout never erases it.
+            const auto fill = out.backdropRects.back().fillColor;
+            out.backdropRects.pop_back();
+            auto surface = makeGlassCmd(c, bounds, 18, GlassVariant::Inactive);
+            surface.refractionHeight = -1.f;
+            surface.refractionAmount = 0.f;
+            surface.fillColor = fill;
+            if (c.darkMode && c.frostedToolbar) {
+                surface.faceWhite = .76f;
+                surface.faceBlack = .045f;
+                surface.maxLuma = .44f;
+                surface.rimHighlightAmount = .12f * c.optRim;
+            }
+            out.glassMain.push_back(surface);
+        }
         if (out.glassMain.size() > first) {
             auto& trackGlass = out.glassMain.back();
-            if (darkFrost) {
+            if (nativeToolbarBackdrop && !c.frostedToolbar && !c.custom && out.toolbarReflections.empty()) {
+                auto surface = makeGlassCmd(c, bounds, 18, GlassVariant::ControlPill);
+                surface.refractionAmount = 16.0f * c.optRefract;
+                surface.refractionHeight = 10.0f * c.optBevel;
+                surface.blurMix = clampf(0.42f * c.optBlur, 0.f, 1.f);
+                surface.dispersion = 0.24f;
+                surface.saturation = (c.darkMode ? 1.28f : 1.24f) * c.optSaturation;
+                surface.fillColor = c.darkMode
+                    ? Vec4::hex(c.blackBackdrop ? 0x1a1a1c : 0x242426, .54f)
+                    : Vec4::hex(0xe8e8ec, .62f);
+                surface.faceWhite = c.darkMode ? .56f : .96f;
+                surface.faceBlack = c.darkMode ? .07f : .04f;
+                surface.rimHighlightAmount = (c.darkMode ? .22f : .16f) * c.optRim;
+                surface.shadowAlpha = (c.darkMode ? .14f : .025f) * c.optShadow;
+                surface.shadowBlur = 4.0f;
+                surface.shadowOffsetY = 1.0f;
+                surface.hdrRestingSheenOpacity = 0.f;
+                surface.hdrRestingExposure = (c.displayHeadroom > 1.02f && !c.darkMode) ? 1.65f : 1.f;
+                surface.hdrRestingRimStrength = (c.displayHeadroom > 1.02f && !c.darkMode) ? .90f : 0.f;
+                surface.hdrMaxHeadroom = toolbarGlassCeiling(surface, 1.46f);
+                surface.transparency = 0.f;
+                trackGlass = surface;
+            } else if (darkFrost) {
                 trackGlass.fillColor = Vec4::hex(0xffffff, .085f);
+            } else if (!c.darkMode && c.frostedToolbar && !c.custom) {
+                trackGlass.fillColor = toolbarInk(c, .112f);
             } else if (c.darkMode && !c.custom) {
                 trackGlass.faceBlack = .07f;
                 trackGlass.fillColor = Vec4::hex(c.blackBackdrop ? 0x1a1a1c : 0x242426, .54f);
             }
+            if (darkWebTab && !c.frostedToolbar) {
+                trackGlass.faceBlack = .012f;
+                trackGlass.faceWhite = .72f;
+                trackGlass.fillColor.w = .24f;
+            }
         }
     };
     GlassStyleOverride selectionStyle = safarium::darkTabSelectionStyle(c);
+    if (darkWebTab && !editing_) {
+        // The recessed track already tints the page. Keep the glass rim, but
+        // transmit the live backdrop without a second gray veil or black lift.
+        selectionStyle.fillColor = Vec4::hex(0x000000, .16f);
+        selectionStyle.faceBlack = 0.f;
+        selectionStyle.faceWhite = .96f;
+        selectionStyle.maxLuma = .36f;
+    }
     if (distractionControlActive_) {
         const auto pill = tabRect(selected).inset(standaloneAddress() ? 0.f : 3.f);
         auto context = selectedAddressContext(c,false);
@@ -3313,20 +3793,37 @@ void BrowserToolbar::drawTabs(const ElementContext &c, DrawList &out, Renderer &
         const auto firstRect = out.uiMainRects.size();
         drawTabSurface(addressContext, out, pill, !dragging_ && departing_ < 0 && actionsVisible_, editing_, compactHover,
                        (overviewActive || tabs[selected].address.empty()), selectionStyle);
+        if (!privateMode && !addressContext.windowActive && !c.custom && out.uiMainRects.size() > firstRect) {
+            out.uiMainRects[firstRect].fillColor = addressContext.darkMode
+                ? Vec4::rgba(1.f, 1.f, 1.f, .10f)
+                : Vec4::rgba(1.f, 1.f, 1.f, .24f);
+            out.uiMainRects[firstRect].borderColor = addressContext.darkMode
+                ? Vec4::rgba(1.f, 1.f, 1.f, .16f)
+                : Vec4::rgba(0.f, 0.f, 0.f, .16f);
+        }
         if (!privateMode && !editing_ && c.windowActive && out.glassMain.size() > firstGlass) {
             auto& g = out.glassMain.back();
-            // Keep the active tab translucent with visible bevel/rim depth (never an opaque flat-white block).
-            if (!c.darkMode) {
-                g.fillColor = Vec4::rgba(1.f, 1.f, 1.f, std::max(g.fillColor.w, 0.62f));
-            }
-            if (c.displayHeadroom > 1.02f && g.hdrRestingExposure > 1.f) {
-                // Calibrated from real macOS 27 Safari HDR capture (body 1.058 linear / 1.025 encoded,
-                // top/bottom specular rim 1.2015 linear / 1.084 encoded).
-                const float targetExposure = c.darkMode ? 1.14f : 1.205f;
-                g.hdrRestingExposure = std::min(c.displayHeadroom, targetExposure);
-                g.hdrMaxHeadroom = std::min(c.displayHeadroom, std::max(g.hdrMaxHeadroom, c.darkMode ? 1.08f : 1.10f));
-                g.hdrRestingSheenOpacity = c.darkMode ? 0.f : 0.40f;
-                g.hdrRestingRimStrength = c.darkMode ? 0.24f : 0.68f;
+            const bool isStartPage = !overviewActive && tabs[selected].address.empty();
+            if (isStartPage && !c.darkMode) {
+                // Match native macOS 27 Safari Start Page active tab: soft translucent light glass
+                // without HDR body overexposure or clipped pure-white sheen.
+                g.fillColor = Vec4::rgba(1.f, 1.f, 1.f, 0.34f);
+                g.hdrRestingExposure = 1.f;
+                g.hdrRestingSheenOpacity = 0.f;
+                g.hdrRestingRimStrength = c.displayHeadroom > 1.02f ? 0.20f : 0.f;
+                g.hdrMaxHeadroom = std::min(g.hdrMaxHeadroom, 1.03f);
+            } else {
+                // Keep the active tab translucent with restrained HDR boost and visible bevel/rim depth.
+                if (!c.darkMode) {
+                    g.fillColor = Vec4::rgba(1.f, 1.f, 1.f, std::max(g.fillColor.w, 0.48f));
+                }
+                if (c.displayHeadroom > 1.02f && g.hdrRestingExposure > 1.f) {
+                    const float targetExposure = 1.08f;
+                    g.hdrRestingExposure = std::min(c.displayHeadroom, targetExposure);
+                    g.hdrMaxHeadroom = std::min(c.displayHeadroom, std::min(g.hdrMaxHeadroom, 1.05f));
+                    g.hdrRestingSheenOpacity = c.darkMode ? 0.f : 0.18f;
+                    g.hdrRestingRimStrength = c.darkMode ? 0.20f : 0.40f;
+                }
             }
         }
         if (privateMode) applyPrivatePillSurface(c, out, firstGlass, firstRect);
@@ -3462,7 +3959,8 @@ void BrowserToolbar::drawDragCard(const ElementContext& c, DrawList& out, Render
             layer.texts[j].color.w *= imageAlpha;
         if (imageAlpha >= 1) return;
     }
-    DrawList lifted;
+    static thread_local DrawList lifted;
+    lifted.clear();
     ElementContext tabCtx = c;
     if (index == selected && privateMode) tabCtx.darkMode = true;
     drawTab(tabCtx, lifted, renderer, index, {card.x - 2.5f, card.center().y - 18, width + 5, 36}, true, index == selected);
@@ -3567,6 +4065,9 @@ void BrowserToolbar::drawToolTip(const ElementContext &c, DrawList &out, Rendere
     case Part::Extension:
         if (hover_.i < int(extensions.buttons.size())) label = extensions.buttons[hover_.i].toolTip;
         break;
+    case Part::Profile:
+        label = profileBadge.name.empty() ? "Profiles" : ("Profile: " + profileBadge.name);
+        break;
     case Part::LeftTools:
     case Part::Tools:
     case Part::Privacy: {
@@ -3578,6 +4079,9 @@ void BrowserToolbar::drawToolTip(const ElementContext &c, DrawList &out, Rendere
     }
     case Part::Page:
         label = "Page Menu";
+        break;
+    case Part::Translate:
+        label = translateActive_ ? "Translation Options" : "Translate";
         break;
     case Part::DistractionBadge:
         label = std::to_string(hiddenDistractingItemsCount_) + (hiddenDistractingItemsCount_ == 1 ? " Hidden Distracting Item" : " Hidden Distracting Items");
@@ -3606,25 +4110,34 @@ void BrowserToolbar::drawToolTip(const ElementContext &c, DrawList &out, Rendere
 void BrowserToolbar::drawTabPreview(const ElementContext &c, DrawList &out, Renderer &renderer) const {
     if (!showTabPreviews || !active_ || editing_ || menu_.isOpen() || downloads.isOpen() ||
         previewTab_ < 0 || previewTab_ >= int(tabs.size()) || previewFrame_.h < 60) return;
-    const auto& tab = tabs[previewTab_];
-    const Rect box = previewFrame_;
+    drawPreviewCard(c, out, renderer, previewTab_, previewFrame_);
+}
+
+void BrowserToolbar::drawPreviewCard(const ElementContext& c, DrawList& out, Renderer& renderer,
+                                     int index, Rect box, bool reserveCloseButton) const {
+    const auto& tab = tabs[index];
     ElementContext preview = c;
     if (preview.blackBackdrop) preview.darkMode = false;
-    drawFloatingPanel(preview, out, box, panelStyle);
-    if (drawHoverPreview) drawHoverPreview(preview, out, previewTab_, box);
-    else if (drawDragPreview) drawDragPreview(preview, out, previewTab_, {box.x, box.y, box.w, box.h - 60});
+    auto style = panelStyle;
+    style.cornerRadius = 18.f;
+    drawFloatingPanel(preview, out, box, style);
+    if (drawHoverPreview) drawHoverPreview(preview, out, index, box);
+    else if (drawDragPreview) drawDragPreview(preview, out, index, {box.x, box.y, box.w, box.h - 60});
+
+    // Composite the thumbnail first so the frost samples this tab's pixels.
+    // Extend the lens above its clip for a straight seam and rounded base.
+    out.beginOverlayGroup();
     const Rect footer{box.x, box.bottom() - 60, box.w, 60};
-    const Vec4 footerClip{footer.x, footer.y, footer.w, footer.h};
-    // Frosted footer band matching TabHoverPreviewController.swift (.popover/.hudWindow + translucent tint).
-    const Vec4 fill = preview.darkMode ? Vec4::rgba(.13f, .135f, .15f, .44f) : Vec4::rgba(.98f, .985f, 1.0f, .48f);
-    out.uiOverlayRects.push_back(makeRectCmd(preview, box, 18, fill, {}, 0, {}, 0, 0, footerClip));
-    out.uiOverlayRects.push_back(makeRectCmd(preview, {footer.x, footer.y, footer.w, .5f}, 0,
-                                           preview.darkMode ? Vec4::rgba(1, 1, 1, .10f) : Vec4::rgba(0, 0, 0, .06f)));
-    out.uiOverlayRects.push_back(makeRectCmd(preview, box, 18, {},
-                                           preview.darkMode ? Vec4::rgba(1, 1, 1, .18f) : Vec4::rgba(0, 0, 0, .12f), .5f));
-    const Vec4 clip{box.x + 15, footer.y, box.w - 30, footer.h};
+    auto glass = addressPopoverGlass(preview, {footer.x, footer.y - 18, footer.w, footer.h + 18}, style, 1.f);
+    glass.clipRect = {footer.x, footer.y, footer.w, footer.h};
+    glass.shadowAlpha = 0;
+    out.glassOverlay.push_back(glass);
+    out.uiOverlayRects.push_back(makeRectCmd(preview, {footer.x, footer.y, footer.w, .5f}, 0, toolbarInk(preview, .08f)));
+    out.uiOverlayRects.push_back(makeRectCmd(preview, box, 18, {}, toolbarInk(preview, .15f), .5f));
+    const Vec4 clip{box.x + 15, footer.y, box.w - (reserveCloseButton ? 59.f : 30.f), footer.h};
+    const bool start = tab.address.empty() || tab.address == "safarium://start";
     std::string host = displayAddress(tab);
-    if (tab.address.empty()) host = "Favorites & Recently Viewed";
+    if (start) host = "Favorites & Recently Viewed";
     else {
         // Domain in the preview is independent of the full-address preference.
         auto scheme = tab.address.find("://");
@@ -3636,9 +4149,9 @@ void BrowserToolbar::drawTabPreview(const ElementContext &c, DrawList &out, Rend
             if (!authority.empty()) host = authority;
         }
     }
-    std::string title = tab.address.empty() ? "Start Page" : tab.title.empty() ? host : tab.title;
+    std::string title = start ? "Start Page" : tab.title.empty() ? host : tab.title;
     const Vec4 titleInk = preview.darkMode ? Vec4::rgba(1, 1, 1, .95f) : Vec4::rgba(.10f, .10f, .10f, 1.f);
-    const Vec4 domainInk = preview.darkMode ? Vec4::rgba(1, 1, 1, .58f) : Vec4::rgba(.42f, .42f, .42f, 1.f);
+    const Vec4 domainInk = preview.darkMode ? Vec4::rgba(1, 1, 1, .78f) : Vec4::rgba(.25f, .25f, .27f, 1.f);
     putTextCmd(preview, out, fitToolbarLabel(renderer, title, clip.z), clip.x, footer.y + 20, 13.5f,
                FontWeight::Medium, titleInk, 0, 2, clip);
     putTextCmd(preview, out, fitToolbarLabel(renderer, host, clip.z), clip.x, footer.y + 39, 12,
@@ -3691,8 +4204,12 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
     c.time = time_;
     drawWindowLights(c, out);
     ElementContext sideContext = c;
-    if (sidebarHeader_ && sidebarContext)
-        sideContext.adaptToBackdrop(makeThemeColors(sidebarContext->darkMode).sidebarBg);
+    if (sidebarHeader_ && sidebarContext) {
+        const Vec4 sbBg = sidebarContext->darkMode
+            ? makeThemeColors(true).sidebarBg
+            : Vec4::hex(0xEDECEB, 1.f);
+        sideContext.adaptToBackdrop(sbBg);
+    }
     drawExtensionClusters(c, sideContext, out);
     leftTools_.draw(c, out, wiggleTime(.22f));
     privacy_.draw(c, out);
@@ -3726,10 +4243,14 @@ void BrowserToolbar::draw(ElementContext c, DrawList &out, Renderer &renderer, c
     popupRoom_ = out.popupTarget ? std::max(0.f, out.popupRoom) : 0;
     auto menuContext = overlay;
     const auto savedGlass = menu_.glassStyle;
-    if (menu_.anchored() || menu_.isAnimatingClose())
+    if (menu_.anchored() || menu_.isAnimatingClose()) {
+        menuContext.materialStyle = MaterialStyle::Vibrant;
         safarium::applyToolbarMenuStyle(menuContext, menu_.glassStyle, safarium::OverlayMaterial::Menu);
-    else if (menu_.isOpen())
+    } else if (menu_.isOpen()) {
         menuContext = safarium::contextMenuAppearance(c.darkMode ? c : overlay);
+        menuContext.materialStyle = MaterialStyle::Vibrant;
+        safarium::applyToolbarMenuStyle(menuContext, menu_.glassStyle, safarium::OverlayMaterial::Menu);
+    }
     if (recentMenu_ && menu_.isOpen() && out.popupTarget && menu_.bounds().right() > width_ - 1) {
         DrawList &popup = *out.popupTarget;
         popup.popupFrame = menu_.bounds().inset(-52);

@@ -28,9 +28,10 @@ struct PullRefreshResult {
 };
 
 struct PullRefreshDisplayState {
-    enum class Kind { hidden, pulling, spinning };
+    enum class Kind { hidden, spinning };
     Kind kind = Kind::hidden;
     float progress = 0, opacity = 0, popScale = 1, shiftUp = 0, rotationRadians = 0;
+    float spinElapsed = 0;
     bool operator==(const PullRefreshDisplayState&) const = default;
 };
 
@@ -56,6 +57,9 @@ public:
     static constexpr float popPeakScale = 1.22f;
     static constexpr double spinTargetRadians = 3.14159265358979323846;
     static constexpr double spinSpringOmega = 2.22;
+    static constexpr double spinPulseStepSeconds = 0.100;
+    static constexpr double spinTailRampSeconds = 1.40;
+    static constexpr float spinTailMinRelative = 0.48f;
     static constexpr float maxMomentumVelocity = 3600;
     static constexpr float maxMidScrollMomentumVelocity = 11000;
     static constexpr double defaultEventInterval = 1.0 / 120;
@@ -95,8 +99,6 @@ public:
     static float recoilOffset(float start, float target, float velocity, double elapsed);
     static float popScale(double elapsed);
     static float spinAngleRadians(double elapsed);
-    static float spokeRelativeAlpha(int index, float progress);
-    static float spokeEffectiveAlpha(int index, float progress);
 
 private:
     enum class Phase { idle, pulling, recoiling, refreshing, dismissing };
@@ -118,7 +120,6 @@ private:
 
     void syncInteractionState();
     void setVisual(float offset, DisplayState);
-    static DisplayState pullingState(float offset);
     static DisplayState spinningState(double elapsed);
     void beginOwnedPull(float deltaY, bool allowTrigger, double now, bool inferred = false);
     void catchLiveOffsetOnTouch();

@@ -19,10 +19,6 @@ inline void runPullRefreshTests() {
 
     check(PullRefreshController::spokeCount == 8 && near(PullRefreshController::spinnerSize, 23.2f) &&
           near(PullRefreshController::centerOffsetBelowToolbar, 31.5f), "Measured spinner geometry");
-    check(near(PullRefreshController::spokeEffectiveAlpha(0, .5f), .5f) &&
-          near(PullRefreshController::spokeEffectiveAlpha(1, .5f), .25f) &&
-          near(PullRefreshController::spokeEffectiveAlpha(2, .5f), 0) &&
-          near(PullRefreshController::spokeEffectiveAlpha(7, 1.f), 1), "Source spoke opacity law");
 
     float offset = 0;
     for (int i = 0; i < 32; ++i) offset = PullRefreshController::applyPullDelta(offset, 2, 848).offset;
@@ -39,10 +35,11 @@ inline void runPullRefreshTests() {
           near(PullRefreshController::popScale(.068), 1.22f) &&
           near(PullRefreshController::popScale(.20), 1) &&
           near(PullRefreshController::spinAngleRadians(0), 0, .001f) &&
-          PullRefreshController::spinAngleRadians(1.0) > 2.0f &&
-          PullRefreshController::spinAngleRadians(5.0) - PullRefreshController::spinAngleRadians(2.5) > 10.0f &&
-          PullRefreshController::spinAngleRadians(15.0) - PullRefreshController::spinAngleRadians(10.0) > 20.0f,
-          "Pop animation and continuous pull-to-refresh spinner rotation");
+          PullRefreshController::spinAngleRadians(0.92) > 1.75f &&
+          PullRefreshController::spinAngleRadians(0.92) < 2.05f &&
+          near(PullRefreshController::spinAngleRadians(2.0), 2.94f, .05f) &&
+          near(PullRefreshController::spinAngleRadians(10.0), float(PullRefreshController::spinTargetRadians), .001f),
+          "Pop animation and critically-damped 180-degree spring spinner twist");
 
     PullRefreshController pull;
     int reloads = 0;
@@ -66,25 +63,37 @@ inline void runPullRefreshTests() {
     auto inner = top;
     inner.canInnerScrollUp = true;
     check(send(30, Phase::Began, .2, inner).kind == Kind::passThrough, "Inner scroller retains upward gesture");
+    reset();
+    send(22, Phase::Began, .21, top);
+    auto handoff = send(18, Phase::Changed, .22, inner);
+    check(handoff.kind == Kind::forwardResidual && near(handoff.deltaY, 18) && !pull.isActive(),
+          "A late hit test must release the pull and forward the current delta");
+    check(send(500, Phase::Changed, .23, top).kind == Kind::passThrough && !reloads,
+          "Reaching the inner edge during the same drag must not arm refresh");
+    reset();
     check(send(20, Phase::Began, .3, top, 60).kind == Kind::passThrough, "Horizontal swipe not hijacked at top");
     reset();
 
     check(send(0, Phase::MayBegin, 0, top).kind == Kind::passThrough &&
           send(32, Phase::Began, .01, top).kind == Kind::cancelChromiumGesture &&
           pull.isOwningGesture() && near(pull.overscrollOffset(), 32), "Owned pull cancels earlier Chromium start");
-    check(pull.displayState().kind == Display::pulling && near(pull.displayState().progress, 32.f / 104),
-          "Pull spinner matches progress");
     lg::DrawList frame;
     lg::ElementContext ctx;
-    pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF));
-    check(frame.images.size() == 1 && frame.backdropRects.size() == 1 && frame.uiMainRects.empty() &&
-          frame.images[0].style.layer == lg::ImageLayer::Backdrop &&
-          near(frame.images[0].frame.w, 23.2f) && near(frame.images[0].frame.center().y, 111.5f) &&
-          near(frame.images[0].style.clipRect.w, 32), "Pull reveal and spinner remain in the glass backdrop");
+    auto checkBounce = [&] {
+        for (bool fillGap : {false, true}) {
+            frame.clear();
+            pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF), fillGap);
+            check(pull.displayState().kind == Display::hidden && frame.images.empty() &&
+                  frame.backdropRects.size() == size_t(fillGap && pull.overscrollOffset() > .05f),
+                  "Overscroll must expose the gap without drawing a refresh spinner");
+        }
+    };
+    checkBounce();
     send(0, Phase::Ended, .10, top);
     pull.step(.15);
     check(pull.overscrollOffset() > 24 && pull.overscrollOffset() < 32 && reloads == 0,
           "Subthreshold release eases into recoil over the first 50 ms");
+    checkBounce();
     check(send(0, Phase::MayBegin, .16, top).kind == Kind::consume, "Touch catches live recoil");
     const float caught = pull.overscrollOffset();
     auto residual = send(-caught - 20, Phase::Changed, .17, top);
@@ -95,10 +104,17 @@ inline void runPullRefreshTests() {
     send(64, Phase::Began, 0, top);
     send(280, Phase::Changed, .20, top);
     check(pull.overscrollOffset() > 100 && pull.overscrollOffset() < 104 && reloads == 0, "Below trigger does not reload");
+    checkBounce();
     send(40, Phase::Changed, .45, top);
     check(pull.overscrollOffset() >= 104 && reloads == 1 && pull.displayState().kind == Display::spinning,
           "Threshold triggers immediately while fingers remain down");
-    send(400, Phase::Changed, .46, top);
+    pull.step(.49);
+    frame.clear();
+    pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF));
+    check(frame.images.size() == 1 && frame.images[0].style.layer == lg::ImageLayer::Backdrop &&
+          near(frame.images[0].frame.center().y, 111.5f), "Accepted refresh draws one centered spinner");
+    frame.clear();
+    send(400, Phase::Changed, .50, top);
     check(pull.overscrollOffset() > 140 && reloads == 1, "Further pull cannot trigger twice");
     pull.notifyPageLoadingStateChanged(true, .50);
     pull.notifyPageLoadingStateChanged(false, .60);
@@ -133,13 +149,13 @@ inline void runPullRefreshTests() {
     check(std::string(pull.phaseNameForTesting()) == "refreshing" &&
           near(pull.overscrollOffset(), 64, .25f) && pull.displayState().kind == Display::spinning,
           "Waiting for delayed load keeps spinner and gap");
-    const float midAngle = pull.displayState().rotationRadians;
+    const float midElapsed = pull.displayState().spinElapsed;
     pull.notifyPageLoadingStateChanged(true, 3.30);
     pull.step(8.125);
     check(std::string(pull.phaseNameForTesting()) == "refreshing" &&
           near(pull.overscrollOffset(), 64, .25f) &&
-          pull.displayState().rotationRadians > midAngle + 2.f,
-          "Slow reload holds refreshing gap with continuous spinner rotation");
+          pull.displayState().spinElapsed > midElapsed + 4.f,
+          "Slow reload holds refreshing gap with continuous spinner pulse");
     frame.clear();
     pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF));
     check(frame.images.size() == 1 && frame.backdropRects.size() == 1 &&
@@ -231,6 +247,7 @@ inline void runPullRefreshTests() {
     send(600, Phase::Changed, .4, top);
     check(std::string(pull.phaseNameForTesting()) == "dismissing", "Rejected reload does not hold the spinner");
     pull.step(.41);
+    checkBounce();
     pull.step(1.2);
     check(!pull.isActive(), "Rejected reload restores normal scroll");
     acceptReload = true;
@@ -242,9 +259,24 @@ inline void runPullRefreshTests() {
     check(send(50, Phase::Changed, .02, scrolled).kind == Kind::passThrough,
           "Renderer must reach actual top before handoff");
     check(send(30, Phase::Changed, .03, top).kind == Kind::cancelChromiumGestureAtTop &&
-          near(pull.overscrollOffset(), 30), "Mid-scroll drag handoff owns synchronized spinner");
+          near(pull.overscrollOffset(), 30), "Mid-scroll drag hands off at the top edge");
+    checkBounce();
     send(500, Phase::Changed, .05, top);
     check(pull.overscrollOffset() > 104 && reloads == 0, "Mid-scroll gesture never reloads");
+    checkBounce();
+    send(0, Phase::Ended, .06, top);
+    pull.step(.07);
+    checkBounce();
+    send(0, Phase::MayBegin, .071, top);
+    send(1, Phase::Began, .072, top);
+    checkBounce();
+    check(reloads == 0, "Catching a large bounce must not turn it into a reload");
+    send(0, Phase::Cancelled, .08, top);
+    for (int i = 1; i <= 120; ++i) {
+        pull.step(.08 + i / 120.);
+        checkBounce();
+    }
+    check(!pull.isActive(), "Caught bounce returns to idle");
     reset();
 
     // An inferred wheel tail that reaches the top is an edge impact, not a
@@ -288,6 +320,7 @@ inline void runPullRefreshTests() {
         }
         inferred.dy = 1200;
         pull.input(inferred, top, 2.6);
+        checkBounce();
         check(pull.overscrollOffset() >= 104 && !reloads, "Crossing the threshold keeps the pull attached");
         inferred.dy = -35;
         pull.input(inferred, top, 2.62);
@@ -352,6 +385,7 @@ inline void runPullRefreshTests() {
     send(0, Phase::Ended, .05, top);
     check(send(40, Phase::MomentumBegan, .055, top).kind == Kind::consume, "Direct pull momentum consumed");
     pull.step(.085);
+    checkBounce();
     check(pull.overscrollOffset() > PullRefreshController::recoilOffset(20, 0, 0, .035),
           "Outward momentum increases recoil distance");
     pull.step(.88); // At .8 the maximum-velocity recoil still exceeds the .20 point tolerance.
@@ -369,6 +403,11 @@ inline void runPullRefreshTests() {
           "Mid-scroll momentum remains with page before actual top");
     check(send(40, Phase::MomentumChanged, .01, top).kind == Kind::endChromiumMomentumAtTop &&
           pull.overscrollOffset() > 0, "Mid-scroll momentum crossing actual top starts one native bounce");
+    checkBounce();
+    for (int i = 1; i < 110; ++i) {
+        pull.step(.01 + i / 120.);
+        checkBounce();
+    }
     pull.step(1.0);
     check(pull.overscrollOffset() == 0 && reloads == 0, "Mid-scroll bounce cannot refresh");
     reset();

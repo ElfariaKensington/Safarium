@@ -13,18 +13,26 @@ public:
     void open(std::string url, NotifyMeStore& store, double now);
     void openEditing(const NotifyMeTask& task, NotifyMeStore& store, double now);
     bool isOpen() const { return sheet_.isOpen(); }
+    bool isAnimating() const {
+        return sheet_.animating() || expandSpring_.moving() || timeRowSpring_.moving() ||
+               modeThumbSpring_.moving() || animMoving_ ||
+               (sheet_.isOpen() && (stage_ == Stage::Analyzing || stage_ == Stage::Saved));
+    }
     bool input(const lg::InputEvent&, double now);
     void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const lg::ThemeColors&);
     void tick(double now);
-    void dismiss();
+    void dismiss(bool notifyClosed = false);
 
     const std::string& url() const { return url_; }
+    const std::optional<NotifyMeTask>& editingTask() const { return editing_; }
     uint64_t analysisGeneration() const { return generation_; }
     std::function<void(std::string)> onAnalyze;
     std::function<void(const NotifyMeTask&)> onSaved;
+    std::function<void()> onDismiss;
     void resolve(const NotifyPlan&, const NotifyTarget&, const NotifySample&);
     void resolveError(std::string message);
     void resolveReview(uint64_t generation,std::string summary,NotifyAIDestination,std::vector<std::string> evidence);
+    void resolveExistingAI(uint64_t generation,NotifyAIDestination);
     void resolve(uint64_t generation, const NotifyPlan&, const NotifyTarget&, const NotifySample&);
     void resolveError(uint64_t generation, std::string message);
 
@@ -37,8 +45,9 @@ private:
         lg::Rect prompt, edit, at, every, interval, unit, date, time, cancel, done;
     } layout_;
     lg::ModalSheet sheet_;
-    lg::ContextMenu unitMenu_;
+    lg::PopUpButton unitPopup_;
     lg::TextArea promptArea_;
+    lg::GlassButton cancelBtn_{}, doneBtn_{};
     lg::TextEditState interval_;
     lg::DatePicker date_{lg::DatePickerElements::YearMonthDay};
     lg::DatePicker timeField_{lg::DatePickerElements::HourMinute};
@@ -50,6 +59,16 @@ private:
     Focus focus_ = Focus::None;
     PressTarget pressed_ = PressTarget::None;
     bool expanded_ = false, oneOff_ = false;
+    bool animMoving_ = false;
+    lg::Spring1D expandSpring_{0.f, 0.28f, 0.86f};
+    lg::Spring1D timeRowSpring_{1.f, 0.28f, 0.86f};
+    lg::Spring1D modeThumbSpring_{1.f, 0.26f, 0.86f};
+    float promptFocusAnim_ = 0.f;
+    float canSubmitAnim_ = 0.f;
+    float errorAnim_ = 0.f;
+    float spinnerAnim_ = 0.f;
+    float savedToastAnim_ = 0.f;
+    float lastDrawTime_ = -1.f;
     uint64_t generation_ = 0;
     double now_ = 0, openedAt_ = 0, savedAt_ = 0;
     float width_ = 0, height_ = 0;

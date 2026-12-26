@@ -16,7 +16,7 @@ bool ownsActivePanel(const void* owner);
 void closePanel(const void* owner);
 void deliverDescribedPage(WebTab* tab, int popupID, const std::string& id);
 using Completion = std::function<void(bool, std::string)>;
-enum class Operation { Load, Enable, PrivateAccess, Uninstall };
+enum class Operation { Load, Enable, PrivateAccess, Uninstall, RemoveDescribed };
 void configure(const std::string& profile);
 std::string startupDirectories();
 void ready();

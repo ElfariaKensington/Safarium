@@ -9,16 +9,16 @@ inline lg::Vec4 glassButtonWhiteTint(bool darkMode) {
     return lg::Vec4::hex(0xffffff, darkMode ? .095f : .36f);
 }
 
-// Richer, non-washed-out Safari dark-mode active tab pill surface (shared across
+// Richer, slightly glassy translucent Safari dark-mode active tab pill surface (shared across
 // compact, separate, and vertical tab layouts on all platforms).
 inline lg::GlassStyleOverride darkTabSelectionStyle(const lg::ElementContext& ctx) {
     lg::GlassStyleOverride style;
     if (ctx.darkMode && !ctx.custom) {
-        style.fillColor = lg::Vec4::hex(0x363638, .66f);
-        style.faceBlack = .03f;
-        style.faceWhite = .82f;
-        style.maxLuma = .42f;
-        style.rimHighlightAmount = .28f * ctx.optRim;
+        style.fillColor = lg::Vec4::hex(0x3a3a3e, .28f);
+        style.faceBlack = .04f;
+        style.faceWhite = .86f;
+        style.maxLuma = .48f;
+        style.rimHighlightAmount = .34f * ctx.optRim;
     }
     return style;
 }

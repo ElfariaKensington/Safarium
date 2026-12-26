@@ -11,6 +11,7 @@ namespace safarium {
 class NotifyBanner {
 public:
     bool deliveryAvailable = false;
+    std::string alertError;
     static constexpr float kHeight = 36.0f;
     std::function<void(const NotifyMeTask&)> onEdit;
     // Hosts can supply the real sampled chrome tint when available.
@@ -21,6 +22,7 @@ public:
     void show();
     bool dismissed() const { return dismissed_; }
     bool menuOpen() const { return menu_.isOpen(); }
+    const NotifyMeTask* currentTask() const { return selected(); }
     void select(const std::string& id);
     bool input(const lg::InputEvent&);
     void draw(const lg::ElementContext&, lg::DrawList&, lg::Renderer&, const lg::ThemeColors&, lg::Rect bounds);

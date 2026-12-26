@@ -213,11 +213,11 @@ bool AIProviderStore::save(AIFeature feature,AIProviderConfiguration config,cons
     const auto& info=providerInfo(config.provider);
     if(info.isCLI){
         if(cliExecutable(config.provider).empty()){error=std::string(info.title)+" is not installed.";return false;}
-        config.model=trim(config.model);config.thinking=trim(config.thinking);
-        const auto models=cliModels(config.provider);
-        const auto it=std::find_if(models.begin(),models.end(),[&](const auto& model){return model.id==config.model;});
-        if(it==models.end()||(!config.thinking.empty()&&
-            std::find(it->thinkingLevels.begin(),it->thinkingLevels.end(),config.thinking)==it->thinkingLevels.end())){
+        config.model=trim(config.model);config.thinking=cliUsesThinkingFlag(config.provider)?trim(config.thinking):std::string();
+        auto models=cliModels(config.provider,false);
+        if(!isValidCLIModelSelection(config.provider,config.model,config.thinking,models))
+            models=cliModels(config.provider,true);
+        if(!isValidCLIModelSelection(config.provider,config.model,config.thinking,models)){
             error="Choose a valid CLI model and thinking level.";return false;
         }
         auto next=values_;auto& group=next[featureName(feature)];group["Provider"]=info.id;
@@ -305,19 +305,27 @@ std::shared_ptr<AICompletion> AICompletion::start(const AIProviderStore& store,A
     const auto config=store.configuration(feature);state->provider=config.provider;
     const auto& info=providerInfo(config.provider);
     if(info.isCLI){
-        if(cliExecutable(config.provider).empty()){state->finish({},"The selected CLI is not installed.");return result;}
-        const auto options=cliModels(config.provider);
-        auto model=std::find_if(options.begin(),options.end(),[&](const auto& item){return item.id==config.model;});
-        if(model==options.end()||(!config.thinking.empty()&&std::find(model->thinkingLevels.begin(),model->thinkingLevels.end(),config.thinking)==model->thinkingLevels.end())){
-            state->finish({},"Choose a valid CLI model and thinking level in Settings → AI.");return result;
+        if(cliExecutable(config.provider).empty()){
+            state->finish({},std::string(info.title)+" is not installed. Choose another provider in Settings → AI.");
+            return result;
+        }
+        AIProviderConfiguration runConfig=config;
+        runConfig.model=trim(runConfig.model);
+        runConfig.thinking=cliUsesThinkingFlag(config.provider)?trim(runConfig.thinking):std::string();
+        auto hasControl=[](const std::string& s){
+            return std::any_of(s.begin(),s.end(),[](unsigned char ch){return ch<32||ch==127;});
+        };
+        if(hasControl(runConfig.model)||hasControl(runConfig.thinking)){
+            state->finish({},"Choose a valid CLI model and thinking level in Settings → AI.");
+            return result;
         }
         std::weak_ptr<State> weak=state;
-        state->cli=std::make_unique<CLIExecution>(config,std::move(input),std::move(instructions),timeout,
+        state->cli=std::make_unique<CLIExecution>(std::move(runConfig),std::move(input),std::move(instructions),timeout,
             [weak](std::string answer,std::string error){
                 CefPostTask(TID_UI,new Deadline([weak,answer=std::move(answer),error=std::move(error)]()mutable{
                     if(auto state=weak.lock())state->finish(std::move(answer),std::move(error));
                 }));
-            });
+            },feature==AIFeature::NotifyMe);
         return result;
     }
     if(config.model.empty()||!AIProviderStore::validateEndpoint(config.provider,config.endpoint)){
@@ -348,10 +356,13 @@ std::shared_ptr<AICompletion> AICompletion::start(const AIProviderStore& store,A
     std::weak_ptr<State> weak=state;
     auto client=new AIRequestClient([weak](int status,bool success,bool overflow,std::string response){
         auto state=weak.lock();if(!state||state->finished)return;
+        const std::string title(providerInfo(state->provider).title);
         if(overflow){state->finish({},"The AI returned a response that was too large.");return;}
-        if(status==401||status==403){state->finish({},"The provider rejected the API key or model access. Check Settings → AI.");return;}
-        if(status==429){state->finish({},"The provider reached a rate or quota limit. Try again later.");return;}
-        if(status<200||status>=300||!success){state->finish({},"Could not complete the AI request. Check the connection and endpoint in Settings → AI.");return;}
+        if(status==401||status==403){state->finish({},title+" rejected the API key or model access. Check Settings → AI.");return;}
+        if(status==404){state->finish({},title+" could not find the model or endpoint. Check Settings → AI.");return;}
+        if(status==429){state->finish({},title+" reached a rate or quota limit. Check your account or try again later.");return;}
+        if(status>=500&&status<=599){state->finish({},title+" is temporarily unavailable (HTTP "+std::to_string(status)+").");return;}
+        if(status<200||status>=300||!success){state->finish({},"Could not reach "+title+". Check the connection and the endpoint in Settings → AI.");return;}
         Json envelope;
         if(!Json::parse(response,envelope)){state->finish({},"The AI provider returned an invalid response.");return;}
         std::string answer;

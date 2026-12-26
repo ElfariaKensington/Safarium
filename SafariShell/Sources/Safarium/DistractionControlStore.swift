@@ -287,13 +287,42 @@ final class DistractionControlStore {
             return parts.join(' > ');
           }
 
+          function isVisibleBackdrop(el) {
+            if (!el || el.nodeType !== 1) return false;
+            if (el === document.documentElement || el === document.body) return false;
+            if (el.id === '__sx-distraction-overlay' || el.classList.contains('__sx-distraction-canvas')) return false;
+            const cs = window.getComputedStyle(el);
+            if (cs.position !== 'fixed' && cs.position !== 'sticky') return false;
+            const bg = cs.backgroundColor || '';
+            const hasBg = bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)';
+            const bf = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+            const hasBlur = bf && bf !== 'none';
+            return hasBg || hasBlur;
+          }
+
+          function pickTargetAt(x, y) {
+            const stack = (typeof document.elementsFromPoint === 'function')
+              ? document.elementsFromPoint(x, y)
+              : [document.elementFromPoint(x, y)];
+            let backdropFallback = null;
+            for (const raw of stack) {
+              if (!raw || raw.nodeType !== 1) continue;
+              if (raw === document.documentElement || raw === document.body) continue;
+              if (raw.id === '__sx-distraction-overlay' || raw.classList.contains('__sx-distraction-canvas')) continue;
+              const resolved = resolveTarget(raw);
+              if (!isIgnored(resolved)) return resolved;
+              if (!backdropFallback && isVisibleBackdrop(raw)) backdropFallback = raw;
+            }
+            return backdropFallback;
+          }
+
           function updateHighlight(el) {
-            const resolved = resolveTarget(el);
-            if (isIgnored(resolved)) {
+            if (!el || (isIgnored(el) && !isVisibleBackdrop(el))) {
               hoveredEl = null;
               overlay.style.opacity = '0';
               return;
             }
+            const resolved = el;
             const wasHidden = (overlay.style.opacity === '0' || !hoveredEl);
             hoveredEl = resolved;
             const r = resolved.getBoundingClientRect();
@@ -328,7 +357,7 @@ final class DistractionControlStore {
               if ((dx * dx + dy * dy) < 64) return;
               lastClickPos = null;
             }
-            const el = resolveTarget(document.elementFromPoint(e.clientX, e.clientY));
+            const el = pickTargetAt(e.clientX, e.clientY);
             if (el !== hoveredEl) updateHighlight(el);
           }
 
@@ -344,8 +373,8 @@ final class DistractionControlStore {
             e.preventDefault();
             e.stopPropagation();
             e.stopImmediatePropagation();
-            const target = hoveredEl || resolveTarget(document.elementFromPoint(e.clientX, e.clientY));
-            if (isIgnored(target)) return;
+            const target = hoveredEl || pickTargetAt(e.clientX, e.clientY);
+            if (!target || (isIgnored(target) && !isVisibleBackdrop(target))) return;
             const rect = target.getBoundingClientRect();
             const sel = buildSelector(target);
             if (!sel) return;

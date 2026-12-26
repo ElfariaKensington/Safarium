@@ -125,7 +125,7 @@ void SafariumApp::drawWebsiteSettingsPane(const ElementContext& ctx, DrawList& o
         putTextCmd(ctx,out,str,x,y,size,weight,color,align,2,clip);
     };
     const Rect card{pane.x+18,pane.y+110,206,pane.h-156};
-    drawSettingsGlassPanel(ctx, out, card, 14.f, true);
+    drawSettingsGlassPanel(ctx, out, card, 14.f);
     text("General",card.x+14,card.y+15,11.5f,FontWeight::Semibold,tc.textSecondary);
     for (int i=0;i<int(std::size(categories));++i) {
         Rect row = categoryRow(pane,i);
@@ -146,7 +146,7 @@ void SafariumApp::drawWebsiteSettingsPane(const ElementContext& ctx, DrawList& o
     settingsUI_.websiteRemoveBtn.frame = settingsWebsiteRemove_;
     settingsUI_.websiteRemoveBtn.setEnabled(!settingsWebsiteSelection_.empty());
     Rect list{rightX,card.y+31,rightW,settingsWebsiteRemove_.y-12-(card.y+31)};
-    drawSettingsGlassPanel(ctx, out, list, 14.f, true);
+    drawSettingsGlassPanel(ctx, out, list, 14.f);
     settingsWebsiteScroll_.frame=list.inset(6,4);
     settingsWebsiteScroll_.elastic=true;
     settingsWebsiteScroll_.showsIndicators=true;

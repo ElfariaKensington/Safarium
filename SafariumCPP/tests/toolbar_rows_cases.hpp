@@ -41,4 +41,24 @@ inline void runToolbarRowsTests() {
         cache.store(104, 0, width, rows.data() + 4*stride, 1);
         check(restore(112) == 12 && strip == rows, "Repainting a row must replace the old pixels");
     }
+    // Fixed-header scroll: rows stored at (offset + fixedH) stay hidden behind the fixed header
+    // until scroll offset clears fixedH, then emerge seamlessly into the toolbar strip.
+    {
+        safarium::ToolbarRows fixedCache;
+        const int width = 32, stride = width * 4, fixedH = 20, depth = 12;
+        std::vector<uint8_t> darkCard(16 * stride, 24);
+        std::vector<uint8_t> whiteBg(16 * stride, 255);
+        std::vector<uint8_t> strip(depth * stride, 0);
+        fixedCache.store(0 + fixedH, 0, width, darkCard.data(), 16);
+        check(fixedCache.restore(10, 0, width, depth, strip.data(), whiteBg.data(), 0, 0) == 0,
+              "Content still behind fixed header must not emerge above toolbar early");
+        check(fixedCache.restore(20, 0, width, depth, strip.data(), whiteBg.data(), 0, 0) == 0,
+              "Content at exact fixed header seam must not emerge early");
+        check(fixedCache.restore(26, 0, width, depth, strip.data(), whiteBg.data(), 0, 0) == 6 &&
+              strip[(depth - 1) * stride] == 24,
+              "Content clearing fixed header must emerge into toolbar strip at exact timing");
+        check(fixedCache.restore(32, 0, width, depth, strip.data(), whiteBg.data(), 0, 0) == depth &&
+              strip[0] == 24,
+              "Full toolbar depth fills with exact content rows after fixed header clears");
+    }
 }

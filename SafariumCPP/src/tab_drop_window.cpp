@@ -80,6 +80,37 @@ TabWindowHandle focusedTabWindow() {
 #endif
 }
 
+TabWindowHandle findTabWindowByTitle(const std::string& title) {
+    if (title.empty()) return 0;
+#ifdef _WIN32
+    const int wideLen = MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, nullptr, 0);
+    if (wideLen <= 1) return 0;
+    std::wstring needle(size_t(wideLen - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, needle.data(), wideLen);
+    struct Probe {
+        const std::wstring* needle;
+        HWND found = nullptr;
+    } probe{&needle, nullptr};
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM lparam) -> BOOL {
+        auto* p = reinterpret_cast<Probe*>(lparam);
+        const int len = GetWindowTextLengthW(hwnd);
+        if (len != int(p->needle->size())) return TRUE;
+        std::wstring buf(size_t(len + 1), L'\0');
+        if (GetWindowTextW(hwnd, buf.data(), len + 1) == len) {
+            buf.resize(size_t(len));
+            if (buf == *p->needle) {
+                p->found = hwnd;
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&probe));
+    return reinterpret_cast<TabWindowHandle>(probe.found);
+#else
+    return 0;
+#endif
+}
+
 std::vector<TabWindowHandle> orderedTabWindows() {
     std::vector<TabWindowHandle> result;
 #ifdef _WIN32

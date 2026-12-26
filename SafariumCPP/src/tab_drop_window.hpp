@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace safarium {
@@ -24,6 +25,7 @@ inline lg::Rect tabDropWindowFrame(lg::Vec2 pointer, lg::Vec2 size, lg::Rect wor
 
 using TabWindowHandle = uintptr_t;
 TabWindowHandle focusedTabWindow();
+TabWindowHandle findTabWindowByTitle(const std::string& title);
 // Return zero if the display is temporarily unavailable during a mode switch.
 int tabWindowRefreshRate(TabWindowHandle window);
 std::vector<TabWindowHandle> orderedTabWindows();

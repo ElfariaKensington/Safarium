@@ -151,6 +151,11 @@ struct SettingsUIState {
     lg::GlassButton reportClearBtn{};
     bool reportClearFilterPressed = false;
     int reportSegmentPressed = -1;
+    lg::Spring1D reportSegSpring{0.f, 0.26f, 0.84f};
+    lg::Spring1D reportSegLift{0.f, 0.22f, 0.82f};
+    bool reportSegDragging = false;
+    float reportSegDragPos = 0.f;
+    bool reportSegSnapped = false;
 
     bool initialized = false;
 };

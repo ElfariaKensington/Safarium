@@ -16,6 +16,20 @@ TabWindowHandle focusedTabWindow() {
     return window ? TabWindowHandle(window.windowNumber) : 0;
 }
 
+TabWindowHandle findTabWindowByTitle(const std::string& title) {
+    if (title.empty()) return 0;
+    @autoreleasepool {
+        NSString* needle = [NSString stringWithUTF8String:title.c_str()];
+        if (!needle) return 0;
+        for (NSWindow* window in NSApp.windows) {
+            if (window.windowNumber > 0 && [window.title isEqualToString:needle]) {
+                return TabWindowHandle(window.windowNumber);
+            }
+        }
+    }
+    return 0;
+}
+
 std::vector<TabWindowHandle> orderedTabWindows() {
     std::vector<TabWindowHandle> result;
     NSArray<NSWindow*>* windows = NSApp.orderedWindows;

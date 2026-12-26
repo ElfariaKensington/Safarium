@@ -469,6 +469,18 @@ void SafariumApp::configureGestures() {
         if (bar_.selected < 0 || bar_.selected >= int(webTabs_.size())) return false;
         auto& slot = webTabs_[bar_.selected];
         if (!slot.tab) return false;
+        if (slot.tab->hasPostData(0)) {
+            const uint64_t sid = slot.slotId;
+            confirmFormResubmission([this, sid] {
+                int idx = findTabIndexBySlotId(sid);
+                if (idx < 0 || idx >= int(webTabs_.size()) || !webTabs_[idx].tab) return;
+                auto& s = webTabs_[idx];
+                if (idx == bar_.selected) bar_.beginImmediateReloadFeedback(s.slotId);
+                beginReloadHold(s);
+                s.tab->reload(false);
+            });
+            return false;
+        }
         beginReloadHold(slot);
         return slot.tab->reload(false);
     };
@@ -602,7 +614,7 @@ void SafariumApp::configureGestures() {
             ? webTabs_[bar_.selected].entryId : 0;
         swipeNextCapture_ = time_ + .06f;
         if (swipeSourceEntry_) swipe_.waitForPageUpdate();
-        stepHistory(direction == SwipeDirection::forward);
+        stepHistory(direction == SwipeDirection::forward, true);
         if (!cached || activeTabIsStartPage() || activeTabIsHistoryPage())
             swipe_.finishTransitionRevealIfNeeded();
     };

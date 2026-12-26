@@ -156,9 +156,17 @@ struct OverlayChromeKeeper {
         return std::max({std::abs(a.r - b.r), std::abs(a.g - b.g), std::abs(a.b - b.b)});
     }
 
-    Color resolve(Color live, uint64_t navRevision, float scrollY, bool overlayActive, double nowSeconds) {
+    Color resolve(Color live, uint64_t navRevision, float scrollY, bool overlayActive, double nowSeconds,
+                  Color fallbackBg = {0.f, 0.f, 0.f, 0.f}) {
         if (!hasSaved || navigation != navRevision) {
             navigation = navRevision;
+            if (overlayActive && fallbackBg.a > 0.5f) {
+                saved = fallbackBg;
+                savedScrollY = scrollY;
+                hasSaved = true;
+                hasPending = false;
+                return saved;
+            }
             saved = live;
             savedScrollY = scrollY;
             hasSaved = true;

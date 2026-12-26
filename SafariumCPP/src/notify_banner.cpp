@@ -1,4 +1,5 @@
 #include "notify_banner.hpp"
+#include "notify_bell_badge.hpp"
 #include "toolbar_menu_style.hpp"
 
 #include <algorithm>
@@ -202,14 +203,12 @@ void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& rend
     out.uiMainRects.push_back(makeRectCmd(ctx, {bounds.x, bounds.bottom() - .5f, bounds.w, .5f}, 0, border));
     const auto cy = bounds.center().y;
     dismissRect_ = {bounds.x + 5, cy - 13, 24, 26};
-    const auto dismissState = glassPress_.button(ctx, dismissRect_, pressed_ == Button::Dismiss);
-    const Vec2 dismissOff = (dismissState.enabled && ctx.windowActive) ? dismissState.offset : Vec2{};
-    drawGlassButtonFace(ctx, out, dismissRect_.inset(1.f, 2.f), dismissState, true, clip(bounds));
-    putTextCmd(ctx, out, "sf:xmark", dismissRect_.center().x + dismissOff.x, cy + dismissOff.y, 10, FontWeight::Semibold, secondary, 1, 2, clip(bounds));
+    const bool dismissHover = dismissRect_.contains(ctx.mouse);
+    const bool dismissDown = pressed_ == Button::Dismiss && dismissHover;
+    putTextCmd(ctx, out, "sf:xmark", dismissRect_.center().x, cy, 10, FontWeight::Semibold,
+               dismissDown ? ink : (dismissHover ? lerp4(secondary, ink, 0.45f) : secondary), 1, 1, clip(bounds));
     const Rect bell{dismissRect_.right() + 7, cy - 12.5f, 25, 25};
-    out.uiMainRects.push_back(makeRectCmd(ctx, bell, 6.25f, Vec4::rgba(0,0,0,.02f), Vec4::rgba(0,0,0,.075f), .5f, {},0,0,clip(bounds)));
-    putTextCmd(ctx, out, "sf:bell", bell.center().x, cy, 15, FontWeight::Regular,
-               ctx.darkMode ? Vec4::hex(0x9db5cc) : Vec4::hex(0x496b96), 1, 1, clip(bounds));
+    drawNotifyMeBellBadge(ctx, out, bell, clip(bounds), false);
 
     const std::string alerts = std::to_string(tasks_.size()) + " Alerts";
     const float deleteW = renderer.measureTextWidth("Delete", 13, FontWeight::Medium) + 24;
@@ -218,10 +217,29 @@ void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& rend
     deleteRect_ = {bounds.right() - 9 - deleteW, cy - 11.5f, deleteW, 23};
     editRect_ = {deleteRect_.x - 7 - editW, cy - 11.5f, editW, 23};
     alertsRect_ = tasks_.size() > 1 ? Rect{editRect_.x - 7 - alertsW, cy - 11.5f, alertsW, 23} : Rect{};
-    drawGlassCapsuleButton(ctx, out, editRect_, "Edit", glassPress_.button(ctx, editRect_, pressed_ == Button::Edit),
-                           true, true, clip(bounds));
-    drawGlassCapsuleButton(ctx, out, deleteRect_, "Delete", glassPress_.button(ctx, deleteRect_, pressed_ == Button::Delete),
-                           false, true, clip(bounds));
+    auto drawBannerCapsule = [&](Rect r, const char* label, bool prominent, bool down) {
+        const bool hov = r.contains(ctx.mouse);
+        const bool act = down && hov;
+        const Rect scaled = act ? r.inset(r.w * 0.01f, r.h * 0.01f) : r;
+        Vec4 fill;
+        Vec4 bdr{};
+        float stroke = 0.f;
+        if (prominent) {
+            fill = Vec4::rgba(0.16f, 0.49f, 0.98f, hov ? 0.90f : 1.f);
+            if (act) { fill.x *= 0.92f; fill.y *= 0.92f; fill.z *= 0.92f; }
+        } else {
+            fill = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, hov ? 0.18f : 0.13f)
+                                : Vec4::rgba(0.f, 0.f, 0.f, hov ? 0.10f : 0.068f);
+            if (act) fill.w += 0.04f;
+            bdr = ctx.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, 0.08f) : Vec4::rgba(0.f, 0.f, 0.f, 0.04f);
+            stroke = 0.5f;
+        }
+        out.uiMainRects.push_back(makeRectCmd(ctx, scaled, scaled.h * 0.5f, fill, bdr, stroke, {}, 0, 0, clip(bounds)));
+        putTextCmd(ctx, out, label, scaled.center().x, scaled.center().y, 13.f, FontWeight::Medium,
+                   prominent ? Vec4::hex(0xffffff) : ink, 1, 1, clip(bounds));
+    };
+    drawBannerCapsule(editRect_, "Edit", true, pressed_ == Button::Edit);
+    drawBannerCapsule(deleteRect_, "Delete", false, pressed_ == Button::Delete);
     if (alertsRect_.w > 0) {
         auto state = buttonState(ctx, alertsRect_, pressed_ == Button::Alerts);
         state.pressed |= menu_.isOpen();
@@ -233,14 +251,18 @@ void NotifyBanner::draw(const ElementContext& ctx, DrawList& out, Renderer& rend
     float x = bell.right() + 7;
     const float end = (alertsRect_.w > 0 ? alertsRect_.x : editRect_.x) - 7;
     const auto summary = taskSummary(*task);
-    const auto subtitle = !error_.empty() ? error_ : !deliveryAvailable ? "System notifications unavailable" : (task->aiDestination ? "AI checks · " : "") + task->schedule.summary();
+    const std::string activeError = !error_.empty() ? error_
+        : !alertError.empty() ? alertError
+        : (!deliveryAvailable ? "System notifications unavailable" : std::string{});
+    const auto subtitle = !activeError.empty() ? activeError
+        : (task->aiDestination ? "AI checks · " : "") + task->schedule.summary();
     const float available = std::max(0.0f, end - x);
     const float fullSummary = renderer.measureTextWidth(summary, 12.5f, FontWeight::Semibold);
     const float summaryWidth = std::min(fullSummary, available);
     const auto shown = limitedLabel(renderer, summary, summaryWidth, 12.5f, FontWeight::Semibold);
     putTextCmd(ctx, out, shown, x, cy, 12.5f, FontWeight::Semibold, ink, 0, 1, clip(bounds));
     x += summaryWidth + 7;
-    if ((!error_.empty() || !deliveryAvailable) && end - x >= 14) {
+    if (!activeError.empty() && end - x >= 14) {
         putTextCmd(ctx, out, "sf:exclamationmark.circle.fill", x + 5.5f, cy, 11, FontWeight::Regular, tc.systemOrange, 1, 1, clip(bounds));
         x += 18;
     }

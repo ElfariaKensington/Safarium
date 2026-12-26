@@ -54,6 +54,9 @@ struct WebCustomMenuItem {
     bool enabled = true;
     bool checked = false;
     bool separator = false;
+    bool isNative = false;
+    bool isRadio = false;
+    int groupId = 0;
     std::vector<WebCustomMenuItem> children;
 };
 
@@ -127,6 +130,7 @@ struct PageViewport {
     bool consumesPinch = false, pinching = false, hasInnerMetrics = false;
     bool viewportOverlay = false;
     uint64_t fixedTopMask = 0;
+    float fixedHeaderHeight = 0;
 };
 
 struct NativeVideoEvent {
@@ -151,7 +155,10 @@ struct WebTabCallbacks {
     std::function<void(const PageViewport&)> onViewport;
     std::function<void(float,float)> onScrollOffset;
     std::function<void(float,float,float)> onPageBackground;
+    std::function<void(bool hasFixed, float r, float g, float b, float a, bool overlay)> onFixedHeaderColor;
+    std::function<void(bool hasEdge, float r, float g, float b)> onEdgeContentColor;
     std::function<void()> onNavigationReady;
+    std::function<void()> onBeforeMainNavigation;
     std::function<void(int,bool,float,float,bool)> onSpaceScroll;
     std::function<void(const std::string& title)> onTitleChange;
     std::function<void(const std::string&, const std::vector<uint8_t>&)> onFavicon;
@@ -171,6 +178,10 @@ struct WebTabCallbacks {
     std::function<void(const std::string&)> onDevToolsAction;
     std::function<void()> onDevToolsClosed;
     std::function<void(const WebContextMenuParams& params)> onContextMenu;
+    std::function<bool(const WebContextMenuParams& params,
+                       const std::vector<WebCustomMenuItem>& chromiumItems,
+                       std::vector<WebCustomMenuItem>& outItems)> onBuildNativeContextMenu;
+    std::function<void(int actionId)> onNativeContextMenuAction;
     std::function<void(const WebJsDialogRequest& req)> onJsDialog;
     std::function<void()> onJsDialogReset;
     std::function<void(uint64_t id, std::string headline, std::string detail, std::function<void(bool)> respond)> onPermission;
@@ -179,6 +190,9 @@ struct WebTabCallbacks {
     std::function<void(bool fullscreen)> onFullscreenChange;
     std::function<bool()> onFullscreenEscape;
     std::function<void(const NativeVideoEvent& ev)> onNativeVideoEvent;
+    std::function<void(const std::string& type, const std::string& json, const std::string& frameId)> onPipEvent;
+    std::function<void(const uint8_t* pixels, int width, int height, bool bgra, uint64_t seq)> onPipFrame;
+    std::function<void(bool hasVideo)> onHasVideoChange;
     std::function<void(bool audible)> onAudioStateChange;
     std::function<void(const std::string& url, OpenDisposition)> onOpenNewTab;
     std::function<void(uint32_t dragOp)> onDragCursorChange;
@@ -186,10 +200,13 @@ struct WebTabCallbacks {
     std::function<bool(const lg::DragData& data, uint32_t allowedOps,
                        const lg::Image& dragImage, lg::Vec2 hotspot, int x, int y)> onStartDragging;
     bool privateMode = false;
+    std::string profileId; // empty or "personal" uses the default profile context
     bool backgroundCheck = false;
     bool initialDarkMode = false;
     bool startActive = true;
     bool preferNativeChild = false;
+    int initialTopInset = 0;
+    bool initialRefractiveGlass = false;
 };
 
 class WebTab {
@@ -203,6 +220,7 @@ public:
     virtual void goBack() = 0;
     virtual void goForward() = 0;
     virtual bool reload(bool ignoreCache = false) = 0;
+    virtual bool hasPostData(int offset = 0) const { (void)offset; return false; }
     virtual void reloadAfterRenderProcessTermination(const std::string& fallbackUrl) { reload(); }
     virtual bool terminateUnresponsiveRenderer() { return false; }
     virtual void stop() = 0;
@@ -229,9 +247,21 @@ public:
             "var fn=document.exitFullscreen||document.webkitExitFullscreen||document.webkitCancelFullScreen;"
             "if(typeof fn==='function'){var p=fn.call(document);if(p&&p.catch)p.catch(function(){});}}");
     }
+    virtual bool hasPlayableVideo() const { return false; }
+    virtual void setPictureInPictureActive(bool active) { (void)active; }
+    virtual void enterPictureInPicture(std::optional<lg::Vec2> point = {}) { (void)point; }
+    virtual void exitPictureInPicture(bool pauseVideo = false) { (void)pauseVideo; }
+    virtual void togglePictureInPicturePlay() {}
+    virtual void seekPictureInPictureRelative(double deltaSeconds) { (void)deltaSeconds; }
+    virtual void seekPictureInPictureAbsolute(double targetSeconds) { (void)targetSeconds; }
+    virtual void setPictureInPictureTargetSize(int widthPx, int heightPx) { (void)widthPx; (void)heightPx; }
     virtual bool drawNativePage(const lg::ElementContext&,lg::DrawList&,lg::Renderer&,lg::Rect) { return false; }
     virtual bool hasNativeChildView() const { return false; }
     virtual uintptr_t nativeChildViewHandle() const { return 0; }
+    virtual void setNativeTopContentInset(int topInsetPx, bool refractiveGlass) {
+        (void)topInsetPx; (void)refractiveGlass;
+    }
+    virtual int nativeTopContentInset() const { return 0; }
     virtual bool syncNativeChildView(uintptr_t hostWindowHandle, lg::Rect clipRect, lg::Rect frameRect,
                                      bool visible, lg::Vec4 pageBg = {}, float presentationScale = 1.f) {
         (void)hostWindowHandle; (void)clipRect; (void)frameRect; (void)visible; (void)pageBg; (void)presentationScale;
@@ -284,6 +314,8 @@ public:
     virtual bool hasEverBeenActivated() const { return true; }
     virtual bool isBrowserReady() const { return true; }
     virtual void requestBackgroundSnapshot() {}
+    virtual void releaseCachedFrame() {}
+    virtual void setLiveBackdropStreaming(bool active) { (void)active; }
     virtual PagePrivacy pagePrivacy() const = 0;
     virtual void printPage() = 0;
     virtual void viewPageSource() = 0;
@@ -336,12 +368,14 @@ public:
     void applySettings(const BrowserSettingsData& settings);
     void allowInsecureHTTPForHost(const std::string& host, bool isPrivate);
     void resetPrivateSession();
+    void clearProfileData(const std::string& profileId);
     void setDownloadsDirectory(const std::string& dir);
     using ExtensionCompletion = std::function<void(bool, std::string)>;
     void loadUnpackedExtension(const std::string& directory, ExtensionCompletion done);
     void setExtensionEnabled(const std::string& id, bool enabled, ExtensionCompletion done);
     void setExtensionPrivateAccess(const std::string& id, bool enabled, ExtensionCompletion done);
     void uninstallExtension(const std::string& id, ExtensionCompletion done);
+    void removeDescribedExtension(const std::string& id, ExtensionCompletion done);
 
     std::unique_ptr<WebTab> createTab(const std::string& initialUrl,
                                       int widthPt, int heightPt, float scaleFactor,

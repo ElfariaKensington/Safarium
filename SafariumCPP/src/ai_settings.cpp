@@ -14,11 +14,6 @@ AIFeature feature(int i) {
     return i == 0 ? AIFeature::DescribedExtension : AIFeature::NotifyMe;
 }
 
-std::string thinkingTitle(std::string level) {
-    if (!level.empty()) level[0] = char(std::toupper(static_cast<unsigned char>(level[0])));
-    return level;
-}
-
 std::string formatRelativeUsed(double epochSeconds) {
     if (epochSeconds <= 0.0) return {};
     const double nowSec = std::chrono::duration<double>(
@@ -52,10 +47,65 @@ float measureButtonWidth(Renderer& renderer, const std::string& label, float min
 }
 } // namespace
 
-void AISettingsPane::load(Form& form, AIFeature f, AIProviderStore& store, bool autoSaveCLI) {
+void AISettingsPane::applyCLIModels(Form& form, const std::string& savedModel,
+                                    const std::string& savedThinking,
+                                    std::vector<CLIModelOption> models) {
+    form.models = std::move(models);
+    form.cliModel.close();
+    form.cliModel.contextMenu.items.clear();
+    configureSettingsPopup(form.cliModel);
+    configureSettingsPopup(form.thinking);
+
+    const bool usesFlag = cliUsesThinkingFlag(form.selected);
+    int selected = 0;
+    for (size_t i = 0; i < form.models.size(); ++i) {
+        const auto& opt = form.models[i];
+        form.cliModel.addItem(opt.title, int(i + 1));
+        if (opt.id == savedModel) {
+            selected = int(i);
+        } else if (!usesFlag && !opt.thinkingLevels.empty()) {
+            std::string base, level;
+            if (splitCLIThinkingSuffix(savedModel, base, level) && base == opt.id &&
+                std::find(opt.thinkingLevels.begin(), opt.thinkingLevels.end(), level) != opt.thinkingLevels.end()) {
+                selected = int(i);
+            }
+        }
+    }
+    if (!form.models.empty()) {
+        form.selectedBaseModel = form.models[selected].id;
+        form.cliModel.setValue(selected + 1);
+    } else {
+        form.selectedBaseModel.clear();
+    }
+    loadThinking(form, savedModel, savedThinking);
+}
+
+bool AISettingsPane::pollPendingModels() {
+    bool changed = false;
+    std::lock_guard<std::mutex> lock(fetchInbox_->mu);
+    for (int i = 0; i < 2; ++i) {
+        if (!fetchInbox_->hasPending[i]) continue;
+        fetchInbox_->hasPending[i] = false;
+        auto& form = forms_[i];
+        if (fetchInbox_->pendingGen[i] != form.fetchGen) continue;
+        if (form.shared || !providerInfo(form.selected).isCLI || !form.cliInstalled) continue;
+        // Avoid yanking the popup menu while the user is actively holding it open.
+        if (form.cliModel.isOpen() || form.thinking.isOpen()) {
+            fetchInbox_->hasPending[i] = true;
+            continue;
+        }
+        applyCLIModels(form, form.model.text, form.selectedThinking, std::move(fetchInbox_->pending[i]));
+        changed = true;
+    }
+    return changed;
+}
+
+void AISettingsPane::load(int formIndex, AIFeature f, AIProviderStore& store, bool autoSaveCLI) {
+    auto& form = forms_[formIndex];
     form.focus = 0;
     form.status.clear();
     form.statusError = false;
+    ++form.fetchGen;
     auto config = store.configuration(f, form.selected);
     form.model.setText(config.model);
     form.endpoint.setText(config.endpoint);
@@ -67,29 +117,33 @@ void AISettingsPane::load(Form& form, AIFeature f, AIProviderStore& store, bool 
     form.cliModel.contextMenu.items.clear();
     form.thinking.contextMenu.items.clear();
     form.cliModel.frame = form.thinking.frame = {};
+    form.selectedBaseModel.clear();
+    form.selectedThinking.clear();
+    form.levels.clear();
     configureGlassCapsuleButton(form.actionBtn, "Save Provider");
     form.actionBtn.frame = {};
 
     if (info.isCLI && !form.shared) {
         form.cliInstalled = !cliExecutable(form.selected).empty();
         if (form.cliInstalled) {
-            form.models = cliModels(form.selected);
-            configureSettingsPopup(form.cliModel);
-            configureSettingsPopup(form.thinking);
-            int selected = 0;
-            for (size_t i = 0; i < form.models.size(); ++i) {
-                form.cliModel.addItem(form.models[i].title, int(i + 1));
-                if (form.models[i].id == config.model) selected = int(i);
-            }
-            if (!form.models.empty()) {
-                form.model.setText(form.models[selected].id);
-                form.cliModel.setValue(selected + 1);
-            }
-            loadThinking(form, config.thinking);
+            applyCLIModels(form, config.model, config.thinking, cliModels(form.selected, false));
             if (autoSaveCLI) {
                 std::string err;
-                store.save(f, {form.selected, form.model.text, "", form.selectedThinking}, "", err);
+                const std::string savedThinking = cliUsesThinkingFlag(form.selected) ? form.selectedThinking : std::string();
+                store.save(f, {form.selected, form.model.text, "", savedThinking}, "", err);
             }
+            const uint64_t gen = form.fetchGen;
+            auto inbox = fetchInbox_;
+            inbox->inFlight.fetch_add(1);
+            fetchCLIModelsAsync(form.selected, [inbox, formIndex, gen](std::vector<CLIModelOption> fresh) {
+                if (!fresh.empty()) {
+                    std::lock_guard<std::mutex> lock(inbox->mu);
+                    inbox->pending[formIndex] = std::move(fresh);
+                    inbox->pendingGen[formIndex] = gen;
+                    inbox->hasPending[formIndex] = true;
+                }
+                inbox->inFlight.fetch_sub(1);
+            });
         } else {
             form.actionBtn.config.label = "Check Again";
         }
@@ -108,29 +162,62 @@ void AISettingsPane::load(Form& form, AIFeature f, AIProviderStore& store, bool 
     }
 }
 
-void AISettingsPane::loadThinking(Form& form, const std::string& thinking) {
+void AISettingsPane::loadThinking(Form& form, const std::string& savedModel, const std::string& savedThinking) {
     form.thinking.close();
     form.thinking.contextMenu.items.clear();
     form.thinking.frame = {};
-    form.levels = {""};
+    form.levels.clear();
+
     auto it = std::find_if(form.models.begin(), form.models.end(),
-                           [&](const auto& model) { return model.id == form.model.text; });
-    if (it != form.models.end())
-        form.levels.insert(form.levels.end(), it->thinkingLevels.begin(), it->thinkingLevels.end());
-    form.thinking.addItem("Default", 1);
+                           [&](const auto& model) { return model.id == form.selectedBaseModel; });
+    if (it == form.models.end() || it->thinkingLevels.empty()) {
+        form.selectedThinking.clear();
+        if (it != form.models.end()) form.model.setText(it->id);
+        return;
+    }
+
+    const bool usesFlag = cliUsesThinkingFlag(form.selected);
+    std::string chosen;
+    if (usesFlag) {
+        form.levels.push_back("");
+        const std::string defTitle = it->defaultThinking.empty()
+            ? "Default"
+            : ("Default (" + cliThinkingTitle(it->defaultThinking) + ")");
+        form.thinking.addItem(defTitle, 1);
+        chosen = savedThinking;
+    } else {
+        std::string base, level;
+        if (splitCLIThinkingSuffix(savedModel, base, level) && base == it->id &&
+            std::find(it->thinkingLevels.begin(), it->thinkingLevels.end(), level) != it->thinkingLevels.end()) {
+            chosen = level;
+        } else if (!it->defaultThinking.empty()) {
+            chosen = it->defaultThinking;
+        } else {
+            chosen = it->thinkingLevels.back();
+        }
+    }
+
     int selected = 0;
-    for (size_t i = 1; i < form.levels.size(); ++i) {
-        form.thinking.addItem(thinkingTitle(form.levels[i]), int(i + 1));
-        if (form.levels[i] == thinking) selected = int(i);
+    for (const auto& lvl : it->thinkingLevels) {
+        form.levels.push_back(lvl);
+        form.thinking.addItem(cliThinkingTitle(lvl), int(form.levels.size()));
+        if (lvl == chosen) selected = int(form.levels.size()) - 1;
     }
     form.selectedThinking = form.levels[selected];
     form.thinking.setValue(selected + 1);
+
+    if (usesFlag) {
+        form.model.setText(it->id);
+    } else {
+        form.model.setText(it->id + "-" + form.selectedThinking);
+    }
 }
 
 void AISettingsPane::saveCLI(int i, AIProviderStore& store) {
     auto& form = forms_[i];
     std::string error;
-    if (store.save(feature(i), {form.selected, form.model.text, "", form.selectedThinking}, "", error)) {
+    const std::string savedThinking = cliUsesThinkingFlag(form.selected) ? form.selectedThinking : std::string();
+    if (store.save(feature(i), {form.selected, form.model.text, "", savedThinking}, "", error)) {
         form.status.clear();
         form.statusError = false;
     } else {
@@ -143,6 +230,8 @@ void AISettingsPane::syncCheckboxes(const AIGate& gate, const BrowserSettingsDat
     const std::string appName = prefs.effectiveAppName();
     gateEnabledCheck_.overlay = allowPrivateCheck_.overlay = allowScriptsCheck_.overlay = true;
     gateEnabledCheck_.config.animate = allowPrivateCheck_.config.animate = allowScriptsCheck_.config.animate = true;
+    const Vec4 noBorder = Vec4::rgba(0.f, 0.f, 0.f, 0.f);
+    gateEnabledCheck_.config.borderColor = allowPrivateCheck_.config.borderColor = allowScriptsCheck_.config.borderColor = noBorder;
     gateEnabledCheck_.label = "Allow AI assistants to control " + appName;
     allowPrivateCheck_.label = "Let AIs see and use Private windows";
     allowScriptsCheck_.label = "Let AIs run JavaScript in web pages";
@@ -153,6 +242,8 @@ void AISettingsPane::syncCheckboxes(const AIGate& gate, const BrowserSettingsDat
 
 void AISettingsPane::reset(AIProviderStore& store, const BrowserSettingsData* prefs) {
     close();
+    invalidateCLIModelCache(AIProvider::Antigravity);
+    invalidateCLIModelCache(AIProvider::Codex);
     for (int i = 0; i < 2; ++i) {
         auto& form = forms_[i];
         form.shared = (i == 1) && store.sharesSettings();
@@ -164,7 +255,7 @@ void AISettingsPane::reset(AIProviderStore& store, const BrowserSettingsData* pr
                 form.provider.addItem(providerInfo(static_cast<AIProvider>(p)).title, p + 1 + i);
         }
         form.provider.setValue(form.shared ? 1 : static_cast<int>(form.selected) + 1 + i);
-        load(form, feature(i), store, false);
+        load(i, feature(i), store, false);
     }
     configureGlassCapsuleButton(revokeAllBtn_, "Revoke All");
     configureGlassCapsuleButton(disconnectAllBtn_, "Disconnect All");
@@ -188,6 +279,7 @@ void AISettingsPane::close() {
     disconnectAllBtn_.blur();
     copyInstructionsBtn_.blur();
     for (auto& form : forms_) {
+        ++form.fetchGen;
         form.provider.close();
         form.cliModel.close();
         form.thinking.close();
@@ -200,6 +292,7 @@ void AISettingsPane::close() {
 }
 
 void AISettingsPane::tick(float dt, bool reducedMotion) {
+    if (pollPendingModels() && onLayoutChanged) onLayoutChanged();
     const bool anim = !reducedMotion;
     gateEnabledCheck_.config.animate = anim;
     allowPrivateCheck_.config.animate = anim;
@@ -222,7 +315,7 @@ float AISettingsPane::preferredContentHeight(const AIGate& gate) const {
         if (info.isCLI) {
             if (form.cliInstalled) {
                 y += 34.f; // Model popup
-                if (form.levels.size() > 1) y += 34.f; // Thinking popup
+                if (!form.levels.empty()) y += 34.f; // Thinking popup
                 y += 40.f; // Connection status (2 lines) + spacing
             } else {
                 y += 40.f; // Not installed message
@@ -267,7 +360,7 @@ void AISettingsPane::select(int index, int id, AIProviderStore& store) {
         form.selected = static_cast<AIProvider>(p);
         form.shared = false;
     }
-    load(form, feature(index), store, true);
+    load(index, feature(index), store, true);
     if (onLayoutChanged) onLayoutChanged();
 }
 
@@ -329,7 +422,8 @@ bool AISettingsPane::input(const InputEvent& e, const ElementContext& c, AIProvi
             auto& f = forms_[i];
             const auto& info = providerInfo(f.selected);
             if (info.isCLI) {
-                load(f, feature(i), store, true);
+                invalidateCLIModelCache(f.selected);
+                load(i, feature(i), store, true);
                 if (!f.cliInstalled) {
                     f.status = std::string(info.title) + " is not installed.";
                     f.statusError = true;
@@ -412,6 +506,7 @@ void AISettingsPane::draw(const ElementContext& c, DrawList& out, Renderer& rend
                           AIGate& gate, BrowserSettingsStore& settingsStore) {
     const auto& prefs = settingsStore.data();
     if (!loaded_) reset(store, &prefs);
+    if (pollPendingModels() && onLayoutChanged) onLayoutChanged();
     syncCheckboxes(gate, prefs, !checkboxesSnapped_);
     checkboxesSnapped_ = true;
 
@@ -460,21 +555,39 @@ void AISettingsPane::draw(const ElementContext& c, DrawList& out, Renderer& rend
                 form.cliModel.onCommit = [this, i, &store](int id) {
                     auto& f = forms_[i];
                     if (id < 1 || id > int(f.models.size())) return;
-                    f.model.setText(f.models[id - 1].id);
-                    loadThinking(f, f.selectedThinking);
+                    const auto& opt = f.models[id - 1];
+                    f.selectedBaseModel = opt.id;
+                    std::string nextModel = opt.id;
+                    std::string nextThinking = f.selectedThinking;
+                    if (!cliUsesThinkingFlag(f.selected) && !opt.thinkingLevels.empty()) {
+                        // Antigravity: keep current level when the new model supports it, else default.
+                        std::string curBase, curLevel;
+                        if (splitCLIThinkingSuffix(f.model.text, curBase, curLevel) &&
+                            std::find(opt.thinkingLevels.begin(), opt.thinkingLevels.end(), curLevel) != opt.thinkingLevels.end()) {
+                            nextModel = opt.id + "-" + curLevel;
+                        } else {
+                            const std::string fallback = !opt.defaultThinking.empty() ? opt.defaultThinking : opt.thinkingLevels.back();
+                            nextModel = opt.id + "-" + fallback;
+                        }
+                        nextThinking.clear();
+                    }
+                    loadThinking(f, nextModel, nextThinking);
                     saveCLI(i, store);
                     if (onLayoutChanged) onLayoutChanged();
                 };
                 if (!form.cliModel.isOpen()) form.cliModel.draw(c, out, &renderer);
                 y += 34.f;
 
-                if (form.levels.size() > 1) {
+                if (!form.levels.empty()) {
                     labelAt("Thinking:", y);
                     form.thinking.frame = {ctrl, y, settingsPopupContentWidth(form.thinking, &renderer, 84.f, w), 24.f};
                     form.thinking.onCommit = [this, i, &store](int id) {
                         auto& f = forms_[i];
                         if (id < 1 || id > int(f.levels.size())) return;
                         f.selectedThinking = f.levels[id - 1];
+                        if (!cliUsesThinkingFlag(f.selected) && !f.selectedBaseModel.empty() && !f.selectedThinking.empty()) {
+                            f.model.setText(f.selectedBaseModel + "-" + f.selectedThinking);
+                        }
                         saveCLI(i, store);
                     };
                     if (!form.thinking.isOpen()) form.thinking.draw(c, out, &renderer);

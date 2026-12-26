@@ -403,6 +403,7 @@ void SafariumApp::configureSettingsForms() {
                             bool applyWeb = false, bool refreshDev = false) {
         cb.overlay = true;
         cb.config.animate = true;
+        cb.config.borderColor = Vec4::rgba(0.f, 0.f, 0.f, 0.f);
         cb.label = label;
         cb.setChecked(settingsStore_.data().*member, true);
         cb.onChange = [this, member, applyWeb, refreshDev](bool checked) {
@@ -425,6 +426,7 @@ void SafariumApp::configureSettingsForms() {
     bindCheck(settingsUI_.webrtcIPCheck, "Protect local IP address from WebRTC leaks", &BrowserSettingsData::hideIPAddressFromTrackers, true);
     settingsUI_.touchIDCheck.overlay = true;
     settingsUI_.touchIDCheck.config.animate = true;
+    settingsUI_.touchIDCheck.config.borderColor = Vec4::rgba(0.f, 0.f, 0.f, 0.f);
     settingsUI_.touchIDCheck.setChecked(settingsStore_.data().requireTouchIDForPrivate, true);
     settingsUI_.touchIDCheck.onChange = [this](bool) {
         togglePrivateLockPreference();
@@ -452,6 +454,12 @@ void SafariumApp::configureSettingsForms() {
     bindCheck(settingsUI_.devSeparateDevToolsCheck, "Open Web Inspector in separate window", &BrowserSettingsData::devSeparateDevTools);
     bindCheck(settingsUI_.devDisableCacheCheck, "Disable caches while Web Inspector is open", &BrowserSettingsData::devDisableCache);
 
+    const Vec4 noBorder = Vec4::rgba(0.f, 0.f, 0.f, 0.f);
+    settingsUI_.alwaysShowTitlesCheck.config.borderColor = noBorder;
+    settingsUI_.activateNewTabsCheck.config.borderColor = noBorder;
+    settingsUI_.cmdNumberSwitchCheck.config.borderColor = noBorder;
+    settingsUI_.disableHDRCheck.config.borderColor = noBorder;
+    settingsUI_.extPrivateCheck.config.borderColor = noBorder;
     settingsUI_.alwaysShowTitlesCheck.setChecked(settingsStore_.data().alwaysShowTabTitles, true);
     settingsUI_.activateNewTabsCheck.setChecked(settingsStore_.data().activateNewTabs, true);
     settingsUI_.cmdNumberSwitchCheck.setChecked(settingsStore_.data().cmdNumberSwitch, true);
@@ -459,8 +467,7 @@ void SafariumApp::configureSettingsForms() {
 
     aiSettingsPane_.onLayoutChanged = [this] {
         if (auxiliaryWindow_ == AuxiliaryWindow::Settings && settingsTab_ == 10) {
-            displayedSettingsPane_ = -1;
-            syncSettingsWindowPane();
+            syncSettingsWindowHeight();
         }
     };
 

@@ -183,8 +183,8 @@ void DescribedExtensionInstallation::remove(const DescribedExtensionDraft& draft
         !isManaged(storedPath(entry->path), packageRoot())) { op->finish(false, changedError); return; }
     op->directory = storedPath(entry->path);
     const bool wasEnabled = entry->enabled;
-    // The source's RemoveDescribed operation disables before removing the managed files.
-    WebEngine::shared().setExtensionEnabled(id, false, [op, id, wasEnabled](bool ok, std::string) {
+    // The source's RemoveDescribed operation disables (tolerating already-unloaded items) before removing managed files.
+    WebEngine::shared().removeDescribedExtension(id, [op, id, wasEnabled](bool ok, std::string) {
         if (!ok) { op->finish(false, "Chromium could not delete this extension. Try again."); return; }
         if (!op->registry->removeInstalled(id)) {
             if (wasEnabled) WebEngine::shared().setExtensionEnabled(id, true, [op](bool, std::string) {

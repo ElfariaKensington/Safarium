@@ -41,6 +41,31 @@ inline void runNotifyPlanTests() {
     auto mention = plan("when the page mentions Seattle");
     check(!plan("when a weekend show has accessible seating") && mention && !mention->isExact &&
           mention->condition == NotifyCondition{Op::contains, std::string("Seattle"), {}}, "Unclear descriptions fail while loose text is flagged");
+    // Deterministic value-target rules ("time hits 00:30", numeric hits, status transitions) run locally without AI.
+    const std::vector<NotifyCandidate> clockPage = {
+        {{"#heading", "h2", ""}, "Current Time", ""},
+        {{"#clock", "time", "Current time"}, "00:29:45", "Current time"},
+        {{"#score", "span", "Score"}, "42", "Score"}
+    };
+    auto timeHit = NotifyPlan::make("current time hits 00:30", clockPage);
+    auto timePageHit = NotifyPlan::make("time hits 00:30", shop);
+    auto scoreHit = NotifyPlan::make("score reaches 100", clockPage);
+    auto priceHit = plan("price hits $950");
+    auto statusShipped = plan("order status changes to Shipped");
+    check(timeHit && timeHit->isExact && timeHit->elementIndex == 1 &&
+          timeHit->condition == NotifyCondition{Op::contains, std::string("00:30"), {}} &&
+          timeHit->condition.matches(NotifySample{"0:30:12", "en"}, "") == true &&
+          NotifyCondition{Op::contains, std::string("1:01"), {}}.matches(NotifySample{"01:01:36", "en"}, "") == true &&
+          timePageHit && timePageHit->isExact && !timePageHit->elementIndex &&
+          timePageHit->condition == NotifyCondition{Op::contains, std::string("00:30"), {}} &&
+          scoreHit && scoreHit->isExact && scoreHit->elementIndex == 2 &&
+          scoreHit->condition == NotifyCondition{Op::atLeast, {}, 100} &&
+          priceHit && priceHit->isExact && priceHit->elementIndex == 2 &&
+          priceHit->condition == NotifyCondition{Op::atMost, {}, 950} &&
+          statusShipped && statusShipped->isExact && statusShipped->elementIndex == 4 &&
+          statusShipped->condition == NotifyCondition{Op::contains, std::string("Shipped"), {}} &&
+          !plan("Notify me when the listing looks appealing") && !plan("when temperature hits 30"),
+          "Time, numeric target, and status transitions plan deterministically without AI");
     check(NotifyPlan::parseNumber("1,299.99") == 1299.99 && NotifyPlan::parseNumber("1.299,99") == 1299.99 &&
           NotifyPlan::parseNumber("12,5") == 12.5 && NotifyPlan::parseNumber("1,000") == 1000 &&
           NotifyPlan::parseNumber("1.000.000") == 1000000 && NotifyPlan::parseNumber("0.125") == 0.125 &&

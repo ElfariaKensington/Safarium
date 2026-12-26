@@ -68,6 +68,7 @@ void SafariumApp::onWindowClosed() {
         }
     }
     if (profile_->nativeLifecycle) closeWebTabs(false);
+    tabWindowHandle_ = 0;
     if (privateMode_) {
         const auto& windows = profile_->browserWindows;
         const bool anyPrivateRemaining = std::any_of(windows.begin(), windows.end(), [](const SafariumApp* w) {
@@ -155,6 +156,12 @@ AppLifecycleConfig SafariumApp::configureNativeApplication() {
         else ranInBackground = false;
 #endif
         profile->notifications.tick(notificationTime());
+        if (profile->notifications.isBusy()) {
+            WebEngine::shared().pumpMessageLoop();
+            for (auto* w : profile->browserWindows) {
+                if (w) { w->wakeDisplay(); break; }
+            }
+        }
     };
     lifecycle.onReopen = [profile](bool visible) {
         if (auto* window = profile->activeBrowserWindow) {
@@ -439,8 +446,35 @@ void SafariumApp::installApplicationMenu() {
     closeWindow.onValidate = [activeKey](AppMenuItemState& state) {
         state.enabled = activeKey() != nullptr;
     };
+    AppMenuItem profilesSubmenu;
+    profilesSubmenu.title = "New Window With Profile";
+    profilesSubmenu.onWillOpen = [weak, settings](std::vector<AppMenuItem>& items) {
+        items.clear();
+        auto profile = weak.lock();
+        if (profile && profile->profiles.isEnabled()) {
+            for (const auto& p : profile->profiles.profiles()) {
+                AppMenuItem item;
+                item.title = p.name;
+                const std::string pid = p.id;
+                item.onAction = [weak, pid] {
+                    if (auto prof = weak.lock()) {
+                        auto child = std::make_shared<SafariumApp>(false, prof);
+                        child->setActiveProfile(pid);
+                        child->openInitialTabs(false);
+                        openApplicationWindow(child);
+                    }
+                };
+                items.push_back(std::move(item));
+            }
+            AppMenuItem sep;
+            sep.separator = true;
+            items.push_back(std::move(sep));
+        }
+        AppMenuItem manage = settings("Manage Profiles…", 11);
+        items.push_back(std::move(manage));
+    };
     menu.menus.push_back({"file", "File", MenuBarRole::None, {
-        windowItem(false), windowItem(true),
+        windowItem(false), windowItem(true), profilesSubmenu,
         item("New Tab", [](SafariumApp& app) { app.bar_.newTab(); }, key("t")), reopen,
         item("Open Location…", [](SafariumApp& app) { app.bar_.focusAddress(); }, key("l")), separator,
         closeTab,
@@ -559,6 +593,13 @@ void SafariumApp::installApplicationMenu() {
 #else
     auto fullscreen = role("Enter Full Screen", MenuBarRole::ToggleFullScreen, key("f", false, false, true));
 #endif
+    auto reader = item("Show Reader", [](SafariumApp& app) { app.toggleReaderMode(); }, key("r", true));
+    reader.onValidate = [active](AppMenuItemState& state) {
+        auto* app = active();
+        const bool activeReader = app != nullptr && app->isReaderModeActive();
+        state.enabled = app != nullptr && (activeReader || app->isReaderModeAvailable());
+        state.title = activeReader ? "Hide Reader" : "Show Reader";
+    };
     menu.menus.push_back({"view", "View", MenuBarRole::None, {
         item("Customize Toolbar…", [](SafariumApp& app) { app.bar_.onAction(BrowserToolbar::Action::CustomizeToolbar, -1); }),
         separator,
@@ -569,7 +610,7 @@ void SafariumApp::installApplicationMenu() {
         item("Stop", [](SafariumApp& app) { app.bar_.onAction(BrowserToolbar::Action::Stop, app.bar_.selected); }, key(".")),
         item("Reload Page", [](SafariumApp& app) { app.reloadTabs(); }, key("r")),
         item("Reload Page From Origin", [](SafariumApp& app) { app.reloadTabs(true); }, key("r", false, true)), separator,
-        item("Show Reader", [](SafariumApp& app) { app.toggleReaderMode(); }, key("r", true)), separator,
+        std::move(reader), separator,
         item("Actual Size", [](SafariumApp& app) { app.applyZoomToActiveTab(100); }, key("0")),
         item("Zoom In", [](SafariumApp& app) { app.stepZoom(true); }, key("+")),
         item("Zoom Out", [](SafariumApp& app) { app.stepZoom(false); }, key("-")), separator,

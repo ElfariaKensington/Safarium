@@ -166,6 +166,103 @@ std::optional<size_t> numericCandidate(const std::string& lower, const std::stri
     return best;
 }
 
+std::optional<NotifyPlan> valueTargetPlan(const std::string& request, const std::string& lowered, const CandidateList& candidates) {
+    if (matches(negativePattern, lowered)) return std::nullopt;
+    const std::string cleanReq = normalizeQuotes(request);
+    std::smatch match;
+    static const std::array<std::regex, 2> patterns = {
+        std::regex(R"(\b(?:hits?|reaches?|equals?|becomes?|turns?|changes?\s+to|updates?\s+to|switches?\s+to|reads?)\s+(.{1,120}?)\s*(?:on\s+(?:the|this)\s+(?:page|site|website))?[.!?]*$)", std::regex::icase),
+        std::regex(R"(\b(?:is|at|shows?|displays?)\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?)\s*(?:on\s+(?:the|this)\s+(?:page|site|website))?[.!?]*$)", std::regex::icase),
+    };
+    bool matched = false;
+    for (const auto& re : patterns) {
+        if (std::regex_search(cleanReq, match, re)) { matched = true; break; }
+    }
+    if (!matched || match.size() < 2) return std::nullopt;
+
+    std::string rawTarget = trim(match[1].str());
+    auto first = rawTarget.find_first_not_of(" .,!?;\"'()[]{}");
+    if (first == std::string::npos) return std::nullopt;
+    rawTarget = rawTarget.substr(first, rawTarget.find_last_not_of(" .,!?;\"'()[]{}") - first + 1);
+    rawTarget = compactWords(rawTarget);
+    if (rawTarget.empty()) return std::nullopt;
+
+    const std::string subject = trim(cleanReq.substr(0, size_t(match.position(0))));
+    const std::string subjectLower = lower(subject);
+    const std::string targetLower = lower(rawTarget);
+
+    // 1. Time / clock literal (e.g. "time hits 00:30", "clock reaches 12:00 PM").
+    static const std::regex timeLiteral(R"(^\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?$)", std::regex::icase);
+    static const std::regex hasTimeToken(R"(\b\d{1,2}:\d{2}\b)");
+    if (std::regex_match(rawTarget, timeLiteral)) {
+        const auto subjectTerms = significantTerms(subjectLower);
+        int bestScore = 0;
+        std::optional<size_t> best;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const auto& c = candidates[i];
+            if (charCount(c.text) > 80) continue;
+            if (!std::regex_search(c.text, hasTimeToken)) continue;
+            const auto haystack = safarium::lower(c.context + " " + c.text);
+            int score = 4;
+            if (std::regex_match(trim(c.text), timeLiteral)) score += 6;
+            else if (charCount(c.text) <= 16) score += 2;
+            for (const auto& term : subjectTerms) if (haystack.find(term) != std::string::npos) score += 3;
+            if (score > bestScore) { bestScore = score; best = i; }
+        }
+        NotifyCondition cond{Op::contains, rawTarget, std::nullopt};
+        if (best) {
+            return NotifyPlan{"Notify when the time reaches " + rawTarget + ".", cond, best, true};
+        }
+        return NotifyPlan{"Notify when “" + rawTarget + "” appears on this page.", cond, std::nullopt, true};
+    }
+
+    // 2. Pure numeric target (e.g. "price hits $50", "score reaches 100", "count equals 5").
+    std::string numCandidateText = rawTarget;
+    for (const auto* sym : {"$", "€", "£", "¥", "₹"}) replaceAll(numCandidateText, sym, "");
+    numCandidateText = trim(numCandidateText);
+    if (auto num = NotifyPlan::parseNumber(numCandidateText)) {
+        auto index = numericCandidate(lowered, numCandidateText, candidates);
+        if (!index) return std::nullopt;
+        auto curVal = NotifySample{candidates[*index].text, "en"}.numericValue();
+        if (!curVal) curVal = NotifySample{candidates[*index].text, "de"}.numericValue();
+        const Op op = (curVal && *curVal < *num) ? Op::atLeast : Op::atMost;
+        const auto subj = wantsPrice(lowered) ? "the price" : "the value in “" + shortened(candidates[*index].text) + "”";
+        return NotifyPlan{"Notify when " + subj + " reaches " + formatNumber(*num) + ".", {op, std::nullopt, *num}, index, true};
+    }
+
+    // 3. Concise literal value / status (e.g. "order status becomes Shipped", "status changes to Ready").
+    for (const std::string article : {"the ", "a ", "an "}) {
+        if (lower(rawTarget).starts_with(article)) rawTarget.erase(0, article.size());
+    }
+    rawTarget = compactWords(rawTarget);
+    const std::string cleanTargetLower = lower(rawTarget);
+    static const std::set<std::string> vagueTargets = {
+        "it", "this", "that", "something", "anything", "different", "new", "changed", "updated",
+        "available", "unavailable", "appealing", "good", "better", "worse", "cheaper", "expensive", "interesting"
+    };
+    size_t wordCount = 1 + size_t(std::count(rawTarget.begin(), rawTarget.end(), ' '));
+    if (charCount(rawTarget) < 2 || wordCount > 4 || vagueTargets.contains(cleanTargetLower)) return std::nullopt;
+
+    const auto subjectTerms = significantTerms(subjectLower);
+    if (!subjectTerms.empty()) {
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const auto& c = candidates[i];
+            if (charCount(c.text) > 160) continue;
+            const auto haystack = safarium::lower(c.context + " " + c.text);
+            if (!std::all_of(subjectTerms.begin(), subjectTerms.end(), [&](const auto& term) {
+                return haystack.find(term) != std::string::npos;
+            })) continue;
+            NotifyCondition cond{Op::contains, rawTarget, std::nullopt};
+            return NotifyPlan{"Notify when “" + shortened(c.text) + "” shows “" + shortened(rawTarget) + "”.", cond, i, true};
+        }
+    }
+    const bool hasDigit = std::any_of(rawTarget.begin(), rawTarget.end(), [](unsigned char ch) { return std::isdigit(ch); });
+    if (hasDigit) {
+        return textPlan(rawTarget, false, true);
+    }
+    return std::nullopt;
+}
+
 std::optional<NotifyPlan> stockPlan(const std::string& lower, const CandidateList& candidates) {
     if (!matches(R"(\b(?:back in stock|in stock|restock(?:ed)?|available again|becomes? available|is available|available to (?:buy|order)|can (?:buy|order) it)\b)", lower)) return std::nullopt;
     for (const std::string phrase : {"temporarily out of stock", "out of stock", "sold out", "currently unavailable", "not available", "unavailable"}) {
@@ -318,6 +415,7 @@ std::optional<NotifyPlan> NotifyPlan::make(const std::string& prompt, const std:
         return NotifyPlan{"Notify when " + subject + " " + comp->verb + " " + formatNumber(comp->number) + ".", {comp->operation, std::nullopt, comp->number}, index, true};
     }
     if (auto plan = stockPlan(lowered, candidates)) return plan;
+    if (auto plan = valueTargetPlan(request, lowered, candidates)) return plan;
     if (auto plan = changePlan(lowered, candidates)) return plan;
     if (auto phrase = mentionedPhrase(normalizeQuotes(request))) return textPlan(*phrase, matches(negativePattern, lowered), false);
     return std::nullopt;
@@ -370,6 +468,26 @@ std::optional<bool> NotifyCondition::matches(const NotifySample& sample, const s
         auto value = lower(sample.text), needle = lower(*text);
         if (operation == Op::equals) return value == needle;
         bool present = value.find(needle) != std::string::npos;
+        if (!present && operation == Op::contains) {
+            static const std::regex clockNeedle(R"(^0?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?$)");
+            std::smatch nm;
+            if (std::regex_match(needle, nm, clockNeedle)) {
+                const int nh = std::stoi(nm[1].str());
+                const std::string nmin = nm[2].str();
+                const std::string nsec = nm[3].matched ? nm[3].str() : std::string();
+                const std::string nampm = nm[4].matched ? nm[4].str() : std::string();
+                static const std::regex clockSample(R"(\b0?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?\b)");
+                for (auto it = std::sregex_iterator(value.begin(), value.end(), clockSample), end = std::sregex_iterator();
+                     it != end; ++it) {
+                    if (std::stoi((*it)[1].str()) == nh && (*it)[2].str() == nmin &&
+                        (nsec.empty() || ((*it)[3].matched && (*it)[3].str() == nsec)) &&
+                        (nampm.empty() || ((*it)[4].matched && (*it)[4].str() == nampm))) {
+                        present = true;
+                        break;
+                    }
+                }
+            }
+        }
         return operation == Op::contains ? present : !present;
     }
     default:

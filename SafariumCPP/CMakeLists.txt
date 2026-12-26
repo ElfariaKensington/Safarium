@@ -15,7 +15,7 @@ if(MSVC)
 endif()
 
 # Desktop builds share a single, verified upstream release.
-set(SAFARIUM_LIQUIDGLASS_REVISION 405c58d61ae633b972830f1ffacffc8ac1c7630f)
+set(SAFARIUM_LIQUIDGLASS_REVISION 25ef86c6306bb740f4fe4f29510bd5e7122d788e)
 set(SAFARIUM_LIQUIDGLASS_DIR "" CACHE PATH "Optional clean checkout of the pinned LiquidGlassCPP revision")
 if(SAFARIUM_LIQUIDGLASS_DIR)
     find_package(Git REQUIRED)
@@ -44,7 +44,7 @@ else()
     endif()
     FetchContent_Declare(liquidglasscpp
         URL "https://codeload.github.com/ElfariaKensington/LiquidGlassCPP/tar.gz/${SAFARIUM_LIQUIDGLASS_REVISION}"
-        URL_HASH SHA256=139aae590fd3c8b851f51dfb3a50c499179f6d8c33d4b554a8fa85b0376678bb)
+        URL_HASH SHA256=28c9d33d7afe08f98cc748847cca253f3b003d8ba9bd03924ff86451920c48c0)
     set(LG_BUILD_DEMO OFF)
     FetchContent_MakeAvailable(liquidglasscpp)
     set(LG_SOURCE_DIR "${liquidglasscpp_SOURCE_DIR}")
@@ -127,6 +127,7 @@ set(SAFARIUM_RUNTIME_SOURCES
     src/browser_settings.cpp
     src/settings_forms.cpp
     src/browsing_stores.cpp
+    src/profile_store.cpp
     src/bookmark_import.cpp
     src/extension_compatibility.cpp
     src/extension_import_job.cpp
@@ -136,6 +137,7 @@ set(SAFARIUM_RUNTIME_SOURCES
     src/cli_provider.cpp
     src/ai_workflow.cpp
     src/ai_settings.cpp
+    src/profiles_settings.cpp
     src/ai_gate.cpp
     src/ai_gate_transport.cpp
     src/ai_gate_integration.cpp
@@ -153,7 +155,8 @@ set(SAFARIUM_RUNTIME_SOURCES
     src/mock_browser.cpp
     src/site_data_cef.cpp
     src/website_data.cpp
-    src/distraction_dust.cpp src/video_overlay.cpp
+    src/distraction_dust.cpp src/video_overlay.cpp src/pip_overlay.cpp
+    src/page_translate_core.cpp src/page_translate.cpp src/reader_mode.cpp
     src/favorites_bar.cpp
     src/start_page.cpp
     src/touch_discovery.cpp
@@ -180,12 +183,12 @@ set(SAFARIUM_RUNTIME_SOURCES
 if(APPLE)
     include(cmake/ExtensionConverter.cmake)
     link_safarium_converter(SafariumCPP)
-    list(APPEND SAFARIUM_RUNTIME_SOURCES src/cef_application_mac.mm src/external_open_mac.mm src/site_permission_mac.mm src/extension_runtime_mac.mm src/tab_drop_window_mac.mm src/fullscreen_mac.mm src/download_dock_mac.mm src/devtools_window_mac.mm src/toolbar_glass_backing_mac.mm)
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/cef_application_mac.mm src/external_open_mac.mm src/site_permission_mac.mm src/extension_runtime_mac.mm src/tab_drop_window_mac.mm src/fullscreen_mac.mm src/pip_window_mac.mm src/page_translate_mac.mm src/download_dock_mac.mm src/devtools_window_mac.mm src/toolbar_glass_backing_mac.mm)
     set_source_files_properties(src/site_permission_mac.mm src/external_open_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     set_source_files_properties(src/extension_runtime_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations;-Wno-nullability-completeness" INCLUDE_DIRECTORIES "${BROWSER_CORE}/../include")
-    set_source_files_properties(src/fullscreen_mac.mm src/download_dock_mac.mm src/devtools_window_mac.mm src/toolbar_glass_backing_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_source_files_properties(src/fullscreen_mac.mm src/pip_window_mac.mm src/page_translate_mac.mm src/download_dock_mac.mm src/devtools_window_mac.mm src/toolbar_glass_backing_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
-    list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp src/download_dock_stub.cpp src/cef_render_process.cpp src/devtools_window.cpp)
+    list(APPEND SAFARIUM_RUNTIME_SOURCES src/tab_drop_window.cpp src/fullscreen_desktop.cpp src/pip_window_desktop.cpp src/download_dock_stub.cpp src/cef_render_process.cpp src/devtools_window.cpp)
 endif()
 target_sources(SafariumCPP PRIVATE src/main.cpp ${SAFARIUM_RUNTIME_SOURCES})
 
@@ -525,7 +528,7 @@ if(BUILD_TESTING)
     add_test(NAME SafariumAIGateTests COMMAND SafariumAIGateTests)
     set_tests_properties(SafariumAIGateTests PROPERTIES TIMEOUT 20)
 
-    add_executable(SafariumStoreTests tests/stores.cpp src/bookmark_import.cpp src/extension_compatibility.cpp src/described_extension.cpp src/notify_plan.cpp src/touch_discovery.cpp src/touch_artwork.cpp src/toolbar_customization.cpp src/browser_settings.cpp src/browsing_stores.cpp
+    add_executable(SafariumStoreTests tests/stores.cpp src/bookmark_import.cpp src/extension_compatibility.cpp src/described_extension.cpp src/notify_plan.cpp src/touch_discovery.cpp src/touch_artwork.cpp src/toolbar_customization.cpp src/browser_settings.cpp src/browsing_stores.cpp src/profile_store.cpp
         src/privacy_engine.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
     target_include_directories(SafariumStoreTests PRIVATE src "${BROWSER_CORE}")
     target_link_libraries(SafariumStoreTests PRIVATE SQLite3::SQLite3)
@@ -541,8 +544,11 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME SafariumStoreTests COMMAND SafariumStoreTests)
 
-    add_executable(SafariumTabTests tests/tabs.cpp src/trackpad_replay.cpp src/website_data.cpp src/distraction_dust.cpp src/video_overlay.cpp src/page_pinch.cpp src/pull_refresh.cpp src/elastic_scroll.cpp src/swipe_navigation.cpp src/fullscreen_zoom.cpp src/browser_toolbar.cpp src/separate_strip.cpp src/vertical_rail.cpp src/toolbar_customization.cpp src/tab_thumbnail_cache.cpp
+    add_executable(SafariumTabTests tests/tabs.cpp src/trackpad_replay.cpp src/website_data.cpp src/distraction_dust.cpp src/video_overlay.cpp src/pip_overlay.cpp src/page_translate_core.cpp src/reader_mode.cpp src/page_pinch.cpp src/pull_refresh.cpp src/elastic_scroll.cpp src/swipe_navigation.cpp src/fullscreen_zoom.cpp src/browser_toolbar.cpp src/separate_strip.cpp src/vertical_rail.cpp src/toolbar_customization.cpp src/tab_thumbnail_cache.cpp
         src/browser_settings.cpp "${BROWSER_CORE}/SXPrivacyEngine.mm")
+    if(APPLE)
+        target_sources(SafariumTabTests PRIVATE src/page_translate_mac.mm)
+    endif()
     target_include_directories(SafariumTabTests PRIVATE src "${BROWSER_CORE}" "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(SafariumTabTests PRIVATE LiquidGlass)
     if(WIN32)
@@ -572,9 +578,17 @@ if(BUILD_TESTING)
             # Use Chromium's test mode so CTest owns the timeout on a busy build host.
             add_test(NAME SafariumToolbarDragTests COMMAND SafariumLiveTabTests --toolbar-drags)
             add_test(NAME SafariumLiveTabTests COMMAND SafariumLiveTabTests --test-type)
+            add_test(NAME SafariumToolbarScrollTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumToolbarScrollTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=toolbar"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumNativeGestureTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumNativeGestureTests PROPERTIES TIMEOUT 35
                 ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumVideoScrollTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumVideoScrollTests PROPERTIES TIMEOUT 35
+                ENVIRONMENT "SAFARIUM_TEST_NATIVE_GESTURES=video"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumNativeHistoryTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumNativeHistoryTests PROPERTIES TIMEOUT 35
@@ -591,6 +605,14 @@ if(BUILD_TESTING)
             add_test(NAME SafariumIdleFrameTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumIdleFrameTests PROPERTIES TIMEOUT 30
                 ENVIRONMENT "SAFARIUM_TEST_IDLE_ONLY=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumPipTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumPipTests PROPERTIES TIMEOUT 45
+                ENVIRONMENT "SAFARIUM_TEST_PIP_ONLY=1"
+                FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+            add_test(NAME SafariumTranslateTests COMMAND SafariumLiveTabTests --test-type)
+            set_tests_properties(SafariumTranslateTests PROPERTIES TIMEOUT 45
+                ENVIRONMENT "SAFARIUM_TEST_TRANSLATE_ONLY=1"
                 FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
             add_test(NAME SafariumProgressBarTests COMMAND SafariumLiveTabTests --test-type)
             set_tests_properties(SafariumProgressBarTests PROPERTIES TIMEOUT 30

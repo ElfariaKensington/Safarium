@@ -261,6 +261,62 @@ static int exerciseNestedScrolling(SafariumApp& app, const fs::path& page, Rende
         return 1;
     }
 
+    // A stationary pointer can be over a new scroll container after a page
+    // changes layout. The root remains at zero in both of these layouts.
+    std::ofstream(page) << R"HTML(
+        <!doctype html><title>Loading columns</title>
+        <style>html,body { height:100%; margin:0; overflow:hidden }
+               main { height:3500px }</style>
+        <div id="host"><main></main></div>
+        <script>
+            let column = document.body;
+            function useBody() {
+                column.style.overflowY = 'auto';
+                column.scrollTop = 600;
+            }
+            function useSlot() {
+                column.scrollTop = 0;
+                column.style.overflow = 'visible';
+                column.style.height = '200vh';
+                document.documentElement.style.overflowY = 'auto';
+                const shadow = host.attachShadow({mode:'open'});
+                shadow.innerHTML = '<div style="height:100vh;width:45vw;overflow:auto"><slot></slot></div>';
+                column = shadow.firstChild;
+                column.scrollTop = 600;
+            }
+            setInterval(() => document.title = 'column:' + column.scrollTop, 20);
+        </script>
+    )HTML";
+    app.navigateActiveTab("file://" + page.string() + "?columns");
+    for (int i = 0; i < 50 && title() != "column:0"; ++i) pump(8);
+    if (title() != "column:0") return 1;
+    auto checkColumn = [&](const char* setup) {
+        wheel(ScrollPhase::MayBegin, 0);
+        wheel(ScrollPhase::Cancelled, 0);
+        app.executeActiveTabJs(setup);
+        for (int i = 0; i < 30 && title() != "column:600"; ++i) pump(4);
+        wheel(ScrollPhase::MayBegin, 0);
+        const auto& viewport = app.activeWebSlotForTesting().viewport;
+        const bool early = viewport.innerUp;
+        wheel(ScrollPhase::Began, 20);
+        const bool canMove = viewport.innerUp;
+        for (int i = 0; i < 4; ++i) wheel(ScrollPhase::Changed, 20);
+        wheel(ScrollPhase::Ended, 0);
+        pump(32);
+        const auto observed = title();
+        std::cout << setup << " innerUp=" << early << "->" << canMove << " after drag " << observed << '\n';
+        return canMove && observed.starts_with("column:") &&
+            std::atoi(observed.c_str() + 7) < 600 && std::atoi(observed.c_str() + 7) > 0;
+    };
+    bool bodyScrolled = checkColumn("useBody()");
+    bool slotScrolled = checkColumn("useSlot()");
+    if (!bodyScrolled || !slotScrolled) return 1;
+    app.executeActiveTabJs("column.scrollTop = 0");
+    pump(20);
+    if (title() != "column:0" || app.activeWebSlotForTesting().viewport.innerUp) {
+        std::cerr << "Shadow scroller failed to release at the top " << title() << '\n';
+        return 1;
+    }
     return 0;
 }
 
@@ -605,6 +661,9 @@ static int exerciseExtensions(SafariumApp& app, const fs::path& page, Renderer& 
 // model. The headless host records window requests without opening native windows.
 static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& renderer) {
     auto fail = [](const char* message) { std::cerr << message << '\n'; return 1; };
+    // Keep independent navigation and gesture checks running on a material
+    // mismatch. The test still fails if any toolbar layout misses its target.
+    int materialFailure = 0;
 #ifdef __APPLE__
     {
         ElementContext context{};
@@ -1070,7 +1129,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
                 pill->hdrRestingRimStrength != expected.hdrRestingRimStrength ||
                 pill->hdrRestingSheenOpacity != expected.hdrRestingSheenOpacity ||
                 pill->hdrRestingExposure <= 1.f || pill->hdrRestingRimStrength <= 0.f || pill->tintColor.w > .001f)
-                return fail("Unfocused address pill must use LiquidGlassCPP's calibrated HDR material");
+                materialFailure = fail("Unfocused address pill must use LiquidGlassCPP's calibrated HDR material");
             auto holdAddress = InputEvent::signal(InputEvent::MouseDown);
             holdAddress.x = anchor.x;
             holdAddress.y = anchor.y;
@@ -1176,10 +1235,11 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         ev.type = InputEvent::MouseUp;
         app.onInput(ev);
     };
-    auto key = [&](char ch, bool shift = false) {
+    auto key = [&](char ch, bool shift = false, bool alt = false) {
         auto ev = InputEvent::signal(InputEvent::KeyDown);
         ev.cmd = true;
         ev.shift = shift;
+        ev.alt = alt;
         ev.ch = ch;
         app.onInput(ev);
     };
@@ -1194,7 +1254,17 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
     bar.newTab();
     app.selectTab(0);
     click(1);
+    if (!until([&] { return bar.loadingProgressOpacity() < .01f; }))
+        return fail("Previous navigation progress did not settle");
     key('r', true);
+    for (int i = 0; i < 30; ++i) {
+        app.tick(1.f / 60);
+        if (app.isActiveWebLoading() || bar.loadingProgressOpacity() > .01f ||
+            bar.tabs[0].title != "Edited" || bar.tabs[1].title != "Edited")
+            return fail("Reader shortcut triggered a reload on a page without Reader support");
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    key('r', false, true);
     if (!until([&] { return bar.loadingProgressOpacity()>0 && bar.loadingProgressFraction()>0; }))
         return fail("CEF explicit reload did not present the active tab progress bar");
     if (!until([&] { return !app.isActiveWebLoading() && bar.tabs[0].title == "Loaded"; }) ||
@@ -1231,7 +1301,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         app.executeActiveTabJs("document.title = 'RichEdited'");
         if (!until([&] { return bar.tabs[2].title == "RichEdited"; })) return fail("Rich page title did not update");
         bool sawBlankDuringReload = false;
-        key('r', true);
+        key('r', false, true);
         if (!until([&] {
                 checkWebFrame(sawBlankDuringReload);
                 return !app.isActiveWebLoading() && bar.tabs[2].title == "Rich";
@@ -3308,7 +3378,7 @@ static int exerciseTabs(SafariumApp& app, const fs::path& page, Renderer& render
         }
         app.setTabOverviewOpen(false, true);
     }
-    return 0;
+    return materialFailure;
 }
 
 // Exercise the same renderer decision as the macOS display link. Two
@@ -5967,6 +6037,33 @@ body{background:#fff;min-height:3600px;}
     if (app.toolbar().tabs[app.toolbar().selected].title != "ZoomScrollFixture") return fail("Fixture did not load");
     pump(15);
 
+    // A first zoomed paint at a different origin must still sample the
+    // pre-pinch page above the new viewport, without capturing it again.
+    {
+        for (int i = 0; i < 60 && !app.activeWebSlotForTesting().frame.hasNativeSurface(); ++i) pump(1);
+        const auto& pageImage = app.activeWebSlotForTesting().frame;
+        if (!pageImage.hasNativeSurface()) return fail("Missing zoom source frame");
+        ToolbarGlassBacking backing;
+        ToolbarGlassBacking::FrameParams bp;
+        bp.slotId = 1;
+        bp.webR = {0, 52, 1200, 748};
+        bp.viewport.height = bp.webR.h;
+        bp.underToolbar = bp.pinching = true;
+        backing.beginPinch(pageImage, bp);
+        bp.viewport.scale = 1.5f;
+        bp.viewport.y = 90;
+        DrawList zoomed;
+        backing.updateAndDraw(pageImage, bp, zoomed);
+        if (zoomed.images.size() != 1 || zoomed.images.front().style.source.y <= 0)
+            return fail("First zoom frame discarded the original toolbar snapshot");
+        const auto revision = zoomed.images.front().image.revision();
+        zoomed.clear();
+        bp.viewport.y += 4;
+        backing.updateAndDraw(pageImage, bp, zoomed);
+        if (zoomed.images.size() != 1 || zoomed.images.front().image.revision() != revision)
+            return fail("Pinch motion replaced the original toolbar snapshot");
+    }
+
     // Pinch zoom IN to ~1.9x
     auto magnify = [&](ScrollPhase phase, float delta) {
         auto e = InputEvent::signal(InputEvent::Magnify);
@@ -6787,7 +6884,7 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
     app.settingsStore().data().refractiveGlassToolbar = false;
     Vec4 chrome{};
     app.setViewport(1200, 800);
-    auto draw = [&] {
+    auto drawFrame = [&] {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, .005, false);
         app.tick(.01f);
         DrawList frame;
@@ -6797,11 +6894,12 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
             if (rect.y == 0 && rect.w == 1200 && rect.h > 40 && rect.h <= 56)
                 chrome = rect.fillColor;
         }
-        return frame.underlayPunchoutRect;
+        return frame;
     };
+    auto draw = [&] { return drawFrame().underlayPunchoutRect; };
     auto title = [&] { return app.toolbar().tabs.at(app.toolbar().selected).title; };
-    auto until = [&](const char* expected) {
-        for (int i = 0; i < 300; ++i)
+    auto until = [&](const char* expected, int frames = 300) {
+        for (int i = 0; i < frames; ++i)
             if (draw().w == 1200 && !app.isActiveWebLoading() && title() == expected) return true;
         std::cerr << "Expected " << expected << ", saw " << title() << '\n';
         return false;
@@ -6821,6 +6919,271 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         }
         return draw();
     };
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "video") {
+        const auto file = dir / "video-scroll.html";
+        std::ofstream video(file);
+        video << R"HTML(<!doctype html><title>preparing</title>
+            <style>body{margin:0;height:14000px;background:repeating-linear-gradient(#fff,#dfd 120px)}
+            video{position:sticky;top:0;width:100%;height:52vh;object-fit:cover;display:block}</style>
+            <video id="player" muted loop autoplay playsinline></video><main></main>
+            <script>
+            document.querySelector('main').innerHTML='<p>Scroll while playing</p>'.repeat(300);
+            let frames=0,previous=0,gap=0,errors=0,events=0,scrollGap=0,lastScroll=0;
+            player.addEventListener('error',()=>errors++);
+            player.addEventListener('pause',()=>errors++);
+            addEventListener('scroll',()=>{
+                const t=performance.now();
+                if(lastScroll)scrollGap=Math.max(scrollGap,t-lastScroll);
+                lastScroll=t;events++;
+            });
+            function frame(t){
+                if(previous)gap=Math.max(gap,t-previous);
+                if(++frames===15)document.title='playing';
+                previous=t;player.requestVideoFrameCallback(frame);
+            }
+            player.requestVideoFrameCallback(frame);
+        )HTML";
+        if (const auto* source = std::getenv("SAFARIUM_TEST_VIDEO")) {
+            const auto path = dir / "sample.mp4";
+            fs::create_symlink(fs::absolute(source), path);
+            video << "player.src='sample.mp4';";
+        } else {
+            video << R"JS(
+                const c=document.createElement('canvas'),ctx=c.getContext('2d');
+                c.width=1280;c.height=720;
+                setInterval(()=>{
+                    ctx.fillStyle='#204b91';ctx.fillRect(0,0,c.width,c.height);
+                    ctx.fillStyle='white';ctx.fillRect((performance.now()/3)%1200,100,80,500);
+                },16);
+                player.srcObject=c.captureStream(60);
+            )JS";
+        }
+        video << "</script>";
+        video.close();
+        const auto opener = dir / "return-to-video.html";
+        std::ofstream(opener) << "<!doctype html><title>other tab</title><p>Another page</p>";
+        app.navigateActiveTab("file://" + opener.string());
+        if (!until("other tab")) return fail("Opener did not load");
+        app.openBackgroundTab("file://" + file.string());
+        const auto hiddenUntil = std::chrono::steady_clock::now() + 4200ms;
+        while (std::chrono::steady_clock::now() < hiddenUntil) draw();
+        if (app.toolbar().tabs.size() != 2 || app.toolbar().tabs[1].title != "preparing")
+            return fail("Background video did not load in its deferred state");
+        app.selectTab(1);
+        if (!until("playing")) return fail("Video did not start after background activation");
+        app.selectTab(0);
+        if (!until("other tab")) return fail("Could not return to opener");
+        const auto returnAt = std::chrono::steady_clock::now() + 4200ms;
+        while (std::chrono::steady_clock::now() < returnAt) draw();
+        app.selectTab(1);
+        if (!until("playing")) return fail("Video tab was lost while hidden");
+        app.executeActiveTabJs("document.title = 'resumed'");
+        if (!until("resumed")) return fail("Page script stopped responding after tab switch");
+        app.executeActiveTabJs("document.title = 'playing'");
+        if (!until("playing")) return fail("Video tab stopped responding");
+        app.executeActiveTabJs("scrollTo(0,1200)");
+        for(int i=0;i<30;++i)draw();
+        app.executeActiveTabJs("previous=lastScroll=frames=gap=events=scrollGap=errors=0");
+        int captures=0;
+        double peak=0;
+        const auto& tab=app.activeWebSlotForTesting();
+        for(int cycle=0;cycle<8;++cycle){
+            const float start=tab.viewport.y;
+            const float dy=cycle%2 ? 32.f : -32.f;
+            for(int i=0;i<90;++i){
+                auto before=std::chrono::steady_clock::now();
+                const auto revision=tab.frame.revision();
+                auto rect=gesture(InputEvent::Scroll,i?ScrollPhase::Changed:ScrollPhase::Began,0,dy);
+                if(!i)rect=draw();
+                if(rect.w!=1200 || tab.failure.error())return fail("Video lost its live surface during scroll");
+                if(tab.frame.revision()!=revision)++captures;
+                peak=std::max(peak,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-before).count());
+            }
+            gesture(InputEvent::Scroll,ScrollPhase::Ended,0);
+            for(int i=0;i<4;++i)draw();
+            std::cerr << "Video scroll " << cycle << " y=" << tab.viewport.y << " video=" << tab.hasPlayableVideo << '\n';
+            if((tab.viewport.y-start)*(dy>0?-1:1)<2000)return fail("Video scroll stopped or failed to reverse");
+        }
+        app.executeActiveTabJs(R"JS(
+            const ok=frames>250 && events>200 && !errors && !player.paused && !player.error && gap<350 && scrollGap<400;
+            document.title=(ok?'pass ':'fail ')+[frames,events,errors,Math.round(gap),Math.round(scrollGap)].join(' ');
+        )JS");
+        for(int i=0;i<50 && title()=="playing";++i)draw();
+        std::cerr<<"Video frames, scroll events, errors, frame and scroll gaps (ms) " << title()
+                 << " peak tick ms " << peak << " capture revisions " << captures << '\n';
+        if (!title().starts_with("pass ")) return fail("Video playback or scrolling stalled");
+        if (captures > 8) return fail("Repeated full-page readbacks while scrolling video");
+        const auto lastCapture = tab.frame.revision();
+        for (int i = 0; i < 90 && tab.frame.revision() == lastCapture; ++i) draw();
+        if (tab.frame.revision() == lastCapture || tab.frame.width() != 2400)
+            return fail("Video scroll did not refresh the full-size history frame after settling");
+        return 0;
+    }
+    if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "toolbar") {
+        // Two pinned navigation rows cover the moving cards. Inspect the
+        // composited frost above the controls, including the return trip.
+        const auto page = dir / "toolbar.html";
+        std::ofstream(page) << R"HTML(<!doctype html><title>Cards</title>
+            <style>
+              body {margin:0;height:3000px;background:white}
+              header,nav {position:fixed;left:0;right:0;background:white;z-index:1}
+              header {top:0;height:74px}
+              nav {top:74px;height:36px;background:#135bda}
+              main {position:absolute;top:160px;width:100%;height:80px;
+                    background:linear-gradient(90deg,#4285f4 50%,#48e05e 50%)}
+              section {position:absolute;top:460px;left:5%;width:20%;height:30px;background:#333}
+            </style><header></header><nav></nav><main></main><section></section>)HTML";
+        app.navigateActiveTab("file://" + page.string());
+        if (!until("Cards")) return fail("Pinned navigation fixture did not load");
+        // A title can arrive before the first native snapshot. Wait until
+        // the pixels that will scroll out of sight have actually been painted.
+        auto originPainted = [&](int headerHeight) {
+            std::vector<uint8_t> rows;
+            uint64_t checked = 0;
+            for (int i = 0; i < 150; ++i) {
+                draw();
+                const auto& slot = app.activeWebSlotForTesting();
+                const auto& image = slot.frame;
+                if (slot.viewport.y != 0 || slot.viewport.fixedHeaderHeight != headerHeight ||
+                    image.width() != 2400 || image.revision() == checked) continue;
+                checked = image.revision();
+                if (!image.readTopRowsRGBA(341, rows)) continue;
+                const auto at = (340 * 2400 + 600) * 4;
+                if (std::abs(int(rows[at]) - int(rows[at + 2])) > 40) return true;
+            }
+            return false;
+        };
+        if (!originPainted(110)) return fail("Missing initial painted cards");
+        const auto rest = draw();
+        auto cleanBounce = [&] {
+            const auto frame = drawFrame();
+            for (const auto& image : frame.images) {
+                if (image.style.layer == ImageLayer::Backdrop && image.image.width() == 96 &&
+                    image.image.height() == 96 && std::abs(image.frame.center().x - 600) < 1 &&
+                    image.frame.y < 110) return false;
+            }
+            return !app.isActiveWebLoading() && title() == "Cards";
+        };
+        gesture(InputEvent::Scroll, ScrollPhase::MayBegin, 0);
+        gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 24);
+        if (!cleanBounce() || gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 25).y <= rest.y + 20)
+            return fail("Expected a clean top overscroll gap");
+        gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+        gesture(InputEvent::Scroll, ScrollPhase::MomentumBegan, 0, 48);
+        for (int i = 0; i < 6; ++i) {
+            gesture(InputEvent::Scroll, ScrollPhase::MomentumChanged, 0, 36);
+            if (!cleanBounce()) return fail("Momentum drew a refresh spinner");
+        }
+        gesture(InputEvent::Scroll, ScrollPhase::MomentumEnded, 0);
+        for (int i = 0; i < 110; ++i)
+            if (!cleanBounce()) return fail("Overscroll return drew a refresh spinner");
+        if (std::abs(draw().y - rest.y) > .5f) return fail("Overscroll did not settle");
+        // Expand the fixed header while scrolling, then repeat under a
+        // sticky header. An inline wrapper has no scroll containment box.
+        enum Action { ShowNav, HideNav, MountSticky };
+        struct Step { int y; Action action = ShowNav; };
+        const Step steps[] = {{0}, {118}, {224}, {320}, {224}, {0}, {32, HideNav}, {224},
+                              {0, MountSticky}, {118}, {224}, {320}, {224}, {0}};
+        for (auto [y, action] : steps) {
+            if (action == MountSticky) {
+                app.executeActiveTabJs(R"JS((()=>{
+                    const header = document.querySelector('header');
+                    const wrapper = document.createElement('span');
+                    header.replaceWith(wrapper);
+                    wrapper.append(header);
+                    header.style.cssText = 'position:sticky;top:0;height:104px';
+                    const nav = document.querySelector('nav');
+                    nav.style.cssText = 'position:static;height:60px;background:white';
+                    header.append(nav);
+                })())JS");
+            }
+            app.executeActiveTabJs("document.querySelector('nav').hidden=" + std::string(action == HideNav ? "true" : "false") +
+                "; scrollTo(0," + std::to_string(y) +
+                "); requestAnimationFrame(()=>document.title='Row '+scrollY)");
+            if (!until(("Row " + std::to_string(y)).c_str())) return fail("Card scroll did not settle");
+            for (int i = 0; i < 30; ++i) draw();
+            DrawList frame;
+            app.buildDrawList(frame, renderer);
+            const auto path = dir / "toolbar.png";
+            if (!renderer.captureNextFrameToPNG(path.string()) || !renderer.renderImmediate(frame, true))
+                return fail("Cannot render Default toolbar");
+            const auto image = loadImageFile(path);
+            if (!image) return fail("Cannot read Default toolbar");
+            const auto pixels = image.pixels();
+            auto chroma = [&](int eighth, int channel) {
+                const size_t at = (size_t(image.height() / 160) * image.width() + image.width() * eighth / 8) * 4;
+                return int(pixels[at + channel]) - int(pixels[at]);
+            };
+            const int blue = chroma(2, 2), green = chroma(7, 1);
+            std::cout << "Toolbar at " << y << " blue " << blue << " green " << green << '\n';
+            if (y == 224) {
+                if (blue < 10 || green < 10) return fail("Cards did not emerge above both pinned rows");
+            } else if (std::abs(blue) > 6 || std::abs(green) > 6) {
+                return fail("Pinned navigation or stale card leaked into the toolbar");
+            }
+        }
+        // The native child can scroll several times during one capture.
+        // Check the actual strip pixels on those intermediate draws in both directions.
+        // Seed the whole gradient at the origin before it passes behind the header.
+        const auto bands = dir / "bands.html";
+        std::ofstream(bands) << R"HTML(<!doctype html><title>Bands</title>
+            <style>
+              body {margin:0;height:1800px;background:repeating-linear-gradient(#e32c20,#1256dc 80px,#e32c20 160px)}
+              header {position:sticky;top:0;height:104px;background:white}
+            </style><body><span><header></header></span>)HTML";
+        app.navigateActiveTab("file://" + bands.string());
+        if (!until("Bands") || !originPainted(104)) return fail("Missing initial painted bands");
+        app.executeActiveTabJs("scrollTo(0,200)");
+        for (int i = 0; i < 30; ++i) draw();
+        app.executeActiveTabJs(R"JS((()=>{
+            let step = 0;
+            function move() {
+                scrollTo(0, 200 + 5 * (64 - Math.abs(++step - 64)));
+                if (step < 128) requestAnimationFrame(move);
+                else document.title = 'Returned';
+            }
+            requestAnimationFrame(move);
+        })())JS");
+        int moves = 0, updates = 0, between = 0, advanced = 0;
+        float lastY = -1;
+        uint64_t lastRevision = 0;
+        std::array<uint8_t, 8> last{};
+        for (int i = 0; i < 500 && title() != "Returned"; ++i) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, .005, false);
+            app.tick(.01f);
+            DrawList frame;
+            app.buildDrawList(frame, renderer);
+            const auto& slot = app.activeWebSlotForTesting();
+            const float y = slot.viewport.y;
+            const auto revision = slot.frame.revision();
+            std::array<uint8_t, 8> sample{};
+            for (const auto& call : frame.images) {
+                if (call.image.width() != 2400 || call.image.height() != 104) continue;
+                const auto pixels = call.image.pixels();
+                for (int row = 0; row < 8; ++row)
+                    sample[row] = pixels[(size_t(6 + 12 * row) * 2400 + 600) * 4];
+            }
+            if (lastY >= 0 && lastY != y) {
+                ++moves;
+                updates += sample != last;
+                if (revision == lastRevision) {
+                    ++between;
+                    advanced += sample != last;
+                }
+            }
+            lastY = y;
+            lastRevision = revision;
+            last = sample;
+            std::this_thread::sleep_for(5ms);
+        }
+        std::cout << "Toolbar changed on " << updates << "/" << moves << " scroll draws, "
+                  << advanced << "/" << between << " between snapshots\n";
+        if (title() != "Returned" || moves < 10 || updates * 10 < moves * 9 ||
+            (between >= 5 && advanced * 10 < between * 9))
+            return fail("Toolbar stalled between native snapshots");
+        return 0;
+    }
+
     if (const auto* mode = std::getenv("SAFARIUM_TEST_NATIVE_GESTURES"); mode && std::string_view(mode) == "history") {
         // History can commit while an SPA still paints the departing view. A
         // progress strip and an updated URL do not mean the destination is ready.
@@ -6896,7 +7259,94 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
                 return fail("Swipe did not hand off to the updated SPA view");
             }
         }
+        // Traverse more pages than the decoded cache can retain. Both
+        // directions must recover the original capture at display resolution.
+        auto pageName = [](int n) { return "viewport-" + std::to_string(n); };
+        auto settled = [&](int n) {
+            if (!until(pageName(n).c_str())) return false;
+            for (int i = 0; i < 90; ++i) {
+                draw();
+                const auto& slot = app.activeWebSlotForTesting();
+                if (!slot.reloadHold && slot.entryId && slot.frame.width() == 2400 &&
+                    slot.frame.height() >= 1496 && i >= 12) return true;
+            }
+            return false;
+        };
+        for (int i = 0; i < 6; ++i) {
+            auto path = dir / (pageName(i) + ".html");
+            std::ofstream(path) << "<!doctype html><title>" << pageName(i)
+                << "</title><style>body{margin:0;height:2200px;background:linear-gradient(90deg,rgb("
+                << (25 + i * 38) << ",60,90),#00f)}</style>";
+            app.navigateActiveTab("file://" + path.string());
+            if (!settled(i)) return fail("Full-size navigation fixture did not settle");
+        }
+        int current = 5;
+        for (int sign : {1, -1}) {
+            for (int i = 0; i < 5; ++i) {
+                current -= sign;
+                gesture(InputEvent::Scroll, ScrollPhase::Began, sign * 65);
+                gesture(InputEvent::Scroll, ScrollPhase::Changed, sign * 640);
+                const auto drag = drawFrame();
+                bool found = false;
+                for (const auto& cmd : drag.images) {
+                    if (cmd.style.layer != ImageLayer::Backdrop || cmd.frame.h < 600 || cmd.frame.w < 1199) continue;
+                    if (cmd.image.width() < 2400 || cmd.image.height() < 1496 ||
+                        cmd.frame.w * 2 > cmd.image.width() + .01f || cmd.frame.h * 2 > cmd.image.height() + .01f)
+                        return fail("History gesture enlarged a reduced-resolution capture");
+                    if (std::abs(cmd.frame.x * 2 - std::round(cmd.frame.x * 2)) > .001f)
+                        return fail("History preview moved by fractional device pixels");
+                    std::vector<uint8_t> row;
+                    if (cmd.image.readTopRowsRGBA(1, row) && !row.empty() &&
+                        std::abs(int(row[0]) - (25 + current * 38)) < 10) found = true;
+                }
+                if (!found) {
+                    std::cerr << "Missing original capture for " << pageName(current) << '\n';
+                    return fail("Back or Forward showed the wrong entry or no preview");
+                }
+                gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+                if (!settled(current)) return fail("History traversal did not restore the live page");
+            }
+        }
         return 0;
+    }
+
+    // A translation glyph remains on screen while language detection is
+    // reset. Check both its fade and a window losing focus mid-transition.
+    {
+        BrowserToolbar bar;
+        bar.tabs.assign(6, {"Site", "https://wikiversity.org/"});
+        bar.selected = 5;
+        ElementContext context{};
+        context.vpH = 800;
+        bool checked = false;
+        for (int width : {950, 1100, 1200, 1450}) {
+            context.vpW = width;
+            bar.layout(width, 800);
+            for (bool enabled : {true, false}) {
+                bar.setTranslateState(enabled, false);
+                for (int i = 0; i < 18; ++i) {
+                    context.windowActive = (i % 2) == 0;
+                    bar.pageLoading = i < 6;
+                    bar.tick(.016f);
+                    DrawList frame;
+                    bar.draw(context, frame, renderer);
+                    float x = 0, end = 0;
+                    bool full = false;
+                    for (const auto& text : frame.texts) {
+                        if (text.text == "sf:translate") x = text.x;
+                        if (text.text.starts_with("wiki")) {
+                            end = text.x + renderer.measureTextWidth(text.text, 13, FontWeight::Regular);
+                            full = text.text == "wikiversity.org";
+                        }
+                    }
+                    if (!x || !end) continue;
+                    checked = true;
+                    if (end > x - 13.f) return fail("Domain overlapped the translation icon during navigation");
+                    if (bar.tabRect(5).w >= 210 && !full) return fail("Domain truncated despite available space");
+                }
+            }
+        }
+        if (!checked) return fail("Missing compact translation fixture");
     }
 
     for (auto name : {"previous", "loading"}) {
@@ -6941,6 +7391,225 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
     if (title() != "running" || draw().w != 1200) return fail("Elastic zoom resized the layout viewport");
     app.executeActiveTabJs("document.title = Math.abs(scrollY - 400) <= 1 ? 'stable' : 'shifted ' + scrollY;");
     if (!until("stable")) return fail("Elastic zoom shifted the page");
+
+    // Hold a scrolled opener in the background until only its thumbnail
+    // remains. The close gesture must bridge to a full-size, live child.
+    const auto child = dir / "child.html";
+    std::ofstream(child) << R"HTML(<!doctype html><title>child</title>
+        <style>body{margin:0;height:4000px;background:linear-gradient(90deg,#13f,#fa1)}</style>)HTML";
+    app.openBackgroundTab("file://" + child.string());
+    for (int i = 0; i < 240 && !app.hasTabThumbnail(1); ++i) draw();
+    if (!app.hasTabThumbnail(1)) return fail("No background thumbnail");
+    app.selectTab(1);
+    if (!until("child")) return fail("Background tab did not activate");
+    auto waitScale = [&](float low, float high) {
+        for (int i = 0; i < 120; ++i) {
+            draw();
+            const auto& slot = app.activeWebSlotForTesting();
+            if (!slot.metricsRequestInFlight &&
+                slot.viewport.hasInnerMetrics && slot.viewportScale >= low && slot.viewportScale <= high &&
+                slot.frame.width() == 2400 && !slot.viewport.pinching) return true;
+        }
+        const auto& slot = app.activeWebSlotForTesting();
+        std::cerr << "Scale " << slot.viewportScale << " inFlight " << slot.metricsRequestInFlight
+                  << " inner " << slot.viewport.hasInnerMetrics << " pinching " << slot.viewport.pinching
+                  << " frame " << slot.frame.width() << '\n';
+        return false;
+    };
+    if (!waitScale(1, 1)) return fail("Activated thumbnail did not recover full resolution");
+    // A warm switch must expose the selected native child on the first
+    // frame, even when no new screenshot has arrived from the renderer.
+    for (int i = 0; i < 6; ++i) {
+        app.selectTab(i % 2);
+        DrawList first;
+        app.buildDrawList(first, renderer);
+        if (first.underlayPunchoutRect.w != 1200 || app.activeWebSlotForTesting().reloadHoldFrame)
+            return fail("Warm tab switch replaced the live child with a preview");
+        if (!until(i % 2 ? "child" : "stable")) return fail("Wrong page after tab switch");
+    }
+    if (!waitScale(1, 1)) return fail("Tab cycling lost full resolution");
+    // The renderer can keep sending scroll metrics at the old scale. The
+    // browser still zooms the live child. Neither history nor overview owns
+    // the next two-finger gesture until the child really returns to 1x.
+    app.executeActiveTabJs(R"JS(
+        window.viewportDescriptor = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+        window.realViewport = window.visualViewport;
+        Object.defineProperty(window, 'visualViewport', {
+            configurable: true, value: {scale:1, offsetLeft:0, offsetTop:0}
+        });
+        document.title='delayed';
+    )JS");
+    if (!until("delayed")) return fail("Could not delay viewport reports");
+    gesture(InputEvent::Magnify, ScrollPhase::Began, .25f);
+    for (int i = 0; i < 3; ++i) gesture(InputEvent::Magnify, ScrollPhase::Changed, .25f);
+    gesture(InputEvent::Magnify, ScrollPhase::Ended, 0);
+    for (int i = 0; i < 25; ++i) draw();
+    app.executeActiveTabJs("document.title=realViewport.scale>2.3 ? 'zoomed' : 'scale '+realViewport.scale");
+    if (!until("zoomed")) return fail("Live child did not zoom");
+    if (!waitScale(2.3f, 2.6f)) return fail("Stale viewport hid live child zoom");
+    app.executeActiveTabJs("window.panStart=[realViewport.pageLeft,realViewport.pageTop]");
+    if (gesture(InputEvent::Scroll, ScrollPhase::Began, 160).w != 1200)
+        return fail("Pan with delayed telemetry started history");
+    gesture(InputEvent::Scroll, ScrollPhase::Changed, 50);
+    gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+    gesture(InputEvent::Scroll, ScrollPhase::Began, 0, -120);
+    gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, -60);
+    gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+    for (int i = 0; i < 15; ++i) draw();
+    app.executeActiveTabJs(R"JS(
+        document.title = realViewport.pageLeft < panStart[0]-5 && realViewport.pageTop > panStart[1]+5
+            ? 'panned' : JSON.stringify([panStart, realViewport.pageLeft, realViewport.pageTop]);
+    )JS");
+    if (!until("panned")) return fail("Zoomed viewport did not pan on both axes");
+    gesture(InputEvent::Magnify, ScrollPhase::Began, 0);
+    if (gesture(InputEvent::Magnify, ScrollPhase::Changed, -.1f).w != 1200)
+        return fail("A zoomed page entered overview");
+    gesture(InputEvent::Magnify, ScrollPhase::Ended, 0);
+    if (!waitScale(2.1f, 2.3f)) return fail("Second pinch did not reduce live zoom");
+    gesture(InputEvent::Magnify, ScrollPhase::Began, -.5f);
+    gesture(InputEvent::Magnify, ScrollPhase::Changed, -.25f);
+    gesture(InputEvent::Magnify, ScrollPhase::Ended, 0);
+    if (!waitScale(1, 1)) return fail("Could not zoom back out with delayed telemetry");
+
+    // A zoom can also originate in Chromium, without native pinch deltas.
+    // First contact has to recover the correct scale before swipe routing.
+    auto contacts = [&](int count) {
+        auto e = InputEvent::signal(InputEvent::GestureContacts);
+        e.x = 630; e.y = 590; e.precise = true;
+        e.contactSource = GestureContactSource::PhysicalIndirect;
+        e.contactCount = count;
+        e.phase = count ? ScrollPhase::Began : ScrollPhase::Ended;
+        app.onInput(e);
+    };
+    app.activeWebSlotForTesting().tab->setPageScale(2.5f);
+    for (int i = 0; i < 12; ++i) draw();
+    contacts(2);
+    if (!waitScale(2.49f, 2.51f)) return fail("First contact missed external zoom");
+    if (draw().w != 1200) return fail("External zoom retained the previous pinch spring");
+    if (gesture(InputEvent::Scroll, ScrollPhase::Began, 190).w != 1200)
+        return fail("External zoom started history");
+    gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+    contacts(0);
+    app.activeWebSlotForTesting().tab->setPageScale(1);
+    for (int i = 0; i < 12; ++i) draw();
+    contacts(2);
+    if (!waitScale(1, 1)) {
+        app.executeActiveTabJs("document.title='actual '+realViewport.scale");
+        for (int i = 0; i < 10; ++i) draw();
+        std::cerr << title() << '\n';
+        return fail("First contact missed external reset");
+    }
+    contacts(0);
+    app.executeActiveTabJs(R"JS(
+        if (viewportDescriptor) Object.defineProperty(window, 'visualViewport', viewportDescriptor);
+        else delete window.visualViewport;
+        document.title = visualViewport.scale===1 ? 'child' : 'still zoomed';
+    )JS");
+    if (!until("child")) return fail("Live child remained magnified");
+    gesture(InputEvent::Magnify, ScrollPhase::Began, .12f);
+    gesture(InputEvent::Magnify, ScrollPhase::Ended, 0);
+    if (!waitScale(1.09f, 1.15f)) return fail("Single-sample native pinch lost its zoom");
+    gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 400);
+    gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 300);
+    gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+    if (draw().w != 1200 || app.isActiveWebLoading()) return fail("Zoomed pan started pull-to-refresh");
+    gesture(InputEvent::Scroll, ScrollPhase::Began, 220);
+    if (draw().w != 1200) return fail("Zoomed horizontal pan started a history swipe");
+    gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+    gesture(InputEvent::Magnify, ScrollPhase::Began, 0);
+    gesture(InputEvent::Magnify, ScrollPhase::Changed, -.21f);
+    gesture(InputEvent::Magnify, ScrollPhase::Ended, 0);
+    if (!waitScale(1, 1) || !until("child")) return fail("Pinch did not return to 1x");
+    app.executeActiveTabJs("document.title=(innerWidth===1200 && visualViewport.scale===1) ? 'sized' : 'shrunk'");
+    if (!until("sized")) return fail("Thumbnail capture or pinch changed the layout viewport");
+    gesture(InputEvent::Scroll, ScrollPhase::Began, 80);
+    gesture(InputEvent::Scroll, ScrollPhase::Changed, 650);
+    for (int i = 0; i < 8; ++i) {
+        const auto preview = drawFrame();
+        if (preview.underlayPunchoutRect.x < 600 ||
+            std::none_of(preview.images.begin(), preview.images.end(), [](const auto& cmd) {
+                return cmd.style.layer == ImageLayer::Backdrop && cmd.image.width() == 2400 &&
+                    cmd.frame.h > 600 && cmd.style.clipRect.z > 500;
+            })) return fail("Swipe used an overview thumbnail or replaced the moving live child");
+    }
+    gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+    bool sawCover = false, resumed = false;
+    for (int i = 0; i < 150; ++i) {
+        const auto frame = drawFrame();
+        if (app.toolbar().tabs.size() != 1) continue;
+        if (frame.underlayPunchoutRect.w > 0) {
+            if (!sawCover || frame.underlayPunchoutRect.w != 1200) return fail("Premature opener reveal");
+            resumed = true;
+            break;
+        }
+        if (std::none_of(frame.images.begin(), frame.images.end(), [](const auto& cmd) {
+            return cmd.style.layer == ImageLayer::Backdrop && cmd.frame.w >= 1199 &&
+                cmd.frame.h > 600 && cmd.image.width() == 2400 && isMeaningfulThumbnailFrame(cmd.image);
+        })) return fail("Opener cover lost the display-resolution swipe image");
+        sawCover = true;
+    }
+    if (!resumed || !until("stable")) return fail("Opener stayed covered after the child closed");
+    gesture(InputEvent::Scroll, ScrollPhase::MomentumBegan, 40, -90);
+    gesture(InputEvent::Scroll, ScrollPhase::MomentumChanged, 20, -50);
+    gesture(InputEvent::Scroll, ScrollPhase::MomentumEnded, 0);
+    gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 36);
+    gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 36);
+    gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+    for (int i = 0; i < 20; ++i) draw();
+    app.executeActiveTabJs("document.title = scrollY > 300 && scrollY < 395 ? 'resumed' : 'offset ' + scrollY");
+    if (!until("resumed")) return fail("The first scroll after returning used the child position");
+    // Closing a normal blank tab has no swipe callback to provide a cover.
+    app.toolbar().newTab();
+    if (app.toolbar().tabs.size() != 2) return fail("New Tab did not open");
+    for (int i = 0; i < 15; ++i) draw();
+    app.closeTab(1);
+    DrawList firstReturn;
+    app.buildDrawList(firstReturn, renderer);
+    if (firstReturn.underlayPunchoutRect.w || std::none_of(firstReturn.images.begin(), firstReturn.images.end(),
+        [](const auto& cmd) {
+            return cmd.style.layer == ImageLayer::Backdrop && cmd.frame.w >= 1199 &&
+                cmd.frame.h > 600 && isMeaningfulThumbnailFrame(cmd.image);
+        })) return fail("Closing a blank tab did not cover the first frame");
+    if (!waitScale(1, 1) || draw().w != 1200 || !until("resumed"))
+        return fail("Closing a blank tab did not restore the full-size document");
+    app.navigateActiveTab("safarium://start");
+    for (int i = 0; i < 12; ++i) draw();
+    const auto startStyle = drawFrame().backdrop.style;
+    for (bool cancel : {true, false}) {
+        gesture(InputEvent::Scroll, ScrollPhase::Began, 48);
+        gesture(InputEvent::Scroll, ScrollPhase::Changed, 610);
+        const auto dragging = drawFrame();
+        if (dragging.backdrop.style != startStyle || dragging.underlayPunchoutRect.w)
+            return fail("Back from Start Page switched the window backdrop mid-gesture");
+        gesture(InputEvent::Scroll, cancel ? ScrollPhase::Cancelled : ScrollPhase::Ended, 0);
+        if (cancel) {
+            for (int i = 0; i < 24; ++i)
+                if (drawFrame().backdrop.style != startStyle) return fail("Cancelled Start Page gesture flashed");
+            if (!app.toolbar().tabs.at(0).address.empty()) return fail("Cancelled swipe left the Start Page");
+        }
+    }
+    if (!until("resumed")) return fail("Start Page did not return to the live document");
+
+    // Reuse a tab with an unrelated document still hidden under Start.
+    // The old document must never be exposed while the next one is blank.
+    const auto delayed = dir / "shell-return.html";
+    std::ofstream(delayed) << "<!doctype html><title>blank target</title><body></body>";
+    app.navigateActiveTab("safarium://start");
+    for (int i = 0; i < 8; ++i) draw();
+    app.navigateActiveTab("file://" + delayed.string());
+    int emptyPaints = 0;
+    for (int i = 0; i < 120 && emptyPaints < 6; ++i) {
+        const auto frame = drawFrame();
+        const auto& slot = app.activeWebSlotForTesting();
+        if (frame.underlayPunchoutRect.w || frame.backdrop.style != startStyle ||
+            std::any_of(frame.images.begin(), frame.images.end(), [](const auto& cmd) {
+                return cmd.style.layer == ImageLayer::Backdrop && cmd.image.width() == 2400 && cmd.frame.h > 600;
+            })) return fail("Start Page exposed the unrelated hidden document");
+        if (title() == "blank target" && slot.frame && !isMeaningfulThumbnailFrame(slot.frame)) ++emptyPaints;
+    }
+    if (emptyPaints < 6) return fail("Missing blank paints behind Start Page");
+    app.executeActiveTabJs("document.body.style.cssText='height:3000px;background:linear-gradient(red,blue)';document.title='fresh'");
+    if (!until("fresh", 110)) return fail("Start Page failed to hand off to the painted document");
 
     // A loading screen can disappear without a viewport or navigation event.
     app.executeActiveTabJs("scrollTo(0,0); document.body.style.background='linear-gradient(lime,green)';");
@@ -7025,6 +7694,72 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
     if (!app.onDragEntered(event, data) || !app.onDragPerformed(event, data) ||
         !until("previous") || app.toolbar().tabs.size() != count)
         return fail("Native page swallowed a file or opened it in a new tab");
+
+    // Start scrolling before the reload commits. The first moving frame and
+    // every frame through commit must show the live child, even if CEF has
+    // not supplied a new snapshot yet.
+    for (int i = 0; i < 20; ++i) draw();
+    auto reload = InputEvent::signal(InputEvent::KeyDown);
+    reload.cmd = true;
+    reload.ch = 'r';
+    app.onInput(reload);
+    DrawList covered;
+    app.buildDrawList(covered, renderer);
+    if (covered.underlayPunchoutRect.w) return fail("Missing reload cover before scrolling");
+    if (gesture(InputEvent::Scroll, ScrollPhase::Began, 0, -24).w != 1200)
+        return fail("Reload cover obscured the first scroll delta");
+    for (int i = 0; i < 24; ++i) {
+        if (gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, -12).w != 1200)
+            return fail("Reload restored a stale snapshot during scrolling");
+    }
+    gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
+    if (!until("previous")) return fail("Scrolled reload did not finish");
+    app.executeActiveTabJs("requestAnimationFrame(() => document.title = scrollY > 0 ? 'moved' : 'stuck')");
+    if (!until("moved")) return fail("Renderer lost scroll input across reload");
+
+    // A typed URL or favorite can replace the native child before OnLoadStart.
+    // Keep the next document empty until we have seen its blank snapshot.
+    const auto emptyPage = dir / "delayed-paint.html";
+    std::ofstream(emptyPage) << "<!doctype html><title>empty</title><body></body>";
+    app.toolbar().focusAddress();
+    for (int i = 0; i < 15; ++i) draw();
+    app.navigateActiveTab("file://" + emptyPage.string());
+    DrawList departing;
+    app.buildDrawList(departing, renderer);
+    if (departing.underlayPunchoutRect.w) return fail("Navigation exposed the child before commit");
+    int blankFrames = 0;
+    for (int i = 0; i < 150 && blankFrames < 5; ++i) {
+        const auto frame = drawFrame();
+        const auto& slot = app.activeWebSlotForTesting();
+        const bool covered = std::any_of(frame.images.begin(), frame.images.end(), [](const auto& img) {
+            return img.style.layer == ImageLayer::Backdrop && img.frame.w == 1200 &&
+                img.frame.h > 600 && isMeaningfulThumbnailFrame(img.image);
+        });
+        if (frame.underlayPunchoutRect.w || !covered)
+            return fail("Navigation flashed a blank frame before the first paint");
+        if (title() == "empty" && slot.frame && !isMeaningfulThumbnailFrame(slot.frame)) ++blankFrames;
+    }
+    if (blankFrames < 5) return fail("Missing blank destination snapshot");
+    app.executeActiveTabJs("document.body.style.background='linear-gradient(90deg,green,yellow)'; document.title='painted'");
+    if (!until("painted", 80)) return fail("Navigation did not reveal the painted destination");
+    app.navigateActiveTab("file://" + emptyPage.string() + "#anchor");
+    for (int i = 0; i < 10; ++i) {
+        if (!draw().w) return fail("Navigation covered a same-page anchor change");
+    }
+
+    app.navigateActiveTab("file://" + (dir / "previous.html").string());
+    auto pinch = InputEvent::signal(InputEvent::Magnify);
+    pinch.x = 630; pinch.y = 590; pinch.precise = true;
+    pinch.phase = ScrollPhase::Began;
+    app.onInput(pinch);
+    pinch.phase = ScrollPhase::Changed;
+    pinch.magnification = .08f;
+    app.onInput(pinch);
+    DrawList zooming;
+    app.buildDrawList(zooming, renderer);
+    if (!zooming.underlayPunchoutRect.w) return fail("Navigation obscured pinch input");
+    gesture(InputEvent::Magnify, ScrollPhase::Ended, 0);
+    if (!until("previous")) return fail("Pinched navigation did not finish");
     return 0;
 }
 
@@ -7186,6 +7921,18 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
         auto deadline = std::chrono::steady_clock::now() + 8s;
         while (std::chrono::steady_clock::now() < deadline) {
             app.tick(.01f);
+            // Chromium can report received bytes while the isolated test
+            // profile is still waiting for its first download permission.
+            DrawList frame;
+            app.buildDrawList(frame, renderer);
+            if (std::any_of(frame.texts.begin(), frame.texts.end(), [](const auto& label) {
+                return label.text.starts_with("Do you want to allow downloads on") &&
+                       label.text.find("127.0.0.1") != std::string::npos;
+            })) {
+                auto allow = InputEvent::signal(InputEvent::KeyDown);
+                allow.keyCode = KeyCode::Return;
+                app.onInput(allow);
+            }
             if (ready()) return true;
             std::this_thread::sleep_for(10ms);
         }
@@ -7573,10 +8320,228 @@ int exerciseUiFixes(SafariumApp& app, const fs::path& page, Renderer& renderer, 
     return 0;
 }
 
+static bool exerciseWindowHandleIsolation() {
+#ifdef __APPLE__
+    const int rc = runMacWindowTest([]() -> int {
+        const uintptr_t winA = createMacOffscreenTestWindow(900, 600);
+        const uintptr_t winB = createMacOffscreenTestWindow(900, 600);
+        if (!winA || !winB || winA == winB) {
+            destroyMacOffscreenTestWindow(winA);
+            destroyMacOffscreenTestWindow(winB);
+            return 1;
+        }
+        bool ok = true;
+        {
+            auto profile = std::make_shared<BrowserProfile>();
+            profile->nativeLifecycle = true;
+            SafariumApp appA(false, profile);
+            SafariumApp appB(false, profile);
+
+            // Unattached windows must never steal another window's handle via focusedTabWindow().
+            appA.tick(0.016f);
+            appA.onInput(InputEvent::signal(InputEvent::FocusGained));
+            appA.onInput(InputEvent::signal(InputEvent::MouseDown));
+            if (appA.nativeWindowHandleForTesting() != 0) ok = false;
+
+            auto attachTitle = [](SafariumApp& app, uintptr_t win) {
+                lg::detail::WindowAccess::attachWindowManagement(
+                    app,
+                    [](float, float, lg::WindowResizeOptions) { return false; },
+                    [win](const std::string& title) { setMacOffscreenTestWindowTitle(win, title); },
+                    [](bool) {});
+            };
+            attachTitle(appA, winA);
+            attachTitle(appB, winB);
+
+            // Resolving handles must bind each app strictly to its own OS window and restore its title.
+            appA.tick(0.016f);
+            appB.tick(0.016f);
+            if (appA.nativeWindowHandleForTesting() != winA) ok = false;
+            if (appB.nativeWindowHandleForTesting() != winB) ok = false;
+            if (macOffscreenTestWindowTitle(winA) != appA.windowConfig().title) ok = false;
+            if (macOffscreenTestWindowTitle(winB) != appB.windowConfig().title) ok = false;
+
+            // Subsequent focus/mouse input must never overwrite a bound handle.
+            appA.onInput(InputEvent::signal(InputEvent::FocusGained));
+            appA.onInput(InputEvent::signal(InputEvent::MouseDown));
+            if (appA.nativeWindowHandleForTesting() != winA) ok = false;
+
+            // Duplicate-ownership guard: a third app pointing at an already-owned window is rejected.
+            SafariumApp appDup(false, profile);
+            attachTitle(appDup, winA);
+            appDup.tick(0.016f);
+            if (appDup.nativeWindowHandleForTesting() != 0) ok = false;
+
+            // Closing a window clears its cached handle.
+            appA.onWindowClosed();
+            if (appA.nativeWindowHandleForTesting() != 0) ok = false;
+            appB.onWindowClosed();
+            appDup.onWindowClosed();
+        }
+        destroyMacOffscreenTestWindow(winA);
+        destroyMacOffscreenTestWindow(winB);
+        return ok ? 0 : 1;
+    });
+    return rc == 0;
+#else
+    return true;
+#endif
+}
+
+static bool exerciseDescribedEditorVisual(const fs::path& shotDir) {
+    fs::create_directories(shotDir);
+    SafariumApp app(false);
+    int rc = runHeadlessSession(app, 2, [&](Renderer& renderer) -> int {
+        app.setReducedMotion(false);
+        app.setViewport(1200, 800);
+        app.onInput(InputEvent::signal(InputEvent::FocusGained));
+        for (int i = 0; i < 20; ++i) app.tick(1.f / 60.f);
+
+        DescribedExtension plan;
+        plan.name = "Universal Video Looper";
+        plan.summary = "Universal Video Looper automatically loops HTML5 videos on any website you visit. You can easily toggle this behavior on or off using the extension's settings pop-up.";
+        plan.sites = {"www.timeanddate.com", "example.com"};
+        DescribedExtensionDraft draft(plan);
+        draft.allowedSites = {"www.timeanddate.com"};
+        app.openDescribedDraftForTesting(draft);
+
+        for (int i = 0; i < 40; ++i) app.tick(1.f / 60.f);
+        auto capture = [&](const std::string& filename) -> bool {
+            DrawList dl;
+            app.buildDrawList(dl, renderer);
+            dl.backdrop.viewportW = 1200.f;
+            dl.backdrop.viewportH = 800.f;
+            if (!renderer.renderImmediate(dl, true)) return false;
+            const auto path = (shotDir / filename).string();
+            return renderer.captureNextFrameToPNG(path) && renderer.renderImmediate(dl, true) && fs::exists(path);
+        };
+        if (!capture("editor_light.png")) return 1;
+
+        // Hover Delete button to confirm interactive glass state
+        InputEvent mv = InputEvent::signal(InputEvent::MouseMove);
+        mv.x = 448.f; mv.y = 608.f;
+        app.onInput(mv);
+        for (int i = 0; i < 20; ++i) app.tick(1.f / 60.f);
+        if (!capture("editor_light_hover_delete.png")) return 1;
+
+        // Dark mode capture
+        app.setDarkMode(true);
+        for (int i = 0; i < 45; ++i) app.tick(1.f / 60.f);
+        if (!capture("editor_dark.png")) return 1;
+        return 0;
+    });
+    return rc == 0;
+}
+
+static int exerciseSettingsPreviews(const fs::path& dir, const fs::path& shots) {
+    SafariumApp app(false);
+    const auto work = app.browserProfile()->profiles.createProfile("Work", "sf:briefcase.fill", 0, "Favorites");
+    fs::create_directories(dir / "fixture/_locales/en");
+    std::ofstream(dir / "fixture/manifest.json") << R"({"name":"Fixture","version":"1.0","manifest_version":3,
+        "commands":{"_execute_action":{"description":"__MSG_commandOpenPopup__","suggested_key":{"default":"Ctrl+Shift+Y"}},
+        "autofill-login":{"description":"__MSG_missing__","suggested_key":{"default":"Ctrl+Shift+L"}}}})";
+    std::ofstream(dir / "fixture/_locales/en/messages.json") << R"({"commandOpenPopup":{"message":"Open extension popup"}})";
+    if (!app.extensionStore().registerInstalled(std::string(32, 'a'), (dir / "fixture").string())) return 1;
+    std::shared_ptr<SafariumApp> prefs;
+    app.onOpenWindow = [&](std::shared_ptr<PlatformApp> child, WindowKind) {
+        prefs = std::static_pointer_cast<SafariumApp>(child);
+        prefs->recordedWindow.emplace();
+        return true;
+    };
+    app.setSettingsTab(11);
+    app.setSettingsSheetOpen(true);
+    if (!prefs) return 1;
+    if (!shots.empty()) fs::create_directories(shots);
+    return runHeadlessSession(*prefs, 2, [&](Renderer& renderer) {
+        prefs->setReducedMotion(true);
+        prefs->onInput(InputEvent::signal(InputEvent::FocusGained));
+        auto fail = [](const char* message) { std::cerr << message << '\n'; return 1; };
+        auto draw = [&](int height) {
+            prefs->setViewport(880, height);
+            for (int i = 0; i < 12; ++i) prefs->tick(1.f / 60);
+            DrawList frame;
+            prefs->buildDrawList(frame, renderer);
+            return frame;
+        };
+        auto capture = [&](const DrawList& dl, const char* name) {
+            if (shots.empty()) return true;
+            renderer.resize(int(dl.backdrop.viewportW * 2), int(dl.backdrop.viewportH * 2), 2);
+            return renderer.captureNextFrameToPNG((shots / name).string()) && renderer.renderImmediate(dl, true);
+        };
+        auto label = [](const DrawList& dl, const std::string& name) {
+            for (auto& t : dl.texts) if (t.text == name) return Vec2{t.x, t.y};
+            return Vec2{-1, -1};
+        };
+        auto click = [&](Vec2 point) {
+            for (auto type : {InputEvent::MouseDown, InputEvent::MouseUp}) {
+                auto ev = InputEvent::signal(type);
+                ev.x = point.x; ev.y = point.y;
+                prefs->onInput(ev);
+            }
+        };
+        click(label(draw(542), "Work"));
+        click(label(draw(542), "sf:ellipsis"));
+        auto picker = draw(542);
+        auto none = label(picker, "No Symbol");
+        if (none.y <= 0 || none.y + 26 > 542 || !capture(picker, "symbols.png"))
+            return fail("Profile picker did not fit in the settings window");
+        click(none);
+        if (!app.browserProfile()->profiles.find(work)->symbol.empty()) return fail("No Symbol was not clickable");
+        prefs->setSettingsTab(4);
+        auto extensions = draw(616);
+        if (label(extensions, "Open extension popup").x < 0 || label(extensions, "Autofill login").x < 0 ||
+            !capture(extensions, "shortcuts.png")) return fail("Missing resolved shortcuts");
+        prefs->setSettingsTab(6);
+        auto& settings = prefs->settingsStore().data();
+        settings.refractiveGlassToolbar = true;
+        for (int frost : {0, 24}) {
+            settings.refractiveGlassFrost = float(frost);
+            auto tabs = draw(676);
+            bool found = false;
+            for (const auto& glass : tabs.glassOverlay)
+                if (glass.shapes[0].hy == 8 && glass.shapes[0].cy == 297 && glass.blurMix == frost / 24.f) found = true;
+            if (!found || !capture(tabs, frost ? "frost.png" : "tabs.png")) return fail("Preview did not follow frost");
+        }
+        BrowserToolbar bar;
+        bar.tabs = {{"Example", "https://example.org", {}}};
+        ElementContext ctx{};
+        ctx.vpW = 660; ctx.vpH = 300;
+        DrawList cards;
+        cards.backdrop.viewportW = ctx.vpW;
+        cards.backdrop.viewportH = ctx.vpH;
+        cards.backdropRects.push_back(makeRectCmd(ctx, {0, 0, 660, 300}, 0, Vec4::hex(0xdde2ef)));
+        for (int i : {0, 1}) {
+            bar.drawHoverPreview = [i](const auto& c, DrawList& dl, int, lg::Rect box) {
+                dl.uiOverlayRects.push_back(makeRectCmd(c, box, 18, Vec4::hex(i ? 0xf26b42 : 0x2394ed)));
+            };
+            bar.drawPreviewCard(ctx, cards, renderer, 0, {36.f + i*312, 38, 276, 224});
+            if (cards.overlayStarts.back().rects != cards.uiOverlayRects.size() - 2 ||
+                cards.glassOverlay.back().clipRect.w != 60) return fail("Preview footer did not sample the thumbnail");
+        }
+        return capture(cards, "cards.png") ? 0 : 1;
+    });
+}
+
 int main(int argc, char** argv) {
     safarium::configureUI();
     auto dir = fs::temp_directory_path() / ("SafariumLive-" + std::to_string(std::random_device{}()));
     if (!fs::create_directory(dir) || setenv("SAFARIUM_PROFILE_DIR", dir.c_str(), 1)) return 1;
+    if (argc >= 2 && std::string_view(argv[1]) == "--verify-settings-previews") {
+        const int result = exerciseSettingsPreviews(dir, argc >= 3 ? fs::path(argv[2]) : fs::path{});
+        fs::remove_all(dir);
+        return result;
+    }
+    if (argc >= 2 && std::string_view(argv[1]) == "--verify-described-editor") {
+        const fs::path shotDir = argc >= 3 ? fs::path(argv[2]) : (dir / "shots");
+        const bool ok = exerciseDescribedEditorVisual(shotDir);
+        fs::remove_all(dir);
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--verify-window-handles") {
+        const bool ok = exerciseWindowHandleIsolation();
+        fs::remove_all(dir);
+        return ok ? 0 : 1;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--toolbar-drags") {
         const bool ok = exerciseToolbarDrags(dir) && exerciseContentDrops(dir);
         fs::remove_all(dir);
@@ -7606,6 +8571,11 @@ int main(int argc, char** argv) {
     }
     if (!devToolsOnly && !exerciseAddressBar()) {
         std::cerr << "Address bar dispatch failed\n";
+        fs::remove_all(dir);
+        return 1;
+    }
+    if (!devToolsOnly && !exerciseWindowHandleIsolation()) {
+        std::cerr << "Window handle isolation failed\n";
         fs::remove_all(dir);
         return 1;
     }

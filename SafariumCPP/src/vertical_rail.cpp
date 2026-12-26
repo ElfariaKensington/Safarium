@@ -26,18 +26,6 @@ bool isStart(const BrowserTab& tab) {
     return tab.address.empty() || tab.address.starts_with("safarium://");
 }
 
-std::string previewDomain(const BrowserTab& tab) {
-    if (isStart(tab)) return "Favorites & Recently Viewed";
-    auto delimiter = tab.address.find("://");
-    if (delimiter == std::string::npos) return tab.address;
-    auto host = tab.address.substr(delimiter + 3);
-    host = host.substr(0, host.find_first_of("/?#"));
-    auto credentials = host.rfind('@');
-    if (credentials != std::string::npos) host.erase(0, credentials + 1);
-    if (host.starts_with("www.")) host.erase(0, 4);
-    return host.empty() ? tab.address : host;
-}
-
 } // namespace
 
 void VerticalRail::layout(Rect bounds, BrowserToolbar& toolbar) {
@@ -533,26 +521,9 @@ void VerticalRail::drawRow(const ElementContext& c, DrawList& out, const Browser
 void VerticalRail::drawPreview(const ElementContext& c, DrawList& out, Renderer& renderer, BrowserToolbar& toolbar) const {
     if (!previewEnabled_ || !previewAllowed_ || previewTab_ < 0 || previewTab_ >= int(toolbar.tabs.size()) ||
         previewFrame_.w <= 0 || previewFrame_.h <= 60) return;
-    Rect box = previewFrame_;
-    const auto& tab = toolbar.tabs[previewTab_];
     ElementContext preview = c;
     if (preview.blackBackdrop) preview.darkMode = false;
-    drawFloatingPanel(preview, out, box, toolbar.panelStyle);
-    if (toolbar.drawHoverPreview) toolbar.drawHoverPreview(preview, out, previewTab_, box);
-    else if (toolbar.drawDragPreview) toolbar.drawDragPreview(preview, out, previewTab_, {box.x, box.y, box.w, box.h - 60});
-    Rect footer{box.x, box.bottom() - 60, box.w, 60};
-    Vec4 fill = preview.darkMode ? Vec4::rgba(.13f, .135f, .15f, .62f) : Vec4::rgba(.98f, .985f, 1.f, .68f);
-    out.uiOverlayRects.push_back(makeRectCmd(preview, box, 18, fill, {}, 0, {}, 0, 0, clipRect(footer)));
-    out.uiOverlayRects.push_back(makeRectCmd(preview, {footer.x, footer.y, footer.w, .5f}, 0, toolbarInk(preview, .08f)));
-    out.uiOverlayRects.push_back(makeRectCmd(preview, box, 18, {}, toolbarInk(preview, .15f), .5f));
-    const auto domain = previewDomain(tab);
-    const std::string title = isStart(tab) ? "Start Page" : tab.title.empty() ? domain : tab.title;
-    const float right = count_ > 1 ? 44.f : 15.f;
-    const Vec4 clip{box.x + 15, footer.y, box.w - 15 - right, footer.h};
-    putTextCmd(preview, out, fitToolbarLabel(renderer, title, clip.z), clip.x, footer.y + 21,
-               13.5f, FontWeight::Medium, toolbarInk(preview, .95f), 0, 2, clip);
-    putTextCmd(preview, out, fitToolbarLabel(renderer, domain, clip.z), clip.x, footer.y + 39,
-               12, FontWeight::Regular, toolbarInk(preview, .58f), 0, 2, clip);
+    toolbar.drawPreviewCard(preview, out, renderer, previewTab_, previewFrame_, count_ > 1);
     if (count_ > 1) {
         auto close = closePreviewRect();
         auto center = close.center();

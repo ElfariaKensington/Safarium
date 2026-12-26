@@ -21,6 +21,7 @@ struct TouchDiscovery {
 TouchDiscovery discoverTouchIcons(const std::string& html, const std::string& finalURL,
                                  const std::string& requestedURL = {});
 std::string discoverPageDescription(const std::string& html);
+std::vector<TouchCandidate> discoverPagePreviewImages(const std::string& html, const std::string& finalURL);
 std::vector<TouchCandidate> discoverTabFavicons(const std::string& html, const std::string& finalURL,
                                                const std::string& rootURL, bool* hasDeclared = nullptr);
 std::vector<TouchCandidate> manifestTouchIcons(const std::string& json, const std::string& manifestURL);

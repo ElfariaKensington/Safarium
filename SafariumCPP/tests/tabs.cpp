@@ -5,6 +5,9 @@
 #include "toolbar_rows_cases.hpp"
 #include "default_toolbar_reflection.hpp"
 #include "video_overlay_cases.hpp"
+#include "reader_mode.hpp"
+#include "pip_overlay_cases.hpp"
+#include "page_translate_cases.hpp"
 #include "swipe_navigation_cases.hpp"
 #include "page_pinch_cases.hpp"
 #include "pull_refresh_cases.hpp"
@@ -36,6 +39,8 @@ int main() {
     runTrackpadReplayTests();
     runToolbarRowsTests();
     runVideoOverlayTests();
+    runPipOverlayTests();
+    runPageTranslateTests();
     runWebsiteDataTests();
     runSwipeNavigationTests();
     using namespace lg;
@@ -287,7 +292,7 @@ int main() {
             check(frame.images.empty() && top.x == 1, "Default starts at the page color");
             reflection.stripChanged();
             draw(1, true);
-            check(top.x > .8f && top.x < 1 && fill.w > .66f && fill.w < .82f,
+            check(top.x > .8f && top.x < 1 && fill.w > .81f && fill.w < .84f,
                   "Default eases brightness and opacity together");
             check(frame.images.size() == 1, "Default eases local reflection changes");
             if (!frame.images.empty()) {
@@ -304,7 +309,7 @@ int main() {
             check(frame.images.empty() && top.x > .999f, "Default returns to the original strip at rest");
             reflection.reset();
             draw(hz/2 + 1, true);
-            check(frame.images.empty() && !top.x && fill.w == .82f,
+            check(frame.images.empty() && !top.x && fill.w == .84f,
                   "Returning from Glass starts fresh with the current colors");
             reflection.stripChanged();
             reflection.update(float(hz/2 + 2) / hz, top, {}, {0, 0, 16, 8}, frame);
@@ -328,7 +333,7 @@ int main() {
         for (int i = 1; i <= 40; ++i) {
             video.beginDocument(1);
             sample(i * .05f, i % 2 ? .44f : .49f);
-            check(!video.dark() && video.fill().w < .67f, "Small video luminance changes preserve toolbar contrast");
+            check(!video.dark() && video.fill().w < .82f, "Small video luminance changes preserve toolbar contrast");
         }
         check(sample(3.f, 0.f) > .25f, "A paint arriving after idle still fades");
         for (int i = 1; i <= 20; ++i) sample(3.f + i / 60.f, 0.f);
@@ -495,6 +500,43 @@ int main() {
         check(progress.loadingProgressOpacity()==0, "Completion fades the bar");
         progress.updateLoadingProgress(2, .62f, true, "https://example.org/");
         check(progress.loadingProgressFraction()>.619f && progress.pageLoading, "Selecting an already loading tab resumes its progress");
+        auto countProgressSlices = [](const DrawList& dl) {
+            int slices = 0;
+            for (const auto& r : dl.uiMainRects) {
+                if (std::abs(r.h - 0.5f) < 0.01f && r.fillColor.z > 0.7f && r.fillColor.w > 0.05f) ++slices;
+            }
+            return slices;
+        };
+        Renderer renderer;
+        for (const char* layoutMode : {"compact", "separate"}) {
+            progress.tabLayout = layoutMode;
+            progress.tabs = {{"Example", "https://example.org/", {}}};
+            progress.selected = 0;
+            progress.layout(900, 52);
+            progress.updateLoadingProgress(2, .62f, true, "https://example.org/");
+            progress.tick(.20f);
+            ElementContext ctx{};
+            ctx.windowActive = true;
+            DrawList dlNotEditing;
+            progress.draw(ctx, dlNotEditing, renderer);
+            check(countProgressSlices(dlNotEditing) == 5,
+                  "Loading progress bar renders while not editing");
+            progress.focusAddress();
+            progress.tick(.25f);
+            DrawList dlEditing;
+            progress.draw(ctx, dlEditing, renderer);
+            check(progress.editing() && countProgressSlices(dlEditing) == 0,
+                  "Loading progress bar hides while editing");
+            InputEvent esc{};
+            esc.type = InputEvent::KeyDown;
+            esc.keyCode = KeyCode::Escape;
+            progress.input(esc);
+            progress.tick(.25f);
+            DrawList dlAfterEdit;
+            progress.draw(ctx, dlAfterEdit, renderer);
+            check(!progress.editing() && countProgressSlices(dlAfterEdit) == 5,
+                  "Loading progress bar reappears when editing ends while still loading");
+        }
         progress.updateLoadingProgress(0, 1.f, false, {});
         check(progress.loadingProgressOpacity()==0 && !progress.pageLoading, "Start Page hides progress");
     }
@@ -2547,6 +2589,12 @@ int main() {
                         auto cNav = keeper.resolve(nextDarkSite, 2, 0.f, false, 14.0);
                         check(std::abs(cNav.r - nextDarkSite.r) < .001f,
                               "New navigation resets OverlayChromeKeeper and adopts new page color immediately");
+
+                        // Initial tab arrival while an overlay is already open seeds from underlying pageBackground.
+                        safarium::OverlayChromeKeeper freshOverlay;
+                        auto cOverlayInit = freshOverlay.resolve(darkScrim, 5, 0.f, true, 15.0, lightPage);
+                        check(std::abs(cOverlayInit.r - 1.f) < .001f && std::abs(cOverlayInit.g - 1.f) < .001f,
+                              "Initial overlay frame seeds toolbar color from underlying page background instead of dark scrim");
                     }
 
                     // 6) FullscreenZoom 1:1 parity with Swift FullscreenVideoZoom.swift:
@@ -2651,6 +2699,31 @@ int main() {
                             }
                             return nullptr;
                         };
+
+                        for (bool native : {false, true}) {
+                            hdrBar.nativeToolbarBackdrop = native;
+                            for (bool frosted : {false, true}) {
+                                ElementContext dark{};
+                                dark.vpW = 1120; dark.vpH = 760;
+                                dark.windowActive = dark.darkMode = true;
+                                dark.frostedToolbar = frosted;
+                                DrawList list;
+                                hdrBar.draw(dark, list, dummy);
+                                const auto center = hdrBar.tabRect(0).center();
+                                const auto tab = std::find_if(list.glassMain.begin(), list.glassMain.end(),
+                                    [center](const auto& g) {
+                                        return g.shapeCount == 1 && g.tabContact > 0.f &&
+                                               std::abs(g.shapes[0].cx - center.x) < 1.f &&
+                                               std::abs(g.shapes[0].cy - center.y) < 1.f;
+                                    });
+                                check(tab != list.glassMain.end() && tab->fillColor.x == 0.f &&
+                                      tab->fillColor.y == 0.f && tab->fillColor.z == 0.f &&
+                                      tab->faceBlack == 0.f && tab->rimHighlightAmount > 0.f &&
+                                      tab->faceWhite * (1.f - tab->fillColor.w) >= .8f,
+                                      "Dark web tab retains a glass rim and transmits page color without gray lift");
+                            }
+                        }
+                        hdrBar.nativeToolbarBackdrop = false;
 
                         // Default (Frosted) Mode on HDR display
                         ElementContext defCtx{};
@@ -2839,6 +2912,64 @@ int main() {
                               gpDL.glassOverlay.back().shapes[0].stretchX > 1.0f &&
                               gpDL.glassOverlay.back().shapes[0].cx > gpRect.center().x,
                               "GlassPress applies elastic drag offset and stretch to glass capsule buttons");
+
+                        // 10) Reader mode URL eligibility, fragment normalization, scripts, and active toolbar badge.
+                        check(safarium::readerEligibleUrl("https://en.wikipedia.org/wiki/Father") &&
+                              safarium::readerEligibleUrl("http://127.0.0.1:8080/article") &&
+                              !safarium::readerEligibleUrl("safarium://start") &&
+                              !safarium::readerEligibleUrl("chrome-extension://abc/index.html") &&
+                              !safarium::readerEligibleUrl("about:blank") &&
+                              !safarium::readerEligibleUrl(""),
+                              "Reader eligibility accepts http/https documents and rejects internal URLs");
+                        check(safarium::readerDocumentUrlKey("https://example.org/post#section-2") == "https://example.org/post" &&
+                              safarium::readerDocumentUrlKey("https://example.org/post") == "https://example.org/post",
+                              "Reader document key strips in-page hash fragments");
+                        const auto availJs = safarium::readerAvailabilityScript();
+                        const auto enterJs = safarium::readerEnterScript("", false, false, "sepia", "georgia");
+                        const auto exitJs = safarium::readerExitScript(false);
+                        const auto themeJs = safarium::readerSetThemeScript("sepia");
+                        const auto fontJs = safarium::readerSetFontScript("georgia");
+                        const auto darkJs = safarium::readerDarkModeSyncScript(true);
+                        check(availJs.find("findReaderCandidate") != std::string::npos &&
+                              enterJs.find("translate3d(0,calc(100vh + 48px),0)") != std::string::npos &&
+                              enterJs.find("sr-open") != std::string::npos &&
+                              enterJs.find("safarium-reader-controls") == std::string::npos &&
+                              exitJs.find("sr-exiting") != std::string::npos &&
+                              exitJs.find("transitionend") != std::string::npos &&
+                              themeJs.find("__safariumReaderSetTheme('sepia')") != std::string::npos &&
+                              fontJs.find("__safariumReaderSetFont('georgia')") != std::string::npos &&
+                              darkJs.find("__safariumReaderSetDark(true)") != std::string::npos,
+                              "Reader mode scripts include availability finder, slide transitions, no floating HTML bar, and popover theme/font setters");
+
+                        BrowserToolbar readerBar;
+                        readerBar.tabs = {{"Father", "https://en.wikipedia.org/wiki/Father"}};
+                        readerBar.selected = 0;
+                        readerBar.layout(1000, 700);
+                        readerBar.showReaderAvailableHint(0);
+                        readerBar.tick(0.35f);
+                        check(readerBar.readerAvailableHintAlpha(0) > 0.99f,
+                              "Reader Available hint reaches full opacity after fade-in");
+                        ElementContext readerCtx{};
+                        readerCtx.vpW = 1000; readerCtx.vpH = 700; readerCtx.windowActive = true;
+                        DrawList hintDL;
+                        readerBar.draw(readerCtx, hintDL, dummy);
+                        bool sawReaderHintText = false;
+                        for (const auto& tc : hintDL.texts) {
+                            if (tc.text == "Reader Available") sawReaderHintText = true;
+                        }
+                        check(sawReaderHintText, "Address bar draws 'Reader Available' announcement when Reader becomes available");
+                        readerBar.tick(2.2f);
+                        check(readerBar.readerAvailableHintAlpha(0) == 0.f,
+                              "Reader Available announcement fades back out after ~2.35s");
+
+                        readerBar.tabs[0].readerActive = true;
+                        DrawList readerDL;
+                        readerBar.draw(readerCtx, readerDL, dummy);
+                        bool sawRightCap = false;
+                        for (const auto& rc : readerDL.uiMainRects) {
+                            if (rc.clipRect.w > 20.f && rc.clipRect.w <= 40.f && rc.fillColor.w > 0.8f) sawRightCap = true;
+                        }
+                        check(sawRightCap, "Active Reader mode draws the right-end gray Reader cap in the address pill");
                     }
                 }
             }

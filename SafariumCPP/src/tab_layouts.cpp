@@ -198,8 +198,7 @@ bool SafariumApp::tabSettingsInput(const InputEvent& ev, const ElementContext& c
                     sd.refractiveGlassToolbar = enableGlass;
                     settingsStore_.save();
                     wakeToolbarWindows();
-                    displayedSettingsPane_ = -1;
-                    syncSettingsWindowPane();
+                    syncSettingsWindowHeight();
                 }
             }
             return true;
@@ -237,91 +236,93 @@ void SafariumApp::drawTabSettings(const ElementContext& c, DrawList& dl, const T
     label(218.f, "Tab layout:");
     label(312.f, "Toolbar glass:");
 
-    // 1. Tab layout 3 preview cards (Separate / Compact / Vertical)
-    for (int i = 0; i < 3; ++i) {
-        Rect card = layoutCardRect(sh, i);
-        Rect box{card.x, card.y, card.w, 62.f};
-        bool active = sd.tabLayout == layouts[i];
-        bool pressed = settingsUI_.tabCardPressed == i && card.contains(c.mouse);
-        Vec4 borderCol = active ? tc.accentBlue : Vec4::rgba(tc.separator.x, tc.separator.y, tc.separator.z, .65f);
-        float borderW = active ? 2.5f : .75f;
+    // Paint all five miniatures in the same passes. The glass samples the
+    // completed artwork, then the address pills sample the finished toolbars.
+    struct Preview {
+        Rect card;
+        const char* name;
+        bool selected, pressed, refractive;
+        int layout;
+        Rect box() const { return {card.x, card.y, card.w, 62.f}; }
+        Rect window() const { return {card.x + 7.f, card.y + 9.f, card.w - 14.f, 46.f}; }
+    };
+    Preview previews[5];
+    for (int i = 0; i < 3; ++i)
+        previews[i] = {layoutCardRect(sh, i), names[i], sd.tabLayout == layouts[i],
+                       settingsUI_.tabCardPressed == i, sd.refractiveGlassToolbar, i};
+    for (int i = 0; i < 2; ++i)
+        previews[3+i] = {glassCardRect(sh, i), glassNames[i], (i == 1) == sd.refractiveGlassToolbar,
+                         settingsUI_.glassCardPressed == i, i == 1, 1};
 
-        // Miniature wallpaper gradient backdrop
-        const Vec4 cardClip{box.x + 1.f, box.y + 1.f, box.w - 2.f, box.h - 2.f};
-        fill(box, 10.f, Vec4::hex(0x405c8f));
-        fill({box.x, box.y + 30.f, box.w, 32.f}, 9.f, Vec4::hex(0xad8070, .92f), {}, 0.f, cardClip);
-        // Miniature Safari window (clamped cleanly inside card bounds)
-        Rect mini{box.x + 7.f, box.y + 10.f, box.w - 11.f, box.h - 11.f};
-        fill(mini, 6.f, Vec4::hex(0xf5f5f5, .96f), {}, 0.f, cardClip);
-        const unsigned int dots[] = {0xff6058, 0xffbd44, 0x28c840};
-        for (int d = 0; d < 3; ++d) fill({mini.x + 5.f + float(d) * 6.5f, mini.y + 7.f, 4.f, 4.f}, 2.f, Vec4::hex(dots[d], .9f), {}, 0.f, cardClip);
-
-        if (i == 0) {
-            // Separate: address pill + tab strip + page area
-            fill({mini.center().x - 13.f, mini.y + 5.f, 36.f, 7.f}, 3.5f, Vec4::hex(0xffffff), Vec4::rgba(0, 0, 0, .14f), .5f, cardClip);
-            fill({mini.x, mini.y + 16.f, mini.w, 8.f}, 0.f, Vec4::rgba(0, 0, 0, .06f), {}, 0.f, cardClip);
-            fill({mini.x, mini.y + 24.f, mini.w, mini.h - 24.f}, 0.f, Vec4::hex(0xffffff), {}, 0.f, cardClip);
-        } else if (i == 1) {
-            // Compact: single pill + page area
-            fill({mini.center().x - 15.f, mini.y + 5.f, 42.f, 8.f}, 3.5f, Vec4::hex(0xffffff), Vec4::rgba(0, 0, 0, .14f), .5f, cardClip);
-            fill({mini.x, mini.y + 18.f, mini.w, mini.h - 18.f}, 0.f, Vec4::hex(0xffffff), {}, 0.f, cardClip);
-        } else {
-            // Vertical: left sidebar + pill + page area
-            fill({mini.x, mini.y, 24.f, mini.h}, 4.f, Vec4::hex(0xe6e6e6), {}, 0.f, cardClip);
-            for (int d = 0; d < 3; ++d) fill({mini.x + 5.f + float(d) * 6.5f, mini.y + 7.f, 4.f, 4.f}, 2.f, Vec4::hex(dots[d], .9f), {}, 0.f, cardClip);
-            fill({mini.x + 30.f, mini.y + 5.f, mini.w - 36.f, 7.f}, 3.5f, Vec4::hex(0xffffff), Vec4::rgba(0, 0, 0, .14f), .5f, cardClip);
-            fill({mini.x + 24.f, mini.y + 16.f, mini.w - 24.f, mini.h - 16.f}, 0.f, Vec4::hex(0xffffff), {}, 0.f, cardClip);
+    const auto paper = Vec4::hex(c.darkMode ? 0x252529 : 0xffffff);
+    const auto ink = toolbarInk(c, .22f);
+    for (const auto& p : previews) {
+        const auto box = p.box(), win = p.window();
+        fill(box, 10.f, Vec4::hex(c.darkMode ? 0x293055 : 0x8197cf));
+        fill({box.x, box.y+28, box.w, 34}, 10, Vec4::hex(c.darkMode ? 0x5c416d : 0xf2ac94));
+        fill(win, 6, paper, Vec4::hex(0, .16f), .5f);
+        const float left = win.x + (p.layout == 2 ? 21 : 0);
+        const float top = win.y + (p.layout == 0 ? 24 : 16);
+        if (p.layout == 0) {
+            fill({left, top-8, win.w, 8}, 0, toolbarInk(c, .09f));
+            fill({left+2, top-7, 24, 6}, 3, paper);
+            fill({left+49, top-6, 1, 4}, 0, ink);
+        } else if (p.layout == 2) {
+            fill({win.x, win.y, 20, win.h}, 6, toolbarInk(c, .10f));
+            for (int row = 0; row < 3; ++row)
+                fill({win.x+3, win.y+16+row*9, 14, 6}, 3, row == 0 ? tc.accentBlue : ink);
         }
-        if (pressed) fill(box, 10.f, Vec4::rgba(0, 0, 0, .12f));
-        fill(box, 10.f, {}, borderCol, borderW);
-
-        putTextCmd(c, dl, names[i], card.center().x, box.bottom() + 13.f, 12.f,
-                   active ? FontWeight::Semibold : FontWeight::Regular,
-                   active ? tc.textPrimary : tc.textSecondary, 1, 2);
+        const Rect hero{left, p.refractive ? win.y : top, win.right()-left, win.bottom()-12-(p.refractive ? win.y : top)};
+        fill(hero, p.refractive ? 5 : 0, Vec4::hex(0x2389d5));
+        fill({hero.right()-26, hero.y, 26, hero.h}, p.refractive ? 5 : 0, Vec4::hex(0xf47654));
+        fill({hero.right()-20, hero.y+2, 9, 9}, 4.5f, Vec4::hex(0xffdd7a));
+        fill({left+5, win.bottom()-9, 24, 2}, 1, ink);
+        fill({left+5, win.bottom()-5, 16, 1.5f}, .75f, ink);
     }
-
-    // 2. Toolbar glass 2 preview cards (Default / Liquid Glass — exact Swift lines 3256-3410)
-    for (int i = 0; i < 2; ++i) {
-        Rect card = glassCardRect(sh, i);
-        Rect box{card.x, card.y, card.w, 62.f};
-        bool active = (i == 1) == sd.refractiveGlassToolbar;
-        bool pressed = settingsUI_.glassCardPressed == i && card.contains(c.mouse);
-        Vec4 borderCol = active ? tc.accentBlue : Vec4::rgba(tc.separator.x, tc.separator.y, tc.separator.z, .65f);
-        float borderW = active ? 2.5f : .75f;
-
-        const Vec4 cardClip{box.x + 1.f, box.y + 1.f, box.w - 2.f, box.h - 2.f};
-        fill(box, 10.f, Vec4::hex(0x405c8f));
-        fill({box.x, box.y + 30.f, box.w, 32.f}, 9.f, Vec4::hex(0xad8070, .92f), {}, 0.f, cardClip);
-        Rect mini{box.x + 7.f, box.y + 10.f, box.w - 11.f, box.h - 11.f};
-        fill(mini, 6.f, Vec4::hex(0xf5f5f5, .96f), {}, 0.f, cardClip);
-        const unsigned int dots[] = {0xff6058, 0xffbd44, 0x28c840};
-
-        if (i == 0) {
-            // Default opaque toolbar separated by hairline from colorful hero
-            fill({mini.x, mini.y + 18.f, mini.w, 1.f}, 0.f, Vec4::rgba(0, 0, 0, .12f), {}, 0.f, cardClip);
-            fill({mini.x, mini.y + 19.f, mini.w, 20.f}, 0.f, Vec4::hex(0x389edb), {}, 0.f, cardClip);
-            fill({mini.x + mini.w * .55f, mini.y + 19.f, mini.w * .45f, 20.f}, 0.f, Vec4::hex(0xeb7047, .85f), {}, 0.f, cardClip);
-            fill({mini.x, mini.y + 39.f, mini.w, mini.h - 39.f}, 0.f, Vec4::hex(0xffffff), {}, 0.f, cardClip);
-            for (int d = 0; d < 3; ++d) fill({mini.x + 5.f + float(d) * 6.5f, mini.y + 7.f, 4.f, 4.f}, 2.f, Vec4::hex(dots[d], .9f), {}, 0.f, cardClip);
-            fill({mini.center().x - 15.f, mini.y + 5.f, 42.f, 8.f}, 3.5f, Vec4::hex(0xffffff), Vec4::rgba(0, 0, 0, .14f), .5f, cardClip);
-        } else {
-            // Liquid Glass: full-bleed vibrant hero behind translucent frosted glass toolbar
-            fill({mini.x, mini.y, mini.w, 34.f}, 5.f, Vec4::hex(0x2994e0), {}, 0.f, cardClip);
-            fill({mini.x + mini.w * .52f, mini.y, mini.w * .48f, 34.f}, 5.f, Vec4::hex(0xf06b42, .88f), {}, 0.f, cardClip);
-            fill({mini.right() - 24.f, mini.y + 6.f, 14.f, 14.f}, 7.f, Vec4::hex(0xffdb6b, .92f), {}, 0.f, cardClip);
-            fill({mini.x + 10.f, mini.y + 14.f, 36.f, 4.f}, 2.f, Vec4::rgba(.06f, .08f, .16f, .55f), {}, 0.f, cardClip);
-            fill({mini.x, mini.y + 34.f, mini.w, mini.h - 34.f}, 0.f, Vec4::hex(0xffffff), {}, 0.f, cardClip);
-            // Translucent glass toolbar overlay + specular top rim
-            fill({mini.x + 1.f, mini.y + 1.f, mini.w - 2.f, 18.f}, 5.f, Vec4::rgba(1, 1, 1, .34f), Vec4::rgba(1, 1, 1, .65f), .6f, cardClip);
-            for (int d = 0; d < 3; ++d) fill({mini.x + 5.f + float(d) * 6.5f, mini.y + 7.f, 4.f, 4.f}, 2.f, Vec4::hex(dots[d], .9f), {}, 0.f, cardClip);
-            fill({mini.center().x - 15.f, mini.y + 5.f, 42.f, 8.f}, 3.5f, Vec4::rgba(1, 1, 1, .36f), Vec4::rgba(1, 1, 1, .75f), .6f, cardClip);
+    ElementContext glassContext = c;
+    if (sd.disableToolbarGlassHDR) {
+        glassContext.hdrMaxHeadroom = glassContext.displayHeadroom = 1.f;
+        glassContext.hdrRestingExposure = 1.f;
+        glassContext.hdrRestingSheenOpacity = glassContext.hdrRestingRimStrength = 0.f;
+    }
+    {
+        DrawList::ScopedOverlayGroup group(dl, DrawList::OverlayLayer::Panel);
+        for (const auto& p : previews) {
+            if (!p.refractive) continue;
+            const auto win = p.window();
+            const float rail = p.layout == 2 ? 21.f : 0.f;
+            const Rect bar{win.x + rail, win.y, win.w - rail, 16};
+            auto surface = makeGlassCmd(glassContext, bar, 5, GlassVariant::Regular);
+            surface.blurMix = clampf(sd.refractiveGlassFrost / 24.f * c.optBlur, 0, 1);
+            surface.refractionHeight = 3.f * c.optBevel;
+            surface.refractionAmount = 3.f * c.optRefract;
+            surface.shadowAlpha = 0;
+            surface.fillColor = Vec4::hex(c.darkMode ? 0x19191d : 0xffffff, .16f);
+            dl.glassOverlay.push_back(surface);
         }
-        if (pressed) fill(box, 10.f, Vec4::rgba(0, 0, 0, .12f));
-        fill(box, 10.f, {}, borderCol, borderW);
-
-        putTextCmd(c, dl, glassNames[i], card.center().x, box.bottom() + 13.f, 12.f,
-                   active ? FontWeight::Semibold : FontWeight::Regular,
-                   active ? tc.textPrimary : tc.textSecondary, 1, 2);
+        dl.beginOverlayGroup();
+        for (const auto& p : previews) {
+            const auto box = p.box(), win = p.window();
+            const bool hover = p.card.contains(c.mouse);
+            const Rect pill{win.x+25, win.y+4, win.w-32, 8};
+            auto lens = makeTabGlassCmd(p.refractive ? glassContext : c, pill, 1.f);
+            lens.shapes[0].radius = 4;
+            lens.shadowBlur = 2;
+            lens.shadowOffsetY = 1;
+            lens.refractionHeight = 2;
+            lens.refractionAmount = 2 * c.optRefract;
+            lens.hoverAmount = hover ? 1 : 0;
+            lens.pressAmount = hover && p.pressed ? 1 : 0;
+            dl.glassOverlay.push_back(lens);
+            constexpr unsigned dots[] = {0xff6058, 0xffbd44, 0x28c840};
+            for (int d = 0; d < 3; ++d)
+                fill({win.x+3+d*5.5f, win.y+6, 4, 4}, 2, Vec4::hex(dots[d]));
+            if (hover && p.pressed) fill(box, 10, Vec4::hex(0, .12f));
+            fill(box, 10, {}, p.selected ? tc.accentBlue : tc.separator, p.selected ? 2.5f : .75f);
+            putTextCmd(c, dl, p.name, box.center().x, box.bottom()+13, 12,
+                       p.selected ? FontWeight::Semibold : FontWeight::Regular,
+                       p.selected ? tc.textPrimary : tc.textSecondary, 1, 2);
+        }
     }
 
     float y = 372.f;

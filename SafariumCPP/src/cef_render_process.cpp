@@ -1,10 +1,12 @@
 #include "cef_render_process.hpp"
+#include "pip_page_script.hpp"
 #include "web_elements_scripts.hpp"
 #include "include/cef_browser.h"
 #include "include/cef_dom.h"
 #include "include/cef_frame.h"
 #include "include/cef_process_message.h"
 #include "include/cef_render_process_handler.h"
+#include "include/cef_shared_process_message_builder.h"
 #include "include/cef_v8.h"
 
 #include <algorithm>
@@ -229,8 +231,9 @@ public:
         if (name == "reportMetrics" && arguments.size() >= 11) {
             auto msg = CefProcessMessage::Create("sx.telemetry");
             auto args = msg->GetArgumentList();
-            const int argCount = arguments.size() >= 15 ? 15
-                : (arguments.size() >= 13 ? 13 : (arguments.size() >= 12 ? 12 : 11));
+            const int argCount = arguments.size() >= 16 ? 16
+                : (arguments.size() >= 15 ? 15
+                : (arguments.size() >= 13 ? 13 : (arguments.size() >= 12 ? 12 : 11)));
             args->SetSize(argCount);
             for (int i : {0, 1, 2, 4, 10}) args->SetDouble(i, arguments[i]->GetDoubleValue());
             for (int i : {3, 5, 6, 7, 8, 9}) args->SetBool(i, arguments[i]->GetBoolValue());
@@ -240,6 +243,7 @@ public:
                 args->SetDouble(13, arguments[13]->GetDoubleValue());
                 args->SetDouble(14, arguments[14]->GetDoubleValue());
             }
+            if (argCount >= 16) args->SetDouble(15, arguments[15]->GetDoubleValue());
             frame_->SendProcessMessage(PID_BROWSER, msg);
             return true;
         }
@@ -261,6 +265,42 @@ public:
             args->SetBool(6, arguments[6]->GetBoolValue());
             args->SetBool(7, arguments[7]->GetBoolValue());
             frame_->SendProcessMessage(PID_BROWSER, msg);
+            return true;
+        }
+        if (name == "reportPipEvent" && arguments.size() >= 2) {
+            auto msg = CefProcessMessage::Create("sx.pip_event");
+            auto args = msg->GetArgumentList();
+            args->SetString(0, arguments[0]->GetStringValue());
+            args->SetString(1, arguments[1]->GetStringValue());
+            args->SetString(2, frame_->GetIdentifier());
+            frame_->SendProcessMessage(PID_BROWSER, msg);
+            return true;
+        }
+        if (name == "pushPipFrame" && arguments.size() >= 4 && arguments[0]->IsArrayBuffer()) {
+            const int w = arguments[1]->GetIntValue();
+            const int h = arguments[2]->GetIntValue();
+            const uint64_t seq = static_cast<uint64_t>(std::max(0.0, arguments[3]->GetDoubleValue()));
+            const size_t byteLen = arguments[0]->GetArrayBufferByteLength();
+            const void* src = arguments[0]->GetArrayBufferData();
+            if (src && w > 0 && h > 0 && w <= 1920 && h <= 1080) {
+                const size_t expected = size_t(w) * size_t(h) * 4u;
+                if (byteLen >= expected) {
+                    const size_t total = sizeof(PipFramePacketHeader) + expected;
+                    auto builder = CefSharedProcessMessageBuilder::Create("sx.pip_frame", total);
+                    if (builder && builder->IsValid()) {
+                        uint8_t* dst = static_cast<uint8_t*>(builder->Memory());
+                        PipFramePacketHeader hdr{};
+                        hdr.magic = kPipFrameMagic;
+                        hdr.width = static_cast<uint32_t>(w);
+                        hdr.height = static_cast<uint32_t>(h);
+                        hdr.flags = 0u;
+                        hdr.seq = seq;
+                        std::memcpy(dst, &hdr, sizeof(hdr));
+                        std::memcpy(dst + sizeof(hdr), src, expected);
+                        frame_->SendProcessMessage(PID_BROWSER, builder->Build());
+                    }
+                }
+            }
             return true;
         }
         if (name == "reportPrivacyFpEvent" && arguments.size() >= 1) {
@@ -680,6 +720,18 @@ public:
         }
         invokeWithFn(audibleTrackerScript(), "reportAudible");
         invokeWithFn(fullscreenHooksScript(), "reportNativeVideo", offscreenShell);
+        {
+            CefRefPtr<CefV8Value> installer;
+            CefRefPtr<CefV8Exception> ex;
+            if (context->Eval(pipPageControllerScript(), CefString(), 0, installer, ex) &&
+                installer && installer->IsFunction()) {
+                CefRefPtr<SafariumRenderV8Handler> handler = new SafariumRenderV8Handler(frame);
+                CefV8ValueList args;
+                args.push_back(CefV8Value::CreateFunction("reportPipEvent", handler));
+                args.push_back(CefV8Value::CreateFunction("pushPipFrame", handler));
+                installer->ExecuteFunction(nullptr, args);
+            }
+        }
         if (frame->IsMain()) {
             invokeWithFn(webElementsScript(), "reportNativeVideo");
 #if defined(__APPLE__)
@@ -817,77 +869,94 @@ public:
                 }
                 if (!overlayDirty) return cachedOverlay;
                 overlayDirty = false;
-                if (scale > 1.05) { cachedOverlay = false; return false; }
-                const vw = Math.max(1, innerWidth), vh = Math.max(1, innerHeight);
+                const vv = window.visualViewport;
+                const vw = Math.max(1, (vv && vv.width) || innerWidth), vh = Math.max(1, (vv && vv.height) || innerHeight);
                 const topChain = collectHitChain(vw * 0.5, Math.min(12, vh * 0.05));
                 const midChain = collectHitChain(vw * 0.5, vh * 0.5);
                 const sideChain = collectHitChain(Math.min(120, vw * 0.2), Math.min(180, vh * 0.3));
-                for (const el of topChain) {
-                  if (!(el instanceof Element) || el === document.documentElement || el === document.body) continue;
-                  const cs = getComputedStyle(el);
-                  if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
-                  const r = el.getBoundingClientRect();
-                  const isOpenDialogEl = el.tagName === 'DIALOG' && el.open;
-                  let dialogBackdropTinted = false;
-                  if (isOpenDialogEl) {
-                    try {
-                      const bcs = getComputedStyle(el, '::backdrop');
-                      dialogBackdropTinted = parseAlpha(bcs.backgroundColor) > 0.08 ||
-                        (bcs.backdropFilter && bcs.backdropFilter !== 'none') ||
-                        (bcs.webkitBackdropFilter && bcs.webkitBackdropFilter !== 'none');
-                    } catch (_) {}
+                const seenCandidates = new Set();
+                function checkChain(chain) {
+                  for (const hitEl of chain) {
+                    if (!(hitEl instanceof Element) || hitEl === document.documentElement || hitEl === document.body) continue;
+                    let cur = hitEl, childPaints = false, childModalHint = false;
+                    for (let hop = 0; cur instanceof Element && cur !== document.documentElement && cur !== document.body && hop < 16; hop++) {
+                      const cs = getComputedStyle(cur);
+                      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) break;
+                      const r = cur.getBoundingClientRect();
+                      const bgA = parseAlpha(cs.backgroundColor);
+                      const hasBF = (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+                                    (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none');
+                      const hasBgImg = !!(cs.backgroundImage && cs.backgroundImage !== 'none');
+                      const isMedia = /^(IMG|VIDEO|CANVAS)$/.test(cur.tagName || '') && (r.width >= vw * 0.40 || r.height >= vh * 0.40);
+                      if (bgA > 0.08 || hasBF || hasBgImg || isMedia) childPaints = true;
+                      const ident = `${cur.tagName} ${cur.id || ''} ${typeof cur.className === 'string' ? cur.className : ''}`;
+                      if (modalHintRe.test(ident)) childModalHint = true;
+                      if (!seenCandidates.has(cur)) {
+                        const isOpenDialogEl = cur.tagName === 'DIALOG' && cur.open;
+                        let dialogBackdropTinted = false;
+                        if (isOpenDialogEl) {
+                          try {
+                            const bcs = getComputedStyle(cur, '::backdrop');
+                            dialogBackdropTinted = parseAlpha(bcs.backgroundColor) > 0.08 ||
+                              (bcs.backdropFilter && bcs.backdropFilter !== 'none') ||
+                              (bcs.webkitBackdropFilter && bcs.webkitBackdropFilter !== 'none');
+                          } catch (_) {}
+                        }
+                        const role = String(cur.getAttribute('role') || '').toLowerCase();
+                        const ariaModal = cur.getAttribute('aria-modal') === 'true';
+                        const isDialog = isOpenDialogEl || role === 'dialog' || role === 'alertdialog' || ariaModal;
+                        const isFixedLayer = cs.position === 'fixed' || isDialog;
+                        if (isFixedLayer) {
+                          seenCandidates.add(cur);
+                          const coversViewport = r.top <= 24 && r.left <= 36 && r.width >= vw * 0.72 && r.height >= vh * 0.65;
+                          if ((coversViewport || (isOpenDialogEl && dialogBackdropTinted)) &&
+                              (childPaints || dialogBackdropTinted || isDialog || childModalHint)) {
+                            const behindInHits = hasContentBehindInChain(cur, topChain) ||
+                                                 hasContentBehindInChain(cur, midChain) ||
+                                                 hasContentBehindInChain(cur, sideChain);
+                            const behindInDom = hasSiblingPageContent(cur, isDialog || childModalHint);
+                            if (behindInHits || behindInDom) {
+                              activeOverlayEl = cur;
+                              cachedOverlay = true;
+                              return true;
+                            }
+                          }
+                        }
+                      }
+                      cur = composedParent(cur);
+                    }
                   }
-                  const coversViewport = r.top <= 12 && r.left <= 24 && r.width >= vw - 48 && r.height >= vh * 0.72;
-                  if (!coversViewport && !(isOpenDialogEl && dialogBackdropTinted)) continue;
-                  let host = composedParent(el);
-                  if (host === document.body || host === document.documentElement) host = null;
-                  const hostCs = host ? getComputedStyle(host) : null;
-                  const role = String(el.getAttribute('role') || (host && host.getAttribute('role')) || '').toLowerCase();
-                  const ariaModal = el.getAttribute('aria-modal') === 'true' || !!(host && host.getAttribute('aria-modal') === 'true');
-                  const isDialog = isOpenDialogEl || !!(host && host.tagName === 'DIALOG' && host.open) ||
-                                   role === 'dialog' || role === 'alertdialog' || ariaModal;
-                  const isFixedLayer = cs.position === 'fixed' || !!(hostCs && hostCs.position === 'fixed') || isDialog;
-                  if (!isFixedLayer) continue;
-)JS" R"JS(
-                  const ident = `${el.tagName} ${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ` +
-                                `${host ? host.tagName : ''} ${host ? (host.id || '') : ''} ${host && typeof host.className === 'string' ? host.className : ''}`;
-                  const hasModalHint = modalHintRe.test(ident);
-                  const bgAlpha = Math.max(parseAlpha(cs.backgroundColor), hostCs ? parseAlpha(hostCs.backgroundColor) : 0);
-                  const hasBackdropFilter = (cs.backdropFilter && cs.backdropFilter !== 'none') ||
-                                            (cs.webkitBackdropFilter && cs.webkitBackdropFilter !== 'none') ||
-                                            !!(hostCs && ((hostCs.backdropFilter && hostCs.backdropFilter !== 'none') ||
-                                                          (hostCs.webkitBackdropFilter && hostCs.webkitBackdropFilter !== 'none')));
-                  const paintsBackdrop = bgAlpha > 0.08 || hasBackdropFilter || (cs.backgroundImage && cs.backgroundImage !== 'none') || dialogBackdropTinted;
-                  if (!paintsBackdrop && !isDialog) continue;
-                  const behindInHits = hasContentBehindInChain(el, topChain) ||
-                                       hasContentBehindInChain(el, midChain) ||
-                                       hasContentBehindInChain(el, sideChain);
-                  const behindInDom = hasSiblingPageContent(el, isDialog || hasModalHint);
-                  if (behindInHits || behindInDom) {
-                    activeOverlayEl = el;
-                    cachedOverlay = true;
-                    return true;
-                  }
+                  return false;
                 }
+                if (checkChain(topChain) || checkChain(midChain)) return true;
                 cachedOverlay = false;
                 return false;
               }
               function setTarget(node) {
-                if (node === target) return;
+                // A probe supersedes any throttled pointerover. Rebuild even
+                // for the same leaf since a layout change can move the scroller.
+                pendingPointerNode = null;
                 target = node;
+                for (const {el} of inner) el.removeEventListener('scroll', schedule);
                 inner = [];
                 const root = documentRoot();
-                for (let el = node; el instanceof Element && el !== root && el !== document.body; el = el.parentElement || (el.getRootNode().host || null)) {
+                for (let el = node; el instanceof Element && el !== root; el = el.assignedSlot || composedParent(el)) {
                   if (!el.isConnected) break;
+                  // With visible root overflow the viewport scrolls for body.
+                  if (el === document.body && getComputedStyle(root).overflowY === 'visible') break;
                   const style = getComputedStyle(el);
                   const scrollY = /auto|scroll|overlay/.test(style.overflowY);
                   const scrollX = /auto|scroll|overlay/.test(style.overflowX);
-                  if (scrollY || scrollX) inner.push({el,scrollY,scrollX});
+                  if (scrollY || scrollX) {
+                    inner.push({el,scrollY,scrollX});
+                    // A shadow tree's scroll events never reach window.
+                    if (el.getRootNode() !== document) el.addEventListener('scroll', schedule, {passive:true});
+                  }
                 }
               }
               function probe(x, y) {
                 let node = document.elementFromPoint(x,y);
-                while (node && node.shadowRoot) {
+                for (let depth = 0; node && node.shadowRoot && depth < 64; ++depth) {
                   const nested = node.shadowRoot.elementFromPoint(x,y);
                   if (!nested || nested === node) break;
                   node = nested;
@@ -912,22 +981,22 @@ public:
                 }
                 return false;
               }
-              function isFixedOrPinnedHeader(el, cs, vw, vh) {
+              function isFixedOrPinnedHeader(el, cs, vw, vh, maxTop) {
                 if (!el || !cs) return false;
                 const pos = cs.position;
                 if (pos !== 'fixed' && pos !== 'sticky') return false;
                 if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return false;
                 const r = el.getBoundingClientRect();
-                if (r.width < 12 || r.height < 12 || r.bottom <= 4 || r.top > 46) return false;
+                if (r.width < 12 || r.height < 12 || r.bottom <= 4 || r.top > maxTop) return false;
                 if (r.width >= vw * 0.85 && r.height >= vh * 0.72) return false;
                 if (pos === 'fixed') return true;
                 const stTop = parseFloat(cs.top);
-                if (!Number.isFinite(stTop) || stTop < -2 || stTop > 46) return false;
+                if (!Number.isFinite(stTop) || stTop < -2 || stTop > maxTop) return false;
                 if (r.top < stTop - 3 || r.top > stTop + 3) return false;
                 let container = composedParent(el);
                 while (container && container !== document.body && container !== document.documentElement) {
                   const pcs = getComputedStyle(container);
-                  if (pcs.display !== 'contents') {
+                  if (pcs.display !== 'contents' && pcs.display !== 'inline') {
                     const pr = container.getBoundingClientRect();
                     if (pr.bottom <= r.bottom + 3 && pr.height <= r.height + 6) return false;
                     break;
@@ -936,13 +1005,13 @@ public:
                 }
                 return true;
               }
-              function findFixedRectFromNode(el, vw, vh) {
+              function findFixedRectFromNode(el, vw, vh, maxTop) {
                 let cur = el, hops = 0, paintEl = null;
                 while (cur && cur !== document.body && cur !== document.documentElement && hops++ < 28) {
                   const cs = getComputedStyle(cur);
                   if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) return null;
                   if (elementPaints(cur, cs)) paintEl = cur;
-                  if (isFixedOrPinnedHeader(cur, cs, vw, vh)) {
+                  if (isFixedOrPinnedHeader(cur, cs, vw, vh, maxTop)) {
                     const target = elementPaints(cur, cs) ? cur : paintEl;
                     return target ? target.getBoundingClientRect() : null;
                   }
@@ -950,7 +1019,7 @@ public:
                 }
                 return null;
               }
-              function hitTestFixedRect(root, x, y, vw, vh, seen) {
+              function hitTestFixedRect(root, x, y, vw, vh, seen, maxTop = 46) {
                 if (!root || typeof root.elementsFromPoint !== 'function') return {state: 0};
                 let list;
                 try { list = root.elementsFromPoint(x, y); } catch (_) { return {state: 0}; }
@@ -960,10 +1029,10 @@ public:
                   const cs = getComputedStyle(el);
                   if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.05) continue;
                   if (el.shadowRoot) {
-                    const sub = hitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen);
+                    const sub = hitTestFixedRect(el.shadowRoot, x, y, vw, vh, seen, maxTop);
                     if (sub.state !== 0) return sub;
                   }
-                  const fixedRect = findFixedRectFromNode(el, vw, vh);
+                  const fixedRect = findFixedRectFromNode(el, vw, vh, maxTop);
                   if (fixedRect) return {state: 1, rect: fixedRect};
                   if (elementPaints(el, cs)) return {state: -1};
                 }
@@ -971,7 +1040,7 @@ public:
               }
               function detectFixedTopMask() {
                 const vw = Math.max(1, innerWidth), vh = Math.max(1, innerHeight);
-                let lo = 0, hi = 0;
+                let lo = 0, hi = 0, fixedH = 0;
                 const xs = [0.5, 0.05, 0.95, 0.16, 0.84, 0.28, 0.72, 0.39, 0.61, 0.10, 0.90, 0.22, 0.78, 0.34, 0.66];
                 const ys = [6, 26];
                 for (const y of ys) {
@@ -988,17 +1057,32 @@ public:
                         if (c < 32) lo = (lo | (1 << c)) >>> 0;
                         else hi = (hi | (1 << (c - 32))) >>> 0;
                       }
-                      if (lo === 0xFFFFFFFF && hi === 0xFFFFFFFF) return [lo, hi];
+                      if (res.rect.top <= 16 && res.rect.width >= vw * 0.5 && res.rect.bottom >= 16 && res.rect.bottom <= 180) {
+                        if (res.rect.bottom > fixedH) fixedH = res.rect.bottom;
+                      }
+                      if (lo === 0xFFFFFFFF && hi === 0xFFFFFFFF) {
+                        // Full horizontal coverage can be just the first navigation row.
+                        // Follow adjoining wide pinned rows, never the scrolling card below.
+                        for (let n = 0; n < 2 && fixedH > 0 && fixedH + 4 < Math.min(vh, 180); ++n) {
+                          const next = hitTestFixedRect(document, vw / 2, fixedH + 4, vw, vh, new Set(), fixedH + 1);
+                          const r = next.rect;
+                          if (!r || r.width < vw * 0.5 || r.top > fixedH + 1 || r.bottom <= fixedH || r.bottom > 180) break;
+                          fixedH = r.bottom;
+                        }
+                        return [lo, hi, Math.round(fixedH)];
+                      }
                     }
                   }
                 }
-                return [lo >>> 0, hi >>> 0];
+                return [lo >>> 0, hi >>> 0, Math.round(fixedH)];
               }
 )JS" R"JS(
-              let cachedFixedMaskLo = 0, cachedFixedMaskHi = 0, fixedMaskDirty = true;
+              let cachedFixedMaskLo = 0, cachedFixedMaskHi = 0, cachedFixedHeaderH = 0, fixedMaskDirty = true, fixedMaskForce = true;
               let lastFixedMaskY = -1e9, lastFixedMaskAt = -1e9;
+              let hiddenDirty = false, overlayThrottleTimer = 0, lastPointerTargetAt = -1e9, pointerThrottleTimer = 0, pendingPointerNode = null;
               function emit() {
                 pending = false;
+                if (document.hidden) { hiddenDirty = true; return; }
                 const root = documentRoot();
                 if (!root) return;
                 const vv = window.visualViewport;
@@ -1020,41 +1104,92 @@ public:
                 }
                 if (overlayDirty) fixedMaskDirty = true;
                 const overlay = detectOverlay(scale);
-                let fixedLo = cachedFixedMaskLo, fixedHi = cachedFixedMaskHi;
+                let fixedLo = cachedFixedMaskLo, fixedHi = cachedFixedMaskHi, fixedHeaderH = cachedFixedHeaderH;
                 if (scale <= 1.005 && !overlay) {
                   const nowMask = performance.now();
-                  const scrollMoved = Math.abs(y - lastFixedMaskY) >= 12 && (nowMask - lastFixedMaskAt) >= 60;
-                  if (fixedMaskDirty || scrollMoved) {
+                  const scrollMoved = Math.abs(y - lastFixedMaskY) >= 12 && (nowMask - lastFixedMaskAt) >= 80;
+                  const dirtyReady = fixedMaskDirty && (fixedMaskForce || (nowMask - lastFixedMaskAt) >= 180);
+                  if (dirtyReady || scrollMoved) {
                     const fixedMask = detectFixedTopMask();
                     fixedLo = cachedFixedMaskLo = fixedMask[0];
                     fixedHi = cachedFixedMaskHi = fixedMask[1];
+                    fixedHeaderH = cachedFixedHeaderH = fixedMask[2] || 0;
                     fixedMaskDirty = false;
+                    fixedMaskForce = false;
                     lastFixedMaskY = y;
                     lastFixedMaskAt = nowMask;
                   }
+                } else {
+                  fixedHeaderH = 0;
                 }
-                const metrics = [y, Math.max(root.scrollHeight, innerHeight), scale, false, innerHeight, up, down, left, right, false, x, false, overlay, fixedLo, fixedHi];
+                const metrics = [y, Math.max(root.scrollHeight, innerHeight), scale, false, innerHeight, up, down, left, right, false, x, false, overlay, fixedLo, fixedHi, fixedHeaderH];
                 const key = metrics.join(',');
                 if (key !== previous) { previous = key; report(...metrics); }
               }
-              function schedule() { if (!pending) { pending = true; requestAnimationFrame(emit); } }
-              function scheduleOverlay() { overlayDirty = true; schedule(); }
-              function scheduleInteractive() { scheduleOverlay(); setTimeout(scheduleOverlay, 60); setTimeout(scheduleOverlay, 200); }
+              function schedule() {
+                if (document.hidden) { hiddenDirty = true; return; }
+                if (!pending) { pending = true; requestAnimationFrame(emit); }
+              }
+              function scheduleOverlay(immediate) {
+                overlayDirty = true;
+                if (immediate) fixedMaskForce = true;
+                if (document.hidden) { hiddenDirty = true; return; }
+                if (immediate) {
+                  if (overlayThrottleTimer) { clearTimeout(overlayThrottleTimer); overlayThrottleTimer = 0; }
+                  schedule();
+                  return;
+                }
+                if (!overlayThrottleTimer) {
+                  overlayThrottleTimer = setTimeout(() => { overlayThrottleTimer = 0; schedule(); }, 180);
+                }
+              }
+              function scheduleInteractive() { scheduleOverlay(true); setTimeout(() => scheduleOverlay(true), 60); setTimeout(() => scheduleOverlay(true), 200); }
+              document.addEventListener('visibilitychange', () => {
+                if (!document.hidden && hiddenDirty) { hiddenDirty = false; scheduleOverlay(true); }
+              }, {passive:true});
               addEventListener('scroll', schedule, {passive:true,capture:true});
-              addEventListener('resize', scheduleOverlay, {passive:true});
+              addEventListener('resize', () => scheduleOverlay(true), {passive:true});
               addEventListener('click', scheduleInteractive, {passive:true,capture:true});
               addEventListener('pointerup', scheduleInteractive, {passive:true,capture:true});
               addEventListener('keydown', scheduleInteractive, {passive:true,capture:true});
               addEventListener('popstate', scheduleInteractive, {passive:true});
               addEventListener('hashchange', scheduleInteractive, {passive:true});
-              addEventListener('transitionend', scheduleOverlay, {passive:true,capture:true});
-              addEventListener('animationend', scheduleOverlay, {passive:true,capture:true});
-              addEventListener('pointerover', e => { setTarget(e.composedPath()[0]); schedule(); }, {passive:true,capture:true});
+              addEventListener('transitionend', () => scheduleOverlay(false), {passive:true,capture:true});
+              addEventListener('animationend', () => scheduleOverlay(false), {passive:true,capture:true});
+              addEventListener('pointerover', e => {
+                if (document.hidden) return;
+                const node = e.composedPath()[0];
+                if (node === target) { pendingPointerNode = null; return; }
+                const now = performance.now();
+                if (now - lastPointerTargetAt >= 45) {
+                  lastPointerTargetAt = now;
+                  setTarget(node);
+                  schedule();
+                } else {
+                  pendingPointerNode = node;
+                  if (!pointerThrottleTimer) {
+                    pointerThrottleTimer = setTimeout(() => {
+                      pointerThrottleTimer = 0;
+                      const n = pendingPointerNode; pendingPointerNode = null;
+                      if (n && n !== target) { lastPointerTargetAt = performance.now(); setTarget(n); schedule(); }
+                    }, 45);
+                  }
+                }
+              }, {passive:true,capture:true});
               if (visualViewport) { visualViewport.addEventListener('resize',schedule); visualViewport.addEventListener('scroll',schedule); }
-              const observer = new ResizeObserver(scheduleOverlay);
+              const observer = new ResizeObserver(() => scheduleOverlay(false));
               if (document.documentElement) {
                 observer.observe(document.documentElement);
-                new MutationObserver(scheduleOverlay).observe(document.documentElement, {
+                new MutationObserver(mutations => {
+                  if (document.hidden) { hiddenDirty = true; overlayDirty = true; return; }
+                  let urgent = false;
+                  for (let i = 0; i < mutations.length; ++i) {
+                    const m = mutations[i];
+                    if (m.attributeName === 'open' || m.attributeName === 'aria-modal' ||
+                        (m.target && m.target.tagName === 'DIALOG')) { urgent = true; break; }
+                  }
+                  scheduleOverlay(urgent);
+                }).observe(document.documentElement, {
                   childList: true, subtree: true, attributes: true,
                   attributeFilter: ['open', 'style', 'class', 'hidden', 'aria-hidden', 'aria-modal', 'inert']
                 });

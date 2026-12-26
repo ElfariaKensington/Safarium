@@ -392,7 +392,7 @@ std::optional<DescribedExtension::Files> DescribedExtensionDraft::packageFiles(s
     manifest["name"]=plan.name;
     manifest["version"]="1."+std::to_string(revision);
     manifest["description"]=plan.summary;
-    manifest["incognito"]="not_allowed";
+    manifest["incognito"]="spanning";
     if (objects(manifest.get("content_scripts"))) {
         if (patterns.empty()) manifest.oval.erase("content_scripts");
         else for (auto& script:manifest["content_scripts"].aval) script["matches"]=stringArray(patterns);

@@ -6,7 +6,6 @@
 #include <array>
 #include <cmath>
 #include <numbers>
-#include <vector>
 
 namespace safarium {
 using namespace lg;
@@ -79,20 +78,11 @@ float PullRefreshController::popScale(double elapsed) {
 
 float PullRefreshController::spinAngleRadians(double elapsed) {
     const double t = std::max(0.0, elapsed);
-    // Smooth ease-in from rest followed by continuous steady rotation so the
-    // spinner never stalls during long page reloads.
-    constexpr double steadyOmega = 5.2; // ~0.83 revolutions/sec
-    constexpr double rampRate = 6.0;
-    return float(steadyOmega * (t - (1.0 - std::exp(-rampRate * t)) / rampRate));
-}
-
-float PullRefreshController::spokeRelativeAlpha(int index, float progress) {
-    const float p = clampf(progress, 0, 1);
-    return clampf(1 - index * (1 - p), 0, 1);
-}
-
-float PullRefreshController::spokeEffectiveAlpha(int index, float progress) {
-    return clampf(progress, 0, 1) * spokeRelativeAlpha(index, progress);
+    // Critically damped spring twist to 180° (pi) matching macOS/iOS Safari's
+    // pull-to-refresh release twist; the 8-spoke clockwise opacity wave keeps
+    // pulsing continuously after the twist settles.
+    const double u = spinSpringOmega * t;
+    return float(spinTargetRadians * (1.0 - (1.0 + u) * std::exp(-u)));
 }
 
 bool PullRefreshController::isActive() const {
@@ -129,14 +119,9 @@ void PullRefreshController::setVisual(float offset, DisplayState display) {
     syncInteractionState();
 }
 
-PullRefreshController::DisplayState PullRefreshController::pullingState(float offset) {
-    const float p = clampf(offset / triggerOffsetY, 0, 1);
-    if (p <= .005f) return {};
-    return {DisplayState::Kind::pulling, p, p, 1, 0, 0};
-}
-
 PullRefreshController::DisplayState PullRefreshController::spinningState(double elapsed) {
-    return {DisplayState::Kind::spinning, 1, 1, popScale(elapsed), 0, spinAngleRadians(elapsed)};
+    const double t = std::max(0.0, elapsed);
+    return {DisplayState::Kind::spinning, 1, 1, popScale(t), 0, spinAngleRadians(t), float(t)};
 }
 
 PullRefreshController::ScrollResult PullRefreshController::input(const InputEvent& event,
@@ -247,6 +232,14 @@ PullRefreshController::ScrollResult PullRefreshController::input(const InputEven
     }
 
     if (evPhase == Scroll::Changed) {
+        // The renderer's hit test may arrive after Began. Release a mistaken
+        // pull immediately so Chromium can latch the actual scroll container.
+        if (owning_ && phase_ == Phase::pulling && (innerUp || liveY > 1)) {
+            resetImmediately();
+            fingersDown_ = delegated_ = chromiumSawStart_ = true;
+            innerScroller_ = innerUp;
+            return {Kind::forwardResidual, dy, true};
+        }
         if (dismissedThisGesture_) {
             if (dy < -.5f && offset_ <= .05f) {
                 dismissedThisGesture_ = owning_ = false;
@@ -319,7 +312,11 @@ void PullRefreshController::beginOwnedPull(float dy, bool allowTrigger, double n
 void PullRefreshController::catchLiveOffsetOnTouch() {
     if (phase_ == Phase::refreshing) recoilToHold_ = false;
     else {
-        if (phase_ == Phase::dismissing) triggeredThisGesture_ = dismissedThisGesture_ = false;
+        // A new contact can catch a bounce already beyond the reload threshold.
+        // Require a fresh pull from rest before another reload can be armed.
+        triggeredThisGesture_ = true;
+        dismissedThisGesture_ = false;
+        display_ = {};
         phase_ = Phase::pulling;
     }
 }
@@ -351,7 +348,7 @@ PullRefreshController::ScrollResult PullRefreshController::consumeActiveDelta(fl
             triggerRefresh(now);
             return {Kind::consume};
         }
-        setVisual(offset_, pullingState(offset_));
+        setVisual(offset_, {});
     }
     return {Kind::consume};
 }
@@ -361,8 +358,11 @@ void PullRefreshController::triggerRefresh(double now) {
     observedLoad_ = recoilToHold_ = false;
     phase_ = Phase::refreshing;
     triggeredAt_ = now;
-    setVisual(offset_, spinningState(0));
-    if (!onTriggerRefresh || !onTriggerRefresh()) beginDismiss();
+    if (!onTriggerRefresh || !onTriggerRefresh()) {
+        beginDismiss();
+        return;
+    }
+    if (phase_ == Phase::refreshing) setVisual(offset_, spinningState(0));
 }
 
 void PullRefreshController::endTouchGesture(double now) {
@@ -417,7 +417,7 @@ PullRefreshController::ScrollResult PullRefreshController::handleMomentum(float 
             recoilVelocity_ = std::min(maxMomentumVelocity, float(std::max(0.f, step.offset - current) / dt));
             recoilStart_ = current;
             recoilTime_ = now;
-            setVisual(current, pullingState(current));
+            setVisual(current, {});
         }
         if (ended) clearMomentum();
         return {dy >= -.01f ? Kind::consume : Kind::passThrough};
@@ -452,7 +452,7 @@ PullRefreshController::ScrollResult PullRefreshController::handleMomentum(float 
         recoilStart_ = 0;
         recoilVelocity_ = velocity;
         recoilTime_ = now - defaultEventInterval;
-        setVisual(first, pullingState(first));
+        setVisual(first, {});
         return {Kind::endChromiumMomentumAtTop};
     }
     if (ended) {
@@ -515,7 +515,7 @@ void PullRefreshController::step(double now) {
         if ((next <= settleEpsilon && (recoilVelocity_ <= .01f || elapsed > .08)) || elapsed > 2.5) {
             phase_ = Phase::idle;
             setVisual(0, {});
-        } else setVisual(next, pullingState(next));
+        } else setVisual(next, {});
         break;
     }
     case Phase::refreshing: {
@@ -541,6 +541,11 @@ void PullRefreshController::step(double now) {
             scrollingDuringRefresh_ = false;
             setVisual(0, {});
         } else {
+            // A rejected refresh closes the gap without creating a spinner.
+            if (display_.kind == DisplayState::Kind::hidden) {
+                setVisual(next, {});
+                break;
+            }
             // Follow the shrinking gap and fit the last visible spokes
             // between the toolbar and the returning page.
             auto state = spinningState(now - triggeredAt_);
@@ -573,38 +578,48 @@ void PullRefreshController::resetImmediately() {
 void PullRefreshController::updateSpinnerImage(bool lightInk) {
     if (spinner_ && display_ == cachedDisplay_ && lightInk == cachedLightInk_) return;
     constexpr int pixels = 96;
-    const float sampling = pixels / spinnerSize;
-    std::vector<uint8_t> image(pixels * pixels * 4);
-    const float peak = lightInk ? .55f : .50f;
-    std::array<Vec2, spokeCount> axes;
-    std::array<float, spokeCount> opacities;
+    constexpr float sampling = pixels / spinnerSize;
+    std::array<uint8_t, pixels * pixels * 4> image{};
+    constexpr float peak = .55f;
+    const int head = int(std::floor(std::max(0.f, display_.spinElapsed) / float(spinPulseStepSeconds))) % spokeCount;
+    const float tailDepth = clampf(display_.spinElapsed / float(spinTailRampSeconds), 0.f, 1.f);
+    const float tailMin = lerpf(1.0f, spinTailMinRelative, tailDepth);
     for (int s = 0; s < spokeCount; ++s) {
         const float angle = float(2 * pi * s / spokeCount) + display_.rotationRadians;
-        axes[s] = {std::sin(angle), -std::cos(angle)};
-        const float relative = display_.kind == DisplayState::Kind::pulling
-            ? spokeRelativeAlpha(s, display_.progress)
-            : clampf(display_.progress * spokeCount - s, 0.f, 1.f) *
-                  (0.32f + 0.68f * (float(s) / float(std::max(1, spokeCount - 1))));
-        opacities[s] = relative * display_.opacity * peak;
-    }
-    for (int y = 0; y < pixels; ++y) {
-        for (int x = 0; x < pixels; ++x) {
-            const float px = (x + .5f) / sampling - outerRadius;
+        const float ux = std::sin(angle), uy = -std::cos(angle);
+        const int stepsAhead = (s - head + spokeCount) % spokeCount;
+        const float wave = lerpf(1.0f, tailMin, float(stepsAhead) / float(std::max(1, spokeCount - 1)));
+        const float relative = clampf(display_.progress * spokeCount - s, 0.f, 1.f) * wave;
+        const float opacity = relative * display_.opacity * peak;
+        if (opacity <= 0) continue;
+
+        // Rasterize only the capsule around this spoke, including the
+        // antialiased fringe. The rest of the spinner stays transparent.
+        constexpr float start = innerRadius + spokeWidth / 2;
+        constexpr float end = outerRadius - spokeWidth / 2;
+        constexpr float padding = spokeWidth / 2 + .5f / sampling;
+        auto bounds = [&](float axis) {
+            const float lo = std::min(start * axis, end * axis) - padding;
+            const float hi = std::max(start * axis, end * axis) + padding;
+            return std::pair{std::max(0, int((lo + outerRadius) * sampling)),
+                             std::min(pixels, int((hi + outerRadius) * sampling) + 1)};
+        };
+        const auto [x0, x1] = bounds(ux);
+        const auto [y0, y1] = bounds(uy);
+        for (int y = y0; y < y1; ++y) {
             const float py = (y + .5f) / sampling - outerRadius;
-            float alpha = 0;
-            for (int s = 0; s < spokeCount; ++s) {
-                if (opacities[s] <= 0) continue;
-                const float ux = axes[s].x, uy = axes[s].y;
-                const float radial = clampf(px * ux + py * uy, innerRadius + spokeWidth / 2, outerRadius - spokeWidth / 2);
+            for (int x = x0; x < x1; ++x) {
+                const float px = (x + .5f) / sampling - outerRadius;
+                const float radial = clampf(px * ux + py * uy, start, end);
                 const float dx = px - radial * ux, dy = py - radial * uy;
                 const float distance = std::sqrt(dx * dx + dy * dy);
                 const float coverage = clampf((spokeWidth / 2 - distance) * sampling + .5f, 0, 1);
-                alpha = std::max(alpha, coverage * opacities[s]);
+                const size_t offset = (size_t(y) * pixels + x) * 4;
+                const auto a = uint8_t(std::lround(coverage * opacity * 255));
+                if (a <= image[offset + 3]) continue;
+                if (lightInk) image[offset] = image[offset + 1] = image[offset + 2] = a;
+                image[offset + 3] = a;
             }
-            const size_t offset = (size_t(y) * pixels + x) * 4;
-            const uint8_t a = static_cast<uint8_t>(std::lround(alpha * 255));
-            image[offset] = image[offset + 1] = image[offset + 2] = lightInk ? a : 0;
-            image[offset + 3] = a;
         }
     }
     if (!spinner_) spinner_ = Image::fromPixels(pixels, pixels, image, PixelFormat::PremultipliedRGBA8);

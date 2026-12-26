@@ -218,10 +218,11 @@ struct TouchFetcher::State : std::enable_shared_from_this<State> {
     struct Job : std::enable_shared_from_this<Job> {
         std::weak_ptr<State> owner;
         std::string root, page, finalRoot, themeColor, manifest, description;
-        bool favicon = false, descriptionOnly = false, probedRoot = false;
+        bool favicon = false, descriptionOnly = false, preview = false, probedRoot = false;
         std::vector<TouchCandidate> pageFallback;
         std::vector<Callback> callbacks;
         std::vector<DescriptionCallback> descCallbacks;
+        std::vector<PreviewCallback> previewCallbacks;
         std::vector<TouchCandidate> probes;
         std::set<std::string> seen;
         CefRefPtr<CefURLRequest> request;
@@ -271,6 +272,7 @@ struct TouchFetcher::State : std::enable_shared_from_this<State> {
         active.erase(found);
         auto callbacks = std::move(job->callbacks);
         auto descCallbacks = std::move(job->descCallbacks);
+        auto previewCallbacks = std::move(job->previewCallbacks);
         auto generation = epoch;
         for (auto& callback : callbacks) {
             if (generation != epoch) break;
@@ -279,6 +281,10 @@ struct TouchFetcher::State : std::enable_shared_from_this<State> {
         for (auto& callback : descCallbacks) {
             if (generation != epoch) break;
             if (callback) callback(job->description);
+        }
+        for (auto& callback : previewCallbacks) {
+            if (generation != epoch) break;
+            if (callback) callback(png, job->description);
         }
         pump();
     }
@@ -363,6 +369,15 @@ void TouchFetcher::State::Job::received(int expected, Response response) {
             finish();
             return;
         }
+        if (preview) {
+            const std::string htmlStr(response.data.begin(), response.data.end());
+            description = discoverPageDescription(htmlStr);
+            probes = discoverPagePreviewImages(htmlStr, finalURL);
+            if (probes.empty()) { finish(); return; }
+            phase = Phase::Icons;
+            next();
+            return;
+        }
         if (favicon) {
             bool hasDeclared = false;
             probes = discoverTabFavicons(std::string(response.data.begin(), response.data.end()), finalURL, root, &hasDeclared);
@@ -392,7 +407,12 @@ void TouchFetcher::State::Job::received(int expected, Response response) {
     } else if (auto image = decodeIcon(response.data)) {
         const size_t w = image->GetWidth(), h = image->GetHeight();
         if (w >= 16 && h >= 16) {
-            if (favicon) {
+            if (preview) {
+                if (w >= 32 && h >= 32) {
+                    auto png = encodePNG(image);
+                    if (!png.empty()) { finish(std::move(png)); return; }
+                }
+            } else if (favicon) {
                 auto png = encodePNG(image);
                 if (!png.empty()) { finish(std::move(png)); return; }
             } else if (phase == Phase::Fallback) {
@@ -506,6 +526,33 @@ void TouchFetcher::requestDescription(std::string pageURL, DescriptionCallback c
     job->page = std::move(pageURL);
     job->descriptionOnly = true;
     job->descCallbacks.push_back(std::move(callback));
+    state_->pending.push_back(std::move(job));
+    state_->pump();
+}
+
+void TouchFetcher::requestPagePreview(std::string pageURL, PreviewCallback callback) {
+    if (!callback || !CefCurrentlyOn(TID_UI)) return;
+    CefURLParts parts;
+    if (!safeURL(pageURL, parts) || state_->pending.size() >= kMaxQueued) {
+        const auto weak = std::weak_ptr<State>(state_);
+        const auto generation = state_->epoch;
+        CefPostTask(TID_UI, new Task([weak, generation, cb = std::move(callback)] {
+            if (auto state = weak.lock(); state && state->epoch == generation) cb({}, {});
+        }));
+        return;
+    }
+    for (const auto& job : state_->active) {
+        if (job->preview && job->page == pageURL) { job->previewCallbacks.push_back(std::move(callback)); return; }
+    }
+    for (const auto& job : state_->pending) {
+        if (job->preview && job->page == pageURL) { job->previewCallbacks.push_back(std::move(callback)); return; }
+    }
+    auto job = std::make_shared<State::Job>();
+    job->owner = state_;
+    job->root = rootURL(pageURL, true);
+    job->page = std::move(pageURL);
+    job->preview = true;
+    job->previewCallbacks.push_back(std::move(callback));
     state_->pending.push_back(std::move(job));
     state_->pump();
 }

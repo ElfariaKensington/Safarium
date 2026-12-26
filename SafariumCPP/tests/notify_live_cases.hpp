@@ -2,6 +2,7 @@
 
 #include "safarium_app.hpp"
 #include "notify_page.hpp"
+#include "cli_provider.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -271,6 +272,22 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if(!until([&]{return providerDone;})||!error.empty()||
        !DescribedExtension::parse(answer,std::string("example.test"),&error))
         return fail("Live local model completion did not return a valid reviewed draft");
+    // Deterministic prompt ("time hits 00:30") must run locally without requesting AI consent even when AI is configured.
+    bar.onPageItem(3);
+    if(!visible("Notify Me"))return fail("Notify Me panel did not open for local time-target check");
+    enterPrompt("time hits 00:30");
+    draw();key(KeyCode::Return);
+    if(!until([&]{return visible("Alert scheduled");})||visible("Allow AI to check this alert?"))
+        return fail("Deterministic prompt (time hits 00:30) unexpectedly delegated to AI");
+    {
+        auto tasks=persisted();
+        if(tasks.size()!=1||tasks.front().aiDestination.has_value()||
+           !tasks.front().condition||tasks.front().condition->operation!=NotifyOperation::contains||
+           tasks.front().condition->text!=std::optional<std::string>("00:30"))
+            return fail("Deterministic time-target alert did not persist as local contains 00:30 check");
+    }
+    if(!waitForPanelClose())return fail("Local time-target alert panel did not auto-close after save");
+    if(!hit("Delete")||!persisted().empty())return fail("Failed to clean up local time-target alert");
     bar.onPageItem(3);
     if(!visible("Notify Me"))return fail("AI alert setup did not open");
     enterPrompt("Notify me when the listing looks appealing");
@@ -282,7 +299,47 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     auto reviewed=persisted().front();
     if(reviewed.aiDestination->endpoint!=endpoint||!reviewed.priorEvidence||reviewed.priorEvidence->empty())
         return fail("AI notification did not bind its approved provider and evidence");
-    if(!waitForPanelClose()||!hit("Delete")||!persisted().empty())return fail("AI notification cleanup failed");
+    if(notifyAIDisplayName(*reviewed.aiDestination).find("Local model (")!=0)
+        return fail("notifyAIDisplayName did not include authority for local endpoint");
+    if(!waitForPanelClose())return fail("AI notification panel did not auto-close after save");
+    // Editing an existing AI alert with the same prompt & same provider must save without re-asking consent.
+    if(!hit("Edit")||!visible("Notify Me"))return fail("Banner Edit did not open AI alert");
+    draw();key(KeyCode::Return);
+    if(!until([&]{return visible("Alert scheduled");})||visible("Allow AI to check this alert?"))
+        return fail("Re-saving unchanged AI alert unexpectedly requested consent again");
+    if(!waitForPanelClose())return fail("Re-saved AI alert panel did not close");
+    // Switching NotifyMe provider to another endpoint must surface provider-changed warning in the banner.
+    const auto otherEndpoint=url.substr(0,url.rfind('/'))+"/v1/other";
+    if(!providers.save(AIFeature::NotifyMe,{AIProvider::Local,"fixture",otherEndpoint},"",providerError))
+        return fail("Failed to switch NotifyMe provider for banner warning check");
+    if(!until([&]{
+        const auto dl=draw();
+        return std::any_of(dl.texts.begin(),dl.texts.end(),[](const auto& t){
+            return t.text.find("The AI provider changed")!=std::string::npos;
+        });
+    })) return fail("Notify banner did not warn when AI provider changed");
+    if(!providers.useSharedSettings(providerError))return fail("Failed to restore shared AI settings");
+    if(!hit("Delete")||!persisted().empty())return fail("AI notification cleanup failed");
+    // Verify CLI argument separation (Describe Extension vs Notify Me) and friendly error formatting.
+    {
+        AIProviderConfiguration agyCfg{AIProvider::Antigravity,"gemini-4-neon-high","",""};
+        auto agyExt=cliArgumentsFor(agyCfg,"{}","sys",false);
+        auto agyNot=cliArgumentsFor(agyCfg,"{}","sys",true);
+        auto hasFlag=[](const std::vector<std::string>& a,const std::string& f){
+            return std::find(a.begin(),a.end(),f)!=a.end();
+        };
+        if(hasFlag(agyExt,"--sandbox")||hasFlag(agyExt,"--mode")||!hasFlag(agyNot,"--sandbox")||!hasFlag(agyNot,"--mode"))
+            return fail("Antigravity CLI arguments did not separate notificationSetup from Describe Extension");
+        AIProviderConfiguration codexCfg{AIProvider::Codex,"gpt-5","" ,"high"};
+        auto codexExt=cliArgumentsFor(codexCfg,"{}","sys",false,"/tmp/last");
+        auto codexNot=cliArgumentsFor(codexCfg,"{}","sys",true,"/tmp/last");
+        if(hasFlag(codexExt,"--ignore-user-config")||!hasFlag(codexNot,"--ignore-user-config"))
+            return fail("Codex CLI arguments did not separate notificationSetup from Describe Extension");
+        if(formatCLIError(AIProvider::Codex,"Please sign in first","",1).find("Sign in to Codex")!=0||
+           formatCLIError(AIProvider::ClaudeCode,"HTTP 429 rate limit","",1).find("Claude Code reached a rate or quota limit")!=0||
+           formatCLIError(AIProvider::Antigravity,"warning: minor\nActual failure","",1)!="Antigravity failed: Actual failure")
+            return fail("formatCLIError did not format friendly messages");
+    }
     // Exercise the source Describe panel, provider-backed review and explicit package save.
     bar.onPageItem(2);
     if(!visible("Describe an Extension")||!hit("Describe something else…"))return fail("Describe extension entry point did not open");
@@ -290,8 +347,24 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     if(!hit("Next")||!hit("Create"))return fail("Describe extension prompt progression failed");
     // Wait for the outgoing sheet to release its Cancel button before opening the editor.
     if(!until([&]{return visible("Reviewed fixture") && !visible("Cancel");}))return fail("Generation did not produce a visible review");
-    if(!hit("Edit")||!visible("Website Access")||!hit("Cancel")||
-       !until([&]{return !visible("Website Access");}))return fail("Review editor did not open and cancel");
+    if(!hit("Edit")||!visible("Website Access"))return fail("Review editor did not open");
+    // Deleting a preview draft must ask for confirmation first; cancelling preserves the editor & preview.
+    if(!hit("Delete")||!until([&]{return visible("Delete Extension");}))
+        return fail("Editor Delete did not present confirmation dialog");
+    {
+        const auto dl=draw();
+        bool clicked=false;
+        for(auto it=dl.texts.rbegin();it!=dl.texts.rend();++it){
+            if(it->text!="Cancel")continue;
+            auto ev=InputEvent::signal(InputEvent::MouseDown);
+            ev.x=it->x;ev.y=it->y;app.onInput(ev);
+            ev.type=InputEvent::MouseUp;app.onInput(ev);
+            clicked=true;break;
+        }
+        if(!clicked||!until([&]{return !visible("Delete Extension");})||!visible("Website Access"))
+            return fail("Cancelling Delete confirmation did not keep review editor open");
+    }
+    if(!hit("Cancel")||!until([&]{return !visible("Website Access");}))return fail("Review editor did not cancel");
     if(!hit("Save"))return fail("Review save control was not available");
     if(!until([&]{
         const auto& items=app.extensionStore().extensions();
@@ -306,6 +379,94 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
     key(KeyCode::Escape);
     if (!until([&]{ return !visible("Manage Website Data"); }) || !app.isSettingsSheetOpen())
         return fail("Website data sheet dismissal did not return to settings");
+
+    // Live end-to-end Settings -> Profiles delete dialog test: elastic drag stretch, toolbar drag isolation, rebound, and confirm.
+    app.setSettingsTab(11);
+    pumpFor(200ms);
+    if (!hit("Start Using Profiles")) return fail("Start Using Profiles button was not clickable");
+    if (!until([&]{ return visible("Create Profile"); })) return fail("Create Profile modal did not open");
+    enterPrompt("da");
+    if (!hit("Create Profile")) return fail("Create Profile button was not clickable");
+    if (!until([&]{ return !visible("Create Profile") && visible("da"); }))
+        return fail("Creating profile da did not show it in Profiles list");
+    if (!hit("da")) return fail("Could not select profile da");
+    pumpFor(100ms);
+    if (!hit("sf:minus")) return fail("Remove profile (-) button was not clickable");
+    if (!until([&]{ return visible("Delete and Stop Using Profiles") && visible("Cancel"); }))
+        return fail("Delete Profile confirmation modal did not open");
+    pumpFor(300ms); // Settle open animation
+    {
+        const auto restDl = draw();
+        auto findText = [](const DrawList& dl, const std::string& needle) -> const DrawList::TextCall* {
+            for (auto it = dl.texts.rbegin(); it != dl.texts.rend(); ++it)
+                if (it->text.find(needle) != std::string::npos) return &(*it);
+            return nullptr;
+        };
+        const auto* restDelTxt = findText(restDl, "Delete and Stop Using Profiles");
+        const auto* restHeadTxt = findText(restDl, "Are you sure you want to");
+        if (!restDelTxt || !restHeadTxt || restDl.glassOverlay.empty())
+            return fail("Delete Profile dialog did not emit glass surface and expected labels");
+        const auto restGlass = restDl.glassOverlay.back().shapes[0];
+        const float restDelX = restDelTxt->x;
+        const float restDelScale = restDelTxt->drawScale;
+        const Vec2 grab{restHeadTxt->x + 12.f, restHeadTxt->y};
+
+        // 1. Horizontal drag right: glass and content must shift right and stretch X / squash Y together.
+        auto down = InputEvent::signal(InputEvent::MouseDown);
+        down.x = grab.x; down.y = grab.y; app.onInput(down);
+        auto move = InputEvent::signal(InputEvent::MouseMove);
+        move.x = grab.x + 240.f; move.y = grab.y;
+        app.onInput(move);
+        for (int i = 0; i < 20; ++i) app.tick(1.f / 60.f);
+        const auto dragDl = draw();
+        const auto* dragDelTxt = findText(dragDl, "Delete and Stop Using Profiles");
+        if (!dragDelTxt || dragDl.glassOverlay.empty())
+            return fail("Delete Profile dialog disappeared while dragging");
+        const auto dragGlass = dragDl.glassOverlay.back().shapes[0];
+        if (!(dragGlass.cx > restGlass.cx + 2.5f) || !(dragGlass.stretchX > 1.012f) || !(dragGlass.stretchY < 0.992f) ||
+            !(dragDelTxt->x > restDelX + 2.5f) || !(dragDelTxt->drawScale > restDelScale * 1.012f) ||
+            !(dragDelTxt->drawScaleY > 0.f && dragDelTxt->drawScaleY < 0.992f))
+            return fail("Delete Profile dialog glass and content did not translate/stretch together on horizontal drag");
+
+        // Release and verify controlled single rebound & settle.
+        auto up = InputEvent::signal(InputEvent::MouseUp);
+        up.x = move.x; up.y = move.y; app.onInput(up);
+        float minDeltaX = 100.f;
+        for (int i = 0; i < 90; ++i) {
+            app.tick(1.f / 60.f);
+            const auto stepDl = draw();
+            if (!stepDl.glassOverlay.empty())
+                minDeltaX = std::min(minDeltaX, stepDl.glassOverlay.back().shapes[0].cx - restGlass.cx);
+        }
+        if (!(minDeltaX < -0.08f && minDeltaX > -1.0f))
+            return fail("Delete Profile dialog did not perform a controlled single rebound on release");
+        const auto settledDl = draw();
+        if (!visible("Delete and Stop Using Profiles") ||
+            std::abs(settledDl.glassOverlay.back().shapes[0].cx - restGlass.cx) > 0.2f)
+            return fail("Delete Profile dialog did not settle back to rest after release");
+
+        // 2. Vertical drag straight up into the Settings toolbar region: toolbar must NOT swallow MouseMove/MouseUp.
+        app.onInput(down);
+        move.x = grab.x; move.y = 24.f;
+        app.onInput(move);
+        for (int i = 0; i < 20; ++i) app.tick(1.f / 60.f);
+        const auto upDragDl = draw();
+        if (upDragDl.glassOverlay.empty()) return fail("Delete Profile dialog disappeared during upward toolbar drag");
+        const auto upGlass = upDragDl.glassOverlay.back().shapes[0];
+        if (!(upGlass.cy < restGlass.cy - 2.0f) || !(upGlass.stretchY > 1.01f) || !(upGlass.stretchX < 0.994f))
+            return fail("Delete Profile dialog did not stay captured and stretch vertically when dragged over toolbar");
+        up.x = move.x; up.y = move.y; app.onInput(up);
+        for (int i = 0; i < 90; ++i) app.tick(1.f / 60.f);
+        const auto afterUpDl = draw();
+        if (afterUpDl.glassOverlay.empty() || std::abs(afterUpDl.glassOverlay.back().shapes[0].cy - restGlass.cy) > 0.2f)
+            return fail("Delete Profile dialog did not release cleanly over toolbar");
+
+        // Confirm delete: closes dialog and returns to onboarding empty state.
+        if (!hit("Delete and Stop Using Profiles"))
+            return fail("Delete and Stop Using Profiles button could not be clicked");
+        if (!until([&]{ return !visible("Delete and Stop Using Profiles") && visible("Start Using Profiles"); }))
+            return fail("Confirming Delete and Stop Using Profiles did not remove profile and exit Profiles mode");
+    }
     app.setSettingsSheetOpen(false);
     std::cout << "Notify Me live: local analysis, edit, cancelled analysis, deletion, stable reads, and one-off delivery passed\n";
     return 0;

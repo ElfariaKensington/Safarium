@@ -1,6 +1,7 @@
 #include "tab_thumbnail_cache.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -88,9 +89,28 @@ bool isMeaningfulThumbnailFrame(const lg::Image& image) {
     return std::sqrt(var) > 1.8;
 }
 
+namespace {
+std::atomic<NativeSurfaceDownscaler> gNativeSurfaceDownscaler{nullptr};
+}
+
+void registerNativeSurfaceDownscaler(NativeSurfaceDownscaler fn) {
+    gNativeSurfaceDownscaler.store(fn, std::memory_order_release);
+}
+
 lg::Image downscaleThumbnail(const lg::Image& source, int maxWidth) {
     const int sw = source.width();
     const int sh = source.height();
+    if (!source || sw <= 0 || sh <= 0) return {};
+    // Downscale directly from a locked native surface when registered, avoiding
+    // lg::Image::pixels() which permanently materializes a full-res CPU copy.
+    if (auto surf = source.nativeSurface()) {
+        if (auto fn = gNativeSurfaceDownscaler.load(std::memory_order_acquire)) {
+            std::vector<uint8_t> dst;
+            int dw = 0, dh = 0;
+            if (fn(*surf, maxWidth, dst, dw, dh))
+                return lg::Image::fromPixels(dw, dh, dst, lg::PixelFormat::PremultipliedRGBA8);
+        }
+    }
 #ifdef LG_HAS_IMAGE_REVISION
     const bool bgra = source.hasNativeBGRAStorage();
     const auto src = bgra ? source.bgraPixels() : source.pixels();
@@ -99,7 +119,7 @@ lg::Image downscaleThumbnail(const lg::Image& source, int maxWidth) {
     const auto src = source.pixels();
 #endif
     const auto format = bgra ? lg::PixelFormat::PremultipliedBGRA8 : lg::PixelFormat::PremultipliedRGBA8;
-    if (!source || sw <= 0 || sh <= 0 || src.size() < size_t(sw) * size_t(sh) * 4u) return {};
+    if (src.size() < size_t(sw) * size_t(sh) * 4u) return {};
     maxWidth = std::max(32, maxWidth);
     if (sw <= maxWidth) {
         // Return a detached immutable copy so future CEF outImage.update() calls never mutate it.
@@ -273,7 +293,18 @@ TabThumbnailCache::TabThumbnailCache(std::string cacheDir, size_t maxMemoryEntri
       maxMemoryEntries_(std::max<size_t>(4, maxMemoryEntries)),
       maxDiskEntries_(std::max<size_t>(8, maxDiskEntries)) {}
 
+TabThumbnailCache::~TabThumbnailCache() {
+    flushDiskWrites();
+    {
+        std::lock_guard<std::mutex> lk(ioMu_);
+        ioStop_ = true;
+    }
+    ioCv_.notify_all();
+    if (ioThread_.joinable()) ioThread_.join();
+}
+
 void TabThumbnailCache::setCacheDirectory(std::string cacheDir) {
+    flushDiskWrites();
     cacheDir_ = std::move(cacheDir);
 }
 
@@ -286,6 +317,76 @@ void TabThumbnailCache::touchLru(const std::string& key) {
     }
 }
 
+void TabThumbnailCache::enqueueDiskWrite(const std::string& key, const lg::Image& thumb) {
+    if (cacheDir_.empty() || key.empty() || !thumb) return;
+    std::lock_guard<std::mutex> lk(ioMu_);
+    if (!ioThread_.joinable()) {
+        ioStop_ = false;
+        ioThread_ = std::thread([this] { diskWriterLoop(); });
+    }
+    for (auto& pending : ioQueue_) {
+        if (pending.dir == cacheDir_ && pending.key == key) {
+            pending.image = thumb;
+            ioCv_.notify_one();
+            return;
+        }
+    }
+    if (ioQueue_.size() >= 32) ioQueue_.pop_front();
+    ioQueue_.push_back(PendingWrite{cacheDir_, key, thumb, maxDiskEntries_});
+    ioCv_.notify_one();
+}
+
+void TabThumbnailCache::flushDiskWrites() {
+    std::unique_lock<std::mutex> lk(ioMu_);
+    if (!ioThread_.joinable()) return;
+    ioCv_.wait(lk, [&] { return ioQueue_.empty() && !ioInFlight_; });
+}
+
+void TabThumbnailCache::diskWriterLoop() {
+    size_t writesSincePrune = 0;
+    for (;;) {
+        PendingWrite job;
+        {
+            std::unique_lock<std::mutex> lk(ioMu_);
+            ioCv_.wait(lk, [&] { return ioStop_ || !ioQueue_.empty(); });
+            if (ioQueue_.empty()) {
+                if (ioStop_) break;
+                continue;
+            }
+            job = std::move(ioQueue_.front());
+            ioQueue_.pop_front();
+            ioInFlight_ = true;
+        }
+        const auto png = encodeThumbnailPng(job.image);
+        if (!png.empty() && !job.dir.empty()) {
+            std::error_code ec;
+            fs::create_directories(job.dir, ec);
+            if (!ec) {
+                const fs::path target = fs::path(job.dir) / (job.key + ".png");
+                const fs::path tmp = fs::path(job.dir) / (job.key + ".png.tmp");
+                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(png.data()), std::streamsize(png.size()));
+                out.close();
+                if (out) {
+                    fs::rename(tmp, target, ec);
+                    if (ec) fs::remove(tmp, ec);
+                    else if (++writesSincePrune >= 16) {
+                        writesSincePrune = 0;
+                        pruneDiskDir(job.dir, job.maxDiskEntries);
+                    }
+                } else {
+                    fs::remove(tmp, ec);
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(ioMu_);
+            ioInFlight_ = false;
+        }
+        ioCv_.notify_all();
+    }
+}
+
 lg::Image TabThumbnailCache::get(const std::string& url) {
     const std::string key = thumbnailUrlCacheKey(url);
     if (key.empty()) return {};
@@ -294,6 +395,7 @@ lg::Image TabThumbnailCache::get(const std::string& url) {
         return it->second;
     }
     if (cacheDir_.empty()) return {};
+    flushDiskWrites();
     std::error_code ec;
     const fs::path path = fs::path(cacheDir_) / (key + ".png");
     if (!fs::exists(path, ec)) return {};
@@ -312,48 +414,30 @@ lg::Image TabThumbnailCache::put(const std::string& url, const lg::Image& frame,
     memory_[key] = thumb;
     touchLru(key);
     if (persistToDisk && !cacheDir_.empty()) {
-        const auto png = encodeThumbnailPng(thumb);
-        if (!png.empty()) {
-            std::error_code ec;
-            fs::create_directories(cacheDir_, ec);
-            if (!ec) {
-                const fs::path target = fs::path(cacheDir_) / (key + ".png");
-                const fs::path tmp = fs::path(cacheDir_) / (key + ".png.tmp");
-                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-                out.write(reinterpret_cast<const char*>(png.data()), std::streamsize(png.size()));
-                out.close();
-                if (out) {
-                    fs::rename(tmp, target, ec);
-                    if (ec) fs::remove(tmp, ec);
-                    else pruneDiskIfNeeded();
-                } else {
-                    fs::remove(tmp, ec);
-                }
-            }
-        }
+        enqueueDiskWrite(key, thumb);
     }
     return thumb;
 }
 
 void TabThumbnailCache::clearMemory() {
+    flushDiskWrites();
     memory_.clear();
     lru_.clear();
 }
 
-void TabThumbnailCache::pruneDiskIfNeeded() {
-    if (cacheDir_.empty() || ++writesSincePrune_ < 16) return;
-    writesSincePrune_ = 0;
+void TabThumbnailCache::pruneDiskDir(const std::string& dir, size_t maxEntries) {
+    if (dir.empty()) return;
     std::error_code ec;
     struct Entry { fs::path path; fs::file_time_type mtime; };
     std::vector<Entry> files;
-    for (const auto& de : fs::directory_iterator(cacheDir_, ec)) {
+    for (const auto& de : fs::directory_iterator(dir, ec)) {
         if (ec) break;
         if (!de.is_regular_file(ec) || de.path().extension() != ".png") continue;
         files.push_back({de.path(), de.last_write_time(ec)});
     }
-    if (files.size() <= maxDiskEntries_) return;
+    if (files.size() <= maxEntries) return;
     std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });
-    const size_t removeCount = files.size() - maxDiskEntries_;
+    const size_t removeCount = files.size() - maxEntries;
     for (size_t i = 0; i < removeCount; ++i) fs::remove(files[i].path, ec);
 }
 

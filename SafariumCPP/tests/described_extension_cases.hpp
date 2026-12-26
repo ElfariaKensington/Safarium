@@ -59,7 +59,7 @@ inline void runDescribedExtensionTests() {
           files->contains(DescribedExtensionDraft::metadataFilename),"In-memory package includes manifest, contents, and metadata");
     Json manifest;
     check(Json::parse(files->at("manifest.json"),manifest)&&manifest.get("manifest_version").nval==3&&manifest.get("name").sval=="Updated Red"&&
-          manifest.get("version").sval=="1.2"&&manifest.get("incognito").sval=="not_allowed", "Prepared manifest metadata is normalized");
+          manifest.get("version").sval=="1.2"&&manifest.get("incognito").sval=="spanning", "Prepared manifest metadata is normalized");
     const auto expected=DescribedExtensionDraft::matchPatterns({"example.com"});
     const std::vector<std::string> patterns={"https://example.com/*","http://example.com/*","https://*.example.com/*","http://*.example.com/*"};
     std::vector<std::string> actual;

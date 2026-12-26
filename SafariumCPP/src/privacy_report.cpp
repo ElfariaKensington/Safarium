@@ -110,17 +110,27 @@ bool SafariumApp::privacyReportInput(const InputEvent& ev) {
             return true;
         }
     }
-    if (settingsUI_.reportSegmentPressed >= 0) {
-        if (ev.type == InputEvent::MouseMove) return true;
-        if (ev.type == InputEvent::MouseUp) {
-            int seg = settingsUI_.reportSegmentPressed;
-            settingsUI_.reportSegmentPressed = -1;
-            if (seg >= 0 && seg <= 1 && layout.modes[seg].contains(pt)) {
-                privacyTabMode_ = seg;
-                reset();
-            }
+    if (settingsUI_.reportSegDragging) {
+        const float segSpan = std::max(1.f, layout.modes[1].center().x - layout.modes[0].center().x);
+        const float norm = clampf((pt.x - layout.modes[0].center().x) / segSpan, 0.f, 1.f);
+        if (ev.type == InputEvent::MouseMove) {
+            settingsUI_.reportSegDragPos = norm;
+            settingsUI_.reportSegSpring.target = norm;
             return true;
         }
+        if (ev.type == InputEvent::MouseUp || ev.type == InputEvent::Cancel || ev.type == InputEvent::FocusLost) {
+            settingsUI_.reportSegDragging = false;
+            settingsUI_.reportSegmentPressed = -1;
+            const int nextMode = norm >= 0.5f ? 1 : 0;
+            if (privacyTabMode_ != nextMode) {
+                privacyTabMode_ = nextMode;
+                reset();
+            }
+            settingsUI_.reportSegSpring.target = float(privacyTabMode_);
+            settingsUI_.reportSegLift.target = 0.f;
+            return true;
+        }
+        return true;
     }
 
     if (ev.type == InputEvent::MouseMove && reportFilter_.mouseSelecting) reportFilter_.handleMouseDrag(ev.x, time_);
@@ -131,7 +141,13 @@ bool SafariumApp::privacyReportInput(const InputEvent& ev) {
             settingsUI_.reportClearFilterPressed = true;
         } else reportFilter_.handleMouseDown(pt.x, ev.clickCount, ev.shift, time_);
     } else if (layout.modes[0].contains(pt) || layout.modes[1].contains(pt)) {
-        settingsUI_.reportSegmentPressed = layout.modes[1].contains(pt) ? 1 : 0;
+        const float segSpan = std::max(1.f, layout.modes[1].center().x - layout.modes[0].center().x);
+        const float norm = clampf((pt.x - layout.modes[0].center().x) / segSpan, 0.f, 1.f);
+        settingsUI_.reportSegDragging = true;
+        settingsUI_.reportSegDragPos = norm;
+        settingsUI_.reportSegmentPressed = norm >= 0.5f ? 1 : 0;
+        settingsUI_.reportSegSpring.target = norm;
+        settingsUI_.reportSegLift.target = 1.f;
     } else if (reportList_.contains(pt)) {
         for (const auto& [row,host] : reportRows_) if (row.contains(pt)) {
             selectedReportHost_[privacyTabMode_] = host;
@@ -223,21 +239,50 @@ void SafariumApp::drawPrivacyReportSheet(const ElementContext& ctx, DrawList& ou
         dl.uiOverlayRects.push_back(makeRectCmd(c, segTrack, 12.f,
             c.darkMode ? Vec4::rgba(1, 1, 1, .10f) : Vec4::rgba(0, 0, 0, .06f),
             c.darkMode ? Vec4::rgba(1, 1, 1, .10f) : Vec4::rgba(0, 0, 0, .06f), .5f));
-        for (int i = 0; i < 2; ++i) {
-            bool active = (i == privacyTabMode_);
-            bool pressed = settingsUI_.reportSegmentPressed == i && layout.modes[i].contains(c.mouse);
-            if (active) {
-                Rect pill = layout.modes[i].inset(1.5f, 1.5f);
-                dl.uiOverlayRects.push_back(makeRectCmd(c, pill, 10.5f,
-                    c.darkMode ? Vec4::rgba(1, 1, 1, .22f) : Vec4::hex(0xffffff),
-                    c.darkMode ? Vec4::rgba(1, 1, 1, .14f) : Vec4::rgba(0, 0, 0, .08f), .5f,
-                    Vec4::rgba(0, 0, 0, c.darkMode ? .25f : .10f), 2.f, .5f));
-            } else if (pressed) {
-                fill(layout.modes[i].inset(1.5f, 1.5f), 10.5f,
-                     c.darkMode ? Vec4::rgba(1, 1, 1, .10f) : Vec4::rgba(0, 0, 0, .06f));
+        if (!settingsUI_.reportSegSnapped) {
+            settingsUI_.reportSegSpring.snap(float(privacyTabMode_));
+            settingsUI_.reportSegSnapped = true;
+        }
+        const float segT = clampf(settingsUI_.reportSegSpring.value, 0.f, 1.f);
+        const float lift = clampf(settingsUI_.reportSegLift.value, 0.f, 1.f);
+        const Rect pill0 = layout.modes[0].inset(1.5f, 1.5f);
+        const Rect pill1 = layout.modes[1].inset(1.5f, 1.5f);
+        const Rect basePill{lerpf(pill0.x, pill1.x, segT), pill0.y,
+                            lerpf(pill0.w, pill1.w, segT), pill0.h};
+        const float restAlpha = 1.f - lift;
+        {
+            DrawList::ScopedOverlayGroup segGroup(dl, DrawList::OverlayLayer::Panel);
+            if (restAlpha > 0.02f) {
+                auto thumbGlass = makeGlassCmd(c, basePill, 10.5f, GlassVariant::ControlPill, {}, {},
+                                               c.windowActive && segTrack.contains(c.mouse), false);
+                applyGlassButtonMaterial(c, thumbGlass, nullptr, false);
+                thumbGlass.fillColor = c.darkMode ? Vec4::rgba(1.f, 1.f, 1.f, .24f)
+                                                  : Vec4::rgba(1.f, 1.f, 1.f, .86f);
+                thumbGlass.faceWhite = 1.f;
+                thumbGlass.faceBlack = c.darkMode ? .06f : .02f;
+                thumbGlass.rimHighlightAmount = (c.darkMode ? .26f : .50f) * c.optRim;
+                thumbGlass.transparency = 1.f - restAlpha;
+                dl.glassOverlay.push_back(thumbGlass);
             }
-            text(i ? "Trackers" : "Websites", layout.modes[i].center().x, layout.modes[i].center().y,
-                 13.f, active, tc.textPrimary, 1);
+            for (int i = 0; i < 2; ++i) {
+                bool active = (i == privacyTabMode_);
+                text(i ? "Trackers" : "Websites", layout.modes[i].center().x, layout.modes[i].center().y,
+                     13.f, active, tc.textPrimary, 1);
+            }
+        }
+        if (lift > 0.02f) {
+            const float padX = 7.f * lift;
+            const float padY = 5.f * lift;
+            const Rect lensRect{basePill.x - padX, basePill.y - padY,
+                                basePill.w + padX * 2.f, basePill.h + padY * 2.f};
+            const float lensRadius = lerpf(10.5f, lensRect.h * 0.5f, lift);
+            auto lens = makeGlassCmd(c, lensRect, lensRadius, GlassVariant::LensKnob,
+                                     {}, {}, true, true, false, 1.f, 1.f, 1.f);
+            lens.refractionAmount *= lift;
+            lens.dispersion *= lift;
+            lens.rimHighlightAmount *= lift;
+            lens.shadowAlpha *= lift;
+            dl.glassTopLens.push_back(lens);
         }
         text(number(int(indices.size()),trackers?"tracker":"website"),r.right()-24,layout.modes[0].center().y,12,false,tc.textSecondary,2);
         const float top = layout.bodyY;

@@ -432,6 +432,39 @@ std::string discoverPageDescription(const std::string& html) {
     return tw;
 }
 
+std::vector<TouchCandidate> discoverPagePreviewImages(const std::string& html, const std::string& finalURL) {
+    const auto tags = headTags(html);
+    std::string base = finalURL;
+    for (const auto& tag : tags) {
+        if (tag.name != "base") continue;
+        auto resolved = resolveURL(attribute(tag.attrs, "href"), finalURL);
+        if (!resolved.empty()) base = std::move(resolved);
+        break;
+    }
+    std::vector<std::string> ogSecure, og, tw;
+    for (const auto& tag : tags) {
+        if (tag.name != "meta") continue;
+        const auto name = lower(attribute(tag.attrs, "name"));
+        const auto prop = lower(attribute(tag.attrs, "property"));
+        const auto content = attribute(tag.attrs, "content");
+        if (content.empty()) continue;
+        auto url = resolveURL(content, base);
+        if (url.empty()) continue;
+        if (prop == "og:image:secure_url") ogSecure.push_back(std::move(url));
+        else if (prop == "og:image" || name == "og:image") og.push_back(std::move(url));
+        else if (name == "twitter:image" || prop == "twitter:image" || name == "twitter:image:src") tw.push_back(std::move(url));
+    }
+    std::vector<TouchCandidate> out;
+    std::set<std::string> seen;
+    for (auto* list : {&ogSecure, &og, &tw}) {
+        for (const auto& u : *list) {
+            if (seen.insert(u).second) out.push_back({u, false});
+            if (out.size() >= 4) return out;
+        }
+    }
+    return out;
+}
+
 std::vector<TouchCandidate> discoverTabFavicons(const std::string& html, const std::string& finalURL,
                                                const std::string& rootURL, bool* hasDeclared) {
     const auto tags = headTags(html);

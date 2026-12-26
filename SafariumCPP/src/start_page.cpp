@@ -43,14 +43,19 @@ SafariumApp::StartLayout SafariumApp::startLayout(float offsetY) const {
     l.favoritesY = l.top + (privateMode_ ? 140 + 24 : 0);
     l.recentY = l.favoritesY;
     if (showFavorites_) {
-        const int collapsed = std::min(16, int(favorites_.size()));
-        const int expanded = int(favorites_.size());
-        const bool wantsExpanded = startShowAll_ || startPress_.dragging;
-        l.count = wantsExpanded ? expanded : collapsed;
-        const float progress = startFavoritesExpansion_.initialized ? startFavoritesExpansion_.value : 0;
-        const float compactBottom = l.tile(std::max(0, collapsed - 1)).bottom();
-        const float fullBottom = l.tile(std::max(0, expanded - 1)).bottom();
-        l.recentY = lerpf(compactBottom, fullBottom, progress) + 24;
+        if (favorites_.empty()) {
+            l.count = 0;
+            l.recentY = l.favoritesY + 132.f;
+        } else {
+            const int collapsed = std::min(16, int(favorites_.size()));
+            const int expanded = int(favorites_.size());
+            const bool wantsExpanded = startShowAll_ || startPress_.dragging;
+            l.count = wantsExpanded ? expanded : collapsed;
+            const float progress = startFavoritesExpansion_.initialized ? startFavoritesExpansion_.value : 0;
+            const float compactBottom = l.tile(std::max(0, collapsed - 1)).bottom();
+            const float fullBottom = l.tile(std::max(0, expanded - 1)).bottom();
+            l.recentY = lerpf(compactBottom, fullBottom, progress) + 24;
+        }
     }
     l.recent = showRecentlyViewed_ && (!privateMode_ || !recents_.empty());
     l.closedY = l.recentY + (l.recent ? 50 + (recents_.empty() ? 0 : Metrics::kRecentCardH) + 24 : 0);
@@ -160,7 +165,10 @@ bool SafariumApp::startInput(const InputEvent& ev) {
                 if (inside && l.closed && index < l.closedCount && l.closedPill(index).contains(point))
                     reopenClosedTab(index);
             } else if (press.recent) {
-                if (inside && l.card(index).contains(point)) navigateActiveTab(press.url, recents_[index].title);
+                const Rect cardR = l.card(index);
+                if (inside && cardR.contains(point)) {
+                    navigateActiveTab(press.url, recents_[index].title);
+                }
             } else if (press.badge) {
                 if (badge(index) && bookmarksStore_.deleteFavorite(index, press.url)) savedPagesChanged();
             } else if (hit(index)) {
@@ -179,6 +187,7 @@ bool SafariumApp::startInput(const InputEvent& ev) {
             menuIndex_ = i;
             menuUrl_ = favorites_[i].url;
             menuTitle_ = favorites_[i].fullTitle();
+            startMenuForRecentPill_ = false;
             openWebMenu(startMenu_, {{"Open in New Tab", 1}, {"Open in New Window", 2}, {},
                                      {"Rename", 3}, {"Edit Address…", 4}, {}, {"Copy", 5}, {"Delete", 6}},
                         point, {vpW_, vpH_}, darkMode_, rendererRef_);
@@ -209,6 +218,14 @@ bool SafariumApp::startInput(const InputEvent& ev) {
         }
     }
     if (ev.type != E::MouseDown) return false;
+    if (showFavorites_ && favorites_.empty()) {
+        const Rect openBtn{l.x + (l.width - 196.f) * 0.5f, l.favoritesY + 78.f, 196.f, 26.f};
+        if (ev.type == E::MouseDown && openBtn.contains(point)) {
+            setSidebarOpen(true);
+            sidebarMode_ = SidebarMode::Bookmarks;
+            return true;
+        }
+    }
     if (showFavorites_ && favorites_.size() > 16 &&
         showAll.contains(point)) {
         p.source = -2;
@@ -235,6 +252,15 @@ Rect saveButton(Rect sheet) { return {sheet.right() - 104, sheet.bottom() - 38, 
 bool SafariumApp::favoriteDialogInput(const InputEvent& ev) {
     if (startMenu_.isOpen()) {
         int action = startMenu_.input(ev);
+        if (startMenuForRecentPill_) {
+            if (!startMenu_.isOpen()) startMenuForRecentPill_ = false;
+            if (action >= 1 && action <= int(recentPillMenuPages_.size())) {
+                const auto page = recentPillMenuPages_[action - 1];
+                if (ev.cmd || ev.ctrl) openFavorite(page.url, true);
+                else navigateActiveTab(page.url, page.title);
+            }
+            return true;
+        }
         if (menuIndex_ < 0 || menuIndex_ >= int(favorites_.size()) || favorites_[menuIndex_].url != menuUrl_)
             return true;
         switch (action) {
@@ -346,6 +372,25 @@ void SafariumApp::drawStartTiles(const ElementContext& ctx, DrawList& out, Rende
     const bool wallpaper = bool(startWallpaper());
     const bool dark = wallpaper || ctx.darkMode;
     const Vec4 ink = dark ? Vec4::rgba(1.f, 1.f, 1.f, .90f) : Vec4::hex(0x1d1d1f);
+    if (favorites_.empty()) {
+        const auto* activeProf = (!privateMode_ && profile_ && profile_->profiles.isEnabled())
+            ? profile_->profiles.activeOrDefault(activeProfileId_) : nullptr;
+        const std::string prompt = (activeProf && !activeProf->isPersonal() && !activeProf->name.empty())
+            ? ("Drag here to add to “" + activeProf->name + "” Favorites.")
+            : std::string("Drag here to add to Favorites.");
+        const Vec4 promptInk = dark ? Vec4::rgba(1.f, 1.f, 1.f, .52f) : Vec4::rgba(0.f, 0.f, 0.f, .44f);
+        putTextCmd(ctx, out, prompt, l.x + l.width * 0.5f, l.favoritesY + 52.f, 16.f,
+                   FontWeight::Semibold, promptInk, 1, 1, clip);
+        const Rect openBtn{std::floor(l.x + (l.width - 196.f) * 0.5f), l.favoritesY + 78.f, 196.f, 26.f};
+        const bool hov = openBtn.contains(mouse_);
+        const Vec4 btnBg = dark ? Vec4::rgba(1.f, 1.f, 1.f, hov ? .18f : .12f)
+                                : Vec4::rgba(0.f, 0.f, 0.f, hov ? .14f : .09f);
+        out.uiMainRects.push_back(makeRectCmd(ctx, openBtn, 6.f, btnBg, {}, 0.f, {}, 0, 0, clip));
+        putTextCmd(ctx, out, "Open Bookmarks in Sidebar", openBtn.center().x, openBtn.center().y,
+                   12.5f, FontWeight::Regular, dark ? Vec4::rgba(1.f, 1.f, 1.f, .86f) : Vec4::rgba(0.f, 0.f, 0.f, .76f),
+                   1, 1, clip);
+        return;
+    }
     const auto& press = startPress_;
     tileMotion_.resize(favorites_.size());
     const int dragged = press.dragging ? press.source : -1;

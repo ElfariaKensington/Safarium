@@ -143,6 +143,17 @@ static int liveWindows;
             _liveLoader->Uninstall(arg.UTF8String, finish);
             break;
         }
+        case Op::RemoveDescribed: {
+            auto finish = [self, arg, reply](bool ok, const std::string& result) {
+                if (ok) {
+                    [self removeInjectedCSSForExtensionID:arg];
+                    [self.nativelyLoadedIDs removeObject:arg];
+                }
+                reply(ok, result);
+            };
+            _liveLoader->RemoveDescribed(arg.UTF8String, finish);
+            break;
+        }
     }
 }
 @end

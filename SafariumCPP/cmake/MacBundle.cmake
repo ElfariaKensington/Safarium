@@ -32,7 +32,7 @@ set_target_properties(SafariumCPP PROPERTIES
     XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED NO)
 
 add_executable(SafariumCPPHelper "${core}/src/SXHelperMain.mm")
-target_include_directories(SafariumCPPHelper PRIVATE "${SAFARIUM_CEF_ROOT}")
+target_include_directories(SafariumCPPHelper PRIVATE "${SAFARIUM_CEF_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(SafariumCPPHelper PRIVATE -fobjc-arc -Wno-deprecated-declarations)
 target_link_libraries(SafariumCPPHelper PRIVATE "${_safarium_cef_wrapper_target}"
     "-framework AppKit" "-framework Cocoa" "-framework Foundation" "-framework IOSurface")

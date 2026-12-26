@@ -407,15 +407,17 @@ void CustomizeSheet::draw(const ElementContext& c, DrawList& out, Renderer& rend
     const ScopedPopoverTransform transition(out, xf, reveal_.running() ? clip : Rect{});
 
     // Square joining edge at the toolbar and continuous lower sheet corners.
+    // Only clip above card_.y so the rounded lower corners and drop shadow feather cleanly.
     Rect glassBox = {card_.x, card_.y - 22, card_.w, card_.h + 22};
-    auto glass = makeGlassCmd(c, glassBox, 22, GlassVariant::Menu, {}, clipOf(card_));
+    const Vec4 topOnlyClip = {card_.x - 64.f, card_.y, card_.w + 128.f, card_.h + 64.f};
+    auto glass = makeGlassCmd(c, glassBox, 22, GlassVariant::Menu, {}, topOnlyClip);
     glass.menuSurface = 1u;
     glass.fillColor = c.darkMode ? Vec4::rgba(.11f, .12f, .15f, .16f) : Vec4::rgba(1.0f, 1.0f, 1.0f, .15f);
     glass.shadowAlpha *= .6f;
     glass.shadowBlur = 28;
     glass.shadowOffsetY = 10;
     out.glassOverlay.push_back(glass);
-    out.uiOverlayRects.push_back(makeRectCmd(c, glassBox, 22, {}, ink(c.darkMode, .11f), .75f, {}, 0, 0, clipOf(card_)));
+    out.uiOverlayRects.push_back(makeRectCmd(c, glassBox, 22, {}, ink(c.darkMode, .11f), .75f, {}, 0, 0, topOnlyClip));
     putTextCmd(c, out, "Drag your favorite items into the toolbar…", card_.x + 24, card_.y + 24,
         13, FontWeight::Semibold, ink(c.darkMode, .92f), 0, 2, clipOf(card_));
 

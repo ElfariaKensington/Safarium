@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
+#import <UserNotifications/UserNotifications.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <dlfcn.h>
+#import <objc/message.h>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -22,14 +24,38 @@
 #include "include/cef_application_mac.h"
 #include "include/cef_input_event_utils.h"
 
+static void sxApplyNativeTopInsetRecursive(NSView* root, CGFloat inset) {
+    if (!root) return;
+    SEL sel = @selector(setSafariumTopContentInset:);
+    if ([root respondsToSelector:sel]) {
+        ((void (*)(id, SEL, CGFloat))objc_msgSend)(root, sel, inset);
+    }
+    for (NSView* sub in root.subviews) {
+        sxApplyNativeTopInsetRecursive(sub, inset);
+    }
+}
+
 @interface SXNativeTabContainerView : NSView
+@property (nonatomic, retain) CALayer* navigationCover;
 @property (nonatomic, assign) int cefWidthPt;
 @property (nonatomic, assign) int cefHeightPt;
+@property (nonatomic, assign) int topContentInsetPt;
+@property (nonatomic, assign) int appliedTopContentInsetPt;
 @property (nonatomic, assign) BOOL hostedInFullscreen;
 @property (nonatomic, assign) BOOL requestingFullscreenFocus;
+@property (nonatomic, assign) BOOL hiddenNotified;
+@property (nonatomic, assign) BOOL hasCachedBg;
+@property (nonatomic, assign) float cachedBgR;
+@property (nonatomic, assign) float cachedBgG;
+@property (nonatomic, assign) float cachedBgB;
+@property (nonatomic, assign) NSUInteger cachedBgSubviewCount;
 @end
 
 @implementation SXNativeTabContainerView
+- (void)dealloc {
+    [_navigationCover release];
+    [super dealloc];
+}
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
     if (self) {
@@ -37,6 +63,11 @@
         self.layer.masksToBounds = YES;
         _cefWidthPt = std::max(1, (int)std::lround(frameRect.size.width));
         _cefHeightPt = std::max(1, (int)std::lround(frameRect.size.height));
+        _topContentInsetPt = 0;
+        _appliedTopContentInsetPt = 0;
+        _hasCachedBg = NO;
+        _cachedBgR = _cachedBgG = _cachedBgB = 0.f;
+        _cachedBgSubviewCount = 0;
     }
     return self;
 }
@@ -46,12 +77,32 @@
 - (void)syncChildSubviews {
     const NSRect b = self.bounds;
     if (b.size.width < 1.0 || b.size.height < 1.0) return;
+    bool needsCommit = false;
     for (NSView* sub in self.subviews) {
-        sub.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        if (!NSEqualRects(sub.frame, b)) sub.frame = b;
-        if (sub.isHidden) sub.hidden = NO;
-        if (sub.alphaValue < 1.0) sub.alphaValue = 1.0;
-        if (sub.layer && sub.layer.isHidden) sub.layer.hidden = NO;
+        if (sub.autoresizingMask != (NSViewWidthSizable | NSViewHeightSizable) ||
+            !NSEqualRects(sub.frame, b) || sub.isHidden || sub.alphaValue < 1.0 ||
+            (sub.layer && sub.layer.isHidden)) {
+            needsCommit = true;
+            break;
+        }
+    }
+    if (needsCommit) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        for (NSView* sub in self.subviews) {
+            if (sub.autoresizingMask != (NSViewWidthSizable | NSViewHeightSizable))
+                sub.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            if (!NSEqualRects(sub.frame, b)) sub.frame = b;
+            if (sub.isHidden) sub.hidden = NO;
+            if (sub.alphaValue < 1.0) sub.alphaValue = 1.0;
+            if (sub.layer && sub.layer.isHidden) sub.layer.hidden = NO;
+        }
+        [CATransaction commit];
+    }
+    const int desiredInset = std::max(0, _topContentInsetPt);
+    if (desiredInset != 0 || _appliedTopContentInsetPt != 0) {
+        sxApplyNativeTopInsetRecursive(self, (CGFloat)desiredInset);
+        _appliedTopContentInsetPt = desiredInset;
     }
 }
 - (void)didAddSubview:(NSView*)subview {
@@ -61,6 +112,520 @@
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
     [self syncChildSubviews];
+}
+@end
+
+@interface SXNativePassthroughView : NSView
+@end
+@implementation SXNativePassthroughView
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+@end
+
+@interface SXNativeToolbarBackdropView : NSView
+@property (nonatomic, retain) CALayer* backdropLayer;
+@property (nonatomic, retain) SXNativePassthroughView* tintOverlayView;
+@property (nonatomic, retain) CAGradientLayer* tintLayer;
+@property (nonatomic, retain) SXNativePassthroughView* liquidGlassHost;
+@property (nonatomic, retain) NSView* liquidGlassLightView;
+@property (nonatomic, retain) NSView* liquidGlassDarkView;
+@property (nonatomic, retain) CAGradientLayer* liquidGlassMaskLayer;
+@property (nonatomic, retain) CAGradientLayer* backdropFadeMaskLayer;
+@property (nonatomic, retain) NSVisualEffectView* fallbackEffectView;
+@property (nonatomic, assign) BOOL initialized;
+@property (nonatomic, assign) BOOL lastRefractive;
+@property (nonatomic, assign) float lastFrost;
+@property (nonatomic, assign) BOOL lastDisableHDR;
+@property (nonatomic, assign) BOOL lastDarkMode;
+@property (nonatomic, assign) BOOL lastHasFixed;
+@property (nonatomic, assign) BOOL lastOverlayOpaque;
+@property (nonatomic, assign) float lastTopBarH;
+@property (nonatomic, assign) float lastR, lastG, lastB;
+@property (nonatomic, assign) float lastFixedR, lastFixedG, lastFixedB, lastFixedA;
+@property (nonatomic, assign) NSSize builtSize;
+- (void)applyParams:(const safarium::MacToolbarBackdropParams&)p;
+@end
+
+static double sxQuinticFalloff(double u) {
+    double c = std::clamp(u, 0.0, 1.0);
+    return 1.0 - c * c * c * (c * (c * 6.0 - 15.0) + 10.0);
+}
+
+static NSObject* sxMakeCAFilter(NSString* type) {
+    Class filterCls = NSClassFromString(@"CAFilter");
+    SEL sel = NSSelectorFromString(@"filterWithType:");
+    if (!filterCls || ![filterCls respondsToSelector:sel]) return nil;
+    return ((NSObject* (*)(id, SEL, NSString*))objc_msgSend)(filterCls, sel, type);
+}
+
+static CGImageRef sxMakeRefractionMapImage(double h, double solidEnd, double fadeEnd) {
+    constexpr int rows = 128;
+    constexpr int cols = 128;
+    const double fadeSpan = std::max(1.0, fadeEnd - solidEnd);
+    const double safeSolid = std::max(1.0, solidEnd);
+    std::vector<uint8_t> pixels(rows * cols * 4, 128);
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kVerticalCurve = 1.50;
+    constexpr double kRippleFreq = 4.8;
+    constexpr double kRippleStrength = 0.69;
+    for (int row = 0; row < rows; ++row) {
+        const double primaryFrac = double(row) / double(rows - 1);
+        const double pos = primaryFrac * h;
+        const double fade = (pos <= solidEnd) ? 1.0
+            : (pos >= fadeEnd) ? 0.0
+            : sxQuinticFalloff((pos - solidEnd) / fadeSpan);
+        const double t = std::clamp(pos / safeSolid, 0.0, 1.0);
+        const double basePrimary = (std::cos(t * kPi) * kVerticalCurve + std::sin(t * kPi * 2.0) * 0.22) * fade;
+        for (int col = 0; col < cols; ++col) {
+            const double crossFrac = double(col) / double(cols - 1);
+            const double edgeCross = std::sin(crossFrac * kPi);
+            const double nCross = std::clamp(
+                std::sin(crossFrac * kPi * kRippleFreq + t * kPi) * kRippleStrength * edgeCross * fade, -1.0, 1.0);
+            const double nPrimary = std::clamp(
+                basePrimary + std::cos(crossFrac * kPi * 4.0) * (kRippleStrength * 0.3) * edgeCross * fade, -1.0, 1.0);
+            const size_t idx = size_t(row * cols + col) * 4u;
+            pixels[idx + 0] = static_cast<uint8_t>(std::clamp(int(std::llround(128.0 + nCross * 127.0)), 0, 255));
+            pixels[idx + 1] = static_cast<uint8_t>(std::clamp(int(std::llround(128.0 + nPrimary * 127.0)), 0, 255));
+            pixels[idx + 2] = 128;
+            pixels[idx + 3] = 255;
+        }
+    }
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, pixels.data(), static_cast<CFIndex>(pixels.size()));
+    if (!data) return nullptr;
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (!provider) return nullptr;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGImageRef img = CGImageCreate(cols, rows, 8, 32, cols * 4, cs,
+                                   kCGBitmapByteOrderDefault | kCGImageAlphaPremultipliedLast,
+                                   provider, nullptr, true, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(provider);
+    return img;
+}
+
+static CGImageRef sxMakeBlurMaskImage(double h, double solidEnd, double fadeEnd) {
+    constexpr int rows = 128;
+    const double fadeSpan = std::max(0.0, fadeEnd - solidEnd);
+    std::vector<uint8_t> pixels(rows * 4, 0);
+    for (int i = 0; i < rows; ++i) {
+        const double pos = double(i) / double(rows - 1) * h;
+        const double p = (pos <= solidEnd) ? 1.0
+            : (fadeSpan <= 0.5 || pos >= fadeEnd) ? 0.0
+            : sxQuinticFalloff((pos - solidEnd) / fadeSpan);
+        const uint8_t v = static_cast<uint8_t>(std::clamp(int(std::llround(p * 255.0)), 0, 255));
+        pixels[size_t(i) * 4u + 0] = v;
+        pixels[size_t(i) * 4u + 1] = v;
+        pixels[size_t(i) * 4u + 2] = v;
+        pixels[size_t(i) * 4u + 3] = v;
+    }
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, pixels.data(), static_cast<CFIndex>(pixels.size()));
+    if (!data) return nullptr;
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (!provider) return nullptr;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGImageRef img = CGImageCreate(1, rows, 8, 32, 4, cs,
+                                   kCGBitmapByteOrderDefault | kCGImageAlphaPremultipliedLast,
+                                   provider, nullptr, true, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(provider);
+    return img;
+}
+
+@implementation SXNativeToolbarBackdropView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.masksToBounds = YES;
+        self.hidden = YES;
+        _lastFrost = -1.f;
+        _builtSize = NSZeroSize;
+        [self buildSublayers];
+    }
+    return self;
+}
+- (void)dealloc {
+    [_backdropLayer release];
+    [_tintOverlayView release];
+    [_tintLayer release];
+    [_liquidGlassHost release];
+    [_liquidGlassLightView release];
+    [_liquidGlassDarkView release];
+    [_liquidGlassMaskLayer release];
+    [_backdropFadeMaskLayer release];
+    [_fallbackEffectView release];
+    [super dealloc];
+}
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+
+- (void)buildSublayers {
+    _tintLayer = [[CAGradientLayer layer] retain];
+    _tintLayer.startPoint = CGPointMake(0.5, 1.0);
+    _tintLayer.endPoint = CGPointMake(0.5, 0.0);
+
+    _liquidGlassMaskLayer = [[CAGradientLayer layer] retain];
+    _liquidGlassMaskLayer.startPoint = CGPointMake(0.5, 1.0);
+    _liquidGlassMaskLayer.endPoint = CGPointMake(0.5, 0.0);
+
+    _backdropFadeMaskLayer = [[CAGradientLayer layer] retain];
+    _backdropFadeMaskLayer.startPoint = CGPointMake(0.5, 1.0);
+    _backdropFadeMaskLayer.endPoint = CGPointMake(0.5, 0.0);
+
+    Class backdropCls = NSClassFromString(@"CABackdropLayer");
+    if (backdropCls && sxMakeCAFilter(@"gaussianBlur")) {
+        CALayer* backdrop = [[[backdropCls alloc] init] autorelease];
+        if ([backdrop respondsToSelector:NSSelectorFromString(@"setWindowServerAware:")]) {
+            [backdrop setValue:@YES forKey:@"windowServerAware"];
+        }
+        if ([backdrop respondsToSelector:NSSelectorFromString(@"setScale:")]) {
+            [backdrop setValue:@0.5 forKey:@"scale"];
+        }
+        [self.layer addSublayer:backdrop];
+        self.backdropLayer = backdrop;
+    } else {
+        NSVisualEffectView* effect = [[[NSVisualEffectView alloc] initWithFrame:self.bounds] autorelease];
+        effect.material = NSVisualEffectMaterialHeaderView;
+        effect.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        effect.state = NSVisualEffectStateActive;
+        effect.wantsLayer = YES;
+        [self addSubview:effect];
+        self.fallbackEffectView = effect;
+    }
+
+    Class glassCls = NSClassFromString(@"NSGlassEffectView");
+    if (glassCls) {
+        SXNativePassthroughView* host = [[[SXNativePassthroughView alloc] initWithFrame:self.bounds] autorelease];
+        host.wantsLayer = YES;
+        host.layer.mask = _liquidGlassMaskLayer;
+        host.hidden = YES;
+
+        NSView* lightGV = [[[glassCls alloc] initWithFrame:host.bounds] autorelease];
+        NSView* darkGV = [[[glassCls alloc] initWithFrame:host.bounds] autorelease];
+        for (NSView* gv in @[lightGV, darkGV]) {
+            if ([gv respondsToSelector:NSSelectorFromString(@"setStyle:")]) {
+                [gv setValue:@1 forKey:@"style"];
+            }
+            if ([gv respondsToSelector:NSSelectorFromString(@"setCornerRadius:")]) {
+                [gv setValue:@26.0 forKey:@"cornerRadius"];
+            }
+            gv.wantsLayer = YES;
+        }
+        lightGV.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        darkGV.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        lightGV.layer.opacity = 1.0f;
+        darkGV.layer.opacity = 0.0f;
+        [host addSubview:lightGV];
+        [host addSubview:darkGV];
+        [self addSubview:host];
+        self.liquidGlassHost = host;
+        self.liquidGlassLightView = lightGV;
+        self.liquidGlassDarkView = darkGV;
+    }
+
+    SXNativePassthroughView* tintView = [[[SXNativePassthroughView alloc] initWithFrame:self.bounds] autorelease];
+    tintView.wantsLayer = YES;
+    tintView.layer.masksToBounds = YES;
+    [tintView.layer addSublayer:_tintLayer];
+    [self addSubview:tintView];
+    self.tintOverlayView = tintView;
+}
+
+- (void)rebuildFiltersForRefractive:(BOOL)refractive frost:(float)frost disableHDR:(BOOL)disableHDR {
+    if (!_backdropLayer) return;
+    NSMutableArray* filters = [NSMutableArray array];
+    if (refractive) {
+        NSObject* disp = sxMakeCAFilter(@"displacementMap");
+        if (disp) { [disp setValue:@6.5 forKey:@"inputAmount"]; [filters addObject:disp]; }
+        NSObject* chrom = sxMakeCAFilter(@"chromaticAberrationMap");
+        if (chrom) { [chrom setValue:@3.98 forKey:@"inputAmount"]; [filters addObject:chrom]; }
+        if (frost > 0.05f) {
+            NSObject* blur = sxMakeCAFilter(@"variableBlur");
+            if (blur) {
+                [blur setValue:@((double)frost) forKey:@"inputRadius"];
+                [blur setValue:@YES forKey:@"inputNormalizeEdges"];
+                [filters addObject:blur];
+            }
+        }
+        NSObject* sat = sxMakeCAFilter(@"colorSaturate");
+        if (sat) { [sat setValue:@1.98 forKey:@"inputAmount"]; [filters addObject:sat]; }
+        if (disableHDR) {
+            NSObject* sdr = sxMakeCAFilter(@"sdrNormalize");
+            if (sdr) {
+                [sdr setValue:@1.0 forKey:@"inputClamp"];
+                [sdr setValue:@YES forKey:@"inputClampPreserveHue"];
+                [filters addObject:sdr];
+            }
+        }
+        if ([_backdropLayer respondsToSelector:NSSelectorFromString(@"setReducesCaptureBitDepth:")]) {
+            [_backdropLayer setValue:@(disableHDR) forKey:@"reducesCaptureBitDepth"];
+        }
+        if ([_backdropLayer respondsToSelector:NSSelectorFromString(@"setScale:")]) {
+            [_backdropLayer setValue:@1.0 forKey:@"scale"];
+        }
+        _backdropLayer.mask = _backdropFadeMaskLayer;
+    } else {
+        if ([_backdropLayer respondsToSelector:NSSelectorFromString(@"setReducesCaptureBitDepth:")]) {
+            [_backdropLayer setValue:@NO forKey:@"reducesCaptureBitDepth"];
+        }
+        // Calibrated directly against native Safari TripAdvisor + Reddit screen recordings:
+        // 18pt Gaussian blur + 1.65 colorSaturate + 81% light / 84% dark veil reproduces exact RGB.
+        NSObject* blur = sxMakeCAFilter(@"gaussianBlur");
+        if (blur) {
+            [blur setValue:@18.0 forKey:@"inputRadius"];
+            [blur setValue:@YES forKey:@"inputNormalizeEdges"];
+            [filters addObject:blur];
+        }
+        NSObject* sat = sxMakeCAFilter(@"colorSaturate");
+        if (sat) {
+            [sat setValue:@1.65 forKey:@"inputAmount"];
+            [filters addObject:sat];
+        }
+        if ([_backdropLayer respondsToSelector:NSSelectorFromString(@"setScale:")]) {
+            [_backdropLayer setValue:@0.5 forKey:@"scale"];
+        }
+        _backdropLayer.mask = nil;
+    }
+    _backdropLayer.filters = filters;
+}
+
+- (void)updateMasksForRefractive:(BOOL)refractive topBarH:(float)topBarH hasFixed:(BOOL)hasFixed frost:(float)frost {
+    const double h = std::max(1.0, (double)self.bounds.size.height);
+    const double solidEnd = std::clamp((double)topBarH, 0.0, h);
+    const double edge = std::max(0.0, h - solidEnd);
+    if (refractive && hasFixed) {
+        const double seamBefore = std::clamp((solidEnd - 0.02) / h, 0.0, 1.0);
+        const double seamAfter = std::clamp((solidEnd + 0.02) / h, 0.0, 1.0);
+        _backdropFadeMaskLayer.locations = @[@0.0, @(seamBefore), @(seamAfter), @1.0];
+        _backdropFadeMaskLayer.colors = @[
+            (id)[NSColor whiteColor].CGColor,
+            (id)[NSColor whiteColor].CGColor,
+            (id)[NSColor clearColor].CGColor,
+            (id)[NSColor clearColor].CGColor,
+        ];
+        const double seamStop = std::max(0.0, solidEnd - 0.02);
+        const double fadeStart = std::max(0.0, seamStop - 16.0);
+        NSMutableArray* gLocs = [NSMutableArray arrayWithCapacity:10];
+        NSMutableArray* gCols = [NSMutableArray arrayWithCapacity:10];
+        [gLocs addObject:@0.0];
+        [gCols addObject:(id)[NSColor whiteColor].CGColor];
+        for (int i = 0; i < 8; ++i) {
+            const double t = double(i) / 7.0;
+            const double y = fadeStart + t * (seamStop - fadeStart);
+            [gLocs addObject:@(std::clamp(y / h, 0.0, 1.0))];
+            [gCols addObject:(id)[NSColor colorWithWhite:1.0 alpha:(CGFloat)sxQuinticFalloff(t)].CGColor];
+        }
+        [gLocs addObject:@1.0];
+        [gCols addObject:(id)[NSColor clearColor].CGColor];
+        _liquidGlassMaskLayer.locations = gLocs;
+        _liquidGlassMaskLayer.colors = gCols;
+    } else {
+        NSMutableArray* locs = [NSMutableArray arrayWithCapacity:12];
+        NSMutableArray* cols = [NSMutableArray arrayWithCapacity:12];
+        for (int i = 0; i < 12; ++i) {
+            double loc = (double)i / 11.0;
+            double y = loc * h;
+            double a = (!refractive || edge <= 0.5 || y <= solidEnd) ? 1.0 : sxQuinticFalloff((y - solidEnd) / edge);
+            [locs addObject:@(loc)];
+            [cols addObject:(id)[NSColor colorWithWhite:1.0 alpha:(CGFloat)a].CGColor];
+        }
+        _backdropFadeMaskLayer.locations = locs;
+        _backdropFadeMaskLayer.colors = cols;
+        _liquidGlassMaskLayer.locations = locs;
+        _liquidGlassMaskLayer.colors = cols;
+    }
+
+    if (refractive && _backdropLayer) {
+        const double lensSolid = hasFixed ? std::max(1.0, solidEnd - 22.0) : solidEnd;
+        const double lensFade = hasFixed ? std::max(2.0, solidEnd - 4.0) : h;
+        CGImageRef lens = sxMakeRefractionMapImage(h, lensSolid, lensFade);
+        if (lens) {
+            [_backdropLayer setValue:(id)lens forKeyPath:@"filters.displacementMap.inputMaskImage"];
+            [_backdropLayer setValue:(id)lens forKeyPath:@"filters.chromaticAberrationMap.inputMaskImage"];
+            CGImageRelease(lens);
+        }
+        if (frost > 0.05f) {
+            const double blurSolid = solidEnd;
+            const double blurFade = hasFixed ? std::min(h, solidEnd + 0.5) : h;
+            CGImageRef blurMask = sxMakeBlurMaskImage(h, blurSolid, blurFade);
+            if (blurMask) {
+                [_backdropLayer setValue:(id)blurMask forKeyPath:@"filters.variableBlur.inputMaskImage"];
+                CGImageRelease(blurMask);
+            }
+        }
+    }
+}
+
+- (void)layoutSublayersWithTopBarH:(float)topBarH refractive:(BOOL)refractive hasFixed:(BOOL)hasFixed frost:(float)frost {
+    const NSRect b = self.bounds;
+    const CGFloat overhang = 56.0;
+    const NSRect glassFrame = NSMakeRect(-overhang, 0.0, b.size.width + overhang * 2.0, b.size.height);
+    const NSRect glassBounds = NSMakeRect(0.0, 0.0, glassFrame.size.width, glassFrame.size.height);
+    _backdropLayer.frame = b;
+    _fallbackEffectView.frame = b;
+    _tintOverlayView.frame = b;
+    _tintLayer.frame = _tintOverlayView.bounds;
+    _liquidGlassHost.frame = glassFrame;
+    _liquidGlassLightView.frame = glassBounds;
+    _liquidGlassDarkView.frame = glassBounds;
+    _liquidGlassMaskLayer.frame = glassBounds;
+    _backdropFadeMaskLayer.frame = b;
+    [self updateMasksForRefractive:refractive topBarH:topBarH hasFixed:hasFixed frost:frost];
+}
+
+- (void)applyParams:(const safarium::MacToolbarBackdropParams&)p {
+    const float edgeH = p.refractive ? 26.0f : 0.0f;
+    const NSRect nextFrame = NSMakeRect(p.x, p.y, std::max(0.f, p.w), std::max(0.f, p.topBarH + edgeH));
+    const BOOL wasHidden = self.isHidden;
+    const BOOL filterChanged = !_initialized || _lastRefractive != p.refractive ||
+        (p.refractive && std::fabs(_lastFrost - p.frost) > 0.05f) ||
+        (p.refractive && _lastDisableHDR != p.disableHDR);
+    const BOOL sizeChanged = !NSEqualSizes(_builtSize, nextFrame.size) || std::fabs(_lastTopBarH - p.topBarH) > 0.5f;
+    const BOOL visualChanged = !_initialized || filterChanged || sizeChanged ||
+        _lastDarkMode != p.darkMode || _lastHasFixed != p.hasFixedHeader ||
+        _lastOverlayOpaque != p.overlayOpaque ||
+        std::fabs(_lastR - p.r) > 0.004f || std::fabs(_lastG - p.g) > 0.004f || std::fabs(_lastB - p.b) > 0.004f ||
+        (p.hasFixedHeader && (std::fabs(_lastFixedR - p.fixedR) > 0.004f ||
+                              std::fabs(_lastFixedG - p.fixedG) > 0.004f ||
+                              std::fabs(_lastFixedB - p.fixedB) > 0.004f ||
+                              std::fabs(_lastFixedA - p.fixedA) > 0.01f));
+
+    if (!NSEqualRects(self.frame, nextFrame)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.frame = nextFrame;
+        [CATransaction commit];
+    }
+    if (self.isHidden) self.hidden = NO;
+    if (!visualChanged && !wasHidden) return;
+
+    const BOOL animate = _initialized && !wasHidden && !p.reducedMotion && !filterChanged && !sizeChanged;
+    if (filterChanged) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [self rebuildFiltersForRefractive:p.refractive frost:p.frost disableHDR:p.disableHDR];
+        [CATransaction commit];
+    }
+    if (sizeChanged || filterChanged || !_initialized || (p.refractive && _lastHasFixed != p.hasFixedHeader)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [self layoutSublayersWithTopBarH:p.topBarH refractive:p.refractive hasFixed:p.hasFixedHeader frost:p.frost];
+        [CATransaction commit];
+        _builtSize = nextFrame.size;
+    }
+
+    const double h = std::max(1.0, (double)nextFrame.size.height);
+    const double seamLoc = std::clamp((double)p.topBarH / h, 0.0, 1.0);
+    NSMutableArray* locs = [NSMutableArray arrayWithCapacity:12];
+    NSMutableArray* cols = [NSMutableArray arrayWithCapacity:12];
+
+    auto makeSRGB = [](float r, float g, float b, float a) -> id {
+        return (id)[NSColor colorWithSRGBRed:std::clamp(r, 0.f, 1.f)
+                                       green:std::clamp(g, 0.f, 1.f)
+                                        blue:std::clamp(b, 0.f, 1.f)
+                                       alpha:std::clamp(a, 0.f, 1.f)].CGColor;
+    };
+
+    if (p.overlayOpaque) {
+        const double afterLoc = std::min(1.0, seamLoc + 0.002);
+        const double stops[12] = {0.0, seamLoc * 0.2, seamLoc * 0.4, seamLoc * 0.6, seamLoc * 0.8,
+                                  seamLoc * 0.9, seamLoc * 0.95, seamLoc, afterLoc,
+                                  std::min(1.0, afterLoc + 0.01), std::min(1.0, afterLoc + 0.02), 1.0};
+        const float tailA = p.refractive ? 0.f : 1.f;
+        const float alphas[12] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, tailA, tailA, tailA, tailA};
+        for (int i = 0; i < 12; ++i) {
+            [locs addObject:@(stops[i])];
+            [cols addObject:makeSRGB(p.r, p.g, p.b, alphas[i])];
+        }
+    } else if (p.refractive) {
+        if (p.hasFixedHeader) {
+            const float targetA = p.fixedA < 0.98f ? std::clamp(p.fixedA, 0.72f, 0.96f) : 1.0f;
+            const double endLoc = std::min(1.0, seamLoc + 0.006);
+            const double afterLoc = std::min(1.0, seamLoc + 0.014);
+            const double stops[12] = {0.0, seamLoc * 0.16, seamLoc * 0.34, seamLoc * 0.52,
+                                      seamLoc * 0.68, seamLoc * 0.80, seamLoc * 0.90, seamLoc * 0.95,
+                                      seamLoc, endLoc, afterLoc, 1.0};
+            const float alphas[12] = {0.f, targetA * 0.04f, targetA * 0.18f, targetA * 0.44f,
+                                      targetA * 0.72f, targetA * 0.89f, targetA * 0.97f, targetA,
+                                      targetA, targetA, 0.f, 0.f};
+            for (int i = 0; i < 12; ++i) {
+                [locs addObject:@(stops[i])];
+                [cols addObject:makeSRGB(p.fixedR, p.fixedG, p.fixedB, alphas[i])];
+            }
+        } else {
+            const float baseR = p.darkMode ? 0.11f : 0.93f;
+            const float baseG = p.darkMode ? 0.11f : 0.93f;
+            const float baseB = p.darkMode ? 0.12f : 0.94f;
+            const float strength = p.darkMode ? 0.10f : 0.06f;
+            for (int i = 0; i < 12; ++i) {
+                const double loc = (double)i / 11.0;
+                const double y = loc * h;
+                const double prof = y <= p.topBarH ? 1.0 : sxQuinticFalloff((y - p.topBarH) / std::max(1.0, h - p.topBarH));
+                [locs addObject:@(loc)];
+                [cols addObject:makeSRGB(baseR, baseG, baseB, strength * (float)prof)];
+            }
+        }
+    } else {
+        // Default Safari frosted toolbar: uniform 81% light / 84% dark veil over 18pt Gaussian + 1.65 saturate.
+        const float tr = p.darkMode ? (p.r * 0.72f + 0.0784f * 0.28f) : (p.r * 0.90f + 0.9804f * 0.10f);
+        const float tg = p.darkMode ? (p.g * 0.72f + 0.0784f * 0.28f) : (p.g * 0.90f + 0.9804f * 0.10f);
+        const float tb = p.darkMode ? (p.b * 0.72f + 0.0863f * 0.28f) : (p.b * 0.90f + 0.9882f * 0.10f);
+        const float ta = p.darkMode ? 0.84f : 0.81f;
+        for (int i = 0; i < 12; ++i) {
+            [locs addObject:@((double)i / 11.0)];
+            [cols addObject:makeSRGB(tr, tg, tb, ta)];
+        }
+    }
+
+    if (_backdropLayer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _backdropLayer.hidden = p.overlayOpaque;
+        [CATransaction commit];
+    }
+    if (_fallbackEffectView) {
+        _fallbackEffectView.appearance = [NSAppearance appearanceNamed:p.darkMode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        _fallbackEffectView.alphaValue = (p.refractive || p.overlayOpaque) ? 0.0 : 1.0;
+    }
+    if (_liquidGlassHost) {
+        _liquidGlassHost.hidden = !p.refractive || p.overlayOpaque;
+        _liquidGlassHost.alphaValue = (p.refractive && !p.overlayOpaque) ? 1.0 : 0.0;
+        [CATransaction begin];
+        if (animate && p.refractive) {
+            [CATransaction setAnimationDuration:0.18];
+            [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithControlPoints:0.25f:0.1f:0.25f:1.0f]];
+        } else {
+            [CATransaction setDisableActions:YES];
+        }
+        _liquidGlassLightView.layer.opacity = p.darkMode ? 0.0f : 1.0f;
+        _liquidGlassDarkView.layer.opacity = p.darkMode ? 1.0f : 0.0f;
+        [CATransaction commit];
+    }
+
+    [CATransaction begin];
+    if (animate) {
+        [CATransaction setAnimationDuration:(_lastHasFixed != p.hasFixedHeader || _lastOverlayOpaque != p.overlayOpaque) ? 0.12 : 0.18];
+        [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithControlPoints:0.25f:0.1f:0.25f:1.0f]];
+    } else {
+        [CATransaction setDisableActions:YES];
+    }
+    _tintLayer.opacity = 1.0f;
+    _tintLayer.locations = locs;
+    _tintLayer.colors = cols;
+    [CATransaction commit];
+
+    _initialized = YES;
+    _lastRefractive = p.refractive;
+    _lastFrost = p.frost;
+    _lastDisableHDR = p.disableHDR;
+    _lastDarkMode = p.darkMode;
+    _lastHasFixed = p.hasFixedHeader;
+    _lastOverlayOpaque = p.overlayOpaque;
+    _lastTopBarH = p.topBarH;
+    _lastR = p.r; _lastG = p.g; _lastB = p.b;
+    _lastFixedR = p.fixedR; _lastFixedG = p.fixedG; _lastFixedB = p.fixedB; _lastFixedA = p.fixedA;
 }
 @end
 
@@ -552,16 +1117,7 @@ void applyMacAppAppearance(const std::string& name, bool stockIcon) {
 }
 
 void showNativeLookUp(const std::string& text, float x, float y) {
-    if (text.empty()) return;
-    NSString* str = [NSString stringWithUTF8String:text.c_str()];
-    if (!str || str.length == 0) return;
-    NSWindow* win = [NSApp keyWindow] ?: [NSApp mainWindow];
-    NSView* view = win.contentView;
-    if (!view) return;
-    NSDictionary* attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:15.0] };
-    NSAttributedString* attr = [[[NSAttributedString alloc] initWithString:str attributes:attrs] autorelease];
-    NSPoint pt = view.isFlipped ? NSMakePoint(x, y) : NSMakePoint(x, view.bounds.size.height - y);
-    [view showDefinitionForAttributedString:attr atPoint:pt];
+    safarium::macShowLookUp(0, text, 0.f, 0.f, 0.f, 0.f, x, y);
 }
 
 bool transcodeMacImageFileToPNG(const std::string& path, std::vector<uint8_t>& outPng) {
@@ -642,6 +1198,7 @@ static inline void swapBgraRowToRgba(const uint8_t* src, uint8_t* dst, int width
 
 class MacIOSurfaceFrame final : public lg::NativeImageSurface {
 public:
+    std::shared_ptr<const std::vector<uint8_t>> navigationData;
     IOSurfaceRef surface = nullptr;
     id<MTLTexture> texture = nil;
     mutable std::mutex blitMu;
@@ -889,6 +1446,14 @@ void CefMacSurfacePool::clear() {
     impl_->bytesPerRow = 0;
 }
 
+void CefMacSurfacePool::trimIdle() {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    std::erase_if(impl_->slots, [](const std::shared_ptr<MacIOSurfaceFrame>& slot) {
+        return !slot || (slot.use_count() == 1 && slot->isBlitComplete());
+    });
+    impl_->clearSrcCacheLocked();
+}
+
 std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
     void* srcHandle, bool sampleBand, CefSurfaceStats& outStats, bool computeStats) {
     outStats = {};
@@ -1011,7 +1576,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
                 dst = std::make_shared<MacIOSurfaceFrame>(owned, dstTex, sw, sh, bpr, onRendererQueue);
                 [dstTex release];
                 CFRelease(owned);
-                if (impl_->slots.size() < 6) impl_->slots.push_back(dst);
+                if (impl_->slots.size() < 3) impl_->slots.push_back(dst);
             }
         }
 
@@ -1026,7 +1591,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
             if (srcId != 0) {
                 std::lock_guard<std::mutex> lk(impl_->mu);
                 if (impl_->width == sw && impl_->height == sh && impl_->bytesPerRow == bpr) {
-                    if (impl_->srcCache.size() >= 6) {
+                    if (impl_->srcCache.size() >= 4) {
                         auto oldest = std::min_element(impl_->srcCache.begin(), impl_->srcCache.end(),
                             [](const auto& a, const auto& b) { return a.lastUse < b.lastUse; });
                         if (oldest->texture) [oldest->texture release];
@@ -1076,12 +1641,19 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::copyFromIOSurface(
             [cb commit];
         }
         [srcTex release];
+        dst->navigationData.reset();
         return dst;
     }
 }
 
+std::shared_ptr<const std::vector<uint8_t>> macNavigationData(const lg::NativeImageSurface& surface) {
+    const auto* frame = dynamic_cast<const MacIOSurfaceFrame*>(&surface);
+    return frame ? frame->navigationData : nullptr;
+}
+
 std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToSurface(
-    const uint8_t* bytes, size_t length, bool sampleBand, CefSurfaceStats& outStats) {
+    const uint8_t* bytes, size_t length, bool sampleBand, CefSurfaceStats& outStats,
+    std::shared_ptr<const std::vector<uint8_t>> navigationData) {
     outStats = {};
     if (!bytes || length == 0) return nullptr;
     @autoreleasepool {
@@ -1092,10 +1664,14 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
 
         CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, static_cast<CFIndex>(length), kCFAllocatorNull);
         if (!data) return nullptr;
-        CGImageSourceRef src = CGImageSourceCreateWithData(data, nullptr);
+        NSDictionary* imgOpts = @{
+            (id)kCGImageSourceShouldCache: @NO,
+            (id)kCGImageSourceShouldCacheImmediately: @NO
+        };
+        CGImageSourceRef src = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)imgOpts);
         CFRelease(data);
         if (!src) return nullptr;
-        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts);
         CFRelease(src);
         if (!img) return nullptr;
 
@@ -1149,7 +1725,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
                 dst = std::make_shared<MacIOSurfaceFrame>(owned, dstTex, sw, sh, bpr, onRendererQueue);
                 [dstTex release];
                 CFRelease(owned);
-                if (impl_->slots.size() < 6) impl_->slots.push_back(dst);
+                if (impl_->slots.size() < 2) impl_->slots.push_back(dst);
             }
         }
 
@@ -1163,6 +1739,12 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
         if (!cs) cs = CGColorSpaceCreateDeviceRGB();
         const CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
                                 static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+        // Core Animation otherwise interprets this sRGB snapshot in the
+        // display color space for one frame before Metal takes over.
+        if (auto profile = CGColorSpaceCopyPropertyList(cs)) {
+            IOSurfaceSetValue(dst->surface, kIOSurfaceColorSpace, profile);
+            CFRelease(profile);
+        }
         CGContextRef ctx = CGBitmapContextCreate(baseAddr, size_t(sw), size_t(sh), 8, surfaceBpr, cs, bi);
         CGColorSpaceRelease(cs);
         if (ctx) {
@@ -1223,6 +1805,7 @@ std::shared_ptr<lg::NativeImageSurface> CefMacSurfacePool::decodeEncodedImageToS
         }
         IOSurfaceUnlock(dst->surface, 0, nullptr);
         dst->setPendingBlit(nil, nullptr, onRendererQueue);
+        dst->navigationData = std::move(navigationData);
         return ctx ? dst : nullptr;
     }
 }
@@ -1235,6 +1818,141 @@ bool useMacAcceleratedPaint() {
     return enabled;
 }
 
+bool downscaleMacNativeSurfaceRGBA(const lg::NativeImageSurface& surface,
+                                   int maxWidth,
+                                   std::vector<uint8_t>& outRgba,
+                                   int& outWidth,
+                                   int& outHeight) {
+    outRgba.clear();
+    outWidth = outHeight = 0;
+    const auto* macFrame = dynamic_cast<const MacIOSurfaceFrame*>(&surface);
+    if (!macFrame || !macFrame->surface || macFrame->width <= 0 || macFrame->height <= 0) return false;
+    bool borrowedSrc = false;
+    IOSurfaceRef readSurf = macFrame->acquireCpuReadSurface(borrowedSrc);
+    if (!readSurf) return false;
+    if (IOSurfaceLock(readSurf, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+        MacIOSurfaceFrame::releaseCpuReadSurface(readSurf, borrowedSrc);
+        return false;
+    }
+    const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(readSurf));
+    const size_t srcStride = IOSurfaceGetBytesPerRow(readSurf);
+    const int sw = macFrame->width;
+    const int sh = macFrame->height;
+    const bool valid = (base != nullptr && srcStride >= size_t(sw) * 4u &&
+                        static_cast<int>(IOSurfaceGetHeight(readSurf)) >= sh);
+    if (valid) {
+        maxWidth = std::max(32, maxWidth);
+        const int dw = (sw <= maxWidth) ? sw : maxWidth;
+        const int dh = (sw <= maxWidth) ? sh : std::max(1, int(std::lround(double(sh) * double(dw) / double(sw))));
+        outWidth = dw;
+        outHeight = dh;
+        outRgba.resize(size_t(dw) * size_t(dh) * 4u);
+        if (dw == sw && dh == sh) {
+            for (int y = 0; y < dh; ++y)
+                swapBgraRowToRgba(base + size_t(y) * srcStride, outRgba.data() + size_t(y) * size_t(dw) * 4u, dw);
+        } else {
+            const double scaleX = double(sw) / double(dw);
+            const double scaleY = double(sh) / double(dh);
+            for (int y = 0; y < dh; ++y) {
+                const int y0 = std::clamp(int(std::floor(y * scaleY)), 0, sh - 1);
+                const int y1 = std::clamp(std::max(y0 + 1, int(std::ceil((y + 1) * scaleY))), 1, sh);
+                uint8_t* dstRow = outRgba.data() + size_t(y) * size_t(dw) * 4u;
+                for (int x = 0; x < dw; ++x) {
+                    const int x0 = std::clamp(int(std::floor(x * scaleX)), 0, sw - 1);
+                    const int x1 = std::clamp(std::max(x0 + 1, int(std::ceil((x + 1) * scaleX))), 1, sw);
+                    uint32_t b = 0, g = 0, r = 0, a = 0, n = 0;
+                    for (int sy = y0; sy < y1; ++sy) {
+                        const uint8_t* row = base + size_t(sy) * srcStride;
+                        for (int sx = x0; sx < x1; ++sx) {
+                            const uint8_t* p = row + size_t(sx) * 4u;
+                            b += p[0]; g += p[1]; r += p[2]; a += p[3];
+                            ++n;
+                        }
+                    }
+                    uint8_t* d = dstRow + size_t(x) * 4u;
+                    d[0] = uint8_t(r / n);
+                    d[1] = uint8_t(g / n);
+                    d[2] = uint8_t(b / n);
+                    d[3] = uint8_t(a / n);
+                }
+            }
+        }
+    }
+    IOSurfaceUnlock(readSurf, kIOSurfaceLockReadOnly, nullptr);
+    MacIOSurfaceFrame::releaseCpuReadSurface(readSurf, borrowedSrc);
+    return valid && !outRgba.empty();
+}
+
+bool decodeMacEncodedImageToBGRA(const uint8_t* bytes,
+                                 size_t length,
+                                 std::vector<uint8_t>& outBgra,
+                                 CefSurfaceStats& outStats) {
+    outBgra.clear();
+    outStats = {};
+    if (!bytes || length == 0) return false;
+    @autoreleasepool {
+        CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, static_cast<CFIndex>(length), kCFAllocatorNull);
+        if (!data) return false;
+        NSDictionary* imgOpts = @{
+            (id)kCGImageSourceShouldCache: @NO,
+            (id)kCGImageSourceShouldCacheImmediately: @NO,
+            (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (id)kCGImageSourceThumbnailMaxPixelSize: @560
+        };
+        CGImageSourceRef src = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)imgOpts);
+        CFRelease(data);
+        if (!src) return false;
+        CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)imgOpts);
+        CFRelease(src);
+        if (!img) return false;
+        const int sw = static_cast<int>(CGImageGetWidth(img));
+        const int sh = static_cast<int>(CGImageGetHeight(img));
+        if (sw <= 0 || sh <= 0) {
+            CGImageRelease(img);
+            return false;
+        }
+        const size_t bpr = size_t(sw) * 4u;
+        outBgra.resize(bpr * size_t(sh));
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+        const CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                                static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+        CGContextRef ctx = CGBitmapContextCreate(outBgra.data(), size_t(sw), size_t(sh), 8, bpr, cs, bi);
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            CGImageRelease(img);
+            outBgra.clear();
+            return false;
+        }
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, sw, sh), img);
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+
+        outStats.width = sw;
+        outStats.height = sh;
+        const int stepX = std::max(1, sw / 32);
+        const int stepY = std::max(1, sh / 32);
+        double sum = 0.0, sumSq = 0.0;
+        int cnt = 0;
+        for (int y = 0; y < sh; y += stepY) {
+            const uint8_t* row = outBgra.data() + size_t(y) * bpr;
+            for (int x = 0; x < sw; x += stepX) {
+                const uint8_t* p = row + size_t(x) * 4u;
+                const double lum = 0.114 * p[0] + 0.587 * p[1] + 0.299 * p[2];
+                sum += lum;
+                sumSq += lum * lum;
+                ++cnt;
+            }
+        }
+        if (cnt > 1) {
+            const double mean = sum / cnt;
+            outStats.stdDev = static_cast<float>(std::sqrt(std::max(0.0, (sumSq / cnt) - mean * mean)));
+        }
+        return true;
+    }
+}
+
 static SXNativeWebUnderlayView* ensureUnderlayForWindow(NSWindow* window) {
     if (!window || !window.contentView) return nil;
     NSView* root = window.contentView;
@@ -1243,6 +1961,7 @@ static SXNativeWebUnderlayView* ensureUnderlayForWindow(NSWindow* window) {
             return static_cast<SXNativeWebUnderlayView*>(sub);
     }
     SXNativeWebUnderlayView* underlay = [[[SXNativeWebUnderlayView alloc] initWithFrame:root.bounds] autorelease];
+    underlay.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     underlay.hidden = YES;
     NSView* metalSurface = nil;
     for (NSView* sub in root.subviews) {
@@ -1280,6 +1999,30 @@ void* macNativeTabContainerNSView(uintptr_t containerHandle) {
     return reinterpret_cast<void*>(containerHandle);
 }
 
+// The remote Chromium layer can clear a frame before Metal presents its
+// opaque cover. Pin the same outgoing IOSurface in the child's own layer
+// tree for that handoff. The shell owns the image until it clears the hold.
+void setMacNavigationCover(uintptr_t handle, const std::shared_ptr<lg::NativeImageSurface>& surface) {
+    auto* container = reinterpret_cast<SXNativeTabContainerView*>(handle);
+    if (!container || (!surface && !container.navigationCover)) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [container.navigationCover removeFromSuperlayer];
+    container.navigationCover = nil;
+    if (surface && surface->nativeHandle() && container.window && !container.isHiddenOrHasHiddenAncestor) {
+        surface->waitReady();
+        CALayer* cover = [CALayer layer];
+        cover.frame = container.layer.bounds;
+        cover.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        cover.zPosition = 1;
+        cover.contents = (__bridge id)surface->nativeHandle();
+        [container.layer addSublayer:cover];
+        container.navigationCover = cover;
+    }
+    [CATransaction commit];
+    if (surface) [CATransaction flush];
+}
+
 void focusMacNativeTabForFullscreen(WebTab& tab) {
     auto* container = reinterpret_cast<SXNativeTabContainerView*>(tab.nativeChildViewHandle());
     if (!container.window.isKeyWindow || container.isHiddenOrHasHiddenAncestor) return;
@@ -1298,6 +2041,33 @@ void syncMacNativeTabChildView(uintptr_t containerHandle) {
     [container syncChildSubviews];
 }
 
+void notifyMacNativeTabHidden(uintptr_t containerHandle) {
+    if (!containerHandle) return;
+    auto block = ^{
+        SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+        if (container.hostedInFullscreen) return;
+        if (!container.isHidden) {
+            container.hidden = YES;
+            container.hiddenNotified = YES;
+            return;
+        }
+        if (container.hiddenNotified) return;
+        // Views attached to an already-hidden container miss AppKit's visible->hidden
+        // transition, leaving Chromium's WebContents stuck VISIBLE until first visit.
+        // Toggle once inside a disabled CATransaction so nothing paints on screen.
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        container.hidden = NO;
+        container.hidden = YES;
+        [CATransaction commit];
+        if (!container.superview || ![container.superview isHiddenOrHasHiddenAncestor]) {
+            container.hiddenNotified = YES;
+        }
+    };
+    if ([NSThread isMainThread]) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
+}
+
 void attachMacNativeTabContainerForInit(uintptr_t containerHandle, uintptr_t hostWindowNumber, int widthPt, int heightPt) {
     if (!containerHandle || !hostWindowNumber) return;
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
@@ -1311,6 +2081,105 @@ void attachMacNativeTabContainerForInit(uintptr_t containerHandle, uintptr_t hos
     if (container.superview != underlay) [underlay addSubview:container];
 }
 
+static SXNativeToolbarBackdropView* ensureToolbarBackdropForWindow(NSWindow* window) {
+    if (!window || !window.contentView) return nil;
+    NSView* root = window.contentView;
+    for (NSView* sub in root.subviews) {
+        if ([sub isKindOfClass:[SXNativeToolbarBackdropView class]])
+            return static_cast<SXNativeToolbarBackdropView*>(sub);
+    }
+    SXNativeWebUnderlayView* underlay = ensureUnderlayForWindow(window);
+    SXNativeToolbarBackdropView* backdrop = [[[SXNativeToolbarBackdropView alloc] initWithFrame:NSZeroRect] autorelease];
+    backdrop.hidden = YES;
+    if (underlay) {
+        [root addSubview:backdrop positioned:NSWindowAbove relativeTo:underlay];
+    } else {
+        NSView* metalSurface = nil;
+        for (NSView* sub in root.subviews) {
+            if ([NSStringFromClass([sub class]) containsString:@"MetalSurface"]) {
+                metalSurface = sub;
+                break;
+            }
+        }
+        if (metalSurface) [root addSubview:backdrop positioned:NSWindowBelow relativeTo:metalSurface];
+        else [root addSubview:backdrop];
+    }
+    return backdrop;
+}
+
+bool macSupportsNativeTopContentInset() {
+    return false;
+}
+
+void setMacNativeTabTopInset(uintptr_t containerHandle, int topInsetPt) {
+    if (!containerHandle) return;
+    auto block = ^{
+        SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
+        const int clamped = std::max(0, topInsetPt);
+        container.topContentInsetPt = clamped;
+        sxApplyNativeTopInsetRecursive(container, (CGFloat)clamped);
+    };
+    if ([NSThread isMainThread]) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
+}
+
+void syncMacNativeToolbarBackdrop(uintptr_t hostWindowNumber, const MacToolbarBackdropParams& params) {
+    if (!hostWindowNumber) return;
+    NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+    if (!win) return;
+    SXNativeToolbarBackdropView* view = ensureToolbarBackdropForWindow(win);
+    if (!view) return;
+    if (params.w <= 0.5f || params.topBarH <= 0.5f) {
+        view.hidden = YES;
+        return;
+    }
+    [view applyParams:params];
+}
+
+void hideMacNativeToolbarBackdrop(uintptr_t hostWindowNumber) {
+    if (!hostWindowNumber) return;
+    NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+    if (!win || !win.contentView) return;
+    for (NSView* sub in win.contentView.subviews) {
+        if ([sub isKindOfClass:[SXNativeToolbarBackdropView class]]) {
+            if (!sub.isHidden) sub.hidden = YES;
+        }
+    }
+}
+
+void syncMacNativeViewsForResize(uintptr_t hostWindowNumber,
+                                 float clipX, float clipY, float clipW, float clipH,
+                                 float toolbarX, float toolbarW, float toolbarTopBarH) {
+    if (!hostWindowNumber) return;
+    NSWindow* win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(hostWindowNumber)];
+    if (!win || !win.contentView) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSView* sub in win.contentView.subviews) {
+        if ([sub isKindOfClass:[SXNativeWebUnderlayView class]] && !sub.isHidden) {
+            if (clipW > 0.5f && clipH > 0.5f) {
+                const NSRect clipRect = NSMakeRect(clipX, clipY, clipW, clipH);
+                if (!NSEqualRects(sub.frame, clipRect)) sub.frame = clipRect;
+            }
+        } else if ([sub isKindOfClass:[SXNativeToolbarBackdropView class]] && !sub.isHidden) {
+            SXNativeToolbarBackdropView* backdrop = static_cast<SXNativeToolbarBackdropView*>(sub);
+            if (toolbarW > 0.5f && toolbarTopBarH > 0.5f && backdrop.initialized) {
+                const float edgeH = backdrop.lastRefractive ? 26.0f : 0.0f;
+                const NSRect nextFrame = NSMakeRect(toolbarX, 0.f, toolbarW, toolbarTopBarH + edgeH);
+                if (!NSEqualRects(backdrop.frame, nextFrame)) {
+                    backdrop.frame = nextFrame;
+                    [backdrop layoutSublayersWithTopBarH:toolbarTopBarH
+                                              refractive:backdrop.lastRefractive
+                                                hasFixed:backdrop.lastHasFixed
+                                                   frost:backdrop.lastFrost];
+                    backdrop.builtSize = nextFrame.size;
+                }
+            }
+        }
+    }
+    [CATransaction commit];
+}
+
 void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int heightPt) {
     if (!containerHandle) return;
     SXNativeTabContainerView* container = reinterpret_cast<SXNativeTabContainerView*>(containerHandle);
@@ -1318,6 +2187,8 @@ void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int hei
     const int h = std::max(1, heightPt);
     container.cefWidthPt = w;
     container.cefHeightPt = h;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     if (container.hostedInFullscreen && container.superview) {
         if (!NSEqualRects(container.frame, container.superview.bounds))
             container.frame = container.superview.bounds;
@@ -1326,6 +2197,7 @@ void resizeMacNativeTabContainer(uintptr_t containerHandle, int widthPt, int hei
         const NSRect next = NSMakeRect(cur.origin.x, cur.origin.y, w, h);
         if (!NSEqualRects(cur, next)) container.frame = next;
     }
+    [CATransaction commit];
     syncMacNativeTabChildView(containerHandle);
 }
 
@@ -1344,22 +2216,38 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
         container.hidden = YES;
         return false;
     }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     if (container.superview != underlay) [underlay addSubview:container];
     for (NSView* sibling in underlay.subviews) {
         if (sibling != container && !sibling.isHidden) sibling.hidden = YES;
     }
-    NSColor* nsBg = [NSColor colorWithSRGBRed:std::clamp(bgR, 0.f, 1.f)
-                                        green:std::clamp(bgG, 0.f, 1.f)
-                                         blue:std::clamp(bgB, 0.f, 1.f)
-                                        alpha:1.0];
-    CGColorRef cgBg = nsBg.CGColor;
-    if (underlay.layer) underlay.layer.backgroundColor = cgBg;
-    if (container.layer) container.layer.backgroundColor = cgBg;
-    for (NSView* sub in container.subviews) {
-        if (sub.layer) sub.layer.backgroundColor = cgBg;
-    }
-    if (!win.backgroundColor || ![win.backgroundColor isEqual:nsBg]) {
-        win.backgroundColor = nsBg;
+    const float clampedR = std::clamp(bgR, 0.f, 1.f);
+    const float clampedG = std::clamp(bgG, 0.f, 1.f);
+    const float clampedB = std::clamp(bgB, 0.f, 1.f);
+    const NSUInteger subCount = container.subviews.count;
+    const bool bgChanged = !container.hasCachedBg ||
+                           std::fabs(container.cachedBgR - clampedR) > 0.001f ||
+                           std::fabs(container.cachedBgG - clampedG) > 0.001f ||
+                           std::fabs(container.cachedBgB - clampedB) > 0.001f ||
+                           container.cachedBgSubviewCount != subCount ||
+                           container.superview != underlay;
+    if (bgChanged) {
+        NSColor* nsBg = [NSColor colorWithSRGBRed:clampedR green:clampedG blue:clampedB alpha:1.0];
+        CGColorRef cgBg = nsBg.CGColor;
+        if (underlay.layer) underlay.layer.backgroundColor = cgBg;
+        if (container.layer) container.layer.backgroundColor = cgBg;
+        for (NSView* sub in container.subviews) {
+            if (sub.layer) sub.layer.backgroundColor = cgBg;
+        }
+        if (win.opaque && (!win.backgroundColor || ![win.backgroundColor isEqual:nsBg])) {
+            win.backgroundColor = nsBg;
+        }
+        container.hasCachedBg = YES;
+        container.cachedBgR = clampedR;
+        container.cachedBgG = clampedG;
+        container.cachedBgB = clampedB;
+        container.cachedBgSubviewCount = subCount;
     }
     const NSRect clipRect = NSMakeRect(clipX, clipY, clipW, clipH);
     if (!NSEqualRects(underlay.frame, clipRect)) underlay.frame = clipRect;
@@ -1373,14 +2261,14 @@ bool syncMacNativeTabContainer(uintptr_t containerHandle, uintptr_t hostWindowNu
     transform.m41 = (presentationScale - 1) * layer.anchorPoint.x * frameW;
     transform.m42 = (presentationScale - 1) * layer.anchorPoint.y * frameH;
     if (!CATransform3DEqualToTransform(layer.sublayerTransform, transform)) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
         layer.sublayerTransform = transform;
-        [CATransaction commit];
     }
+    // Hide siblings and reveal the selected child in one transaction.
     syncMacNativeTabChildView(containerHandle);
+    container.hiddenNotified = NO;
     if (container.isHidden) container.hidden = NO;
     if (underlay.isHidden) underlay.hidden = NO;
+    [CATransaction commit];
     return true;
 }
 
@@ -1391,7 +2279,8 @@ void hideMacNativeWebUnderlay(uintptr_t hostWindowNumber) {
     for (NSView* sub in win.contentView.subviews) {
         if ([sub isKindOfClass:[SXNativeWebUnderlayView class]]) {
             if (!sub.isHidden) sub.hidden = YES;
-            break;
+        } else if ([sub isKindOfClass:[SXNativeToolbarBackdropView class]]) {
+            if (!sub.isHidden) sub.hidden = YES;
         }
     }
 }
@@ -1619,6 +2508,25 @@ void destroyMacOffscreenTestWindow(uintptr_t windowNumber) {
     }
 }
 
+void setMacOffscreenTestWindowTitle(uintptr_t windowNumber, const std::string& title) {
+    if (!windowNumber) return;
+    @autoreleasepool {
+        NSWindow* win = testWindowsByNumber()[@(static_cast<NSInteger>(windowNumber))];
+        if (!win) win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)];
+        if (win) win.title = [NSString stringWithUTF8String:title.c_str()] ?: @"";
+    }
+}
+
+std::string macOffscreenTestWindowTitle(uintptr_t windowNumber) {
+    if (!windowNumber) return {};
+    @autoreleasepool {
+        NSWindow* win = testWindowsByNumber()[@(static_cast<NSInteger>(windowNumber))];
+        if (!win) win = [NSApp windowWithWindowNumber:static_cast<NSInteger>(windowNumber)];
+        if (!win || !win.title) return {};
+        return std::string(win.title.UTF8String);
+    }
+}
+
 MacTestWindowMetrics queryMacTestWindowMetrics(uintptr_t windowNumber) {
     MacTestWindowMetrics m{};
     if (!windowNumber) return m;
@@ -1734,6 +2642,107 @@ bool macSystemTextSelectionColor(bool darkMode, float& outR, float& outG, float&
     }
 }
 
+std::vector<uint8_t> macRenderProfilePatternBackdropRGBA(const std::string& symbol,
+                                                         int widthPt, int heightPt, float scale,
+                                                         float bgR, float bgG, float bgB, bool darkMode,
+                                                         int& outW, int& outH) {
+    outW = outH = 0;
+    if (widthPt < 8 || heightPt < 8) return {};
+    const float sc = std::clamp(scale, 1.f, 2.f);
+    const int wPx = std::max(8, int(std::ceil(float(widthPt) * sc)));
+    const int hPx = std::max(8, int(std::ceil(float(heightPt) * sc)));
+    @autoreleasepool {
+        std::vector<uint8_t> rgba(size_t(wPx) * size_t(hPx) * 4u, 0);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            rgba.data(), size_t(wPx), size_t(hPx), 8, size_t(wPx) * 4u, cs,
+            uint32_t(kCGBitmapByteOrder32Big) | uint32_t(kCGImageAlphaPremultipliedLast));
+        if (!ctx) {
+            CGColorSpaceRelease(cs);
+            return {};
+        }
+
+        // Fill solid profile background in sRGB.
+        CGContextSetRGBFillColor(ctx, std::clamp(bgR, 0.f, 1.f),
+                                 std::clamp(bgG, 0.f, 1.f),
+                                 std::clamp(bgB, 0.f, 1.f), 1.0);
+        CGContextFillRect(ctx, CGRectMake(0, 0, wPx, hPx));
+
+        // Render the selected SF Symbol once into a crisp offscreen CGImage.
+        std::string sym = symbol;
+        if (sym.rfind("sf:", 0) == 0) sym.erase(0, 3);
+        if (sym.empty() || sym == "person.text.rectangle.fill" || sym == "lanyardcard.fill")
+            sym = "person.crop.artframe";
+        NSString* nsSym = [NSString stringWithUTF8String:sym.c_str()];
+        NSImage* baseImg = nsSym ? [NSImage imageWithSystemSymbolName:nsSym accessibilityDescription:nil] : nil;
+        if (!baseImg) {
+            baseImg = [NSImage imageWithSystemSymbolName:@"person.fill" accessibilityDescription:nil];
+        }
+        if (baseImg) {
+            NSImageSymbolConfiguration* sizeCfg =
+                [NSImageSymbolConfiguration configurationWithPointSize:32.0 weight:NSFontWeightRegular];
+            const CGFloat markAlpha = darkMode ? 0.095 : 0.21;
+            NSColor* markColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:markAlpha];
+            NSImageSymbolConfiguration* colorCfg =
+                [NSImageSymbolConfiguration configurationWithHierarchicalColor:markColor];
+            NSImageSymbolConfiguration* fullCfg = [sizeCfg configurationByApplyingConfiguration:colorCfg];
+            NSImage* styled = [baseImg imageWithSymbolConfiguration:fullCfg] ?: baseImg;
+
+            const NSSize imgSz = styled.size;
+            const CGFloat glyphW = std::max<CGFloat>(16.0, imgSz.width);
+            const CGFloat glyphH = std::max<CGFloat>(16.0, imgSz.height);
+            const int gPxW = std::max(8, int(std::ceil(glyphW * sc)));
+            const int gPxH = std::max(8, int(std::ceil(glyphH * sc)));
+            std::vector<uint8_t> glyphBuf(size_t(gPxW) * size_t(gPxH) * 4u, 0);
+            CGContextRef gCtx = CGBitmapContextCreate(
+                glyphBuf.data(), size_t(gPxW), size_t(gPxH), 8, size_t(gPxW) * 4u, cs,
+                uint32_t(kCGBitmapByteOrder32Big) | uint32_t(kCGImageAlphaPremultipliedLast));
+            if (gCtx) {
+                NSGraphicsContext* prev = [NSGraphicsContext currentContext];
+                NSGraphicsContext* nsGCtx = [NSGraphicsContext graphicsContextWithCGContext:gCtx flipped:NO];
+                [NSGraphicsContext setCurrentContext:nsGCtx];
+                [styled drawInRect:NSMakeRect(0, 0, gPxW, gPxH)
+                          fromRect:NSZeroRect
+                         operation:NSCompositingOperationSourceOver
+                          fraction:1.0];
+                [NSGraphicsContext setCurrentContext:prev];
+                CGImageRef glyphImg = CGBitmapContextCreateImage(gCtx);
+                CGContextRelease(gCtx);
+                if (glyphImg) {
+                    // Tile staggered brick grid matching Safari's profile Start Page.
+                    const CGFloat stepX = 114.0 * sc;
+                    const CGFloat stepY = 82.0 * sc;
+                    const int cols = int(std::ceil(CGFloat(wPx) / stepX)) + 2;
+                    const int rows = int(std::ceil(CGFloat(hPx) / stepY)) + 2;
+                    for (int r = 0; r < rows; ++r) {
+                        // Top-down Y converted to CGContext bottom-up Y.
+                        const CGFloat topY = 20.0 * sc + CGFloat(r) * stepY;
+                        const CGFloat cgCenterY = CGFloat(hPx) - topY;
+                        const CGFloat xOff = (r & 1) ? (stepX * 0.5) : 0.0;
+                        for (int c = -1; c < cols; ++c) {
+                            const CGFloat cx = 32.0 * sc + xOff + CGFloat(c) * stepX;
+                            const CGRect dst = CGRectMake(
+                                std::floor(cx - CGFloat(gPxW) * 0.5),
+                                std::floor(cgCenterY - CGFloat(gPxH) * 0.5),
+                                CGFloat(gPxW), CGFloat(gPxH));
+                            if (CGRectGetMaxX(dst) < 0 || CGRectGetMinX(dst) > wPx ||
+                                CGRectGetMaxY(dst) < 0 || CGRectGetMinY(dst) > hPx) continue;
+                            CGContextDrawImage(ctx, dst, glyphImg);
+                        }
+                    }
+                    CGImageRelease(glyphImg);
+                }
+            }
+        }
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(cs);
+        outW = wPx;
+        outH = hPx;
+        return rgba;
+    }
+}
+
 std::vector<uint8_t> macRenderThinMonogramRGBA(const std::string& text, int sizePx) {
     if (text.empty() || sizePx <= 4) return {};
     @autoreleasepool {
@@ -1794,6 +2803,1746 @@ bool copyImagePngToMacPasteboard(const uint8_t* pngData, size_t pngSize) {
             }
         }
         return [pb writeObjects:@[item]] == YES;
+    }
+}
+
+namespace {
+struct OptionFlagsState {
+    std::vector<std::pair<void*, std::function<void(bool)>>> callbacks;
+    id flagsMonitor = nil;
+    id resignObserver = nil;
+};
+
+OptionFlagsState& optionFlagsState() {
+    static OptionFlagsState state;
+    return state;
+}
+
+void notifyOptionFlags(bool held) {
+    auto& state = optionFlagsState();
+    auto snapshot = state.callbacks;
+    for (auto& [token, cb] : snapshot) {
+        if (cb) cb(held);
+    }
+}
+} // namespace
+
+void macRegisterOptionFlagsCallback(void* token, std::function<void(bool)> callback) {
+    if (!token || !callback) return;
+    auto& state = optionFlagsState();
+    for (auto& entry : state.callbacks) {
+        if (entry.first == token) {
+            entry.second = std::move(callback);
+            return;
+        }
+    }
+    state.callbacks.emplace_back(token, std::move(callback));
+    if (!state.flagsMonitor) {
+        state.flagsMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
+            handler:^NSEvent*(NSEvent* event) {
+                const bool held = ([event modifierFlags] & NSEventModifierFlagOption) != 0;
+                notifyOptionFlags(held);
+                return event;
+            }];
+    }
+    if (!state.resignObserver) {
+        state.resignObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationDidResignActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification*) {
+                        notifyOptionFlags(false);
+                    }];
+    }
+}
+
+void macUnregisterOptionFlagsCallback(void* token) {
+    if (!token) return;
+    auto& state = optionFlagsState();
+    std::erase_if(state.callbacks, [token](const auto& entry) { return entry.first == token; });
+    if (state.callbacks.empty()) {
+        if (state.flagsMonitor) {
+            [NSEvent removeMonitor:state.flagsMonitor];
+            state.flagsMonitor = nil;
+        }
+        if (state.resignObserver) {
+            [[NSNotificationCenter defaultCenter] removeObserver:state.resignObserver];
+            state.resignObserver = nil;
+        }
+    }
+}
+
+} // namespace safarium
+
+@interface SXCppLookUpHighlightView : NSView
+- (instancetype)initWithWordRect:(NSRect)word;
+- (void)setPressProgress:(CGFloat)progress;
+- (void)commit;
+- (void)fadeOutAndRemove;
+@end
+
+@implementation SXCppLookUpHighlightView {
+    CALayer* _fill;
+    CALayer* _rim;
+    BOOL _committed;
+    BOOL _removing;
+}
+
+static const CGFloat kSXCppLookUpPressTint = 0.52;
+static const CGFloat kSXCppLookUpCommitTint = 0.75;
+static const CGFloat kSXCppLookUpRimOpacity = 0.30;
+
+- (instancetype)initWithWordRect:(NSRect)word {
+    // Safari's force-click highlight: 3pt horizontal, 1.5pt vertical margins + 4pt rim room.
+    NSRect box = NSInsetRect(word, -3.0, -1.5);
+    NSRect frame = NSInsetRect(box, -4.0, -4.0);
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.wantsLayer = YES;
+    self.layer.masksToBounds = NO;
+    NSRect local = NSInsetRect(self.bounds, 4.0, 4.0);
+    CGFloat radius = MIN(3.0, NSHeight(local) / 2.0);
+
+    _rim = [CALayer layer];
+    _rim.frame = self.bounds;
+    CGPathRef boxPath = CGPathCreateWithRoundedRect(NSRectToCGRect(local), radius, radius, NULL);
+    _rim.shadowPath = boxPath;
+    _rim.shadowColor = NSColor.blackColor.CGColor;
+    _rim.shadowRadius = 1.5;
+    _rim.shadowOffset = CGSizeZero;
+    _rim.shadowOpacity = 0.0;
+    CAShapeLayer* outside = [CAShapeLayer layer];
+    CGMutablePathRef cut = CGPathCreateMutable();
+    CGPathAddRect(cut, NULL, NSRectToCGRect(self.bounds));
+    CGPathAddPath(cut, NULL, boxPath);
+    outside.path = cut;
+    outside.fillRule = kCAFillRuleEvenOdd;
+    _rim.mask = outside;
+    CGPathRelease(cut);
+    CGPathRelease(boxPath);
+
+    _fill = [CALayer layer];
+    _fill.frame = NSRectToCGRect(local);
+    _fill.cornerRadius = radius;
+    _fill.backgroundColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:0.0 alpha:1.0].CGColor;
+    _fill.compositingFilter = @"multiplyBlendMode";
+    _fill.opacity = 0.0;
+
+    [self.layer addSublayer:_rim];
+    [self.layer addSublayer:_fill];
+    return self;
+}
+
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)isFlipped { return NO; }
+
+- (void)applyTint:(CGFloat)tint duration:(CFTimeInterval)duration {
+    [CATransaction begin];
+    if (duration <= 0) {
+        [CATransaction setDisableActions:YES];
+    } else {
+        [CATransaction setAnimationDuration:duration];
+        [CATransaction setAnimationTimingFunction:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
+    }
+    _fill.opacity = (float)tint;
+    _rim.shadowOpacity = (float)(kSXCppLookUpRimOpacity * tint / kSXCppLookUpCommitTint);
+    [CATransaction commit];
+}
+
+- (void)setPressProgress:(CGFloat)progress {
+    if (_committed || _removing) return;
+    [self applyTint:kSXCppLookUpPressTint * MAX(0.0, MIN(1.0, progress)) duration:0];
+}
+
+- (void)commit {
+    if (_committed || _removing) return;
+    _committed = YES;
+    [self applyTint:kSXCppLookUpCommitTint duration:0.12];
+}
+
+- (void)fadeOutAndRemove {
+    if (_removing) return;
+    _removing = YES;
+    SXCppLookUpHighlightView* retained = [self retain];
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{
+        [retained removeFromSuperview];
+        [retained release];
+    }];
+    [self applyTint:0 duration:0.30];
+    [CATransaction commit];
+}
+@end
+
+@class NSImmediateActionGestureRecognizer;
+@protocol NSImmediateActionGestureRecognizerDelegate <NSGestureRecognizerDelegate>
+@optional
+- (void)immediateActionRecognizerWillPrepare:(NSImmediateActionGestureRecognizer*)immediateActionRecognizer;
+- (void)immediateActionRecognizerWillBeginAnimation:(NSImmediateActionGestureRecognizer*)immediateActionRecognizer;
+- (void)immediateActionRecognizerDidUpdateAnimation:(NSImmediateActionGestureRecognizer*)immediateActionRecognizer;
+- (void)immediateActionRecognizerDidCompleteAnimation:(NSImmediateActionGestureRecognizer*)immediateActionRecognizer;
+- (void)immediateActionRecognizerDidCancelAnimation:(NSImmediateActionGestureRecognizer*)immediateActionRecognizer;
+@end
+
+@interface NSImmediateActionGestureRecognizer : NSGestureRecognizer
+@property(nullable, weak) id<NSImmediateActionGestureRecognizerDelegate> delegate;
+@property(nullable, strong) NSViewController* animationController;
+@property(readonly) CGFloat animationProgress;
+@end
+
+@interface SXCppRevealLinkHighlight : NSObject
+@property(nonatomic) NSRect linkRect;
+@property(nonatomic, retain) id presenter;
+@property(nonatomic, retain) id presentingContext;
+@property(nonatomic, copy) void (^onStop)(void);
+@end
+
+namespace safarium {
+namespace {
+
+template <typename T>
+struct ObjCRef {
+    T ptr = nil;
+    ObjCRef() = default;
+    explicit ObjCRef(T p) : ptr([p retain]) {}
+    ObjCRef(const ObjCRef& o) : ptr([o.ptr retain]) {}
+    ObjCRef(ObjCRef&& o) noexcept : ptr(o.ptr) { o.ptr = nil; }
+    ObjCRef& operator=(const ObjCRef& o) {
+        if (this != &o) {
+            T next = [o.ptr retain];
+            [ptr release];
+            ptr = next;
+        }
+        return *this;
+    }
+    ObjCRef& operator=(ObjCRef&& o) noexcept {
+        if (this != &o) {
+            [ptr release];
+            ptr = o.ptr;
+            o.ptr = nil;
+        }
+        return *this;
+    }
+    ~ObjCRef() { [ptr release]; }
+};
+
+static SXCppLookUpHighlightView* gActiveLookUpHighlight = nil;
+static SXCppRevealLinkHighlight* gActiveRevealHighlight = nil;
+static BOOL gOwnLookUpCall = NO;
+
+void setActiveLookUpHighlight(SXCppLookUpHighlightView* next) {
+    if (gActiveLookUpHighlight == next) return;
+    if (gActiveLookUpHighlight) {
+        [gActiveLookUpHighlight fadeOutAndRemove];
+        [gActiveLookUpHighlight release];
+    }
+    gActiveLookUpHighlight = [next retain];
+}
+
+void dismissActiveLookUpInternal() {
+    if (gActiveRevealHighlight) {
+        SXCppRevealLinkHighlight* reveal = gActiveRevealHighlight;
+        gActiveRevealHighlight = nil;
+        reveal.onStop = nil;
+        id presenter = reveal.presenter;
+        SEL contentChanged = NSSelectorFromString(@"contentChanged");
+        if (presenter && [presenter respondsToSelector:contentChanged]) {
+            ((void (*)(id, SEL))objc_msgSend)(presenter, contentChanged);
+        }
+        [reveal release];
+    }
+    setActiveLookUpHighlight(nil);
+}
+
+NSDictionary* lookUpOptionsWithoutTermIndicator() {
+    static NSDictionary* options = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void* handle = dlopen("/System/Library/PrivateFrameworks/Lookup.framework/Lookup", RTLD_LAZY);
+        NSString* __strong* key = handle ? (NSString* __strong*)dlsym(handle, "LUTermOptionDisableSearchTermIndicator") : NULL;
+        options = (key && *key) ? [@{ *key: @YES } retain] : [@{} retain];
+        void* closeSym = handle ? dlsym(handle, "LUNotificationPopoverWillClose") : NULL;
+        NSString* closeName = closeSym ? *(NSString* __strong*)closeSym : nil;
+        if (closeName.length) {
+            [NSNotificationCenter.defaultCenter addObserverForName:closeName
+                                                            object:nil
+                                                             queue:NSOperationQueue.mainQueue
+                                                        usingBlock:^(NSNotification*) {
+                setActiveLookUpHighlight(nil);
+            }];
+        }
+    });
+    return options;
+}
+
+Class lookUpDefinitionModuleClass() {
+    static Class cls = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/PrivateFrameworks/Lookup.framework/Lookup", RTLD_LAZY);
+        cls = NSClassFromString(@"LULookupDefinitionModule");
+    });
+    return cls;
+}
+
+Class revealClass(NSString* name) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/PrivateFrameworks/Reveal.framework/Reveal", RTLD_LAZY);
+    });
+    return NSClassFromString(name);
+}
+
+NSURL* urlFromLinkString(const std::string& raw) {
+    if (raw.empty()) return nil;
+    NSString* linkStr = [NSString stringWithUTF8String:raw.c_str()];
+    if (!linkStr || linkStr.length == 0) return nil;
+    if (NSURL* u = [NSURL URLWithString:linkStr]) return u;
+    NSString* encoded = [linkStr stringByAddingPercentEncodingWithAllowedCharacters:
+                         [NSCharacterSet URLFragmentAllowedCharacterSet]];
+    return encoded ? [NSURL URLWithString:encoded] : nil;
+}
+
+struct QuickLookEntry {
+    void* token = nullptr;
+    std::function<uintptr_t()> windowNumberProvider;
+    std::function<void(float, float)> quickLookCallback;
+    std::function<void(float, float, std::function<void(MacLookUpHit)>)> forcePrepareCallback;
+    std::function<void(bool)> suppressPageClickCallback;
+};
+
+struct QuickLookState {
+    std::vector<QuickLookEntry> entries;
+    IMP originalQuickLookIMP = nullptr;
+    IMP originalShowDefinitionIMP = nullptr;
+    IMP originalMouseDownIMP = nullptr;
+    IMP originalMouseDraggedIMP = nullptr;
+    IMP originalMouseUpIMP = nullptr;
+    bool swizzled = false;
+    id eventMonitor = nil;
+    bool forceLookUpOwnsPress = false;
+    CFTimeInterval forceLookUpOwnsPressAt = 0.0;
+    bool suppressingMouse = false;
+    bool swallowNextMouseUp = false;
+    uint64_t quickLookGeneration = 0;
+};
+
+QuickLookState& quickLookState() {
+    static QuickLookState state;
+    return state;
+}
+
+void suppressPageClickForWindow(NSWindow* win, bool suppress) {
+    if (!win) return;
+    const uintptr_t winNum = static_cast<uintptr_t>(win.windowNumber);
+    auto snapshot = quickLookState().entries;
+    for (auto& entry : snapshot) {
+        if (entry.windowNumberProvider && entry.windowNumberProvider() == winNum &&
+            entry.suppressPageClickCallback) {
+            entry.suppressPageClickCallback(suppress);
+            return;
+        }
+    }
+}
+
+NSView* findRWHVAtContentPoint(NSWindow* win, NSPoint contentPt) {
+    if (!win || !win.contentView) return nil;
+    Class rwhvCls = NSClassFromString(@"RenderWidgetHostViewCocoa");
+    if (!rwhvCls) return nil;
+    NSView* content = win.contentView;
+    NSView* hit = [content hitTest:contentPt];
+    for (NSView* v = hit; v != nil; v = v.superview) {
+        if ([v isKindOfClass:rwhvCls]) return v;
+    }
+    NSView* found = nil;
+    std::function<void(NSView*)> walk = [&](NSView* v) {
+        if (!v || v.isHidden || found) return;
+        if ([v isKindOfClass:rwhvCls]) {
+            NSPoint p = [v convertPoint:contentPt fromView:content];
+            if (NSPointInRect(p, v.bounds)) {
+                found = v;
+                return;
+            }
+        }
+        for (NSView* sub in v.subviews) walk(sub);
+    };
+    walk(content);
+    return found;
+}
+
+void cancelOpenMouseDownInWidget(NSView* widget) {
+    auto& state = quickLookState();
+    if (!widget || !widget.window || !state.originalMouseUpIMP) return;
+    Class rwhvCls = NSClassFromString(@"RenderWidgetHostViewCocoa");
+    if (!rwhvCls || ![widget isKindOfClass:rwhvCls]) return;
+    Ivar iv = class_getInstanceVariable([widget class], "_hasOpenMouseDown");
+    BOOL openDown = iv ? *reinterpret_cast<BOOL*>(reinterpret_cast<uint8_t*>((void*)widget) + ivar_getOffset(iv)) : NO;
+    if (!openDown) return;
+    // End Chromium's open mouse-down at an off-bounds point so Blink clears mouse_pressed_
+    // immediately without clicking the link or wedging Chromium's cursor updates.
+    NSEvent* cancelUp = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                           location:NSMakePoint(-10000.0, -10000.0)
+                                      modifierFlags:0
+                                          timestamp:NSProcessInfo.processInfo.systemUptime
+                                       windowNumber:widget.window.windowNumber
+                                            context:nil
+                                        eventNumber:0
+                                         clickCount:1
+                                           pressure:0.0];
+    if (cancelUp) {
+        ((void (*)(id, SEL, NSEvent*))state.originalMouseUpIMP)(widget, @selector(mouseUp:), cancelUp);
+        state.swallowNextMouseUp = true;
+    }
+}
+
+bool dispatchQuickLookEvent(NSWindow* win, NSEvent* event) {
+    if (!win) return false;
+    auto& state = quickLookState();
+    if (state.forceLookUpOwnsPress) {
+        state.forceLookUpOwnsPress = false;
+        if (CACurrentMediaTime() - state.forceLookUpOwnsPressAt < 3.0) {
+            return true;
+        }
+    }
+    NSPoint winPt = (event && event.window == win && !NSEqualPoints(event.locationInWindow, NSZeroPoint))
+        ? event.locationInWindow
+        : [win convertPointFromScreen:NSEvent.mouseLocation];
+    NSView* content = win.contentView;
+    if (!content) return false;
+    NSPoint cPt = [content convertPoint:winPt fromView:nil];
+    const float topX = static_cast<float>(cPt.x);
+    const float topY = static_cast<float>(content.isFlipped ? cPt.y : (NSHeight(content.bounds) - cPt.y));
+    const uintptr_t winNum = static_cast<uintptr_t>(win.windowNumber);
+    const BOOL pressed = (NSEvent.pressedMouseButtons & 1) != 0;
+    auto snapshot = state.entries;
+    for (auto& entry : snapshot) {
+        if (entry.windowNumberProvider && entry.windowNumberProvider() == winNum && entry.quickLookCallback) {
+            ++state.quickLookGeneration;
+            if (pressed) {
+                state.suppressingMouse = true;
+                suppressPageClickForWindow(win, true);
+            }
+            entry.quickLookCallback(topX, topY);
+            return true;
+        }
+    }
+    return false;
+}
+
+void sxCppRWHVQuickLook(NSView* self, SEL _cmd, NSEvent* event) {
+    if (dispatchQuickLookEvent(self.window, event)) return;
+    auto& state = quickLookState();
+    if (state.originalQuickLookIMP) {
+        ((void (*)(id, SEL, NSEvent*))state.originalQuickLookIMP)(self, _cmd, event);
+    }
+}
+
+void sxCppRWHVShowDefinition(NSView* self, SEL _cmd, NSAttributedString* string, NSPoint point) {
+    auto& state = quickLookState();
+    if (!gOwnLookUpCall) {
+        if (state.forceLookUpOwnsPress && (CACurrentMediaTime() - state.forceLookUpOwnsPressAt < 3.0)) {
+            return;
+        }
+    }
+    if (state.originalShowDefinitionIMP) {
+        ((void (*)(id, SEL, NSAttributedString*, NSPoint))state.originalShowDefinitionIMP)(self, _cmd, string, point);
+    }
+}
+
+void sxCppRWHVMouseDown(NSView* self, SEL _cmd, NSEvent* event) {
+    auto& state = quickLookState();
+    state.suppressingMouse = false;
+    state.swallowNextMouseUp = false;
+    if (state.originalMouseDownIMP) {
+        ((void (*)(id, SEL, NSEvent*))state.originalMouseDownIMP)(self, _cmd, event);
+    }
+}
+
+void sxCppRWHVMouseDragged(NSView* self, SEL _cmd, NSEvent* event) {
+    auto& state = quickLookState();
+    if (state.suppressingMouse) return;
+    if (state.originalMouseDraggedIMP) {
+        ((void (*)(id, SEL, NSEvent*))state.originalMouseDraggedIMP)(self, _cmd, event);
+    }
+}
+
+void sxCppRWHVMouseUp(NSView* self, SEL _cmd, NSEvent* event) {
+    auto& state = quickLookState();
+    if (state.swallowNextMouseUp) {
+        state.suppressingMouse = false;
+        state.swallowNextMouseUp = false;
+        return;
+    }
+    state.suppressingMouse = false;
+    if (state.originalMouseUpIMP) {
+        ((void (*)(id, SEL, NSEvent*))state.originalMouseUpIMP)(self, _cmd, event);
+    }
+}
+
+void installQuickLookSwizzleIfNeeded() {
+    auto& state = quickLookState();
+    if (state.swizzled) return;
+    Class cls = NSClassFromString(@"RenderWidgetHostViewCocoa");
+    if (!cls) return;
+    if (Method m = class_getInstanceMethod(cls, @selector(quickLookWithEvent:))) {
+        state.originalQuickLookIMP = method_getImplementation(m);
+        class_replaceMethod(cls, @selector(quickLookWithEvent:), (IMP)sxCppRWHVQuickLook, method_getTypeEncoding(m));
+    }
+    if (Method m = class_getInstanceMethod(cls, @selector(showDefinitionForAttributedString:atPoint:))) {
+        state.originalShowDefinitionIMP = method_getImplementation(m);
+        class_replaceMethod(cls, @selector(showDefinitionForAttributedString:atPoint:),
+                            (IMP)sxCppRWHVShowDefinition, method_getTypeEncoding(m));
+    }
+    if (Method m = class_getInstanceMethod(cls, @selector(mouseDown:))) {
+        state.originalMouseDownIMP = method_getImplementation(m);
+        class_replaceMethod(cls, @selector(mouseDown:), (IMP)sxCppRWHVMouseDown, method_getTypeEncoding(m));
+    }
+    if (Method m = class_getInstanceMethod(cls, @selector(mouseDragged:))) {
+        state.originalMouseDraggedIMP = method_getImplementation(m);
+        class_replaceMethod(cls, @selector(mouseDragged:), (IMP)sxCppRWHVMouseDragged, method_getTypeEncoding(m));
+    }
+    if (Method m = class_getInstanceMethod(cls, @selector(mouseUp:))) {
+        state.originalMouseUpIMP = method_getImplementation(m);
+        class_replaceMethod(cls, @selector(mouseUp:), (IMP)sxCppRWHVMouseUp, method_getTypeEncoding(m));
+    }
+    state.swizzled = true;
+}
+
+NSWindow* findWindowByNumber(uintptr_t hostWindowNumber) {
+    if (hostWindowNumber != 0) {
+        for (NSWindow* w in [NSApp windows]) {
+            if (static_cast<uintptr_t>(w.windowNumber) == hostWindowNumber) return w;
+        }
+    }
+    return [NSApp keyWindow] ?: [NSApp mainWindow];
+}
+
+} // namespace
+} // namespace safarium
+
+@implementation SXCppRevealLinkHighlight
++ (void)initialize {
+    if (self != SXCppRevealLinkHighlight.class) return;
+    safarium::revealClass(@"RVPresenter");
+    Protocol* proto = objc_getProtocol("RVPresenterHighlightDelegate");
+    if (proto) class_addProtocol(self, proto);
+}
+- (void)dealloc {
+    [_presenter release];
+    [_presentingContext release];
+    [_onStop release];
+    [super dealloc];
+}
+- (NSArray<NSValue*>*)revealContext:(id)context rectsForItem:(id)item {
+    (void)context; (void)item;
+    return @[ [NSValue valueWithRect:self.linkRect] ];
+}
+- (BOOL)revealContext:(id)context shouldUseDefaultHighlightForItem:(id)item { (void)context; (void)item; return NO; }
+- (void)revealContext:(id)context drawRectsForItem:(id)item { (void)context; (void)item; }
+- (void)revealContext:(id)context startHighlightingItem:(id)item { (void)context; (void)item; }
+- (void)revealContext:(id)context highlightItem:(id)item withProgress:(CGFloat)progress { (void)context; (void)item; (void)progress; }
+- (void)revealContext:(id)context completeHighlightingItem:(id)item { (void)context; (void)item; }
+- (void)revealContext:(id)context stopHighlightingItem:(id)item {
+    (void)context; (void)item;
+    if (self.onStop) self.onStop();
+}
+@end
+
+namespace safarium {
+namespace {
+
+SXCppRevealLinkHighlight* makeRevealLink(NSURL* url, NSRect rect, NSPoint pointer,
+                                         NSURL* documentURL, NSView* view,
+                                         id* outItem, id* outDocContext) {
+    Class presenterCls = revealClass(@"RVPresenter");
+    Class itemCls = revealClass(@"RVItem");
+    Class contextCls = revealClass(@"RVPresentingContext");
+    SEL initItem = NSSelectorFromString(@"initWithURL:rangeInContext:");
+    SEL initContext = NSSelectorFromString(@"initWithPointerLocationInView:inView:highlightDelegate:");
+    if (!presenterCls || ![itemCls instancesRespondToSelector:initItem] ||
+        ![contextCls instancesRespondToSelector:initContext]) return nil;
+    SXCppRevealLinkHighlight* hl = [[[SXCppRevealLinkHighlight alloc] init] autorelease];
+    hl.linkRect = rect;
+    NSString* str = url.absoluteString ?: @"";
+    id item = [((id (*)(id, SEL, NSURL*, NSRange))objc_msgSend)([itemCls alloc], initItem, url, NSMakeRange(0, str.length)) autorelease];
+    NSPoint clamped = NSIsEmptyRect(rect)
+        ? pointer
+        : NSMakePoint(fmax(NSMinX(rect), fmin(NSMaxX(rect), pointer.x)),
+                      fmax(NSMinY(rect), fmin(NSMaxY(rect), pointer.y)));
+    hl.presentingContext = [((id (*)(id, SEL, NSPoint, NSView*, id))objc_msgSend)([contextCls alloc], initContext, clamped, view, hl) autorelease];
+    hl.presenter = [[[presenterCls alloc] init] autorelease];
+    if (!item || !hl.presentingContext || !hl.presenter) return nil;
+    *outItem = item;
+    if (outDocContext) {
+        *outDocContext = nil;
+        if (documentURL) {
+            Class docCls = revealClass(@"RVDocumentContext");
+            SEL setURL = NSSelectorFromString(@"setDocumentURL:");
+            if (docCls) {
+                id doc = [[[docCls alloc] init] autorelease];
+                if (doc && [doc respondsToSelector:setURL]) {
+                    ((void (*)(id, SEL, NSURL*))objc_msgSend)(doc, setURL, documentURL);
+                    *outDocContext = doc;
+                }
+            }
+        }
+    }
+    return hl;
+}
+} // namespace
+} // namespace safarium
+
+@interface SXCppForceTouchLookUpDelegate : NSObject <NSImmediateActionGestureRecognizerDelegate>
+@end
+
+@implementation SXCppForceTouchLookUpDelegate {
+    NSInteger _token;
+    BOOL _hitTestPending;
+    BOOL _hasRect;
+    NSRect _pendingRectInContent;
+    BOOL _committed;
+    SXCppLookUpHighlightView* _pressHighlight;
+    SXCppRevealLinkHighlight* _pendingReveal;
+}
+
+- (void)dealloc {
+    [_pressHighlight release];
+    [_pendingReveal release];
+    [super dealloc];
+}
+
+- (void)immediateActionRecognizerWillPrepare:(NSImmediateActionGestureRecognizer*)recognizer {
+    NSView* view = recognizer.view;
+    NSWindow* win = view ? view.window : nil;
+    NSView* content = win ? win.contentView : nil;
+    if (!win || !content) return;
+
+    NSPoint locInView = [recognizer locationInView:view];
+    NSPoint cPt = (view == content) ? locInView : [content convertPoint:locInView fromView:view];
+
+    if (const char* e = std::getenv("SAFARIUM_LOOKUP_DEBUG"); e && e[0] == '1') {
+        std::fprintf(stderr, "[lk-del] willPrepare state=%ld loc=(%.1f,%.1f) view=%s\n",
+                     (long)recognizer.state, locInView.x, locInView.y, NSStringFromClass([view class]).UTF8String);
+    }
+    auto& state = safarium::quickLookState();
+    state.forceLookUpOwnsPress = false;
+    NSInteger tok = ++_token;
+    const uint64_t qlGen = state.quickLookGeneration;
+    recognizer.animationController = nil;
+    _hasRect = NO;
+    _committed = NO;
+    [_pendingReveal release];
+    _pendingReveal = nil;
+    if (_pressHighlight) {
+        [_pressHighlight fadeOutAndRemove];
+        [_pressHighlight release];
+        _pressHighlight = nil;
+    }
+    _hitTestPending = YES;
+
+    const float topX = static_cast<float>(cPt.x);
+    const float topY = static_cast<float>(content.isFlipped ? cPt.y : (NSHeight(content.bounds) - cPt.y));
+    const uintptr_t winNum = static_cast<uintptr_t>(win.windowNumber);
+    auto snapshot = state.entries;
+    bool dispatched = false;
+    for (auto& entry : snapshot) {
+        if (entry.windowNumberProvider && entry.windowNumberProvider() == winNum && entry.forcePrepareCallback) {
+            dispatched = true;
+            safarium::ObjCRef<SXCppForceTouchLookUpDelegate*> selfRef(self);
+            safarium::ObjCRef<NSImmediateActionGestureRecognizer*> recRef(recognizer);
+            safarium::ObjCRef<NSView*> viewRef(view);
+            safarium::ObjCRef<NSView*> contentRef(content);
+            entry.forcePrepareCallback(topX, topY, [selfRef, recRef, viewRef, contentRef, locInView, tok, qlGen](safarium::MacLookUpHit hit) {
+                SXCppForceTouchLookUpDelegate* del = selfRef.ptr;
+                NSImmediateActionGestureRecognizer* rec = recRef.ptr;
+                NSView* v = viewRef.ptr;
+                NSView* cont = contentRef.ptr;
+                const bool dbg = [] { const char* e = std::getenv("SAFARIUM_LOOKUP_DEBUG"); return e && e[0] == '1'; }();
+                if (dbg) {
+                    std::fprintf(stderr, "[lk-del-cb] tok=%ld/%ld state=%ld link=%s term=%s rect=(%.1f,%.1f,%.1f,%.1f)\n",
+                                 (long)tok, (long)(del ? del->_token : -1), (long)(rec ? rec.state : -1),
+                                 hit.linkUrl.c_str(), hit.term.c_str(), hit.rectX, hit.rectY, hit.rectW, hit.rectH);
+                }
+                if (!del || tok != del->_token) return;
+                del->_hitTestPending = NO;
+                if (qlGen != safarium::quickLookState().quickLookGeneration) return;
+                if (!rec || !v || !cont || !v.window) return;
+                if (hit.rectW <= 1.f || hit.rectH <= 1.f) return;
+                if (rec.state == NSGestureRecognizerStateCancelled ||
+                    rec.state == NSGestureRecognizerStateFailed) return;
+
+                NSRect rectInContent = NSMakeRect(
+                    hit.rectX,
+                    cont.isFlipped ? hit.rectY : (NSHeight(cont.bounds) - (hit.rectY + hit.rectH)),
+                    hit.rectW, hit.rectH);
+                NSRect rectInView = (v == cont) ? rectInContent : [v convertRect:rectInContent fromView:cont];
+
+                if (!hit.linkUrl.empty()) {
+                    NSURL* url = safarium::urlFromLinkString(hit.linkUrl);
+                    NSURL* docUrl = safarium::urlFromLinkString(hit.documentUrl);
+                    id item = nil, docCtx = nil;
+                    SXCppRevealLinkHighlight* reveal = url ? safarium::makeRevealLink(url, rectInView, locInView, docUrl, v, &item, &docCtx) : nil;
+                    SEL makeSel = NSSelectorFromString(@"animationControllerForItem:documentContext:presentingContext:options:");
+                    if (!reveal || ![reveal.presenter respondsToSelector:makeSel]) {
+                        if (dbg) std::fprintf(stderr, "[lk-del-cb] reveal nil or no makeSel\n");
+                        return;
+                    }
+                    id controller = ((id (*)(id, SEL, id, id, id, NSDictionary*))objc_msgSend)(
+                        reveal.presenter, makeSel, item, docCtx, reveal.presentingContext, @{});
+                    if (dbg) std::fprintf(stderr, "[lk-del-cb] link controller=%s\n", controller ? NSStringFromClass([controller class]).UTF8String : "nil");
+                    if (!controller) return;
+                    [del->_pendingReveal release];
+                    del->_pendingReveal = [reveal retain];
+                    del->_pendingRectInContent = rectInContent;
+                    del->_hasRect = YES;
+                    rec.animationController = controller;
+                    return;
+                }
+                if (hit.term.empty()) return;
+                NSString* str = [NSString stringWithUTF8String:hit.term.c_str()];
+                if (!str || str.length == 0) return;
+                Class lookup = safarium::lookUpDefinitionModuleClass();
+                SEL sel = NSSelectorFromString(@"lookupAnimationControllerForTerm:relativeToRect:ofView:options:");
+                if (!lookup || ![lookup respondsToSelector:sel]) return;
+                NSDictionary* attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:15.0] };
+                NSAttributedString* attr = [[[NSAttributedString alloc] initWithString:str attributes:attrs] autorelease];
+                id controller = ((id (*)(id, SEL, NSAttributedString*, NSRect, NSView*, NSDictionary*))objc_msgSend)(
+                    lookup, sel, attr, rectInView, v, safarium::lookUpOptionsWithoutTermIndicator());
+                if (dbg) std::fprintf(stderr, "[lk-del-cb] word controller=%s\n", controller ? NSStringFromClass([controller class]).UTF8String : "nil");
+                if (!controller) return;
+                [del->_pendingReveal release];
+                del->_pendingReveal = nil;
+                del->_pendingRectInContent = rectInContent;
+                del->_hasRect = YES;
+                rec.animationController = controller;
+            });
+            break;
+        }
+    }
+    if (!dispatched) _hitTestPending = NO;
+}
+
+- (void)immediateActionRecognizerWillBeginAnimation:(NSImmediateActionGestureRecognizer*)recognizer {
+    const bool dbg = [] { const char* e = std::getenv("SAFARIUM_LOOKUP_DEBUG"); return e && e[0] == '1'; }();
+    if (dbg) std::fprintf(stderr, "[lk-del] willBegin pending=%d ctrl=%d\n", (int)_hitTestPending, (int)(recognizer.animationController != nil));
+    if (_hitTestPending) {
+        NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:0.25];
+        while (_hitTestPending && [deadline timeIntervalSinceNow] > 0) {
+            safarium::WebEngine::shared().pumpMessageLoop();
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.004]];
+        }
+    }
+    if (dbg) std::fprintf(stderr, "[lk-del] willBegin afterWait pending=%d ctrl=%d hasRect=%d\n", (int)_hitTestPending, (int)(recognizer.animationController != nil), (int)_hasRect);
+    if (!recognizer.animationController || !_hasRect) return;
+    NSWindow* win = recognizer.view.window;
+    NSView* content = win ? win.contentView : nil;
+    if (!win || !content) return;
+
+    SXCppRevealLinkHighlight* pendingReveal = _pendingReveal;
+    _pendingReveal = nil;
+    NSRect highlightRect = _pendingRectInContent;
+    _hasRect = NO;
+
+    safarium::dismissActiveLookUpInternal();
+
+    auto& state = safarium::quickLookState();
+    state.forceLookUpOwnsPress = true;
+    state.forceLookUpOwnsPressAt = CACurrentMediaTime();
+    state.suppressingMouse = true;
+    state.swallowNextMouseUp = false;
+    safarium::suppressPageClickForWindow(win, true);
+
+    SXCppLookUpHighlightView* hl = [[SXCppLookUpHighlightView alloc] initWithWordRect:highlightRect];
+    [content addSubview:hl positioned:NSWindowAbove relativeTo:nil];
+    [_pressHighlight release];
+    _pressHighlight = [hl retain];
+    safarium::setActiveLookUpHighlight(hl);
+    [hl release];
+
+    if (pendingReveal) {
+        safarium::gActiveRevealHighlight = pendingReveal; // transfer retained ownership
+        SXCppLookUpHighlightView* targetHl = _pressHighlight;
+        SXCppRevealLinkHighlight* targetReveal = pendingReveal;
+        pendingReveal.onStop = ^{
+            if (safarium::gActiveLookUpHighlight == targetHl) {
+                safarium::setActiveLookUpHighlight(nil);
+            }
+            if (safarium::gActiveRevealHighlight == targetReveal) {
+                safarium::gActiveRevealHighlight = nil;
+                [targetReveal release];
+            }
+        };
+    }
+}
+
+- (void)immediateActionRecognizerDidUpdateAnimation:(NSImmediateActionGestureRecognizer*)recognizer {
+    if (_pressHighlight) [_pressHighlight setPressProgress:recognizer.animationProgress];
+}
+
+- (void)immediateActionRecognizerDidCompleteAnimation:(NSImmediateActionGestureRecognizer*)recognizer {
+    _committed = YES;
+    if (_pressHighlight) {
+        [_pressHighlight commit];
+        [_pressHighlight release];
+        _pressHighlight = nil;
+    }
+    NSWindow* win = recognizer.view.window;
+    safarium::suppressPageClickForWindow(win, true);
+    safarium::cancelOpenMouseDownInWidget(recognizer.view);
+}
+
+- (void)immediateActionRecognizerDidCancelAnimation:(NSImmediateActionGestureRecognizer*)recognizer {
+    NSWindow* win = recognizer.view.window;
+    [_pendingReveal release];
+    _pendingReveal = nil;
+    _hasRect = NO;
+    auto& state = safarium::quickLookState();
+    if (!_committed) {
+        state.forceLookUpOwnsPress = false;
+        state.suppressingMouse = false;
+        state.swallowNextMouseUp = false;
+        safarium::suppressPageClickForWindow(win, false);
+        safarium::dismissActiveLookUpInternal();
+        if (_pressHighlight) {
+            [_pressHighlight fadeOutAndRemove];
+            [_pressHighlight release];
+            _pressHighlight = nil;
+        }
+    } else if (!(NSEvent.pressedMouseButtons & 1)) {
+        state.suppressingMouse = false;
+        state.swallowNextMouseUp = false;
+    }
+}
+@end
+
+namespace safarium {
+namespace {
+static const void* kSXCppForceTouchRecognizerKey = &kSXCppForceTouchRecognizerKey;
+static const void* kSXCppForceTouchDelegateKey = &kSXCppForceTouchDelegateKey;
+
+void installForceTouchRecognizerOnView(NSView* view) {
+    if (!view || objc_getAssociatedObject(view, kSXCppForceTouchRecognizerKey)) return;
+    Class recognizerCls = NSClassFromString(@"NSImmediateActionGestureRecognizer");
+    if (!recognizerCls) return;
+    SXCppForceTouchLookUpDelegate* del = [[[SXCppForceTouchLookUpDelegate alloc] init] autorelease];
+    NSImmediateActionGestureRecognizer* rec = [[[recognizerCls alloc] init] autorelease];
+    rec.delegate = del;
+    rec.delaysPrimaryMouseButtonEvents = NO;
+    [view addGestureRecognizer:rec];
+    objc_setAssociatedObject(view, kSXCppForceTouchDelegateKey, del, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(view, kSXCppForceTouchRecognizerKey, rec, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+void installForceTouchRecognizersForWindow(NSWindow* win) {
+    if (!win || !win.contentView) return;
+    installQuickLookSwizzleIfNeeded();
+    // In SafariumCPP, SXNativeWebUnderlayView returns nil from hitTest:, so all AppKit
+    // mouse & Force Touch gestures land on win.contentView (GlassMetalView). Install
+    // exactly one recognizer there so two recognizers never race on the same press.
+    installForceTouchRecognizerOnView(win.contentView);
+}
+} // namespace
+
+void macDismissLookUp() {
+    @autoreleasepool {
+        dismissActiveLookUpInternal();
+    }
+}
+
+void macClearLookUpMouseSuppression(uintptr_t hostWindowNumber) {
+    @autoreleasepool {
+        auto& state = quickLookState();
+        state.suppressingMouse = false;
+        state.swallowNextMouseUp = false;
+        if (NSWindow* win = findWindowByNumber(hostWindowNumber)) {
+            suppressPageClickForWindow(win, false);
+        }
+    }
+}
+
+void macShowLookUp(uintptr_t hostWindowNumber, const std::string& text,
+                   float rectX, float rectY, float rectW, float rectH,
+                   float fallbackX, float fallbackY) {
+    if (text.empty()) {
+        macClearLookUpMouseSuppression(hostWindowNumber);
+        return;
+    }
+    @autoreleasepool {
+        installQuickLookSwizzleIfNeeded();
+        NSString* str = [NSString stringWithUTF8String:text.c_str()];
+        if (!str || str.length == 0) {
+            macClearLookUpMouseSuppression(hostWindowNumber);
+            return;
+        }
+        NSWindow* win = findWindowByNumber(hostWindowNumber);
+        NSView* content = win ? win.contentView : nil;
+        if (!content) return;
+        dismissActiveLookUpInternal();
+
+        NSPoint cPt = NSMakePoint(fallbackX,
+                                  content.isFlipped ? fallbackY : (NSHeight(content.bounds) - fallbackY));
+        if ((NSEvent.pressedMouseButtons & 1) != 0) {
+            suppressPageClickForWindow(win, true);
+            if (NSView* rwhv = findRWHVAtContentPoint(win, cPt)) cancelOpenMouseDownInWidget(rwhv);
+        }
+        NSView* targetView = content;
+        NSDictionary* attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:15.0] };
+        NSAttributedString* attr = [[[NSAttributedString alloc] initWithString:str attributes:attrs] autorelease];
+
+        Class lookup = lookUpDefinitionModuleClass();
+        SEL showSel = NSSelectorFromString(@"showDefinitionForTerm:relativeToRect:ofView:options:");
+        if (rectW > 1.f && rectH > 1.f && lookup && [lookup respondsToSelector:showSel]) {
+            NSRect rectInContent = NSMakeRect(rectX,
+                                              content.isFlipped ? rectY : (NSHeight(content.bounds) - (rectY + rectH)),
+                                              rectW, rectH);
+            SXCppLookUpHighlightView* highlight = [[[SXCppLookUpHighlightView alloc] initWithWordRect:rectInContent] autorelease];
+            [content addSubview:highlight positioned:NSWindowAbove relativeTo:nil];
+            setActiveLookUpHighlight(highlight);
+            [highlight commit];
+            ((void (*)(id, SEL, NSAttributedString*, NSRect, NSView*, NSDictionary*))objc_msgSend)(
+                lookup, showSel, attr, rectInContent, targetView, lookUpOptionsWithoutTermIndicator());
+            return;
+        }
+        gOwnLookUpCall = YES;
+        [targetView showDefinitionForAttributedString:attr atPoint:cPt];
+        gOwnLookUpCall = NO;
+    }
+}
+
+void macShowLookUpLink(uintptr_t hostWindowNumber, const std::string& linkUrl,
+                       const std::string& documentUrl,
+                       float rectX, float rectY, float rectW, float rectH,
+                       float pointerX, float pointerY) {
+    if (linkUrl.empty() || rectW <= 1.f || rectH <= 1.f) {
+        macClearLookUpMouseSuppression(hostWindowNumber);
+        return;
+    }
+    @autoreleasepool {
+        installQuickLookSwizzleIfNeeded();
+        NSWindow* win = findWindowByNumber(hostWindowNumber);
+        NSView* content = win ? win.contentView : nil;
+        if (!content) return;
+        NSURL* url = urlFromLinkString(linkUrl);
+        if (!url) {
+            macClearLookUpMouseSuppression(hostWindowNumber);
+            return;
+        }
+        NSURL* docUrl = urlFromLinkString(documentUrl);
+        NSRect rectInContent = NSMakeRect(rectX,
+                                          content.isFlipped ? rectY : (NSHeight(content.bounds) - (rectY + rectH)),
+                                          rectW, rectH);
+        NSPoint ptInContent = NSMakePoint(pointerX,
+                                          content.isFlipped ? pointerY : (NSHeight(content.bounds) - pointerY));
+
+        id item = nil, docCtx = nil;
+        SXCppRevealLinkHighlight* reveal = makeRevealLink(url, rectInContent, ptInContent, docUrl, content, &item, &docCtx);
+        SEL showSel = NSSelectorFromString(@"revealItem:documentContext:presentingContext:options:");
+        if (!reveal || ![reveal.presenter respondsToSelector:showSel]) {
+            macClearLookUpMouseSuppression(hostWindowNumber);
+            return;
+        }
+
+        dismissActiveLookUpInternal();
+        if ((NSEvent.pressedMouseButtons & 1) != 0) {
+            suppressPageClickForWindow(win, true);
+            if (NSView* rwhv = findRWHVAtContentPoint(win, ptInContent)) cancelOpenMouseDownInWidget(rwhv);
+        }
+
+        gActiveRevealHighlight = [reveal retain];
+        SXCppLookUpHighlightView* hl = [[[SXCppLookUpHighlightView alloc] initWithWordRect:rectInContent] autorelease];
+        [content addSubview:hl positioned:NSWindowAbove relativeTo:nil];
+        setActiveLookUpHighlight(hl);
+        [hl commit];
+        SXCppLookUpHighlightView* targetHl = hl;
+        SXCppRevealLinkHighlight* targetReveal = gActiveRevealHighlight;
+        reveal.onStop = ^{
+            if (gActiveLookUpHighlight == targetHl) {
+                setActiveLookUpHighlight(nil);
+            }
+            if (gActiveRevealHighlight == targetReveal) {
+                gActiveRevealHighlight = nil;
+                [targetReveal release];
+            }
+        };
+        ((void (*)(id, SEL, id, id, id, NSDictionary*))objc_msgSend)(
+            reveal.presenter, showSel, item, docCtx, reveal.presentingContext, @{});
+        if (const char* e = std::getenv("SAFARIUM_LOOKUP_DEBUG"); e && e[0] == '1') {
+            std::fprintf(stderr, "[lk-reveal] url=%s rect=(%.1f,%.1f,%.1f,%.1f) pt=(%.1f,%.1f) view=%s flip=%d\n",
+                         linkUrl.c_str(), rectInContent.origin.x, rectInContent.origin.y,
+                         rectInContent.size.width, rectInContent.size.height,
+                         ptInContent.x, ptInContent.y,
+                         NSStringFromClass([content class]).UTF8String, (int)content.isFlipped);
+        }
+    }
+}
+
+void macRegisterQuickLookCallback(
+    void* token, std::function<uintptr_t()> windowNumberProvider,
+    std::function<void(float winX, float winY)> quickLookCallback,
+    std::function<void(float winX, float winY, std::function<void(MacLookUpHit)>)> forcePrepareCallback,
+    std::function<void(bool suppress)> suppressPageClickCallback) {
+    if (!token || !windowNumberProvider || !quickLookCallback) return;
+    installQuickLookSwizzleIfNeeded();
+    auto& state = quickLookState();
+    for (auto& entry : state.entries) {
+        if (entry.token == token) {
+            entry.windowNumberProvider = std::move(windowNumberProvider);
+            entry.quickLookCallback = std::move(quickLookCallback);
+            entry.forcePrepareCallback = std::move(forcePrepareCallback);
+            entry.suppressPageClickCallback = std::move(suppressPageClickCallback);
+            return;
+        }
+    }
+    state.entries.push_back({token, std::move(windowNumberProvider),
+                             std::move(quickLookCallback), std::move(forcePrepareCallback),
+                             std::move(suppressPageClickCallback)});
+    if (!state.eventMonitor) {
+        const NSEventMask lookUpMask = NSEventMaskLeftMouseDown |
+                                       NSEventMaskPressure |
+                                       NSEventMaskFromType(NSEventTypeQuickLook);
+        state.eventMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:lookUpMask
+            handler:^NSEvent*(NSEvent* event) {
+                NSWindow* win = event.window ?: ([NSApp keyWindow] ?: [NSApp mainWindow]);
+                installForceTouchRecognizersForWindow(win);
+                if (const char* e = std::getenv("SAFARIUM_LOOKUP_DEBUG"); e && e[0] == '1') {
+            if (event.type == NSEventTypeQuickLook) {
+                std::fprintf(stderr, "[lk-ev] NSEventTypeQuickLook win=%ld loc=(%.1f,%.1f)\n",
+                             (long)(win ? win.windowNumber : 0), event.locationInWindow.x, event.locationInWindow.y);
+            }
+        }
+        if (event.type == NSEventTypeQuickLook && dispatchQuickLookEvent(win, event)) return nil;
+                return event;
+            }];
+    }
+}
+
+void macUnregisterQuickLookCallback(void* token) {
+    if (!token) return;
+    auto& state = quickLookState();
+    std::erase_if(state.entries, [token](const QuickLookEntry& e) { return e.token == token; });
+    if (state.entries.empty()) {
+        dismissActiveLookUpInternal();
+        if (state.eventMonitor) {
+            [NSEvent removeMonitor:state.eventMonitor];
+            state.eventMonitor = nil;
+        }
+    }
+}
+
+bool macWindowIsFullScreen(uintptr_t hostWindowNumber) {
+    @autoreleasepool {
+        NSWindow* win = findWindowByNumber(hostWindowNumber);
+        if (win) installForceTouchRecognizersForWindow(win);
+        return win && ((win.styleMask & NSWindowStyleMaskFullScreen) != 0);
+    }
+}
+
+namespace {
+
+struct FullScreenTitlebarEntry {
+    void* token = nullptr;
+    std::function<uintptr_t()> windowNumberProvider;
+    std::function<void()> wakeCallback;
+    bool allowToolbar = true;
+    bool inTransition = false;
+    bool hadMenuOverlap = false;
+    float lastReveal = 0.f;
+};
+
+struct FullScreenTitlebarState {
+    std::vector<FullScreenTitlebarEntry> entries;
+    id observer = nil;
+    NSTimer* timer = nil;
+    double timerInterval = 0.0;
+};
+
+FullScreenTitlebarState& fullScreenTitlebarState() {
+    static FullScreenTitlebarState state;
+    return state;
+}
+
+static NSWindow* findFullScreenToolbarWindowFor(NSWindow* win) {
+    if (!win) return nil;
+    SEL origSel = NSSelectorFromString(@"_originalWindow");
+    SEL tbWinSel = NSSelectorFromString(@"_windowForToolbar");
+    for (NSWindow* other in [NSApp windows]) {
+        if (other == win) continue;
+        NSString* clsName = NSStringFromClass([other class]);
+        if (![clsName containsString:@"ToolbarFullScreen"] &&
+            ![clsName containsString:@"FullScreenTitlebar"]) continue;
+        if ([other respondsToSelector:origSel]) {
+            id orig = ((id (*)(id, SEL))objc_msgSend)(other, origSel);
+            if (orig == win) return other;
+            if (orig != nil) continue;
+        }
+        if ([other respondsToSelector:tbWinSel]) {
+            id orig = ((id (*)(id, SEL))objc_msgSend)(other, tbWinSel);
+            if (orig == win) return other;
+            if (orig != nil) continue;
+        }
+        if (other.screen && win.screen && NSEqualRects(other.screen.frame, win.screen.frame)) {
+            return other;
+        }
+    }
+    return nil;
+}
+
+static void setFullScreenTitlebarChromeAlpha(NSView* root, CGFloat alpha) {
+    if (!root) return;
+    NSString* cls = NSStringFromClass([root class]);
+    if ([cls containsString:@"TitlebarBackground"] || [cls containsString:@"TitlebarDecoration"]) {
+        if (std::fabs(root.alphaValue - alpha) > 0.005) root.alphaValue = alpha;
+        return;
+    }
+    for (NSView* sub in root.subviews) {
+        setFullScreenTitlebarChromeAlpha(sub, alpha);
+    }
+}
+
+static void readFullScreenToolbarReveals(NSWindow* fsWin, CGFloat* outMenuBarReveal, CGFloat* outToolbarReveal) {
+    *outMenuBarReveal = 0.0;
+    *outToolbarReveal = 0.0;
+    if (!fsWin) return;
+    NSView* cv = fsWin.contentView;
+    BOOL gotCompanion = NO;
+    if (cv) {
+        SEL revProgSel = NSSelectorFromString(@"revealProgress");
+        if ([cv respondsToSelector:revProgSel]) {
+            *outToolbarReveal = ((CGFloat (*)(id, SEL))objc_msgSend)(cv, revProgSel);
+            gotCompanion = YES;
+        }
+        SEL compSel = NSSelectorFromString(@"companionController");
+        if ([cv respondsToSelector:compSel]) {
+            id comp = ((id (*)(id, SEL))objc_msgSend)(cv, compSel);
+            if (comp) {
+                SEL mbSel = NSSelectorFromString(@"menuBarReveal");
+                SEL tbSel = NSSelectorFromString(@"toolbarWindowReveal");
+                if ([comp respondsToSelector:mbSel]) {
+                    *outMenuBarReveal = ((CGFloat (*)(id, SEL))objc_msgSend)(comp, mbSel);
+                    gotCompanion = YES;
+                }
+                if ([comp respondsToSelector:tbSel]) {
+                    *outToolbarReveal = ((CGFloat (*)(id, SEL))objc_msgSend)(comp, tbSel);
+                    gotCompanion = YES;
+                }
+            }
+        }
+    }
+    if (!gotCompanion) {
+        *outToolbarReveal = fsWin.visible ? fsWin.alphaValue : 0.0;
+    }
+}
+
+static void restoreFullScreenToolbarChrome(NSWindow* win, FullScreenTitlebarEntry* entry) {
+    if (!win) return;
+    if (NSWindow* fsWin = findFullScreenToolbarWindowFor(win)) {
+        NSView* root = fsWin.contentView.superview ?: fsWin.contentView;
+        setFullScreenTitlebarChromeAlpha(root, 1.0);
+        if (fsWin.ignoresMouseEvents) fsWin.ignoresMouseEvents = NO;
+        if (std::fabs(NSWidth(fsWin.frame) - NSWidth(win.frame)) > 1.0) {
+            NSRect f = fsWin.frame;
+            f.origin.x = win.frame.origin.x;
+            f.size.width = NSWidth(win.frame);
+            [fsWin setFrame:f display:NO];
+        }
+    }
+    if (entry && entry->hadMenuOverlap && win.contentView) {
+        const NSRect full = NSMakeRect(0.0, 0.0, NSWidth(win.frame), NSHeight(win.frame));
+        if (!NSEqualRects(win.contentView.frame, full)) {
+            win.contentView.frame = full;
+        }
+        entry->hadMenuOverlap = false;
+    }
+}
+
+static float syncFullScreenTitlebarWindow(NSWindow* win, FullScreenTitlebarEntry* entry, bool allowToolbar) {
+    if (!win || !win.contentView) return 0.f;
+    if (entry) entry->allowToolbar = allowToolbar;
+    const BOOL isFs = (win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    if (!isFs || (entry && entry->inTransition)) {
+        if (!isFs && entry && entry->hadMenuOverlap) {
+            restoreFullScreenToolbarChrome(win, entry);
+        }
+        return 0.f;
+    }
+    if (!allowToolbar) {
+        if (entry && entry->hadMenuOverlap) {
+            restoreFullScreenToolbarChrome(win, entry);
+        }
+        return 0.f;
+    }
+
+    // Re-enable the unified NSToolbar inside native fullscreen so AppKit natively gives
+    // NSToolbarFullScreenWindow the exact 52pt unified height and Tahoe traffic lights at
+    // (19, 19), (42, 19), (65, 19), fading them natively with menuBarReveal/toolbarWindowReveal.
+    if (win.toolbar && !win.toolbar.isVisible) {
+        win.toolbar.visible = YES;
+        if (win.toolbarStyle != NSWindowToolbarStyleUnified) {
+            win.toolbarStyle = NSWindowToolbarStyleUnified;
+        }
+    }
+    if (@available(macOS 11.0, *)) {
+        if (win.titlebarSeparatorStyle != NSTitlebarSeparatorStyleNone) {
+            win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+        }
+    }
+
+    NSWindow* fsWin = findFullScreenToolbarWindowFor(win);
+    if (!fsWin) return 0.f;
+
+    CGFloat mbRev = 0.0, tbRev = 0.0;
+    readFullScreenToolbarReveals(fsWin, &mbRev, &tbRev);
+    // Use menuBarReveal when available so "Always Show Toolbar in Full Screen" (tbRev == 1)
+    // does not leave the fullscreen toolbar/traffic-light pocket permanently stuck revealed.
+    const CGFloat reveal = std::clamp(mbRev > 0.001 ? mbRev : (tbRev < 0.999 ? tbRev : 0.0), 0.0, 1.0);
+    const BOOL revealed = reveal > 0.05;
+
+    // Make NSToolbarFullScreenWindow transparent (non-destructively via alphaValue so
+    // exiting fullscreen cleanly restores AppKit's NSTitlebarContainerView).
+    if (!fsWin.titlebarAppearsTransparent) fsWin.titlebarAppearsTransparent = YES;
+    if (fsWin.isOpaque) fsWin.opaque = NO;
+    fsWin.backgroundColor = NSColor.clearColor;
+    if (fsWin.hasShadow) fsWin.hasShadow = NO;
+    if (NSView* cv = fsWin.contentView) {
+        SEL compSel = NSSelectorFromString(@"companionController");
+        if ([cv respondsToSelector:compSel]) {
+            id comp = ((id (*)(id, SEL))objc_msgSend)(cv, compSel);
+            SEL backstopSel = NSSelectorFromString(@"setNeedsOpaqueBackstop:");
+            if (comp && [comp respondsToSelector:backstopSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(comp, backstopSel, NO);
+            }
+        }
+        SEL shadowSel = NSSelectorFromString(@"setShadowWeight:");
+        if ([cv respondsToSelector:shadowSel]) {
+            ((void (*)(id, SEL, CGFloat))objc_msgSend)(cv, shadowSel, 0.0);
+        }
+    }
+    NSView* root = fsWin.contentView.superview ?: fsWin.contentView;
+    setFullScreenTitlebarChromeAlpha(root, 0.0);
+
+    // When hidden, pass all mouse events through to GlassMetalView.
+    // When revealed, narrow ONLY the width to the 88pt traffic-light pocket (never mutating
+    // height or y!) so the 3 traffic lights receive hover/click while x >= 88 clicks hit our toolbar.
+    const BOOL wantIgnore = !revealed;
+    if (fsWin.ignoresMouseEvents != wantIgnore) {
+        fsWin.ignoresMouseEvents = wantIgnore;
+    }
+    constexpr CGFloat kPocketW = 88.0;
+    const CGFloat wantW = revealed ? kPocketW : NSWidth(win.frame);
+    if (std::fabs(NSWidth(fsWin.frame) - wantW) > 0.5) {
+        NSRect f = fsWin.frame;
+        f.origin.x = win.frame.origin.x;
+        f.size.width = wantW;
+        [fsWin setFrame:f display:NO];
+    }
+
+    // On non-notch displays where the sliding menu bar overlaps the top of win.frame,
+    // offset win.contentView below the menu bar. On notch displays winTop == barTop so
+    // menuOverlap is 0 and win.contentView.frame is never touched.
+    const CGFloat winTop = NSMaxY(win.frame);
+    const CGFloat barTop = NSMaxY(fsWin.frame);
+    const CGFloat menuH = MAX(24.0, [[NSApp mainMenu] menuBarHeight]);
+    const CGFloat menuOverlap = (mbRev > 0.01 && barTop < winTop - 0.5)
+        ? std::clamp(winTop - barTop, 0.0, menuH)
+        : 0.0;
+    if (menuOverlap > 0.5 || (entry && entry->hadMenuOverlap)) {
+        const NSRect target = NSMakeRect(0.0, 0.0, NSWidth(win.frame), MAX(100.0, NSHeight(win.frame) - menuOverlap));
+        const NSRect cur = win.contentView.frame;
+        if (std::fabs(cur.origin.x - target.origin.x) > 0.5 ||
+            std::fabs(cur.origin.y - target.origin.y) > 0.5 ||
+            std::fabs(cur.size.width - target.size.width) > 0.5 ||
+            std::fabs(cur.size.height - target.size.height) > 0.5) {
+            win.contentView.frame = target;
+        }
+        if (entry) entry->hadMenuOverlap = (menuOverlap > 0.5);
+    }
+
+    return static_cast<float>(reveal);
+}
+
+static void updateFullScreenTitlebarTimer();
+
+} // namespace
+} // namespace safarium
+
+@interface SXCppFullScreenTitlebarObserver : NSObject
+@end
+
+@implementation SXCppFullScreenTitlebarObserver
+- (void)handleWillEnterFullScreen:(NSNotification*)note {
+    NSWindow* win = [note.object isKindOfClass:NSWindow.class] ? (NSWindow*)note.object : nil;
+    if (!win) return;
+    const uintptr_t num = static_cast<uintptr_t>(win.windowNumber);
+    for (auto& entry : safarium::fullScreenTitlebarState().entries) {
+        if (entry.windowNumberProvider && entry.windowNumberProvider() == num) {
+            entry.inTransition = true;
+            entry.lastReveal = 0.f;
+        }
+    }
+}
+
+- (void)handleDidEnterFullScreen:(NSNotification*)note {
+    NSWindow* win = [note.object isKindOfClass:NSWindow.class] ? (NSWindow*)note.object : nil;
+    if (!win) return;
+    const uintptr_t num = static_cast<uintptr_t>(win.windowNumber);
+    std::function<void()> wake;
+    for (auto& entry : safarium::fullScreenTitlebarState().entries) {
+        if (entry.windowNumberProvider && entry.windowNumberProvider() == num) {
+            entry.inTransition = false;
+            entry.lastReveal = safarium::syncFullScreenTitlebarWindow(win, &entry, entry.allowToolbar);
+            wake = entry.wakeCallback;
+        }
+    }
+    safarium::updateFullScreenTitlebarTimer();
+    if (wake) wake();
+}
+
+- (void)handleWillExitFullScreen:(NSNotification*)note {
+    NSWindow* win = [note.object isKindOfClass:NSWindow.class] ? (NSWindow*)note.object : nil;
+    if (!win) return;
+    const uintptr_t num = static_cast<uintptr_t>(win.windowNumber);
+    for (auto& entry : safarium::fullScreenTitlebarState().entries) {
+        if (entry.windowNumberProvider && entry.windowNumberProvider() == num) {
+            entry.inTransition = true;
+            safarium::restoreFullScreenToolbarChrome(win, &entry);
+            entry.lastReveal = 0.f;
+        }
+    }
+    safarium::updateFullScreenTitlebarTimer();
+}
+
+- (void)handleDidExitFullScreen:(NSNotification*)note {
+    NSWindow* win = [note.object isKindOfClass:NSWindow.class] ? (NSWindow*)note.object : nil;
+    if (!win) return;
+    const uintptr_t num = static_cast<uintptr_t>(win.windowNumber);
+    std::function<void()> wake;
+    for (auto& entry : safarium::fullScreenTitlebarState().entries) {
+        if (entry.windowNumberProvider && entry.windowNumberProvider() == num) {
+            entry.inTransition = false;
+            entry.lastReveal = 0.f;
+            safarium::restoreFullScreenToolbarChrome(win, &entry);
+            wake = entry.wakeCallback;
+        }
+    }
+    if (@available(macOS 11.0, *)) {
+        win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    }
+    safarium::updateFullScreenTitlebarTimer();
+    if (wake) wake();
+}
+
+- (void)handleTimerTick:(NSTimer*)timer {
+    (void)timer;
+    auto& state = safarium::fullScreenTitlebarState();
+    bool anyFs = false;
+    bool needFastPoll = false;
+    const NSPoint mouse = NSEvent.mouseLocation;
+    std::vector<std::function<void()>> wakes;
+    for (auto& entry : state.entries) {
+        const uintptr_t num = entry.windowNumberProvider ? entry.windowNumberProvider() : 0;
+        NSWindow* win = num ? safarium::findWindowByNumber(num) : nil;
+        if (!win) continue;
+        const BOOL isFs = (win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        if (!isFs) continue;
+        anyFs = true;
+        if (entry.inTransition) continue;
+        const float rev = safarium::syncFullScreenTitlebarWindow(win, &entry, entry.allowToolbar);
+        if (std::fabs(rev - entry.lastReveal) > 0.002f) {
+            entry.lastReveal = rev;
+            if (entry.wakeCallback) wakes.push_back(entry.wakeCallback);
+        }
+        const CGFloat scrTop = win.screen ? NSMaxY(win.screen.frame) : NSMaxY(win.frame);
+        if (rev > 0.002f || entry.hadMenuOverlap || (scrTop - mouse.y) < 140.0) {
+            needFastPoll = true;
+        }
+    }
+    for (auto& w : wakes) w();
+    const double desiredInterval = !anyFs ? 0.0 : (needFastPoll ? 0.016 : 0.100);
+    if (std::fabs(desiredInterval - state.timerInterval) > 0.005) {
+        safarium::updateFullScreenTitlebarTimer();
+    }
+}
+@end
+
+namespace safarium {
+namespace {
+
+static void updateFullScreenTitlebarTimer() {
+    auto& state = fullScreenTitlebarState();
+    bool anyFs = false;
+    bool needFast = false;
+    const NSPoint mouse = NSEvent.mouseLocation;
+    for (const auto& entry : state.entries) {
+        const uintptr_t num = entry.windowNumberProvider ? entry.windowNumberProvider() : 0;
+        NSWindow* win = num ? findWindowByNumber(num) : nil;
+        if (!win) continue;
+        if ((win.styleMask & NSWindowStyleMaskFullScreen) != 0 && !entry.inTransition) {
+            anyFs = true;
+            const CGFloat scrTop = win.screen ? NSMaxY(win.screen.frame) : NSMaxY(win.frame);
+            if (entry.lastReveal > 0.002f || entry.hadMenuOverlap || (scrTop - mouse.y) < 140.0) {
+                needFast = true;
+            }
+        }
+    }
+    const double desired = !anyFs ? 0.0 : (needFast ? 0.016 : 0.100);
+    if (desired <= 0.0) {
+        if (state.timer) {
+            [state.timer invalidate];
+            [state.timer release];
+            state.timer = nil;
+        }
+        state.timerInterval = 0.0;
+        return;
+    }
+    if (state.timer && std::fabs(state.timerInterval - desired) < 0.005) return;
+    if (state.timer) {
+        [state.timer invalidate];
+        [state.timer release];
+        state.timer = nil;
+    }
+    if (!state.observer) return;
+    NSTimer* t = [NSTimer timerWithTimeInterval:desired
+                                         target:state.observer
+                                       selector:@selector(handleTimerTick:)
+                                       userInfo:nil
+                                        repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+    state.timer = [t retain];
+    state.timerInterval = desired;
+}
+
+} // namespace
+
+void macRegisterFullScreenTitlebar(void* token, std::function<uintptr_t()> windowNumberProvider,
+                                   std::function<void()> wakeCallback) {
+    if (!token || !windowNumberProvider) return;
+    @autoreleasepool {
+        auto& state = fullScreenTitlebarState();
+        if (!state.observer) {
+            SXCppFullScreenTitlebarObserver* obs = [[SXCppFullScreenTitlebarObserver alloc] init];
+            state.observer = obs;
+            NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+            [nc addObserver:obs selector:@selector(handleWillEnterFullScreen:)
+                       name:NSWindowWillEnterFullScreenNotification object:nil];
+            [nc addObserver:obs selector:@selector(handleDidEnterFullScreen:)
+                       name:NSWindowDidEnterFullScreenNotification object:nil];
+            [nc addObserver:obs selector:@selector(handleWillExitFullScreen:)
+                       name:NSWindowWillExitFullScreenNotification object:nil];
+            [nc addObserver:obs selector:@selector(handleDidExitFullScreen:)
+                       name:NSWindowDidExitFullScreenNotification object:nil];
+        }
+        for (auto& entry : state.entries) {
+            if (entry.token == token) {
+                entry.windowNumberProvider = std::move(windowNumberProvider);
+                entry.wakeCallback = std::move(wakeCallback);
+                return;
+            }
+        }
+        state.entries.push_back({token, std::move(windowNumberProvider), std::move(wakeCallback)});
+    }
+}
+
+void macUnregisterFullScreenTitlebar(void* token) {
+    if (!token) return;
+    @autoreleasepool {
+        auto& state = fullScreenTitlebarState();
+        for (auto& entry : state.entries) {
+            if (entry.token == token) {
+                const uintptr_t num = entry.windowNumberProvider ? entry.windowNumberProvider() : 0;
+                if (NSWindow* win = num ? findWindowByNumber(num) : nil) {
+                    restoreFullScreenToolbarChrome(win, &entry);
+                }
+            }
+        }
+        std::erase_if(state.entries, [token](const FullScreenTitlebarEntry& e) { return e.token == token; });
+        updateFullScreenTitlebarTimer();
+        if (state.entries.empty() && state.observer) {
+            [[NSNotificationCenter defaultCenter] removeObserver:state.observer];
+            [state.observer release];
+            state.observer = nil;
+        }
+    }
+}
+
+float macSyncFullScreenTitlebar(uintptr_t hostWindowNumber, bool allowToolbar) {
+    @autoreleasepool {
+        NSWindow* win = findWindowByNumber(hostWindowNumber);
+        if (!win || !win.contentView) return 0.f;
+        auto& state = fullScreenTitlebarState();
+        FullScreenTitlebarEntry* found = nullptr;
+        for (auto& entry : state.entries) {
+            if (entry.windowNumberProvider && entry.windowNumberProvider() == hostWindowNumber) {
+                found = &entry;
+                break;
+            }
+        }
+        const float rev = syncFullScreenTitlebarWindow(win, found, allowToolbar);
+        if (found) found->lastReveal = rev;
+        if ((win.styleMask & NSWindowStyleMaskFullScreen) != 0 && !state.timer) {
+            updateFullScreenTitlebarTimer();
+        }
+        return rev;
+    }
+}
+
+namespace {
+struct WindowResizeEntry {
+    void* token = nullptr;
+    std::function<uintptr_t()> windowNumberProvider;
+    std::function<void()> onResize;
+};
+
+struct WindowResizeState {
+    std::vector<WindowResizeEntry> entries;
+    id observer = nil;
+    bool inCallback = false;
+};
+
+WindowResizeState& windowResizeState() {
+    static WindowResizeState state;
+    return state;
+}
+} // namespace
+
+} // namespace safarium
+
+@interface SXCppWindowResizeObserver : NSObject
+- (void)handleWindowDidResize:(NSNotification*)note;
+@end
+
+@implementation SXCppWindowResizeObserver
+- (void)handleWindowDidResize:(NSNotification*)note {
+    NSWindow* win = [note.object isKindOfClass:[NSWindow class]] ? (NSWindow*)note.object : nil;
+    if (!win || !win.isVisible || win.isMiniaturized) return;
+    auto& state = safarium::windowResizeState();
+    if (state.inCallback) return;
+    const uintptr_t winNum = static_cast<uintptr_t>(win.windowNumber);
+    if (!winNum) return;
+    std::function<void()> cb;
+    for (const auto& entry : state.entries) {
+        if (entry.windowNumberProvider && entry.windowNumberProvider() == winNum) {
+            cb = entry.onResize;
+            break;
+        }
+    }
+    if (!cb) return;
+    state.inCallback = true;
+    @try {
+        cb();
+    } @finally {
+        state.inCallback = false;
+    }
+}
+@end
+
+namespace safarium {
+
+void macRegisterWindowResizeCallback(void* token, std::function<uintptr_t()> windowNumberProvider,
+                                     std::function<void()> onResize) {
+    if (!token || !windowNumberProvider || !onResize) return;
+    @autoreleasepool {
+        auto& state = windowResizeState();
+        if (!state.observer) {
+            SXCppWindowResizeObserver* obs = [[SXCppWindowResizeObserver alloc] init];
+            state.observer = obs;
+            [[NSNotificationCenter defaultCenter] addObserver:obs
+                                                     selector:@selector(handleWindowDidResize:)
+                                                         name:NSWindowDidResizeNotification
+                                                       object:nil];
+        }
+        for (auto& entry : state.entries) {
+            if (entry.token == token) {
+                entry.windowNumberProvider = std::move(windowNumberProvider);
+                entry.onResize = std::move(onResize);
+                return;
+            }
+        }
+        state.entries.push_back({token, std::move(windowNumberProvider), std::move(onResize)});
+    }
+}
+
+void macUnregisterWindowResizeCallback(void* token) {
+    if (!token) return;
+    @autoreleasepool {
+        auto& state = windowResizeState();
+        std::erase_if(state.entries, [token](const WindowResizeEntry& e) { return e.token == token; });
+        if (state.entries.empty() && state.observer) {
+            [[NSNotificationCenter defaultCenter] removeObserver:state.observer];
+            [state.observer release];
+            state.observer = nil;
+        }
+    }
+}
+
+} // namespace safarium
+
+@interface SXForegroundNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
+@property (nonatomic, retain) id<UNUserNotificationCenterDelegate> forwardedDelegate;
+@end
+
+@implementation SXForegroundNotificationDelegate
++ (instancetype)shared {
+    static SXForegroundNotificationDelegate* inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [[SXForegroundNotificationDelegate alloc] init]; });
+    return inst;
+}
+- (void)dealloc {
+    [_forwardedDelegate release];
+    [super dealloc];
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter*)center
+       willPresentNotification:(UNNotification*)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    UNNotificationPresentationOptions opts =
+        UNNotificationPresentationOptionBanner |
+        UNNotificationPresentationOptionList |
+        UNNotificationPresentationOptionSound;
+    completionHandler(opts);
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter*)center
+didReceiveNotificationResponse:(UNNotificationResponse*)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    if (_forwardedDelegate &&
+        [_forwardedDelegate respondsToSelector:@selector(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:)]) {
+        [_forwardedDelegate userNotificationCenter:center
+                    didReceiveNotificationResponse:response
+                             withCompletionHandler:completionHandler];
+        return;
+    }
+    completionHandler();
+}
+@end
+
+namespace safarium {
+
+std::string macEnsureNotificationForegroundDelegate() {
+    @autoreleasepool {
+        NSURL* bundleUrl = NSBundle.mainBundle.bundleURL;
+        if (!bundleUrl || ![bundleUrl.pathExtension.lowercaseString isEqualToString:@"app"]) {
+            return "not-app-bundle";
+        }
+        UNUserNotificationCenter* center = UNUserNotificationCenter.currentNotificationCenter;
+        SXForegroundNotificationDelegate* shared = [SXForegroundNotificationDelegate shared];
+        id<UNUserNotificationCenterDelegate> cur = center.delegate;
+        std::string prevName = cur ? std::string(NSStringFromClass([cur class]).UTF8String ?: "unknown") : "nil";
+        if (cur != shared) {
+            if (cur && ![cur isKindOfClass:[SXForegroundNotificationDelegate class]]) {
+                shared.forwardedDelegate = cur;
+            }
+            center.delegate = shared;
+        }
+        return prevName;
+    }
+}
+
+namespace {
+NSSpeechSynthesizer* sxSharedSpeechSynth() {
+    static NSSpeechSynthesizer* synth = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ synth = [[NSSpeechSynthesizer alloc] initWithVoice:nil]; });
+    return synth;
+}
+
+NSString* sxTextMenuPrefKey(int kind, BOOL* outDefault) {
+    switch (kind) {
+        case 0: *outDefault = YES; return @"WebContinuousSpellCheckingEnabled";
+        case 1: *outDefault = NO;  return @"WebGrammarCheckingEnabled";
+        case 2: *outDefault = NO;  return @"WebAutomaticSpellingCorrectionEnabled";
+        case 3: *outDefault = YES; return @"WebSmartInsertDeleteEnabled";
+        case 4: *outDefault = YES; return @"WebAutomaticQuoteSubstitutionEnabled";
+        case 5: *outDefault = YES; return @"WebAutomaticDashSubstitutionEnabled";
+        case 6: *outDefault = NO;  return @"WebAutomaticLinkDetectionEnabled";
+        case 7: *outDefault = NO;  return @"WebAutomaticDataDetectionEnabled";
+        case 8: *outDefault = YES; return @"WebAutomaticTextReplacementEnabled";
+        default: *outDefault = NO; return nil;
+    }
+}
+} // namespace
+
+bool macIsSpeechSpeaking() {
+    @autoreleasepool {
+        return [sxSharedSpeechSynth() isSpeaking] ? true : false;
+    }
+}
+
+void macStartSpeakingText(const std::string& text) {
+    @autoreleasepool {
+        if (text.empty()) return;
+        NSString* str = [NSString stringWithUTF8String:text.c_str()];
+        if (!str.length) return;
+        NSSpeechSynthesizer* synth = sxSharedSpeechSynth();
+        if ([synth isSpeaking]) [synth stopSpeaking];
+        [synth startSpeakingString:str];
+    }
+}
+
+void macStopSpeakingText() {
+    @autoreleasepool {
+        NSSpeechSynthesizer* synth = sxSharedSpeechSynth();
+        if ([synth isSpeaking]) [synth stopSpeaking];
+    }
+}
+
+void macShowSpellingPanel(const std::string& text) {
+    @autoreleasepool {
+        NSSpellChecker* checker = [NSSpellChecker sharedSpellChecker];
+        NSPanel* panel = [checker spellingPanel];
+        if (!text.empty()) {
+            NSString* str = [NSString stringWithUTF8String:text.c_str()];
+            if (str.length > 0) {
+                NSRange misspelled = [checker checkSpellingOfString:str startingAt:0];
+                if (misspelled.location != NSNotFound) {
+                    [checker updateSpellingPanelWithMisspelledWord:[str substringWithRange:misspelled]];
+                }
+            }
+        }
+        [panel orderFront:nil];
+    }
+}
+
+void macShowSubstitutionsPanel() {
+    @autoreleasepool {
+        if (![NSApp sendAction:@selector(orderFrontSubstitutionsPanel:) to:nil from:nil]) {
+            static NSTextView* helperView = nil;
+            if (!helperView) helperView = [[NSTextView alloc] initWithFrame:NSZeroRect];
+            [helperView orderFrontSubstitutionsPanel:nil];
+        }
+    }
+}
+
+void macShowFontsPanel() {
+    @autoreleasepool {
+        [[NSFontManager sharedFontManager] orderFrontFontPanel:nil];
+    }
+}
+
+void macShowColorsPanel() {
+    @autoreleasepool {
+        [[NSColorPanel sharedColorPanel] orderFront:nil];
+    }
+}
+
+bool macTextMenuPref(int kind) {
+    @autoreleasepool {
+        BOOL defVal = NO;
+        NSString* key = sxTextMenuPrefKey(kind, &defVal);
+        if (!key) return false;
+        NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
+        if ([ud objectForKey:key] == nil) return defVal ? true : false;
+        return [ud boolForKey:key] ? true : false;
+    }
+}
+
+bool macToggleTextMenuPref(int kind) {
+    @autoreleasepool {
+        BOOL defVal = NO;
+        NSString* key = sxTextMenuPrefKey(kind, &defVal);
+        if (!key) return false;
+        NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
+        BOOL next = !([ud objectForKey:key] == nil ? defVal : [ud boolForKey:key]);
+        [ud setBool:next forKey:key];
+        return next ? true : false;
     }
 }
 

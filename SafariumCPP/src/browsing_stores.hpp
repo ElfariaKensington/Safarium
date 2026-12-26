@@ -28,7 +28,7 @@ enum class ClearHistoryRange {
 
 class HistoryStore {
 public:
-    HistoryStore();
+    explicit HistoryStore(const std::string& storageDir = "");
 
     bool load();
     bool save() const;
@@ -180,7 +180,7 @@ public:
 
 class DistractionControlStore {
 public:
-    DistractionControlStore();
+    explicit DistractionControlStore(const std::string& storageDir = "");
 
     bool load();
     bool save() const;
@@ -194,6 +194,11 @@ public:
 private:
     std::string filePath_;
     std::unordered_map<std::string, std::vector<std::string>> rules_;
+};
+
+struct ExtensionShortcut {
+    std::string label;
+    std::string key;
 };
 
 struct InstalledExtension {
@@ -214,6 +219,7 @@ struct InstalledExtension {
     std::string shortScopeLabel;
     double installedAt = 0.0;
     std::string storeID;
+    std::vector<ExtensionShortcut> shortcuts;
 };
 
 class ExtensionRegistryStore {
@@ -323,7 +329,7 @@ struct TabGroupRecord {
 
 class TabGroupStore {
 public:
-    TabGroupStore();
+    explicit TabGroupStore(const std::string& storageDir = "");
 
     bool load();
     bool save() const;
