@@ -78,11 +78,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/preflight":
             self.server.unapproved_request = True
-        if self.path in ("/attachment", "/second", "/preflight"):
-            name = self.path[1:] + ".bin"
+        if self.path in ("/attachment", "/second", "/preflight", "/named"):
             self.send_response(200)
-            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
-            self.send_header("Content-Type", "application/octet-stream")
+            if self.path == "/named":
+                self.server.named_requests += 1
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Cache-Control", "no-store")
+            else:
+                name = self.path[1:] + ".bin"
+                self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+                self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(64 * 16384))
             self.end_headers()
             for i in range(64):
@@ -178,6 +183,7 @@ def main(command):
     with TemporaryDirectory(prefix="SafariumNotify-") as profile:
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.unapproved_request = False
+            server.named_requests = 0
             server.canceled_bytes = []
             server.reader_requests = 0
             server.reader_failed = False
@@ -201,7 +207,10 @@ def main(command):
                 if not result and env.get("SAFARIUM_TEST_READER_ONLY"):
                     if server.reader_failed or server.reader_requests != 4:
                         raise SystemExit(f"Unexpected Reader payload or request count: {server.reader_requests}")
-                if not result and env.get("SAFARIUM_TEST_DOWNLOADS_ONLY"):
+                if not result and env.get("SAFARIUM_TEST_DOWNLOAD_NAME"):
+                    if server.unapproved_request or server.named_requests != 2:
+                        raise SystemExit("Unexpected network request count for renderer downloads")
+                elif not result and env.get("SAFARIUM_TEST_DOWNLOADS_ONLY"):
                     print("Bytes sent before attachment rejection:", server.canceled_bytes)
                     if server.unapproved_request or not server.canceled_bytes or server.canceled_bytes[0] >= 32 * 16384:
                         raise SystemExit("Pending permission allowed a transfer")

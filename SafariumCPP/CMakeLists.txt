@@ -750,6 +750,12 @@ if(BUILD_TESTING)
                 set_tests_properties(SafariumDownloadTests PROPERTIES TIMEOUT 45
                     ENVIRONMENT "SAFARIUM_TEST_DOWNLOADS_ONLY=1"
                     FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
+                add_test(NAME SafariumDownloadNameTests COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
+                    "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)
+                set_tests_properties(SafariumDownloadNameTests PROPERTIES TIMEOUT 45
+                    ENVIRONMENT "SAFARIUM_TEST_DOWNLOADS_ONLY=1;SAFARIUM_TEST_DOWNLOAD_NAME=1"
+                    FAIL_REGULAR_EXPRESSION "Skipping CefShutdown")
                 add_test(NAME SafariumNotifyLiveTests COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/notify_loopback.py"
                     "$<TARGET_FILE:SafariumLiveTabTests>" --test-type)

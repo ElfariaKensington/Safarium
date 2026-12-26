@@ -8737,6 +8737,41 @@ static int exerciseDownloads(SafariumApp& app, Renderer& renderer, const fs::pat
     if (!until([&] { return !promptVisible; }) || !loaded() || !bar.downloads.entries.empty())
         return fail("Escape did not cancel an explicit download on its source page");
 
+    if (std::getenv("SAFARIUM_TEST_DOWNLOAD_NAME")) {
+        // No Content-Disposition. The original renderer request is the
+        // only source of the filename, including on the first approval.
+        auto clickDownload = [&](const std::string& path, const std::string& name) {
+            Json args;
+            args["expression"] = "(()=>{const a=document.createElement('a');a.href='/" + path +
+                                 "';a.download='" + name + "';document.body.append(a);a.click();a.remove()})()";
+            args["userGesture"] = true;
+            app.activeWebSlotForTesting().tab->requestPageInfo("Runtime.evaluate", args, [](Json) {});
+        };
+        clickDownload("preflight", "canceled.txt");
+        if (!until([&] { return promptVisible; })) return fail("Missing download attribute prompt");
+        const auto wait = std::chrono::steady_clock::now() + 400ms;
+        if (!until([&] { return std::chrono::steady_clock::now() >= wait; }) ||
+            !promptVisible || !bar.downloads.entries.empty())
+            return fail("Download attribute bypassed permission");
+        app.onInput(escape);
+        if (!until([&] { return !promptVisible; }) || !loaded() || fs::exists(dir / "canceled.txt"))
+            return fail("Cancel did not discard the renderer download");
+
+        clickDownload("named", "exported.txt");
+        if (!until([&] { return promptVisible; }) || !bar.downloads.entries.empty())
+            return fail("Missing permission after canceled renderer download");
+        auto allow = InputEvent::signal(InputEvent::KeyDown);
+        allow.keyCode = KeyCode::Return;
+        app.onInput(allow);
+        if (!until([&] { return !bar.downloads.entries.empty(); }) || !finished("exported.txt"))
+            return fail("First approval lost the suggested download name or file contents");
+        clickDownload("named", "remembered.txt");
+        if (!until([&] { return promptVisible || bar.downloads.entries.size() == 2; }) ||
+            promptVisible || !finished("remembered.txt") || !loaded())
+            return fail("Remembered permission lost the next download or prompted twice");
+        return 0;
+    }
+
     app.openBackgroundTab(root + "/redirect");
     const auto background = std::chrono::steady_clock::now() + 350ms;
     if (!until([&] { return promptVisible || std::chrono::steady_clock::now() >= background; }) ||

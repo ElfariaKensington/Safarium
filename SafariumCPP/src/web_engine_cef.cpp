@@ -1293,6 +1293,18 @@ struct PendingHttpsUpgradeState {
     std::shared_ptr<RequestPrivacy> snapshot;
 };
 
+// CEF marks explicit downloads before sending their request. Hold the
+// original request on the IO side while its tab asks for permission on UI.
+class DownloadPermissionTask final : public CefTask {
+public:
+    std::function<void(CefRefPtr<CefCallback>)> check;
+    CefRefPtr<CefCallback> continuation;
+
+    void Execute() override { check(continuation); }
+private:
+    IMPLEMENT_REFCOUNTING(DownloadPermissionTask);
+};
+
 class SafariumResourceRequestHandler : public CefResourceRequestHandler,
                                        public CefCookieAccessFilter {
 public:
@@ -1359,11 +1371,19 @@ public:
         return nullptr;
     }
 
-    ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser,
-                                     CefRefPtr<CefFrame> frame,
+    CefRefPtr<DownloadPermissionTask> downloadPermission;
+
+    ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>,
+                                     CefRefPtr<CefFrame>,
                                      CefRefPtr<CefRequest> request,
                                      CefRefPtr<CefCallback> callback) override {
-        (void)browser; (void)frame; (void)callback;
+        const auto result = filterRequest(request);
+        if (result != RV_CONTINUE || !downloadPermission) return result;
+        downloadPermission->continuation = callback;
+        return CefPostTask(TID_UI, std::move(downloadPermission)) ? RV_CONTINUE_ASYNC : RV_CANCEL;
+    }
+
+    ReturnValue filterRequest(CefRefPtr<CefRequest> request) {
         using namespace sx::privacy;
         if (!request) return RV_CONTINUE;
         auto url = request->GetURL().ToString();
@@ -4826,6 +4846,14 @@ public:
         // and renderer-owned streams on their original OnBeforeDownload path.
         if (method != "GET" || !(target.starts_with("https://") || target.starts_with("http://")))
             return true;
+        {
+            std::lock_guard lock(mu_);
+            // A download link has no pending navigation. Its original
+            // request carries the suggested filename and referrer. Let
+            // OnBeforeResourceLoad defer it instead of recreating it.
+            if (!pendingMainFrameNavigation_ ||
+                (!pendingMainFrameUrl_.empty() && pendingMainFrameUrl_ != target)) return true;
+        }
         // CanDownload is synchronous. While consent is outstanding reject
         // this response before Chromium starts writing a temporary file.
         // A remembered decision keeps the original response without a retry.
@@ -5013,12 +5041,25 @@ public:
         bool is_download,
         const CefString& request_initiator,
         bool& disable_default_handling) override {
-        (void)browser; (void)frame; (void)is_navigation; (void)is_download;
+        (void)frame; (void)is_navigation;
         (void)request_initiator; (void)disable_default_handling;
         std::lock_guard<std::mutex> lk(mu_);
         if (request && request->GetResourceType() == RT_MAIN_FRAME)
             snapshot_ = std::make_shared<RequestPrivacy>();
-        return new SafariumResourceRequestHandler(currentHost_, private_, snapshot_, pendingHttpsUpgrade_);
+        CefRefPtr<SafariumResourceRequestHandler> handler =
+            new SafariumResourceRequestHandler(currentHost_, private_, snapshot_, pendingHttpsUpgrade_);
+        if (is_download && request) {
+            handler->downloadPermission = new DownloadPermissionTask();
+            handler->downloadPermission->check =
+                [self = CefRefPtr<SafariumCefClient>(this), browser, url = request->GetURL().ToString()]
+                (CefRefPtr<CefCallback> continuation) {
+                    self->checkDownloadPermission(browser, url, [continuation](bool allowed) {
+                        if (allowed) continuation->Continue();
+                        else continuation->Cancel();
+                    });
+                };
+        }
+        return handler;
     }
 
     PagePrivacy pagePrivacy() const {
