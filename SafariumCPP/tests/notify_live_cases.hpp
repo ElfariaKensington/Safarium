@@ -99,8 +99,12 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         app.onInput(ev);
     };
     auto openMenu = [&] {
-        const auto tab = bar.tabRect(bar.selected);
-        const float x = bar.tabLayout == "compact" ? tab.right() - 20.f : tab.x + 20.f;
+        // Closing a neighboring tab can leave the field in motion. Hit
+        // the displayed page button, as BrowserToolbar::hit does.
+        const auto tabs = bar.captureVisualTabRects();
+        if (bar.selected < 0 || bar.selected >= int(tabs.size())) return false;
+        const auto& tab = tabs[bar.selected];
+        const float x = bar.tabLayout == "compact" ? tabControls(tab).page : tab.x + 20.f;
         for (auto type : {InputEvent::MouseMove, InputEvent::MouseDown, InputEvent::MouseUp})
             pointer(type, x, tab.center().y);
         for (int i = 0; i < 90; ++i) app.tick(1.f / 60);
@@ -556,7 +560,8 @@ inline int exerciseNotifyLive(safarium::SafariumApp& app, lg::Renderer& renderer
         if (t.text == "Notify Me: Second alert") pointer(InputEvent::ContextMenu, t.x, t.y);
     if (!until([&] { return visible("Hide Banner"); }) || !hit("Hide Banner") || visible("Notify Me: Second alert"))
         return fail("Could not hide the banner through its context menu");
-    if (!openMenu() || visible("Notify Me…") || !hit("Edit Notify Me…") ||
+    if (!openMenu()) return fail("Page menu did not open after hiding the banner");
+    if (visible("Notify Me…") || !hit("Edit Notify Me…") ||
         !visible("Notify Me") || !visible(bannerTitle)) return fail("Page menu did not restore the first alert");
     enterPrompt("when the price drops below 60", true);
     draw(); key(KeyCode::Return);

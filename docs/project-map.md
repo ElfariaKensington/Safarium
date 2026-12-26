@@ -78,6 +78,7 @@ On macOS, `PullRefreshController` draws the spinner inside the exposed gap. The 
 | Distraction control | `finishDistractionControlForTab`, `syncDistractionControls` | `distraction_dust*`, [script generators](../SafariumCPP/cmake) |
 | Extensions and described actions | `extension_settings.cpp`, `extension_import_job*`, `extension_compatibility.cpp` | `described_extension*`, `extension_runtime_mac.mm`, [macOS integration](macos-extension-integration.md) |
 | Page notifications and AI | `notify_page.cpp`, `notify_plan.cpp`, `notify_panel.cpp`, `ai_workflow.cpp` | `ai_provider.cpp`, `ai_gate_integration.cpp`, `ai_gate.cpp`, `ai_gate_transport.cpp` |
+| Notify Me banner and saved alerts | `showNotifyMe` and `syncNotifyBanner` in `notify_actions.cpp`, selection in `notify_banner.cpp` | [Notify Me tests](../SafariumCPP/tests/notify_live_cases.hpp) open the page menu during tab animation. Use `captureVisualTabRects` for the visible position and `tabRect` for the final layout. |
 
 ### Profile and session data
 
