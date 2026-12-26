@@ -119,6 +119,11 @@ void PullRefreshController::setVisual(float offset, DisplayState display) {
     syncInteractionState();
 }
 
+PullRefreshController::DisplayState PullRefreshController::pullingState(float offset) {
+    const float progress = clampf(offset / triggerOffsetY, 0.f, 1.f);
+    return {DisplayState::Kind::pulling, progress, progress};
+}
+
 PullRefreshController::DisplayState PullRefreshController::spinningState(double elapsed) {
     const double t = std::max(0.0, elapsed);
     return {DisplayState::Kind::spinning, 1, 1, popScale(t), 0, spinAngleRadians(t), float(t)};
@@ -348,7 +353,8 @@ PullRefreshController::ScrollResult PullRefreshController::consumeActiveDelta(fl
             triggerRefresh(now);
             return {Kind::consume};
         }
-        setVisual(offset_, {});
+        // Only a fresh drag from the top can advance the refresh indicator.
+        setVisual(offset_, triggeredThisGesture_ ? DisplayState{} : pullingState(offset_));
     }
     return {Kind::consume};
 }
@@ -359,6 +365,7 @@ void PullRefreshController::triggerRefresh(double now) {
     phase_ = Phase::refreshing;
     triggeredAt_ = now;
     if (!onTriggerRefresh || !onTriggerRefresh()) {
+        display_ = {};
         beginDismiss();
         return;
     }
@@ -417,7 +424,7 @@ PullRefreshController::ScrollResult PullRefreshController::handleMomentum(float 
             recoilVelocity_ = std::min(maxMomentumVelocity, float(std::max(0.f, step.offset - current) / dt));
             recoilStart_ = current;
             recoilTime_ = now;
-            setVisual(current, {});
+            setVisual(current, display_.kind == DisplayState::Kind::pulling ? pullingState(current) : DisplayState{});
         }
         if (ended) clearMomentum();
         return {dy >= -.01f ? Kind::consume : Kind::passThrough};
@@ -515,6 +522,11 @@ void PullRefreshController::step(double now) {
         if ((next <= settleEpsilon && (recoilVelocity_ <= .01f || elapsed > .08)) || elapsed > 2.5) {
             phase_ = Phase::idle;
             setVisual(0, {});
+        } else if (display_.kind == DisplayState::Kind::pulling) {
+            // Momentum can stretch the page further, but the released
+            // indicator should only unwind from the finger's last position.
+            const float reveal = recoilVelocity_ > 0 ? recoilOffset(recoilStart_, 0, 0, elapsed) : next;
+            setVisual(next, pullingState(reveal));
         } else setVisual(next, {});
         break;
     }
@@ -589,7 +601,11 @@ void PullRefreshController::updateSpinnerImage(bool lightInk) {
         const float ux = std::sin(angle), uy = -std::cos(angle);
         const int stepsAhead = (s - head + spokeCount) % spokeCount;
         const float wave = lerpf(1.0f, tailMin, float(stepsAhead) / float(std::max(1, spokeCount - 1)));
-        const float relative = clampf(display_.progress * spokeCount - s, 0.f, 1.f) * wave;
+        // Match SafariShell's clockwise reveal. At full pull every spoke
+        // has the same opacity as the first frame of the spinning animation.
+        const float relative = display_.kind == DisplayState::Kind::pulling
+            ? std::max(0.f, 1.f - s * (1.f - display_.progress))
+            : clampf(display_.progress * spokeCount - s, 0.f, 1.f) * wave;
         const float opacity = relative * display_.opacity * peak;
         if (opacity <= 0) continue;
 
@@ -639,6 +655,11 @@ void PullRefreshController::draw(const ElementContext& c, DrawList& out, Rect vi
         out.backdropRects.push_back(makeRectCmd(c, gap, 0, background));
     }
     if (display_.kind == DisplayState::Kind::hidden || display_.opacity <= .005f) return;
+    if (display_.kind == DisplayState::Kind::pulling) {
+        // A fling can extend the gap past the portion exposed by the drag.
+        gap.h = std::min(gap.h, display_.progress * triggerOffsetY);
+        if (gap.h <= centerOffsetBelowToolbar - outerRadius) return;
+    }
     const bool lightInk = .2126f * background.x + .7152f * background.y + .0722f * background.z < .5f;
     updateSpinnerImage(lightInk);
     const float size = spinnerSize * std::max(.01f, display_.popScale);

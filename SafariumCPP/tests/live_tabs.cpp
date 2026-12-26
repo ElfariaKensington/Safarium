@@ -7055,28 +7055,31 @@ static int exerciseNativeGestures(SafariumApp& app, Renderer& renderer, const fs
         };
         if (!originPainted(110)) return fail("Missing initial painted cards");
         const auto rest = draw();
-        auto cleanBounce = [&] {
+        auto checkReveal = [&](bool expectSpinner) {
             const auto frame = drawFrame();
+            bool hasSpinner = false;
             for (const auto& image : frame.images) {
                 if (image.style.layer == ImageLayer::Backdrop && image.image.width() == 96 &&
                     image.image.height() == 96 && std::abs(image.frame.center().x - 600) < 1 &&
-                    image.frame.y < 110) return false;
+                    image.frame.y < 110) hasSpinner = true;
             }
-            return !app.isActiveWebLoading() && title() == "Cards";
+            return hasSpinner == expectSpinner && !app.isActiveWebLoading() && title() == "Cards";
         };
         gesture(InputEvent::Scroll, ScrollPhase::MayBegin, 0);
-        gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 24);
-        if (!cleanBounce() || gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 25).y <= rest.y + 20)
-            return fail("Expected a clean top overscroll gap");
+        gesture(InputEvent::Scroll, ScrollPhase::Began, 0, 16);
+        if (!checkReveal(false) || gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, 33).y <= rest.y + 20 ||
+            !checkReveal(true)) return fail("Direct pull did not reveal the spinner before reload");
+        gesture(InputEvent::Scroll, ScrollPhase::Changed, 0, -33);
+        if (!checkReveal(false)) return fail("Reversing the pull did not hide the preview");
         gesture(InputEvent::Scroll, ScrollPhase::Ended, 0);
         gesture(InputEvent::Scroll, ScrollPhase::MomentumBegan, 0, 48);
         for (int i = 0; i < 6; ++i) {
             gesture(InputEvent::Scroll, ScrollPhase::MomentumChanged, 0, 36);
-            if (!cleanBounce()) return fail("Momentum drew a refresh spinner");
+            if (!checkReveal(false)) return fail("Momentum drew a refresh spinner");
         }
         gesture(InputEvent::Scroll, ScrollPhase::MomentumEnded, 0);
         for (int i = 0; i < 110; ++i)
-            if (!cleanBounce()) return fail("Overscroll return drew a refresh spinner");
+            if (!checkReveal(false)) return fail("Overscroll return drew a refresh spinner");
         if (std::abs(draw().y - rest.y) > .5f) return fail("Overscroll did not settle");
         // Expand the fixed header while scrolling, then repeat under a
         // sticky header. An inline wrapper has no scroll containment box.

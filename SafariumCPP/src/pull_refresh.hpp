@@ -28,7 +28,7 @@ struct PullRefreshResult {
 };
 
 struct PullRefreshDisplayState {
-    enum class Kind { hidden, spinning };
+    enum class Kind { hidden, pulling, spinning };
     Kind kind = Kind::hidden;
     float progress = 0, opacity = 0, popScale = 1, shiftUp = 0, rotationRadians = 0;
     float spinElapsed = 0;
@@ -120,6 +120,7 @@ private:
 
     void syncInteractionState();
     void setVisual(float offset, DisplayState);
+    static DisplayState pullingState(float offset);
     static DisplayState spinningState(double elapsed);
     void beginOwnedPull(float deltaY, bool allowTrigger, double now, bool inferred = false);
     void catchLiveOffsetOnTouch();

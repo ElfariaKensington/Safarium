@@ -88,12 +88,39 @@ inline void runPullRefreshTests() {
                   "Overscroll must expose the gap without drawing a refresh spinner");
         }
     };
-    checkBounce();
+    auto checkPull = [&](float progress) {
+        const auto& state = pull.displayState();
+        check(state.kind == Display::pulling && near(state.progress, progress) &&
+              near(state.opacity, progress) && state.rotationRadians == 0 && !reloads,
+              "Direct pull reveals a stationary spinner before refresh");
+        frame.clear();
+        pull.draw(ctx, frame, {52, 80, 800, 600}, lg::Vec4::hex(0xFFFFFF), false);
+        check(frame.images.size() == 1 && near(frame.images[0].frame.center().y, 111.5f),
+              "Pull preview stays aligned with the refresh spinner");
+        const auto& image = frame.images.front().image;
+        const auto pixels = image.pixels();
+        const int w = image.width();
+        for (int i = 0; i < PullRefreshController::spokeCount; ++i) {
+            const float angle = i * .7853981634f;
+            const int x = int(w * (.5f + std::sin(angle) / 3));
+            const int y = int(w * (.5f - std::cos(angle) / 3));
+            const float alpha = pixels[(y * w + x) * 4 + 3] / 255.f;
+            const float expected = .55f * progress * std::max(0.f, 1.f - i * (1.f - progress));
+            check(near(alpha, expected), "Pull spokes brighten clockwise with drag distance");
+        }
+    };
+    checkPull(32.f / 104);
+    send(20, Phase::Changed, .02, top);
+    checkPull(.5f);
+    send(12, Phase::Changed, .03, top);
+    checkPull(64.f / 104);
+    send(-32, Phase::Changed, .04, top);
+    checkPull(32.f / 104);
     send(0, Phase::Ended, .10, top);
     pull.step(.15);
     check(pull.overscrollOffset() > 24 && pull.overscrollOffset() < 32 && reloads == 0,
           "Subthreshold release eases into recoil over the first 50 ms");
-    checkBounce();
+    checkPull(pull.overscrollOffset() / 104);
     check(send(0, Phase::MayBegin, .16, top).kind == Kind::consume, "Touch catches live recoil");
     const float caught = pull.overscrollOffset();
     auto residual = send(-caught - 20, Phase::Changed, .17, top);
@@ -104,7 +131,7 @@ inline void runPullRefreshTests() {
     send(64, Phase::Began, 0, top);
     send(280, Phase::Changed, .20, top);
     check(pull.overscrollOffset() > 100 && pull.overscrollOffset() < 104 && reloads == 0, "Below trigger does not reload");
-    checkBounce();
+    checkPull(pull.overscrollOffset() / 104);
     send(40, Phase::Changed, .45, top);
     check(pull.overscrollOffset() >= 104 && reloads == 1 && pull.displayState().kind == Display::spinning,
           "Threshold triggers immediately while fingers remain down");
@@ -320,10 +347,11 @@ inline void runPullRefreshTests() {
         }
         inferred.dy = 1200;
         pull.input(inferred, top, 2.6);
-        checkBounce();
+        checkPull(1.f);
         check(pull.overscrollOffset() >= 104 && !reloads, "Crossing the threshold keeps the pull attached");
         inferred.dy = -35;
         pull.input(inferred, top, 2.62);
+        checkPull(pull.overscrollOffset() / 104);
         inferred.phase = Phase::Ended; inferred.dy = 0;
         pull.input(inferred, top, 2.68);
         pull.step(3.55);
@@ -385,7 +413,8 @@ inline void runPullRefreshTests() {
     send(0, Phase::Ended, .05, top);
     check(send(40, Phase::MomentumBegan, .055, top).kind == Kind::consume, "Direct pull momentum consumed");
     pull.step(.085);
-    checkBounce();
+    check(pull.displayState().progress < 20.f / 104 && !reloads,
+          "Outward momentum cannot advance a released pull preview");
     check(pull.overscrollOffset() > PullRefreshController::recoilOffset(20, 0, 0, .035),
           "Outward momentum increases recoil distance");
     pull.step(.88); // At .8 the maximum-velocity recoil still exceeds the .20 point tolerance.
